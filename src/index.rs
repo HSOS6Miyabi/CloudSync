@@ -151,6 +151,22 @@ impl Index{
     pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
     pub fn seq(&self)->Result<u64>{number(&self.db,"seq")}
     pub fn history_checkpoint(&self,seq:u64)->Result<Option<String>>{checkpoint(&self.db,seq)}
+    /// Begin a new server history after an administrator restores the workspace.
+    /// The caller must hold the exclusive workspace and index locks.
+    pub fn start_recovery_history(&mut self,w:&Workspace)->Result<String>{
+        w.verify()?;
+        let t=self.db.transaction()?;
+        ensure!(meta(&t,"root")?.as_deref()==w.root.to_str(),"index belongs to another workspace");
+        ensure!(meta(&t,"endpoint")?.is_none(),"a client index cannot begin a server history");
+        ensure!(meta(&t,"pending")?.is_none()&&meta(&t,"pending_move")?.is_none(),"unresolved filesystem transaction; preserve the index and staged files before recovery");
+        let seq=number(&t,"seq")?;
+        let epoch=new_id();
+        t.execute_batch("DELETE FROM changes;DELETE FROM receipts;DELETE FROM move_receipts;
+            DELETE FROM history_checkpoints;DELETE FROM meta WHERE key='ntfs_usn_cursor';")?;
+        set(&t,"epoch",&epoch)?;set(&t,"floor",&seq.to_string())?;
+        t.execute("INSERT INTO history_checkpoints VALUES(?1,?2)",params![seq as i64,digest(new_id().as_bytes())])?;
+        t.commit()?;Ok(epoch)
+    }
     pub fn entry(&self,p:&str)->Result<Entry>{get_entry(&self.db,p)}
     pub fn resolve_file(&self,path:&str,hash:&str,object_id:Option<&str>)->Result<(String,Entry)>{
         ensure!(valid_path(path)&&valid_hash(hash),"invalid file locator");

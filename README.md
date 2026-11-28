@@ -97,6 +97,12 @@ Expired server change logs are first reconciled using a persistent two-level Mer
 
 Clients save a history checkpoint atomically with each remote journal cursor. Checkpoints form a BLAKE3 chain of committed changes and remain available after the detailed journal expires. A lower sequence, different history epoch, or mismatched checkpoint initiates additive reconciliation of the live server and client trees. The restored server's existing version keeps its path; concurrent local content is uploaded as a conflict copy. Files available only on a client are uploaded, and server-only files are downloaded. Previously acknowledged deletions are reconsidered during recovery because the common history is no longer valid.
 
+If only the server files were restored while the original index remained intact, stop the server and begin a new history before accepting client connections:
+
+    cloudsync recover-history --root /srv/projects --state /var/lib/cloudsync/projects
+
+This command holds the exclusive workspace and index locks, changes the epoch, invalidates old operation receipts, and discards the old journal and filesystem observation cursor. It leaves the workspace and retained historical files in place. Restart the server normally afterward. An unresolved filesystem transaction must be preserved and resolved before starting a new history.
+
 An online-only placeholder whose previous content no longer exists on any accessible peer cannot be reconstructed; the affected operation reports an error without silently overwriting its local state. Retain independent backups of the workspace and its index. When upgrading an existing index, the first checkpoint is created at its current sequence. Native mutation requests from checkpoint-aware clients carry their history anchor, and a server rejects anchors from another history.
 
 ## Large workspaces and native moves

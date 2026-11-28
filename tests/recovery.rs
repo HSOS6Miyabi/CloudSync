@@ -223,3 +223,40 @@ async fn forked_history_anchor_rejects_a_stale_mutation(){
     assert_eq!(response.status(),StatusCode::OK);
     assert!(root.join("directory").is_dir());
 }
+
+#[test]
+fn file_only_restore_starts_new_history_and_recovers_client_data(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");let local=t.path().join("client");
+    let state=t.path().join("server-index");let client_state=t.path().join("client-index");
+    fs::create_dir(&root).unwrap();fs::create_dir(&local).unwrap();
+    fs::write(root.join("shared"),b"latest local version").unwrap();
+    fs::write(root.join("missing"),b"only surviving client version").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let epoch=s.db.lock().unwrap().epoch().unwrap();
+    let running=serve(s.clone(),"127.0.0.1:0".into());let url=running.url.clone();
+    {
+        let mut c=Client::open(&local,&client_state,url.clone(),TOKEN.into(),false).unwrap();
+        c.sync_once(true).unwrap();
+    }
+    let command=||std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .arg("recover-history").arg("--root").arg(&root).arg("--state").arg(&state).output().unwrap();
+    assert!(!command().status.success(),"history rotation must refuse an active workspace");
+    running.finish();drop(s);
+
+    fs::write(root.join("shared"),b"restored server file").unwrap();
+    fs::remove_file(root.join("missing")).unwrap();
+    let result=command();assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    assert_ne!(s.db.lock().unwrap().epoch().unwrap(),epoch);
+    let running=serve(s.clone(),url.trim_start_matches("http://").to_string());
+    {
+        let mut c=Client::open(&local,&client_state,url,TOKEN.into(),false).unwrap();
+        c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+    }
+    for peer in [&root,&local]{
+        assert_eq!(fs::read(peer.join("shared")).unwrap(),b"restored server file");
+        assert_eq!(fs::read(peer.join("missing")).unwrap(),b"only surviving client version");
+        assert!(fs::read_dir(peer).unwrap().filter_map(Result::ok).any(|d|fs::read(d.path()).is_ok_and(|x|x==b"latest local version")));
+    }
+    running.finish();
+}

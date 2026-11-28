@@ -20,6 +20,8 @@ enum Command{
     PrepareUninstall,
     /// Restore CloudSync placeholders to ordinary files and remove the sync root.
     Detach{#[arg(long)]root:PathBuf,#[arg(long)]server:Option<String>},
+    /// Begin a new history after restoring server files; stop the server first.
+    RecoverHistory{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
     Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64,
         #[arg(long,default_value_t=30)]history_days:u64,#[arg(long,default_value_t=10*1024*1024*1024u64)]history_bytes:u64,
         #[arg(long,default_value_t=7)]staging_days:u64,#[arg(long,default_value_t=0)]staging_bytes:u64,#[arg(long,default_value_t=0)]workspace_bytes:u64},
@@ -33,6 +35,13 @@ fn main()->Result<()>{
         Command::CheckAgentIdle=>cloudsync::cloud::check_agent_idle(),
         Command::PrepareUninstall=>cloudsync::cloud::prepare_uninstall(),
         Command::Detach{root,server}=>{cloudsync::cloud::detach(&root,server,a.token)?;println!("DETACH OK");Ok(())},
+        Command::RecoverHistory{root,state}=>{
+            ensure!(state.join("index.db").is_file(),"existing server index is required");
+            let workspace=cloudsync::model::Workspace::open(&root,&state)?;
+            let mut index=cloudsync::index::Index::open(&workspace.state.join("index.db"),&workspace.root)?;
+            let epoch=index.start_recovery_history(&workspace)?;
+            println!("RECOVERY HISTORY {epoch}");Ok(())
+        },
         Command::Server{root,state,listen,unix_socket,socket_mode,interval,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy)?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
         Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
             ensure!(interval>0,"invalid interval");let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
