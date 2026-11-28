@@ -1,0 +1,220 @@
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs::{self, File}, io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, time::UNIX_EPOCH};
+use walkdir::WalkDir;
+
+pub const WORK: &str = ".cloudsync-work";
+pub const MAX_CHUNK: usize = 1024 * 1024;
+pub type Entries = BTreeMap<String, Entry>;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Entry {
+    pub kind: String,
+    pub hash: String,
+    pub size: u64,
+    pub revision: u64,
+    #[serde(default)]
+    pub modified: u64,
+    #[serde(default)]
+    pub object_id: String,
+    #[serde(default, skip_serializing_if="String::is_empty")]
+    pub file_key: String,
+}
+
+impl Entry {
+    pub fn directory() -> Self { Self {kind: "dir".into(), ..Self::default()} }
+    pub fn same(&self, b: &Self) -> bool { self.kind == b.kind && self.hash == b.hash && self.size == b.size }
+    pub fn exists(&self) -> bool { !self.kind.is_empty() }
+    pub fn wire(&self) -> Self { let mut x=self.clone(); x.file_key.clear(); x }
+    pub fn valid(&self) -> bool {
+        match self.kind.as_str() {
+            "" | "dir" => self.size==0 && self.hash.is_empty(),
+            "file" => valid_hash(&self.hash),
+            _ => false
+        }
+    }
+}
+pub fn digest(bytes: &[u8]) -> String { blake3::hash(bytes).to_hex().to_string() }
+pub fn valid_hash(s: &str) -> bool { s.len()==64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) }
+pub fn valid_path(s: &str) -> bool {
+    !s.is_empty() && s.len()<=8192 && !s.contains(['\\', ':', '\0']) &&
+    s.split('/').all(|p| {
+        let stem=p.split('.').next().unwrap_or("").to_ascii_uppercase();
+        !p.is_empty() && p!="." && p!=".." && !p.eq_ignore_ascii_case(WORK)
+        && !p.ends_with([' ','.']) && !p.chars().any(|c| c.is_control() || "<>\"|?*".contains(c))
+        && !matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$")
+        && !(stem.len()==4 && (stem.starts_with("COM")||stem.starts_with("LPT")) && matches!(stem.as_bytes()[3],b'1'..=b'9'))
+    })
+}
+#[derive(Clone)]
+pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String }
+impl Workspace {
+    pub fn open(root: &Path, state: &Path) -> Result<Self> {
+        let root=root.canonicalize().context("open workspace")?;
+        ensure!(root.is_dir(),"workspace must be a directory");
+        fs::create_dir_all(state)?;
+        let state=state.canonicalize()?;
+        ensure!(!state.starts_with(&root),"state must be outside workspace");
+        let work=root.join(WORK);
+        if !work.exists(){fs::create_dir(&work)?;}
+        let m=fs::symlink_metadata(&work)?;
+        ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid work directory");
+        let identity=file_key(&root,&fs::metadata(&root)?);
+        Ok(Self{root,state,work,identity})
+    }
+    pub fn verify(&self)->Result<()> {
+        let m=fs::metadata(&self.root)?;
+        ensure!(m.is_dir() && file_key(&self.root,&m)==self.identity,"workspace unavailable or replaced");
+        Ok(())
+    }
+    pub fn path(&self, name: &str) -> Result<PathBuf> {
+        ensure!(valid_path(name),"invalid path");
+        self.verify()?;
+        let mut p=self.root.clone();
+        let mut it=name.split('/').peekable();
+        while let Some(part)=it.next(){
+            p.push(part);
+            match fs::symlink_metadata(&p){
+                Ok(m)=>{
+                    ensure!(!m.file_type().is_symlink(),"symbolic link in workspace path");
+                    if it.peek().is_some(){ensure!(m.is_dir(),"parent is not a directory");}
+                    else {ensure!(m.is_dir()||m.is_file()||crate::cloud::is_placeholder(&p),"unsupported file type");}
+                }
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        Ok(p)
+    }
+    pub fn inspect(&self,name:&str,old:Option<&Entry>,force:bool)->Result<Entry>{
+        let p=self.path(name)?;
+        let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Entry::default()),Err(e)=>return Err(e.into())};
+        let key=file_key(&p,&m);
+        if m.is_dir(){return Ok(Entry{file_key:key,..Entry::directory()});}
+        if let Some(mut e)=crate::cloud::placeholder(&p)?{e.file_key=key;return Ok(e);}
+        let modified=mtime(&m);
+        if !force {if let Some(e)=old {if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key{return Ok(e.clone());}}}
+        let mut file=File::open(&p)?;
+        let before=file.metadata()?;
+        let mut h=blake3::Hasher::new();
+        let n=std::io::copy(&mut file,&mut h)?;
+        let after=file.metadata()?;
+        let current=fs::metadata(&p)?;
+        ensure!(n==before.len()&&after.len()==n&&mtime(&before)==mtime(&after)&&mtime(&after)==mtime(&current)&&file_key(&p,&current)==key,"file changed while reading");
+        Ok(Entry{kind:"file".into(),hash:h.finalize().to_hex().to_string(),size:n,modified,file_key:key,..Entry::default()})
+    }
+    pub fn scan(&self,old:&Entries,force:bool)->Result<Entries>{
+        self.verify()?;
+        let mut out=Entries::new();
+        let mut folded=std::collections::HashSet::new();
+        for d in WalkDir::new(&self.root).min_depth(1).into_iter().filter_entry(|d| d.file_name()!=WORK){
+            let d=d?;
+            let name=d.path().strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
+            ensure!(valid_path(&name),"unsupported path: {name}");
+            ensure!(folded.insert(name.to_lowercase()),"case collision: {name}");
+            let e=self.inspect(&name,old.get(&name),force)?;
+            ensure!(e.exists(),"entry changed during scan");
+            out.insert(name,e);
+        }
+        self.verify()?;
+        Ok(out)
+    }
+}
+fn mtime(m:&fs::Metadata)->u64 {m.modified().ok().and_then(|x|x.duration_since(UNIX_EPOCH).ok()).map(|x|x.as_nanos().min(u64::MAX as u128) as u64).unwrap_or_default()}
+#[cfg(unix)]
+fn file_key(_: &Path,m:&fs::Metadata)->String{use std::os::unix::fs::MetadataExt;format!("{}:{}",m.dev(),m.ino())}
+#[cfg(windows)]
+fn file_key(p:&Path,_:&fs::Metadata)->String{crate::cloud::file_id(p).unwrap_or_default()}
+#[cfg(not(any(unix,windows)))]
+fn file_key(_: &Path,_:&fs::Metadata)->String{String::new()}
+
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+pub struct Chunk {pub offset:u64,pub len:u32,pub hash:String}
+#[derive(Debug,Clone,Default,Serialize,Deserialize,PartialEq,Eq)]
+pub struct Manifest {pub size:u64,pub hash:String,pub chunks:Vec<Chunk>}
+impl Manifest {
+    pub fn valid(&self)->bool{
+        let mut at=0u64;
+        for c in &self.chunks{
+            if c.offset!=at||c.len==0||c.len as usize>MAX_CHUNK||!valid_hash(&c.hash){return false}
+            match at.checked_add(c.len as u64){Some(n)=>at=n,None=>return false}
+        }
+        at==self.size&&valid_hash(&self.hash)
+    }
+    pub fn entry(&self)->Entry{Entry{kind:"file".into(),size:self.size,hash:self.hash.clone(),..Entry::default()}}
+}
+fn gear(b:u8)->u64{let mut x=(b as u64).wrapping_add(0x9e3779b97f4a7c15);x=(x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9);x=(x^(x>>27)).wrapping_mul(0x94d049bb133111eb);x^(x>>31)}
+pub fn manifest(mut r:impl Read)->Result<Manifest>{
+    use std::io::BufRead;
+    let mut reader=std::io::BufReader::with_capacity(MAX_CHUNK,&mut r);
+    let mut h=blake3::Hasher::new();
+    let mut out=Manifest::default();
+    let mut b=Vec::with_capacity(MAX_CHUNK);
+    let mut roll=0u64;
+    loop{
+        let buf=reader.fill_buf()?;
+        if buf.is_empty(){break;}
+        let mut used=0;
+        for &v in buf{
+            used+=1;b.push(v);roll=roll.wrapping_shl(1).wrapping_add(gear(v));
+            let n=b.len();
+            if n==MAX_CHUNK||(n>=65536 && roll & if n<262144{(1<<19)-1}else{(1<<17)-1} ==0){
+                h.update(&b);out.chunks.push(Chunk{offset:out.size,len:n as u32,hash:digest(&b)});out.size+=n as u64;b.clear();roll=0;break;
+            }
+        }
+        reader.consume(used);
+    }
+    if !b.is_empty(){h.update(&b);out.chunks.push(Chunk{offset:out.size,len:b.len() as u32,hash:digest(&b)});out.size+=b.len() as u64;}
+    out.hash=h.finalize().to_hex().to_string();Ok(out)
+}
+pub fn read_chunk(f:&mut File,c:&Chunk)->Result<Vec<u8>>{
+    let mut b=vec![0;c.len as usize];f.seek(SeekFrom::Start(c.offset))?;f.read_exact(&mut b)?;
+    ensure!(digest(&b)==c.hash,"chunk changed");Ok(b)
+}
+pub fn write_chunk(f:&mut File,c:&Chunk,b:&[u8])->Result<()>{
+    ensure!(b.len()==c.len as usize && digest(b)==c.hash,"invalid chunk");
+    f.seek(SeekFrom::Start(c.offset))?;f.write_all(b)?;Ok(())
+}
+pub fn sync_dir(p:&Path)->Result<()>{
+    #[cfg(unix)] { File::open(p)?.sync_all()?; }
+    #[cfg(not(unix))] let _=p;
+    Ok(())
+}
+pub fn verify_file(p:&Path,e:&Entry)->Result<()>{
+    let m=manifest(File::open(p)?)?;
+    ensure!(m.size==e.size&&m.hash==e.hash,"file hash mismatch");Ok(())
+}
+#[derive(Clone,Serialize,Deserialize,Debug)]
+pub struct Apply { pub path:String,pub old:Entry,pub new:Entry,pub stage:String,pub backup:String }
+impl Workspace {
+    pub fn apply(&self,a:&Apply)->Result<()>{
+        let p=self.path(&a.path)?;
+        let before=self.inspect(&a.path,None,true)?;
+        if before.same(&a.new){return sync_dir(p.parent().unwrap())}
+        let backup=self.work.join(&a.backup);
+        let stage=self.work.join(&a.stage);
+        ensure!(before.same(&a.old)||(!before.exists()&&backup.exists()),"destination changed");
+        if before.kind=="dir"{ensure!(!a.new.exists(),"directory conflict");fs::remove_dir(&p)?;}
+        if before.kind=="file"{
+            ensure!(!backup.exists(),"retired version already exists");
+            fs::rename(&p,&backup)?;sync_dir(&self.work)?;
+            if let Err(e)=verify_file(&backup,&a.old){let _=fs::hard_link(&backup,&p);return Err(e);}
+        }
+        if a.new.kind=="dir"{fs::create_dir(&p)?;}
+        else if a.new.kind=="file"{verify_file(&stage,&a.new)?;fs::hard_link(&stage,&p)?;}
+        else if a.new.exists(){bail!("unsupported entry");}
+        sync_dir(p.parent().unwrap())?;Ok(())
+    }
+}
+pub fn new_id()->String{uuid::Uuid::new_v4().simple().to_string()}
+pub fn prefix(name:&str)->u8{blake3::hash(name.as_bytes()).as_bytes()[0]}
+pub fn summaries(entries:&Entries)->BTreeMap<u8,String>{
+    let mut groups:BTreeMap<u8,blake3::Hasher>=BTreeMap::new();
+    for (p,e) in entries{
+        let h=groups.entry(prefix(p)).or_default();
+        h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());
+        let mut v=e.wire();v.modified=0;
+        h.update(&serde_json::to_vec(&v).expect("entry serialization"));
+    }
+    groups.into_iter().map(|(p,h)|(p,h.finalize().to_hex().to_string())).collect()
+}

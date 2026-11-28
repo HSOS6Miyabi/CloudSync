@@ -1,0 +1,201 @@
+use crate::{cloud::Provider,index::*,model::*,server::{Missing,Upload}};
+use anyhow::{ensure,Context,Result};
+use reqwest::blocking::{Client as Http,Response};
+use serde::de::DeserializeOwned;
+use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRead,BufReader},path::{Path,PathBuf},sync::mpsc,time::Duration};
+
+pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>}
+impl Client{
+    pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
+        ensure!(token.len()>=16,"token must contain at least 16 characters");
+        let u=reqwest::Url::parse(&endpoint)?;
+        ensure!(matches!(u.scheme(),"http"|"https")&&u.host().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none(),"invalid endpoint");
+        let endpoint=endpoint.trim_end_matches('/').to_string();
+        let w=Workspace::open(root,state)?;let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        let old:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='endpoint'",[],|r|r.get(0)).optional_value()?;
+        if let Some(v)=old{ensure!(v==endpoint,"state belongs to another server");}else{db.db.execute("INSERT INTO meta VALUES ('endpoint',?1)",[&endpoint])?;}
+        let id=db.epoch()?;
+        let provider=if cloud{Some(Provider::start(&w.root,endpoint.clone(),token.clone())?)}else{None};
+        db.recover(&w)?;
+        let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
+        Ok(Self{w,db,http,endpoint,token,id,cloud:provider})
+    }
+    fn req(&self,method:reqwest::Method,route:&str)->reqwest::blocking::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
+    fn get<T:DeserializeOwned>(&self,route:&str,q:&[(&str,String)])->Result<T>{Ok(self.req(reqwest::Method::GET,route).query(q).send()?.error_for_status()?.json()?)}
+    fn post<T:DeserializeOwned>(&self,route:&str,b:&impl serde::Serialize)->Result<T>{Ok(self.req(reqwest::Method::POST,route).json(b).send()?.error_for_status()?.json()?)}
+    pub fn fetch(&self,s:&mut ClientState)->Result<()>{
+        let mut remote=s.remote.clone();let mut seq=s.seq;let mut epoch=s.epoch.clone();
+        loop{
+            let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
+            ensure!(epoch.is_empty()||p.epoch==epoch&&p.seq>=seq,"remote history changed; keep local files and recover from backup");
+            if p.reset{
+                if epoch.is_empty(){
+                    let v:Snapshot=self.get("/v1/snapshot",&[])?;epoch=v.epoch;seq=v.seq;remote=v.entries;
+                }else{
+                    let r:Ranges=self.get("/v1/ranges",&[])?;ensure!(r.epoch==epoch&&r.seq>=seq,"history changed");
+                    let own=summaries(&remote);
+                    let diff:BTreeSet<u8>=own.keys().chain(r.groups.keys()).copied().filter(|k|own.get(k)!=r.groups.get(k)).collect();
+                    if diff.len()>128{let v:Snapshot=self.get("/v1/snapshot",&[])?;ensure!(v.epoch==epoch&&v.seq>=seq,"history changed");seq=v.seq;remote=v.entries;}
+                    else{
+                        remote.retain(|p,_|!diff.contains(&prefix(p)));
+                        for k in diff{
+                            let part:Entries=self.get("/v1/bucket",&[("epoch",epoch.clone()),("seq",r.seq.to_string()),("bucket",k.to_string())])?;
+                            for(p,e)in part{ensure!(prefix(&p)==k,"invalid range");remote.insert(p,e);}
+                        }
+                        ensure!(summaries(&remote)==r.groups,"range verification failed");seq=r.seq;
+                    }
+                }
+                break
+            }
+            ensure!(p.epoch==epoch,"history changed");
+            for ch in p.changes{ensure!(ch.seq==seq+1&&valid_path(&ch.path)&&ch.entry.valid(),"invalid change");seq=ch.seq;if ch.entry.exists(){remote.insert(ch.path,ch.entry);}else{remote.remove(&ch.path);}}
+            if seq==p.seq{break;}
+        }
+        ensure!(remote.iter().all(|(p,e)|valid_path(p)&&e.valid()&&e.exists()),"invalid remote index");
+        s.epoch=epoch;s.seq=seq;s.remote=remote;self.db.save_client(s)?;Ok(())
+    }
+    pub fn manifest(&self,p:&str,e:&Entry)->Result<Manifest>{
+        let m:Manifest=self.get("/v1/manifest",&[("path",p.into()),("hash",e.hash.clone())])?;
+        ensure!(m.valid()&&m.entry().same(e),"invalid manifest");Ok(m)
+    }
+    fn chunk(&self,p:&str,e:&Entry,c:&Chunk)->Result<Vec<u8>>{
+        let response=self.req(reqwest::Method::GET,"/v1/chunk").query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
+        bounded_chunk(response,c)
+    }
+    fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry)->Result<Entry>{
+        let id=digest(format!("{}\0{}\0{}\0{}\0{}\0{}\0{}",self.id,s.epoch,s.seq,p,r.revision,e.kind,e.hash).as_bytes());
+        let m=Mutation{id,path:p.into(),epoch:s.epoch.clone(),basis:r.revision,entry:e.wire()};
+        if e.kind=="file"{
+            let mut f=File::open(self.w.path(source)?)?;
+            let mf=manifest(&mut f)?;ensure!(mf.entry().same(e),"local file changed");
+            let missing:Missing=self.post("/v1/upload",&Upload{mutation:m.clone(),manifest:mf.clone()})?;
+            if let Some(v)=missing.committed{return Ok(v);}
+            for i in missing.missing{
+                let c=mf.chunks.get(i).context("invalid missing chunk")?;let b=read_chunk(&mut f,c)?;
+                let compressed=zstd::bulk::compress(&b,1)?;
+                let req=self.req(reqwest::Method::PUT,"/v1/upload/chunk").query(&[("id",m.id.clone()),("index",i.to_string())]);
+                let res=if compressed.len()+64<b.len(){req.header("x-cloudsync-encoding","zstd").body(compressed)}else{req.body(b)};
+                res.send()?.error_for_status()?;
+            }
+        }
+        let out:Entry=self.post("/v1/commit",&m)?;ensure!(out.same(e),"commit mismatch");Ok(out)
+    }
+    fn download(&self,p:&str,e:&Entry,l:&Entry)->Result<String>{
+        let mf=self.manifest(p,e)?;
+        let stage=format!("download-{}",digest(format!("{p}\0{}",e.hash).as_bytes()));
+        let mut out=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.w.work.join(&stage))?;
+        let mut reuse=HashMap::new();
+        let mut local=if l.kind=="file"{
+            let path=self.w.path(p)?;let m=manifest(File::open(&path)?)?;
+            if m.hash==l.hash{for c in m.chunks{reuse.insert(c.hash.clone(),c);}Some(File::open(path)?)}else{None}
+        }else{None};
+        for c in &mf.chunks{
+            if read_chunk(&mut out,c).is_ok(){continue;}
+            if let (Some(f),Some(src))=(&mut local,reuse.get(&c.hash)){if let Ok(b)=read_chunk(f,src){write_chunk(&mut out,c,&b)?;continue;}}
+            write_chunk(&mut out,c,&self.chunk(p,e,c)?)?;
+        }
+        out.set_len(e.size)?;out.sync_all()?;drop(out);drop(local);
+        verify_file(&self.w.work.join(&stage),e)?;sync_dir(&self.w.work)?;Ok(stage)
+    }
+    fn pull(&mut self,p:&str,e:&Entry,l:&Entry)->Result<()>{
+        ensure!(self.w.inspect(p,None,true)?.same(l),"local file changed");
+        if l.same(e){return Ok(());}
+        ensure!(!l.exists()||!e.exists()||l.kind==e.kind,"type conflict");
+        if let Some(c)=&self.cloud{if c.install(&self.w.root,p,l,e)?{return Ok(());}}
+        let stage=if e.kind=="file"{self.download(p,e,l)?}else{String::new()};
+        let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
+        self.db.prepare(&op)?;self.w.apply(&op.apply)?;self.db.finish(&op,e.clone())?;
+        if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));}
+        if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,e)?;}}
+        Ok(())
+    }
+    fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry)->Result<()>{
+        let b=s.base.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();
+        let result=if l.same(&r){
+            if let Some(c)=&self.cloud{if r.kind=="file"&&(!b.same(&r)||b.revision!=r.revision){c.mark(&self.w.root,p,&r)?;}}
+            r
+        }else if l.same(&b){self.pull(p,&r,&l)?;r}
+        else if r.same(&b){
+            let e=self.push(s,p,p,&l,&r)?;
+            if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
+            e
+        }else{
+            ensure!(l.kind!="dir"&&r.kind!="dir"&&b.kind!="dir","directory conflict");
+            if l.kind=="file"{
+                let (parent,name)=p.rsplit_once('/').map_or(("",p),|(a,b)|(a,b));
+                let cp=format!("{}{}.conflict-{}-{}",if parent.is_empty(){String::new()}else{format!("{parent}/")},if name.len()<80{name.to_string()}else{digest(name.as_bytes())[..16].to_string()},&self.id[..8],&l.hash[..12]);
+                let prior=s.remote.get(&cp).cloned().unwrap_or_default();
+                ensure!(!prior.exists()||prior.same(&l),"conflict destination occupied");
+                if !prior.same(&l){self.push(s,&cp,p,&l,&prior)?;}
+                eprintln!("Preserved concurrent version: {cp}");
+            }
+            self.pull(p,&r,&l)?;r
+        };
+        if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}
+        self.db.save_client(s)?;Ok(())
+    }
+    pub fn sync_once(&mut self,force:bool)->Result<()>{
+        self.db.recover(&self.w)?;
+        let mut s=self.db.client_state()?;
+        let local=self.w.scan(&s.observed,force)?;s.observed=local.clone();self.db.save_client(&s)?;
+        self.fetch(&mut s)?;
+        let keys:BTreeSet<String>=s.base.keys().chain(s.remote.keys()).chain(local.keys()).cloned().collect();
+        let mut paths:Vec<_>=keys.into_iter().collect();
+        let rank=|p:&String|{let b=s.base.get(p).cloned().unwrap_or_default();let l=local.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();let d=p.matches('/').count() as i32;
+            if !b.exists()&&(l.kind=="dir"||r.kind=="dir"){(0,d)}else if b.exists()&&(!l.exists()||!r.exists()){(2,-d)}else{(1,d)}};
+        paths.sort_by_key(rank);
+        let mut errors=Vec::new();
+        for p in paths{
+            let l=local.get(&p).cloned().unwrap_or_default();let b=s.base.get(&p).cloned().unwrap_or_default();let r=s.remote.get(&p).cloned().unwrap_or_default();
+            if l.same(&b)&&r.same(&b)&&r.revision==b.revision{continue;}
+            if let Err(e)=self.reconcile(&mut s,&p,l){errors.push(format!("{p}: {e}"));if errors.len()>=32{break;}}
+        }
+        ensure!(errors.is_empty(),"{}",errors.join("\n"));Ok(())
+    }
+    pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{
+        let (tx,rx)=mpsc::sync_channel(1);
+        use notify::Watcher;
+        let signal=tx.clone();let mut watcher=notify::recommended_watcher(move |_:notify::Result<notify::Event>|{let _=signal.try_send(());})?;
+        watcher.watch(&self.w.root,notify::RecursiveMode::Recursive)?;
+        if mode!="poll"{
+            let endpoint=self.endpoint.clone();let token=self.token.clone();let mode=mode.to_string();
+            std::thread::spawn(move||loop{
+                if mode=="websocket"{
+                    let rt=tokio::runtime::Runtime::new().unwrap();
+                    rt.block_on(async{
+                        use futures_util::StreamExt;
+                        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+                        let url=if let Some(x)=endpoint.strip_prefix("https://"){format!("wss://{x}/v1/ws")}else{format!("ws://{}/v1/ws",endpoint.trim_start_matches("http://"))};
+                        if let Ok(mut req)=url.into_client_request(){
+                            if let Ok(value)=format!("Bearer {token}").parse(){req.headers_mut().insert("authorization",value);}
+                            if let Ok((mut socket,_))=tokio_tungstenite::connect_async(req).await{while let Some(Ok(msg))=socket.next().await{if msg.is_text(){let _=tx.try_send(());}}}
+                        }
+                    });
+                }else{
+                    if let Ok(h)=Http::builder().connect_timeout(Duration::from_secs(10)).build(){
+                        if let Ok(response)=h.get(format!("{endpoint}/v1/events")).bearer_auth(&token).send().and_then(Response::error_for_status){
+                            for line in BufReader::new(response).lines().map_while(Result::ok){if line.starts_with("data: "){let _=tx.try_send(());}}
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            });
+        }
+        let mut last=std::time::Instant::now()-Duration::from_secs(901);
+        loop{
+            let force=last.elapsed()>Duration::from_secs(900);
+            match self.sync_once(force){
+                Ok(())=>{if force{last=std::time::Instant::now();}println!("SYNC OK");}
+                Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
+            }
+            let _=rx.recv_timeout(interval);std::thread::sleep(Duration::from_millis(250));while rx.try_recv().is_ok(){}
+        }
+    }
+}
+fn bounded_chunk(r:Response,c:&Chunk)->Result<Vec<u8>>{
+    use std::io::Read;
+    let mut b=Vec::new();r.take(c.len as u64+1).read_to_end(&mut b)?;
+    ensure!(b.len()==c.len as usize&&digest(&b)==c.hash,"chunk verification failed");Ok(b)
+}
+trait OptionalValue<T>{fn optional_value(self)->rusqlite::Result<Option<T>>;}
+impl<T> OptionalValue<T> for rusqlite::Result<T>{fn optional_value(self)->rusqlite::Result<Option<T>>{use rusqlite::OptionalExtension;self.optional()}}

@@ -1,0 +1,7 @@
+/target/
+/windows/build/
+/windows/packages/
+/dist/
+*.db
+*.db-shm
+*.db-wal

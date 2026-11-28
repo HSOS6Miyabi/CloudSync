@@ -1,0 +1,94 @@
+use crate::model::{digest,Entry,Manifest,valid_path};
+use anyhow::{ensure,Result};
+use serde::{Serialize,Deserialize};
+use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path, time::{Duration,UNIX_EPOCH}};
+use reqwest::blocking::Client;
+type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
+extern "C"{
+    fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
+    fn cs_is_cloud(p:*const u16)->i32;
+    fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,clean:*mut i32)->i32;
+    fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
+    fn cs_disconnect(p:*mut c_void);
+    fn cs_unregister(p:*const u16)->i32;
+    fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
+    fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
+    fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64)->i32;
+}
+#[derive(Serialize,Deserialize)]
+struct Identity{provider:String,path:String,entry:Entry}
+fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
+fn hr(v:i32)->Result<i32>{ensure!(v>=0,"Cloud Filter HRESULT 0x{:08X}",v as u32);Ok(v)}
+fn identity(p:&str,e:&Entry)->Result<Vec<u8>>{
+    let b=serde_json::to_vec(&Identity{provider:"CloudSync.Native".into(),path:p.into(),entry:e.wire()})?;
+    ensure!(b.len()<=4096,"Cloud Filter identity exceeds 4096 bytes");Ok(b)
+}
+fn query(p:&Path)->Result<Option<(Vec<u8>,bool)>>{
+    let mut b=vec![0;4096];let mut n=0;let mut clean=0;
+    let status=hr(unsafe{cs_query(wide(p).as_ptr(),b.as_mut_ptr(),b.len() as u32,&mut n,&mut clean)})?;
+    if status==1{return Ok(None);}
+    ensure!(n<=4096,"invalid placeholder identity");b.truncate(n as usize);Ok(Some((b,clean!=0)))
+}
+fn parse(b:&[u8])->Result<Identity>{let id:Identity=serde_json::from_slice(b)?;ensure!(id.provider=="CloudSync.Native"&&valid_path(&id.path)&&id.entry.kind=="file"&&id.entry.valid(),"invalid placeholder identity");Ok(id)}
+pub fn file_id(p:&Path)->Result<String>{let mut v=0;let mut i=0;hr(unsafe{cs_file_id(wide(p).as_ptr(),&mut v,&mut i)})?;Ok(format!("{v:x}:{i:x}"))}
+pub fn is_placeholder(p:&Path)->bool{unsafe{cs_is_cloud(wide(p).as_ptr())==1}}
+pub fn placeholder(p:&Path)->Result<Option<Entry>>{
+    if !is_placeholder(p){return Ok(None);}
+    if let Some((b,true))=query(p)?{return Ok(Some(parse(&b)?.entry));}Ok(None)
+}
+struct Network{endpoint:String,token:String,http:Client}
+pub struct Provider{ptr:*mut c_void,_net:Box<Network>}
+impl Provider{
+    pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
+        let mut net=Box::new(Network{endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
+        let mut ptr=std::ptr::null_mut();
+        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),&mut ptr)})?;
+        Ok(Self{ptr,_net:net})
+    }
+    pub fn install(&self,root:&Path,p:&str,old:&Entry,e:&Entry)->Result<bool>{
+        let target=root.join(p);
+        if !old.exists()&&e.kind=="file"{
+            let b=identity(p,e)?;
+            hr(unsafe{cs_create(wide(target.parent().unwrap()).as_ptr(),wide(Path::new(target.file_name().unwrap())).as_ptr(),i64::try_from(e.size)?,b.as_ptr(),b.len() as u32)})?;
+            return Ok(true);
+        }
+        if old.kind=="file"&&is_placeholder(&target){
+            if let Some((old_id,true))=query(&target)?{
+                ensure!(parse(&old_id)?.entry.same(old),"placeholder changed");
+                let b=if e.exists(){identity(p,e)?}else{Vec::new()};
+                let r=hr(unsafe{cs_replace(wide(&target).as_ptr(),old_id.as_ptr(),old_id.len() as u32,b.as_ptr(),b.len() as u32,i64::try_from(e.size)?,i32::from(!e.exists()))})?;
+                return Ok(r==0);
+            }
+        }
+        Ok(false)
+    }
+    pub fn mark(&self,root:&Path,p:&str,e:&Entry)->Result<()>{
+        let target=root.join(p);let b=identity(p,e)?;
+        if let Some((existing,true))=query(&target)?{if parse(&existing)?.entry.same(e)&&parse(&existing)?.path==p{return Ok(());}}
+        let modified=std::fs::metadata(&target)?.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+        hr(unsafe{cs_mark(wide(&target).as_ptr(),b.as_ptr(),b.len() as u32,e.size,modified)})?;Ok(())
+    }
+}
+impl Drop for Provider{fn drop(&mut self){unsafe{cs_disconnect(self.ptr)}}}
+pub fn unregister(root:&Path)->Result<()>{hr(unsafe{cs_unregister(wide(root).as_ptr())})?;Ok(())}
+extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
+    let r=std::panic::catch_unwind(||->Result<()>{
+        ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid Cloud Filter request");
+        let net=unsafe{&*(ctx as *const Network)};
+        let id=parse(unsafe{std::slice::from_raw_parts(id,n as usize)})?;
+        let out=unsafe{std::slice::from_raw_parts_mut(data,len as usize)};
+        let start=offset as u64;let end=start.checked_add(len as u64).ok_or_else(||anyhow::anyhow!("range overflow"))?;
+        ensure!(end<=id.entry.size,"range out of bounds");
+        let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash)]).send()?.error_for_status()?.json()?;
+        ensure!(m.valid()&&m.entry().same(&id.entry),"version unavailable");
+        for c in m.chunks.iter().skip_while(|c|c.offset+c.len as u64<=start).take_while(|c|c.offset<end){
+            use std::io::Read;
+            let mut bytes=Vec::new();
+            net.http.get(format!("{}/v1/chunk",net.endpoint)).bearer_auth(&net.token).query(&[("path",id.path.clone()),("hash",id.entry.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?.take(c.len as u64+1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len()==c.len as usize&&digest(&bytes)==c.hash,"invalid remote chunk");
+            let a=start.max(c.offset);let z=end.min(c.offset+c.len as u64);
+            out[(a-start) as usize..(z-start) as usize].copy_from_slice(&bytes[(a-c.offset) as usize..(z-c.offset) as usize]);
+        }Ok(())
+    });
+    match r{Ok(Ok(()))=>0,_=>1}
+}

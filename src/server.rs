@@ -1,0 +1,231 @@
+use crate::{index::*,model::*};
+use anyhow::{ensure,Result};
+use axum::{body::{Body,Bytes},extract::{DefaultBodyLimit,Query,State,WebSocketUpgrade},extract::ws::Message,http::{HeaderMap,StatusCode,Request},middleware::{self,Next},response::{IntoResponse,Response,sse::{Sse,Event,KeepAlive}},routing::{get,post,put,any},Json,Router};
+use base64::Engine;
+use serde::{Serialize,Deserialize};
+use std::{collections::{BTreeMap,HashMap},fs::{self,File,OpenOptions},path::Path, sync::{Arc,Mutex},time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::sync::{watch,Mutex as AsyncMutex};
+use tokio_stream::{wrappers::WatchStream,StreamExt};
+use dav_server::{DavHandler,localfs::LocalFs,memls::MemLs};
+
+#[derive(Clone)]
+pub struct Server{
+    pub w:Workspace,
+    pub db:Arc<Mutex<Index>>,
+    token:Arc<String>,
+    pub notice:watch::Sender<u64>,
+    writes:Arc<AsyncMutex<()>>,
+    dav:DavHandler,
+    manifests:Arc<Mutex<HashMap<String,Manifest>>>,
+}
+type Api<T>=std::result::Result<T,ApiError>;
+pub struct ApiError(StatusCode,String);
+impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,self.1).into_response()}}
+fn bad(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::CONFLICT,e.to_string())}
+fn internal(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::INTERNAL_SERVER_ERROR,e.to_string())}
+async fn blocking<T:Send+'static>(f:impl FnOnce()->Result<T>+Send+'static)->Api<T>{
+    tokio::task::spawn_blocking(f).await.map_err(internal)?.map_err(bad)
+}
+#[derive(Deserialize)]
+struct ChangesQuery{epoch:String,after:u64}
+#[derive(Deserialize)]
+struct BucketQuery{epoch:String,seq:u64,bucket:u8}
+#[derive(Deserialize)]
+struct FileQuery{path:String,hash:String}
+#[derive(Deserialize)]
+struct ChunkQuery{path:String,hash:String,offset:u64,len:u32,chunk_hash:String}
+#[derive(Serialize,Deserialize,Clone)]
+pub struct Upload{pub mutation:Mutation,pub manifest:Manifest}
+#[derive(Serialize,Deserialize)]
+pub struct Missing{pub missing:Vec<usize>,pub committed:Option<Entry>}
+#[derive(Deserialize)]
+struct PutChunk{id:String,index:usize}
+impl Server{
+    pub fn open(root:&Path,state:&Path,token:String)->Result<Self>{
+        ensure!(token.len()>=16,"token must contain at least 16 characters");
+        let w=Workspace::open(root,state)?;
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        db.recover(&w)?;
+        let now=w.scan(&db.local_entries()?,true)?;db.observe_scan(now)?;
+        let (notice,_)=watch::channel(db.seq()?);
+        let dav=DavHandler::builder().filesystem(LocalFs::new(&w.root,false,false,false)).locksystem(MemLs::new()).strip_prefix("/dav").hide_symlinks(true).build_handler();
+        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),dav,manifests:Default::default()})
+    }
+    pub fn refresh(&self,force:bool)->Result<()>{
+        let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+        let now=self.w.scan(&db.local_entries()?,force)?;
+        if db.observe_scan(now)?{self.notice.send_replace(db.seq()?);}
+        Ok(())
+    }
+    pub fn router(&self)->Router{
+        Router::new()
+        .route("/v1/snapshot",get(snapshot)).route("/v1/changes",get(changes))
+        .route("/v1/ranges",get(ranges)).route("/v1/bucket",get(bucket))
+        .route("/v1/manifest",get(file_manifest)).route("/v1/chunk",get(chunk))
+        .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
+        .route("/v1/commit",post(commit))
+        .route("/v1/events",get(events)).route("/v1/ws",get(ws))
+        .route("/dav",any(dav)).route("/dav/{*path}",any(dav))
+        .layer(DefaultBodyLimit::max(64*1024*1024))
+        .layer(middleware::from_fn_with_state(self.clone(),authorize))
+        .with_state(self.clone())
+    }
+    pub async fn run(self,addr:&str,interval:Duration)->Result<()>{
+        let s=self.clone();
+        let watcher=tokio::spawn(async move{
+            let (tx,mut rx)=tokio::sync::mpsc::channel(1);
+            use notify::Watcher;
+            let mut watcher=notify::recommended_watcher(move |_:notify::Result<notify::Event>|{let _=tx.try_send(());}).ok();
+            if let Some(w)=&mut watcher{let _=w.watch(&s.w.root,notify::RecursiveMode::Recursive);}
+            let mut tick=tokio::time::interval(interval);
+            let mut last=std::time::Instant::now();
+            loop{
+                tokio::select!{_=tick.tick()=>{},Some(())=rx.recv()=>{tokio::time::sleep(Duration::from_millis(250)).await;while rx.try_recv().is_ok(){}}}
+                let _guard=s.writes.lock().await;
+                let x=s.clone();let force=last.elapsed()>Duration::from_secs(900);if force{last=std::time::Instant::now();}
+                if let Err(e)=blocking(move||x.refresh(force)).await{eprintln!("observe: {}",e.1);}
+            }
+        });
+        let listener=tokio::net::TcpListener::bind(addr).await?;
+        println!("CloudSync listening on {}",listener.local_addr()?);
+        let result=axum::serve(listener,self.router()).with_graceful_shutdown(async{let _=tokio::signal::ctrl_c().await;}).await;
+        watcher.abort();result?;Ok(())
+    }
+    fn manifest(&self,path:&str,hash:&str)->Result<Manifest>{
+        ensure!(valid_hash(hash),"invalid hash");
+        let e=self.db.lock().unwrap().entry(path)?;
+        ensure!(e.kind=="file"&&e.hash==hash,"version unavailable");
+        if let Some(m)=self.manifests.lock().unwrap().get(hash).cloned(){return Ok(m);}
+        let m=manifest(File::open(self.w.path(path)?)?)?;
+        ensure!(m.hash==hash&&m.size==e.size,"file changed");
+        let mut cache=self.manifests.lock().unwrap();if cache.len()>=512{cache.clear();}cache.insert(hash.into(),m.clone());Ok(m)
+    }
+    fn validate_mutation(&self,m:&Mutation,db:&Index)->Result<Entry>{
+        ensure!(valid_hash(&m.id)&&valid_path(&m.path)&&m.entry.valid(),"invalid mutation");
+        ensure!(m.epoch==db.epoch()?,"remote history changed");
+        let old=db.entry(&m.path)?;
+        ensure!(old.revision==m.basis,"stale revision");
+        ensure!(!old.exists()||!m.entry.exists()||old.kind==m.entry.kind,"type conflict");
+        let actual=self.w.inspect(&m.path,None,true)?;
+        ensure!(actual.same(&old),"local server change not yet indexed");
+        Ok(old)
+    }
+    fn upload_path(&self,id:&str)->Result<std::path::PathBuf>{ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("upload-{id}")))}
+    fn upload_info(&self,id:&str)->Result<std::path::PathBuf>{ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("upload-{id}.json")))}
+    fn prepare_upload(&self,u:Upload)->Result<Missing>{
+        ensure!(u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid manifest");
+        let db=self.db.lock().unwrap();
+        if let Some(e)=db.receipt(&u.mutation)?{return Ok(Missing{missing:vec![],committed:Some(e)});}
+        let old=self.validate_mutation(&u.mutation,&db)?;drop(db);
+        let info=self.upload_info(&u.mutation.id)?;
+        if info.exists(){let prior:Upload=serde_json::from_reader(File::open(&info)?)?;ensure!(serde_json::to_vec(&prior)?==serde_json::to_vec(&u)?,"upload identity reused");}
+        else{
+            let temp=self.w.work.join(format!("meta-{}",new_id()));
+            let mut f=File::create(&temp)?;serde_json::to_writer(&mut f,&u)?;f.sync_all()?;fs::rename(&temp,&info)?;sync_dir(&self.w.work)?;
+        }
+        let p=self.upload_path(&u.mutation.id)?;
+        let mut f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p)?;
+        let mut reused=HashMap::new();
+        let mut basis=if old.kind=="file"{let file=self.w.path(&u.mutation.path)?;let m=manifest(File::open(&file)?)?;if m.hash==old.hash{for c in m.chunks{reused.insert(c.hash.clone(),c);}Some(File::open(file)?)}else{None}}else{None};
+        let mut missing=vec![];
+        for (i,c) in u.manifest.chunks.iter().enumerate(){
+            if read_chunk(&mut f,c).is_ok(){continue;}
+            if let (Some(b),Some(src))=(&mut basis,reused.get(&c.hash)){
+                if let Ok(data)=read_chunk(b,src){write_chunk(&mut f,c,&data)?;continue;}
+            }
+            missing.push(i);
+        }
+        f.set_len(u.manifest.size)?;f.sync_all()?;sync_dir(&self.w.work)?;
+        Ok(Missing{missing,committed:None})
+    }
+    fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
+        let u:Upload=serde_json::from_reader(File::open(self.upload_info(id)?)?)?;
+        let c=u.manifest.chunks.get(index).ok_or_else(||anyhow::anyhow!("invalid chunk index"))?;
+        let data=if compressed{zstd::bulk::decompress(body,c.len as usize)?}else{body.to_vec()};
+        let mut f=OpenOptions::new().write(true).open(self.upload_path(id)?)?;
+        write_chunk(&mut f,c,&data)?;f.sync_data()?;Ok(())
+    }
+    fn commit_mutation(&self,m:Mutation)->Result<Entry>{
+        let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+        if let Some(e)=db.receipt(&m)?{return Ok(e);}
+        let old=self.validate_mutation(&m,&db)?;
+        let stage=if m.entry.kind=="file"{
+            let u:Upload=serde_json::from_reader(File::open(self.upload_info(&m.id)?)?)?;
+            ensure!(serde_json::to_vec(&m)?==serde_json::to_vec(&u.mutation)?,"upload differs from mutation");
+            verify_file(&self.upload_path(&m.id)?,&m.entry)?;
+            format!("upload-{}",m.id)
+        }else{String::new()};
+        let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
+        db.prepare(&p)?;self.w.apply(&p.apply)?;
+        let e=db.finish(&p,self.w.inspect(&m.path,None,true)?)?;
+        if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));let _=fs::remove_file(self.upload_info(&m.id)?);}
+        self.notice.send_replace(db.seq()?);Ok(e.wire())
+    }
+}
+async fn authorize(State(s):State<Server>,req:Request<Body>,next:Next)->Response{
+    let auth=req.headers().get("authorization").and_then(|v|v.to_str().ok()).unwrap_or("");
+    let basic=auth.strip_prefix("Basic ").and_then(|v|base64::engine::general_purpose::STANDARD.decode(v).ok()).and_then(|b|String::from_utf8(b).ok());
+    let token=auth.strip_prefix("Bearer ").or_else(||basic.as_deref().and_then(|x|x.strip_prefix("cloudsync:"))).unwrap_or("");
+    if bool::from(token.as_bytes().ct_eq(s.token.as_bytes())){next.run(req).await}else{(StatusCode::UNAUTHORIZED,[("www-authenticate","Basic realm=\"CloudSync\"")],"Unauthorized").into_response()}
+}
+async fn snapshot(State(s):State<Server>)->Api<Json<Snapshot>>{blocking(move||s.db.lock().unwrap().snapshot()).await.map(Json)}
+async fn changes(State(s):State<Server>,Query(q):Query<ChangesQuery>)->Api<Json<Page>>{blocking(move||s.db.lock().unwrap().page(&q.epoch,q.after)).await.map(Json)}
+async fn ranges(State(s):State<Server>)->Api<Json<Ranges>>{blocking(move||s.db.lock().unwrap().ranges()).await.map(Json)}
+async fn bucket(State(s):State<Server>,Query(q):Query<BucketQuery>)->Api<Json<Entries>>{blocking(move||s.db.lock().unwrap().bucket(&q.epoch,q.seq,q.bucket)).await.map(Json)}
+async fn file_manifest(State(s):State<Server>,Query(q):Query<FileQuery>)->Api<Json<Manifest>>{blocking(move||s.manifest(&q.path,&q.hash)).await.map(Json)}
+async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>)->Api<Response>{
+    let b=blocking(move||{
+        ensure!(q.len>0&&q.len as usize<=MAX_CHUNK&&valid_hash(&q.chunk_hash),"invalid chunk range");
+        let e=s.db.lock().unwrap().entry(&q.path)?;
+        ensure!(e.kind=="file"&&e.hash==q.hash&&q.offset.checked_add(q.len as u64).is_some_and(|n|n<=e.size),"version unavailable");
+        read_chunk(&mut File::open(s.w.path(&q.path)?)?,&Chunk{offset:q.offset,len:q.len,hash:q.chunk_hash})
+    }).await?;
+    Ok(([("content-type","application/octet-stream"),("cache-control","no-store")],b).into_response())
+}
+async fn prepare(State(s):State<Server>,Json(u):Json<Upload>)->Api<Json<Missing>>{
+    let _guard=s.writes.lock().await;let v=s.clone();blocking(move||v.prepare_upload(u)).await.map(Json)
+}
+async fn put_chunk(State(s):State<Server>,Query(q):Query<PutChunk>,headers:HeaderMap,body:Bytes)->Api<StatusCode>{
+    if body.len()>MAX_CHUNK{return Err(bad("chunk too large"));}
+    let compressed=headers.get("x-cloudsync-encoding").is_some_and(|v|v=="zstd");
+    let _guard=s.writes.lock().await;let v=s.clone();blocking(move||v.accept_chunk(&q.id,q.index,&body,compressed)).await?;Ok(StatusCode::NO_CONTENT)
+}
+async fn commit(State(s):State<Server>,Json(m):Json<Mutation>)->Api<Json<Entry>>{
+    let _guard=s.writes.lock().await;let v=s.clone();blocking(move||v.commit_mutation(m)).await.map(Json)
+}
+async fn events(State(s):State<Server>)->impl IntoResponse{
+    let stream=WatchStream::new(s.notice.subscribe()).map(|seq|Ok::<_,std::convert::Infallible>(Event::default().event("change").id(seq.to_string()).data(seq.to_string())));
+    ([("x-accel-buffering","no"),("cache-control","no-cache")],Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive")))
+}
+async fn ws(State(s):State<Server>,upgrade:WebSocketUpgrade)->Response{
+    upgrade.on_upgrade(move|mut socket|async move{
+        let mut rx=s.notice.subscribe();let mut tick=tokio::time::interval(Duration::from_secs(15));
+        loop{
+            let seq=*rx.borrow_and_update();if socket.send(Message::Text(seq.to_string().into())).await.is_err(){break}
+            tokio::select!{
+                r=rx.changed()=>{if r.is_err(){break;}},
+                _=tick.tick()=>{if socket.send(Message::Ping(Bytes::new())).await.is_err(){break;}},
+                msg=socket.recv()=>{if !matches!(msg,Some(Ok(ref m)) if !matches!(m,Message::Close(_))){break;}}
+            }
+        }
+    })
+}
+fn dav_path(s:&Server,p:&str)->Result<()>{
+    let p=percent_encoding::percent_decode_str(p).decode_utf8()?;
+    let name=p.strip_prefix("/dav").ok_or_else(||anyhow::anyhow!("invalid WebDAV path"))?.trim_matches('/');
+    if !name.is_empty(){s.w.path(name)?;}
+    Ok(())
+}
+async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
+    if let Err(e)=dav_path(&s,req.uri().path()){return bad(e).into_response();}
+    if let Some(dest)=req.headers().get("destination"){
+        let ok=dest.to_str().ok().and_then(|p|p.parse::<axum::http::Uri>().ok()).is_some_and(|u|dav_path(&s,u.path()).is_ok());
+        if !ok{return bad("invalid WebDAV destination").into_response();}
+    }
+    let _guard=s.writes.lock().await;
+    let writable=!matches!(req.method().as_str(),"GET"|"HEAD"|"OPTIONS"|"PROPFIND");
+    let res=s.dav.handle(req).await.map(Body::new);
+    if writable&&res.status().is_success(){let v=s.clone();if let Err(e)=blocking(move||v.refresh(true)).await{eprintln!("WebDAV observation: {}",e.1);}}
+    res
+}

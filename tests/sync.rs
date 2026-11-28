@@ -1,0 +1,56 @@
+use cloudsync::{client::Client,server::Server,model::*};
+use std::{fs,path::Path,sync::mpsc};
+const TOKEN:&str="native-integration-token";
+fn put(root:&Path,p:&str,b:&[u8]){let f=root.join(p);fs::create_dir_all(f.parent().unwrap()).unwrap();fs::write(f,b).unwrap();}
+fn get(root:&Path,p:&str)->Vec<u8>{fs::read(root.join(p)).unwrap()}
+fn fixture()->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");fs::create_dir(&root).unwrap();
+    let s=Server::open(&root,&t.path().join("state"),TOKEN.into()).unwrap();let x=s.clone();
+    let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
+    std::thread::spawn(move||{tokio::runtime::Runtime::new().unwrap().block_on(async{
+        let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();tx.send(format!("http://{}",l.local_addr().unwrap())).unwrap();
+        axum::serve(l,x.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+    });});
+    let url=rx.recv().unwrap();(t,s,url,stop)
+}
+fn client(t:&Path,name:&str,url:&str)->Client{
+    let p=t.join(name);fs::create_dir(&p).unwrap();
+    Client::open(&p,&t.join(format!("{name}-index")),url.into(),TOKEN.into(),false).unwrap()
+}
+#[test]
+fn offline_and_conflict(){
+    let(t,s,url,stop)=fixture();let mut a=client(t.path(),"a",&url);let mut b=client(t.path(),"b",&url);
+    put(&a.w.root,"dir/a.txt",b"common");a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+    assert_eq!(get(&b.w.root,"dir/a.txt"),b"common");
+    put(&a.w.root,"dir/a.txt",b"from a");put(&b.w.root,"dir/a.txt",b"from b");
+    put(&s.w.root,"offline.txt",b"server");s.refresh(true).unwrap();
+    a.sync_once(true).unwrap();b.sync_once(true).unwrap();a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+    assert_eq!(get(&b.w.root,"dir/a.txt"),b"from a");assert_eq!(get(&a.w.root,"offline.txt"),b"server");
+    assert!(fs::read_dir(b.w.root.join("dir")).unwrap().any(|x|fs::read(x.unwrap().path()).unwrap()==b"from b"));
+    let _=stop.send(());
+}
+#[test]
+fn delta_and_resume(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"c",&url);
+    let mut x=12345u64;let b:Vec<u8>=(0..5*1024*1024).map(|_|{x^=x<<13;x^=x>>7;x^=x<<17;x as u8}).collect();
+    put(&c.w.root,"large",&b);c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"large"),b);
+    let mut new=b"inserted".to_vec();new.extend_from_slice(&b);
+    let old=manifest(&b[..]).unwrap();let next=manifest(&new[..]).unwrap();
+    let reused:u64=next.chunks.iter().filter(|x|old.chunks.iter().any(|y|x.hash==y.hash)).map(|x|x.len as u64).sum();
+    assert!(reused>new.len() as u64/2);
+    put(&s.w.root,"large",&new);s.refresh(true).unwrap();c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"large"),new);
+    let _=stop.send(());
+}
+#[test]
+fn dav_http(){
+    let(t,s,url,stop)=fixture();
+    let h=reqwest::blocking::Client::new();
+    let req=|method:&str,p:&str|h.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(),format!("{url}/dav/{p}")).basic_auth("cloudsync",Some(TOKEN));
+    assert_eq!(req("MKCOL","folder").send().unwrap().status().as_u16(),201);
+    assert_eq!(req("PUT","folder/file.txt").body("webdav").send().unwrap().status().as_u16(),201);
+    assert_eq!(req("PROPFIND","folder").header("Depth","1").send().unwrap().status().as_u16(),207);
+    let mut c=client(t.path(),"d",&url);c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"folder/file.txt"),b"webdav");
+    assert_eq!(get(&s.w.root,"folder/file.txt"),b"webdav");let _=stop.send(());
+}
+#[test]
+fn invalid_names(){for p in ["../x","/x","a/../b","a\\b","CON.txt",".cloudsync-work/a"]{assert!(!valid_path(p));}}

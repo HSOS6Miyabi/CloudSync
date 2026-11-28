@@ -1,0 +1,150 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <cfapi.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+#include <string>
+
+namespace {
+struct Handle {
+    HANDLE value=INVALID_HANDLE_VALUE;
+    explicit Handle(HANDLE h):value(h){}
+    ~Handle(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
+    operator HANDLE()const{return value;}
+    explicit operator bool()const{return value!=INVALID_HANDLE_VALUE;}
+};
+Handle open(const wchar_t* p,DWORD access,DWORD share){
+    return Handle(CreateFileW(p,access,share,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
+}
+constexpr DWORD sharing=FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE;
+using ReadRange=int(*)(void*,const uint8_t*,uint32_t,int64_t,uint8_t*,uint32_t);
+struct Context{CF_CONNECTION_KEY key{};ReadRange read;void* user;};
+bool placeholder(HANDLE h){
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&info,sizeof info))return false;
+    auto state=CfGetPlaceholderStateFromAttributeTag(info.FileAttributes,info.ReparseTag);
+    return state!=CF_PLACEHOLDER_STATE_INVALID && (state&CF_PLACEHOLDER_STATE_PLACEHOLDER)!=0;
+}
+HRESULT info(HANDLE h,std::vector<uint8_t>& buf,CF_PLACEHOLDER_BASIC_INFO*& data){
+    buf.resize(8192);DWORD used=0;
+    auto hr=CfGetPlaceholderInfo(h,CF_PLACEHOLDER_INFO_BASIC,buf.data(),static_cast<DWORD>(buf.size()),&used);
+    if(FAILED(hr))return hr;
+    data=reinterpret_cast<CF_PLACEHOLDER_BASIC_INFO*>(buf.data());
+    if(data->FileIdentityLength>4096||offsetof(CF_PLACEHOLDER_BASIC_INFO,FileIdentity)+data->FileIdentityLength>used)return E_INVALIDARG;
+    return S_OK;
+}
+HRESULT transfer(const CF_CALLBACK_INFO* ci,int64_t off,int64_t n,const void* data,NTSTATUS status){
+    CF_OPERATION_INFO op{};
+    op.StructSize=sizeof(op);op.Type=CF_OPERATION_TYPE_TRANSFER_DATA;
+    op.ConnectionKey=ci->ConnectionKey;op.TransferKey=ci->TransferKey;
+    op.CorrelationVector=ci->CorrelationVector;op.RequestKey=ci->RequestKey;
+    CF_OPERATION_PARAMETERS p{};
+    p.ParamSize=CF_SIZE_OF_OP_PARAM(TransferData);
+    p.TransferData.Flags=CF_OPERATION_TRANSFER_DATA_FLAG_NONE;
+    p.TransferData.CompletionStatus=status;p.TransferData.Buffer=data;
+    p.TransferData.Offset.QuadPart=off;p.TransferData.Length.QuadPart=n;
+    return CfExecute(&op,&p);
+}
+void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) noexcept{
+    auto* ctx=static_cast<Context*>(ci->CallbackContext);
+    const int64_t start=p->FetchData.RequiredFileOffset.QuadPart;
+    int64_t length=p->FetchData.RequiredLength.QuadPart;
+    const int64_t size=ci->FileSize.QuadPart;
+    if(length<0)length=size-start;
+    if(start<0||start>size||length<0||length>size-start||!ctx||!ctx->read)return;
+    int64_t off=start&~int64_t(4095);
+    const int64_t end=std::min(size,(start+length+4095)&~int64_t(4095));
+    try{
+        while(off<end){
+            const auto n=static_cast<uint32_t>(std::min<int64_t>(end-off,4*1024*1024));
+            std::vector<uint8_t> data(n);
+            if(ctx->read(ctx->user,static_cast<const uint8_t*>(ci->FileIdentity),ci->FileIdentityLength,off,data.data(),n)!=0){
+                transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));return;
+            }
+            if(FAILED(transfer(ci,off,n,data.data(),0)))return;
+            off+=n;
+        }
+    }catch(...){if(off<end)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
+}
+CF_FS_METADATA metadata(int64_t size){
+    CF_FS_METADATA m{};m.BasicInfo.FileAttributes=FILE_ATTRIBUTE_NORMAL;m.FileSize.QuadPart=size;return m;
+}
+}
+extern "C" {
+int32_t cs_file_id(const wchar_t* path,uint64_t* volume,uint64_t* id){
+    auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    BY_HANDLE_FILE_INFORMATION i{};if(!GetFileInformationByHandle(h,&i))return HRESULT_FROM_WIN32(GetLastError());
+    *volume=i.dwVolumeSerialNumber;*id=(uint64_t(i.nFileIndexHigh)<<32)|i.nFileIndexLow;return S_OK;
+}
+int32_t cs_is_cloud(const wchar_t* path){
+    auto h=open(path,FILE_READ_ATTRIBUTES,sharing);return h&&placeholder(h)?1:0;
+}
+int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,int32_t* clean){
+    auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    *len=0;*clean=0;if(!placeholder(h))return S_FALSE;
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* i=nullptr;auto hr=info(h,buf,i);if(FAILED(hr))return hr;
+    if(i->FileIdentityLength>cap)return E_INVALIDARG;
+    *len=i->FileIdentityLength;*clean=i->InSyncState==CF_IN_SYNC_STATE_IN_SYNC;
+    memcpy(bytes,i->FileIdentity,*len);return S_OK;
+}
+int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
+    auto context=std::make_unique<Context>();context->read=read;context->user=user;
+    CF_SYNC_REGISTRATION reg{};reg.StructSize=sizeof(reg);
+    reg.ProviderName=L"CloudSync";reg.ProviderVersion=L"0.1";
+    reg.ProviderId={0x47fd9afa,0x242a,0x4437,{0x91,0xf3,0x9a,0x5b,0x89,0x56,0x82,0x1c}};
+    const char rootIdentity[]="CloudSync.Native";
+    reg.SyncRootIdentity=rootIdentity;reg.SyncRootIdentityLength=sizeof(rootIdentity);
+    CF_SYNC_POLICIES pol{};pol.StructSize=sizeof(pol);
+    pol.Hydration.Primary=CF_HYDRATION_POLICY_PROGRESSIVE;
+    pol.Population.Primary=CF_POPULATION_POLICY_ALWAYS_FULL;
+    pol.InSync=CF_INSYNC_POLICY_TRACK_FILE_ALL;
+    auto hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_NONE);
+    if(FAILED(hr)){
+        // Reconnect only to a root previously registered by this provider.
+        std::vector<uint8_t> data(8192);DWORD used=0;
+        auto q=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_BASIC,data.data(),static_cast<DWORD>(data.size()),&used);
+        if(FAILED(q))return hr;
+        auto* basic=reinterpret_cast<CF_SYNC_ROOT_BASIC_INFO*>(data.data());
+        if(basic->SyncRootIdentityLength!=sizeof(rootIdentity)||memcmp(basic->SyncRootIdentity,rootIdentity,sizeof(rootIdentity))!=0)return hr;
+    }
+    const CF_CALLBACK_REGISTRATION callbacks[]={{CF_CALLBACK_TYPE_FETCH_DATA,fetch},CF_CALLBACK_REGISTRATION_END};
+    hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_NONE,&context->key);
+    if(FAILED(hr))return hr;
+    *out=context.release();return S_OK;
+}
+void cs_disconnect(void* ptr){if(ptr){auto* c=static_cast<Context*>(ptr);CfDisconnectSyncRoot(c->key);delete c;}}
+int32_t cs_unregister(const wchar_t* root){return CfUnregisterSyncRoot(root);}
+int32_t cs_create(const wchar_t* dir,const wchar_t* name,int64_t size,const uint8_t* id,uint32_t len){
+    CF_PLACEHOLDER_CREATE_INFO p{};p.RelativeFileName=name;p.FsMetadata=metadata(size);
+    p.FileIdentity=id;p.FileIdentityLength=len;p.Flags=CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+    DWORD processed=0;auto hr=CfCreatePlaceholders(dir,&p,1,CF_CREATE_FLAG_NONE,&processed);
+    if(FAILED(hr))return hr;if(processed!=1)return E_FAIL;return p.Result;
+}
+int32_t cs_replace(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const uint8_t* id,uint32_t len,int64_t size,int remove){
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE|DELETE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    if(!placeholder(h))return S_FALSE;
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* i=nullptr;auto hr=info(h,buf,i);if(FAILED(hr))return hr;
+    if(i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC)return S_FALSE;
+    if(i->FileIdentityLength!=oldlen||memcmp(i->FileIdentity,old,oldlen)!=0)return HRESULT_FROM_WIN32(ERROR_RETRY);
+    if(remove){FILE_DISPOSITION_INFO d{TRUE};return SetFileInformationByHandle(h,FileDispositionInfo,&d,sizeof d)?S_OK:HRESULT_FROM_WIN32(GetLastError());}
+    // Pinned files must stay resident. A regular staged replacement can be
+    // used only after an exclusive hydration/verification path is available.
+    if(i->PinState==CF_PIN_STATE_PINNED)return HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_PINNED);
+    auto m=metadata(size);
+    return CfUpdatePlaceholder(h,&m,id,len,nullptr,0,static_cast<CF_UPDATE_FLAGS>(CF_UPDATE_FLAG_VERIFY_IN_SYNC|CF_UPDATE_FLAG_MARK_IN_SYNC|CF_UPDATE_FLAG_DEHYDRATE),nullptr,nullptr);
+}
+int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size,uint64_t modified){
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    BY_HANDLE_FILE_INFORMATION i{};if(!GetFileInformationByHandle(h,&i))return HRESULT_FROM_WIN32(GetLastError());
+    uint64_t currentSize=(uint64_t(i.nFileSizeHigh)<<32)|i.nFileSizeLow;
+    uint64_t ft=(uint64_t(i.ftLastWriteTime.dwHighDateTime)<<32)|i.ftLastWriteTime.dwLowDateTime;
+    uint64_t ns=ft>=116444736000000000ULL?(ft-116444736000000000ULL)*100:0;
+    if(currentSize!=size||ns!=modified)return HRESULT_FROM_WIN32(ERROR_RETRY);
+    if(placeholder(h))return CfUpdatePlaceholder(h,nullptr,id,len,nullptr,0,CF_UPDATE_FLAG_MARK_IN_SYNC,nullptr,nullptr);
+    return CfConvertToPlaceholder(h,id,len,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
+}
+}
