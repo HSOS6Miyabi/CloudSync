@@ -54,3 +54,18 @@ async fn history_restore_and_quotas(){
     cloudsync::storage::prune_history(&s.w,&db,&policy).unwrap();
     assert!(changed.exists(),"changed retired file must be retained");
 }
+
+#[tokio::test]
+async fn webdav_overwrites_and_deletions_retain_versions(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("root");fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"),b"before dav").unwrap();
+    let s=Server::open(&root,&t.path().join("state"),TOKEN.into()).unwrap();let app=s.router();
+    let r=app.clone().oneshot(Request::builder().method(Method::PUT).uri("/dav/file").header("authorization",format!("Bearer {TOKEN}")).header("content-length","9").body(Body::from("after dav")).unwrap()).await.unwrap();
+    assert!(r.status().is_success());
+    let r=app.clone().oneshot(Request::builder().method(Method::DELETE).uri("/dav/file").header("authorization",format!("Bearer {TOKEN}")).body(Body::empty()).unwrap()).await.unwrap();
+    assert!(r.status().is_success());assert!(!root.join("file").exists());
+    let (_,b)=request(&app,Method::GET,"/v1/history?path=file",vec![]).await;
+    let rows:Vec<Version>=serde_json::from_slice(&b).unwrap();assert_eq!(rows.len(),2);
+    assert!(rows.iter().any(|v|v.entry.hash==digest(b"before dav")));
+    assert!(rows.iter().any(|v|v.entry.hash==digest(b"after dav")));
+}

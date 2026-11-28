@@ -99,25 +99,10 @@ try {
             $cert = @($cert | Where-Object { $_.HasPrivateKey })[0]
             if (-not $cert) { throw 'No signing certificate with private key' }
             $kit = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
-            $tool = Get-ChildItem $kit -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+
-    if (-not (Test-Path $setup)) { throw 'Installer output missing' }
-    $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $([IO.Path]::GetFileName($setup))" | Set-Content -Encoding ascii "$setup.sha256"
-    Write-Host "Installer: $setup"
-    Write-Host "SHA256: $hash"
-} finally { Pop-Location }
- } | Sort-Object { [version]$_.Name } -Descending |
-                ForEach-Object { Join-Path $_.FullName "$Architecture/signtool.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $kits = Get-ChildItem $kit -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending
+            $tool = $kits | ForEach-Object { Join-Path $_.FullName "$Architecture/signtool.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
             if (-not $tool) {
-                $tool = Get-ChildItem $kit -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+
-    if (-not (Test-Path $setup)) { throw 'Installer output missing' }
-    $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $([IO.Path]::GetFileName($setup))" | Set-Content -Encoding ascii "$setup.sha256"
-    Write-Host "Installer: $setup"
-    Write-Host "SHA256: $hash"
-} finally { Pop-Location }
- } | Sort-Object { [version]$_.Name } -Descending |
-                    ForEach-Object { Join-Path $_.FullName 'x64/signtool.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+                $tool = $kits | ForEach-Object { Join-Path $_.FullName 'x64/signtool.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
             }
             if (-not $tool) { throw 'Windows SDK SignTool not found' }
             $timestamp = 'http://timestamp.digicert.com'

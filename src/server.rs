@@ -462,10 +462,11 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
     let writable=!matches!(method,"GET"|"HEAD"|"OPTIONS"|"PROPFIND");
     if name.is_empty()&&writable&&!matches!(method,"LOCK"|"UNLOCK"){return (StatusCode::FORBIDDEN,"workspace root cannot be replaced or removed").into_response();}
     let mut paths=BTreeMap::new();
+    let source=name.clone();let mut target=None;
     if !name.is_empty(){paths.insert(name,true);}
     if let Some(dest)=req.headers().get("destination"){
         let p=dest.to_str().ok().and_then(|p|p.parse::<axum::http::Uri>().ok()).and_then(|u|dav_path(&s,u.path()).ok());
-        match p{Some(p) if !p.is_empty()=>{paths.insert(p,true);},_=>return bad("invalid WebDAV destination").into_response()}
+        match p{Some(p) if !p.is_empty()=>{target=Some(p.clone());paths.insert(p,true);},_=>return bad("invalid WebDAV destination").into_response()}
     }
     // Keep mutation serialization until the DAV operation and observation
     // have completed, even when the HTTP caller disconnects.
@@ -498,6 +499,17 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
                 Ok(())
             }).await;
             if let Err(e)=checked{return (StatusCode::INSUFFICIENT_STORAGE,e.1).into_response();}
+        }
+        let capture=match req.method().as_str(){
+            "PUT"|"DELETE"|"PATCH"=>Some(source),
+            "COPY"|"MOVE"=>target,
+            _=>None,
+        };
+        if let Some(path)=capture{
+            let v=s.clone();
+            if let Err(e)=blocking(move||{
+                crate::storage::capture_tree(&v.w,&v.db.lock().unwrap(),&path)
+            }).await{return e.into_response();}
         }
         let res=s.dav.handle(req).await.map(Body::new);
         if writable{

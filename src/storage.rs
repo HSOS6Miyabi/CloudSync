@@ -86,6 +86,28 @@ pub fn file(w:&Workspace,v:&Version)->Result<File>{
     verify_file(&path,&v.entry)?;
     Ok(File::open(path)?)
 }
+pub fn capture_tree(w:&Workspace,db:&Index,root:&str)->Result<()>{
+    let entries=crate::moves::scan(w,root)?;
+    for (path,mut e) in entries{
+        if e.kind!="file"{continue;}
+        let old=db.entry(&path)?;
+        if old.same(&e){e.revision=old.revision;e.object_id=old.object_id;}
+        let duplicate:bool=db.db.query_row("SELECT EXISTS(SELECT 1 FROM history WHERE path=?1 AND json_extract(entry,'$.hash')=?2 AND json_extract(entry,'$.revision')=?3)",params![path,e.hash,e.revision],|r|r.get(0))?;
+        if duplicate{continue;}
+        let id=new_id();
+        let backup=w.work.join(format!("retired-{id}"));
+        let mut from=File::open(w.path(&path)?)?;
+        let mut to=fs::OpenOptions::new().create_new(true).write(true).open(&backup)?;
+        let result=(||->Result<()>{
+            std::io::copy(&mut from,&mut to)?;to.sync_all()?;drop(to);
+            verify_file(&backup,&e)?;sync_dir(&w.work)?;
+            record_version(&db.db,&id,&path,&e)
+        })();
+        if result.is_err(){let _=fs::remove_file(&backup);}
+        result?;
+    }
+    Ok(())
+}
 pub fn live(db:&Index)->Result<u64>{Ok(db.db.query_row("SELECT bytes FROM usage WHERE id=1",[],|r|r.get(0))?)}
 pub fn check_live(db:&Index,policy:&Policy,removed:u64,added:u64)->Result<()>{
     if policy.workspace_bytes==0{return Ok(());}
