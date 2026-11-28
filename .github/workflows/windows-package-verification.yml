@@ -1,0 +1,52 @@
+name: Windows package verification
+on:
+  push:
+    branches: [cloudsync/package-verify-x64]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Native build workflow run containing the installer and desktop artifacts
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudsync-installer-x64
+          path: dist/installer
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id || '46172269039' }}
+      - shell: pwsh
+        run: ./tests/windows-installer.ps1 -Architecture x64
+  signed-update:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc
+      - uses: actions/cache@v4
+        with:
+          path: |
+            windows/.winapp
+            windows/build/winapp-tools
+          key: windows-app-sdk-x64-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudsync-desktop-x64
+          path: windows/build/Release
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id || '46172269039' }}
+      - shell: pwsh
+        run: ./tests/windows-signed-update.ps1 -Architecture x64
