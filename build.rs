@@ -5,6 +5,7 @@ fn main(){
         println!("cargo:rustc-link-lib=Advapi32");
         println!("cargo:rustc-link-lib=Wintrust");
         println!("cargo:rustc-link-lib=Crypt32");
+        println!("cargo:rustc-link-lib=Bcrypt");
     }
     println!("cargo:rerun-if-changed=native/cloud.cpp");
     println!("cargo:rerun-if-changed=native/signature.cpp");

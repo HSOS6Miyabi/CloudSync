@@ -16,6 +16,7 @@ struct Asset{name:String,browser_download_url:String,size:u64,#[serde(default)]d
 pub struct UpdateInfo{
     pub version:String,pub available:bool,pub can_install:bool,pub release_url:String,
     pub installer:Option<String>,
+    pub sha256:Option<String>,
 }
 fn version(s:&str)->Option<[u32;3]>{
     let mut parts=s.split('.');let mut n=[0;3];
@@ -79,7 +80,7 @@ pub fn check(desktop:&Path,download:bool)->Result<UpdateInfo>{
     let arch=arch()?;
     let current=env!("CARGO_PKG_VERSION");
     let installed_signer=signer(desktop).ok();
-    let mut out=UpdateInfo{version:current.into(),available:false,can_install:installed_signer.is_some(),release_url:format!("{REPO}/releases"),installer:None};
+    let mut out=UpdateInfo{version:current.into(),available:false,can_install:installed_signer.is_some(),release_url:format!("{REPO}/releases"),installer:None,sha256:None};
     let http=client()?;
     let response=http.get(API).header("Accept","application/vnd.github+json").send()?;
     if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(out);}
@@ -91,15 +92,21 @@ pub fn check(desktop:&Path,download:bool)->Result<UpdateInfo>{
     out.release_url=format!("{REPO}/releases/tag/{}",release.tag_name);
     if !download{return Ok(out);}
     let publisher=installed_signer.context("unsigned installations cannot automatically install updates")?;
+    let (path,checksum)=prepare_download(exe,sum,publisher,|asset|{
+        Ok(Box::new(http.get(&asset.browser_download_url).send()?.error_for_status()?) as Box<dyn Read>)
+    })?;
+    out.installer=Some(path);out.sha256=Some(checksum);Ok(out)
+}
+fn prepare_download(exe:&Asset,sum:&Asset,publisher:[u8;32],fetch:impl Fn(&Asset)->Result<Box<dyn Read>>)->Result<(String,String)>{
     let mut checksum=String::new();
-    http.get(&sum.browser_download_url).send()?.error_for_status()?.take(1025).read_to_string(&mut checksum)?;
+    fetch(sum)?.take(1025).read_to_string(&mut checksum)?;
     ensure!(checksum.len()<=1024,"release checksum is too large");
     let expected=parse_checksum(&checksum,&exe.name)?;
     if let Some(d)=&exe.digest{ensure!(d==&format!("sha256:{expected}"),"release asset digest differs from checksum");}
     let temp=tempfile::Builder::new().prefix("CloudSync-update-").tempdir()?;
     let path=temp.path().join(&exe.name);
     let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&path)?;
-    let mut response=http.get(&exe.browser_download_url).send()?.error_for_status()?;
+    let mut response=fetch(exe)?;
     let mut hash=Sha256::new();let mut buffer=[0;128*1024];let mut total=0u64;
     loop{
         let n=response.read(&mut buffer)?;if n==0{break;}
@@ -111,7 +118,7 @@ pub fn check(desktop:&Path,download:bool)->Result<UpdateInfo>{
     ensure!(total==exe.size&&format!("{:x}",hash.finalize())==expected,"installer SHA-256 mismatch");
     ensure!(signer(&path)?==publisher,"installer signer differs from the installed CloudSync publisher");
     let path=path.to_str().context("invalid installer filename")?.to_string();
-    let _=temp.keep();out.installer=Some(path);Ok(out)
+    let _=temp.keep();Ok((path,expected))
 }
 #[cfg(test)]
 mod tests{
@@ -133,6 +140,62 @@ mod tests{
         assert!(!allowed_redirect(&Url::parse("http://github.com/").unwrap()));
         assert!(parse_checksum(&format!("{}  CloudSync.exe","a".repeat(64)),"CloudSync.exe").is_ok());
         assert!(parse_checksum(&format!("{}  other.exe","a".repeat(64)),"CloudSync.exe").is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn signed_update_fixture(){
+        if std::env::var("CLOUDSYNC_SIGNED_TEST").as_deref()!=Ok("1"){return;}
+        use std::{fs::{self,File},path::PathBuf};
+        let desktop=PathBuf::from(std::env::var_os("CLOUDSYNC_SIGNED_DESKTOP").unwrap());
+        let setup=PathBuf::from(std::env::var_os("CLOUDSYNC_SIGNED_INSTALLER").unwrap());
+        let foreign=PathBuf::from(std::env::var_os("CLOUDSYNC_FOREIGN_SIGNER").unwrap());
+        let old=std::env::var("CLOUDSYNC_OLD_VERSION").unwrap();
+        let next=std::env::var("CLOUDSYNC_NEW_VERSION").unwrap();
+        let architecture=arch().unwrap();
+        let name=format!("CloudSync-Setup-{next}-{architecture}.exe");
+        let publisher=signer(&desktop).expect("trusted installed publisher");
+        assert_eq!(signer(&setup).unwrap(),publisher);
+        assert_ne!(signer(&foreign).expect("independently trusted signer"),publisher);
+        let hash_file=|path:&Path|->String{
+            let mut f=File::open(path).unwrap();let mut h=Sha256::new();
+            std::io::copy(&mut f,&mut h).unwrap();format!("{:x}",h.finalize())
+        };
+        let prepare=|candidate:&Path,checksum:String|->Result<(String,String)>{
+            let text=format!("{checksum}  {name}\n");
+            let r=Release{tag_name:format!("v{next}"),draft:false,prerelease:false,assets:vec![
+                Asset{name:name.clone(),browser_download_url:format!("{REPO}/releases/download/v{next}/{name}"),size:fs::metadata(candidate)?.len(),digest:Some(format!("sha256:{checksum}"))},
+                Asset{name:format!("{name}.sha256"),browser_download_url:format!("{REPO}/releases/download/v{next}/{name}.sha256"),size:text.len() as u64,digest:None}
+            ]};
+            let (exe,sum,_)=select(&r,&old,architecture)?.context("new signed version is unavailable")?;
+            prepare_download(exe,sum,publisher,|a|{
+                if a.name==name{Ok(Box::new(File::open(candidate)?))}
+                else{Ok(Box::new(std::io::Cursor::new(text.as_bytes().to_vec())))}
+            })
+        };
+        let expected=hash_file(&setup);
+        let (verified,sha)=prepare(&setup,expected.clone()).unwrap();assert_eq!(sha,expected);
+        assert!(prepare(&setup,"0".repeat(64)).is_err(),"checksum mismatch accepted");
+        assert!(prepare(&foreign,hash_file(&foreign)).is_err(),"different trusted publisher accepted");
+        let t=tempfile::tempdir().unwrap();let tampered=t.path().join("tampered.exe");
+        fs::copy(&setup,&tampered).unwrap();
+        {
+            use std::io::{Seek,SeekFrom};
+            let mut f=fs::OpenOptions::new().read(true).write(true).open(&tampered).unwrap();
+            f.seek(SeekFrom::Start(4096)).unwrap();let mut b=[0];f.read_exact(&mut b).unwrap();
+            f.seek(SeekFrom::Start(4096)).unwrap();f.write_all(&[b[0]^0xff]).unwrap();
+        }
+        assert!(prepare(&tampered,hash_file(&tampered)).is_err(),"tampered signature accepted");
+        use std::os::windows::ffi::OsStrExt;
+        extern "C"{fn cs_lock_verified_update(desktop:*const u16,path:*const u16,expected:*const u8,locked:*mut *mut std::ffi::c_void)->i32;}
+        let wide=|p:&Path|p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let p=Path::new(&verified);let mut handle=std::ptr::null_mut();
+        let hr=unsafe{cs_lock_verified_update(wide(&desktop).as_ptr(),wide(p).as_ptr(),sha.as_ptr(),&mut handle)};
+        assert_eq!(hr,0,"launch verification failed: 0x{:08x}",hr as u32);
+        assert!(!handle.is_null());
+        assert!(fs::OpenOptions::new().write(true).open(p).is_err(),"verified file can be modified while locked");
+        unsafe{windows_sys::Win32::Foundation::CloseHandle(handle);}
+        fs::write(std::env::var_os("CLOUDSYNC_VERIFIED_UPDATE_RESULT").unwrap(),verified).unwrap();
+        println!("PASS: trusted update, rejected modified installer and unrelated trusted signer, verified again before launch");
     }
     #[cfg(windows)]
     #[test]

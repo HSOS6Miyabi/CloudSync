@@ -49,6 +49,7 @@ using namespace winrt;
 using namespace Microsoft::UI::Xaml;
 using namespace Microsoft::UI::Xaml::Controls;
 using namespace Microsoft::UI::Xaml::Media;
+extern "C" int32_t cs_lock_verified_update(const wchar_t*,const wchar_t*,const uint8_t*,HANDLE*);
 namespace fs=std::filesystem;
 namespace {
 std::wstring local_app_data(){
@@ -517,9 +518,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(automatic&&(!automaticUpdates.IsOn()||wasBusy||detaching)){
                     updateStatus.Text(L"Update ready. Install it when synchronization has finished.");co_return;
                 }
+                auto checksum=to_string(data.GetNamedString(L"sha256"));
+                if(checksum.size()!=64)throw std::runtime_error("Invalid verified installer checksum");
+                HANDLE verified=nullptr;
+                auto desktop=executable_dir()/L"CloudSyncDesktop.exe";
+                auto hr=cs_lock_verified_update(desktop.c_str(),path.c_str(),reinterpret_cast<const uint8_t*>(checksum.data()),&verified);
+                if(hr!=0||!verified)throw std::runtime_error("Installer changed or its publisher could not be verified");
                 auto args=automatic?L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RESTARTAPP=1":L"";
-                if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",path.c_str(),args,nullptr,SW_SHOWNORMAL))<=32)
-                    throw std::runtime_error("Could not launch the verified installer");
+                auto launched=reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",path.c_str(),args,nullptr,SW_SHOWNORMAL));
+                CloseHandle(verified);
+                if(launched<=32)throw std::runtime_error("Could not launch the verified installer");
                 updateStatus.Text(L"Installer started. CloudSync will close safely during the upgrade.");
             }else if(automatic&&automaticUpdates.IsOn()){
                 check_updates(true,true);
