@@ -10,3 +10,4 @@ pub mod davfs;
 pub mod reconcile;
 pub mod catalog;
 pub mod sketch;
+pub mod journal;

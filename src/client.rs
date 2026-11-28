@@ -245,15 +245,17 @@ impl Client{
         if let Err(e)=self.db.record_activity(&a){eprintln!("Activity history: {e:#}");}
         if let Ok(line)=serde_json::to_string(&a){println!("ACTIVITY {line}");}
     }
-    pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None)}
-    fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>)->Result<()>{
+    pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None,false)}
+    fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool)->Result<()>{
         let recovered=self.db.pending()?.is_some();
         self.db.recover(&self.w)?;
         let mut s=self.db.client_state()?;
         let mode=if recovered{Scan::Full(true)}else{mode};
+        let (mode,cursor)=crate::journal::plan(&self.w,&self.db,&s.observed,mode,resume&&!recovered)?;
         let scrub=matches!(mode,Scan::Full(true));
         let local=match crate::catalog::observe_local(&self.w,&self.db,&s.observed,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
         if let Err(e)=self.db.save_observed(&s.observed,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
+        crate::journal::save(&self.db,cursor.as_ref())?;
         s.observed=local.clone();
         if scrub{crate::catalog::prune(&self.db.db)?;}
         self.fetch(&mut s)?;
@@ -310,7 +312,7 @@ impl Client{
                 std::thread::sleep(Duration::from_secs(3));
             });
         }
-        let mut last=std::time::Instant::now()-Duration::from_secs(901);
+        let mut last=std::time::Instant::now();let mut first=true;
         let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");let pause=self.w.state.join("pause.request");let detach=self.w.state.join("detach.request");
         for a in self.db.recent_activity()?{println!("ACTIVITY {}",serde_json::to_string(&a)?);}
         let mut paused=false;
@@ -339,9 +341,11 @@ impl Client{
             if paused{println!("SYNC RESUMED");paused=false;}
             if sync.exists(){let _=fs::remove_file(&sync);}
             let force=last.elapsed()>Duration::from_secs(900);
-            let mode=observer.as_ref().map(|o|o.take(force)).unwrap_or(Scan::Full(force));
-            match self.sync_scan(mode,observer.as_ref()){
-                Ok(())=>{if force{last=std::time::Instant::now();}println!("SYNC OK");}
+            let mode=observer.as_ref().map(|o|o.take(force||first)).unwrap_or(Scan::Full(force||first));
+            let resume=!force;
+            first=false;if force{last=std::time::Instant::now();}
+            match self.sync_scan(mode,observer.as_ref(),resume){
+                Ok(())=>{println!("SYNC OK");}
                 Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
             }
             let deadline=std::time::Instant::now()+interval;

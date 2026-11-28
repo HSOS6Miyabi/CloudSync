@@ -51,25 +51,30 @@ impl Server{
         let w=Workspace::open(root,state)?;
         let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
         db.recover(&w)?;
-        let now=crate::catalog::observe_local(&w,&db,&db.local_entries()?,crate::observer::Scan::Full(true))?;
-        db.observe_scan(now)?;crate::catalog::prune(&db.db)?;
+        let old=db.local_entries()?;
+        let (mode,cursor)=crate::journal::plan(&w,&db,&old,crate::observer::Scan::Full(true),true)?;
+        let now=crate::catalog::observe_local(&w,&db,&old,mode)?;
+        db.observe_scan(now)?;crate::journal::save(&db,cursor.as_ref())?;crate::catalog::prune(&db.db)?;
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
         Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default()})
     }
-    pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force))}
-    fn refresh_scan(&self,mode:crate::observer::Scan)->Result<()>{
+    pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
+    fn refresh_scan(&self,mode:crate::observer::Scan,resume:bool)->Result<()>{
         let old={
             let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
             if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
+            #[cfg(not(windows))]
             if matches!(mode,crate::observer::Scan::Unchanged){return self.w.verify();}
             db.local_entries()?
         };
+        let (mode,cursor)=crate::journal::plan(&self.w,&self.db.lock().unwrap(),&old,mode,resume)?;
         let scrub=matches!(mode,crate::observer::Scan::Full(true));
         let now=crate::catalog::observe(&self.w,&old,mode,|m|crate::catalog::store(&self.db.lock().unwrap().db,m))?;
         let mut db=self.db.lock().unwrap();
         if db.observe_scan(now)?{self.notice.send_replace(db.seq()?);}
+        crate::journal::save(&db,cursor.as_ref())?;
         if scrub{crate::catalog::prune(&db.db)?;}
         Ok(())
     }
@@ -120,7 +125,7 @@ impl Server{
                 let guard=s.writes.clone().lock_owned().await;
                 let x=s.clone();let force=last.elapsed()>Duration::from_secs(900);
                 let mode=observer.as_ref().map(|o|o.take(force)).unwrap_or(crate::observer::Scan::Full(force));
-                match blocking(move||{let _guard=guard;x.refresh_scan(mode)}).await{
+                match blocking(move||{let _guard=guard;x.refresh_scan(mode,!force)}).await{
                     Ok(())=>{if force{last=std::time::Instant::now();}},
                     Err(e)=>{if let Some(o)=&observer{o.invalidate();}eprintln!("observe: {}",e.1);}
                 }

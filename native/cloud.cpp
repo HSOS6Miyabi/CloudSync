@@ -4,6 +4,7 @@
 #include <winternl.h>
 #include <cfapi.h>
 #include <tlhelp32.h>
+#include <winioctl.h>
 #include <cstddef>
 #include <algorithm>
 #include <cstdint>
@@ -78,6 +79,40 @@ CF_FS_METADATA metadata(int64_t size){
 }
 }
 extern "C" {
+int32_t cs_usn_open(const wchar_t* root,void** handle,uint64_t* volume,uint64_t* root_id){
+    *handle=nullptr;
+    Handle directory=open(root,FILE_READ_ATTRIBUTES,sharing);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if(!directory||!GetFileInformationByHandle(directory,&info))return HRESULT_FROM_WIN32(GetLastError());
+    wchar_t mount[32768]{},guid[1024]{},fs[32]{};
+    if(!GetVolumePathNameW(root,mount,32768))return HRESULT_FROM_WIN32(GetLastError());
+    if(!GetVolumeInformationW(mount,nullptr,0,nullptr,nullptr,nullptr,fs,32))return HRESULT_FROM_WIN32(GetLastError());
+    if(_wcsicmp(fs,L"NTFS")!=0)return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    if(!GetVolumeNameForVolumeMountPointW(mount,guid,1024))return HRESULT_FROM_WIN32(GetLastError());
+    size_t n=wcslen(guid);
+    if(n<2||guid[n-1]!=L'\\')return E_INVALIDARG;
+    guid[n-1]=0;
+    HANDLE h=CreateFileW(guid,GENERIC_READ,sharing,nullptr,OPEN_EXISTING,0,nullptr);
+    if(h==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
+    *volume=info.dwVolumeSerialNumber;
+    *root_id=(uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow;
+    *handle=h;return S_OK;
+}
+int32_t cs_usn_query(void* h,uint64_t* journal,int64_t* first,int64_t* next){
+    USN_JOURNAL_DATA_V0 data{};DWORD used=0;
+    if(!DeviceIoControl(h,FSCTL_QUERY_USN_JOURNAL,nullptr,0,&data,sizeof data,&used,nullptr))return HRESULT_FROM_WIN32(GetLastError());
+    if(used<sizeof data)return E_FAIL;
+    *journal=data.UsnJournalID;*first=std::max(data.FirstUsn,data.LowestValidUsn);*next=data.NextUsn;return S_OK;
+}
+int32_t cs_usn_read(void* h,uint64_t journal,int64_t start,uint8_t* buf,uint32_t cap,uint32_t* used){
+    READ_USN_JOURNAL_DATA_V1 in{};
+    in.StartUsn=start;in.ReasonMask=0xffffffff;in.UsnJournalID=journal;
+    in.MinMajorVersion=2;in.MaxMajorVersion=2;
+    DWORD n=0;
+    if(!DeviceIoControl(h,FSCTL_READ_USN_JOURNAL,&in,sizeof in,buf,cap,&n,nullptr))return HRESULT_FROM_WIN32(GetLastError());
+    *used=n;return S_OK;
+}
+void cs_usn_close(void* h){if(h)CloseHandle(h);}
 int32_t cs_expose_placeholders(){
     using SetMode=CHAR(NTAPI*)(CHAR);
     auto ntdll=GetModuleHandleW(L"ntdll.dll");
