@@ -647,5 +647,21 @@ mod tests{
         assert_eq!(fs::read(&out).unwrap(),b"original-data");
         assert!(session.export(&b.id,"workspace/file",&out).is_err());
         check(&config,password,true).unwrap();
+        let repo=session.repository_id();
+        let store=config.open().unwrap();
+        let manifest="cloudsync/refs/test.json";
+        store.put_bytes(manifest,&serde_json::to_vec(&serde_json::json!({"version":1,"repository":repo,"workspace":"test","snapshots":[a.id]})).unwrap()).unwrap();
+        let policy=||Retention{hourly:0,daily:0,weekly:0,monthly:0,last:1};
+        let preview=maintain(&config,password,policy(),false,false).unwrap();
+        assert_eq!(preview.protected_snapshots,1);
+        assert!(preview.snapshots.iter().all(|s|s.keep));
+        assert!(maintain(&config,password,policy(),true,true).is_err());
+        drop(session);
+        maintain(&config,password,policy(),true,true).unwrap();
+        assert_eq!(Session::open(&config,password,None).unwrap().history("workspace/file",Some("test")).unwrap().len(),2);
+        store.delete_file(manifest).unwrap();
+        maintain(&config,password,policy(),true,true).unwrap();
+        assert_eq!(Session::open(&config,password,None).unwrap().history("workspace/file",Some("test")).unwrap().len(),1);
+        check(&config,password,true).unwrap();
     }
 }

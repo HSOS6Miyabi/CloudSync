@@ -569,6 +569,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
         else{cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(remote_check());}
         spawn_agent(exe,cmd,secret,std::move(password));
+        save_setting(L"ShellRoot",activeRoot.wstring());
         detachButton.IsEnabled(activeCloud);
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
         events.clear();render_recent();summary.Text(L"Checking files…");pending.clear();paused=false;wasError=false;

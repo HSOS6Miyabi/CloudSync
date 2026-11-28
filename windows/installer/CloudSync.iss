@@ -69,6 +69,12 @@ Name: "autostart"; Description: "Start CloudSync when I sign in to Windows"; Fla
 [Files]
 Source: "{#StageDir}\CloudSyncDesktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\cloudsync.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\CloudSyncShell.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\CloudSyncShellHost.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\register-shell.ps1"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef ShellPackage
+Source: "{#StageDir}\CloudSync.Shell.msix"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "{#StageDir}\Microsoft.WindowsAppRuntime.Bootstrap.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\crt\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\WindowsAppRuntimeInstall-{#AppArch}.exe"; Flags: dontcopy
@@ -83,16 +89,6 @@ Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "T
 
 Root: HKCU; Subkey: "Software\CloudSync\Desktop\Profiles"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "RepositoryPassword"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.Exclude"; ValueType: string; ValueData: "Exclude from CloudSync"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.Exclude\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-exclude ""%1"""
-Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.Include"; ValueType: string; ValueData: "Include in CloudSync"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.Include\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-include ""%1"""
-Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.History"; ValueType: string; ValueData: "CloudSync file history"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.History\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-history ""%1"""
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\CloudSync.Exclude"; ValueType: string; ValueData: "Exclude from CloudSync"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\CloudSync.Exclude\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-exclude ""%1"""
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\CloudSync.Include"; ValueType: string; ValueData: "Include in CloudSync"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\CloudSync.Include\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-include ""%1"""
 
 [Run]
 Filename: "{app}\CloudSyncDesktop.exe"; Description: "Open CloudSync"; Flags: nowait postinstall skipifsilent unchecked
@@ -140,6 +136,24 @@ begin
   Result := not CheckForMutexes(DesktopMutex);
 end;
 
+function ConfigureShell(Remove: Boolean): Boolean;
+var
+  Args, Script: String;
+  ExitCode: Integer;
+begin
+  Script := ExpandConstant('{app}\register-shell.ps1');
+  if not FileExists(Script) then
+  begin
+    Result := Remove;
+    exit;
+  end;
+  Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
+    '" -InstallDirectory "' + ExpandConstant('{app}') + '"';
+  if Remove then Args := Args + ' -Remove';
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
@@ -157,6 +171,11 @@ begin
       Result := 'Quit the running CloudSync agent before upgrading.';
       exit;
     end;
+  end;
+  if not ConfigureShell(True) then
+  begin
+    Result := 'Could not unregister CloudSync Explorer integration before upgrade.';
+    exit;
   end;
   WizardForm.StatusLabel.Caption := 'Installing Windows App Runtime 1.8...';
   ExtractTemporaryFile('WindowsAppRuntimeInstall-{#AppArch}.exe');
@@ -180,6 +199,8 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
+    if not ConfigureShell(False) then
+      RaiseException('Could not register CloudSync Explorer integration.');
     if WizardIsTaskSelected('autostart') then
       RegWriteStringValue(HKCU, SettingsKey, 'Autostart', '1');
     if RegQueryStringValue(HKCU, SettingsKey, 'Autostart', Autostart) and (Autostart = '1') then
@@ -217,6 +238,7 @@ begin
         mbError, MB_OK);
     exit;
   end;
+  if not ConfigureShell(True) then exit;
   Result := True;
 end;
 

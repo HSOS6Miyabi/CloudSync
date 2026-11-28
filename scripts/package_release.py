@@ -61,7 +61,12 @@ def package(artifacts, destination, tag):
             regular(desktop / "Microsoft.WindowsAppRuntime.Bootstrap.dll")
             regular(desktop / "vcruntime140.dll")
             libraries = [regular(p) for p in desktop.glob("*.dll")]
-            archive(destination / f"cloudsync-desktop-{arch}.zip", [agent, gui, *libraries])
+            shell_host = regular(desktop / "CloudSyncShellHost.exe")
+            shell_register = regular(desktop / "register-shell.ps1")
+            regular(desktop / "CloudSyncShell.dll")
+            shell_package = desktop / "CloudSync.Shell.msix"
+            optional = [regular(shell_package)] if shell_package.exists() else []
+            archive(destination / f"cloudsync-desktop-{arch}.zip", [agent, gui, shell_host, shell_register, *optional, *libraries])
             archive(destination / f"cloudsync-core-windows-{arch}.zip", [agent, *libraries])
         checksums = [f"{sha256(p)}  {p.name}\n" for p in sorted(destination.glob("*.zip"))]
         (destination / "portable.sha256").write_text("".join(checksums), encoding="ascii")

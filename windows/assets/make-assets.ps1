@@ -83,3 +83,9 @@ function New-WizardImage([int]$Width,[int]$Height,[string]$Name,[bool]$Large) {
 }
 New-WizardImage 164 314 'wizard.bmp' $true
 New-WizardImage 55 55 'wizard-small.bmp' $false
+
+foreach ($size in 44,50,150) {
+    $bitmap = New-CloudIcon $size
+    try { $bitmap.Save((Join-Path $OutputDirectory "Logo$size.png"),[Drawing.Imaging.ImageFormat]::Png) }
+    finally { $bitmap.Dispose() }
+}

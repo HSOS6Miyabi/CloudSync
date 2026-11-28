@@ -26,7 +26,7 @@ class ReleasePackagingTests(unittest.TestCase):
             self.write(f"cloudsync-installer-{arch}/{name}", payload)
             self.write(f"cloudsync-installer-{arch}/{name}.sha256",
                        f"{hashlib.sha256(payload).hexdigest()}  {name}\n".encode())
-            for file in ("cloudsync.exe", "CloudSyncDesktop.exe", "Microsoft.WindowsAppRuntime.Bootstrap.dll", "vcruntime140.dll", "msvcp140.dll", "debug.pdb", "unins000.exe"):
+            for file in ("cloudsync.exe", "CloudSyncDesktop.exe", "CloudSyncShellHost.exe", "CloudSyncShell.dll", "register-shell.ps1", "Microsoft.WindowsAppRuntime.Bootstrap.dll", "vcruntime140.dll", "msvcp140.dll", "debug.pdb", "unins000.exe"):
                 self.write(f"cloudsync-desktop-{arch}/{file}", file.encode())
 
     def write(self, path, data):
@@ -44,7 +44,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(archive.getinfo("cloudsync").external_attr >> 16), 0o755)
         for arch in ("x64", "arm64"):
             with zipfile.ZipFile(self.out / f"cloudsync-desktop-{arch}.zip") as archive:
-                self.assertEqual(set(archive.namelist()), {"cloudsync.exe", "CloudSyncDesktop.exe", "Microsoft.WindowsAppRuntime.Bootstrap.dll", "vcruntime140.dll", "msvcp140.dll"})
+                self.assertEqual(set(archive.namelist()), {"cloudsync.exe", "CloudSyncDesktop.exe", "CloudSyncShellHost.exe", "CloudSyncShell.dll", "register-shell.ps1", "Microsoft.WindowsAppRuntime.Bootstrap.dll", "vcruntime140.dll", "msvcp140.dll"})
             with zipfile.ZipFile(self.out / f"cloudsync-core-windows-{arch}.zip") as archive:
                 self.assertNotIn("CloudSyncDesktop.exe", archive.namelist())
         checksums = (self.out / "portable.sha256").read_text().splitlines()

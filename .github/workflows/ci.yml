@@ -122,6 +122,12 @@ jobs:
         run: |
           Copy-Item windows/build/installer-stage/CloudSyncDesktop.exe windows/build/Release/ -Force
           Copy-Item windows/build/installer-stage/cloudsync.exe windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/CloudSyncShell.dll windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/CloudSyncShellHost.exe windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/register-shell.ps1 windows/build/Release/ -Force
+          if (Test-Path windows/build/installer-stage/CloudSync.Shell.msix) {
+            Copy-Item windows/build/installer-stage/CloudSync.Shell.msix windows/build/Release/ -Force
+          }
           Copy-Item windows/build/installer-stage/crt/*.dll windows/build/Release/ -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -129,6 +135,9 @@ jobs:
           path: |
             windows/build/Release/CloudSyncDesktop.exe
             windows/build/Release/cloudsync.exe
+            windows/build/Release/CloudSyncShellHost.exe
+            windows/build/Release/register-shell.ps1
+            windows/build/Release/CloudSync.Shell.msix
             windows/build/Release/*.dll
           if-no-files-found: error
       - uses: actions/upload-artifact@v4

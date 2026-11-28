@@ -329,10 +329,14 @@ mod tests{
         let p=root.join("file.bin");
         assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
         assert_eq!(fs::read(&p).unwrap(),bytes);
+        assert!(std::process::Command::new("attrib.exe").args(["-P","+U"]).arg(&p).status().unwrap().success());
+        mounted.policy(Scan::Full(false)).unwrap();
+        assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
         std::fs::write(root.join("new.txt"),b"new local content").unwrap();
         mounted.commit().unwrap();
         let head=mounted.head().unwrap().unwrap();
         assert_ne!(head.snapshot,snap.id);
+        assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
         let session=Session::open(&cfg,password,None).unwrap();
         assert_eq!(session.read_range(&head.snapshot,"workspace/file.bin",0,16).unwrap(),vec![0xA3;16]);
         assert_eq!(session.read_range(&head.snapshot,"workspace/new.txt",0,17).unwrap(),b"new local content");
