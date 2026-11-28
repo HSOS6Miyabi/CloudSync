@@ -280,13 +280,13 @@ mod native{
         }
     }
     pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
-        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,previous,current,true))
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,db,previous,current,true))
     }
     pub fn plan_server(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
-        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,previous,current,false))
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,db,previous,current,false))
     }
     pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
-        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes(w,previous,current))
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes(w,old,previous,current))
     }
     fn plan_with(w:&Workspace,db:&Index,requested:Scan,resume:bool,replay:impl FnOnce(&Volume,&Cursor,&Cursor)->Result<std::collections::BTreeMap<String,bool>>)->Result<(Scan,Option<Cursor>)>{
         let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
