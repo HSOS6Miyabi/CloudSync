@@ -12,6 +12,8 @@ extern "C"{
     fn cs_is_cloud(p:*const u16)->i32;
     fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,size:*mut u64,on_disk:*mut u64,pinned:*mut i32)->i32;
     fn cs_keep_local(p:*const u16)->i32;
+    fn cs_cache_policy(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
+    fn cs_provider_status(p:*mut c_void,status:i32)->i32;
     fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
     fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
     fn cs_disconnect(p:*mut c_void);
@@ -33,19 +35,21 @@ fn identity(p:&str,e:&Entry)->Result<Vec<u8>>{
     let b=serde_json::to_vec(&Identity{provider:"CloudSync.Native".into(),path:p.into(),entry:e.wire()})?;
     ensure!(b.len()<=4096,"Cloud Filter identity exceeds 4096 bytes");Ok(b)
 }
-struct Details{identity:Vec<u8>,state:i32,size:u64,on_disk:u64,pinned:bool}
+const EXCLUDED_ID:&[u8]=b"CloudSync.Excluded";
+struct Details{identity:Vec<u8>,state:i32,size:u64,on_disk:u64,pin:i32}
 fn details(p:&Path)->Result<Option<Details>>{
     let mut b=vec![0;4096];let mut n=0;let mut state=0;let mut size=0;let mut on_disk=0;let mut pinned=0;
     let status=hr(unsafe{cs_query(wide(p).as_ptr(),b.as_mut_ptr(),b.len() as u32,&mut n,&mut state,&mut size,&mut on_disk,&mut pinned)})?;
     if status==1{return Ok(None);}
     ensure!(n<=4096,"invalid placeholder identity");b.truncate(n as usize);
-    Ok(Some(Details{identity:b,state,size,on_disk,pinned:pinned!=0}))
+    Ok(Some(Details{identity:b,state,size,on_disk,pin:pinned}))
 }
 fn query(p:&Path)->Result<Option<(Vec<u8>,bool)>>{
-    Ok(details(p)?.map(|d|(d.identity,d.state==1)))
+    Ok(details(p)?.map(|d|(d.identity,d.state==1&&d.pin!=3)))
 }
 pub fn placeholder_on_disk_bytes(p:&Path)->Result<Option<u64>>{Ok(details(p)?.map(|d|d.on_disk))}
-pub fn placeholder_is_pinned(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pinned))}
+pub fn placeholder_is_pinned(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==1))}
+pub fn placeholder_is_excluded(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==3))}
 /// Pin a CloudSync file and make its complete data available locally.
 pub fn keep_local(p:&Path)->Result<()>{
     let d=details(p)?.ok_or_else(||anyhow::anyhow!("not a Cloud Filter file"))?;
@@ -60,6 +64,7 @@ pub fn placeholder(p:&Path)->Result<Option<Entry>>{placeholder_at(p,"")}
 pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     if !is_placeholder(p){return Ok(None);}
     if let Some(d)=details(p)?{
+        if d.pin==3||d.identity==EXCLUDED_ID{return Ok(None);}
         let id=parse(&d.identity)?;
         // Renaming may clear the in-sync bit without changing any data.
         // Only reuse that identity for a namespace change of the same length.
@@ -78,6 +83,48 @@ impl Provider{
         let mut ptr=std::ptr::null_mut();
         hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),&mut ptr)})?;
         Ok(Self{ptr,_net:net})
+    }
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    pub fn service_policy(&self,w:&crate::model::Workspace,scan:&crate::observer::Scan,rules:&crate::exclusions::Rules)->Result<()>{
+        use crate::observer::Scan;
+        use std::os::windows::fs::MetadataExt;
+        use anyhow::Context;
+        w.verify()?;
+        let apply=|path:&Path|->Result<()>{
+            let name=path.strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
+            if !valid_path(&name){return Ok(());}
+            let m=match std::fs::symlink_metadata(path){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into())};
+            if m.file_type().is_symlink(){return Ok(());}
+            let exclude=rules.excludes(&name);
+            let attrs=m.file_attributes();
+            if !exclude&&attrs&(SPECIAL_ATTRS|0x80000|0x100000)==0{return Ok(());}
+            let identity=if is_placeholder(path){
+                let d=details(path)?.context("placeholder changed")?;
+                if d.identity!=EXCLUDED_ID{parse(&d.identity)?;}
+                if !exclude&&d.pin!=3&&d.identity!=EXCLUDED_ID&&d.pin!=1&&d.pin!=2{return Ok(());}
+                d.identity
+            }else{
+                if !exclude||attrs&SPECIAL_ATTRS!=0{return Ok(());}
+                Vec::new()
+            };
+            hr(unsafe{cs_cache_policy(wide(path).as_ptr(),identity.as_ptr(),identity.len() as u32,i32::from(exclude))})
+                .with_context(||format!("apply file availability policy to {name}"))?;
+            Ok(())
+        };
+        let walk=|root:&Path,min_depth:usize|->Result<()>{
+            for d in walkdir::WalkDir::new(root).min_depth(min_depth).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK)){
+                let d=d?;apply(d.path())?;
+            }Ok(())
+        };
+        match scan{
+            Scan::Full(_)=>walk(&w.root,1)?,
+            Scan::Paths(paths)=>for (name,_) in paths{
+                let p=w.path(name)?;
+                if p.is_dir(){walk(&p,0)?;}else{apply(&p)?;}
+            },
+            Scan::Unchanged=>{}
+        }
+        Ok(())
     }
     pub fn install(&self,root:&Path,p:&str,old:&Entry,e:&Entry)->Result<bool>{
         let target=root.join(p);
@@ -151,7 +198,7 @@ pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
             if cloud{
                 if !m.is_dir(){
                     let (identity,_)=query(&p)?.context("placeholder disappeared")?;
-                    parse(&identity).context("foreign placeholder identity")?;
+                    if identity!=EXCLUDED_ID{parse(&identity).context("foreign placeholder identity")?;}
                 }
                 hr(unsafe{cs_revert(wide(&p).as_ptr(),i32::from(allow))})
                     .with_context(||format!("could not keep {} locally; keep CloudSync installed and reconnect to the server",p.display()))?;

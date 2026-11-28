@@ -677,6 +677,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         interval=TextBox();interval.Header(box_value(L"Check for changes every (seconds)"));interval.Text(hstring(load_setting(L"Interval",L"5")));prefs.Children().Append(interval);syncPage.Children().Append(setting_card(L"Preferences",L"Synchronization also responds to local file changes and server notifications.",prefs));
         auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",load_setting(L"Cloud",L"1")==L"1");onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
         syncPage.Children().Append(setting_card(L"Files On-Demand",L"Save space by keeping remote files online until you need them.",onDemand));
+        auto editExclusions=button(L"Edit synchronization exclusions");
+        editExclusions.Click([this](auto&&,auto&&){safe([this]{
+            fs::path dir=child?activeState:fs::path(std::wstring(state.Text()));
+            if(dir.empty())throw std::runtime_error("Choose an index directory in Account first.");
+            fs::create_directories(dir);
+            auto file=dir/L"exclusions.txt";
+            if(!fs::exists(file)){std::ofstream out(file,std::ios::app);if(!out)throw std::runtime_error("Cannot create exclusions.txt.");}
+            std::wstring args=L"\""+file.wstring()+L"\"";
+            if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",L"notepad.exe",args.c_str(),nullptr,SW_SHOWNORMAL))<=32)
+                throw std::runtime_error("Cannot open the exclusion list.");
+        });});
+        syncPage.Children().Append(setting_card(L"Selective synchronization",L"Enter one relative file or folder path per line. Excluded items stay on the device and server; remove a line to synchronize it again.",editExclusions));
         transport=ComboBox();transport.Header(box_value(L"Server change notifications"));transport.HorizontalAlignment(HorizontalAlignment::Stretch);for(auto v:{L"Server-Sent Events",L"WebSocket",L"HTTP polling"})transport.Items().Append(box_value(v));int selected=0;try{selected=std::stoi(load_setting(L"Transport",L"0"));}catch(...){}transport.SelectedIndex(std::clamp(selected,0,2));
         auto advanced=StackPanel();advanced.Spacing(12);advanced.Children().Append(transport);
         parallelism=TextBox();parallelism.Header(box_value(L"Simultaneous data transfers (1–32)"));parallelism.Text(hstring(load_setting(L"Parallelism",L"8")));

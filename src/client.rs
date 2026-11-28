@@ -432,11 +432,13 @@ impl Client{
             }
         }
         self.idle=None;
+        if let Some(c)=&self.cloud{c.status(1);}
         let recovered=self.db.pending()?.is_some();
         self.db.recover(&self.w)?;
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=crate::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
         let scrub=matches!(mode,Scan::Full(true));
+        if let Some(c)=&self.cloud{if let Err(e)=c.service_policy(&self.w,&mode,&self.exclusions){if let Some(o)=observer{o.invalidate();}return Err(e);}}
         if let Err(e)=d::observe_filtered(&self.w,&self.db,mode,&self.exclusions){
             if let Some(o)=observer{o.invalidate();}return Err(e);
         }
@@ -480,6 +482,7 @@ impl Client{
         ensure!(errors.is_empty(),"{}",errors.join("\n"));
         let (count,bytes)=d::summary(&self.db)?;
         if !d::has_pending(&self.db)?{self.idle=Some((epoch,seq,count,bytes));}
+        if let Some(c)=&self.cloud{c.status(0);}
         println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(())
     }
     pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{
@@ -546,7 +549,7 @@ impl Client{
             first=false;if force{last=std::time::Instant::now();}
             match self.sync_scan(mode,observer.as_ref(),resume){
                 Ok(())=>{println!("SYNC OK");}
-                Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
+                Err(e)=>{if let Some(c)=&self.cloud{c.status(2);}eprintln!("SYNC ERROR: {e:#}");},
             }
             let deadline=std::time::Instant::now()+interval;
             while std::time::Instant::now()<deadline&&!stop.exists()&&!sync.exists()&&!pause.exists()&&!detach.exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}

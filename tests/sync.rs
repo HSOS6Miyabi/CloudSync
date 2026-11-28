@@ -342,3 +342,47 @@ fn excluded_descendant_blocks_parent_deletion(){
     assert_eq!(get(&s.w.root,"folder/other.txt"),b"other");
     let _=stop.send(());
 }
+
+#[cfg(windows)]
+#[test]
+fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
+    fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);s.refresh(true).unwrap();
+    let mut c=Client::open(&root,&state,url,TOKEN.into(),true).unwrap();
+    c.sync_once(true).unwrap();
+    put(&root,"private.bin",b"local only");
+    fs::write(state.join("exclusions.txt"),"private.bin\nonline.bin\n").unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("private.bin")).unwrap(),Some(true));
+    assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("online.bin")).unwrap(),Some(true));
+    assert_eq!(get(&root,"online.bin"),vec![42;MAX_CHUNK]);
+    assert!(!s.w.root.join("private.bin").exists());
+    put(&root,"online.bin",b"local edit while excluded");
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&s.w.root,"online.bin"),vec![42;MAX_CHUNK]);
+    fs::remove_file(state.join("exclusions.txt")).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&s.w.root,"private.bin"),b"local only");
+    assert_eq!(get(&s.w.root,"online.bin"),b"local edit while excluded");
+    assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("private.bin")).unwrap(),Some(false));
+    drop(c);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
+}
+#[cfg(windows)]
+#[test]
+fn cloud_filter_honors_shell_pin_attributes(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let root=t.path().join("cloud-policy");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    let payload=vec![7;2*MAX_CHUNK];put(&s.w.root,"file.bin",&payload);s.refresh(true).unwrap();
+    let mut c=Client::open(&root,&t.path().join("policy-index"),url,TOKEN.into(),true).unwrap();c.sync_once(true).unwrap();
+    let p=root.join("file.bin");
+    let attrib=|a:&str,b:&str|{assert!(std::process::Command::new("attrib.exe").args([a,b]).arg(&p).status().unwrap().success());};
+    attrib("+P","-U");c.sync_once(true).unwrap();
+    assert_eq!(cloudsync::cloud::placeholder_is_pinned(&p).unwrap(),Some(true));
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(payload.len() as u64));
+    attrib("-P","+U");c.sync_once(true).unwrap();
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
+    assert_eq!(get(&root,"file.bin"),payload);
+    drop(c);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
+}
