@@ -114,8 +114,8 @@ public:
 };
 }
 BOOL WINAPI DllMain(HINSTANCE h,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){module=h;DisableThreadLibraryCalls(h);}return TRUE;}
-extern "C" __declspec(dllexport) HRESULT __stdcall DllGetClassObject(REFCLSID id,REFIID iid,void** out){
+STDAPI DllGetClassObject(REFCLSID id,REFIID iid,void** out){
     if(!out)return E_POINTER;*out=nullptr;unsigned action=0;while(action<3&&id!=ids[action])++action;if(action==3)return CLASS_E_CLASSNOTAVAILABLE;
     auto p=new(std::nothrow) Factory(action);if(!p)return E_OUTOFMEMORY;auto hr=p->QueryInterface(iid,out);p->Release();return hr;
 }
-extern "C" __declspec(dllexport) HRESULT __stdcall DllCanUnloadNow(){return objects.load()==0?S_OK:S_FALSE;}
+STDAPI DllCanUnloadNow(){return objects.load()==0?S_OK:S_FALSE;}

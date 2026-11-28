@@ -23,6 +23,10 @@ impl Config{
         Ok(crate::model::digest(&serde_json::to_vec(self)?))
     }
     pub fn open(&self)->Result<Store>{
+        // The storage adapters and HTTP client may enable different rustls
+        // providers. Select one before any TLS configuration is constructed.
+        static TLS:std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        TLS.get_or_init(||{let _=rustls::crypto::ring::default_provider().install_default();});
         let mut options:HashMap<String,String>=self.options.clone().into_iter().collect();
         for (k,v) in &self.credentials{
             options.insert(k.clone(),std::env::var(v).with_context(||format!("missing credential environment variable {v}"))?);

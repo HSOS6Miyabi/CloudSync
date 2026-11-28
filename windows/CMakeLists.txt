@@ -54,7 +54,7 @@ endif()
 add_custom_command(TARGET CloudSyncDesktop POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${BOOTSTRAP_DLL}" "$<TARGET_FILE_DIR:CloudSyncDesktop>")
 
-add_library(CloudSyncShell SHARED shell_command.cpp)
+add_library(CloudSyncShell SHARED shell_command.cpp shell_command.def)
 add_executable(CloudSyncShellHost WIN32 shell_host.cpp)
 foreach(target CloudSyncShell CloudSyncShellHost)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

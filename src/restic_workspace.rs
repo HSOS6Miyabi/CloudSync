@@ -360,9 +360,21 @@ mod tests{
         let head=mounted.head().unwrap().unwrap();
         assert_ne!(head.snapshot,snap.id);
         assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
-        let session=Session::open(&cfg,password,None).unwrap();
-        assert_eq!(session.read_range(&head.snapshot,"workspace/file.bin",0,16).unwrap(),vec![0xA3;16]);
-        assert_eq!(session.read_range(&head.snapshot,"workspace/new.txt",0,17).unwrap(),b"new local content");
-        cloud::revert_tree(&mounted.w.root,true).unwrap();drop(mounted);cloud::unregister(&root.canonicalize().unwrap()).unwrap();
+        eprintln!("Verify published repository data");
+        {
+            let session=Session::open(&cfg,password,None).unwrap();
+            assert_eq!(session.read_range(&head.snapshot,"workspace/file.bin",0,16).unwrap(),vec![0xA3;16]);
+            assert_eq!(session.read_range(&head.snapshot,"workspace/new.txt",0,17).unwrap(),b"new local content");
+        }
+        eprintln!("Hydrate before detach");
+        assert_eq!(fs::read(&p).unwrap(),bytes);
+        eprintln!("Detach repository workspace");
+        let mut mounted=mounted;
+        mounted.detach().unwrap();
+        assert_eq!(fs::read(&p).unwrap(),bytes);
+        assert_eq!(fs::read(root.join("new.txt")).unwrap(),b"new local content");
+        assert!(!cloud::owned_root(&root).unwrap());
+        eprintln!("Drop detached workspace");
+        drop(mounted);
     }
 }

@@ -14,7 +14,6 @@ struct Backend{
     // verified. Packs and indexes may be safely written before publication.
     pending:Option<Arc<Mutex<Option<(String,Vec<u8>)>>>>,
     remove_allowed:bool,
-    _operation_lock:Option<Arc<File>>,
 }
 fn err(e:anyhow::Error)->Box<rc::RusticError>{rc::RusticError::new(rc::ErrorKind::Backend,e.to_string())}
 fn ioerr(e:std::io::Error)->Box<rc::RusticError>{rc::RusticError::with_source(rc::ErrorKind::InputOutput,"Could not read source file",e)}
@@ -96,7 +95,13 @@ impl WriteBackend for Backend{
         self.store.delete_file(&object(t,id)).map_err(err)
     }
 }
-fn operation_lock(store:&Store,exclusive:bool)->Result<Option<Arc<File>>>{
+// The operation owner, not a cloned backend used by worker threads, owns
+// the lock. Drop explicitly unlocks before returning to the caller.
+struct OperationLock(File);
+impl Drop for OperationLock{
+    fn drop(&mut self){let _=fs2::FileExt::unlock(&self.0);}
+}
+fn operation_lock(store:&Store,exclusive:bool)->Result<Option<OperationLock>>{
     let Store::Local(root)=store else{return Ok(None)};
     let directory=root.join("cloudsync");
     fs::create_dir_all(&directory)?;
@@ -106,11 +111,10 @@ fn operation_lock(store:&Store,exclusive:bool)->Result<Option<Arc<File>>>{
     let file=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     if exclusive{fs2::FileExt::try_lock_exclusive(&file).context("repository is in use by another CloudSync process")?;}
     else{fs2::FileExt::try_lock_shared(&file).context("repository maintenance is in progress")?;}
-    Ok(Some(Arc::new(file)))
+    Ok(Some(OperationLock(file)))
 }
 fn backend(config:&Config,store:Store)->Result<Backend>{
-    let lock=operation_lock(&store,false)?;
-    Ok(Backend{store,location:format!("cloudsync:{}",config.fingerprint()?),pending:None,remove_allowed:false,_operation_lock:lock})
+    Ok(Backend{store,location:format!("cloudsync:{}",config.fingerprint()?),pending:None,remove_allowed:false})
 }
 fn repository(be:Backend,cache:Option<&Path>)->Result<Repository<()>>{
     let backends=RepositoryBackends::new(Arc::new(be),None);
@@ -124,14 +128,22 @@ fn credentials(password:&str)->Result<Credentials>{
 }
 pub fn init(config:&Config,password:&str)->Result<()>{
     let store=config.open()?;
-    ensure!(store.list("")?.is_empty(),"repository initialization requires an empty destination");
+    let _lock=operation_lock(&store,true)?;
+    let items=store.list("")?;
+    let empty=if matches!(&store,Store::Local(_)){
+        items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/operation.lock")
+    }else{items.is_empty()};
+    ensure!(empty,"repository initialization requires an empty destination");
     let repo=repository(backend(config,store)?,None)?;
     let mut opts=ConfigOptions::default();opts.set_version=Some(2);
     repo.init(&credentials(password)?,&KeyOptions::default(),&opts)?;
     Ok(())
 }
-fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<Repository<OpenStatus>>{
-    Ok(repository(backend(config,config.open()?)?,cache)?.open(&credentials(password)?)?)
+fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<(Repository<OpenStatus>,Option<OperationLock>)>{
+    let store=config.open()?;
+    let lock=operation_lock(&store,false)?;
+    let repo=repository(backend(config,store)?,cache)?.open(&credentials(password)?)?;
+    Ok((repo,lock))
 }
 #[derive(Clone,Debug,Serialize)]
 pub struct Snapshot{
@@ -143,7 +155,7 @@ fn snapshot(s:&SnapshotFile)->Snapshot{
         added_bytes:s.summary.as_ref().map(|v|v.data_added_packed)}
 }
 pub fn snapshots(config:&Config,password:&str)->Result<Vec<Snapshot>>{
-    let repo=open(config,password,None)?;
+    let (repo,_lock)=open(config,password,None)?;
     let mut snaps=repo.get_all_snapshots()?;
     snaps.sort_by(|a,b|b.time.cmp(&a.time).then_with(||b.id.cmp(&a.id)));
     Ok(snaps.iter().map(snapshot).collect())
@@ -180,10 +192,11 @@ fn snapshot_path(p:&str)->Result<&str>{
     ensure!(p.is_empty()||model::valid_path(p),"invalid repository path");
     Ok(p)
 }
-pub struct Session{repo:Repository<IndexedFullStatus>,store:Store,nodes:Mutex<std::collections::HashMap<(String,String),Node>>,catalog:Option<Mutex<rusqlite::Connection>>}
+pub struct Session{repo:Repository<IndexedFullStatus>,store:Store,nodes:Mutex<std::collections::HashMap<(String,String),Node>>,catalog:Option<Mutex<rusqlite::Connection>>,_operation_lock:Option<OperationLock>}
 impl Session{
     pub fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<Self>{
         let store=config.open()?;
+        let lock=operation_lock(&store,false)?;
         let repo=repository(backend(config,store.clone())?,cache)?.open(&credentials(password)?)?.to_indexed()?;
         let catalog=if let Some(dir)=cache{
             fs::create_dir_all(dir)?;
@@ -194,7 +207,7 @@ impl Session{
                 CREATE TABLE IF NOT EXISTS nodes(snapshot TEXT NOT NULL,path TEXT NOT NULL,node TEXT NOT NULL,PRIMARY KEY(snapshot,path)) WITHOUT ROWID;")?;
             Some(Mutex::new(db))
         }else{None};
-        Ok(Self{repo,store,nodes:Mutex::new(std::collections::HashMap::new()),catalog})
+        Ok(Self{repo,store,nodes:Mutex::new(std::collections::HashMap::new()),catalog,_operation_lock:lock})
     }
     fn node(&self,s:&SnapshotFile,p:&str)->Result<Option<Node>>{
         let p=snapshot_path(p)?;
@@ -383,10 +396,9 @@ pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusi
     ensure!([policy.hourly,policy.daily,policy.weekly,policy.monthly].into_iter().all(|n|n>=0)&&policy.last>=1,"invalid retention policy");
     let store=config.open()?;
     ensure!(!apply||exclusive,"stop all repository clients before applying retention");
-    let be=if apply{
-        let lock=operation_lock(&store,true)?;
-        Backend{store:store.clone(),location:format!("cloudsync:{}",config.fingerprint()?),pending:None,remove_allowed:true,_operation_lock:lock}
-    }else{backend(config,store.clone())?};
+    let _lock=operation_lock(&store,apply)?;
+    let mut be=backend(config,store.clone())?;
+    be.remove_allowed=apply;
     if apply{ensure!(store.list("locks")?.is_empty(),"repository has active Restic locks");}
     let repo=repository(be,None)?.open(&credentials(password)?)?;
     let repository=repo.config().id.to_hex().as_str().to_owned();
@@ -430,7 +442,7 @@ pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusi
     Ok(MaintenanceReport{snapshots:decisions,protected_snapshots:protected.len(),repository_bytes,unused_pack_bytes,applied:apply})
 }
 pub fn check(config:&Config,password:&str,read_data:bool)->Result<()>{
-    let repo=open(config,password,None)?;
+    let (repo,_lock)=open(config,password,None)?;
     let mut opts=CheckOptions::default();opts.read_data=read_data;
     repo.check(opts)?.is_ok()?;
     Ok(())
@@ -550,6 +562,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     w.verify()?;
     ensure!(!label.is_empty()&&label.len()<=256,"invalid snapshot workspace label");
     let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
+    let _lock=operation_lock(&store,false)?;
     let rules=Rules::read(&w.state)?;
     let pending=Arc::new(Mutex::new(None));
     let mut be=backend(config,store.clone())?;be.pending=Some(pending.clone());

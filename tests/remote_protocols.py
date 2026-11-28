@@ -100,7 +100,7 @@ def test(directory, backend):
     opts = {"user": USER, "password": PASSWORD}
     ca = None
     if backend == "s3":
-        args = ["moto_server", "-H", "127.0.0.1", "-p", str(p)]
+        args = [str(Path(sys.executable).parent / "moto_server"), "-H", "127.0.0.1", "-p", str(p)]
         opts = {"endpoint": f"http://{address}", "region": "us-east-1",
                 "bucket": "cloudsync-test", "access_key_id": "test", "secret_access_key": "test"}
     elif backend == "webdav":

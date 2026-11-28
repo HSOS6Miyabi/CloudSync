@@ -273,8 +273,11 @@ pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
                 if !m.is_dir(){
                     let (identity,_)=query(&p)?.context("placeholder disappeared")?;
                     validate_identity(&identity).context("foreign placeholder identity")?;
+                    // Complete hydration before attempting to acquire the
+                    // exclusive handle used for reverting the placeholder.
+                    if allow{keep_local(&p).with_context(||format!("hydrate {}",p.display()))?;}
                 }
-                hr(unsafe{cs_revert(wide(&p).as_ptr(),i32::from(allow))})
+                hr(unsafe{cs_revert(wide(&p).as_ptr(),0)})
                     .with_context(||format!("could not keep {} locally; keep CloudSync installed and reconnect to the server",p.display()))?;
             }
         }
