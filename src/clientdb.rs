@@ -57,6 +57,8 @@ pub fn init(db:&Connection)->Result<()>{
                 bytes=bytes+CAST(json_extract(new.entry,'$.size') AS INTEGER)-CAST(json_extract(old.entry,'$.size') AS INTEGER) WHERE id=1;
         END;
         CREATE TABLE IF NOT EXISTS client_pending(path TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS client_cache_requests(path TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS client_cloud_remark(path TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS client_move_origins(path TEXT PRIMARY KEY,file_key TEXT NOT NULL) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS client_file_key ON client_entries(scope,json_extract(entry,'$.file_key'));
         CREATE INDEX IF NOT EXISTS client_object_id ON client_entries(scope,json_extract(entry,'$.object_id'));
@@ -137,6 +139,31 @@ pub fn entry(db:&Connection,scope:i64,p:&str)->Result<Entry>{
 }
 pub fn has_pending(db:&Index)->Result<bool>{
     Ok(db.db.query_row("SELECT EXISTS(SELECT 1 FROM client_pending)",[],|r|r.get(0))?)
+}
+pub fn queue_cache(db:&Index,path:&str)->Result<()>{
+    db.db.execute("INSERT OR IGNORE INTO client_cache_requests VALUES(?1)",[path])?;Ok(())
+}
+pub fn cache_pending(db:&Index)->Result<bool>{
+    Ok(db.db.query_row("SELECT EXISTS(SELECT 1 FROM client_cache_requests)",[],|r|r.get(0))?)
+}
+pub fn cache_page(db:&Index,after:&str)->Result<Vec<String>>{
+    let mut q=db.db.prepare_cached("SELECT path FROM client_cache_requests WHERE path>?1 ORDER BY path LIMIT 512")?;
+    let rows=q.query_map([after],|r|r.get(0))?;Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+pub fn finish_cache(db:&Index,path:&str)->Result<()>{
+    db.db.execute("DELETE FROM client_cache_requests WHERE path=?1",[path])?;Ok(())
+}
+pub fn queue_remark(db:&Index,path:&str)->Result<()>{
+    let t=db.db.unchecked_transaction()?;
+    t.execute("INSERT OR IGNORE INTO client_cloud_remark VALUES(?1)",[path])?;
+    t.execute("INSERT OR IGNORE INTO client_pending VALUES(?1)",[path])?;
+    t.commit()?;Ok(())
+}
+pub fn finish_remark(db:&Index,path:&str)->Result<()>{
+    db.db.execute("DELETE FROM client_cloud_remark WHERE path=?1",[path])?;Ok(())
+}
+pub fn protected_count(db:&Index)->Result<u64>{
+    Ok(db.db.query_row("SELECT count(*) FROM sync_protected_roots",[],|r|r.get(0))?)
 }
 pub fn count(db:&Index,scope:i64)->Result<u64>{Ok(db.db.query_row("SELECT COUNT(*) FROM client_entries WHERE scope=?1",[scope],|r|r.get(0))?)}
 pub fn summary(db:&Index)->Result<(u64,u64)>{
@@ -382,7 +409,7 @@ pub fn prepare(db:&Index)->Result<()>{
     db.db.execute_batch("
         DROP TABLE IF EXISTS temp.sync_plan;DROP TABLE IF EXISTS temp.sync_dirs;DROP TABLE IF EXISTS temp.conflict_dirs;
         CREATE TEMP TABLE sync_plan AS SELECT *,0 AS side,0 AS phase,0 AS depth FROM client_comparison
-          WHERE NOT(lb AND rb AND br=rr) AND NOT cloudsync_excluded(path);
+          WHERE (NOT(lb AND rb AND br=rr) OR path IN(SELECT path FROM client_cloud_remark)) AND NOT cloudsync_excluded(path);
         CREATE UNIQUE INDEX sync_plan_path ON sync_plan(path);
         -- A directory containing an excluded item cannot be removed or replaced
         -- by synchronization. Leave its entire unresolved subtree pending.
@@ -454,7 +481,7 @@ pub fn work(db:&Index)->Result<Vec<(String,Option<Side>)>>{
 pub fn done(db:&Index,p:&str)->Result<()>{db.db.prepare_cached("DELETE FROM sync_plan WHERE path=?1")?.execute([p])?;Ok(())}
 pub fn settle(db:&Index)->Result<()>{
     let t=db.db.unchecked_transaction()?;
-    t.execute("DELETE FROM client_pending WHERE path IN(SELECT path FROM client_comparison WHERE lb AND rb AND br=rr) OR cloudsync_excluded(path)",[])?;
+    t.execute("DELETE FROM client_pending WHERE (path IN(SELECT path FROM client_comparison WHERE lb AND rb AND br=rr) AND path NOT IN(SELECT path FROM client_cloud_remark)) OR cloudsync_excluded(path)",[])?;
     t.execute("DELETE FROM client_move_origins WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=0 AND e.path=client_move_origins.path) OR EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=client_move_origins.path)",[])?;
     t.commit()?;Ok(())
 }

@@ -88,6 +88,8 @@ Create `exclusions.txt` in a client's separate index directory. Use one workspac
     build
     local-notes.txt
 
+In the Windows desktop settings, open **Sync and backup → Selective synchronization → Edit synchronization exclusions** to edit this list.
+
 Paths use the same case-insensitive comparison as the synchronization index. Rules are reloaded before each synchronization pass. Existing local and server files are retained; excluded paths are not scanned, uploaded, downloaded or treated as deletions. A directory deletion or type replacement that would affect an excluded descendant is deferred. Remove a rule to reconcile the path against its retained common history, including conflict preservation. The rules are local to this client and do not change other devices or server-side permissions.
 
 ## Workspace safety

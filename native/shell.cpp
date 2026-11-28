@@ -57,7 +57,7 @@ std::wstring root_id(const wchar_t* root){
 }
 bool exact(const StorageProviderSyncRootInfo& info,const wchar_t* root){
     if(!info||info.ProviderId()!=provider)return false;
-    auto a=folder_id(info.Path().Path().c_str()),b=folder_id(root);
+    auto a=folder_id(info.Path().as<IStorageItem>().Path().c_str()),b=folder_id(root);
     return a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow;
 }
 StorageProviderSyncRootInfo find_root(const std::wstring& id){

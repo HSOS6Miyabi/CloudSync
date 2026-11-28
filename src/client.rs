@@ -319,7 +319,7 @@ impl Client{
         let r=s.remote.get(p).cloned().unwrap_or_default();
         use crate::reconcile::Side;
         let (result,action)=if l.same(&r){
-            if let Some(c)=&self.cloud{if r.kind=="file"&&(!b.same(&r)||b.revision!=r.revision){c.mark(&self.w.root,p,&r)?;}}
+            if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             (r,"")
         }
         else if side==Side::Remote{
@@ -336,7 +336,7 @@ impl Client{
         let b=s.base.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();
         let mut action="";
         let result=if l.same(&r){
-            if let Some(c)=&self.cloud{if r.kind=="file"&&(!b.same(&r)||b.revision!=r.revision){c.mark(&self.w.root,p,&r)?;}}
+            if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             r
         }else if l.same(&b){action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l)?;r}
         else if r.same(&b){
@@ -422,7 +422,7 @@ impl Client{
         let scope_changed=d::configure_rules(&self.db,&self.exclusions)?;
         let mode=if scope_changed{Scan::Full(true)}else{mode};
         let resume=resume&&!scope_changed;
-        if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&!d::has_pending(&self.db)?&&crate::journal::idle(&self.w,&self.db)?{
+        if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&!d::has_pending(&self.db)?&&!d::cache_pending(&self.db)?&&crate::journal::idle(&self.w,&self.db)?{
             if let Some((epoch,seq,count,bytes))=&self.idle{
                 self.w.verify()?;
                 let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
@@ -438,7 +438,7 @@ impl Client{
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=crate::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
         let scrub=matches!(mode,Scan::Full(true));
-        if let Some(c)=&self.cloud{if let Err(e)=c.service_policy(&self.w,&mode,&self.exclusions){if let Some(o)=observer{o.invalidate();}return Err(e);}}
+        if let Some(c)=&self.cloud{if let Err(e)=c.service_policy(&self.w,&mode,&self.exclusions,&self.db){if let Some(o)=observer{o.invalidate();}return Err(e);}}
         if let Err(e)=d::observe_filtered(&self.w,&self.db,mode,&self.exclusions){
             if let Some(o)=observer{o.invalidate();}return Err(e);
         }
@@ -473,6 +473,7 @@ impl Client{
                 if let Err(e)=outcome{
                     if let Some(o)=observer{o.invalidate();}errors.push(format!("{p}: {e}"));
                 }
+                else{d::finish_remark(&self.db,&p)?;}
                 d::done(&self.db,&p)?;
                 if errors.len()>=32{break;}
             }
@@ -480,8 +481,10 @@ impl Client{
         }
         d::settle(&self.db)?;
         ensure!(errors.is_empty(),"{}",errors.join("\n"));
+        ensure!(d::protected_count(&self.db)?==0,"Synchronization deferred: a directory change affects excluded files or folders");
+        if let Some(c)=&self.cloud{c.release_requests(&self.w,&self.db,&self.exclusions)?;}
         let (count,bytes)=d::summary(&self.db)?;
-        if !d::has_pending(&self.db)?{self.idle=Some((epoch,seq,count,bytes));}
+        if !d::has_pending(&self.db)?&&!d::cache_pending(&self.db)?{self.idle=Some((epoch,seq,count,bytes));}
         if let Some(c)=&self.cloud{c.status(0);}
         println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(())
     }

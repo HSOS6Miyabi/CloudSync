@@ -87,7 +87,7 @@ impl Provider{
         Ok(Self{ptr,_net:net})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
-    pub fn service_policy(&self,w:&crate::model::Workspace,scan:&crate::observer::Scan,rules:&crate::exclusions::Rules)->Result<()>{
+    pub fn service_policy(&self,w:&crate::model::Workspace,scan:&crate::observer::Scan,rules:&crate::exclusions::Rules,db:&crate::index::Index)->Result<()>{
         use crate::observer::Scan;
         use std::os::windows::fs::MetadataExt;
         use anyhow::Context;
@@ -103,6 +103,8 @@ impl Provider{
             let identity=if is_placeholder(path){
                 let d=details(path)?.context("placeholder changed")?;
                 if d.identity!=EXCLUDED_ID{parse(&d.identity)?;}
+                if !exclude&&(d.pin==3||d.identity==EXCLUDED_ID)&&!m.is_dir(){crate::clientdb::queue_remark(db,&name)?;}
+                if !exclude&&d.pin==2&&!m.is_dir()&&d.identity!=EXCLUDED_ID&&d.on_disk>0{crate::clientdb::queue_cache(db,&name)?;}
                 if !exclude&&d.pin!=3&&d.identity!=EXCLUDED_ID&&d.pin!=1&&d.pin!=2{return Ok(());}
                 d.identity
             }else{
@@ -125,6 +127,32 @@ impl Provider{
                 if p.is_dir(){walk(&p,0)?;}else{apply(&p)?;}
             },
             Scan::Unchanged=>{}
+        }
+        Ok(())
+    }
+    // Process persistent user requests only after the server index has been reconciled.
+    pub fn release_requests(&self,w:&crate::model::Workspace,db:&crate::index::Index,rules:&crate::exclusions::Rules)->Result<()>{
+        use crate::clientdb as d;
+        let mut after=String::new();
+        loop{
+            let paths=d::cache_page(db,&after)?;
+            if paths.is_empty(){break;}
+            for name in paths{
+                after=name.clone();
+                if rules.excludes(&name){d::finish_cache(db,&name)?;continue;}
+                let p=w.path(&name)?;
+                if !is_placeholder(&p){d::finish_cache(db,&name)?;continue;}
+                let Some(local)=details(&p)? else{d::finish_cache(db,&name)?;continue;};
+                if local.pin!=2||local.identity==EXCLUDED_ID||local.on_disk==0{d::finish_cache(db,&name)?;continue;}
+                let id=parse(&local.identity)?;
+                let remote=d::entry(&db.db,1,&name)?;
+                if local.state!=1||!remote.same(&id.entry)||remote.object_id!=id.entry.object_id{
+                    // The last local copy may be newer than the server's restored history.
+                    continue;
+                }
+                hr(unsafe{cs_cache_policy(wide(&p).as_ptr(),local.identity.as_ptr(),local.identity.len() as u32,2)})?;
+                d::finish_cache(db,&name)?;
+            }
         }
         Ok(())
     }

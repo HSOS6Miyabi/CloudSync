@@ -20,7 +20,8 @@ impl Provider{
     pub fn install(&self,_:&Path,_:&str,_:&Entry,_:&Entry)->Result<bool>{Ok(false)}
     pub fn mark(&self,_:&Path,_:&str,_:&Entry)->Result<()>{Ok(())}
     pub fn status(&self,_:i32){}
-    pub fn service_policy(&self,_:&crate::model::Workspace,_:&crate::observer::Scan,_:&crate::exclusions::Rules)->Result<()>{Ok(())}
+    pub fn service_policy(&self,_:&crate::model::Workspace,_:&crate::observer::Scan,_:&crate::exclusions::Rules,_:&crate::index::Index)->Result<()>{Ok(())}
+    pub fn release_requests(&self,_:&crate::model::Workspace,_:&crate::index::Index,_:&crate::exclusions::Rules)->Result<()>{Ok(())}
 }
 
 #[cfg(not(windows))]

@@ -337,7 +337,7 @@ fn excluded_descendant_blocks_parent_deletion(){
     fs::write(c.w.state.join("exclusions.txt"),"folder/keep.txt\n").unwrap();
     c.sync_once(true).unwrap();
     fs::remove_dir_all(c.w.root.join("folder")).unwrap();
-    c.sync_once(true).unwrap();
+    assert!(c.sync_once(true).is_err());
     assert_eq!(get(&s.w.root,"folder/keep.txt"),b"remote copy");
     assert_eq!(get(&s.w.root,"folder/other.txt"),b"other");
     let _=stop.send(());
@@ -349,11 +349,11 @@ fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
     let(t,s,url,stop)=fixture();let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
     fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
-    put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);s.refresh(true).unwrap();
+    put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);put(&s.w.root,"unchanged.bin",b"same");s.refresh(true).unwrap();
     let mut c=Client::open(&root,&state,url,TOKEN.into(),true).unwrap();
     c.sync_once(true).unwrap();
     put(&root,"private.bin",b"local only");
-    fs::write(state.join("exclusions.txt"),"private.bin\nonline.bin\n").unwrap();
+    fs::write(state.join("exclusions.txt"),"private.bin\nonline.bin\nunchanged.bin\n").unwrap();
     c.sync_once(true).unwrap();
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("private.bin")).unwrap(),Some(true));
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("online.bin")).unwrap(),Some(true));
@@ -367,6 +367,8 @@ fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     assert_eq!(get(&s.w.root,"private.bin"),b"local only");
     assert_eq!(get(&s.w.root,"online.bin"),b"local edit while excluded");
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("private.bin")).unwrap(),Some(false));
+    assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("unchanged.bin")).unwrap(),Some(false));
+    assert_eq!(get(&root,"unchanged.bin"),b"same");
     drop(c);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
 }
 #[cfg(windows)]

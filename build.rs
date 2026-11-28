@@ -2,7 +2,7 @@ fn main(){
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref()==Ok("windows"){
         let mut build=cc::Build::new();
         build.cpp(true).file("native/cloud.cpp").file("native/shell.cpp").file("native/signature.cpp")
-            .flag_if_supported("/std:c++17").flag_if_supported("/we4129").flag_if_supported("/EHsc");
+            .flag_if_supported("/std:c++20").flag_if_supported("/we4129").flag_if_supported("/EHsc");
         let compiler=build.get_compiler();
         for (key,value) in compiler.env(){
             if key.to_string_lossy().eq_ignore_ascii_case("INCLUDE"){

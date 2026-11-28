@@ -78,6 +78,8 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
     const int64_t end=std::min(size,(start+length+4095)&~int64_t(4095));
     try{
         while(off<end){
+            LARGE_INTEGER total{},completed{};total.QuadPart=end-start;completed.QuadPart=std::max<int64_t>(0,off-start);
+            CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
             const auto n=static_cast<uint32_t>(std::min<int64_t>(end-off,4*1024*1024));
             std::vector<uint8_t> data(n);
             if(ctx->read(ctx->user,static_cast<const uint8_t*>(ci->FileIdentity),ci->FileIdentityLength,off,data.data(),n)!=0){
@@ -86,6 +88,8 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
             if(FAILED(transfer(ci,off,n,data.data(),0)))return;
             off+=n;
         }
+        LARGE_INTEGER total{};total.QuadPart=end-start;
+        CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,total);
     }catch(...){if(off<end)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
 }
 CF_FS_METADATA metadata(int64_t size){
@@ -218,7 +222,8 @@ int32_t cs_keep_local(const wchar_t* path){
     return CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
 }
 // Operate on the identity observed by the agent. Never remove locally modified data.
-int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len,int exclude){
+int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len,int action){
+    const bool exclude=action==1;
     constexpr char marker[]="CloudSync.Excluded";
     const auto matches=[&](CF_PLACEHOLDER_STANDARD_INFO* i){
         return len==i->FileIdentityLength&&(!len||memcmp(expected,i->FileIdentity,len)==0);
@@ -251,7 +256,7 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
                 if(FAILED(hr))return hr;
                 if(!exclude)return S_OK;
             }
-            if(!exclude&&!marked&&(i->PinState!=CF_PIN_STATE_UNPINNED||
+            if(!exclude&&!marked&&(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||
                 i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||i->ModifiedDataSize.QuadPart!=0||
                 i->OnDiskDataSize.QuadPart==0))return S_OK;
         }
@@ -278,7 +283,7 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
         if(exclude)return CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
         return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
     }
-    if(i->PinState!=CF_PIN_STATE_UNPINNED||i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
+    if(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
         i->ModifiedDataSize.QuadPart!=0||i->OnDiskDataSize.QuadPart==0)return S_OK;
     LARGE_INTEGER offset{},length{};length.QuadPart=-1;
     hr=CfDehydratePlaceholder(h,offset,length,CF_DEHYDRATE_FLAG_NONE,nullptr);
@@ -377,7 +382,7 @@ int32_t cs_unregister(const wchar_t* root){
         own=cs_root_owned(root);if(FAILED(own))return own;
         return own==S_OK?CfUnregisterSyncRoot(root):S_OK;
     }
-    if(FAILED(shell))return shell;
+    if(FAILED(shell)&&shell!=E_ACCESSDENIED&&shell!=REGDB_E_CLASSNOTREG&&shell!=E_NOTIMPL&&shell!=HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE))return shell;
     return CfUnregisterSyncRoot(root);
 }
 int32_t cs_create(const wchar_t* dir,const wchar_t* name,int64_t size,const uint8_t* id,uint32_t len){
