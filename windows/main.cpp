@@ -162,18 +162,48 @@ void fit_settings(Window const& w,int widthDip,int heightDip){
     }
     aw.MoveAndResize({int(info.rcWork.left)+(availableWidth-width)/2,int(info.rcWork.top)+(availableHeight-height)/2,width,height});
 }
+void apply_title_theme(Window const& window,ElementTheme theme){
+    using Microsoft::UI::Windowing::AppWindowTitleBar;
+    using Microsoft::UI::Windowing::TitleBarTheme;
+    if(AppWindowTitleBar::IsCustomizationSupported()){
+        window.AppWindow().TitleBar().PreferredTheme(theme==ElementTheme::Dark?TitleBarTheme::Dark:TitleBarTheme::Light);
+    }
+    BOOL dark=theme==ElementTheme::Dark;
+    DwmSetWindowAttribute(hwnd(window),DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof(dark));
+}
+bool is_our_window(HWND window){
+    DWORD process=0;if(window)GetWindowThreadProcessId(window,&process);
+    return process==GetCurrentProcessId();
+}
 void capture_visual(Window const& w,fs::path const& directory,std::wstring const& name,bool popup=false){
     auto h=hwnd(w);
     if(!IsWindowVisible(h)||IsIconic(h))throw std::runtime_error("Screenshot window is not visible");
+    // The runner may display first-run system windows. Capture only when
+    // the intended application is actually visible above other processes.
+    if(!popup){
+        SetWindowPos(h,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+        BringWindowToTop(h);SetForegroundWindow(h);DwmFlush();
+    }
     RECT rect{};if(FAILED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&rect,sizeof(rect)))&&!GetWindowRect(h,&rect))
         throw std::runtime_error("Cannot locate screenshot window");
     MONITORINFO monitor{sizeof(monitor)};
     if(!GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&monitor))throw std::runtime_error("Cannot locate screenshot monitor");
-    if(popup)rect=monitor.rcWork;
     RECT visible{};if(!IntersectRect(&visible,&rect,&monitor.rcMonitor))throw std::runtime_error("Screenshot is outside the display");
     int width=visible.right-visible.left,height=visible.bottom-visible.top;
     if(width<200||height<150||width>8192||height>8192)throw std::runtime_error("Invalid screenshot size");
-    if(!popup&&(width!=rect.right-rect.left||height!=rect.bottom-rect.top))throw std::runtime_error("Screenshot window is clipped by the display");
+    if(width!=rect.right-rect.left||height!=rect.bottom-rect.top)throw std::runtime_error("Screenshot window is clipped by the display");
+    auto owns_pixels=[&]{
+        for(int y=1;y<=3;++y)for(int x=1;x<=3;++x){
+            POINT point{visible.left+width*x/4,visible.top+height*y/4};
+            if(!is_our_window(WindowFromPoint(point)))return false;
+        }
+        return true;
+    };
+    for(int attempt=0;!popup&&attempt<10&&!owns_pixels();++attempt){
+        SetWindowPos(h,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+        SetForegroundWindow(h);DwmFlush();Sleep(75);
+    }
+    if(!owns_pixels())throw std::runtime_error("Screenshot blocked by another application: "+to_string(hstring(name)));
     DwmFlush();
     BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=width;
     info.bmiHeader.biHeight=-height;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
@@ -189,6 +219,7 @@ void capture_visual(Window const& w,fs::path const& directory,std::wstring const
     if(old&&old!=HGDI_ERROR)SelectObject(memory,old);if(bitmap)DeleteObject(bitmap);
     if(memory)DeleteDC(memory);ReleaseDC(nullptr,screen);
     if(!ok||pixels.empty())throw std::runtime_error("Windows desktop screenshot failed");
+    if(!owns_pixels())throw std::runtime_error("Screenshot was obscured during capture");
     std::set<uint32_t> colors;
     for(size_t i=0;i<pixels.size();i+=4*13)colors.insert((uint32_t(pixels[i])<<16)|(uint32_t(pixels[i+1])<<8)|pixels[i+2]);
     if(colors.size()<16)throw std::runtime_error("Windows desktop screenshot is blank");
@@ -270,6 +301,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr};
     Button gearButton{nullptr};MenuFlyout settingsMenu{nullptr};MenuFlyoutSubItem pauseSubmenu{nullptr};
+    MenuFlyoutItem resumeItem{nullptr},firstPauseItem{nullptr};
     Button connect{nullptr},disconnect{nullptr},apply{nullptr},detachButton{nullptr},checkUpdateButton{nullptr},installUpdateButton{nullptr};
     TextBlock status{nullptr},detail{nullptr},accountLabel{nullptr},summary{nullptr},settingsStatus{nullptr},empty{nullptr},updateStatus{nullptr};
     FontIcon statusIcon{nullptr};
@@ -314,7 +346,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void update_status(hstring const& title,hstring const& description,bool busy,int icon=0){
         status.Text(title);detail.Text(description);settingsStatus.Text(title);progress.IsActive(busy);
         progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);statusIcon.Visibility(busy?Visibility::Collapsed:Visibility::Visible);
-        statusIcon.Glyph(icon==2?L"\uEA39":icon==3?L"\uE769":L"\uE73E");
+        statusIcon.Glyph(icon==2?L"\uEA39":icon==3?(title==L"Syncing is paused"||title==L"Pausing synchronization"?L"\uE769":L"\uE753"):L"\uE73E");
         statusIcon.Foreground(icon==2?brush(205,94,30):icon==3?brush(128,128,128):brush(23,153,75));
         wasBusy=busy;tray_update(icon,title);
     }
@@ -443,7 +475,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         update_status(L"Keeping files on this device",L"Downloading online-only files before disconnecting. Your local edits are preserved.",true,1);
     }
     ContentDialog make_detach_dialog(){
-        ContentDialog dialog;dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());
+        ContentDialog dialog;auto content=settings.Content().as<FrameworkElement>();
+        dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());
         dialog.Title(text(L"Keep files locally and disconnect?",20,true));
         dialog.Content(text(L"CloudSync will restore every online-only file to a normal local file. This may require network access and free disk space. Your existing local changes and server files will be preserved."));
         dialog.PrimaryButtonText(L"Keep files");dialog.CloseButtonText(L"Cancel");dialog.DefaultButton(ContentDialogButton::Close);
@@ -698,14 +731,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto logo=glyph(L"\uE753",24);logo.Foreground(brush(30,120,214));header.Children().Append(logo);
         auto title=StackPanel();title.Spacing(2);title.Children().Append(text(L"CloudSync",16,true));accountLabel=subdued(L"Personal workspace",12);ellipsis(accountLabel);title.Children().Append(accountLabel);Grid::SetColumn(title,1);header.Children().Append(title);
         auto gear=icon_button(L"Help & settings",L"\uE713");gearButton=gear;Grid::SetColumn(gear,2);header.Children().Append(gear);layout.Children().Append(header);
-        auto menu=MenuFlyout();settingsMenu=menu;auto item=[this,&menu](hstring title,hstring symbol,std::function<void()> action){MenuFlyoutItem i;i.Text(title);i.Icon(glyph(symbol));i.Click([this,action](auto&&,auto&&){safe(action);});menu.Items().Append(i);};
+        auto menu=MenuFlyout();settingsMenu=menu;
+        menu.Placement(Microsoft::UI::Xaml::Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedRight);
+        auto item=[this,&menu](hstring title,hstring symbol,std::function<void()> action){MenuFlyoutItem i;i.Text(title);i.Icon(glyph(symbol));i.Click([this,action](auto&&,auto&&){safe(action);});menu.Items().Append(i);return i;};
         item(L"Settings",L"\uE713",[this]{show_settings();});item(L"Sync now",L"\uE895",[this]{sync_now();});
         auto submenu=MenuFlyoutSubItem();pauseSubmenu=submenu;submenu.Text(L"Pause syncing");submenu.Icon(glyph(L"\uE769"));
-        for(auto const& [label,seconds]:std::vector<std::pair<hstring,uint64_t>>{{L"2 hours",7200},{L"8 hours",28800},{L"24 hours",86400},{L"Until resumed",0}}){MenuFlyoutItem i;i.Text(label);i.Click([this,seconds](auto&&,auto&&){safe([this,seconds]{pause_for(seconds);});});submenu.Items().Append(i);}
+        for(auto const& [label,seconds]:std::vector<std::pair<hstring,uint64_t>>{{L"2 hours",7200},{L"8 hours",28800},{L"24 hours",86400},{L"Until resumed",0}}){MenuFlyoutItem i;i.Text(label);i.Click([this,seconds](auto&&,auto&&){safe([this,seconds]{pause_for(seconds);});});submenu.Items().Append(i);if(!firstPauseItem)firstPauseItem=i;}
         menu.Items().Append(submenu);
-        item(L"Resume syncing",L"\uE768",[this]{resume();});menu.Items().Append(MenuFlyoutSeparator());item(L"Quit CloudSync",L"\uE8BB",[this]{quit();});
+        resumeItem=item(L"Resume syncing",L"\uE768",[this]{resume();});menu.Items().Append(MenuFlyoutSeparator());item(L"Quit CloudSync",L"\uE8BB",[this]{quit();});
         menu.Opened([this](auto&&,auto&&){menuOpen=true;});menu.Closed([this](auto&&,auto&&){menuOpen=false;});
-        gear.Click([gear,menu,submenu,this](auto&&,auto&&){submenu.IsEnabled(child&&!paused);menu.ShowAt(gear);});
+        gear.Click([gear,menu,submenu,this](auto&&,auto&&){submenu.IsEnabled(child&&!paused);resumeItem.IsEnabled(child&&paused);menu.ShowAt(gear);});
         auto stateBox=Grid();stateBox.Padding({16,12,16,15});stateBox.ColumnSpacing(10);col_def(stateBox,GridUnitType::Auto);col_def(stateBox,GridUnitType::Star);
         auto symbol=Grid();symbol.Width(28);symbol.Height(28);statusIcon=glyph(L"\uE73E",24);symbol.Children().Append(statusIcon);
         progress=ProgressRing();progress.Width(25);progress.Height(25);progress.IsActive(false);progress.Visibility(Visibility::Collapsed);symbol.Children().Append(progress);stateBox.Children().Append(symbol);
@@ -714,7 +749,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto heading=Grid();heading.Padding({16,8,16,8});heading.Background(brush(128,128,128,16));heading.Children().Append(text(L"Recent activity",12,true));activityGrid.Children().Append(heading);
         recent=StackPanel();auto scroll=ScrollViewer();scroll.Content(recent);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);Grid::SetRow(scroll,1);activityGrid.Children().Append(scroll);Grid::SetRow(activityGrid,2);layout.Children().Append(activityGrid);render_recent();
         auto footer=StackPanel();footer.Spacing(8);footer.Padding({0,0,0,10});footer.Children().Append(separator());summary=subdued(L"No workspace connected",12);summary.TextAlignment(TextAlignment::Center);footer.Children().Append(summary);
-        auto buttons=Grid();buttons.Padding({8,0,8,0});for(int i=0;i<3;++i)col_def(buttons,GridUnitType::Star);
+        auto buttons=Grid();buttons.Padding({8,0,8,0});buttons.ColumnSpacing(6);for(int i=0;i<3;++i)col_def(buttons,GridUnitType::Star);
         auto action=[&](int col,hstring label,hstring symbol,std::function<void()> f){
             auto b=Button();b.HorizontalAlignment(HorizontalAlignment::Stretch);b.Background(brush(0,0,0,0));b.Padding({4,8,4,8});
             auto p=StackPanel();p.Spacing(6);p.HorizontalAlignment(HorizontalAlignment::Center);auto icon=glyph(symbol,20);icon.HorizontalAlignment(HorizontalAlignment::Center);p.Children().Append(icon);auto t=text(label,12);t.TextAlignment(TextAlignment::Center);p.Children().Append(t);b.Content(p);Automation::AutomationProperties::SetName(b,label);
@@ -733,6 +768,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     ToggleSwitch toggle(hstring const& label,bool on){ToggleSwitch t;t.Header(text(label));Automation::AutomationProperties::SetName(t,label);t.IsOn(on);return t;}
     UIElement folder_field(TextBox const& box){
+        box.TextWrapping(TextWrapping::Wrap);
+        box.AcceptsReturn(false);
+        ToolTipService::SetToolTip(box,box_value(box.Text()));
+        box.TextChanged([box](auto&&,auto&&){ToolTipService::SetToolTip(box,box_value(box.Text()));});
         auto row=Grid();row.ColumnSpacing(8);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);row.Children().Append(box);auto select=button(L"Browse…");select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);row.Children().Append(select);select.Click([this,box](auto&&,auto&&){safe([this,box]{browse(box);});});return row;
     }
     void build_settings(){
@@ -798,9 +837,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         checkUpdateButton=button(L"Check for updates");installUpdateButton=button(L"Install update");installUpdateButton.IsEnabled(false);
         checkUpdateButton.Click([this](auto&&,auto&&){check_updates();});installUpdateButton.Click([this](auto&&,auto&&){check_updates(true,false);});
         checkUpdateButton.HorizontalAlignment(HorizontalAlignment::Stretch);installUpdateButton.HorizontalAlignment(HorizontalAlignment::Stretch);
+        checkUpdateButton.VerticalAlignment(VerticalAlignment::Stretch);installUpdateButton.VerticalAlignment(VerticalAlignment::Stretch);
         Grid::SetColumn(installUpdateButton,1);updateActions.Children().Append(checkUpdateButton);updateActions.Children().Append(installUpdateButton);
         auto releases=button(L"Release notes");releases.Click([](auto&&,auto&&){ShellExecuteW(nullptr,L"open",L"https://github.com/HSOS6Miyabi/CloudSync/releases",nullptr,nullptr,SW_SHOWNORMAL);});
-        releases.HorizontalAlignment(HorizontalAlignment::Stretch);Grid::SetColumn(releases,2);updateActions.Children().Append(releases);updates.Children().Append(updateActions);
+        releases.HorizontalAlignment(HorizontalAlignment::Stretch);releases.VerticalAlignment(VerticalAlignment::Stretch);Grid::SetColumn(releases,2);updateActions.Children().Append(releases);updates.Children().Append(updateActions);
         aboutPage.Children().Append(setting_card(L"Updates",L"Automatic installation is available for signed releases from the current trusted publisher.",updates));
         activity=TextBox();activity.IsReadOnly(true);activity.AcceptsReturn(true);activity.TextWrapping(TextWrapping::Wrap);activity.Height(220);activity.PlaceholderText(L"Synchronization messages appear here.");activity.Text(hstring(log));
         aboutPage.Children().Append(setting_card(L"Activity log",L"Details about synchronization, connection and recovery.",activity));pages.push_back(aboutPage);
@@ -809,7 +849,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         apply=button(L"Apply");apply.Background(brush(23,110,199));apply.Foreground(brush(255,255,255));Grid::SetColumn(apply,1);bottom.Children().Append(apply);auto close=button(L"Close");Grid::SetColumn(close,2);bottom.Children().Append(close);Grid::SetRow(bottom,1);Grid::SetColumnSpan(bottom,2);layout.Children().Append(bottom);
         connect.Click([this](auto&&,auto&&){safe([this]{launch();});});disconnect.Click([this](auto&&,auto&&){safe([this]{stop_agent(false);});});
         apply.Click([this](auto&&,auto&&){safe([this]{persist();if(child)stop_agent(true);else settingsStatus.Text(L"Settings saved");});});close.Click([this](auto&&,auto&&){settings.AppWindow().Hide();settingsVisible=false;});
-        trace("settings: set content");settings.Content(layout);navigation.SelectedIndex(0);trace("settings: content set");
+        trace("settings: set content");settings.Content(layout);navigation.SelectedIndex(0);
+        auto icon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(101));
+        if(icon){SendMessageW(hwnd(settings),WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(icon));SendMessageW(hwnd(settings),WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(icon));}
+        apply_title_theme(settings,layout.ActualTheme());
+        layout.ActualThemeChanged([this](FrameworkElement const& element,auto&&){apply_title_theme(settings,element.ActualTheme());});
+        trace("settings: content set");
         settings.AppWindow().Closing([this](auto&&,auto const& args){if(!quitting){args.Cancel(true);settings.AppWindow().Hide();settingsVisible=false;}});
     }
     Windows::Foundation::IAsyncAction visual_test(fs::path directory){
@@ -823,6 +868,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         detachButton.IsEnabled(true);activity.Text(L"Synchronization agent started.\r\nConnected to server.\r\nAll changes are up to date.");
         for(auto const& theme:std::vector<std::pair<ElementTheme,std::wstring>>{{ElementTheme::Light,L"light"},{ElementTheme::Dark,L"dark"}}){
             settingsRoot.RequestedTheme(theme.first);panelRoot.RequestedTheme(theme.first);
+            update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
+            apply_title_theme(settings,theme.first);
             for(auto const& viewport:std::vector<std::pair<int,std::wstring>>{{940,L"regular"},{700,L"compact"}}){
                 show_settings(0);fit_settings(settings,viewport.first,viewport.first==940?740:540);
                 co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
@@ -846,6 +893,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                     if(scroll.ScrollableHeight()>2){
                         auto bottom=scroll.ScrollableHeight();
+                        auto step=std::max(100.0,scroll.ViewportHeight()*.8);
+                        unsigned middle=0;
+                        for(double at=step;at<bottom-2;at+=step){
+                            scroll.ChangeView(nullptr,box_value(at).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                            co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                            capture_visual(settings,directory,prefix+L"-middle-"+std::to_wstring(++middle));
+                        }
                         scroll.ChangeView(nullptr,box_value(bottom).as<Windows::Foundation::IReference<double>>(),nullptr,true);
                         co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                         if(scroll.VerticalOffset()+2<scroll.ScrollableHeight())throw std::runtime_error("Settings page could not scroll to the final control");
@@ -872,9 +926,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 handle_line(state.first);co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                 capture_visual(panel,directory,theme.second+L"-activity-"+state.second);
             }
-            pauseSubmenu.IsEnabled(true);settingsMenu.ShowAt(gearButton);
+            pauseSubmenu.IsEnabled(true);resumeItem.IsEnabled(false);settingsMenu.ShowAt(gearButton);
             co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
-            capture_visual(panel,directory,theme.second+L"-activity-menu",true);settingsMenu.Hide();
+            capture_visual(panel,directory,theme.second+L"-activity-menu",true);
+            // Exercise the real submenu using keyboard navigation.
+            if(!pauseSubmenu.Focus(FocusState::Programmatic))throw std::runtime_error("Pause submenu could not receive focus");
+            INPUT keys[2]{};keys[0].type=INPUT_KEYBOARD;keys[0].ki.wVk=VK_RIGHT;
+            keys[1]=keys[0];keys[1].ki.dwFlags=KEYEVENTF_KEYUP;
+            if(SendInput(2,keys,sizeof(INPUT))!=2)throw std::runtime_error("Could not open pause submenu");
+            co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
+            if(firstPauseItem.ActualWidth()<=0||firstPauseItem.ActualHeight()<=0)throw std::runtime_error("Pause options were not rendered");
+            capture_visual(panel,directory,theme.second+L"-activity-pause-options",true);
+            settingsMenu.Hide();
             hide_panel();
         }
         events.clear();recentDirty=false;render_recent();

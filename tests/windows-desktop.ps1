@@ -36,7 +36,7 @@ try {
                     if (-not (Test-Path (Join-Path $directory "$theme-$size-$page-top.bmp"))) { throw "Missing $theme $size $page screenshot" }
                 }
             }
-            foreach ($screen in 'activity-disconnected','activity-syncing','activity-synced','activity-paused','activity-error','activity-menu','transport-dropdown','detach-dialog') {
+            foreach ($screen in 'activity-disconnected','activity-syncing','activity-synced','activity-paused','activity-error','activity-menu','activity-pause-options','transport-dropdown','detach-dialog') {
                 if (-not (Test-Path (Join-Path $directory "$theme-$screen.bmp"))) { throw "Missing $theme $screen screenshot" }
             }
         }
@@ -45,28 +45,15 @@ try {
     if ($CaptureScreenshots) {
         Remove-Item Env:CLOUDSYNC_UI_SCREENSHOTS -ErrorAction SilentlyContinue
         Add-Type -AssemblyName System.Drawing
-        $codec = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-        $params = [Drawing.Imaging.EncoderParameters]::new(1)
-        $params.Param[0] = [Drawing.Imaging.EncoderParameter]::new([Drawing.Imaging.Encoder]::Quality,[long]82)
-        try {
-            foreach ($file in Get-ChildItem -LiteralPath $directory -Filter '*.bmp' | Sort-Object Name) {
-                $bitmap = [Drawing.Bitmap]::new($file.FullName)
-                try {
-                    $png = Join-Path $directory ($file.BaseName + '.png')
-                    $bitmap.Save($png,[Drawing.Imaging.ImageFormat]::Png)
-                    $stream = [IO.MemoryStream]::new()
-                    try {
-                        $bitmap.Save($stream,$codec,$params)
-                        $encoded = [Convert]::ToBase64String($stream.ToArray())
-                        for ($offset = 0; $offset -lt $encoded.Length; $offset += 4096) {
-                            $chunk = $encoded.Substring($offset,[Math]::Min(4096,$encoded.Length-$offset))
-                            Write-Host "UI_CAPTURE $($file.BaseName) $offset $chunk"
-                        }
-                    } finally { $stream.Dispose() }
-                } finally { $bitmap.Dispose() }
-                Remove-Item -LiteralPath $file.FullName
-            }
-        } finally { $params.Dispose() }
+        foreach ($file in Get-ChildItem -LiteralPath $directory -Filter '*.bmp' | Sort-Object Name) {
+            $bitmap = [Drawing.Bitmap]::new($file.FullName)
+            try {
+                $png = Join-Path $directory ($file.BaseName + '.png')
+                $bitmap.Save($png,[Drawing.Imaging.ImageFormat]::Png)
+                Write-Host "UI_CAPTURE $($file.BaseName) $($bitmap.Width)x$($bitmap.Height)"
+            } finally { $bitmap.Dispose() }
+            Remove-Item -LiteralPath $file.FullName
+        }
     }
     if (Test-Path $env:CLOUDSYNC_UI_TEST_TRACE) { Get-Content $env:CLOUDSYNC_UI_TEST_TRACE | Write-Host }
     if ($p.HasExited -and $p.ExitCode -ne 0) {
