@@ -21,6 +21,7 @@ pub struct Server{
     dav_locks:Box<MemLs>,
     manifests:Arc<Mutex<HashMap<String,Manifest>>>,
     upload_manifests:Arc<Mutex<HashMap<String,Arc<Upload>>>>,
+    sketch:Arc<Mutex<Option<crate::sketch::SketchCache>>>,
 }
 type Api<T>=std::result::Result<T,ApiError>;
 pub struct ApiError(StatusCode,String);
@@ -55,7 +56,7 @@ impl Server{
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default()})
+        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default()})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force))}
     fn refresh_scan(&self,mode:crate::observer::Scan)->Result<()>{
@@ -76,6 +77,7 @@ impl Server{
         Router::new()
         .route("/",get(portal)).route("/v1/snapshot",get(snapshot)).route("/v1/changes",get(changes))
         .route("/v1/ranges",get(ranges)).route("/v1/bucket",get(bucket))
+        .route("/v1/sketch",get(sketch)).route("/v1/sketch/lookup",post(sketch_lookup))
         .route("/v1/manifest",get(file_manifest)).route("/v1/chunk",get(chunk))
         .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
         .route("/v1/commit",post(commit))
@@ -246,6 +248,22 @@ async fn snapshot(State(s):State<Server>)->Api<Json<Snapshot>>{blocking(move||s.
 async fn changes(State(s):State<Server>,Query(q):Query<ChangesQuery>)->Api<Json<Page>>{blocking(move||s.db.lock().unwrap().page(&q.epoch,q.after)).await.map(Json)}
 async fn ranges(State(s):State<Server>)->Api<Json<Ranges>>{blocking(move||s.db.lock().unwrap().ranges()).await.map(Json)}
 async fn bucket(State(s):State<Server>,Query(q):Query<BucketQuery>)->Api<Json<Entries>>{blocking(move||s.db.lock().unwrap().bucket(&q.epoch,q.seq,q.bucket)).await.map(Json)}
+async fn sketch(State(s):State<Server>,Query(q):Query<crate::sketch::SketchQuery>)->Api<Response>{
+    let b=blocking(move||{
+        ensure!(q.count>0&&q.start.checked_add(q.count).is_some_and(|n|n<=crate::sketch::MAX_CELLS),"invalid sketch range");
+        let mut cache=s.sketch.lock().unwrap();
+        {
+            let db=s.db.lock().unwrap();
+            ensure!(q.epoch==db.epoch()?&&q.seq==db.seq()?,"snapshot changed");
+            if !cache.as_ref().is_some_and(|c|c.matches(&q)){*cache=Some(crate::sketch::SketchCache::new(&db)?);}
+        }
+        cache.as_mut().unwrap().get(&q)
+    }).await?;
+    Ok(([("content-type","application/octet-stream"),("cache-control","no-store")],b).into_response())
+}
+async fn sketch_lookup(State(s):State<Server>,Json(q):Json<crate::sketch::Lookup>)->Api<Json<Entries>>{
+    blocking(move||crate::sketch::lookup(&s.db.lock().unwrap(),q)).await.map(Json)
+}
 async fn file_manifest(State(s):State<Server>,Query(q):Query<FileQuery>)->Api<Json<Manifest>>{blocking(move||s.manifest(&q.path,&q.hash)).await.map(Json)}
 async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>,headers:HeaderMap)->Api<Response>{
     let compress=headers.get("x-cloudsync-accept-encoding").is_some_and(|v|v=="zstd");

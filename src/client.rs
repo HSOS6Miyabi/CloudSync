@@ -36,6 +36,12 @@ impl Client{
                     let r:Ranges=self.get("/v1/ranges",&[])?;ensure!(r.epoch==epoch&&r.seq>=seq,"history changed");
                     let own=summaries(&remote);
                     let diff:BTreeSet<u8>=own.keys().chain(r.groups.keys()).copied().filter(|k|own.get(k)!=r.groups.get(k)).collect();
+                    if remote.len()>=1024&&!diff.is_empty(){
+                        match self.sketch_recover(&remote,&r){
+                            Ok(next)=>{remote=next;seq=r.seq;break;}
+                            Err(e)=>eprintln!("Sketch recovery will use partition summaries: {e:#}"),
+                        }
+                    }
                     if diff.len()>128{let v:Snapshot=self.get("/v1/snapshot",&[])?;ensure!(v.epoch==epoch&&v.seq>=seq,"history changed");seq=v.seq;remote=v.entries;}
                     else{
                         remote.retain(|p,_|!diff.contains(&prefix(p)));
@@ -54,6 +60,26 @@ impl Client{
         }
         ensure!(remote.iter().all(|(p,e)|valid_path(p)&&e.valid()&&e.exists()),"invalid remote index");
         self.db.save_remote(&s.remote,&remote,&epoch,seq)?;s.epoch=epoch;s.seq=seq;s.remote=remote;Ok(())
+    }
+    fn sketch_recover(&self,old:&Entries,summary:&Ranges)->Result<Entries>{
+        use std::io::Read;
+        use crate::sketch::{Recovery,Lookup,CELL_BYTES,MAX_CELLS};
+        let mut dec=Recovery::new(old)?;
+        let mut start=0usize;let mut count=64usize;
+        while start<MAX_CELLS{
+            count=count.min(MAX_CELLS-start);
+            let r=self.req(reqwest::Method::GET,"/v1/sketch").query(&[("epoch",summary.epoch.clone()),("seq",summary.seq.to_string()),("start",start.to_string()),("count",count.to_string())]).send()?.error_for_status()?;
+            let mut bytes=Vec::with_capacity(count*CELL_BYTES);
+            r.take((count*CELL_BYTES+1) as u64).read_to_end(&mut bytes)?;
+            start+=count;
+            if dec.add(&bytes,count)?{
+                let (next,ids)=dec.finish(old)?;
+                let received=if ids.is_empty(){Entries::new()}else{self.post("/v1/sketch/lookup",&Lookup{epoch:summary.epoch.clone(),seq:summary.seq,tokens:ids.clone()})?};
+                return crate::sketch::complete(next,&ids,received,summary);
+            }
+            count*=2;
+        }
+        anyhow::bail!("snapshot difference exceeded sketch budget")
     }
     pub fn manifest(&self,p:&str,e:&Entry)->Result<Manifest>{
         let m:Manifest=self.get("/v1/manifest",&[("path",p.into()),("hash",e.hash.clone())])?;

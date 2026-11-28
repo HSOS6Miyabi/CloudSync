@@ -51,6 +51,7 @@ fn update(t:&Transaction,p:&str,mut e:Entry)->Result<Entry>{
     if e.exists(){t.execute("INSERT INTO entries(path, entry, bucket) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry",params![p,json(&e)?,prefix(p) as i64])?;}
     else{t.execute("DELETE FROM entries WHERE path=?1",[p])?;}
     crate::catalog::set_path(t,p,&e)?;
+    crate::sketch::set(t,p,&e)?;
     t.execute("INSERT INTO changes VALUES (?1,?2,?3)",params![n as i64,p,json(&e.wire())?])?;
     set(t,"seq",&n.to_string())?;
     if n>RETENTION{let floor=n-RETENTION;t.execute("DELETE FROM changes WHERE seq<=?1",[floor as i64])?;set(t,"floor",&floor.to_string())?;}
@@ -79,6 +80,7 @@ impl Index{
         let mut result=Self{db};
         if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
         crate::catalog::init(&result.db)?;
+        crate::sketch::init(&result.db)?;
         Ok(result)
     }
     pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
