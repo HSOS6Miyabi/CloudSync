@@ -14,6 +14,7 @@ import (
  "path"
  "path/filepath"
  "runtime"
+ "sort"
  "sync"
  "syscall"
  "time"
@@ -35,6 +36,8 @@ var (
  cfUpdate=cld.NewProc("CfUpdatePlaceholder")
  cfConvert=cld.NewProc("CfConvertToPlaceholder")
  cfUnregister=cld.NewProc("CfUnregisterSyncRoot")
+ cfPin=cld.NewProc("CfSetPinState")
+ cfHydrate=cld.NewProc("CfHydratePlaceholder")
  kernel=windows.NewLazySystemDLL("kernel32.dll")
  getTag=kernel.NewProc("GetFileInformationByHandleEx")
  setInfo=kernel.NewProc("SetFileInformationByHandle")
@@ -121,7 +124,7 @@ func placeholderEntry(root *os.Root,p string,st fs.FileInfo)(Entry,bool,error){
 }
 func startCloud(c *Client)(func(),error){
  if unsafe.Sizeof(uintptr(0))!=8{return nil,fmt.Errorf("Cloud Files requires a 64-bit client")}
- for _,p:=range []*windows.LazyProc{cfRegister,cfConnect,cfDisconnect,cfCreate,cfExecute,cfInfo,cfState,cfUpdate,cfConvert}{if err:=p.Find();err!=nil{return nil,err}}
+ for _,p:=range []*windows.LazyProc{cfRegister,cfConnect,cfDisconnect,cfCreate,cfExecute,cfInfo,cfState,cfUpdate,cfConvert,cfPin,cfHydrate}{if err:=p.Find();err!=nil{return nil,err}}
  root,err:=windows.UTF16PtrFromString(c.root.Name());if err!=nil{return nil,err}
  name,_:=windows.UTF16PtrFromString("CloudSync");version,_:=windows.UTF16PtrFromString("0.1")
  reg:=cfRegistration{Name:name,Version:version,Provider:windows.GUID{Data1:0x1ad49c5d,Data2:0x3a78,Data3:0x441d,Data4:[8]byte{0x94,0x72,0xd1,0xb0,0x83,0x2e,0x72,0x01}}};reg.Size=uint32(unsafe.Sizeof(reg))
@@ -174,7 +177,7 @@ func createCloud(c *Client,p string,e Entry)error{
  runtime.KeepAlive(id);runtime.KeepAlive(name);runtime.KeepAlive(parent)
  if err=hr(v);err!=nil{return err};if err=hr(uintptr(uint32(ph.Result)));err!=nil{return err};if processed!=1{return errChanged};return nil
 }
-func changeCloud(c *Client,p string,old,next Entry)(bool,error){
+func changeCloud(c *Client,p string,old,next Entry)(handled bool,retErr error){
  if old.Kind!="file"{return false,nil}
  h,err:=cloudHandle(c.root,p,windows.GENERIC_READ|windows.GENERIC_WRITE|0x10000,0);if err!=nil{return true,err};defer windows.CloseHandle(h)
  cloud,err:=isCloud(h);if err!=nil||!cloud{return cloud,err}
@@ -184,7 +187,19 @@ func changeCloud(c *Client,p string,old,next Entry)(bool,error){
   var remove uint32=1;v,_,err:=setInfo.Call(uintptr(h),4,uintptr(unsafe.Pointer(&remove)),4);if v==0{return true,err};return true,nil
  }
  if next.Kind!="file"{return true,errChanged}
- if pin==1{return true,fmt.Errorf("pinned placeholder requires hydration before remote update")}
+ // Preserve the user's pin preference when a new revision invalidates
+ // cached content. The handle is exclusive until the metadata update ends.
+ if pin==1{
+  v,_,_:=cfPin.Call(uintptr(h),0,0,0);if err=hr(v);err!=nil{return true,err}
+  defer func(){
+   v,_,_:=cfPin.Call(uintptr(h),1,0,0)
+   if e:=hr(v);e!=nil&&retErr==nil{retErr=e}
+   if retErr==nil{
+    v,_,_:=cfHydrate.Call(uintptr(h),0,^uintptr(0),0,0)
+    retErr=hr(v)
+   }
+  }()
+ }
  b,err:=identity(p,next);if err!=nil{return true,err};meta:=metadata(next)
  v,_,_:=cfUpdate.Call(uintptr(h),uintptr(unsafe.Pointer(&meta)),uintptr(unsafe.Pointer(&b[0])),uintptr(len(b)),0,0,7,0,0)
  runtime.KeepAlive(b);return true,hr(v)
@@ -226,12 +241,18 @@ func hydrate(ctx context.Context,c *Client,i *cfCallbackInfo,p *cfFetch)error{
  m,err:=c.remoteManifest(ctx,id.Path,e);if err!=nil{return err}
  for start<end{
   stop:=min(start+4<<20,end);buf:=make([]byte,stop-start)
-  for _,b:=range m.Chunks{
-   finish:=b.Offset+int64(b.Length);if finish<=start||b.Offset>=stop{continue}
-   body,err:=c.rangeRead(ctx,id.Path,e,b.Offset,finish-1);if err!=nil{return err}
-   data:=make([]byte,b.Length);_,err=io.ReadFull(body,data);body.Close();if err!=nil{return err};if digest(data)!=b.Hash{return errChanged}
-   a,z:=max(start,b.Offset),min(stop,finish);copy(buf[a-start:z-start],data[a-b.Offset:z-b.Offset])
+  first:=sort.Search(len(m.Chunks),func(j int)bool{return m.Chunks[j].Offset+int64(m.Chunks[j].Length)>start})
+  last:=sort.Search(len(m.Chunks),func(j int)bool{return m.Chunks[j].Offset>=stop})
+  if first>=last{return errChanged}
+  endChunk:=m.Chunks[last-1]
+  body,err:=c.rangeRead(ctx,id.Path,e,m.Chunks[first].Offset,endChunk.Offset+int64(endChunk.Length)-1);if err!=nil{return err}
+  chunkData:=make([]byte,maxChunk)
+  for _,b:=range m.Chunks[first:last]{
+   data:=chunkData[:b.Length];_,err=io.ReadFull(body,data);if err!=nil{body.Close();return err}
+   if digest(data)!=b.Hash{body.Close();return errChanged}
+   finish:=b.Offset+int64(b.Length);a,z:=max(start,b.Offset),min(stop,finish);copy(buf[a-start:z-start],data[a-b.Offset:z-b.Offset])
   }
+  body.Close()
   if err=transfer(i,start,stop-start,buf,0);err!=nil{return err};start=stop
  }
  return nil

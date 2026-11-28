@@ -25,4 +25,19 @@ func TestCloudHydration(t *testing.T){
  defer func(){c.close();p,_:=windows.UTF16PtrFromString(root);cfUnregister.Call(uintptr(unsafe.Pointer(p)))}()
  if err=c.syncOnce(context.Background(),true);err!=nil{t.Fatal(err)}
  data,err:=os.ReadFile(filepath.Join(root,"cloud.txt"));if err!=nil||string(data)!="hydration test"{t.Fatalf("hydrate %q: %v",data,err)}
+ write(t,s.root.Name(),"cloud.txt",[]byte("remote revision"))
+ if err=s.refresh(true);err!=nil{t.Fatal(err)}
+ pass(t,c);read(t,root,"cloud.txt",[]byte("remote revision"))
+ write(t,root,"cloud.txt",[]byte("local revision"))
+ pass(t,c);read(t,s.root.Name(),"cloud.txt",[]byte("local revision"))
+ h,err:=cloudHandle(c.root,"cloud.txt",windows.GENERIC_READ|windows.GENERIC_WRITE,windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE);if err!=nil{t.Fatal(err)}
+ v,_,_:=cfPin.Call(uintptr(h),1,0,0);windows.CloseHandle(h);if err=hr(v);err!=nil{t.Fatal(err)}
+ write(t,s.root.Name(),"cloud.txt",[]byte("pinned remote revision"))
+ if err=s.refresh(true);err!=nil{t.Fatal(err)}
+ pass(t,c);read(t,root,"cloud.txt",[]byte("pinned remote revision"))
+ h,err=cloudHandle(c.root,"cloud.txt",windows.GENERIC_READ,windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE);if err!=nil{t.Fatal(err)}
+ _,_,pin,err:=readCloud(h);windows.CloseHandle(h);if err!=nil||pin!=1{t.Fatalf("pin state %d: %v",pin,err)}
+ if err=os.Remove(filepath.Join(s.root.Name(),"cloud.txt"));err!=nil{t.Fatal(err)}
+ if err=s.refresh(true);err!=nil{t.Fatal(err)}
+ pass(t,c);if _,err=os.Stat(filepath.Join(root,"cloud.txt"));!os.IsNotExist(err){t.Fatalf("remote deletion: %v",err)}
 }
