@@ -1,49 +1,51 @@
 param([Parameter(Mandatory=$true)][string]$InstallDirectory,[switch]$Remove)
 $ErrorActionPreference = 'Stop'
-if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+$os = Get-CimInstance Win32_OperatingSystem
+$modern = $os.ProductType -eq 1 -and [int]$os.BuildNumber -ge 22000
+if ($modern) {
     $package = Get-AppxPackage -Name 'CloudSync.Shell'
     if ($package) { $package | Remove-AppxPackage }
 }
-$classes = 'HKCU:\Software\Classes'
+$classes = 'Software\Classes'
 $verbs = @(
     @{ Name='Exclude'; Id='c41ee697-c171-4b53-bc66-d48830897a41'; Types=@('*','Directory') },
     @{ Name='Include'; Id='c41ee697-c171-4b53-bc66-d48830897a42'; Types=@('*','Directory') },
     @{ Name='History'; Id='c41ee697-c171-4b53-bc66-d48830897a43'; Types=@('*') }
 )
-foreach ($verb in $verbs) {
-    $clsid = Join-Path $classes ('CLSID\{' + $verb.Id + '}')
-    if (Test-Path -LiteralPath $clsid) { Remove-Item -LiteralPath $clsid -Recurse -Force }
-    foreach ($type in $verb.Types) {
-        $path = "$classes\$type\shell\CloudSync.$($verb.Name)"
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
-    }
-}
-if ($Remove) { return }
-$packagePath = Join-Path $InstallDirectory 'CloudSync.Shell.msix'
-$os = Get-CimInstance Win32_OperatingSystem
-if ($os.ProductType -eq 1 -and [int]$os.BuildNumber -ge 22000 -and (Test-Path $packagePath)) {
-    Add-AppxPackage -Path $packagePath -ExternalLocation $InstallDirectory
-    if (-not (Get-AppxPackage -Name 'CloudSync.Shell')) { throw 'Explorer package was not registered' }
-} else {
+$registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+    [Microsoft.Win32.RegistryHive]::CurrentUser,
+    [Microsoft.Win32.RegistryView]::Registry64)
+try {
     foreach ($verb in $verbs) {
-        $clsid = Join-Path $classes ('CLSID\{' + $verb.Id + '}\InprocServer32')
-        New-Item -Path $clsid -Force | Out-Null
-        Set-Item -LiteralPath $clsid -Value (Join-Path $InstallDirectory 'CloudSyncShell.dll')
-        New-ItemProperty -LiteralPath $clsid -Name ThreadingModel -Value 'Apartment' -Force | Out-Null
+        $registry.DeleteSubKeyTree("$classes\CLSID\{$($verb.Id)}",$false)
         foreach ($type in $verb.Types) {
-            # The literal wildcard is the file-class registry key.
-            $parent = Get-Item -LiteralPath "$classes\$type\shell" -ErrorAction SilentlyContinue
-            if (-not $parent) {
-                $root = Get-Item -LiteralPath "$classes\$type" -ErrorAction SilentlyContinue
-                if (-not $root) { $root = (Get-Item -LiteralPath $classes).CreateSubKey($type) }
-                $parent = $root.CreateSubKey('shell')
-            }
-            $key = $parent.CreateSubKey("CloudSync.$($verb.Name)")
-            $key.SetValue('ExplorerCommandHandler',('{' + $verb.Id + '}'))
-            $key.Close()
+            $registry.DeleteSubKeyTree("$classes\$type\shell\CloudSync.$($verb.Name)",$false)
         }
     }
-}
+    if (-not $Remove) {
+        $packagePath = Join-Path $InstallDirectory 'CloudSync.Shell.msix'
+        if ($modern -and (Test-Path -LiteralPath $packagePath)) {
+            Add-AppxPackage -Path $packagePath -ExternalLocation $InstallDirectory
+            if (-not (Get-AppxPackage -Name 'CloudSync.Shell')) { throw 'Explorer package was not registered' }
+        } else {
+            $dll = Join-Path $InstallDirectory 'CloudSyncShell.dll'
+            if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Explorer command DLL missing: $dll" }
+            foreach ($verb in $verbs) {
+                $id = '{' + $verb.Id + '}'
+                $key = $registry.CreateSubKey("$classes\CLSID\$id\InprocServer32",$true)
+                try {
+                    $key.SetValue('',$dll,[Microsoft.Win32.RegistryValueKind]::String)
+                    $key.SetValue('ThreadingModel','Apartment',[Microsoft.Win32.RegistryValueKind]::String)
+                } finally { $key.Dispose() }
+                foreach ($type in $verb.Types) {
+                    $key = $registry.CreateSubKey("$classes\$type\shell\CloudSync.$($verb.Name)",$true)
+                    try { $key.SetValue('ExplorerCommandHandler',$id,[Microsoft.Win32.RegistryValueKind]::String) }
+                    finally { $key.Dispose() }
+                }
+            }
+        }
+    }
+} finally { $registry.Dispose() }
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;

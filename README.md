@@ -149,10 +149,85 @@ Release tags must match the application version and reference a commit in `main`
 
 ## Client-owned storage and Restic repositories
 
-Both modes read a storage JSON configuration. For a local destination:
+Choose **CloudSync server**, **Direct storage**, or **Restic repository** in the desktop Account settings. Each named workspace has its own local folder, separate index directory, settings, exclusion rules and synchronization process. Use the workspace profile controls to create and open another independent workspace. Workspace and index directories must not overlap those of another profile.
 
-    {"backend":"local","options":{"root":"/path/to/destination"}}
+### Storage configuration
 
-Initialize an empty destination with `cloudsync direct --root ./documents --state ./state --storage storage.json --initialize`. Remote modification-time verification and remote deletion are opt-in (`--check-remote-mtime`, `--delete-remote`). The remote SQLite indexes are stored under `.cloudsync-direct/index/`.
+Direct storage and Restic use a JSON file with a backend name, backend-specific options, and optional credential mappings. Credential mappings name environment variables containing secrets, so the JSON file need not contain passwords or access keys. Start the agent or desktop with those environment variables available.
 
-Restic mode uses the native Rust repository engine. Set `RESTIC_PASSWORD` in the agent environment and use `cloudsync restic --storage storage.json init`, `backup`, `history`, `export`, or `check`. On Windows, use `mount --root D:\Documents --state D:\Index --label documents` to project a snapshot as directories and online-only placeholders. Set `--remote-check-seconds 0` for a single writer without periodic remote checks. Use `maintain` to preview retention and pack usage, and `maintain --apply --exclusive` only after stopping all repository clients. CloudSync preserves the newest snapshot in each group, the configured time-based retention, the `cloudsync-keep` tag, and all snapshots listed in workspace reference manifests. Official Restic does not interpret those manifests; protect their referenced snapshots before external forget or prune operations.
+Local destination:
+
+```json
+{"backend":"local","options":{"root":"/path/to/destination"}}
+```
+
+S3 or compatible object storage:
+
+```json
+{
+  "backend":"s3",
+  "options":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"backups","root":"/documents"},
+  "credentials":{"access_key_id":"CLOUDSYNC_S3_ACCESS_KEY","secret_access_key":"CLOUDSYNC_S3_SECRET_KEY"}
+}
+```
+
+WebDAV:
+
+```json
+{
+  "backend":"webdav",
+  "options":{"endpoint":"https://dav.example.com","root":"/documents","username":"sync"},
+  "credentials":{"password":"CLOUDSYNC_DAV_PASSWORD"}
+}
+```
+
+SFTP, with an independently verified SSH host key in the OpenSSH known_hosts file:
+
+```json
+{
+  "backend":"sftp",
+  "options":{"endpoint":"sftp://ssh.example.com:22","root":"/documents","user":"sync","known_hosts":"/home/user/.ssh/known_hosts"},
+  "credentials":{"password":"CLOUDSYNC_SFTP_PASSWORD"}
+}
+```
+
+For SSH key authentication, specify `private_key` in options instead of a password, with a credential mapping for `passphrase` if required.
+
+Explicit FTPS:
+
+```json
+{
+  "backend":"ftps",
+  "options":{"endpoint":"ftps://ftp.example.com:21","root":"/documents","user":"sync"},
+  "credentials":{"password":"CLOUDSYNC_FTP_PASSWORD"}
+}
+```
+
+For unencrypted FTP, use backend `ftp` and an `ftp://` endpoint. Prefer a protected transport for remote storage. Create an empty destination dedicated to the selected workspace before initialization.
+
+### Direct storage
+
+Initialize and start mirroring:
+
+    cloudsync direct --root ./documents --state ./state --storage storage.json --initialize
+
+The agent uploads ordinary files under `files/` and maintains sharded SQLite indexes under `.cloudsync-direct/index/`. The destination belongs to one synchronization instance. Remote modification-time verification and propagation of local file deletions are opt-in (`--check-remote-mtime`, `--delete-remote`). Remote directories are retained, and a directory-to-file replacement requires resolving the existing remote directory. Exclusions retain the existing local and remote versions.
+
+### Restic repositories
+
+CloudSync uses a native Rust repository engine. Set `RESTIC_PASSWORD` in the agent environment, then initialize and back up:
+
+    cloudsync restic --storage storage.json init
+    cloudsync restic --storage storage.json backup --root ./documents --state ./state --label documents
+
+Use `snapshots`, `tree`, `history`, `export` and `check --read-data` to inspect, restore and verify repository contents. On Windows, `mount --root D:\Documents --state D:\Index --label documents` projects a snapshot as directories and online-only file placeholders. Choose a specific snapshot with `--snapshot` and a directory in it with `--snapshot-path`. The default snapshot path is `workspace`.
+
+The mounted workspace groups changes into snapshots using a 30-second quiet period, a 120-second maximum delay and a 30-second minimum interval between attempts. Tune these with `--quiet-seconds`, `--max-delay-seconds` and `--min-interval-seconds`. Unchanged snapshots are skipped, and existing encrypted data packs are reused. Set `--remote-check-seconds 0` for a single writer without periodic remote checks.
+
+To inspect retention and pack usage:
+
+    cloudsync restic --storage storage.json maintain
+
+The default policy keeps 24 hourly, 30 daily, 12 weekly and 12 monthly snapshots, and at least the newest snapshot in each group. CloudSync also preserves snapshots tagged `cloudsync-keep` and snapshots listed in durable workspace reference manifests. Stop every repository client before running `maintain --apply --exclusive`. Official Restic does not interpret CloudSync's manifests; protect the referenced snapshots before running external forget or prune operations.
+
+In Windows Explorer, Cloud Files supplies the online-only, locally available and pinned file states, together with the keep-local and free-space commands. CloudSync adds exclusion, inclusion and file-version history commands for registered workspaces. The signed Windows 11 installer registers the modern Explorer extension using a sparse package; Windows 10 and unsigned installations use classic context-menu registration. The file history window can restore a separate copy without replacing the current file. To remove a mounted workspace, choose **Keep files locally and disconnect** while connected, so every referenced file is available locally before unregistering the sync root.
