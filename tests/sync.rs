@@ -294,3 +294,51 @@ fn cloud_filter_rejects_marking_unverified_content(){
     assert!(!cloudsync::cloud::is_placeholder(&root.join("local")));
     drop(p);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
 }
+
+#[test]
+fn exclusions_preserve_both_sides_and_resume_after_restart(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"excluded",&url);
+    put(&s.w.root,"shared/private/file.txt",b"common");
+    put(&s.w.root,"shared/public.txt",b"old");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let state=c.w.state.clone();let root=c.w.root.clone();
+    fs::write(state.join("exclusions.txt"),"shared/private\nremote-only.txt\n").unwrap();
+    put(&root,"shared/private/file.txt",b"local change");
+    put(&root,"shared/private/local-only.txt",b"private");
+    put(&s.w.root,"shared/private/file.txt",b"remote change");
+    put(&s.w.root,"remote-only.txt",b"remote only");
+    put(&s.w.root,"shared/public.txt",b"new");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    assert_eq!(get(&root,"shared/private/file.txt"),b"local change");
+    assert_eq!(get(&s.w.root,"shared/private/file.txt"),b"remote change");
+    assert!(!s.w.root.join("shared/private/local-only.txt").exists());
+    assert!(!root.join("remote-only.txt").exists());
+    assert_eq!(get(&root,"shared/public.txt"),b"new");
+    drop(c);
+    let mut c=Client::open(&root,&state,url,TOKEN.into(),false).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&root,"shared/private/file.txt"),b"local change");
+    fs::remove_file(state.join("exclusions.txt")).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&root,"shared/private/file.txt"),b"remote change");
+    assert_eq!(get(&s.w.root,"shared/private/local-only.txt"),b"private");
+    assert_eq!(get(&root,"remote-only.txt"),b"remote only");
+    assert!(fs::read_dir(s.w.root.join("shared/private")).unwrap().any(|e|
+        fs::read(e.unwrap().path()).unwrap()==b"local change"));
+    let _=stop.send(());
+}
+
+#[test]
+fn excluded_descendant_blocks_parent_deletion(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"protected",&url);
+    put(&s.w.root,"folder/keep.txt",b"remote copy");
+    put(&s.w.root,"folder/other.txt",b"other");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    fs::write(c.w.state.join("exclusions.txt"),"folder/keep.txt\n").unwrap();
+    c.sync_once(true).unwrap();
+    fs::remove_dir_all(c.w.root.join("folder")).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&s.w.root,"folder/keep.txt"),b"remote copy");
+    assert_eq!(get(&s.w.root,"folder/other.txt"),b"other");
+    let _=stop.send(());
+}

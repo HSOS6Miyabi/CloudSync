@@ -128,9 +128,15 @@ impl Workspace {
         Ok((Entry{kind:"file".into(),hash,size:n,modified,file_key:key,..Entry::default()},content))
     }
     pub fn scan(&self,old:&Entries,force:bool)->Result<Entries>{self.scan_content(old,force,false,&mut |_|Ok(()))}
-    pub fn scan_each(&self,force:bool,mut lookup:impl FnMut(&str)->Result<Option<Entry>>,mut visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<()>{
+    pub fn scan_each(&self,force:bool,lookup:impl FnMut(&str)->Result<Option<Entry>>,visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<()>{
+        self.scan_each_filtered(force,lookup,visit,|_|true)
+    }
+    pub fn scan_each_filtered(&self,force:bool,mut lookup:impl FnMut(&str)->Result<Option<Entry>>,mut visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str)->bool)->Result<()>{
         self.verify()?;
-        for d in WalkDir::new(&self.root).min_depth(1).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)){
+        for d in WalkDir::new(&self.root).min_depth(1).into_iter().filter_entry(|d|{
+            if d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK){return false;}
+            d.path().strip_prefix(&self.root).ok().and_then(|p|p.to_str()).is_none_or(|p|include(&p.replace('\\',"/")))
+        }){
             let d=d?;
             let name=d.path().strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
             ensure!(valid_path(&name),"unsupported path: {name}");

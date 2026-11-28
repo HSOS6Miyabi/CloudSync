@@ -4,7 +4,7 @@ use reqwest::blocking::{Client as Http,Response};
 use serde::de::DeserializeOwned;
 use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRead,BufReader},path::{Path,PathBuf},sync::mpsc,time::Duration};
 
-pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize,idle:Option<(String,u64,u64,u64)>}
+pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize,idle:Option<(String,u64,u64,u64)>,exclusions:crate::exclusions::Rules}
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
         ensure!(token.len()>=16,"token must contain at least 16 characters");
@@ -18,7 +18,7 @@ impl Client{
         let provider=if cloud{Some(Provider::start(&w.root,endpoint.clone(),token.clone())?)}else{None};
         db.recover(&w)?;
         let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,idle:None})
+        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,idle:None,exclusions:crate::exclusions::Rules::default()})
     }
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
     fn req(&self,method:reqwest::Method,route:&str)->reqwest::blocking::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
@@ -191,6 +191,7 @@ impl Client{
         ensure!(m.valid()&&m.entry().same(e),"invalid manifest");Ok(m)
     }
     fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry)->Result<Entry>{
+        ensure!(!self.exclusions.excludes(p)&&!self.exclusions.excludes(source),"excluded path");
         let m=self.db.operation(&s.epoch,p,r.revision,e)?;
         if e.kind=="file"{
             let source=self.w.path(source)?;
@@ -243,6 +244,7 @@ impl Client{
         verify_manifest(&self.w.work.join(&stage),&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;Ok(stage)
     }
     fn pull(&mut self,p:&str,e:&Entry,l:&Entry)->Result<()>{
+        ensure!(!self.exclusions.excludes(p),"excluded path");
         ensure!(self.w.inspect(p,None,true)?.same(l),"local file changed");
         if l.same(e){return Ok(());}
         if let Some(c)=&self.cloud{
@@ -381,6 +383,7 @@ impl Client{
             for(from,to)in rows{
                 after=from.clone();
                 if d::move_handled(&self.db,&from)?{continue;}
+                if self.exclusions.intersects(&from)||self.exclusions.intersects(&to){continue;}
                 if !d::clean_move(&self.db,1,2,&from,&to)?{continue;}
                 let basis=d::tree_digest(&self.db,1,&from,true)?;
                 if d::tree_digest(&self.db,0,&from,true)?!=basis{continue;}
@@ -402,11 +405,12 @@ impl Client{
             for(from,to)in rows{
                 after=from.clone();
                 if d::move_handled(&self.db,&from)?{continue;}
+                if self.exclusions.intersects(&from)||self.exclusions.intersects(&to){continue;}
                 if !d::clean_move(&self.db,2,1,&from,&to)?{continue;}
                 if let Some((p,_))=to.rsplit_once('/'){if d::entry(&self.db.db,2,p)?.kind!="dir"{continue;}}
                 if !d::verify_tree(&self.w,&self.db,&from)?{continue;}
                 crate::moves::rename_no_replace(&self.w.path(&from)?,&self.w.path(&to)?)?;
-                d::observe(&self.w,&self.db,Scan::Paths(std::collections::BTreeMap::from([(from.clone(),true),(to,true)])))?;
+                d::observe_filtered(&self.w,&self.db,Scan::Paths(std::collections::BTreeMap::from([(from.clone(),true),(to,true)])),&self.exclusions)?;
                 d::mark_move_handled(&self.db,&from)?;
             }
         }
@@ -414,6 +418,10 @@ impl Client{
     }
     fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool)->Result<()>{
         use crate::clientdb as d;
+        self.exclusions=crate::exclusions::Rules::read(&self.w.state)?;
+        let scope_changed=d::configure_rules(&self.db,&self.exclusions)?;
+        let mode=if scope_changed{Scan::Full(true)}else{mode};
+        let resume=resume&&!scope_changed;
         if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&!d::has_pending(&self.db)?&&crate::journal::idle(&self.w,&self.db)?{
             if let Some((epoch,seq,count,bytes))=&self.idle{
                 self.w.verify()?;
@@ -429,14 +437,15 @@ impl Client{
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=crate::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
         let scrub=matches!(mode,Scan::Full(true));
-        if let Err(e)=d::observe(&self.w,&self.db,mode){
+        if let Err(e)=d::observe_filtered(&self.w,&self.db,mode,&self.exclusions){
             if let Some(o)=observer{o.invalidate();}return Err(e);
         }
         crate::journal::save(&self.db,cursor.as_ref())?;
+        if scope_changed{d::finish_rules_scan(&self.db)?;}
         if scrub{crate::catalog::prune(&self.db.db)?;crate::storage::cleanup_client(&self.w,&self.db,&crate::storage::Policy::default())?;}
         let (epoch,seq)=self.fetch_index()?;
         if d::recovery_scan_pending(&self.db)?{
-            d::observe(&self.w,&self.db,Scan::Full(true))?;
+            d::observe_filtered(&self.w,&self.db,Scan::Full(true),&self.exclusions)?;
             d::finish_recovery_scan(&self.db)?;
         }
         let (epoch,seq)=match self.reconcile_moves_indexed(epoch,seq){

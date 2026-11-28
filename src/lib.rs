@@ -15,5 +15,6 @@ pub mod moves;
 pub mod storage;
 pub mod update;
 pub mod clientdb;
+pub mod exclusions;
 
 pub mod range_tree;

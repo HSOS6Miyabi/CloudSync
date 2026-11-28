@@ -80,6 +80,16 @@ Example nginx configuration (inside the http block):
 
 For systemd, RuntimeDirectory=cloudsync and RuntimeDirectoryMode=0750 can manage the socket directory. Set the service's Group to an appropriate shared group and grant the nginx workers membership. An empty Connection header for ordinary requests allows upstream keep-alive; WebSocket requests receive the upgrade header.
 
+## Selective synchronization
+
+Create `exclusions.txt` in a client's separate index directory. Use one workspace-relative file or directory path per line (UTF-8, with forward slashes or Windows backslashes). A directory rule also excludes all descendants. For example:
+
+    Documents/Private
+    build
+    local-notes.txt
+
+Paths use the same case-insensitive comparison as the synchronization index. Rules are reloaded before each synchronization pass. Existing local and server files are retained; excluded paths are not scanned, uploaded, downloaded or treated as deletions. A directory deletion or type replacement that would affect an excluded descendant is deferred. Remove a rule to reconcile the path against its retained common history, including conflict preservation. The rules are local to this client and do not change other devices or server-side permissions.
+
 ## Workspace safety
 
 The index is bound to the workspace's filesystem identity as well as its configured path. On Windows and Unix, a different directory or an unmounted volume exposing an underlying directory at the same path is rejected on restart. Reconnect the original volume before restarting synchronization. When intentionally migrating to a different filesystem, create a separate index after securing and reviewing existing data on both peers.
