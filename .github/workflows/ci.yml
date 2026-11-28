@@ -15,7 +15,7 @@ on:
       CLOUDSYNC_SIGNING_PASSWORD:
         required: false
 concurrency:
-  group: native-${{ github.ref }}
+  group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || 'test' }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -213,6 +213,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python tests/test_package_release.py -v
+      - run: python tests/test_release_plan.py -v
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
