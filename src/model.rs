@@ -161,11 +161,11 @@ impl Workspace {
 }
 fn mtime(m:&fs::Metadata)->u64 {m.modified().ok().and_then(|x|x.duration_since(UNIX_EPOCH).ok()).map(|x|x.as_nanos().min(u64::MAX as u128) as u64).unwrap_or_default()}
 #[cfg(unix)]
-fn file_key(_: &Path,m:&fs::Metadata)->String{use std::os::unix::fs::MetadataExt;format!("{}:{}",m.dev(),m.ino())}
+pub(crate) fn file_key(_: &Path,m:&fs::Metadata)->String{use std::os::unix::fs::MetadataExt;format!("{}:{}",m.dev(),m.ino())}
 #[cfg(windows)]
-fn file_key(p:&Path,_:&fs::Metadata)->String{crate::cloud::file_id(p).unwrap_or_default()}
+pub(crate) fn file_key(p:&Path,_:&fs::Metadata)->String{crate::cloud::file_id(p).unwrap_or_default()}
 #[cfg(not(any(unix,windows)))]
-fn file_key(_: &Path,_:&fs::Metadata)->String{String::new()}
+pub(crate) fn file_key(_: &Path,_:&fs::Metadata)->String{String::new()}
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Chunk {pub offset:u64,pub len:u32,pub hash:String}

@@ -116,3 +116,52 @@ fn pending_replacement_is_recovered_after_index_reopen(){
     assert_eq!(fs::read(s.w.work.join(&p.apply.backup)).unwrap(),b"old");
     let db=s.db.lock().unwrap();assert!(db.pending().unwrap().is_none());assert!(db.receipt(&mutation).unwrap().unwrap().same(&p.apply.new));
 }
+
+#[cfg(any(unix,windows))]
+#[test]
+fn server_rejects_replaced_root_after_restart(){
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("files");let original=t.path().join("original");let state=t.path().join("index");
+    fs::create_dir(&root).unwrap();fs::write(root.join("keep"),b"original data").unwrap();
+    let server=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let seq=server.db.lock().unwrap().seq().unwrap();drop(server);
+
+    fs::rename(&root,&original).unwrap();fs::create_dir(&root).unwrap();
+    fs::write(root.join("unrelated"),b"replacement filesystem").unwrap();
+    let error=match Server::open(&root,&state,TOKEN.into()){
+        Ok(_)=>panic!("replacement workspace must not be indexed"),
+        Err(error)=>error,
+    };
+    assert!(error.to_string().contains("workspace root identity changed"));
+    assert_eq!(fs::read(original.join("keep")).unwrap(),b"original data");
+    assert_eq!(fs::read(root.join("unrelated")).unwrap(),b"replacement filesystem");
+
+    fs::rename(&root,t.path().join("replacement")).unwrap();
+    fs::rename(&original,&root).unwrap();
+    let server=Server::open(&root,&state,TOKEN.into()).unwrap();
+    assert_eq!(server.db.lock().unwrap().seq().unwrap(),seq);
+    assert_eq!(fs::read(root.join("keep")).unwrap(),b"original data");
+}
+
+#[cfg(any(unix,windows))]
+#[test]
+fn client_rejects_replaced_root_before_sync(){
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("client");let original=t.path().join("original");let state=t.path().join("index");
+    fs::create_dir(&root).unwrap();fs::write(root.join("offline"),b"unsynchronized").unwrap();
+    let url="http://127.0.0.1:12345".to_string();
+    let client=Client::open(&root,&state,url.clone(),TOKEN.into(),false).unwrap();
+    drop(client);
+    fs::rename(&root,&original).unwrap();fs::create_dir(&root).unwrap();
+    let error=match Client::open(&root,&state,url.clone(),TOKEN.into(),false){
+        Ok(_)=>panic!("replacement client workspace must not be synchronized"),
+        Err(error)=>error,
+    };
+    assert!(error.to_string().contains("workspace root identity changed"));
+    assert_eq!(fs::read(original.join("offline")).unwrap(),b"unsynchronized");
+
+    fs::rename(&root,t.path().join("replacement")).unwrap();
+    fs::rename(&original,&root).unwrap();
+    let client=Client::open(&root,&state,url,TOKEN.into(),false).unwrap();
+    assert_eq!(fs::read(client.w.root.join("offline")).unwrap(),b"unsynchronized");
+}

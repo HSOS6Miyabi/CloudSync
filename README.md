@@ -80,6 +80,10 @@ Example nginx configuration (inside the http block):
 
 For systemd, RuntimeDirectory=cloudsync and RuntimeDirectoryMode=0750 can manage the socket directory. Set the service's Group to an appropriate shared group and grant the nginx workers membership. An empty Connection header for ordinary requests allows upstream keep-alive; WebSocket requests receive the upgrade header.
 
+## Workspace safety
+
+The index is bound to the workspace's filesystem identity as well as its configured path. On Windows and Unix, a different directory or an unmounted volume exposing an underlying directory at the same path is rejected on restart. Reconnect the original volume before restarting synchronization. When intentionally migrating to a different filesystem, create a separate index after securing and reviewing existing data on both peers.
+
 ## Synchronization performance
 
 The native client uses eight simultaneous chunk transfers by default. Set `--parallelism 1` through `--parallelism 32`, or change the concurrency in the desktop advanced settings. Filesystem notifications restrict ordinary scans to affected paths and subtrees. On NTFS, the agent and server save a USN journal checkpoint in SQLite and replay affected file IDs and paths after restart. The journal is opened read-only when the current user's permissions allow it; CloudSync never creates or resets the volume journal or requests elevation. Journal rollover, unavailable access, unsupported records and replay limits trigger directory verification. Other filesystems use notification-driven scans and startup verification. Periodic full content verification remains enabled on every platform. Server WebDAV locks prevent native protocol mutations until the corresponding DAV lock is released.
@@ -102,6 +106,8 @@ Configure the server with --workspace-bytes, --staging-bytes, --history-days, --
 ## Windows releases and updates
 
 The desktop and offline installer build for x64 and ARM64 Windows. About includes update checking, manual installation of signed updates and opt-in automatic installation. Update downloads are restricted to the project's GitHub Releases, checked against the SHA-256 checksum and validated using Windows Authenticode. Automatic installation additionally requires the exact signer certificate of the installed desktop. Unsigned installations and certificate changes require a manual upgrade.
+
+Portable release archives include both Windows architectures with the required app-local runtime libraries. Linux and macOS archives preserve the executable permission of the agent. CI checks the generated archives and runs the extracted Linux agent before release publication.
 
 The signed release workflow runs on version tags vX.Y.Z matching Cargo.toml. Set the repository signing secrets CLOUDSYNC_SIGNING_PFX_BASE64 and CLOUDSYNC_SIGNING_PASSWORD to a valid code-signing certificate and its password before creating a release tag. Signing is required for release publication; ordinary CI builds remain available as test artifacts.
 

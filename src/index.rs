@@ -87,8 +87,20 @@ impl Index{
         crate::clientdb::register(&db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-32768; PRAGMA temp.cache_size=-8192; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
-        if let Some(old)=meta(&db,"root")?{ensure!(old==name,"state belongs to another root");}
-        else{set(&db,"root",&name)?;}
+        let metadata=std::fs::metadata(root).context("read workspace root identity")?;
+        ensure!(metadata.is_dir(),"workspace root is not a directory");
+        let identity=file_key(root,&metadata);
+        #[cfg(any(unix,windows))]
+        ensure!(!identity.is_empty(),"cannot determine workspace root identity");
+        let binding=db.unchecked_transaction()?;
+        if let Some(old)=meta(&binding,"root")?{ensure!(old==name,"state belongs to another root");}
+        else{set(&binding,"root",&name)?;}
+        if !identity.is_empty(){
+            if let Some(old)=meta(&binding,"root_identity")?{
+                ensure!(old==identity,"workspace root identity changed; reconnect the original filesystem before synchronization");
+            }else{set(&binding,"root_identity",&identity)?;}
+        }
+        binding.commit()?;
         if meta(&db,"epoch")?.is_none(){set(&db,"epoch",&new_id())?;}
         let mut result=Self{db};
         if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
