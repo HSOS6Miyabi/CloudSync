@@ -34,6 +34,7 @@ type Server struct {
  hub *Hub
  locks webdav.LockSystem
  observer *Observer
+ uploadLocks [64]sync.Mutex
 }
 func newServer(root,state,token string)(*Server,error){
  if len(token)<16{return nil,fmt.Errorf("token must contain at least 16 characters")}
@@ -82,6 +83,7 @@ func(s *Server)handler()http.Handler{
  m.HandleFunc("GET /v1/file",s.getFile)
  m.HandleFunc("GET /v1/manifest",s.getManifest)
  m.HandleFunc("PUT /v1/file",s.putFile)
+ m.HandleFunc("GET /v1/upload",s.uploadStatus)
  m.HandleFunc("POST /v1/dir",s.mutate)
  m.HandleFunc("DELETE /v1/file",s.mutate)
  m.HandleFunc("GET /v1/events",s.events)
@@ -154,12 +156,14 @@ func reconstruct(w io.Writer,r io.Reader,old io.ReaderAt,m Manifest)error{
  }
  var x [1]byte;n,err:=r.Read(x[:]);if n!=0||err!=io.EOF{return fs.ErrInvalid};return nil
 }
-func writeDelta(w io.Writer,source io.ReaderAt,m,basis Manifest)error{
+func writeDelta(w io.Writer,source io.ReaderAt,m,basis Manifest)error{return writeDeltaFrom(w,source,m,basis,0)}
+func writeDeltaFrom(w io.Writer,source io.ReaderAt,m,basis Manifest,offset int64)error{
  if err:=encodeManifest(w,m);err!=nil{return err}
  old:=map[string]Chunk{};for _,c:=range basis.Chunks{old[c.Hash]=c}
  encoder,err:=zstd.NewWriter(nil,zstd.WithEncoderLevel(zstd.SpeedFastest),zstd.WithEncoderConcurrency(1));if err!=nil{return err};defer encoder.Close()
  buf:=make([]byte,maxChunk);var compressed []byte
  for _,c:=range m.Chunks{
+  if c.Offset<offset{continue}
   if b,ok:=old[c.Hash];ok&&b.Length==c.Length {
    if _,err:=w.Write([]byte{0});err!=nil{return err};if err:=binary.Write(w,binary.BigEndian,b.Offset);err!=nil{return err}
   }else{
@@ -184,22 +188,60 @@ func(s *Server)existing(w http.ResponseWriter,mut Receipt)bool{
  prior,ok,err:=s.store.receipt(mut.Operation);if err!=nil{fail(w,err);return true};if !ok{return false}
  if !matchesReceipt(prior,mut){fail(w,fs.ErrInvalid);return true};reply(w,prior.Entry);return true
 }
+type UploadStatus struct{Offset int64}
+func uploadStage(id string)string{return workDir+"/upload-"+id}
+func(s *Server)lockUpload(id string)func(){n,_:=strconv.ParseUint(id[:2],16,8);m:=&s.uploadLocks[int(n)%len(s.uploadLocks)];m.Lock();return m.Unlock}
+func(s *Server)uploadStatus(w http.ResponseWriter,r *http.Request){
+ mut,err:=mutation(r);if err!=nil||!hashOK(mut.Target){fail(w,fs.ErrInvalid);return}
+ unlock:=s.lockUpload(mut.Operation);defer unlock()
+ st,err:=s.root.Lstat(uploadStage(mut.Operation))
+ if errors.Is(err,fs.ErrNotExist){reply(w,UploadStatus{});return}
+ if err!=nil{fail(w,err);return}
+ if !st.Mode().IsRegular(){fail(w,fs.ErrInvalid);return}
+ reply(w,UploadStatus{st.Size()})
+}
+// Only complete, verified chunks survive a resumed request.
+func verifiedPrefix(f *os.File,m Manifest,offset int64)(int,error){
+ st,err:=f.Stat();if err!=nil{return 0,err}
+ if offset<0||offset>m.Size||offset>st.Size(){return 0,errChanged}
+ buf:=make([]byte,maxChunk);var pos int64
+ for i,c:=range m.Chunks{
+  if pos==offset{return i,nil}
+  if c.Offset+int64(c.Length)>offset{return 0,fs.ErrInvalid}
+  data:=buf[:c.Length]
+  if _,err=f.ReadAt(data,c.Offset);err!=nil||digest(data)!=c.Hash{
+   if err=f.Truncate(pos);err!=nil{return 0,err};if err=f.Sync();err!=nil{return 0,err}
+   return 0,errChanged
+  }
+  pos+=int64(c.Length)
+ }
+ if pos!=offset{return 0,errChanged};return len(m.Chunks),nil
+}
 func(s *Server)putFile(w http.ResponseWriter,r *http.Request){
  mut,err:=mutation(r);if err!=nil||!hashOK(mut.Target){fail(w,fs.ErrInvalid);return}
+ unlock:=s.lockUpload(mut.Operation);defer unlock()
  if s.existing(w,mut){return}
+ offset:=int64(0)
+ if h:=r.Header.Get("X-Resume-Offset");h!=""{offset,err=strconv.ParseInt(h,10,64);if err!=nil||offset<0{fail(w,fs.ErrInvalid);return}}
  m,err:=readManifest(r.Body);if err!=nil||m.Hash!=mut.Target{fail(w,fs.ErrInvalid);return}
  old,err:=s.store.entry(mut.Path);if err!=nil{fail(w,err);return}
  if strconv.FormatUint(old.Revision,10)!=mut.Basis||old.Kind=="dir"{fail(w,errChanged);return}
  var basis *os.File
  if old.Kind=="file"{if err=checkPath(s.root,mut.Path);err!=nil{fail(w,err);return};basis,err=s.root.Open(mut.Path);if err!=nil{fail(w,err);return};defer basis.Close()}
- f,stage,err:=stageFile(s.root);if err!=nil{fail(w,err);return}
- keep:=false
- defer func(){f.Close();if !keep{cleanupStage(s.root,stage)}}()
- if basis==nil{err=reconstruct(f,r.Body,nil,m)}else{err=reconstruct(f,r.Body,basis,m);basis.Close()}
- if err==nil{err=f.Sync()};if ce:=f.Close();err==nil{err=ce}
- if err!=nil{fail(w,err);return}
+ stage:=uploadStage(mut.Operation)
+ if st,e:=s.root.Lstat(stage);e==nil&&!st.Mode().IsRegular(){fail(w,fs.ErrInvalid);return}else if e!=nil&&!errors.Is(e,fs.ErrNotExist){fail(w,e);return}
+ f,err:=s.root.OpenFile(stage,os.O_RDWR|os.O_CREATE,0600);if err!=nil{fail(w,err);return}
+ defer f.Close()
+ start,err:=verifiedPrefix(f,m,offset);if err!=nil{fail(w,err);return}
+ if err=f.Truncate(offset);err!=nil{fail(w,err);return}
+ if _,err=f.Seek(offset,io.SeekStart);err!=nil{fail(w,err);return}
+ tail:=m;tail.Chunks=m.Chunks[start:]
+ if basis==nil{err=reconstruct(f,r.Body,nil,tail)}else{err=reconstruct(f,r.Body,basis,tail);basis.Close()}
+ syncErr:=f.Sync();closeErr:=f.Close()
+ if err!=nil{fail(w,err);return};if syncErr!=nil{fail(w,syncErr);return};if closeErr!=nil{fail(w,closeErr);return}
  if err=syncParent(s.root,workDir);err!=nil{fail(w,err);return}
- keep=s.commit(w,mut,Entry{Kind:"file",Hash:m.Hash,Size:m.Size},stage)
+ keep:=s.commit(w,mut,Entry{Kind:"file",Hash:m.Hash,Size:m.Size},stage)
+ if !keep{if _,ok,_:=s.store.receipt(mut.Operation);ok{cleanupStage(s.root,stage)}}
 }
 func(s *Server)mutate(w http.ResponseWriter,r *http.Request){
  mut,err:=mutation(r);if err!=nil{fail(w,err);return}

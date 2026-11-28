@@ -164,7 +164,21 @@ func apply(root *os.Root,a Apply)error{
 func cleanupStage(root *os.Root,p string){if p!=""{_ = root.Remove(p)}}
 func(s *Store)recover(root *os.Root,server bool)error{
  a,ok,err:=s.pending();if err!=nil||!ok{return err}
- if err=apply(root,a);err!=nil{return fmt.Errorf("recovery for %s: %w",a.Path,err)}
+ if err=apply(root,a);err!=nil{
+  // A competing writer may have changed the destination while the process
+  // was stopped. Retain both the staged and retired files on conflict.
+  current,e:=inspect(root,a.Path,Entry{},true);if e!=nil{return fmt.Errorf("recovery for %s: %w",a.Path,err)}
+  saved,e:=exists(root,a.Backup);if e!=nil{return e}
+  if equal(current,a.New){return err}
+  if current.Kind==""&&saved{
+   if e=root.Link(a.Backup,a.Path);e!=nil{return e}
+   if e=syncParent(root,filepath.ToSlash(filepath.Dir(filepath.FromSlash(a.Path))));e!=nil{return e}
+   current,e=inspect(root,a.Path,Entry{},true);if e!=nil{return e}
+  }
+  if current.Kind==""&&a.Old.Kind!=""{return fmt.Errorf("recovery for %s: %w",a.Path,err)}
+  if server{_,_,e=s.finish(a.Path,current,nil)}else{e=s.clearPending()}
+  return e
+ }
  if server{_,_,err=s.finish(a.Path,a.New,a.Receipt)}else{err=s.clearPending()}
  if err==nil{cleanupStage(root,a.Stage)};return err
 }

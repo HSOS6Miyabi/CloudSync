@@ -136,6 +136,7 @@ func(c *Client)push(ctx context.Context,s ClientState,p,source string,e,remote E
  q:=url.Values{"path":{p},"basis":{strconv.FormatUint(remote.Revision,10)},"target":{fingerprint(e)}}
  id:=digest([]byte(c.id+"\x00"+s.Epoch+"\x00"+strconv.FormatUint(s.Seq,10)+"\x00"+p+"\x00"+q.Get("basis")+"\x00"+q.Get("target")))
  var body io.Reader
+ var resume int64
  var writerDone chan error
  var pipe *io.PipeReader
  if e.Kind=="file"{
@@ -144,12 +145,16 @@ func(c *Client)push(ctx context.Context,s ClientState,p,source string,e,remote E
   m,err:=manifest(f);if err!=nil{return Entry{},err};if m.Hash!=e.Hash||m.Size!=e.Size{return Entry{},errChanged}
   var b Manifest
   if remote.Kind=="file"{b,err=c.remoteManifest(ctx,p,remote);if err!=nil{return Entry{},err}}
+  statusReq,err:=c.request(ctx,"GET","/v1/upload",q,nil);if err!=nil{return Entry{},err};statusReq.Header.Set("X-Operation-ID",id)
+  statusResp,err:=c.do(statusReq);if err!=nil{return Entry{},err}
+  var status UploadStatus;err=json.NewDecoder(statusResp.Body).Decode(&status);statusResp.Body.Close();if err!=nil{return Entry{},err}
+  for _,ch:=range m.Chunks{end:=ch.Offset+int64(ch.Length);if end>status.Offset{break};resume=end}
   var pw *io.PipeWriter;pipe,pw=io.Pipe();body=pipe;writerDone=make(chan error,1)
-  go func(){err:=writeDelta(pw,f,m,b);_ = pw.CloseWithError(err);writerDone<-err}()
+  go func(){err:=writeDeltaFrom(pw,f,m,b,resume);_ = pw.CloseWithError(err);writerDone<-err}()
   defer func(){pipe.Close();<-writerDone}()
  }
  r,err:=c.request(ctx,method,route,q,body);if err!=nil{return Entry{},err};r.Header.Set("X-Operation-ID",id)
- if e.Kind=="file"{r.Header.Set("Content-Type","application/vnd.cloudsync.delta")}
+ if e.Kind=="file"{r.Header.Set("Content-Type","application/vnd.cloudsync.delta");r.Header.Set("X-Resume-Offset",strconv.FormatInt(resume,10))}
  resp,err:=c.do(r);if err!=nil{return Entry{},err};defer resp.Body.Close()
  var out Entry;if err=json.NewDecoder(resp.Body).Decode(&out);err!=nil{return out,err}
  if !equal(e,out){return out,errChanged};return out,nil
