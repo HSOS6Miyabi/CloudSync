@@ -10,6 +10,8 @@ pub struct Change{pub seq:u64,pub path:String,pub entry:Entry}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Snapshot{pub epoch:String,pub seq:u64,pub entries:Entries}
 #[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct SnapshotPage{pub epoch:String,pub seq:u64,pub entries:Entries,pub next:Option<String>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Page{pub epoch:String,pub seq:u64,pub floor:u64,pub reset:bool,pub changes:Vec<Change>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Ranges{pub epoch:String,pub seq:u64,pub groups:BTreeMap<u8,String>}
@@ -62,9 +64,13 @@ fn flush_groups(t:&Transaction)->Result<()>{
     let groups:Vec<i64>={let mut s=t.prepare("SELECT bucket FROM dirty_groups")?;let v=s.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;v};
     for g in groups{
         let mut s=t.prepare("SELECT path,entry FROM entries WHERE bucket=?1 ORDER BY path")?;
-        let mut rows=s.query([g])?;let mut e=Entries::new();
-        while let Some(r)=rows.next()?{let p:String=r.get(0)?;let x:String=r.get(1)?;e.insert(p,serde_json::from_str(&x)?);}
-        if let Some(h)=summaries(&e).get(&(g as u8)){t.execute("INSERT INTO groups VALUES (?1,?2) ON CONFLICT(bucket) DO UPDATE SET hash=excluded.hash",params![g,h])?;}
+        let mut rows=s.query([g])?;let mut h=blake3::Hasher::new();let mut any=false;
+        while let Some(r)=rows.next()?{
+            let p:String=r.get(0)?;let x:String=r.get(1)?;let e:Entry=serde_json::from_str(&x)?;
+            let mut e=e.wire();e.modified=0;
+            h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());h.update(&serde_json::to_vec(&e)?);any=true;
+        }
+        if any{t.execute("INSERT INTO groups VALUES (?1,?2) ON CONFLICT(bucket) DO UPDATE SET hash=excluded.hash",params![g,h.finalize().to_hex().to_string()])?;}
         else {t.execute("DELETE FROM groups WHERE bucket=?1",[g])?;}
     }
     t.execute("DELETE FROM dirty_groups",[])?;Ok(())
@@ -101,7 +107,7 @@ impl Index{
             let unchanged=old.get(&p).is_some_and(|x|x.same(&e)&&x.modified==e.modified&&x.file_key==e.file_key&&!x.object_id.is_empty());
             if !unchanged{update(&t,&p,e)?;}
         }
-        flush_groups(&t)?;t.commit()?;Ok(self.seq()?>before)
+        t.commit()?;Ok(self.seq()?>before)
     }
     pub fn page(&self,epoch:&str,after:u64)->Result<Page>{
         let mut page=Page{epoch:self.epoch()?,seq:self.seq()?,floor:number(&self.db,"floor")?,reset:false,changes:Vec::new()};
@@ -111,7 +117,21 @@ impl Index{
             let mut rows=s.query([after as i64])?;while let Some(r)=rows.next()?{let seq:i64=r.get(0)?;let path:String=r.get(1)?;let e:String=r.get(2)?;page.changes.push(Change{seq:seq as u64,path,entry:serde_json::from_str(&e)?});}
         }Ok(page)
     }
+    pub fn snapshot_page(&self,epoch:&str,seq:u64,after:&str,limit:usize)->Result<SnapshotPage>{
+        ensure!(epoch==self.epoch()?&&seq==self.seq()?,"snapshot changed");
+        ensure!((1..=2048).contains(&limit)&&(after.is_empty()||valid_path(after)),"invalid snapshot cursor");
+        let mut stmt=self.db.prepare_cached("SELECT path,entry FROM entries WHERE path>?1 ORDER BY path LIMIT ?2")?;
+        let mut rows=stmt.query(params![after,(limit+1) as i64])?;let mut entries=Entries::new();let mut next=None;
+        while let Some(r)=rows.next()?{
+            if entries.len()==limit{next=entries.last_key_value().map(|(p,_)|p.clone());break;}
+            let p:String=r.get(0)?;let e:Entry=serde_json::from_str(&r.get::<_,String>(1)?)?;entries.insert(p,e.wire());
+        }
+        Ok(SnapshotPage{epoch:epoch.into(),seq,entries,next})
+    }
     pub fn ranges(&self)->Result<Ranges>{
+        // Most synchronization passes use the journal. Rebuild partition
+        // digests only when a reconciliation request actually needs them.
+        {let t=self.db.unchecked_transaction()?;flush_groups(&t)?;t.commit()?;}
         let mut s=self.db.prepare("SELECT bucket,hash FROM groups")?;
         let rows=s.query_map([],|r|Ok((r.get::<_,i64>(0)? as u8,r.get::<_,String>(1)?)))?;
         Ok(Ranges{epoch:self.epoch()?,seq:self.seq()?,groups:rows.collect::<rusqlite::Result<_>>()?})
@@ -129,7 +149,7 @@ impl Index{
     pub fn pending(&self)->Result<Option<Pending>>{Ok(meta(&self.db,"pending")?.map(|v|serde_json::from_str(&v)).transpose()?)}
     pub fn finish(&mut self,p:&Pending,e:Entry)->Result<Entry>{
         let t=self.db.transaction()?;
-        let e=if p.mutation.is_some(){let e=update(&t,&p.apply.path,e)?;flush_groups(&t)?;e}else{e};
+        let e=if p.mutation.is_some(){update(&t,&p.apply.path,e)?}else{e};
         if let Some(m)=&p.mutation{t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&e.wire())?])?;}
         t.execute("DELETE FROM meta WHERE key='pending'",[])?;t.commit()?;Ok(e)
     }
@@ -149,7 +169,7 @@ impl Index{
                 // A competing writer owns the current path. Retain the stage and
                 // retired version, and index the observed state without a receipt.
                 let t=self.db.transaction()?;
-                if p.mutation.is_some(){update(&t,&p.apply.path,current)?;flush_groups(&t)?;}
+                if p.mutation.is_some(){update(&t,&p.apply.path,current)?;}
                 t.execute("DELETE FROM meta WHERE key='pending'",[])?;t.commit()?;
                 return Ok(());
             }

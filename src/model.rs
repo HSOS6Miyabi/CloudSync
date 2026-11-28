@@ -171,28 +171,104 @@ impl Manifest {
 }
 const fn gear(b:u8)->u64{let mut x=(b as u64).wrapping_add(0x9e3779b97f4a7c15);x=(x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9);x=(x^(x>>27)).wrapping_mul(0x94d049bb133111eb);x^(x>>31)}
 const GEAR:[u64;256]={let mut t=[0;256];let mut i=0;while i<256{t[i]=gear(i as u8);i+=1;}t};
-pub fn manifest(mut r:impl Read)->Result<Manifest>{
-    use std::io::BufRead;
-    let mut reader=std::io::BufReader::with_capacity(MAX_CHUNK,&mut r);
-    let mut h=blake3::Hasher::new();
-    let mut out=Manifest::default();
-    let mut b=Vec::with_capacity(MAX_CHUNK);
-    let mut roll=0u64;
+// The gear recurrence forgets all preceding bytes after 64 shifts.
+// Candidate boundaries in separate regions can therefore be evaluated in
+// parallel without changing the existing on-wire chunking algorithm.
+const MIN_CHUNK:usize=65536;
+const NORMAL_CHUNK:usize=262144;
+const WINDOW:usize=8*1024*1024;
+const REGION:usize=512*1024;
+fn hash_pool()->&'static rayon::ThreadPool{
+    static POOL:std::sync::OnceLock<rayon::ThreadPool>=std::sync::OnceLock::new();
+    POOL.get_or_init(||rayon::ThreadPoolBuilder::new()
+        .num_threads(std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1).min(8))
+        .thread_name(|i|format!("cloudsync-hash-{i}")).build().expect("hash worker pool"))
+}
+fn candidates(bytes:&[u8],start:usize,end:usize)->Vec<(usize,bool)>{
+    let mut rolling=0u64;let mut out=Vec::new();
+    let begin=start.saturating_sub(64);
+    for (i,&byte) in bytes[begin..end].iter().enumerate(){
+        rolling=rolling.wrapping_shl(1).wrapping_add(GEAR[byte as usize]);
+        let at=begin+i;
+        if at>=start&&rolling&((1<<17)-1)==0{out.push((at+1,rolling&((1<<19)-1)==0));}
+    }
+    out
+}
+fn boundaries(bytes:&[u8],eof:bool,parallel:bool)->Vec<(usize,usize)>{
+    use rayon::prelude::*;
+    let mut positions=if parallel&&bytes.len()>=2*REGION{
+        hash_pool().install(||(0..bytes.len().div_ceil(REGION)).into_par_iter().map(|i|{
+            let start=i*REGION;candidates(bytes,start,(start+REGION).min(bytes.len()))
+        }).collect::<Vec<_>>()).into_iter().flatten().peekable()
+    }else{vec![candidates(bytes,0,bytes.len())].into_iter().flatten().peekable()};
+    let mut out=Vec::new();let mut start=0usize;
+    while start<bytes.len(){
+        let max=start+MAX_CHUNK;let mut cut=None;
+        while let Some(&(at,strict))=positions.peek(){
+            if at>max{break;}
+            positions.next();
+            let n=at-start;
+            if n>=MIN_CHUNK&&(n>=NORMAL_CHUNK||strict){cut=Some(at);break;}
+        }
+        let end=if let Some(end)=cut{end}else if max<=bytes.len(){max}else if eof{bytes.len()}else{break};
+        out.push((start,end));start=end;
+    }
+    out
+}
+pub fn manifest(r:impl Read)->Result<Manifest>{manifest_with(r,true)}
+pub fn manifest_with(mut r:impl Read,parallel:bool)->Result<Manifest>{
+    use rayon::prelude::*;
+    let mut h=blake3::Hasher::new();let mut out=Manifest::default();
+    let mut bytes=Vec::with_capacity(MIN_CHUNK);
     loop{
-        let buf=reader.fill_buf()?;
-        if buf.is_empty(){break;}
-        let mut used=0;
-        for &v in buf{
-            used+=1;b.push(v);roll=roll.wrapping_shl(1).wrapping_add(GEAR[v as usize]);
-            let n=b.len();
-            if n==MAX_CHUNK||(n>=65536 && roll & if n<262144{(1<<19)-1}else{(1<<17)-1} ==0){
-                h.update(&b);out.chunks.push(Chunk{offset:out.size,len:n as u32,hash:digest(&b)});out.size+=n as u64;b.clear();roll=0;break;
+        let capacity=WINDOW-bytes.len();
+        let n=(&mut r).take(capacity as u64).read_to_end(&mut bytes)?;
+        let eof=n<capacity;
+        if bytes.is_empty(){break;}
+        let cuts=boundaries(&bytes,eof,parallel);
+        let consumed=cuts.last().map_or(0,|p|p.1);
+        ensure!(consumed>0,"chunking did not advance");
+        let base=out.size;
+        let build=|(a,b):(usize,usize)|Chunk{offset:base+a as u64,len:(b-a) as u32,hash:digest(&bytes[a..b])};
+        let chunks:Vec<Chunk>=if parallel&&consumed>=2*REGION{
+            hash_pool().install(||{
+                let (chunks,())=rayon::join(||cuts.par_iter().copied().map(build).collect(),||{h.update_rayon(&bytes[..consumed]);});
+                chunks
+            })
+        }else{h.update(&bytes[..consumed]);cuts.into_iter().map(build).collect()};
+        out.chunks.extend(chunks);out.size+=consumed as u64;
+        if eof{break;}
+        bytes.copy_within(consumed..,0);bytes.truncate(bytes.len()-consumed);
+    }
+    out.hash=h.finalize().to_hex().to_string();Ok(out)
+}
+#[cfg(test)]
+mod chunk_tests{
+    use super::*;
+    fn reference(bytes:&[u8])->Manifest{
+        let mut out=Manifest{size:bytes.len() as u64,hash:digest(bytes),chunks:vec![]};
+        let mut start=0;let mut rolling=0u64;
+        for(i,&v)in bytes.iter().enumerate(){
+            rolling=rolling.wrapping_shl(1).wrapping_add(GEAR[v as usize]);
+            let n=i+1-start;
+            if n==MAX_CHUNK||(n>=MIN_CHUNK&&rolling&(if n<NORMAL_CHUNK{(1<<19)-1}else{(1<<17)-1})==0){
+                out.chunks.push(Chunk{offset:start as u64,len:n as u32,hash:digest(&bytes[start..i+1])});start=i+1;rolling=0;
             }
         }
-        reader.consume(used);
+        if start<bytes.len(){out.chunks.push(Chunk{offset:start as u64,len:(bytes.len()-start) as u32,hash:digest(&bytes[start..])});}
+        out
     }
-    if !b.is_empty(){h.update(&b);out.chunks.push(Chunk{offset:out.size,len:b.len() as u32,hash:digest(&b)});out.size+=b.len() as u64;}
-    out.hash=h.finalize().to_hex().to_string();Ok(out)
+    #[test]
+    fn parallel_chunk_boundaries_are_wire_compatible(){
+        let mut x=391u64;
+        let data:Vec<u8>=(0..WINDOW*2+12345).map(|_|{x^=x<<13;x^=x>>7;x^=x<<17;x as u8}).collect();
+        for n in [0,1,65535,65536,262144,MAX_CHUNK,WINDOW-1,WINDOW,WINDOW+1,data.len()]{
+            let b=&data[..n];let expected=reference(b);
+            assert_eq!(manifest_with(b,false).unwrap(),expected);
+            assert_eq!(manifest(b).unwrap(),expected);
+        }
+        let zero=vec![0;WINDOW+17];assert_eq!(manifest(&zero[..]).unwrap(),reference(&zero));
+    }
 }
 pub fn read_chunk(f:&mut File,c:&Chunk)->Result<Vec<u8>>{
     let mut b=vec![0;c.len as usize];f.seek(SeekFrom::Start(c.offset))?;f.read_exact(&mut b)?;

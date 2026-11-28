@@ -34,6 +34,8 @@ async fn blocking<T:Send+'static>(f:impl FnOnce()->Result<T>+Send+'static)->Api<
 #[derive(Deserialize)]
 struct ChangesQuery{epoch:String,after:u64}
 #[derive(Deserialize)]
+struct SnapshotQuery{epoch:String,seq:u64,#[serde(default)]after:String,limit:usize}
+#[derive(Deserialize)]
 struct BucketQuery{epoch:String,seq:u64,bucket:u8}
 #[derive(Deserialize)]
 struct FileQuery{path:String,hash:String}
@@ -80,7 +82,7 @@ impl Server{
     }
     pub fn router(&self)->Router{
         Router::new()
-        .route("/",get(portal)).route("/v1/snapshot",get(snapshot)).route("/v1/changes",get(changes))
+        .route("/",get(portal)).route("/v1/snapshot",get(snapshot)).route("/v1/snapshot/page",get(snapshot_page)).route("/v1/changes",get(changes))
         .route("/v1/ranges",get(ranges)).route("/v1/bucket",get(bucket))
         .route("/v1/sketch",get(sketch)).route("/v1/sketch/lookup",post(sketch_lookup))
         .route("/v1/manifest",get(file_manifest)).route("/v1/chunk",get(chunk))
@@ -250,6 +252,7 @@ async fn authorize(State(s):State<Server>,req:Request<Body>,next:Next)->Response
     if bool::from(token.as_bytes().ct_eq(s.token.as_bytes())){next.run(req).await}else{(StatusCode::UNAUTHORIZED,[("www-authenticate","Basic realm=\"CloudSync\"")],"Unauthorized").into_response()}
 }
 async fn snapshot(State(s):State<Server>)->Api<Json<Snapshot>>{blocking(move||s.db.lock().unwrap().snapshot()).await.map(Json)}
+async fn snapshot_page(State(s):State<Server>,Query(q):Query<SnapshotQuery>)->Api<Json<SnapshotPage>>{blocking(move||s.db.lock().unwrap().snapshot_page(&q.epoch,q.seq,&q.after,q.limit)).await.map(Json)}
 async fn changes(State(s):State<Server>,Query(q):Query<ChangesQuery>)->Api<Json<Page>>{blocking(move||s.db.lock().unwrap().page(&q.epoch,q.after)).await.map(Json)}
 async fn ranges(State(s):State<Server>)->Api<Json<Ranges>>{blocking(move||s.db.lock().unwrap().ranges()).await.map(Json)}
 async fn bucket(State(s):State<Server>,Query(q):Query<BucketQuery>)->Api<Json<Entries>>{blocking(move||s.db.lock().unwrap().bucket(&q.epoch,q.seq,q.bucket)).await.map(Json)}

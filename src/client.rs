@@ -4,7 +4,7 @@ use reqwest::blocking::{Client as Http,Response};
 use serde::de::DeserializeOwned;
 use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRead,BufReader},path::{Path,PathBuf},sync::mpsc,time::Duration};
 
-pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize}
+pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize,idle:Option<(String,u64,u64,u64)>}
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
         ensure!(token.len()>=16,"token must contain at least 16 characters");
@@ -18,12 +18,30 @@ impl Client{
         let provider=if cloud{Some(Provider::start(&w.root,endpoint.clone(),token.clone())?)}else{None};
         db.recover(&w)?;
         let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM})
+        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,idle:None})
     }
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
     fn req(&self,method:reqwest::Method,route:&str)->reqwest::blocking::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
     fn get<T:DeserializeOwned>(&self,route:&str,q:&[(&str,String)])->Result<T>{Ok(self.req(reqwest::Method::GET,route).query(q).send()?.error_for_status()?.json()?)}
     fn post<T:DeserializeOwned>(&self,route:&str,b:&impl serde::Serialize)->Result<T>{Ok(self.req(reqwest::Method::POST,route).json(b).send()?.error_for_status()?.json()?)}
+    fn snapshot_pages(&self,epoch:&str,seq:u64)->Result<Snapshot>{
+        let mut entries=Entries::new();let mut after=String::new();
+        loop{
+            let response=self.req(reqwest::Method::GET,"/v1/snapshot/page").query(&[("epoch",epoch.into()),("seq",seq.to_string()),("after",after.clone()),("limit","1024".into())]).send()?;
+            if after.is_empty()&&response.status()==reqwest::StatusCode::NOT_FOUND{return self.get("/v1/snapshot",&[]);}
+            let page:SnapshotPage=response.error_for_status()?.json()?;
+            ensure!(page.epoch==epoch&&page.seq==seq&&page.entries.len()<=1024,"invalid snapshot page");
+            for(p,e)in page.entries{
+                ensure!(p>after&&valid_path(&p)&&e.valid()&&e.exists(),"invalid snapshot entry");
+                ensure!(entries.insert(p,e).is_none(),"duplicate snapshot entry");
+            }
+            match page.next{
+                None=>break,
+                Some(next)=>{ensure!(next>after&&entries.last_key_value().is_some_and(|(p,_)|p==&next),"invalid snapshot continuation");after=next;}
+            }
+        }
+        Ok(Snapshot{epoch:epoch.into(),seq,entries})
+    }
     pub fn fetch(&self,s:&mut ClientState)->Result<()>{
         let mut remote=s.remote.clone();let mut seq=s.seq;let mut epoch=s.epoch.clone();
         loop{
@@ -31,7 +49,7 @@ impl Client{
             ensure!(epoch.is_empty()||p.epoch==epoch&&p.seq>=seq,"remote history changed; keep local files and recover from backup");
             if p.reset{
                 if epoch.is_empty(){
-                    let v:Snapshot=self.get("/v1/snapshot",&[])?;epoch=v.epoch;seq=v.seq;remote=v.entries;
+                    let v=self.snapshot_pages(&p.epoch,p.seq)?;epoch=v.epoch;seq=v.seq;remote=v.entries;
                 }else{
                     let r:Ranges=self.get("/v1/ranges",&[])?;ensure!(r.epoch==epoch&&r.seq>=seq,"history changed");
                     let own=summaries(&remote);
@@ -42,7 +60,7 @@ impl Client{
                             Err(e)=>eprintln!("Sketch recovery will use partition summaries: {e:#}"),
                         }
                     }
-                    if diff.len()>128{let v:Snapshot=self.get("/v1/snapshot",&[])?;ensure!(v.epoch==epoch&&v.seq>=seq,"history changed");seq=v.seq;remote=v.entries;}
+                    if diff.len()>128{let v=self.snapshot_pages(&r.epoch,r.seq)?;ensure!(v.epoch==epoch&&v.seq>=seq,"history changed");seq=v.seq;remote=v.entries;}
                     else{
                         remote.retain(|p,_|!diff.contains(&prefix(p)));
                         for k in diff{
@@ -247,6 +265,16 @@ impl Client{
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None,false)}
     fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool)->Result<()>{
+        if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&crate::journal::idle(&self.w,&self.db)?{
+            if let Some((epoch,seq,count,bytes))=&self.idle{
+                self.w.verify()?;
+                let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
+                if !p.reset&&p.epoch==*epoch&&p.seq==*seq&&p.changes.is_empty(){
+                    println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));return Ok(());
+                }
+            }
+        }
+        self.idle=None;
         let recovered=self.db.pending()?.is_some();
         self.db.recover(&self.w)?;
         let mut s=self.db.client_state()?;
@@ -280,6 +308,7 @@ impl Client{
         }
         ensure!(errors.is_empty(),"{}",errors.join("\n"));
         let mut count=0u64;let mut bytes=0u64;for e in s.base.values(){if e.kind=="file"{count+=1;bytes=bytes.saturating_add(e.size);}}
+        self.idle=Some((s.epoch,s.seq,count,bytes));
         println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(())
     }
     pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{

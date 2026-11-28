@@ -134,6 +134,15 @@ mod native{
         }
     }
     use rusqlite::OptionalExtension;
+    pub fn idle(w:&Workspace,db:&Index)->Result<bool>{
+        let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
+        let Some(saved)=saved else{return Ok(true);};
+        let previous:Cursor=serde_json::from_str(&saved)?;
+        match Volume::open(&w.root).and_then(|v|v.query()){
+            Ok((current,first))=>Ok(previous==current&&previous.next>=first),
+            Err(_)=>Ok(false),
+        }
+    }
     pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
         let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
         let previous:Option<Cursor>=saved.as_deref().and_then(|s|serde_json::from_str(s).ok());
@@ -153,6 +162,10 @@ mod native{
         if paths.len()>records::MAX_PATHS{return Ok((Scan::Full(true),Some(current)));}
         Ok((if paths.is_empty(){Scan::Unchanged}else{Scan::Paths(paths)},Some(current)))
     }
+}
+pub fn idle(w:&Workspace,db:&Index)->Result<bool>{
+    #[cfg(windows)]{native::idle(w,db)}
+    #[cfg(not(windows))]{let _=(w,db);Ok(true)}
 }
 pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
     #[cfg(windows)]{native::plan(w,db,old,requested,resume)}
