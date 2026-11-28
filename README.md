@@ -34,3 +34,42 @@ The native C++/WinRT desktop application uses WinUI 3. Build the Rust agent firs
     Copy-Item target/release/cloudsync.exe windows/build/Release/
 
 Install the Windows App SDK 1.8 runtime before starting CloudSyncDesktop.exe. Choose the server URL, local folder and separate index directory. The desktop application manages the native agent, displays its activity, and can request a synchronization pass or pause. Remembered access tokens are encrypted using Windows DPAPI.
+
+## Unix domain socket upstream
+
+On Linux, macOS and other Unix-like hosts, create a socket directory owned by the service account, with a group accessible to the reverse proxy. The socket path must be outside the synchronized directory.
+
+    cloudsync server --root /srv/projects --state /var/lib/cloudsync/projects \
+        --unix-socket /run/cloudsync/projects.sock --socket-mode 0660
+
+If both TCP and Unix listeners are required, also specify --listen. Without either option, the default TCP address is 127.0.0.1:8080. The socket uses mode 0660 by default; its group follows the host's directory and process group configuration. Authentication applies to both listeners. A terminated process removes only its own socket; an abandoned socket owned by the service account can be recovered on restart.
+
+Example nginx configuration (inside the http block):
+
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        '' '';
+    }
+    upstream cloudsync {
+        server unix:/run/cloudsync/projects.sock;
+        keepalive 64;
+    }
+    server {
+        listen 443 ssl;
+        server_name sync.example.com;
+        ssl_certificate /etc/nginx/tls/fullchain.pem;
+        ssl_certificate_key /etc/nginx/tls/privkey.pem;
+        location / {
+            proxy_pass http://cloudsync;
+            proxy_http_version 1.1;
+            proxy_set_header Host $http_host;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_read_timeout 120s;
+            client_max_body_size 0;
+        }
+    }
+
+For systemd, RuntimeDirectory=cloudsync and RuntimeDirectoryMode=0750 can manage the socket directory. Set the service's Group to an appropriate shared group and grant the nginx workers membership. An empty Connection header for ordinary requests allows upstream keep-alive; WebSocket requests receive the upgrade header.

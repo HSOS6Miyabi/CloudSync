@@ -25,6 +25,11 @@ jobs:
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
       - run: cargo build --release
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y nginx
+          bash tests/nginx-unix.sh
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-core-${{ matrix.os }}

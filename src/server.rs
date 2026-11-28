@@ -71,7 +71,26 @@ impl Server{
         .layer(middleware::from_fn_with_state(self.clone(),authorize))
         .with_state(self.clone())
     }
-    pub async fn run(self,addr:&str,interval:Duration)->Result<()>{
+    pub async fn run(self,options:crate::listener::ListenOptions,interval:Duration)->Result<()>{
+        options.validate()?;
+        ensure!(!interval.is_zero(),"invalid interval");
+        let tcp=if let Some(addr)=&options.tcp{Some(tokio::net::TcpListener::bind(addr).await?)}else{None};
+        #[cfg(unix)]
+        let unix=if let Some(path)=&options.unix{Some(crate::listener::bind_socket(path,options.unix_mode,&self.w.root)?)}else{None};
+        let (shutdown,_) = watch::channel(false);
+        let mut tasks=tokio::task::JoinSet::new();
+        let app=self.router();
+        if let Some(listener)=tcp{
+            println!("CloudSync listening on {}",listener.local_addr()?);
+            let mut stop=shutdown.subscribe();let app=app.clone();
+            tasks.spawn(async move{axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
+        }
+        #[cfg(unix)]
+        if let Some((listener,guard))=unix{
+            println!("CloudSync listening on unix:{}",options.unix.as_ref().unwrap().display());
+            let mut stop=shutdown.subscribe();let app=app.clone();
+            tasks.spawn(async move{let _guard=guard;axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
+        }
         let s=self.clone();
         let watcher=tokio::spawn(async move{
             let (tx,mut rx)=tokio::sync::mpsc::channel(1);
@@ -87,10 +106,14 @@ impl Server{
                 if let Err(e)=blocking(move||x.refresh(force)).await{eprintln!("observe: {}",e.1);}
             }
         });
-        let listener=tokio::net::TcpListener::bind(addr).await?;
-        println!("CloudSync listening on {}",listener.local_addr()?);
-        let result=axum::serve(listener,self.router()).with_graceful_shutdown(async{let _=tokio::signal::ctrl_c().await;}).await;
-        watcher.abort();result?;Ok(())
+        let result=tokio::select!{
+            _=crate::listener::shutdown_signal()=>Ok(()),
+            result=tasks.join_next()=>match result{Some(Ok(v))=>v.map_err(anyhow::Error::from),Some(Err(e))=>Err(e.into()),None=>Ok(())},
+        };
+        watcher.abort();
+        shutdown.send_replace(true);
+        if tokio::time::timeout(Duration::from_secs(10),async{while tasks.join_next().await.is_some(){}}).await.is_err(){tasks.abort_all();while tasks.join_next().await.is_some(){}}
+        result
     }
     fn manifest(&self,path:&str,hash:&str)->Result<Manifest>{
         ensure!(valid_hash(hash),"invalid hash");
