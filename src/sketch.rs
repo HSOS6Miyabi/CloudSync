@@ -4,17 +4,16 @@
 //! ACM SIGCOMM 2024, doi:10.1145/3651890.3672219.
 use crate::{index::Index,model::{digest,Entry,Entries,valid_hash,valid_path,summaries},index::Ranges};
 use anyhow::{ensure,Context,Result};
-use riblt::{Symbol,Encoder,Decoder,CodedSymbol};
 use rusqlite::{Connection,params,OptionalExtension};
 use serde::{Deserialize,Serialize};
-use std::collections::{BTreeMap,BTreeSet};
+use std::{cmp::Reverse,collections::{BTreeMap,BTreeSet,BinaryHeap,VecDeque}};
 
 pub const CELL_BYTES:usize=48;
 pub const MAX_CELLS:usize=8192;
 pub const MAX_SYMBOLS:usize=2_000_000;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub struct Token([u8;32]);
-impl Symbol for Token{
+impl Token{
     fn zero()->Self{Self([0;32])}
     fn xor(&self,b:&Self)->Self{let mut a=self.0;for(i,x)in a.iter_mut().enumerate(){*x^=b.0[i];}Self(a)}
     fn hash(&self)->u64{
@@ -26,6 +25,57 @@ impl Symbol for Token{
 impl Token{
     pub fn text(self)->String{blake3::Hash::from_bytes(self.0).to_hex().to_string()}
     pub fn parse(s:&str)->Result<Self>{ensure!(valid_hash(s),"invalid sketch token");Ok(Self(*blake3::Hash::from_hex(s)?.as_bytes()))}
+}
+// Each symbol belongs to cell zero and an infinite deterministic sequence
+// of subsequent cells. The sampling distribution follows the rateless IBLT
+// mapping: p(index) = 1/(1+index/2). Only cells within the wire budget are
+// materialized. Separate 256-bit symbol and 64-bit check hashes are used.
+fn next_index(index:usize,seed:&mut u64)->usize{
+    *seed=seed.wrapping_mul(0xda942042e4dd58b5);
+    let step=((index as f64+1.5)*(4294967296.0/((*seed as f64)+1.0).sqrt()-1.0)).ceil() as usize;
+    index.saturating_add(step.max(1))
+}
+#[derive(Clone,Copy)]
+struct Cell{symbol:Token,hash:u64,count:i64}
+impl Cell{
+    fn empty()->Self{Self{symbol:Token::zero(),hash:0,count:0}}
+    fn apply(&mut self,t:Token,sign:i64){
+        self.symbol=self.symbol.xor(&t);self.hash^=t.hash();self.count+=sign;
+    }
+    fn pure(&self)->bool{matches!(self.count,-1|1)&&self.hash==self.symbol.hash()}
+    fn zero(&self)->bool{self.count==0&&self.hash==0&&self.symbol==Token::zero()}
+}
+struct Encoder{queue:BinaryHeap<Reverse<(usize,Token,u64)>>,index:usize}
+impl Encoder{
+    fn new()->Self{Self{queue:BinaryHeap::new(),index:0}}
+    fn add(&mut self,t:Token){self.queue.push(Reverse((0,t,t.hash())));}
+    fn next(&mut self)->Cell{
+        let mut c=Cell::empty();
+        while self.queue.peek().is_some_and(|x|x.0.0==self.index){
+            let Reverse((i,t,mut seed))=self.queue.pop().unwrap();
+            c.apply(t,1);
+            let next=next_index(i,&mut seed);
+            if next<MAX_CELLS{self.queue.push(Reverse((next,t,seed)));}
+        }
+        self.index+=1;c
+    }
+}
+fn peel(cells:&[Cell])->Option<(BTreeSet<Token>,BTreeSet<Token>)>{
+    let mut cells=cells.to_vec();
+    let mut queue:VecDeque<_>=cells.iter().enumerate().filter_map(|(i,c)|c.pure().then_some(i)).collect();
+    let mut local=BTreeSet::new();let mut remote=BTreeSet::new();
+    while let Some(i)=queue.pop_front(){
+        let c=cells[i];if !c.pure(){continue;}
+        let set=if c.count==1{&mut remote}else{&mut local};
+        if !set.insert(c.symbol)||local.len()+remote.len()>cells.len(){return None;}
+        let mut index=0;let mut seed=c.symbol.hash();
+        while index<cells.len(){
+            cells[index].apply(c.symbol,-c.count);
+            if cells[index].pure(){queue.push_back(index);}
+            index=next_index(index,&mut seed);
+        }
+    }
+    if cells.iter().all(Cell::zero)&&local.is_disjoint(&remote){Some((local,remote))}else{None}
 }
 pub fn token(path:&str,e:&Entry)->Token{
     let mut v=e.wire();v.modified=0;
@@ -65,11 +115,11 @@ fn read_tokens(db:&Connection)->Result<Vec<Token>>{
 pub struct SketchQuery{pub epoch:String,pub seq:u64,pub start:usize,pub count:usize}
 #[derive(Debug,Serialize,Deserialize)]
 pub struct Lookup{pub epoch:String,pub seq:u64,pub tokens:Vec<String>}
-pub struct SketchCache{epoch:String,seq:u64,encoder:Encoder<Token>,cells:Vec<u8>}
+pub struct SketchCache{epoch:String,seq:u64,encoder:Encoder,cells:Vec<u8>}
 impl SketchCache{
     pub fn new(db:&Index)->Result<Self>{
-        let mut encoder=Encoder::<Token>::new();
-        for x in read_tokens(&db.db)?{encoder.add_symbol(&x);}
+        let mut encoder=Encoder::new();
+        for x in read_tokens(&db.db)?{encoder.add(x);}
         Ok(Self{epoch:db.epoch()?,seq:db.seq()?,encoder,cells:Vec::new()})
     }
     pub fn matches(&self,q:&SketchQuery)->bool{self.epoch==q.epoch&&self.seq==q.seq}
@@ -77,7 +127,7 @@ impl SketchCache{
         let end=q.start.checked_add(q.count).context("sketch range overflow")?;
         ensure!(q.count>0&&end<=MAX_CELLS&&self.matches(q),"invalid sketch range");
         while self.cells.len()/CELL_BYTES<end{
-            let c=self.encoder.produce_next_coded_symbol();
+            let c=self.encoder.next();
             self.cells.extend_from_slice(&c.symbol.0);self.cells.extend_from_slice(&c.hash.to_le_bytes());self.cells.extend_from_slice(&c.count.to_le_bytes());
         }
         Ok(self.cells[q.start*CELL_BYTES..end*CELL_BYTES].to_vec())
@@ -96,39 +146,37 @@ pub fn lookup(db:&Index,q:Lookup)->Result<Entries>{
     Ok(out)
 }
 pub struct Recovery{
-    decoder:Decoder<Token>,
+    encoder:Encoder,
     local:BTreeMap<Token,String>,
-    cells:usize,
+    cells:Vec<Cell>,
+    decoded:Option<(BTreeSet<Token>,BTreeSet<Token>)>,
 }
 impl Recovery{
     pub fn new(old:&Entries)->Result<Self>{
         ensure!(old.len()<=MAX_SYMBOLS,"local snapshot is too large for sketch recovery");
-        let mut decoder=Decoder::<Token>::new();let mut local=BTreeMap::new();
-        for(p,e)in old{let t=token(p,e);ensure!(local.insert(t,p.clone()).is_none(),"duplicate local symbol");decoder.add_symbol(&t);}
-        Ok(Self{decoder,local,cells:0})
+        let mut encoder=Encoder::new();let mut local=BTreeMap::new();
+        for(p,e)in old{let t=token(p,e);ensure!(local.insert(t,p.clone()).is_none(),"duplicate local symbol");encoder.add(t);}
+        Ok(Self{encoder,local,cells:Vec::new(),decoded:None})
     }
     pub fn add(&mut self,data:&[u8],count:usize)->Result<bool>{
-        ensure!(count>0&&count<=MAX_CELLS-self.cells&&data.len()==count*CELL_BYTES,"invalid sketch response size");
-        // Reject impossible counts before entering the decoder.
+        ensure!(count>0&&count<=MAX_CELLS-self.cells.len()&&data.len()==count*CELL_BYTES,"invalid sketch response size");
         for cell in data.chunks_exact(CELL_BYTES){
             let n=i64::from_le_bytes(cell[40..48].try_into().unwrap());
             ensure!(n>=0&&n<=MAX_SYMBOLS as i64,"invalid sketch count");
-            let s=CodedSymbol{symbol:Token(cell[..32].try_into().unwrap()),hash:u64::from_le_bytes(cell[32..40].try_into().unwrap()),count:n};
-            self.decoder.add_coded_symbol(&s);
+            let own=self.encoder.next();
+            self.cells.push(Cell{symbol:Token(cell[..32].try_into().unwrap()).xor(&own.symbol),hash:u64::from_le_bytes(cell[32..40].try_into().unwrap())^own.hash,count:n-own.count});
         }
-        self.cells+=count;
-        self.decoder.try_decode().map_err(|_|anyhow::anyhow!("sketch decoding failed"))?;
-        Ok(self.decoder.decoded())
+        self.decoded=peel(&self.cells);
+        Ok(self.decoded.is_some())
     }
     pub fn finish(self,old:&Entries)->Result<(Entries,Vec<String>)>{
-        ensure!(self.decoder.decoded(),"sketch is incomplete");
-        let mut next=old.clone();let mut remote=BTreeSet::new();
-        for v in self.decoder.get_local_symbols(){
-            let p=self.local.get(&v.symbol).context("decoded unknown local symbol")?;
+        let (removed,added)=self.decoded.context("sketch is incomplete")?;
+        let mut next=old.clone();
+        for t in removed{
+            let p=self.local.get(&t).context("decoded unknown local symbol")?;
             ensure!(next.remove(p).is_some(),"duplicate local difference");
         }
-        for v in self.decoder.get_remote_symbols(){ensure!(remote.insert(v.symbol.text()),"duplicate remote difference");}
-        Ok((next,remote.into_iter().collect()))
+        Ok((next,added.into_iter().map(Token::text).collect()))
     }
 }
 pub fn complete(mut entries:Entries,requested:&[String],received:Entries,summary:&Ranges)->Result<Entries>{
