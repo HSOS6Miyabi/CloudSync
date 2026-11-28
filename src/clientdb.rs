@@ -161,6 +161,7 @@ pub fn replace_remote_checked(db:&Index,epoch:&str,seq:u64,expected:Option<&BTre
             INSERT OR REPLACE INTO meta VALUES('recovery_scan','1');")?;
     }
     set_cursor(&t,epoch,seq)?;set_checkpoint(&t,checkpoint)?;
+    crate::range_tree::refresh(&t,crate::range_tree::REMOTE)?;
     t.commit()?;Ok(())
 }
 fn set_cursor(db:&Connection,epoch:&str,seq:u64)->Result<()>{
@@ -178,7 +179,25 @@ pub fn apply_sketch_checked(db:&Index,epoch:&str,seq:u64,removed:&[String],recei
         t.execute("INSERT INTO client_entries VALUES(1,?1,?2)",params![p,serde_json::to_string(&e.wire())?])?;
     }
     ensure!(&digest_rows(&t,"SELECT path,entry FROM client_entries WHERE scope=1 ORDER BY path")?==expected,"sketch snapshot verification failed");
-    set_cursor(&t,epoch,seq)?;set_checkpoint(&t,checkpoint)?;t.commit()?;Ok(())
+    set_cursor(&t,epoch,seq)?;set_checkpoint(&t,checkpoint)?;
+    crate::range_tree::refresh(&t,crate::range_tree::REMOTE)?;
+    t.commit()?;Ok(())
+}
+pub fn replace_range_leaves(db:&Index,summary:&crate::range_tree::TreeSummary,selected:&BTreeSet<u16>,entries:Entries)->Result<()>{
+    use crate::range_tree as tree;
+    ensure!(selected.len()<=tree::MAX_LEAVES,"too many changed range leaves");
+    let t=db.db.unchecked_transaction()?;
+    for key in selected{
+        t.prepare_cached("DELETE FROM client_entries WHERE scope=1 AND cloudsync_leaf(path)=?1")?.execute([i64::from(*key)])?;
+    }
+    for(p,e)in entries{
+        ensure!(valid_path(&p)&&e.valid()&&e.exists()&&selected.contains(&tree::leaf(&p)),"invalid range record");
+        t.prepare_cached("INSERT INTO client_entries VALUES(1,?1,?2)")?.execute(params![p,serde_json::to_string(&e.wire())?])?;
+    }
+    tree::refresh(&t,tree::REMOTE)?;
+    ensure!(tree::groups(&t,tree::REMOTE)?==summary.branches,"range snapshot verification failed");
+    set_cursor(&t,&summary.epoch,summary.seq)?;set_checkpoint(&t,summary.checkpoint.as_deref())?;
+    t.commit()?;Ok(())
 }
 pub fn observe(w:&Workspace,db:&Index,mode:Scan)->Result<()>{
     match mode{

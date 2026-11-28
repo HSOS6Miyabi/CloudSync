@@ -119,6 +119,7 @@ impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
         let db=Connection::open(path)?;db.set_prepared_statement_cache_capacity(128);
         crate::clientdb::register(&db)?;
+        crate::range_tree::register(&db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-32768; PRAGMA temp.cache_size=-8192; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
         let metadata=std::fs::metadata(root).context("read workspace root identity")?;
@@ -143,6 +144,7 @@ impl Index{
         crate::sketch::init(&result.db)?;
         crate::storage::init(&result.db)?;
         crate::clientdb::init(&result.db)?;
+        crate::range_tree::init(&result.db)?;
         result.db.execute_batch("CREATE INDEX IF NOT EXISTS entries_object_id ON entries(json_extract(entry,'$.object_id'));")?;
         Ok(result)
     }
@@ -396,7 +398,9 @@ impl Index{
             }
         }
         set(&t,"remote_seq",&seq.to_string())?;
-        crate::clientdb::set_checkpoint(&t,checkpoint)?;t.commit()?;Ok(())
+        crate::clientdb::set_checkpoint(&t,checkpoint)?;
+        crate::range_tree::refresh(&t,crate::range_tree::REMOTE)?;
+        t.commit()?;Ok(())
     }
     pub fn save_observed_delta(&self,removed:&[String],added:&Entries)->Result<()>{
         let t=self.db.unchecked_transaction()?;

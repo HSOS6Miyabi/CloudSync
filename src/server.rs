@@ -68,6 +68,7 @@ impl Server{
         #[cfg(not(windows))]
         db.observe_filesystem(&w,true)?;
         crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
+        crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
@@ -82,7 +83,7 @@ impl Server{
                 db.observe_filesystem(&self.w,force)?;
                 crate::journal::save(&db,cursor.as_ref())?;
                 self.notice.send_replace(db.seq()?);
-                if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
+                if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;}
                 drop(db);if force{self.cleanup_uploads()?;}
                 return Ok(());
             }
@@ -98,7 +99,7 @@ impl Server{
         if let crate::observer::Scan::Full(force)=mode{
             drop(old);let mut db=self.db.lock().unwrap();db.observe_filesystem(&self.w,force)?;
             crate::journal::save(&db,cursor.as_ref())?;self.notice.send_replace(db.seq()?);
-            if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
+            if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;}
             drop(db);if force{self.cleanup_uploads()?;}return Ok(());
         }
         let scrub=false;
@@ -115,6 +116,7 @@ impl Server{
         Router::new()
         .route("/",get(portal)).route("/v1/snapshot",get(snapshot)).route("/v1/snapshot/page",get(snapshot_page)).route("/v1/changes",get(changes))
         .route("/v1/ranges",get(ranges)).route("/v1/bucket",get(bucket))
+        .route("/v1/tree",get(tree_summary)).route("/v1/tree/branches",post(tree_branches)).route("/v1/tree/leaves",post(tree_entries))
         .route("/v1/sketch",get(sketch)).route("/v1/sketch/lookup",post(sketch_lookup))
         .route("/v1/manifest",get(file_manifest)).route("/v1/chunk",get(chunk))
         .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
@@ -350,6 +352,15 @@ async fn snapshot_page(State(s):State<Server>,Query(q):Query<SnapshotQuery>)->Ap
 async fn changes(State(s):State<Server>,Query(q):Query<ChangesQuery>)->Api<Json<Page>>{blocking(move||s.db.lock().unwrap().page(&q.epoch,q.after)).await.map(Json)}
 async fn ranges(State(s):State<Server>)->Api<Json<Ranges>>{blocking(move||s.db.lock().unwrap().ranges()).await.map(Json)}
 async fn bucket(State(s):State<Server>,Query(q):Query<BucketQuery>)->Api<Json<Entries>>{blocking(move||s.db.lock().unwrap().bucket(&q.epoch,q.seq,q.bucket)).await.map(Json)}
+async fn tree_summary(State(s):State<Server>)->Api<Json<crate::range_tree::TreeSummary>>{
+    blocking(move||crate::range_tree::server_summary(&s.db.lock().unwrap())).await.map(Json)
+}
+async fn tree_branches(State(s):State<Server>,Json(q):Json<crate::range_tree::BranchRequest>)->Api<Json<BTreeMap<u16,String>>>{
+    blocking(move||crate::range_tree::server_branches(&s.db.lock().unwrap(),&q)).await.map(Json)
+}
+async fn tree_entries(State(s):State<Server>,Json(q):Json<crate::range_tree::LeafRequest>)->Api<Json<Entries>>{
+    blocking(move||crate::range_tree::server_entries(&s.db.lock().unwrap(),&q)).await.map(Json)
+}
 async fn sketch(State(s):State<Server>,Query(q):Query<crate::sketch::SketchQuery>)->Api<Response>{
     let b=blocking(move||{
         ensure!(q.count>0&&q.start.checked_add(q.count).is_some_and(|n|n<=crate::sketch::MAX_CELLS),"invalid sketch range");

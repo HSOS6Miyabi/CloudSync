@@ -90,7 +90,7 @@ The native client uses eight simultaneous chunk transfers by default. Set `--par
 
 The SQLite content catalog records verified chunk hashes and offsets in existing ordinary files. Uploads and downloads can reuse matching chunks from other indexed files, including copies and moved files. No separate permanent content store is required. Both transfer directions negotiate Zstandard compression when it reduces the payload.
 
-Expired server change logs are recovered using bounded Rateless IBLT difference sketches for large indexes. Every decoded result is verified against the server's BLAKE3 partition summaries. If the sketch budget is exhausted or a snapshot changes, the client uses the partition or complete-snapshot recovery path. The sketch stream uses a compact binary representation over HTTP/1.1 or HTTP/2.
+Expired server change logs are first reconciled using a persistent two-level Merkle index. Stable path-hash prefixes identify 256 branches and up to 65,536 leaves; dirty leaves are tracked transactionally. Clients request only differing branches and leaf records, and verify the resulting branch digests before updating the remote cursor. When the difference exceeds the range budget or a peer lacks the range protocol, recovery uses bounded Rateless IBLT difference sketches for large indexes. Every decoded result is verified against the server's BLAKE3 partition summaries. If the sketch budget is exhausted or a snapshot changes, the client uses the partition or complete-snapshot recovery path. The sketch stream uses a compact binary representation over HTTP/1.1 or HTTP/2.
 
 
 ## Server history recovery

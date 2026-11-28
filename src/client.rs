@@ -89,6 +89,11 @@ impl Client{
                 return Ok((p.epoch,p.seq));
             }
             if p.reset{
+                match self.try_range_recovery(&epoch,seq){
+                    Ok(Some(result))=>return Ok(result),
+                    Ok(None)=>{},
+                    Err(error)=>eprintln!("Range reconciliation will use the compatibility protocol: {error:#}"),
+                }
                 let r:Ranges=self.get("/v1/ranges",&[])?;
                 ensure!(r.epoch==epoch&&r.seq>=seq,"history changed");
                 let own=d::remote_summaries(&self.db)?;
@@ -132,6 +137,32 @@ impl Client{
             seq=next;epoch=p.epoch;
             if seq==p.seq{return Ok((epoch,seq));}
         }
+    }
+    fn try_range_recovery(&self,epoch:&str,seq:u64)->Result<Option<(String,u64)>>{
+        use crate::range_tree as tree;
+        let response=self.req(reqwest::Method::GET,"/v1/tree").send()?;
+        if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(None);}
+        let summary:tree::TreeSummary=response.error_for_status()?.json()?;
+        ensure!(summary.epoch==epoch&&summary.seq>=seq&&summary.branches.values().all(|h|valid_hash(h)),"invalid range summary");
+        let own=tree::summarize(&self.db.db,tree::REMOTE)?;
+        let diff:BTreeSet<u8>=own.keys().chain(summary.branches.keys()).copied().filter(|k|own.get(k)!=summary.branches.get(k)).collect();
+        if diff.len()>tree::MAX_BRANCHES{return Ok(None);}
+        let branches:Vec<u8>=diff.iter().copied().collect();
+        let local=tree::leaves(&self.db.db,tree::REMOTE,&branches)?;
+        let remote:std::collections::BTreeMap<u16,String>=if branches.is_empty(){Default::default()}else{
+            self.post("/v1/tree/branches",&tree::BranchRequest{epoch:summary.epoch.clone(),seq:summary.seq,branches})?
+        };
+        ensure!(remote.keys().all(|k|diff.contains(&tree::branch(*k))),"unexpected range branch");
+        let expected:std::collections::BTreeMap<u8,String>=summary.branches.iter().filter(|(k,_)|diff.contains(*k)).map(|(k,v)|(*k,v.clone())).collect();
+        ensure!(tree::branch_hashes(&remote)?==expected,"range branch verification failed");
+        let selected:BTreeSet<u16>=local.keys().chain(remote.keys()).copied().filter(|k|local.get(k)!=remote.get(k)).collect();
+        if selected.len()>tree::MAX_LEAVES{return Ok(None);}
+        let entries:Entries=if selected.is_empty(){Entries::new()}else{
+            self.post("/v1/tree/leaves",&tree::LeafRequest{epoch:summary.epoch.clone(),seq:summary.seq,leaves:selected.iter().copied().collect()})?
+        };
+        self.verify_current_history()?;self.verify_history(&summary.epoch,summary.seq,summary.checkpoint.as_deref())?;
+        crate::clientdb::replace_range_leaves(&self.db,&summary,&selected,entries)?;
+        Ok(Some((summary.epoch,summary.seq)))
     }
     fn sketch_recover_index(&self,summary:&Ranges)->Result<()>{
         use std::io::Read;
