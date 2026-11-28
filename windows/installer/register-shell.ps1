@@ -1,7 +1,9 @@
 param([Parameter(Mandatory=$true)][string]$InstallDirectory,[switch]$Remove)
 $ErrorActionPreference = 'Stop'
-$package = Get-AppxPackage -Name 'CloudSync.Shell'
-if ($package) { $package | Remove-AppxPackage }
+if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+    $package = Get-AppxPackage -Name 'CloudSync.Shell'
+    if ($package) { $package | Remove-AppxPackage }
+}
 $classes = 'HKCU:\Software\Classes'
 $verbs = @(
     @{ Name='Exclude'; Id='c41ee697-c171-4b53-bc66-d48830897a41'; Types=@('*','Directory') },

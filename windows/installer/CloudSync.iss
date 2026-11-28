@@ -92,7 +92,7 @@ Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "R
 
 [Run]
 Filename: "{app}\CloudSyncDesktop.exe"; Description: "Open CloudSync"; Flags: nowait postinstall skipifsilent unchecked
-Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--all-profiles --background"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
+Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--restart-profiles --background"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
 
 [Code]
 const

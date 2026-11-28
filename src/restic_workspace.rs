@@ -64,6 +64,20 @@ impl Mounted{
                 snapshots.insert(info.reference.snapshot);
             }
         }
+        // Excluded remote versions remain protected even after the local
+        // placeholder is converted to an ordinary file or omitted from backup.
+        let rules=Rules::read(&self.w.state)?;
+        let mut q=self.db.db.prepare("SELECT path,reference FROM restic_files WHERE kind='file' AND reference IS NOT NULL")?;
+        let mut rows=q.query([])?;
+        while let Some(row)=rows.next()?{
+            let path:String=row.get(0)?;
+            if rules.excludes(&path){
+                let raw:String=row.get(1)?;let r:Reference=serde_json::from_str(&raw)?;
+                ensure!(r.repository==self.repository,"foreign excluded reference");
+                snapshots.insert(r.snapshot);
+            }
+        }
+        drop(rows);drop(q);
         if crate::journal::capture(&self.w.root).ok().as_ref()!=Some(&before){return Ok(())}
         let t=self.db.db.unchecked_transaction()?;
         t.execute("DELETE FROM restic_pins",[])?;
@@ -104,7 +118,16 @@ impl Mounted{
             if rows.is_empty(){break}
             for(p,kind,raw)in rows{
                 after=p.clone();
-                if rules.excludes(&p){continue}
+                if rules.excludes(&p){
+                    // Remember the remote entry without projecting or changing
+                    // it locally; retention must preserve its snapshot.
+                    let old:Option<String>=self.db.db.query_row("SELECT kind FROM restic_files WHERE path=?1",[&p],|r|r.get(0)).optional()?;
+                    if old.is_none(){
+                        if kind=="file"{let v:FileVersion=serde_json::from_str(&raw)?;let r=Reference::from_version(&self.repository,&v)?;self.remember(&p,"file",Some(&r))?;}
+                        else{self.remember(&p,"dir",None)?;}
+                    }
+                    continue
+                }
                 let target=self.w.path(&p)?;
                 let old:Option<(String,Option<String>)>=self.db.db.prepare_cached("SELECT kind,reference FROM restic_files WHERE path=?1")?.query_row([&p],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
                 let m=match fs::symlink_metadata(&target){Ok(m)=>Some(m),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,Err(e)=>return Err(e.into())};

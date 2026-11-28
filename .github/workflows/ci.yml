@@ -202,6 +202,24 @@ jobs:
         run: |
           $sign = '${{ inputs.sign_release }}' -eq 'true'
           ./tests/windows-installer.ps1 -Architecture ${{ matrix.arch }} -RequireSigning:$sign
+  storage-protocols:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [s3, webdav, sftp, ftp, ftps]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y rclone python3-venv
+          python3 -m venv "$RUNNER_TEMP/protocol-tests"
+          "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
+      - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ${{ matrix.backend }}'
   scale:
     runs-on: ubuntu-latest
     timeout-minutes: 30

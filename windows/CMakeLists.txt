@@ -61,3 +61,7 @@ foreach(target CloudSyncShell CloudSyncShellHost)
     target_compile_options(${target} PRIVATE /utf-8 /W4)
     target_link_libraries(${target} PRIVATE ole32 shell32 advapi32 uuid)
 endforeach()
+
+add_executable(CloudSyncShellTest shell_test.cpp)
+target_compile_definitions(CloudSyncShellTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(CloudSyncShellTest PRIVATE ole32 shell32 advapi32 uuid)

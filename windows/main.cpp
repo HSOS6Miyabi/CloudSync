@@ -41,6 +41,7 @@
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 
 extern "C" {
@@ -1144,12 +1145,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             pauseSubmenu.IsEnabled(true);resumeItem.IsEnabled(false);settingsMenu.ShowAt(gearButton);
             co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
             capture_visual(panel,directory,theme.second+L"-activity-menu",true,&setup);
-            // Exercise the real submenu using keyboard navigation.
-            if(!pauseSubmenu.Focus(FocusState::Programmatic))throw std::runtime_error("Pause submenu could not receive focus");
-            INPUT keys[2]{};keys[0].type=INPUT_KEYBOARD;keys[0].ki.wVk=VK_RIGHT;
-            keys[1]=keys[0];keys[1].ki.dwFlags=KEYEVENTF_KEYUP;
-            if(SendInput(2,keys,sizeof(INPUT))!=2)throw std::runtime_error("Could not open pause submenu");
-            co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
+            // Open the real submenu through its visible input target.
+            auto peer=Microsoft::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(pauseSubmenu);
+            if(peer){
+                auto point=peer.GetClickablePoint();
+                if(std::isfinite(point.X)&&std::isfinite(point.Y)){
+                    SetCursorPos(static_cast<int>(point.X),static_cast<int>(point.Y));
+                    co_await winrt::resume_after(std::chrono::milliseconds(650));co_await ui;
+                    if(firstPauseItem.ActualWidth()<=0||firstPauseItem.ActualHeight()<=0){
+                        INPUT mouse[2]{};mouse[0].type=INPUT_MOUSE;mouse[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN;
+                        mouse[1]=mouse[0];mouse[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
+                        if(SendInput(2,mouse,sizeof(INPUT))!=2)throw std::runtime_error("Could not click pause submenu");
+                        co_await winrt::resume_after(std::chrono::milliseconds(600));co_await ui;
+                    }
+                }
+            }
+            if(firstPauseItem.ActualWidth()<=0||firstPauseItem.ActualHeight()<=0){
+                pauseSubmenu.Focus(FocusState::Programmatic);
+                INPUT keys[2]{};keys[0].type=INPUT_KEYBOARD;keys[0].ki.wVk=VK_RIGHT;
+                keys[1]=keys[0];keys[1].ki.dwFlags=KEYEVENTF_KEYUP;
+                if(SendInput(2,keys,sizeof(INPUT))!=2)throw std::runtime_error("Could not open pause submenu");
+                co_await winrt::resume_after(std::chrono::milliseconds(600));co_await ui;
+            }
             if(firstPauseItem.ActualWidth()<=0||firstPauseItem.ActualHeight()<=0)throw std::runtime_error("Pause options were not rendered");
             capture_visual(panel,directory,theme.second+L"-activity-pause-options",true,&setup);
             settingsMenu.Hide();
@@ -1219,7 +1236,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         auto has=[&](std::wstring const& v){return std::find(args.begin(),args.end(),v)!=args.end();};
         auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};
         if(has(L"--shutdown")){EnumWindows([](HWND h,LPARAM)->BOOL{wchar_t cls[128]{};if(GetClassNameW(h,cls,128)&&wcscmp(cls,L"CloudSync.NotificationHost")==0)PostMessageW(h,WM_APP+44,0,0);return TRUE;},0);return 0;}
-        if(has(L"--all-profiles")){for(auto const& id:profile_ids())if(profile_autostart(id))open_profile(id,true);return 0;}
+        if(has(L"--all-profiles")||has(L"--restart-profiles")){
+            bool restartProfiles=has(L"--restart-profiles");
+            for(auto const& id:profile_ids())if(restartProfiles||profile_autostart(id))open_profile(id,true);
+            return 0;
+        }
         auto id=value(L"--profile");if(!id.empty())choose_profile(id);
         for(auto const& action:{L"--shell-exclude",L"--shell-include",L"--shell-history"}){
             auto path=value(action);if(path.empty())continue;
