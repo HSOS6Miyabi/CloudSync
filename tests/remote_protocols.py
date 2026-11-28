@@ -137,11 +137,25 @@ FTPServer(("127.0.0.1", int(sys.argv[2])), handler).serve_forever()
         if backend == "ftps":
             cert = directory / "certificate.crt"
             key = directory / "certificate.key"
+            ca_cert = directory / "ca.crt"
+            ca_key = directory / "ca.key"
+            csr = directory / "server.csr"
+            extensions = directory / "server.ext"
+            extensions.write_text("basicConstraints=critical,CA:FALSE\n"
+                                  "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                                  "extendedKeyUsage=serverAuth\n"
+                                  "subjectAltName=IP:127.0.0.1\n")
             run("openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
-                "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
-                "-keyout", key, "-out", cert)
+                "-subj", "/CN=CloudSync CI FTPS CA",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout", ca_key, "-out", ca_cert)
+            run("openssl", "req", "-nodes", "-newkey", "rsa:2048",
+                "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", csr)
+            run("openssl", "x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key,
+                "-CAcreateserial", "-days", "1", "-extfile", extensions, "-out", cert)
             ca = Path("/usr/local/share/ca-certificates/cloudsync-ci-ftps.crt")
-            run("sudo", "cp", cert, ca)
+            run("sudo", "cp", ca_cert, ca)
             run("sudo", "update-ca-certificates")
             args.extend((cert, key))
     try:
