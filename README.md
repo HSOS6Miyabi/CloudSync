@@ -87,3 +87,20 @@ The native client uses eight simultaneous chunk transfers by default. Set `--par
 The SQLite content catalog records verified chunk hashes and offsets in existing ordinary files. Uploads and downloads can reuse matching chunks from other indexed files, including copies and moved files. No separate permanent content store is required. Both transfer directions negotiate Zstandard compression when it reduces the payload.
 
 Expired server change logs are recovered using bounded Rateless IBLT difference sketches for large indexes. Every decoded result is verified against the server's BLAKE3 partition summaries. If the sketch budget is exhausted or a snapshot changes, the client uses the partition or complete-snapshot recovery path. The sketch stream uses a compact binary representation over HTTP/1.1 or HTTP/2.
+
+
+## Large workspaces and native moves
+
+The server stages complete scans in SQLite temporary tables and commits only after successful enumeration. Snapshot responses are paginated. Partition digests are calculated when requested. Content-defined chunk boundaries and BLAKE3 hashes are calculated using a bounded worker pool while preserving the existing wire format. Ordinary clients can apply clean file and directory renames without transferring file data; source revisions and destination vacancy are verified before the server renames an object.
+
+The Linux scale job measures one million index records and a real 100,000-file directory tree, recording elapsed time, index size and peak resident memory in the CI log. Run the physical test with CLOUDSYNC_BENCH_FILES=1000000 for a million-file directory tree.
+
+## Storage management
+
+Configure the server with --workspace-bytes, --staging-bytes, --history-days, --history-bytes and --staging-days. A zero workspace or staging limit means unlimited. Historical versions default to 30 days and 10 GiB; stale staging data defaults to seven days. Versions created by native synchronization are available through authenticated GET /v1/history, GET /v1/history/file?id=ID and POST /v1/history/restore. Restore takes id, operation (a unique 64-character hexadecimal ID), epoch, basis (current target revision, or zero if absent), and optional path. GET /v1/usage reports logical live, retained, staging and unmanaged bytes. Direct filesystem changes are not intercepted before they occur; filesystem-level quotas or snapshots are needed to enforce limits or preserve versions of externally overwritten files.
+
+## Windows releases and updates
+
+The desktop and offline installer build for x64 and ARM64 Windows. About includes update checking, manual installation of signed updates and opt-in automatic installation. Update downloads are restricted to the project's GitHub Releases, checked against the SHA-256 checksum and validated using Windows Authenticode. Automatic installation additionally requires the exact signer certificate of the installed desktop. Unsigned installations and certificate changes require a manual upgrade.
+
+The signed release workflow runs on version tags vX.Y.Z matching Cargo.toml. Set the repository signing secrets CLOUDSYNC_SIGNING_PFX_BASE64 and CLOUDSYNC_SIGNING_PASSWORD to a valid code-signing certificate and its password before creating a release tag. Signing is required for release publication; ordinary CI builds remain available as test artifacts.

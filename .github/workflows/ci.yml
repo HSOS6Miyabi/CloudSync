@@ -4,6 +4,16 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      sign_release:
+        type: boolean
+        default: false
+    secrets:
+      CLOUDSYNC_SIGNING_PFX_BASE64:
+        required: false
+      CLOUDSYNC_SIGNING_PASSWORD:
+        required: false
 concurrency:
   group: native-${{ github.ref }}
   cancel-in-progress: true
@@ -87,7 +97,12 @@ jobs:
           path: windows/build/Release/
       - name: Build offline Windows installer
         shell: pwsh
-        run: ./windows/installer/build.ps1 -Architecture ${{ matrix.arch }} -AgentPath target/${{ matrix.target }}/release/cloudsync.exe
+        env:
+          CLOUDSYNC_SIGNING_PFX_BASE64: ${{ inputs.sign_release && secrets.CLOUDSYNC_SIGNING_PFX_BASE64 || '' }}
+          CLOUDSYNC_SIGNING_PASSWORD: ${{ inputs.sign_release && secrets.CLOUDSYNC_SIGNING_PASSWORD || '' }}
+        run: |
+          $sign = '${{ inputs.sign_release }}' -eq 'true'
+          ./windows/installer/build.ps1 -Architecture ${{ matrix.arch }} -AgentPath target/${{ matrix.target }}/release/cloudsync.exe -RequireSigning:$sign
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-installer-${{ matrix.arch }}

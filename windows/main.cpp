@@ -202,10 +202,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     Window settings{nullptr},panel{nullptr};
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
     PasswordBox token{nullptr};
-    ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr};
+    ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr};
-    Button connect{nullptr},disconnect{nullptr},apply{nullptr},detachButton{nullptr};
-    TextBlock status{nullptr},detail{nullptr},accountLabel{nullptr},summary{nullptr},settingsStatus{nullptr},empty{nullptr};
+    Button connect{nullptr},disconnect{nullptr},apply{nullptr},detachButton{nullptr},checkUpdateButton{nullptr},installUpdateButton{nullptr};
+    TextBlock status{nullptr},detail{nullptr},accountLabel{nullptr},summary{nullptr},settingsStatus{nullptr},empty{nullptr},updateStatus{nullptr};
     FontIcon statusIcon{nullptr};
     ProgressRing progress{nullptr};
     StackPanel recent{nullptr};
@@ -219,6 +219,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     UINT taskbarCreated=0;
     bool trayAdded=false,panelVisible=false,settingsVisible=false,quitting=false,restart=false,menuOpen=false,paused=false,wasError=false,wasBusy=false,smoke=false;
     int iconState=-1;
+    bool updateBusy=false;
+    uint64_t nextUpdateCheck=0;
     bool recentDirty=false,activeCloud=false,detaching=false,detachOnly=false,detachSucceeded=false;
     fs::path activeState,activeRoot;
     std::wstring activeEndpoint;
@@ -464,7 +466,71 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             wasError=true;update_status(L"Syncing is interrupted",L"CloudSync will retry automatically.",false,2);
         }
     }
+    static std::string update_tool(bool download){
+        auto exe=executable_dir()/L"cloudsync.exe";
+        auto desktop=executable_dir()/L"CloudSyncDesktop.exe";
+        std::wstring cmd=quote(exe.wstring())+L" check-update --desktop "+quote(desktop.wstring());
+        if(download)cmd+=L" --download";
+        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE reader=nullptr,writer=nullptr;
+        if(!CreatePipe(&reader,&writer,&sa,0))throw std::runtime_error("Cannot create update output pipe");
+        SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0);
+        STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;
+        PROCESS_INFORMATION pi{};
+        auto env=child_environment(L"");
+        BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),exe.parent_path().c_str(),&si,&pi);
+        CloseHandle(writer);
+        if(!ok){CloseHandle(reader);throw std::runtime_error("Cannot start update checker");}
+        CloseHandle(pi.hThread);
+        std::string out;char b[4096];DWORD n=0;
+        while(ReadFile(reader,b,sizeof b,&n,nullptr)&&n){if(out.size()<65536)out.append(b,n);}
+        CloseHandle(reader);WaitForSingleObject(pi.hProcess,INFINITE);DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);
+        if(code)throw std::runtime_error(out.empty()?"Update check failed":out);
+        return out;
+    }
+    winrt::fire_and_forget check_updates(bool download=false,bool automatic=false){
+        if(updateBusy||quitting||smoke)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        updateBusy=true;checkUpdateButton.IsEnabled(false);installUpdateButton.IsEnabled(false);
+        updateStatus.Text(download?L"Downloading and verifying update…":L"Checking for updates…");
+        std::string result,error;
+        co_await winrt::resume_background();
+        try{result=update_tool(download);}catch(std::exception const& e){error=e.what();}
+        co_await ui;
+        if(quitting)co_return;
+        updateBusy=false;checkUpdateButton.IsEnabled(true);
+        nextUpdateCheck=unix_time()+86400;
+        if(!error.empty()){
+            try{updateStatus.Text(to_hstring(error));}catch(...){updateStatus.Text(L"Update check failed. Try again later.");}
+            co_return;
+        }
+        try{
+            auto data=Windows::Data::Json::JsonObject::Parse(to_hstring(result));
+            bool available=data.GetNamedBoolean(L"available"),trusted=data.GetNamedBoolean(L"can_install");
+            if(!available){updateStatus.Text(L"CloudSync is up to date.");co_return;}
+            auto version=std::wstring(data.GetNamedString(L"version"));
+            if(!trusted){updateStatus.Text(hstring(L"Version "+version+L" is available. Download it from GitHub Releases."));co_return;}
+            updateStatus.Text(hstring(L"Version "+version+L" is available."));
+            installUpdateButton.IsEnabled(true);
+            if(download){
+                auto path=std::wstring(data.GetNamedString(L"installer"));
+                if(path.empty()||!fs::is_regular_file(path))throw std::runtime_error("Verified installer missing");
+                if(automatic&&(!automaticUpdates.IsOn()||wasBusy||detaching)){
+                    updateStatus.Text(L"Update ready. Install it when synchronization has finished.");co_return;
+                }
+                auto args=automatic?L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RESTARTAPP=1":L"";
+                if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",path.c_str(),args,nullptr,SW_SHOWNORMAL))<=32)
+                    throw std::runtime_error("Could not launch the verified installer");
+                updateStatus.Text(L"Installer started. CloudSync will close safely during the upgrade.");
+            }else if(automatic&&automaticUpdates.IsOn()){
+                check_updates(true,true);
+            }
+        }catch(hresult_error const& e){updateStatus.Text(e.message());}
+        catch(std::exception const& e){updateStatus.Text(to_hstring(e.what()));}
+    }
     void poll(){
+        if(!smoke&&!quitting&&automaticUpdates&&automaticUpdates.IsOn()&&!updateBusy&&unix_time()>=nextUpdateCheck&&!wasBusy&&!detaching){
+            nextUpdateCheck=unix_time()+86400;check_updates(false,true);
+        }
         if(!child)return;
         DWORD avail=0;size_t total=0;
         while(total<131072&&PeekNamedPipe(pipe,nullptr,0,nullptr,&avail,nullptr)&&avail){
@@ -629,8 +695,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto options=StackPanel();options.Spacing(12);notifyError=toggle(L"Notify me when synchronization needs attention",load_setting(L"NotifyError",L"1")==L"1");notifyComplete=toggle(L"Notify me when synchronization completes",load_setting(L"NotifyComplete",L"0")==L"1");options.Children().Append(notifyError);options.Children().Append(notifyComplete);
         notificationsPage.Children().Append(setting_card(L"Notification preferences",L"Notifications appear near the taskbar.",options));pages.push_back(notificationsPage);
         trace("settings: about page");auto aboutPage=page(L"About",L"CloudSync for Windows");
-        auto version=StackPanel();version.Spacing(8);version.Children().Append(text(L"Version 0.1.0",15,true));version.Children().Append(subdued(L"Native Rust synchronization engine · WinUI 3"));auto repo=button(L"Project on GitHub");repo.Click([](auto&&,auto&&){ShellExecuteW(nullptr,L"open",L"https://github.com/HSOS6Miyabi/CloudSync",nullptr,nullptr,SW_SHOWNORMAL);});version.Children().Append(repo);
+        auto version=StackPanel();version.Spacing(8);version.Children().Append(text(L"Version " CLOUDSYNC_VERSION,15,true));version.Children().Append(subdued(L"Native Rust synchronization engine · WinUI 3"));auto repo=button(L"Project on GitHub");repo.Click([](auto&&,auto&&){ShellExecuteW(nullptr,L"open",L"https://github.com/HSOS6Miyabi/CloudSync",nullptr,nullptr,SW_SHOWNORMAL);});version.Children().Append(repo);
         aboutPage.Children().Append(setting_card(L"Application information",L"",version));
+        auto updates=StackPanel();updates.Spacing(12);
+        automaticUpdates=toggle(L"Automatically install trusted updates",load_setting(L"AutomaticUpdates",L"0")==L"1");
+        automaticUpdates.Toggled([this](auto&&,auto&&){safe([this]{save_setting(L"AutomaticUpdates",automaticUpdates.IsOn()?L"1":L"0");if(automaticUpdates.IsOn())nextUpdateCheck=unix_time()+5;});});
+        updates.Children().Append(automaticUpdates);
+        updateStatus=subdued(L"Check for a newer CloudSync release.");updates.Children().Append(updateStatus);
+        auto updateActions=StackPanel();updateActions.Orientation(Orientation::Horizontal);updateActions.Spacing(8);
+        checkUpdateButton=button(L"Check for updates");installUpdateButton=button(L"Install update");installUpdateButton.IsEnabled(false);
+        checkUpdateButton.Click([this](auto&&,auto&&){check_updates();});installUpdateButton.Click([this](auto&&,auto&&){check_updates(true,false);});
+        updateActions.Children().Append(checkUpdateButton);updateActions.Children().Append(installUpdateButton);
+        auto releases=button(L"Release notes");releases.Click([](auto&&,auto&&){ShellExecuteW(nullptr,L"open",L"https://github.com/HSOS6Miyabi/CloudSync/releases",nullptr,nullptr,SW_SHOWNORMAL);});
+        updateActions.Children().Append(releases);updates.Children().Append(updateActions);
+        aboutPage.Children().Append(setting_card(L"Updates",L"Automatic installation is available for signed releases from the current trusted publisher.",updates));
         activity=TextBox();activity.IsReadOnly(true);activity.AcceptsReturn(true);activity.TextWrapping(TextWrapping::Wrap);activity.Height(220);activity.PlaceholderText(L"Synchronization messages appear here.");activity.Text(hstring(log));
         aboutPage.Children().Append(setting_card(L"Activity log",L"Details about synchronization, connection and recovery.",activity));pages.push_back(aboutPage);
         navigation.SelectionChanged([this](auto&&,auto&&){int i=navigation.SelectedIndex();if(i>=0&&static_cast<size_t>(i)<pages.size()){auto scroll=ScrollViewer();scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);if(auto old=pageHost.Content().try_as<ScrollViewer>())old.Content(nullptr);scroll.Content(pages[i]);pageHost.Content(scroll);}});
@@ -678,7 +756,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Resources().MergedDictionaries().Append(XamlControlsResources());trace("OnLaunched: resources ready");
         smoke=std::wstring(GetCommandLineW()).find(L"--smoke-test")!=std::wstring::npos;
         build_panel();trace("panel built");build_settings();trace("settings built");create_tray();trace("tray ready");update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
-        timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));timer.Tick([this](auto&&,auto&&){poll();});timer.Start();
+        timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));timer.Tick([this](auto&&,auto&&){poll();});timer.Start();nextUpdateCheck=unix_time()+10;
         if(smoke){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
         if(!root.Text().empty()&&!server.Text().empty()&&token.Password().size()>=16)safe([this]{launch();});
         else show_settings(1);

@@ -82,12 +82,18 @@ Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "T
 
 [Run]
 Filename: "{app}\CloudSyncDesktop.exe"; Description: "Open CloudSync"; Flags: nowait postinstall skipifsilent unchecked
+Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--background"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
 
 [Code]
 const
   DesktopMutex = 'Local\CloudSync.Desktop';
   SettingsKey = 'Software\CloudSync\Desktop';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+function RestartAfterUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:RESTARTAPP|0}') = '1';
+end;
 
 function StopDesktop(): Boolean;
 var
