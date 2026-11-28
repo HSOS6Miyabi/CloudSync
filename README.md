@@ -82,15 +82,20 @@ For systemd, RuntimeDirectory=cloudsync and RuntimeDirectoryMode=0750 can manage
 
 ## Selective synchronization
 
-Create `exclusions.txt` in a client's separate index directory. Use one workspace-relative file or directory path per line (UTF-8, with forward slashes or Windows backslashes). A directory rule also excludes all descendants. For example:
+The client reads UTF-8 `exclusions.txt` from its separate index directory before each pass. Existing local and remote files are retained. Excluded paths do not participate in transfers or deletions. Use one rule per line:
 
+    # Literal workspace-relative paths
     Documents/Private
-    build
-    local-notes.txt
+    path:reports/literal[1]
+    # Match names at any directory depth
+    glob:node_modules
+    glob:*.bak
+    # Match workspace-relative paths
+    glob:projects/**/cache
 
-In the Windows desktop settings, open **Sync and backup → Selective synchronization → Edit synchronization exclusions** to edit this list.
+The default rules exclude `*.crdownload`, `*.tmp` and `*.temp`. Add `@no-defaults` to disable those defaults. Matching is case-insensitive, directory matches include all descendants, and literal paths accept Windows backslashes. Rules selected through the file exclusion commands are stored separately in `exclusions.manual.txt`. Removing a manual rule does not override a matching custom glob. Removing exclusions reconciles retained versions and preserves conflicts. Directory changes that would affect known excluded descendants are deferred.
 
-Paths use the same case-insensitive comparison as the synchronization index. Rules are reloaded before each synchronization pass. Existing local and server files are retained; excluded paths are not scanned, uploaded, downloaded or treated as deletions. A directory deletion or type replacement that would affect an excluded descendant is deferred. Remove a rule to reconcile the path against its retained common history, including conflict preservation. The rules are local to this client and do not change other devices or server-side permissions.
+In the Windows desktop settings, choose **Sync and backup → Selective synchronization → Edit synchronization exclusions**.
 
 ## Workspace safety
 

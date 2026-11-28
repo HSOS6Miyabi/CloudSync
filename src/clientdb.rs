@@ -381,6 +381,13 @@ pub fn tree_digest(db:&Index,scope:i64,root:&str,versioned:bool)->Result<(u64,St
     }
     Ok((n,h.finalize().to_hex().to_string()))
 }
+pub fn move_intersects_rules(db:&Index,from:&str,to:&str)->Result<bool>{
+    let (lo,hi)=prefix_bounds(&from.to_lowercase());
+    Ok(db.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope IN(0,1,2)
+        AND cloudsync_fold(e.path)>=?1 AND cloudsync_fold(e.path)<?2
+        AND (cloudsync_excluded(e.path) OR cloudsync_excluded(?3||substr(e.path,length(?4)+1))))")?
+        .query_row(params![lo,hi,to,from],|r|r.get(0))?)
+}
 pub fn clean_move(db:&Index,unchanged:i64,moved:i64,source:&str,destination:&str)->Result<bool>{
     if crate::moves::validate_paths(source,destination).is_err(){return Ok(false);}
     let base=tree_digest(db,0,source,false)?;
@@ -415,9 +422,13 @@ pub fn prepare(db:&Index)->Result<()>{
         -- by synchronization. Leave its entire unresolved subtree pending.
         DROP TABLE IF EXISTS temp.sync_protected_roots;
         CREATE TEMP TABLE sync_protected_roots(path TEXT PRIMARY KEY) WITHOUT ROWID;
-        INSERT INTO sync_protected_roots SELECT path FROM sync_plan
-          WHERE cloudsync_overlap(path) AND lk<>rk
-          AND (bk='dir' OR (lk='dir' AND rk='file') OR (lk='file' AND rk='dir'));
+        INSERT INTO sync_protected_roots SELECT p.path FROM sync_plan p
+          WHERE lk<>rk AND (bk='dir' OR (lk='dir' AND rk='file') OR (lk='file' AND rk='dir'))
+          AND (cloudsync_overlap(p.path) OR EXISTS(
+            SELECT 1 FROM client_entries e WHERE e.scope IN(0,1,2)
+              AND cloudsync_fold(e.path)>=cloudsync_fold(p.path)||'/'
+              AND cloudsync_fold(e.path)<cloudsync_fold(p.path)||'0'
+              AND cloudsync_excluded(e.path)));
         DELETE FROM sync_plan WHERE EXISTS(SELECT 1 FROM sync_protected_roots r
           WHERE sync_plan.path=r.path OR (sync_plan.path>=r.path||'/' AND sync_plan.path<r.path||'0'));
         CREATE TEMP TABLE sync_dirs(path TEXT PRIMARY KEY,preserve INTEGER NOT NULL) WITHOUT ROWID;

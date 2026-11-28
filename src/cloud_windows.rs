@@ -111,13 +111,29 @@ impl Provider{
                 if !exclude||attrs&SPECIAL_ATTRS!=0{return Ok(());}
                 Vec::new()
             };
-            hr(unsafe{cs_cache_policy(wide(path).as_ptr(),identity.as_ptr(),identity.len() as u32,i32::from(exclude))})
-                .with_context(||format!("apply file availability policy to {name}"))?;
-            Ok(())
+            let result=hr(unsafe{cs_cache_policy(wide(path).as_ptr(),identity.as_ptr(),identity.len() as u32,i32::from(exclude))})
+                .with_context(||format!("apply file availability policy to {name}"));
+            // A browser or editor may still hold an ordinary temporary file.
+            // Its exclusion is enforced independently of the optional icon.
+            if exclude&&identity.is_empty(){if let Err(e)=result{eprintln!("Excluded local item: {e:#}");}return Ok(());}
+            result.map(|_|())
         };
         let walk=|root:&Path,min_depth:usize|->Result<()>{
-            for d in walkdir::WalkDir::new(root).min_depth(min_depth).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK)){
-                let d=d?;apply(d.path())?;
+            let mut it=walkdir::WalkDir::new(root).min_depth(min_depth).into_iter();
+            while let Some(item)=it.next(){
+                let d=item?;
+                if d.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){if d.file_type().is_dir(){it.skip_current_dir();}continue;}
+                let name=d.path().strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
+                let excluded_directory=d.file_type().is_dir()&&rules.excludes(&name);
+                apply(d.path())?;
+                if excluded_directory{
+                    let lo=format!("{}/",name.to_lowercase());let hi=format!("{}0",name.to_lowercase());
+                    let known:bool=db.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM client_entries WHERE scope IN(0,2) AND cloudsync_fold(path)>=?1 AND cloudsync_fold(path)<?2)")?
+                        .query_row(rusqlite::params![lo,hi],|r|r.get(0))?;
+                    // An excluded directory that has never participated in
+                    // synchronization does not require per-child conversion.
+                    if !known{it.skip_current_dir();}
+                }
             }Ok(())
         };
         match scan{
