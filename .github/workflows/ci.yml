@@ -89,6 +89,11 @@ jobs:
           key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
       - run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
       - run: cmake --build windows/build --config Release --parallel
+      - name: Verify native Explorer command COM classes
+        shell: pwsh
+        run: |
+          & windows/build/Release/CloudSyncShellTest.exe (Resolve-Path windows/build/Release/CloudSyncShell.dll).Path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Launch WinUI 3 and validate the settings and activity center
         shell: pwsh
         run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots

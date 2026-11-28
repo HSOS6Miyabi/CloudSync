@@ -22,7 +22,7 @@ fn streaming_scan_is_atomic_and_keeps_moved_identity(){
 #[test]
 #[ignore="million-record storage benchmark; run explicitly in release mode"]
 fn million_record_streaming_index(){
-    let count:usize=1_000_000;
+    let count:usize=std::env::var("CLOUDSYNC_BENCH_RECORDS").ok().and_then(|n|n.parse().ok()).unwrap_or(1_000_000);
     let t=tempfile::tempdir().unwrap();
     let path=t.path().join("index.db");
     let mut db=Index::open(&path,t.path()).unwrap();
