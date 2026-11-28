@@ -78,7 +78,7 @@ fn flush_groups(t:&Transaction)->Result<()>{
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
         let db=Connection::open(path)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
         if let Some(old)=meta(&db,"root")?{ensure!(old==name,"state belongs to another root");}
         else{set(&db,"root",&name)?;}
@@ -153,7 +153,42 @@ impl Index{
         if let Some(m)=&p.mutation{t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&e.wire())?])?;}
         t.execute("DELETE FROM meta WHERE key='pending'",[])?;t.commit()?;Ok(e)
     }
+    pub fn subtree_entries(&self,root:&str)->Result<Entries>{
+        ensure!(valid_path(root),"invalid subtree path");
+        let prefix=format!("{root}/");let end=format!("{root}0");
+        let mut q=self.db.prepare_cached("SELECT path,entry FROM entries WHERE path=?1 OR (path>=?2 AND path<?3) ORDER BY path")?;
+        let mut rows=q.query(params![root,prefix,end])?;let mut out=Entries::new();
+        while let Some(r)=rows.next()?{out.insert(r.get(0)?,serde_json::from_str(&r.get::<_,String>(1)?)?);}
+        Ok(out)
+    }
+    pub fn move_receipt(&self,m:&crate::moves::MoveRequest)->Result<Option<crate::moves::MoveReceipt>>{
+        let r:Option<(String,String)>=self.db.query_row("SELECT request,receipt FROM move_receipts WHERE id=?1",[&m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((req,receipt))=r{ensure!(req==json(m)?,"move identifier reused");return Ok(Some(serde_json::from_str(&receipt)?));}
+        Ok(None)
+    }
+    pub fn prepare_move(&self,p:&crate::moves::MovePending)->Result<()>{
+        ensure!(self.pending()?.is_none()&&self.pending_move()?.is_none(),"pending filesystem mutation");
+        set(&self.db,"pending_move",&json(p)?)
+    }
+    pub fn pending_move(&self)->Result<Option<crate::moves::MovePending>>{Ok(meta(&self.db,"pending_move")?.map(|s|serde_json::from_str(&s)).transpose()?)}
+    pub fn clear_move(&self)->Result<()>{self.db.execute("DELETE FROM meta WHERE key='pending_move'",[])?;Ok(())}
+    pub fn finish_move(&mut self,p:&crate::moves::MovePending,old:&Entries,dest:Entries,source:Entries)->Result<()>{
+        let m=&p.request;let t=self.db.transaction()?;
+        for name in old.keys(){update(&t,name,Entry::default())?;}
+        for(name,mut e)in dest{
+            let former=format!("{}{}",m.source,&name[m.destination.len()..]);
+            if let Some(previous)=old.get(&former){
+                if previous.file_key==e.file_key{e.object_id=previous.object_id.clone();}
+            }
+            update(&t,&name,e)?;
+        }
+        for(name,e)in source{update(&t,&name,e)?;}
+        let receipt=crate::moves::MoveReceipt{seq:number(&t,"seq")?};
+        t.execute("INSERT INTO move_receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&receipt)?])?;
+        t.execute("DELETE FROM meta WHERE key='pending_move'",[])?;t.commit()?;Ok(())
+    }
     pub fn recover(&mut self,w:&Workspace)->Result<()>{
+        crate::moves::recover(w,self)?;
         if let Some(p)=self.pending()?{
             if let Err(err)=w.apply(&p.apply){
                 let path=w.path(&p.apply.path)?;

@@ -264,6 +264,40 @@ impl Client{
         if let Ok(line)=serde_json::to_string(&a){println!("ACTIVITY {line}");}
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None,false)}
+    fn reconcile_moves(&self,s:&mut ClientState,previous:&Entries,local:&mut Entries)->Result<()>{
+        use crate::moves::{pairs,clean_move,digest_tree,MoveRequest,MoveReceipt};
+        // A placeholder contains a provider-specific file identity. Ordinary
+        // reconciliation refreshes these identities after a remote rename.
+        if self.cloud.is_some(){return Ok(());}
+        let mut pushed=false;
+        for(from,to)in pairs(previous,local,|e|&e.file_key){
+            if !clean_move(&s.base,&s.remote,local,&from,&to){continue;}
+            if digest_tree(&s.base,&from,true)!=digest_tree(&s.remote,&from,true){continue;}
+            if to.rsplit_once('/').is_some_and(|(p,_)|!s.remote.get(p).is_some_and(|e|e.kind=="dir")){continue;}
+            let actual=crate::moves::scan(&self.w,&to)?;
+            if digest_tree(&actual,&to,false)!=digest_tree(local,&to,false){continue;}
+            let basis=digest_tree(&s.remote,&from,true);
+            let id=digest(&serde_json::to_vec(&(&self.id,&s.epoch,&from,&to,&basis))?);
+            let request=MoveRequest{id,epoch:s.epoch.clone(),source:from,destination:to,basis};
+            let response=self.req(reqwest::Method::POST,"/v1/move").json(&request).send()?;
+            if matches!(response.status(),reqwest::StatusCode::NOT_FOUND|reqwest::StatusCode::NOT_IMPLEMENTED){continue;}
+            let _:MoveReceipt=response.error_for_status()?.json()?;pushed=true;
+        }
+        if pushed{self.fetch(s)?;}
+        for(from,to)in pairs(&s.base,&s.remote,|e|&e.object_id){
+            if !clean_move(&s.base,local,&s.remote,&from,&to){continue;}
+            if to.rsplit_once('/').is_some_and(|(p,_)|!local.get(p).is_some_and(|e|e.kind=="dir")){continue;}
+            let actual=crate::moves::scan(&self.w,&from)?;
+            if digest_tree(&actual,&from,false)!=digest_tree(local,&from,false){continue;}
+            crate::moves::rename_no_replace(&self.w.path(&from)?,&self.w.path(&to)?)?;
+            let next=crate::moves::scan(&self.w,&to)?;
+            let former:Vec<_>=crate::reconcile::subtree(local,&from).map(|(p,_)|p.clone()).collect();
+            for p in former{local.remove(&p);}
+            local.extend(next);
+            self.db.save_observed(&s.observed,local)?;s.observed=local.clone();
+        }
+        Ok(())
+    }
     fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool)->Result<()>{
         if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&crate::journal::idle(&self.w,&self.db)?{
             if let Some((epoch,seq,count,bytes))=&self.idle{
@@ -281,12 +315,14 @@ impl Client{
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=crate::journal::plan(&self.w,&self.db,&s.observed,mode,resume&&!recovered)?;
         let scrub=matches!(mode,Scan::Full(true));
-        let local=match crate::catalog::observe_local(&self.w,&self.db,&s.observed,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
+        let previous=s.observed.clone();
+        let mut local=match crate::catalog::observe_local(&self.w,&self.db,&s.observed,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
         if let Err(e)=self.db.save_observed(&s.observed,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
         crate::journal::save(&self.db,cursor.as_ref())?;
         s.observed=local.clone();
         if scrub{crate::catalog::prune(&self.db.db)?;}
         self.fetch(&mut s)?;
+        if let Err(e)=self.reconcile_moves(&mut s,&previous,&mut local){if let Some(o)=observer{o.invalidate();}return Err(e);}
         let plan=crate::reconcile::plan(&s.base,&local,&s.remote);
         for (p,d) in &plan{
             if d.preserve{self.preserve_tree(&s,p,&local)?;}

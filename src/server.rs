@@ -87,7 +87,7 @@ impl Server{
         .route("/v1/sketch",get(sketch)).route("/v1/sketch/lookup",post(sketch_lookup))
         .route("/v1/manifest",get(file_manifest)).route("/v1/chunk",get(chunk))
         .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
-        .route("/v1/commit",post(commit))
+        .route("/v1/commit",post(commit)).route("/v1/move",post(move_entry))
         .route("/v1/events",get(events)).route("/v1/ws",get(ws))
         .route("/dav",any(dav)).route("/dav/",any(dav)).route("/dav/{*path}",any(dav))
         .layer(DefaultBodyLimit::max(64*1024*1024))
@@ -307,6 +307,20 @@ async fn commit(State(s):State<Server>,Json(m):Json<Mutation>)->Api<Json<Entry>>
         return Err(ApiError(StatusCode::LOCKED,"resource locked by WebDAV".into()));
     }
     blocking(move||{let _guard=guard;s.commit_mutation(m)}).await.map(Json)
+}
+async fn move_entry(State(s):State<Server>,Json(m):Json<crate::moves::MoveRequest>)->Api<Json<crate::moves::MoveReceipt>>{
+    let guard=s.writes.clone().lock_owned().await;
+    crate::moves::validate_paths(&m.source,&m.destination).map_err(bad)?;
+    for name in [&m.source,&m.destination]{
+        let p=format!("/{}",name.split('/').map(url_component).collect::<Vec<_>>().join("/"));
+        let p=DavPath::new(&p).map_err(|_|bad("invalid move path"))?;
+        if s.dav_locks.check(&p,None,true,true,vec![]).await.is_err(){return Err(ApiError(StatusCode::LOCKED,"resource locked by WebDAV".into()));}
+    }
+    blocking(move||{
+        let _guard=guard;let mut db=s.db.lock().unwrap();db.recover(&s.w)?;
+        let r=crate::moves::execute(&s.w,&mut db,m)?;
+        s.notice.send_replace(db.seq()?);Ok(r)
+    }).await.map(Json)
 }
 async fn events(State(s):State<Server>)->impl IntoResponse{
     let stream=WatchStream::new(s.notice.subscribe()).map(|seq|Ok::<_,std::convert::Infallible>(Event::default().event("change").id(seq.to_string()).data(seq.to_string())));

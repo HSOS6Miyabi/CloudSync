@@ -189,3 +189,22 @@ fn type_replacement_and_remote_child_conflict(){
     assert!(found);
     let _=stop.send(());
 }
+
+#[test]
+fn directory_move_retains_file_id_on_server_and_peer(){
+    let(t,s,url,stop)=fixture();let mut a=client(t.path(),"move-a",&url);let mut b=client(t.path(),"move-b",&url);
+    put(&a.w.root,"before/sub/file",b"original file");
+    a.sync_once(true).unwrap();b.sync_once(true).unwrap();a.sync_once(true).unwrap();
+    let server_before=s.w.inspect("before/sub/file",None,true).unwrap();
+    let peer_before=b.w.inspect("before/sub/file",None,true).unwrap();
+    let object=s.db.lock().unwrap().entry("before/sub/file").unwrap().object_id;
+    fs::rename(a.w.root.join("before"),a.w.root.join("after")).unwrap();
+    a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+    assert!(!s.w.root.join("before").exists());assert!(!b.w.root.join("before").exists());
+    assert_eq!(get(&s.w.root,"after/sub/file"),b"original file");
+    assert_eq!(get(&b.w.root,"after/sub/file"),b"original file");
+    assert_eq!(s.w.inspect("after/sub/file",None,true).unwrap().file_key,server_before.file_key);
+    assert_eq!(b.w.inspect("after/sub/file",None,true).unwrap().file_key,peer_before.file_key);
+    assert_eq!(s.db.lock().unwrap().entry("after/sub/file").unwrap().object_id,object);
+    let _=stop.send(());
+}

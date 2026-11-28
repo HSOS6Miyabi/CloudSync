@@ -11,3 +11,4 @@ pub mod reconcile;
 pub mod catalog;
 pub mod sketch;
 pub mod journal;
+pub mod moves;
