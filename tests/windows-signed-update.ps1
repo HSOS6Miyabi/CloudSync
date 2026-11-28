@@ -1,4 +1,7 @@
+param([ValidateSet('x64','arm64')][string]$Architecture='x64')
 $ErrorActionPreference = 'Stop'
+$target = if ($Architecture -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+$cmakeArchitecture = if ($Architecture -eq 'arm64') { 'ARM64' } else { 'x64' }
 # Trusting a disposable root is permitted only inside an isolated hosted runner.
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') {
     throw 'The signed upgrade test requires a disposable GitHub-hosted Windows runner.'
@@ -55,10 +58,10 @@ try {
     $oldOut = Join-Path $test 'old'
     $nextOut = Join-Path $test 'next'
     Write-Host '=== Build initial signed installer ==='
-    & ./windows/installer/build.ps1 -Architecture x64 -AgentPath windows/build/Release/cloudsync.exe -OutputDirectory $oldOut -TestSigning
-    $runtime = Join-Path $test 'WindowsAppRuntimeInstall-x64.exe'
-    Copy-Item windows/build/installer-stage/WindowsAppRuntimeInstall-x64.exe $runtime
-    $oldSetup = Join-Path $oldOut "CloudSync-Setup-$old-x64.exe"
+    & ./windows/installer/build.ps1 -Architecture $Architecture -AgentPath windows/build/Release/cloudsync.exe -OutputDirectory $oldOut -TestSigning
+    $runtime = Join-Path $test "WindowsAppRuntimeInstall-$Architecture.exe"
+    Copy-Item "windows/build/installer-stage/WindowsAppRuntimeInstall-$Architecture.exe" $runtime
+    $oldSetup = Join-Path $oldOut "CloudSync-Setup-$old-$Architecture.exe"
     Assert-Signer $oldSetup $cert.Thumbprint
     Write-Host '=== Install initial signed version ==='
     Run-Setup $oldSetup (Join-Path $test 'initial.log')
@@ -79,23 +82,28 @@ try {
     # Compile both native programs with a genuinely incremented version.
     $updated = [regex]::Replace($originalCargo,'(?m)^version\s*=\s*"\d+\.\d+\.\d+"',"version = ""$next""",1)
     [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.toml'),$updated)
-    & cargo build --release --target x86_64-pc-windows-msvc
+    & cargo build --release --target $target
     if ($LASTEXITCODE -ne 0) { throw 'New version Rust build failed' }
-    & cmake -S windows -B windows/build -A x64
+    & cmake -S windows -B windows/build -A $cmakeArchitecture
     if ($LASTEXITCODE -ne 0) { throw 'New version WinUI configuration failed' }
     & cmake --build windows/build --config Release --parallel
     if ($LASTEXITCODE -ne 0) { throw 'New version WinUI build failed' }
     Write-Host '=== Build next signed installer ==='
-    & ./windows/installer/build.ps1 -Architecture x64 -AgentPath target/x86_64-pc-windows-msvc/release/cloudsync.exe -OutputDirectory $nextOut -RuntimeInstaller $runtime -TestSigning
-    $nextSetup = Join-Path $nextOut "CloudSync-Setup-$next-x64.exe"
+    & ./windows/installer/build.ps1 -Architecture $Architecture -AgentPath "target/$target/release/cloudsync.exe" -OutputDirectory $nextOut -RuntimeInstaller $runtime -TestSigning
+    $nextSetup = Join-Path $nextOut "CloudSync-Setup-$next-$Architecture.exe"
     Assert-Signer $nextSetup $cert.Thumbprint
 
     # An independently trusted signer is not the installed publisher.
     $foreign = Join-Path $test 'foreign.exe'
-    Copy-Item target/x86_64-pc-windows-msvc/release/cloudsync.exe $foreign
+    Copy-Item "target/$target/release/cloudsync.exe" $foreign
     $kit = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
     $tool = Get-ChildItem $kit -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending |
-        ForEach-Object { Join-Path $_.FullName 'x64/signtool.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+        ForEach-Object { Join-Path $_.FullName "$Architecture/signtool.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $tool -and $Architecture -eq 'arm64') {
+        $tool = Get-ChildItem $kit -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Join-Path $_.FullName 'x64/signtool.exe' } |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+    }
     if (-not $tool) { throw 'SignTool unavailable' }
     & $tool sign /sha1 $other.Thumbprint /s My /fd SHA256 $foreign
     if ($LASTEXITCODE -ne 0) { throw 'Foreign signer test setup failed' }
@@ -108,7 +116,7 @@ try {
     $env:CLOUDSYNC_NEW_VERSION=$next
     $env:CLOUDSYNC_VERIFIED_UPDATE_RESULT=Join-Path $test 'verified.txt'
     Write-Host '=== Verify trusted signer, invalid checksum and unrelated publisher ==='
-    & cargo test --lib update::tests::signed_update_fixture -- --nocapture
+    & cargo test --target $target --lib update::tests::signed_update_fixture -- --nocapture
     if ($LASTEXITCODE -ne 0) { throw 'Signed update verification test failed' }
     $verified = (Get-Content $env:CLOUDSYNC_VERIFIED_UPDATE_RESULT -Raw).Trim()
     if (-not (Test-Path $verified)) { throw 'Verified update missing' }
@@ -140,10 +148,10 @@ try {
     if (-not $running) { throw 'Automatic update did not restart the application' }
     Start-Process $installedDesktop -ArgumentList '--shutdown' -Wait
     if (-not $running.WaitForExit(15000)) { throw 'Updated desktop did not exit' }
-    & ./tests/windows-desktop.ps1 -Executable $installedDesktop -RequireInstalledRuntime -Architecture x64
+    & ./tests/windows-desktop.ps1 -Executable $installedDesktop -RequireInstalledRuntime -Architecture $Architecture
     $uninstall = Start-Process (Join-Path $install 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
     if ($uninstall.ExitCode -ne 0 -or (Test-Path $installedDesktop)) { throw 'Signed uninstallation failed' }
-    Write-Host "PASS: actual signed $old to $next upgrade, signature and checksum verification, restart, data and settings retention"
+    Write-Host "PASS: actual signed $Architecture $old to $next upgrade, signature and checksum verification, restart, data and settings retention"
 } finally {
     if ($desktop -and -not $desktop.HasExited) { Stop-Process -Id $desktop.Id -Force -ErrorAction SilentlyContinue }
     Get-Process CloudSyncDesktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $install 'CloudSyncDesktop.exe') } | Stop-Process -Force -ErrorAction SilentlyContinue

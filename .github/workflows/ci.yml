@@ -171,29 +171,39 @@ jobs:
         run: /usr/bin/time -v cargo test --release --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
   signed-update:
     needs: desktop
-    runs-on: windows-latest
-    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: x86_64-pc-windows-msvc
+          key: ${{ matrix.target }}
       - uses: actions/cache@v4
         with:
           path: |
             windows/.winapp
             windows/build/winapp-tools
-          key: windows-app-sdk-x64-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
+          key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
       - uses: actions/download-artifact@v4
         with:
-          name: cloudsync-desktop-x64
+          name: cloudsync-desktop-${{ matrix.arch }}
           path: windows/build/Release
       - name: Exercise signed update with disposable trusted certificates
         shell: pwsh
-        run: ./tests/windows-signed-update.ps1
+        run: ./tests/windows-signed-update.ps1 -Architecture ${{ matrix.arch }}
   release-package:
     needs: [core, desktop]
     runs-on: ubuntu-latest
