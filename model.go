@@ -3,7 +3,7 @@ package main
 import (
  "bufio"
  "crypto/rand"
- "crypto/sha256"
+ "github.com/zeebo/blake3"
  "encoding/hex"
  "encoding/json"
  "errors"
@@ -35,7 +35,7 @@ type Entry struct {
 func equal(a,b Entry) bool { return a.Kind==b.Kind && a.Hash==b.Hash && a.Size==b.Size }
 func fingerprint(e Entry) string { if e.Kind=="" {return "-"}; if e.Kind=="dir" {return "dir"}; return e.Hash }
 func randomID() string { var b [16]byte; if _,err:=rand.Read(b[:]);err!=nil { panic(err) }; return hex.EncodeToString(b[:]) }
-func digest(b []byte) string { h:=sha256.Sum256(b);return hex.EncodeToString(h[:]) }
+func digest(b []byte) string { h:=blake3.Sum256(b);return hex.EncodeToString(h[:]) }
 func hashOK(s string) bool { b,e:=hex.DecodeString(s);return e==nil && len(b)==32 && s==strings.ToLower(s) }
 
 func validPath(p string) bool {
@@ -87,7 +87,7 @@ func inspect(root *os.Root,p string,old Entry,force bool)(Entry,error){
  f,err:=root.Open(p);if err!=nil{return Entry{},err};defer f.Close()
  before,err:=f.Stat();if err!=nil{return Entry{},err}
  if !os.SameFile(st,before)||!before.Mode().IsRegular(){return Entry{},errChanged}
- h:=sha256.New();n,err:=io.Copy(h,f);if err!=nil{return Entry{},err}
+ h:=blake3.New();n,err:=io.Copy(h,f);if err!=nil{return Entry{},err}
  after,err:=f.Stat();if err!=nil{return Entry{},err}
  current,err:=root.Lstat(p);if err!=nil{return Entry{},err}
  if n!=before.Size()||after.Size()!=n||!before.ModTime().Equal(after.ModTime())||!os.SameFile(before,current)||!after.ModTime().Equal(current.ModTime()){return Entry{},errChanged}
@@ -126,7 +126,7 @@ func split(b []byte)int {
  return len(b)
 }
 func manifest(r io.Reader)(Manifest,error){
- m:=Manifest{};h:=sha256.New();br:=bufio.NewReaderSize(r,maxChunk)
+ m:=Manifest{};h:=blake3.New();br:=bufio.NewReaderSize(r,maxChunk)
  for {
   b,err:=br.Peek(maxChunk)
   if err!=nil&&err!=io.EOF{return m,err}

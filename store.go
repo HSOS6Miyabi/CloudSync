@@ -76,12 +76,16 @@ func commitEntry(tx *bolt.Tx,p string,e Entry)(Entry,bool,error){
  if seq>retention{floor:=seq-retention;if err=tx.Bucket(logB).Delete(key(floor));err!=nil{return e,false,err};if err=m.Put([]byte("floor"),key(floor));err!=nil{return e,false,err}}
  return e,true,nil
 }
-func(s *Store)refresh(root *os.Root,force bool)(bool,error){
+func(s *Store)refresh(root *os.Root,force bool)(bool,error){return s.refreshUsing(root,force,nil)}
+func(s *Store)refreshUsing(root *os.Root,force bool,o *Observer)(bool,error){
  snap,err:=s.snapshot();if err!=nil{return false,err}
- now,err:=scan(root,snap.Entries,force);if err!=nil{return false,err}
+ now,err:=o.observe(root,snap.Entries,force);if err!=nil{return false,err}
+ paths:=[]string{}
+ for _,p:=range union(snap.Entries,now,nil){if !equal(snap.Entries[p],now[p])||snap.Entries[p].Mtime!=now[p].Mtime{paths=append(paths,p)}}
+ if len(paths)==0{return false,nil}
  changed:=false
  err=s.db.Update(func(tx *bolt.Tx)error{
-  for _,p:=range union(snap.Entries,now,nil){if equal(snap.Entries[p],now[p])&&snap.Entries[p].Mtime==now[p].Mtime{continue};_,ch,err:=commitEntry(tx,p,now[p]);if err!=nil{return err};changed=changed||ch};return nil
+  for _,p:=range paths{_,ch,err:=commitEntry(tx,p,now[p]);if err!=nil{return err};changed=changed||ch};return nil
  });return changed,err
 }
 type Receipt struct { Path, Operation, Basis, Target string; Entry Entry }

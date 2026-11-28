@@ -29,6 +29,7 @@ type Client struct{
  http *http.Client
  cloud bool
  disconnect func()
+ observer *Observer
 }
 type ClientState struct{Epoch string;Seq uint64;Base,Remote,Observed map[string]Entry}
 func newClient(root,state,endpoint,token string,cloud bool)(*Client,error){
@@ -45,9 +46,10 @@ func newClient(root,state,endpoint,token string,cloud bool)(*Client,error){
  if err==nil{err=s.bindRoot(r)}
  if err==nil&&cloud{c.disconnect,err=startCloud(c)}
  if err==nil{err=s.recover(r,false)}
+ if err==nil{c.observer=startObserver(r)}
  if err!=nil{c.close();return nil,err};return c,nil
 }
-func(c *Client)close(){if c.disconnect!=nil{c.disconnect()};c.http.CloseIdleConnections();c.store.db.Close();c.root.Close()}
+func(c *Client)close(){c.observer.close();if c.disconnect!=nil{c.disconnect()};c.http.CloseIdleConnections();c.store.db.Close();c.root.Close()}
 func(c *Client)state()(ClientState,error){
  var s ClientState
  err:=c.store.db.View(func(tx *bolt.Tx)error{
@@ -63,7 +65,7 @@ func writeMap(b *bolt.Bucket,old,next map[string]Entry)error{
 func(c *Client)saveRemote(old,next ClientState)error{
  return c.store.db.Update(func(tx *bolt.Tx)error{
   for _,p:=range union(old.Remote,next.Remote,nil){
-   if err:=updateSummary(tx.Bucket(remoteSummariesB),p,old.Remote[p],next.Remote[p]);err!=nil{return err}
+   if old.Remote[p]==next.Remote[p]{continue};if err:=updateSummary(tx.Bucket(remoteSummariesB),p,old.Remote[p],next.Remote[p]);err!=nil{return err}
   }
   if err:=writeMap(tx.Bucket(remoteB),old.Remote,next.Remote);err!=nil{return err}
   m:=tx.Bucket(metaB);if err:=m.Put([]byte("remoteEpoch"),[]byte(next.Epoch));err!=nil{return err};return m.Put([]byte("remoteSeq"),key(next.Seq))
@@ -230,7 +232,7 @@ func(c *Client)reconcile(ctx context.Context,s ClientState,local map[string]Entr
 func(c *Client)syncOnce(ctx context.Context,force bool)error{
  if err:=c.store.recover(c.root,false);err!=nil{return err}
  state,err:=c.state();if err!=nil{return err}
- local,err:=scan(c.root,state.Observed,force);if err!=nil{return err}
+ local,err:=c.observer.observe(c.root,state.Observed,force);if err!=nil{return err}
  if err=c.store.db.Update(func(tx *bolt.Tx)error{return writeMap(tx.Bucket(entriesB),state.Observed,local)});err!=nil{return err}
  state,err=c.fetch(ctx,state);if err!=nil{return err}
  paths:=union(state.Base,local,state.Remote)
@@ -277,6 +279,8 @@ func(c *Client)run(ctx context.Context,interval time.Duration,mode string){
   force:=first||time.Since(full)>15*time.Minute
   run,cancel:=context.WithTimeout(ctx,2*time.Hour);err:=c.syncOnce(run,force);cancel();first=false
   if err!=nil{log.Printf("synchronization: %v",err)}else if force{full=time.Now()}
-  select{case <-ctx.Done():return;case <-signal:case <-tick.C:}
+  select{case <-ctx.Done():return;case <-signal:case <-c.observer.notify():
+   select{case <-ctx.Done():return;case <-time.After(200*time.Millisecond):}
+  case <-tick.C:}
  }
 }

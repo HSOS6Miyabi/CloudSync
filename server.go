@@ -18,6 +18,7 @@ import (
  "time"
 
  "github.com/gorilla/websocket"
+ "github.com/klauspost/compress/zstd"
  "golang.org/x/net/webdav"
 )
 
@@ -32,6 +33,7 @@ type Server struct {
  mu sync.Mutex
  hub *Hub
  locks webdav.LockSystem
+ observer *Observer
 }
 func newServer(root,state,token string)(*Server,error){
  if len(token)<16{return nil,fmt.Errorf("token must contain at least 16 characters")}
@@ -39,24 +41,28 @@ func newServer(root,state,token string)(*Server,error){
  s,err:=openStore(d);if err!=nil{r.Close();return nil,err}
  v:=&Server{root:r,store:s,token:token,hub:newHub(),locks:webdav.NewMemLS()}
  if err=s.bindRoot(r);err!=nil{v.close();return nil,err}
- if err=s.recover(r,true);err==nil{_,err=s.refresh(r,true)}
+ v.observer=startObserver(r)
+ if err=s.recover(r,true);err==nil{_,err=s.refreshUsing(r,true,v.observer)}
  if err!=nil{v.close();return nil,err};return v,nil
 }
-func(s *Server)close(){s.store.db.Close();s.root.Close()}
+func(s *Server)close(){s.observer.close();s.store.db.Close();s.root.Close()}
 func(s *Server)refresh(force bool)error{
  s.mu.Lock();defer s.mu.Unlock()
  if err:=s.store.recover(s.root,true);err!=nil{return err}
- ch,err:=s.store.refresh(s.root,force);if ch{s.hub.publish()};return err
+ ch,err:=s.store.refreshUsing(s.root,force,s.observer);if ch{s.hub.publish()};return err
 }
 func(s *Server)watch(ctx context.Context,interval time.Duration){
  t:=time.NewTicker(interval);defer t.Stop();full:=time.Now()
  for{select{
  case <-ctx.Done():return
+ case <-s.observer.notify():
+  select{case <-ctx.Done():return;case <-time.After(200*time.Millisecond):}
+  if err:=s.refresh(false);err!=nil{log.Printf("observe server: %v",err)}
  case <-t.C:force:=time.Since(full)>15*time.Minute;if err:=s.refresh(force);err!=nil{log.Printf("observe server: %v",err)}else if force{full=time.Now()}
  }}
 }
 func(s *Server)auth(w http.ResponseWriter,r *http.Request)bool{
- a:=strings.TrimPrefix(r.Header.Get("Authorization"),"Bearer ")
+ a:="";if h:=r.Header.Get("Authorization");strings.HasPrefix(h,"Bearer "){a=strings.TrimPrefix(h,"Bearer ")}
  if u,p,ok:=r.BasicAuth();ok&&u=="cloudsync"{a=p}
  if subtle.ConstantTimeCompare([]byte(a),[]byte(s.token))==1{return true}
  w.Header().Set("WWW-Authenticate","Basic realm=\"CloudSync\", charset=\"UTF-8\"");http.Error(w,"Unauthorized",401);return false
@@ -124,6 +130,8 @@ func encodeManifest(w io.Writer,m Manifest)error{
 }
 func reconstruct(w io.Writer,r io.Reader,old io.ReaderAt,m Manifest)error{
  buf:=make([]byte,maxChunk)
+ var decoder *zstd.Decoder
+ defer func(){if decoder!=nil{decoder.Close()}}()
  for _,c:=range m.Chunks{
   var kind [1]byte;if _,err:=io.ReadFull(r,kind[:]);err!=nil{return err}
   b:=buf[:c.Length]
@@ -134,6 +142,12 @@ func reconstruct(w io.Writer,r io.Reader,old io.ReaderAt,m Manifest)error{
    if _,err:=old.ReadAt(b,off);err!=nil{return errChanged}
   case 1:
    if _,err:=io.ReadFull(r,b);err!=nil{return err}
+  case 2:
+   var size uint32;if err:=binary.Read(r,binary.BigEndian,&size);err!=nil{return err}
+   if size==0||size>uint32(c.Length)||size>maxChunk{return fs.ErrInvalid}
+   compressed:=make([]byte,size);if _,err:=io.ReadFull(r,compressed);err!=nil{return err}
+   if decoder==nil{var err error;decoder,err=zstd.NewReader(nil,zstd.WithDecoderConcurrency(1),zstd.WithDecoderMaxMemory(8<<20),zstd.WithDecoderMaxWindow(maxChunk));if err!=nil{return err}}
+   decoded,err:=decoder.DecodeAll(compressed,b[:0]);if err!=nil||len(decoded)!=c.Length{return fs.ErrInvalid};copy(b,decoded)
   default:return fs.ErrInvalid
   }
   if digest(b)!=c.Hash{return errChanged};if _,err:=w.Write(b);err!=nil{return err}
@@ -143,12 +157,17 @@ func reconstruct(w io.Writer,r io.Reader,old io.ReaderAt,m Manifest)error{
 func writeDelta(w io.Writer,source io.ReaderAt,m,basis Manifest)error{
  if err:=encodeManifest(w,m);err!=nil{return err}
  old:=map[string]Chunk{};for _,c:=range basis.Chunks{old[c.Hash]=c}
- buf:=make([]byte,maxChunk)
+ encoder,err:=zstd.NewWriter(nil,zstd.WithEncoderLevel(zstd.SpeedFastest),zstd.WithEncoderConcurrency(1));if err!=nil{return err};defer encoder.Close()
+ buf:=make([]byte,maxChunk);var compressed []byte
  for _,c:=range m.Chunks{
   if b,ok:=old[c.Hash];ok&&b.Length==c.Length {
    if _,err:=w.Write([]byte{0});err!=nil{return err};if err:=binary.Write(w,binary.BigEndian,b.Offset);err!=nil{return err}
   }else{
    data:=buf[:c.Length];if _,err:=source.ReadAt(data,c.Offset);err!=nil{return err};if digest(data)!=c.Hash{return errChanged}
+   if len(data)>=1024{
+    compressed=encoder.EncodeAll(data,compressed[:0])
+    if len(compressed)+64<len(data){if _,err:=w.Write([]byte{2});err!=nil{return err};if err:=binary.Write(w,binary.BigEndian,uint32(len(compressed)));err!=nil{return err};if _,err:=w.Write(compressed);err!=nil{return err};continue}
+   }
    if _,err:=w.Write([]byte{1});err!=nil{return err};if _,err:=w.Write(data);err!=nil{return err}
   }
  }
