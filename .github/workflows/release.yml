@@ -37,7 +37,11 @@ jobs:
           for dir in artifacts/cloudsync-core-* artifacts/cloudsync-desktop-*; do
             [ -d "$dir" ] || continue
             name=$(basename "$dir")
+            if [ "$name" = cloudsync-core-windows-latest ]; then continue; fi
             (cd "$dir" && zip -r "$GITHUB_WORKSPACE/release/$name.zip" .)
+          done
+          for arch in x64 arm64; do
+            (cd "artifacts/cloudsync-desktop-$arch" && zip "$GITHUB_WORKSPACE/release/cloudsync-core-windows-$arch.zip" cloudsync.exe *.dll)
           done
           (cd release && sha256sum *.zip > portable.sha256)
       - name: Publish signed release

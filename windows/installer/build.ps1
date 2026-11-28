@@ -5,7 +5,8 @@ param(
     [string]$RuntimeInstaller,
     [string]$InnoCompiler,
     [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
-    [switch]$RequireSigning
+    [switch]$RequireSigning,
+    [switch]$TestSigning
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -87,6 +88,7 @@ try {
         Assert-PEArchitecture (Join-Path $stage $binary)
     }
     $args = @("/DAppVersion=$version","/DStageDir=$stage","/DOutputDir=$out","/DAppArch=$Architecture")
+    if ($TestSigning -and $RequireSigning) { throw 'Test signing is not valid for production releases' }
     $cert = $null
     $pfx = $null
     try {
@@ -105,16 +107,21 @@ try {
                 $tool = $kits | ForEach-Object { Join-Path $_.FullName 'x64/signtool.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
             }
             if (-not $tool) { throw 'Windows SDK SignTool not found' }
-            $timestamp = 'http://timestamp.digicert.com'
+            $signingArgs = @('sign','/sha1',$cert.Thumbprint,'/s','My','/fd','SHA256')
+            if ($TestSigning) {
+                if ($cert.Subject -notmatch '^CN=CloudSync CI Test ' -or $cert.Subject -ne $cert.Issuer) { throw 'Expected a disposable CI certificate' }
+            } else {
+                $signingArgs += @('/tr','http://timestamp.digicert.com','/td','SHA256')
+            }
             foreach ($binary in 'CloudSyncDesktop.exe','cloudsync.exe') {
                 $f = Join-Path $stage $binary
-                & $tool sign /sha1 $cert.Thumbprint /s My /fd SHA256 /tr $timestamp /td SHA256 $f
+                & $tool @signingArgs $f
                 if ($LASTEXITCODE -ne 0) { throw "Signing failed: $binary" }
             }
             # Inno Setup invokes the same signer for Setup and its uninstaller.
-            $sign = '/SCloudSyncSign=$q' + $tool + '$q sign /sha1 ' + $cert.Thumbprint + ' /s My /fd SHA256 /tr ' + $timestamp + ' /td SHA256 $f'
+            $sign = '/SCloudSyncSign=$q' + $tool + '$q ' + ($signingArgs -join ' ') + ' $f'
             $args += @('/DSignBuild=1',$sign)
-        } elseif ($RequireSigning) { throw 'Release signing credentials are required' }
+        } elseif ($RequireSigning -or $TestSigning) { throw 'Signing credentials are required' }
         & $InnoCompiler @args "$PSScriptRoot/CloudSync.iss"
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed: $LASTEXITCODE" }
         $setup = Join-Path $out "CloudSync-Setup-$version-$Architecture.exe"

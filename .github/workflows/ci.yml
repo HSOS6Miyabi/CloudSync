@@ -91,10 +91,6 @@ jobs:
       - run: cargo build --release --target ${{ matrix.target }}
       - shell: pwsh
         run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cloudsync-desktop-${{ matrix.arch }}
-          path: windows/build/Release/
       - name: Build offline Windows installer
         shell: pwsh
         env:
@@ -103,6 +99,16 @@ jobs:
         run: |
           $sign = '${{ inputs.sign_release }}' -eq 'true'
           ./windows/installer/build.ps1 -Architecture ${{ matrix.arch }} -AgentPath target/${{ matrix.target }}/release/cloudsync.exe -RequireSigning:$sign
+      - if: inputs.sign_release == true
+        shell: pwsh
+        run: |
+          Copy-Item windows/build/installer-stage/CloudSyncDesktop.exe windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/cloudsync.exe windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/crt/*.dll windows/build/Release/ -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-desktop-${{ matrix.arch }}
+          path: windows/build/Release/
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-installer-${{ matrix.arch }}
@@ -155,3 +161,28 @@ jobs:
         env:
           CLOUDSYNC_CLIENT_BENCH_FILES: '1000000'
         run: /usr/bin/time -v cargo test --release --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
+  signed-update:
+    needs: desktop
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc
+      - uses: actions/cache@v4
+        with:
+          path: |
+            windows/.winapp
+            windows/build/winapp-tools
+          key: windows-app-sdk-x64-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudsync-desktop-x64
+          path: windows/build/Release
+      - name: Exercise signed update with disposable trusted certificates
+        shell: pwsh
+        run: ./tests/windows-signed-update.ps1
