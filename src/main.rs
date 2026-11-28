@@ -12,6 +12,8 @@ struct Args{
 }
 #[derive(Subcommand)]
 enum Command{
+    /// Discover updates and optionally download a verified installer.
+    CheckUpdate{#[arg(long)]desktop:PathBuf,#[arg(long)]download:bool},
     /// Verify that the installed Windows agent is not in use.
     CheckAgentIdle,
     /// Safely detach the configured Windows desktop workspace before removal.
@@ -27,6 +29,7 @@ fn main()->Result<()>{
     let a=Args::parse();
     cloudsync::cloud::expose_placeholders()?;
     match a.command{
+        Command::CheckUpdate{desktop,download}=>{println!("{}",serde_json::to_string(&cloudsync::update::check(&desktop,download)?)?);Ok(())},
         Command::CheckAgentIdle=>cloudsync::cloud::check_agent_idle(),
         Command::PrepareUninstall=>cloudsync::cloud::prepare_uninstall(),
         Command::Detach{root,server}=>{cloudsync::cloud::detach(&root,server,a.token)?;println!("DETACH OK");Ok(())},
