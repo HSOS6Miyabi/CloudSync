@@ -29,7 +29,7 @@ else()
     set(APP_ARCH x64)
 endif()
 target_link_directories(CloudSyncDesktop PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/lib/${APP_ARCH}")
-target_link_libraries(CloudSyncDesktop PRIVATE WindowsApp OneCoreUap Microsoft.WindowsAppRuntime.Bootstrap ole32 shell32 advapi32 crypt32)
+target_link_libraries(CloudSyncDesktop PRIVATE WindowsApp OneCoreUap Microsoft.WindowsAppRuntime.Bootstrap ole32 shell32 advapi32 crypt32 gdi32 user32)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/bin/${APP_ARCH}")
     add_custom_command(TARGET CloudSyncDesktop POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/bin/${APP_ARCH}" "$<TARGET_FILE_DIR:CloudSyncDesktop>")

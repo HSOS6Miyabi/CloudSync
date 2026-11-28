@@ -33,7 +33,7 @@ The native C++/WinRT desktop application uses WinUI 3. Build the Rust agent firs
     cmake --build windows/build --config Release
     Copy-Item target/release/cloudsync.exe windows/build/Release/
 
-Install the Windows App SDK 1.8 runtime before starting CloudSyncDesktop.exe. Choose the server URL, local folder and separate index directory. The desktop application manages the native agent, displays its activity, and can request a synchronization pass or pause. Remembered access tokens are encrypted using Windows DPAPI.
+Install the Windows App SDK 1.8 runtime before starting CloudSyncDesktop.exe. Choose the server URL, local folder and separate index directory. The desktop application runs in the Windows notification area. Select its icon to open the activity center, or use the gear menu to open the settings window. The activity center displays recent file operations, current synchronization state, and shortcuts to the local folder and authenticated server file browser. Settings are organized into Sync and backup, Account, Notifications, and About. Pause for 2, 8, or 24 hours, or until manually resumed; the agent remains connected to Cloud Filter during the pause. Closing the settings window keeps synchronization running in the notification area. Remembered access tokens are encrypted using Windows DPAPI.
 
 ## Unix domain socket upstream
 
