@@ -193,6 +193,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     UINT taskbarCreated=0;
     bool trayAdded=false,panelVisible=false,settingsVisible=false,quitting=false,restart=false,menuOpen=false,paused=false,wasError=false,wasBusy=false,smoke=false;
     int iconState=-1;
+    bool recentDirty=false;
+    int testResult=0;
     fs::path activeState,activeRoot;
     std::wstring activeEndpoint;
     std::string pending;
@@ -270,7 +272,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         save_setting(L"Server",std::wstring(server.Text()));save_setting(L"Root",std::wstring(root.Text()));save_setting(L"State",std::wstring(state.Text()));
         save_setting(L"Cloud",cloud.IsOn()?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Interval",std::to_wstring(scan_interval()));
         save_setting(L"Autostart",autostart.IsOn()?L"1":L"0");save_setting(L"NotifyError",notifyError.IsOn()?L"1":L"0");save_setting(L"NotifyComplete",notifyComplete.IsOn()?L"1":L"0");
-        if(remember.IsOn()){auto secret=std::wstring(token.Password());if(secret.size()>=16)save_secret(secret);SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));}
+        if(remember.IsOn()){auto secret=std::wstring(token.Password());if(secret.size()>=16)save_secret(secret);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));}
         else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");
         startup_setting(autostart.IsOn());
     }
@@ -318,7 +320,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(job){CloseHandle(job);job=nullptr;}
         if(settings){settings.Close();settings=nullptr;}
         if(panel){panel.Close();panel=nullptr;}
-        Exit();
+        Application::Current().Exit();
     }
     void render_recent(){
         recent.Children().Clear();
@@ -348,7 +350,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(line.starts_with("ACTIVITY ")){
             auto value=JsonObject::Parse(to_hstring(line.substr(9)));
             Activity a{std::wstring(value.GetNamedString(L"path")),std::wstring(value.GetNamedString(L"action")),static_cast<uint64_t>(value.GetNamedNumber(L"size")),static_cast<uint64_t>(value.GetNamedNumber(L"time"))};
-            events.push_front(std::move(a));if(events.size()>50)events.pop_back();render_recent();return;
+            events.push_front(std::move(a));if(events.size()>50)events.pop_back();recentDirty=true;return;
         }
         if(line.starts_with("SYNC SUMMARY ")){
             auto value=JsonObject::Parse(to_hstring(line.substr(13)));
@@ -379,6 +381,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             if(pending.size()>1048576)pending.clear();
         }
+        if(recentDirty){recentDirty=false;render_recent();}
         if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){
             DWORD code=0;GetExitCodeProcess(child,&code);CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;
             connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);paused=false;
@@ -393,13 +396,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(quitting)return;
         RECT iconRect{};NOTIFYICONIDENTIFIER n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;
         POINT anchor{};if(SUCCEEDED(Shell_NotifyIconGetRect(&n,&iconRect))){anchor={(iconRect.left+iconRect.right)/2,(iconRect.top+iconRect.bottom)/2};}else GetCursorPos(&anchor);
-        HMONITOR monitor=MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST);MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(monitor,&mi);
+        HMONITOR monitor=MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST);MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(monitor,&mi))throw std::runtime_error("cannot locate the taskbar monitor");
         UINT dpi=GetDpiForWindow(hwnd(panel));if(!dpi)dpi=96;
         int width=MulDiv(400,dpi,96),height=MulDiv(550,dpi,96),gap=MulDiv(10,dpi,96);
-        width=std::min(width,mi.rcWork.right-mi.rcWork.left);height=std::min(height,mi.rcWork.bottom-mi.rcWork.top);
-        int x=std::clamp(anchor.x-width/2,mi.rcWork.left,mi.rcWork.right-width);
-        int y=anchor.y>=mi.rcWork.bottom?mi.rcWork.bottom-height-gap:std::clamp(anchor.y-height-gap,mi.rcWork.top,mi.rcWork.bottom-height);
-        y=std::clamp(y,mi.rcWork.top,mi.rcWork.bottom-height);
+        const int left=static_cast<int>(mi.rcWork.left),top=static_cast<int>(mi.rcWork.top),right=static_cast<int>(mi.rcWork.right),bottom=static_cast<int>(mi.rcWork.bottom);
+        width=std::min(width,right-left);height=std::min(height,bottom-top);
+        int x=std::clamp(static_cast<int>(anchor.x)-width/2,left,right-width);
+        int y=anchor.y>=bottom?bottom-height-gap:std::clamp(static_cast<int>(anchor.y)-height-gap,top,bottom-height);
+        y=std::clamp(y,top,bottom-height);
         panel.AppWindow().MoveAndResize({x,y,width,height});panelVisible=true;panel.Activate();
     }
     void show_settings(int page=0){
@@ -529,20 +533,42 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         settings.Content(layout);navigation.SelectedIndex(0);
         settings.AppWindow().Closing([this](auto&&,auto const& args){if(!quitting){args.Cancel(true);settings.AppWindow().Hide();settingsVisible=false;}});
     }
+    winrt::fire_and_forget smoke_test(){
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        auto report=[](std::string const& value){
+            wchar_t file[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",file,32768);
+            if(n&&n<32768){std::ofstream out(fs::path(file),std::ios::trunc);out<<value<<"\n";}
+        };
+        try{
+            for(int i=0;i<4;++i){
+                navigation.SelectedIndex(i);
+                co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                auto page=pages[i].as<FrameworkElement>();
+                if(page.ActualWidth()<=0||page.ActualHeight()<=0)throw std::runtime_error("settings page not laid out");
+            }
+            settings.AppWindow().Hide();settingsVisible=false;
+            show_panel();
+            co_await winrt::resume_after(std::chrono::milliseconds(500));co_await ui;
+            auto layout=panel.Content().as<FrameworkElement>();
+            if(layout.ActualWidth()<=0||layout.ActualHeight()<=0)throw std::runtime_error("activity center not laid out");
+            handle_line(R"(ACTIVITY {"path":"Projects/example.txt","action":"downloaded","size":1024,"time":1700000000})");
+            handle_line(R"(SYNC SUMMARY {"files":1,"bytes":1024})");
+            render_recent();handle_line("SYNC OK");
+            if(events.size()!=1||summary.Text()!=L"1 files · 1.0 KB")throw std::runtime_error("activity message not displayed");
+            hide_panel();show_settings(1);
+            co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;
+            if(navigation.SelectedIndex()!=1)throw std::runtime_error("account navigation failed");
+            report("PASS: settings navigation, activity center, real layout, event rendering");
+        }catch(hresult_error const& e){report("FAIL: "+to_string(e.message()));}
+        catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
+        quit();
+    }
     void OnLaunched(LaunchActivatedEventArgs const&){
         Resources().MergedDictionaries().Append(XamlControlsResources());
         smoke=std::wstring(GetCommandLineW()).find(L"--smoke-test")!=std::wstring::npos;
         build_panel();build_settings();create_tray();update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
         timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));timer.Tick([this](auto&&,auto&&){poll();});timer.Start();
-        if(smoke){
-            show_settings(0);
-            auto once=settings.DispatcherQueue().CreateTimer();once.Interval(std::chrono::milliseconds(900));once.IsRepeating(false);
-            once.Tick([this,once](auto&&,auto&&){
-                for(int i=0;i<4;++i)navigation.SelectedIndex(i);
-                navigation.SelectedIndex(0);settings.AppWindow().Hide();show_panel();
-                auto finish=settings.DispatcherQueue().CreateTimer();finish.Interval(std::chrono::milliseconds(900));finish.IsRepeating(false);finish.Tick([this,finish](auto&&,auto&&){quit();});finish.Start();
-            });once.Start();return;
-        }
+        if(smoke){show_settings(0);smoke_test();return;}
         if(!root.Text().empty()&&!server.Text().empty()&&token.Password().size()>=16)safe([this]{launch();});
         else show_settings(1);
         if(child&&std::wstring(GetCommandLineW()).find(L"--background")==std::wstring::npos)show_panel();

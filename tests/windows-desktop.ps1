@@ -1,0 +1,23 @@
+$ErrorActionPreference = 'Stop'
+$exe = Join-Path $PWD 'windows/build/Release/CloudSyncDesktop.exe'
+if (-not (Test-Path $exe)) { throw "Missing native desktop executable" }
+$runtime = Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8
+if (-not $runtime) {
+    $installer = Join-Path $env:RUNNER_TEMP 'windowsappruntimeinstall-x64.exe'
+    Invoke-WebRequest -Uri 'https://aka.ms/windowsappsdk/1.8/latest/windowsappruntimeinstall-x64.exe' -OutFile $installer
+    $p = Start-Process -FilePath $installer -ArgumentList '--quiet' -Wait -PassThru
+    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "Windows App Runtime installer exit code $($p.ExitCode)" }
+}
+$env:CLOUDSYNC_UI_TEST_RESULT = Join-Path $env:RUNNER_TEMP 'cloudsync-ui-result.txt'
+Remove-Item $env:CLOUDSYNC_UI_TEST_RESULT -ErrorAction SilentlyContinue
+$p = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru
+try {
+    if (-not $p.WaitForExit(45000)) { throw 'Desktop application did not finish its UI test' }
+    if ($p.ExitCode -ne 0) { throw "Desktop application failed with exit code $($p.ExitCode)" }
+    if (-not (Test-Path $env:CLOUDSYNC_UI_TEST_RESULT)) { throw 'No UI test result was written' }
+    $result = Get-Content $env:CLOUDSYNC_UI_TEST_RESULT -Raw
+    Write-Host $result
+    if (-not $result.StartsWith('PASS:')) { throw $result }
+} finally {
+    if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+}

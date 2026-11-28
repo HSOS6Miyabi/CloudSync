@@ -45,6 +45,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cmake -S windows -B windows/build -A x64
       - run: cmake --build windows/build --config Release --parallel
+      - name: Launch WinUI 3 and validate the settings and activity center
+        shell: pwsh
+        run: ./tests/windows-desktop.ps1
       - run: cargo build --release
       - shell: pwsh
         run: Copy-Item target/release/cloudsync.exe windows/build/Release/
