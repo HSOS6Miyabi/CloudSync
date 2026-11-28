@@ -437,6 +437,8 @@ impl Client{
         self.db.recover(&self.w)?;
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=crate::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
+        #[cfg(windows)]
+        if cursor.is_some()&&scope_changed{println!("USN JOURNAL active");}
         let scrub=matches!(mode,Scan::Full(true));
         if let Some(c)=&self.cloud{if let Err(e)=c.service_policy(&self.w,&mode,&self.exclusions,&self.db){if let Some(o)=observer{o.invalidate();}return Err(e);}}
         if let Err(e)=d::observe_filtered(&self.w,&self.db,mode,&self.exclusions){

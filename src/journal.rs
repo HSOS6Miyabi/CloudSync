@@ -112,14 +112,21 @@ mod native{
             ensure!(first>=0&&first<=next,"invalid USN journal range");
             Ok((Cursor{volume:self.volume,root:self.root,journal,next},first))
         }
-        fn changes_indexed(&self,db:&Index,previous:&Cursor,current:&Cursor)->Result<std::collections::BTreeMap<String,bool>>{
+        fn changes_indexed(&self,db:&Index,previous:&Cursor,current:&Cursor,client:bool)->Result<std::collections::BTreeMap<String,bool>>{
             use std::collections::BTreeMap;
             let prefix=format!("{:x}:",current.volume);
             let upper=format!("{:x};",current.volume);
-            let invalid:bool=db.db.query_row("SELECT EXISTS(SELECT 1 FROM client_entries WHERE scope=2 AND (json_extract(entry,'$.file_key') IS NULL OR json_extract(entry,'$.file_key')<?1 OR json_extract(entry,'$.file_key')>=?2))",rusqlite::params![prefix,upper],|r|r.get(0))?;
-            ensure!(!invalid,"workspace crosses a volume boundary");
+            let source=if client{"client_entries WHERE scope=2 AND"}else{"entries WHERE"};
+            // Three index range lookups avoid traversing all known file IDs on
+            // every journal read. Missing or foreign identities force a scan.
+            let invalid_sql=format!("SELECT EXISTS(SELECT 1 FROM {source} json_extract(entry,'$.file_key') IS NULL)
+                OR EXISTS(SELECT 1 FROM {source} json_extract(entry,'$.file_key')<?1)
+                OR EXISTS(SELECT 1 FROM {source} json_extract(entry,'$.file_key')>=?2)");
+            let invalid:bool=db.db.prepare_cached(&invalid_sql)?.query_row(rusqlite::params![prefix,upper],|r|r.get(0))?;
+            ensure!(!invalid,"workspace crosses a volume boundary or has missing file identities");
             let mut paths=BTreeMap::<String,bool>::new();
-            let mut q=db.db.prepare_cached("SELECT path,json_extract(entry,'$.kind')='dir' FROM client_entries WHERE scope=2 AND json_extract(entry,'$.file_key')=?1 LIMIT 8193")?;
+            let lookup_sql=format!("SELECT path,json_extract(entry,'$.kind')='dir' FROM {source} json_extract(entry,'$.file_key')=?1 LIMIT 8193");
+            let mut q=db.db.prepare_cached(&lookup_sql)?;
             let mut lookup=|id:u64|->Result<Vec<(String,bool)>>{
                 let key=format!("{:x}:{id:x}",current.volume);
                 let rows=q.query_map([key],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -189,7 +196,10 @@ mod native{
         }
     }
     pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
-        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(db,previous,current))
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(db,previous,current,true))
+    }
+    pub fn plan_server(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(db,previous,current,false))
     }
     pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
         plan_with(w,db,requested,resume,|volume,previous,current|volume.changes(old,previous,current))
@@ -206,8 +216,10 @@ mod native{
         if previous.volume!=current.volume||previous.root!=current.root||previous.journal!=current.journal||previous.next<first||previous.next>current.next{
             return Ok((Scan::Full(true),Some(current)));
         }
-        let mut paths=match replay(&volume,&previous,&current){
-            Ok(p)=>p,Err(_)=>return Ok((Scan::Full(true),Some(current))),
+        let mut paths=if previous.next==current.next{std::collections::BTreeMap::new()}else{
+            match replay(&volume,&previous,&current){
+                Ok(p)=>p,Err(e)=>{eprintln!("USN replay requires directory verification: {e:#}");return Ok((Scan::Full(true),Some(current)));}
+            }
         };
         if let Scan::Paths(observed)=requested{for(p,structural)in observed{*paths.entry(p).or_default()|=structural;}}
         if paths.len()>records::MAX_PATHS{return Ok((Scan::Full(true),Some(current)));}
@@ -216,6 +228,10 @@ mod native{
 }
 pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
     #[cfg(windows)]{native::plan_client(w,db,requested,resume)}
+    #[cfg(not(windows))]{let _=(w,db,resume);Ok((requested,None))}
+}
+pub fn plan_server(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+    #[cfg(windows)]{native::plan_server(w,db,requested,resume)}
     #[cfg(not(windows))]{let _=(w,db,resume);Ok((requested,None))}
 }
 pub fn idle(w:&Workspace,db:&Index)->Result<bool>{
@@ -271,7 +287,10 @@ mod tests{
         std::fs::write(root.join("a"),b"before").unwrap();
         let (mode,cursor)=plan(&w,&db,&Entries::new(),Scan::Full(true),false).unwrap();
         let old=crate::observer::scan(&w,&Entries::new(),mode).unwrap();save(&db,cursor.as_ref()).unwrap();
-        if cursor.is_none(){eprintln!("NTFS USN journal not accessible to this process; full scan fallback active");return;}
+        if cursor.is_none(){
+            assert_ne!(std::env::var("CLOUDSYNC_REQUIRE_USN_TEST").as_deref(),Ok("1"),"USN journal must be readable on this runner");
+            eprintln!("NTFS USN journal not accessible to this process; full scan fallback active");return;
+        }
         std::fs::rename(root.join("a"),root.join("b")).unwrap();std::fs::write(root.join("b"),b"after").unwrap();
         let (mode,_)=plan(&w,&db,&old,Scan::Full(true),true).unwrap();
         assert!(matches!(mode,Scan::Paths(_)),"expected NTFS replay, got {mode:?}");

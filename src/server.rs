@@ -57,16 +57,9 @@ impl Server{
         let w=Workspace::open(root,state)?;
         let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
         db.recover(&w)?;
-        #[cfg(windows)]
-        {
-            let old=db.local_entries()?;
-            let (mode,cursor)=crate::journal::plan(&w,&db,&old,crate::observer::Scan::Full(true),true)?;
-            if let crate::observer::Scan::Full(force)=mode{drop(old);db.observe_filesystem(&w,force)?;}
-            else{let now=crate::catalog::observe_local(&w,&db,&old,mode)?;db.observe_scan(now)?;}
-            crate::journal::save(&db,cursor.as_ref())?;
-        }
-        #[cfg(not(windows))]
-        db.observe_filesystem(&w,true)?;
+        let (mode,cursor)=crate::journal::plan_server(&w,&db,crate::observer::Scan::Full(true),true)?;
+        Self::observe_mode(&w,&mut db,mode)?;
+        crate::journal::save(&db,cursor.as_ref())?;
         crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
         crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;
         let (notice,_)=watch::channel(db.seq()?);
@@ -75,41 +68,29 @@ impl Server{
         Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(()))})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
-    fn refresh_scan(&self,mode:crate::observer::Scan,resume:bool)->Result<()>{
-        if !resume||cfg!(not(windows)){
-            if let crate::observer::Scan::Full(force)=mode{
-                let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
-                let (_,cursor)=crate::journal::plan(&self.w,&db,&Entries::new(),crate::observer::Scan::Full(force),false)?;
-                db.observe_filesystem(&self.w,force)?;
-                crate::journal::save(&db,cursor.as_ref())?;
-                self.notice.send_replace(db.seq()?);
-                if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;}
-                drop(db);if force{self.cleanup_uploads()?;}
-                return Ok(());
+    pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
+        self.refresh_scan(crate::observer::Scan::Paths(paths),true)
+    }
+    /// Returns whether a complete filesystem verification was performed.
+    fn observe_mode(w:&Workspace,db:&mut Index,mode:crate::observer::Scan)->Result<bool>{
+        use crate::observer::Scan;
+        match mode{
+            Scan::Full(force)=>{db.observe_filesystem(w,force)?;Ok(force)}
+            Scan::Unchanged=>{w.verify()?;Ok(false)}
+            Scan::Paths(paths)=>match db.observe_paths(w,paths){
+                Ok(_)=>Ok(false),
+                Err(e)=>{eprintln!("Incremental observation requires directory verification: {e:#}");db.observe_filesystem(w,true)?;Ok(true)}
             }
         }
-        let old={
-            let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
-            if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
-            #[cfg(not(windows))]
-            if matches!(mode,crate::observer::Scan::Unchanged){return self.w.verify();}
-            db.local_entries()?
-        };
-        let (mode,cursor)=crate::journal::plan(&self.w,&self.db.lock().unwrap(),&old,mode,resume)?;
-        if let crate::observer::Scan::Full(force)=mode{
-            drop(old);let mut db=self.db.lock().unwrap();db.observe_filesystem(&self.w,force)?;
-            crate::journal::save(&db,cursor.as_ref())?;self.notice.send_replace(db.seq()?);
-            if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;}
-            drop(db);if force{self.cleanup_uploads()?;}return Ok(());
-        }
-        let scrub=false;
-        let now=crate::catalog::observe(&self.w,&old,mode,|m|crate::catalog::store(&self.db.lock().unwrap().db,m))?;
-        let mut db=self.db.lock().unwrap();
-        if db.observe_scan(now)?{self.notice.send_replace(db.seq()?);}
+    }
+    fn refresh_scan(&self,mode:crate::observer::Scan,resume:bool)->Result<()>{
+        let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+        let (mode,cursor)=crate::journal::plan_server(&self.w,&db,mode,resume)?;
+        let scrub=Self::observe_mode(&self.w,&mut db,mode)?;
         crate::journal::save(&db,cursor.as_ref())?;
-        if scrub{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
-        drop(db);
-        if scrub{self.cleanup_uploads()?;}
+        if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
+        if scrub{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;}
+        drop(db);if scrub{self.cleanup_uploads()?;}
         Ok(())
     }
     pub fn router(&self)->Router{

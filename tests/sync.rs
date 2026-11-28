@@ -402,3 +402,63 @@ fn cloud_filter_shell_registration_lifecycle(){
     assert!(!cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root must be removed");
     let _=stop.send(());
 }
+
+#[test]
+fn server_incremental_observation_preserves_unaffected_paths_and_move_identity(){
+    let(t,s,_url,stop)=fixture();
+    put(&s.w.root,"old/a.txt",b"original");
+    put(&s.w.root,"unrelated.txt",b"indexed");
+    s.refresh(true).unwrap();
+    let before=s.db.lock().unwrap().entry("old/a.txt").unwrap();
+    std::fs::rename(s.w.root.join("old"),s.w.root.join("new")).unwrap();
+    put(&s.w.root,"new/a.txt",b"edited");
+    put(&s.w.root,"unrelated.txt",b"not in this notification batch");
+    {
+        let mut db=s.db.lock().unwrap();
+        assert!(db.observe_paths(&s.w,std::collections::BTreeMap::from([("old".into(),true),("new".into(),true),("new/a.txt".into(),false)])).unwrap());
+        assert!(!db.entry("old/a.txt").unwrap().exists());
+        assert_eq!(db.entry("new/a.txt").unwrap().object_id,before.object_id);
+        assert_eq!(db.entry("new/a.txt").unwrap().hash,digest(b"edited"));
+        assert_eq!(db.entry("unrelated.txt").unwrap().hash,digest(b"indexed"));
+        assert!(!db.observe_paths(&s.w,std::collections::BTreeMap::new()).unwrap());
+        assert!(db.observe_paths(&s.w,std::collections::BTreeMap::from([("unrelated.txt".into(),false)])).unwrap());
+        assert_eq!(db.entry("unrelated.txt").unwrap().hash,digest(b"not in this notification batch"));
+    }
+    drop(t);let _=stop.send(());
+}
+
+#[cfg(windows)]
+#[test]
+fn ntfs_usn_server_and_client_recover_after_restart(){
+    let(t,s,url,stop)=fixture();
+    let sr=s.w.root.clone();let ss=s.w.state.clone();
+    put(&sr,"before/file.txt",b"before");
+    s.refresh(true).unwrap();
+    let mut c=client(t.path(),"usn-client",&url);c.sync_once(true).unwrap();
+    let active=|db:&cloudsync::index::Index| db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='ntfs_usn_cursor')",[],|r|r.get::<_,bool>(0)).unwrap();
+    let both=active(&s.db.lock().unwrap())&&active(&c.db);
+    if !both{
+        assert_ne!(std::env::var("CLOUDSYNC_REQUIRE_USN_TEST").as_deref(),Ok("1"),"USN acceleration must be active on this runner");
+        let _=stop.send(());return;
+    }
+    let local=c.w.root.clone();let state=c.w.state.clone();
+    drop(c);
+    std::fs::rename(local.join("before"),local.join("after")).unwrap();
+    put(&local,"after/file.txt",b"local offline edit");
+    let mut c=Client::open(&local,&state,url,TOKEN.into(),false).unwrap();
+    let (mode,_)=cloudsync::journal::plan_client(&c.w,&c.db,cloudsync::observer::Scan::Full(true),true).unwrap();
+    assert!(matches!(mode,cloudsync::observer::Scan::Paths(_)),"client journal replay: {mode:?}");
+    c.sync_paths(std::collections::BTreeMap::new()).unwrap();
+    assert_eq!(get(&sr,"after/file.txt"),b"local offline edit");
+    put(&sr,"external.txt",b"server edit");
+    {
+        let db=s.db.lock().unwrap();
+        let (mode,_)=cloudsync::journal::plan_server(&s.w,&db,cloudsync::observer::Scan::Unchanged,true).unwrap();
+        assert!(matches!(mode,cloudsync::observer::Scan::Paths(_)),"server journal replay: {mode:?}");
+    }
+    s.refresh_paths(std::collections::BTreeMap::new()).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&local,"external.txt"),b"server edit");
+    assert!(active(&c.db));
+    drop(ss);let _=stop.send(());
+}
