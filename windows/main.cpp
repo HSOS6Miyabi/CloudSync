@@ -189,7 +189,16 @@ bool is_setup_process(HWND window){
     auto name=fs::path(image).filename().wstring();
     for(auto candidate:{L"CloudExperienceHost.exe",L"CloudExperienceHostBroker.exe",L"UserOOBEBroker.exe",L"msoobe.exe"})
         if(_wcsicmp(name.c_str(),candidate)==0)return true;
-    return image.find(L"\\SystemApps\\Microsoft.Windows.CloudExperienceHost_")!=std::wstring::npos;
+    if(image.find(L"\\SystemApps\\Microsoft.Windows.CloudExperienceHost_")!=std::wstring::npos)return true;
+    // WWAHost can host the first-run Microsoft account/privacy page.
+    // Limit this recognition to the known system binary and window title.
+    wchar_t system[32768]{},title[256]{};
+    auto systemLength=GetSystemDirectoryW(system,32768);
+    if(systemLength&&systemLength<32768&&_wcsicmp(image.c_str(),(fs::path(system)/L"WWAHost.exe").c_str())==0){
+        GetWindowTextW(window,title,256);
+        return _wcsicmp(title,L"Microsoft account")==0;
+    }
+    return false;
 }
 struct SetupWindowGuard{
     std::set<HWND> windows;
