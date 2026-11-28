@@ -386,3 +386,17 @@ fn cloud_filter_honors_shell_pin_attributes(){
     assert_eq!(get(&root,"file.bin"),payload);
     drop(c);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
 }
+
+#[cfg(windows)]
+#[test]
+fn cloud_filter_shell_registration_lifecycle(){
+    if std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1"){return;}
+    let(t,_s,url,stop)=fixture();let root=t.path().join("explorer-root");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    let c=Client::open(&root,&t.path().join("explorer-index"),url,TOKEN.into(),true).unwrap();
+    assert!(cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root was not registered");
+    drop(c);
+    assert!(cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root must persist while disconnected");
+    cloudsync::cloud::unregister(&root).unwrap();
+    assert!(!cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root must be removed");
+    let _=stop.send(());
+}

@@ -12,6 +12,11 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <cstdio>
+extern "C" int32_t cs_shell_register(const wchar_t*,const uint8_t*,uint32_t);
+extern "C" int32_t cs_shell_registered(const wchar_t*);
+extern "C" int32_t cs_shell_unregister(const wchar_t*);
+extern "C" int32_t cs_root_owned(const wchar_t*);
 
 namespace {
 struct Handle {
@@ -276,7 +281,9 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
     if(i->PinState!=CF_PIN_STATE_UNPINNED||i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
         i->ModifiedDataSize.QuadPart!=0||i->OnDiskDataSize.QuadPart==0)return S_OK;
     LARGE_INTEGER offset{},length{};length.QuadPart=-1;
-    return CfDehydratePlaceholder(h,offset,length,CF_DEHYDRATE_FLAG_NONE,nullptr);
+    hr=CfDehydratePlaceholder(h,offset,length,CF_DEHYDRATE_FLAG_NONE,nullptr);
+    if(FAILED(hr))return hr;
+    return CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
 }
 int32_t cs_provider_status(void* ptr,int32_t status){
     if(!ptr)return E_INVALIDARG;
@@ -308,15 +315,25 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
     pol.Hydration.Primary=CF_HYDRATION_POLICY_PROGRESSIVE;
     pol.Population.Primary=CF_POPULATION_POLICY_ALWAYS_FULL;
     pol.InSync=CF_INSYNC_POLICY_TRACK_FILE_ALL;
-    auto hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_NONE);
-    if(FAILED(hr)){
-        // Reconnect only to a root previously registered by this provider.
+    auto own=cs_root_owned(root);
+    if(FAILED(own))return own;
+    // Refuse a foreign or enclosing root before attempting registration.
+    if(own!=S_OK){
         std::vector<uint8_t> data(8192);DWORD used=0;
         auto q=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
-        if(FAILED(q))return hr;
-        auto* basic=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO*>(data.data());
-        if(basic->SyncRootIdentityLength!=sizeof(rootIdentity)||memcmp(basic->SyncRootIdentity,rootIdentity,sizeof(rootIdentity))!=0)return hr;
+        if(SUCCEEDED(q))return E_ACCESSDENIED;
+        if(q!=HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT))return q;
     }
+    auto shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity));
+    own=cs_root_owned(root);
+    if(FAILED(own))return own;
+    HRESULT hr=S_OK;
+    if(own!=S_OK){
+        if(SUCCEEDED(shell))return E_ACCESSDENIED;
+        hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_NONE);
+        if(FAILED(hr))return hr;
+    }
+    if(FAILED(shell))std::fprintf(stderr,"CloudSync: Explorer registration unavailable (0x%08lx); using Cloud Filter registration.\n",static_cast<unsigned long>(shell));
     const CF_CALLBACK_REGISTRATION callbacks[]={{CF_CALLBACK_TYPE_FETCH_DATA,fetch},CF_CALLBACK_REGISTRATION_END};
     hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_NONE,&context->key);
     if(FAILED(hr))return hr;
@@ -353,7 +370,16 @@ int32_t cs_revert(const wchar_t* path,int allow_hydration){
         return HRESULT_FROM_WIN32(ERROR_FILE_OFFLINE);
     return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
 }
-int32_t cs_unregister(const wchar_t* root){return CfUnregisterSyncRoot(root);}
+int32_t cs_unregister(const wchar_t* root){
+    auto own=cs_root_owned(root);if(FAILED(own))return own;if(own!=S_OK)return E_ACCESSDENIED;
+    auto shell=cs_shell_unregister(root);
+    if(shell==S_OK){
+        own=cs_root_owned(root);if(FAILED(own))return own;
+        return own==S_OK?CfUnregisterSyncRoot(root):S_OK;
+    }
+    if(FAILED(shell))return shell;
+    return CfUnregisterSyncRoot(root);
+}
 int32_t cs_create(const wchar_t* dir,const wchar_t* name,int64_t size,const uint8_t* id,uint32_t len){
     CF_PLACEHOLDER_CREATE_INFO p{};p.RelativeFileName=name;p.FsMetadata=metadata(size);
     p.FileIdentity=id;p.FileIdentityLength=len;p.Flags=CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
