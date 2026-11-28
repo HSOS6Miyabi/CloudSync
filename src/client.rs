@@ -182,13 +182,18 @@ impl Client{
             });
         }
         let mut last=std::time::Instant::now()-Duration::from_secs(901);
+        let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");
         loop{
+            if stop.exists(){fs::remove_file(&stop)?;return Ok(());}
+            if sync.exists(){let _=fs::remove_file(&sync);}
             let force=last.elapsed()>Duration::from_secs(900);
             match self.sync_once(force){
                 Ok(())=>{if force{last=std::time::Instant::now();}println!("SYNC OK");}
                 Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
             }
-            let _=rx.recv_timeout(interval);std::thread::sleep(Duration::from_millis(250));while rx.try_recv().is_ok(){}
+            let deadline=std::time::Instant::now()+interval;
+            while std::time::Instant::now()<deadline&&!stop.exists()&&!sync.exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
+            std::thread::sleep(Duration::from_millis(150));while rx.try_recv().is_ok(){}
         }
     }
 }
