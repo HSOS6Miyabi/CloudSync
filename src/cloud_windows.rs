@@ -81,7 +81,7 @@ pub fn restic_placeholder(p:&Path)->Result<Option<super::ResticInfo>>{
     let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
     if d.identity==EXCLUDED_ID{return Ok(None)}
     let reference=parse_restic(&d.identity)?;
-    let clean=d.pin!=3&&d.state!=0&&d.size==reference.size;
+    let clean=d.pin!=3&&d.state==1&&d.size==reference.size;
     Ok(Some(super::ResticInfo{reference,clean,pinned:d.pin,on_disk:d.on_disk}))
 }
 pub fn excluded_placeholder(p:&Path)->Result<bool>{
@@ -396,19 +396,10 @@ impl ResticCloud{
             Ok((file_id(p)?,m.len(),m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64))
         };
         let before=stamp()?;
-        // Do not hold the repository mutex while opening a potentially partial
-        // local file; its hydration callback may need the same session.
-        let verified={
-            let session=self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
-            if let Some(d)=restic_placeholder(p)?{
-                if !d.clean&&d.on_disk<d.reference.size{
-                    drop(session);
-                    keep_local(p)?;
-                    let session=self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
-                    session.verify_local(r,p)?
-                }else{session.verify_local(r,p)?}
-            }else{session.verify_local(r,p)?}
-        };
+        // Release the session lock before reading: a partial file can invoke
+        // the hydration callback on a different thread.
+        let plan=self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.verification_plan(r)?;
+        let verified=plan.verify(p)?;
         if !verified||before!=stamp()?||before.1!=r.size{return Ok(false)}
         let b=restic_identity(r)?;
         let (v,i)=before.0.split_once(':').ok_or_else(||anyhow::anyhow!("invalid local file identity"))?;
@@ -424,7 +415,8 @@ impl ResticCloud{
             if d.pin==3||d.identity==EXCLUDED_ID||d.pin==1{0}
             else if d.pin==2&&allow_release&&d.state==1&&d.on_disk>0{
                 let r=parse_restic(&d.identity)?;
-                self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.reference_node(&r)?;
+                let session=self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+                session.snapshot_available(&r)?;session.reference_node(&r)?;
                 2
             }else{return Ok(())}
         }else{return Ok(())};

@@ -270,6 +270,7 @@ mod native{
         }
     }
     use rusqlite::OptionalExtension;
+    pub fn capture(root:&Path)->Result<Cursor>{Ok(Volume::open(root)?.query()?.0)}
     pub fn idle(w:&Workspace,db:&Index)->Result<bool>{
         let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
         let Some(saved)=saved else{return Ok(true);};
@@ -317,6 +318,8 @@ mod native{
         Ok((if paths.is_empty(){Scan::Unchanged}else{Scan::Paths(paths)},Some(current)))
     }
 }
+#[cfg(windows)]
+pub fn capture(root:&std::path::Path)->Result<Cursor>{native::capture(root)}
 pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
     #[cfg(windows)]{native::plan_client(w,db,requested,resume)}
     #[cfg(not(windows))]{let _=(w,db,resume);Ok((requested,None))}

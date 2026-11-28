@@ -146,3 +146,13 @@ The client persists dirty paths, namespace observations and snapshot pages in SQ
 The signed-update CI matrix creates disposable trusted certificates on separate native x64 and ARM64 Windows runners, builds two different application versions, verifies a signed update using the production download-verification routine, rejects a modified installer and a different trusted publisher, and exercises upgrade, restart, and uninstall. These certificates are never used for production release artifacts. Signed release builds also sign the native Windows programs in the portable packages.
 
 Release tags must match the application version and reference a commit in `main`. Production signing validates the publisher and trusted timestamp of both native executables and the installer before packaging. The test signing job installs and removes temporary certificate trust only on disposable GitHub-hosted Windows runners.
+
+## Client-owned storage and Restic repositories
+
+Both modes read a storage JSON configuration. For a local destination:
+
+    {"backend":"local","options":{"root":"/path/to/destination"}}
+
+Initialize an empty destination with `cloudsync direct --root ./documents --state ./state --storage storage.json --initialize`. Remote modification-time verification and remote deletion are opt-in (`--check-remote-mtime`, `--delete-remote`). The remote SQLite indexes are stored under `.cloudsync-direct/index/`.
+
+Restic mode uses the native Rust repository engine. Set `RESTIC_PASSWORD` in the agent environment and use `cloudsync restic --storage storage.json init`, `backup`, `history`, `export`, or `check`. On Windows, use `mount --root D:\Documents --state D:\Index --label documents` to project a snapshot as directories and online-only placeholders. Set `--remote-check-seconds 0` for a single writer without periodic remote checks. Use `maintain` to preview retention and pack usage, and `maintain --apply --exclusive` only after stopping all repository clients. CloudSync preserves the newest snapshot in each group, the configured time-based retention, the `cloudsync-keep` tag, and all snapshots listed in workspace reference manifests. Official Restic does not interpret those manifests; protect their referenced snapshots before external forget or prune operations.

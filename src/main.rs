@@ -39,6 +39,10 @@ enum ResticCommand{
     History{#[arg(long)]path:String,#[arg(long)]label:Option<String>},
     Export{#[arg(long)]snapshot:String,#[arg(long)]path:String,#[arg(long)]output:PathBuf},
     Check{#[arg(long)]read_data:bool},
+    /// Preview retention, or apply it while all repository clients are stopped.
+    Maintain{#[arg(long,default_value_t=24)]hourly:i32,#[arg(long,default_value_t=30)]daily:i32,
+        #[arg(long,default_value_t=12)]weekly:i32,#[arg(long,default_value_t=12)]monthly:i32,
+        #[arg(long,default_value_t=1)]last:i32,#[arg(long)]apply:bool,#[arg(long)]exclusive:bool},
     Backup{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String},
     /// Attach an on-demand Windows repository workspace.
     #[cfg(windows)]
@@ -78,6 +82,7 @@ fn main()->Result<()>{
                 ResticCommand::History{path,label}=>{println!("{}",serde_json::to_string(&r::Session::open(&config,&password,None)?.history(&path,label.as_deref())?)?);Ok(())}
                 ResticCommand::Export{snapshot,path,output}=>r::Session::open(&config,&password,None)?.export(&snapshot,&path,&output),
                 ResticCommand::Check{read_data}=>r::check(&config,&password,read_data),
+                ResticCommand::Maintain{hourly,daily,weekly,monthly,last,apply,exclusive}=>{println!("{}",serde_json::to_string(&r::maintain(&config,&password,r::Retention{hourly,daily,weekly,monthly,last},apply,exclusive)?)?);Ok(())},
                 ResticCommand::Backup{root,state,label}=>{println!("{}",serde_json::to_string(&r::backup(&root,&state,&config,&password,&label)?)?);Ok(())}
                 #[cfg(windows)]
                 ResticCommand::Mount{root,state,label,snapshot,snapshot_path,remote_check_seconds,quiet_seconds,max_delay_seconds,min_interval_seconds}=>{

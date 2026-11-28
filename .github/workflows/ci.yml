@@ -36,6 +36,10 @@ jobs:
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
       - if: runner.os == 'Windows'
+        run: cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+      - if: runner.os == 'Windows'
         run: |
           cargo test journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -149,6 +153,9 @@ jobs:
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_EXPLORER_TEST: '1'
+      - run: cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
       - run: cargo test --test sync ntfs_usn_ -- --nocapture
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'

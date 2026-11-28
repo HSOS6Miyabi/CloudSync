@@ -52,6 +52,26 @@ impl Mounted{
         let bytes=serde_json::to_vec(&serde_json::json!({"version":1,"repository":self.repository,"workspace":self.db.epoch()?,"snapshots":ids}))?;
         self.store.put_bytes(&format!("cloudsync/refs/{}.json",self.db.epoch()?),&bytes)
     }
+    fn compact_protection(&self)->Result<()>{
+        let Ok(before)=crate::journal::capture(&self.w.root)else{return Ok(())};
+        let mut snapshots=std::collections::BTreeSet::new();
+        if let Some(head)=self.head()?{snapshots.insert(head.snapshot);}
+        for item in walkdir::WalkDir::new(&self.w.root).min_depth(1).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(model::WORK)){
+            let item=item?;
+            if item.file_type().is_dir()||item.file_type().is_symlink(){continue}
+            if let Some(info)=cloud::restic_placeholder(item.path())?{
+                ensure!(info.reference.repository==self.repository,"foreign repository placeholder");
+                snapshots.insert(info.reference.snapshot);
+            }
+        }
+        if crate::journal::capture(&self.w.root).ok().as_ref()!=Some(&before){return Ok(())}
+        let t=self.db.db.unchecked_transaction()?;
+        t.execute("DELETE FROM restic_pins",[])?;
+        for id in &snapshots{t.execute("INSERT INTO restic_pins VALUES(?1)",[id])?;}
+        let bytes=serde_json::to_vec(&serde_json::json!({"version":1,"repository":self.repository,"workspace":self.db.epoch()?,"snapshots":snapshots}))?;
+        self.store.put_bytes(&format!("cloudsync/refs/{}.json",self.db.epoch()?),&bytes)?;
+        t.commit()?;Ok(())
+    }
     fn stage(&self,head:&Head)->Result<()>{
         self.w.verify()?;
         let t=self.db.db.unchecked_transaction()?;
@@ -154,9 +174,14 @@ impl Mounted{
             }
         }
         self.save_head(head)?;
+        self.db.db.execute("DELETE FROM meta WHERE key='restic_refresh_pending'",[])?;
         Ok(())
     }
     pub fn attach(&self,selected:Option<&str>,source:&str)->Result<()>{
+        if let Some(raw)=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_refresh_pending'",[],|r|r.get::<_,String>(0)).optional()?{
+            let head:Head=serde_json::from_str(&raw)?;
+            self.stage(&head)?;self.apply(&head,false)?;return Ok(())
+        }
         if self.head()?.is_some(){ensure!(selected.is_none(),"workspace already attached");return Ok(())}
         let selected={
             let session=self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
@@ -164,17 +189,25 @@ impl Mounted{
         };
         if let Some(snapshot)=selected{
             let head=Head{snapshot,root:source.trim_matches('/').into()};
-            self.stage(&head)?;self.apply(&head,false)?;
+            self.stage_refresh(&head)?;self.apply(&head,false)?;
         }
+        Ok(())
+    }
+    fn stage_refresh(&self,head:&Head)->Result<()>{
+        self.stage(head)?;
+        self.db.db.execute("INSERT INTO meta VALUES('restic_refresh_pending',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(head)?])?;
         Ok(())
     }
     fn refresh(&self)->Result<bool>{
         self.refresh_session()?;
+        if let Some(raw)=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_refresh_pending'",[],|r|r.get::<_,String>(0)).optional()?{
+            let head:Head=serde_json::from_str(&raw)?;self.stage(&head)?;self.apply(&head,false)?;return Ok(true)
+        }
         let latest=self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.latest(&self.label)?;
         let Some(snapshot)=latest else{return Ok(false)};
         if self.head()?.is_some_and(|h|h.snapshot==snapshot){return Ok(false)}
         let head=Head{snapshot,root:"workspace".into()};
-        self.stage(&head)?;self.apply(&head,false)?;
+        self.stage_refresh(&head)?;self.apply(&head,false)?;
         Ok(true)
     }
     fn policy(&self,mode:Scan)->Result<()>{
@@ -202,6 +235,8 @@ impl Mounted{
     }
     pub fn commit(&self)->Result<()>{
         self.w.verify()?;
+        let pending:bool=self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='restic_refresh_pending')",[],|r|r.get(0))?;
+        ensure!(!pending,"resolve the pending remote change before publishing a snapshot");
         self.provider().status(1);
         let head=self.head()?;
         let result=restic::backup_with_session(&self.w,&self.config,&self.password,&self.label,Some(self.session.clone()),head.as_ref().filter(|h|h.root=="workspace").map(|h|h.snapshot.as_str()))?;
@@ -218,9 +253,9 @@ impl Mounted{
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         let observer=Observer::start(&self.w.root,move||{let _=tx.try_send(());}).ok();
         let mut pending=Pending::new(policy)?;
-        let mut last_verify=Instant::now();let mut last_remote=Instant::now();
+        let mut last_verify=Instant::now();let mut last_remote=Instant::now();let mut last_compact=Instant::now();
         let mut rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
-        if self.head()?.is_none(){pending.changed(Instant::now());}
+        pending.changed(Instant::now());
         self.policy(Scan::Full(false))?;
         if let Some(o)=&observer{let _=o.take(false);}
         let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");
@@ -232,9 +267,15 @@ impl Mounted{
                 println!("DETACH START");
                 cloud::revert_tree(&self.w.root,true)?;
                 drop(self.provider.take());cloud::revert_tree(&self.w.root,false)?;cloud::unregister(&self.w.root)?;
+                self.store.delete_file(&format!("cloudsync/refs/{}.json",self.db.epoch()?))?;
+                self.db.db.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending');")?;
                 println!("DETACH OK");return Ok(())
             }
             let now=Instant::now();
+            if last_compact.elapsed()>=Duration::from_secs(3600){
+                if let Err(e)=self.compact_protection(){eprintln!("Reference maintenance deferred: {e:#}");}
+                last_compact=now;
+            }
             let mode=observer.as_ref().map(|o|o.take(false)).unwrap_or(Scan::Unchanged);
             if !matches!(mode,Scan::Unchanged){
                 pending.changed(now);
@@ -249,7 +290,8 @@ impl Mounted{
                 self.policy(Scan::Full(false))?;pending.changed(now);last_verify=now;
             }
             if !crate::client::pause_active(&pause)?{
-                if !remote_check.is_zero()&&last_remote.elapsed()>=remote_check{
+                let refresh_pending:bool=self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='restic_refresh_pending')",[],|r|r.get(0))?;
+                if refresh_pending||!remote_check.is_zero()&&last_remote.elapsed()>=remote_check{
                     match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);eprintln!("SYNC ERROR: {e:#}");last_remote=now;let _=rx.recv_timeout(Duration::from_secs(1));continue}}
                     last_remote=now;
                 }
