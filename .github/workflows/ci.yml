@@ -1,0 +1,42 @@
+name: Build and test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - run: go mod tidy
+      - run: go vet ./...
+      - run: go test -race -count=1 -v ./...
+      - run: go build -trimpath -o cloudsync.exe .
+      - run: go test -run '^$' -bench BenchmarkManifest -benchtime=1s
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-${{ matrix.os }}
+          path: cloudsync.exe
+  windows-cloud:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - run: go mod tidy
+      - name: Windows Cloud Filter integration
+        run: go test -count=1 -v -run '^TestCloudHydration$' .
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
