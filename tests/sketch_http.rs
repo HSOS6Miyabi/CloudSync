@@ -34,7 +34,9 @@ fn expired_journal_uses_sketch_and_verifies_exact_snapshot(){
     let url=rx.recv().unwrap();
     let client=Client::open(&local,&t.path().join("client-index"),url,token.into(),false).unwrap();
     let mut state=ClientState{epoch:snapshot.epoch,seq:snapshot.seq,remote:snapshot.entries,..ClientState::default()};
+    client.db.save_remote(&Entries::new(),&state.remote,&state.epoch,state.seq).unwrap();
     client.fetch(&mut state).unwrap();
+    assert_eq!(client.db.client_state().unwrap().remote,state.remote);
     assert_eq!(state.remote,s.db.lock().unwrap().snapshot().unwrap().entries);
     assert_eq!(calls.load(Ordering::Relaxed),1);assert_eq!(fallback.load(Ordering::Relaxed),0);
     let _=stop.send(());

@@ -149,10 +149,11 @@ mod tests{
     #[test]
     fn sparse_difference_extends_without_resending_symbols(){
         let t=tempfile::tempdir().unwrap();
-        let old=fixture(4096);let mut next=old.clone();
+        let mut db=Index::open(&t.path().join("index.db"),t.path()).unwrap();
+        db.observe_scan(fixture(4096)).unwrap();
+        let old=db.snapshot().unwrap().entries;let mut next=old.clone();
         for i in 0..50{next.remove(&format!("file-{i:06}"));}
         next.extend(fixture(4150).into_iter().skip(4096));
-        let mut db=Index::open(&t.path().join("index.db"),t.path()).unwrap();
         db.observe_scan(next).unwrap();
         let snap=db.snapshot().unwrap();let summary=db.ranges().unwrap();
         let mut enc=SketchCache::new(&db).unwrap();let mut dec=Recovery::new(&old).unwrap();
