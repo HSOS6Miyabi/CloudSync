@@ -109,14 +109,75 @@ impl Client{
     fn pull(&mut self,p:&str,e:&Entry,l:&Entry)->Result<()>{
         ensure!(self.w.inspect(p,None,true)?.same(l),"local file changed");
         if l.same(e){return Ok(());}
-        ensure!(!l.exists()||!e.exists()||l.kind==e.kind,"type conflict");
-        if let Some(c)=&self.cloud{if c.install(&self.w.root,p,l,e)?{return Ok(());}}
+        if let Some(c)=&self.cloud{
+            if l.kind=="file"&&e.kind=="dir"&&c.install(&self.w.root,p,l,&Entry::default())?{
+                fs::create_dir(self.w.path(p)?)?;return Ok(());
+            }
+            if l.kind=="dir"&&e.kind=="file"{
+                fs::remove_dir(self.w.path(p)?)?;
+                ensure!(c.install(&self.w.root,p,&Entry::default(),e)?,"could not create placeholder");
+                return Ok(());
+            }
+            if c.install(&self.w.root,p,l,e)?{return Ok(());}
+        }
         let stage=if e.kind=="file"{self.download(p,e,l)?}else{String::new()};
         let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
         self.db.prepare(&op)?;self.w.apply(&op.apply)?;self.db.finish(&op,e.clone())?;
         if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));}
         if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,e)?;}}
         Ok(())
+    }
+    fn preserve_tree(&self,s:&ClientState,root:&str,local:&Entries)->Result<()>{
+        use crate::reconcile::subtree;
+        let changed:Vec<_>=subtree(local,root).filter(|(p,e)|!s.base.get(*p).is_some_and(|b|b.same(e))).collect();
+        if changed.is_empty(){return Ok(());}
+        let mut h=blake3::Hasher::new();
+        h.update(self.id.as_bytes());h.update(root.as_bytes());
+        for (p,e) in &changed{
+            h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());h.update(e.kind.as_bytes());h.update(e.hash.as_bytes());
+        }
+        let cp=format!("CloudSync-conflict-{}-{}",&self.id[..8],&h.finalize().to_hex().as_str()[..20]);
+        let mut copies=std::collections::BTreeMap::<String,(&str,Entry)>::new();
+        copies.insert(cp.clone(),("",Entry::directory()));
+        for (p,e) in changed{
+            let dest=format!("{cp}/{p}");
+            for (i,_) in dest.match_indices('/'){
+                copies.entry(dest[..i].to_string()).or_insert(("",Entry::directory()));
+            }
+            copies.insert(dest,(p.as_str(),e.clone()));
+        }
+        for (p,(source,e)) in copies{
+            ensure!(valid_path(&p),"conflict destination exceeds supported path length");
+            let remote=s.remote.get(&p).cloned().unwrap_or_default();
+            ensure!(!remote.exists()||remote.same(&e),"conflict destination occupied: {p}");
+            if !remote.same(&e){
+                self.push(s,&p,source,&e,&remote)?;
+                if e.kind=="file"{self.activity(&p,"conflict",e.size);}
+            }
+        }
+        eprintln!("Preserved concurrent directory changes: {cp}");Ok(())
+    }
+    fn finish_reconcile(&self,s:&mut ClientState,p:&str,l:&Entry,b:&Entry,result:Entry,action:&str)->Result<()>{
+        let actual=self.w.inspect(p,Some(&result),false)?;
+        self.db.save_reconciled(p,&result,Some(&actual))?;
+        if actual.exists(){s.observed.insert(p.into(),actual);}else{s.observed.remove(p);}
+        if !action.is_empty()&&(result.kind=="file"||l.kind=="file"||b.kind=="file"){self.activity(p,action,result.size);}
+        if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())
+    }
+    fn reconcile_forced(&mut self,s:&mut ClientState,p:&str,l:Entry,side:crate::reconcile::Side)->Result<()>{
+        let b=s.base.get(p).cloned().unwrap_or_default();
+        let r=s.remote.get(p).cloned().unwrap_or_default();
+        use crate::reconcile::Side;
+        let (result,action)=if l.same(&r){(r,"")}
+        else if side==Side::Remote{
+            self.pull(p,&r,&l)?;
+            let action=if r.exists(){"downloaded"}else{"removed"};(r,action)
+        }else{
+            let e=self.push(s,p,p,&l,&r)?;
+            if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
+            let action=if l.exists(){"uploaded"}else{"removed"};(e,action)
+        };
+        self.finish_reconcile(s,p,&l,&b,result,action)
     }
     fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry)->Result<()>{
         let b=s.base.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();
@@ -143,11 +204,7 @@ impl Client{
             }
             action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l)?;r
         };
-        let actual=self.w.inspect(p,Some(&result),false)?;
-        self.db.save_reconciled(p,&result,Some(&actual))?;
-        if actual.exists(){s.observed.insert(p.into(),actual);}else{s.observed.remove(p);}
-        if !action.is_empty()&&(result.kind=="file"||l.kind=="file"||b.kind=="file"){self.activity(p,action,result.size);}
-        if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())
+        self.finish_reconcile(s,p,&l,&b,result,action)
     }
     fn activity(&self,p:&str,action:&str,size:u64){
         let a=Activity{path:p.into(),action:action.into(),size,time:unix_seconds()};
@@ -164,17 +221,24 @@ impl Client{
         if let Err(e)=self.db.save_observed(&s.observed,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
         s.observed=local.clone();
         self.fetch(&mut s)?;
+        let plan=crate::reconcile::plan(&s.base,&local,&s.remote);
+        for (p,d) in &plan{
+            if d.preserve{self.preserve_tree(&s,p,&local)?;}
+        }
         let keys:BTreeSet<String>=s.base.keys().chain(s.remote.keys()).chain(local.keys()).cloned().collect();
         let mut paths:Vec<_>=keys.into_iter().collect();
-        let rank=|p:&String|{let b=s.base.get(p).cloned().unwrap_or_default();let l=local.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();let d=p.matches('/').count() as i32;
-            if !b.exists()&&(l.kind=="dir"||r.kind=="dir"){(0,d)}else if b.exists()&&(!l.exists()||!r.exists()){(2,-d)}else{(1,d)}};
-        paths.sort_by_key(rank);
+        let absent=Entry::default();
+        paths.sort_by_key(|p|crate::reconcile::rank(p,s.base.get(p).unwrap_or(&absent),local.get(p).unwrap_or(&absent),s.remote.get(p).unwrap_or(&absent),&plan));
         let mut errors=Vec::new();let mut started=false;
         for p in paths{
             let l=local.get(&p).cloned().unwrap_or_default();let b=s.base.get(&p).cloned().unwrap_or_default();let r=s.remote.get(&p).cloned().unwrap_or_default();
             if l.same(&b)&&r.same(&b)&&r.revision==b.revision{continue;}
             if !started{println!("SYNC START");started=true;}
-            if let Err(e)=self.reconcile(&mut s,&p,l){if let Some(o)=observer{o.invalidate();}errors.push(format!("{p}: {e}"));if errors.len()>=32{break;}}
+            let outcome=match crate::reconcile::decision(&plan,&p){
+                Some(d)=>self.reconcile_forced(&mut s,&p,l,d.side),
+                None=>self.reconcile(&mut s,&p,l)
+            };
+            if let Err(e)=outcome{if let Some(o)=observer{o.invalidate();}errors.push(format!("{p}: {e}"));if errors.len()>=32{break;}}
         }
         ensure!(errors.is_empty(),"{}",errors.join("\n"));
         let mut count=0u64;let mut bytes=0u64;for e in s.base.values(){if e.kind=="file"{count+=1;bytes=bytes.saturating_add(e.size);}}

@@ -156,3 +156,36 @@ fn webdav_internal_directory_and_native_locking(){
     c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"visible.txt"),b"changed");
     let _=stop.send(());
 }
+
+#[test]
+fn concurrent_directory_removal_preserves_changed_children(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"tree",&url);
+    put(&s.w.root,"folder/unchanged",b"old");put(&s.w.root,"folder/edited",b"common");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    put(&c.w.root,"folder/edited",b"local edit");put(&c.w.root,"folder/sub/new",b"new child");
+    fs::remove_dir_all(s.w.root.join("folder")).unwrap();
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+    assert!(!c.w.root.join("folder").exists());assert!(!s.w.root.join("folder").exists());
+    let conflict=fs::read_dir(&s.w.root).unwrap().filter_map(Result::ok).find(|e|e.file_name().to_string_lossy().starts_with("CloudSync-conflict-")).unwrap().file_name();
+    assert_eq!(fs::read(s.w.root.join(&conflict).join("folder/edited")).unwrap(),b"local edit");
+    assert_eq!(fs::read(c.w.root.join(&conflict).join("folder/sub/new")).unwrap(),b"new child");
+    let _=stop.send(());
+}
+#[test]
+fn type_replacement_and_remote_child_conflict(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"types",&url);
+    put(&s.w.root,"item",b"file");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    fs::remove_file(c.w.root.join("item")).unwrap();put(&c.w.root,"item/child",b"child");
+    c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"item/child"),b"child");
+    c.sync_once(true).unwrap();
+    fs::remove_dir_all(s.w.root.join("item")).unwrap();put(&s.w.root,"item",b"replacement");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"item"),b"replacement");
+    put(&s.w.root,"tree/old",b"base");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    fs::remove_dir_all(c.w.root.join("tree")).unwrap();put(&c.w.root,"tree",b"local replacement");
+    put(&s.w.root,"tree/new",b"remote new child");s.refresh(true).unwrap();
+    c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+    assert_eq!(get(&c.w.root,"tree/new"),b"remote new child");
+    let found=fs::read_dir(&s.w.root).unwrap().filter_map(Result::ok).any(|d|d.file_name().to_string_lossy().starts_with("CloudSync-conflict-")&&fs::read(d.path().join("tree")).is_ok_and(|x|x==b"local replacement"));
+    assert!(found);
+    let _=stop.send(());
+}

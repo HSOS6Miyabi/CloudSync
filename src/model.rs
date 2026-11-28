@@ -208,8 +208,9 @@ impl Workspace {
         if before.same(&a.new){return sync_dir(p.parent().unwrap())}
         let backup=self.work.join(&a.backup);
         let stage=self.work.join(&a.stage);
-        ensure!(before.same(&a.old)||(!before.exists()&&backup.exists()),"destination changed");
-        if before.kind=="dir"{ensure!(!a.new.exists(),"directory conflict");fs::remove_dir(&p)?;}
+        ensure!(before.same(&a.old)||(!before.exists()&&(backup.exists()||a.old.kind=="dir")),"destination changed");
+        if a.new.kind=="file"{verify_file(&stage,&a.new)?;}
+        if before.kind=="dir"{ensure!(a.new.kind!="dir","directory conflict");fs::remove_dir(&p)?;}
         if before.kind=="file"{
             ensure!(!backup.exists(),"retired version already exists");
             fs::rename(&p,&backup)?;sync_dir(&self.work)?;
@@ -217,7 +218,7 @@ impl Workspace {
         }
         if !before.exists()&&backup.exists()&&a.old.kind=="file"{verify_file(&backup,&a.old)?;}
         if a.new.kind=="dir"{fs::create_dir(&p)?;}
-        else if a.new.kind=="file"{verify_file(&stage,&a.new)?;fs::hard_link(&stage,&p)?;}
+        else if a.new.kind=="file"{fs::hard_link(&stage,&p)?;}
         else if a.new.exists(){bail!("unsupported entry");}
         sync_dir(p.parent().unwrap())?;Ok(())
     }

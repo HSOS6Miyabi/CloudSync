@@ -7,3 +7,4 @@ pub mod listener;
 pub mod observer;
 pub mod transfer;
 pub mod davfs;
+pub mod reconcile;

@@ -4,7 +4,8 @@ Native file synchronization for ordinary filesystem directories.
 
 - Rust server and synchronization agent, with a separate SQLite index.
 - HTTP/1.1 and HTTP/2, SSE and WebSocket notifications, and WebDAV access.
-- Content-defined BLAKE3 chunks, resumable transfers and optional Zstandard compression.
+- Content-defined BLAKE3 chunks, resumable transfers, bounded parallel data transfers and optional Zstandard compression.
+- Incremental filesystem observation, periodic verification, and directory-aware conflict preservation.
 - Windows Cloud Filter integration for on-demand files.
 
 ## Build and run
@@ -78,3 +79,7 @@ Example nginx configuration (inside the http block):
     }
 
 For systemd, RuntimeDirectory=cloudsync and RuntimeDirectoryMode=0750 can manage the socket directory. Set the service's Group to an appropriate shared group and grant the nginx workers membership. An empty Connection header for ordinary requests allows upstream keep-alive; WebSocket requests receive the upgrade header.
+
+## Synchronization performance
+
+The native client uses eight simultaneous chunk transfers by default. Set `--parallelism 1` through `--parallelism 32`, or change the concurrency in the desktop advanced settings. Filesystem notifications restrict ordinary scans to affected paths and subtrees. A full verification runs at startup, after event overflow, and periodically. Server WebDAV locks prevent native protocol mutations until the corresponding DAV lock is released.

@@ -61,7 +61,7 @@ impl Provider{
             hr(unsafe{cs_create(wide(target.parent().unwrap()).as_ptr(),wide(Path::new(target.file_name().unwrap())).as_ptr(),i64::try_from(e.size)?,b.as_ptr(),b.len() as u32)})?;
             return Ok(true);
         }
-        if old.kind=="file"&&is_placeholder(&target){
+        if old.kind=="file"&&e.kind!="dir"&&is_placeholder(&target){
             if let Some((old_id,true))=query(&target)?{
                 ensure!(parse(&old_id)?.entry.same(old),"placeholder changed");
                 let b=if e.exists(){identity(p,e)?}else{Vec::new()};

@@ -139,7 +139,6 @@ impl Server{
         ensure!(m.epoch==db.epoch()?,"remote history changed");
         let old=db.entry(&m.path)?;
         ensure!(old.revision==m.basis,"stale revision");
-        ensure!(!old.exists()||!m.entry.exists()||old.kind==m.entry.kind,"type conflict");
         let actual=self.w.inspect(&m.path,None,true)?;
         ensure!(actual.same(&old),"local server change not yet indexed");
         Ok(old)

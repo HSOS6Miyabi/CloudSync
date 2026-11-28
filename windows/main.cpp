@@ -200,7 +200,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     com_array<Markup::XmlnsDefinition> GetXmlnsDefinitions(){return metadata.GetXmlnsDefinitions();}
 
     Window settings{nullptr},panel{nullptr};
-    TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr};
+    TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
     PasswordBox token{nullptr};
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr};
     ComboBox transport{nullptr};
@@ -308,10 +308,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!same||!cloud.IsOn()||registered_endpoint()!=std::wstring(server.Text()))
             throw std::runtime_error("Keep files locally and disconnect the existing Files On-Demand workspace before changing its folder, server or Files On-Demand setting.");
     }
+    unsigned transfer_parallelism(){
+        auto v=std::wstring(parallelism.Text());size_t end=0;unsigned long n=std::stoul(v,&end);
+        if(end!=v.size()||n<1||n>32)throw std::runtime_error("Enter a transfer concurrency from 1 to 32.");
+        return static_cast<unsigned>(n);
+    }
     void persist(){
         check_workspace_settings();
         save_setting(L"Server",std::wstring(server.Text()));save_setting(L"Root",std::wstring(root.Text()));save_setting(L"State",std::wstring(state.Text()));
-        save_setting(L"Cloud",cloud.IsOn()?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Interval",std::to_wstring(scan_interval()));
+        save_setting(L"Cloud",cloud.IsOn()?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Interval",std::to_wstring(scan_interval()));save_setting(L"Parallelism",std::to_wstring(transfer_parallelism()));
         save_setting(L"Autostart",autostart.IsOn()?L"1":L"0");save_setting(L"NotifyError",notifyError.IsOn()?L"1":L"0");save_setting(L"NotifyComplete",notifyComplete.IsOn()?L"1":L"0");
         if(remember.IsOn()){auto secret=std::wstring(token.Password());if(secret.size()>=16)save_secret(secret);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));}
         else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");
@@ -342,7 +347,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
         const wchar_t* modes[]={L"sse",L"websocket",L"poll"};
         int mode=std::clamp(transport.SelectedIndex(),0,2);
-        std::wstring cmd=quote(exe.wstring())+L" client --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs);
+        std::wstring cmd=quote(exe.wstring())+L" client --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(transfer_parallelism());
         if(cloud.IsOn())cmd+=L" --cloud-files";
         spawn_agent(exe,cmd,secret);
         detachButton.IsEnabled(activeCloud);
@@ -599,7 +604,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",load_setting(L"Cloud",L"1")==L"1");onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
         syncPage.Children().Append(setting_card(L"Files On-Demand",L"Save space by keeping remote files online until you need them.",onDemand));
         transport=ComboBox();transport.Header(box_value(L"Server change notifications"));transport.HorizontalAlignment(HorizontalAlignment::Stretch);for(auto v:{L"Server-Sent Events",L"WebSocket",L"HTTP polling"})transport.Items().Append(box_value(v));int selected=0;try{selected=std::stoi(load_setting(L"Transport",L"0"));}catch(...){}transport.SelectedIndex(std::clamp(selected,0,2));
-        syncPage.Children().Append(setting_card(L"Advanced settings",L"All notification methods use the same HTTP synchronization protocol.",transport));
+        auto advanced=StackPanel();advanced.Spacing(12);advanced.Children().Append(transport);
+        parallelism=TextBox();parallelism.Header(box_value(L"Simultaneous data transfers (1–32)"));parallelism.Text(hstring(load_setting(L"Parallelism",L"8")));
+        advanced.Children().Append(parallelism);
+        advanced.Children().Append(subdued(L"Increase concurrency on fast or high-latency networks. Reduce it on slower connections."));
+        syncPage.Children().Append(setting_card(L"Advanced settings",L"All notification methods use the same HTTP synchronization protocol.",advanced));
         pages.push_back(syncPage);
         trace("settings: account page");auto accountPage=page(L"Account",L"Manage your CloudSync connection and local workspace.");
         auto connection=StackPanel();connection.Spacing(12);
