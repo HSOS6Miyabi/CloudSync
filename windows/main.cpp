@@ -1,4 +1,7 @@
 #include <windows.h>
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
 #include <appmodel.h>
 #include <shobjidl.h>
 #include <shellapi.h>
@@ -64,6 +67,12 @@ std::wstring quote(std::wstring const& value){
         else{out.append(slashes,L'\\');out.push_back(c);}slashes=0;
     }
     out.append(slashes*2,L'\\');out.push_back(L'"');return out;
+}
+void trace(std::string const& stage) noexcept{
+    try{
+        wchar_t p[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_TRACE",p,32768);
+        if(n&&n<32768){std::ofstream out(fs::path(p),std::ios::app);out<<stage<<"\n";out.flush();}
+    }catch(...){}
 }
 constexpr wchar_t settingsKey[]=L"Software\\CloudSync\\Desktop";
 std::wstring load_setting(wchar_t const* name,std::wstring fallback={}){
@@ -194,7 +203,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool trayAdded=false,panelVisible=false,settingsVisible=false,quitting=false,restart=false,menuOpen=false,paused=false,wasError=false,wasBusy=false,smoke=false;
     int iconState=-1;
     bool recentDirty=false;
-    int testResult=0;
     fs::path activeState,activeRoot;
     std::wstring activeEndpoint;
     std::string pending;
@@ -444,10 +452,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         job=CreateJobObjectW(nullptr,nullptr);if(job){JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits));}
     }
     void build_panel(){
-        panel=Window();panel.Title(L"CloudSync");panel.SystemBackdrop(DesktopAcrylicBackdrop());
-        auto aw=panel.AppWindow();aw.IsShownInSwitchers(false);
+        trace("panel: create window");panel=Window();panel.Title(L"CloudSync");
+        trace("panel: apply backdrop");panel.SystemBackdrop(DesktopAcrylicBackdrop());
+        trace("panel: configure presenter");auto aw=panel.AppWindow();aw.IsShownInSwitchers(false);
         if(auto p=aw.Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>()){p.SetBorderAndTitleBar(false,false);p.IsResizable(false);p.IsMaximizable(false);p.IsMinimizable(false);p.IsAlwaysOnTop(true);}
-        auto layout=Grid();row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);
+        trace("panel: build layout");auto layout=Grid();row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);
         auto header=Grid();header.Padding({16,12,12,10});header.ColumnSpacing(10);col_def(header,GridUnitType::Auto);col_def(header,GridUnitType::Star);col_def(header,GridUnitType::Auto);
         auto logo=glyph(L"\uE753",24);logo.Foreground(brush(30,120,214));header.Children().Append(logo);
         auto title=StackPanel();title.Spacing(2);title.Children().Append(text(L"CloudSync",16,true));accountLabel=subdued(L"Personal workspace",12);ellipsis(accountLabel);title.Children().Append(accountLabel);Grid::SetColumn(title,1);header.Children().Append(title);
@@ -475,7 +484,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             b.Click([this,f](auto&&,auto&&){safe(f);});Grid::SetColumn(b,col);buttons.Children().Append(b);
         };
         action(0,L"Open folder",L"\uE8B7",[this]{open_folder();});action(1,L"View online",L"\uE774",[this]{open_online();});action(2,L"Sync now",L"\uE895",[this]{sync_now();});
-        footer.Children().Append(buttons);Grid::SetRow(footer,3);layout.Children().Append(footer);panel.Content(layout);
+        footer.Children().Append(buttons);Grid::SetRow(footer,3);layout.Children().Append(footer);trace("panel: set content");panel.Content(layout);
         aw.Closing([this](auto&&,auto const& args){if(!quitting){args.Cancel(true);hide_panel();}});
         panel.Activated([this](auto&&,WindowActivatedEventArgs const& e){if(e.WindowActivationState()==WindowActivationState::Deactivated&&!menuOpen)hide_panel();});
     }
@@ -490,7 +499,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto row=Grid();row.ColumnSpacing(8);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);row.Children().Append(box);auto select=button(L"Browse…");select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);row.Children().Append(select);select.Click([this,box](auto&&,auto&&){safe([this,box]{browse(box);});});return row;
     }
     void build_settings(){
-        settings=Window();settings.Title(L"CloudSync Settings");settings.SystemBackdrop(MicaBackdrop());settings.AppWindow().Resize({940,740});
+        trace("settings: create window");settings=Window();settings.Title(L"CloudSync Settings");settings.SystemBackdrop(MicaBackdrop());settings.AppWindow().Resize({940,740});
         auto layout=Grid();row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);col_def(layout,GridUnitType::Pixel,222);col_def(layout,GridUnitType::Star);
         auto sidebar=StackPanel();sidebar.Padding({16,22,10,14});sidebar.Spacing(17);
         auto heading=StackPanel();heading.Orientation(Orientation::Horizontal);heading.Spacing(10);auto logo=glyph(L"\uE753",27);logo.Foreground(brush(31,121,218));heading.Children().Append(logo);heading.Children().Append(text(L"CloudSync",21,true));sidebar.Children().Append(heading);
@@ -498,7 +507,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto nav=[&](hstring const& name,hstring const& symbol){ListBoxItem i;auto row=StackPanel();row.Orientation(Orientation::Horizontal);row.Spacing(12);row.Children().Append(glyph(symbol,17));row.Children().Append(text(name,14));i.Content(row);i.Padding({10,12,10,12});navigation.Items().Append(i);};
         nav(L"Sync and backup",L"\uE895");nav(L"Account",L"\uE77B");nav(L"Notifications",L"\uEA8F");nav(L"About",L"\uE946");sidebar.Children().Append(navigation);layout.Children().Append(sidebar);
         pageHost=ContentControl();pageHost.HorizontalContentAlignment(HorizontalAlignment::Stretch);pageHost.VerticalContentAlignment(VerticalAlignment::Stretch);Grid::SetColumn(pageHost,1);layout.Children().Append(pageHost);
-        auto syncPage=page(L"Sync and backup",L"Choose how CloudSync keeps this computer synchronized.");
+        trace("settings: sync page");auto syncPage=page(L"Sync and backup",L"Choose how CloudSync keeps this computer synchronized.");
         auto prefs=StackPanel();prefs.Spacing(14);autostart=toggle(L"Start CloudSync when I sign in to Windows",load_setting(L"Autostart",L"0")==L"1");prefs.Children().Append(autostart);
         interval=TextBox();interval.Header(box_value(L"Check for changes every (seconds)"));interval.Text(hstring(load_setting(L"Interval",L"5")));prefs.Children().Append(interval);syncPage.Children().Append(setting_card(L"Preferences",L"Synchronization also responds to local file changes and server notifications.",prefs));
         auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",load_setting(L"Cloud",L"1")==L"1");onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
@@ -506,7 +515,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         transport=ComboBox();transport.Header(box_value(L"Server change notifications"));transport.HorizontalAlignment(HorizontalAlignment::Stretch);for(auto v:{L"Server-Sent Events",L"WebSocket",L"HTTP polling"})transport.Items().Append(box_value(v));int selected=0;try{selected=std::stoi(load_setting(L"Transport",L"0"));}catch(...){}transport.SelectedIndex(std::clamp(selected,0,2));
         syncPage.Children().Append(setting_card(L"Advanced settings",L"All notification methods use the same HTTP synchronization protocol.",transport));
         pages.push_back(syncPage);
-        auto accountPage=page(L"Account",L"Manage your CloudSync connection and local workspace.");
+        trace("settings: account page");auto accountPage=page(L"Account",L"Manage your CloudSync connection and local workspace.");
         auto connection=StackPanel();connection.Spacing(12);
         server=TextBox();server.Header(box_value(L"Server URL"));server.PlaceholderText(L"https://sync.example.com");server.Text(hstring(load_setting(L"Server")));connection.Children().Append(server);
         token=PasswordBox();token.Header(box_value(L"Access token"));token.PlaceholderText(L"Server access token");auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
@@ -517,10 +526,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(L"CloudSync folder"));root.Text(hstring(load_setting(L"Root")));folders.Children().Append(folder_field(root));
         state=TextBox();state.Header(box_value(L"Index directory"));state.Text(hstring(load_setting(L"State",local_app_data()+L"\\CloudSync\\Workspace")));folders.Children().Append(folder_field(state));
         accountPage.Children().Append(setting_card(L"Your folders",L"Choose any existing directory. The SQLite index is stored separately.",folders));pages.push_back(accountPage);
-        auto notificationsPage=page(L"Notifications",L"Choose which CloudSync notifications appear in Windows.");
+        trace("settings: notifications page");auto notificationsPage=page(L"Notifications",L"Choose which CloudSync notifications appear in Windows.");
         auto options=StackPanel();options.Spacing(12);notifyError=toggle(L"Notify me when synchronization needs attention",load_setting(L"NotifyError",L"1")==L"1");notifyComplete=toggle(L"Notify me when synchronization completes",load_setting(L"NotifyComplete",L"0")==L"1");options.Children().Append(notifyError);options.Children().Append(notifyComplete);
         notificationsPage.Children().Append(setting_card(L"Notification preferences",L"Notifications appear near the taskbar.",options));pages.push_back(notificationsPage);
-        auto aboutPage=page(L"About",L"CloudSync for Windows");
+        trace("settings: about page");auto aboutPage=page(L"About",L"CloudSync for Windows");
         auto version=StackPanel();version.Spacing(8);version.Children().Append(text(L"Version 0.1.0",15,true));version.Children().Append(subdued(L"Native Rust synchronization engine · WinUI 3"));auto repo=button(L"Project on GitHub");repo.Click([](auto&&,auto&&){ShellExecuteW(nullptr,L"open",L"https://github.com/HSOS6Miyabi/CloudSync",nullptr,nullptr,SW_SHOWNORMAL);});version.Children().Append(repo);
         aboutPage.Children().Append(setting_card(L"Application information",L"",version));
         activity=TextBox();activity.IsReadOnly(true);activity.AcceptsReturn(true);activity.TextWrapping(TextWrapping::Wrap);activity.Height(220);activity.PlaceholderText(L"Synchronization messages appear here.");activity.Text(hstring(log));
@@ -530,7 +539,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         apply=button(L"Apply");apply.Background(brush(23,110,199));apply.Foreground(brush(255,255,255));Grid::SetColumn(apply,1);bottom.Children().Append(apply);auto close=button(L"Close");Grid::SetColumn(close,2);bottom.Children().Append(close);Grid::SetRow(bottom,1);Grid::SetColumnSpan(bottom,2);layout.Children().Append(bottom);
         connect.Click([this](auto&&,auto&&){safe([this]{launch();});});disconnect.Click([this](auto&&,auto&&){safe([this]{stop_agent(false);});});
         apply.Click([this](auto&&,auto&&){safe([this]{persist();if(child)stop_agent(true);else settingsStatus.Text(L"Settings saved");});});close.Click([this](auto&&,auto&&){settings.AppWindow().Hide();settingsVisible=false;});
-        settings.Content(layout);navigation.SelectedIndex(0);
+        trace("settings: set content");settings.Content(layout);navigation.SelectedIndex(0);trace("settings: content set");
         settings.AppWindow().Closing([this](auto&&,auto const& args){if(!quitting){args.Cancel(true);settings.AppWindow().Hide();settingsVisible=false;}});
     }
     winrt::fire_and_forget smoke_test(){
@@ -564,15 +573,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         quit();
     }
     void OnLaunched(LaunchActivatedEventArgs const&){
-        Resources().MergedDictionaries().Append(XamlControlsResources());
+      try{
+        trace("OnLaunched: initialize resources");
+        UnhandledException([](auto&&,UnhandledExceptionEventArgs const& e){trace("Unhandled XAML: "+to_string(e.Message()));});
+        Resources().MergedDictionaries().Append(XamlControlsResources());trace("OnLaunched: resources ready");
         smoke=std::wstring(GetCommandLineW()).find(L"--smoke-test")!=std::wstring::npos;
-        build_panel();build_settings();create_tray();update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
+        build_panel();trace("panel built");build_settings();trace("settings built");create_tray();trace("tray ready");update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
         timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));timer.Tick([this](auto&&,auto&&){poll();});timer.Start();
-        if(smoke){show_settings(0);smoke_test();return;}
+        if(smoke){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
         if(!root.Text().empty()&&!server.Text().empty()&&token.Password().size()>=16)safe([this]{launch();});
         else show_settings(1);
         if(child&&std::wstring(GetCommandLineW()).find(L"--background")==std::wstring::npos)show_panel();
         if(!trayAdded&&!settingsVisible)show_settings();
+      }catch(hresult_error const& e){trace("OnLaunched HRESULT: "+to_string(e.message()));throw;}
+      catch(std::exception const& e){trace(std::string("OnLaunched error: ")+e.what());throw;}
     }
 };
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
@@ -582,12 +596,12 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     if(GetLastError()==ERROR_ALREADY_EXISTS){if(auto h=FindWindowW(L"CloudSync.NotificationHost",L"CloudSync"))PostMessageW(h,WM_APP+43,0,0);CloseHandle(instance);return smoke?1:0;}
     int result=0;
     try{
-        init_apartment(apartment_type::single_threaded);
+        trace("main: initialize apartment");init_apartment(apartment_type::single_threaded);
         PACKAGE_VERSION minVersion{};
         check_hresult(MddBootstrapInitialize2(0x00010008,L"",minVersion,0x0010));
-        Application::Start([](auto&&){make<App>();});
+        trace("main: runtime initialized");Application::Start([](auto&&){trace("main: application start");make<App>();});trace("main: application stopped");
         MddBootstrapShutdown();
-    }catch(hresult_error const& e){if(!smoke)MessageBoxW(nullptr,e.message().c_str(),L"CloudSync Desktop",MB_ICONERROR);result=1;}
-    catch(std::exception const& e){if(!smoke)MessageBoxA(nullptr,e.what(),"CloudSync Desktop",MB_ICONERROR);result=1;}
+    }catch(hresult_error const& e){trace("main HRESULT: "+to_string(e.message()));if(!smoke)MessageBoxW(nullptr,e.message().c_str(),L"CloudSync Desktop",MB_ICONERROR);result=1;}
+    catch(std::exception const& e){trace(std::string("main error: ")+e.what());if(!smoke)MessageBoxA(nullptr,e.what(),"CloudSync Desktop",MB_ICONERROR);result=1;}
     ReleaseMutex(instance);CloseHandle(instance);return result;
 }

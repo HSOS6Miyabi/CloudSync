@@ -43,6 +43,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            windows/.winapp
+            windows/build/winapp-tools
+          key: windows-app-sdk-x64-${{ hashFiles('windows/winapp.yaml') }}
       - run: cmake -S windows -B windows/build -A x64
       - run: cmake --build windows/build --config Release --parallel
       - name: Launch WinUI 3 and validate the settings and activity center

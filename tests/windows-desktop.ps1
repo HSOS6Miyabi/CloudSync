@@ -9,7 +9,8 @@ if (-not $runtime) {
     if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "Windows App Runtime installer exit code $($p.ExitCode)" }
 }
 $env:CLOUDSYNC_UI_TEST_RESULT = Join-Path $env:RUNNER_TEMP 'cloudsync-ui-result.txt'
-Remove-Item $env:CLOUDSYNC_UI_TEST_RESULT -ErrorAction SilentlyContinue
+$env:CLOUDSYNC_UI_TEST_TRACE = Join-Path $env:RUNNER_TEMP 'cloudsync-ui-trace.txt'
+Remove-Item $env:CLOUDSYNC_UI_TEST_RESULT,$env:CLOUDSYNC_UI_TEST_TRACE -ErrorAction SilentlyContinue
 $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru
 try {
     if (-not $p.WaitForExit(45000)) { throw 'Desktop application did not finish its UI test' }
@@ -19,5 +20,9 @@ try {
     Write-Host $result
     if (-not $result.StartsWith('PASS:')) { throw $result }
 } finally {
+    if (Test-Path $env:CLOUDSYNC_UI_TEST_TRACE) { Get-Content $env:CLOUDSYNC_UI_TEST_TRACE | Write-Host }
+    if ($p.HasExited -and $p.ExitCode -ne 0) {
+        Get-WinEvent -FilterHashtable @{ LogName='Application'; StartTime=(Get-Date).AddMinutes(-3); Id=1000,1001 } -ErrorAction SilentlyContinue | Select-Object -First 4 -ExpandProperty Message | Write-Host
+    }
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
 }
