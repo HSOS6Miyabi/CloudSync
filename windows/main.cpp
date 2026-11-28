@@ -398,7 +398,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
     PasswordBox token{nullptr},repositoryPassword{nullptr};
     ComboBox storageMode{nullptr};TextBox storageConfig{nullptr},repositoryLabel{nullptr},remoteCheck{nullptr};
-    ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false;
+    ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr};
     Button gearButton{nullptr};MenuFlyout settingsMenu{nullptr},pauseOptions{nullptr};
@@ -525,7 +525,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void persist(){
         check_workspace_settings();
-        save_setting(L"Mode",std::to_wstring(mode()));save_setting(L"StorageConfig",std::wstring(storageConfig.Text()));
+        save_setting(L"Mode",std::to_wstring(mode()));save_setting(L"StorageConfig",std::wstring(storageConfig.Text()));save_setting(L"NativeCloud",nativeCloudPreference?L"1":L"0");
         save_setting(L"RepositoryLabel",std::wstring(repositoryLabel.Text()));save_setting(L"RemoteCheck",std::to_wstring(remote_check()));
         save_setting(L"DirectInitialize",initializeDirect.IsOn()?L"1":L"0");save_setting(L"DirectMtime",checkMtime.IsOn()?L"1":L"0");save_setting(L"DirectDelete",deleteRemote.IsOn()?L"1":L"0");
         save_setting(L"Server",std::wstring(server.Text()));save_setting(L"Root",std::wstring(root.Text()));save_setting(L"State",std::wstring(state.Text()));
@@ -933,6 +933,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" init",std::move(password));}catch(std::exception const& e){error=e.what();}
         co_await ui;if(!quitting)settingsStatus.Text(error.empty()?hstring(L"Repository initialized"):to_hstring(error));
     }
+    struct HistoryPresentation{ContentDialog dialog;ListView list;std::vector<std::wstring> ids;};
+    HistoryPresentation make_history_dialog(std::wstring const& selected,Windows::Data::Json::JsonArray const& versions){
+        auto list=ListView();list.MaxHeight(380);list.SelectionMode(ListViewSelectionMode::Single);
+        std::vector<std::wstring> ids;
+        for(auto const& value:versions){auto v=value.GetObject();if(v.GetNamedString(L"kind")!=L"file")continue;auto id=std::wstring(v.GetNamedString(L"snapshot"));ids.push_back(id);auto row=StackPanel();row.Spacing(4);row.Padding({6,8,6,8});row.Children().Append(text(v.GetNamedString(L"time"),14,true));row.Children().Append(subdued(hstring(size_text(static_cast<uint64_t>(v.GetNamedNumber(L"size")))+L" · "+id.substr(0,12))));list.Items().Append(row);}
+        auto body=StackPanel();body.Spacing(12);body.Children().Append(text(hstring(fs::path(selected).filename().wstring()),16,true));body.Children().Append(subdued(L"Restore a copy of a historical version. Your current file is preserved."));
+        if(ids.empty())body.Children().Append(text(L"No file versions are available."));else{list.SelectedIndex(0);body.Children().Append(list);}
+        auto dialog=ContentDialog();dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());dialog.Title(box_value(L"File history"));dialog.Content(body);dialog.PrimaryButtonText(L"Restore copy");dialog.IsPrimaryButtonEnabled(!ids.empty());dialog.CloseButtonText(L"Close");
+        return {dialog,list,std::move(ids)};
+    }
     winrt::fire_and_forget show_history(std::wstring selected){
         if(historyOpen||quitting)co_return;auto lifetime=get_strong();winrt::apartment_context ui;historyOpen=true;
         show_settings(1);settingsStatus.Text(L"Loading file history…");auto config=std::wstring(storageConfig.Text()),password=std::wstring(repositoryPassword.Password()),label=std::wstring(repositoryLabel.Text());std::string result,error;std::wstring relative;
@@ -945,12 +955,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 result=run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(relative)+L" --label "+quote(label),password);
             }catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
             co_await ui;if(quitting){historyOpen=false;co_return;}if(!error.empty())throw std::runtime_error(error);
-            auto versions=Windows::Data::Json::JsonArray::Parse(to_hstring(result));auto list=ListView();list.MaxHeight(380);list.SelectionMode(ListViewSelectionMode::Single);
-            std::vector<std::wstring> ids;
-            for(auto const& value:versions){auto v=value.GetObject();if(v.GetNamedString(L"kind")!=L"file")continue;auto id=std::wstring(v.GetNamedString(L"snapshot"));ids.push_back(id);auto row=StackPanel();row.Spacing(4);row.Padding({6,8,6,8});row.Children().Append(text(v.GetNamedString(L"time"),14,true));row.Children().Append(subdued(hstring(size_text(static_cast<uint64_t>(v.GetNamedNumber(L"size")))+L" · "+id.substr(0,12))));list.Items().Append(row);}
-            auto body=StackPanel();body.Spacing(12);body.Children().Append(text(hstring(fs::path(selected).filename().wstring()),16,true));body.Children().Append(subdued(L"Restore a copy of a historical version. Your current file is preserved."));
-            if(ids.empty())body.Children().Append(text(L"No file versions are available."));else{list.SelectedIndex(0);body.Children().Append(list);}
-            auto dialog=ContentDialog();dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());dialog.Title(box_value(L"File history"));dialog.Content(body);dialog.PrimaryButtonText(L"Restore copy");dialog.IsPrimaryButtonEnabled(!ids.empty());dialog.CloseButtonText(L"Close");
+            auto history=make_history_dialog(selected,Windows::Data::Json::JsonArray::Parse(to_hstring(result)));
+            auto dialog=history.dialog;auto list=history.list;auto& ids=history.ids;
             auto choice=co_await dialog.ShowAsync();if(choice==ContentDialogResult::Primary&&list.SelectedIndex()>=0&&static_cast<size_t>(list.SelectedIndex())<ids.size()){
                 auto id=ids[list.SelectedIndex()];auto source=fs::path(selected);auto save=create_instance<IFileSaveDialog>(CLSID_FileSaveDialog);auto name=source.stem().wstring()+L" (version "+id.substr(0,8)+L")"+source.extension().wstring();check_hresult(save->SetFileName(name.c_str()));
                 auto hr=save->Show(hwnd(settings));if(hr!=HRESULT_FROM_WIN32(ERROR_CANCELLED)){
@@ -986,7 +992,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         trace("settings: sync page");auto syncPage=page(L"Sync and backup",L"Choose how CloudSync keeps this computer synchronized.");
         auto prefs=StackPanel();prefs.Spacing(14);autostart=toggle(L"Start CloudSync when I sign in to Windows",load_setting(L"Autostart",L"0")==L"1");prefs.Children().Append(autostart);
         interval=TextBox();interval.Header(box_value(L"Check for changes every (seconds)"));interval.Text(hstring(load_setting(L"Interval",L"5")));prefs.Children().Append(interval);syncPage.Children().Append(setting_card(L"Preferences",L"Synchronization also responds to local file changes and server notifications.",prefs));
-        auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",load_setting(L"Cloud",L"1")==L"1");onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
+        nativeCloudPreference=load_setting(L"NativeCloud",load_setting(L"Mode",L"0")==L"0"?load_setting(L"Cloud",L"1"):L"1")==L"1";
+        auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",nativeCloudPreference);cloud.Toggled([this](auto&&,auto&&){if(mode()==0)nativeCloudPreference=cloud.IsOn();});onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
         syncPage.Children().Append(setting_card(L"Files On-Demand",L"Save space by keeping remote files online until you need them.",onDemand));
         auto editExclusions=button(L"Edit synchronization exclusions");
         editExclusions.Click([this](auto&&,auto&&){safe([this]{
@@ -1020,7 +1027,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         int configuredMode=0;try{configuredMode=std::stoi(load_setting(L"Mode",L"0"));}catch(...){}storageMode.SelectedIndex(std::clamp(configuredMode,0,2));connection.Children().Append(storageMode);
         server=TextBox();server.Header(box_value(L"Server URL"));server.PlaceholderText(L"https://sync.example.com");server.Text(hstring(load_setting(L"Server")));connection.Children().Append(server);
         token=PasswordBox();token.Header(box_value(L"Access token"));token.PlaceholderText(L"Server access token");auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
-        remember=toggle(L"Remember access token on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
+        remember=toggle(L"Remember credentials on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
         auto buttons=Grid();buttons.ColumnSpacing(8);col_def(buttons,GridUnitType::Star);col_def(buttons,GridUnitType::Star);
         connect=button(L"Connect");connect.Background(brush(23,110,199));connect.Foreground(brush(255,255,255));connect.HorizontalAlignment(HorizontalAlignment::Stretch);
         disconnect=button(L"Disconnect");disconnect.IsEnabled(false);disconnect.HorizontalAlignment(HorizontalAlignment::Stretch);Grid::SetColumn(disconnect,1);
@@ -1038,15 +1045,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         remoteCheck=TextBox();remoteCheck.Header(box_value(L"Remote snapshot check (seconds, 0 = single writer)"));remoteCheck.Text(hstring(load_setting(L"RemoteCheck",L"60")));storage.Children().Append(remoteCheck);
         auto initRepo=button(L"Initialize Restic repository");initRepo.Click([this](auto&&,auto&&){initialize_repository();});storage.Children().Append(initRepo);
         auto historyButton=button(L"File version history");historyButton.Click([this](auto&&,auto&&){safe([this]{TextBox selected;browse(selected,false);if(!selected.Text().empty())show_history(std::wstring(selected.Text()));});});storage.Children().Append(historyButton);
-        auto visibility=[this,storage,initRepo,historyButton]{
+        auto storageCard=setting_card(L"Storage and repository",L"Configure direct transfers or a snapshot-backed workspace.",storage);
+        auto visibility=[this,storageCard,initRepo,historyButton]{
             auto m=mode();auto native=m==0?Visibility::Visible:Visibility::Collapsed;auto direct=m==1?Visibility::Visible:Visibility::Collapsed;auto restic=m==2?Visibility::Visible:Visibility::Collapsed;
-            server.Visibility(native);token.Visibility(native);storage.Visibility(m==0?Visibility::Collapsed:Visibility::Visible);
+            server.Visibility(native);token.Visibility(native);storageCard.Visibility(m==0?Visibility::Collapsed:Visibility::Visible);remember.Visibility(m==1?Visibility::Collapsed:Visibility::Visible);
             initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);
             repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
-            cloud.IsEnabled(m==0);if(m==2)cloud.IsOn(true);if(m==1)cloud.IsOn(false);
+            cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference));
         };
         storageMode.SelectionChanged([visibility](auto&&,auto&&){visibility();});visibility();
-        accountPage.Children().Append(setting_card(L"Storage and repository",L"Configure direct transfers or a snapshot-backed workspace.",storage));
+        accountPage.Children().Append(storageCard);
         auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(L"CloudSync folder"));root.Text(hstring(load_setting(L"Root")));folders.Children().Append(folder_field(root));
         state=TextBox();state.Header(box_value(L"Index directory"));state.Text(hstring(load_setting(L"State",local_app_data()+L"\\CloudSync\\Workspace"+(profileId==L"default"?L"":L"-"+profileId))));folders.Children().Append(folder_field(state));
         accountPage.Children().Append(setting_card(L"Your folders",L"Choose any existing directory. The SQLite index is stored separately.",folders));
@@ -1098,6 +1106,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         server.Text(L"https://sync.example.com");root.Text(L"C:\\Users\\Example\\Documents\\CloudSync");
         state.Text(L"C:\\Users\\Example\\AppData\\Local\\CloudSync\\Workspace");
         token.Password(L"visual-test-placeholder");remember.IsOn(true);notifyComplete.IsOn(false);notifyError.IsOn(false);
+        storageConfig.Text(L"C:\\Users\\Example\\Documents\\storage.json");repositoryLabel.Text(L"Documents");repositoryPassword.Password(L"visual-test-repository-password");
         detachButton.IsEnabled(true);activity.Text(L"Synchronization agent started.\r\nConnected to server.\r\nAll changes are up to date.");
         for(auto const& theme:std::vector<std::pair<ElementTheme,std::wstring>>{{ElementTheme::Light,L"light"},{ElementTheme::Dark,L"dark"}}){
             settingsRoot.RequestedTheme(theme.first);panelRoot.RequestedTheme(theme.first);
@@ -1146,6 +1155,49 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         dialog.Hide();co_await result;
                     }
                 }
+            }
+            // Capture every storage mode in both viewport sizes using the
+            // actual account settings page and production history dialog.
+            for(auto const& viewport:std::vector<std::pair<int,std::wstring>>{{940,L"regular"},{700,L"compact"}}){
+                show_settings(1);fit_settings(settings,viewport.first,viewport.first==940?740:540);
+                storageMode.SelectedIndex(0);cloud.IsOn(false);
+                for(int selected:{1,2}){
+                    storageMode.SelectedIndex(selected);
+                    co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                    if(server.Visibility()!=Visibility::Collapsed||token.Visibility()!=Visibility::Collapsed||cloud.IsEnabled()||cloud.IsOn()!=(selected==2)||
+                        initializeDirect.Visibility()!=(selected==1?Visibility::Visible:Visibility::Collapsed)||
+                        repositoryPassword.Visibility()!=(selected==2?Visibility::Visible:Visibility::Collapsed))
+                        throw std::runtime_error("Storage mode controls have incorrect visibility or availability");
+                    auto scroll=pageHost.Content().as<ScrollViewer>();auto page=pages[1].as<FrameworkElement>();
+                    auto target=storageConfig.TransformToVisual(page).TransformPoint({0,0});
+                    auto offset=std::min(std::max(0.0,static_cast<double>(target.Y)-65.0),scroll.ScrollableHeight());
+                    scroll.ChangeView(nullptr,box_value(offset).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                    co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                    auto prefix=theme.second+L"-"+viewport.second+(selected==1?L"-direct":L"-restic");
+                    capture_visual(settings,directory,prefix+L"-storage",false,&setup);
+                    auto bottom=scroll.ScrollableHeight();auto step=std::max(100.0,scroll.ViewportHeight()*.8);unsigned part=0;
+                    for(double at=offset+step;at<bottom-2;at+=step){
+                        scroll.ChangeView(nullptr,box_value(at).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                        co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                        capture_visual(settings,directory,prefix+L"-middle-"+std::to_wstring(++part),false,&setup);
+                    }
+                    scroll.ChangeView(nullptr,box_value(bottom).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                    co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                    capture_visual(settings,directory,prefix+L"-bottom",false,&setup);
+                    if(selected==2){
+                        auto versions=Windows::Data::Json::JsonArray::Parse(LR"([{"kind":"file","snapshot":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","time":"2026-11-29 10:00:00","size":10240},{"kind":"file","snapshot":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","time":"2026-11-28 10:00:00","size":8192}])");
+                        auto history=make_history_dialog(L"Quarterly report.docx",versions);
+                        auto result=history.dialog.ShowAsync();
+                        co_await winrt::resume_after(std::chrono::milliseconds(500));co_await ui;
+                        if(history.ids.size()!=2||history.list.SelectedIndex()!=0||!history.dialog.IsPrimaryButtonEnabled())
+                            throw std::runtime_error("Version history selection is unavailable");
+                        capture_visual(settings,directory,theme.second+L"-"+viewport.second+L"-history-dialog",true,&setup);
+                        history.dialog.Hide();co_await result;
+                    }
+                }
+                storageMode.SelectedIndex(0);
+                if(!cloud.IsEnabled()||cloud.IsOn())throw std::runtime_error("Native Files On-Demand preference changed while switching modes");
+                cloud.IsOn(true);
             }
             settings.AppWindow().Hide();settingsVisible=false;events.clear();render_recent();
             accountLabel.Text(L"Personal workspace");summary.Text(L"No workspace connected");

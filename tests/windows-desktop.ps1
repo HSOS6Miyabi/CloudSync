@@ -37,6 +37,11 @@ try {
                     if (-not (Test-Path (Join-Path $directory "$theme-$size-$page-top.bmp"))) { throw "Missing $theme $size $page screenshot" }
                 }
             }
+            foreach ($size in 'regular','compact') {
+                foreach ($screen in 'direct-storage','direct-bottom','restic-storage','restic-bottom','history-dialog') {
+                    if (-not (Test-Path (Join-Path $directory "$theme-$size-$screen.bmp"))) { throw "Missing $theme $size $screen screenshot" }
+                }
+            }
             foreach ($screen in 'activity-disconnected','activity-syncing','activity-synced','activity-paused','activity-error','activity-menu','activity-pause-options','transport-dropdown','detach-dialog') {
                 if (-not (Test-Path (Join-Path $directory "$theme-$screen.bmp"))) { throw "Missing $theme $screen screenshot" }
             }
