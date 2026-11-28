@@ -17,8 +17,13 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $env:CLOUDSYNC_TOKEN = 'installer-integration-token'
 
 function Run-Wait([string]$File,[string]$Arguments,[bool]$ExpectSuccess=$true) {
-    $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
-    if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force;throw "Timed out: $File" }
+    # Inno Setup runs its uninstaller in a temporary child process.
+    if ([IO.Path]::GetFileName($File) -like 'unins*.exe') {
+        $p = Start-Process -FilePath $File -ArgumentList $Arguments -Wait -PassThru
+    } else {
+        $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
+        if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force;throw "Timed out: $File" }
+    }
     if ($ExpectSuccess -and $p.ExitCode -ne 0) { throw "$File returned $($p.ExitCode)" }
     return $p.ExitCode
 }
@@ -95,8 +100,11 @@ try {
     Write-Host "Placeholder attributes: $((Get-Item $placeholder).Attributes)"
     if ((Run-Wait $agentExe "detach --root ""$workspace""" $false) -eq 0) { throw 'Offline detach did not refuse an online-only file' }
     if ((Run-Wait $agentExe 'prepare-uninstall' $false) -eq 0) { throw 'Maintenance command did not protect configured online-only files' }
+    New-ItemProperty -Path $settings -Name 'Token' -PropertyType Binary -Value ([byte[]](1,2,3,4)) -Force | Out-Null
     $refused = Run-Wait $uninstaller "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=""$test\uninstall-refused.log""" $false
     if ($refused -eq 0 -or -not (Test-Path $agentExe) -or -not (Test-Path $placeholder)) { throw 'Unsafe uninstall of a remote-only workspace' }
+    if (-not (Get-ItemProperty $runKey -Name CloudSync -ErrorAction SilentlyContinue)) { throw 'Refused uninstall removed the startup entry' }
+    if (-not (Get-ItemProperty $settings -Name Token -ErrorAction SilentlyContinue)) { throw 'Refused uninstall removed stored credentials' }
     Run-Wait $agentExe "detach --root ""$workspace"" --server $url" | Out-Null
     Assert-File $placeholder 'remote placeholder content'
     Stop-Process -Id $serverProcess.Id -Force;$serverProcess.WaitForExit();$serverProcess = $null
@@ -107,6 +115,11 @@ try {
     Assert-File (Join-Path $state 'sentinel') 'preserve index'
     if (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'CloudSync.lnk')) { throw 'Start menu shortcut remained' }
     if (Get-ItemProperty $runKey -Name CloudSync -ErrorAction SilentlyContinue) { throw 'Startup entry remained' }
+    if (Get-ItemProperty $settings -Name Token -ErrorAction SilentlyContinue) { throw 'Stored credentials remained' }
+    $config = Get-ItemProperty $settings
+    if ($config.RegisteredRoot -ne '' -or $config.Cloud -ne '0' -or $config.Autostart -ne '0') { throw 'CloudSync registration settings remained active' }
+    if (Test-Path (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'CloudSync.lnk')) { throw 'Desktop shortcut remained' }
+    if (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'CloudSync' }) { throw 'Uninstall registration remained' }
     Write-Host 'PASS: offline installer, installed WinUI, upgrade, placeholder protection, clean uninstallation and retained user data'
 } finally {
     if ($desktop -and -not $desktop.HasExited) { Stop-Process -Id $desktop.Id -Force }

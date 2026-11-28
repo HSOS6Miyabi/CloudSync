@@ -63,6 +63,10 @@ Source: "{#StageDir}\WindowsAppRuntimeInstall-x64.exe"; Flags: dontcopy
 Name: "{autoprograms}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "CloudSync"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "Token"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\CloudSyncDesktop.exe"; Description: "Open CloudSync"; Flags: nowait postinstall skipifsilent unchecked
 
@@ -185,8 +189,9 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then
   begin
+    Log('Removing CloudSync startup registration and stored credentials.');
     RegDeleteValue(HKCU, RunKey, 'CloudSync');
     RegDeleteValue(HKCU, SettingsKey, 'Token');
     RegWriteStringValue(HKCU, SettingsKey, 'RegisteredRoot', '');
