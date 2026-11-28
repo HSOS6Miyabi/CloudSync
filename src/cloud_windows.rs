@@ -1,5 +1,5 @@
 use crate::model::{digest,Entry,Manifest,valid_path};
-use anyhow::{ensure,Result};
+use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
 use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path, time::{Duration,UNIX_EPOCH}};
 use reqwest::blocking::Client;

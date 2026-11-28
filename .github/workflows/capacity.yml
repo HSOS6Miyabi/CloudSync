@@ -1,7 +1,7 @@
 name: Ten-million-file capacity
 on:
   push:
-    branches: [cloudsync/scale-10m]
+    branches: [cloudsync/scale-10m, cloudsync/scale-10m-fs]
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,11 +38,26 @@ jobs:
           else
             cargo test --release --test scale --no-run
           fi
+      - name: Prepare a file system for both ten-million-file peers
+        if: matrix.workload == 'client'
+        run: |
+          set -euo pipefail
+          image=/tmp/cloudsync-capacity.img
+          mountpoint=/mnt/cloudsync-capacity
+          truncate -s 96G "$image"
+          sudo mkfs.ext4 -F -N 26000000 -m 0 -E lazy_itable_init=1,lazy_journal_init=1 "$image"
+          sudo mkdir -p "$mountpoint"
+          sudo mount -o loop,noatime "$image" "$mountpoint"
+          sudo chown "$(id -u):$(id -g)" "$mountpoint"
+          df -h "$mountpoint"
+          df -i "$mountpoint"
+          test "$(df --output=iavail "$mountpoint" | tail -1)" -gt 21000000
+          echo "CLOUDSYNC_CAPACITY_TMP=$mountpoint" >> "$GITHUB_ENV"
       - name: Run capacity test
         shell: bash
         run: |
           set -o pipefail
-          export TMPDIR="$(mktemp -d /tmp/cloudsync-capacity.XXXXXX)"
+          export TMPDIR="$(mktemp -d "${CLOUDSYNC_CAPACITY_TMP:-/tmp}/cloudsync-capacity.XXXXXX")"
           case '${{ matrix.workload }}' in
             index) /usr/bin/time -v cargo test --release --test scale million_record_streaming_index -- --ignored --nocapture 2>&1 | tee capacity.log ;;
             filesystem) /usr/bin/time -v cargo test --release --test scale physical_file_tree -- --ignored --nocapture 2>&1 | tee capacity.log ;;
@@ -53,6 +68,11 @@ jobs:
         run: |
           df -h / /tmp
           df -i / /tmp
+          if mountpoint -q /mnt/cloudsync-capacity; then
+            df -h /mnt/cloudsync-capacity
+            df -i /mnt/cloudsync-capacity
+            sudo umount /mnt/cloudsync-capacity
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
