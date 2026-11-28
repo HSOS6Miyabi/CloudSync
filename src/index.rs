@@ -5,6 +5,21 @@ use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,path::Path};
 
 pub const RETENTION:u64=65536;
+const PARTIAL_COLLISION_SQL:&str="SELECT EXISTS(SELECT 1 FROM entries e
+    WHERE cloudsync_fold(e.path)=?1 AND e.path<>?2
+    AND NOT EXISTS(SELECT 1 FROM scan_remove r WHERE r.path=e.path AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=e.path)))";
+const PARTIAL_MOVE_SQL:&str="SELECT json_extract(o.entry,'$.object_id') FROM entries o
+    WHERE json_extract(o.entry,'$.file_key')=?1
+    AND EXISTS(SELECT 1 FROM scan_remove r WHERE r.path=o.path)
+    AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=o.path)
+    AND (SELECT count(*) FROM (SELECT 1 FROM entries x WHERE json_extract(x.entry,'$.file_key')=?1 LIMIT 2))=1
+    AND (SELECT count(*) FROM (SELECT 1 FROM scan_stage x WHERE x.file_key=?1 LIMIT 2))=1 LIMIT 1";
+const FULL_MOVE_SQL:&str="SELECT json_extract(o.entry,'$.object_id') FROM entries o
+    WHERE json_extract(o.entry,'$.file_key')=?1
+    AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=o.path)
+    AND (SELECT count(*) FROM (SELECT 1 FROM entries x WHERE json_extract(x.entry,'$.file_key')=?1 LIMIT 2))=1
+    AND (SELECT count(*) FROM (SELECT 1 FROM scan_stage x WHERE x.file_key=?1 LIMIT 2))=1 LIMIT 1";
+
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Change{pub seq:u64,pub path:String,pub entry:Entry}
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -225,24 +240,38 @@ impl Index{
         t.execute_batch("CREATE INDEX scan_stage_key ON scan_stage(file_key);
             CREATE INDEX IF NOT EXISTS entries_file_key ON entries(json_extract(entry,'$.file_key'));")?;
         if partial{
-            let collision:bool=t.query_row("SELECT EXISTS(SELECT 1 FROM scan_stage s CROSS JOIN entries e
-                WHERE cloudsync_fold(e.path)=s.folded AND e.path<>s.path
-                AND NOT EXISTS(SELECT 1 FROM scan_remove r WHERE r.path=e.path AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=e.path)))",[],|r|r.get(0))?;
-            ensure!(!collision,"case collision in changed paths");
+            // Bind the folded path as a parameter: a correlated expression
+            // comparison can cause SQLite to scan the complete entries index.
+            let mut staged=t.prepare("SELECT path,folded FROM scan_stage")?;
+            let mut rows=staged.query([])?;
+            let mut check=t.prepare_cached(PARTIAL_COLLISION_SQL)?;
+            while let Some(r)=rows.next()?{
+                let p:String=r.get(0)?;let folded:String=r.get(1)?;
+                let collision:bool=check.query_row(params![folded,p],|r|r.get(0))?;
+                ensure!(!collision,"case collision in changed paths: {p}");
+            }
         }
-        // Match identities before removing old paths; in a partial scan only
-        // paths selected for removal are eligible as the source of a move.
+        // Match unambiguous file identities before removing old namespace
+        // entries. Use parameterized index lookups, including for partial scans.
         if before>0{
-            let scope=if partial{"AND EXISTS(SELECT 1 FROM scan_remove r WHERE r.path=o.path)"}else{""};
-            t.execute_batch(&format!("UPDATE scan_stage AS s SET moved_id=(
-                SELECT json_extract(o.entry,'$.object_id') FROM entries o
-                WHERE json_extract(o.entry,'$.file_key')=s.file_key
-                  AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=o.path)
-                  {scope}
-                  AND (SELECT count(*) FROM entries x WHERE json_extract(x.entry,'$.file_key')=s.file_key)=1
-                LIMIT 1
-            ) WHERE file_key<>'' AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.path=s.path)
-              AND (SELECT count(*) FROM scan_stage x WHERE x.file_key=s.file_key)=1;"))?;
+            let sql=if partial{PARTIAL_MOVE_SQL}else{FULL_MOVE_SQL};
+            let mut after=String::new();
+            loop{
+                let candidates={
+                    let mut q=t.prepare_cached("SELECT s.path,s.file_key FROM scan_stage s LEFT JOIN entries e ON e.path=s.path
+                        WHERE s.path>?1 AND s.file_key<>'' AND e.path IS NULL ORDER BY s.path LIMIT 1024")?;
+                    let rows=q.query_map([&after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                if candidates.is_empty(){break;}
+                after=candidates.last().unwrap().0.clone();
+                let mut lookup=t.prepare_cached(sql)?;
+                let mut update_stage=t.prepare_cached("UPDATE scan_stage SET moved_id=?2 WHERE path=?1")?;
+                for(p,key)in candidates{
+                    let moved:Option<String>=lookup.query_row([&key],|r|r.get(0)).optional()?.flatten();
+                    if let Some(id)=moved{update_stage.execute(params![p,id])?;}
+                }
+            }
         }
         let mut after=String::new();
         loop{
@@ -519,5 +548,30 @@ impl Index{
         }
         t.execute("DELETE FROM client_operations WHERE path=?1",[p])?;
         t.commit()?;Ok(())
+    }
+}
+
+#[cfg(test)]
+mod indexed_observation_tests{
+    use super::*;
+    #[test]
+    fn partial_observation_uses_identity_and_path_indexes(){
+        let t=tempfile::tempdir().unwrap();
+        let db=Index::open(&t.path().join("index.db"),t.path()).unwrap();
+        db.db.execute_batch("CREATE TEMP TABLE scan_remove(path TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TEMP TABLE scan_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE,file_key TEXT) WITHOUT ROWID;
+            CREATE INDEX scan_stage_key ON scan_stage(file_key);").unwrap();
+        let plan=|sql:&str,args:&[&dyn rusqlite::ToSql]|{
+            let mut q=db.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows=q.query_map(args,|r|r.get::<_,String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let collision=plan(PARTIAL_COLLISION_SQL,&[&"a",&"A"]);
+        assert!(collision.iter().any(|s|s.contains("SEARCH")&&s.contains("entries_folded_path")),"{collision:?}");
+        for sql in [PARTIAL_MOVE_SQL,FULL_MOVE_SQL]{
+            let move_plan=plan(sql,&[&"a:1"]);
+            assert!(move_plan.iter().any(|s|s.contains("SEARCH")&&s.contains("entries_file_key")),"{move_plan:?}");
+            assert!(move_plan.iter().any(|s|s.contains("SEARCH")&&s.contains("scan_stage_key")),"{move_plan:?}");
+        }
     }
 }
