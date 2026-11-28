@@ -249,6 +249,14 @@ impl Mounted{
         let (files,bytes):(u64,u64)=self.db.db.query_row("SELECT COUNT(*),COALESCE(SUM(CAST(json_extract(reference,'$.size') AS INTEGER)),0) FROM restic_files WHERE kind='file'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes}));self.provider().status(0);Ok(())
     }
+    pub fn detach(&mut self)->Result<()>{
+        println!("DETACH START");
+        cloud::revert_tree(&self.w.root,true)?;
+        drop(self.provider.take());cloud::revert_tree(&self.w.root,false)?;cloud::unregister(&self.w.root)?;
+        self.store.delete_file(&format!("cloudsync/refs/{}.json",self.db.epoch()?))?;
+        self.db.db.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending');")?;
+        println!("DETACH OK");Ok(())
+    }
     pub fn run(&mut self,policy:Policy,remote_check:Duration)->Result<()>{
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         let observer=Observer::start(&self.w.root,move||{let _=tx.try_send(());}).ok();
@@ -264,12 +272,7 @@ impl Mounted{
             if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
             if detach.exists(){
                 fs::remove_file(&detach)?;
-                println!("DETACH START");
-                cloud::revert_tree(&self.w.root,true)?;
-                drop(self.provider.take());cloud::revert_tree(&self.w.root,false)?;cloud::unregister(&self.w.root)?;
-                self.store.delete_file(&format!("cloudsync/refs/{}.json",self.db.epoch()?))?;
-                self.db.db.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending');")?;
-                println!("DETACH OK");return Ok(())
+                return self.detach()
             }
             let now=Instant::now();
             if last_compact.elapsed()>=Duration::from_secs(3600){
@@ -296,6 +299,7 @@ impl Mounted{
                     last_remote=now;
                 }
                 if pending.due(now){
+                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){eprintln!("SYNC ERROR: {e:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue}}
                     pending.attempted(now);
                     match self.commit(){
                         Ok(())=>{pending.completed();println!("SYNC OK");}

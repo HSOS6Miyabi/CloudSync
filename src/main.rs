@@ -7,11 +7,17 @@ use std::{path::PathBuf,time::Duration};
 struct Args{
     #[command(subcommand)]
     command:Command,
+    #[arg(long,env="CLOUDSYNC_DESKTOP_PROFILE",global=true,hide=true)]
+    desktop_profile:Option<String>,
     #[arg(long,env="CLOUDSYNC_TOKEN",hide_env_values=true,global=true)]
     token:Option<String>,
 }
 #[derive(Subcommand)]
 enum Command{
+    /// Locate the workspace containing a Shell selection.
+    ShellLookup{#[arg(long)]path:PathBuf},
+    /// Exclude or reinclude a file or directory without changing remote data.
+    ShellExclude{#[arg(long)]path:PathBuf,#[arg(long)]include:bool},
     /// Discover updates and optionally download a verified installer.
     CheckUpdate{#[arg(long)]desktop:PathBuf,#[arg(long)]download:bool},
     /// Verify that the installed Windows agent is not in use.
@@ -50,6 +56,8 @@ enum ResticCommand{
         #[arg(long,default_value="workspace")]snapshot_path:String,#[arg(long,default_value_t=60)]remote_check_seconds:u64,
         #[arg(long,default_value_t=30)]quiet_seconds:u64,#[arg(long,default_value_t=120)]max_delay_seconds:u64,
         #[arg(long,default_value_t=30)]min_interval_seconds:u64},
+    #[cfg(windows)]
+    DetachWorkspace{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String},
     Watch{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String,
         #[arg(long,default_value_t=30)]quiet_seconds:u64,
         #[arg(long,default_value_t=120)]max_delay_seconds:u64,
@@ -58,11 +66,24 @@ enum ResticCommand{
 fn main()->Result<()>{
     let a=Args::parse();
     cloudsync::cloud::expose_placeholders()?;
+    let register=|root:&std::path::Path,state:&std::path::Path,mode:&str,cloud:bool|->Result<()>{
+        if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.register(profile,root,state,mode,cloud)?;}Ok(())
+    };
+    let detached=||->Result<()>{
+        if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.detached(profile)?;}Ok(())
+    };
     match a.command{
+        Command::ShellLookup{path}=>{println!("{}",serde_json::to_string(&cloudsync::workspaces::Registry::user()?.select(&path)?)?);Ok(())},
+        Command::ShellExclude{path,include}=>{println!("{}",serde_json::to_string(&cloudsync::workspaces::Registry::user()?.exclude(&path,!include)?)?);Ok(())},
         Command::CheckUpdate{desktop,download}=>{println!("{}",serde_json::to_string(&cloudsync::update::check(&desktop,download)?)?);Ok(())},
         Command::CheckAgentIdle=>cloudsync::cloud::check_agent_idle(),
-        Command::PrepareUninstall=>cloudsync::cloud::prepare_uninstall(),
-        Command::Detach{root,server}=>{cloudsync::cloud::detach(&root,server,a.token)?;println!("DETACH OK");Ok(())},
+        Command::PrepareUninstall=>{
+            cloudsync::cloud::check_agent_idle()?;
+            #[cfg(windows)]
+            cloudsync::workspaces::Registry::user()?.prepare_uninstall()?;
+            cloudsync::cloud::prepare_uninstall()
+        },
+        Command::Detach{root,server}=>{cloudsync::cloud::detach(&root,server,a.token)?;detached()?;println!("DETACH OK");Ok(())},
         Command::RecoverHistory{root,state}=>{
             ensure!(state.join("index.db").is_file(),"existing server index is required");
             let workspace=cloudsync::model::Workspace::open(&root,&state)?;
@@ -86,9 +107,16 @@ fn main()->Result<()>{
                 ResticCommand::Backup{root,state,label}=>{println!("{}",serde_json::to_string(&r::backup(&root,&state,&config,&password,&label)?)?);Ok(())}
                 #[cfg(windows)]
                 ResticCommand::Mount{root,state,label,snapshot,snapshot_path,remote_check_seconds,quiet_seconds,max_delay_seconds,min_interval_seconds}=>{
+                    register(&root,&state,"restic",true)?;
                     let mut workspace=cloudsync::restic_workspace::Mounted::open(&root,&state,&config,&password,&label)?;
                     workspace.attach(snapshot.as_deref(),&snapshot_path)?;
-                    workspace.run(cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)},Duration::from_secs(remote_check_seconds))
+                    workspace.run(cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)},Duration::from_secs(remote_check_seconds))?;
+                    if !cloudsync::cloud::owned_root(&root)?{detached()?;}Ok(())
+                }
+                #[cfg(windows)]
+                ResticCommand::DetachWorkspace{root,state,label}=>{
+                    let mut workspace=cloudsync::restic_workspace::Mounted::open(&root,&state,&config,&password,&label)?;
+                    workspace.detach()?;detached()
                 }
                 ResticCommand::Watch{root,state,label,quiet_seconds,max_delay_seconds,min_interval_seconds}=>r::watch(&root,&state,&config,&password,&label,
                     cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)}),
@@ -96,13 +124,17 @@ fn main()->Result<()>{
         }
         Command::Direct{root,state,storage,initialize,check_remote_mtime,delete_remote,once,interval}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;
+            register(&root,&state,"direct",false)?;
             let mut d=cloudsync::direct::Direct::open(&root,&state,&config,initialize,check_remote_mtime,delete_remote)?;
             if once{d.sync(true)}else{d.run(Duration::from_secs(interval))}
         }
         Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
-            ensure!(interval>0,"invalid interval");let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
+            ensure!(interval>0,"invalid interval");register(&root,&state,"native",cloud_files)?;let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
             c.set_parallelism(parallelism as usize)?;
-            if once{c.sync_once(true)}else{c.run(Duration::from_secs(interval),&notify)}
+            if once{c.sync_once(true)?;}else{c.run(Duration::from_secs(interval),&notify)?;}
+            #[cfg(windows)]
+            if cloud_files&&!cloudsync::cloud::owned_root(&root)?{detached()?;}
+            Ok(())
         }
     }
 }
