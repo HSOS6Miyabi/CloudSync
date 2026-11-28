@@ -1,0 +1,118 @@
+use cloudsync::{client::Client,index::{Index,Mutation,Pending},model::*,server::{Server,Upload,Missing}};
+use axum::{body::{Body,to_bytes},http::{Request,Method,StatusCode},Router};
+use tower::ServiceExt;
+use std::{fs,path::Path,sync::mpsc,thread::JoinHandle};
+
+const TOKEN:&str="recovery-integration-token";
+async fn request(app:&Router,method:Method,path:&str,body:Vec<u8>)->(StatusCode,Vec<u8>){
+    let res=app.clone().oneshot(Request::builder().method(method).uri(path).header("authorization",format!("Bearer {TOKEN}"))
+        .header("content-type","application/json").body(Body::from(body)).unwrap()).await.unwrap();
+    let status=res.status();let b=to_bytes(res.into_body(),64*1024*1024).await.unwrap();
+    (status,b.to_vec())
+}
+async fn prepare(app:&Router,u:&Upload)->Missing{
+    let (s,b)=request(app,Method::POST,"/v1/upload",serde_json::to_vec(u).unwrap()).await;
+    assert_eq!(s,StatusCode::OK,"{}",String::from_utf8_lossy(&b));serde_json::from_slice(&b).unwrap()
+}
+async fn commit(app:&Router,m:&Mutation)->(StatusCode,Vec<u8>){
+    request(app,Method::POST,"/v1/commit",serde_json::to_vec(m).unwrap()).await
+}
+fn data(n:usize)->Vec<u8>{
+    let mut x=0xb17345068a73d271u64;
+    (0..n).map(|_|{x^=x<<13;x^=x>>7;x^=x<<17;x as u8}).collect()
+}
+
+#[tokio::test]
+async fn partially_uploaded_file_survives_server_restart(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("index");fs::create_dir(&root).unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();let app=s.router();
+    let content=data(5*MAX_CHUNK);let manifest=manifest(&content[..]).unwrap();
+    assert!(manifest.chunks.len()>2);
+    let m=Mutation{id:digest(b"resume-operation"),path:"big.bin".into(),epoch:s.db.lock().unwrap().epoch().unwrap(),basis:0,entry:manifest.entry()};
+    let u=Upload{mutation:m.clone(),manifest:manifest.clone()};
+    let missing=prepare(&app,&u).await;assert_eq!(missing.missing.len(),manifest.chunks.len());
+    let i=missing.missing[0];let c=&manifest.chunks[i];let bytes=content[c.offset as usize..c.offset as usize+c.len as usize].to_vec();
+    let url=format!("/v1/upload/chunk?id={}&index={i}",m.id);
+    let (status,_)=request(&app,Method::PUT,&url,vec![1;c.len as usize]).await;
+    assert!(!status.is_success(),"corrupt chunks must be rejected");
+    assert_eq!(request(&app,Method::PUT,&url,bytes).await.0,StatusCode::NO_CONTENT);
+    assert!(!commit(&app,&m).await.0.is_success(),"incomplete upload must not become visible");
+    assert!(!root.join("big.bin").exists());
+    drop(app);drop(s);
+
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();let app=s.router();
+    fs::write(root.join("unrelated"),b"other").unwrap();s.refresh(true).unwrap();
+    let missing=prepare(&app,&u).await;
+    assert_eq!(missing.missing.len(),manifest.chunks.len()-1);assert!(!missing.missing.contains(&i));
+    for i in missing.missing{
+        let c=&manifest.chunks[i];
+        let bytes=content[c.offset as usize..c.offset as usize+c.len as usize].to_vec();
+        assert_eq!(request(&app,Method::PUT,&format!("/v1/upload/chunk?id={}&index={i}",m.id),bytes).await.0,StatusCode::NO_CONTENT);
+    }
+    let (status,b)=commit(&app,&m).await;assert_eq!(status,StatusCode::OK,"{}",String::from_utf8_lossy(&b));
+    let first:Entry=serde_json::from_slice(&b).unwrap();assert_eq!(fs::read(root.join("big.bin")).unwrap(),content);
+    let seq=s.db.lock().unwrap().seq().unwrap();
+    let (status,b)=commit(&app,&m).await;assert_eq!(status,StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Entry>(&b).unwrap(),first);assert_eq!(s.db.lock().unwrap().seq().unwrap(),seq);
+    assert_eq!(prepare(&app,&u).await.committed.unwrap(),first);
+}
+
+struct Running{url:String,stop:tokio::sync::oneshot::Sender<()>,join:JoinHandle<()>}
+fn serve(s:Server,addr:String)->Running{
+    let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
+    let join=std::thread::spawn(move||{
+        tokio::runtime::Runtime::new().unwrap().block_on(async{
+            let l=tokio::net::TcpListener::bind(&addr).await.unwrap();
+            tx.send(format!("http://{}",l.local_addr().unwrap())).unwrap();
+            axum::serve(l,s.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        });
+    });
+    Running{url:rx.recv().unwrap(),stop,join}
+}
+impl Running{fn finish(self){let _=self.stop.send(());self.join.join().unwrap();}}
+
+#[test]
+fn offline_changes_on_both_peers_survive_reopening(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");let local=t.path().join("client");
+    let state=t.path().join("server-index");let client_state=t.path().join("client-index");
+    fs::create_dir(&root).unwrap();fs::create_dir(&local).unwrap();
+    fs::write(root.join("common"),b"initial").unwrap();fs::write(root.join("remove"),b"gone").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();let running=serve(s,"127.0.0.1:0".into());let url=running.url.clone();
+    {
+        let mut c=Client::open(&local,&client_state,url.clone(),TOKEN.into(),false).unwrap();c.sync_once(true).unwrap();
+        assert_eq!(fs::read(local.join("common")).unwrap(),b"initial");
+    }
+    running.finish();
+    fs::write(root.join("common"),b"server edit").unwrap();fs::remove_file(root.join("remove")).unwrap();
+    fs::write(local.join("common"),b"client edit").unwrap();fs::write(local.join("offline"),b"created offline").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();let running=serve(s,url.trim_start_matches("http://").to_string());
+    {
+        let mut c=Client::open(&local,&client_state,url,TOKEN.into(),false).unwrap();
+        c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+        assert_eq!(fs::read(local.join("common")).unwrap(),b"server edit");
+        assert_eq!(fs::read(root.join("offline")).unwrap(),b"created offline");
+        assert!(!local.join("remove").exists());
+        assert!(fs::read_dir(&local).unwrap().filter_map(Result::ok).any(|d|fs::read(d.path()).is_ok_and(|x|x==b"client edit")));
+    }
+    running.finish();
+}
+
+#[test]
+fn pending_replacement_is_recovered_after_index_reopen(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("index");fs::create_dir(&root).unwrap();
+    let w=Workspace::open(&root,&state).unwrap();fs::write(root.join("file"),b"old").unwrap();
+    let path=state.join("index.db");let mut db=Index::open(&path,&w.root).unwrap();
+    db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+    let old=db.entry("file").unwrap();let new=manifest(&b"new"[..]).unwrap().entry();
+    let mutation=Mutation{id:digest(b"pending"),path:"file".into(),epoch:db.epoch().unwrap(),basis:old.revision,entry:new.clone()};
+    let p=Pending{apply:Apply{path:"file".into(),old,new,stage:"upload-pending".into(),backup:"retired-pending".into()},mutation:Some(mutation.clone())};
+    fs::write(w.work.join(&p.apply.stage),b"new").unwrap();db.prepare(&p).unwrap();
+    // Simulate termination after moving the old file aside, before the
+    // replacement or its receipt has been committed.
+    fs::rename(root.join("file"),w.work.join(&p.apply.backup)).unwrap();
+    drop(db);drop(w);
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    assert_eq!(fs::read(root.join("file")).unwrap(),b"new");
+    assert_eq!(fs::read(s.w.work.join(&p.apply.backup)).unwrap(),b"old");
+    let db=s.db.lock().unwrap();assert!(db.pending().unwrap().is_none());assert!(db.receipt(&mutation).unwrap().unwrap().same(&p.apply.new));
+}

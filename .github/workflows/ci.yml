@@ -25,6 +25,8 @@ jobs:
         run: cargo test --test sync cloud_filter -- --nocapture
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
+      - if: runner.os == 'Windows'
+        run: cargo test journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
       - run: cargo build --release
       - if: runner.os == 'Linux'
         run: |
