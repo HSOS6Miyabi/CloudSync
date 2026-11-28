@@ -36,6 +36,7 @@
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
+#include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 
@@ -178,9 +179,10 @@ HICON make_cloud_icon(int state){
 }
 
 struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
-    Markup::IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const&){return nullptr;}
-    Markup::IXamlType GetXamlType(hstring const&){return nullptr;}
-    com_array<Markup::XmlnsDefinition> GetXmlnsDefinitions(){return {};}
+    Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider metadata;
+    Markup::IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const& type){return metadata.GetXamlType(type);}
+    Markup::IXamlType GetXamlType(hstring const& name){return metadata.GetXamlType(name);}
+    com_array<Markup::XmlnsDefinition> GetXmlnsDefinitions(){return metadata.GetXmlnsDefinitions();}
 
     Window settings{nullptr},panel{nullptr};
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr};
