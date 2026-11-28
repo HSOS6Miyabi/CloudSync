@@ -51,7 +51,8 @@ mod unix {
         ensure!(mode <= 0o777, "invalid socket permissions");
         let parent = path.parent().context("missing socket parent")?.canonicalize()
             .context("socket parent directory must exist")?;
-        ensure!(parent.is_dir() && !parent.starts_with(workspace), "socket must be outside the synchronized directory");
+        let workspace = workspace.canonicalize().context("canonicalize workspace")?;
+        ensure!(parent.is_dir() && !parent.starts_with(&workspace), "socket must be outside the synchronized directory");
         let name = path.file_name().context("missing socket filename")?;
         let path = parent.join(name);
         let uid = unsafe { libc::geteuid() };
