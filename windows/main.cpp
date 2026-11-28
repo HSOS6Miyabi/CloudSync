@@ -175,7 +175,44 @@ bool is_our_window(HWND window){
     DWORD process=0;if(window)GetWindowThreadProcessId(window,&process);
     return process==GetCurrentProcessId();
 }
-void capture_visual(Window const& w,fs::path const& directory,std::wstring const& name,bool popup=false){
+std::wstring window_process_image(HWND window){
+    DWORD pid=0;if(!window||!GetWindowThreadProcessId(window,&pid))return {};
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);if(!process)return {};
+    wchar_t path[32768]{};DWORD length=32768;
+    BOOL ok=QueryFullProcessImageNameW(process,0,path,&length);CloseHandle(process);
+    return ok?std::wstring(path,length):std::wstring{};
+}
+bool is_setup_process(HWND window){
+    auto image=window_process_image(window);
+    wchar_t windows[32768]{};auto length=GetWindowsDirectoryW(windows,32768);
+    if(!length||length>=32768||image.size()<=length||_wcsnicmp(image.c_str(),windows,length)!=0||image[length]!=L'\\')return false;
+    auto name=fs::path(image).filename().wstring();
+    for(auto candidate:{L"CloudExperienceHost.exe",L"CloudExperienceHostBroker.exe",L"UserOOBEBroker.exe",L"msoobe.exe"})
+        if(_wcsicmp(name.c_str(),candidate)==0)return true;
+    return image.find(L"\\SystemApps\\Microsoft.Windows.CloudExperienceHost_")!=std::wstring::npos;
+}
+struct SetupWindowGuard{
+    std::set<HWND> windows;
+    ~SetupWindowGuard(){for(auto window:windows)if(IsWindow(window))ShowWindowAsync(window,SW_SHOWNA);}
+    bool hide(HWND window){
+        wchar_t environment[64]{};
+        if(!GetEnvironmentVariableW(L"RUNNER_ENVIRONMENT",environment,64)||wcscmp(environment,L"github-hosted")!=0)return false;
+        if(!window||is_our_window(window))return false;
+        auto root=GetAncestor(window,GA_ROOT);if(!root)root=window;
+        bool setup=is_setup_process(root)||is_setup_process(window);
+        if(!setup)EnumChildWindows(root,[](HWND child,LPARAM data)->BOOL{
+            if(is_setup_process(child)){*reinterpret_cast<bool*>(data)=true;return FALSE;}return TRUE;
+        },reinterpret_cast<LPARAM>(&setup));
+        if(!setup){
+            auto image=window_process_image(root);wchar_t title[256]{};GetWindowTextW(root,title,256);
+            trace("screenshot blocker: "+to_string(hstring(image))+" "+to_string(hstring(title)));
+            return false;
+        }
+        trace("temporarily hide Windows first-run setup during isolated UI test");
+        windows.insert(root);return ShowWindowAsync(root,SW_HIDE)!=FALSE;
+    }
+};
+void capture_visual(Window const& w,fs::path const& directory,std::wstring const& name,bool popup=false,SetupWindowGuard* setup=nullptr){
     auto h=hwnd(w);
     if(!IsWindowVisible(h)||IsIconic(h))throw std::runtime_error("Screenshot window is not visible");
     // The runner may display first-run system windows. Capture only when
@@ -195,7 +232,11 @@ void capture_visual(Window const& w,fs::path const& directory,std::wstring const
     auto owns_pixels=[&]{
         for(int y=1;y<=3;++y)for(int x=1;x<=3;++x){
             POINT point{visible.left+width*x/4,visible.top+height*y/4};
-            if(!is_our_window(WindowFromPoint(point)))return false;
+            auto window=WindowFromPoint(point);
+            if(!is_our_window(window)){
+                if(setup)setup->hide(window);
+                return false;
+            }
         }
         return true;
     };
@@ -768,10 +809,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     ToggleSwitch toggle(hstring const& label,bool on){ToggleSwitch t;t.Header(text(label));Automation::AutomationProperties::SetName(t,label);t.IsOn(on);return t;}
     UIElement folder_field(TextBox const& box){
-        box.TextWrapping(TextWrapping::Wrap);
-        box.AcceptsReturn(false);
+        box.AcceptsReturn(true);box.TextWrapping(TextWrapping::Wrap);
+        box.MinHeight(64);box.MaxHeight(128);
+        box.BeforeTextChanging([](auto&&,TextBoxBeforeTextChangingEventArgs const& args){
+            if(std::wstring(args.NewText()).find_first_of(L"\r\n")!=std::wstring::npos)args.Cancel(true);
+        });
         ToolTipService::SetToolTip(box,box_value(box.Text()));
-        box.TextChanged([box](auto&&,auto&&){ToolTipService::SetToolTip(box,box_value(box.Text()));});
+        box.TextChanged([](auto const& sender,auto&&){
+            auto field=sender.template as<TextBox>();ToolTipService::SetToolTip(field,box_value(field.Text()));
+        });
         auto row=Grid();row.ColumnSpacing(8);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);row.Children().Append(box);auto select=button(L"Browse…");select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);row.Children().Append(select);select.Click([this,box](auto&&,auto&&){safe([this,box]{browse(box);});});return row;
     }
     void build_settings(){
@@ -861,6 +907,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto lifetime=get_strong();winrt::apartment_context ui;
         auto settingsRoot=settings.Content().as<FrameworkElement>();
         auto panelRoot=panel.Content().as<FrameworkElement>();
+        SetupWindowGuard setup;
         const wchar_t* names[]={L"sync",L"account",L"notifications",L"about"};
         server.Text(L"https://sync.example.com");root.Text(L"C:\\Users\\Example\\Documents\\CloudSync");
         state.Text(L"C:\\Users\\Example\\AppData\\Local\\CloudSync\\Workspace");
@@ -869,6 +916,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         for(auto const& theme:std::vector<std::pair<ElementTheme,std::wstring>>{{ElementTheme::Light,L"light"},{ElementTheme::Dark,L"dark"}}){
             settingsRoot.RequestedTheme(theme.first);panelRoot.RequestedTheme(theme.first);
             update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
+            activity.Text(L"Synchronization agent started.\r\nConnected to server.\r\nAll changes are up to date.");
             apply_title_theme(settings,theme.first);
             for(auto const& viewport:std::vector<std::pair<int,std::wstring>>{{940,L"regular"},{700,L"compact"}}){
                 show_settings(0);fit_settings(settings,viewport.first,viewport.first==940?740:540);
@@ -880,7 +928,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(page.ActualWidth()<=0||page.ActualHeight()<=0||scroll.ViewportWidth()<=0||scroll.ViewportHeight()<=0)
                         throw std::runtime_error("Settings page has no usable viewport");
                     auto prefix=theme.second+L"-"+viewport.second+L"-"+names[i];
-                    capture_visual(settings,directory,prefix+L"-top");
+                    capture_visual(settings,directory,prefix+L"-top",false,&setup);
                     if(i==0&&viewport.first==940){
                         auto control=transport.TransformToVisual(page).TransformPoint({0,0});
                         auto offset=std::min(static_cast<double>(control.Y),scroll.ScrollableHeight());
@@ -888,7 +936,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
                         transport.IsDropDownOpen(true);co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
                         if(!transport.IsDropDownOpen())throw std::runtime_error("Notification transport dropdown did not open");
-                        capture_visual(settings,directory,theme.second+L"-transport-dropdown",true);
+                        capture_visual(settings,directory,theme.second+L"-transport-dropdown",true,&setup);
                         transport.IsDropDownOpen(false);
                     }
                     if(scroll.ScrollableHeight()>2){
@@ -898,17 +946,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         for(double at=step;at<bottom-2;at+=step){
                             scroll.ChangeView(nullptr,box_value(at).as<Windows::Foundation::IReference<double>>(),nullptr,true);
                             co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
-                            capture_visual(settings,directory,prefix+L"-middle-"+std::to_wstring(++middle));
+                            capture_visual(settings,directory,prefix+L"-middle-"+std::to_wstring(++middle),false,&setup);
                         }
                         scroll.ChangeView(nullptr,box_value(bottom).as<Windows::Foundation::IReference<double>>(),nullptr,true);
                         co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                         if(scroll.VerticalOffset()+2<scroll.ScrollableHeight())throw std::runtime_error("Settings page could not scroll to the final control");
-                        capture_visual(settings,directory,prefix+L"-bottom");
+                        capture_visual(settings,directory,prefix+L"-bottom",false,&setup);
                     }
                     if(i==1&&viewport.first==940){
                         auto dialog=make_detach_dialog();auto result=dialog.ShowAsync();
                         co_await winrt::resume_after(std::chrono::milliseconds(500));co_await ui;
-                        capture_visual(settings,directory,theme.second+L"-detach-dialog",true);
+                        capture_visual(settings,directory,theme.second+L"-detach-dialog",true,&setup);
                         dialog.Hide();co_await result;
                     }
                 }
@@ -917,18 +965,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             accountLabel.Text(L"Personal workspace");summary.Text(L"No workspace connected");
             update_status(L"Not connected",L"Connect to start syncing your files.",false,3);show_panel();
             co_await winrt::resume_after(std::chrono::milliseconds(500));co_await ui;
-            capture_visual(panel,directory,theme.second+L"-activity-disconnected");
+            capture_visual(panel,directory,theme.second+L"-activity-disconnected",false,&setup);
             handle_line(R"(ACTIVITY {"path":"Documents/Quarterly planning report with a deliberately long filename.docx","action":"uploaded","size":16384,"time":1700000000})");
             handle_line(R"(ACTIVITY {"path":"Projects/design.png","action":"downloaded","size":4096,"time":1700000000})");
             handle_line(R"(ACTIVITY {"path":"Documents/report.conflict.txt","action":"conflict","size":2048,"time":1700000000})");
             handle_line(R"(SYNC SUMMARY {"files":1250,"bytes":10485760})");render_recent();
             for(auto const& state:std::vector<std::pair<std::string,std::wstring>>{{"SYNC START",L"syncing"},{"SYNC OK",L"synced"},{"SYNC PAUSED",L"paused"},{"SYNC ERROR connection timed out",L"error"}}){
                 handle_line(state.first);co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
-                capture_visual(panel,directory,theme.second+L"-activity-"+state.second);
+                capture_visual(panel,directory,theme.second+L"-activity-"+state.second,false,&setup);
             }
             pauseSubmenu.IsEnabled(true);resumeItem.IsEnabled(false);settingsMenu.ShowAt(gearButton);
             co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
-            capture_visual(panel,directory,theme.second+L"-activity-menu",true);
+            capture_visual(panel,directory,theme.second+L"-activity-menu",true,&setup);
             // Exercise the real submenu using keyboard navigation.
             if(!pauseSubmenu.Focus(FocusState::Programmatic))throw std::runtime_error("Pause submenu could not receive focus");
             INPUT keys[2]{};keys[0].type=INPUT_KEYBOARD;keys[0].ki.wVk=VK_RIGHT;
@@ -936,7 +984,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(SendInput(2,keys,sizeof(INPUT))!=2)throw std::runtime_error("Could not open pause submenu");
             co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
             if(firstPauseItem.ActualWidth()<=0||firstPauseItem.ActualHeight()<=0)throw std::runtime_error("Pause options were not rendered");
-            capture_visual(panel,directory,theme.second+L"-activity-pause-options",true);
+            capture_visual(panel,directory,theme.second+L"-activity-pause-options",true,&setup);
             settingsMenu.Hide();
             hide_panel();
         }
