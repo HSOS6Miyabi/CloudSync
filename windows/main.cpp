@@ -42,6 +42,7 @@
 #include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 
 extern "C" {
@@ -400,8 +401,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false;
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr};
-    Button gearButton{nullptr};MenuFlyout settingsMenu{nullptr};MenuFlyoutSubItem pauseSubmenu{nullptr};
-    MenuFlyoutItem resumeItem{nullptr},firstPauseItem{nullptr};
+    Button gearButton{nullptr};MenuFlyout settingsMenu{nullptr},pauseOptions{nullptr};
+    MenuFlyoutItem pauseCommand{nullptr},resumeItem{nullptr},firstPauseItem{nullptr};
+    bool openingPause=false;
     Button connect{nullptr},disconnect{nullptr},apply{nullptr},detachButton{nullptr},checkUpdateButton{nullptr},installUpdateButton{nullptr};
     TextBlock status{nullptr},detail{nullptr},accountLabel{nullptr},summary{nullptr},settingsStatus{nullptr},empty{nullptr},updateStatus{nullptr};
     FontIcon statusIcon{nullptr};
@@ -860,12 +862,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         menu.Placement(Microsoft::UI::Xaml::Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedRight);
         auto item=[this,&menu](hstring title,hstring symbol,std::function<void()> action){MenuFlyoutItem i;i.Text(title);i.Icon(glyph(symbol));i.Click([this,action](auto&&,auto&&){safe(action);});menu.Items().Append(i);return i;};
         item(L"Settings",L"\uE713",[this]{show_settings();});item(L"Sync now",L"\uE895",[this]{sync_now();});
-        auto submenu=MenuFlyoutSubItem();pauseSubmenu=submenu;submenu.Text(L"Pause syncing");submenu.Icon(glyph(L"\uE769"));
-        for(auto const& [label,seconds]:std::vector<std::pair<hstring,uint64_t>>{{L"2 hours",7200},{L"8 hours",28800},{L"24 hours",86400},{L"Until resumed",0}}){MenuFlyoutItem i;i.Text(label);i.Click([this,seconds](auto&&,auto&&){safe([this,seconds]{pause_for(seconds);});});submenu.Items().Append(i);if(!firstPauseItem)firstPauseItem=i;}
-        menu.Items().Append(submenu);
+        pauseOptions=MenuFlyout();
+        pauseOptions.Placement(Microsoft::UI::Xaml::Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedRight);
+        pauseOptions.Opened([this](auto&&,auto&&){menuOpen=true;});
+        pauseOptions.Closed([this](auto&&,auto&&){menuOpen=false;});
+        for(auto const& [label,seconds]:std::vector<std::pair<hstring,uint64_t>>{{L"Pause for 2 hours",7200},{L"Pause for 8 hours",28800},{L"Pause for 24 hours",86400},{L"Pause until resumed",0}}){
+            MenuFlyoutItem i;i.Text(label);i.Icon(glyph(L"\uE769"));
+            i.Click([this,seconds](auto&&,auto&&){safe([this,seconds]{pause_for(seconds);});});
+            pauseOptions.Items().Append(i);if(!firstPauseItem)firstPauseItem=i;
+        }
+        pauseCommand=item(L"Pause syncing…",L"\uE769",[this]{
+            if(settingsMenu.IsOpen()){openingPause=true;settingsMenu.Hide();}
+            else pauseOptions.ShowAt(gearButton);
+        });
         resumeItem=item(L"Resume syncing",L"\uE768",[this]{resume();});menu.Items().Append(MenuFlyoutSeparator());item(L"Quit CloudSync",L"\uE8BB",[this]{quit();});
-        menu.Opened([this](auto&&,auto&&){menuOpen=true;});menu.Closed([this](auto&&,auto&&){menuOpen=false;});
-        gear.Click([gear,menu,submenu,this](auto&&,auto&&){submenu.IsEnabled(child&&!paused);resumeItem.IsEnabled(child&&paused);menu.ShowAt(gear);});
+        menu.Opened([this](auto&&,auto&&){menuOpen=true;});
+        menu.Closed([this](auto&&,auto&&){
+            if(openingPause){
+                openingPause=false;
+                if(!gearButton.DispatcherQueue().TryEnqueue([this]{safe([this]{if(panelVisible&&!quitting)pauseOptions.ShowAt(gearButton);});}))menuOpen=false;
+            }else menuOpen=false;
+        });
+        gear.Click([gear,menu,this](auto&&,auto&&){pauseCommand.IsEnabled(child&&!paused);resumeItem.IsEnabled(child&&paused);menu.ShowAt(gear);});
         auto stateBox=Grid();stateBox.Padding({16,12,16,15});stateBox.ColumnSpacing(10);col_def(stateBox,GridUnitType::Auto);col_def(stateBox,GridUnitType::Star);
         auto symbol=Grid();symbol.Width(28);symbol.Height(28);statusIcon=glyph(L"\uE73E",24);symbol.Children().Append(statusIcon);
         progress=ProgressRing();progress.Width(25);progress.Height(25);progress.IsActive(false);progress.Visibility(Visibility::Collapsed);symbol.Children().Append(progress);stateBox.Children().Append(symbol);
@@ -1142,34 +1160,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 handle_line(state.first);co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                 capture_visual(panel,directory,theme.second+L"-activity-"+state.second,false,&setup);
             }
-            pauseSubmenu.IsEnabled(true);resumeItem.IsEnabled(false);settingsMenu.ShowAt(gearButton);
+            pauseCommand.IsEnabled(true);resumeItem.IsEnabled(false);settingsMenu.ShowAt(gearButton);
             co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
             capture_visual(panel,directory,theme.second+L"-activity-menu",true,&setup);
-            // Open the real submenu through its visible input target.
-            auto peer=Microsoft::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(pauseSubmenu);
-            if(peer){
-                auto point=peer.GetClickablePoint();
-                if(std::isfinite(point.X)&&std::isfinite(point.Y)){
-                    SetCursorPos(static_cast<int>(point.X),static_cast<int>(point.Y));
-                    co_await winrt::resume_after(std::chrono::milliseconds(650));co_await ui;
-                    if(firstPauseItem.ActualWidth()<=0||firstPauseItem.ActualHeight()<=0){
-                        INPUT mouse[2]{};mouse[0].type=INPUT_MOUSE;mouse[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN;
-                        mouse[1]=mouse[0];mouse[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
-                        if(SendInput(2,mouse,sizeof(INPUT))!=2)throw std::runtime_error("Could not click pause submenu");
-                        co_await winrt::resume_after(std::chrono::milliseconds(600));co_await ui;
-                    }
-                }
+            using namespace Microsoft::UI::Xaml::Automation;
+            auto peer=Peers::FrameworkElementAutomationPeer::CreatePeerForElement(pauseCommand);
+            if(!peer)throw std::runtime_error("Pause command is inaccessible");
+            auto invoke=peer.GetPattern(Peers::PatternInterface::Invoke).try_as<Provider::IInvokeProvider>();
+            if(!invoke)throw std::runtime_error("Pause command does not support invocation");
+            invoke.Invoke();
+            for(int attempt=0;attempt<20&&!pauseOptions.IsOpen();++attempt){
+                co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
             }
-            if(firstPauseItem.ActualWidth()<=0||firstPauseItem.ActualHeight()<=0){
-                pauseSubmenu.Focus(FocusState::Programmatic);
-                INPUT keys[2]{};keys[0].type=INPUT_KEYBOARD;keys[0].ki.wVk=VK_RIGHT;
-                keys[1]=keys[0];keys[1].ki.dwFlags=KEYEVENTF_KEYUP;
-                if(SendInput(2,keys,sizeof(INPUT))!=2)throw std::runtime_error("Could not open pause submenu");
-                co_await winrt::resume_after(std::chrono::milliseconds(600));co_await ui;
-            }
-            if(firstPauseItem.ActualWidth()<=0||firstPauseItem.ActualHeight()<=0)throw std::runtime_error("Pause options were not rendered");
+            co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+            if(!pauseOptions.IsOpen()||firstPauseItem.ActualWidth()<=0||firstPauseItem.ActualHeight()<=0)throw std::runtime_error("Pause options were not rendered");
             capture_visual(panel,directory,theme.second+L"-activity-pause-options",true,&setup);
-            settingsMenu.Hide();
+            pauseOptions.Hide();
             hide_panel();
         }
         events.clear();recentDirty=false;render_recent();
