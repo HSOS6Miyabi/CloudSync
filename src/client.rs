@@ -111,11 +111,13 @@ impl Client{
     }
     fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry)->Result<()>{
         let b=s.base.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();
+        let mut action="";
         let result=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"&&(!b.same(&r)||b.revision!=r.revision){c.mark(&self.w.root,p,&r)?;}}
             r
-        }else if l.same(&b){self.pull(p,&r,&l)?;r}
+        }else if l.same(&b){action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l)?;r}
         else if r.same(&b){
+            action=if l.exists(){"uploaded"}else{"removed"};
             let e=self.push(s,p,p,&l,&r)?;
             if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
             e
@@ -127,11 +129,19 @@ impl Client{
                 let prior=s.remote.get(&cp).cloned().unwrap_or_default();
                 ensure!(!prior.exists()||prior.same(&l),"conflict destination occupied");
                 if !prior.same(&l){self.push(s,&cp,p,&l,&prior)?;}
+                self.activity(&cp,"conflict",l.size);
                 eprintln!("Preserved concurrent version: {cp}");
             }
-            self.pull(p,&r,&l)?;r
+            action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l)?;r
         };
-        self.db.save_base(p,&result)?;if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())
+        self.db.save_base(p,&result)?;
+        if !action.is_empty()&&(result.kind=="file"||l.kind=="file"||b.kind=="file"){self.activity(p,action,result.size);}
+        if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())
+    }
+    fn activity(&self,p:&str,action:&str,size:u64){
+        let a=Activity{path:p.into(),action:action.into(),size,time:unix_seconds()};
+        if let Err(e)=self.db.record_activity(&a){eprintln!("Activity history: {e:#}");}
+        if let Ok(line)=serde_json::to_string(&a){println!("ACTIVITY {line}");}
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{
         self.db.recover(&self.w)?;
@@ -143,13 +153,16 @@ impl Client{
         let rank=|p:&String|{let b=s.base.get(p).cloned().unwrap_or_default();let l=local.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();let d=p.matches('/').count() as i32;
             if !b.exists()&&(l.kind=="dir"||r.kind=="dir"){(0,d)}else if b.exists()&&(!l.exists()||!r.exists()){(2,-d)}else{(1,d)}};
         paths.sort_by_key(rank);
-        let mut errors=Vec::new();
+        let mut errors=Vec::new();let mut started=false;
         for p in paths{
             let l=local.get(&p).cloned().unwrap_or_default();let b=s.base.get(&p).cloned().unwrap_or_default();let r=s.remote.get(&p).cloned().unwrap_or_default();
             if l.same(&b)&&r.same(&b)&&r.revision==b.revision{continue;}
+            if !started{println!("SYNC START");started=true;}
             if let Err(e)=self.reconcile(&mut s,&p,l){errors.push(format!("{p}: {e}"));if errors.len()>=32{break;}}
         }
-        ensure!(errors.is_empty(),"{}",errors.join("\n"));Ok(())
+        ensure!(errors.is_empty(),"{}",errors.join("\n"));
+        let mut count=0u64;let mut bytes=0u64;for e in s.base.values(){if e.kind=="file"{count+=1;bytes=bytes.saturating_add(e.size);}}
+        println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(())
     }
     pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{
         let (tx,rx)=mpsc::sync_channel(1);
@@ -181,9 +194,16 @@ impl Client{
             });
         }
         let mut last=std::time::Instant::now()-Duration::from_secs(901);
-        let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");
+        let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");let pause=self.w.state.join("pause.request");
+        for a in self.db.recent_activity()?{println!("ACTIVITY {}",serde_json::to_string(&a)?);}
+        let mut paused=false;
         loop{
             if stop.exists(){fs::remove_file(&stop)?;return Ok(());}
+            if pause_active(&pause)?{
+                if !paused{println!("SYNC PAUSED");paused=true;}
+                let _=rx.recv_timeout(Duration::from_millis(250));continue;
+            }
+            if paused{println!("SYNC RESUMED");paused=false;}
             if sync.exists(){let _=fs::remove_file(&sync);}
             let force=last.elapsed()>Duration::from_secs(900);
             match self.sync_once(force){
@@ -191,7 +211,7 @@ impl Client{
                 Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
             }
             let deadline=std::time::Instant::now()+interval;
-            while std::time::Instant::now()<deadline&&!stop.exists()&&!sync.exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
+            while std::time::Instant::now()<deadline&&!stop.exists()&&!sync.exists()&&!pause.exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
             std::thread::sleep(Duration::from_millis(150));while rx.try_recv().is_ok(){}
         }
     }
@@ -203,3 +223,13 @@ fn bounded_chunk(r:Response,c:&Chunk)->Result<Vec<u8>>{
 }
 trait OptionalValue<T>{fn optional_value(self)->rusqlite::Result<Option<T>>;}
 impl<T> OptionalValue<T> for rusqlite::Result<T>{fn optional_value(self)->rusqlite::Result<Option<T>>{use rusqlite::OptionalExtension;self.optional()}}
+
+fn unix_seconds()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()}
+pub fn pause_active(path:&Path)->Result<bool>{
+    let value=match fs::read_to_string(path){Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),Err(e)=>return Err(e.into())};
+    // An empty file is also a pause request, which makes a concurrent write safe.
+    let until=value.trim().parse::<u64>().unwrap_or(0);
+    if until==0||until>unix_seconds(){return Ok(true);}
+    match fs::remove_file(path){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())}
+    Ok(false)
+}

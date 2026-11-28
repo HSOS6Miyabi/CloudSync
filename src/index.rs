@@ -19,6 +19,8 @@ pub struct Mutation{pub id:String,pub path:String,pub epoch:String,pub basis:u64
 pub struct Pending{pub apply:Apply,pub mutation:Option<Mutation>}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 pub struct ClientState{pub epoch:String,pub seq:u64,pub base:Entries,pub remote:Entries,pub observed:Entries}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Activity{pub path:String,pub action:String,pub size:u64,pub time:u64}
 pub struct Index{pub db:Connection}
 fn json<T:Serialize>(x:&T)->Result<String>{Ok(serde_json::to_string(x)?)}
 fn meta(c:&Connection,k:&str)->Result<Option<String>>{Ok(c.query_row("SELECT value FROM meta WHERE key=?1",[k],|r|r.get(0)).optional()?)}
@@ -68,7 +70,7 @@ fn flush_groups(t:&Transaction)->Result<()>{
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
         let db=Connection::open(path)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
         if let Some(old)=meta(&db,"root")?{ensure!(old==name,"state belongs to another root");}
         else{set(&db,"root",&name)?;}
@@ -166,6 +168,18 @@ impl Index{
     }
     pub fn save_observed(&self,old:&Entries,next:&Entries)->Result<()>{
         if old==next{return Ok(());}let t=self.db.unchecked_transaction()?;Self::map_update(&t,2,old,next)?;t.commit()?;Ok(())
+    }
+    pub fn recent_activity(&self)->Result<Vec<Activity>>{
+        let mut q=self.db.prepare("SELECT entry FROM activity ORDER BY id DESC LIMIT 100")?;
+        let rows=q.query_map([],|r|r.get::<_,String>(0))?;
+        let mut result=Vec::new();for row in rows{result.push(serde_json::from_str(&row?)?);}
+        result.reverse();Ok(result)
+    }
+    pub fn record_activity(&self,a:&Activity)->Result<()>{
+        let t=self.db.unchecked_transaction()?;
+        t.execute("INSERT INTO activity(entry) VALUES (?1)",[json(a)?])?;
+        t.execute("DELETE FROM activity WHERE id <= (SELECT MAX(id)-100 FROM activity)",[])?;
+        t.commit()?;Ok(())
     }
     pub fn save_base(&self,p:&str,e:&Entry)->Result<()>{
         if e.exists(){self.db.execute("INSERT INTO client_entries VALUES (0,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(e)?])?;}

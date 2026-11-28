@@ -60,7 +60,7 @@ impl Server{
     }
     pub fn router(&self)->Router{
         Router::new()
-        .route("/v1/snapshot",get(snapshot)).route("/v1/changes",get(changes))
+        .route("/",get(portal)).route("/v1/snapshot",get(snapshot)).route("/v1/changes",get(changes))
         .route("/v1/ranges",get(ranges)).route("/v1/bucket",get(bucket))
         .route("/v1/manifest",get(file_manifest)).route("/v1/chunk",get(chunk))
         .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
@@ -251,4 +251,29 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
     let res=s.dav.handle(req).await.map(Body::new);
     if writable&&res.status().is_success(){let v=s.clone();if let Err(e)=blocking(move||v.refresh(true)).await{eprintln!("WebDAV observation: {}",e.1);}}
     res
+}
+
+#[derive(Deserialize,Default)]
+struct PortalQuery{#[serde(default)]path:String}
+fn html(s:&str)->String{s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&#39;")}
+fn url_component(s:&str)->String{percent_encoding::utf8_percent_encode(s,percent_encoding::NON_ALPHANUMERIC).to_string()}
+async fn portal(State(s):State<Server>,Query(q):Query<PortalQuery>)->Api<Response>{
+    let page=blocking(move||{
+        if !q.path.is_empty(){ensure!(s.w.inspect(&q.path,None,false)?.kind=="dir","not a directory");}
+        let entries=s.db.lock().unwrap().snapshot()?.entries;
+        let prefix=if q.path.is_empty(){String::new()}else{format!("{}/",q.path)};
+        let mut body=String::from(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CloudSync files</title><style>body{font:15px system-ui;background:#f5f7fa;color:#1f2937;margin:0}main{max-width:950px;margin:40px auto;background:white;border:1px solid #dbe0e8;border-radius:14px;padding:26px}h1{font-size:24px;color:#176dc0}a{color:#155da5;text-decoration:none}a:hover{text-decoration:underline}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:13px;border-bottom:1px solid #edf0f5}td:last-child{text-align:right;color:#667085}small{color:#667085} @media(prefers-color-scheme:dark){body{background:#14171b;color:#edf0f5}main{background:#20242a;border-color:#3c444d}a{color:#77b8ff}h1{color:#77b8ff}th,td{border-color:#3c444d}}</style><main><h1>CloudSync</h1><h2>My files</h2>"#);
+        body.push_str(&format!("<p><a href=\"?\">Files</a> / {}</p>",html(&q.path)));
+        if !q.path.is_empty(){let parent=q.path.rsplit_once('/').map_or("",|(a,_)|a);body.push_str(&format!("<p><a href=\"?path={}\">Parent folder</a></p>",url_component(parent)));}
+        body.push_str("<table><thead><tr><th>Name</th><th>Type</th><th>Size</th></tr></thead><tbody>");
+        for(p,e)in entries{
+            let Some(name)=p.strip_prefix(&prefix)else{continue};
+            if name.is_empty()||name.contains('/'){continue;}
+            let (link,kind,size)=if e.kind=="dir"{(format!("?path={}",url_component(&p)),"Folder",String::new())}else{(format!("dav/{}",p.split('/').map(url_component).collect::<Vec<_>>().join("/")),"File",format!("{} B",e.size))};
+            body.push_str(&format!("<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td></tr>",html(&link),html(name),kind,size));
+        }
+        body.push_str("</tbody></table></main></html>");
+        Ok(body)
+    }).await?;
+    Ok(([("cache-control","no-store"),("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),("referrer-policy","no-referrer")],axum::response::Html(page)).into_response())
 }

@@ -83,3 +83,18 @@ fn cloud_filter_hydration(){
     fs::remove_file(s.w.root.join("remote.txt")).unwrap();s.refresh(true).unwrap();c.sync_once(true).unwrap();assert!(!path.join("remote.txt").exists());
     drop(c);drop(cleanup);let _=stop.send(());
 }
+
+#[test]
+fn pause_requests_and_activity_history(){
+    let t=tempfile::tempdir().unwrap();let p=t.path().join("pause.request");
+    assert!(!cloudsync::client::pause_active(&p).unwrap());fs::write(&p,"0").unwrap();assert!(cloudsync::client::pause_active(&p).unwrap());
+    fs::write(&p,"1").unwrap();assert!(!cloudsync::client::pause_active(&p).unwrap());assert!(!p.exists());
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"history",&url);
+    put(&s.w.root,"recent.txt",b"recent");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let rows=c.db.recent_activity().unwrap();assert!(rows.iter().any(|a|a.path=="recent.txt"&&a.action=="downloaded"));
+    let count=rows.len();c.sync_once(true).unwrap();assert_eq!(c.db.recent_activity().unwrap().len(),count);
+    let h=reqwest::blocking::Client::new();
+    let page=h.get(format!("{url}/")).basic_auth("cloudsync",Some(TOKEN)).send().unwrap().error_for_status().unwrap().text().unwrap();
+    assert!(page.contains("recent.txt"));assert!(!page.contains(".cloudsync-work"));
+    let _=stop.send(());
+}
