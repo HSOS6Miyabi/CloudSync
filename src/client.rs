@@ -528,10 +528,10 @@ impl Client{
                 fs::remove_file(&detach)?;
                 if self.cloud.is_some(){
                     println!("DETACH START");
-                    match crate::cloud::revert_tree(&self.w.root,true){
+                    match crate::cloud::hydrate_tree(&self.w.root).and_then(|_|self.cloud.as_mut().expect("connected provider").disconnect()){
                         Ok(())=>{
                             drop(self.cloud.take());
-                            match crate::cloud::revert_tree(&self.w.root,false).and_then(|_|crate::cloud::unregister(&self.w.root)){
+                            match crate::cloud::revert_tree(&self.w.root,false).and_then(|_|crate::cloud::ensure_plain_tree(&self.w.root)).and_then(|_|crate::cloud::unregister(&self.w.root)){
                                 Ok(())=>{println!("DETACH OK");return Ok(());}
                                 Err(e)=>{eprintln!("DETACH ERROR: {e:#}");return Err(e);}
                             }

@@ -17,7 +17,7 @@ extern "C"{
     fn cs_shell_registered(p:*const u16)->i32;
     fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
     fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
-    fn cs_disconnect(p:*mut c_void);
+    fn cs_disconnect(p:*mut c_void)->i32;
     fn cs_unregister(p:*const u16)->i32;
     fn cs_root_owned(p:*const u16)->i32;
     fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
@@ -105,14 +105,14 @@ pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     Ok(None)
 }
 struct Network{endpoint:String,token:String,http:Client}
-pub struct Provider{ptr:*mut c_void,_net:Box<Network>}
+pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
         expose_placeholders()?;
         let mut net=Box::new(Network{endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
         hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),&mut ptr)})?;
-        Ok(Self{ptr,_net:net})
+        Ok(Self{ptr,_net:Some(net)})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
     pub fn service_policy(&self,w:&crate::model::Workspace,scan:&crate::observer::Scan,rules:&crate::exclusions::Rules,db:&crate::index::Index)->Result<()>{
@@ -243,20 +243,36 @@ impl Provider{
         hr(unsafe{cs_mark(wide(&target).as_ptr(),b.as_ptr(),b.len() as u32,e.size,before.2,u64::from_str_radix(volume,16)?,u64::from_str_radix(id,16)?)})?;Ok(())
     }
 }
-impl Drop for Provider{fn drop(&mut self){unsafe{cs_disconnect(self.ptr)}}}
+impl Provider{
+    pub fn disconnect(&mut self)->Result<()>{
+        hr(unsafe{cs_disconnect(self.ptr)})?;
+        self.ptr=std::ptr::null_mut();Ok(())
+    }
+}
+impl Drop for Provider{
+    fn drop(&mut self){
+        if let Err(e)=self.disconnect(){
+            eprintln!("Cloud Filter disconnect failed: {e:#}");
+            // The operating system may still invoke callbacks after a failed
+            // disconnect. Keep their context valid until process termination.
+            if let Some(net)=self._net.take(){let _=Box::leak(net);}
+        }
+    }
+}
 pub fn unregister(root:&Path)->Result<()>{hr(unsafe{cs_unregister(wide(root).as_ptr())})?;Ok(())}
 pub fn owned_root(root:&Path)->Result<bool>{
     Ok(hr(unsafe{cs_root_owned(wide(root).as_ptr())})?==0)
 }
-// Revert individual placeholders while the provider is still connected.
-// Unlike unregistering an entire tree, CfRevertPlaceholder fails if data
-// cannot be hydrated and never deletes a missing remote-only file.
-pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
+// A detach first pins and hydrates all files while callbacks are available.
+// It then disconnects the provider and reverts the fully local placeholders.
+pub fn hydrate_tree(root:&Path)->Result<()>{walk_cloud_tree(root,true,false)}
+pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{walk_cloud_tree(root,allow_hydration,true)}
+fn walk_cloud_tree(root:&Path,hydrate:bool,revert:bool)->Result<()>{
     use anyhow::Context;
     use std::os::windows::fs::MetadataExt;
     expose_placeholders()?;
     ensure!(owned_root(root)?,"not a CloudSync sync root");
-    fn walk(root:&Path,dir:&Path,allow:bool)->Result<()>{
+    fn walk(dir:&Path,hydrate:bool,revert:bool)->Result<()>{
         for entry in std::fs::read_dir(dir)?{
             let entry=entry?;let p=entry.path();
             let m=std::fs::symlink_metadata(&p)?;
@@ -267,7 +283,7 @@ pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
             }
             if m.is_dir(){
                 ensure!(!cloud||!owned_root(&p)?,"nested sync root: {}",p.display());
-                walk(root,&p,allow)?;
+                walk(&p,hydrate,revert)?;
             }
             if cloud{
                 if !m.is_dir(){
@@ -275,18 +291,20 @@ pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
                     validate_identity(&identity).context("foreign placeholder identity")?;
                     // Complete hydration before attempting to acquire the
                     // exclusive handle used for reverting the placeholder.
-                    if allow{keep_local(&p).with_context(||format!("hydrate {}",p.display()))?;}
+                    if hydrate{keep_local(&p).with_context(||format!("hydrate {}",p.display()))?;}
                 }
-                hr(unsafe{cs_revert(wide(&p).as_ptr(),0)})
-                    .with_context(||format!("could not keep {} locally; keep CloudSync installed and reconnect to the server",p.display()))?;
+                if revert{
+                    hr(unsafe{cs_revert(wide(&p).as_ptr(),0)})
+                        .with_context(||format!("could not keep {} locally; keep CloudSync installed and reconnect to the server",p.display()))?;
+                }
             }
         }
         Ok(())
     }
-    walk(root,root,allow_hydration)?;
+    walk(root,hydrate,revert)?;
     Ok(())
 }
-fn ensure_plain_tree(root:&Path)->Result<()>{
+pub fn ensure_plain_tree(root:&Path)->Result<()>{
     use std::os::windows::fs::MetadataExt;
     for entry in std::fs::read_dir(root)?{
         let p=entry?.path();
@@ -322,14 +340,17 @@ pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<(
         ensure!(std::fs::symlink_metadata(&root)?.file_attributes()&SPECIAL_ATTRS==0,"unresolved sync root");
         return ensure_plain_tree(&root);
     }
-    let provider=if let Some(endpoint)=endpoint{
+    let mut provider=if let Some(endpoint)=endpoint{
         let token=token.ok_or_else(||anyhow::anyhow!("access token required to download online-only files"))?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let u=reqwest::Url::parse(&endpoint)?;
         ensure!(matches!(u.scheme(),"http"|"https")&&u.host().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none(),"invalid endpoint");
         Some(Provider::start(&root,endpoint.trim_end_matches('/').into(),token)?)
     }else{None};
-    revert_tree(&root,provider.is_some())?;
+    if let Some(provider)=provider.as_mut(){
+        hydrate_tree(&root)?;
+        provider.disconnect()?;
+    }
     drop(provider);
     // Recheck without network access before invoking an API that deletes
     // dehydrated placeholders. No placeholder is left to remove.
@@ -360,13 +381,13 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
 
 /// Repository-backed Cloud Filter connection. The callback owns only a shared
 /// read session and never requires the synchronization database lock.
-pub struct ResticCloud{ptr:*mut c_void,_session:Box<crate::restic::SharedSession>}
+pub struct ResticCloud{ptr:*mut c_void,_session:Option<Box<crate::restic::SharedSession>>}
 impl ResticCloud{
     pub fn start(root:&Path,session:crate::restic::SharedSession)->Result<Self>{
         expose_placeholders()?;
         let mut context=Box::new(session);let mut ptr=std::ptr::null_mut();
         hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),&mut ptr)})?;
-        Ok(Self{ptr,_session:context})
+        Ok(Self{ptr,_session:Some(context)})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
     pub fn create(&self,p:&Path,r:&crate::restic::Reference,modified:u64)->Result<()>{
@@ -401,7 +422,7 @@ impl ResticCloud{
         let before=stamp()?;
         // Release the session lock before reading: a partial file can invoke
         // the hydration callback on a different thread.
-        let plan=self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.verification_plan(r)?;
+        let plan=self._session.as_ref().context("repository session unavailable")?.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.verification_plan(r)?;
         let verified=plan.verify(p)?;
         if !verified||before!=stamp()?||before.1!=r.size{return Ok(false)}
         let b=restic_identity(r)?;
@@ -418,7 +439,7 @@ impl ResticCloud{
             if d.pin==3||d.identity==EXCLUDED_ID||d.pin==1{0}
             else if d.pin==2&&allow_release&&d.state==1&&d.on_disk>0{
                 let r=parse_restic(&d.identity)?;
-                let session=self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+                let session=self._session.as_ref().context("repository session unavailable")?.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
                 session.snapshot_available(&r)?;session.reference_node(&r)?;
                 2
             }else{return Ok(())}
@@ -431,7 +452,20 @@ impl ResticCloud{
         result.map(|_|())
     }
 }
-impl Drop for ResticCloud{fn drop(&mut self){unsafe{cs_disconnect(self.ptr)}}}
+impl ResticCloud{
+    pub fn disconnect(&mut self)->Result<()>{
+        hr(unsafe{cs_disconnect(self.ptr)})?;
+        self.ptr=std::ptr::null_mut();Ok(())
+    }
+}
+impl Drop for ResticCloud{
+    fn drop(&mut self){
+        if let Err(e)=self.disconnect(){
+            eprintln!("Cloud Filter disconnect failed: {e:#}");
+            if let Some(session)=self._session.take(){let _=Box::leak(session);}
+        }
+    }
+}
 extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
     let result=std::panic::catch_unwind(||->Result<()>{
         ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid repository read request");

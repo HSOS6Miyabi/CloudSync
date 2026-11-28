@@ -312,8 +312,16 @@ impl Mounted{
     }
     pub fn detach(&mut self)->Result<()>{
         println!("DETACH START");
-        cloud::revert_tree(&self.w.root,true)?;
-        drop(self.provider.take());cloud::revert_tree(&self.w.root,false)?;cloud::unregister(&self.w.root)?;
+        #[cfg(test)] eprintln!("Hydrate repository placeholders");
+        cloud::hydrate_tree(&self.w.root)?;
+        #[cfg(test)] eprintln!("Disconnect repository callbacks");
+        self.provider.as_mut().context("repository provider disconnected")?.disconnect()?;
+        drop(self.provider.take());
+        #[cfg(test)] eprintln!("Revert hydrated placeholders");
+        cloud::revert_tree(&self.w.root,false)?;
+        cloud::ensure_plain_tree(&self.w.root)?;
+        #[cfg(test)] eprintln!("Unregister repository root");
+        cloud::unregister(&self.w.root)?;
         self.store.delete_file(&format!("cloudsync/refs/{}.json",self.db.epoch()?))?;
         self.db.db.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM restic_excluded;DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending');")?;
         println!("DETACH OK");Ok(())

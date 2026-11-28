@@ -154,7 +154,7 @@ jobs:
           if-no-files-found: error
   explorer:
     runs-on: windows-11-arm
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -167,9 +167,6 @@ jobs:
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_EXPLORER_TEST: '1'
-      - run: cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
-        env:
-          CLOUDSYNC_CFAPI_TEST: '1'
       - run: cargo test --test sync ntfs_usn_ -- --nocapture
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
@@ -184,6 +181,20 @@ jobs:
           name: cloudsync-explorer-windows11-arm64
           path: dist/explorer-review/
           if-no-files-found: warn
+  restic-cloud:
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-pc-windows-msvc-explorer
+      - run: cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
   installer:
     needs: desktop
     strategy:

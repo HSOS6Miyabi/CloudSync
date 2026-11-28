@@ -13,6 +13,8 @@
 #include <vector>
 #include <string>
 #include <cstdio>
+#include <mutex>
+#include <condition_variable>
 extern "C" int32_t cs_shell_register(const wchar_t*,const uint8_t*,uint32_t);
 extern "C" int32_t cs_shell_registered(const wchar_t*);
 extern "C" int32_t cs_shell_unregister(const wchar_t*);
@@ -62,7 +64,19 @@ bool no_sync_root(HRESULT hr){
     return hr==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)||hr==HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION)||hr==HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE);
 }
 using ReadRange=int(*)(void*,const uint8_t*,uint32_t,int64_t,uint8_t*,uint32_t);
-struct Context{CF_CONNECTION_KEY key{};ReadRange read;void* user;};
+struct Context{
+    CF_CONNECTION_KEY key{};
+    ReadRange read=nullptr;
+    void* user=nullptr;
+    std::mutex mutex;
+    std::condition_variable drained;
+    size_t active=0;
+};
+struct CallbackActivity{
+    Context& context;
+    explicit CallbackActivity(Context& c):context(c){std::lock_guard<std::mutex> lock(c.mutex);++c.active;}
+    ~CallbackActivity(){std::lock_guard<std::mutex> lock(context.mutex);if(--context.active==0)context.drained.notify_all();}
+};
 bool placeholder(HANDLE h){
     FILE_ATTRIBUTE_TAG_INFO info{};
     if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&info,sizeof info))return false;
@@ -105,6 +119,7 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
     const int64_t size=ci->FileSize.QuadPart;
     if(length<0)length=size-start;
     if(start<0||start>size||length<0||length>size-start||!ctx||!ctx->read)return;
+    CallbackActivity activity(*ctx);
     int64_t off=start&~int64_t(4095);
     const int64_t end=std::min(size,(start+length+4095)&~int64_t(4095));
     try{
@@ -119,8 +134,6 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
             if(FAILED(transfer(ci,off,n,data.data(),0)))return;
             off+=n;
         }
-        LARGE_INTEGER total{};total.QuadPart=end-start;
-        CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,total);
     }catch(...){if(off<end)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
 }
 CF_FS_METADATA metadata(int64_t size){
@@ -263,8 +276,17 @@ int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,i
 int32_t cs_keep_local(const wchar_t* path){
     auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     if(!placeholder(h))return S_FALSE;
-    auto hr=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
-    if(FAILED(hr))return hr;
+    std::vector<uint8_t> buffer;CF_PLACEHOLDER_STANDARD_INFO* details=nullptr;
+    auto hr=standard_info(h,buffer,details);if(FAILED(hr))return hr;
+    if(details->PinState!=CF_PIN_STATE_PINNED){
+        hr=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
+        if(FAILED(hr))return hr;
+    }
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
+    const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
+    if(state==CF_PLACEHOLDER_STATE_INVALID)return E_INVALIDARG;
+    if(!(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)))return S_OK;
     LARGE_INTEGER offset{},length{};length.QuadPart=-1;
     return CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
 }
@@ -396,7 +418,18 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
     if(FAILED(hr))return hr;
     *out=context.release();return S_OK;
 }
-void cs_disconnect(void* ptr){if(ptr){auto* c=static_cast<Context*>(ptr);CfDisconnectSyncRoot(c->key);delete c;}}
+int32_t cs_disconnect(void* ptr){
+    if(!ptr)return S_OK;
+    auto* c=static_cast<Context*>(ptr);
+    auto hr=CfDisconnectSyncRoot(c->key);
+    if(FAILED(hr))return hr;
+    {
+        std::unique_lock<std::mutex> lock(c->mutex);
+        c->drained.wait(lock,[&]{return c->active==0;});
+    }
+    delete c;
+    return S_OK;
+}
 // Return S_OK only for an exact CloudSync root. A parent sync root or
 // another provider is never eligible for removal.
 int32_t cs_root_owned(const wchar_t* root){
@@ -407,6 +440,7 @@ int32_t cs_root_owned(const wchar_t* root){
     auto hr=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
     if(no_sync_root(hr)&&!(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return S_FALSE;
     if(FAILED(hr))return hr;
+    if(used<offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity))return E_INVALIDARG;
     auto* i=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO*>(data.data());
     const char id[]="CloudSync.Native";
     uint64_t fileId=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
