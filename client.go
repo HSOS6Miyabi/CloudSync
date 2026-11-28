@@ -62,6 +62,9 @@ func writeMap(b *bolt.Bucket,old,next map[string]Entry)error{
 }
 func(c *Client)saveRemote(old,next ClientState)error{
  return c.store.db.Update(func(tx *bolt.Tx)error{
+  for _,p:=range union(old.Remote,next.Remote,nil){
+   if err:=updateSummary(tx.Bucket(remoteSummariesB),p,old.Remote[p],next.Remote[p]);err!=nil{return err}
+  }
   if err:=writeMap(tx.Bucket(remoteB),old.Remote,next.Remote);err!=nil{return err}
   m:=tx.Bucket(metaB);if err:=m.Put([]byte("remoteEpoch"),[]byte(next.Epoch));err!=nil{return err};return m.Put([]byte("remoteSeq"),key(next.Seq))
  })
@@ -92,6 +95,11 @@ func(c *Client)fetch(ctx context.Context,s ClientState)(ClientState,error){
   err:=c.json(ctx,"/v1/changes",url.Values{"epoch":{next.Epoch},"after":{strconv.FormatUint(next.Seq,10)}},&p);if err!=nil{return s,err}
   if p.Reset{
    if next.Epoch!=""&&(p.Epoch!=next.Epoch||p.Seq<next.Seq){return s,errHistory}
+   if next.Epoch!=""&&next.Seq==s.Seq{
+    repaired,err:=c.rangeReconcile(ctx,s)
+    if err==nil{next=repaired;break}
+    if !errors.Is(err,errDense){return s,err}
+   }
    var snap Snapshot;if err=c.json(ctx,"/v1/snapshot",nil,&snap);err!=nil{return s,err}
    if next.Epoch!=""&&(snap.Epoch!=next.Epoch||snap.Seq<next.Seq){return s,errHistory}
    next.Epoch=snap.Epoch;next.Seq=snap.Seq;next.Remote=snap.Entries

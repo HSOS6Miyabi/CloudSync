@@ -72,6 +72,7 @@ func(s *Server)handler()http.Handler{
   n,err:=strconv.ParseUint(r.URL.Query().Get("after"),10,64);if err!=nil{fail(w,fs.ErrInvalid);return}
   p,err:=s.store.page(r.URL.Query().Get("epoch"),n);if err!=nil{fail(w,err);return};reply(w,p)
  })
+ m.HandleFunc("GET /v1/range",s.ranges)
  m.HandleFunc("GET /v1/file",s.getFile)
  m.HandleFunc("GET /v1/manifest",s.getManifest)
  m.HandleFunc("PUT /v1/file",s.putFile)

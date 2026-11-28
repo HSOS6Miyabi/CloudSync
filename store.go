@@ -31,7 +31,7 @@ func openStore(dir string)(*Store,error){
  s:=&Store{db}
  err=db.Update(func(tx *bolt.Tx)error{
   for _,name:=range [][]byte{entriesB,logB,metaB,receiptB,baseB,remoteB,pendingB}{if _,err:=tx.CreateBucketIfNotExists(name);err!=nil{return err}}
-  m:=tx.Bucket(metaB);if m.Get([]byte("epoch"))==nil{return m.Put([]byte("epoch"),[]byte(randomID()))};return nil
+  m:=tx.Bucket(metaB);if m.Get([]byte("epoch"))==nil{if err:=m.Put([]byte("epoch"),[]byte(randomID()));err!=nil{return err}};return initRanges(tx)
  });if err!=nil{db.Close();return nil,err};return s,nil
 }
 func put(b *bolt.Bucket,k []byte,v any)error{raw,err:=json.Marshal(v);if err!=nil{return err};return b.Put(k,raw)}
@@ -69,6 +69,7 @@ func commitEntry(tx *bolt.Tx,p string,e Entry)(Entry,bool,error){
  err:=get(b,[]byte(p),&old);if err!=nil&&!errors.Is(err,fs.ErrNotExist){return e,false,err}
  if equal(old,e){e.Revision=old.Revision;if e.Kind!=""&&e.Mtime!=old.Mtime{return e,false,put(b,[]byte(p),e)};return e,false,nil}
  seq:=number(m.Get([]byte("seq")))+1;e.Revision=seq
+ if err=updateRangeIndex(tx,p,old,e);err!=nil{return e,false,err}
  if e.Kind==""{if err=b.Delete([]byte(p));err!=nil{return e,false,err}}else if err=put(b,[]byte(p),e);err!=nil{return e,false,err}
  if err=put(tx.Bucket(logB),key(seq),Change{seq,p,e});err!=nil{return e,false,err}
  if err=m.Put([]byte("seq"),key(seq));err!=nil{return e,false,err}
