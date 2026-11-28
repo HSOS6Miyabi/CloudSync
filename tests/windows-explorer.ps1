@@ -1,0 +1,151 @@
+param([Parameter(Mandatory=$true)][string]$Executable)
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Explorer UI validation requires an isolated GitHub-hosted Windows runner' }
+$os = Get-CimInstance Win32_OperatingSystem
+if ([int]$os.BuildNumber -lt 22000 -or $os.ProductType -ne 1) { throw 'Windows 11 client is required' }
+$exe = (Resolve-Path $Executable).Path
+$out = [IO.Path]::GetFullPath('dist/explorer-review')
+New-Item -ItemType Directory -Path $out -Force | Out-Null
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,System.Windows.Forms
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class ExplorerInput {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd,int command);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int cx,int cy,uint flags);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+}
+'@
+[void][ExplorerInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
+function Wait-Until([scriptblock]$Condition,[string]$Label,[int]$Seconds=60) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        $value = & $Condition
+        if ($value) { return $value }
+        Start-Sleep -Milliseconds 400
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Timed out: $Label"
+}
+function Capture([string]$Name) {
+    $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $image = New-Object Drawing.Bitmap $b.Width,$b.Height
+    $g = [Drawing.Graphics]::FromImage($image)
+    try {
+        $g.CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size)
+        $image.Save((Join-Path $out "$Name.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $g.Dispose();$image.Dispose() }
+}
+function Attr([string]$Name) { return [int][IO.File]::GetAttributes((Join-Path $local $Name)) }
+function Is-Online([string]$Name) { return ((Attr $Name) -band 0x401000) -ne 0 }
+function Start-Agent([string]$Arguments,[string]$Name) {
+    Start-Process -FilePath $exe -ArgumentList $Arguments -RedirectStandardOutput (Join-Path $out "$Name.stdout.log") -RedirectStandardError (Join-Path $out "$Name.stderr.log") -PassThru -WindowStyle Hidden
+}
+function Find-Item([System.Windows.Automation.AutomationElement]$Root,[string]$Name) {
+    $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty),([System.Windows.Automation.ControlType]::ListItem)
+    foreach ($item in $Root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
+        try { if ($item.Current.Name -like "$Name*" -and -not $item.Current.IsOffscreen) {return $item} } catch {}
+    }
+    return $null
+}
+function Find-Menu([string]$Name) {
+    $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty),$Name
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    foreach ($item in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
+        try { if (-not $item.Current.IsOffscreen -and $item.Current.IsEnabled) { return $item } } catch {}
+    }
+    return $null
+}
+function Open-Menu([string]$Name) {
+    [void][ExplorerInput]::SetForegroundWindow($hwnd)
+    $item = Wait-Until { Find-Item $ui $Name } "Explorer list item $Name"
+    $r = $item.Current.BoundingRectangle
+    if ($r.Width -lt 5 -or $r.Height -lt 5) { throw 'Invalid Explorer item rectangle' }
+    [void][ExplorerInput]::SetCursorPos([int]($r.Left+8),[int]($r.Top+$r.Height/2))
+    [ExplorerInput]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
+    [ExplorerInput]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 500
+}
+function Invoke-Menu($Item) {
+    $r = $Item.Current.BoundingRectangle
+    [void][ExplorerInput]::SetCursorPos([int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
+    [ExplorerInput]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    [ExplorerInput]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+}
+$testRoot = Join-Path $env:RUNNER_TEMP ("cloudsync-explorer-"+[Guid]::NewGuid())
+$remote = Join-Path $testRoot 'server'
+$local = Join-Path $testRoot 'workspace'
+$serverState = Join-Path $testRoot 'server-state'
+$clientState = Join-Path $testRoot 'client-state'
+foreach ($p in $remote,$local,$serverState,$clientState) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
+$previousToken = $env:CLOUDSYNC_TOKEN
+$env:CLOUDSYNC_TOKEN = [Guid]::NewGuid().ToString('N')
+$server = $null; $client = $null; $window = $null
+try {
+    $bytes = New-Object byte[] 1048576
+    (New-Object Random 15).NextBytes($bytes)
+    foreach ($n in 'online.cloudsyncdemo','cached.cloudsyncdemo','pinned.cloudsyncdemo') {
+        [IO.File]::WriteAllBytes((Join-Path $remote $n),$bytes)
+    }
+    [IO.File]::WriteAllText((Join-Path $local 'excluded.cloudsyncdemo'),'Local-only test data')
+    [IO.File]::WriteAllText((Join-Path $clientState 'exclusions.txt'),"excluded.cloudsyncdemo"+[Environment]::NewLine,(New-Object Text.UTF8Encoding $false))
+    $listener = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback),0
+    $listener.Start();$port = $listener.LocalEndpoint.Port;$listener.Stop()
+    $url = "http://127.0.0.1:$port"
+    $server = Start-Agent ('server --root "{0}" --state "{1}" --listen 127.0.0.1:{2} --interval 1' -f $remote,$serverState,$port) 'server'
+    $null = Wait-Until { try { $tcp = New-Object Net.Sockets.TcpClient; try { $tcp.Connect("127.0.0.1",$port); $tcp.Connected } finally { $tcp.Dispose() } } catch { $false } } 'server TCP readiness'
+    $client = Start-Agent ('client --root "{0}" --state "{1}" --server {2} --cloud-files --notify poll --interval 1' -f $local,$clientState,$url) 'client'
+    $null = Wait-Until { if ($client.HasExited) {throw 'Synchronization agent exited'}; (Test-Path (Join-Path $local 'online.cloudsyncdemo')) -and (Select-String -Path (Join-Path $out 'client.stdout.log') -Pattern '^SYNC OK' -Quiet) } 'initial synchronization'
+    if (-not (Is-Online 'online.cloudsyncdemo')) {throw 'Expected an online-only file'}
+    $actual = [IO.File]::ReadAllBytes((Join-Path $local 'cached.cloudsyncdemo'))
+    if ([Convert]::ToBase64String($actual) -ne [Convert]::ToBase64String($bytes)) {throw 'Hydrated bytes differ'}
+    & attrib.exe +P -U (Join-Path $local 'pinned.cloudsyncdemo')
+    if ($LASTEXITCODE -ne 0) {throw 'Pin request failed'}
+    $null = Wait-Until { ((Attr 'pinned.cloudsyncdemo') -band 0x80000) -and -not (Is-Online 'pinned.cloudsyncdemo') } 'pinned file hydration'
+    if (Test-Path (Join-Path $remote 'excluded.cloudsyncdemo')) {throw 'Excluded file reached the server'}
+    Start-Process explorer.exe -ArgumentList ('"{0}"' -f $local)
+    $shell = New-Object -ComObject Shell.Application
+    $window = Wait-Until {
+        foreach ($w in @($shell.Windows())) {
+            try { if ($w.Document.Folder.Self.Path -eq $local) {return $w} } catch {}
+        }
+    } 'Explorer workspace window'
+    $window.Document.CurrentViewMode = 4
+    $hwnd = [IntPtr]([long]$window.HWND)
+    [void][ExplorerInput]::ShowWindow($hwnd,3)
+    [void][ExplorerInput]::SetWindowPos($hwnd,[IntPtr](-1),0,0,0,0,0x43)
+    [void][ExplorerInput]::SetForegroundWindow($hwnd)
+    $ui = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $null = Wait-Until { Find-Item $ui 'online' } 'online item in details view'
+    Capture '01-availability-states'
+    Open-Menu 'online'
+    Capture '02-windows11-context-menu'
+    $null = Wait-Until { Find-Menu 'Show more options' } 'Windows 11 primary context menu' 15
+    $pin = Wait-Until { Find-Menu 'Always keep on this device' } 'native pin command in primary context menu' 15
+    Invoke-Menu $pin
+    $null = Wait-Until { ((Attr 'online.cloudsyncdemo') -band 0x80000) -and -not (Is-Online 'online.cloudsyncdemo') } 'pin through Explorer menu'
+    Capture '03-pinned-through-menu'
+    Open-Menu 'online'
+    Capture '04-free-space-menu'
+    $free = Wait-Until { Find-Menu 'Free up space' } 'native free-space command in primary context menu' 15
+    Invoke-Menu $free
+    $null = Wait-Until { Is-Online 'online.cloudsyncdemo' } 'release space through Explorer menu'
+    Capture '05-online-through-menu'
+    if (-not (Test-Path (Join-Path $remote 'online.cloudsyncdemo'))) {throw 'Release removed server content'}
+    if ([IO.File]::ReadAllText((Join-Path $local 'excluded.cloudsyncdemo')) -ne 'Local-only test data') {throw 'Excluded content changed'}
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $local 'online.cloudsyncdemo'))) -ne [Convert]::ToBase64String($bytes)) {throw 'Released file failed to hydrate'}
+    'PASS: native Windows 11 primary menu, pin, release, excluded file preservation' | Set-Content (Join-Path $out 'result.txt')
+} catch {
+    Capture 'failure-desktop'
+    throw
+} finally {
+    if ($window) {try {$window.Quit()} catch {}}
+    if ($client -and -not $client.HasExited) {
+        New-Item -ItemType File -Path (Join-Path $clientState 'detach.request') -Force | Out-Null
+        if (-not $client.WaitForExit(30000)) { $client.Kill();$client.WaitForExit() }
+    }
+    if ($server -and -not $server.HasExited) {$server.Kill();$server.WaitForExit()}
+    $env:CLOUDSYNC_TOKEN = $previousToken
+}
