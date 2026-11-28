@@ -10,7 +10,8 @@ extern "C"{
     fn cs_check_agent_idle()->i32;
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
     fn cs_is_cloud(p:*const u16)->i32;
-    fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,clean:*mut i32)->i32;
+    fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,size:*mut u64,on_disk:*mut u64)->i32;
+    fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
     fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
     fn cs_disconnect(p:*mut c_void);
     fn cs_unregister(p:*const u16)->i32;
@@ -18,7 +19,7 @@ extern "C"{
     fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
-    fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64)->i32;
+    fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
 }
 #[derive(Serialize,Deserialize)]
 struct Identity{provider:String,path:String,entry:Entry}
@@ -31,18 +32,33 @@ fn identity(p:&str,e:&Entry)->Result<Vec<u8>>{
     let b=serde_json::to_vec(&Identity{provider:"CloudSync.Native".into(),path:p.into(),entry:e.wire()})?;
     ensure!(b.len()<=4096,"Cloud Filter identity exceeds 4096 bytes");Ok(b)
 }
-fn query(p:&Path)->Result<Option<(Vec<u8>,bool)>>{
-    let mut b=vec![0;4096];let mut n=0;let mut clean=0;
-    let status=hr(unsafe{cs_query(wide(p).as_ptr(),b.as_mut_ptr(),b.len() as u32,&mut n,&mut clean)})?;
+struct Details{identity:Vec<u8>,state:i32,size:u64,on_disk:u64}
+fn details(p:&Path)->Result<Option<Details>>{
+    let mut b=vec![0;4096];let mut n=0;let mut state=0;let mut size=0;let mut on_disk=0;
+    let status=hr(unsafe{cs_query(wide(p).as_ptr(),b.as_mut_ptr(),b.len() as u32,&mut n,&mut state,&mut size,&mut on_disk)})?;
     if status==1{return Ok(None);}
-    ensure!(n<=4096,"invalid placeholder identity");b.truncate(n as usize);Ok(Some((b,clean!=0)))
+    ensure!(n<=4096,"invalid placeholder identity");b.truncate(n as usize);
+    Ok(Some(Details{identity:b,state,size,on_disk}))
 }
+fn query(p:&Path)->Result<Option<(Vec<u8>,bool)>>{
+    Ok(details(p)?.map(|d|(d.identity,d.state==1)))
+}
+pub fn placeholder_on_disk_bytes(p:&Path)->Result<Option<u64>>{Ok(details(p)?.map(|d|d.on_disk))}
 fn parse(b:&[u8])->Result<Identity>{let id:Identity=serde_json::from_slice(b)?;ensure!(id.provider=="CloudSync.Native"&&valid_path(&id.path)&&id.entry.kind=="file"&&id.entry.valid(),"invalid placeholder identity");Ok(id)}
 pub fn file_id(p:&Path)->Result<String>{let mut v=0;let mut i=0;hr(unsafe{cs_file_id(wide(p).as_ptr(),&mut v,&mut i)})?;Ok(format!("{v:x}:{i:x}"))}
 pub fn is_placeholder(p:&Path)->bool{unsafe{cs_is_cloud(wide(p).as_ptr())==1}}
-pub fn placeholder(p:&Path)->Result<Option<Entry>>{
+pub fn placeholder(p:&Path)->Result<Option<Entry>>{placeholder_at(p,"")}
+pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     if !is_placeholder(p){return Ok(None);}
-    if let Some((b,true))=query(p)?{return Ok(Some(parse(&b)?.entry));}Ok(None)
+    if let Some(d)=details(p)?{
+        let id=parse(&d.identity)?;
+        // Renaming may clear the in-sync bit without changing any data.
+        // Only reuse that identity for a namespace change of the same length.
+        if d.size==id.entry.size&&(d.state==1||d.state==2&&!name.is_empty()&&name!=id.path){
+            return Ok(Some(id.entry));
+        }
+    }
+    Ok(None)
 }
 struct Network{endpoint:String,token:String,http:Client}
 pub struct Provider{ptr:*mut c_void,_net:Box<Network>}
@@ -73,9 +89,28 @@ impl Provider{
     }
     pub fn mark(&self,root:&Path,p:&str,e:&Entry)->Result<()>{
         let target=root.join(p);let b=identity(p,e)?;
-        if let Some((existing,true))=query(&target)?{if parse(&existing)?.entry.same(e)&&parse(&existing)?.path==p{return Ok(());}}
-        let modified=std::fs::metadata(&target)?.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-        hr(unsafe{cs_mark(wide(&target).as_ptr(),b.as_ptr(),b.len() as u32,e.size,modified)})?;Ok(())
+        if is_placeholder(&target){
+            if let Some(d)=details(&target)?{
+                let existing=parse(&d.identity)?;
+                if d.size==e.size&&existing.entry.same(e)&&d.state!=0{
+                    if d.state==1&&d.identity==b{return Ok(());}
+                    if d.state==1||existing.path!=p{
+                        hr(unsafe{cs_reidentify(wide(&target).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,b.as_ptr(),b.len() as u32,e.size)})?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        // A file may have changed after its upload. Verify the bytes before
+        // marking it in sync and validate the file identity under an exclusive handle.
+        let stamp=||->Result<(String,u64,u64)>{
+            let m=std::fs::metadata(&target)?;
+            Ok((file_id(&target)?,m.len(),m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64))
+        };
+        let before=stamp()?;crate::model::verify_file(&target,e)?;
+        ensure!(before==stamp()?&&before.1==e.size,"local file changed before marking it in sync");
+        let (volume,id)=before.0.split_once(':').ok_or_else(||anyhow::anyhow!("invalid file identity"))?;
+        hr(unsafe{cs_mark(wide(&target).as_ptr(),b.as_ptr(),b.len() as u32,e.size,before.2,u64::from_str_radix(volume,16)?,u64::from_str_radix(id,16)?)})?;Ok(())
     }
 }
 impl Drop for Provider{fn drop(&mut self){unsafe{cs_disconnect(self.ptr)}}}
@@ -177,10 +212,10 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         let out=unsafe{std::slice::from_raw_parts_mut(data,len as usize)};
         let start=offset as u64;let end=start.checked_add(len as u64).ok_or_else(||anyhow::anyhow!("range overflow"))?;
         ensure!(end<=id.entry.size,"range out of bounds");
-        let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash)]).send()?.error_for_status()?.json()?;
+        let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash),("object_id",&id.entry.object_id)]).send()?.error_for_status()?.json()?;
         ensure!(m.valid()&&m.entry().same(&id.entry),"version unavailable");
         for c in m.chunks.iter().skip_while(|c|c.offset+c.len as u64<=start).take_while(|c|c.offset<end){
-            let response=net.http.get(format!("{}/v1/chunk",net.endpoint)).bearer_auth(&net.token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",id.path.clone()),("hash",id.entry.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
+            let response=net.http.get(format!("{}/v1/chunk",net.endpoint)).bearer_auth(&net.token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",id.path.clone()),("hash",id.entry.hash.clone()),("object_id",id.entry.object_id.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
             let bytes=crate::client::bounded_chunk(response,c)?;
             let a=start.max(c.offset);let z=end.min(c.offset+c.len as u64);
             out[(a-start) as usize..(z-start) as usize].copy_from_slice(&bytes[(a-c.offset) as usize..(z-c.offset) as usize]);

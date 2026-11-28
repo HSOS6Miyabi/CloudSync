@@ -40,9 +40,9 @@ struct SnapshotQuery{epoch:String,seq:u64,#[serde(default)]after:String,limit:us
 #[derive(Deserialize)]
 struct BucketQuery{epoch:String,seq:u64,bucket:u8}
 #[derive(Deserialize)]
-struct FileQuery{path:String,hash:String}
+struct FileQuery{path:String,hash:String,object_id:Option<String>}
 #[derive(Deserialize)]
-struct ChunkQuery{path:String,hash:String,offset:u64,len:u32,chunk_hash:String}
+struct ChunkQuery{path:String,hash:String,offset:u64,len:u32,chunk_hash:String,object_id:Option<String>}
 #[derive(Serialize,Deserialize,Clone)]
 pub struct Upload{pub mutation:Mutation,pub manifest:Manifest}
 #[derive(Serialize,Deserialize)]
@@ -351,14 +351,19 @@ async fn sketch(State(s):State<Server>,Query(q):Query<crate::sketch::SketchQuery
 async fn sketch_lookup(State(s):State<Server>,Json(q):Json<crate::sketch::Lookup>)->Api<Json<Entries>>{
     blocking(move||crate::sketch::lookup(&s.db.lock().unwrap(),q)).await.map(Json)
 }
-async fn file_manifest(State(s):State<Server>,Query(q):Query<FileQuery>)->Api<Json<Manifest>>{blocking(move||s.manifest(&q.path,&q.hash)).await.map(Json)}
+async fn file_manifest(State(s):State<Server>,Query(q):Query<FileQuery>)->Api<Json<Manifest>>{
+    blocking(move||{
+        let (path,_)=s.db.lock().unwrap().resolve_file(&q.path,&q.hash,q.object_id.as_deref())?;
+        s.manifest(&path,&q.hash)
+    }).await.map(Json)
+}
 async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>,headers:HeaderMap)->Api<Response>{
     let compress=headers.get("x-cloudsync-accept-encoding").is_some_and(|v|v=="zstd");
     let (b,compressed)=blocking(move||{
         ensure!(q.len>0&&q.len as usize<=MAX_CHUNK&&valid_hash(&q.chunk_hash),"invalid chunk range");
-        let e=s.db.lock().unwrap().entry(&q.path)?;
-        ensure!(e.kind=="file"&&e.hash==q.hash&&q.offset.checked_add(q.len as u64).is_some_and(|n|n<=e.size),"version unavailable");
-        let b=read_chunk(&mut File::open(s.w.path(&q.path)?)?,&Chunk{offset:q.offset,len:q.len,hash:q.chunk_hash})?;
+        let (path,e)=s.db.lock().unwrap().resolve_file(&q.path,&q.hash,q.object_id.as_deref())?;
+        ensure!(q.offset.checked_add(q.len as u64).is_some_and(|n|n<=e.size),"version unavailable");
+        let b=read_chunk(&mut File::open(s.w.path(&path)?)?,&Chunk{offset:q.offset,len:q.len,hash:q.chunk_hash})?;
         if compress&&b.len()>=1024{
             let z=zstd::bulk::compress(&b,1)?;
             if z.len()+64<b.len(){return Ok((z,true));}

@@ -9,6 +9,8 @@ pub use windows::*;
 #[cfg(not(windows))]
 pub fn placeholder(_: &Path)->Result<Option<Entry>>{Ok(None)}
 #[cfg(not(windows))]
+pub fn placeholder_at(_: &Path,_:&str)->Result<Option<Entry>>{Ok(None)}
+#[cfg(not(windows))]
 pub fn is_placeholder(_: &Path)->bool{false}
 #[cfg(not(windows))]
 pub struct Provider;

@@ -208,3 +208,61 @@ fn directory_move_retains_file_id_on_server_and_peer(){
     assert_eq!(s.db.lock().unwrap().entry("after/sub/file").unwrap().object_id,object);
     let _=stop.send(());
 }
+
+#[test]
+fn stable_object_locator_survives_move_and_path_reuse(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"stable",&url);
+    put(&s.w.root,"old",b"original");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let e=s.db.lock().unwrap().entry("old").unwrap();
+    fs::rename(s.w.root.join("old"),s.w.root.join("new")).unwrap();s.refresh(true).unwrap();
+    put(&s.w.root,"old",b"replacement");s.refresh(true).unwrap();
+    let h=reqwest::blocking::Client::new();
+    let m:Manifest=h.get(format!("{url}/v1/manifest")).bearer_auth(TOKEN).query(&[("path","old"),("hash",e.hash.as_str()),("object_id",e.object_id.as_str())]).send().unwrap().error_for_status().unwrap().json().unwrap();
+    let ch=&m.chunks[0];
+    let body=h.get(format!("{url}/v1/chunk")).bearer_auth(TOKEN).query(&[("path","old".to_string()),("hash",e.hash.clone()),("object_id",e.object_id.clone()),("offset",ch.offset.to_string()),("len",ch.len.to_string()),("chunk_hash",ch.hash.clone())]).send().unwrap().error_for_status().unwrap().bytes().unwrap();
+    assert_eq!(&body[..],b"original");
+    assert!(!h.get(format!("{url}/v1/manifest")).bearer_auth(TOKEN).query(&[("path","old"),("hash",e.hash.as_str()),("object_id","ffffffffffffffffffffffffffffffff")]).send().unwrap().status().is_success());
+    let _=stop.send(());
+}
+#[cfg(windows)]
+#[test]
+fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let root=t.path().join("cloud-moves");fs::create_dir(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    let payload=vec![0x41;2*MAX_CHUNK];
+    put(&s.w.root,"old/online.bin",&payload);put(&s.w.root,"old/cached.bin",&payload);
+    s.refresh(true).unwrap();
+    let mut c=Client::open(&root,&t.path().join("cloud-moves-index"),url.clone(),TOKEN.into(),true).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=cloudsync::cloud::unregister(&self.0);}}
+    let cleanup=Cleanup(root.clone());
+    c.sync_once(true).unwrap();
+    let online=root.join("old/online.bin");let cached=root.join("old/cached.bin");
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
+    assert_eq!(fs::read(&cached).unwrap(),payload);
+    let cache_bytes=cloudsync::cloud::placeholder_on_disk_bytes(&cached).unwrap().unwrap();
+    assert!(cache_bytes>0);
+    let local_id=cloudsync::cloud::file_id(&online).unwrap();let cached_id=cloudsync::cloud::file_id(&cached).unwrap();
+    let server_id=s.w.inspect("old/online.bin",None,true).unwrap().file_key;
+    let object_id=s.db.lock().unwrap().entry("old/online.bin").unwrap().object_id;
+    fs::rename(root.join("old"),root.join("client-moved")).unwrap();
+    c.sync_once(true).unwrap();
+    let online=root.join("client-moved/online.bin");
+    assert_eq!(cloudsync::cloud::file_id(&online).unwrap(),local_id);
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
+    assert_eq!(s.w.inspect("client-moved/online.bin",None,true).unwrap().file_key,server_id);
+    assert_eq!(s.db.lock().unwrap().entry("client-moved/online.bin").unwrap().object_id,object_id);
+    fs::rename(s.w.root.join("client-moved"),s.w.root.join("remote-moved")).unwrap();s.refresh(true).unwrap();
+    c.sync_once(true).unwrap();
+    let online=root.join("remote-moved/online.bin");let cached=root.join("remote-moved/cached.bin");
+    assert_eq!(cloudsync::cloud::file_id(&online).unwrap(),local_id);
+    assert_eq!(cloudsync::cloud::file_id(&cached).unwrap(),cached_id);
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cached).unwrap(),Some(cache_bytes));
+    // Hydration can resolve a stable object while the old path in the
+    // placeholder is still present and a subsequent remote move is pending.
+    fs::rename(s.w.root.join("remote-moved"),s.w.root.join("later")).unwrap();s.refresh(true).unwrap();
+    assert_eq!(fs::read(&online).unwrap(),payload);
+    drop(c);drop(cleanup);let _=stop.send(());
+}

@@ -109,7 +109,7 @@ impl Workspace {
         let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok((Entry::default(),None)),Err(e)=>return Err(e.into())};
         let key=file_key(&p,&m);
         if m.is_dir(){return Ok((Entry{file_key:key,..Entry::directory()},None));}
-        if let Some(mut e)=crate::cloud::placeholder(&p)?{e.file_key=key;return Ok((e,None));}
+        if let Some(mut e)=crate::cloud::placeholder_at(&p,name)?{e.file_key=key;return Ok((e,None));}
         let modified=mtime(&m);
         if !force {if let Some(e)=old {if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key{return Ok((e.clone(),None));}}}
         let mut file=File::open(&p)?;

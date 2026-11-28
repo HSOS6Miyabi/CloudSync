@@ -94,11 +94,25 @@ impl Index{
         crate::catalog::init(&result.db)?;
         crate::sketch::init(&result.db)?;
         crate::storage::init(&result.db)?;
+        result.db.execute_batch("CREATE INDEX IF NOT EXISTS entries_object_id ON entries(json_extract(entry,'$.object_id'));")?;
         Ok(result)
     }
     pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
     pub fn seq(&self)->Result<u64>{number(&self.db,"seq")}
     pub fn entry(&self,p:&str)->Result<Entry>{get_entry(&self.db,p)}
+    pub fn resolve_file(&self,path:&str,hash:&str,object_id:Option<&str>)->Result<(String,Entry)>{
+        ensure!(valid_path(path)&&valid_hash(hash),"invalid file locator");
+        let object=object_id.filter(|id|!id.is_empty());
+        if let Some(id)=object{ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()),"invalid object identity");}
+        let e=self.entry(path)?;
+        if e.kind=="file"&&e.hash==hash&&object.is_none_or(|id|e.object_id==id){return Ok((path.into(),e));}
+        let id=object.context("file version unavailable")?;
+        let mut q=self.db.prepare_cached("SELECT path,entry FROM entries WHERE json_extract(entry,'$.object_id')=?1 LIMIT 2")?;
+        let mut rows=q.query([id])?;
+        let (p,e)=if let Some(r)=rows.next()?{(r.get::<_,String>(0)?,serde_json::from_str::<Entry>(&r.get::<_,String>(1)?)?)}else{anyhow::bail!("file version unavailable");};
+        ensure!(rows.next()?.is_none()&&e.kind=="file"&&e.hash==hash,"file version unavailable");
+        Ok((p,e))
+    }
     pub fn local_entries(&self)->Result<Entries>{entries(&self.db)}
     pub fn snapshot(&self)->Result<Snapshot>{Ok(Snapshot{epoch:self.epoch()?,seq:self.seq()?,entries:entries(&self.db)?.into_iter().map(|(p,e)|(p,e.wire())).collect()})}
     pub fn observe_scan(&mut self,mut now:Entries)->Result<bool>{

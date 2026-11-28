@@ -41,6 +41,15 @@ HRESULT info(HANDLE h,std::vector<uint8_t>& buf,CF_PLACEHOLDER_BASIC_INFO*& data
     if(data->FileIdentityLength>4096||offsetof(CF_PLACEHOLDER_BASIC_INFO,FileIdentity)+data->FileIdentityLength>used)return E_INVALIDARG;
     return S_OK;
 }
+HRESULT standard_info(HANDLE h,std::vector<uint8_t>& buf,CF_PLACEHOLDER_STANDARD_INFO*& data){
+    buf.resize(8192);DWORD used=0;
+    auto hr=CfGetPlaceholderInfo(h,CF_PLACEHOLDER_INFO_STANDARD,buf.data(),static_cast<DWORD>(buf.size()),&used);
+    if(FAILED(hr))return hr;
+    if(used<offsetof(CF_PLACEHOLDER_STANDARD_INFO,FileIdentity))return E_INVALIDARG;
+    data=reinterpret_cast<CF_PLACEHOLDER_STANDARD_INFO*>(buf.data());
+    if(data->FileIdentityLength>4096||data->FileIdentityLength>used-offsetof(CF_PLACEHOLDER_STANDARD_INFO,FileIdentity))return E_INVALIDARG;
+    return S_OK;
+}
 HRESULT transfer(const CF_CALLBACK_INFO* ci,int64_t off,int64_t n,const void* data,NTSTATUS status){
     CF_OPERATION_INFO op{};
     op.StructSize=sizeof(op);op.Type=CF_OPERATION_TYPE_TRANSFER_DATA;
@@ -182,13 +191,31 @@ int32_t cs_file_id(const wchar_t* path,uint64_t* volume,uint64_t* id){
 int32_t cs_is_cloud(const wchar_t* path){
     auto h=open(path,FILE_READ_ATTRIBUTES,sharing);return h&&placeholder(h)?1:0;
 }
-int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,int32_t* clean){
+int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,int32_t* state,uint64_t* size,uint64_t* on_disk){
     auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
-    *len=0;*clean=0;if(!placeholder(h))return S_FALSE;
-    std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* i=nullptr;auto hr=info(h,buf,i);if(FAILED(hr))return hr;
-    if(i->FileIdentityLength>cap)return E_INVALIDARG;
-    *len=i->FileIdentityLength;*clean=i->InSyncState==CF_IN_SYNC_STATE_IN_SYNC;
+    *len=0;*state=0;*size=0;*on_disk=0;if(!placeholder(h))return S_FALSE;
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
+    BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
+    if(i->FileIdentityLength>cap||i->OnDiskDataSize.QuadPart<0||i->ModifiedDataSize.QuadPart<0)return E_INVALIDARG;
+    *len=i->FileIdentityLength;
+    *state=i->InSyncState==CF_IN_SYNC_STATE_IN_SYNC?1:(i->ModifiedDataSize.QuadPart==0?2:0);
+    *size=(uint64_t(f.nFileSizeHigh)<<32)|f.nFileSizeLow;
+    *on_disk=static_cast<uint64_t>(i->OnDiskDataSize.QuadPart);
     memcpy(bytes,i->FileIdentity,*len);return S_OK;
+}
+int32_t cs_reidentify(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const uint8_t* identity,uint32_t len,uint64_t size){
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    if(!placeholder(h))return S_FALSE;
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
+    BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
+    uint64_t currentSize=(uint64_t(f.nFileSizeHigh)<<32)|f.nFileSizeLow;
+    if(currentSize!=size||i->ModifiedDataSize.QuadPart!=0||i->FileIdentityLength!=oldlen||memcmp(i->FileIdentity,old,oldlen)!=0)
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+    // A namespace-only change preserves every hydrated range and the pin state.
+    auto flags=CF_UPDATE_FLAG_MARK_IN_SYNC;
+    if(i->InSyncState==CF_IN_SYNC_STATE_IN_SYNC)
+        flags=static_cast<CF_UPDATE_FLAGS>(flags|CF_UPDATE_FLAG_VERIFY_IN_SYNC);
+    return CfUpdatePlaceholder(h,nullptr,identity,len,nullptr,0,flags,nullptr,nullptr);
 }
 int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
     auto context=std::make_unique<Context>();context->read=read;context->user=user;
@@ -271,13 +298,13 @@ int32_t cs_replace(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const 
     }
     return hr;
 }
-int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size,uint64_t modified){
+int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size,uint64_t modified,uint64_t volume,uint64_t file_id){
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     BY_HANDLE_FILE_INFORMATION i{};if(!GetFileInformationByHandle(h,&i))return HRESULT_FROM_WIN32(GetLastError());
     uint64_t currentSize=(uint64_t(i.nFileSizeHigh)<<32)|i.nFileSizeLow;
     uint64_t ft=(uint64_t(i.ftLastWriteTime.dwHighDateTime)<<32)|i.ftLastWriteTime.dwLowDateTime;
     uint64_t ns=ft>=116444736000000000ULL?(ft-116444736000000000ULL)*100:0;
-    if(currentSize!=size||ns!=modified)return HRESULT_FROM_WIN32(ERROR_RETRY);
+    if(currentSize!=size||ns!=modified||i.dwVolumeSerialNumber!=volume||((uint64_t(i.nFileIndexHigh)<<32)|i.nFileIndexLow)!=file_id)return HRESULT_FROM_WIN32(ERROR_RETRY);
     if(placeholder(h))return CfUpdatePlaceholder(h,nullptr,id,len,nullptr,0,CF_UPDATE_FLAG_MARK_IN_SYNC,nullptr,nullptr);
     return CfConvertToPlaceholder(h,id,len,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
 }

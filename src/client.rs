@@ -283,9 +283,6 @@ impl Client{
     pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None,false)}
     fn reconcile_moves(&self,s:&mut ClientState,previous:&Entries)->Result<()>{
         use crate::moves::{pairs,clean_move,digest_tree,MoveRequest,MoveReceipt};
-        // A placeholder contains a provider-specific file identity. Ordinary
-        // reconciliation refreshes these identities after a remote rename.
-        if self.cloud.is_some(){return Ok(());}
         let mut pushed=false;
         for(from,to)in pairs(previous,&s.observed,|e|&e.file_key){
             if !clean_move(&s.base,&s.remote,&s.observed,&from,&to){continue;}

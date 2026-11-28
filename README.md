@@ -91,7 +91,7 @@ Expired server change logs are recovered using bounded Rateless IBLT difference 
 
 ## Large workspaces and native moves
 
-The server stages complete scans in SQLite temporary tables and commits only after successful enumeration. Snapshot responses are paginated. Partition digests are calculated when requested. Content-defined chunk boundaries and BLAKE3 hashes are calculated using a bounded worker pool while preserving the existing wire format. Ordinary clients can apply clean file and directory renames without transferring file data; source revisions and destination vacancy are verified before the server renames an object.
+The server stages complete scans in SQLite temporary tables and commits only after successful enumeration. Snapshot responses are paginated. Partition digests are calculated when requested. Content-defined chunk boundaries and BLAKE3 hashes are calculated using a bounded worker pool while preserving the existing wire format. Clients can apply clean file and directory renames without transferring file data, including Cloud Filter files with unchanged data. The provider can resolve a moved file by its stable server object identity and refresh the placeholder identity without invalidating cached ranges; source revisions and destination vacancy are verified before the server renames an object.
 
 The Linux scale job measures one million index records and a real one-million-file directory tree, recording elapsed time, index size and peak resident memory in the CI log. The physical workload contains mostly empty files with small nonempty files distributed throughout the directory tree. The client persists journal pages independently and allocates reconciliation paths only for changed entries.
 
