@@ -12,6 +12,7 @@
 #include <vector>
 #include <cstdint>
 #include <cwchar>
+#include <cstdio>
 
 namespace {
 using namespace winrt;
@@ -60,11 +61,24 @@ bool exact(const StorageProviderSyncRootInfo& info,const wchar_t* root){
     auto a=folder_id(info.Path().as<IStorageItem>().Path().c_str()),b=folder_id(root);
     return a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow;
 }
-StorageProviderSyncRootInfo find_root(const std::wstring& id){
-    for(auto const& item:StorageProviderSyncRootManager::GetCurrentSyncRoots()){
-        if(item.Id()==id)return item;
-    }
-    return nullptr;
+bool registry_root(const std::wstring& id,const wchar_t* root){
+    auto key=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\"+id+L"\\UserSyncRoots";
+    auto sid=id.substr(id.find(L'!')+1,id.rfind(L'!')-id.find(L'!')-1);
+    DWORD bytes=0;
+    auto status=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),sid.c_str(),RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,nullptr,&bytes);
+    if(status==ERROR_FILE_NOT_FOUND||status==ERROR_PATH_NOT_FOUND)return false;
+    if(status!=ERROR_SUCCESS)throw_hresult(HRESULT_FROM_WIN32(status));
+    if(bytes>65536)return false;
+    std::vector<wchar_t> value(bytes/sizeof(wchar_t)+1);
+    status=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),sid.c_str(),RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,value.data(),&bytes);
+    if(status!=ERROR_SUCCESS)throw_hresult(HRESULT_FROM_WIN32(status));
+    auto a=folder_id(value.data()),b=folder_id(root);
+    if(a.dwVolumeSerialNumber!=b.dwVolumeSerialNumber||a.nFileIndexHigh!=b.nFileIndexHigh||a.nFileIndexLow!=b.nFileIndexLow)
+        throw_hresult(E_ACCESSDENIED);
+    return true;
+}
+void shell_error(const char* operation,hresult_error const& e){
+    std::fprintf(stderr,"CloudSync Explorer %s: 0x%08lx\n",operation,static_cast<unsigned long>(e.code().value));
 }
 std::wstring icon(){
     wchar_t module[32768]{};
@@ -80,44 +94,63 @@ std::wstring icon(){
 }
 }
 extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len){
+    const char* operation="initialize";
     try{
         Apartment apartment;
         auto id=root_id(root);
-        auto old=find_root(id);
-        if(old)return exact(old,root)&&old.AllowPinning()?S_OK:E_ACCESSDENIED;
+        operation="read existing registration";
+        const bool existing=registry_root(id,root);
+        operation="open storage folder";
+        auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
+        operation="configure registration";
         StorageProviderSyncRootInfo info;
         info.Id(id);
-        info.Path(StorageFolder::GetFolderFromPathAsync(shell_path(root)).get());
+        info.Path(folder);
         info.ProviderId(provider);
         info.DisplayNameResource(L"CloudSync");
         info.IconResource(icon());
-        info.Version(L"0.1");
+        info.Version(L"0.1.0");
         info.AllowPinning(true);
         info.HydrationPolicy(StorageProviderHydrationPolicy::Progressive);
+        info.HydrationPolicyModifier(StorageProviderHydrationPolicyModifier::None);
         info.PopulationPolicy(StorageProviderPopulationPolicy::AlwaysFull);
-        info.InSyncPolicy(StorageProviderInSyncPolicy::FileCreationTime|StorageProviderInSyncPolicy::FileLastWriteTime|
-            StorageProviderInSyncPolicy::FileReadOnlyAttribute|StorageProviderInSyncPolicy::FileHiddenAttribute|StorageProviderInSyncPolicy::FileSystemAttribute);
+        info.InSyncPolicy(StorageProviderInSyncPolicy::FileLastWriteTime);
         info.HardlinkPolicy(StorageProviderHardlinkPolicy::None);
+        info.ShowSiblingsAsGroup(false);
         info.Context(CryptographicBuffer::CreateFromByteArray(array_view<const uint8_t>(identity,identity+len)));
-        StorageProviderSyncRootManager::Register(info);
-        auto registered=find_root(id);
-        return exact(registered,root)&&registered.AllowPinning()?S_OK:E_FAIL;
-    }catch(...){return winrt::to_hresult();}
+        operation="register sync root";
+        for(int attempt=0;attempt<3;++attempt){
+            try{
+                StorageProviderSyncRootManager::Register(info);
+                operation="verify registry";
+                if(registry_root(id,root))return S_OK;
+                throw_hresult(E_FAIL);
+            }catch(hresult_error const& e){
+                shell_error(operation,e);
+                if(attempt==2)throw;
+                Sleep(250*(attempt+1));
+                operation="register sync root";
+            }
+        }
+        return existing&&registry_root(id,root)?S_OK:E_FAIL;
+    }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
+    catch(...){return winrt::to_hresult();}
 }
 extern "C" int32_t cs_shell_registered(const wchar_t* root){
-    try{
-        Apartment apartment;
-        auto info=find_root(root_id(root));
-        return exact(info,root)&&info.AllowPinning()?S_OK:S_FALSE;
-    }catch(...){return winrt::to_hresult();}
+    try{return registry_root(root_id(root),root)?S_OK:S_FALSE;}
+    catch(...){return winrt::to_hresult();}
 }
 extern "C" int32_t cs_shell_unregister(const wchar_t* root){
     try{
+        auto id=root_id(root);
+        if(!registry_root(id,root))return S_FALSE;
         Apartment apartment;
-        auto id=root_id(root);auto info=find_root(id);
-        if(!info)return S_FALSE;
-        if(!exact(info,root))return E_ACCESSDENIED;
-        StorageProviderSyncRootManager::Unregister(id);
-        return S_OK;
+        for(int attempt=0;attempt<3;++attempt){
+            try{StorageProviderSyncRootManager::Unregister(id);}
+            catch(hresult_error const& e){shell_error("unregister sync root",e);}
+            if(!registry_root(id,root))return S_OK;
+            Sleep(250*(attempt+1));
+        }
+        return E_FAIL;
     }catch(...){return winrt::to_hresult();}
 }

@@ -17,6 +17,9 @@ public static class ExplorerInput {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
 }
 '@
 [void][ExplorerInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
@@ -83,7 +86,17 @@ foreach ($p in $remote,$local,$serverState,$clientState) { New-Item -ItemType Di
 $previousToken = $env:CLOUDSYNC_TOKEN
 $env:CLOUDSYNC_TOKEN = [Guid]::NewGuid().ToString('N')
 $server = $null; $client = $null; $window = $null
+$oobe = [IntPtr]::Zero
 try {
+    $candidate = [ExplorerInput]::FindWindow('UserOOBEWindowClass',$null)
+    if ($candidate -ne [IntPtr]::Zero -and [ExplorerInput]::IsWindowVisible($candidate)) {
+        [uint32]$ownerPid = 0
+        [void][ExplorerInput]::GetWindowThreadProcessId($candidate,[ref]$ownerPid)
+        if ((Get-Process -Id $ownerPid).Path -ieq (Join-Path $env:WINDIR 'explorer.exe')) {
+            $oobe=$candidate
+            [void][ExplorerInput]::ShowWindow($oobe,0)
+        }
+    }
     $bytes = New-Object byte[] 1048576
     (New-Object Random 15).NextBytes($bytes)
     foreach ($n in 'online.cloudsyncdemo','cached.cloudsyncdemo','pinned.cloudsyncdemo') {
@@ -148,4 +161,5 @@ try {
     }
     if ($server -and -not $server.HasExited) {$server.Kill();$server.WaitForExit()}
     $env:CLOUDSYNC_TOKEN = $previousToken
+    if ($oobe -ne [IntPtr]::Zero) { [void][ExplorerInput]::ShowWindow($oobe,8) }
 }

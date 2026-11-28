@@ -284,6 +284,8 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
         if(!directory&&(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)))
             return HRESULT_FROM_WIN32(ERROR_FILE_OFFLINE);
         if(exclude)return CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
+        hr=CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
+        if(FAILED(hr))return hr;
         return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
     }
     if(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
@@ -340,6 +342,9 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
         if(SUCCEEDED(shell))return E_ACCESSDENIED;
         hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_NONE);
         if(FAILED(hr))return hr;
+        // The initial driver registration can attach Cloud Filter to a volume.
+        // Retry Shell integration without unregistering any existing files.
+        shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity));
     }
     if(FAILED(shell))std::fprintf(stderr,"CloudSync: Explorer registration unavailable (0x%08lx); using Cloud Filter registration.\n",static_cast<unsigned long>(shell));
     const CF_CALLBACK_REGISTRATION callbacks[]={{CF_CALLBACK_TYPE_FETCH_DATA,fetch},CF_CALLBACK_REGISTRATION_END};
@@ -385,7 +390,7 @@ int32_t cs_unregister(const wchar_t* root){
         own=cs_root_owned(root);if(FAILED(own))return own;
         return own==S_OK?CfUnregisterSyncRoot(root):S_OK;
     }
-    if(FAILED(shell)&&shell!=E_ACCESSDENIED&&shell!=REGDB_E_CLASSNOTREG&&shell!=E_NOTIMPL&&shell!=HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE))return shell;
+    if(FAILED(shell))return shell;
     return CfUnregisterSyncRoot(root);
 }
 int32_t cs_create(const wchar_t* dir,const wchar_t* name,int64_t size,const uint8_t* id,uint32_t len){
@@ -419,7 +424,12 @@ int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size
     uint64_t ft=(uint64_t(i.ftLastWriteTime.dwHighDateTime)<<32)|i.ftLastWriteTime.dwLowDateTime;
     uint64_t ns=ft>=116444736000000000ULL?(ft-116444736000000000ULL)*100:0;
     if(currentSize!=size||ns!=modified||i.dwVolumeSerialNumber!=volume||((uint64_t(i.nFileIndexHigh)<<32)|i.nFileIndexLow)!=file_id)return HRESULT_FROM_WIN32(ERROR_RETRY);
-    if(placeholder(h))return CfUpdatePlaceholder(h,nullptr,id,len,nullptr,0,CF_UPDATE_FLAG_MARK_IN_SYNC,nullptr,nullptr);
-    return CfConvertToPlaceholder(h,id,len,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
+    auto hr=placeholder(h)?CfUpdatePlaceholder(h,nullptr,id,len,nullptr,0,CF_UPDATE_FLAG_MARK_IN_SYNC,nullptr,nullptr):
+        CfConvertToPlaceholder(h,id,len,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
+    if(FAILED(hr))return hr;
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
+    hr=info(h,buf,state);if(FAILED(hr))return hr;
+    if(state->PinState==CF_PIN_STATE_EXCLUDED)return CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
+    return S_OK;
 }
 }

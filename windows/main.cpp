@@ -218,9 +218,12 @@ struct SetupWindowGuard{
             DWORD cloaked=0;DwmGetWindowAttribute(root,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));
             trace("screenshot blocker: "+to_string(hstring(image))+" "+to_string(hstring(title))+" class="+to_string(hstring(klass))+
                 " rect="+std::to_string(bounds.left)+","+std::to_string(bounds.top)+","+std::to_string(bounds.right)+","+std::to_string(bounds.bottom)+" cloaked="+std::to_string(cloaked));
-            // Only ordinary folder windows may be hidden, never the desktop or taskbar.
-            if(_wcsicmp(fs::path(image).filename().c_str(),L"explorer.exe")==0&&
-                (_wcsicmp(klass,L"CabinetWClass")==0||_wcsicmp(klass,L"ExploreWClass")==0)){
+            // Only hide ordinary folder windows and first-run setup on the isolated runner.
+            wchar_t windowsPath[32768]{};
+            auto length=GetWindowsDirectoryW(windowsPath,32768);
+            const bool systemExplorer=length&&length<32768&&_wcsicmp(image.c_str(),(fs::path(windowsPath)/L"explorer.exe").c_str())==0;
+            if(systemExplorer&&
+                (_wcsicmp(klass,L"CabinetWClass")==0||_wcsicmp(klass,L"ExploreWClass")==0||_wcsicmp(klass,L"UserOOBEWindowClass")==0)){
                 windows.insert(root);return ShowWindowAsync(root,SW_HIDE)!=FALSE;
             }
             return false;
