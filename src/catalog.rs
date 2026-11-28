@@ -32,6 +32,9 @@ pub fn set_path(db:&Connection,p:&str,e:&Entry)->Result<()>{
 pub fn store(db:&Connection,manifests:&[Manifest])->Result<()>{
     if manifests.is_empty(){return Ok(());}
     let t=db.unchecked_transaction()?;
+    store_in(&t,manifests)?;t.commit()?;Ok(())
+}
+pub fn store_in(t:&Connection,manifests:&[Manifest])->Result<()>{
     {
         let mut mf=t.prepare_cached("INSERT OR IGNORE INTO content_manifests VALUES (?1,?2,?3)")?;
         let mut ch=t.prepare_cached("INSERT OR IGNORE INTO content_chunks VALUES (?1,?2,?3,?4)")?;
@@ -43,7 +46,7 @@ pub fn store(db:&Connection,manifests:&[Manifest])->Result<()>{
             for c in &m.chunks{ch.execute(params![c.hash,m.hash,c.offset as i64,c.len])?;}
         }
     }
-    t.commit()?;Ok(())
+    Ok(())
 }
 pub fn manifest_for(db:&Connection,hash:&str)->Result<Option<Manifest>>{
     let v:Option<String>=db.query_row("SELECT manifest FROM content_manifests WHERE hash=?1",[hash],|r|r.get(0)).optional()?;

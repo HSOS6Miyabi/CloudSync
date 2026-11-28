@@ -128,6 +128,19 @@ impl Workspace {
         Ok((Entry{kind:"file".into(),hash,size:n,modified,file_key:key,..Entry::default()},content))
     }
     pub fn scan(&self,old:&Entries,force:bool)->Result<Entries>{self.scan_content(old,force,false,&mut |_|Ok(()))}
+    pub fn scan_each(&self,force:bool,mut lookup:impl FnMut(&str)->Result<Option<Entry>>,mut visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<()>{
+        self.verify()?;
+        for d in WalkDir::new(&self.root).min_depth(1).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)){
+            let d=d?;
+            let name=d.path().strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
+            ensure!(valid_path(&name),"unsupported path: {name}");
+            let old=if force{None}else{lookup(&name)?};
+            let (e,m)=self.inspect_content(&name,old.as_ref(),force,true,false)?;
+            ensure!(e.exists(),"entry changed during scan");
+            visit(name,e,m)?;
+        }
+        self.verify()
+    }
     pub fn scan_content(&self,old:&Entries,force:bool,catalog:bool,record:&mut impl FnMut(Manifest)->Result<()>)->Result<Entries>{
         self.verify()?;
         let mut out=Entries::new();

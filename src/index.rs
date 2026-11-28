@@ -56,9 +56,15 @@ fn update(t:&Transaction,p:&str,mut e:Entry)->Result<Entry>{
     crate::sketch::set(t,p,&e)?;
     t.execute("INSERT INTO changes VALUES (?1,?2,?3)",params![n as i64,p,json(&e.wire())?])?;
     set(t,"seq",&n.to_string())?;
-    if n>RETENTION{let floor=n-RETENTION;t.execute("DELETE FROM changes WHERE seq<=?1",[floor as i64])?;set(t,"floor",&floor.to_string())?;}
+
     t.execute("INSERT OR IGNORE INTO dirty_groups VALUES (?1)",[prefix(p) as i64])?;
     Ok(e)
+}
+fn prune_changes(t:&Transaction)->Result<()>{
+    let n=number(t,"seq")?;
+    let floor=n.saturating_sub(RETENTION).max(number(t,"floor")?);
+    if floor>0{t.execute("DELETE FROM changes WHERE seq<=?1",[floor as i64])?;set(t,"floor",&floor.to_string())?;}
+    Ok(())
 }
 fn flush_groups(t:&Transaction)->Result<()>{
     let groups:Vec<i64>={let mut s=t.prepare("SELECT bucket FROM dirty_groups")?;let v=s.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;v};
@@ -78,7 +84,7 @@ fn flush_groups(t:&Transaction)->Result<()>{
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
         let db=Connection::open(path)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-32768; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
         if let Some(old)=meta(&db,"root")?{ensure!(old==name,"state belongs to another root");}
         else{set(&db,"root",&name)?;}
@@ -108,7 +114,76 @@ impl Index{
             let unchanged=old.get(&p).is_some_and(|x|x.same(&e)&&x.modified==e.modified&&x.file_key==e.file_key&&!x.object_id.is_empty());
             if !unchanged{update(&t,&p,e)?;}
         }
-        t.commit()?;Ok(self.seq()?>before)
+        prune_changes(&t)?;t.commit()?;Ok(self.seq()?>before)
+    }
+    // A complete scan is staged in a disk-backed SQLite temporary table.
+    // No namespace change is published until enumeration and validation finish.
+    pub fn observe_stream(&mut self,produce:impl FnOnce(&Connection,&mut dyn FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<()>)->Result<bool>{
+        let before=self.seq()?;
+        let t=self.db.transaction()?;
+        t.execute_batch("DROP TABLE IF EXISTS temp.scan_stage;
+            CREATE TEMP TABLE scan_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,entry TEXT NOT NULL,file_key TEXT NOT NULL,moved_id TEXT) WITHOUT ROWID;")?;
+        {
+            let mut insert=t.prepare_cached("INSERT INTO scan_stage(path,folded,entry,file_key) VALUES(?1,?2,?3,?4)")?;
+            let mut batch=crate::catalog::Batch::default();
+            produce(&t,&mut |p,e,m|{
+                ensure!(valid_path(&p)&&e.exists()&&e.valid(),"invalid scan entry");
+                insert.execute(params![p,p.to_lowercase(),json(&e)?,e.file_key])?;
+                if let Some(m)=m{batch.add(m,&mut |ms|crate::catalog::store_in(&t,ms))?;}
+                Ok(())
+            })?;
+            batch.flush(&mut |ms|crate::catalog::store_in(&t,ms))?;
+        }
+        t.execute_batch("CREATE INDEX scan_stage_key ON scan_stage(file_key);
+            CREATE INDEX IF NOT EXISTS entries_file_key ON entries(json_extract(entry,'$.file_key'));")?;
+        // Match unambiguous identities before removing old namespace entries.
+        if before>0{
+            t.execute_batch("UPDATE scan_stage AS s SET moved_id=(
+                SELECT json_extract(o.entry,'$.object_id') FROM entries o
+                WHERE json_extract(o.entry,'$.file_key')=s.file_key
+                  AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=o.path)
+                  AND (SELECT count(*) FROM entries x WHERE json_extract(x.entry,'$.file_key')=s.file_key)=1
+                LIMIT 1
+            ) WHERE file_key<>'' AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.path=s.path)
+              AND (SELECT count(*) FROM scan_stage x WHERE x.file_key=s.file_key)=1;")?;
+        }
+        let mut after=String::new();
+        loop{
+            let removed={
+                let mut q=t.prepare_cached("SELECT e.path FROM entries e WHERE e.path>?1 AND NOT EXISTS(SELECT 1 FROM scan_stage s WHERE s.path=e.path) ORDER BY e.path LIMIT 1024")?;
+                let rows=q.query_map([&after],|r|r.get::<_,String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if removed.is_empty(){break;}
+            after=removed.last().unwrap().clone();
+            for p in removed{update(&t,&p,Entry::default())?;}
+        }
+        after.clear();
+        loop{
+            let changed={
+                let mut q=t.prepare_cached("SELECT s.path,s.entry,s.moved_id,e.entry FROM scan_stage s LEFT JOIN entries e ON e.path=s.path WHERE s.path>?1 ORDER BY s.path LIMIT 1024")?;
+                let rows=q.query_map([&after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if changed.is_empty(){break;}
+            after=changed.last().unwrap().0.clone();
+            for(p,raw,moved,old)in changed{
+                let mut e:Entry=serde_json::from_str(&raw)?;
+                if let Some(old)=old{
+                    let old:Entry=serde_json::from_str(&old)?;
+                    if old.same(&e)&&old.modified==e.modified&&old.file_key==e.file_key&&!old.object_id.is_empty(){continue;}
+                }
+                if let Some(id)=moved{e.object_id=id;}
+                update(&t,&p,e)?;
+            }
+        }
+        t.execute_batch("DROP TABLE scan_stage;")?;
+        prune_changes(&t)?;t.commit()?;Ok(self.seq()?>before)
+    }
+    pub fn observe_filesystem(&mut self,w:&Workspace,force:bool)->Result<bool>{
+        self.observe_stream(|db,visit|w.scan_each(force,|p|{
+            let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
+        },|p,e,m|visit(p,e,m)))
     }
     pub fn page(&self,epoch:&str,after:u64)->Result<Page>{
         let mut page=Page{epoch:self.epoch()?,seq:self.seq()?,floor:number(&self.db,"floor")?,reset:false,changes:Vec::new()};
@@ -153,7 +228,7 @@ impl Index{
         crate::storage::record(&t,p,w)?;
         let e=if p.mutation.is_some(){update(&t,&p.apply.path,e)?}else{e};
         if let Some(m)=&p.mutation{t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&e.wire())?])?;}
-        t.execute("DELETE FROM meta WHERE key='pending'",[])?;t.commit()?;Ok(e)
+        t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;Ok(e)
     }
     pub fn subtree_entries(&self,root:&str)->Result<Entries>{
         ensure!(valid_path(root),"invalid subtree path");
@@ -187,7 +262,7 @@ impl Index{
         for(name,e)in source{update(&t,&name,e)?;}
         let receipt=crate::moves::MoveReceipt{seq:number(&t,"seq")?};
         t.execute("INSERT INTO move_receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&receipt)?])?;
-        t.execute("DELETE FROM meta WHERE key='pending_move'",[])?;t.commit()?;Ok(())
+        t.execute("DELETE FROM meta WHERE key='pending_move'",[])?;prune_changes(&t)?;t.commit()?;Ok(())
     }
     pub fn recover(&mut self,w:&Workspace)->Result<()>{
         crate::moves::recover(w,self)?;
@@ -207,7 +282,7 @@ impl Index{
                 // retired version, and index the observed state without a receipt.
                 let t=self.db.transaction()?;
                 if p.mutation.is_some(){update(&t,&p.apply.path,current)?;}
-                t.execute("DELETE FROM meta WHERE key='pending'",[])?;t.commit()?;
+                t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;
                 return Ok(());
             }
             self.finish(&p,w.inspect(&p.apply.path,None,true)?,w)?;

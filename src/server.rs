@@ -57,10 +57,17 @@ impl Server{
         let w=Workspace::open(root,state)?;
         let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
         db.recover(&w)?;
-        let old=db.local_entries()?;
-        let (mode,cursor)=crate::journal::plan(&w,&db,&old,crate::observer::Scan::Full(true),true)?;
-        let now=crate::catalog::observe_local(&w,&db,&old,mode)?;
-        db.observe_scan(now)?;crate::journal::save(&db,cursor.as_ref())?;crate::catalog::prune(&db.db)?;
+        #[cfg(windows)]
+        {
+            let old=db.local_entries()?;
+            let (mode,cursor)=crate::journal::plan(&w,&db,&old,crate::observer::Scan::Full(true),true)?;
+            if let crate::observer::Scan::Full(force)=mode{drop(old);db.observe_filesystem(&w,force)?;}
+            else{let now=crate::catalog::observe_local(&w,&db,&old,mode)?;db.observe_scan(now)?;}
+            crate::journal::save(&db,cursor.as_ref())?;
+        }
+        #[cfg(not(windows))]
+        db.observe_filesystem(&w,true)?;
+        crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
@@ -68,6 +75,18 @@ impl Server{
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     fn refresh_scan(&self,mode:crate::observer::Scan,resume:bool)->Result<()>{
+        if !resume||cfg!(not(windows)){
+            if let crate::observer::Scan::Full(force)=mode{
+                let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+                let (_,cursor)=crate::journal::plan(&self.w,&db,&Entries::new(),crate::observer::Scan::Full(force),false)?;
+                db.observe_filesystem(&self.w,force)?;
+                crate::journal::save(&db,cursor.as_ref())?;
+                self.notice.send_replace(db.seq()?);
+                if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
+                drop(db);if force{self.cleanup_uploads()?;}
+                return Ok(());
+            }
+        }
         let old={
             let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
             if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
@@ -76,7 +95,13 @@ impl Server{
             db.local_entries()?
         };
         let (mode,cursor)=crate::journal::plan(&self.w,&self.db.lock().unwrap(),&old,mode,resume)?;
-        let scrub=matches!(mode,crate::observer::Scan::Full(true));
+        if let crate::observer::Scan::Full(force)=mode{
+            drop(old);let mut db=self.db.lock().unwrap();db.observe_filesystem(&self.w,force)?;
+            crate::journal::save(&db,cursor.as_ref())?;self.notice.send_replace(db.seq()?);
+            if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
+            drop(db);if force{self.cleanup_uploads()?;}return Ok(());
+        }
+        let scrub=false;
         let now=crate::catalog::observe(&self.w,&old,mode,|m|crate::catalog::store(&self.db.lock().unwrap().db,m))?;
         let mut db=self.db.lock().unwrap();
         if db.observe_scan(now)?{self.notice.send_replace(db.seq()?);}

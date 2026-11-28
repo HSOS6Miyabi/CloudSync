@@ -84,3 +84,17 @@ jobs:
       - name: Test installation, upgrade and safe uninstallation
         shell: pwsh
         run: ./tests/windows-installer.ps1
+  scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --test scale --no-run
+      - name: Million-record index benchmark
+        run: /usr/bin/time -v cargo test --release --test scale million_record_streaming_index -- --ignored --nocapture
+      - name: Physical file-tree benchmark
+        env:
+          CLOUDSYNC_BENCH_FILES: '100000'
+        run: /usr/bin/time -v cargo test --release --test scale physical_file_tree -- --ignored --nocapture

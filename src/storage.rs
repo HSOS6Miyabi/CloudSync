@@ -104,7 +104,7 @@ pub fn staging(w:&Workspace)->Result<u64>{
     let mut bytes=0u64;
     for e in fs::read_dir(&w.work)?{
         let e=e?;let name=e.file_name();let Some(name)=name.to_str()else{continue;};
-        if stage_name(name){let m=e.metadata()?;if m.is_file(){bytes=bytes.checked_add(m.len()).context("staging size overflow")?;}}
+        if stage_name(name)&&!name.ends_with(".json")&&!name.starts_with("meta-"){let m=e.metadata()?;if m.is_file(){bytes=bytes.checked_add(m.len()).context("staging size overflow")?;}}
     }Ok(bytes)
 }
 pub fn check_stage(w:&Workspace,policy:&Policy,previous:u64,requested:u64)->Result<()>{
