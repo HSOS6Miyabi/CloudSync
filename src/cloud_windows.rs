@@ -5,6 +5,7 @@ use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path, time::{Duration,UNI
 use reqwest::blocking::Client;
 type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
 extern "C"{
+    fn cs_expose_placeholders()->i32;
     fn cs_desktop_root(out:*mut u16,cap:u32)->i32;
     fn cs_check_agent_idle()->i32;
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
@@ -23,6 +24,9 @@ extern "C"{
 struct Identity{provider:String,path:String,entry:Entry}
 fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
 fn hr(v:i32)->Result<i32>{ensure!(v>=0,"Cloud Filter HRESULT 0x{:08X}",v as u32);Ok(v)}
+pub fn expose_placeholders()->Result<()>{hr(unsafe{cs_expose_placeholders()})?;Ok(())}
+// REPARSE_POINT, OFFLINE, RECALL_ON_OPEN, and RECALL_ON_DATA_ACCESS.
+const SPECIAL_ATTRS:u32=0x400|0x1000|0x40000|0x400000;
 fn identity(p:&str,e:&Entry)->Result<Vec<u8>>{
     let b=serde_json::to_vec(&Identity{provider:"CloudSync.Native".into(),path:p.into(),entry:e.wire()})?;
     ensure!(b.len()<=4096,"Cloud Filter identity exceeds 4096 bytes");Ok(b)
@@ -44,6 +48,7 @@ struct Network{endpoint:String,token:String,http:Client}
 pub struct Provider{ptr:*mut c_void,_net:Box<Network>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
+        expose_placeholders()?;
         let mut net=Box::new(Network{endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
         hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),&mut ptr)})?;
@@ -84,14 +89,15 @@ pub fn owned_root(root:&Path)->Result<bool>{
 pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
     use anyhow::Context;
     use std::os::windows::fs::MetadataExt;
+    expose_placeholders()?;
     ensure!(owned_root(root)?,"not a CloudSync sync root");
     fn walk(root:&Path,dir:&Path,allow:bool)->Result<()>{
         for entry in std::fs::read_dir(dir)?{
             let entry=entry?;let p=entry.path();
             let m=std::fs::symlink_metadata(&p)?;
-            let reparse=m.file_attributes()&0x400!=0;
-            let cloud=reparse&&is_placeholder(&p);
-            if reparse&&!cloud {
+            let special=m.file_attributes()&SPECIAL_ATTRS!=0;
+            let cloud=special&&is_placeholder(&p);
+            if special&&!cloud {
                 anyhow::bail!("unsupported reparse point: {}",p.display());
             }
             if m.is_dir(){
@@ -117,7 +123,7 @@ fn ensure_plain_tree(root:&Path)->Result<()>{
     for entry in std::fs::read_dir(root)?{
         let p=entry?.path();
         let m=std::fs::symlink_metadata(&p)?;
-        ensure!(m.file_attributes()&0x400==0,"unresolved reparse point: {}",p.display());
+        ensure!(m.file_attributes()&SPECIAL_ATTRS==0,"unresolved placeholder or reparse point: {}",p.display());
         if m.is_dir(){ensure_plain_tree(&p)?;}
     }
     Ok(())
@@ -141,8 +147,13 @@ pub fn prepare_uninstall()->Result<()>{
     Ok(())
 }
 pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<()>{
+    expose_placeholders()?;
     let root=root.canonicalize()?;
-    if !owned_root(&root)?{return ensure_plain_tree(&root);}
+    if !owned_root(&root)?{
+        use std::os::windows::fs::MetadataExt;
+        ensure!(std::fs::symlink_metadata(&root)?.file_attributes()&SPECIAL_ATTRS==0,"unresolved sync root");
+        return ensure_plain_tree(&root);
+    }
     let provider=if let Some(endpoint)=endpoint{
         let token=token.ok_or_else(||anyhow::anyhow!("access token required to download online-only files"))?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");

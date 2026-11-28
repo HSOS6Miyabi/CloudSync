@@ -32,3 +32,6 @@ pub fn detach(_: &Path,_:Option<String>,_:Option<String>)->Result<()>{anyhow::ba
 pub fn check_agent_idle()->Result<()>{anyhow::bail!("Windows installer maintenance requires Windows")}
 #[cfg(not(windows))]
 pub fn prepare_uninstall()->Result<()>{anyhow::bail!("Windows installer maintenance requires Windows")}
+
+#[cfg(not(windows))]
+pub fn expose_placeholders()->Result<()>{Ok(())}

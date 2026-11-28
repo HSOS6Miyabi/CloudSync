@@ -23,6 +23,7 @@ enum Command{
 }
 fn main()->Result<()>{
     let a=Args::parse();
+    cloudsync::cloud::expose_placeholders()?;
     match a.command{
         Command::CheckAgentIdle=>cloudsync::cloud::check_agent_idle(),
         Command::PrepareUninstall=>cloudsync::cloud::prepare_uninstall(),

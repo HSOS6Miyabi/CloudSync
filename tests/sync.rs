@@ -113,9 +113,15 @@ fn cloud_filter_detach_preserves_files(){
     assert_eq!(get(&root,"local.txt"),b"will be edited");
     put(&root,"local.txt",b"unsynchronized local edit");
     drop(c);
-    assert!(cloudsync::cloud::detach(&root,None,None).is_err());
-    assert!(root.join("online.txt").exists());
-    cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
+    let offline=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .arg("detach").arg("--root").arg(&root).env_remove("CLOUDSYNC_TOKEN").output().unwrap();
+    assert!(!offline.status.success(),"a fresh process must refuse an offline placeholder");
+    assert!(cloudsync::cloud::owned_root(&root).unwrap());
+    assert!(cloudsync::cloud::is_placeholder(&root.join("online.txt")));
+    let online=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .arg("detach").arg("--root").arg(&root).arg("--server").arg(url)
+        .env("CLOUDSYNC_TOKEN",TOKEN).output().unwrap();
+    assert!(online.status.success(),"{}",String::from_utf8_lossy(&online.stderr));
     assert!(!cloudsync::cloud::owned_root(&root).unwrap());
     assert!(!cloudsync::cloud::is_placeholder(&root.join("online.txt")));
     assert_eq!(get(&root,"online.txt"),b"online only");

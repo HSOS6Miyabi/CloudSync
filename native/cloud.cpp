@@ -78,6 +78,16 @@ CF_FS_METADATA metadata(int64_t size){
 }
 }
 extern "C" {
+int32_t cs_expose_placeholders(){
+    using SetMode=CHAR(NTAPI*)(CHAR);
+    auto ntdll=GetModuleHandleW(L"ntdll.dll");
+    if(!ntdll)return HRESULT_FROM_WIN32(GetLastError());
+    auto set=reinterpret_cast<SetMode>(GetProcAddress(ntdll,"RtlSetProcessPlaceholderCompatibilityMode"));
+    if(!set)return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    constexpr CHAR expose=2;
+    if(set(expose)<0)return E_FAIL;
+    return S_OK;
+}
 // Read the desktop configuration in the native Windows registry view.
 int32_t cs_desktop_root(wchar_t* out,uint32_t cap){
     if(!out||cap<2||cap>32768)return E_INVALIDARG;
