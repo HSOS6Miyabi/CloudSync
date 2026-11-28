@@ -66,7 +66,7 @@ impl Server{
         .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
         .route("/v1/commit",post(commit))
         .route("/v1/events",get(events)).route("/v1/ws",get(ws))
-        .route("/dav",any(dav)).route("/dav/{*path}",any(dav))
+        .route("/dav",any(dav)).route("/dav/",any(dav)).route("/dav/{*path}",any(dav))
         .layer(DefaultBodyLimit::max(64*1024*1024))
         .layer(middleware::from_fn_with_state(self.clone(),authorize))
         .with_state(self.clone())

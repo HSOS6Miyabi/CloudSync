@@ -68,33 +68,20 @@ fn flush_groups(t:&Transaction)->Result<()>{
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
         let db=Connection::open(path)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;")?;
         let name=root.to_string_lossy();
         if let Some(old)=meta(&db,"root")?{ensure!(old==name,"state belongs to another root");}
         else{set(&db,"root",&name)?;}
         if meta(&db,"epoch")?.is_none(){set(&db,"epoch",&new_id())?;}
-        Ok(Self{db})
+        let mut result=Self{db};
+        if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
+        Ok(result)
     }
     pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
     pub fn seq(&self)->Result<u64>{number(&self.db,"seq")}
     pub fn entry(&self,p:&str)->Result<Entry>{get_entry(&self.db,p)}
     pub fn local_entries(&self)->Result<Entries>{entries(&self.db)}
     pub fn snapshot(&self)->Result<Snapshot>{Ok(Snapshot{epoch:self.epoch()?,seq:self.seq()?,entries:entries(&self.db)?.into_iter().map(|(p,e)|(p,e.wire())).collect()})}
-    pub fn observe(&mut self,now:Entries)->Result<bool>{
-        let old=entries(&self.db)?;let before=self.seq()?;
-        let mut ids=std::collections::HashMap::new();
-        for (p,e) in &old{if !e.file_key.is_empty()&&!now.contains_key(p){let v=ids.entry(e.file_key.clone()).or_insert(Some(e.object_id.clone()));if v.as_ref()!=Some(&e.object_id){*v=None;}}}
-        let t=self.db.transaction()?;
-        for (p,mut e) in now{
-            if let Some(Some(id))=ids.get(&e.file_key){if !old.contains_key(&p){e.object_id=id.clone();}}
-            update(&t,&p,e)?;
-        }
-        let current=entries(&t)?;
-        // Compare against the observed names, including deletions. The caller supplies them separately through scan.
-        drop(current);
-        // Existing paths absent in a scan are removed by observe_scan.
-        flush_groups(&t)?;t.commit()?;Ok(self.seq()?>before)
-    }
     pub fn observe_scan(&mut self,mut now:Entries)->Result<bool>{
         let old=entries(&self.db)?;let before=self.seq()?;
         let mut src:std::collections::HashMap<String,Vec<&Entry>>=std::collections::HashMap::new();
@@ -104,7 +91,7 @@ impl Index{
         for (p,e) in &mut now{if !old.contains_key(p)&&counts.get(&e.file_key)==Some(&1){if let Some(v)=src.get(&e.file_key){if v.len()==1{e.object_id=v[0].object_id.clone();}}}}
         let t=self.db.transaction()?;
         for p in old.keys(){if !now.contains_key(p){update(&t,p,Entry::default())?;}}
-        for (p,e) in now{update(&t,&p,e)?;}
+        for (p,e) in now{if old.get(&p)!=Some(&e){update(&t,&p,e)?;}}
         flush_groups(&t)?;t.commit()?;Ok(self.seq()?>before)
     }
     pub fn page(&self,epoch:&str,after:u64)->Result<Page>{
@@ -138,8 +125,50 @@ impl Index{
         t.execute("DELETE FROM meta WHERE key='pending'",[])?;t.commit()?;Ok(e)
     }
     pub fn recover(&mut self,w:&Workspace)->Result<()>{
-        if let Some(p)=self.pending()?{w.apply(&p.apply)?;self.finish(&p,p.apply.new.clone())?;if !p.apply.stage.is_empty(){let _=std::fs::remove_file(w.work.join(&p.apply.stage));}}Ok(())
+        if let Some(p)=self.pending()?{
+            if let Err(err)=w.apply(&p.apply){
+                let path=w.path(&p.apply.path)?;
+                let backup=w.work.join(&p.apply.backup);
+                let mut current=w.inspect(&p.apply.path,None,true)?;
+                if !current.exists()&&backup.is_file(){
+                    std::fs::hard_link(&backup,&path)?;
+                    sync_dir(path.parent().unwrap())?;
+                    current=w.inspect(&p.apply.path,None,true)?;
+                }
+                if current.same(&p.apply.new){return Err(err);}
+                if !current.exists()&&p.apply.old.exists(){return Err(err);}
+                // A competing writer owns the current path. Retain the stage and
+                // retired version, and index the observed state without a receipt.
+                let t=self.db.transaction()?;
+                if p.mutation.is_some(){update(&t,&p.apply.path,current)?;flush_groups(&t)?;}
+                t.execute("DELETE FROM meta WHERE key='pending'",[])?;t.commit()?;
+                return Ok(());
+            }
+            self.finish(&p,w.inspect(&p.apply.path,None,true)?)?;
+            if !p.apply.stage.is_empty(){let _=std::fs::remove_file(w.work.join(&p.apply.stage));}
+        }Ok(())
     }
-    pub fn client_state(&self)->Result<ClientState>{Ok(meta(&self.db,"client")?.map(|v|serde_json::from_str(&v)).transpose()?.unwrap_or_default())}
-    pub fn save_client(&self,s:&ClientState)->Result<()>{set(&self.db,"client",&json(s)?)}
+    fn client_map(&self,scope:i64)->Result<Entries>{
+        let mut q=self.db.prepare("SELECT path,entry FROM client_entries WHERE scope=?1 ORDER BY path")?;
+        let mut rows=q.query([scope])?;let mut result=Entries::new();
+        while let Some(r)=rows.next()?{let p:String=r.get(0)?;let v:String=r.get(1)?;result.insert(p,serde_json::from_str(&v)?);}Ok(result)
+    }
+    fn map_update(t:&Transaction,scope:i64,old:&Entries,next:&Entries)->Result<()>{
+        let mut del=t.prepare_cached("DELETE FROM client_entries WHERE scope=?1 AND path=?2")?;
+        let mut put=t.prepare_cached("INSERT INTO client_entries VALUES (?1,?2,?3) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry")?;
+        for p in old.keys(){if !next.contains_key(p){del.execute(params![scope,p])?;}}
+        for (p,e) in next{if old.get(p)!=Some(e){put.execute(params![scope,p,json(e)?])?;}}Ok(())
+    }
+    pub fn client_state(&self)->Result<ClientState>{Ok(ClientState{epoch:meta(&self.db,"remote_epoch")?.unwrap_or_default(),seq:number(&self.db,"remote_seq")?,base:self.client_map(0)?,remote:self.client_map(1)?,observed:self.client_map(2)?})}
+    pub fn save_remote(&self,old:&Entries,next:&Entries,epoch:&str,seq:u64)->Result<()>{
+        if old==next&&meta(&self.db,"remote_epoch")?.as_deref()==Some(epoch)&&number(&self.db,"remote_seq")?==seq{return Ok(());}
+        let t=self.db.unchecked_transaction()?;Self::map_update(&t,1,old,next)?;set(&t,"remote_epoch",epoch)?;set(&t,"remote_seq",&seq.to_string())?;t.commit()?;Ok(())
+    }
+    pub fn save_observed(&self,old:&Entries,next:&Entries)->Result<()>{
+        if old==next{return Ok(());}let t=self.db.unchecked_transaction()?;Self::map_update(&t,2,old,next)?;t.commit()?;Ok(())
+    }
+    pub fn save_base(&self,p:&str,e:&Entry)->Result<()>{
+        if e.exists(){self.db.execute("INSERT INTO client_entries VALUES (0,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(e)?])?;}
+        else{self.db.execute("DELETE FROM client_entries WHERE scope=0 AND path=?1",[p])?;}Ok(())
+    }
 }

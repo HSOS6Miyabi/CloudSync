@@ -54,3 +54,32 @@ fn dav_http(){
 }
 #[test]
 fn invalid_names(){for p in ["../x","/x","a/../b","a\\b","CON.txt",".cloudsync-work/a"]{assert!(!valid_path(p));}}
+
+#[test]
+fn expired_journal_reconciliation(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"expired",&url);
+    put(&s.w.root,"old",b"old");put(&s.w.root,"removed",b"gone");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    put(&s.w.root,"old",b"new");fs::remove_file(s.w.root.join("removed")).unwrap();put(&s.w.root,"added",b"added");s.refresh(true).unwrap();
+    {let db=s.db.lock().unwrap();let seq=db.seq().unwrap();db.db.execute("INSERT INTO meta VALUES ('floor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[seq.to_string()]).unwrap();}
+    c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"old"),b"new");assert_eq!(get(&c.w.root,"added"),b"added");assert!(!c.w.root.join("removed").exists());
+    let _=stop.send(());
+}
+#[cfg(windows)]
+#[test]
+fn cloud_filter_hydration(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
+    let mut c=Client::open(&path,&t.path().join("cloud-index"),url,TOKEN.into(),true).unwrap();
+    struct Unregister(std::path::PathBuf);
+    impl Drop for Unregister{fn drop(&mut self){let _=cloudsync::cloud::unregister(&self.0);}}
+    let cleanup=Unregister(path.clone());
+    put(&s.w.root,"remote.txt",b"cloud filter test");s.refresh(true).unwrap();
+    c.sync_once(true).unwrap();
+    assert!(cloudsync::cloud::is_placeholder(&path.join("remote.txt")));
+    assert_eq!(get(&path,"remote.txt"),b"cloud filter test");
+    put(&s.w.root,"remote.txt",b"new remote content");s.refresh(true).unwrap();
+    c.sync_once(true).unwrap();assert_eq!(get(&path,"remote.txt"),b"new remote content");
+    put(&path,"remote.txt",b"local content");c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"remote.txt"),b"local content");
+    fs::remove_file(s.w.root.join("remote.txt")).unwrap();s.refresh(true).unwrap();c.sync_once(true).unwrap();assert!(!path.join("remote.txt").exists());
+    drop(c);drop(cleanup);let _=stop.send(());
+}

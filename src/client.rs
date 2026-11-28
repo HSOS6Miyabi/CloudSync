@@ -52,7 +52,7 @@ impl Client{
             if seq==p.seq{break;}
         }
         ensure!(remote.iter().all(|(p,e)|valid_path(p)&&e.valid()&&e.exists()),"invalid remote index");
-        s.epoch=epoch;s.seq=seq;s.remote=remote;self.db.save_client(s)?;Ok(())
+        self.db.save_remote(&s.remote,&remote,&epoch,seq)?;s.epoch=epoch;s.seq=seq;s.remote=remote;Ok(())
     }
     pub fn manifest(&self,p:&str,e:&Entry)->Result<Manifest>{
         let m:Manifest=self.get("/v1/manifest",&[("path",p.into()),("hash",e.hash.clone())])?;
@@ -131,13 +131,12 @@ impl Client{
             }
             self.pull(p,&r,&l)?;r
         };
-        if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}
-        self.db.save_client(s)?;Ok(())
+        self.db.save_base(p,&result)?;if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{
         self.db.recover(&self.w)?;
         let mut s=self.db.client_state()?;
-        let local=self.w.scan(&s.observed,force)?;s.observed=local.clone();self.db.save_client(&s)?;
+        let local=self.w.scan(&s.observed,force)?;self.db.save_observed(&s.observed,&local)?;s.observed=local.clone();
         self.fetch(&mut s)?;
         let keys:BTreeSet<String>=s.base.keys().chain(s.remote.keys()).chain(local.keys()).cloned().collect();
         let mut paths:Vec<_>=keys.into_iter().collect();

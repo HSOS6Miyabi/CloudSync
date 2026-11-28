@@ -143,7 +143,8 @@ impl Manifest {
     }
     pub fn entry(&self)->Entry{Entry{kind:"file".into(),size:self.size,hash:self.hash.clone(),..Entry::default()}}
 }
-fn gear(b:u8)->u64{let mut x=(b as u64).wrapping_add(0x9e3779b97f4a7c15);x=(x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9);x=(x^(x>>27)).wrapping_mul(0x94d049bb133111eb);x^(x>>31)}
+const fn gear(b:u8)->u64{let mut x=(b as u64).wrapping_add(0x9e3779b97f4a7c15);x=(x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9);x=(x^(x>>27)).wrapping_mul(0x94d049bb133111eb);x^(x>>31)}
+const GEAR:[u64;256]={let mut t=[0;256];let mut i=0;while i<256{t[i]=gear(i as u8);i+=1;}t};
 pub fn manifest(mut r:impl Read)->Result<Manifest>{
     use std::io::BufRead;
     let mut reader=std::io::BufReader::with_capacity(MAX_CHUNK,&mut r);
@@ -156,7 +157,7 @@ pub fn manifest(mut r:impl Read)->Result<Manifest>{
         if buf.is_empty(){break;}
         let mut used=0;
         for &v in buf{
-            used+=1;b.push(v);roll=roll.wrapping_shl(1).wrapping_add(gear(v));
+            used+=1;b.push(v);roll=roll.wrapping_shl(1).wrapping_add(GEAR[v as usize]);
             let n=b.len();
             if n==MAX_CHUNK||(n>=65536 && roll & if n<262144{(1<<19)-1}else{(1<<17)-1} ==0){
                 h.update(&b);out.chunks.push(Chunk{offset:out.size,len:n as u32,hash:digest(&b)});out.size+=n as u64;b.clear();roll=0;break;
@@ -200,6 +201,7 @@ impl Workspace {
             fs::rename(&p,&backup)?;sync_dir(&self.work)?;
             if let Err(e)=verify_file(&backup,&a.old){let _=fs::hard_link(&backup,&p);return Err(e);}
         }
+        if !before.exists()&&backup.exists()&&a.old.kind=="file"{verify_file(&backup,&a.old)?;}
         if a.new.kind=="dir"{fs::create_dir(&p)?;}
         else if a.new.kind=="file"{verify_file(&stage,&a.new)?;fs::hard_link(&stage,&p)?;}
         else if a.new.exists(){bail!("unsupported entry");}

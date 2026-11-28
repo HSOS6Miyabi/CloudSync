@@ -133,11 +133,16 @@ int32_t cs_replace(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const 
     if(i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC)return S_FALSE;
     if(i->FileIdentityLength!=oldlen||memcmp(i->FileIdentity,old,oldlen)!=0)return HRESULT_FROM_WIN32(ERROR_RETRY);
     if(remove){FILE_DISPOSITION_INFO d{TRUE};return SetFileInformationByHandle(h,FileDispositionInfo,&d,sizeof d)?S_OK:HRESULT_FROM_WIN32(GetLastError());}
-    // Pinned files must stay resident. A regular staged replacement can be
-    // used only after an exclusive hydration/verification path is available.
-    if(i->PinState==CF_PIN_STATE_PINNED)return HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_PINNED);
+    const bool pinned=i->PinState==CF_PIN_STATE_PINNED;
+    if(pinned){hr=CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);if(FAILED(hr))return hr;}
     auto m=metadata(size);
-    return CfUpdatePlaceholder(h,&m,id,len,nullptr,0,static_cast<CF_UPDATE_FLAGS>(CF_UPDATE_FLAG_VERIFY_IN_SYNC|CF_UPDATE_FLAG_MARK_IN_SYNC|CF_UPDATE_FLAG_DEHYDRATE),nullptr,nullptr);
+    hr=CfUpdatePlaceholder(h,&m,id,len,nullptr,0,static_cast<CF_UPDATE_FLAGS>(CF_UPDATE_FLAG_VERIFY_IN_SYNC|CF_UPDATE_FLAG_MARK_IN_SYNC|CF_UPDATE_FLAG_DEHYDRATE),nullptr,nullptr);
+    if(pinned){
+        auto pin=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
+        if(SUCCEEDED(hr)&&FAILED(pin))hr=pin;
+        if(SUCCEEDED(hr)){LARGE_INTEGER off{},len{};len.QuadPart=-1;hr=CfHydratePlaceholder(h,off,len,CF_HYDRATE_FLAG_NONE,nullptr);}
+    }
+    return hr;
 }
 int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size,uint64_t modified){
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
