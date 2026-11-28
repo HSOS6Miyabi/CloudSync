@@ -103,7 +103,10 @@ pub fn recover(w:&Workspace,db:&mut Index)->Result<()>{
     }
     if !to.exists()&&from.file_key==p.file_key{
         if let Err(e)=verify_source(w,db,m){db.clear_move()?;return Err(e);}
-        rename_no_replace(&w.path(&m.source)?,&w.path(&m.destination)?)?;
+        if let Err(e)=rename_no_replace(&w.path(&m.source)?,&w.path(&m.destination)?){
+            if w.inspect(&m.source,None,true)?.file_key==p.file_key{db.clear_move()?;}
+            return Err(e);
+        }
         let old=db.subtree_entries(&m.source)?;
         let dest=scan(w,&m.destination)?;let source=scan(w,&m.source)?;
         ensure!(dest.get(&m.destination).is_some_and(|e|e.file_key==p.file_key),"renamed object changed");

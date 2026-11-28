@@ -87,6 +87,7 @@ impl Index{
         if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
         crate::catalog::init(&result.db)?;
         crate::sketch::init(&result.db)?;
+        crate::storage::init(&result.db)?;
         Ok(result)
     }
     pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
@@ -147,8 +148,9 @@ impl Index{
     }
     pub fn prepare(&self,p:&Pending)->Result<()>{ensure!(meta(&self.db,"pending")?.is_none(),"pending operation");set(&self.db,"pending",&json(p)?)}
     pub fn pending(&self)->Result<Option<Pending>>{Ok(meta(&self.db,"pending")?.map(|v|serde_json::from_str(&v)).transpose()?)}
-    pub fn finish(&mut self,p:&Pending,e:Entry)->Result<Entry>{
+    pub fn finish(&mut self,p:&Pending,e:Entry,w:&Workspace)->Result<Entry>{
         let t=self.db.transaction()?;
+        crate::storage::record(&t,p,w)?;
         let e=if p.mutation.is_some(){update(&t,&p.apply.path,e)?}else{e};
         if let Some(m)=&p.mutation{t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&e.wire())?])?;}
         t.execute("DELETE FROM meta WHERE key='pending'",[])?;t.commit()?;Ok(e)
@@ -208,7 +210,7 @@ impl Index{
                 t.execute("DELETE FROM meta WHERE key='pending'",[])?;t.commit()?;
                 return Ok(());
             }
-            self.finish(&p,w.inspect(&p.apply.path,None,true)?)?;
+            self.finish(&p,w.inspect(&p.apply.path,None,true)?,w)?;
             if !p.apply.stage.is_empty(){let _=std::fs::remove_file(w.work.join(&p.apply.stage));}
         }Ok(())
     }

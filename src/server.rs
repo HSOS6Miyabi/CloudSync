@@ -1,5 +1,5 @@
 use crate::{index::*,model::*};
-use anyhow::{ensure,Result};
+use anyhow::{ensure,Context,Result};
 use axum::{body::{Body,Bytes},extract::{DefaultBodyLimit,Query,State,WebSocketUpgrade},extract::ws::Message,http::{HeaderMap,StatusCode,Request},middleware::{self,Next},response::{IntoResponse,Response,sse::{Sse,Event,KeepAlive}},routing::{get,post,put,any},Json,Router};
 use base64::Engine;
 use serde::{Serialize,Deserialize};
@@ -22,6 +22,8 @@ pub struct Server{
     manifests:Arc<Mutex<HashMap<String,Manifest>>>,
     upload_manifests:Arc<Mutex<HashMap<String,Arc<Upload>>>>,
     sketch:Arc<Mutex<Option<crate::sketch::SketchCache>>>,
+    storage:Arc<crate::storage::Policy>,
+    staging_gate:Arc<Mutex<()>>,
 }
 type Api<T>=std::result::Result<T,ApiError>;
 pub struct ApiError(StatusCode,String);
@@ -48,7 +50,9 @@ pub struct Missing{pub missing:Vec<usize>,pub committed:Option<Entry>}
 #[derive(Deserialize)]
 struct PutChunk{id:String,index:usize}
 impl Server{
-    pub fn open(root:&Path,state:&Path,token:String)->Result<Self>{
+    pub fn open(root:&Path,state:&Path,token:String)->Result<Self>{Self::open_with_policy(root,state,token,crate::storage::Policy::default())}
+    pub fn open_with_policy(root:&Path,state:&Path,token:String,storage:crate::storage::Policy)->Result<Self>{
+        storage.validate()?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let w=Workspace::open(root,state)?;
         let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
@@ -60,7 +64,7 @@ impl Server{
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default()})
+        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(()))})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     fn refresh_scan(&self,mode:crate::observer::Scan,resume:bool)->Result<()>{
@@ -77,7 +81,9 @@ impl Server{
         let mut db=self.db.lock().unwrap();
         if db.observe_scan(now)?{self.notice.send_replace(db.seq()?);}
         crate::journal::save(&db,cursor.as_ref())?;
-        if scrub{crate::catalog::prune(&db.db)?;}
+        if scrub{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
+        drop(db);
+        if scrub{self.cleanup_uploads()?;}
         Ok(())
     }
     pub fn router(&self)->Router{
@@ -88,6 +94,8 @@ impl Server{
         .route("/v1/manifest",get(file_manifest)).route("/v1/chunk",get(chunk))
         .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
         .route("/v1/commit",post(commit)).route("/v1/move",post(move_entry))
+        .route("/v1/history",get(history_list)).route("/v1/history/file",get(history_file))
+        .route("/v1/history/restore",post(history_restore)).route("/v1/usage",get(storage_usage))
         .route("/v1/events",get(events)).route("/v1/ws",get(ws))
         .route("/dav",any(dav)).route("/dav/",any(dav)).route("/dav/{*path}",any(dav))
         .layer(DefaultBodyLimit::max(64*1024*1024))
@@ -184,13 +192,35 @@ impl Server{
         ensure!(u.mutation.id==id&&u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid stored upload");
         self.remember_upload(u.clone());Ok(u)
     }
+    fn cleanup_uploads(&self)->Result<()>{
+        let pending=self.db.lock().unwrap().pending()?;
+        let seconds=self.storage.staging_days*86400;
+        for e in fs::read_dir(&self.w.work)?{
+            let e=e?;let name=e.file_name();let Some(name)=name.to_str()else{continue;};
+            let Some(id)=name.strip_prefix("upload-").and_then(|v|v.strip_suffix(".json"))else{continue;};
+            if !valid_hash(id){continue;}
+            if pending.as_ref().is_some_and(|p|p.mutation.as_ref().is_some_and(|m|m.id==id)){continue;}
+            let _upload=self.upload_lock(id)?.write().unwrap();
+            let info=self.upload_info(id)?;let data=self.upload_path(id)?;
+            if crate::storage::old_enough(&info,seconds)&&(!data.exists()||crate::storage::old_enough(&data,seconds)){
+                let _=fs::remove_file(data);let _=fs::remove_file(info);
+                self.upload_manifests.lock().unwrap().remove(id);
+            }
+        }
+        Ok(())
+    }
     fn prepare_upload(&self,u:Upload)->Result<Missing>{
         let _upload=self.upload_lock(&u.mutation.id)?.write().unwrap();
         ensure!(u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid manifest");
         let db=self.db.lock().unwrap();
         if let Some(e)=db.receipt(&u.mutation)?{return Ok(Missing{missing:vec![],committed:Some(e)});}
         ensure!(!db.pending()?.is_some_and(|p|p.mutation.is_some_and(|m|m.id==u.mutation.id)),"upload is being committed");
-        let old=self.validate_mutation(&u.mutation,&db)?;drop(db);
+        let old=self.validate_mutation(&u.mutation,&db)?;
+        crate::storage::check_live(&db,&self.storage,old.size,u.manifest.size)?;drop(db);
+        let reservation=self.staging_gate.lock().unwrap();
+        let stage=self.upload_path(&u.mutation.id)?;
+        let previous=fs::metadata(&stage).map_or(0,|m|m.len());
+        crate::storage::check_stage(&self.w,&self.storage,previous,u.manifest.size)?;
         let info=self.upload_info(&u.mutation.id)?;
         if info.exists(){let prior:Upload=serde_json::from_reader(File::open(&info)?)?;ensure!(serde_json::to_vec(&prior)?==serde_json::to_vec(&u)?,"upload identity reused");}
         else{
@@ -199,6 +229,7 @@ impl Server{
         }
         let p=self.upload_path(&u.mutation.id)?;
         let mut f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p)?;
+        f.set_len(u.manifest.size)?;drop(reservation);
         let mut reused=HashMap::new();
         let mut basis=if old.kind=="file"{let file=self.w.path(&u.mutation.path)?;let m=self.manifest(&u.mutation.path,&old.hash)?;if m.hash==old.hash{for c in m.chunks{reused.insert(c.hash.clone(),c);}Some(File::open(file)?)}else{None}}else{None};
         let mut missing=vec![];
@@ -224,11 +255,34 @@ impl Server{
         let mut f=OpenOptions::new().write(true).open(self.upload_path(id)?)?;
         write_chunk(&mut f,c,&data)?;Ok(())
     }
+    fn restore_version(&self,q:RestoreQuery)->Result<Entry>{
+        let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+        ensure!(q.epoch==db.epoch()?&&valid_hash(&q.operation),"invalid restore request");
+        let version=crate::storage::version(&db,&q.id)?;
+        let name=q.path.unwrap_or(version.path.clone());
+        let m=Mutation{id:q.operation,path:name.clone(),epoch:q.epoch,basis:q.basis,entry:version.entry.clone()};
+        if let Some(e)=db.receipt(&m)?{return Ok(e);}
+        let old=self.validate_mutation(&m,&db)?;
+        ensure!(old.kind!="dir","restore target is a directory");
+        crate::storage::check_live(&db,&self.storage,old.size,version.entry.size)?;
+        let reservation=self.staging_gate.lock().unwrap();
+        crate::storage::check_stage(&self.w,&self.storage,0,version.entry.size)?;
+        let stage=format!("restore-{}",new_id());let target=self.w.work.join(&stage);
+        let mut source=crate::storage::file(&self.w,&version)?;
+        let mut f=OpenOptions::new().create_new(true).write(true).open(&target)?;
+        std::io::copy(&mut source,&mut f)?;f.sync_all()?;drop(f);drop(reservation);
+        verify_file(&target,&version.entry)?;sync_dir(&self.w.work)?;
+        let p=Pending{apply:Apply{path:name.clone(),old,new:version.entry,stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m)};
+        db.prepare(&p)?;self.w.apply(&p.apply)?;
+        let e=db.finish(&p,self.w.inspect(&name,None,true)?,&self.w)?;
+        let _=fs::remove_file(target);self.notice.send_replace(db.seq()?);Ok(e.wire())
+    }
     fn commit_mutation(&self,m:Mutation)->Result<Entry>{
         let _upload=self.upload_lock(&m.id)?.write().unwrap();
         let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
         if let Some(e)=db.receipt(&m)?{return Ok(e);}
         let old=self.validate_mutation(&m,&db)?;
+        crate::storage::check_live(&db,&self.storage,old.size,m.entry.size)?;
         let stage=if m.entry.kind=="file"{
             let u=self.load_upload(&m.id)?;
             ensure!(serde_json::to_vec(&m)?==serde_json::to_vec(&u.mutation)?,"upload differs from mutation");
@@ -240,7 +294,7 @@ impl Server{
         }else{String::new()};
         let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
         db.prepare(&p)?;self.w.apply(&p.apply)?;
-        let e=db.finish(&p,self.w.inspect(&m.path,None,true)?)?;
+        let e=db.finish(&p,self.w.inspect(&m.path,None,true)?,&self.w)?;
         if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));let _=fs::remove_file(self.upload_info(&m.id)?);self.upload_manifests.lock().unwrap().remove(&m.id);}
         self.notice.send_replace(db.seq()?);Ok(e.wire())
     }
@@ -322,6 +376,38 @@ async fn move_entry(State(s):State<Server>,Json(m):Json<crate::moves::MoveReques
         s.notice.send_replace(db.seq()?);Ok(r)
     }).await.map(Json)
 }
+#[derive(Deserialize)]
+struct HistoryQuery{path:Option<String>,before:Option<String>,#[serde(default="history_limit")]limit:usize}
+fn history_limit()->usize{100}
+#[derive(Deserialize)]
+struct HistoryFileQuery{id:String}
+#[derive(Deserialize)]
+struct RestoreQuery{id:String,operation:String,epoch:String,basis:u64,path:Option<String>}
+async fn history_list(State(s):State<Server>,Query(q):Query<HistoryQuery>)->Api<Json<Vec<crate::storage::Version>>>{
+    blocking(move||crate::storage::list(&s.db.lock().unwrap(),q.path.as_deref(),q.before.as_deref(),q.limit)).await.map(Json)
+}
+async fn storage_usage(State(s):State<Server>)->Api<Json<crate::storage::Usage>>{
+    blocking(move||crate::storage::usage(&s.w,&s.db.lock().unwrap())).await.map(Json)
+}
+async fn history_file(State(s):State<Server>,Query(q):Query<HistoryFileQuery>)->Api<Response>{
+    let (file,size)=blocking(move||{
+        let db=s.db.lock().unwrap();let v=crate::storage::version(&db,&q.id)?;
+        Ok((crate::storage::file(&s.w,&v)?,v.entry.size))
+    }).await?;
+    let stream=tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+    Ok(([("content-type","application/octet-stream".to_string()),("content-length",size.to_string()),("cache-control","no-store".into()),("content-disposition","attachment".into())],Body::from_stream(stream)).into_response())
+}
+async fn history_restore(State(s):State<Server>,Json(mut q):Json<RestoreQuery>)->Api<Json<Entry>>{
+    let guard=s.writes.clone().lock_owned().await;
+    let id=q.id.clone();let v=s.clone();
+    let name=if let Some(p)=q.path.clone(){p}else{blocking(move||Ok(crate::storage::version(&v.db.lock().unwrap(),&id)?.path)).await?};
+    if !valid_path(&name){return Err(bad("invalid restore path"));}
+    let path=format!("/{}",name.split('/').map(url_component).collect::<Vec<_>>().join("/"));
+    let path=DavPath::new(&path).map_err(|_|bad("invalid restore path"))?;
+    if s.dav_locks.check(&path,None,true,false,vec![]).await.is_err(){return Err(ApiError(StatusCode::LOCKED,"resource locked by WebDAV".into()));}
+    q.path=Some(name);
+    blocking(move||{let _guard=guard;s.restore_version(q)}).await.map(Json)
+}
 async fn events(State(s):State<Server>)->impl IntoResponse{
     let stream=WatchStream::new(s.notice.subscribe()).map(|seq|Ok::<_,std::convert::Infallible>(Event::default().event("change").id(seq.to_string()).data(seq.to_string())));
     ([("x-accel-buffering","no"),("cache-control","no-cache")],Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive")))
@@ -360,6 +446,34 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
     // have completed, even when the HTTP caller disconnects.
     let guard=s.writes.clone().lock_owned().await;
     let task=tokio::spawn(async move{
+        if writable&&s.storage.workspace_bytes!=0{
+            let v=s.clone();let method=req.method().as_str().to_string();
+            let dest=req.headers().get("destination").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<axum::http::Uri>().ok()).and_then(|u|dav_path(&s,u.path()).ok());
+            let len=req.headers().get("content-length").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok());
+            let source_name=dav_path(&s,req.uri().path()).ok();
+            let checked=blocking(move||{
+                v.refresh(false)?;
+                let db=v.db.lock().unwrap();
+                match method.as_str(){
+                    "PUT"=>{
+                        let name=source_name.context("invalid PUT path")?;
+                        let n=len.context("Content-Length required when storage quota is enabled")?;
+                        crate::storage::check_live(&db,&v.storage,db.entry(&name)?.size,n)?;
+                    }
+                    "COPY"=>{
+                        let source=source_name.context("invalid COPY source")?;
+                        let dest=dest.context("invalid COPY destination")?;
+                        let added=db.subtree_entries(&source)?.values().map(|e|e.size).sum::<u64>();
+                        let removed=db.subtree_entries(&dest)?.values().map(|e|e.size).sum::<u64>();
+                        crate::storage::check_live(&db,&v.storage,removed,added)?;
+                    }
+                    "DELETE"|"MOVE"|"MKCOL"|"LOCK"|"UNLOCK"|"PROPPATCH"=>{},
+                    _=>anyhow::bail!("method unavailable with workspace storage quota"),
+                }
+                Ok(())
+            }).await;
+            if let Err(e)=checked{return (StatusCode::INSUFFICIENT_STORAGE,e.1).into_response();}
+        }
         let res=s.dav.handle(req).await.map(Body::new);
         if writable{
             let v=s.clone();

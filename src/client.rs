@@ -171,7 +171,7 @@ impl Client{
         }
         let stage=if e.kind=="file"{self.download(p,e,l)?}else{String::new()};
         let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
-        self.db.prepare(&op)?;self.w.apply(&op.apply)?;self.db.finish(&op,e.clone())?;
+        self.db.prepare(&op)?;self.w.apply(&op.apply)?;self.db.finish(&op,e.clone(),&self.w)?;
         if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));}
         if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,e)?;}}
         Ok(())
@@ -320,7 +320,7 @@ impl Client{
         if let Err(e)=self.db.save_observed(&s.observed,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
         crate::journal::save(&self.db,cursor.as_ref())?;
         s.observed=local.clone();
-        if scrub{crate::catalog::prune(&self.db.db)?;}
+        if scrub{crate::catalog::prune(&self.db.db)?;crate::storage::cleanup_client(&self.w,&self.db,&crate::storage::Policy::default())?;}
         self.fetch(&mut s)?;
         if let Err(e)=self.reconcile_moves(&mut s,&previous,&mut local){if let Some(o)=observer{o.invalidate();}return Err(e);}
         let plan=crate::reconcile::plan(&s.base,&local,&s.remote);
@@ -344,7 +344,9 @@ impl Client{
         }
         ensure!(errors.is_empty(),"{}",errors.join("\n"));
         let mut count=0u64;let mut bytes=0u64;for e in s.base.values(){if e.kind=="file"{count+=1;bytes=bytes.saturating_add(e.size);}}
-        self.idle=Some((s.epoch,s.seq,count,bytes));
+        if s.observed.len()==s.base.len()&&s.remote.len()==s.base.len()&&s.base.iter().all(|(p,e)|s.observed.get(p).is_some_and(|v|v.same(e))&&s.remote.get(p).is_some_and(|v|v.same(e)&&v.revision==e.revision)){
+            self.idle=Some((s.epoch,s.seq,count,bytes));
+        }
         println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(())
     }
     pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{
@@ -404,8 +406,8 @@ impl Client{
                 let _=rx.recv_timeout(Duration::from_millis(250));continue;
             }
             if paused{println!("SYNC RESUMED");paused=false;}
-            if sync.exists(){let _=fs::remove_file(&sync);}
-            let force=last.elapsed()>Duration::from_secs(900);
+            let manual=sync.exists();if manual{let _=fs::remove_file(&sync);}
+            let force=manual||last.elapsed()>Duration::from_secs(900);
             let mode=observer.as_ref().map(|o|o.take(force||first)).unwrap_or(Scan::Full(force||first));
             let resume=!force;
             first=false;if force{last=std::time::Instant::now();}
