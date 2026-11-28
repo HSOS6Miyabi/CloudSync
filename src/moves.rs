@@ -119,21 +119,30 @@ pub fn recover(w:&Workspace,db:&mut Index)->Result<()>{
     anyhow::bail!("move namespace changed")
 }
 pub fn pairs(old:&Entries,new:&Entries,identity:impl Fn(&Entry)->&str)->Vec<(String,String)>{
-    let mut previous:HashMap<&str,Vec<&str>>=HashMap::new();
-    let mut current:HashMap<&str,Vec<&str>>=HashMap::new();
-    for(p,e)in old{let k=identity(e);if !k.is_empty(){previous.entry(k).or_default().push(p);}}
-    for(p,e)in new{let k=identity(e);if !k.is_empty(){current.entry(k).or_default().push(p);}}
+    let mut previous:HashMap<&str,(&str,usize)>=HashMap::new();
+    for(p,e)in old{
+        if new.contains_key(p){continue;}
+        let k=identity(e);if !k.is_empty(){previous.entry(k).or_insert((p.as_str(),0));}
+    }
+    if previous.is_empty(){return Vec::new();}
+    for e in old.values(){if let Some(v)=previous.get_mut(identity(e)){v.1+=1;}}
+    let mut current:HashMap<&str,(&str,usize)>=HashMap::new();
+    for(p,e)in new{
+        let k=identity(e);
+        if previous.contains_key(k){let v=current.entry(k).or_insert((p.as_str(),0));v.1+=1;}
+    }
     let mut out:Vec<(String,String)>=Vec::new();
-    for(k,p)in previous{
-        if p.len()!=1||new.contains_key(p[0]){continue;}
-        if let Some(q)=current.get(k){
-            if q.len()==1&&!old.contains_key(q[0])&&validate_paths(p[0],q[0]).is_ok(){out.push((p[0].into(),q[0].into()));}
+    for(k,(p,n))in previous{
+        if n!=1{continue;}
+        if let Some(&(q,1))=current.get(k){
+            if !old.contains_key(q)&&validate_paths(p,q).is_ok(){out.push((p.into(),q.into()));}
         }
     }
-    out.sort_by_key(|(p,q)|(p.matches('/').count(),p.clone(),q.clone()));
-    let mut top:Vec<(String,String)>=Vec::new();
+    out.sort_by(|a,b|a.0.matches('/').count().cmp(&b.0.matches('/').count()).then_with(||a.cmp(b)));
+    let mut top:Vec<(String,String)>=Vec::new();let mut sources=std::collections::BTreeSet::new();let mut targets=std::collections::BTreeSet::new();
     for(p,q)in out{
-        if !top.iter().any(|(a,b)|under(&p,a)||under(&q,b)){top.push((p,q));}
+        let covered=|name:&str,set:&std::collections::BTreeSet<String>|set.contains(name)||name.match_indices('/').any(|(i,_)|set.contains(&name[..i]));
+        if !covered(&p,&sources)&&!covered(&q,&targets){sources.insert(p.clone());targets.insert(q.clone());top.push((p,q));}
     }
     top
 }

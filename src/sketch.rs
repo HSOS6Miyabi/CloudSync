@@ -98,8 +98,8 @@ pub fn init(db:&Connection)->Result<()>{
     Ok(())
 }
 pub fn set(db:&Connection,p:&str,e:&Entry)->Result<()>{
-    if e.exists(){db.execute("INSERT INTO snapshot_symbols VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET token=excluded.token",params![p,token(p,e).0.as_slice()])?;}
-    else{db.execute("DELETE FROM snapshot_symbols WHERE path=?1",[p])?;}
+    if e.exists(){db.prepare_cached("INSERT INTO snapshot_symbols VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET token=excluded.token")?.execute(params![p,token(p,e).0.as_slice()])?;}
+    else{db.prepare_cached("DELETE FROM snapshot_symbols WHERE path=?1")?.execute([p])?;}
     Ok(())
 }
 fn read_tokens(db:&Connection)->Result<Vec<Token>>{

@@ -25,11 +25,11 @@ pub struct ClientState{pub epoch:String,pub seq:u64,pub base:Entries,pub remote:
 pub struct Activity{pub path:String,pub action:String,pub size:u64,pub time:u64}
 pub struct Index{pub db:Connection}
 fn json<T:Serialize>(x:&T)->Result<String>{Ok(serde_json::to_string(x)?)}
-fn meta(c:&Connection,k:&str)->Result<Option<String>>{Ok(c.query_row("SELECT value FROM meta WHERE key=?1",[k],|r|r.get(0)).optional()?)}
-fn set(c:&Connection,k:&str,v:&str)->Result<()>{c.execute("INSERT INTO meta VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![k,v])?;Ok(())}
+fn meta(c:&Connection,k:&str)->Result<Option<String>>{Ok(c.prepare_cached("SELECT value FROM meta WHERE key=?1")?.query_row([k],|r|r.get(0)).optional()?)}
+fn set(c:&Connection,k:&str,v:&str)->Result<()>{c.prepare_cached("INSERT INTO meta VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")?.execute(params![k,v])?;Ok(())}
 fn number(c:&Connection,k:&str)->Result<u64>{Ok(meta(c,k)?.unwrap_or_default().parse().unwrap_or_default())}
 fn get_entry(c:&Connection,p:&str)->Result<Entry>{
-    let v:Option<String>=c.query_row("SELECT entry FROM entries WHERE path=?1",[p],|r|r.get(0)).optional()?;
+    let v:Option<String>=c.prepare_cached("SELECT entry FROM entries WHERE path=?1")?.query_row([p],|r|r.get(0)).optional()?;
     Ok(v.map(|x|serde_json::from_str(&x)).transpose()?.unwrap_or_default())
 }
 fn entries(c:&Connection)->Result<Entries>{
@@ -46,18 +46,18 @@ fn update(t:&Transaction,p:&str,mut e:Entry)->Result<Entry>{
     }
     if old.same(&e)&&old.object_id==e.object_id{
         e.revision=old.revision;
-        if e.exists()&&e!=old{t.execute("UPDATE entries SET entry=?1 WHERE path=?2",params![json(&e)?,p])?;}
+        if e.exists()&&e!=old{t.prepare_cached("UPDATE entries SET entry=?1 WHERE path=?2")?.execute(params![json(&e)?,p])?;}
         return Ok(e);
     }
     let n=number(t,"seq")?+1;e.revision=n;
-    if e.exists(){t.execute("INSERT INTO entries(path, entry, bucket) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry",params![p,json(&e)?,prefix(p) as i64])?;}
-    else{t.execute("DELETE FROM entries WHERE path=?1",[p])?;}
+    if e.exists(){t.prepare_cached("INSERT INTO entries(path, entry, bucket) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry")?.execute(params![p,json(&e)?,prefix(p) as i64])?;}
+    else{t.prepare_cached("DELETE FROM entries WHERE path=?1")?.execute([p])?;}
     crate::catalog::set_path(t,p,&e)?;
     crate::sketch::set(t,p,&e)?;
-    t.execute("INSERT INTO changes VALUES (?1,?2,?3)",params![n as i64,p,json(&e.wire())?])?;
+    t.prepare_cached("INSERT INTO changes VALUES (?1,?2,?3)")?.execute(params![n as i64,p,json(&e.wire())?])?;
     set(t,"seq",&n.to_string())?;
 
-    t.execute("INSERT OR IGNORE INTO dirty_groups VALUES (?1)",[prefix(p) as i64])?;
+    t.prepare_cached("INSERT OR IGNORE INTO dirty_groups VALUES (?1)")?.execute([prefix(p) as i64])?;
     Ok(e)
 }
 fn prune_changes(t:&Transaction)->Result<()>{
@@ -83,7 +83,7 @@ fn flush_groups(t:&Transaction)->Result<()>{
 }
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
-        let db=Connection::open(path)?;
+        let db=Connection::open(path)?;db.set_prepared_statement_cache_capacity(96);
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-32768; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
         if let Some(old)=meta(&db,"root")?{ensure!(old==name,"state belongs to another root");}
@@ -157,6 +157,7 @@ impl Index{
             if removed.is_empty(){break;}
             after=removed.last().unwrap().clone();
             for p in removed{update(&t,&p,Entry::default())?;}
+            prune_changes(&t)?;
         }
         after.clear();
         loop{
@@ -176,6 +177,7 @@ impl Index{
                 if let Some(id)=moved{e.object_id=id;}
                 update(&t,&p,e)?;
             }
+            prune_changes(&t)?;
         }
         t.execute_batch("DROP TABLE scan_stage;")?;
         prune_changes(&t)?;t.commit()?;Ok(self.seq()?>before)
@@ -307,6 +309,31 @@ impl Index{
     pub fn save_remote(&self,old:&Entries,next:&Entries,epoch:&str,seq:u64)->Result<()>{
         if old==next&&meta(&self.db,"remote_epoch")?.as_deref()==Some(epoch)&&number(&self.db,"remote_seq")?==seq{return Ok(());}
         let t=self.db.unchecked_transaction()?;Self::map_update(&t,1,old,next)?;set(&t,"remote_epoch",epoch)?;set(&t,"remote_seq",&seq.to_string())?;t.commit()?;Ok(())
+    }
+    pub fn apply_remote_page(&self,epoch:&str,after:u64,changes:&[Change])->Result<()>{
+        ensure!(meta(&self.db,"remote_epoch")?.as_deref()==Some(epoch)&&number(&self.db,"remote_seq")?==after,"remote cursor changed");
+        let t=self.db.unchecked_transaction()?;
+        let mut seq=after;
+        {
+            let mut put=t.prepare_cached("INSERT INTO client_entries VALUES(1,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry")?;
+            let mut del=t.prepare_cached("DELETE FROM client_entries WHERE scope=1 AND path=?1")?;
+            for ch in changes{
+                ensure!(ch.seq==seq.checked_add(1).context("journal sequence overflow")?&&valid_path(&ch.path)&&ch.entry.valid(),"invalid change");
+                if ch.entry.exists(){put.execute(params![ch.path,json(&ch.entry)?])?;}else{del.execute([&ch.path])?;}
+                seq=ch.seq;
+            }
+        }
+        set(&t,"remote_seq",&seq.to_string())?;t.commit()?;Ok(())
+    }
+    pub fn save_observed_delta(&self,removed:&[String],added:&Entries)->Result<()>{
+        let t=self.db.unchecked_transaction()?;
+        {
+            let mut put=t.prepare_cached("INSERT INTO client_entries VALUES(2,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry")?;
+            let mut del=t.prepare_cached("DELETE FROM client_entries WHERE scope=2 AND path=?1")?;
+            for p in removed{del.execute([p])?;crate::catalog::set_path(&t,p,&Entry::default())?;}
+            for (p,e) in added{put.execute(params![p,json(e)?])?;crate::catalog::set_path(&t,p,e)?;}
+        }
+        t.commit()?;Ok(())
     }
     pub fn save_observed(&self,old:&Entries,next:&Entries)->Result<()>{
         if old==next{return Ok(());}let t=self.db.unchecked_transaction()?;Self::map_update(&t,2,old,next)?;t.commit()?;Ok(())

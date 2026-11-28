@@ -43,41 +43,58 @@ impl Client{
         Ok(Snapshot{epoch:epoch.into(),seq,entries})
     }
     pub fn fetch(&self,s:&mut ClientState)->Result<()>{
-        let mut remote=s.remote.clone();let mut seq=s.seq;let mut epoch=s.epoch.clone();
         loop{
-            let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
-            ensure!(epoch.is_empty()||p.epoch==epoch&&p.seq>=seq,"remote history changed; keep local files and recover from backup");
+            let p:Page=self.get("/v1/changes",&[("epoch",s.epoch.clone()),("after",s.seq.to_string())])?;
+            ensure!(s.epoch.is_empty()||p.epoch==s.epoch&&p.seq>=s.seq,"remote history changed; keep local files and recover from backup");
             if p.reset{
-                if epoch.is_empty(){
-                    let v=self.snapshot_pages(&p.epoch,p.seq)?;epoch=v.epoch;seq=v.seq;remote=v.entries;
+                let (epoch,seq,remote)=if s.epoch.is_empty(){
+                    let v=self.snapshot_pages(&p.epoch,p.seq)?;
+                    ensure!(v.epoch==p.epoch&&v.seq>=p.seq,"invalid snapshot identity");
+                    (v.epoch,v.seq,v.entries)
                 }else{
-                    let r:Ranges=self.get("/v1/ranges",&[])?;ensure!(r.epoch==epoch&&r.seq>=seq,"history changed");
-                    let own=summaries(&remote);
+                    let r:Ranges=self.get("/v1/ranges",&[])?;ensure!(r.epoch==s.epoch&&r.seq>=s.seq,"history changed");
+                    let own=summaries(&s.remote);
                     let diff:BTreeSet<u8>=own.keys().chain(r.groups.keys()).copied().filter(|k|own.get(k)!=r.groups.get(k)).collect();
-                    if remote.len()>=1024&&!diff.is_empty(){
-                        match self.sketch_recover(&remote,&r){
-                            Ok(next)=>{remote=next;seq=r.seq;break;}
-                            Err(e)=>eprintln!("Sketch recovery will use partition summaries: {e:#}"),
+                    let sketch=if s.remote.len()>=1024&&!diff.is_empty(){
+                        match self.sketch_recover(&s.remote,&r){
+                            Ok(next)=>Some(next),
+                            Err(e)=>{eprintln!("Sketch recovery will use partition summaries: {e:#}");None}
                         }
-                    }
-                    if diff.len()>128{let v=self.snapshot_pages(&r.epoch,r.seq)?;ensure!(v.epoch==epoch&&v.seq>=seq,"history changed");seq=v.seq;remote=v.entries;}
-                    else{
-                        remote.retain(|p,_|!diff.contains(&prefix(p)));
+                    }else{None};
+                    if let Some(next)=sketch{(r.epoch,r.seq,next)}
+                    else if diff.len()>128{
+                        let v=self.snapshot_pages(&r.epoch,r.seq)?;
+                        ensure!(v.epoch==s.epoch&&v.seq>=s.seq,"history changed");
+                        (v.epoch,v.seq,v.entries)
+                    }else{
+                        let mut remote=Entries::new();
+                        for (path,e) in &s.remote{if !diff.contains(&prefix(path)){remote.insert(path.clone(),e.clone());}}
                         for k in diff{
-                            let part:Entries=self.get("/v1/bucket",&[("epoch",epoch.clone()),("seq",r.seq.to_string()),("bucket",k.to_string())])?;
+                            let part:Entries=self.get("/v1/bucket",&[("epoch",r.epoch.clone()),("seq",r.seq.to_string()),("bucket",k.to_string())])?;
                             for(p,e)in part{ensure!(prefix(&p)==k,"invalid range");remote.insert(p,e);}
                         }
-                        ensure!(summaries(&remote)==r.groups,"range verification failed");seq=r.seq;
+                        ensure!(summaries(&remote)==r.groups,"range verification failed");
+                        (r.epoch,r.seq,remote)
                     }
-                }
-                break
+                };
+                ensure!(remote.iter().all(|(p,e)|valid_path(p)&&e.valid()&&e.exists()),"invalid remote index");
+                self.db.save_remote(&s.remote,&remote,&epoch,seq)?;
+                s.epoch=epoch;s.seq=seq;s.remote=remote;return Ok(());
             }
-            ensure!(p.epoch==epoch,"history changed");
-            for ch in p.changes{ensure!(ch.seq==seq+1&&valid_path(&ch.path)&&ch.entry.valid(),"invalid change");seq=ch.seq;if ch.entry.exists(){remote.insert(ch.path,ch.entry);}else{remote.remove(&ch.path);}}
-            if seq==p.seq{break;}
+            ensure!(p.epoch==s.epoch,"history changed");
+            let mut seq=s.seq;
+            for ch in &p.changes{
+                ensure!(ch.seq==seq.checked_add(1).context("journal sequence overflow")?&&ch.seq<=p.seq&&valid_path(&ch.path)&&ch.entry.valid(),"invalid change");
+                seq=ch.seq;
+            }
+            ensure!(seq>s.seq||seq==p.seq,"journal page did not advance");
+            if !p.changes.is_empty(){
+                self.db.apply_remote_page(&p.epoch,s.seq,&p.changes)?;
+                for ch in p.changes{if ch.entry.exists(){s.remote.insert(ch.path,ch.entry);}else{s.remote.remove(&ch.path);}}
+                s.seq=seq;
+            }
+            if seq==p.seq{return Ok(());}
         }
-        ensure!(remote.iter().all(|(p,e)|valid_path(p)&&e.valid()&&e.exists()),"invalid remote index");
-        self.db.save_remote(&s.remote,&remote,&epoch,seq)?;s.epoch=epoch;s.seq=seq;s.remote=remote;Ok(())
     }
     fn sketch_recover(&self,old:&Entries,summary:&Ranges)->Result<Entries>{
         use std::io::Read;
@@ -264,18 +281,18 @@ impl Client{
         if let Ok(line)=serde_json::to_string(&a){println!("ACTIVITY {line}");}
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None,false)}
-    fn reconcile_moves(&self,s:&mut ClientState,previous:&Entries,local:&mut Entries)->Result<()>{
+    fn reconcile_moves(&self,s:&mut ClientState,previous:&Entries)->Result<()>{
         use crate::moves::{pairs,clean_move,digest_tree,MoveRequest,MoveReceipt};
         // A placeholder contains a provider-specific file identity. Ordinary
         // reconciliation refreshes these identities after a remote rename.
         if self.cloud.is_some(){return Ok(());}
         let mut pushed=false;
-        for(from,to)in pairs(previous,local,|e|&e.file_key){
-            if !clean_move(&s.base,&s.remote,local,&from,&to){continue;}
+        for(from,to)in pairs(previous,&s.observed,|e|&e.file_key){
+            if !clean_move(&s.base,&s.remote,&s.observed,&from,&to){continue;}
             if digest_tree(&s.base,&from,true)!=digest_tree(&s.remote,&from,true){continue;}
             if to.rsplit_once('/').is_some_and(|(p,_)|!s.remote.get(p).is_some_and(|e|e.kind=="dir")){continue;}
             let actual=crate::moves::scan(&self.w,&to)?;
-            if digest_tree(&actual,&to,false)!=digest_tree(local,&to,false){continue;}
+            if digest_tree(&actual,&to,false)!=digest_tree(&s.observed,&to,false){continue;}
             let basis=digest_tree(&s.remote,&from,true);
             let id=digest(&serde_json::to_vec(&(&self.id,&s.epoch,&from,&to,&basis))?);
             let request=MoveRequest{id,epoch:s.epoch.clone(),source:from,destination:to,basis};
@@ -285,16 +302,16 @@ impl Client{
         }
         if pushed{self.fetch(s)?;}
         for(from,to)in pairs(&s.base,&s.remote,|e|&e.object_id){
-            if !clean_move(&s.base,local,&s.remote,&from,&to){continue;}
-            if to.rsplit_once('/').is_some_and(|(p,_)|!local.get(p).is_some_and(|e|e.kind=="dir")){continue;}
+            if !clean_move(&s.base,&s.observed,&s.remote,&from,&to){continue;}
+            if to.rsplit_once('/').is_some_and(|(p,_)|!s.observed.get(p).is_some_and(|e|e.kind=="dir")){continue;}
             let actual=crate::moves::scan(&self.w,&from)?;
-            if digest_tree(&actual,&from,false)!=digest_tree(local,&from,false){continue;}
+            if digest_tree(&actual,&from,false)!=digest_tree(&s.observed,&from,false){continue;}
             crate::moves::rename_no_replace(&self.w.path(&from)?,&self.w.path(&to)?)?;
             let next=crate::moves::scan(&self.w,&to)?;
-            let former:Vec<_>=crate::reconcile::subtree(local,&from).map(|(p,_)|p.clone()).collect();
-            for p in former{local.remove(&p);}
-            local.extend(next);
-            self.db.save_observed(&s.observed,local)?;s.observed=local.clone();
+            let former:Vec<_>=crate::reconcile::subtree(&s.observed,&from).map(|(p,_)|p.clone()).collect();
+            self.db.save_observed_delta(&former,&next)?;
+            for p in former{s.observed.remove(&p);}
+            s.observed.extend(next);
         }
         Ok(())
     }
@@ -315,25 +332,29 @@ impl Client{
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=crate::journal::plan(&self.w,&self.db,&s.observed,mode,resume&&!recovered)?;
         let scrub=matches!(mode,Scan::Full(true));
-        let previous=s.observed.clone();
-        let mut local=match crate::catalog::observe_local(&self.w,&self.db,&s.observed,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
-        if let Err(e)=self.db.save_observed(&s.observed,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
+        let previous=std::mem::take(&mut s.observed);
+        let local=match crate::catalog::observe_local(&self.w,&self.db,&previous,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
+        if let Err(e)=self.db.save_observed(&previous,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
         crate::journal::save(&self.db,cursor.as_ref())?;
-        s.observed=local.clone();
+        s.observed=local;
         if scrub{crate::catalog::prune(&self.db.db)?;crate::storage::cleanup_client(&self.w,&self.db,&crate::storage::Policy::default())?;}
         self.fetch(&mut s)?;
-        if let Err(e)=self.reconcile_moves(&mut s,&previous,&mut local){if let Some(o)=observer{o.invalidate();}return Err(e);}
-        let plan=crate::reconcile::plan(&s.base,&local,&s.remote);
+        if let Err(e)=self.reconcile_moves(&mut s,&previous){if let Some(o)=observer{o.invalidate();}return Err(e);}
+        drop(previous);
+        let plan=crate::reconcile::plan(&s.base,&s.observed,&s.remote);
         for (p,d) in &plan{
-            if d.preserve{self.preserve_tree(&s,p,&local)?;}
+            if d.preserve{self.preserve_tree(&s,p,&s.observed)?;}
         }
-        let keys:BTreeSet<String>=s.base.keys().chain(s.remote.keys()).chain(local.keys()).cloned().collect();
-        let mut paths:Vec<_>=keys.into_iter().collect();
         let absent=Entry::default();
-        paths.sort_by_key(|p|crate::reconcile::rank(p,s.base.get(p).unwrap_or(&absent),local.get(p).unwrap_or(&absent),s.remote.get(p).unwrap_or(&absent),&plan));
+        let keys:BTreeSet<String>=s.base.keys().chain(s.remote.keys()).chain(s.observed.keys()).filter(|p|{
+            let b=s.base.get(*p).unwrap_or(&absent);let l=s.observed.get(*p).unwrap_or(&absent);let r=s.remote.get(*p).unwrap_or(&absent);
+            !(l.same(b)&&r.same(b)&&r.revision==b.revision)
+        }).cloned().collect();
+        let mut paths:Vec<_>=keys.into_iter().collect();
+        paths.sort_by_key(|p|crate::reconcile::rank(p,s.base.get(p).unwrap_or(&absent),s.observed.get(p).unwrap_or(&absent),s.remote.get(p).unwrap_or(&absent),&plan));
         let mut errors=Vec::new();let mut started=false;
         for p in paths{
-            let l=local.get(&p).cloned().unwrap_or_default();let b=s.base.get(&p).cloned().unwrap_or_default();let r=s.remote.get(&p).cloned().unwrap_or_default();
+            let l=s.observed.get(&p).cloned().unwrap_or_default();let b=s.base.get(&p).cloned().unwrap_or_default();let r=s.remote.get(&p).cloned().unwrap_or_default();
             if l.same(&b)&&r.same(&b)&&r.revision==b.revision{continue;}
             if !started{println!("SYNC START");started=true;}
             let outcome=match crate::reconcile::decision(&plan,&p){

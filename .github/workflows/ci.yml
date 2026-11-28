@@ -141,5 +141,5 @@ jobs:
         run: /usr/bin/time -v cargo test --release --test scale million_record_streaming_index -- --ignored --nocapture
       - name: Physical file-tree benchmark
         env:
-          CLOUDSYNC_BENCH_FILES: '100000'
+          CLOUDSYNC_BENCH_FILES: '1000000'
         run: /usr/bin/time -v cargo test --release --test scale physical_file_tree -- --ignored --nocapture

@@ -25,8 +25,8 @@ pub fn init(db:&Connection)->Result<()>{
 }
 pub fn set_path(db:&Connection,p:&str,e:&Entry)->Result<()>{
     if e.kind=="file"{
-        db.execute("INSERT INTO content_paths VALUES (?1,?2) ON CONFLICT(path) DO UPDATE SET file_hash=excluded.file_hash",params![p,e.hash])?;
-    }else{db.execute("DELETE FROM content_paths WHERE path=?1",[p])?;}
+        db.prepare_cached("INSERT INTO content_paths VALUES (?1,?2) ON CONFLICT(path) DO UPDATE SET file_hash=excluded.file_hash")?.execute(params![p,e.hash])?;
+    }else{db.prepare_cached("DELETE FROM content_paths WHERE path=?1")?.execute([p])?;}
     Ok(())
 }
 pub fn store(db:&Connection,manifests:&[Manifest])->Result<()>{

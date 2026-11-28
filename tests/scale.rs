@@ -60,7 +60,7 @@ fn physical_file_tree(){
     let t=tempfile::tempdir().unwrap();let root=t.path().join("root");fs::create_dir(&root).unwrap();
     let w=Workspace::open(&root,&t.path().join("state")).unwrap();
     let begin=Instant::now();
-    for i in 0..count{if i%1000==0{fs::create_dir(root.join(format!("d{:06}",i/1000))).unwrap();}fs::write(root.join(format!("d{:06}/f{:07}",i/1000,i)),b"data").unwrap();}
+    for i in 0..count{if i%1000==0{fs::create_dir(root.join(format!("d{:06}",i/1000))).unwrap();}fs::write(root.join(format!("d{:06}/f{:07}",i/1000,i)),if i%1000==0{&b"data"[..]}else{&b""[..]}).unwrap();}
     println!("METRIC created_files={} create_ms={}",count,begin.elapsed().as_millis());
     let mut db=Index::open(&w.state.join("index.db"),&w.root).unwrap();let begin=Instant::now();
     db.observe_filesystem(&w,true).unwrap();

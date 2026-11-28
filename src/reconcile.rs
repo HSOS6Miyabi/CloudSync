@@ -28,7 +28,8 @@ pub fn decision<'a>(plan:&'a BTreeMap<String,DirectoryDecision>,p:&str)->Option<
 // A change of node type affects an entire subtree. Decide which version
 // wins before scheduling the individual filesystem mutations.
 pub fn plan(base:&Entries,local:&Entries,remote:&Entries)->BTreeMap<String,DirectoryDecision>{
-    let keys:BTreeSet<_>=base.keys().chain(local.keys()).chain(remote.keys()).collect();
+    let keys:BTreeSet<_>=local.iter().filter(|(p,e)|e.kind=="dir"&&remote.get(*p).is_none_or(|v|v.kind!="dir")).map(|(p,_)|p)
+        .chain(remote.iter().filter(|(p,e)|e.kind=="dir"&&local.get(*p).is_none_or(|v|v.kind!="dir")).map(|(p,_)|p)).collect();
     let mut out=BTreeMap::new();
     for p in keys{
         if decision(&out,p).is_some(){continue;}
