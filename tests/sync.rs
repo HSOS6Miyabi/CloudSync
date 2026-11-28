@@ -240,9 +240,18 @@ fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
     c.sync_once(true).unwrap();
     let online=root.join("old/online.bin");let cached=root.join("old/cached.bin");
     assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
+    // A normal read may complete from the system cache before data reaches
+    // the placeholder on disk. Explicitly pin and hydrate the test file.
+    cloudsync::cloud::keep_local(&cached).unwrap();
+    assert_eq!(cloudsync::cloud::placeholder_is_pinned(&cached).unwrap(),Some(true));
     assert_eq!(fs::read(&cached).unwrap(),payload);
-    let cache_bytes=cloudsync::cloud::placeholder_on_disk_bytes(&cached).unwrap().unwrap();
-    assert!(cache_bytes>0);
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+    let cache_bytes=loop{
+        let bytes=cloudsync::cloud::placeholder_on_disk_bytes(&cached).unwrap().unwrap();
+        if bytes>=payload.len() as u64{break bytes;}
+        assert!(std::time::Instant::now()<deadline,"pinned file is not fully hydrated: {bytes}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     let local_id=cloudsync::cloud::file_id(&online).unwrap();let cached_id=cloudsync::cloud::file_id(&cached).unwrap();
     let server_id=s.w.inspect("old/online.bin",None,true).unwrap().file_key;
     let object_id=s.db.lock().unwrap().entry("old/online.bin").unwrap().object_id;
@@ -251,6 +260,10 @@ fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
     let online=root.join("client-moved/online.bin");
     assert_eq!(cloudsync::cloud::file_id(&online).unwrap(),local_id);
     assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
+    let cached=root.join("client-moved/cached.bin");
+    assert_eq!(cloudsync::cloud::file_id(&cached).unwrap(),cached_id);
+    assert_eq!(cloudsync::cloud::placeholder_is_pinned(&cached).unwrap(),Some(true));
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cached).unwrap(),Some(cache_bytes));
     assert_eq!(s.w.inspect("client-moved/online.bin",None,true).unwrap().file_key,server_id);
     assert_eq!(s.db.lock().unwrap().entry("client-moved/online.bin").unwrap().object_id,object_id);
     fs::rename(s.w.root.join("client-moved"),s.w.root.join("remote-moved")).unwrap();s.refresh(true).unwrap();
@@ -260,6 +273,7 @@ fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
     assert_eq!(cloudsync::cloud::file_id(&cached).unwrap(),cached_id);
     assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
     assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cached).unwrap(),Some(cache_bytes));
+    assert_eq!(cloudsync::cloud::placeholder_is_pinned(&cached).unwrap(),Some(true));
     // Hydration can resolve a stable object while the old path in the
     // placeholder is still present and a subsequent remote move is pending.
     fs::rename(s.w.root.join("remote-moved"),s.w.root.join("later")).unwrap();s.refresh(true).unwrap();

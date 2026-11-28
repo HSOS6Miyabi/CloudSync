@@ -191,9 +191,9 @@ int32_t cs_file_id(const wchar_t* path,uint64_t* volume,uint64_t* id){
 int32_t cs_is_cloud(const wchar_t* path){
     auto h=open(path,FILE_READ_ATTRIBUTES,sharing);return h&&placeholder(h)?1:0;
 }
-int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,int32_t* state,uint64_t* size,uint64_t* on_disk){
+int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,int32_t* state,uint64_t* size,uint64_t* on_disk,int32_t* pinned){
     auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
-    *len=0;*state=0;*size=0;*on_disk=0;if(!placeholder(h))return S_FALSE;
+    *len=0;*state=0;*size=0;*on_disk=0;*pinned=0;if(!placeholder(h))return S_FALSE;
     std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
     BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
     if(i->FileIdentityLength>cap||i->OnDiskDataSize.QuadPart<0||i->ModifiedDataSize.QuadPart<0)return E_INVALIDARG;
@@ -201,7 +201,16 @@ int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,i
     *state=i->InSyncState==CF_IN_SYNC_STATE_IN_SYNC?1:(i->ModifiedDataSize.QuadPart==0?2:0);
     *size=(uint64_t(f.nFileSizeHigh)<<32)|f.nFileSizeLow;
     *on_disk=static_cast<uint64_t>(i->OnDiskDataSize.QuadPart);
+    *pinned=i->PinState==CF_PIN_STATE_PINNED;
     memcpy(bytes,i->FileIdentity,*len);return S_OK;
+}
+int32_t cs_keep_local(const wchar_t* path){
+    auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    if(!placeholder(h))return S_FALSE;
+    auto hr=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
+    if(FAILED(hr))return hr;
+    LARGE_INTEGER offset{},length{};length.QuadPart=-1;
+    return CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
 }
 int32_t cs_reidentify(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const uint8_t* identity,uint32_t len,uint64_t size){
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());

@@ -10,7 +10,8 @@ extern "C"{
     fn cs_check_agent_idle()->i32;
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
     fn cs_is_cloud(p:*const u16)->i32;
-    fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,size:*mut u64,on_disk:*mut u64)->i32;
+    fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,size:*mut u64,on_disk:*mut u64,pinned:*mut i32)->i32;
+    fn cs_keep_local(p:*const u16)->i32;
     fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
     fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
     fn cs_disconnect(p:*mut c_void);
@@ -32,18 +33,26 @@ fn identity(p:&str,e:&Entry)->Result<Vec<u8>>{
     let b=serde_json::to_vec(&Identity{provider:"CloudSync.Native".into(),path:p.into(),entry:e.wire()})?;
     ensure!(b.len()<=4096,"Cloud Filter identity exceeds 4096 bytes");Ok(b)
 }
-struct Details{identity:Vec<u8>,state:i32,size:u64,on_disk:u64}
+struct Details{identity:Vec<u8>,state:i32,size:u64,on_disk:u64,pinned:bool}
 fn details(p:&Path)->Result<Option<Details>>{
-    let mut b=vec![0;4096];let mut n=0;let mut state=0;let mut size=0;let mut on_disk=0;
-    let status=hr(unsafe{cs_query(wide(p).as_ptr(),b.as_mut_ptr(),b.len() as u32,&mut n,&mut state,&mut size,&mut on_disk)})?;
+    let mut b=vec![0;4096];let mut n=0;let mut state=0;let mut size=0;let mut on_disk=0;let mut pinned=0;
+    let status=hr(unsafe{cs_query(wide(p).as_ptr(),b.as_mut_ptr(),b.len() as u32,&mut n,&mut state,&mut size,&mut on_disk,&mut pinned)})?;
     if status==1{return Ok(None);}
     ensure!(n<=4096,"invalid placeholder identity");b.truncate(n as usize);
-    Ok(Some(Details{identity:b,state,size,on_disk}))
+    Ok(Some(Details{identity:b,state,size,on_disk,pinned:pinned!=0}))
 }
 fn query(p:&Path)->Result<Option<(Vec<u8>,bool)>>{
     Ok(details(p)?.map(|d|(d.identity,d.state==1)))
 }
 pub fn placeholder_on_disk_bytes(p:&Path)->Result<Option<u64>>{Ok(details(p)?.map(|d|d.on_disk))}
+pub fn placeholder_is_pinned(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pinned))}
+/// Pin a CloudSync file and make its complete data available locally.
+pub fn keep_local(p:&Path)->Result<()>{
+    let d=details(p)?.ok_or_else(||anyhow::anyhow!("not a Cloud Filter file"))?;
+    parse(&d.identity)?;
+    ensure!(hr(unsafe{cs_keep_local(wide(p).as_ptr())})?==0,"placeholder changed");
+    Ok(())
+}
 fn parse(b:&[u8])->Result<Identity>{let id:Identity=serde_json::from_slice(b)?;ensure!(id.provider=="CloudSync.Native"&&valid_path(&id.path)&&id.entry.kind=="file"&&id.entry.valid(),"invalid placeholder identity");Ok(id)}
 pub fn file_id(p:&Path)->Result<String>{let mut v=0;let mut i=0;hr(unsafe{cs_file_id(wide(p).as_ptr(),&mut v,&mut i)})?;Ok(format!("{v:x}:{i:x}"))}
 pub fn is_placeholder(p:&Path)->bool{unsafe{cs_is_cloud(wide(p).as_ptr())==1}}
