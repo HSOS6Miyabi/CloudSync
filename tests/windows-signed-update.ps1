@@ -1,4 +1,12 @@
 $ErrorActionPreference = 'Stop'
+# Trusting a disposable root is permitted only inside an isolated hosted runner.
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') {
+    throw 'The signed upgrade test requires a disposable GitHub-hosted Windows runner.'
+}
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'The hosted Windows test runner must be elevated to install temporary test certificates.'
+}
 $test = Join-Path $env:RUNNER_TEMP ('cloudsync-signed-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $test | Out-Null
 $cert = $null
@@ -14,8 +22,12 @@ function Trust-TestCertificate([string]$Name) {
     $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=CloudSync CI Test $Name" -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(1)
     $cer = Join-Path $test "$Name.cer"
     Export-Certificate -Cert $certificate -FilePath $cer | Out-Null
-    Import-Certificate -FilePath $cer -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
-    Import-Certificate -FilePath $cer -CertStoreLocation Cert:\CurrentUser\TrustedPublisher | Out-Null
+    Write-Host "Trusting disposable test certificate $Name"
+    foreach ($store in 'Root','TrustedPublisher') {
+        $process = Start-Process -FilePath "$env:SystemRoot\System32\certutil.exe" -ArgumentList "-f -addstore $store ""$cer""" -NoNewWindow -PassThru
+        if (-not $process.WaitForExit(30000)) { Stop-Process -Id $process.Id -Force;throw "Certificate import timed out: $store" }
+        if ($process.ExitCode -ne 0) { throw "Certificate import failed: $store ($($process.ExitCode))" }
+    }
     return $certificate
 }
 function Run-Setup([string]$File,[string]$Log,[string]$Extra='') {
@@ -28,6 +40,7 @@ function Assert-Signer([string]$File,[string]$Thumbprint) {
     if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Thumbprint -ne $Thumbprint) { throw "Unexpected signature: $File ($($s.Status))" }
 }
 try {
+    Write-Host '=== Generate and trust disposable code-signing certificates ==='
     $cert = Trust-TestCertificate 'Primary'
     $other = Trust-TestCertificate 'Foreign'
     $password = [guid]::NewGuid().ToString('N')
@@ -41,11 +54,13 @@ try {
     $next = "$($v.Major).$($v.Minor).$($v.Build+1)"
     $oldOut = Join-Path $test 'old'
     $nextOut = Join-Path $test 'next'
+    Write-Host '=== Build initial signed installer ==='
     & ./windows/installer/build.ps1 -Architecture x64 -AgentPath windows/build/Release/cloudsync.exe -OutputDirectory $oldOut -TestSigning
     $runtime = Join-Path $test 'WindowsAppRuntimeInstall-x64.exe'
     Copy-Item windows/build/installer-stage/WindowsAppRuntimeInstall-x64.exe $runtime
     $oldSetup = Join-Path $oldOut "CloudSync-Setup-$old-x64.exe"
     Assert-Signer $oldSetup $cert.Thumbprint
+    Write-Host '=== Install initial signed version ==='
     Run-Setup $oldSetup (Join-Path $test 'initial.log')
     $installedDesktop = Join-Path $install 'CloudSyncDesktop.exe'
     Assert-Signer $installedDesktop $cert.Thumbprint
@@ -60,6 +75,7 @@ try {
     Set-ItemProperty $settings -Name Cloud -Value '0'
     Set-ItemProperty $settings -Name AutomaticUpdates -Value '0'
 
+    Write-Host '=== Build next native version ==='
     # Compile both native programs with a genuinely incremented version.
     $updated = [regex]::Replace($originalCargo,'(?m)^version\s*=\s*"\d+\.\d+\.\d+"',"version = ""$next""",1)
     [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.toml'),$updated)
@@ -69,6 +85,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'New version WinUI configuration failed' }
     & cmake --build windows/build --config Release --parallel
     if ($LASTEXITCODE -ne 0) { throw 'New version WinUI build failed' }
+    Write-Host '=== Build next signed installer ==='
     & ./windows/installer/build.ps1 -Architecture x64 -AgentPath target/x86_64-pc-windows-msvc/release/cloudsync.exe -OutputDirectory $nextOut -RuntimeInstaller $runtime -TestSigning
     $nextSetup = Join-Path $nextOut "CloudSync-Setup-$next-x64.exe"
     Assert-Signer $nextSetup $cert.Thumbprint
@@ -90,6 +107,7 @@ try {
     $env:CLOUDSYNC_OLD_VERSION=$old
     $env:CLOUDSYNC_NEW_VERSION=$next
     $env:CLOUDSYNC_VERIFIED_UPDATE_RESULT=Join-Path $test 'verified.txt'
+    Write-Host '=== Verify trusted signer, invalid checksum and unrelated publisher ==='
     & cargo test --lib update::tests::signed_update_fixture -- --nocapture
     if ($LASTEXITCODE -ne 0) { throw 'Signed update verification test failed' }
     $verified = (Get-Content $env:CLOUDSYNC_VERIFIED_UPDATE_RESULT -Raw).Trim()
@@ -102,6 +120,7 @@ try {
         Start-Sleep -Milliseconds 250;$desktop.Refresh()
     }
     if ($desktop.HasExited -or $desktop.MainWindowHandle -eq 0) { throw 'Old signed desktop did not start' }
+    Write-Host '=== Execute verified upgrade and check restart ==='
     Run-Setup $verified (Join-Path $test 'upgrade.log') '/RESTARTAPP=1'
     if (-not $desktop.WaitForExit(15000)) { throw 'Old signed desktop did not shut down' }
     Assert-Signer $installedDesktop $cert.Thumbprint
@@ -129,9 +148,18 @@ try {
     if ($desktop -and -not $desktop.HasExited) { Stop-Process -Id $desktop.Id -Force -ErrorAction SilentlyContinue }
     Get-Process CloudSyncDesktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $install 'CloudSyncDesktop.exe') } | Stop-Process -Force -ErrorAction SilentlyContinue
     foreach ($c in @($cert,$other)) {
-        if ($c) { foreach ($store in 'My','Root','TrustedPublisher') { Remove-Item "Cert:\CurrentUser\$store\$($c.Thumbprint)" -Force -ErrorAction SilentlyContinue } }
+        if ($c) {
+            Remove-Item "Cert:\CurrentUser\My\$($c.Thumbprint)" -Force -ErrorAction SilentlyContinue
+            foreach ($store in 'Root','TrustedPublisher') {
+                Remove-Item "Cert:\LocalMachine\$store\$($c.Thumbprint)" -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     Remove-Item Env:CLOUDSYNC_SIGNING_PFX_BASE64,Env:CLOUDSYNC_SIGNING_PASSWORD,Env:CLOUDSYNC_SIGNED_TEST -ErrorAction SilentlyContinue
     if (Test-Path (Join-Path $test 'primary.pfx')) { Remove-Item (Join-Path $test 'primary.pfx') -Force }
     [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.toml'),$originalCargo)
+    foreach ($log in Get-ChildItem $test -Filter '*.log' -ErrorAction SilentlyContinue) {
+        Write-Host "=== $($log.Name) ==="
+        Get-Content $log.FullName -Tail 40 | Write-Host
+    }
 }

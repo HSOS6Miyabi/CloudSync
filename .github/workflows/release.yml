@@ -6,11 +6,39 @@ on:
 permissions:
   contents: read
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate release tag and signing configuration
+        env:
+          SIGNING_PFX: ${{ secrets.CLOUDSYNC_SIGNING_PFX_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.CLOUDSYNC_SIGNING_PASSWORD }}
+        run: |
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Release tag must match Cargo.toml version."
+            exit 1
+          fi
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Release tags must reference a commit in main."
+            exit 1
+          fi
+          if [ -z "$SIGNING_PFX" ] || [ -z "$SIGNING_PASSWORD" ]; then
+            echo "::error::Configure the CloudSync code-signing certificate and password in repository Secrets."
+            exit 1
+          fi
   verify:
+    needs: preflight
     uses: ./.github/workflows/ci.yml
     with:
       sign_release: true
-    secrets: inherit
+    secrets:
+      CLOUDSYNC_SIGNING_PFX_BASE64: ${{ secrets.CLOUDSYNC_SIGNING_PFX_BASE64 }}
+      CLOUDSYNC_SIGNING_PASSWORD: ${{ secrets.CLOUDSYNC_SIGNING_PASSWORD }}
   publish:
     needs: verify
     runs-on: ubuntu-latest
@@ -28,9 +56,11 @@ jobs:
       - name: Package portable binaries and verify installer checksums
         run: |
           mkdir -p release
-          for dir in artifacts/cloudsync-installer-*; do
-            (cd "$dir" && sha256sum -c ./*.sha256)
-            cp "$dir"/* release/
+          for arch in x64 arm64; do
+            dir="artifacts/cloudsync-installer-$arch"
+            setup="CloudSync-Setup-$(sed -n 's/^v//p' <<< "$GITHUB_REF_NAME")-$arch.exe"
+            (cd "$dir" && sha256sum -c "$setup.sha256")
+            cp "$dir/$setup" "$dir/$setup.sha256" release/
           done
           test "$(find release -name '*-x64.exe' | wc -l)" -eq 1
           test "$(find release -name '*-arm64.exe' | wc -l)" -eq 1

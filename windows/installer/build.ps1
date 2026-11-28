@@ -115,19 +115,25 @@ try {
             }
             foreach ($binary in 'CloudSyncDesktop.exe','cloudsync.exe') {
                 $f = Join-Path $stage $binary
+                Write-Host "Signing $binary"
                 & $tool @signingArgs $f
                 if ($LASTEXITCODE -ne 0) { throw "Signing failed: $binary" }
+                $signature = Get-AuthenticodeSignature $f
+                if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "Invalid signature: $binary" }
+                if (-not $TestSigning -and -not $signature.TimeStamperCertificate) { throw "Missing trusted timestamp: $binary" }
             }
             # Inno Setup invokes the same signer for Setup and its uninstaller.
             $sign = '/SCloudSyncSign=$q' + $tool + '$q ' + ($signingArgs -join ' ') + ' $f'
             $args += @('/DSignBuild=1',$sign)
         } elseif ($RequireSigning -or $TestSigning) { throw 'Signing credentials are required' }
+        Write-Host "Compiling $Architecture installer, version $version"
         & $InnoCompiler @args "$PSScriptRoot/CloudSync.iss"
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed: $LASTEXITCODE" }
         $setup = Join-Path $out "CloudSync-Setup-$version-$Architecture.exe"
         if ($cert) {
             $sig = Get-AuthenticodeSignature $setup
             if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw 'Installer signature verification failed' }
+            if (-not $TestSigning -and -not $sig.TimeStamperCertificate) { throw 'Installer has no trusted timestamp' }
         }
     } finally {
         if ($pfx -and (Test-Path $pfx)) { Remove-Item $pfx -Force }

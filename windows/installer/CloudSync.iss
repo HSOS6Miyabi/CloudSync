@@ -21,6 +21,7 @@
 #ifdef SignBuild
 SignTool=CloudSyncSign
 SignedUninstaller=yes
+SignedUninstallerDir={#StageDir}
 #endif
 AppId={{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}
 AppName=CloudSync
