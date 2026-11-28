@@ -346,7 +346,7 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
         let res=s.dav.handle(req).await.map(Body::new);
         if writable{
             let v=s.clone();
-            if let Err(e)=blocking(move||{let _guard=guard;v.refresh_scan(crate::observer::Scan::Paths(paths))}).await{eprintln!("WebDAV observation: {}",e.1);}
+            if let Err(e)=blocking(move||{let _guard=guard;v.refresh_scan(crate::observer::Scan::Paths(paths),true)}).await{eprintln!("WebDAV observation: {}",e.1);}
         }
         res
     });
