@@ -72,6 +72,7 @@ func(c *Client)saveRemote(old,next ClientState)error{
  })
 }
 func(c *Client)saveBase(p string,e Entry)error{
+ e=localMetadata(c.root,p,e)
  return c.store.db.Update(func(tx *bolt.Tx)error{b:=tx.Bucket(baseB);if e.Kind==""{return b.Delete([]byte(p))};return put(b,[]byte(p),e)})
 }
 func cloneEntries(m map[string]Entry)map[string]Entry{r:=make(map[string]Entry,len(m));for k,v:=range m{r[k]=v};return r}
@@ -218,7 +219,7 @@ func conflictPath(p,id,hash string)string{
 }
 func(c *Client)reconcile(ctx context.Context,s ClientState,local map[string]Entry,p string)error{
  b,l,r:=s.Base[p],local[p],s.Remote[p]
- if equal(l,b)&&equal(r,b)&&r.Revision==b.Revision{return nil}
+ if equal(l,b)&&equal(r,b)&&r.Revision==b.Revision&&l.FileKey==b.FileKey&&r.ObjectID==b.ObjectID{return nil}
  if equal(l,r){if c.cloud&&l.Kind=="file"{if err:=markCloud(c,p,r);err!=nil{return err}};return c.saveBase(p,r)}
  if equal(l,b){if err:=c.pull(ctx,p,r,l);err!=nil{return err};return c.saveBase(p,r)}
  if equal(r,b){

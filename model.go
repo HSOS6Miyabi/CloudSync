@@ -31,6 +31,8 @@ type Entry struct {
  Size int64
  Mtime int64
  Revision uint64
+ ObjectID string `json:",omitempty"`
+ FileKey string `json:",omitempty"`
 }
 func equal(a,b Entry) bool { return a.Kind==b.Kind && a.Hash==b.Hash && a.Size==b.Size }
 func fingerprint(e Entry) string { if e.Kind=="" {return "-"}; if e.Kind=="dir" {return "dir"}; return e.Hash }
@@ -80,10 +82,11 @@ func inspect(root *os.Root,p string,old Entry,force bool)(Entry,error){
  st,err:=root.Lstat(p)
  if errors.Is(err,fs.ErrNotExist){return Entry{},nil}
  if err!=nil{return Entry{},err}
- if st.IsDir(){return Entry{Kind:"dir"},nil}
+ localKey:=fileKey(root,p,st)
+ if st.IsDir(){return Entry{Kind:"dir",FileKey:localKey},nil}
  if !st.Mode().IsRegular(){return Entry{},fs.ErrInvalid}
- if e,ok,err:=placeholderEntry(root,p,st);err!=nil{return Entry{},err}else if ok{return e,nil}
- if !force&&old.Kind=="file"&&old.Size==st.Size()&&old.Mtime==st.ModTime().UnixNano(){return old,nil}
+ if e,ok,err:=placeholderEntry(root,p,st);err!=nil{return Entry{},err}else if ok{e.FileKey=localKey;return e,nil}
+ if !force&&old.Kind=="file"&&old.Size==st.Size()&&old.Mtime==st.ModTime().UnixNano()&&old.FileKey==localKey{return old,nil}
  f,err:=root.Open(p);if err!=nil{return Entry{},err};defer f.Close()
  before,err:=f.Stat();if err!=nil{return Entry{},err}
  if !os.SameFile(st,before)||!before.Mode().IsRegular(){return Entry{},errChanged}
@@ -91,7 +94,7 @@ func inspect(root *os.Root,p string,old Entry,force bool)(Entry,error){
  after,err:=f.Stat();if err!=nil{return Entry{},err}
  current,err:=root.Lstat(p);if err!=nil{return Entry{},err}
  if n!=before.Size()||after.Size()!=n||!before.ModTime().Equal(after.ModTime())||!os.SameFile(before,current)||!after.ModTime().Equal(current.ModTime()){return Entry{},errChanged}
- return Entry{Kind:"file",Hash:hex.EncodeToString(h.Sum(nil)),Size:n,Mtime:after.ModTime().UnixNano()},nil
+ return Entry{Kind:"file",Hash:hex.EncodeToString(h.Sum(nil)),Size:n,Mtime:after.ModTime().UnixNano(),FileKey:localKey},nil
 }
 func verifyRoot(root *os.Root)error{
  a,err:=os.Stat(root.Name());if err!=nil{return err}
@@ -146,8 +149,27 @@ func fileManifest(root *os.Root,p,hash string)(Manifest,error){
  if err:=checkPath(root,p);err!=nil{return Manifest{},err};f,err:=root.Open(p);if err!=nil{return Manifest{},err};defer f.Close()
  m,err:=manifest(f);if err==nil&&m.Hash!=hash{err=errChanged};return m,err
 }
-func canonical(e Entry)[]byte{e.Mtime=0;b,_:=json.Marshal(e);return b}
+func canonical(e Entry)[]byte{e.Mtime=0;e.FileKey="";b,_:=json.Marshal(e);return b}
 func union(a,b,c map[string]Entry)[]string{
  seen:=map[string]bool{};for _,m:=range []map[string]Entry{a,b,c}{for p:=range m{seen[p]=true}}
  out:=make([]string,0,len(seen));for p:=range seen{out=append(out,p)};sort.Strings(out);return out
+}
+
+func localMetadata(root *os.Root,p string,e Entry)Entry{
+ if e.Kind==""{return e}
+ if st,err:=root.Lstat(p);err==nil{e.FileKey=fileKey(root,p,st);e.Mtime=st.ModTime().UnixNano()}
+ return e
+}
+// Match only unambiguous identities. Hard links and identity collisions fall
+// back to independent synchronization operations.
+func renamePairs(before,after map[string]Entry,byObject bool)map[string]string{
+ type location struct{path string;count int}
+ a,b:=map[string]location{},map[string]location{}
+ add:=func(dst map[string]location,entries map[string]Entry){
+  for p,e:=range entries{if e.Kind!="file"{continue};k:=e.FileKey;if byObject{k=e.ObjectID};if k==""{continue};v:=dst[k];v.path=p;v.count++;dst[k]=v}
+ }
+ add(a,before);add(b,after)
+ out:=map[string]string{}
+ for k,x:=range a{y:=b[k];if x.count==1&&y.count==1&&x.path!=y.path&&after[x.path].Kind==""&&before[y.path].Kind==""{out[x.path]=y.path}}
+ return out
 }

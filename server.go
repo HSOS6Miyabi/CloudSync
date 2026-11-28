@@ -266,7 +266,7 @@ func(s *Server)commit(w http.ResponseWriter,mut Receipt,newEntry Entry,stage str
  a:=Apply{Path:mut.Path,Stage:stage,Backup:backupPath(),Old:old,New:newEntry,Receipt:&mut}
  if err=s.store.prepare(a);err!=nil{fail(w,err);return false}
  if err=apply(s.root,a);err!=nil{fail(w,err);return true}
- e,ch,err:=s.store.finish(mut.Path,newEntry,&mut);if err!=nil{fail(w,err);return true};if ch{s.hub.publish()}
+ e,ch,err:=s.store.finish(mut.Path,localMetadata(s.root,mut.Path,newEntry),&mut);if err!=nil{fail(w,err);return true};if ch{s.hub.publish()}
  reply(w,e);return false
 }
 type Notice struct{Epoch string;Seq uint64}

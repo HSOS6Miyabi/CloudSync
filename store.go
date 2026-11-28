@@ -67,7 +67,11 @@ func(s *Store)page(epoch string,after uint64)(Page,error){
 func commitEntry(tx *bolt.Tx,p string,e Entry)(Entry,bool,error){
  b:=tx.Bucket(entriesB);m:=tx.Bucket(metaB);var old Entry
  err:=get(b,[]byte(p),&old);if err!=nil&&!errors.Is(err,fs.ErrNotExist){return e,false,err}
- if equal(old,e){e.Revision=old.Revision;if e.Kind!=""&&e.Mtime!=old.Mtime{return e,false,put(b,[]byte(p),e)};return e,false,nil}
+ if e.Kind!=""{
+  if old.Kind==e.Kind&&old.ObjectID!=""{e.ObjectID=old.ObjectID}
+  if e.ObjectID==""{e.ObjectID=randomID()}
+ }
+ if equal(old,e)&&old.ObjectID==e.ObjectID{e.Revision=old.Revision;if e.Kind!=""&&(e.Mtime!=old.Mtime||e.FileKey!=old.FileKey){return e,false,put(b,[]byte(p),e)};return e,false,nil}
  seq:=number(m.Get([]byte("seq")))+1;e.Revision=seq
  if err=updateRangeIndex(tx,p,old,e);err!=nil{return e,false,err}
  if e.Kind==""{if err=b.Delete([]byte(p));err!=nil{return e,false,err}}else if err=put(b,[]byte(p),e);err!=nil{return e,false,err}
@@ -80,8 +84,9 @@ func(s *Store)refresh(root *os.Root,force bool)(bool,error){return s.refreshUsin
 func(s *Store)refreshUsing(root *os.Root,force bool,o *Observer)(bool,error){
  snap,err:=s.snapshot();if err!=nil{return false,err}
  now,err:=o.observe(root,snap.Entries,force);if err!=nil{return false,err}
+ for from,to:=range renamePairs(snap.Entries,now,false){e:=now[to];e.ObjectID=snap.Entries[from].ObjectID;now[to]=e}
  paths:=[]string{}
- for _,p:=range union(snap.Entries,now,nil){if !equal(snap.Entries[p],now[p])||snap.Entries[p].Mtime!=now[p].Mtime{paths=append(paths,p)}}
+ for _,p:=range union(snap.Entries,now,nil){old,e:=snap.Entries[p],now[p];if !equal(old,e)||old.Mtime!=e.Mtime||old.FileKey!=e.FileKey||e.Kind!=""&&old.ObjectID==""{paths=append(paths,p)}}
  if len(paths)==0{return false,nil}
  changed:=false
  err=s.db.Update(func(tx *bolt.Tx)error{
@@ -179,6 +184,6 @@ func(s *Store)recover(root *os.Root,server bool)error{
   if server{_,_,e=s.finish(a.Path,current,nil)}else{e=s.clearPending()}
   return e
  }
- if server{_,_,err=s.finish(a.Path,a.New,a.Receipt)}else{err=s.clearPending()}
+ if server{_,_,err=s.finish(a.Path,localMetadata(root,a.Path,a.New),a.Receipt)}else{err=s.clearPending()}
  if err==nil{cleanupStage(root,a.Stage)};return err
 }
