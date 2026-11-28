@@ -1,7 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <winternl.h>
 #include <cfapi.h>
+#include <cstddef>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -43,7 +45,7 @@ HRESULT transfer(const CF_CALLBACK_INFO* ci,int64_t off,int64_t n,const void* da
     op.ConnectionKey=ci->ConnectionKey;op.TransferKey=ci->TransferKey;
     op.CorrelationVector=ci->CorrelationVector;op.RequestKey=ci->RequestKey;
     CF_OPERATION_PARAMETERS p{};
-    p.ParamSize=CF_SIZE_OF_OP_PARAM(TransferData);
+    p.ParamSize=static_cast<ULONG>(offsetof(CF_OPERATION_PARAMETERS,TransferData)+sizeof(p.TransferData));
     p.TransferData.Flags=CF_OPERATION_TRANSFER_DATA_FLAG_NONE;
     p.TransferData.CompletionStatus=status;p.TransferData.Buffer=data;
     p.TransferData.Offset.QuadPart=off;p.TransferData.Length.QuadPart=n;
@@ -106,9 +108,9 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
     if(FAILED(hr)){
         // Reconnect only to a root previously registered by this provider.
         std::vector<uint8_t> data(8192);DWORD used=0;
-        auto q=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_BASIC,data.data(),static_cast<DWORD>(data.size()),&used);
+        auto q=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
         if(FAILED(q))return hr;
-        auto* basic=reinterpret_cast<CF_SYNC_ROOT_BASIC_INFO*>(data.data());
+        auto* basic=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO*>(data.data());
         if(basic->SyncRootIdentityLength!=sizeof(rootIdentity)||memcmp(basic->SyncRootIdentity,rootIdentity,sizeof(rootIdentity))!=0)return hr;
     }
     const CF_CALLBACK_REGISTRATION callbacks[]={{CF_CALLBACK_TYPE_FETCH_DATA,fetch},CF_CALLBACK_REGISTRATION_END};

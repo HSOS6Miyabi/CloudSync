@@ -4,6 +4,9 @@
 #include <shellapi.h>
 #include <wincrypt.h>
 #include <filesystem>
+#include <functional>
+#include <stdexcept>
+#include <winrt/Microsoft.UI.Text.h>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -95,7 +98,7 @@ std::vector<wchar_t> child_environment(std::wstring const& token){
 SolidColorBrush brush(uint8_t r,uint8_t g,uint8_t b,uint8_t a=255){return SolidColorBrush(Windows::UI::Color{a,r,g,b});}
 TextBlock text(hstring const& value,double size=14,bool bold=false){
     TextBlock t;t.Text(value);t.FontSize(size);t.TextWrapping(TextWrapping::Wrap);
-    if(bold)t.FontWeight(Windows::UI::Text::FontWeights::SemiBold());return t;
+    if(bold)t.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());return t;
 }
 Button button(hstring const& title){Button b;b.Content(box_value(title));b.Padding({14,8,14,8});return b;}
 Border card(UIElement const& body){
