@@ -328,7 +328,22 @@ async fn authorize(State(s):State<Server>,req:Request<Body>,next:Next)->Response
     let auth=req.headers().get("authorization").and_then(|v|v.to_str().ok()).unwrap_or("");
     let basic=auth.strip_prefix("Basic ").and_then(|v|base64::engine::general_purpose::STANDARD.decode(v).ok()).and_then(|b|String::from_utf8(b).ok());
     let token=auth.strip_prefix("Bearer ").or_else(||basic.as_deref().and_then(|x|x.strip_prefix("cloudsync:"))).unwrap_or("");
-    if bool::from(token.as_bytes().ct_eq(s.token.as_bytes())){next.run(req).await}else{(StatusCode::UNAUTHORIZED,[("www-authenticate","Basic realm=\"CloudSync\"")],"Unauthorized").into_response()}
+    if !bool::from(token.as_bytes().ct_eq(s.token.as_bytes())){
+        return (StatusCode::UNAUTHORIZED,[("www-authenticate","Basic realm=\"CloudSync\"")],"Unauthorized").into_response();
+    }
+    if let Some(header)=req.headers().get("x-cloudsync-history"){
+        let Ok(value)=header.to_str()else{return bad("invalid history anchor").into_response();};
+        let parts:Vec<_>=value.split(':').collect();
+        if parts.len()!=3||!valid_hash(parts[2]){return bad("invalid history anchor").into_response();}
+        let Ok(seq)=parts[1].parse::<u64>()else{return bad("invalid history sequence").into_response();};
+        let epoch=parts[0].to_owned();let hash=parts[2].to_owned();
+        if let Err(error)=blocking(move||{
+            let db=s.db.lock().unwrap();
+            ensure!(db.epoch()?==epoch&&db.history_checkpoint(seq)?.as_deref()==Some(hash.as_str()),"remote history changed");
+            Ok(())
+        }).await{return error.into_response();}
+    }
+    next.run(req).await
 }
 async fn snapshot(State(s):State<Server>)->Api<Json<Snapshot>>{blocking(move||s.db.lock().unwrap().snapshot()).await.map(Json)}
 async fn snapshot_page(State(s):State<Server>,Query(q):Query<SnapshotQuery>)->Api<Json<SnapshotPage>>{blocking(move||s.db.lock().unwrap().snapshot_page(&q.epoch,q.seq,&q.after,q.limit)).await.map(Json)}

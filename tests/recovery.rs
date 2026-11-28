@@ -165,3 +165,61 @@ fn client_rejects_replaced_root_before_sync(){
     let client=Client::open(&root,&state,url,TOKEN.into(),false).unwrap();
     assert_eq!(fs::read(client.w.root.join("offline")).unwrap(),b"unsynchronized");
 }
+
+#[test]
+fn restored_server_history_preserves_both_live_trees_after_sequence_reuse(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");let local=t.path().join("client");
+    let state=t.path().join("server-index");let client_state=t.path().join("client-index");
+    fs::create_dir(&root).unwrap();fs::create_dir(&local).unwrap();
+    fs::write(root.join("common"),b"old backup").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    s.db.lock().unwrap().db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    drop(s);let backup=t.path().join("backup.db");fs::copy(state.join("index.db"),&backup).unwrap();
+
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let running=serve(s.clone(),"127.0.0.1:0".into());let url=running.url.clone();
+    let mut c=Client::open(&local,&client_state,url.clone(),TOKEN.into(),false).unwrap();
+    c.sync_once(true).unwrap();
+    fs::write(root.join("common"),b"newer client copy").unwrap();fs::write(root.join("client-only"),b"lost at server").unwrap();
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let (epoch,seq)=cloudsync::clientdb::cursor(&c.db).unwrap();
+    let anchor=cloudsync::clientdb::checkpoint(&c.db).unwrap().unwrap();
+    assert_eq!(fs::read(local.join("common")).unwrap(),b"newer client copy");
+    running.finish();drop(s);drop(c);
+
+    fs::copy(&backup,state.join("index.db")).unwrap();
+    fs::write(root.join("common"),b"restored server edit").unwrap();
+    fs::remove_file(root.join("client-only")).unwrap();fs::write(root.join("server-only"),b"server data").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    {let db=s.db.lock().unwrap();assert_eq!(db.epoch().unwrap(),epoch);assert!(db.seq().unwrap()>=seq);assert_ne!(db.history_checkpoint(seq).unwrap().as_deref(),Some(anchor.as_str()));}
+    let running=serve(s.clone(),url.trim_start_matches("http://").to_string());
+    let mut c=Client::open(&local,&client_state,url,TOKEN.into(),false).unwrap();
+    c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+    for peer in [&root,&local]{
+        assert_eq!(fs::read(peer.join("common")).unwrap(),b"restored server edit");
+        assert_eq!(fs::read(peer.join("client-only")).unwrap(),b"lost at server");
+        assert_eq!(fs::read(peer.join("server-only")).unwrap(),b"server data");
+        assert!(fs::read_dir(peer).unwrap().filter_map(Result::ok).any(|d|fs::read(d.path()).is_ok_and(|x|x==b"newer client copy")));
+    }
+    running.finish();
+}
+
+#[tokio::test]
+async fn forked_history_anchor_rejects_a_stale_mutation(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("index");
+    fs::create_dir(&root).unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let (epoch,seq,anchor)={let db=s.db.lock().unwrap();let seq=db.seq().unwrap();(db.epoch().unwrap(),seq,db.history_checkpoint(seq).unwrap().unwrap())};
+    let m=Mutation{id:digest(b"stale"),path:"directory".into(),epoch:epoch.clone(),basis:0,entry:Entry::directory()};
+    let request=|hash:&str|Request::builder().method(Method::POST).uri("/v1/commit")
+        .header("authorization",format!("Bearer {TOKEN}")).header("content-type","application/json")
+        .header("x-cloudsync-history",format!("{epoch}:{seq}:{hash}"))
+        .body(Body::from(serde_json::to_vec(&m).unwrap())).unwrap();
+    let app=s.router();
+    let response=app.clone().oneshot(request(&digest(b"fork"))).await.unwrap();
+    assert_eq!(response.status(),StatusCode::CONFLICT);
+    assert!(!root.join("directory").exists());
+    let response=app.oneshot(request(&anchor)).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    assert!(root.join("directory").is_dir());
+}

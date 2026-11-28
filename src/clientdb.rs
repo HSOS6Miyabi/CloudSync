@@ -83,6 +83,24 @@ pub fn cursor(db:&Index)->Result<(String,u64)>{
     let seq=q("remote_seq")?.map(|v|v.parse()).transpose()?.unwrap_or(0);
     Ok((q("remote_epoch")?.unwrap_or_default(),seq))
 }
+pub fn checkpoint(db:&Index)->Result<Option<String>>{
+    let value:Option<String>=db.db.prepare_cached("SELECT value FROM meta WHERE key='remote_checkpoint'")?.query_row([],|r|r.get(0)).optional()?;
+    ensure!(value.as_deref().is_none_or(valid_hash),"invalid remote history checkpoint");
+    Ok(value)
+}
+pub(crate) fn set_checkpoint(db:&Connection,value:Option<&str>)->Result<()>{
+    if let Some(value)=value{
+        ensure!(valid_hash(value),"invalid remote history checkpoint");
+        db.execute("INSERT INTO meta VALUES('remote_checkpoint',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[value])?;
+    }else{db.execute("DELETE FROM meta WHERE key='remote_checkpoint'",[])?;}
+    Ok(())
+}
+pub fn recovery_scan_pending(db:&Index)->Result<bool>{
+    Ok(db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='recovery_scan')",[],|r|r.get(0))?)
+}
+pub fn finish_recovery_scan(db:&Index)->Result<()>{
+    db.db.execute("DELETE FROM meta WHERE key='recovery_scan'",[])?;Ok(())
+}
 pub fn entry(db:&Connection,scope:i64,p:&str)->Result<Entry>{
     let raw:Option<String>=db.prepare_cached("SELECT entry FROM client_entries WHERE scope=?1 AND path=?2")?.query_row(params![scope,p],|r|r.get(0)).optional()?;
     Ok(raw.map(|s|serde_json::from_str(&s)).transpose()?.unwrap_or_default())
@@ -116,6 +134,9 @@ pub fn remote_summaries(db:&Index)->Result<BTreeMap<u8,String>>{
 }
 // The new cursor and all snapshot pages become durable together.
 pub fn replace_remote(db:&Index,epoch:&str,seq:u64,expected:Option<&BTreeMap<u8,String>>,produce:impl FnOnce(&mut dyn FnMut(String,Entry)->Result<()>)->Result<()>)->Result<()>{
+    replace_remote_checked(db,epoch,seq,expected,None,false,produce)
+}
+pub fn replace_remote_checked(db:&Index,epoch:&str,seq:u64,expected:Option<&BTreeMap<u8,String>>,checkpoint:Option<&str>,recover:bool,produce:impl FnOnce(&mut dyn FnMut(String,Entry)->Result<()>)->Result<()>)->Result<()>{
     let t=db.db.unchecked_transaction()?;
     t.execute_batch("DROP TABLE IF EXISTS temp.remote_stage;CREATE TEMP TABLE remote_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,entry TEXT NOT NULL) WITHOUT ROWID;")?;
     {
@@ -132,7 +153,14 @@ pub fn replace_remote(db:&Index,epoch:&str,seq:u64,expected:Option<&BTreeMap<u8,
           ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry WHERE client_entries.entry<>excluded.entry;
         DROP TABLE remote_stage;
     ")?;
-    set_cursor(&t,epoch,seq)?;
+    if recover{
+        // Preserve both live trees when there is no trustworthy common ancestor.
+        t.execute_batch("DELETE FROM client_entries WHERE scope=0;
+            DELETE FROM client_operations;DELETE FROM client_move_origins;
+            INSERT OR IGNORE INTO client_pending SELECT path FROM client_entries;
+            INSERT OR REPLACE INTO meta VALUES('recovery_scan','1');")?;
+    }
+    set_cursor(&t,epoch,seq)?;set_checkpoint(&t,checkpoint)?;
     t.commit()?;Ok(())
 }
 fn set_cursor(db:&Connection,epoch:&str,seq:u64)->Result<()>{
@@ -140,6 +168,9 @@ fn set_cursor(db:&Connection,epoch:&str,seq:u64)->Result<()>{
     db.execute("INSERT INTO meta VALUES('remote_seq',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[seq.to_string()])?;Ok(())
 }
 pub fn apply_sketch(db:&Index,epoch:&str,seq:u64,removed:&[String],received:&Entries,expected:&BTreeMap<u8,String>)->Result<()>{
+    apply_sketch_checked(db,epoch,seq,removed,received,expected,None)
+}
+pub fn apply_sketch_checked(db:&Index,epoch:&str,seq:u64,removed:&[String],received:&Entries,expected:&BTreeMap<u8,String>,checkpoint:Option<&str>)->Result<()>{
     let t=db.db.unchecked_transaction()?;
     for p in removed{ensure!(t.execute("DELETE FROM client_entries WHERE scope=1 AND path=?1",[p])?==1,"missing decoded local symbol");}
     for(p,e)in received{
@@ -147,7 +178,7 @@ pub fn apply_sketch(db:&Index,epoch:&str,seq:u64,removed:&[String],received:&Ent
         t.execute("INSERT INTO client_entries VALUES(1,?1,?2)",params![p,serde_json::to_string(&e.wire())?])?;
     }
     ensure!(&digest_rows(&t,"SELECT path,entry FROM client_entries WHERE scope=1 ORDER BY path")?==expected,"sketch snapshot verification failed");
-    set_cursor(&t,epoch,seq)?;t.commit()?;Ok(())
+    set_cursor(&t,epoch,seq)?;set_checkpoint(&t,checkpoint)?;t.commit()?;Ok(())
 }
 pub fn observe(w:&Workspace,db:&Index,mode:Scan)->Result<()>{
     match mode{

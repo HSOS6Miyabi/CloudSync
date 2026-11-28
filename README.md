@@ -93,6 +93,12 @@ The SQLite content catalog records verified chunk hashes and offsets in existing
 Expired server change logs are recovered using bounded Rateless IBLT difference sketches for large indexes. Every decoded result is verified against the server's BLAKE3 partition summaries. If the sketch budget is exhausted or a snapshot changes, the client uses the partition or complete-snapshot recovery path. The sketch stream uses a compact binary representation over HTTP/1.1 or HTTP/2.
 
 
+## Server history recovery
+
+Clients save a history checkpoint atomically with each remote journal cursor. Checkpoints form a BLAKE3 chain of committed changes and remain available after the detailed journal expires. A lower sequence, different history epoch, or mismatched checkpoint initiates additive reconciliation of the live server and client trees. The restored server's existing version keeps its path; concurrent local content is uploaded as a conflict copy. Files available only on a client are uploaded, and server-only files are downloaded. Previously acknowledged deletions are reconsidered during recovery because the common history is no longer valid.
+
+An online-only placeholder whose previous content no longer exists on any accessible peer cannot be reconstructed; the affected operation reports an error without silently overwriting its local state. Retain independent backups of the workspace and its index. When upgrading an existing index, the first checkpoint is created at its current sequence. Native mutation requests from checkpoint-aware clients carry their history anchor, and a server rejects anchors from another history.
+
 ## Large workspaces and native moves
 
 The server stages complete scans in SQLite temporary tables and commits only after successful enumeration. Snapshot responses are paginated. Partition digests are calculated when requested. Content-defined chunk boundaries and BLAKE3 hashes are calculated using a bounded worker pool while preserving the existing wire format. Clients can apply clean file and directory renames without transferring file data, including Cloud Filter files with unchanged data. The provider can resolve a moved file by its stable server object identity and refresh the placeholder identity without invalidating cached ranges; source revisions and destination vacancy are verified before the server renames an object.

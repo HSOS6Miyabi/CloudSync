@@ -12,9 +12,17 @@ pub struct Snapshot{pub epoch:String,pub seq:u64,pub entries:Entries}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct SnapshotPage{pub epoch:String,pub seq:u64,pub entries:Entries,pub next:Option<String>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct Page{pub epoch:String,pub seq:u64,pub floor:u64,pub reset:bool,pub changes:Vec<Change>}
+pub struct Page{
+    pub epoch:String,pub seq:u64,pub floor:u64,pub reset:bool,pub changes:Vec<Change>,
+    #[serde(default)]pub anchor:Option<String>,
+    #[serde(default)]pub checkpoint:Option<String>,
+    #[serde(default)]pub head_checkpoint:Option<String>,
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct Ranges{pub epoch:String,pub seq:u64,pub groups:BTreeMap<u8,String>}
+pub struct Ranges{
+    pub epoch:String,pub seq:u64,pub groups:BTreeMap<u8,String>,
+    #[serde(default)]pub checkpoint:Option<String>,
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Mutation{pub id:String,pub path:String,pub epoch:String,pub basis:u64,pub entry:Entry}
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -38,6 +46,31 @@ fn entries(c:&Connection)->Result<Entries>{
     while let Some(r)=rows.next()?{let p:String=r.get(0)?;let s:String=r.get(1)?;out.insert(p,serde_json::from_str(&s)?);}
     Ok(out)
 }
+fn checkpoint(c:&Connection,seq:u64)->Result<Option<String>>{
+    if seq>i64::MAX as u64{return Ok(None);}
+    Ok(c.prepare_cached("SELECT hash FROM history_checkpoints WHERE seq=?1")?.query_row([seq as i64],|r|r.get(0)).optional()?)
+}
+fn init_checkpoints(db:&Connection)->Result<()>{
+    db.execute_batch("CREATE TABLE IF NOT EXISTS history_checkpoints(seq INTEGER PRIMARY KEY,hash TEXT NOT NULL);")?;
+    let t=db.unchecked_transaction()?;
+    let seq=number(&t,"seq")?;
+    if meta(&t,"history_checkpoint_version")?.is_none(){
+        ensure!(seq<=i64::MAX as u64,"invalid history sequence");
+        t.execute("INSERT INTO history_checkpoints VALUES(?1,?2)",params![seq as i64,digest(new_id().as_bytes())])?;
+        set(&t,"history_checkpoint_version","1")?;
+    }
+    ensure!(checkpoint(&t,seq)?.is_some_and(|hash|valid_hash(&hash)),"missing current history checkpoint");
+    t.commit()?;Ok(())
+}
+fn append_checkpoint(t:&Transaction,n:u64,p:&str,entry:&Entry)->Result<()>{
+    let previous=checkpoint(t,n-1)?.context("missing previous history checkpoint")?;
+    let mut hash=blake3::Hasher::new_derive_key("CloudSync history checkpoint v1");
+    hash.update(previous.as_bytes());hash.update(&n.to_le_bytes());
+    hash.update(&(p.len() as u64).to_le_bytes());hash.update(p.as_bytes());
+    hash.update(json(&entry.wire())?.as_bytes());
+    t.prepare_cached("INSERT INTO history_checkpoints VALUES(?1,?2)")?.execute(params![n as i64,hash.finalize().to_hex().to_string()])?;
+    Ok(())
+}
 fn update(t:&Transaction,p:&str,mut e:Entry)->Result<Entry>{
     let old=get_entry(t,p)?;
     if e.exists(){
@@ -49,12 +82,13 @@ fn update(t:&Transaction,p:&str,mut e:Entry)->Result<Entry>{
         if e.exists()&&e!=old{t.prepare_cached("UPDATE entries SET entry=?1 WHERE path=?2")?.execute(params![json(&e)?,p])?;}
         return Ok(e);
     }
-    let n=number(t,"seq")?+1;e.revision=n;
+    let n=number(t,"seq")?.checked_add(1).filter(|n|*n<=i64::MAX as u64).context("history sequence overflow")?;e.revision=n;
     if e.exists(){t.prepare_cached("INSERT INTO entries(path, entry, bucket) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry")?.execute(params![p,json(&e)?,prefix(p) as i64])?;}
     else{t.prepare_cached("DELETE FROM entries WHERE path=?1")?.execute([p])?;}
     crate::catalog::set_path(t,p,&e)?;
     crate::sketch::set(t,p,&e)?;
     t.prepare_cached("INSERT INTO changes VALUES (?1,?2,?3)")?.execute(params![n as i64,p,json(&e.wire())?])?;
+    append_checkpoint(t,n,p,&e)?;
     set(t,"seq",&n.to_string())?;
 
     t.prepare_cached("INSERT OR IGNORE INTO dirty_groups VALUES (?1)")?.execute([prefix(p) as i64])?;
@@ -102,6 +136,7 @@ impl Index{
         }
         binding.commit()?;
         if meta(&db,"epoch")?.is_none(){set(&db,"epoch",&new_id())?;}
+        init_checkpoints(&db)?;
         let mut result=Self{db};
         if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
         crate::catalog::init(&result.db)?;
@@ -113,6 +148,7 @@ impl Index{
     }
     pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
     pub fn seq(&self)->Result<u64>{number(&self.db,"seq")}
+    pub fn history_checkpoint(&self,seq:u64)->Result<Option<String>>{checkpoint(&self.db,seq)}
     pub fn entry(&self,p:&str)->Result<Entry>{get_entry(&self.db,p)}
     pub fn resolve_file(&self,path:&str,hash:&str,object_id:Option<&str>)->Result<(String,Entry)>{
         ensure!(valid_path(path)&&valid_hash(hash),"invalid file locator");
@@ -216,12 +252,16 @@ impl Index{
         },|p,e,m|visit(p,e,m)))
     }
     pub fn page(&self,epoch:&str,after:u64)->Result<Page>{
-        let mut page=Page{epoch:self.epoch()?,seq:self.seq()?,floor:number(&self.db,"floor")?,reset:false,changes:Vec::new()};
+        let mut page=Page{epoch:self.epoch()?,seq:self.seq()?,floor:number(&self.db,"floor")?,reset:false,changes:Vec::new(),anchor:None,checkpoint:None,head_checkpoint:None};
+        page.head_checkpoint=self.history_checkpoint(page.seq)?;
+        if page.epoch==epoch&&after<=page.seq{page.anchor=self.history_checkpoint(after)?;}
         page.reset=page.epoch!=epoch||after<page.floor||after>page.seq;
         if !page.reset{
             let mut s=self.db.prepare("SELECT seq,path,entry FROM changes WHERE seq>?1 ORDER BY seq LIMIT 1024")?;
             let mut rows=s.query([after as i64])?;while let Some(r)=rows.next()?{let seq:i64=r.get(0)?;let path:String=r.get(1)?;let e:String=r.get(2)?;page.changes.push(Change{seq:seq as u64,path,entry:serde_json::from_str(&e)?});}
-        }Ok(page)
+        }
+        page.checkpoint=if page.reset{page.head_checkpoint.clone()}else{self.history_checkpoint(page.changes.last().map_or(after,|ch|ch.seq))?};
+        Ok(page)
     }
     pub fn snapshot_page(&self,epoch:&str,seq:u64,after:&str,limit:usize)->Result<SnapshotPage>{
         ensure!(epoch==self.epoch()?&&seq==self.seq()?,"snapshot changed");
@@ -240,7 +280,8 @@ impl Index{
         {let t=self.db.unchecked_transaction()?;flush_groups(&t)?;t.commit()?;}
         let mut s=self.db.prepare("SELECT bucket,hash FROM groups")?;
         let rows=s.query_map([],|r|Ok((r.get::<_,i64>(0)? as u8,r.get::<_,String>(1)?)))?;
-        Ok(Ranges{epoch:self.epoch()?,seq:self.seq()?,groups:rows.collect::<rusqlite::Result<_>>()?})
+        let seq=self.seq()?;
+        Ok(Ranges{epoch:self.epoch()?,seq,groups:rows.collect::<rusqlite::Result<_>>()?,checkpoint:self.history_checkpoint(seq)?})
     }
     pub fn bucket(&self,epoch:&str,seq:u64,g:u8)->Result<Entries>{
         ensure!(epoch==self.epoch()?&&seq==self.seq()?,"snapshot changed");
@@ -336,9 +377,12 @@ impl Index{
     pub fn client_state(&self)->Result<ClientState>{Ok(ClientState{epoch:meta(&self.db,"remote_epoch")?.unwrap_or_default(),seq:number(&self.db,"remote_seq")?,base:self.client_map(0)?,remote:self.client_map(1)?,observed:self.client_map(2)?})}
     pub fn save_remote(&self,old:&Entries,next:&Entries,epoch:&str,seq:u64)->Result<()>{
         if old==next&&meta(&self.db,"remote_epoch")?.as_deref()==Some(epoch)&&number(&self.db,"remote_seq")?==seq{return Ok(());}
-        let t=self.db.unchecked_transaction()?;Self::map_update(&t,1,old,next)?;set(&t,"remote_epoch",epoch)?;set(&t,"remote_seq",&seq.to_string())?;t.commit()?;Ok(())
+        let t=self.db.unchecked_transaction()?;Self::map_update(&t,1,old,next)?;set(&t,"remote_epoch",epoch)?;set(&t,"remote_seq",&seq.to_string())?;crate::clientdb::set_checkpoint(&t,None)?;t.commit()?;Ok(())
     }
     pub fn apply_remote_page(&self,epoch:&str,after:u64,changes:&[Change])->Result<()>{
+        self.apply_remote_page_checked(epoch,after,changes,None)
+    }
+    pub fn apply_remote_page_checked(&self,epoch:&str,after:u64,changes:&[Change],checkpoint:Option<&str>)->Result<()>{
         ensure!(meta(&self.db,"remote_epoch")?.as_deref()==Some(epoch)&&number(&self.db,"remote_seq")?==after,"remote cursor changed");
         let t=self.db.unchecked_transaction()?;
         let mut seq=after;
@@ -351,7 +395,8 @@ impl Index{
                 seq=ch.seq;
             }
         }
-        set(&t,"remote_seq",&seq.to_string())?;t.commit()?;Ok(())
+        set(&t,"remote_seq",&seq.to_string())?;
+        crate::clientdb::set_checkpoint(&t,checkpoint)?;t.commit()?;Ok(())
     }
     pub fn save_observed_delta(&self,removed:&[String],added:&Entries)->Result<()>{
         let t=self.db.unchecked_transaction()?;
