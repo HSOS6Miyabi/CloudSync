@@ -282,6 +282,9 @@ impl Session{
     pub fn verify_local(&self,r:&Reference,path:&Path)->Result<bool>{self.verification_plan(r)?.verify(path)}
     /// Enumerate the repository namespace and metadata without opening file data.
     pub fn tree(&self,id:&str,root:&str,mut visit:impl FnMut(FileVersion)->Result<()>)->Result<()>{
+        self.walk_nodes(id,root,|version,_|visit(version))
+    }
+    fn walk_nodes(&self,id:&str,root:&str,mut visit:impl FnMut(FileVersion,Node)->Result<()>)->Result<()>{
         let s=self.repo.get_snapshot_from_str(id,|_|true)?;
         let snapshot=s.id.to_hex().as_str().to_owned();
         let mut db=if let Some(catalog)=&self.catalog{Some(catalog.lock().map_err(|_|anyhow::anyhow!("repository metadata index unavailable"))?)}else{None};
@@ -289,7 +292,7 @@ impl Session{
         if let Some(tx)=&tx{tx.execute("DELETE FROM nodes WHERE snapshot<>?1",[&snapshot])?;}
         let root=snapshot_path(root)?;
         let n=self.node(&s,root)?.context("snapshot path does not exist")?;
-        if !n.is_dir(){return visit(version(&s,root,&n)?)}
+        if !n.is_dir(){return visit(version(&s,root,&n)?,n)}
         for item in self.repo.ls(&n,&LsOptions::default())?{
             let (p,n)=item?;
             let rel=p.to_str().context("non-Unicode snapshot path")?.replace('\\',"/");
@@ -299,7 +302,7 @@ impl Session{
                 tx.prepare_cached("INSERT INTO nodes VALUES(?1,?2,?3) ON CONFLICT(snapshot,path) DO UPDATE SET node=excluded.node")?
                     .execute(rusqlite::params![snapshot,name,serde_json::to_string(&n)?])?;
             }
-            visit(version(&s,&name,&n)?)?;
+            visit(version(&s,&name,&n)?,n)?;
         }
         if let Some(tx)=tx{tx.commit()?;}
         Ok(())
@@ -455,12 +458,12 @@ type SourceIter=<LocalSource as ReadSource>::Iter;
 type SourceReader=<SourceOpen as ReadSourceOpen>::Reader;
 #[derive(Default)]
 struct Verification{failed:AtomicBool,files:AtomicU64}
-struct CheckedSource{inner:LocalSource,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>}
+struct CheckedSource{inner:LocalSource,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>,preserved:Option<Arc<tempfile::TempPath>>}
 struct CheckedIter{inner:SourceIter,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>}
 enum OpenKind{Local(SourceOpen),Reference(SharedSession,Reference)}
 enum ReaderKind{Local(SourceReader),Reference(SharedSession,Reference)}
-struct CheckedOpen{inner:OpenKind,path:PathBuf,size:u64,stamp:std::time::SystemTime,key:String,verify:Arc<Verification>}
-struct CheckedReader{inner:ReaderKind,path:PathBuf,size:u64,stamp:std::time::SystemTime,key:String,read:u64,verify:Arc<Verification>}
+struct CheckedOpen{inner:OpenKind,path:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,verify:Arc<Verification>}
+struct CheckedReader{inner:ReaderKind,path:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,read:u64,verify:Arc<Verification>}
 impl Read for CheckedReader{
     fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
         let result=match &mut self.inner{
@@ -483,8 +486,8 @@ impl Read for CheckedReader{
 }
 impl Drop for CheckedReader{
     fn drop(&mut self){
-        let good=fs::symlink_metadata(&self.path).ok().is_some_and(|m|
-            m.is_file()&&m.len()==self.size&&m.modified().ok()==Some(self.stamp)&&model::file_key(&self.path,&m)==self.key);
+        let good=self.stamp.is_none_or(|stamp|fs::symlink_metadata(&self.path).ok().is_some_and(|m|
+            m.is_file()&&m.len()==self.size&&m.modified().ok()==Some(stamp)&&model::file_key(&self.path,&m)==self.key));
         if !good||self.read!=self.size{self.verify.failed.store(true,Ordering::Relaxed);}
     }
 }
@@ -529,9 +532,8 @@ impl Iterator for CheckedIter{
                     let m=fs::symlink_metadata(&item.path)?;
                     ensure!(m.is_file()&&m.len()==item.node.meta.size,"source file changed");
                     let inner=match remote{Some(r)=>r,None=>OpenKind::Local(item.open.context("missing source reader")?)};
-                    Some(CheckedOpen{inner,path:item.path.clone(),size:m.len(),stamp:m.modified()?,key:model::file_key(&item.path,&m),verify:self.verify.clone()})
+                    Some(CheckedOpen{inner,path:item.path.clone(),size:m.len(),stamp:Some(m.modified()?),key:model::file_key(&item.path,&m),verify:self.verify.clone()})
                 }else{None};
-                if !item.node.is_dir(){self.verify.files.fetch_add(1,Ordering::Relaxed);}
                 Ok(Some(ReadSourceEntry{path:item.path,node:item.node,open}))
             })();
             match result{
@@ -542,12 +544,124 @@ impl Iterator for CheckedIter{
         }
     }
 }
+// Preserve excluded repository entries in the new snapshot. The temporary
+// SQLite table permits a bounded-memory merge with the sorted local walk.
+fn preserve_entries(w:&Workspace,rules:&Rules,session:&SharedSession,base:(&str,&str))->Result<Option<Arc<tempfile::TempPath>>>{
+    if rules.is_empty(){return Ok(None)}
+    let temp=tempfile::NamedTempFile::new_in(&w.work)?.into_temp_path();
+    let mut db=rusqlite::Connection::open(&temp)?;
+    db.execute_batch("PRAGMA journal_mode=DELETE;PRAGMA cache_size=-8192;
+        CREATE TABLE preserved(sort_key TEXT PRIMARY KEY,path TEXT NOT NULL,node TEXT NOT NULL,reference TEXT,required INTEGER NOT NULL) WITHOUT ROWID;")?;
+    let t=db.transaction()?;
+    let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+    let repository=session.repository_id();
+    let prefix=if base.1.is_empty(){String::new()}else{format!("{}/",base.1)};
+    {
+        let mut insert=t.prepare_cached("INSERT INTO preserved VALUES(?1,?2,?3,?4,?5)")?;
+        let mut require=t.prepare_cached("UPDATE preserved SET required=1 WHERE sort_key=?1")?;
+        session.walk_nodes(base.0,base.1,|v,n|{
+            let p=v.path.strip_prefix(&prefix).context("repository path outside selected root")?;
+            ensure!(model::valid_path(p),"invalid preserved path");
+            let excluded=rules.excludes(p);
+            if !excluded&&!n.is_dir(){return Ok(())}
+            let reference=if n.is_file(){Some(serde_json::to_string(&Reference::from_version(&repository,&v)?)?)}else{None};
+            ensure!(n.is_dir()||n.is_file(),"unsupported excluded repository entry");
+            insert.execute(rusqlite::params![p.replace('/',"\u{1}"),p,serde_json::to_string(&n)?,reference,excluded])?;
+            if excluded{
+                // Parents may have been removed locally while an excluded
+                // descendant was still present in the repository.
+                for(i,_)in p.match_indices('/'){require.execute([p[..i].replace('/',"\u{1}")])?;}
+            }
+            Ok(())
+        })?;
+    }
+    t.execute("DELETE FROM preserved WHERE required=0",[])?;
+    let count:i64=t.query_row("SELECT COUNT(*) FROM preserved",[],|r|r.get(0))?;
+    t.commit()?;drop(db);
+    Ok(if count==0{None}else{Some(Arc::new(temp))})
+}
+type SourceItem=rc::RusticResult<ReadSourceEntry<CheckedOpen>>;
+struct PreservedIter{
+    db:rusqlite::Connection,_file:Arc<tempfile::TempPath>,after:String,root:PathBuf,session:SharedSession,verify:Arc<Verification>,finished:bool,
+}
+impl PreservedIter{
+    fn open(file:Arc<tempfile::TempPath>,root:PathBuf,session:SharedSession,verify:Arc<Verification>)->Result<Self>{
+        let db=rusqlite::Connection::open_with_flags(file.as_ref(),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self{db,_file:file,after:String::new(),root,session,verify,finished:false})
+    }
+}
+impl Iterator for PreservedIter{
+    type Item=SourceItem;
+    fn next(&mut self)->Option<Self::Item>{
+        use rusqlite::OptionalExtension;
+        if self.finished{return None}
+        let result=(||->Result<Option<ReadSourceEntry<CheckedOpen>>>{
+            let row=self.db.prepare_cached("SELECT sort_key,path,node,reference FROM preserved WHERE sort_key>?1 ORDER BY sort_key LIMIT 1")?
+                .query_row([&self.after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
+            let Some((key,path,node,reference))=row else{return Ok(None)};
+            self.after=key;
+            let node:Node=serde_json::from_str(&node)?;
+            let path=self.root.join(path);
+            let open=if let Some(raw)=reference{
+                let r:Reference=serde_json::from_str(&raw)?;
+                let size=r.size;
+                Some(CheckedOpen{inner:OpenKind::Reference(self.session.clone(),r),path:path.clone(),size,stamp:None,key:String::new(),verify:self.verify.clone()})
+            }else{None};
+            Ok(Some(ReadSourceEntry{path,node,open}))
+        })();
+        match result{
+            Ok(Some(v))=>Some(Ok(v)),
+            Ok(None)=>{self.finished=true;None},
+            Err(e)=>{self.finished=true;self.verify.failed.store(true,Ordering::Relaxed);Some(Err(err(e)))}
+        }
+    }
+}
+struct MergedIter{
+    local:std::iter::Peekable<CheckedIter>,
+    preserved:Option<std::iter::Peekable<PreservedIter>>,
+    initial_error:Option<Box<rc::RusticError>>,
+    verify:Arc<Verification>,
+}
+impl Iterator for MergedIter{
+    type Item=SourceItem;
+    fn next(&mut self)->Option<Self::Item>{
+        if let Some(e)=self.initial_error.take(){self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(e))}
+        let result=if let Some(remote)=&mut self.preserved{
+            match(self.local.peek(),remote.peek()){
+                (Some(Err(_)),_)=>self.local.next(),
+                (_,Some(Err(_)))=>remote.next(),
+                (Some(Ok(l)),Some(Ok(r)))=>match l.path.cmp(&r.path){
+                    std::cmp::Ordering::Less=>self.local.next(),
+                    std::cmp::Ordering::Greater=>remote.next(),
+                    std::cmp::Ordering::Equal=>{
+                        let l=self.local.next().unwrap().unwrap();
+                        let r=remote.next().unwrap().unwrap();
+                        if l.node.is_dir()&&r.node.is_dir(){Some(Ok(l))}
+                        else{self.verify.failed.store(true,Ordering::Relaxed);Some(Err(err(anyhow::anyhow!("local path conflicts with a preserved excluded entry: {}",l.path.display()))))}
+                    }
+                },
+                (None,_)=>remote.next(),
+                (_,None)=>self.local.next(),
+            }
+        }else{self.local.next()};
+        if let Some(Ok(v))=&result{if !v.node.is_dir(){self.verify.files.fetch_add(1,Ordering::Relaxed);}}
+        result
+    }
+}
 impl ReadSource for CheckedSource{
     type Open=CheckedOpen;
-    type Iter=CheckedIter;
+    type Iter=MergedIter;
     fn size(&self)->rc::RusticResult<Option<u64>>{Ok(None)}
     fn entries(&self)->Self::Iter{
-        CheckedIter{inner:self.inner.entries(),root:self.root.clone(),rules:self.rules.clone(),verify:self.verify.clone(),session:self.session.clone()}
+        let local=CheckedIter{inner:self.inner.entries(),root:self.root.clone(),rules:self.rules.clone(),verify:self.verify.clone(),session:self.session.clone()}.peekable();
+        let (preserved,initial_error)=match (&self.preserved,&self.session){
+            (Some(file),Some(session))=>match PreservedIter::open(file.clone(),self.root.clone(),session.clone(),self.verify.clone()){
+                Ok(iter)=>(Some(iter.peekable()),None),Err(e)=>(None,Some(err(e))),
+            },
+            (Some(_),None)=>(None,Some(err(anyhow::anyhow!("missing repository session")))),
+            _=>(None,None),
+        };
+        MergedIter{local,preserved,initial_error,verify:self.verify.clone()}
     }
 }
 fn escape_glob(p:&str)->String{
@@ -558,7 +672,7 @@ fn escape_glob(p:&str)->String{
 pub fn backup_workspace(w:&Workspace,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
     backup_with_session(w,config,password,label,None,None)
 }
-pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,session:Option<SharedSession>,parent:Option<&str>)->Result<Option<Snapshot>>{
+pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,session:Option<SharedSession>,base:Option<(&str,&str)>)->Result<Option<Snapshot>>{
     w.verify()?;
     ensure!(!label.is_empty()&&label.len()<=256,"invalid snapshot workspace label");
     let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
@@ -571,13 +685,17 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     opts.no_scan=true;
     opts.as_path=Some(PathBuf::from("workspace"));
     opts.parent_opts.skip_if_unchanged=true;
-    if let Some(parent)=parent{opts.parent_opts.parents=vec![parent.to_owned()];}
+    if let Some((parent,"workspace"))=base{opts.parent_opts.parents=vec![parent.to_owned()];}
     opts.excludes.iglobs.push(format!("!{}",model::WORK));
     for p in rules.literals(){opts.excludes.iglobs.push(format!("!/{}",escape_glob(p)));}
     for p in rules.globs(){opts.excludes.iglobs.push(if p.contains('/'){format!("!/{p}")}else{format!("!{p}")});}
     let source=LocalSource::new(LocalSourceSaveOptions::default(),&opts.excludes,&LocalSourceFilterOptions::default(),std::slice::from_ref(&w.root))?;
     let verify=Arc::new(Verification::default());
-    let source=CheckedSource{inner:source,root:w.root.clone(),rules,verify:verify.clone(),session};
+    let preserved=match (&session,base){
+        (Some(session),Some(base))=>preserve_entries(w,&rules,session,base)?,
+        _=>None,
+    };
+    let source=CheckedSource{inner:source,root:w.root.clone(),rules,verify:verify.clone(),session,preserved};
     let mut sn=SnapshotOptions::default();sn.label=Some(label.into());sn.host=Some(label.into());sn.command=Some("CloudSync workspace backup".into());
     let snap=repo.archive(&opts,&source,sn.to_snapshot()?,std::slice::from_ref(&w.root))?;
     w.verify()?;
@@ -634,6 +752,30 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn mounted_backup_preserves_excluded_repository_entries(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir/keep.txt"),b"preserved remote file").unwrap();
+        fs::write(root.join("dir/remove.txt"),b"deleted remote file").unwrap();
+        fs::write(root.join("edit.txt"),b"old").unwrap();
+        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let password="preserve-test";
+        init(&config,password).unwrap();
+        let a=backup(&root,&state,&config,password,"preserve").unwrap().unwrap();
+        fs::write(state.join("exclusions.txt"),"dir/keep.txt\n").unwrap();
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("edit.txt"),b"new").unwrap();
+        let w=Workspace::open(&root,&state).unwrap();
+        let session=Arc::new(Mutex::new(Session::open(&config,password,None).unwrap()));
+        let b=backup_with_session(&w,&config,password,"preserve",Some(session),Some((&a.id,"workspace"))).unwrap().unwrap();
+        let s=Session::open(&config,password,None).unwrap();
+        assert_eq!(s.read_range(&b.id,"workspace/dir/keep.txt",0,21).unwrap(),b"preserved remote file");
+        assert!(s.read_range(&b.id,"workspace/dir/remove.txt",0,1).is_err());
+        assert_eq!(s.read_range(&b.id,"workspace/edit.txt",0,3).unwrap(),b"new");
+        assert!(!root.join("dir").exists());
+    }
     #[test]
     fn local_repository_versions_ranges_and_identical_snapshot(){
         let t=tempfile::tempdir().unwrap();

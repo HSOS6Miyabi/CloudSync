@@ -23,6 +23,7 @@ impl Mounted{
             CREATE TABLE IF NOT EXISTS restic_files(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,reference TEXT) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS restic_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,version TEXT NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS restic_pins(snapshot TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS restic_excluded(path TEXT PRIMARY KEY) WITHOUT ROWID;
         ")?;
         let binding=serde_json::to_string(&(&repository,label))?;
         let old:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional()?;
@@ -121,11 +122,9 @@ impl Mounted{
                 if rules.excludes(&p){
                     // Remember the remote entry without projecting or changing
                     // it locally; retention must preserve its snapshot.
-                    let old:Option<String>=self.db.db.query_row("SELECT kind FROM restic_files WHERE path=?1",[&p],|r|r.get(0)).optional()?;
-                    if old.is_none(){
-                        if kind=="file"{let v:FileVersion=serde_json::from_str(&raw)?;let r=Reference::from_version(&self.repository,&v)?;self.remember(&p,"file",Some(&r))?;}
-                        else{self.remember(&p,"dir",None)?;}
-                    }
+                    if kind=="file"{let v:FileVersion=serde_json::from_str(&raw)?;let r=Reference::from_version(&self.repository,&v)?;self.remember(&p,"file",Some(&r))?;}
+                    else{self.remember(&p,"dir",None)?;}
+                    self.db.db.execute("INSERT OR IGNORE INTO restic_excluded VALUES(?1)",[&p])?;
                     continue
                 }
                 let target=self.w.path(&p)?;
@@ -180,7 +179,13 @@ impl Mounted{
             if rows.is_empty(){break}
             for(p,kind,r)in rows{
                 before=p.clone();
-                if rules.excludes(&p)||rules.intersects(&p){continue}
+                if rules.excludes(&p)||rules.intersects(&p){
+                    if !adopt&&rules.excludes(&p){
+                        self.db.db.execute("DELETE FROM restic_excluded WHERE path=?1",[&p])?;
+                        self.db.db.execute("DELETE FROM restic_files WHERE path=?1",[&p])?;
+                    }
+                    continue
+                }
                 let target=self.w.path(&p)?;
                 if target.exists()&&!adopt{
                     if kind=="dir"{
@@ -233,6 +238,37 @@ impl Mounted{
         self.stage_refresh(&head)?;self.apply(&head,false)?;
         Ok(true)
     }
+    // Restore missing remote entries when a path is re-included. A local
+    // file created or edited while excluded remains a local pending change.
+    fn restore_reincluded(&self,rules:&Rules)->Result<()>{
+        let mut after=String::new();
+        loop{
+            let rows=self.db.db.prepare_cached("SELECT x.path,f.kind,f.reference FROM restic_excluded x JOIN restic_files f ON f.path=x.path WHERE x.path>?1 ORDER BY x.path LIMIT 512")?
+                .query_map([&after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty(){break}
+            for (path,kind,raw) in rows{
+                after=path.clone();if rules.excludes(&path){continue}
+                let target=self.w.path(&path)?;
+                match fs::symlink_metadata(&target){
+                    Ok(m)=>{
+                        ensure!(!m.file_type().is_symlink()&&(if kind=="dir"{m.is_dir()}else{m.is_file()}),"re-included path type conflict: {path}");
+                        self.provider().policy(&target,false,false)?;
+                    }
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                        if kind=="dir"{fs::create_dir_all(&target)?;}
+                        else{
+                            if let Some(parent)=target.parent(){fs::create_dir_all(parent)?;}
+                            let r:Reference=serde_json::from_str(raw.as_deref().context("missing excluded reference")?)?;
+                            self.provider().create(&target,&r,0)?;
+                        }
+                    }
+                    Err(e)=>return Err(e.into()),
+                }
+                self.db.db.execute("DELETE FROM restic_excluded WHERE path=?1",[path])?;
+            }
+        }
+        Ok(())
+    }
     fn policy(&self,mode:Scan)->Result<()>{
         let rules=Rules::read(&self.w.state)?;
         let apply=|p:&Path|->Result<()>{
@@ -261,8 +297,10 @@ impl Mounted{
         let pending:bool=self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='restic_refresh_pending')",[],|r|r.get(0))?;
         ensure!(!pending,"resolve the pending remote change before publishing a snapshot");
         self.provider().status(1);
+        let rules=Rules::read(&self.w.state)?;
+        self.restore_reincluded(&rules)?;
         let head=self.head()?;
-        let result=restic::backup_with_session(&self.w,&self.config,&self.password,&self.label,Some(self.session.clone()),head.as_ref().filter(|h|h.root=="workspace").map(|h|h.snapshot.as_str()))?;
+        let result=restic::backup_with_session(&self.w,&self.config,&self.password,&self.label,Some(self.session.clone()),head.as_ref().map(|h|(h.snapshot.as_str(),h.root.as_str())))?;
         if let Some(s)=result{
             self.refresh_session()?;
             let head=Head{snapshot:s.id.clone(),root:"workspace".into()};
@@ -277,7 +315,7 @@ impl Mounted{
         cloud::revert_tree(&self.w.root,true)?;
         drop(self.provider.take());cloud::revert_tree(&self.w.root,false)?;cloud::unregister(&self.w.root)?;
         self.store.delete_file(&format!("cloudsync/refs/{}.json",self.db.epoch()?))?;
-        self.db.db.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending');")?;
+        self.db.db.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM restic_excluded;DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending');")?;
         println!("DETACH OK");Ok(())
     }
     pub fn run(&mut self,policy:Policy,remote_check:Duration)->Result<()>{
@@ -310,6 +348,7 @@ impl Mounted{
             if sync.exists(){let _=fs::remove_file(&sync);pending.changed(now);}
             let new_rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
             if new_rules!=rules{
+                self.restore_reincluded(&Rules::read(&self.w.state)?)?;
                 self.policy(Scan::Full(false))?;rules=new_rules;pending.changed(now);
             }
             if last_verify.elapsed()>=Duration::from_secs(900){

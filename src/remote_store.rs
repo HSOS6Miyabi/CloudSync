@@ -5,6 +5,10 @@ use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,HashMap},fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf},sync::{Arc,Mutex},time::Duration};
 use opendal::{Operator,ErrorKind};
 
+pub fn initialize_tls(){
+    static TLS:std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    TLS.get_or_init(||{let _=rustls::crypto::ring::default_provider().install_default();});
+}
 #[derive(Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config{
@@ -23,10 +27,7 @@ impl Config{
         Ok(crate::model::digest(&serde_json::to_vec(self)?))
     }
     pub fn open(&self)->Result<Store>{
-        // The storage adapters and HTTP client may enable different rustls
-        // providers. Select one before any TLS configuration is constructed.
-        static TLS:std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        TLS.get_or_init(||{let _=rustls::crypto::ring::default_provider().install_default();});
+        initialize_tls();
         let mut options:HashMap<String,String>=self.options.clone().into_iter().collect();
         for (k,v) in &self.credentials{
             options.insert(k.clone(),std::env::var(v).with_context(||format!("missing credential environment variable {v}"))?);

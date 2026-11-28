@@ -64,6 +64,7 @@ enum ResticCommand{
         #[arg(long,default_value_t=30)]min_interval_seconds:u64},
 }
 fn main()->Result<()>{
+    cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
     cloudsync::cloud::expose_placeholders()?;
     let register=|root:&std::path::Path,state:&std::path::Path,mode:&str,cloud:bool|->Result<()>{
