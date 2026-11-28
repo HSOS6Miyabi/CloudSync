@@ -1,0 +1,197 @@
+#ifndef AppVersion
+#define AppVersion "0.1.0"
+#endif
+#ifndef StageDir
+#error StageDir is required
+#endif
+#ifndef OutputDir
+#error OutputDir is required
+#endif
+
+[Setup]
+AppId={{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}
+AppName=CloudSync
+AppVersion={#AppVersion}
+AppVerName=CloudSync {#AppVersion}
+AppPublisher=CloudSync
+AppPublisherURL=https://github.com/HSOS6Miyabi/CloudSync
+AppSupportURL=https://github.com/HSOS6Miyabi/CloudSync/issues
+AppUpdatesURL=https://github.com/HSOS6Miyabi/CloudSync/releases
+DefaultDirName={localappdata}\Programs\CloudSync
+DefaultGroupName=CloudSync
+DisableProgramGroupPage=yes
+DisableDirPage=auto
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+MinVersion=10.0.17763
+SetupMutex=Local\CloudSync.Setup
+CloseApplications=no
+RestartApplications=no
+UninstallDisplayName=CloudSync
+UninstallDisplayIcon={app}\CloudSyncDesktop.exe
+OutputDir={#OutputDir}
+OutputBaseFilename=CloudSync-Setup-{#AppVersion}-x64
+SetupIconFile={#StageDir}\cloudsync.ico
+WizardImageFile={#StageDir}\wizard.bmp
+WizardSmallImageFile={#StageDir}\wizard-small.bmp
+WizardStyle=modern
+Compression=lzma2/fast
+SolidCompression=yes
+VersionInfoVersion={#AppVersion}
+VersionInfoDescription=CloudSync Desktop Setup
+VersionInfoCompany=CloudSync
+VersionInfoProductName=CloudSync
+Uninstallable=yes
+SetupLogging=yes
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: "autostart"; Description: "Start CloudSync when I sign in to Windows"; Flags: unchecked
+
+[Files]
+Source: "{#StageDir}\CloudSyncDesktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\cloudsync.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\Microsoft.WindowsAppRuntime.Bootstrap.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\crt\*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\WindowsAppRuntimeInstall-x64.exe"; Flags: dontcopy
+
+[Icons]
+Name: "{autoprograms}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\CloudSyncDesktop.exe"; Description: "Open CloudSync"; Flags: nowait postinstall skipifsilent unchecked
+
+[Code]
+const
+  DesktopMutex = 'Local\CloudSync.Desktop';
+  SettingsKey = 'Software\CloudSync\Desktop';
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+function StopDesktop(): Boolean;
+var
+  ExitCode, Attempt: Integer;
+  Exe: String;
+begin
+  Result := True;
+  if not CheckForMutexes(DesktopMutex) then exit;
+  Exe := ExpandConstant('{app}\CloudSyncDesktop.exe');
+  if not FileExists(Exe) then
+  begin
+    Result := False;
+    exit;
+  end;
+  if not Exec(Exe, '--shutdown', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+  begin
+    Result := False;
+    exit;
+  end;
+  if ExitCode <> 0 then
+  begin
+    Result := False;
+    exit;
+  end;
+  for Attempt := 1 to 600 do
+  begin
+    if not CheckForMutexes(DesktopMutex) then exit;
+    Sleep(250);
+  end;
+  Result := not CheckForMutexes(DesktopMutex);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExitCode: Integer;
+begin
+  Result := '';
+  if not StopDesktop() then
+  begin
+    Result := 'CloudSync is still synchronizing. Allow it to finish and quit it from the notification area, then run Setup again.';
+    exit;
+  end;
+  WizardForm.StatusLabel.Caption := 'Installing Windows App Runtime 1.8...';
+  ExtractTemporaryFile('WindowsAppRuntimeInstall-x64.exe');
+  if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-x64.exe'), '--quiet',
+    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+  begin
+    Result := 'Could not start the Windows App Runtime installer.';
+    exit;
+  end;
+  if (ExitCode <> 0) and (ExitCode <> 3010) then
+  begin
+    Result := 'Windows App Runtime installation failed (code ' + IntToStr(ExitCode) + ').';
+    exit;
+  end;
+  if ExitCode = 3010 then NeedsRestart := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Autostart: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if WizardIsTaskSelected('autostart') then
+      RegWriteStringValue(HKCU, SettingsKey, 'Autostart', '1');
+    if RegQueryStringValue(HKCU, SettingsKey, 'Autostart', Autostart) and (Autostart = '1') then
+      RegWriteStringValue(HKCU, RunKey, 'CloudSync',
+        '"' + ExpandConstant('{app}\CloudSyncDesktop.exe') + '" --background');
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  Root, Cloud: String;
+  ExitCode: Integer;
+begin
+  Result := False;
+  if not StopDesktop() then
+  begin
+    if not UninstallSilent then
+      MsgBox('CloudSync is still synchronizing. Wait for it to finish and quit it, then uninstall again.', mbError, MB_OK);
+    exit;
+  end;
+  Root := '';
+  RegQueryStringValue(HKCU, SettingsKey, 'RegisteredRoot', Root);
+  if Root = '' then
+  begin
+    if RegQueryStringValue(HKCU, SettingsKey, 'Cloud', Cloud) and (Cloud = '1') then
+      RegQueryStringValue(HKCU, SettingsKey, 'Root', Root);
+  end;
+  if Root <> '' then
+  begin
+    if not Exec(ExpandConstant('{app}\cloudsync.exe'), 'detach --root "' + Root + '"',
+      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    begin
+      if not UninstallSilent then
+        MsgBox('Could not check the CloudSync folder. Reinstall CloudSync and use Keep files locally and disconnect in Account settings.', mbError, MB_OK);
+      exit;
+    end;
+    if ExitCode <> 0 then
+    begin
+      if not UninstallSilent then
+        MsgBox('CloudSync still has files that must be restored locally, or the sync folder is unavailable.' + #13#10 +
+          'Open CloudSync, connect to the server, and select Keep files locally and disconnect in Account settings before uninstalling.',
+          mbError, MB_OK);
+      exit;
+    end;
+    RegWriteStringValue(HKCU, SettingsKey, 'RegisteredRoot', '');
+    RegWriteStringValue(HKCU, SettingsKey, 'RegisteredEndpoint', '');
+    RegWriteStringValue(HKCU, SettingsKey, 'Cloud', '0');
+  end;
+  Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RegDeleteValue(HKCU, RunKey, 'CloudSync');
+    RegDeleteValue(HKCU, SettingsKey, 'Token');
+    RegWriteStringValue(HKCU, SettingsKey, 'Autostart', '0');
+  end;
+end;
