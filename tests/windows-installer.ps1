@@ -1,10 +1,16 @@
-param([ValidateSet('x64','arm64')][string]$Architecture='x64')
+param([ValidateSet('x64','arm64')][string]$Architecture='x64', [switch]$RequireSigning)
 $ErrorActionPreference = 'Stop'
 $setups = @(Get-ChildItem 'dist/installer' -Filter "CloudSync-Setup-*-$Architecture.exe")
 if ($setups.Count -ne 1) { throw 'Expected one Windows setup executable' }
 $setup = $setups[0].FullName
 $expected = ((Get-Content "$setup.sha256" -Raw).Trim() -split '\s+')[0]
 if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $expected) { throw 'Installer checksum mismatch' }
+$publisher = $null
+if ($RequireSigning) {
+    $signature = Get-AuthenticodeSignature $setup
+    if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) { throw 'Release installer requires a trusted timestamped signature' }
+    $publisher = $signature.SignerCertificate.Thumbprint
+}
 $test = Join-Path $env:RUNNER_TEMP ('cloudsync-install-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $test | Out-Null
 $install = Join-Path $test 'Application'
@@ -31,6 +37,15 @@ function Run-Wait([string]$File,[string]$Arguments,[bool]$ExpectSuccess=$true) {
 function Assert-File([string]$File,[string]$Content) {
     if (-not (Test-Path $File) -or [IO.File]::ReadAllText($File) -ne $Content) { throw "Unexpected file content: $File" }
 }
+function Assert-InstalledSignatures {
+    if (-not $RequireSigning) { return }
+    foreach ($name in 'CloudSyncDesktop.exe','cloudsync.exe','unins000.exe') {
+        $signature = Get-AuthenticodeSignature (Join-Path $install $name)
+        if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate -or $signature.SignerCertificate.Thumbprint -ne $publisher) {
+            throw "Invalid release signature on installed $name"
+        }
+    }
+}
 function Install-CloudSync([string]$LogName) {
     $log = Join-Path $test $LogName
     $args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=""$install"" /TASKS=""desktopicon,autostart"" /LOG=""$log"""
@@ -43,6 +58,7 @@ try {
     Write-Host "Runtime before installation:"
     Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8 | Select-Object Name,Version,Architecture | Format-Table | Out-String | Write-Host
     Install-CloudSync 'install.log'
+    Assert-InstalledSignatures
     foreach ($name in 'CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','vcruntime140.dll','unins000.exe') {
         if (-not (Test-Path (Join-Path $install $name))) { throw "Missing installed file $name" }
     }
@@ -70,6 +86,7 @@ try {
     while (-not $desktop.HasExited -and $desktop.MainWindowHandle -eq 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250;$desktop.Refresh() }
     if ($desktop.HasExited -or $desktop.MainWindowHandle -eq 0) { throw 'Installed desktop failed to open' }
     Install-CloudSync 'upgrade.log'
+    Assert-InstalledSignatures
     if (-not $desktop.WaitForExit(15000)) { throw 'Upgrade did not stop the desktop gracefully' }
     Assert-File (Join-Path $workspace 'local.txt') 'unsynced local data'
     Assert-File (Join-Path $state 'sentinel') 'preserve index'

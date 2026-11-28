@@ -53,27 +53,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Package portable binaries and verify installer checksums
-        run: |
-          mkdir -p release
-          for arch in x64 arm64; do
-            dir="artifacts/cloudsync-installer-$arch"
-            setup="CloudSync-Setup-$(sed -n 's/^v//p' <<< "$GITHUB_REF_NAME")-$arch.exe"
-            (cd "$dir" && sha256sum -c "$setup.sha256")
-            cp "$dir/$setup" "$dir/$setup.sha256" release/
-          done
-          test "$(find release -name '*-x64.exe' | wc -l)" -eq 1
-          test "$(find release -name '*-arm64.exe' | wc -l)" -eq 1
-          for dir in artifacts/cloudsync-core-* artifacts/cloudsync-desktop-*; do
-            [ -d "$dir" ] || continue
-            name=$(basename "$dir")
-            if [ "$name" = cloudsync-core-windows-latest ]; then continue; fi
-            (cd "$dir" && zip -r "$GITHUB_WORKSPACE/release/$name.zip" .)
-          done
-          for arch in x64 arm64; do
-            (cd "artifacts/cloudsync-desktop-$arch" && zip "$GITHUB_WORKSPACE/release/cloudsync-core-windows-$arch.zip" cloudsync.exe *.dll)
-          done
-          (cd release && sha256sum *.zip > portable.sha256)
+        run: python scripts/package_release.py artifacts release "$GITHUB_REF_NAME"
       - name: Publish signed release
         env:
           GH_TOKEN: ${{ github.token }}

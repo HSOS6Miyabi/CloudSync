@@ -99,7 +99,7 @@ jobs:
         run: |
           $sign = '${{ inputs.sign_release }}' -eq 'true'
           ./windows/installer/build.ps1 -Architecture ${{ matrix.arch }} -AgentPath target/${{ matrix.target }}/release/cloudsync.exe -RequireSigning:$sign
-      - if: inputs.sign_release == true
+      - name: Stage portable executables and app-local runtime
         shell: pwsh
         run: |
           Copy-Item windows/build/installer-stage/CloudSyncDesktop.exe windows/build/Release/ -Force
@@ -108,7 +108,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-desktop-${{ matrix.arch }}
-          path: windows/build/Release/
+          path: |
+            windows/build/Release/CloudSyncDesktop.exe
+            windows/build/Release/cloudsync.exe
+            windows/build/Release/*.dll
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-installer-${{ matrix.arch }}
@@ -136,7 +140,9 @@ jobs:
           path: dist/installer
       - name: Test installation, upgrade and safe uninstallation
         shell: pwsh
-        run: ./tests/windows-installer.ps1 -Architecture ${{ matrix.arch }}
+        run: |
+          $sign = '${{ inputs.sign_release }}' -eq 'true'
+          ./tests/windows-installer.ps1 -Architecture ${{ matrix.arch }} -RequireSigning:$sign
   scale:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -188,3 +194,23 @@ jobs:
       - name: Exercise signed update with disposable trusted certificates
         shell: pwsh
         run: ./tests/windows-signed-update.ps1
+  release-package:
+    needs: [core, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tests/test_package_release.py -v
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Verify release archives using actual build artifacts
+        run: |
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
+          python scripts/package_release.py artifacts release "v$version"
+          (cd release && sha256sum -c portable.sha256)
+          unzip -q release/cloudsync-core-ubuntu-latest.zip -d portable
+          test -x portable/cloudsync
+          portable/cloudsync --version | grep -Fx "cloudsync $version"
