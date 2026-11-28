@@ -440,15 +440,19 @@ pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusi
     if apply{
         ensure!(protected_snapshots(&store,&repository)?==protected&&store.list("locks")?.is_empty(),"repository references changed during maintenance");
         repo.prune(&prune,plan)?;
-        repo.check(CheckOptions::default())?.is_ok()?;
+        check_results(repo.check(CheckOptions::default())?)?;
     }
     Ok(MaintenanceReport{snapshots:decisions,protected_snapshots:protected.len(),repository_bytes,unused_pack_bytes,applied:apply})
+}
+fn check_results(results:rc::CheckResults)->Result<()>{
+    for (level,finding) in &results.0{eprintln!("Repository check {level:?}: {finding}");}
+    results.is_ok()?;
+    Ok(())
 }
 pub fn check(config:&Config,password:&str,read_data:bool)->Result<()>{
     let (repo,_lock)=open(config,password,None)?;
     let mut opts=CheckOptions::default();opts.read_data=read_data;
-    repo.check(opts)?.is_ok()?;
-    Ok(())
+    check_results(repo.check(opts)?)
 }
 
 // The upstream archiver can continue past an unreadable source entry. Record

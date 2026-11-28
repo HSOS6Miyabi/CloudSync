@@ -146,15 +146,48 @@ impl Ftp{
         ensure!(root.starts_with('/')&&!root.chars().any(char::is_control),"FTP root must be absolute");
         Ok(Self{endpoint,host,root,user:required(opts,"user")?.into(),password:required(opts,"password")?.into(),tls:scheme=="ftps",connection:Mutex::new(None)})
     }
-    fn rename(&self,from:&str,to:&str)->Result<()>{
+    fn connect(&self)->Result<suppaftp::NativeTlsFtpStream>{
         use suppaftp::{NativeTlsFtpStream,NativeTlsConnector,native_tls::TlsConnector};
+        use std::net::ToSocketAddrs;
+        let addr=self.endpoint.to_socket_addrs()?.next().context("FTP host not found")?;
+        let tcp=std::net::TcpStream::connect_timeout(&addr,Duration::from_secs(15))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(120)))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(120)))?;
+        let mut c=NativeTlsFtpStream::connect_with_stream(tcp)?;
+        if self.tls{c=c.into_secure(NativeTlsConnector::from(TlsConnector::new()?),&self.host)?;}
+        c.login(&self.user,&self.password)?;c.cwd(&self.root)?;
+        c.transfer_type(suppaftp::types::FileType::Binary)?;
+        c.set_passive_nat_workaround(true);
+        Ok(c.passive_stream_builder(|addr|{
+            use suppaftp::FtpError;
+            let stream=std::net::TcpStream::connect_timeout(&addr,Duration::from_secs(15)).map_err(FtpError::ConnectionError)?;
+            stream.set_read_timeout(Some(Duration::from_secs(120))).map_err(FtpError::ConnectionError)?;
+            stream.set_write_timeout(Some(Duration::from_secs(120))).map_err(FtpError::ConnectionError)?;
+            Ok(stream)
+        }))
+    }
+    fn read(&self,path:&str,offset:u64,len:u64)->Result<Vec<u8>>{
+        // REST has an offset but no end position. Close a short-range data
+        // connection without reusing its control channel; a complete transfer
+        // must consume the server's final response.
+        let mut c=self.connect()?;
+        let size=c.size(path).ok().map(|v|v as u64);
+        let end=offset.checked_add(len).context("invalid FTP range")?;
+        if let Some(size)=size{ensure!(end<=size,"FTP range outside file");}
+        if offset!=0{c.resume_transfer(usize::try_from(offset)?)?;}
+        let mut stream=c.retr_as_stream(path)?;
+        let mut buf=vec![0;usize::try_from(len)?];
+        stream.read_exact(&mut buf)?;
+        if size==Some(end){
+            let mut extra=[0;1];
+            ensure!(stream.read(&mut extra)?==0,"FTP file changed during read");
+            c.finalize_retr_stream(stream)?;
+        }else{drop(stream);}
+        Ok(buf)
+    }
+    fn rename(&self,from:&str,to:&str)->Result<()>{
         let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
-        if guard.is_none(){
-            let mut c=NativeTlsFtpStream::connect(&self.endpoint)?;
-            if self.tls{c=c.into_secure(NativeTlsConnector::from(TlsConnector::new()?),&self.host)?;}
-            c.login(&self.user,&self.password)?;c.cwd(&self.root)?;
-            *guard=Some(c);
-        }
+        if guard.is_none(){*guard=Some(self.connect()?);}
         let result=guard.as_mut().unwrap().rename(from,to);
         if result.is_err(){*guard=None;}
         result?;Ok(())
@@ -240,6 +273,7 @@ impl Store{
                 f.seek(SeekFrom::Start(offset))?;
                 let mut b=vec![0;len as usize];f.read_exact(&mut b)?;b
             }
+            Self::Remote{ftp:Some(ftp),..}=>ftp.read(p,offset,len)?,
             Self::Remote{op,runtime,..}=>runtime.block_on(async{op.read_with(p).range(offset..end).await})?.to_vec(),
         };
         ensure!(v.len() as u64==len,"short storage read");
