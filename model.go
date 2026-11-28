@@ -57,7 +57,7 @@ func checkPath(root *os.Root,p string) error {
   st,err:=root.Lstat(cur)
   if errors.Is(err,fs.ErrNotExist) {continue}
   if err!=nil{return err}
-  if st.Mode()&os.ModeSymlink!=0 || (!st.IsDir()&&!st.Mode().IsRegular()){return fs.ErrInvalid}
+  if st.Mode()&os.ModeSymlink!=0 || (!st.IsDir()&&!regularEntry(root,cur,st)){return fmt.Errorf("unsupported filesystem entry %s (%s): %w",cur,st.Mode(),fs.ErrInvalid)}
   if cur!=p&&!st.IsDir(){return fs.ErrInvalid}
  }
  return nil
@@ -84,12 +84,12 @@ func inspect(root *os.Root,p string,old Entry,force bool)(Entry,error){
  if err!=nil{return Entry{},err}
  localKey:=fileKey(root,p,st)
  if st.IsDir(){return Entry{Kind:"dir",FileKey:localKey},nil}
- if !st.Mode().IsRegular(){return Entry{},fs.ErrInvalid}
+ if !regularEntry(root,p,st){return Entry{},fs.ErrInvalid}
  if e,ok,err:=placeholderEntry(root,p,st);err!=nil{return Entry{},err}else if ok{e.FileKey=localKey;return e,nil}
  if !force&&old.Kind=="file"&&old.Size==st.Size()&&old.Mtime==st.ModTime().UnixNano()&&old.FileKey==localKey{return old,nil}
  f,err:=root.Open(p);if err!=nil{return Entry{},err};defer f.Close()
  before,err:=f.Stat();if err!=nil{return Entry{},err}
- if !os.SameFile(st,before)||!before.Mode().IsRegular(){return Entry{},errChanged}
+ if !os.SameFile(st,before)||!regularEntry(root,p,before){return Entry{},errChanged}
  h:=blake3.New();n,err:=io.Copy(h,f);if err!=nil{return Entry{},err}
  after,err:=f.Stat();if err!=nil{return Entry{},err}
  current,err:=root.Lstat(p);if err!=nil{return Entry{},err}

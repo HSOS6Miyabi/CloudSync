@@ -94,8 +94,21 @@ func filePath(root *os.Root,p string)(*uint16,error){
  return windows.UTF16PtrFromString(filepath.Join(root.Name(),filepath.FromSlash(p)))
 }
 func cloudHandle(root *os.Root,p string,access,share uint32)(windows.Handle,error){
- name,err:=filePath(root,p);if err!=nil{return windows.InvalidHandle,err}
+ if err:=checkPath(root,p);err!=nil{return windows.InvalidHandle,err}
+ return rawCloudHandle(root,p,access,share)
+}
+func rawCloudHandle(root *os.Root,p string,access,share uint32)(windows.Handle,error){
+ if !validPath(p){return windows.InvalidHandle,fs.ErrInvalid}
+ name,err:=windows.UTF16PtrFromString(filepath.Join(root.Name(),filepath.FromSlash(p)));if err!=nil{return windows.InvalidHandle,err}
  return windows.CreateFile(name,access,share,nil,windows.OPEN_EXISTING,0x00200000|0x02000000,0)
+}
+// Cloud placeholders are reparse points that Go may report as ModeIrregular.
+// The Cloud Filter API identifies them without reading or hydrating file data.
+func regularEntry(root *os.Root,p string,st fs.FileInfo)bool{
+ if st.Mode().IsRegular(){return true}
+ if st.Mode()&os.ModeSymlink!=0||st.Mode()&os.ModeIrregular==0{return false}
+ h,err:=rawCloudHandle(root,p,0x80,windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE);if err!=nil{return false};defer windows.CloseHandle(h)
+ yes,err:=isCloud(h);return err==nil&&yes
 }
 func isCloud(h windows.Handle)(bool,error){
  var data [2]uint32
@@ -116,7 +129,7 @@ func placeholderEntry(root *os.Root,p string,st fs.FileInfo)(Entry,bool,error){
  a,ok:=st.Sys().(*syscall.Win32FileAttributeData)
  if !ok||a.FileAttributes&0x400==0{return Entry{},false,nil}
  h,err:=cloudHandle(root,p,0x80,windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE);if err!=nil{return Entry{},false,err};defer windows.CloseHandle(h)
- yes,err:=isCloud(h);if err!=nil{return Entry{},false,err};if !yes{return Entry{},false,fs.ErrInvalid}
+ yes,err:=isCloud(h);if err!=nil{return Entry{},false,err};if !yes{return Entry{},false,fmt.Errorf("unrecognized cloud reparse point: %w",fs.ErrInvalid)}
  id,clean,_,err:=readCloud(h);if err!=nil{return Entry{},false,err}
  if !clean{return Entry{},false,nil}
  if id.Entry.Size!=st.Size(){return Entry{},false,errChanged}
