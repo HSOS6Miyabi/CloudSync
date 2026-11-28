@@ -13,13 +13,17 @@ pub struct MovePending{pub request:MoveRequest,pub file_key:String}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct MoveReceipt{pub seq:u64}
 
+pub fn tree_hasher(versioned:bool)->blake3::Hasher{blake3::Hasher::new_derive_key(if versioned{"CloudSync move revision v1"}else{"CloudSync move contents v1"})}
+pub fn hash_entry(h:&mut blake3::Hasher,relative:&str,e:&Entry,versioned:bool){
+    let mut v=e.wire();v.modified=0;
+    if !versioned{v.revision=0;v.object_id.clear();}
+    h.update(&(relative.len() as u64).to_le_bytes());h.update(relative.as_bytes());
+    h.update(&serde_json::to_vec(&v).expect("entry serialization"));
+}
 pub fn digest_tree(entries:&Entries,root:&str,versioned:bool)->String{
-    let mut h=blake3::Hasher::new_derive_key(if versioned{"CloudSync move revision v1"}else{"CloudSync move contents v1"});
+    let mut h=tree_hasher(versioned);
     for(p,e)in subtree(entries,root){
-        let relative=&p[root.len()..];let mut v=e.wire();v.modified=0;
-        if !versioned{v.revision=0;v.object_id.clear();}
-        h.update(&(relative.len() as u64).to_le_bytes());h.update(relative.as_bytes());
-        h.update(&serde_json::to_vec(&v).expect("entry serialization"));
+        hash_entry(&mut h,&p[root.len()..],e,versioned);
     }
     h.finalize().to_hex().to_string()
 }

@@ -14,3 +14,4 @@ pub mod journal;
 pub mod moves;
 pub mod storage;
 pub mod update;
+pub mod clientdb;
