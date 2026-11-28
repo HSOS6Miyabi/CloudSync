@@ -39,7 +39,8 @@ fn million_file_client_initial_and_active_sync(){
         assert!(process.0.try_wait().unwrap().is_none(),"{}",fs::read_to_string(&log).unwrap_or_default());
         if http.get(format!("{url}/v1/changes")).bearer_auth(TOKEN).query(&[("epoch",""),("after","0")])
             .send().is_ok_and(|r|r.status().is_success()){break;}
-        assert!(ready.elapsed()<Duration::from_secs(600),"server did not become ready");
+        let ready_limit=std::env::var("CLOUDSYNC_BENCH_READY_SECONDS").ok().and_then(|v|v.parse().ok()).unwrap_or(600);
+        assert!(ready.elapsed()<Duration::from_secs(ready_limit),"server did not become ready");
         std::thread::sleep(Duration::from_millis(250));
     }
     let mut client=Client::open(&local,&t.path().join("client-index"),url,TOKEN.into(),false).unwrap();

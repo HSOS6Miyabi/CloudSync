@@ -1,0 +1,61 @@
+name: Ten-million-file capacity
+on:
+  push:
+    branches: [cloudsync/scale-10m]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        workload: [index, filesystem, client]
+    env:
+      CLOUDSYNC_BENCH_RECORDS: '10000000'
+      CLOUDSYNC_BENCH_FILES: '10000000'
+      CLOUDSYNC_CLIENT_BENCH_FILES: '10000000'
+      CLOUDSYNC_BENCH_READY_SECONDS: '2400'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Reserve disk space on the disposable hosted runner
+        run: |
+          df -h / /tmp
+          df -i / /tmp
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h / /tmp
+          df -i / /tmp
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: 'false'
+      - name: Compile benchmark
+        run: |
+          if [ '${{ matrix.workload }}' = client ]; then
+            cargo test --release --test client_scale --no-run
+          else
+            cargo test --release --test scale --no-run
+          fi
+      - name: Run capacity test
+        shell: bash
+        run: |
+          set -o pipefail
+          export TMPDIR="$(mktemp -d /tmp/cloudsync-capacity.XXXXXX)"
+          case '${{ matrix.workload }}' in
+            index) /usr/bin/time -v cargo test --release --test scale million_record_streaming_index -- --ignored --nocapture 2>&1 | tee capacity.log ;;
+            filesystem) /usr/bin/time -v cargo test --release --test scale physical_file_tree -- --ignored --nocapture 2>&1 | tee capacity.log ;;
+            client) /usr/bin/time -v cargo test --release --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture 2>&1 | tee capacity.log ;;
+          esac
+      - name: Record disk usage
+        if: always()
+        run: |
+          df -h / /tmp
+          df -i / /tmp
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capacity-${{ matrix.workload }}
+          path: capacity.log
+          if-no-files-found: warn
