@@ -47,7 +47,7 @@ pub fn valid_path(s: &str) -> bool {
     })
 }
 #[derive(Clone)]
-pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String }
+pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, _locks: std::sync::Arc<(File,File)> }
 impl Workspace {
     pub fn open(root: &Path, state: &Path) -> Result<Self> {
         let root=root.canonicalize().context("open workspace")?;
@@ -60,11 +60,23 @@ impl Workspace {
         let m=fs::symlink_metadata(&work)?;
         ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid work directory");
         let identity=file_key(&root,&fs::metadata(&root)?);
-        Ok(Self{root,state,work,identity})
+        let work_identity=file_key(&work,&m);
+        #[cfg(any(unix,windows))]
+        ensure!(!identity.is_empty()&&!work_identity.is_empty(),"cannot determine workspace identity");
+        fn lock(p:&Path)->Result<File>{
+            if let Ok(m)=fs::symlink_metadata(p){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid workspace lock");}
+            let f=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p)?;
+            fs2::FileExt::try_lock_exclusive(&f).with_context(||format!("workspace or index already in use: {}",p.display()))?;
+            Ok(f)
+        }
+        let locks=std::sync::Arc::new((lock(&work.join("instance.lock"))?,lock(&state.join("instance.lock"))?));
+        Ok(Self{root,state,work,identity,work_identity,_locks:locks})
     }
     pub fn verify(&self)->Result<()> {
         let m=fs::metadata(&self.root)?;
         ensure!(m.is_dir() && file_key(&self.root,&m)==self.identity,"workspace unavailable or replaced");
+        let work=fs::symlink_metadata(&self.work)?;
+        ensure!(work.is_dir()&&!work.file_type().is_symlink()&&file_key(&self.work,&work)==self.work_identity,"workspace staging directory replaced");
         Ok(())
     }
     pub fn path(&self, name: &str) -> Result<PathBuf> {
@@ -182,8 +194,10 @@ pub fn sync_dir(p:&Path)->Result<()>{
     Ok(())
 }
 pub fn verify_file(p:&Path,e:&Entry)->Result<()>{
-    let m=manifest(File::open(p)?)?;
-    ensure!(m.size==e.size&&m.hash==e.hash,"file hash mismatch");Ok(())
+    let mut f=File::open(p)?;
+    let mut h=blake3::Hasher::new();
+    let n=std::io::copy(&mut f,&mut h)?;
+    ensure!(n==e.size&&h.finalize().to_hex().as_str()==e.hash,"file hash mismatch");Ok(())
 }
 #[derive(Clone,Serialize,Deserialize,Debug)]
 pub struct Apply { pub path:String,pub old:Entry,pub new:Entry,pub stage:String,pub backup:String }

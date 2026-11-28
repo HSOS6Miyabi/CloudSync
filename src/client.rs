@@ -1,10 +1,10 @@
-use crate::{cloud::Provider,index::*,model::*,server::{Missing,Upload}};
+use crate::{cloud::Provider,index::*,model::*,server::{Missing,Upload},observer::{Observer,Scan},transfer};
 use anyhow::{ensure,Context,Result};
 use reqwest::blocking::{Client as Http,Response};
 use serde::de::DeserializeOwned;
 use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRead,BufReader},path::{Path,PathBuf},sync::mpsc,time::Duration};
 
-pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>}
+pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize}
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
         ensure!(token.len()>=16,"token must contain at least 16 characters");
@@ -18,8 +18,9 @@ impl Client{
         let provider=if cloud{Some(Provider::start(&w.root,endpoint.clone(),token.clone())?)}else{None};
         db.recover(&w)?;
         let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self{w,db,http,endpoint,token,id,cloud:provider})
+        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM})
     }
+    pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
     fn req(&self,method:reqwest::Method,route:&str)->reqwest::blocking::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
     fn get<T:DeserializeOwned>(&self,route:&str,q:&[(&str,String)])->Result<T>{Ok(self.req(reqwest::Method::GET,route).query(q).send()?.error_for_status()?.json()?)}
     fn post<T:DeserializeOwned>(&self,route:&str,b:&impl serde::Serialize)->Result<T>{Ok(self.req(reqwest::Method::POST,route).json(b).send()?.error_for_status()?.json()?)}
@@ -58,25 +59,23 @@ impl Client{
         let m:Manifest=self.get("/v1/manifest",&[("path",p.into()),("hash",e.hash.clone())])?;
         ensure!(m.valid()&&m.entry().same(e),"invalid manifest");Ok(m)
     }
-    fn chunk(&self,p:&str,e:&Entry,c:&Chunk)->Result<Vec<u8>>{
-        let response=self.req(reqwest::Method::GET,"/v1/chunk").query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
-        bounded_chunk(response,c)
-    }
     fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry)->Result<Entry>{
-        let id=digest(format!("{}\0{}\0{}\0{}\0{}\0{}\0{}",self.id,s.epoch,s.seq,p,r.revision,e.kind,e.hash).as_bytes());
-        let m=Mutation{id,path:p.into(),epoch:s.epoch.clone(),basis:r.revision,entry:e.wire()};
+        let m=self.db.operation(&s.epoch,p,r.revision,e)?;
         if e.kind=="file"{
-            let mut f=File::open(self.w.path(source)?)?;
-            let mf=manifest(&mut f)?;ensure!(mf.entry().same(e),"local file changed");
+            let source=self.w.path(source)?;
+            let mf=manifest(File::open(&source)?)?;ensure!(mf.entry().same(e),"local file changed");
             let missing:Missing=self.post("/v1/upload",&Upload{mutation:m.clone(),manifest:mf.clone()})?;
             if let Some(v)=missing.committed{return Ok(v);}
-            for i in missing.missing{
-                let c=mf.chunks.get(i).context("invalid missing chunk")?;let b=read_chunk(&mut f,c)?;
+            let http=&self.http;let url=format!("{}/v1/upload/chunk",self.endpoint);let token=&self.token;
+            transfer::parallel(missing.missing.len(),self.parallelism,|n|{
+                let i=missing.missing[n];
+                let c=mf.chunks.get(i).context("invalid missing chunk")?;
+                let b=read_chunk(&mut File::open(&source)?,c)?;
                 let compressed=zstd::bulk::compress(&b,1)?;
-                let req=self.req(reqwest::Method::PUT,"/v1/upload/chunk").query(&[("id",m.id.clone()),("index",i.to_string())]);
+                let req=http.put(&url).bearer_auth(token).query(&[("id",m.id.clone()),("index",i.to_string())]);
                 let res=if compressed.len()+64<b.len(){req.header("x-cloudsync-encoding","zstd").body(compressed)}else{req.body(b)};
-                res.send()?.error_for_status()?;
-            }
+                res.send()?.error_for_status()?;Ok(())
+            })?;
         }
         let out:Entry=self.post("/v1/commit",&m)?;ensure!(out.same(e),"commit mismatch");Ok(out)
     }
@@ -89,12 +88,22 @@ impl Client{
             let path=self.w.path(p)?;let m=manifest(File::open(&path)?)?;
             if m.hash==l.hash{for c in m.chunks{reuse.insert(c.hash.clone(),c);}Some(File::open(path)?)}else{None}
         }else{None};
-        for c in &mf.chunks{
+        let mut missing=Vec::new();
+        for (i,c) in mf.chunks.iter().enumerate(){
             if read_chunk(&mut out,c).is_ok(){continue;}
             if let (Some(f),Some(src))=(&mut local,reuse.get(&c.hash)){if let Ok(b)=read_chunk(f,src){write_chunk(&mut out,c,&b)?;continue;}}
-            write_chunk(&mut out,c,&self.chunk(p,e,c)?)?;
+            missing.push(i);
         }
-        out.set_len(e.size)?;out.sync_all()?;drop(out);drop(local);
+        out.set_len(e.size)?;drop(local);drop(out);
+        let stage_path=self.w.work.join(&stage);
+        let http=&self.http;let url=format!("{}/v1/chunk",self.endpoint);let token=&self.token;
+        transfer::parallel(missing.len(),self.parallelism,|n|{
+            let c=&mf.chunks[missing[n]];
+            let response=http.get(&url).bearer_auth(token).query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
+            let b=bounded_chunk(response,c)?;
+            write_chunk(&mut OpenOptions::new().write(true).open(&stage_path)?,c,&b)
+        })?;
+        OpenOptions::new().write(true).open(&stage_path)?.sync_all()?;
         verify_file(&self.w.work.join(&stage),e)?;sync_dir(&self.w.work)?;Ok(stage)
     }
     fn pull(&mut self,p:&str,e:&Entry,l:&Entry)->Result<()>{
@@ -143,10 +152,13 @@ impl Client{
         if let Err(e)=self.db.record_activity(&a){eprintln!("Activity history: {e:#}");}
         if let Ok(line)=serde_json::to_string(&a){println!("ACTIVITY {line}");}
     }
-    pub fn sync_once(&mut self,force:bool)->Result<()>{
+    pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None)}
+    fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>)->Result<()>{
         self.db.recover(&self.w)?;
         let mut s=self.db.client_state()?;
-        let local=self.w.scan(&s.observed,force)?;self.db.save_observed(&s.observed,&local)?;s.observed=local.clone();
+        let local=match crate::observer::scan(&self.w,&s.observed,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
+        if let Err(e)=self.db.save_observed(&s.observed,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
+        s.observed=local.clone();
         self.fetch(&mut s)?;
         let keys:BTreeSet<String>=s.base.keys().chain(s.remote.keys()).chain(local.keys()).cloned().collect();
         let mut paths:Vec<_>=keys.into_iter().collect();
@@ -166,9 +178,10 @@ impl Client{
     }
     pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{
         let (tx,rx)=mpsc::sync_channel(1);
-        use notify::Watcher;
-        let signal=tx.clone();let mut watcher=notify::recommended_watcher(move |_:notify::Result<notify::Event>|{let _=signal.try_send(());})?;
-        watcher.watch(&self.w.root,notify::RecursiveMode::Recursive)?;
+        let signal=tx.clone();
+        let observer=match Observer::start(&self.w.root,move||{let _=signal.try_send(());}){
+            Ok(o)=>Some(o),Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
+        };
         if mode!="poll"{
             let endpoint=self.endpoint.clone();let token=self.token.clone();let mode=mode.to_string();
             std::thread::spawn(move||loop{
@@ -222,7 +235,8 @@ impl Client{
             if paused{println!("SYNC RESUMED");paused=false;}
             if sync.exists(){let _=fs::remove_file(&sync);}
             let force=last.elapsed()>Duration::from_secs(900);
-            match self.sync_once(force){
+            let mode=observer.as_ref().map(|o|o.take(force)).unwrap_or(Scan::Full(force));
+            match self.sync_scan(mode,observer.as_ref()){
                 Ok(())=>{if force{last=std::time::Instant::now();}println!("SYNC OK");}
                 Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
             }

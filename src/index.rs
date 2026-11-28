@@ -70,7 +70,7 @@ fn flush_groups(t:&Transaction)->Result<()>{
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
         let db=Connection::open(path)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
         if let Some(old)=meta(&db,"root")?{ensure!(old==name,"state belongs to another root");}
         else{set(&db,"root",&name)?;}
@@ -181,8 +181,20 @@ impl Index{
         t.execute("DELETE FROM activity WHERE id <= (SELECT MAX(id)-100 FROM activity)",[])?;
         t.commit()?;Ok(())
     }
+    pub fn operation(&self,epoch:&str,p:&str,basis:u64,e:&Entry)->Result<Mutation>{
+        let mut target=e.wire();target.modified=0;target.revision=0;target.object_id.clear();
+        let fingerprint=digest(&serde_json::to_vec(&(epoch,p,basis,&target))?);
+        let old:Option<(String,String)>=self.db.query_row("SELECT fingerprint,mutation FROM client_operations WHERE path=?1",[p],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((f,m))=old{if f==fingerprint{return Ok(serde_json::from_str(&m)?);}}
+        let mutation=Mutation{id:digest(new_id().as_bytes()),path:p.into(),epoch:epoch.into(),basis,entry:target};
+        self.db.execute("INSERT INTO client_operations VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint,mutation=excluded.mutation",params![p,fingerprint,json(&mutation)?])?;
+        Ok(mutation)
+    }
     pub fn save_base(&self,p:&str,e:&Entry)->Result<()>{
-        if e.exists(){self.db.execute("INSERT INTO client_entries VALUES (0,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(e)?])?;}
-        else{self.db.execute("DELETE FROM client_entries WHERE scope=0 AND path=?1",[p])?;}Ok(())
+        let t=self.db.unchecked_transaction()?;
+        if e.exists(){t.execute("INSERT INTO client_entries VALUES (0,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(e)?])?;}
+        else{t.execute("DELETE FROM client_entries WHERE scope=0 AND path=?1",[p])?;}
+        t.execute("DELETE FROM client_operations WHERE path=?1",[p])?;
+        t.commit()?;Ok(())
     }
 }

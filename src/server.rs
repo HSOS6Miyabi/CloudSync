@@ -3,7 +3,7 @@ use anyhow::{ensure,Result};
 use axum::{body::{Body,Bytes},extract::{DefaultBodyLimit,Query,State,WebSocketUpgrade},extract::ws::Message,http::{HeaderMap,StatusCode,Request},middleware::{self,Next},response::{IntoResponse,Response,sse::{Sse,Event,KeepAlive}},routing::{get,post,put,any},Json,Router};
 use base64::Engine;
 use serde::{Serialize,Deserialize};
-use std::{collections::{BTreeMap,HashMap},fs::{self,File,OpenOptions},path::Path, sync::{Arc,Mutex},time::Duration};
+use std::{collections::{BTreeMap,HashMap},fs::{self,File,OpenOptions},path::Path, sync::{Arc,Mutex,RwLock},time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::sync::{watch,Mutex as AsyncMutex};
 use tokio_stream::{wrappers::WatchStream,StreamExt};
@@ -16,6 +16,7 @@ pub struct Server{
     token:Arc<String>,
     pub notice:watch::Sender<u64>,
     writes:Arc<AsyncMutex<()>>,
+    uploads:Arc<Vec<RwLock<()>>>,
     dav:DavHandler,
     manifests:Arc<Mutex<HashMap<String,Manifest>>>,
 }
@@ -50,11 +51,13 @@ impl Server{
         let now=w.scan(&db.local_entries()?,true)?;db.observe_scan(now)?;
         let (notice,_)=watch::channel(db.seq()?);
         let dav=DavHandler::builder().filesystem(LocalFs::new(&w.root,false,false,false)).locksystem(MemLs::new()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),dav,manifests:Default::default()})
+        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,manifests:Default::default()})
     }
-    pub fn refresh(&self,force:bool)->Result<()>{
+    pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force))}
+    fn refresh_scan(&self,mode:crate::observer::Scan)->Result<()>{
         let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
-        let now=self.w.scan(&db.local_entries()?,force)?;
+        if matches!(mode,crate::observer::Scan::Unchanged){return self.w.verify();}
+        let now=crate::observer::scan(&self.w,&db.local_entries()?,mode)?;
         if db.observe_scan(now)?{self.notice.send_replace(db.seq()?);}
         Ok(())
     }
@@ -94,16 +97,20 @@ impl Server{
         let s=self.clone();
         let watcher=tokio::spawn(async move{
             let (tx,mut rx)=tokio::sync::mpsc::channel(1);
-            use notify::Watcher;
-            let mut watcher=notify::recommended_watcher(move |_:notify::Result<notify::Event>|{let _=tx.try_send(());}).ok();
-            if let Some(w)=&mut watcher{let _=w.watch(&s.w.root,notify::RecursiveMode::Recursive);}
+            let observer=match crate::observer::Observer::start(&s.w.root,move||{let _=tx.try_send(());}){
+                Ok(o)=>Some(o),Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
+            };
             let mut tick=tokio::time::interval(interval);
             let mut last=std::time::Instant::now();
             loop{
                 tokio::select!{_=tick.tick()=>{},Some(())=rx.recv()=>{tokio::time::sleep(Duration::from_millis(250)).await;while rx.try_recv().is_ok(){}}}
-                let _guard=s.writes.lock().await;
-                let x=s.clone();let force=last.elapsed()>Duration::from_secs(900);if force{last=std::time::Instant::now();}
-                if let Err(e)=blocking(move||x.refresh(force)).await{eprintln!("observe: {}",e.1);}
+                let guard=s.writes.clone().lock_owned().await;
+                let x=s.clone();let force=last.elapsed()>Duration::from_secs(900);
+                let mode=observer.as_ref().map(|o|o.take(force)).unwrap_or(crate::observer::Scan::Full(force));
+                match blocking(move||{let _guard=guard;x.refresh_scan(mode)}).await{
+                    Ok(())=>{if force{last=std::time::Instant::now();}},
+                    Err(e)=>{if let Some(o)=&observer{o.invalidate();}eprintln!("observe: {}",e.1);}
+                }
             }
         });
         let result=tokio::select!{
@@ -136,7 +143,13 @@ impl Server{
     }
     fn upload_path(&self,id:&str)->Result<std::path::PathBuf>{ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("upload-{id}")))}
     fn upload_info(&self,id:&str)->Result<std::path::PathBuf>{ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("upload-{id}.json")))}
+    fn upload_lock(&self,id:&str)->Result<&RwLock<()>>{
+        ensure!(valid_hash(id),"invalid upload ID");
+        let n=u8::from_str_radix(&id[..2],16)? as usize;
+        Ok(&self.uploads[n%self.uploads.len()])
+    }
     fn prepare_upload(&self,u:Upload)->Result<Missing>{
+        let _upload=self.upload_lock(&u.mutation.id)?.write().unwrap();
         ensure!(u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid manifest");
         let db=self.db.lock().unwrap();
         if let Some(e)=db.receipt(&u.mutation)?{return Ok(Missing{missing:vec![],committed:Some(e)});}
@@ -163,20 +176,25 @@ impl Server{
         Ok(Missing{missing,committed:None})
     }
     fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
+        let _upload=self.upload_lock(id)?.read().unwrap();
+        ensure!(!self.db.lock().unwrap().pending()?.is_some_and(|p|p.mutation.is_some_and(|m|m.id==id)),"upload is being committed");
         let u:Upload=serde_json::from_reader(File::open(self.upload_info(id)?)?)?;
         let c=u.manifest.chunks.get(index).ok_or_else(||anyhow::anyhow!("invalid chunk index"))?;
         let data=if compressed{zstd::bulk::decompress(body,c.len as usize)?}else{body.to_vec()};
         let mut f=OpenOptions::new().write(true).open(self.upload_path(id)?)?;
-        write_chunk(&mut f,c,&data)?;f.sync_data()?;Ok(())
+        write_chunk(&mut f,c,&data)?;Ok(())
     }
     fn commit_mutation(&self,m:Mutation)->Result<Entry>{
+        let _upload=self.upload_lock(&m.id)?.write().unwrap();
         let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
         if let Some(e)=db.receipt(&m)?{return Ok(e);}
         let old=self.validate_mutation(&m,&db)?;
         let stage=if m.entry.kind=="file"{
             let u:Upload=serde_json::from_reader(File::open(self.upload_info(&m.id)?)?)?;
             ensure!(serde_json::to_vec(&m)?==serde_json::to_vec(&u.mutation)?,"upload differs from mutation");
-            verify_file(&self.upload_path(&m.id)?,&m.entry)?;
+            let path=self.upload_path(&m.id)?;
+            verify_file(&path,&m.entry)?;
+            OpenOptions::new().write(true).open(&path)?.sync_all()?;
             format!("upload-{}",m.id)
         }else{String::new()};
         let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
@@ -207,15 +225,15 @@ async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>)->Api<Response>
     Ok(([("content-type","application/octet-stream"),("cache-control","no-store")],b).into_response())
 }
 async fn prepare(State(s):State<Server>,Json(u):Json<Upload>)->Api<Json<Missing>>{
-    let _guard=s.writes.lock().await;let v=s.clone();blocking(move||v.prepare_upload(u)).await.map(Json)
+    blocking(move||s.prepare_upload(u)).await.map(Json)
 }
 async fn put_chunk(State(s):State<Server>,Query(q):Query<PutChunk>,headers:HeaderMap,body:Bytes)->Api<StatusCode>{
     if body.len()>MAX_CHUNK{return Err(bad("chunk too large"));}
     let compressed=headers.get("x-cloudsync-encoding").is_some_and(|v|v=="zstd");
-    let _guard=s.writes.lock().await;let v=s.clone();blocking(move||v.accept_chunk(&q.id,q.index,&body,compressed)).await?;Ok(StatusCode::NO_CONTENT)
+    blocking(move||s.accept_chunk(&q.id,q.index,&body,compressed)).await?;Ok(StatusCode::NO_CONTENT)
 }
 async fn commit(State(s):State<Server>,Json(m):Json<Mutation>)->Api<Json<Entry>>{
-    let _guard=s.writes.lock().await;let v=s.clone();blocking(move||v.commit_mutation(m)).await.map(Json)
+    let guard=s.writes.clone().lock_owned().await;blocking(move||{let _guard=guard;s.commit_mutation(m)}).await.map(Json)
 }
 async fn events(State(s):State<Server>)->impl IntoResponse{
     let stream=WatchStream::new(s.notice.subscribe()).map(|seq|Ok::<_,std::convert::Infallible>(Event::default().event("change").id(seq.to_string()).data(seq.to_string())));
