@@ -940,7 +940,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         for(auto const& value:versions){auto v=value.GetObject();if(v.GetNamedString(L"kind")!=L"file")continue;auto id=std::wstring(v.GetNamedString(L"snapshot"));ids.push_back(id);auto row=StackPanel();row.Spacing(4);row.Padding({6,8,6,8});row.Children().Append(text(v.GetNamedString(L"time"),14,true));row.Children().Append(subdued(hstring(size_text(static_cast<uint64_t>(v.GetNamedNumber(L"size")))+L" · "+id.substr(0,12))));list.Items().Append(row);}
         auto body=StackPanel();body.Spacing(12);body.Children().Append(text(hstring(fs::path(selected).filename().wstring()),16,true));body.Children().Append(subdued(L"Restore a copy of a historical version. Your current file is preserved."));
         if(ids.empty())body.Children().Append(text(L"No file versions are available."));else{list.SelectedIndex(0);body.Children().Append(list);}
-        auto dialog=ContentDialog();dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());dialog.Title(box_value(L"File history"));dialog.Content(body);dialog.PrimaryButtonText(L"Restore copy");dialog.IsPrimaryButtonEnabled(!ids.empty());dialog.CloseButtonText(L"Close");
+        auto dialog=ContentDialog();auto content=settings.Content().as<FrameworkElement>();dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());dialog.Title(box_value(L"File history"));dialog.Content(body);dialog.PrimaryButtonText(L"Restore copy");dialog.IsPrimaryButtonEnabled(!ids.empty());dialog.CloseButtonText(L"Close");
         return {dialog,list,std::move(ids)};
     }
     winrt::fire_and_forget show_history(std::wstring selected){
@@ -1189,6 +1189,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         auto history=make_history_dialog(L"Quarterly report.docx",versions);
                         auto result=history.dialog.ShowAsync();
                         co_await winrt::resume_after(std::chrono::milliseconds(500));co_await ui;
+                        if(history.dialog.ActualTheme()!=settingsRoot.ActualTheme())throw std::runtime_error("Version history theme differs from settings");
                         if(history.ids.size()!=2||history.list.SelectedIndex()!=0||!history.dialog.IsPrimaryButtonEnabled())
                             throw std::runtime_error("Version history selection is unavailable");
                         capture_visual(settings,directory,theme.second+L"-"+viewport.second+L"-history-dialog",true,&setup);
