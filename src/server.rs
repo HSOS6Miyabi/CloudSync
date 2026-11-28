@@ -20,6 +20,7 @@ pub struct Server{
     dav:DavHandler,
     dav_locks:Box<MemLs>,
     manifests:Arc<Mutex<HashMap<String,Manifest>>>,
+    upload_manifests:Arc<Mutex<HashMap<String,Arc<Upload>>>>,
 }
 type Api<T>=std::result::Result<T,ApiError>;
 pub struct ApiError(StatusCode,String);
@@ -49,19 +50,26 @@ impl Server{
         let w=Workspace::open(root,state)?;
         let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
         db.recover(&w)?;
-        let now=w.scan(&db.local_entries()?,true)?;db.observe_scan(now)?;
+        let now=crate::catalog::observe_local(&w,&db,&db.local_entries()?,crate::observer::Scan::Full(true))?;
+        db.observe_scan(now)?;crate::catalog::prune(&db.db)?;
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default()})
+        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default()})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force))}
     fn refresh_scan(&self,mode:crate::observer::Scan)->Result<()>{
-        let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
-        if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
-        if matches!(mode,crate::observer::Scan::Unchanged){return self.w.verify();}
-        let now=crate::observer::scan(&self.w,&db.local_entries()?,mode)?;
+        let old={
+            let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+            if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
+            if matches!(mode,crate::observer::Scan::Unchanged){return self.w.verify();}
+            db.local_entries()?
+        };
+        let scrub=matches!(mode,crate::observer::Scan::Full(true));
+        let now=crate::catalog::observe(&self.w,&old,mode,|m|crate::catalog::store(&self.db.lock().unwrap().db,m))?;
+        let mut db=self.db.lock().unwrap();
         if db.observe_scan(now)?{self.notice.send_replace(db.seq()?);}
+        if scrub{crate::catalog::prune(&db.db)?;}
         Ok(())
     }
     pub fn router(&self)->Router{
@@ -130,7 +138,12 @@ impl Server{
         let e=self.db.lock().unwrap().entry(path)?;
         ensure!(e.kind=="file"&&e.hash==hash,"version unavailable");
         if let Some(m)=self.manifests.lock().unwrap().get(hash).cloned(){return Ok(m);}
-        let m=manifest(File::open(self.w.path(path)?)?)?;
+        let persisted=crate::catalog::manifest_for(&self.db.lock().unwrap().db,hash)?;
+        let m=if let Some(m)=persisted{m}else{
+            let m=manifest(File::open(self.w.path(path)?)?)?;
+            ensure!(m.hash==hash&&m.size==e.size,"file changed");
+            crate::catalog::store(&self.db.lock().unwrap().db,std::slice::from_ref(&m))?;m
+        };
         ensure!(m.hash==hash&&m.size==e.size,"file changed");
         let mut cache=self.manifests.lock().unwrap();if cache.len()>=512{cache.clear();}cache.insert(hash.into(),m.clone());Ok(m)
     }
@@ -150,6 +163,18 @@ impl Server{
         let n=u8::from_str_radix(&id[..2],16)? as usize;
         Ok(&self.uploads[n%self.uploads.len()])
     }
+    fn remember_upload(&self,u:Arc<Upload>){
+        let mut cache=self.upload_manifests.lock().unwrap();
+        let chunks:usize=cache.values().map(|v|v.manifest.chunks.len()).sum();
+        if cache.len()>=128||chunks.saturating_add(u.manifest.chunks.len())>262144{cache.clear();}
+        if u.manifest.chunks.len()<=262144{cache.insert(u.mutation.id.clone(),u);}
+    }
+    fn load_upload(&self,id:&str)->Result<Arc<Upload>>{
+        if let Some(u)=self.upload_manifests.lock().unwrap().get(id).cloned(){return Ok(u);}
+        let u:Arc<Upload>=Arc::new(serde_json::from_reader(File::open(self.upload_info(id)?)?)?);
+        ensure!(u.mutation.id==id&&u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid stored upload");
+        self.remember_upload(u.clone());Ok(u)
+    }
     fn prepare_upload(&self,u:Upload)->Result<Missing>{
         let _upload=self.upload_lock(&u.mutation.id)?.write().unwrap();
         ensure!(u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid manifest");
@@ -166,22 +191,25 @@ impl Server{
         let p=self.upload_path(&u.mutation.id)?;
         let mut f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p)?;
         let mut reused=HashMap::new();
-        let mut basis=if old.kind=="file"{let file=self.w.path(&u.mutation.path)?;let m=manifest(File::open(&file)?)?;if m.hash==old.hash{for c in m.chunks{reused.insert(c.hash.clone(),c);}Some(File::open(file)?)}else{None}}else{None};
+        let mut basis=if old.kind=="file"{let file=self.w.path(&u.mutation.path)?;let m=self.manifest(&u.mutation.path,&old.hash)?;if m.hash==old.hash{for c in m.chunks{reused.insert(c.hash.clone(),c);}Some(File::open(file)?)}else{None}}else{None};
         let mut missing=vec![];
         for (i,c) in u.manifest.chunks.iter().enumerate(){
             if read_chunk(&mut f,c).is_ok(){continue;}
             if let (Some(b),Some(src))=(&mut basis,reused.get(&c.hash)){
                 if let Ok(data)=read_chunk(b,src){write_chunk(&mut f,c,&data)?;continue;}
             }
+            let sources=crate::catalog::candidates(&self.db.lock().unwrap().db,c)?;
+            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(&mut f,c,&data)?;continue;}
             missing.push(i);
         }
         f.set_len(u.manifest.size)?;f.sync_all()?;sync_dir(&self.w.work)?;
+        self.remember_upload(Arc::new(u));
         Ok(Missing{missing,committed:None})
     }
     fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
         let _upload=self.upload_lock(id)?.read().unwrap();
         ensure!(!self.db.lock().unwrap().pending()?.is_some_and(|p|p.mutation.is_some_and(|m|m.id==id)),"upload is being committed");
-        let u:Upload=serde_json::from_reader(File::open(self.upload_info(id)?)?)?;
+        let u=self.load_upload(id)?;
         let c=u.manifest.chunks.get(index).ok_or_else(||anyhow::anyhow!("invalid chunk index"))?;
         let data=if compressed{zstd::bulk::decompress(body,c.len as usize)?}else{body.to_vec()};
         let mut f=OpenOptions::new().write(true).open(self.upload_path(id)?)?;
@@ -193,17 +221,18 @@ impl Server{
         if let Some(e)=db.receipt(&m)?{return Ok(e);}
         let old=self.validate_mutation(&m,&db)?;
         let stage=if m.entry.kind=="file"{
-            let u:Upload=serde_json::from_reader(File::open(self.upload_info(&m.id)?)?)?;
+            let u=self.load_upload(&m.id)?;
             ensure!(serde_json::to_vec(&m)?==serde_json::to_vec(&u.mutation)?,"upload differs from mutation");
             let path=self.upload_path(&m.id)?;
-            verify_file(&path,&m.entry)?;
+            verify_manifest(&path,&u.manifest)?;
             OpenOptions::new().write(true).open(&path)?.sync_all()?;
+            crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
             format!("upload-{}",m.id)
         }else{String::new()};
         let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
         db.prepare(&p)?;self.w.apply(&p.apply)?;
         let e=db.finish(&p,self.w.inspect(&m.path,None,true)?)?;
-        if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));let _=fs::remove_file(self.upload_info(&m.id)?);}
+        if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));let _=fs::remove_file(self.upload_info(&m.id)?);self.upload_manifests.lock().unwrap().remove(&m.id);}
         self.notice.send_replace(db.seq()?);Ok(e.wire())
     }
 }
@@ -218,14 +247,20 @@ async fn changes(State(s):State<Server>,Query(q):Query<ChangesQuery>)->Api<Json<
 async fn ranges(State(s):State<Server>)->Api<Json<Ranges>>{blocking(move||s.db.lock().unwrap().ranges()).await.map(Json)}
 async fn bucket(State(s):State<Server>,Query(q):Query<BucketQuery>)->Api<Json<Entries>>{blocking(move||s.db.lock().unwrap().bucket(&q.epoch,q.seq,q.bucket)).await.map(Json)}
 async fn file_manifest(State(s):State<Server>,Query(q):Query<FileQuery>)->Api<Json<Manifest>>{blocking(move||s.manifest(&q.path,&q.hash)).await.map(Json)}
-async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>)->Api<Response>{
-    let b=blocking(move||{
+async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>,headers:HeaderMap)->Api<Response>{
+    let compress=headers.get("x-cloudsync-accept-encoding").is_some_and(|v|v=="zstd");
+    let (b,compressed)=blocking(move||{
         ensure!(q.len>0&&q.len as usize<=MAX_CHUNK&&valid_hash(&q.chunk_hash),"invalid chunk range");
         let e=s.db.lock().unwrap().entry(&q.path)?;
         ensure!(e.kind=="file"&&e.hash==q.hash&&q.offset.checked_add(q.len as u64).is_some_and(|n|n<=e.size),"version unavailable");
-        read_chunk(&mut File::open(s.w.path(&q.path)?)?,&Chunk{offset:q.offset,len:q.len,hash:q.chunk_hash})
+        let b=read_chunk(&mut File::open(s.w.path(&q.path)?)?,&Chunk{offset:q.offset,len:q.len,hash:q.chunk_hash})?;
+        if compress&&b.len()>=1024{
+            let z=zstd::bulk::compress(&b,1)?;
+            if z.len()+64<b.len(){return Ok((z,true));}
+        }
+        Ok((b,false))
     }).await?;
-    Ok(([("content-type","application/octet-stream"),("cache-control","no-store")],b).into_response())
+    Ok(([("content-type","application/octet-stream"),("cache-control","no-store"),("x-cloudsync-encoding",if compressed{"zstd"}else{"identity"})],b).into_response())
 }
 async fn prepare(State(s):State<Server>,Json(u):Json<Upload>)->Api<Json<Missing>>{
     blocking(move||s.prepare_upload(u)).await.map(Json)

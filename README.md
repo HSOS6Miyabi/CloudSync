@@ -83,3 +83,5 @@ For systemd, RuntimeDirectory=cloudsync and RuntimeDirectoryMode=0750 can manage
 ## Synchronization performance
 
 The native client uses eight simultaneous chunk transfers by default. Set `--parallelism 1` through `--parallelism 32`, or change the concurrency in the desktop advanced settings. Filesystem notifications restrict ordinary scans to affected paths and subtrees. A full verification runs at startup, after event overflow, and periodically. Server WebDAV locks prevent native protocol mutations until the corresponding DAV lock is released.
+
+The SQLite content catalog records verified chunk hashes and offsets in existing ordinary files. Uploads and downloads can reuse matching chunks from other indexed files, including copies and moved files. No separate permanent content store is required. Both transfer directions negotiate Zstandard compression when it reduces the payload.

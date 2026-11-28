@@ -180,10 +180,8 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash)]).send()?.error_for_status()?.json()?;
         ensure!(m.valid()&&m.entry().same(&id.entry),"version unavailable");
         for c in m.chunks.iter().skip_while(|c|c.offset+c.len as u64<=start).take_while(|c|c.offset<end){
-            use std::io::Read;
-            let mut bytes=Vec::new();
-            net.http.get(format!("{}/v1/chunk",net.endpoint)).bearer_auth(&net.token).query(&[("path",id.path.clone()),("hash",id.entry.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?.take(c.len as u64+1).read_to_end(&mut bytes)?;
-            ensure!(bytes.len()==c.len as usize&&digest(&bytes)==c.hash,"invalid remote chunk");
+            let response=net.http.get(format!("{}/v1/chunk",net.endpoint)).bearer_auth(&net.token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",id.path.clone()),("hash",id.entry.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
+            let bytes=crate::client::bounded_chunk(response,c)?;
             let a=start.max(c.offset);let z=end.min(c.offset+c.len as u64);
             out[(a-start) as usize..(z-start) as usize].copy_from_slice(&bytes[(a-c.offset) as usize..(z-c.offset) as usize]);
         }Ok(())

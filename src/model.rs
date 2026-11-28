@@ -80,8 +80,11 @@ impl Workspace {
         Ok(())
     }
     pub fn path(&self, name: &str) -> Result<PathBuf> {
+        self.checked_path(name,true,false)?.context("parent is not a directory")
+    }
+    fn checked_path(&self,name:&str,verify:bool,inspect:bool)->Result<Option<PathBuf>>{
         ensure!(valid_path(name),"invalid path");
-        self.verify()?;
+        if verify{self.verify()?;}
         let mut p=self.root.clone();
         let mut it=name.split('/').peekable();
         while let Some(part)=it.next(){
@@ -89,33 +92,43 @@ impl Workspace {
             match fs::symlink_metadata(&p){
                 Ok(m)=>{
                     ensure!(!m.file_type().is_symlink(),"symbolic link in workspace path");
-                    if it.peek().is_some(){ensure!(m.is_dir(),"parent is not a directory");}
-                    else {ensure!(m.is_dir()||m.is_file()||crate::cloud::is_placeholder(&p),"unsupported file type");}
+                    if it.peek().is_some()&&!m.is_dir(){if inspect{return Ok(None);}ensure!(false,"parent is not a directory");}
+                    else if it.peek().is_none(){ensure!(m.is_dir()||m.is_file()||crate::cloud::is_placeholder(&p),"unsupported file type");}
                 }
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
                 Err(e)=>return Err(e.into()),
             }
         }
-        Ok(p)
+        Ok(Some(p))
     }
     pub fn inspect(&self,name:&str,old:Option<&Entry>,force:bool)->Result<Entry>{
-        let p=self.path(name)?;
-        let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Entry::default()),Err(e)=>return Err(e.into())};
+        Ok(self.inspect_content(name,old,force,false,true)?.0)
+    }
+    pub fn inspect_content(&self,name:&str,old:Option<&Entry>,force:bool,catalog:bool,verify_root:bool)->Result<(Entry,Option<Manifest>)>{
+        let Some(p)=self.checked_path(name,verify_root,true)? else{return Ok((Entry::default(),None));};
+        let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok((Entry::default(),None)),Err(e)=>return Err(e.into())};
         let key=file_key(&p,&m);
-        if m.is_dir(){return Ok(Entry{file_key:key,..Entry::directory()});}
-        if let Some(mut e)=crate::cloud::placeholder(&p)?{e.file_key=key;return Ok(e);}
+        if m.is_dir(){return Ok((Entry{file_key:key,..Entry::directory()},None));}
+        if let Some(mut e)=crate::cloud::placeholder(&p)?{e.file_key=key;return Ok((e,None));}
         let modified=mtime(&m);
-        if !force {if let Some(e)=old {if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key{return Ok(e.clone());}}}
+        if !force {if let Some(e)=old {if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key{return Ok((e.clone(),None));}}}
         let mut file=File::open(&p)?;
         let before=file.metadata()?;
-        let mut h=blake3::Hasher::new();
-        let n=std::io::copy(&mut file,&mut h)?;
+        let (n,hash,content)=if catalog{
+            let mf=manifest(&mut file)?;
+            (mf.size,mf.hash.clone(),Some(mf))
+        }else{
+            let mut h=blake3::Hasher::new();
+            let n=std::io::copy(&mut file,&mut h)?;
+            (n,h.finalize().to_hex().to_string(),None)
+        };
         let after=file.metadata()?;
         let current=fs::metadata(&p)?;
         ensure!(n==before.len()&&after.len()==n&&mtime(&before)==mtime(&after)&&mtime(&after)==mtime(&current)&&file_key(&p,&current)==key,"file changed while reading");
-        Ok(Entry{kind:"file".into(),hash:h.finalize().to_hex().to_string(),size:n,modified,file_key:key,..Entry::default()})
+        Ok((Entry{kind:"file".into(),hash,size:n,modified,file_key:key,..Entry::default()},content))
     }
-    pub fn scan(&self,old:&Entries,force:bool)->Result<Entries>{
+    pub fn scan(&self,old:&Entries,force:bool)->Result<Entries>{self.scan_content(old,force,false,&mut |_|Ok(()))}
+    pub fn scan_content(&self,old:&Entries,force:bool,catalog:bool,record:&mut impl FnMut(Manifest)->Result<()>)->Result<Entries>{
         self.verify()?;
         let mut out=Entries::new();
         let mut folded=std::collections::HashSet::new();
@@ -124,7 +137,8 @@ impl Workspace {
             let name=d.path().strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
             ensure!(valid_path(&name),"unsupported path: {name}");
             ensure!(folded.insert(name.to_lowercase()),"case collision: {name}");
-            let e=self.inspect(&name,old.get(&name),force)?;
+            let (e,m)=self.inspect_content(&name,old.get(&name),force,catalog,false)?;
+            if let Some(m)=m{record(m)?;}
             ensure!(e.exists(),"entry changed during scan");
             out.insert(name,e);
         }
@@ -192,6 +206,13 @@ pub fn sync_dir(p:&Path)->Result<()>{
     #[cfg(unix)] { File::open(p)?.sync_all()?; }
     #[cfg(not(unix))] let _=p;
     Ok(())
+}
+pub fn verify_manifest(p:&Path,m:&Manifest)->Result<()>{
+    ensure!(m.valid(),"invalid manifest");
+    let mut file=File::open(p)?;ensure!(file.metadata()?.len()==m.size,"file size mismatch");
+    let mut h=blake3::Hasher::new();
+    for c in &m.chunks{let data=read_chunk(&mut file,c)?;h.update(&data);}
+    ensure!(h.finalize().to_hex().as_str()==m.hash,"file hash mismatch");Ok(())
 }
 pub fn verify_file(p:&Path,e:&Entry)->Result<()>{
     let mut f=File::open(p)?;

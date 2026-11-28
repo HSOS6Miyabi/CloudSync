@@ -73,7 +73,7 @@ fn remove_tree(out:&mut Entries,name:&str){
     let keys:Vec<_>=out.range(prefix.clone()..).take_while(|(p,_)|p.starts_with(&prefix)).map(|(p,_)|p.clone()).collect();
     for p in keys{out.remove(&p);}
 }
-fn scan_paths(w:&Workspace,old:&Entries,paths:BTreeMap<String,bool>)->Result<Entries>{
+fn scan_paths(w:&Workspace,old:&Entries,paths:BTreeMap<String,bool>,catalog:bool,record:&mut impl FnMut(crate::model::Manifest)->Result<()>)->Result<Entries>{
     w.verify()?;
     let mut out=old.clone();
     let mut order:Vec<_>=paths.into_iter().collect();
@@ -81,17 +81,19 @@ fn scan_paths(w:&Workspace,old:&Entries,paths:BTreeMap<String,bool>)->Result<Ent
     let mut covered=BTreeSet::new();
     for (name,structural) in order{
         if name.match_indices('/').any(|(i,_)|covered.contains(&name[..i])){continue;}
-        let p=w.path(&name)?;
-        let e=w.inspect(&name,old.get(&name),true)?;
+        let (e,m)=w.inspect_content(&name,old.get(&name),true,catalog,false)?;
+        if let Some(m)=m{record(m)?;}
         if !e.exists(){
             remove_tree(&mut out,&name);covered.insert(name);continue;
         }
         if e.kind=="dir"&&(structural||old.get(&name).is_none_or(|x|x.kind!="dir")){
             remove_tree(&mut out,&name);
-            for d in walkdir::WalkDir::new(&p).into_iter().filter_entry(|d|d.file_name()!=WORK){
+            let p=w.path(&name)?;
+            for d in walkdir::WalkDir::new(&p).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)){
                 let d=d?;
                 let Some(n)=relative(&w.root,d.path())? else{continue;};
-                let e=w.inspect(&n,old.get(&n),true)?;
+                let (e,m)=w.inspect_content(&n,old.get(&n),true,catalog,false)?;
+                if let Some(m)=m{record(m)?;}
                 ensure!(e.exists(),"directory changed during observation");
                 out.insert(n,e);
             }
@@ -105,11 +107,12 @@ fn scan_paths(w:&Workspace,old:&Entries,paths:BTreeMap<String,bool>)->Result<Ent
     for p in out.keys(){ensure!(folded.insert(p.to_lowercase()),"case collision: {p}");}
     w.verify()?;Ok(out)
 }
-pub fn scan(w:&Workspace,old:&Entries,mode:Scan)->Result<Entries>{
+pub fn scan(w:&Workspace,old:&Entries,mode:Scan)->Result<Entries>{scan_content(w,old,mode,false,&mut |_|Ok(()))}
+pub fn scan_content(w:&Workspace,old:&Entries,mode:Scan,catalog:bool,record:&mut impl FnMut(crate::model::Manifest)->Result<()>)->Result<Entries>{
     match mode{
         Scan::Unchanged=>{w.verify()?;Ok(old.clone())}
-        Scan::Full(force)=>w.scan(old,force),
-        Scan::Paths(paths)=>scan_paths(w,old,paths).or_else(|_|w.scan(old,true)),
+        Scan::Full(force)=>w.scan_content(old,force,catalog,record),
+        Scan::Paths(paths)=>scan_paths(w,old,paths,catalog,record).or_else(|_|w.scan_content(old,true,catalog,record)),
     }
 }
 #[cfg(test)]

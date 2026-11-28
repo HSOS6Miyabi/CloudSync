@@ -1,0 +1,94 @@
+use crate::{index::Index,model::*};
+use anyhow::{ensure,Result};
+use rusqlite::{params,Connection,OptionalExtension};
+use std::{fs::File,time::{SystemTime,UNIX_EPOCH}};
+fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
+pub fn init(db:&Connection)->Result<()>{
+    db.execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS content_manifests(hash TEXT PRIMARY KEY,manifest TEXT NOT NULL,created INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS content_chunks(hash TEXT NOT NULL,file_hash TEXT NOT NULL REFERENCES content_manifests(hash) ON DELETE CASCADE,offset INTEGER NOT NULL,len INTEGER NOT NULL,PRIMARY KEY(hash,file_hash,offset)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS content_chunk_file ON content_chunks(file_hash);
+        CREATE TABLE IF NOT EXISTS content_paths(path TEXT PRIMARY KEY,file_hash TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS content_path_hash ON content_paths(file_hash);")?;
+    let version:Option<String>=db.query_row("SELECT value FROM meta WHERE key='content_catalog'",[],|r|r.get(0)).optional()?;
+    if version.as_deref()!=Some("1"){
+        let t=db.unchecked_transaction()?;
+        t.execute("DELETE FROM content_paths",[])?;
+        let is_client:bool=t.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='endpoint') OR EXISTS(SELECT 1 FROM client_entries WHERE scope=2)",[],|r|r.get(0))?;
+        let sql=if is_client{"SELECT path,entry FROM client_entries WHERE scope=2"}else{"SELECT path,entry FROM entries"};
+        {let mut q=t.prepare(sql)?;let mut rows=q.query([])?;
+        while let Some(r)=rows.next()?{let p:String=r.get(0)?;let e:Entry=serde_json::from_str(&r.get::<_,String>(1)?)?;set_path(&t,&p,&e)?;}}
+        t.execute("INSERT INTO meta VALUES('content_catalog','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[])?;
+        t.commit()?;
+    }
+    Ok(())
+}
+pub fn set_path(db:&Connection,p:&str,e:&Entry)->Result<()>{
+    if e.kind=="file"{
+        db.execute("INSERT INTO content_paths VALUES (?1,?2) ON CONFLICT(path) DO UPDATE SET file_hash=excluded.file_hash",params![p,e.hash])?;
+    }else{db.execute("DELETE FROM content_paths WHERE path=?1",[p])?;}
+    Ok(())
+}
+pub fn store(db:&Connection,manifests:&[Manifest])->Result<()>{
+    if manifests.is_empty(){return Ok(());}
+    let t=db.unchecked_transaction()?;
+    {
+        let mut mf=t.prepare_cached("INSERT OR IGNORE INTO content_manifests VALUES (?1,?2,?3)")?;
+        let mut ch=t.prepare_cached("INSERT OR IGNORE INTO content_chunks VALUES (?1,?2,?3,?4)")?;
+        for m in manifests{
+            ensure!(m.valid()&&m.size<=i64::MAX as u64,"invalid content manifest");
+            // Existing content hashes need no repeated serialization or chunk rows.
+            if t.query_row("SELECT EXISTS(SELECT 1 FROM content_manifests WHERE hash=?1)",[&m.hash],|r|r.get::<_,bool>(0))?{continue;}
+            mf.execute(params![m.hash,serde_json::to_string(m)?,now() as i64])?;
+            for c in &m.chunks{ch.execute(params![c.hash,m.hash,c.offset as i64,c.len])?;}
+        }
+    }
+    t.commit()?;Ok(())
+}
+pub fn manifest_for(db:&Connection,hash:&str)->Result<Option<Manifest>>{
+    let v:Option<String>=db.query_row("SELECT manifest FROM content_manifests WHERE hash=?1",[hash],|r|r.get(0)).optional()?;
+    if let Some(v)=v{let m:Manifest=serde_json::from_str(&v)?;ensure!(m.valid()&&m.hash==hash,"invalid stored manifest");return Ok(Some(m));}
+    Ok(None)
+}
+pub fn candidates(db:&Connection,c:&Chunk)->Result<Vec<(String,Chunk)>>{
+    let mut q=db.prepare_cached("SELECT p.path,c.offset FROM content_chunks c JOIN content_paths p ON p.file_hash=c.file_hash WHERE c.hash=?1 AND c.len=?2 LIMIT 16")?;
+    let rows=q.query_map(params![c.hash,c.len],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?;
+    let mut out=Vec::new();
+    for r in rows{let(p,off)=r?;if off>=0{out.push((p,Chunk{offset:off as u64,len:c.len,hash:c.hash.clone()}));}}
+    Ok(out)
+}
+pub fn reuse(w:&Workspace,c:&Chunk,sources:Vec<(String,Chunk)>)->Option<Vec<u8>>{
+    for (p,source) in sources{
+        let Ok(path)=w.path(&p)else{continue};
+        // Do not turn a cache lookup into a Cloud Filter network download.
+        if crate::cloud::is_placeholder(&path){continue;}
+        if let Ok(mut f)=File::open(path){if let Ok(b)=read_chunk(&mut f,&source){if b.len()==c.len as usize{return Some(b);}}}
+    }
+    None
+}
+pub fn prune(db:&Connection)->Result<()>{
+    let cutoff=now().saturating_sub(7*86400) as i64;
+    db.execute("DELETE FROM content_manifests WHERE created<?1 AND NOT EXISTS(SELECT 1 FROM content_paths WHERE file_hash=content_manifests.hash)",[cutoff])?;
+    Ok(())
+}
+#[derive(Default)]
+pub struct Batch{manifests:Vec<Manifest>,chunks:usize}
+impl Batch{
+    pub fn add(&mut self,m:Manifest,flush:&mut impl FnMut(&[Manifest])->Result<()>)->Result<()>{
+        self.chunks+=m.chunks.len();self.manifests.push(m);
+        if self.manifests.len()>=128||self.chunks>=32768{self.flush(flush)?;}
+        Ok(())
+    }
+    pub fn flush(&mut self,flush:&mut impl FnMut(&[Manifest])->Result<()>)->Result<()>{
+        if !self.manifests.is_empty(){flush(&self.manifests)?;self.manifests.clear();self.chunks=0;}Ok(())
+    }
+}
+pub fn observe(w:&Workspace,old:&Entries,mode:crate::observer::Scan,mut flush:impl FnMut(&[Manifest])->Result<()>)->Result<Entries>{
+    let mut batch=Batch::default();
+    let next=crate::observer::scan_content(w,old,mode,true,&mut |m|batch.add(m,&mut flush))?;
+    batch.flush(&mut flush)?;
+    Ok(next)
+}
+pub fn observe_local(w:&Workspace,db:&Index,old:&Entries,mode:crate::observer::Scan)->Result<Entries>{
+    observe(w,old,mode,|m|store(&db.db,m))
+}

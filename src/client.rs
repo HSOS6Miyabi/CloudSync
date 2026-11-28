@@ -63,7 +63,9 @@ impl Client{
         let m=self.db.operation(&s.epoch,p,r.revision,e)?;
         if e.kind=="file"{
             let source=self.w.path(source)?;
-            let mf=manifest(File::open(&source)?)?;ensure!(mf.entry().same(e),"local file changed");
+            let mf=match crate::catalog::manifest_for(&self.db.db,&e.hash)?{Some(m)=>m,None=>manifest(File::open(&source)?)?};
+            ensure!(mf.entry().same(e),"local file changed");
+            crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;
             let missing:Missing=self.post("/v1/upload",&Upload{mutation:m.clone(),manifest:mf.clone()})?;
             if let Some(v)=missing.committed{return Ok(v);}
             let http=&self.http;let url=format!("{}/v1/upload/chunk",self.endpoint);let token=&self.token;
@@ -85,13 +87,16 @@ impl Client{
         let mut out=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.w.work.join(&stage))?;
         let mut reuse=HashMap::new();
         let mut local=if l.kind=="file"{
-            let path=self.w.path(p)?;let m=manifest(File::open(&path)?)?;
+            let path=self.w.path(p)?;
+            let m=match crate::catalog::manifest_for(&self.db.db,&l.hash)?{Some(m)=>m,None=>manifest(File::open(&path)?)?};
             if m.hash==l.hash{for c in m.chunks{reuse.insert(c.hash.clone(),c);}Some(File::open(path)?)}else{None}
         }else{None};
         let mut missing=Vec::new();
         for (i,c) in mf.chunks.iter().enumerate(){
             if read_chunk(&mut out,c).is_ok(){continue;}
             if let (Some(f),Some(src))=(&mut local,reuse.get(&c.hash)){if let Ok(b)=read_chunk(f,src){write_chunk(&mut out,c,&b)?;continue;}}
+            let sources=crate::catalog::candidates(&self.db.db,c)?;
+            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(&mut out,c,&data)?;continue;}
             missing.push(i);
         }
         out.set_len(e.size)?;drop(local);drop(out);
@@ -99,12 +104,12 @@ impl Client{
         let http=&self.http;let url=format!("{}/v1/chunk",self.endpoint);let token=&self.token;
         transfer::parallel(missing.len(),self.parallelism,|n|{
             let c=&mf.chunks[missing[n]];
-            let response=http.get(&url).bearer_auth(token).query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
+            let response=http.get(&url).bearer_auth(token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
             let b=bounded_chunk(response,c)?;
             write_chunk(&mut OpenOptions::new().write(true).open(&stage_path)?,c,&b)
         })?;
         OpenOptions::new().write(true).open(&stage_path)?.sync_all()?;
-        verify_file(&self.w.work.join(&stage),e)?;sync_dir(&self.w.work)?;Ok(stage)
+        verify_manifest(&self.w.work.join(&stage),&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;Ok(stage)
     }
     fn pull(&mut self,p:&str,e:&Entry,l:&Entry)->Result<()>{
         ensure!(self.w.inspect(p,None,true)?.same(l),"local file changed");
@@ -168,7 +173,10 @@ impl Client{
         let b=s.base.get(p).cloned().unwrap_or_default();
         let r=s.remote.get(p).cloned().unwrap_or_default();
         use crate::reconcile::Side;
-        let (result,action)=if l.same(&r){(r,"")}
+        let (result,action)=if l.same(&r){
+            if let Some(c)=&self.cloud{if r.kind=="file"&&(!b.same(&r)||b.revision!=r.revision){c.mark(&self.w.root,p,&r)?;}}
+            (r,"")
+        }
         else if side==Side::Remote{
             self.pull(p,&r,&l)?;
             let action=if r.exists(){"downloaded"}else{"removed"};(r,action)
@@ -217,9 +225,11 @@ impl Client{
         self.db.recover(&self.w)?;
         let mut s=self.db.client_state()?;
         let mode=if recovered{Scan::Full(true)}else{mode};
-        let local=match crate::observer::scan(&self.w,&s.observed,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
+        let scrub=matches!(mode,Scan::Full(true));
+        let local=match crate::catalog::observe_local(&self.w,&self.db,&s.observed,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
         if let Err(e)=self.db.save_observed(&s.observed,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
         s.observed=local.clone();
+        if scrub{crate::catalog::prune(&self.db.db)?;}
         self.fetch(&mut s)?;
         let plan=crate::reconcile::plan(&s.base,&local,&s.remote);
         for (p,d) in &plan{
@@ -314,9 +324,12 @@ impl Client{
         }
     }
 }
-fn bounded_chunk(r:Response,c:&Chunk)->Result<Vec<u8>>{
+pub(crate) fn bounded_chunk(r:Response,c:&Chunk)->Result<Vec<u8>>{
     use std::io::Read;
+    let compressed=r.headers().get("x-cloudsync-encoding").is_some_and(|v|v=="zstd");
     let mut b=Vec::new();r.take(c.len as u64+1).read_to_end(&mut b)?;
+    ensure!(b.len()<=c.len as usize,"chunk response too large");
+    if compressed{b=zstd::bulk::decompress(&b,c.len as usize)?;}
     ensure!(b.len()==c.len as usize&&digest(&b)==c.hash,"chunk verification failed");Ok(b)
 }
 trait OptionalValue<T>{fn optional_value(self)->rusqlite::Result<Option<T>>;}

@@ -50,6 +50,7 @@ fn update(t:&Transaction,p:&str,mut e:Entry)->Result<Entry>{
     let n=number(t,"seq")?+1;e.revision=n;
     if e.exists(){t.execute("INSERT INTO entries(path, entry, bucket) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry",params![p,json(&e)?,prefix(p) as i64])?;}
     else{t.execute("DELETE FROM entries WHERE path=?1",[p])?;}
+    crate::catalog::set_path(t,p,&e)?;
     t.execute("INSERT INTO changes VALUES (?1,?2,?3)",params![n as i64,p,json(&e.wire())?])?;
     set(t,"seq",&n.to_string())?;
     if n>RETENTION{let floor=n-RETENTION;t.execute("DELETE FROM changes WHERE seq<=?1",[floor as i64])?;set(t,"floor",&floor.to_string())?;}
@@ -77,6 +78,7 @@ impl Index{
         if meta(&db,"epoch")?.is_none(){set(&db,"epoch",&new_id())?;}
         let mut result=Self{db};
         if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
+        crate::catalog::init(&result.db)?;
         Ok(result)
     }
     pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
@@ -161,8 +163,11 @@ impl Index{
     fn map_update(t:&Transaction,scope:i64,old:&Entries,next:&Entries)->Result<()>{
         let mut del=t.prepare_cached("DELETE FROM client_entries WHERE scope=?1 AND path=?2")?;
         let mut put=t.prepare_cached("INSERT INTO client_entries VALUES (?1,?2,?3) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry")?;
-        for p in old.keys(){if !next.contains_key(p){del.execute(params![scope,p])?;}}
-        for (p,e) in next{if old.get(p)!=Some(e){put.execute(params![scope,p,json(e)?])?;}}Ok(())
+        // During migration the catalog may not yet exist. It is rebuilt once
+        // from the migrated observation table when Index::open finishes.
+        let catalog=scope==2&&t.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='content_paths')",[],|r|r.get::<_,bool>(0))?;
+        for p in old.keys(){if !next.contains_key(p){del.execute(params![scope,p])?;if catalog{crate::catalog::set_path(t,p,&Entry::default())?;}}}
+        for (p,e) in next{if old.get(p)!=Some(e){put.execute(params![scope,p,json(e)?])?;if catalog{crate::catalog::set_path(t,p,e)?;}}}Ok(())
     }
     pub fn client_state(&self)->Result<ClientState>{Ok(ClientState{epoch:meta(&self.db,"remote_epoch")?.unwrap_or_default(),seq:number(&self.db,"remote_seq")?,base:self.client_map(0)?,remote:self.client_map(1)?,observed:self.client_map(2)?})}
     pub fn save_remote(&self,old:&Entries,next:&Entries,epoch:&str,seq:u64)->Result<()>{
@@ -201,6 +206,7 @@ impl Index{
         if let Some(actual)=actual{
             if actual.exists(){t.execute("INSERT INTO client_entries VALUES (2,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(actual)?])?;}
             else{t.execute("DELETE FROM client_entries WHERE scope=2 AND path=?1",[p])?;}
+            crate::catalog::set_path(&t,p,actual)?;
         }
         t.execute("DELETE FROM client_operations WHERE path=?1",[p])?;
         t.commit()?;Ok(())
