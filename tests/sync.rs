@@ -1,0 +1,296 @@
+use cloudsync::{client::Client,server::Server,model::*};
+use std::{fs,path::Path,sync::mpsc};
+const TOKEN:&str="native-integration-token";
+fn put(root:&Path,p:&str,b:&[u8]){let f=root.join(p);fs::create_dir_all(f.parent().unwrap()).unwrap();fs::write(f,b).unwrap();}
+fn get(root:&Path,p:&str)->Vec<u8>{fs::read(root.join(p)).unwrap()}
+fn fixture()->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");fs::create_dir(&root).unwrap();
+    let s=Server::open(&root,&t.path().join("state"),TOKEN.into()).unwrap();let x=s.clone();
+    let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
+    std::thread::spawn(move||{tokio::runtime::Runtime::new().unwrap().block_on(async{
+        let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();tx.send(format!("http://{}",l.local_addr().unwrap())).unwrap();
+        axum::serve(l,x.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+    });});
+    let url=rx.recv().unwrap();(t,s,url,stop)
+}
+fn client(t:&Path,name:&str,url:&str)->Client{
+    let p=t.join(name);fs::create_dir(&p).unwrap();
+    Client::open(&p,&t.join(format!("{name}-index")),url.into(),TOKEN.into(),false).unwrap()
+}
+#[test]
+fn offline_and_conflict(){
+    let(t,s,url,stop)=fixture();let mut a=client(t.path(),"a",&url);let mut b=client(t.path(),"b",&url);
+    put(&a.w.root,"dir/a.txt",b"common");a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+    assert_eq!(get(&b.w.root,"dir/a.txt"),b"common");
+    put(&a.w.root,"dir/a.txt",b"from a");put(&b.w.root,"dir/a.txt",b"from b");
+    put(&s.w.root,"offline.txt",b"server");s.refresh(true).unwrap();
+    a.sync_once(true).unwrap();b.sync_once(true).unwrap();a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+    assert_eq!(get(&b.w.root,"dir/a.txt"),b"from a");assert_eq!(get(&a.w.root,"offline.txt"),b"server");
+    assert!(fs::read_dir(b.w.root.join("dir")).unwrap().any(|x|fs::read(x.unwrap().path()).unwrap()==b"from b"));
+    let _=stop.send(());
+}
+#[test]
+fn delta_and_resume(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"c",&url);
+    let mut x=12345u64;let b:Vec<u8>=(0..5*1024*1024).map(|_|{x^=x<<13;x^=x>>7;x^=x<<17;x as u8}).collect();
+    put(&c.w.root,"large",&b);c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"large"),b);
+    let mut new=b"inserted".to_vec();new.extend_from_slice(&b);
+    let old=manifest(&b[..]).unwrap();let next=manifest(&new[..]).unwrap();
+    let reused:u64=next.chunks.iter().filter(|x|old.chunks.iter().any(|y|x.hash==y.hash)).map(|x|x.len as u64).sum();
+    assert!(reused>new.len() as u64/2);
+    put(&s.w.root,"large",&new);s.refresh(true).unwrap();c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"large"),new);
+    let _=stop.send(());
+}
+#[test]
+fn dav_http(){
+    let(t,s,url,stop)=fixture();
+    let h=reqwest::blocking::Client::new();
+    let req=|method:&str,p:&str|h.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(),format!("{url}/dav/{p}")).basic_auth("cloudsync",Some(TOKEN));
+    assert_eq!(req("MKCOL","folder").send().unwrap().status().as_u16(),201);
+    assert_eq!(req("PUT","folder/file.txt").body("webdav").send().unwrap().status().as_u16(),201);
+    assert_eq!(req("PROPFIND","folder").header("Depth","1").send().unwrap().status().as_u16(),207);
+    let mut c=client(t.path(),"d",&url);c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"folder/file.txt"),b"webdav");
+    assert_eq!(get(&s.w.root,"folder/file.txt"),b"webdav");let _=stop.send(());
+}
+#[test]
+fn invalid_names(){for p in ["../x","/x","a/../b","a\\b","CON.txt",".cloudsync-work/a"]{assert!(!valid_path(p));}}
+
+#[test]
+fn expired_journal_reconciliation(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"expired",&url);
+    put(&s.w.root,"old",b"old");put(&s.w.root,"removed",b"gone");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    put(&s.w.root,"old",b"new");fs::remove_file(s.w.root.join("removed")).unwrap();put(&s.w.root,"added",b"added");s.refresh(true).unwrap();
+    {let db=s.db.lock().unwrap();let seq=db.seq().unwrap();db.db.execute("INSERT INTO meta VALUES ('floor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[seq.to_string()]).unwrap();}
+    c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"old"),b"new");assert_eq!(get(&c.w.root,"added"),b"added");assert!(!c.w.root.join("removed").exists());
+    let _=stop.send(());
+}
+#[cfg(windows)]
+#[test]
+fn cloud_filter_hydration(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
+    let mut c=Client::open(&path,&t.path().join("cloud-index"),url,TOKEN.into(),true).unwrap();
+    struct Unregister(std::path::PathBuf);
+    impl Drop for Unregister{fn drop(&mut self){let _=cloudsync::cloud::unregister(&self.0);}}
+    let cleanup=Unregister(path.clone());
+    put(&s.w.root,"remote.txt",b"cloud filter test");s.refresh(true).unwrap();
+    c.sync_once(true).unwrap();
+    assert!(cloudsync::cloud::is_placeholder(&path.join("remote.txt")));
+    assert_eq!(get(&path,"remote.txt"),b"cloud filter test");
+    put(&s.w.root,"remote.txt",b"new remote content");s.refresh(true).unwrap();
+    c.sync_once(true).unwrap();assert_eq!(get(&path,"remote.txt"),b"new remote content");
+    put(&path,"remote.txt",b"local content");c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"remote.txt"),b"local content");
+    fs::remove_file(s.w.root.join("remote.txt")).unwrap();s.refresh(true).unwrap();c.sync_once(true).unwrap();assert!(!path.join("remote.txt").exists());
+    drop(c);drop(cleanup);let _=stop.send(());
+}
+
+#[test]
+fn pause_requests_and_activity_history(){
+    let t=tempfile::tempdir().unwrap();let p=t.path().join("pause.request");
+    assert!(!cloudsync::client::pause_active(&p).unwrap());fs::write(&p,"0").unwrap();assert!(cloudsync::client::pause_active(&p).unwrap());
+    fs::write(&p,"1").unwrap();assert!(!cloudsync::client::pause_active(&p).unwrap());assert!(!p.exists());
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"history",&url);
+    put(&s.w.root,"recent.txt",b"recent");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let rows=c.db.recent_activity().unwrap();assert!(rows.iter().any(|a|a.path=="recent.txt"&&a.action=="downloaded"));
+    let count=rows.len();c.sync_once(true).unwrap();assert_eq!(c.db.recent_activity().unwrap().len(),count);
+    let h=reqwest::blocking::Client::new();
+    let page=h.get(format!("{url}/")).basic_auth("cloudsync",Some(TOKEN)).send().unwrap().error_for_status().unwrap().text().unwrap();
+    assert!(page.contains("recent.txt"));assert!(!page.contains(".cloudsync-work"));
+    let _=stop.send(());
+}
+
+#[cfg(windows)]
+#[test]
+fn cloud_filter_detach_preserves_files(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let root=t.path().join("detach-root");fs::create_dir(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    put(&s.w.root,"online.txt",b"online only");put(&s.w.root,"local.txt",b"will be edited");s.refresh(true).unwrap();
+    let mut c=Client::open(&root,&t.path().join("detach-index"),url.clone(),TOKEN.into(),true).unwrap();
+    c.sync_once(true).unwrap();
+    assert!(cloudsync::cloud::owned_root(&root).unwrap());
+    assert!(cloudsync::cloud::is_placeholder(&root.join("online.txt")));
+    assert_eq!(get(&root,"local.txt"),b"will be edited");
+    put(&root,"local.txt",b"unsynchronized local edit");
+    drop(c);
+    let offline=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .arg("detach").arg("--root").arg(&root).env_remove("CLOUDSYNC_TOKEN").output().unwrap();
+    assert!(!offline.status.success(),"a fresh process must refuse an offline placeholder");
+    assert!(cloudsync::cloud::owned_root(&root).unwrap());
+    assert!(cloudsync::cloud::is_placeholder(&root.join("online.txt")));
+    let online=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .arg("detach").arg("--root").arg(&root).arg("--server").arg(url)
+        .env("CLOUDSYNC_TOKEN",TOKEN).output().unwrap();
+    assert!(online.status.success(),"{}",String::from_utf8_lossy(&online.stderr));
+    assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+    assert!(!cloudsync::cloud::is_placeholder(&root.join("online.txt")));
+    assert_eq!(get(&root,"online.txt"),b"online only");
+    assert_eq!(get(&root,"local.txt"),b"unsynchronized local edit");
+    cloudsync::cloud::detach(&root,None,None).unwrap();
+    let _=stop.send(());
+}
+
+#[test]
+fn webdav_internal_directory_and_native_locking(){
+    let(t,s,url,stop)=fixture();let h=reqwest::blocking::Client::new();
+    let dav=|method:&str,p:&str|h.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(),format!("{url}/dav/{p}")).basic_auth("cloudsync",Some(TOKEN));
+    fs::write(s.w.work.join("private-stage"),b"private").unwrap();
+    put(&s.w.root,"visible.txt",b"old");s.refresh(true).unwrap();
+    let listing=dav("PROPFIND","").header("Depth","1").send().unwrap();
+    assert_eq!(listing.status().as_u16(),207);
+    let listing=listing.text().unwrap();assert!(listing.contains("visible.txt"));assert!(!listing.contains(".cloudsync-work"));
+    assert!(!dav("GET","%2ecloudsync-work/private-stage").send().unwrap().status().is_success());
+    assert!(!dav("DELETE","").send().unwrap().status().is_success());
+    assert!(!dav("COPY","").header("Destination",format!("{url}/dav/copied")).send().unwrap().status().is_success());
+    assert_eq!(get(&s.w.root,"visible.txt"),b"old");
+    let mut c=client(t.path(),"locked",&url);c.sync_once(true).unwrap();
+    let lock=dav("LOCK","visible.txt").header("Depth","0").header("Timeout","Second-600").header("Content-Type","application/xml")
+        .body(r#"<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>test</D:owner></D:lockinfo>"#)
+        .send().unwrap();
+    assert!(lock.status().is_success(),"{}",lock.status());
+    let token=lock.headers()["lock-token"].to_str().unwrap().to_string();
+    put(&c.w.root,"visible.txt",b"changed");
+    assert!(c.sync_once(true).is_err());
+    assert_eq!(get(&s.w.root,"visible.txt"),b"old");
+    assert!(dav("UNLOCK","visible.txt").header("Lock-Token",token).send().unwrap().status().is_success());
+    c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"visible.txt"),b"changed");
+    let _=stop.send(());
+}
+
+#[test]
+fn concurrent_directory_removal_preserves_changed_children(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"tree",&url);
+    put(&s.w.root,"folder/unchanged",b"old");put(&s.w.root,"folder/edited",b"common");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    put(&c.w.root,"folder/edited",b"local edit");put(&c.w.root,"folder/sub/new",b"new child");
+    fs::remove_dir_all(s.w.root.join("folder")).unwrap();
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+    assert!(!c.w.root.join("folder").exists());assert!(!s.w.root.join("folder").exists());
+    let conflict=fs::read_dir(&s.w.root).unwrap().filter_map(Result::ok).find(|e|e.file_name().to_string_lossy().starts_with("CloudSync-conflict-")).unwrap().file_name();
+    assert_eq!(fs::read(s.w.root.join(&conflict).join("folder/edited")).unwrap(),b"local edit");
+    assert_eq!(fs::read(c.w.root.join(&conflict).join("folder/sub/new")).unwrap(),b"new child");
+    let _=stop.send(());
+}
+#[test]
+fn type_replacement_and_remote_child_conflict(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"types",&url);
+    put(&s.w.root,"item",b"file");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    fs::remove_file(c.w.root.join("item")).unwrap();put(&c.w.root,"item/child",b"child");
+    c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"item/child"),b"child");
+    c.sync_once(true).unwrap();
+    fs::remove_dir_all(s.w.root.join("item")).unwrap();put(&s.w.root,"item",b"replacement");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"item"),b"replacement");
+    put(&s.w.root,"tree/old",b"base");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    fs::remove_dir_all(c.w.root.join("tree")).unwrap();put(&c.w.root,"tree",b"local replacement");
+    put(&s.w.root,"tree/new",b"remote new child");s.refresh(true).unwrap();
+    c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+    assert_eq!(get(&c.w.root,"tree/new"),b"remote new child");
+    let found=fs::read_dir(&s.w.root).unwrap().filter_map(Result::ok).any(|d|d.file_name().to_string_lossy().starts_with("CloudSync-conflict-")&&fs::read(d.path().join("tree")).is_ok_and(|x|x==b"local replacement"));
+    assert!(found);
+    let _=stop.send(());
+}
+
+#[test]
+fn directory_move_retains_file_id_on_server_and_peer(){
+    let(t,s,url,stop)=fixture();let mut a=client(t.path(),"move-a",&url);let mut b=client(t.path(),"move-b",&url);
+    put(&a.w.root,"before/sub/file",b"original file");
+    a.sync_once(true).unwrap();b.sync_once(true).unwrap();a.sync_once(true).unwrap();
+    let server_before=s.w.inspect("before/sub/file",None,true).unwrap();
+    let peer_before=b.w.inspect("before/sub/file",None,true).unwrap();
+    let object=s.db.lock().unwrap().entry("before/sub/file").unwrap().object_id;
+    fs::rename(a.w.root.join("before"),a.w.root.join("after")).unwrap();
+    a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+    assert!(!s.w.root.join("before").exists());assert!(!b.w.root.join("before").exists());
+    assert_eq!(get(&s.w.root,"after/sub/file"),b"original file");
+    assert_eq!(get(&b.w.root,"after/sub/file"),b"original file");
+    assert_eq!(s.w.inspect("after/sub/file",None,true).unwrap().file_key,server_before.file_key);
+    assert_eq!(b.w.inspect("after/sub/file",None,true).unwrap().file_key,peer_before.file_key);
+    assert_eq!(s.db.lock().unwrap().entry("after/sub/file").unwrap().object_id,object);
+    let _=stop.send(());
+}
+
+#[test]
+fn stable_object_locator_survives_move_and_path_reuse(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"stable",&url);
+    put(&s.w.root,"old",b"original");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let e=s.db.lock().unwrap().entry("old").unwrap();
+    fs::rename(s.w.root.join("old"),s.w.root.join("new")).unwrap();s.refresh(true).unwrap();
+    put(&s.w.root,"old",b"replacement");s.refresh(true).unwrap();
+    let h=reqwest::blocking::Client::new();
+    let m:Manifest=h.get(format!("{url}/v1/manifest")).bearer_auth(TOKEN).query(&[("path","old"),("hash",e.hash.as_str()),("object_id",e.object_id.as_str())]).send().unwrap().error_for_status().unwrap().json().unwrap();
+    let ch=&m.chunks[0];
+    let body=h.get(format!("{url}/v1/chunk")).bearer_auth(TOKEN).query(&[("path","old".to_string()),("hash",e.hash.clone()),("object_id",e.object_id.clone()),("offset",ch.offset.to_string()),("len",ch.len.to_string()),("chunk_hash",ch.hash.clone())]).send().unwrap().error_for_status().unwrap().bytes().unwrap();
+    assert_eq!(&body[..],b"original");
+    assert!(!h.get(format!("{url}/v1/manifest")).bearer_auth(TOKEN).query(&[("path","old"),("hash",e.hash.as_str()),("object_id","ffffffffffffffffffffffffffffffff")]).send().unwrap().status().is_success());
+    let _=stop.send(());
+}
+#[cfg(windows)]
+#[test]
+fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let root=t.path().join("cloud-moves");fs::create_dir(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    let payload=vec![0x41;2*MAX_CHUNK];
+    put(&s.w.root,"old/online.bin",&payload);put(&s.w.root,"old/cached.bin",&payload);
+    s.refresh(true).unwrap();
+    let mut c=Client::open(&root,&t.path().join("cloud-moves-index"),url.clone(),TOKEN.into(),true).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=cloudsync::cloud::unregister(&self.0);}}
+    let cleanup=Cleanup(root.clone());
+    c.sync_once(true).unwrap();
+    let online=root.join("old/online.bin");let cached=root.join("old/cached.bin");
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
+    // A normal read may complete from the system cache before data reaches
+    // the placeholder on disk. Explicitly pin and hydrate the test file.
+    cloudsync::cloud::keep_local(&cached).unwrap();
+    assert_eq!(cloudsync::cloud::placeholder_is_pinned(&cached).unwrap(),Some(true));
+    assert_eq!(fs::read(&cached).unwrap(),payload);
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+    let cache_bytes=loop{
+        let bytes=cloudsync::cloud::placeholder_on_disk_bytes(&cached).unwrap().unwrap();
+        if bytes>=payload.len() as u64{break bytes;}
+        assert!(std::time::Instant::now()<deadline,"pinned file is not fully hydrated: {bytes}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let local_id=cloudsync::cloud::file_id(&online).unwrap();let cached_id=cloudsync::cloud::file_id(&cached).unwrap();
+    let server_id=s.w.inspect("old/online.bin",None,true).unwrap().file_key;
+    let object_id=s.db.lock().unwrap().entry("old/online.bin").unwrap().object_id;
+    fs::rename(root.join("old"),root.join("client-moved")).unwrap();
+    c.sync_once(true).unwrap();
+    let online=root.join("client-moved/online.bin");
+    assert_eq!(cloudsync::cloud::file_id(&online).unwrap(),local_id);
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
+    let cached=root.join("client-moved/cached.bin");
+    assert_eq!(cloudsync::cloud::file_id(&cached).unwrap(),cached_id);
+    assert_eq!(cloudsync::cloud::placeholder_is_pinned(&cached).unwrap(),Some(true));
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cached).unwrap(),Some(cache_bytes));
+    assert_eq!(s.w.inspect("client-moved/online.bin",None,true).unwrap().file_key,server_id);
+    assert_eq!(s.db.lock().unwrap().entry("client-moved/online.bin").unwrap().object_id,object_id);
+    fs::rename(s.w.root.join("client-moved"),s.w.root.join("remote-moved")).unwrap();s.refresh(true).unwrap();
+    c.sync_once(true).unwrap();
+    let online=root.join("remote-moved/online.bin");let cached=root.join("remote-moved/cached.bin");
+    assert_eq!(cloudsync::cloud::file_id(&online).unwrap(),local_id);
+    assert_eq!(cloudsync::cloud::file_id(&cached).unwrap(),cached_id);
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cached).unwrap(),Some(cache_bytes));
+    assert_eq!(cloudsync::cloud::placeholder_is_pinned(&cached).unwrap(),Some(true));
+    // Hydration can resolve a stable object while the old path in the
+    // placeholder is still present and a subsequent remote move is pending.
+    fs::rename(s.w.root.join("remote-moved"),s.w.root.join("later")).unwrap();s.refresh(true).unwrap();
+    assert_eq!(fs::read(&online).unwrap(),payload);
+    drop(c);drop(cleanup);let _=stop.send(());
+}
+
+#[cfg(windows)]
+#[test]
+fn cloud_filter_rejects_marking_unverified_content(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,_s,url,stop)=fixture();let root=t.path().join("mark-content");fs::create_dir(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    let p=cloudsync::cloud::Provider::start(&root,url,TOKEN.into()).unwrap();
+    fs::write(root.join("local"),b"wrong").unwrap();
+    let expected=manifest(&b"right"[..]).unwrap().entry();
+    assert!(p.mark(&root,"local",&expected).is_err());
+    assert!(!cloudsync::cloud::is_placeholder(&root.join("local")));
+    drop(p);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
+}

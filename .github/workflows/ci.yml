@@ -1,0 +1,227 @@
+name: Native build and tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      sign_release:
+        type: boolean
+        default: false
+    secrets:
+      CLOUDSYNC_SIGNING_PFX_BASE64:
+        required: false
+      CLOUDSYNC_SIGNING_PASSWORD:
+        required: false
+concurrency:
+  group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || 'test' }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-targets
+      - if: runner.os == 'Windows'
+        run: cargo test --test sync cloud_filter -- --nocapture
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+      - if: runner.os == 'Windows'
+        run: cargo test journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
+      - run: cargo build --release
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y nginx
+          bash tests/nginx-unix.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-core-${{ matrix.os }}
+          path: |
+            target/release/cloudsync
+            target/release/cloudsync.exe
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            cmake: x64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            arch: arm64
+            cmake: ARM64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            windows/.winapp
+            windows/build/winapp-tools
+          key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
+      - run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
+      - run: cmake --build windows/build --config Release --parallel
+      - name: Launch WinUI 3 and validate the settings and activity center
+        shell: pwsh
+        run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }}
+      - if: matrix.arch == 'arm64'
+        run: cargo test --target ${{ matrix.target }} --all-targets
+      - if: matrix.arch == 'arm64'
+        run: cargo test --target ${{ matrix.target }} --test sync cloud_filter -- --nocapture
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+      - run: cargo build --release --target ${{ matrix.target }}
+      - shell: pwsh
+        run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
+      - name: Build offline Windows installer
+        shell: pwsh
+        env:
+          CLOUDSYNC_SIGNING_PFX_BASE64: ${{ inputs.sign_release && secrets.CLOUDSYNC_SIGNING_PFX_BASE64 || '' }}
+          CLOUDSYNC_SIGNING_PASSWORD: ${{ inputs.sign_release && secrets.CLOUDSYNC_SIGNING_PASSWORD || '' }}
+        run: |
+          $sign = '${{ inputs.sign_release }}' -eq 'true'
+          ./windows/installer/build.ps1 -Architecture ${{ matrix.arch }} -AgentPath target/${{ matrix.target }}/release/cloudsync.exe -RequireSigning:$sign
+      - name: Stage portable executables and app-local runtime
+        shell: pwsh
+        run: |
+          Copy-Item windows/build/installer-stage/CloudSyncDesktop.exe windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/cloudsync.exe windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/crt/*.dll windows/build/Release/ -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-desktop-${{ matrix.arch }}
+          path: |
+            windows/build/Release/CloudSyncDesktop.exe
+            windows/build/Release/cloudsync.exe
+            windows/build/Release/*.dll
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-installer-${{ matrix.arch }}
+          path: |
+            dist/installer/CloudSync-Setup-*.exe
+            dist/installer/CloudSync-Setup-*.exe.sha256
+          if-no-files-found: error
+  installer:
+    needs: desktop
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudsync-installer-${{ matrix.arch }}
+          path: dist/installer
+      - name: Test installation, upgrade and safe uninstallation
+        shell: pwsh
+        run: |
+          $sign = '${{ inputs.sign_release }}' -eq 'true'
+          ./tests/windows-installer.ps1 -Architecture ${{ matrix.arch }} -RequireSigning:$sign
+  scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --test scale --no-run
+      - name: Million-record index benchmark
+        run: /usr/bin/time -v cargo test --release --test scale million_record_streaming_index -- --ignored --nocapture
+      - name: Physical file-tree benchmark
+        env:
+          CLOUDSYNC_BENCH_FILES: '1000000'
+        run: /usr/bin/time -v cargo test --release --test scale physical_file_tree -- --ignored --nocapture
+  client-scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --test client_scale --no-run
+      - name: Million-file client initial and incremental synchronization
+        env:
+          CLOUDSYNC_CLIENT_BENCH_FILES: '1000000'
+        run: /usr/bin/time -v cargo test --release --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
+  signed-update:
+    needs: desktop
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            windows/.winapp
+            windows/build/winapp-tools
+          key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudsync-desktop-${{ matrix.arch }}
+          path: windows/build/Release
+      - name: Exercise signed update with disposable trusted certificates
+        shell: pwsh
+        run: ./tests/windows-signed-update.ps1 -Architecture ${{ matrix.arch }}
+  release-package:
+    needs: [core, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tests/test_package_release.py -v
+      - run: python tests/test_release_plan.py -v
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Verify release archives using actual build artifacts
+        run: |
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
+          python scripts/package_release.py artifacts release "v$version"
+          (cd release && sha256sum -c portable.sha256)
+          unzip -q release/cloudsync-core-ubuntu-latest.zip -d portable
+          test -x portable/cloudsync
+          portable/cloudsync --version | grep -Fx "cloudsync $version"

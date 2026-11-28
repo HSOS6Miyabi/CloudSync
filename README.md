@@ -1,3 +1,131 @@
 # CloudSync
 
-Native file synchronization for ordinary filesystem directories, with offline reconciliation and Windows Cloud Files integration.
+Native file synchronization for ordinary filesystem directories.
+
+- Rust server and synchronization agent, with a separate SQLite index.
+- HTTP/1.1 and HTTP/2, SSE and WebSocket notifications, and WebDAV access.
+- Content-defined BLAKE3 chunks, resumable transfers, bounded parallel data transfers and optional Zstandard compression.
+- Incremental filesystem observation, periodic verification, and directory-aware conflict preservation.
+- Windows Cloud Filter integration for on-demand files.
+
+## Build and run
+
+Install a current stable Rust toolchain. On Windows install the Visual Studio C++ Desktop workload and Windows SDK.
+
+    cargo build --release
+    cargo test --all-targets
+
+Set CLOUDSYNC_TOKEN to a strong random secret, then run:
+
+    cloudsync server --root /srv/projects --state /var/lib/cloudsync/projects
+    cloudsync client --root /home/user/projects --state /home/user/.local/state/cloudsync/projects --server https://sync.example.com
+
+Use --cloud-files on a supported Windows NTFS volume to enable on-demand placeholders. Use --notify sse, --notify websocket, or --notify poll; --once performs one pass.
+
+WebDAV is available at /dav/ with username cloudsync and the configured token as password. Native synchronization uses /v1/ and does not use WebDAV.
+
+Deploy behind a TLS reverse proxy with HTTP/1.1 upstream, forwarded Upgrade/Connection headers for WebSockets, and buffering disabled for SSE. Keep the state directory outside the workspace, and exclude .cloudsync-work from unrelated backup or synchronization tools.
+
+## Windows desktop
+
+Use `CloudSync-Setup-<version>-x64.exe` from the Windows installer artifact or a release. Setup installs the desktop application and Rust synchronization agent for the current Windows user, includes the Windows App Runtime 1.8 redistributable, and adds a Start menu shortcut. A desktop shortcut and startup on sign-in are optional. Silent installation: `CloudSync-Setup-<version>-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
+
+Upgrades stop the desktop agent gracefully and retain the workspace, index and settings. Uninstall preserves user files and the index, removes the startup entry and remembered token, and removes the Cloud Filter registration only after all placeholders have been restored to ordinary files. If online-only files remain, use **Account → Keep files locally and disconnect** while connected before retrying uninstall. The equivalent CLI command is `cloudsync detach --root <directory> --server <URL>` with `CLOUDSYNC_TOKEN` set. Without `--server`, detachment only proceeds for locally available files.
+
+
+The native C++/WinRT desktop application uses WinUI 3. Build the Rust agent first, then run:
+
+    cmake -S windows -B windows/build -A x64
+    cmake --build windows/build --config Release
+    Copy-Item target/release/cloudsync.exe windows/build/Release/
+
+When running directly from the build directory, install the Windows App SDK 1.8 runtime before starting CloudSyncDesktop.exe. To build the offline installer after compiling both binaries, run `pwsh -File windows/installer/build.ps1`. Inno Setup 6.3 or later and the Visual Studio x64 CRT redistributables are used by the packaging script. The installer and its SHA-256 checksum are written to `dist/installer`. Choose the server URL, local folder and separate index directory. The desktop application runs in the Windows notification area. Select its icon to open the activity center, or use the gear menu to open the settings window. The activity center displays recent file operations, current synchronization state, and shortcuts to the local folder and authenticated server file browser. Settings are organized into Sync and backup, Account, Notifications, and About. Pause for 2, 8, or 24 hours, or until manually resumed; the agent remains connected to Cloud Filter during the pause. Closing the settings window keeps synchronization running in the notification area. Remembered access tokens are encrypted using Windows DPAPI.
+
+## Unix domain socket upstream
+
+On Linux, macOS and other Unix-like hosts, create a socket directory owned by the service account, with a group accessible to the reverse proxy. The socket path must be outside the synchronized directory.
+
+    cloudsync server --root /srv/projects --state /var/lib/cloudsync/projects \
+        --unix-socket /run/cloudsync/projects.sock --socket-mode 0660
+
+If both TCP and Unix listeners are required, also specify --listen. Without either option, the default TCP address is 127.0.0.1:8080. The socket uses mode 0660 by default; its group follows the host's directory and process group configuration. Authentication applies to both listeners. A terminated process removes only its own socket; an abandoned socket owned by the service account can be recovered on restart.
+
+Example nginx configuration (inside the http block):
+
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        '' '';
+    }
+    upstream cloudsync {
+        server unix:/run/cloudsync/projects.sock;
+        keepalive 64;
+    }
+    server {
+        listen 443 ssl;
+        server_name sync.example.com;
+        ssl_certificate /etc/nginx/tls/fullchain.pem;
+        ssl_certificate_key /etc/nginx/tls/privkey.pem;
+        location / {
+            proxy_pass http://cloudsync;
+            proxy_http_version 1.1;
+            proxy_set_header Host $http_host;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_read_timeout 120s;
+            client_max_body_size 0;
+        }
+    }
+
+For systemd, RuntimeDirectory=cloudsync and RuntimeDirectoryMode=0750 can manage the socket directory. Set the service's Group to an appropriate shared group and grant the nginx workers membership. An empty Connection header for ordinary requests allows upstream keep-alive; WebSocket requests receive the upgrade header.
+
+## Workspace safety
+
+The index is bound to the workspace's filesystem identity as well as its configured path. On Windows and Unix, a different directory or an unmounted volume exposing an underlying directory at the same path is rejected on restart. Reconnect the original volume before restarting synchronization. When intentionally migrating to a different filesystem, create a separate index after securing and reviewing existing data on both peers.
+
+## Synchronization performance
+
+The native client uses eight simultaneous chunk transfers by default. Set `--parallelism 1` through `--parallelism 32`, or change the concurrency in the desktop advanced settings. Filesystem notifications restrict ordinary scans to affected paths and subtrees. On NTFS, the agent and server save a USN journal checkpoint in SQLite and replay affected file IDs and paths after restart. The journal is opened read-only when the current user's permissions allow it; CloudSync never creates or resets the volume journal or requests elevation. Journal rollover, unavailable access, unsupported records and replay limits trigger directory verification. Other filesystems use notification-driven scans and startup verification. Periodic full content verification remains enabled on every platform. Server WebDAV locks prevent native protocol mutations until the corresponding DAV lock is released.
+
+The SQLite content catalog records verified chunk hashes and offsets in existing ordinary files. Uploads and downloads can reuse matching chunks from other indexed files, including copies and moved files. No separate permanent content store is required. Both transfer directions negotiate Zstandard compression when it reduces the payload.
+
+Expired server change logs are first reconciled using a persistent two-level Merkle index. Stable path-hash prefixes identify 256 branches and up to 65,536 leaves; dirty leaves are tracked transactionally. Clients request only differing branches and leaf records, and verify the resulting branch digests before updating the remote cursor. When the difference exceeds the range budget or a peer lacks the range protocol, recovery uses bounded Rateless IBLT difference sketches for large indexes. Every decoded result is verified against the server's BLAKE3 partition summaries. If the sketch budget is exhausted or a snapshot changes, the client uses the partition or complete-snapshot recovery path. The sketch stream uses a compact binary representation over HTTP/1.1 or HTTP/2.
+
+
+## Server history recovery
+
+Clients save a history checkpoint atomically with each remote journal cursor. Checkpoints form a BLAKE3 chain of committed changes and remain available after the detailed journal expires. A lower sequence, different history epoch, or mismatched checkpoint initiates additive reconciliation of the live server and client trees. The restored server's existing version keeps its path; concurrent local content is uploaded as a conflict copy. Files available only on a client are uploaded, and server-only files are downloaded. Previously acknowledged deletions are reconsidered during recovery because the common history is no longer valid.
+
+If only the server files were restored while the original index remained intact, stop the server and begin a new history before accepting client connections:
+
+    cloudsync recover-history --root /srv/projects --state /var/lib/cloudsync/projects
+
+This command holds the exclusive workspace and index locks, changes the epoch, invalidates old operation receipts, and discards the old journal and filesystem observation cursor. It leaves the workspace and retained historical files in place. Restart the server normally afterward. An unresolved filesystem transaction must be preserved and resolved before starting a new history.
+
+An online-only placeholder whose previous content no longer exists on any accessible peer cannot be reconstructed; the affected operation reports an error without silently overwriting its local state. Retain independent backups of the workspace and its index. When upgrading an existing index, the first checkpoint is created at its current sequence. Native mutation requests from checkpoint-aware clients carry their history anchor, and a server rejects anchors from another history.
+
+## Large workspaces and native moves
+
+The server stages complete scans in SQLite temporary tables and commits only after successful enumeration. Snapshot responses are paginated. Partition digests are calculated when requested. Content-defined chunk boundaries and BLAKE3 hashes are calculated using a bounded worker pool while preserving the existing wire format. Clients can apply clean file and directory renames without transferring file data, including Cloud Filter files with unchanged data. The provider can resolve a moved file by its stable server object identity and refresh the placeholder identity without invalidating cached ranges; source revisions and destination vacancy are verified before the server renames an object.
+
+The Linux scale job measures one million index records and a real one-million-file directory tree, recording elapsed time, index size and peak resident memory in the CI log. The physical workload contains mostly empty files with small nonempty files distributed throughout the directory tree. The client persists journal pages independently and allocates reconciliation paths only for changed entries.
+
+## Storage management
+
+Configure the server with --workspace-bytes, --staging-bytes, --history-days, --history-bytes and --staging-days. A zero workspace or staging limit means unlimited. Historical versions default to 30 days and 10 GiB; stale staging data defaults to seven days. Versions created by native synchronization and WebDAV overwrites or deletions are available through authenticated GET /v1/history, GET /v1/history/file?id=ID and POST /v1/history/restore. Restore takes id, operation (a unique 64-character hexadecimal ID), epoch, basis (current target revision, or zero if absent), and optional path. GET /v1/usage reports logical live, retained, staging and unmanaged bytes. Direct filesystem changes are not intercepted before they occur; filesystem-level quotas or snapshots are needed to enforce limits or preserve versions of externally overwritten files.
+
+## Windows releases and updates
+
+The desktop and offline installer build for x64 and ARM64 Windows. About includes update checking, manual installation of signed updates and opt-in automatic installation. Update downloads are restricted to the project's GitHub Releases, checked against the SHA-256 checksum and validated using Windows Authenticode. Automatic installation additionally requires the exact signer certificate of the installed desktop. Unsigned installations and certificate changes require a manual upgrade.
+
+Portable release archives include both Windows architectures with the required app-local runtime libraries. Linux and macOS archives preserve the executable permission of the agent. CI checks the generated archives and runs the extracted Linux agent before release publication.
+
+The Signed release workflow runs when a version is introduced on main, when a matching vX.Y.Z tag is pushed, or when manually dispatched from main. Configure the repository signing secrets CLOUDSYNC_SIGNING_PFX_BASE64 and CLOUDSYNC_SIGNING_PASSWORD with a valid code-signing certificate and its password. After successful signed builds and tests, the workflow creates or verifies the immutable version tag and publishes the release. Signing is required for release publication; ordinary CI builds remain available as test artifacts.
+
+
+The client persists dirty paths, namespace observations and snapshot pages in SQLite. Normal synchronization reads only pending paths; complete observations and reconciliation plans are staged in disk-backed temporary tables. Client Rateless IBLT decoding uses a fixed array of cells, then verifies the decoded difference against partition summaries before changing the remote cursor. The client scale job creates one million files on each peer, checks initial synchronization and an active incremental change, and measures the client process's resident-memory high-water mark independently of the server.
+
+The signed-update CI matrix creates disposable trusted certificates on separate native x64 and ARM64 Windows runners, builds two different application versions, verifies a signed update using the production download-verification routine, rejects a modified installer and a different trusted publisher, and exercises upgrade, restart, and uninstall. These certificates are never used for production release artifacts. Signed release builds also sign the native Windows programs in the portable packages.
+
+Release tags must match the application version and reference a commit in `main`. Production signing validates the publisher and trusted timestamp of both native executables and the installer before packaging. The test signing job installs and removes temporary certificate trust only on disposable GitHub-hosted Windows runners.

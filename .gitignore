@@ -1,0 +1,10 @@
+/target/
+/windows/build/
+/windows/packages/
+/dist/
+*.db
+*.db-shm
+*.db-wal
+
+/windows/.winapp/
+/windows/.winapp-tools/

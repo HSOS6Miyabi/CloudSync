@@ -1,0 +1,262 @@
+use cloudsync::{client::Client,index::{Index,Mutation,Pending},model::*,server::{Server,Upload,Missing}};
+use axum::{body::{Body,to_bytes},http::{Request,Method,StatusCode},Router};
+use tower::ServiceExt;
+use std::{fs,path::Path,sync::mpsc,thread::JoinHandle};
+
+const TOKEN:&str="recovery-integration-token";
+async fn request(app:&Router,method:Method,path:&str,body:Vec<u8>)->(StatusCode,Vec<u8>){
+    let res=app.clone().oneshot(Request::builder().method(method).uri(path).header("authorization",format!("Bearer {TOKEN}"))
+        .header("content-type","application/json").body(Body::from(body)).unwrap()).await.unwrap();
+    let status=res.status();let b=to_bytes(res.into_body(),64*1024*1024).await.unwrap();
+    (status,b.to_vec())
+}
+async fn prepare(app:&Router,u:&Upload)->Missing{
+    let (s,b)=request(app,Method::POST,"/v1/upload",serde_json::to_vec(u).unwrap()).await;
+    assert_eq!(s,StatusCode::OK,"{}",String::from_utf8_lossy(&b));serde_json::from_slice(&b).unwrap()
+}
+async fn commit(app:&Router,m:&Mutation)->(StatusCode,Vec<u8>){
+    request(app,Method::POST,"/v1/commit",serde_json::to_vec(m).unwrap()).await
+}
+fn data(n:usize)->Vec<u8>{
+    let mut x=0xb17345068a73d271u64;
+    (0..n).map(|_|{x^=x<<13;x^=x>>7;x^=x<<17;x as u8}).collect()
+}
+
+#[tokio::test]
+async fn partially_uploaded_file_survives_server_restart(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("index");fs::create_dir(&root).unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();let app=s.router();
+    let content=data(5*MAX_CHUNK);let manifest=manifest(&content[..]).unwrap();
+    assert!(manifest.chunks.len()>2);
+    let m=Mutation{id:digest(b"resume-operation"),path:"big.bin".into(),epoch:s.db.lock().unwrap().epoch().unwrap(),basis:0,entry:manifest.entry()};
+    let u=Upload{mutation:m.clone(),manifest:manifest.clone()};
+    let missing=prepare(&app,&u).await;assert_eq!(missing.missing.len(),manifest.chunks.len());
+    let i=missing.missing[0];let c=&manifest.chunks[i];let bytes=content[c.offset as usize..c.offset as usize+c.len as usize].to_vec();
+    let url=format!("/v1/upload/chunk?id={}&index={i}",m.id);
+    let (status,_)=request(&app,Method::PUT,&url,vec![1;c.len as usize]).await;
+    assert!(!status.is_success(),"corrupt chunks must be rejected");
+    assert_eq!(request(&app,Method::PUT,&url,bytes).await.0,StatusCode::NO_CONTENT);
+    assert!(!commit(&app,&m).await.0.is_success(),"incomplete upload must not become visible");
+    assert!(!root.join("big.bin").exists());
+    drop(app);drop(s);
+
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();let app=s.router();
+    fs::write(root.join("unrelated"),b"other").unwrap();s.refresh(true).unwrap();
+    let missing=prepare(&app,&u).await;
+    assert_eq!(missing.missing.len(),manifest.chunks.len()-1);assert!(!missing.missing.contains(&i));
+    for i in missing.missing{
+        let c=&manifest.chunks[i];
+        let bytes=content[c.offset as usize..c.offset as usize+c.len as usize].to_vec();
+        assert_eq!(request(&app,Method::PUT,&format!("/v1/upload/chunk?id={}&index={i}",m.id),bytes).await.0,StatusCode::NO_CONTENT);
+    }
+    let (status,b)=commit(&app,&m).await;assert_eq!(status,StatusCode::OK,"{}",String::from_utf8_lossy(&b));
+    let first:Entry=serde_json::from_slice(&b).unwrap();assert_eq!(fs::read(root.join("big.bin")).unwrap(),content);
+    let seq=s.db.lock().unwrap().seq().unwrap();
+    let (status,b)=commit(&app,&m).await;assert_eq!(status,StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Entry>(&b).unwrap(),first);assert_eq!(s.db.lock().unwrap().seq().unwrap(),seq);
+    assert_eq!(prepare(&app,&u).await.committed.unwrap(),first);
+}
+
+struct Running{url:String,stop:tokio::sync::oneshot::Sender<()>,join:JoinHandle<()>}
+fn serve(s:Server,addr:String)->Running{
+    let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
+    let join=std::thread::spawn(move||{
+        tokio::runtime::Runtime::new().unwrap().block_on(async{
+            let l=tokio::net::TcpListener::bind(&addr).await.unwrap();
+            tx.send(format!("http://{}",l.local_addr().unwrap())).unwrap();
+            axum::serve(l,s.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        });
+    });
+    Running{url:rx.recv().unwrap(),stop,join}
+}
+impl Running{fn finish(self){let _=self.stop.send(());self.join.join().unwrap();}}
+
+#[test]
+fn offline_changes_on_both_peers_survive_reopening(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");let local=t.path().join("client");
+    let state=t.path().join("server-index");let client_state=t.path().join("client-index");
+    fs::create_dir(&root).unwrap();fs::create_dir(&local).unwrap();
+    fs::write(root.join("common"),b"initial").unwrap();fs::write(root.join("remove"),b"gone").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();let running=serve(s,"127.0.0.1:0".into());let url=running.url.clone();
+    {
+        let mut c=Client::open(&local,&client_state,url.clone(),TOKEN.into(),false).unwrap();c.sync_once(true).unwrap();
+        assert_eq!(fs::read(local.join("common")).unwrap(),b"initial");
+    }
+    running.finish();
+    fs::write(root.join("common"),b"server edit").unwrap();fs::remove_file(root.join("remove")).unwrap();
+    fs::write(local.join("common"),b"client edit").unwrap();fs::write(local.join("offline"),b"created offline").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();let running=serve(s,url.trim_start_matches("http://").to_string());
+    {
+        let mut c=Client::open(&local,&client_state,url,TOKEN.into(),false).unwrap();
+        c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+        assert_eq!(fs::read(local.join("common")).unwrap(),b"server edit");
+        assert_eq!(fs::read(root.join("offline")).unwrap(),b"created offline");
+        assert!(!local.join("remove").exists());
+        assert!(fs::read_dir(&local).unwrap().filter_map(Result::ok).any(|d|fs::read(d.path()).is_ok_and(|x|x==b"client edit")));
+    }
+    running.finish();
+}
+
+#[test]
+fn pending_replacement_is_recovered_after_index_reopen(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("index");fs::create_dir(&root).unwrap();
+    let w=Workspace::open(&root,&state).unwrap();fs::write(root.join("file"),b"old").unwrap();
+    let path=state.join("index.db");let mut db=Index::open(&path,&w.root).unwrap();
+    db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+    let old=db.entry("file").unwrap();let new=manifest(&b"new"[..]).unwrap().entry();
+    let mutation=Mutation{id:digest(b"pending"),path:"file".into(),epoch:db.epoch().unwrap(),basis:old.revision,entry:new.clone()};
+    let p=Pending{apply:Apply{path:"file".into(),old,new,stage:"upload-pending".into(),backup:"retired-pending".into()},mutation:Some(mutation.clone())};
+    fs::write(w.work.join(&p.apply.stage),b"new").unwrap();db.prepare(&p).unwrap();
+    // Simulate termination after moving the old file aside, before the
+    // replacement or its receipt has been committed.
+    fs::rename(root.join("file"),w.work.join(&p.apply.backup)).unwrap();
+    drop(db);drop(w);
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    assert_eq!(fs::read(root.join("file")).unwrap(),b"new");
+    assert_eq!(fs::read(s.w.work.join(&p.apply.backup)).unwrap(),b"old");
+    let db=s.db.lock().unwrap();assert!(db.pending().unwrap().is_none());assert!(db.receipt(&mutation).unwrap().unwrap().same(&p.apply.new));
+}
+
+#[cfg(any(unix,windows))]
+#[test]
+fn server_rejects_replaced_root_after_restart(){
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("files");let original=t.path().join("original");let state=t.path().join("index");
+    fs::create_dir(&root).unwrap();fs::write(root.join("keep"),b"original data").unwrap();
+    let server=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let seq=server.db.lock().unwrap().seq().unwrap();drop(server);
+
+    fs::rename(&root,&original).unwrap();fs::create_dir(&root).unwrap();
+    fs::write(root.join("unrelated"),b"replacement filesystem").unwrap();
+    let error=match Server::open(&root,&state,TOKEN.into()){
+        Ok(_)=>panic!("replacement workspace must not be indexed"),
+        Err(error)=>error,
+    };
+    assert!(error.to_string().contains("workspace root identity changed"));
+    assert_eq!(fs::read(original.join("keep")).unwrap(),b"original data");
+    assert_eq!(fs::read(root.join("unrelated")).unwrap(),b"replacement filesystem");
+
+    fs::rename(&root,t.path().join("replacement")).unwrap();
+    fs::rename(&original,&root).unwrap();
+    let server=Server::open(&root,&state,TOKEN.into()).unwrap();
+    assert_eq!(server.db.lock().unwrap().seq().unwrap(),seq);
+    assert_eq!(fs::read(root.join("keep")).unwrap(),b"original data");
+}
+
+#[cfg(any(unix,windows))]
+#[test]
+fn client_rejects_replaced_root_before_sync(){
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("client");let original=t.path().join("original");let state=t.path().join("index");
+    fs::create_dir(&root).unwrap();fs::write(root.join("offline"),b"unsynchronized").unwrap();
+    let url="http://127.0.0.1:12345".to_string();
+    let client=Client::open(&root,&state,url.clone(),TOKEN.into(),false).unwrap();
+    drop(client);
+    fs::rename(&root,&original).unwrap();fs::create_dir(&root).unwrap();
+    let error=match Client::open(&root,&state,url.clone(),TOKEN.into(),false){
+        Ok(_)=>panic!("replacement client workspace must not be synchronized"),
+        Err(error)=>error,
+    };
+    assert!(error.to_string().contains("workspace root identity changed"));
+    assert_eq!(fs::read(original.join("offline")).unwrap(),b"unsynchronized");
+
+    fs::rename(&root,t.path().join("replacement")).unwrap();
+    fs::rename(&original,&root).unwrap();
+    let client=Client::open(&root,&state,url,TOKEN.into(),false).unwrap();
+    assert_eq!(fs::read(client.w.root.join("offline")).unwrap(),b"unsynchronized");
+}
+
+#[test]
+fn restored_server_history_preserves_both_live_trees_after_sequence_reuse(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");let local=t.path().join("client");
+    let state=t.path().join("server-index");let client_state=t.path().join("client-index");
+    fs::create_dir(&root).unwrap();fs::create_dir(&local).unwrap();
+    fs::write(root.join("common"),b"old backup").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    s.db.lock().unwrap().db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    drop(s);let backup=t.path().join("backup.db");fs::copy(state.join("index.db"),&backup).unwrap();
+
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let running=serve(s.clone(),"127.0.0.1:0".into());let url=running.url.clone();
+    let mut c=Client::open(&local,&client_state,url.clone(),TOKEN.into(),false).unwrap();
+    c.sync_once(true).unwrap();
+    fs::write(root.join("common"),b"newer client copy").unwrap();fs::write(root.join("client-only"),b"lost at server").unwrap();
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let (epoch,seq)=cloudsync::clientdb::cursor(&c.db).unwrap();
+    let anchor=cloudsync::clientdb::checkpoint(&c.db).unwrap().unwrap();
+    assert_eq!(fs::read(local.join("common")).unwrap(),b"newer client copy");
+    running.finish();drop(s);drop(c);
+
+    fs::copy(&backup,state.join("index.db")).unwrap();
+    fs::write(root.join("common"),b"restored server edit").unwrap();
+    fs::remove_file(root.join("client-only")).unwrap();fs::write(root.join("server-only"),b"server data").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    {let db=s.db.lock().unwrap();assert_eq!(db.epoch().unwrap(),epoch);assert!(db.seq().unwrap()>=seq);assert_ne!(db.history_checkpoint(seq).unwrap().as_deref(),Some(anchor.as_str()));}
+    let running=serve(s.clone(),url.trim_start_matches("http://").to_string());
+    let mut c=Client::open(&local,&client_state,url,TOKEN.into(),false).unwrap();
+    c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+    for peer in [&root,&local]{
+        assert_eq!(fs::read(peer.join("common")).unwrap(),b"restored server edit");
+        assert_eq!(fs::read(peer.join("client-only")).unwrap(),b"lost at server");
+        assert_eq!(fs::read(peer.join("server-only")).unwrap(),b"server data");
+        assert!(fs::read_dir(peer).unwrap().filter_map(Result::ok).any(|d|fs::read(d.path()).is_ok_and(|x|x==b"newer client copy")));
+    }
+    running.finish();
+}
+
+#[tokio::test]
+async fn forked_history_anchor_rejects_a_stale_mutation(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("index");
+    fs::create_dir(&root).unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let (epoch,seq,anchor)={let db=s.db.lock().unwrap();let seq=db.seq().unwrap();(db.epoch().unwrap(),seq,db.history_checkpoint(seq).unwrap().unwrap())};
+    let m=Mutation{id:digest(b"stale"),path:"directory".into(),epoch:epoch.clone(),basis:0,entry:Entry::directory()};
+    let request=|hash:&str|Request::builder().method(Method::POST).uri("/v1/commit")
+        .header("authorization",format!("Bearer {TOKEN}")).header("content-type","application/json")
+        .header("x-cloudsync-history",format!("{epoch}:{seq}:{hash}"))
+        .body(Body::from(serde_json::to_vec(&m).unwrap())).unwrap();
+    let app=s.router();
+    let response=app.clone().oneshot(request(&digest(b"fork"))).await.unwrap();
+    assert_eq!(response.status(),StatusCode::CONFLICT);
+    assert!(!root.join("directory").exists());
+    let response=app.oneshot(request(&anchor)).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    assert!(root.join("directory").is_dir());
+}
+
+#[test]
+fn file_only_restore_starts_new_history_and_recovers_client_data(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");let local=t.path().join("client");
+    let state=t.path().join("server-index");let client_state=t.path().join("client-index");
+    fs::create_dir(&root).unwrap();fs::create_dir(&local).unwrap();
+    fs::write(root.join("shared"),b"latest local version").unwrap();
+    fs::write(root.join("missing"),b"only surviving client version").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let epoch=s.db.lock().unwrap().epoch().unwrap();
+    let running=serve(s.clone(),"127.0.0.1:0".into());let url=running.url.clone();
+    {
+        let mut c=Client::open(&local,&client_state,url.clone(),TOKEN.into(),false).unwrap();
+        c.sync_once(true).unwrap();
+    }
+    let command=||std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .arg("recover-history").arg("--root").arg(&root).arg("--state").arg(&state).output().unwrap();
+    assert!(!command().status.success(),"history rotation must refuse an active workspace");
+    running.finish();drop(s);
+
+    fs::write(root.join("shared"),b"restored server file").unwrap();
+    fs::remove_file(root.join("missing")).unwrap();
+    let result=command();assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    assert_ne!(s.db.lock().unwrap().epoch().unwrap(),epoch);
+    let running=serve(s.clone(),url.trim_start_matches("http://").to_string());
+    {
+        let mut c=Client::open(&local,&client_state,url,TOKEN.into(),false).unwrap();
+        c.sync_once(true).unwrap();c.sync_once(true).unwrap();
+    }
+    for peer in [&root,&local]{
+        assert_eq!(fs::read(peer.join("shared")).unwrap(),b"restored server file");
+        assert_eq!(fs::read(peer.join("missing")).unwrap(),b"only surviving client version");
+        assert!(fs::read_dir(peer).unwrap().filter_map(Result::ok).any(|d|fs::read(d.path()).is_ok_and(|x|x==b"latest local version")));
+    }
+    running.finish();
+}

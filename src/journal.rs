@@ -1,0 +1,281 @@
+//! Persistent Windows NTFS change observation. A journal checkpoint is
+//! recorded only after its corresponding filesystem observations are durable.
+use crate::{index::Index,model::{Entries,Workspace},observer::Scan};
+use anyhow::Result;
+use serde::{Deserialize,Serialize};
+
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub struct Cursor{volume:u64,root:u64,journal:u64,next:i64}
+
+#[cfg(any(windows,test))]
+mod records{
+    use super::*;
+    use crate::model::{valid_path,WORK};
+    use anyhow::{ensure,Context};
+    use std::collections::{BTreeMap,HashMap};
+    pub const MAX_PATHS:usize=8192;
+    const STRUCTURAL:u32=0x100|0x200|0x1000|0x2000|0x10000|0x100000;
+    const DIRECTORY:u32=0x10;
+    #[derive(Debug)]
+    pub struct Record{pub id:u64,pub parent:u64,pub usn:i64,pub reason:u32,pub attrs:u32,pub name:String}
+    fn u16_at(b:&[u8],i:usize)->u16{u16::from_le_bytes(b[i..i+2].try_into().unwrap())}
+    fn u32_at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
+    fn u64_at(b:&[u8],i:usize)->u64{u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
+    pub fn parse(buf:&[u8])->Result<(i64,Vec<Record>)>{
+        ensure!(buf.len()>=8,"truncated USN journal header");
+        let next=u64_at(buf,0) as i64;
+        let mut at=8;let mut out=Vec::new();
+        while at<buf.len(){
+            let b=&buf[at..];
+            ensure!(b.len()>=60,"truncated USN record");
+            let n=u32_at(b,0) as usize;
+            ensure!(n>=60&&n<=b.len()&&n%8==0&&u16_at(b,4)==2,"unsupported USN record");
+            let len=u16_at(b,56) as usize;let off=u16_at(b,58) as usize;
+            ensure!(off>=60&&off<=n&&len<=n-off&&len%2==0,"invalid USN filename");
+            let name=String::from_utf16(&b[off..off+len].chunks_exact(2).map(|x|u16::from_le_bytes([x[0],x[1]])).collect::<Vec<_>>())?;
+            let usn=u64_at(b,24) as i64;
+            ensure!(usn>=0&&usn<next,"invalid USN record position");
+            out.push(Record{id:u64_at(b,8),parent:u64_at(b,16),usn,reason:u32_at(b,40),attrs:u32_at(b,52),name});
+            at+=n;
+        }
+        Ok((next,out))
+    }
+    pub struct Paths<'a>{
+        ids:HashMap<u64,Vec<(&'a str,bool)>>,
+        root:u64,
+        pub paths:BTreeMap<String,bool>,
+    }
+    impl<'a> Paths<'a>{
+        pub fn new(old:&'a Entries,cursor:&Cursor)->Result<Self>{
+            let mut ids:HashMap<u64,Vec<(&str,bool)>>=HashMap::new();
+            for(p,e)in old{
+                let(v,i)=e.file_key.split_once(':').context("missing NTFS file identity")?;
+                ensure!(u64::from_str_radix(v,16)?==cursor.volume,"workspace crosses a volume boundary");
+                let id=u64::from_str_radix(i,16)?;
+                ids.entry(id).or_default().push((p,e.kind=="dir"));
+            }
+            Ok(Self{ids,root:cursor.root,paths:BTreeMap::new()})
+        }
+        fn mark(&mut self,p:String,structural:bool)->Result<()>{
+            if p.split('/').any(|s|s.eq_ignore_ascii_case(WORK)){return Ok(());}
+            ensure!(valid_path(&p),"unsupported NTFS journal path");
+            *self.paths.entry(p).or_default()|=structural;
+            ensure!(self.paths.len()<=MAX_PATHS,"NTFS journal replay exceeds path budget");
+            Ok(())
+        }
+        pub fn add(&mut self,r:Record)->Result<()>{
+            let structural=r.reason&STRUCTURAL!=0;
+            if r.id==self.root{
+                ensure!(!structural,"workspace root changed");
+                return Ok(());
+            }
+            let known=self.ids.get(&r.id).cloned().unwrap_or_default();
+            for(p,dir)in known{self.mark(p.to_owned(),structural&&dir)?;}
+            // A moved or newly created directory is scanned as a subtree.
+            // Its children need not yet have entries in the file ID map.
+            let parents=if r.parent==self.root{vec![("",true)]}else{self.ids.get(&r.parent).cloned().unwrap_or_default()};
+            for(p,dir)in parents{
+                if !dir{continue;}
+                ensure!(!r.name.contains(['/', '\\', '\0']),"invalid NTFS filename");
+                let name=if p.is_empty(){r.name.clone()}else{format!("{p}/{}",r.name)};
+                self.mark(name,structural&&r.attrs&DIRECTORY!=0)?;
+            }
+            Ok(())
+        }
+    }
+}
+#[cfg(windows)]
+mod native{
+    use super::*;
+    use anyhow::{ensure,Context};
+    use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path};
+    extern "C"{
+        fn cs_usn_open(root:*const u16,handle:*mut *mut c_void,volume:*mut u64,root_id:*mut u64)->i32;
+        fn cs_usn_query(handle:*mut c_void,journal:*mut u64,first:*mut i64,next:*mut i64)->i32;
+        fn cs_usn_read(handle:*mut c_void,journal:u64,start:i64,buf:*mut u8,cap:u32,used:*mut u32)->i32;
+        fn cs_usn_close(handle:*mut c_void);
+    }
+    fn hr(v:i32)->Result<()>{ensure!(v>=0,"USN journal HRESULT 0x{:08X}",v as u32);Ok(())}
+    struct Volume{handle:*mut c_void,volume:u64,root:u64}
+    impl Drop for Volume{fn drop(&mut self){unsafe{cs_usn_close(self.handle)}}}
+    impl Volume{
+        fn open(root:&Path)->Result<Self>{
+            let wide:Vec<u16>=root.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut handle=std::ptr::null_mut();let(mut volume,mut id)=(0,0);
+            hr(unsafe{cs_usn_open(wide.as_ptr(),&mut handle,&mut volume,&mut id)})?;
+            ensure!(!handle.is_null(),"invalid USN volume handle");
+            Ok(Self{handle,volume,root:id})
+        }
+        fn query(&self)->Result<(Cursor,i64)>{
+            let(mut journal,mut first,mut next)=(0,0,0);
+            hr(unsafe{cs_usn_query(self.handle,&mut journal,&mut first,&mut next)})?;
+            ensure!(first>=0&&first<=next,"invalid USN journal range");
+            Ok((Cursor{volume:self.volume,root:self.root,journal,next},first))
+        }
+        fn changes_indexed(&self,db:&Index,previous:&Cursor,current:&Cursor)->Result<std::collections::BTreeMap<String,bool>>{
+            use std::collections::BTreeMap;
+            let prefix=format!("{:x}:",current.volume);
+            let upper=format!("{:x};",current.volume);
+            let invalid:bool=db.db.query_row("SELECT EXISTS(SELECT 1 FROM client_entries WHERE scope=2 AND (json_extract(entry,'$.file_key') IS NULL OR json_extract(entry,'$.file_key')<?1 OR json_extract(entry,'$.file_key')>=?2))",rusqlite::params![prefix,upper],|r|r.get(0))?;
+            ensure!(!invalid,"workspace crosses a volume boundary");
+            let mut paths=BTreeMap::<String,bool>::new();
+            let mut q=db.db.prepare_cached("SELECT path,json_extract(entry,'$.kind')='dir' FROM client_entries WHERE scope=2 AND json_extract(entry,'$.file_key')=?1 LIMIT 8193")?;
+            let mut lookup=|id:u64|->Result<Vec<(String,bool)>>{
+                let key=format!("{:x}:{id:x}",current.volume);
+                let rows=q.query_map([key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                let out=rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                ensure!(out.len()<=records::MAX_PATHS,"too many hard links");Ok(out)
+            };
+            let mut mark=|p:String,structural:bool|->Result<()>{
+                if p.split('/').any(|s|s.eq_ignore_ascii_case(crate::model::WORK)){return Ok(());}
+                ensure!(crate::model::valid_path(&p),"unsupported NTFS journal path");
+                *paths.entry(p).or_default()|=structural;
+                ensure!(paths.len()<=records::MAX_PATHS,"NTFS journal replay exceeds path budget");Ok(())
+            };
+            let mut at=previous.next;let mut buf=vec![0u8;1024*1024];
+            for _ in 0..64{
+                if at>=current.next{drop(mark);return Ok(paths);}
+                let mut used=0;hr(unsafe{cs_usn_read(self.handle,current.journal,at,buf.as_mut_ptr(),buf.len() as u32,&mut used)})?;
+                ensure!(used as usize<=buf.len(),"invalid USN response length");
+                let(next,rs)=records::parse(&buf[..used as usize])?;ensure!(next>at,"USN journal did not advance");
+                for r in rs{
+                    ensure!(r.usn>=at,"USN journal moved backwards");
+                    if r.usn>=current.next{continue;}
+                    let structural=r.reason&(0x100|0x200|0x1000|0x2000|0x10000|0x100000)!=0;
+                    if r.id==current.root{ensure!(!structural,"workspace root changed");continue;}
+                    for(p,dir)in lookup(r.id)?{mark(p,structural&&dir)?;}
+                    let parents=if r.parent==current.root{vec![(String::new(),true)]}else{lookup(r.parent)?};
+                    for(p,dir)in parents{
+                        if !dir{continue;}
+                        ensure!(!r.name.contains(['/', '\\', '\0']),"invalid NTFS filename");
+                        let name=if p.is_empty(){r.name.clone()}else{format!("{p}/{}",r.name)};
+                        mark(name,structural&&r.attrs&0x10!=0)?;
+                    }
+                }
+                at=next;
+            }
+            if at>=current.next{drop(mark);return Ok(paths);}
+            anyhow::bail!("USN journal replay exceeds read budget")
+        }
+        fn changes(&self,old:&Entries,previous:&Cursor,current:&Cursor)->Result<std::collections::BTreeMap<String,bool>>{
+            let mut paths=records::Paths::new(old,current)?;
+            let mut at=previous.next;
+            let mut buf=vec![0u8;1024*1024];
+            // Work and memory are bounded even on a busy shared volume.
+            for _ in 0..64{
+                if at>=current.next{return Ok(paths.paths);}
+                let mut used=0;
+                hr(unsafe{cs_usn_read(self.handle,current.journal,at,buf.as_mut_ptr(),buf.len() as u32,&mut used)})?;
+                ensure!(used as usize<=buf.len(),"invalid USN response length");
+                let (next,rs)=records::parse(&buf[..used as usize])?;
+                ensure!(next>at,"USN journal did not advance");
+                for r in rs{
+                    ensure!(r.usn>=at,"USN journal moved backwards");
+                    if r.usn<current.next{paths.add(r)?;}
+                }
+                at=next;
+            }
+            anyhow::bail!("USN journal replay exceeds read budget")
+        }
+    }
+    use rusqlite::OptionalExtension;
+    pub fn idle(w:&Workspace,db:&Index)->Result<bool>{
+        let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
+        let Some(saved)=saved else{return Ok(true);};
+        let previous:Cursor=serde_json::from_str(&saved)?;
+        match Volume::open(&w.root).and_then(|v|v.query()){
+            Ok((current,first))=>Ok(previous==current&&previous.next>=first),
+            Err(_)=>Ok(false),
+        }
+    }
+    pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(db,previous,current))
+    }
+    pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes(old,previous,current))
+    }
+    fn plan_with(w:&Workspace,db:&Index,requested:Scan,resume:bool,replay:impl FnOnce(&Volume,&Cursor,&Cursor)->Result<std::collections::BTreeMap<String,bool>>)->Result<(Scan,Option<Cursor>)>{
+        let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
+        let previous:Option<Cursor>=saved.as_deref().and_then(|s|serde_json::from_str(s).ok());
+        let volume=match Volume::open(&w.root).and_then(|v|{let range=v.query()?;Ok((v,range))}){
+            Ok(v)=>v,Err(_)=>return Ok((if saved.is_some(){Scan::Full(true)}else{requested},None)),
+        };
+        let (volume,(current,first))=volume;
+        if !resume{return Ok((requested,Some(current)));}
+        let Some(previous)=previous else{return Ok((Scan::Full(true),Some(current)));};
+        if previous.volume!=current.volume||previous.root!=current.root||previous.journal!=current.journal||previous.next<first||previous.next>current.next{
+            return Ok((Scan::Full(true),Some(current)));
+        }
+        let mut paths=match replay(&volume,&previous,&current){
+            Ok(p)=>p,Err(_)=>return Ok((Scan::Full(true),Some(current))),
+        };
+        if let Scan::Paths(observed)=requested{for(p,structural)in observed{*paths.entry(p).or_default()|=structural;}}
+        if paths.len()>records::MAX_PATHS{return Ok((Scan::Full(true),Some(current)));}
+        Ok((if paths.is_empty(){Scan::Unchanged}else{Scan::Paths(paths)},Some(current)))
+    }
+}
+pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+    #[cfg(windows)]{native::plan_client(w,db,requested,resume)}
+    #[cfg(not(windows))]{let _=(w,db,resume);Ok((requested,None))}
+}
+pub fn idle(w:&Workspace,db:&Index)->Result<bool>{
+    #[cfg(windows)]{native::idle(w,db)}
+    #[cfg(not(windows))]{let _=(w,db);Ok(true)}
+}
+pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+    #[cfg(windows)]{native::plan(w,db,old,requested,resume)}
+    #[cfg(not(windows))]{let _=(w,db,old,resume);Ok((requested,None))}
+}
+pub fn save(db:&Index,cursor:Option<&Cursor>)->Result<()>{
+    #[cfg(windows)]{
+        if let Some(c)=cursor{
+            db.db.execute("INSERT INTO meta VALUES ('ntfs_usn_cursor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(c)?])?;
+        }else{db.db.execute("DELETE FROM meta WHERE key='ntfs_usn_cursor'",[])?;}
+    }
+    #[cfg(not(windows))]let _=(db,cursor);
+    Ok(())
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::model::Entry;
+    use records::*;
+    #[test]
+    fn journal_record_parsing_and_bounds(){
+        let mut b=vec![0u8;72];
+        b[..8].copy_from_slice(&200i64.to_le_bytes());
+        let r=&mut b[8..];r[..4].copy_from_slice(&64u32.to_le_bytes());r[4..6].copy_from_slice(&2u16.to_le_bytes());
+        r[8..16].copy_from_slice(&3u64.to_le_bytes());r[16..24].copy_from_slice(&2u64.to_le_bytes());
+        r[24..32].copy_from_slice(&100i64.to_le_bytes());r[40..44].copy_from_slice(&0x100u32.to_le_bytes());
+        r[56..58].copy_from_slice(&2u16.to_le_bytes());r[58..60].copy_from_slice(&60u16.to_le_bytes());r[60..62].copy_from_slice(&65u16.to_le_bytes());
+        let (next,rs)=parse(&b).unwrap();assert_eq!(next,200);assert_eq!(rs.len(),1);assert_eq!(rs[0].name,"A");assert_eq!(rs[0].usn,100);
+        assert!(parse(&b[..71]).is_err());b[12]=3;assert!(parse(&b).is_err());
+    }
+    #[test]
+    fn journal_rename_hardlinks_and_unrelated_paths(){
+        let old=Entries::from([("dir".into(),Entry{kind:"dir".into(),file_key:"a:2".into(),..Entry::default()}),("dir/file".into(),Entry{kind:"file".into(),file_key:"a:3".into(),..Entry::default()}),("linked".into(),Entry{kind:"file".into(),file_key:"a:3".into(),..Entry::default()})]);
+        let c=Cursor{volume:10,root:1,journal:1,next:200};let mut p=Paths::new(&old,&c).unwrap();
+        p.add(Record{id:2,parent:1,usn:100,reason:0x2000,attrs:0x10,name:"moved".into()}).unwrap();
+        p.add(Record{id:3,parent:99,usn:101,reason:1,attrs:0,name:"outside".into()}).unwrap();
+        p.add(Record{id:99,parent:100,usn:102,reason:1,attrs:0,name:"unrelated".into()}).unwrap();
+        p.add(Record{id:88,parent:1,usn:103,reason:0x100,attrs:0x10,name:".cloudsync-work".into()}).unwrap();
+        assert_eq!(p.paths.len(),4);assert_eq!(p.paths.get("moved"),Some(&true));assert_eq!(p.paths.get("dir"),Some(&true));assert!(p.paths.contains_key("dir/file")&&p.paths.contains_key("linked"));
+        assert!(p.add(Record{id:1,parent:9,usn:104,reason:0x2000,attrs:0x10,name:"root".into()}).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_replay_when_volume_access_is_available(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");std::fs::create_dir(&root).unwrap();
+        let w=Workspace::open(&root,&t.path().join("state")).unwrap();
+        let db=Index::open(&w.state.join("index.db"),&w.root).unwrap();
+        std::fs::write(root.join("a"),b"before").unwrap();
+        let (mode,cursor)=plan(&w,&db,&Entries::new(),Scan::Full(true),false).unwrap();
+        let old=crate::observer::scan(&w,&Entries::new(),mode).unwrap();save(&db,cursor.as_ref()).unwrap();
+        if cursor.is_none(){eprintln!("NTFS USN journal not accessible to this process; full scan fallback active");return;}
+        std::fs::rename(root.join("a"),root.join("b")).unwrap();std::fs::write(root.join("b"),b"after").unwrap();
+        let (mode,_)=plan(&w,&db,&old,Scan::Full(true),true).unwrap();
+        assert!(matches!(mode,Scan::Paths(_)),"expected NTFS replay, got {mode:?}");
+        let next=crate::observer::scan(&w,&old,mode).unwrap();
+        assert_eq!(next,w.scan(&old,true).unwrap());
+    }
+}

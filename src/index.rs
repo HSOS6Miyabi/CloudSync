@@ -1,0 +1,468 @@
+use crate::model::*;
+use anyhow::{ensure,Context,Result};
+use rusqlite::{params,Connection,OptionalExtension,Transaction};
+use serde::{Deserialize,Serialize};
+use std::{collections::BTreeMap,path::Path};
+
+pub const RETENTION:u64=65536;
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Change{pub seq:u64,pub path:String,pub entry:Entry}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Snapshot{pub epoch:String,pub seq:u64,pub entries:Entries}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct SnapshotPage{pub epoch:String,pub seq:u64,pub entries:Entries,pub next:Option<String>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Page{
+    pub epoch:String,pub seq:u64,pub floor:u64,pub reset:bool,pub changes:Vec<Change>,
+    #[serde(default)]pub anchor:Option<String>,
+    #[serde(default)]pub checkpoint:Option<String>,
+    #[serde(default)]pub head_checkpoint:Option<String>,
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Ranges{
+    pub epoch:String,pub seq:u64,pub groups:BTreeMap<u8,String>,
+    #[serde(default)]pub checkpoint:Option<String>,
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Mutation{pub id:String,pub path:String,pub epoch:String,pub basis:u64,pub entry:Entry}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Pending{pub apply:Apply,pub mutation:Option<Mutation>}
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]
+pub struct ClientState{pub epoch:String,pub seq:u64,pub base:Entries,pub remote:Entries,pub observed:Entries}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Activity{pub path:String,pub action:String,pub size:u64,pub time:u64}
+pub struct Index{pub db:Connection}
+fn json<T:Serialize>(x:&T)->Result<String>{Ok(serde_json::to_string(x)?)}
+fn meta(c:&Connection,k:&str)->Result<Option<String>>{Ok(c.prepare_cached("SELECT value FROM meta WHERE key=?1")?.query_row([k],|r|r.get(0)).optional()?)}
+fn set(c:&Connection,k:&str,v:&str)->Result<()>{c.prepare_cached("INSERT INTO meta VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")?.execute(params![k,v])?;Ok(())}
+fn number(c:&Connection,k:&str)->Result<u64>{Ok(meta(c,k)?.unwrap_or_default().parse().unwrap_or_default())}
+fn get_entry(c:&Connection,p:&str)->Result<Entry>{
+    let v:Option<String>=c.prepare_cached("SELECT entry FROM entries WHERE path=?1")?.query_row([p],|r|r.get(0)).optional()?;
+    Ok(v.map(|x|serde_json::from_str(&x)).transpose()?.unwrap_or_default())
+}
+fn entries(c:&Connection)->Result<Entries>{
+    let mut stmt=c.prepare("SELECT path, entry FROM entries ORDER BY path")?;
+    let mut rows=stmt.query([])?;let mut out=Entries::new();
+    while let Some(r)=rows.next()?{let p:String=r.get(0)?;let s:String=r.get(1)?;out.insert(p,serde_json::from_str(&s)?);}
+    Ok(out)
+}
+fn checkpoint(c:&Connection,seq:u64)->Result<Option<String>>{
+    if seq>i64::MAX as u64{return Ok(None);}
+    Ok(c.prepare_cached("SELECT hash FROM history_checkpoints WHERE seq=?1")?.query_row([seq as i64],|r|r.get(0)).optional()?)
+}
+fn init_checkpoints(db:&Connection)->Result<()>{
+    db.execute_batch("CREATE TABLE IF NOT EXISTS history_checkpoints(seq INTEGER PRIMARY KEY,hash TEXT NOT NULL);")?;
+    let t=db.unchecked_transaction()?;
+    let seq=number(&t,"seq")?;
+    if meta(&t,"history_checkpoint_version")?.is_none(){
+        ensure!(seq<=i64::MAX as u64,"invalid history sequence");
+        t.execute("INSERT INTO history_checkpoints VALUES(?1,?2)",params![seq as i64,digest(new_id().as_bytes())])?;
+        set(&t,"history_checkpoint_version","1")?;
+    }
+    ensure!(checkpoint(&t,seq)?.is_some_and(|hash|valid_hash(&hash)),"missing current history checkpoint");
+    t.commit()?;Ok(())
+}
+fn append_checkpoint(t:&Transaction,n:u64,p:&str,entry:&Entry)->Result<()>{
+    let previous=checkpoint(t,n-1)?.context("missing previous history checkpoint")?;
+    let mut hash=blake3::Hasher::new_derive_key("CloudSync history checkpoint v1");
+    hash.update(previous.as_bytes());hash.update(&n.to_le_bytes());
+    hash.update(&(p.len() as u64).to_le_bytes());hash.update(p.as_bytes());
+    hash.update(json(&entry.wire())?.as_bytes());
+    t.prepare_cached("INSERT INTO history_checkpoints VALUES(?1,?2)")?.execute(params![n as i64,hash.finalize().to_hex().to_string()])?;
+    Ok(())
+}
+fn update(t:&Transaction,p:&str,mut e:Entry)->Result<Entry>{
+    let old=get_entry(t,p)?;
+    if e.exists(){
+        if old.kind==e.kind&&!old.object_id.is_empty(){e.object_id=old.object_id.clone();}
+        if e.object_id.is_empty(){e.object_id=new_id();}
+    }
+    if old.same(&e)&&old.object_id==e.object_id{
+        e.revision=old.revision;
+        if e.exists()&&e!=old{t.prepare_cached("UPDATE entries SET entry=?1 WHERE path=?2")?.execute(params![json(&e)?,p])?;}
+        return Ok(e);
+    }
+    let n=number(t,"seq")?.checked_add(1).filter(|n|*n<=i64::MAX as u64).context("history sequence overflow")?;e.revision=n;
+    if e.exists(){t.prepare_cached("INSERT INTO entries(path, entry, bucket) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry")?.execute(params![p,json(&e)?,prefix(p) as i64])?;}
+    else{t.prepare_cached("DELETE FROM entries WHERE path=?1")?.execute([p])?;}
+    crate::catalog::set_path(t,p,&e)?;
+    crate::sketch::set(t,p,&e)?;
+    t.prepare_cached("INSERT INTO changes VALUES (?1,?2,?3)")?.execute(params![n as i64,p,json(&e.wire())?])?;
+    append_checkpoint(t,n,p,&e)?;
+    set(t,"seq",&n.to_string())?;
+
+    t.prepare_cached("INSERT OR IGNORE INTO dirty_groups VALUES (?1)")?.execute([prefix(p) as i64])?;
+    Ok(e)
+}
+fn prune_changes(t:&Transaction)->Result<()>{
+    let n=number(t,"seq")?;
+    let floor=n.saturating_sub(RETENTION).max(number(t,"floor")?);
+    if floor>0{t.execute("DELETE FROM changes WHERE seq<=?1",[floor as i64])?;set(t,"floor",&floor.to_string())?;}
+    Ok(())
+}
+fn flush_groups(t:&Transaction)->Result<()>{
+    let groups:Vec<i64>={let mut s=t.prepare("SELECT bucket FROM dirty_groups")?;let v=s.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;v};
+    for g in groups{
+        let mut s=t.prepare("SELECT path,entry FROM entries WHERE bucket=?1 ORDER BY path")?;
+        let mut rows=s.query([g])?;let mut h=blake3::Hasher::new();let mut any=false;
+        while let Some(r)=rows.next()?{
+            let p:String=r.get(0)?;let x:String=r.get(1)?;let e:Entry=serde_json::from_str(&x)?;
+            let mut e=e.wire();e.modified=0;
+            h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());h.update(&serde_json::to_vec(&e)?);any=true;
+        }
+        if any{t.execute("INSERT INTO groups VALUES (?1,?2) ON CONFLICT(bucket) DO UPDATE SET hash=excluded.hash",params![g,h.finalize().to_hex().to_string()])?;}
+        else {t.execute("DELETE FROM groups WHERE bucket=?1",[g])?;}
+    }
+    t.execute("DELETE FROM dirty_groups",[])?;Ok(())
+}
+impl Index{
+    pub fn open(path:&Path,root:&Path)->Result<Self>{
+        let db=Connection::open(path)?;db.set_prepared_statement_cache_capacity(128);
+        crate::clientdb::register(&db)?;
+        crate::range_tree::register(&db)?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-32768; PRAGMA temp.cache_size=-8192; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
+        let name=root.to_string_lossy();
+        let metadata=std::fs::metadata(root).context("read workspace root identity")?;
+        ensure!(metadata.is_dir(),"workspace root is not a directory");
+        let identity=file_key(root,&metadata);
+        #[cfg(any(unix,windows))]
+        ensure!(!identity.is_empty(),"cannot determine workspace root identity");
+        let binding=db.unchecked_transaction()?;
+        if let Some(old)=meta(&binding,"root")?{ensure!(old==name,"state belongs to another root");}
+        else{set(&binding,"root",&name)?;}
+        if !identity.is_empty(){
+            if let Some(old)=meta(&binding,"root_identity")?{
+                ensure!(old==identity,"workspace root identity changed; reconnect the original filesystem before synchronization");
+            }else{set(&binding,"root_identity",&identity)?;}
+        }
+        binding.commit()?;
+        if meta(&db,"epoch")?.is_none(){set(&db,"epoch",&new_id())?;}
+        init_checkpoints(&db)?;
+        let mut result=Self{db};
+        if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
+        crate::catalog::init(&result.db)?;
+        crate::sketch::init(&result.db)?;
+        crate::storage::init(&result.db)?;
+        crate::clientdb::init(&result.db)?;
+        crate::range_tree::init(&result.db)?;
+        result.db.execute_batch("CREATE INDEX IF NOT EXISTS entries_object_id ON entries(json_extract(entry,'$.object_id'));")?;
+        Ok(result)
+    }
+    pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
+    pub fn seq(&self)->Result<u64>{number(&self.db,"seq")}
+    pub fn history_checkpoint(&self,seq:u64)->Result<Option<String>>{checkpoint(&self.db,seq)}
+    /// Begin a new server history after an administrator restores the workspace.
+    /// The caller must hold the exclusive workspace and index locks.
+    pub fn start_recovery_history(&mut self,w:&Workspace)->Result<String>{
+        w.verify()?;
+        let t=self.db.transaction()?;
+        ensure!(meta(&t,"root")?.as_deref()==w.root.to_str(),"index belongs to another workspace");
+        ensure!(meta(&t,"endpoint")?.is_none(),"a client index cannot begin a server history");
+        ensure!(meta(&t,"pending")?.is_none()&&meta(&t,"pending_move")?.is_none(),"unresolved filesystem transaction; preserve the index and staged files before recovery");
+        let seq=number(&t,"seq")?;
+        let epoch=new_id();
+        t.execute_batch("DELETE FROM changes;DELETE FROM receipts;DELETE FROM move_receipts;
+            DELETE FROM history_checkpoints;DELETE FROM meta WHERE key='ntfs_usn_cursor';")?;
+        set(&t,"epoch",&epoch)?;set(&t,"floor",&seq.to_string())?;
+        t.execute("INSERT INTO history_checkpoints VALUES(?1,?2)",params![seq as i64,digest(new_id().as_bytes())])?;
+        t.commit()?;Ok(epoch)
+    }
+    pub fn entry(&self,p:&str)->Result<Entry>{get_entry(&self.db,p)}
+    pub fn resolve_file(&self,path:&str,hash:&str,object_id:Option<&str>)->Result<(String,Entry)>{
+        ensure!(valid_path(path)&&valid_hash(hash),"invalid file locator");
+        let object=object_id.filter(|id|!id.is_empty());
+        if let Some(id)=object{ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()),"invalid object identity");}
+        let e=self.entry(path)?;
+        if e.kind=="file"&&e.hash==hash&&object.is_none_or(|id|e.object_id==id){return Ok((path.into(),e));}
+        let id=object.context("file version unavailable")?;
+        let mut q=self.db.prepare_cached("SELECT path,entry FROM entries WHERE json_extract(entry,'$.object_id')=?1 LIMIT 2")?;
+        let mut rows=q.query([id])?;
+        let (p,e)=if let Some(r)=rows.next()?{(r.get::<_,String>(0)?,serde_json::from_str::<Entry>(&r.get::<_,String>(1)?)?)}else{anyhow::bail!("file version unavailable");};
+        ensure!(rows.next()?.is_none()&&e.kind=="file"&&e.hash==hash,"file version unavailable");
+        Ok((p,e))
+    }
+    pub fn local_entries(&self)->Result<Entries>{entries(&self.db)}
+    pub fn snapshot(&self)->Result<Snapshot>{Ok(Snapshot{epoch:self.epoch()?,seq:self.seq()?,entries:entries(&self.db)?.into_iter().map(|(p,e)|(p,e.wire())).collect()})}
+    pub fn observe_scan(&mut self,mut now:Entries)->Result<bool>{
+        let old=entries(&self.db)?;let before=self.seq()?;
+        let mut src:std::collections::HashMap<String,Vec<&Entry>>=std::collections::HashMap::new();
+        for (p,e) in &old{if !now.contains_key(p)&&!e.file_key.is_empty(){src.entry(e.file_key.clone()).or_default().push(e);}}
+        let mut counts=std::collections::HashMap::new();
+        for e in now.values(){*counts.entry(e.file_key.clone()).or_insert(0usize)+=1;}
+        for (p,e) in &mut now{if !old.contains_key(p)&&counts.get(&e.file_key)==Some(&1){if let Some(v)=src.get(&e.file_key){if v.len()==1{e.object_id=v[0].object_id.clone();}}}}
+        let t=self.db.transaction()?;
+        for p in old.keys(){if !now.contains_key(p){update(&t,p,Entry::default())?;}}
+        for (p,e) in now{
+            let unchanged=old.get(&p).is_some_and(|x|x.same(&e)&&x.modified==e.modified&&x.file_key==e.file_key&&!x.object_id.is_empty());
+            if !unchanged{update(&t,&p,e)?;}
+        }
+        prune_changes(&t)?;t.commit()?;Ok(self.seq()?>before)
+    }
+    // A complete scan is staged in a disk-backed SQLite temporary table.
+    // No namespace change is published until enumeration and validation finish.
+    pub fn observe_stream(&mut self,produce:impl FnOnce(&Connection,&mut dyn FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<()>)->Result<bool>{
+        let before=self.seq()?;
+        let t=self.db.transaction()?;
+        t.execute_batch("DROP TABLE IF EXISTS temp.scan_stage;
+            CREATE TEMP TABLE scan_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,entry TEXT NOT NULL,file_key TEXT NOT NULL,moved_id TEXT) WITHOUT ROWID;")?;
+        {
+            let mut insert=t.prepare_cached("INSERT INTO scan_stage(path,folded,entry,file_key) VALUES(?1,?2,?3,?4)")?;
+            let mut batch=crate::catalog::Batch::default();
+            produce(&t,&mut |p,e,m|{
+                ensure!(valid_path(&p)&&e.exists()&&e.valid(),"invalid scan entry");
+                insert.execute(params![p,p.to_lowercase(),json(&e)?,e.file_key])?;
+                if let Some(m)=m{batch.add(m,&mut |ms|crate::catalog::store_in(&t,ms))?;}
+                Ok(())
+            })?;
+            batch.flush(&mut |ms|crate::catalog::store_in(&t,ms))?;
+        }
+        t.execute_batch("CREATE INDEX scan_stage_key ON scan_stage(file_key);
+            CREATE INDEX IF NOT EXISTS entries_file_key ON entries(json_extract(entry,'$.file_key'));")?;
+        // Match unambiguous identities before removing old namespace entries.
+        if before>0{
+            t.execute_batch("UPDATE scan_stage AS s SET moved_id=(
+                SELECT json_extract(o.entry,'$.object_id') FROM entries o
+                WHERE json_extract(o.entry,'$.file_key')=s.file_key
+                  AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=o.path)
+                  AND (SELECT count(*) FROM entries x WHERE json_extract(x.entry,'$.file_key')=s.file_key)=1
+                LIMIT 1
+            ) WHERE file_key<>'' AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.path=s.path)
+              AND (SELECT count(*) FROM scan_stage x WHERE x.file_key=s.file_key)=1;")?;
+        }
+        let mut after=String::new();
+        loop{
+            let removed={
+                let mut q=t.prepare_cached("SELECT e.path FROM entries e WHERE e.path>?1 AND NOT EXISTS(SELECT 1 FROM scan_stage s WHERE s.path=e.path) ORDER BY e.path LIMIT 1024")?;
+                let rows=q.query_map([&after],|r|r.get::<_,String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if removed.is_empty(){break;}
+            after=removed.last().unwrap().clone();
+            for p in removed{update(&t,&p,Entry::default())?;}
+            prune_changes(&t)?;
+        }
+        after.clear();
+        loop{
+            let changed={
+                let mut q=t.prepare_cached("SELECT s.path,s.entry,s.moved_id,e.entry FROM scan_stage s LEFT JOIN entries e ON e.path=s.path WHERE s.path>?1 ORDER BY s.path LIMIT 1024")?;
+                let rows=q.query_map([&after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if changed.is_empty(){break;}
+            after=changed.last().unwrap().0.clone();
+            for(p,raw,moved,old)in changed{
+                let mut e:Entry=serde_json::from_str(&raw)?;
+                if let Some(old)=old{
+                    let old:Entry=serde_json::from_str(&old)?;
+                    if old.same(&e)&&old.modified==e.modified&&old.file_key==e.file_key&&!old.object_id.is_empty(){continue;}
+                }
+                if let Some(id)=moved{e.object_id=id;}
+                update(&t,&p,e)?;
+            }
+            prune_changes(&t)?;
+        }
+        t.execute_batch("DROP TABLE scan_stage;")?;
+        prune_changes(&t)?;t.commit()?;Ok(self.seq()?>before)
+    }
+    pub fn observe_filesystem(&mut self,w:&Workspace,force:bool)->Result<bool>{
+        self.observe_stream(|db,visit|w.scan_each(force,|p|{
+            let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
+        },|p,e,m|visit(p,e,m)))
+    }
+    pub fn page(&self,epoch:&str,after:u64)->Result<Page>{
+        let mut page=Page{epoch:self.epoch()?,seq:self.seq()?,floor:number(&self.db,"floor")?,reset:false,changes:Vec::new(),anchor:None,checkpoint:None,head_checkpoint:None};
+        page.head_checkpoint=self.history_checkpoint(page.seq)?;
+        if page.epoch==epoch&&after<=page.seq{page.anchor=self.history_checkpoint(after)?;}
+        page.reset=page.epoch!=epoch||after<page.floor||after>page.seq;
+        if !page.reset{
+            let mut s=self.db.prepare("SELECT seq,path,entry FROM changes WHERE seq>?1 ORDER BY seq LIMIT 1024")?;
+            let mut rows=s.query([after as i64])?;while let Some(r)=rows.next()?{let seq:i64=r.get(0)?;let path:String=r.get(1)?;let e:String=r.get(2)?;page.changes.push(Change{seq:seq as u64,path,entry:serde_json::from_str(&e)?});}
+        }
+        page.checkpoint=if page.reset{page.head_checkpoint.clone()}else{self.history_checkpoint(page.changes.last().map_or(after,|ch|ch.seq))?};
+        Ok(page)
+    }
+    pub fn snapshot_page(&self,epoch:&str,seq:u64,after:&str,limit:usize)->Result<SnapshotPage>{
+        ensure!(epoch==self.epoch()?&&seq==self.seq()?,"snapshot changed");
+        ensure!((1..=2048).contains(&limit)&&(after.is_empty()||valid_path(after)),"invalid snapshot cursor");
+        let mut stmt=self.db.prepare_cached("SELECT path,entry FROM entries WHERE path>?1 ORDER BY path LIMIT ?2")?;
+        let mut rows=stmt.query(params![after,(limit+1) as i64])?;let mut entries=Entries::new();let mut next=None;
+        while let Some(r)=rows.next()?{
+            if entries.len()==limit{next=entries.last_key_value().map(|(p,_)|p.clone());break;}
+            let p:String=r.get(0)?;let e:Entry=serde_json::from_str(&r.get::<_,String>(1)?)?;entries.insert(p,e.wire());
+        }
+        Ok(SnapshotPage{epoch:epoch.into(),seq,entries,next})
+    }
+    pub fn ranges(&self)->Result<Ranges>{
+        // Most synchronization passes use the journal. Rebuild partition
+        // digests only when a reconciliation request actually needs them.
+        {let t=self.db.unchecked_transaction()?;flush_groups(&t)?;t.commit()?;}
+        let mut s=self.db.prepare("SELECT bucket,hash FROM groups")?;
+        let rows=s.query_map([],|r|Ok((r.get::<_,i64>(0)? as u8,r.get::<_,String>(1)?)))?;
+        let seq=self.seq()?;
+        Ok(Ranges{epoch:self.epoch()?,seq,groups:rows.collect::<rusqlite::Result<_>>()?,checkpoint:self.history_checkpoint(seq)?})
+    }
+    pub fn bucket(&self,epoch:&str,seq:u64,g:u8)->Result<Entries>{
+        ensure!(epoch==self.epoch()?&&seq==self.seq()?,"snapshot changed");
+        let mut s=self.db.prepare("SELECT path,entry FROM entries WHERE bucket=?1 ORDER BY path")?;
+        let mut rows=s.query([g as i64])?;let mut out=Entries::new();while let Some(r)=rows.next()?{let p:String=r.get(0)?;let e:String=r.get(1)?;let e:Entry=serde_json::from_str(&e)?;out.insert(p,e.wire());}Ok(out)
+    }
+    pub fn receipt(&self,m:&Mutation)->Result<Option<Entry>>{
+        let row:Option<(String,String)>=self.db.query_row("SELECT mutation,entry FROM receipts WHERE id=?1",[&m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((a,b))=row{ensure!(a==json(m)?,"operation identifier reused");return Ok(Some(serde_json::from_str(&b)?))}Ok(None)
+    }
+    pub fn prepare(&self,p:&Pending)->Result<()>{ensure!(meta(&self.db,"pending")?.is_none(),"pending operation");set(&self.db,"pending",&json(p)?)}
+    pub fn pending(&self)->Result<Option<Pending>>{Ok(meta(&self.db,"pending")?.map(|v|serde_json::from_str(&v)).transpose()?)}
+    pub fn finish(&mut self,p:&Pending,e:Entry,w:&Workspace)->Result<Entry>{
+        let t=self.db.transaction()?;
+        crate::storage::record(&t,p,w)?;
+        let e=if p.mutation.is_some(){update(&t,&p.apply.path,e)?}else{e};
+        if let Some(m)=&p.mutation{t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&e.wire())?])?;}
+        t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;Ok(e)
+    }
+    pub fn subtree_entries(&self,root:&str)->Result<Entries>{
+        ensure!(valid_path(root),"invalid subtree path");
+        let prefix=format!("{root}/");let end=format!("{root}0");
+        let mut q=self.db.prepare_cached("SELECT path,entry FROM entries WHERE path=?1 OR (path>=?2 AND path<?3) ORDER BY path")?;
+        let mut rows=q.query(params![root,prefix,end])?;let mut out=Entries::new();
+        while let Some(r)=rows.next()?{out.insert(r.get(0)?,serde_json::from_str(&r.get::<_,String>(1)?)?);}
+        Ok(out)
+    }
+    pub fn move_receipt(&self,m:&crate::moves::MoveRequest)->Result<Option<crate::moves::MoveReceipt>>{
+        let r:Option<(String,String)>=self.db.query_row("SELECT request,receipt FROM move_receipts WHERE id=?1",[&m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((req,receipt))=r{ensure!(req==json(m)?,"move identifier reused");return Ok(Some(serde_json::from_str(&receipt)?));}
+        Ok(None)
+    }
+    pub fn prepare_move(&self,p:&crate::moves::MovePending)->Result<()>{
+        ensure!(self.pending()?.is_none()&&self.pending_move()?.is_none(),"pending filesystem mutation");
+        set(&self.db,"pending_move",&json(p)?)
+    }
+    pub fn pending_move(&self)->Result<Option<crate::moves::MovePending>>{Ok(meta(&self.db,"pending_move")?.map(|s|serde_json::from_str(&s)).transpose()?)}
+    pub fn clear_move(&self)->Result<()>{self.db.execute("DELETE FROM meta WHERE key='pending_move'",[])?;Ok(())}
+    pub fn finish_move(&mut self,p:&crate::moves::MovePending,old:&Entries,dest:Entries,source:Entries)->Result<()>{
+        let m=&p.request;let t=self.db.transaction()?;
+        for name in old.keys(){update(&t,name,Entry::default())?;}
+        for(name,mut e)in dest{
+            let former=format!("{}{}",m.source,&name[m.destination.len()..]);
+            if let Some(previous)=old.get(&former){
+                if previous.file_key==e.file_key{e.object_id=previous.object_id.clone();}
+            }
+            update(&t,&name,e)?;
+        }
+        for(name,e)in source{update(&t,&name,e)?;}
+        let receipt=crate::moves::MoveReceipt{seq:number(&t,"seq")?};
+        t.execute("INSERT INTO move_receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&receipt)?])?;
+        t.execute("DELETE FROM meta WHERE key='pending_move'",[])?;prune_changes(&t)?;t.commit()?;Ok(())
+    }
+    pub fn recover(&mut self,w:&Workspace)->Result<()>{
+        crate::moves::recover(w,self)?;
+        if let Some(p)=self.pending()?{
+            if let Err(err)=w.apply(&p.apply){
+                let path=w.path(&p.apply.path)?;
+                let backup=w.work.join(&p.apply.backup);
+                let mut current=w.inspect(&p.apply.path,None,true)?;
+                if !current.exists()&&backup.is_file(){
+                    std::fs::hard_link(&backup,&path)?;
+                    sync_dir(path.parent().unwrap())?;
+                    current=w.inspect(&p.apply.path,None,true)?;
+                }
+                if current.same(&p.apply.new){return Err(err);}
+                if !current.exists()&&p.apply.old.exists(){return Err(err);}
+                // A competing writer owns the current path. Retain the stage and
+                // retired version, and index the observed state without a receipt.
+                let t=self.db.transaction()?;
+                if p.mutation.is_some(){update(&t,&p.apply.path,current)?;}
+                t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;
+                return Ok(());
+            }
+            self.finish(&p,w.inspect(&p.apply.path,None,true)?,w)?;
+            if !p.apply.stage.is_empty(){let _=std::fs::remove_file(w.work.join(&p.apply.stage));}
+        }Ok(())
+    }
+    fn client_map(&self,scope:i64)->Result<Entries>{
+        let mut q=self.db.prepare("SELECT path,entry FROM client_entries WHERE scope=?1 ORDER BY path")?;
+        let mut rows=q.query([scope])?;let mut result=Entries::new();
+        while let Some(r)=rows.next()?{let p:String=r.get(0)?;let v:String=r.get(1)?;result.insert(p,serde_json::from_str(&v)?);}Ok(result)
+    }
+    fn map_update(t:&Transaction,scope:i64,old:&Entries,next:&Entries)->Result<()>{
+        let mut del=t.prepare_cached("DELETE FROM client_entries WHERE scope=?1 AND path=?2")?;
+        let mut put=t.prepare_cached("INSERT INTO client_entries VALUES (?1,?2,?3) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry")?;
+        // During migration the catalog may not yet exist. It is rebuilt once
+        // from the migrated observation table when Index::open finishes.
+        let catalog=scope==2&&t.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='content_paths')",[],|r|r.get::<_,bool>(0))?;
+        for p in old.keys(){if !next.contains_key(p){del.execute(params![scope,p])?;if catalog{crate::catalog::set_path(t,p,&Entry::default())?;}}}
+        for (p,e) in next{if old.get(p)!=Some(e){put.execute(params![scope,p,json(e)?])?;if catalog{crate::catalog::set_path(t,p,e)?;}}}Ok(())
+    }
+    pub fn client_state(&self)->Result<ClientState>{Ok(ClientState{epoch:meta(&self.db,"remote_epoch")?.unwrap_or_default(),seq:number(&self.db,"remote_seq")?,base:self.client_map(0)?,remote:self.client_map(1)?,observed:self.client_map(2)?})}
+    pub fn save_remote(&self,old:&Entries,next:&Entries,epoch:&str,seq:u64)->Result<()>{
+        if old==next&&meta(&self.db,"remote_epoch")?.as_deref()==Some(epoch)&&number(&self.db,"remote_seq")?==seq{return Ok(());}
+        let t=self.db.unchecked_transaction()?;Self::map_update(&t,1,old,next)?;set(&t,"remote_epoch",epoch)?;set(&t,"remote_seq",&seq.to_string())?;crate::clientdb::set_checkpoint(&t,None)?;t.commit()?;Ok(())
+    }
+    pub fn apply_remote_page(&self,epoch:&str,after:u64,changes:&[Change])->Result<()>{
+        self.apply_remote_page_checked(epoch,after,changes,None)
+    }
+    pub fn apply_remote_page_checked(&self,epoch:&str,after:u64,changes:&[Change],checkpoint:Option<&str>)->Result<()>{
+        ensure!(meta(&self.db,"remote_epoch")?.as_deref()==Some(epoch)&&number(&self.db,"remote_seq")?==after,"remote cursor changed");
+        let t=self.db.unchecked_transaction()?;
+        let mut seq=after;
+        {
+            let mut put=t.prepare_cached("INSERT INTO client_entries VALUES(1,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry")?;
+            let mut del=t.prepare_cached("DELETE FROM client_entries WHERE scope=1 AND path=?1")?;
+            for ch in changes{
+                ensure!(ch.seq==seq.checked_add(1).context("journal sequence overflow")?&&valid_path(&ch.path)&&ch.entry.valid(),"invalid change");
+                if ch.entry.exists(){put.execute(params![ch.path,json(&ch.entry)?])?;}else{del.execute([&ch.path])?;}
+                seq=ch.seq;
+            }
+        }
+        set(&t,"remote_seq",&seq.to_string())?;
+        crate::clientdb::set_checkpoint(&t,checkpoint)?;
+        crate::range_tree::refresh(&t,crate::range_tree::REMOTE)?;
+        t.commit()?;Ok(())
+    }
+    pub fn save_observed_delta(&self,removed:&[String],added:&Entries)->Result<()>{
+        let t=self.db.unchecked_transaction()?;
+        {
+            let mut put=t.prepare_cached("INSERT INTO client_entries VALUES(2,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry")?;
+            let mut del=t.prepare_cached("DELETE FROM client_entries WHERE scope=2 AND path=?1")?;
+            for p in removed{del.execute([p])?;crate::catalog::set_path(&t,p,&Entry::default())?;}
+            for (p,e) in added{put.execute(params![p,json(e)?])?;crate::catalog::set_path(&t,p,e)?;}
+        }
+        t.commit()?;Ok(())
+    }
+    pub fn save_observed(&self,old:&Entries,next:&Entries)->Result<()>{
+        if old==next{return Ok(());}let t=self.db.unchecked_transaction()?;Self::map_update(&t,2,old,next)?;t.commit()?;Ok(())
+    }
+    pub fn recent_activity(&self)->Result<Vec<Activity>>{
+        let mut q=self.db.prepare("SELECT entry FROM activity ORDER BY id DESC LIMIT 100")?;
+        let rows=q.query_map([],|r|r.get::<_,String>(0))?;
+        let mut result=Vec::new();for row in rows{result.push(serde_json::from_str(&row?)?);}
+        result.reverse();Ok(result)
+    }
+    pub fn record_activity(&self,a:&Activity)->Result<()>{
+        let t=self.db.unchecked_transaction()?;
+        t.execute("INSERT INTO activity(entry) VALUES (?1)",[json(a)?])?;
+        t.execute("DELETE FROM activity WHERE id <= (SELECT MAX(id)-100 FROM activity)",[])?;
+        t.commit()?;Ok(())
+    }
+    pub fn operation(&self,epoch:&str,p:&str,basis:u64,e:&Entry)->Result<Mutation>{
+        let mut target=e.wire();target.modified=0;target.revision=0;target.object_id.clear();
+        let fingerprint=digest(&serde_json::to_vec(&(epoch,p,basis,&target))?);
+        let old:Option<(String,String)>=self.db.query_row("SELECT fingerprint,mutation FROM client_operations WHERE path=?1",[p],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((f,m))=old{if f==fingerprint{return Ok(serde_json::from_str(&m)?);}}
+        let mutation=Mutation{id:digest(new_id().as_bytes()),path:p.into(),epoch:epoch.into(),basis,entry:target};
+        self.db.execute("INSERT INTO client_operations VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint,mutation=excluded.mutation",params![p,fingerprint,json(&mutation)?])?;
+        Ok(mutation)
+    }
+    pub fn save_base(&self,p:&str,e:&Entry)->Result<()>{self.save_reconciled(p,e,None)}
+    pub fn save_reconciled(&self,p:&str,e:&Entry,actual:Option<&Entry>)->Result<()>{
+        let t=self.db.unchecked_transaction()?;
+        if e.exists(){t.execute("INSERT INTO client_entries VALUES (0,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(e)?])?;}
+        else{t.execute("DELETE FROM client_entries WHERE scope=0 AND path=?1",[p])?;}
+        if let Some(actual)=actual{
+            if actual.exists(){t.execute("INSERT INTO client_entries VALUES (2,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(actual)?])?;}
+            else{t.execute("DELETE FROM client_entries WHERE scope=2 AND path=?1",[p])?;}
+            crate::catalog::set_path(&t,p,actual)?;
+        }
+        t.execute("DELETE FROM client_operations WHERE path=?1",[p])?;
+        t.commit()?;Ok(())
+    }
+}

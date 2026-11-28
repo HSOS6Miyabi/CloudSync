@@ -1,0 +1,578 @@
+use crate::{index::*,model::*};
+use anyhow::{ensure,Context,Result};
+use axum::{body::{Body,Bytes},extract::{DefaultBodyLimit,Query,State,WebSocketUpgrade},extract::ws::Message,http::{HeaderMap,StatusCode,Request},middleware::{self,Next},response::{IntoResponse,Response,sse::{Sse,Event,KeepAlive}},routing::{get,post,put,any},Json,Router};
+use base64::Engine;
+use serde::{Serialize,Deserialize};
+use std::{collections::{BTreeMap,HashMap},fs::{self,File,OpenOptions},path::Path, sync::{Arc,Mutex,RwLock},time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::sync::{watch,Mutex as AsyncMutex};
+use tokio_stream::{wrappers::WatchStream,StreamExt};
+use dav_server::{DavHandler,davpath::DavPath,ls::DavLockSystem,memls::MemLs};
+
+#[derive(Clone)]
+pub struct Server{
+    pub w:Workspace,
+    pub db:Arc<Mutex<Index>>,
+    token:Arc<String>,
+    pub notice:watch::Sender<u64>,
+    writes:Arc<AsyncMutex<()>>,
+    uploads:Arc<Vec<RwLock<()>>>,
+    dav:DavHandler,
+    dav_locks:Box<MemLs>,
+    manifests:Arc<Mutex<HashMap<String,Manifest>>>,
+    upload_manifests:Arc<Mutex<HashMap<String,Arc<Upload>>>>,
+    sketch:Arc<Mutex<Option<crate::sketch::SketchCache>>>,
+    storage:Arc<crate::storage::Policy>,
+    staging_gate:Arc<Mutex<()>>,
+}
+type Api<T>=std::result::Result<T,ApiError>;
+pub struct ApiError(StatusCode,String);
+impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,self.1).into_response()}}
+fn bad(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::CONFLICT,e.to_string())}
+fn internal(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::INTERNAL_SERVER_ERROR,e.to_string())}
+async fn blocking<T:Send+'static>(f:impl FnOnce()->Result<T>+Send+'static)->Api<T>{
+    tokio::task::spawn_blocking(f).await.map_err(internal)?.map_err(bad)
+}
+#[derive(Deserialize)]
+struct ChangesQuery{epoch:String,after:u64}
+#[derive(Deserialize)]
+struct SnapshotQuery{epoch:String,seq:u64,#[serde(default)]after:String,limit:usize}
+#[derive(Deserialize)]
+struct BucketQuery{epoch:String,seq:u64,bucket:u8}
+#[derive(Deserialize)]
+struct FileQuery{path:String,hash:String,object_id:Option<String>}
+#[derive(Deserialize)]
+struct ChunkQuery{path:String,hash:String,offset:u64,len:u32,chunk_hash:String,object_id:Option<String>}
+#[derive(Serialize,Deserialize,Clone)]
+pub struct Upload{pub mutation:Mutation,pub manifest:Manifest}
+#[derive(Serialize,Deserialize)]
+pub struct Missing{pub missing:Vec<usize>,pub committed:Option<Entry>}
+#[derive(Deserialize)]
+struct PutChunk{id:String,index:usize}
+impl Server{
+    pub fn open(root:&Path,state:&Path,token:String)->Result<Self>{Self::open_with_policy(root,state,token,crate::storage::Policy::default())}
+    pub fn open_with_policy(root:&Path,state:&Path,token:String,storage:crate::storage::Policy)->Result<Self>{
+        storage.validate()?;
+        ensure!(token.len()>=16,"token must contain at least 16 characters");
+        let w=Workspace::open(root,state)?;
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        db.recover(&w)?;
+        #[cfg(windows)]
+        {
+            let old=db.local_entries()?;
+            let (mode,cursor)=crate::journal::plan(&w,&db,&old,crate::observer::Scan::Full(true),true)?;
+            if let crate::observer::Scan::Full(force)=mode{drop(old);db.observe_filesystem(&w,force)?;}
+            else{let now=crate::catalog::observe_local(&w,&db,&old,mode)?;db.observe_scan(now)?;}
+            crate::journal::save(&db,cursor.as_ref())?;
+        }
+        #[cfg(not(windows))]
+        db.observe_filesystem(&w,true)?;
+        crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
+        crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;
+        let (notice,_)=watch::channel(db.seq()?);
+        let dav_locks=MemLs::new();
+        let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
+        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(()))})
+    }
+    pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
+    fn refresh_scan(&self,mode:crate::observer::Scan,resume:bool)->Result<()>{
+        if !resume||cfg!(not(windows)){
+            if let crate::observer::Scan::Full(force)=mode{
+                let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+                let (_,cursor)=crate::journal::plan(&self.w,&db,&Entries::new(),crate::observer::Scan::Full(force),false)?;
+                db.observe_filesystem(&self.w,force)?;
+                crate::journal::save(&db,cursor.as_ref())?;
+                self.notice.send_replace(db.seq()?);
+                if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;}
+                drop(db);if force{self.cleanup_uploads()?;}
+                return Ok(());
+            }
+        }
+        let old={
+            let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+            if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
+            #[cfg(not(windows))]
+            if matches!(mode,crate::observer::Scan::Unchanged){return self.w.verify();}
+            db.local_entries()?
+        };
+        let (mode,cursor)=crate::journal::plan(&self.w,&self.db.lock().unwrap(),&old,mode,resume)?;
+        if let crate::observer::Scan::Full(force)=mode{
+            drop(old);let mut db=self.db.lock().unwrap();db.observe_filesystem(&self.w,force)?;
+            crate::journal::save(&db,cursor.as_ref())?;self.notice.send_replace(db.seq()?);
+            if force{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;}
+            drop(db);if force{self.cleanup_uploads()?;}return Ok(());
+        }
+        let scrub=false;
+        let now=crate::catalog::observe(&self.w,&old,mode,|m|crate::catalog::store(&self.db.lock().unwrap().db,m))?;
+        let mut db=self.db.lock().unwrap();
+        if db.observe_scan(now)?{self.notice.send_replace(db.seq()?);}
+        crate::journal::save(&db,cursor.as_ref())?;
+        if scrub{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
+        drop(db);
+        if scrub{self.cleanup_uploads()?;}
+        Ok(())
+    }
+    pub fn router(&self)->Router{
+        Router::new()
+        .route("/",get(portal)).route("/v1/snapshot",get(snapshot)).route("/v1/snapshot/page",get(snapshot_page)).route("/v1/changes",get(changes))
+        .route("/v1/ranges",get(ranges)).route("/v1/bucket",get(bucket))
+        .route("/v1/tree",get(tree_summary)).route("/v1/tree/branches",post(tree_branches)).route("/v1/tree/leaves",post(tree_entries))
+        .route("/v1/sketch",get(sketch)).route("/v1/sketch/lookup",post(sketch_lookup))
+        .route("/v1/manifest",get(file_manifest)).route("/v1/chunk",get(chunk))
+        .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
+        .route("/v1/commit",post(commit)).route("/v1/move",post(move_entry))
+        .route("/v1/history",get(history_list)).route("/v1/history/file",get(history_file))
+        .route("/v1/history/restore",post(history_restore)).route("/v1/usage",get(storage_usage))
+        .route("/v1/events",get(events)).route("/v1/ws",get(ws))
+        .route("/dav",any(dav)).route("/dav/",any(dav)).route("/dav/{*path}",any(dav))
+        .layer(DefaultBodyLimit::max(64*1024*1024))
+        .layer(middleware::from_fn_with_state(self.clone(),authorize))
+        .with_state(self.clone())
+    }
+    pub async fn run(self,options:crate::listener::ListenOptions,interval:Duration)->Result<()>{
+        options.validate()?;
+        ensure!(!interval.is_zero(),"invalid interval");
+        let tcp=if let Some(addr)=&options.tcp{Some(tokio::net::TcpListener::bind(addr).await?)}else{None};
+        #[cfg(unix)]
+        let unix=if let Some(path)=&options.unix{Some(crate::listener::bind_socket(path,options.unix_mode,&self.w.root)?)}else{None};
+        let (shutdown,_) = watch::channel(false);
+        let mut tasks=tokio::task::JoinSet::new();
+        let app=self.router();
+        if let Some(listener)=tcp{
+            println!("CloudSync listening on {}",listener.local_addr()?);
+            let mut stop=shutdown.subscribe();let app=app.clone();
+            tasks.spawn(async move{axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
+        }
+        #[cfg(unix)]
+        if let Some((listener,guard))=unix{
+            println!("CloudSync listening on unix:{}",options.unix.as_ref().unwrap().display());
+            let mut stop=shutdown.subscribe();let app=app.clone();
+            tasks.spawn(async move{let _guard=guard;axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
+        }
+        let s=self.clone();
+        let watcher=tokio::spawn(async move{
+            let (tx,mut rx)=tokio::sync::mpsc::channel(1);
+            let observer=match crate::observer::Observer::start(&s.w.root,move||{let _=tx.try_send(());}){
+                Ok(o)=>Some(o),Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
+            };
+            let mut tick=tokio::time::interval(interval);
+            let mut last=std::time::Instant::now();
+            loop{
+                tokio::select!{_=tick.tick()=>{},Some(())=rx.recv()=>{tokio::time::sleep(Duration::from_millis(250)).await;while rx.try_recv().is_ok(){}}}
+                let guard=s.writes.clone().lock_owned().await;
+                let x=s.clone();let force=last.elapsed()>Duration::from_secs(900);
+                let mode=observer.as_ref().map(|o|o.take(force)).unwrap_or(crate::observer::Scan::Full(force));
+                match blocking(move||{let _guard=guard;x.refresh_scan(mode,!force)}).await{
+                    Ok(())=>{if force{last=std::time::Instant::now();}},
+                    Err(e)=>{if let Some(o)=&observer{o.invalidate();}eprintln!("observe: {}",e.1);}
+                }
+            }
+        });
+        let result=tokio::select!{
+            _=crate::listener::shutdown_signal()=>Ok(()),
+            result=tasks.join_next()=>match result{Some(Ok(v))=>v.map_err(anyhow::Error::from),Some(Err(e))=>Err(e.into()),None=>Ok(())},
+        };
+        watcher.abort();
+        shutdown.send_replace(true);
+        if tokio::time::timeout(Duration::from_secs(10),async{while tasks.join_next().await.is_some(){}}).await.is_err(){tasks.abort_all();while tasks.join_next().await.is_some(){}}
+        result
+    }
+    fn manifest(&self,path:&str,hash:&str)->Result<Manifest>{
+        ensure!(valid_hash(hash),"invalid hash");
+        let e=self.db.lock().unwrap().entry(path)?;
+        ensure!(e.kind=="file"&&e.hash==hash,"version unavailable");
+        if let Some(m)=self.manifests.lock().unwrap().get(hash).cloned(){return Ok(m);}
+        let persisted=crate::catalog::manifest_for(&self.db.lock().unwrap().db,hash)?;
+        let m=if let Some(m)=persisted{m}else{
+            let m=manifest(File::open(self.w.path(path)?)?)?;
+            ensure!(m.hash==hash&&m.size==e.size,"file changed");
+            crate::catalog::store(&self.db.lock().unwrap().db,std::slice::from_ref(&m))?;m
+        };
+        ensure!(m.hash==hash&&m.size==e.size,"file changed");
+        let mut cache=self.manifests.lock().unwrap();if cache.len()>=512{cache.clear();}cache.insert(hash.into(),m.clone());Ok(m)
+    }
+    fn validate_mutation(&self,m:&Mutation,db:&Index)->Result<Entry>{
+        ensure!(valid_hash(&m.id)&&valid_path(&m.path)&&m.entry.valid(),"invalid mutation");
+        ensure!(m.epoch==db.epoch()?,"remote history changed");
+        let old=db.entry(&m.path)?;
+        ensure!(old.revision==m.basis,"stale revision");
+        let actual=self.w.inspect(&m.path,None,true)?;
+        ensure!(actual.same(&old),"local server change not yet indexed");
+        Ok(old)
+    }
+    fn upload_path(&self,id:&str)->Result<std::path::PathBuf>{ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("upload-{id}")))}
+    fn upload_info(&self,id:&str)->Result<std::path::PathBuf>{ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("upload-{id}.json")))}
+    fn upload_lock(&self,id:&str)->Result<&RwLock<()>>{
+        ensure!(valid_hash(id),"invalid upload ID");
+        let n=u8::from_str_radix(&id[..2],16)? as usize;
+        Ok(&self.uploads[n%self.uploads.len()])
+    }
+    fn remember_upload(&self,u:Arc<Upload>){
+        let mut cache=self.upload_manifests.lock().unwrap();
+        let chunks:usize=cache.values().map(|v|v.manifest.chunks.len()).sum();
+        if cache.len()>=128||chunks.saturating_add(u.manifest.chunks.len())>262144{cache.clear();}
+        if u.manifest.chunks.len()<=262144{cache.insert(u.mutation.id.clone(),u);}
+    }
+    fn load_upload(&self,id:&str)->Result<Arc<Upload>>{
+        if let Some(u)=self.upload_manifests.lock().unwrap().get(id).cloned(){return Ok(u);}
+        let u:Arc<Upload>=Arc::new(serde_json::from_reader(File::open(self.upload_info(id)?)?)?);
+        ensure!(u.mutation.id==id&&u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid stored upload");
+        self.remember_upload(u.clone());Ok(u)
+    }
+    fn cleanup_uploads(&self)->Result<()>{
+        let pending=self.db.lock().unwrap().pending()?;
+        let seconds=self.storage.staging_days*86400;
+        for e in fs::read_dir(&self.w.work)?{
+            let e=e?;let name=e.file_name();let Some(name)=name.to_str()else{continue;};
+            let Some(id)=name.strip_prefix("upload-").and_then(|v|v.strip_suffix(".json"))else{continue;};
+            if !valid_hash(id){continue;}
+            if pending.as_ref().is_some_and(|p|p.mutation.as_ref().is_some_and(|m|m.id==id)){continue;}
+            let _upload=self.upload_lock(id)?.write().unwrap();
+            let info=self.upload_info(id)?;let data=self.upload_path(id)?;
+            if crate::storage::old_enough(&info,seconds)&&(!data.exists()||crate::storage::old_enough(&data,seconds)){
+                let _=fs::remove_file(data);let _=fs::remove_file(info);
+                self.upload_manifests.lock().unwrap().remove(id);
+            }
+        }
+        Ok(())
+    }
+    fn prepare_upload(&self,u:Upload)->Result<Missing>{
+        let _upload=self.upload_lock(&u.mutation.id)?.write().unwrap();
+        ensure!(u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid manifest");
+        let db=self.db.lock().unwrap();
+        if let Some(e)=db.receipt(&u.mutation)?{return Ok(Missing{missing:vec![],committed:Some(e)});}
+        ensure!(!db.pending()?.is_some_and(|p|p.mutation.is_some_and(|m|m.id==u.mutation.id)),"upload is being committed");
+        let old=self.validate_mutation(&u.mutation,&db)?;
+        crate::storage::check_live(&db,&self.storage,old.size,u.manifest.size)?;drop(db);
+        let reservation=self.staging_gate.lock().unwrap();
+        let stage=self.upload_path(&u.mutation.id)?;
+        let previous=fs::metadata(&stage).map_or(0,|m|m.len());
+        crate::storage::check_stage(&self.w,&self.storage,previous,u.manifest.size)?;
+        let info=self.upload_info(&u.mutation.id)?;
+        if info.exists(){let prior:Upload=serde_json::from_reader(File::open(&info)?)?;ensure!(serde_json::to_vec(&prior)?==serde_json::to_vec(&u)?,"upload identity reused");}
+        else{
+            let temp=self.w.work.join(format!("meta-{}",new_id()));
+            let mut f=File::create(&temp)?;serde_json::to_writer(&mut f,&u)?;f.sync_all()?;fs::rename(&temp,&info)?;sync_dir(&self.w.work)?;
+        }
+        let p=self.upload_path(&u.mutation.id)?;
+        let mut f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p)?;
+        f.set_len(u.manifest.size)?;drop(reservation);
+        let mut reused=HashMap::new();
+        let mut basis=if old.kind=="file"{let file=self.w.path(&u.mutation.path)?;let m=self.manifest(&u.mutation.path,&old.hash)?;if m.hash==old.hash{for c in m.chunks{reused.insert(c.hash.clone(),c);}Some(File::open(file)?)}else{None}}else{None};
+        let mut missing=vec![];
+        for (i,c) in u.manifest.chunks.iter().enumerate(){
+            if read_chunk(&mut f,c).is_ok(){continue;}
+            if let (Some(b),Some(src))=(&mut basis,reused.get(&c.hash)){
+                if let Ok(data)=read_chunk(b,src){write_chunk(&mut f,c,&data)?;continue;}
+            }
+            let sources=crate::catalog::candidates(&self.db.lock().unwrap().db,c)?;
+            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(&mut f,c,&data)?;continue;}
+            missing.push(i);
+        }
+        f.set_len(u.manifest.size)?;f.sync_all()?;sync_dir(&self.w.work)?;
+        self.remember_upload(Arc::new(u));
+        Ok(Missing{missing,committed:None})
+    }
+    fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
+        let _upload=self.upload_lock(id)?.read().unwrap();
+        ensure!(!self.db.lock().unwrap().pending()?.is_some_and(|p|p.mutation.is_some_and(|m|m.id==id)),"upload is being committed");
+        let u=self.load_upload(id)?;
+        let c=u.manifest.chunks.get(index).ok_or_else(||anyhow::anyhow!("invalid chunk index"))?;
+        let data=if compressed{zstd::bulk::decompress(body,c.len as usize)?}else{body.to_vec()};
+        let mut f=OpenOptions::new().write(true).open(self.upload_path(id)?)?;
+        write_chunk(&mut f,c,&data)?;Ok(())
+    }
+    fn restore_version(&self,q:RestoreQuery)->Result<Entry>{
+        let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+        ensure!(q.epoch==db.epoch()?&&valid_hash(&q.operation),"invalid restore request");
+        let version=crate::storage::version(&db,&q.id)?;
+        let name=q.path.unwrap_or(version.path.clone());
+        let m=Mutation{id:q.operation,path:name.clone(),epoch:q.epoch,basis:q.basis,entry:version.entry.clone()};
+        if let Some(e)=db.receipt(&m)?{return Ok(e);}
+        let old=self.validate_mutation(&m,&db)?;
+        ensure!(old.kind!="dir","restore target is a directory");
+        crate::storage::check_live(&db,&self.storage,old.size,version.entry.size)?;
+        let reservation=self.staging_gate.lock().unwrap();
+        crate::storage::check_stage(&self.w,&self.storage,0,version.entry.size)?;
+        let stage=format!("restore-{}",new_id());let target=self.w.work.join(&stage);
+        let mut source=crate::storage::file(&self.w,&version)?;
+        let mut f=OpenOptions::new().create_new(true).write(true).open(&target)?;
+        std::io::copy(&mut source,&mut f)?;f.sync_all()?;drop(f);drop(reservation);
+        verify_file(&target,&version.entry)?;sync_dir(&self.w.work)?;
+        let p=Pending{apply:Apply{path:name.clone(),old,new:version.entry,stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m)};
+        db.prepare(&p)?;self.w.apply(&p.apply)?;
+        let e=db.finish(&p,self.w.inspect(&name,None,true)?,&self.w)?;
+        let _=fs::remove_file(target);self.notice.send_replace(db.seq()?);Ok(e.wire())
+    }
+    fn commit_mutation(&self,m:Mutation)->Result<Entry>{
+        let _upload=self.upload_lock(&m.id)?.write().unwrap();
+        let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+        if let Some(e)=db.receipt(&m)?{return Ok(e);}
+        let old=self.validate_mutation(&m,&db)?;
+        crate::storage::check_live(&db,&self.storage,old.size,m.entry.size)?;
+        let stage=if m.entry.kind=="file"{
+            let u=self.load_upload(&m.id)?;
+            ensure!(serde_json::to_vec(&m)?==serde_json::to_vec(&u.mutation)?,"upload differs from mutation");
+            let path=self.upload_path(&m.id)?;
+            verify_manifest(&path,&u.manifest)?;
+            OpenOptions::new().write(true).open(&path)?.sync_all()?;
+            crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
+            format!("upload-{}",m.id)
+        }else{String::new()};
+        let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
+        db.prepare(&p)?;self.w.apply(&p.apply)?;
+        let e=db.finish(&p,self.w.inspect(&m.path,None,true)?,&self.w)?;
+        if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));let _=fs::remove_file(self.upload_info(&m.id)?);self.upload_manifests.lock().unwrap().remove(&m.id);}
+        self.notice.send_replace(db.seq()?);Ok(e.wire())
+    }
+}
+async fn authorize(State(s):State<Server>,req:Request<Body>,next:Next)->Response{
+    let auth=req.headers().get("authorization").and_then(|v|v.to_str().ok()).unwrap_or("");
+    let basic=auth.strip_prefix("Basic ").and_then(|v|base64::engine::general_purpose::STANDARD.decode(v).ok()).and_then(|b|String::from_utf8(b).ok());
+    let token=auth.strip_prefix("Bearer ").or_else(||basic.as_deref().and_then(|x|x.strip_prefix("cloudsync:"))).unwrap_or("");
+    if !bool::from(token.as_bytes().ct_eq(s.token.as_bytes())){
+        return (StatusCode::UNAUTHORIZED,[("www-authenticate","Basic realm=\"CloudSync\"")],"Unauthorized").into_response();
+    }
+    if let Some(header)=req.headers().get("x-cloudsync-history"){
+        let Ok(value)=header.to_str()else{return bad("invalid history anchor").into_response();};
+        let parts:Vec<_>=value.split(':').collect();
+        if parts.len()!=3||!valid_hash(parts[2]){return bad("invalid history anchor").into_response();}
+        let Ok(seq)=parts[1].parse::<u64>()else{return bad("invalid history sequence").into_response();};
+        let epoch=parts[0].to_owned();let hash=parts[2].to_owned();
+        if let Err(error)=blocking(move||{
+            let db=s.db.lock().unwrap();
+            ensure!(db.epoch()?==epoch&&db.history_checkpoint(seq)?.as_deref()==Some(hash.as_str()),"remote history changed");
+            Ok(())
+        }).await{return error.into_response();}
+    }
+    next.run(req).await
+}
+async fn snapshot(State(s):State<Server>)->Api<Json<Snapshot>>{blocking(move||s.db.lock().unwrap().snapshot()).await.map(Json)}
+async fn snapshot_page(State(s):State<Server>,Query(q):Query<SnapshotQuery>)->Api<Json<SnapshotPage>>{blocking(move||s.db.lock().unwrap().snapshot_page(&q.epoch,q.seq,&q.after,q.limit)).await.map(Json)}
+async fn changes(State(s):State<Server>,Query(q):Query<ChangesQuery>)->Api<Json<Page>>{blocking(move||s.db.lock().unwrap().page(&q.epoch,q.after)).await.map(Json)}
+async fn ranges(State(s):State<Server>)->Api<Json<Ranges>>{blocking(move||s.db.lock().unwrap().ranges()).await.map(Json)}
+async fn bucket(State(s):State<Server>,Query(q):Query<BucketQuery>)->Api<Json<Entries>>{blocking(move||s.db.lock().unwrap().bucket(&q.epoch,q.seq,q.bucket)).await.map(Json)}
+async fn tree_summary(State(s):State<Server>)->Api<Json<crate::range_tree::TreeSummary>>{
+    blocking(move||crate::range_tree::server_summary(&s.db.lock().unwrap())).await.map(Json)
+}
+async fn tree_branches(State(s):State<Server>,Json(q):Json<crate::range_tree::BranchRequest>)->Api<Json<BTreeMap<u16,String>>>{
+    blocking(move||crate::range_tree::server_branches(&s.db.lock().unwrap(),&q)).await.map(Json)
+}
+async fn tree_entries(State(s):State<Server>,Json(q):Json<crate::range_tree::LeafRequest>)->Api<Json<Entries>>{
+    blocking(move||crate::range_tree::server_entries(&s.db.lock().unwrap(),&q)).await.map(Json)
+}
+async fn sketch(State(s):State<Server>,Query(q):Query<crate::sketch::SketchQuery>)->Api<Response>{
+    let b=blocking(move||{
+        ensure!(q.count>0&&q.start.checked_add(q.count).is_some_and(|n|n<=crate::sketch::MAX_CELLS),"invalid sketch range");
+        let mut cache=s.sketch.lock().unwrap();
+        {
+            let db=s.db.lock().unwrap();
+            ensure!(q.epoch==db.epoch()?&&q.seq==db.seq()?,"snapshot changed");
+            if !cache.as_ref().is_some_and(|c|c.matches(&q)){*cache=Some(crate::sketch::SketchCache::new(&db)?);}
+        }
+        cache.as_mut().unwrap().get(&q)
+    }).await?;
+    Ok(([("content-type","application/octet-stream"),("cache-control","no-store")],b).into_response())
+}
+async fn sketch_lookup(State(s):State<Server>,Json(q):Json<crate::sketch::Lookup>)->Api<Json<Entries>>{
+    blocking(move||crate::sketch::lookup(&s.db.lock().unwrap(),q)).await.map(Json)
+}
+async fn file_manifest(State(s):State<Server>,Query(q):Query<FileQuery>)->Api<Json<Manifest>>{
+    blocking(move||{
+        let (path,_)=s.db.lock().unwrap().resolve_file(&q.path,&q.hash,q.object_id.as_deref())?;
+        s.manifest(&path,&q.hash)
+    }).await.map(Json)
+}
+async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>,headers:HeaderMap)->Api<Response>{
+    let compress=headers.get("x-cloudsync-accept-encoding").is_some_and(|v|v=="zstd");
+    let (b,compressed)=blocking(move||{
+        ensure!(q.len>0&&q.len as usize<=MAX_CHUNK&&valid_hash(&q.chunk_hash),"invalid chunk range");
+        let (path,e)=s.db.lock().unwrap().resolve_file(&q.path,&q.hash,q.object_id.as_deref())?;
+        ensure!(q.offset.checked_add(q.len as u64).is_some_and(|n|n<=e.size),"version unavailable");
+        let b=read_chunk(&mut File::open(s.w.path(&path)?)?,&Chunk{offset:q.offset,len:q.len,hash:q.chunk_hash})?;
+        if compress&&b.len()>=1024{
+            let z=zstd::bulk::compress(&b,1)?;
+            if z.len()+64<b.len(){return Ok((z,true));}
+        }
+        Ok((b,false))
+    }).await?;
+    Ok(([("content-type","application/octet-stream"),("cache-control","no-store"),("x-cloudsync-encoding",if compressed{"zstd"}else{"identity"})],b).into_response())
+}
+async fn prepare(State(s):State<Server>,Json(u):Json<Upload>)->Api<Json<Missing>>{
+    blocking(move||s.prepare_upload(u)).await.map(Json)
+}
+async fn put_chunk(State(s):State<Server>,Query(q):Query<PutChunk>,headers:HeaderMap,body:Bytes)->Api<StatusCode>{
+    if body.len()>MAX_CHUNK{return Err(bad("chunk too large"));}
+    let compressed=headers.get("x-cloudsync-encoding").is_some_and(|v|v=="zstd");
+    blocking(move||s.accept_chunk(&q.id,q.index,&body,compressed)).await?;Ok(StatusCode::NO_CONTENT)
+}
+async fn commit(State(s):State<Server>,Json(m):Json<Mutation>)->Api<Json<Entry>>{
+    let guard=s.writes.clone().lock_owned().await;
+    if !valid_path(&m.path){return Err(bad("invalid mutation path"));}
+    let p=format!("/{}",m.path.split('/').map(url_component).collect::<Vec<_>>().join("/"));
+    let p=DavPath::new(&p).map_err(|_|bad("invalid mutation path"))?;
+    // A native client has no WebDAV lock token. Honor a WebDAV client's
+    // exclusive or shared locks until the DAV client unlocks the resource.
+    if s.dav_locks.check(&p,None,true,!m.entry.exists(),vec![]).await.is_err(){
+        return Err(ApiError(StatusCode::LOCKED,"resource locked by WebDAV".into()));
+    }
+    blocking(move||{let _guard=guard;s.commit_mutation(m)}).await.map(Json)
+}
+async fn move_entry(State(s):State<Server>,Json(m):Json<crate::moves::MoveRequest>)->Api<Json<crate::moves::MoveReceipt>>{
+    let guard=s.writes.clone().lock_owned().await;
+    crate::moves::validate_paths(&m.source,&m.destination).map_err(bad)?;
+    for name in [&m.source,&m.destination]{
+        let p=format!("/{}",name.split('/').map(url_component).collect::<Vec<_>>().join("/"));
+        let p=DavPath::new(&p).map_err(|_|bad("invalid move path"))?;
+        if s.dav_locks.check(&p,None,true,true,vec![]).await.is_err(){return Err(ApiError(StatusCode::LOCKED,"resource locked by WebDAV".into()));}
+    }
+    blocking(move||{
+        let _guard=guard;let mut db=s.db.lock().unwrap();db.recover(&s.w)?;
+        let r=crate::moves::execute(&s.w,&mut db,m)?;
+        s.notice.send_replace(db.seq()?);Ok(r)
+    }).await.map(Json)
+}
+#[derive(Deserialize)]
+struct HistoryQuery{path:Option<String>,before:Option<String>,#[serde(default="history_limit")]limit:usize}
+fn history_limit()->usize{100}
+#[derive(Deserialize)]
+struct HistoryFileQuery{id:String}
+#[derive(Deserialize)]
+struct RestoreQuery{id:String,operation:String,epoch:String,basis:u64,path:Option<String>}
+async fn history_list(State(s):State<Server>,Query(q):Query<HistoryQuery>)->Api<Json<Vec<crate::storage::Version>>>{
+    blocking(move||crate::storage::list(&s.db.lock().unwrap(),q.path.as_deref(),q.before.as_deref(),q.limit)).await.map(Json)
+}
+async fn storage_usage(State(s):State<Server>)->Api<Json<crate::storage::Usage>>{
+    blocking(move||crate::storage::usage(&s.w,&s.db.lock().unwrap())).await.map(Json)
+}
+async fn history_file(State(s):State<Server>,Query(q):Query<HistoryFileQuery>)->Api<Response>{
+    let (file,size)=blocking(move||{
+        let db=s.db.lock().unwrap();let v=crate::storage::version(&db,&q.id)?;
+        Ok((crate::storage::file(&s.w,&v)?,v.entry.size))
+    }).await?;
+    let stream=tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+    Ok(([("content-type","application/octet-stream".to_string()),("content-length",size.to_string()),("cache-control","no-store".into()),("content-disposition","attachment".into())],Body::from_stream(stream)).into_response())
+}
+async fn history_restore(State(s):State<Server>,Json(mut q):Json<RestoreQuery>)->Api<Json<Entry>>{
+    let guard=s.writes.clone().lock_owned().await;
+    let id=q.id.clone();let v=s.clone();
+    let name=if let Some(p)=q.path.clone(){p}else{blocking(move||Ok(crate::storage::version(&v.db.lock().unwrap(),&id)?.path)).await?};
+    if !valid_path(&name){return Err(bad("invalid restore path"));}
+    let path=format!("/{}",name.split('/').map(url_component).collect::<Vec<_>>().join("/"));
+    let path=DavPath::new(&path).map_err(|_|bad("invalid restore path"))?;
+    if s.dav_locks.check(&path,None,true,false,vec![]).await.is_err(){return Err(ApiError(StatusCode::LOCKED,"resource locked by WebDAV".into()));}
+    q.path=Some(name);
+    blocking(move||{let _guard=guard;s.restore_version(q)}).await.map(Json)
+}
+async fn events(State(s):State<Server>)->impl IntoResponse{
+    let stream=WatchStream::new(s.notice.subscribe()).map(|seq|Ok::<_,std::convert::Infallible>(Event::default().event("change").id(seq.to_string()).data(seq.to_string())));
+    ([("x-accel-buffering","no"),("cache-control","no-cache")],Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive")))
+}
+async fn ws(State(s):State<Server>,upgrade:WebSocketUpgrade)->Response{
+    upgrade.on_upgrade(move|mut socket|async move{
+        let mut rx=s.notice.subscribe();let mut tick=tokio::time::interval(Duration::from_secs(15));
+        loop{
+            let seq=*rx.borrow_and_update();if socket.send(Message::Text(seq.to_string().into())).await.is_err(){break}
+            tokio::select!{
+                r=rx.changed()=>{if r.is_err(){break;}},
+                _=tick.tick()=>{if socket.send(Message::Ping(Bytes::new())).await.is_err(){break;}},
+                msg=socket.recv()=>{if !matches!(msg,Some(Ok(ref m)) if !matches!(m,Message::Close(_))){break;}}
+            }
+        }
+    })
+}
+fn dav_path(s:&Server,p:&str)->Result<String>{
+    let p=percent_encoding::percent_decode_str(p).decode_utf8()?;
+    let name=if p=="/dav"||p=="/dav/"{""}else{p.strip_prefix("/dav/").ok_or_else(||anyhow::anyhow!("invalid WebDAV path"))?.trim_end_matches('/')};
+    if name.is_empty(){s.w.verify()?;}else{s.w.path(name)?;}
+    Ok(name.to_string())
+}
+async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
+    let name=match dav_path(&s,req.uri().path()){Ok(p)=>p,Err(e)=>return bad(e).into_response()};
+    let method=req.method().as_str();
+    let writable=!matches!(method,"GET"|"HEAD"|"OPTIONS"|"PROPFIND");
+    if name.is_empty()&&writable&&!matches!(method,"LOCK"|"UNLOCK"){return (StatusCode::FORBIDDEN,"workspace root cannot be replaced or removed").into_response();}
+    let mut paths=BTreeMap::new();
+    let source=name.clone();let mut target=None;
+    if !name.is_empty(){paths.insert(name,true);}
+    if let Some(dest)=req.headers().get("destination"){
+        let p=dest.to_str().ok().and_then(|p|p.parse::<axum::http::Uri>().ok()).and_then(|u|dav_path(&s,u.path()).ok());
+        match p{Some(p) if !p.is_empty()=>{target=Some(p.clone());paths.insert(p,true);},_=>return bad("invalid WebDAV destination").into_response()}
+    }
+    // Keep mutation serialization until the DAV operation and observation
+    // have completed, even when the HTTP caller disconnects.
+    let guard=s.writes.clone().lock_owned().await;
+    let task=tokio::spawn(async move{
+        if writable&&s.storage.workspace_bytes!=0{
+            let v=s.clone();let method=req.method().as_str().to_string();
+            let dest=req.headers().get("destination").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<axum::http::Uri>().ok()).and_then(|u|dav_path(&s,u.path()).ok());
+            let len=req.headers().get("content-length").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok());
+            let source_name=dav_path(&s,req.uri().path()).ok();
+            let checked=blocking(move||{
+                v.refresh(false)?;
+                let db=v.db.lock().unwrap();
+                match method.as_str(){
+                    "PUT"=>{
+                        let name=source_name.context("invalid PUT path")?;
+                        let n=len.context("Content-Length required when storage quota is enabled")?;
+                        crate::storage::check_live(&db,&v.storage,db.entry(&name)?.size,n)?;
+                    }
+                    "COPY"=>{
+                        let source=source_name.context("invalid COPY source")?;
+                        let dest=dest.context("invalid COPY destination")?;
+                        let added=db.subtree_entries(&source)?.values().map(|e|e.size).sum::<u64>();
+                        let removed=db.subtree_entries(&dest)?.values().map(|e|e.size).sum::<u64>();
+                        crate::storage::check_live(&db,&v.storage,removed,added)?;
+                    }
+                    "DELETE"|"MOVE"|"MKCOL"|"LOCK"|"UNLOCK"|"PROPPATCH"=>{},
+                    _=>anyhow::bail!("method unavailable with workspace storage quota"),
+                }
+                Ok(())
+            }).await;
+            if let Err(e)=checked{return (StatusCode::INSUFFICIENT_STORAGE,e.1).into_response();}
+        }
+        let capture=match req.method().as_str(){
+            "PUT"|"DELETE"|"PATCH"=>Some(source),
+            "COPY"|"MOVE"=>target,
+            _=>None,
+        };
+        if let Some(path)=capture{
+            let v=s.clone();
+            if let Err(e)=blocking(move||{
+                crate::storage::capture_tree(&v.w,&v.db.lock().unwrap(),&path)
+            }).await{return e.into_response();}
+        }
+        let res=s.dav.handle(req).await.map(Body::new);
+        if writable{
+            let v=s.clone();
+            if let Err(e)=blocking(move||{let _guard=guard;v.refresh_scan(crate::observer::Scan::Paths(paths),true)}).await{eprintln!("WebDAV observation: {}",e.1);}
+        }
+        res
+    });
+    match task.await{Ok(r)=>r,Err(e)=>internal(e).into_response()}
+}
+
+#[derive(Deserialize,Default)]
+struct PortalQuery{#[serde(default)]path:String}
+fn html(s:&str)->String{s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&#39;")}
+fn url_component(s:&str)->String{percent_encoding::utf8_percent_encode(s,percent_encoding::NON_ALPHANUMERIC).to_string()}
+async fn portal(State(s):State<Server>,Query(q):Query<PortalQuery>)->Api<Response>{
+    let page=blocking(move||{
+        if !q.path.is_empty(){ensure!(s.w.inspect(&q.path,None,false)?.kind=="dir","not a directory");}
+        let entries=s.db.lock().unwrap().snapshot()?.entries;
+        let prefix=if q.path.is_empty(){String::new()}else{format!("{}/",q.path)};
+        let mut body=String::from(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CloudSync files</title><style>body{font:15px system-ui;background:#f5f7fa;color:#1f2937;margin:0}main{max-width:950px;margin:40px auto;background:white;border:1px solid #dbe0e8;border-radius:14px;padding:26px}h1{font-size:24px;color:#176dc0}a{color:#155da5;text-decoration:none}a:hover{text-decoration:underline}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:13px;border-bottom:1px solid #edf0f5}td:last-child{text-align:right;color:#667085}small{color:#667085} @media(prefers-color-scheme:dark){body{background:#14171b;color:#edf0f5}main{background:#20242a;border-color:#3c444d}a{color:#77b8ff}h1{color:#77b8ff}th,td{border-color:#3c444d}}</style><main><h1>CloudSync</h1><h2>My files</h2>"#);
+        body.push_str(&format!("<p><a href=\"?\">Files</a> / {}</p>",html(&q.path)));
+        if !q.path.is_empty(){let parent=q.path.rsplit_once('/').map_or("",|(a,_)|a);body.push_str(&format!("<p><a href=\"?path={}\">Parent folder</a></p>",url_component(parent)));}
+        body.push_str("<table><thead><tr><th>Name</th><th>Type</th><th>Size</th></tr></thead><tbody>");
+        for(p,e)in entries{
+            let Some(name)=p.strip_prefix(&prefix)else{continue};
+            if name.is_empty()||name.contains('/'){continue;}
+            let (link,kind,size)=if e.kind=="dir"{(format!("?path={}",url_component(&p)),"Folder",String::new())}else{(format!("dav/{}",p.split('/').map(url_component).collect::<Vec<_>>().join("/")),"File",format!("{} B",e.size))};
+            body.push_str(&format!("<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td></tr>",html(&link),html(name),kind,size));
+        }
+        body.push_str("</tbody></table></main></html>");
+        Ok(body)
+    }).await?;
+    Ok(([("cache-control","no-store"),("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),("referrer-policy","no-referrer")],axum::response::Html(page)).into_response())
+}

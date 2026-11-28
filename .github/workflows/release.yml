@@ -1,0 +1,118 @@
+name: Signed release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - Cargo.toml
+      - .github/workflows/release.yml
+      - scripts/release_plan.py
+  workflow_dispatch:
+concurrency:
+  group: cloudsync-signed-release
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.eligibility.outputs.publish }}
+      tag: ${{ steps.plan.outputs.tag }}
+      target: ${{ steps.plan.outputs.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify the release source and version
+        id: plan
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          python scripts/release_plan.py --ref "$GITHUB_REF" --sha "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Check release eligibility and signing configuration
+        id: eligibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          TARGET: ${{ steps.plan.outputs.target }}
+          TAG_TARGET: ${{ steps.plan.outputs.tag_target }}
+          SIGNING_PFX: ${{ secrets.CLOUDSYNC_SIGNING_PFX_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.CLOUDSYNC_SIGNING_PASSWORD }}
+        run: |
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "Release already exists; its files and tag will be retained."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$TAG_TARGET" ] && [ "$TAG_TARGET" != "$TARGET" ]; then
+            echo "::error::The version tag refers to a different commit. Retry the existing tag or increment the application version."
+            exit 1
+          fi
+          if [ -z "$SIGNING_PFX" ] || [ -z "$SIGNING_PASSWORD" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+              echo "::warning::Production signing credentials are required. Configure repository Secrets and run Signed release manually."
+              exit 0
+            fi
+            echo "::error::Configure the CloudSync code-signing certificate and password in repository Secrets."
+            exit 1
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+  verify:
+    needs: preflight
+    if: needs.preflight.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      sign_release: true
+    secrets:
+      CLOUDSYNC_SIGNING_PFX_BASE64: ${{ secrets.CLOUDSYNC_SIGNING_PFX_BASE64 }}
+      CLOUDSYNC_SIGNING_PASSWORD: ${{ secrets.CLOUDSYNC_SIGNING_PASSWORD }}
+  publish:
+    needs: [preflight, verify]
+    if: needs.preflight.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.preflight.outputs.tag }}
+      TARGET: ${{ needs.preflight.outputs.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify the tested commit
+        id: plan
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          python scripts/release_plan.py --ref "$GITHUB_REF" --sha "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Confirm source identity
+        env:
+          CHECKED_TAG: ${{ steps.plan.outputs.tag }}
+          CHECKED_TARGET: ${{ steps.plan.outputs.target }}
+        run: |
+          test "$TAG" = "$CHECKED_TAG"
+          test "$TARGET" = "$CHECKED_TARGET"
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package portable binaries and verify installer checksums
+        run: python scripts/package_release.py artifacts release "$TAG"
+      - name: Create or verify the version tag
+        run: |
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$TARGET"
+          else
+            git push origin "$TARGET:refs/tags/$TAG"
+          fi
+          git fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$TARGET"
+      - name: Publish signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" release/* --verify-tag --generate-notes --title "CloudSync $TAG"
