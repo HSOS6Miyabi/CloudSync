@@ -1,7 +1,7 @@
 //! Native encrypted, deduplicated Restic repository operations.
 use crate::{exclusions::Rules,model::{self,Workspace},remote_store::{Config,Store},snapshot_policy::{Pending,Policy}};
 use anyhow::{ensure,Context,Result};
-use rustic_core::{self as rc,BackupOptions,BytesList,CheckOptions,ConfigOptions,Credentials,FileType,Id,IndexedFullStatus,KeyOptions,LocalSource,LocalSourceFilterOptions,LocalSourceSaveOptions,LsOptions,OpenStatus,ReadBackend,ReadSource,ReadSourceEntry,ReadSourceOpen,Repository,RepositoryBackends,RepositoryOptions,SnapshotOptions,WriteBackend};
+use rustic_core::{self as rc,BackupOptions,BytesList,CheckOptions,ConfigOptions,Credentials,FileType,Id,IndexedFullStatus,KeyOptions,LocalSource,LocalSourceFilterOptions,LocalSourceSaveOptions,OpenStatus,ReadBackend,ReadSource,ReadSourceEntry,ReadSourceOpen,Repository,RepositoryBackends,RepositoryOptions,SnapshotOptions,WriteBackend};
 use rc::repofile::{Node,SnapshotFile};
 use serde::{Serialize,Deserialize};
 use std::{fs::{self,File},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant}};
@@ -177,7 +177,7 @@ pub struct Reference{
 }
 impl Reference{
     pub fn validate(&self)->Result<()>{
-        ensure!(model::valid_hash(&self.repository)&&model::valid_hash(&self.snapshot)&&model::valid_hash(&self.content_id)&&model::valid_path(&self.path),"invalid repository reference");
+        ensure!(model::valid_hash(&self.repository)&&model::valid_hash(&self.snapshot)&&model::valid_hash(&self.content_id)&&valid_repository_path(&self.path),"invalid repository reference");
         Ok(())
     }
     pub fn from_version(repository:&str,v:&FileVersion)->Result<Self>{
@@ -187,9 +187,16 @@ impl Reference{
     }
 }
 pub type SharedSession=Arc<Mutex<Session>>;
+// Repository paths describe names in an immutable snapshot, not local
+// workspace destinations. They can contain names reserved by Windows or
+// CloudSync. Workspace projection validates the relative destination separately.
+fn valid_repository_path(p:&str)->bool{
+    !p.is_empty()&&p.len()<=8192&&!p.contains('\0')&&
+        p.split('/').all(|part|!part.is_empty()&&part!="."&&part!="..")
+}
 fn snapshot_path(p:&str)->Result<&str>{
     let p=p.strip_prefix('/').unwrap_or(p);
-    ensure!(p.is_empty()||model::valid_path(p),"invalid repository path");
+    ensure!(p.is_empty()||valid_repository_path(p),"invalid repository path");
     Ok(p)
 }
 pub struct Session{repo:Repository<IndexedFullStatus>,store:Store,nodes:Mutex<std::collections::HashMap<(String,String),Node>>,catalog:Option<Mutex<rusqlite::Connection>>,_operation_lock:Option<OperationLock>}
@@ -293,16 +300,23 @@ impl Session{
         let root=snapshot_path(root)?;
         let n=self.node(&s,root)?.context("snapshot path does not exist")?;
         if !n.is_dir(){return visit(version(&s,root,&n)?,n)}
-        for item in self.repo.ls(&n,&LsOptions::default())?{
-            let (p,n)=item?;
-            let rel=p.to_str().context("non-Unicode snapshot path")?.replace('\\',"/");
-            ensure!(model::valid_path(&rel),"unsupported snapshot path");
-            let name=if root.is_empty(){rel}else{format!("{root}/{rel}")};
+        // Traverse the stored tree names directly so a POSIX backslash or
+        // Windows-reserved name is not interpreted by the host path parser.
+        let subtree=n.subtree.context("snapshot directory has no tree")?;
+        let mut stack=vec![(root.to_owned(),self.repo.get_tree(&subtree)?.nodes.into_iter())];
+        while let Some((parent,children))=stack.last_mut(){
+            let Some(n)=children.next()else{stack.pop();continue};
+            let part=n.name().to_str().context("non-Unicode snapshot name")?.to_owned();
+            ensure!(!part.contains('/')&&valid_repository_path(&part),"unsupported snapshot name");
+            let name=if parent.is_empty(){part}else{format!("{parent}/{part}")};
+            ensure!(valid_repository_path(&name),"unsupported snapshot path");
+            let child=if n.is_dir(){Some(n.subtree.context("snapshot directory has no tree")?)}else{None};
             if let Some(tx)=&tx{
                 tx.prepare_cached("INSERT INTO nodes VALUES(?1,?2,?3) ON CONFLICT(snapshot,path) DO UPDATE SET node=excluded.node")?
                     .execute(rusqlite::params![snapshot,name,serde_json::to_string(&n)?])?;
             }
             visit(version(&s,&name,&n)?,n)?;
+            if let Some(id)=child{stack.push((name,self.repo.get_tree(&id)?.nodes.into_iter()));}
         }
         if let Some(tx)=tx{tx.commit()?;}
         Ok(())
@@ -756,6 +770,15 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn repository_names_are_independent_of_workspace_restrictions(){
+        for p in [".cloudsync-work/item","source/CON","source/name:with-colon","source/name\\with-backslash","source/trailing."]{
+            assert!(valid_repository_path(p),"{p}");
+            assert!(!model::valid_path(p),"{p}");
+            assert_eq!(snapshot_path(&format!("/{p}")).unwrap(),p);
+        }
+        for p in ["","/x","x//y","x/..","x/./y","x/","x\0y"]{assert!(!valid_repository_path(p),"{p:?}");}
+    }
     #[test]
     fn mounted_backup_preserves_excluded_repository_entries(){
         let t=tempfile::tempdir().unwrap();
