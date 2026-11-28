@@ -71,6 +71,7 @@ try {
     $os = Get-CimInstance Win32_OperatingSystem
     if ($os.ProductType -eq 1 -and [int]$os.BuildNumber -ge 22000) {
         if (-not (Get-AppxPackage -Name 'CloudSync.Shell')) { throw 'Signed Explorer package registration failed' }
+        & ./tests/windows-explorer.ps1 -Executable (Join-Path $install 'cloudsync.exe') -CustomCommands
     }
     Assert-Signer $installedDesktop $cert.Thumbprint
     Assert-Signer (Join-Path $install 'cloudsync.exe') $cert.Thumbprint

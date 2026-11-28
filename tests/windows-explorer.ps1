@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Executable)
+param([Parameter(Mandatory=$true)][string]$Executable,[switch]$CustomCommands)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Explorer UI validation requires an isolated GitHub-hosted Windows runner' }
 $os = Get-CimInstance Win32_OperatingSystem
@@ -85,6 +85,15 @@ $serverState = Join-Path $testRoot 'server-state'
 $clientState = Join-Path $testRoot 'client-state'
 foreach ($p in $remote,$local,$serverState,$clientState) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
 $previousToken = $env:CLOUDSYNC_TOKEN
+$previousProfile = $env:CLOUDSYNC_DESKTOP_PROFILE
+$profile = 'explorer-test-' + [Guid]::NewGuid().ToString('N')
+$profileKey = "HKCU:\Software\CloudSync\Desktop\Profiles\$profile"
+if ($CustomCommands) {
+    $env:CLOUDSYNC_DESKTOP_PROFILE = $profile
+    New-Item -Path $profileKey -Force | Out-Null
+    New-ItemProperty -Path $profileKey -Name ShellRoot -Value $local -Force | Out-Null
+    New-ItemProperty -Path $profileKey -Name Mode -Value '0' -Force | Out-Null
+}
 $env:CLOUDSYNC_TOKEN = [Guid]::NewGuid().ToString('N')
 $server = $null; $client = $null; $window = $null
 $oobe = [IntPtr]::Zero
@@ -150,6 +159,28 @@ try {
     if (-not (Test-Path (Join-Path $remote 'online.cloudsyncdemo'))) {throw 'Release removed server content'}
     if ([IO.File]::ReadAllText((Join-Path $local 'excluded.cloudsyncdemo')) -ne 'Local-only test data') {throw 'Excluded content changed'}
     if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $local 'online.cloudsyncdemo'))) -ne [Convert]::ToBase64String($bytes)) {throw 'Released file failed to hydrate'}
+    if ($CustomCommands) {
+        function Custom-Menu([string]$Title) {
+            Open-Menu 'online'
+            $null = Wait-Until { Find-Menu 'Show more options' } 'primary context menu'
+            $command = Find-Menu $Title
+            if (-not $command) {
+                $group = Wait-Until { Find-Menu 'CloudSync' } 'CloudSync command group' 15
+                Invoke-Menu $group
+                $command = Wait-Until { Find-Menu $Title } $Title 15
+            }
+            return $command
+        }
+        $exclude = Custom-Menu 'Exclude from synchronization'
+        Capture '06-cloudsync-exclusion-command'
+        Invoke-Menu $exclude
+        $manual = Join-Path $clientState 'exclusions.manual.txt'
+        $null = Wait-Until { (Test-Path $manual) -and ((Get-Content $manual -Raw) -match 'path:online.cloudsyncdemo') } 'exclusion from Explorer'
+        $include = Custom-Menu 'Include in synchronization'
+        Invoke-Menu $include
+        $null = Wait-Until { (Test-Path $manual) -and ((Get-Content $manual -Raw) -notmatch 'path:online.cloudsyncdemo') } 're-inclusion from Explorer'
+        if (-not (Test-Path (Join-Path $remote 'online.cloudsyncdemo'))) {throw 'Exclusion removed remote content'}
+    }
     'PASS: native Windows 11 primary menu, pin, release, excluded file preservation' | Set-Content (Join-Path $out 'result.txt')
 } catch {
     Capture 'failure-desktop'
@@ -162,5 +193,10 @@ try {
     }
     if ($server -and -not $server.HasExited) {$server.Kill();$server.WaitForExit()}
     $env:CLOUDSYNC_TOKEN = $previousToken
+    $env:CLOUDSYNC_DESKTOP_PROFILE = $previousProfile
+    if ($CustomCommands) {
+        Remove-Item -LiteralPath $profileKey -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "CloudSync\Workspaces\$profile.json") -Force -ErrorAction SilentlyContinue
+    }
     if ($oobe -ne [IntPtr]::Zero) { [void][ExplorerInput]::ShowWindow($oobe,8) }
 }

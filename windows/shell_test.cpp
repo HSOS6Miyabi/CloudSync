@@ -27,7 +27,9 @@ int wmain(int argc,wchar_t** argv){
         std::ofstream(root/L"workspace"/L"file.txt")<<"payload";
         std::ofstream(root/L"outside.txt")<<"outside";
         require(RegCreateKeyExW(HKEY_CURRENT_USER,key.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&registry,nullptr)==ERROR_SUCCESS,"profile registry creation failed");
-        set(registry,L"ShellRoot",(root/L"workspace").wstring());set(registry,L"Mode",L"2");
+        const auto canonicalRoot=fs::canonical(root/L"workspace");
+        set(registry,L"ShellRoot",canonicalRoot.wstring());set(registry,L"Mode",L"2");
+        std::wcout<<L"Registered root: "<<canonicalRoot.wstring()<<L"\n";
         dll=LoadLibraryW(argv[1]);require(dll!=nullptr,"shell DLL could not load");
         using GetFactory=HRESULT(__stdcall*)(REFCLSID,REFIID,void**);
         auto factory=reinterpret_cast<GetFactory>(GetProcAddress(dll,"DllGetClassObject"));require(factory!=nullptr,"missing COM entry point");
@@ -36,7 +38,10 @@ int wmain(int argc,wchar_t** argv){
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x42}},
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x43}}
         };
-        auto file=items(root/L"workspace"/L"file.txt"),folder=items(root/L"workspace"/L"folder"),outside=items(root/L"outside.txt");
+        auto file=items(canonicalRoot/L"file.txt"),folder=items(canonicalRoot/L"folder"),outside=items(fs::canonical(root/L"outside.txt"));
+        ComPtr<IShellItem> selected;check(file->GetItemAt(0,&selected));
+        PWSTR selectedPath=nullptr;check(selected->GetDisplayName(SIGDN_FILESYSPATH,&selectedPath));
+        std::wcout<<L"Shell selection: "<<selectedPath<<L"\n";CoTaskMemFree(selectedPath);
         for(unsigned i=0;i<3;++i){
             ComPtr<IClassFactory> f;check(factory(ids[i],IID_PPV_ARGS(&f)));
             ComPtr<IExplorerCommand> cmd;check(f->CreateInstance(nullptr,IID_PPV_ARGS(&cmd)));

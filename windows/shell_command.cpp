@@ -32,6 +32,12 @@ std::wstring normal(std::wstring p){
     if(p.starts_with(L"\\\\?\\UNC\\"))p=L"\\\\"+p.substr(8);
     else if(p.starts_with(L"\\\\?\\"))p=p.substr(4);
     for(auto& c:p)if(c==L'/')c=L'\\';
+    // The Shell may return the long name for a path saved with a legacy
+    // DOS short-name component. Avoid resolving ordinary network paths here.
+    if(p.size()>=3&&p[1]==L':'&&p.find(L'~')!=std::wstring::npos){
+        DWORD size=GetLongPathNameW(p.c_str(),nullptr,0);
+        if(size>0&&size<=32768){std::vector<wchar_t> b(size);DWORD n=GetLongPathNameW(p.c_str(),b.data(),size);if(n>0&&n<size)p.assign(b.data(),n);}
+    }
     while(p.size()>3&&p.back()==L'\\')p.pop_back();return p;
 }
 bool within(std::wstring const& p,std::wstring const& key,bool history){
