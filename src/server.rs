@@ -7,7 +7,7 @@ use std::{collections::{BTreeMap,HashMap},fs::{self,File,OpenOptions},path::Path
 use subtle::ConstantTimeEq;
 use tokio::sync::{watch,Mutex as AsyncMutex};
 use tokio_stream::{wrappers::WatchStream,StreamExt};
-use dav_server::{DavHandler,localfs::LocalFs,memls::MemLs};
+use dav_server::{DavHandler,davpath::DavPath,ls::DavLockSystem,memls::MemLs};
 
 #[derive(Clone)]
 pub struct Server{
@@ -18,6 +18,7 @@ pub struct Server{
     writes:Arc<AsyncMutex<()>>,
     uploads:Arc<Vec<RwLock<()>>>,
     dav:DavHandler,
+    dav_locks:Box<MemLs>,
     manifests:Arc<Mutex<HashMap<String,Manifest>>>,
 }
 type Api<T>=std::result::Result<T,ApiError>;
@@ -50,12 +51,14 @@ impl Server{
         db.recover(&w)?;
         let now=w.scan(&db.local_entries()?,true)?;db.observe_scan(now)?;
         let (notice,_)=watch::channel(db.seq()?);
-        let dav=DavHandler::builder().filesystem(LocalFs::new(&w.root,false,false,false)).locksystem(MemLs::new()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,manifests:Default::default()})
+        let dav_locks=MemLs::new();
+        let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
+        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default()})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force))}
     fn refresh_scan(&self,mode:crate::observer::Scan)->Result<()>{
         let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+        if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
         if matches!(mode,crate::observer::Scan::Unchanged){return self.w.verify();}
         let now=crate::observer::scan(&self.w,&db.local_entries()?,mode)?;
         if db.observe_scan(now)?{self.notice.send_replace(db.seq()?);}
@@ -153,6 +156,7 @@ impl Server{
         ensure!(u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid manifest");
         let db=self.db.lock().unwrap();
         if let Some(e)=db.receipt(&u.mutation)?{return Ok(Missing{missing:vec![],committed:Some(e)});}
+        ensure!(!db.pending()?.is_some_and(|p|p.mutation.is_some_and(|m|m.id==u.mutation.id)),"upload is being committed");
         let old=self.validate_mutation(&u.mutation,&db)?;drop(db);
         let info=self.upload_info(&u.mutation.id)?;
         if info.exists(){let prior:Upload=serde_json::from_reader(File::open(&info)?)?;ensure!(serde_json::to_vec(&prior)?==serde_json::to_vec(&u)?,"upload identity reused");}
@@ -233,7 +237,16 @@ async fn put_chunk(State(s):State<Server>,Query(q):Query<PutChunk>,headers:Heade
     blocking(move||s.accept_chunk(&q.id,q.index,&body,compressed)).await?;Ok(StatusCode::NO_CONTENT)
 }
 async fn commit(State(s):State<Server>,Json(m):Json<Mutation>)->Api<Json<Entry>>{
-    let guard=s.writes.clone().lock_owned().await;blocking(move||{let _guard=guard;s.commit_mutation(m)}).await.map(Json)
+    let guard=s.writes.clone().lock_owned().await;
+    if !valid_path(&m.path){return Err(bad("invalid mutation path"));}
+    let p=format!("/{}",m.path.split('/').map(url_component).collect::<Vec<_>>().join("/"));
+    let p=DavPath::new(&p).map_err(|_|bad("invalid mutation path"))?;
+    // A native client has no WebDAV lock token. Honor a WebDAV client's
+    // exclusive or shared locks until the DAV client unlocks the resource.
+    if s.dav_locks.check(&p,None,true,!m.entry.exists(),vec![]).await.is_err(){
+        return Err(ApiError(StatusCode::LOCKED,"resource locked by WebDAV".into()));
+    }
+    blocking(move||{let _guard=guard;s.commit_mutation(m)}).await.map(Json)
 }
 async fn events(State(s):State<Server>)->impl IntoResponse{
     let stream=WatchStream::new(s.notice.subscribe()).map(|seq|Ok::<_,std::convert::Infallible>(Event::default().event("change").id(seq.to_string()).data(seq.to_string())));
@@ -252,23 +265,35 @@ async fn ws(State(s):State<Server>,upgrade:WebSocketUpgrade)->Response{
         }
     })
 }
-fn dav_path(s:&Server,p:&str)->Result<()>{
+fn dav_path(s:&Server,p:&str)->Result<String>{
     let p=percent_encoding::percent_decode_str(p).decode_utf8()?;
-    let name=p.strip_prefix("/dav").ok_or_else(||anyhow::anyhow!("invalid WebDAV path"))?.trim_matches('/');
-    if !name.is_empty(){s.w.path(name)?;}
-    Ok(())
+    let name=if p=="/dav"||p=="/dav/"{""}else{p.strip_prefix("/dav/").ok_or_else(||anyhow::anyhow!("invalid WebDAV path"))?.trim_end_matches('/')};
+    if name.is_empty(){s.w.verify()?;}else{s.w.path(name)?;}
+    Ok(name.to_string())
 }
 async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
-    if let Err(e)=dav_path(&s,req.uri().path()){return bad(e).into_response();}
+    let name=match dav_path(&s,req.uri().path()){Ok(p)=>p,Err(e)=>return bad(e).into_response()};
+    let method=req.method().as_str();
+    let writable=!matches!(method,"GET"|"HEAD"|"OPTIONS"|"PROPFIND");
+    if name.is_empty()&&writable&&!matches!(method,"LOCK"|"UNLOCK"){return (StatusCode::FORBIDDEN,"workspace root cannot be replaced or removed").into_response();}
+    let mut paths=BTreeMap::new();
+    if !name.is_empty(){paths.insert(name,true);}
     if let Some(dest)=req.headers().get("destination"){
-        let ok=dest.to_str().ok().and_then(|p|p.parse::<axum::http::Uri>().ok()).is_some_and(|u|dav_path(&s,u.path()).is_ok());
-        if !ok{return bad("invalid WebDAV destination").into_response();}
+        let p=dest.to_str().ok().and_then(|p|p.parse::<axum::http::Uri>().ok()).and_then(|u|dav_path(&s,u.path()).ok());
+        match p{Some(p) if !p.is_empty()=>{paths.insert(p,true);},_=>return bad("invalid WebDAV destination").into_response()}
     }
-    let _guard=s.writes.lock().await;
-    let writable=!matches!(req.method().as_str(),"GET"|"HEAD"|"OPTIONS"|"PROPFIND");
-    let res=s.dav.handle(req).await.map(Body::new);
-    if writable&&res.status().is_success(){let v=s.clone();if let Err(e)=blocking(move||v.refresh(true)).await{eprintln!("WebDAV observation: {}",e.1);}}
-    res
+    // Keep mutation serialization until the DAV operation and observation
+    // have completed, even when the HTTP caller disconnects.
+    let guard=s.writes.clone().lock_owned().await;
+    let task=tokio::spawn(async move{
+        let res=s.dav.handle(req).await.map(Body::new);
+        if writable{
+            let v=s.clone();
+            if let Err(e)=blocking(move||{let _guard=guard;v.refresh_scan(crate::observer::Scan::Paths(paths))}).await{eprintln!("WebDAV observation: {}",e.1);}
+        }
+        res
+    });
+    match task.await{Ok(r)=>r,Err(e)=>internal(e).into_response()}
 }
 
 #[derive(Deserialize,Default)]

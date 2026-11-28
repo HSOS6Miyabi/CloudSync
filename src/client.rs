@@ -143,7 +143,9 @@ impl Client{
             }
             action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l)?;r
         };
-        self.db.save_base(p,&result)?;
+        let actual=self.w.inspect(p,Some(&result),false)?;
+        self.db.save_reconciled(p,&result,Some(&actual))?;
+        if actual.exists(){s.observed.insert(p.into(),actual);}else{s.observed.remove(p);}
         if !action.is_empty()&&(result.kind=="file"||l.kind=="file"||b.kind=="file"){self.activity(p,action,result.size);}
         if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())
     }
@@ -154,8 +156,10 @@ impl Client{
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None)}
     fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>)->Result<()>{
+        let recovered=self.db.pending()?.is_some();
         self.db.recover(&self.w)?;
         let mut s=self.db.client_state()?;
+        let mode=if recovered{Scan::Full(true)}else{mode};
         let local=match crate::observer::scan(&self.w,&s.observed,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
         if let Err(e)=self.db.save_observed(&s.observed,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
         s.observed=local.clone();
@@ -170,7 +174,7 @@ impl Client{
             let l=local.get(&p).cloned().unwrap_or_default();let b=s.base.get(&p).cloned().unwrap_or_default();let r=s.remote.get(&p).cloned().unwrap_or_default();
             if l.same(&b)&&r.same(&b)&&r.revision==b.revision{continue;}
             if !started{println!("SYNC START");started=true;}
-            if let Err(e)=self.reconcile(&mut s,&p,l){errors.push(format!("{p}: {e}"));if errors.len()>=32{break;}}
+            if let Err(e)=self.reconcile(&mut s,&p,l){if let Some(o)=observer{o.invalidate();}errors.push(format!("{p}: {e}"));if errors.len()>=32{break;}}
         }
         ensure!(errors.is_empty(),"{}",errors.join("\n"));
         let mut count=0u64;let mut bytes=0u64;for e in s.base.values(){if e.kind=="file"{count+=1;bytes=bytes.saturating_add(e.size);}}

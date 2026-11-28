@@ -129,3 +129,30 @@ fn cloud_filter_detach_preserves_files(){
     cloudsync::cloud::detach(&root,None,None).unwrap();
     let _=stop.send(());
 }
+
+#[test]
+fn webdav_internal_directory_and_native_locking(){
+    let(t,s,url,stop)=fixture();let h=reqwest::blocking::Client::new();
+    let dav=|method:&str,p:&str|h.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(),format!("{url}/dav/{p}")).basic_auth("cloudsync",Some(TOKEN));
+    fs::write(s.w.work.join("private-stage"),b"private").unwrap();
+    put(&s.w.root,"visible.txt",b"old");s.refresh(true).unwrap();
+    let listing=dav("PROPFIND","").header("Depth","1").send().unwrap();
+    assert_eq!(listing.status().as_u16(),207);
+    let listing=listing.text().unwrap();assert!(listing.contains("visible.txt"));assert!(!listing.contains(".cloudsync-work"));
+    assert!(!dav("GET","%2ecloudsync-work/private-stage").send().unwrap().status().is_success());
+    assert!(!dav("DELETE","").send().unwrap().status().is_success());
+    assert!(!dav("COPY","").header("Destination",format!("{url}/dav/copied")).send().unwrap().status().is_success());
+    assert_eq!(get(&s.w.root,"visible.txt"),b"old");
+    let mut c=client(t.path(),"locked",&url);c.sync_once(true).unwrap();
+    let lock=dav("LOCK","visible.txt").header("Depth","0").header("Timeout","Second-600").header("Content-Type","application/xml")
+        .body(r#"<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>test</D:owner></D:lockinfo>"#)
+        .send().unwrap();
+    assert!(lock.status().is_success(),"{}",lock.status());
+    let token=lock.headers()["lock-token"].to_str().unwrap().to_string();
+    put(&c.w.root,"visible.txt",b"changed");
+    assert!(c.sync_once(true).is_err());
+    assert_eq!(get(&s.w.root,"visible.txt"),b"old");
+    assert!(dav("UNLOCK","visible.txt").header("Lock-Token",token).send().unwrap().status().is_success());
+    c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"visible.txt"),b"changed");
+    let _=stop.send(());
+}

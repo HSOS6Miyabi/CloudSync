@@ -6,3 +6,4 @@ pub mod cloud;
 pub mod listener;
 pub mod observer;
 pub mod transfer;
+pub mod davfs;

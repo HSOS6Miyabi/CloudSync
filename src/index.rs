@@ -93,7 +93,10 @@ impl Index{
         for (p,e) in &mut now{if !old.contains_key(p)&&counts.get(&e.file_key)==Some(&1){if let Some(v)=src.get(&e.file_key){if v.len()==1{e.object_id=v[0].object_id.clone();}}}}
         let t=self.db.transaction()?;
         for p in old.keys(){if !now.contains_key(p){update(&t,p,Entry::default())?;}}
-        for (p,e) in now{if old.get(&p)!=Some(&e){update(&t,&p,e)?;}}
+        for (p,e) in now{
+            let unchanged=old.get(&p).is_some_and(|x|x.same(&e)&&x.modified==e.modified&&x.file_key==e.file_key&&!x.object_id.is_empty());
+            if !unchanged{update(&t,&p,e)?;}
+        }
         flush_groups(&t)?;t.commit()?;Ok(self.seq()?>before)
     }
     pub fn page(&self,epoch:&str,after:u64)->Result<Page>{
@@ -190,10 +193,15 @@ impl Index{
         self.db.execute("INSERT INTO client_operations VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint,mutation=excluded.mutation",params![p,fingerprint,json(&mutation)?])?;
         Ok(mutation)
     }
-    pub fn save_base(&self,p:&str,e:&Entry)->Result<()>{
+    pub fn save_base(&self,p:&str,e:&Entry)->Result<()>{self.save_reconciled(p,e,None)}
+    pub fn save_reconciled(&self,p:&str,e:&Entry,actual:Option<&Entry>)->Result<()>{
         let t=self.db.unchecked_transaction()?;
         if e.exists(){t.execute("INSERT INTO client_entries VALUES (0,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(e)?])?;}
         else{t.execute("DELETE FROM client_entries WHERE scope=0 AND path=?1",[p])?;}
+        if let Some(actual)=actual{
+            if actual.exists(){t.execute("INSERT INTO client_entries VALUES (2,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(actual)?])?;}
+            else{t.execute("DELETE FROM client_entries WHERE scope=2 AND path=?1",[p])?;}
+        }
         t.execute("DELETE FROM client_operations WHERE path=?1",[p])?;
         t.commit()?;Ok(())
     }

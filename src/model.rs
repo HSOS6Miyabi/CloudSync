@@ -119,7 +119,7 @@ impl Workspace {
         self.verify()?;
         let mut out=Entries::new();
         let mut folded=std::collections::HashSet::new();
-        for d in WalkDir::new(&self.root).min_depth(1).into_iter().filter_entry(|d| d.file_name()!=WORK){
+        for d in WalkDir::new(&self.root).min_depth(1).into_iter().filter_entry(|d| !d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)){
             let d=d?;
             let name=d.path().strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
             ensure!(valid_path(&name),"unsupported path: {name}");
