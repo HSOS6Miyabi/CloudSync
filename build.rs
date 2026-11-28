@@ -1,6 +1,6 @@
 fn main(){
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref()==Ok("windows"){
-        cc::Build::new().cpp(true).file("native/cloud.cpp").flag_if_supported("/std:c++17").compile("cloudsync_cf");
+        cc::Build::new().cpp(true).file("native/cloud.cpp").flag_if_supported("/std:c++17").flag_if_supported("/we4129").compile("cloudsync_cf");
         println!("cargo:rustc-link-lib=CldApi");
         println!("cargo:rustc-link-lib=Advapi32");
     }

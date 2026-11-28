@@ -91,7 +91,7 @@ int32_t cs_expose_placeholders(){
 // Read the desktop configuration in the native Windows registry view.
 int32_t cs_desktop_root(wchar_t* out,uint32_t cap){
     if(!out||cap<2||cap>32768)return E_INVALIDARG;
-    constexpr wchar_t key[]=L"Software\CloudSync\Desktop";
+    constexpr wchar_t key[]=LR"(Software\CloudSync\Desktop)";
     auto read=[&](const wchar_t* name,wchar_t* b,DWORD n)->LONG{
         DWORD bytes=n*sizeof(wchar_t);
         auto r=RegGetValueW(HKEY_CURRENT_USER,key,name,RRF_RT_REG_SZ|RRF_ZEROONFAILURE,nullptr,b,&bytes);
