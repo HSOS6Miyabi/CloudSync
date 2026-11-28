@@ -39,5 +39,15 @@ fn expired_journal_uses_sketch_and_verifies_exact_snapshot(){
     assert_eq!(client.db.client_state().unwrap().remote,state.remote);
     assert_eq!(state.remote,s.db.lock().unwrap().snapshot().unwrap().entries);
     assert_eq!(calls.load(Ordering::Relaxed),1);assert_eq!(fallback.load(Ordering::Relaxed),0);
+    // The production agent uses the disk-backed decoder rather than
+    // constructing three full maps.
+    let mut next=state.remote.clone();next.remove("f-00002");next.insert("another".into(),manifest(&b"another"[..]).unwrap().entry());
+    {
+        let mut db=s.db.lock().unwrap();db.observe_scan(next).unwrap();let seq=db.seq().unwrap();
+        db.db.execute("UPDATE meta SET value=?1 WHERE key='floor'",[seq.to_string()]).unwrap();
+    }
+    client.fetch_persisted().unwrap();
+    assert_eq!(client.db.client_state().unwrap().remote,s.db.lock().unwrap().snapshot().unwrap().entries);
+    assert_eq!(calls.load(Ordering::Relaxed),2);assert_eq!(fallback.load(Ordering::Relaxed),0);
     let _=stop.send(());
 }

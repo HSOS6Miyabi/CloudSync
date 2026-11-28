@@ -266,3 +266,17 @@ fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
     assert_eq!(fs::read(&online).unwrap(),payload);
     drop(c);drop(cleanup);let _=stop.send(());
 }
+
+#[cfg(windows)]
+#[test]
+fn cloud_filter_rejects_marking_unverified_content(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,_s,url,stop)=fixture();let root=t.path().join("mark-content");fs::create_dir(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    let p=cloudsync::cloud::Provider::start(&root,url,TOKEN.into()).unwrap();
+    fs::write(root.join("local"),b"wrong").unwrap();
+    let expected=manifest(&b"right"[..]).unwrap().entry();
+    assert!(p.mark(&root,"local",&expected).is_err());
+    assert!(!cloudsync::cloud::is_placeholder(&root.join("local")));
+    drop(p);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
+}

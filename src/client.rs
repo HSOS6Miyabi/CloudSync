@@ -385,6 +385,12 @@ impl Client{
         if let Ok(line)=serde_json::to_string(&a){println!("ACTIVITY {line}");}
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None,false)}
+    /// Process an explicit batch of filesystem notifications and remote changes.
+    pub fn sync_paths(&mut self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
+        self.sync_scan(if paths.is_empty(){Scan::Unchanged}else{Scan::Paths(paths)},None,true)
+    }
+    /// Refresh the persisted remote index without changing local files.
+    pub fn fetch_persisted(&self)->Result<(String,u64)>{self.fetch_index()}
     fn reconcile_moves_indexed(&self,mut epoch:String,mut seq:u64)->Result<(String,u64)>{
         use crate::clientdb as d;
         use crate::moves::{MoveRequest,MoveReceipt};

@@ -95,7 +95,7 @@ impl Provider{
                 if d.size==e.size&&existing.entry.same(e)&&d.state!=0{
                     if d.state==1&&d.identity==b{return Ok(());}
                     if d.state==1||existing.path!=p{
-                        hr(unsafe{cs_reidentify(wide(&target).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,b.as_ptr(),b.len() as u32,e.size)})?;
+                        ensure!(hr(unsafe{cs_reidentify(wide(&target).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,b.as_ptr(),b.len() as u32,e.size)})?==0,"placeholder changed before identity update");
                         return Ok(());
                     }
                 }

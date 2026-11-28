@@ -143,3 +143,15 @@ jobs:
         env:
           CLOUDSYNC_BENCH_FILES: '1000000'
         run: /usr/bin/time -v cargo test --release --test scale physical_file_tree -- --ignored --nocapture
+  client-scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --test client_scale --no-run
+      - name: Million-file client initial and incremental synchronization
+        env:
+          CLOUDSYNC_CLIENT_BENCH_FILES: '1000000'
+        run: /usr/bin/time -v cargo test --release --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
