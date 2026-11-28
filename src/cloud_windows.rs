@@ -5,6 +5,8 @@ use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path, time::{Duration,UNI
 use reqwest::blocking::Client;
 type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
 extern "C"{
+    fn cs_desktop_root(out:*mut u16,cap:u32)->i32;
+    fn cs_check_agent_idle()->i32;
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
     fn cs_is_cloud(p:*const u16)->i32;
     fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,clean:*mut i32)->i32;
@@ -110,9 +112,37 @@ pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
     walk(root,root,allow_hydration)?;
     Ok(())
 }
+fn ensure_plain_tree(root:&Path)->Result<()>{
+    use std::os::windows::fs::MetadataExt;
+    for entry in std::fs::read_dir(root)?{
+        let p=entry?.path();
+        let m=std::fs::symlink_metadata(&p)?;
+        ensure!(m.file_attributes()&0x400==0,"unresolved reparse point: {}",p.display());
+        if m.is_dir(){ensure_plain_tree(&p)?;}
+    }
+    Ok(())
+}
+pub fn check_agent_idle()->Result<()>{
+    use anyhow::Context;
+    hr(unsafe{cs_check_agent_idle()}).context("another installed CloudSync agent is running")?;
+    Ok(())
+}
+pub fn prepare_uninstall()->Result<()>{
+    use std::os::windows::ffi::OsStringExt;
+    check_agent_idle()?;
+    let mut root=vec![0u16;32768];
+    let status=hr(unsafe{cs_desktop_root(root.as_mut_ptr(),root.len() as u32)})?;
+    if status==0{
+        let n=root.iter().position(|&c|c==0).ok_or_else(||anyhow::anyhow!("invalid desktop root"))?;
+        ensure!(n>0,"empty desktop root");
+        let root=std::path::PathBuf::from(std::ffi::OsString::from_wide(&root[..n]));
+        detach(&root,None,None)?;
+    }
+    Ok(())
+}
 pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<()>{
     let root=root.canonicalize()?;
-    if !owned_root(&root)?{return Ok(());}
+    if !owned_root(&root)?{return ensure_plain_tree(&root);}
     let provider=if let Some(endpoint)=endpoint{
         let token=token.ok_or_else(||anyhow::anyhow!("access token required to download online-only files"))?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
@@ -125,6 +155,7 @@ pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<(
     // Recheck without network access before invoking an API that deletes
     // dehydrated placeholders. No placeholder is left to remove.
     revert_tree(&root,false)?;
+    ensure_plain_tree(&root)?;
     unregister(&root)
 }
 extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{

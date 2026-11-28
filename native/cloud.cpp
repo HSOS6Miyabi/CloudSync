@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <cfapi.h>
+#include <tlhelp32.h>
 #include <cstddef>
 #include <algorithm>
 #include <cstdint>
@@ -77,6 +78,57 @@ CF_FS_METADATA metadata(int64_t size){
 }
 }
 extern "C" {
+// Read the desktop configuration in the native Windows registry view.
+int32_t cs_desktop_root(wchar_t* out,uint32_t cap){
+    if(!out||cap<2||cap>32768)return E_INVALIDARG;
+    constexpr wchar_t key[]=L"Software\CloudSync\Desktop";
+    auto read=[&](const wchar_t* name,wchar_t* b,DWORD n)->LONG{
+        DWORD bytes=n*sizeof(wchar_t);
+        auto r=RegGetValueW(HKEY_CURRENT_USER,key,name,RRF_RT_REG_SZ|RRF_ZEROONFAILURE,nullptr,b,&bytes);
+        if(r==ERROR_SUCCESS&&(bytes<sizeof(wchar_t)||bytes%sizeof(wchar_t)||b[bytes/sizeof(wchar_t)-1]!=L'\0'))return ERROR_INVALID_DATA;
+        return r;
+    };
+    out[0]=L'\0';
+    auto r=read(L"RegisteredRoot",out,cap);
+    if(r!=ERROR_SUCCESS&&r!=ERROR_FILE_NOT_FOUND&&r!=ERROR_PATH_NOT_FOUND)return HRESULT_FROM_WIN32(r);
+    if(r==ERROR_SUCCESS&&out[0])return S_OK;
+    wchar_t mode[16]{};
+    r=read(L"Cloud",mode,16);
+    if(r==ERROR_FILE_NOT_FOUND||r==ERROR_PATH_NOT_FOUND)return S_FALSE;
+    if(r!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(r);
+    if(wcscmp(mode,L"0")==0||!mode[0])return S_FALSE;
+    if(wcscmp(mode,L"1")!=0)return E_INVALIDARG;
+    r=read(L"Root",out,cap);
+    if(r!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(r);
+    return out[0]?S_OK:S_FALSE;
+}
+int32_t cs_check_agent_idle(){
+    wchar_t self[32768]{};
+    auto n=GetModuleFileNameW(nullptr,self,32768);
+    if(!n||n>=32768)return E_FAIL;
+    Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));
+    if(!snapshot)return HRESULT_FROM_WIN32(GetLastError());
+    PROCESSENTRY32W entry{};entry.dwSize=sizeof(entry);
+    if(!Process32FirstW(snapshot,&entry))return HRESULT_FROM_WIN32(GetLastError());
+    do{
+        if(entry.th32ProcessID==GetCurrentProcessId()||_wcsicmp(entry.szExeFile,L"cloudsync.exe")!=0)continue;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,entry.th32ProcessID));
+        if(!process){
+            auto e=GetLastError();
+            if(e==ERROR_INVALID_PARAMETER)continue;
+            return HRESULT_FROM_WIN32(e);
+        }
+        wchar_t path[32768]{};DWORD size=32768;
+        if(!QueryFullProcessImageNameW(process,0,path,&size)){
+            auto e=GetLastError();
+            if(e==ERROR_INVALID_PARAMETER)continue;
+            return HRESULT_FROM_WIN32(e);
+        }
+        if(CompareStringOrdinal(path,-1,self,-1,TRUE)==CSTR_EQUAL)return HRESULT_FROM_WIN32(ERROR_BUSY);
+    }while(Process32NextW(snapshot,&entry));
+    auto e=GetLastError();
+    return e==ERROR_NO_MORE_FILES?S_OK:HRESULT_FROM_WIN32(e);
+}
 int32_t cs_file_id(const wchar_t* path,uint64_t* volume,uint64_t* id){
     auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     BY_HANDLE_FILE_INFORMATION i{};if(!GetFileInformationByHandle(h,&i))return HRESULT_FROM_WIN32(GetLastError());

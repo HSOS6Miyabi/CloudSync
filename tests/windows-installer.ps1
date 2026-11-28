@@ -74,7 +74,11 @@ try {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     $listener.Start();$port=$listener.LocalEndpoint.Port;$listener.Stop()
     $url = "http://127.0.0.1:$port"
-    $serverProcess = Start-Process $agentExe -ArgumentList "server --root ""$remote"" --state ""$serverState"" --listen 127.0.0.1:$port" -PassThru -RedirectStandardOutput (Join-Path $test 'server-out.log') -RedirectStandardError (Join-Path $test 'server-err.log')
+    $serverBin = Join-Path $test 'ServerApplication'
+    New-Item -ItemType Directory -Path $serverBin | Out-Null
+    Copy-Item $agentExe $serverBin
+    Copy-Item (Join-Path $install '*.dll') $serverBin
+    $serverProcess = Start-Process (Join-Path $serverBin 'cloudsync.exe') -ArgumentList "server --root ""$remote"" --state ""$serverState"" --listen 127.0.0.1:$port" -PassThru -RedirectStandardOutput (Join-Path $test 'server-out.log') -RedirectStandardError (Join-Path $test 'server-err.log')
     $ready = $false
     for ($attempt=0;$attempt -lt 120;$attempt++) {
         try { Invoke-RestMethod "$url/v1/snapshot" -Headers @{Authorization="Bearer $env:CLOUDSYNC_TOKEN"} -TimeoutSec 2 | Out-Null;$ready=$true;break } catch { Start-Sleep -Milliseconds 250 }
@@ -87,6 +91,10 @@ try {
     Set-ItemProperty $settings -Name 'RegisteredEndpoint' -Value $url
     Set-ItemProperty $settings -Name 'Server' -Value $url
     Set-ItemProperty $settings -Name 'Cloud' -Value '1'
+    Get-ItemProperty $settings | Select-Object Root,RegisteredRoot,Cloud | Format-List | Out-String | Write-Host
+    Write-Host "Placeholder attributes: $((Get-Item $placeholder).Attributes)"
+    if ((Run-Wait $agentExe "detach --root ""$workspace""" $false) -eq 0) { throw 'Offline detach did not refuse an online-only file' }
+    if ((Run-Wait $agentExe 'prepare-uninstall' $false) -eq 0) { throw 'Maintenance command did not protect configured online-only files' }
     $refused = Run-Wait $uninstaller "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=""$test\uninstall-refused.log""" $false
     if ($refused -eq 0 -or -not (Test-Path $agentExe) -or -not (Test-Path $placeholder)) { throw 'Unsafe uninstall of a remote-only workspace' }
     Run-Wait $agentExe "detach --root ""$workspace"" --server $url" | Out-Null
@@ -104,6 +112,6 @@ try {
     if ($desktop -and -not $desktop.HasExited) { Stop-Process -Id $desktop.Id -Force }
     if ($serverProcess -and -not $serverProcess.HasExited) { Stop-Process -Id $serverProcess.Id -Force }
     foreach ($log in Get-ChildItem $test -Filter '*.log' -ErrorAction SilentlyContinue) {
-        Write-Host "=== $($log.Name) ===";Get-Content $log.FullName -Tail 35 | Write-Host
+        Write-Host "=== $($log.Name) ===";if ($log.Name -eq 'uninstall-refused.log') { Get-Content $log.FullName | Write-Host } else { Get-Content $log.FullName -Tail 35 | Write-Host }
     }
 }

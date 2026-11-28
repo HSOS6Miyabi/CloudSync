@@ -113,6 +113,14 @@ begin
     Result := 'CloudSync is still synchronizing. Allow it to finish and quit it from the notification area, then run Setup again.';
     exit;
   end;
+  if FileExists(ExpandConstant('{app}\cloudsync.exe')) then
+  begin
+    if not Exec(ExpandConstant('{app}\cloudsync.exe'), 'check-agent-idle', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    begin
+      Result := 'Quit the running CloudSync agent before upgrading.';
+      exit;
+    end;
+  end;
   WizardForm.StatusLabel.Caption := 'Installing Windows App Runtime 1.8...';
   ExtractTemporaryFile('WindowsAppRuntimeInstall-x64.exe');
   if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-x64.exe'), '--quiet',
@@ -145,43 +153,32 @@ end;
 
 function InitializeUninstall(): Boolean;
 var
-  Root, Cloud: String;
   ExitCode: Integer;
 begin
   Result := False;
   if not StopDesktop() then
   begin
+    Log('CloudSync desktop is still running.');
     if not UninstallSilent then
       MsgBox('CloudSync is still synchronizing. Wait for it to finish and quit it, then uninstall again.', mbError, MB_OK);
     exit;
   end;
-  Root := '';
-  RegQueryStringValue(HKCU, SettingsKey, 'RegisteredRoot', Root);
-  if Root = '' then
+  Log('Checking installed agent and Files On-Demand workspace.');
+  if not Exec(ExpandConstant('{app}\cloudsync.exe'), 'prepare-uninstall',
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
   begin
-    if RegQueryStringValue(HKCU, SettingsKey, 'Cloud', Cloud) and (Cloud = '1') then
-      RegQueryStringValue(HKCU, SettingsKey, 'Root', Root);
+    Log('Unable to run CloudSync maintenance command.');
+    if not UninstallSilent then
+      MsgBox('Could not check the CloudSync folder. Reinstall CloudSync before uninstalling.', mbError, MB_OK);
+    exit;
   end;
-  if Root <> '' then
+  Log('CloudSync maintenance exit code: ' + IntToStr(ExitCode));
+  if ExitCode <> 0 then
   begin
-    if not Exec(ExpandConstant('{app}\cloudsync.exe'), 'detach --root "' + Root + '"',
-      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-    begin
-      if not UninstallSilent then
-        MsgBox('Could not check the CloudSync folder. Reinstall CloudSync and use Keep files locally and disconnect in Account settings.', mbError, MB_OK);
-      exit;
-    end;
-    if ExitCode <> 0 then
-    begin
-      if not UninstallSilent then
-        MsgBox('CloudSync still has files that must be restored locally, or the sync folder is unavailable.' + #13#10 +
-          'Open CloudSync, connect to the server, and select Keep files locally and disconnect in Account settings before uninstalling.',
-          mbError, MB_OK);
-      exit;
-    end;
-    RegWriteStringValue(HKCU, SettingsKey, 'RegisteredRoot', '');
-    RegWriteStringValue(HKCU, SettingsKey, 'RegisteredEndpoint', '');
-    RegWriteStringValue(HKCU, SettingsKey, 'Cloud', '0');
+    if not UninstallSilent then
+      MsgBox('Quit any running CloudSync agents. If online-only files remain, open CloudSync, connect to the server, and select Keep files locally and disconnect in Account settings before uninstalling.',
+        mbError, MB_OK);
+    exit;
   end;
   Result := True;
 end;
@@ -192,6 +189,9 @@ begin
   begin
     RegDeleteValue(HKCU, RunKey, 'CloudSync');
     RegDeleteValue(HKCU, SettingsKey, 'Token');
+    RegWriteStringValue(HKCU, SettingsKey, 'RegisteredRoot', '');
+    RegWriteStringValue(HKCU, SettingsKey, 'RegisteredEndpoint', '');
+    RegWriteStringValue(HKCU, SettingsKey, 'Cloud', '0');
     RegWriteStringValue(HKCU, SettingsKey, 'Autostart', '0');
   end;
 end;
