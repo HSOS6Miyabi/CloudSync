@@ -3,7 +3,7 @@ use crate::{exclusions::Rules,model::{self,Workspace},remote_store::{Config,Stor
 use anyhow::{ensure,Context,Result};
 use rustic_core::{self as rc,BackupOptions,BytesList,CheckOptions,ConfigOptions,Credentials,FileType,Id,IndexedFullStatus,KeyOptions,LocalSource,LocalSourceFilterOptions,LocalSourceSaveOptions,LsOptions,OpenStatus,ReadBackend,ReadSource,ReadSourceEntry,ReadSourceOpen,Repository,RepositoryBackends,RepositoryOptions,SnapshotOptions,WriteBackend};
 use rc::repofile::{Node,SnapshotFile};
-use serde::Serialize;
+use serde::{Serialize,Deserialize};
 use std::{fs::{self,File},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant}};
 
 #[derive(Clone)]
@@ -131,21 +131,41 @@ pub fn snapshots(config:&Config,password:&str)->Result<Vec<Snapshot>>{
     Ok(snaps.iter().map(snapshot).collect())
 }
 
-#[derive(Clone,Debug,Serialize)]
-pub struct FileVersion{pub path:String,pub snapshot:String,pub time:String,pub hostname:String,pub kind:String,pub size:u64,pub content_id:String}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct FileVersion{pub path:String,pub snapshot:String,pub time:String,pub hostname:String,pub kind:String,pub size:u64,pub content_id:String,#[serde(default)]pub modified:u64}
+fn content_id(node:&Node)->Result<String>{
+    Ok(model::digest(&serde_json::to_vec(&(node.node_type.clone(),&node.content,&node.subtree))?))
+}
 fn version(s:&SnapshotFile,p:&str,node:&Node)->Result<FileVersion>{
     Ok(FileVersion{path:p.into(),snapshot:s.id.to_hex().as_str().into(),time:s.time.to_string(),hostname:s.hostname.clone(),
-        kind:node.node_type.to_string(),size:node.meta.size,content_id:model::digest(&serde_json::to_vec(&(node.node_type.clone(),&node.content,&node.subtree))?)})
+        kind:node.node_type.to_string(),size:node.meta.size,content_id:content_id(node)?,
+        modified:node.meta.mtime.and_then(|t|u64::try_from(t.as_nanosecond()).ok()).unwrap_or(0)})
 }
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub struct Reference{
+    pub repository:String,pub snapshot:String,pub path:String,pub content_id:String,pub size:u64,
+}
+impl Reference{
+    pub fn validate(&self)->Result<()>{
+        ensure!(model::valid_hash(&self.repository)&&model::valid_hash(&self.snapshot)&&model::valid_hash(&self.content_id)&&model::valid_path(&self.path),"invalid repository reference");
+        Ok(())
+    }
+    pub fn from_version(repository:&str,v:&FileVersion)->Result<Self>{
+        ensure!(v.kind=="file","not a file version");
+        let r=Self{repository:repository.into(),snapshot:v.snapshot.clone(),path:v.path.clone(),content_id:v.content_id.clone(),size:v.size};
+        r.validate()?;Ok(r)
+    }
+}
+pub type SharedSession=Arc<Mutex<Session>>;
 fn snapshot_path(p:&str)->Result<&str>{
     let p=p.strip_prefix('/').unwrap_or(p);
     ensure!(p.is_empty()||model::valid_path(p),"invalid repository path");
     Ok(p)
 }
-pub struct Session{repo:Repository<IndexedFullStatus>}
+pub struct Session{repo:Repository<IndexedFullStatus>,nodes:Mutex<std::collections::HashMap<(String,String),Node>>}
 impl Session{
     pub fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<Self>{
-        Ok(Self{repo:open(config,password,cache)?.to_indexed()?})
+        Ok(Self{repo:open(config,password,cache)?.to_indexed()?,nodes:Mutex::new(std::collections::HashMap::new())})
     }
     fn node(&self,s:&SnapshotFile,p:&str)->Result<Option<Node>>{
         let p=snapshot_path(p)?;
@@ -154,11 +174,65 @@ impl Session{
         let mut parts=p.split('/').peekable();
         while let Some(part)=parts.next(){
             let dir=self.repo.get_tree(&tree)?;
-            let Some(node)=dir.nodes.into_iter().find(|n|n.name().as_ref()==std::ffi::OsStr::new(part))else{return Ok(None)};
+            let Some(node)=dir.nodes.into_iter().find(|n|&*n.name()==std::ffi::OsStr::new(part))else{return Ok(None)};
             if parts.peek().is_none(){return Ok(Some(node))}
             match node.subtree{Some(id)=>tree=id,None=>return Ok(None)}
         }
         Ok(None)
+    }
+    pub fn repository_id(&self)->String{self.repo.config().id.to_hex().as_str().to_owned()}
+    pub fn latest(&self,label:&str)->Result<Option<String>>{
+        let snaps=self.repo.get_matching_snapshots(|s|s.label==label)?;
+        Ok(snaps.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned()))
+    }
+    pub fn resolve(&self,id:&str)->Result<String>{
+        Ok(self.repo.get_snapshot_from_str(id,|_|true)?.id.to_hex().as_str().to_owned())
+    }
+    pub fn reference_node(&self,r:&Reference)->Result<Node>{
+        r.validate()?;ensure!(r.repository==self.repository_id(),"placeholder belongs to another repository");
+        let key=(r.snapshot.clone(),r.path.clone());
+        let cached=self.nodes.lock().map_err(|_|anyhow::anyhow!("repository cache unavailable"))?.get(&key).cloned();
+        let n=if let Some(n)=cached{n}else{
+            let s=self.repo.get_snapshot_from_str(&r.snapshot,|_|true)?;
+            let n=self.node(&s,&r.path)?.context("referenced file no longer exists")?;
+            // Bound memory use independently of the number of files in the workspace.
+            if n.content.as_ref().map_or(0,|v|v.len())<=4096{
+                let mut nodes=self.nodes.lock().map_err(|_|anyhow::anyhow!("repository cache unavailable"))?;
+                if nodes.len()>=256{nodes.clear();}
+                nodes.insert(key,n.clone());
+            }
+            n
+        };
+        ensure!(n.is_file()&&n.meta.size==r.size&&content_id(&n)?==r.content_id,"repository reference mismatch");
+        Ok(n)
+    }
+    pub fn read_reference(&self,r:&Reference,offset:u64,len:usize)->Result<Vec<u8>>{
+        ensure!(len<=16*1024*1024&&offset.checked_add(len as u64).is_some_and(|end|end<=r.size),"invalid referenced range");
+        let n=self.reference_node(r)?;
+        let f=self.repo.open_file(&n)?;
+        let b=self.repo.read_file_at(&f,usize::try_from(offset)?,len)?;
+        ensure!(b.len()==len,"short referenced read");Ok(b.to_vec())
+    }
+    /// Compare local bytes with Restic's SHA-256 data IDs without fetching packs.
+    pub fn verify_local(&self,r:&Reference,path:&Path)->Result<bool>{
+        use sha2::{Digest,Sha256};
+        let n=self.reference_node(r)?;
+        let mut file=File::open(path)?;
+        if file.metadata()?.len()!=r.size{return Ok(false)}
+        let mut total=0u64;let mut buf=vec![0u8;1024*1024];
+        for id in n.content.as_deref().unwrap_or(&[]){
+            let mut left=self.repo.get_index_entry(id)?.data_length() as usize;
+            let mut hash=Sha256::new();
+            while left>0{
+                let size=left.min(buf.len());
+                file.read_exact(&mut buf[..size])?;hash.update(&buf[..size]);
+                total=total.checked_add(size as u64).context("file length overflow")?;left-=size;
+            }
+            let expected=id.to_hex();
+            if format!("{:x}",hash.finalize())!=expected.as_str(){return Ok(false)}
+        }
+        let mut extra=[0u8;1];
+        Ok(total==r.size&&file.read(&mut extra)?==0)
     }
     /// Enumerate the repository namespace and metadata without opening file data.
     pub fn tree(&self,id:&str,root:&str,mut visit:impl FnMut(FileVersion)->Result<()>)->Result<()>{
@@ -230,13 +304,27 @@ type SourceIter=<LocalSource as ReadSource>::Iter;
 type SourceReader=<SourceOpen as ReadSourceOpen>::Reader;
 #[derive(Default)]
 struct Verification{failed:AtomicBool,files:AtomicU64}
-struct CheckedSource{inner:LocalSource,root:PathBuf,rules:Rules,verify:Arc<Verification>}
-struct CheckedIter{inner:SourceIter,root:PathBuf,rules:Rules,verify:Arc<Verification>}
-struct CheckedOpen{inner:SourceOpen,path:PathBuf,size:u64,stamp:std::time::SystemTime,key:String,verify:Arc<Verification>}
-struct CheckedReader{inner:SourceReader,path:PathBuf,size:u64,stamp:std::time::SystemTime,key:String,read:u64,verify:Arc<Verification>}
+struct CheckedSource{inner:LocalSource,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>}
+struct CheckedIter{inner:SourceIter,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>}
+enum OpenKind{Local(SourceOpen),Reference(SharedSession,Reference)}
+enum ReaderKind{Local(SourceReader),Reference(SharedSession,Reference)}
+struct CheckedOpen{inner:OpenKind,path:PathBuf,size:u64,stamp:std::time::SystemTime,key:String,verify:Arc<Verification>}
+struct CheckedReader{inner:ReaderKind,path:PathBuf,size:u64,stamp:std::time::SystemTime,key:String,read:u64,verify:Arc<Verification>}
 impl Read for CheckedReader{
     fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
-        match self.inner.read(buf){
+        let result=match &mut self.inner{
+            ReaderKind::Local(r)=>r.read(buf),
+            ReaderKind::Reference(session,r)=>{
+                let len=(r.size.saturating_sub(self.read)).min(buf.len() as u64).min(4*1024*1024) as usize;
+                if len==0{return Ok(0)}
+                (||->Result<usize>{
+                    let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+                    let b=session.read_reference(r,self.read,len)?;
+                    buf[..len].copy_from_slice(&b);Ok(len)
+                })().map_err(std::io::Error::other)
+            }
+        };
+        match result{
             Ok(n)=>{self.read+=n as u64;Ok(n)}
             Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);Err(e)}
         }
@@ -252,7 +340,10 @@ impl Drop for CheckedReader{
 impl ReadSourceOpen for CheckedOpen{
     type Reader=CheckedReader;
     fn open(self)->rc::RusticResult<Self::Reader>{
-        let inner=self.inner.open().map_err(|e|{self.verify.failed.store(true,Ordering::Relaxed);e})?;
+        let inner=match self.inner{
+            OpenKind::Local(v)=>ReaderKind::Local(v.open().map_err(|e|{self.verify.failed.store(true,Ordering::Relaxed);e})?),
+            OpenKind::Reference(session,r)=>ReaderKind::Reference(session,r),
+        };
         Ok(CheckedReader{inner,path:self.path,size:self.size,stamp:self.stamp,key:self.key,read:0,verify:self.verify})
     }
 }
@@ -260,20 +351,34 @@ impl Iterator for CheckedIter{
     type Item=rc::RusticResult<ReadSourceEntry<CheckedOpen>>;
     fn next(&mut self)->Option<Self::Item>{
         loop{
-            let item=match self.inner.next()?{
+            let mut item=match self.inner.next()?{
                 Ok(v)=>v,Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(e));}
             };
             let result=(||->Result<Option<ReadSourceEntry<CheckedOpen>>>{
                 let rel=item.path.strip_prefix(&self.root)?.to_str().context("invalid source path")?.replace('\\',"/");
                 if rel.is_empty()||rel.split('/').any(|p|p.eq_ignore_ascii_case(model::WORK))||self.rules.excludes(&rel){return Ok(None)}
                 ensure!(model::valid_path(&rel),"unsupported source path");
-                // Repository workspaces use a separate range-based source for
-                // online-only files. Never treat a placeholder as local bytes.
-                ensure!(!crate::cloud::is_placeholder(&item.path),"source contains cloud placeholders");
+                let mut remote=None;
+                if crate::cloud::is_placeholder(&item.path){
+                    let session=self.session.as_ref().context("cloud workspace requires a connected repository")?;
+                    if let Some(info)=crate::cloud::restic_placeholder(&item.path)?{
+                        ensure!(info.reference.repository==session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.repository_id(),"foreign repository placeholder");
+                        if info.clean{
+                            let mut n=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.reference_node(&info.reference)?;
+                            n.name=item.node.name.clone();item.node=n;
+                            remote=Some(OpenKind::Reference(session.clone(),info.reference));
+                        }else{
+                            // Dirty placeholders are read through Cloud Filter; missing
+                            // ranges are fetched while modified local ranges are preserved.
+                            ensure!(item.node.is_file(),"unsupported modified placeholder");
+                        }
+                    }else{ensure!(item.node.is_dir()||crate::cloud::excluded_placeholder(&item.path)?,"foreign placeholder");}
+                }
                 let open=if item.node.is_file(){
                     let m=fs::symlink_metadata(&item.path)?;
                     ensure!(m.is_file()&&m.len()==item.node.meta.size,"source file changed");
-                    Some(CheckedOpen{inner:item.open.context("missing source reader")?,path:item.path.clone(),size:m.len(),stamp:m.modified()?,key:model::file_key(&item.path,&m),verify:self.verify.clone()})
+                    let inner=match remote{Some(r)=>r,None=>OpenKind::Local(item.open.context("missing source reader")?)};
+                    Some(CheckedOpen{inner,path:item.path.clone(),size:m.len(),stamp:m.modified()?,key:model::file_key(&item.path,&m),verify:self.verify.clone()})
                 }else{None};
                 if !item.node.is_dir(){self.verify.files.fetch_add(1,Ordering::Relaxed);}
                 Ok(Some(ReadSourceEntry{path:item.path,node:item.node,open}))
@@ -291,7 +396,7 @@ impl ReadSource for CheckedSource{
     type Iter=CheckedIter;
     fn size(&self)->rc::RusticResult<Option<u64>>{Ok(None)}
     fn entries(&self)->Self::Iter{
-        CheckedIter{inner:self.inner.entries(),root:self.root.clone(),rules:self.rules.clone(),verify:self.verify.clone()}
+        CheckedIter{inner:self.inner.entries(),root:self.root.clone(),rules:self.rules.clone(),verify:self.verify.clone(),session:self.session.clone()}
     }
 }
 fn escape_glob(p:&str)->String{
@@ -300,6 +405,9 @@ fn escape_glob(p:&str)->String{
     out
 }
 pub fn backup_workspace(w:&Workspace,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
+    backup_with_session(w,config,password,label,None,None)
+}
+pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,session:Option<SharedSession>,parent:Option<&str>)->Result<Option<Snapshot>>{
     w.verify()?;
     ensure!(!label.is_empty()&&label.len()<=256,"invalid snapshot workspace label");
     let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
@@ -311,13 +419,14 @@ pub fn backup_workspace(w:&Workspace,config:&Config,password:&str,label:&str)->R
     opts.no_scan=true;
     opts.as_path=Some(PathBuf::from("workspace"));
     opts.parent_opts.skip_if_unchanged=true;
+    if let Some(parent)=parent{opts.parent_opts.parents=vec![parent.to_owned()];}
     opts.excludes.iglobs.push(format!("!{}",model::WORK));
     for p in rules.literals(){opts.excludes.iglobs.push(format!("!/{}",escape_glob(p)));}
     for p in rules.globs(){opts.excludes.iglobs.push(if p.contains('/'){format!("!/{p}")}else{format!("!{p}")});}
     let source=LocalSource::new(LocalSourceSaveOptions::default(),&opts.excludes,&LocalSourceFilterOptions::default(),std::slice::from_ref(&w.root))?;
     let verify=Arc::new(Verification::default());
-    let source=CheckedSource{inner:source,root:w.root.clone(),rules,verify:verify.clone()};
-    let mut sn=SnapshotOptions::default();sn.label=Some(label.into());sn.host=Some(label.into());
+    let source=CheckedSource{inner:source,root:w.root.clone(),rules,verify:verify.clone(),session};
+    let mut sn=SnapshotOptions::default();sn.label=Some(label.into());sn.host=Some(label.into());sn.command=Some("CloudSync workspace backup".into());
     let snap=repo.archive(&opts,&source,sn.to_snapshot()?,std::slice::from_ref(&w.root))?;
     w.verify()?;
     ensure!(!verify.failed.load(Ordering::Relaxed),"source changed or could not be read; snapshot was not published");

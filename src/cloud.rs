@@ -1,6 +1,14 @@
 use anyhow::Result;
 use std::path::Path;
 use crate::model::Entry;
+#[derive(Clone,Debug)]
+pub struct ResticInfo{
+    pub reference:crate::restic::Reference,pub clean:bool,pub pinned:i32,pub on_disk:u64,
+}
+#[cfg(not(windows))]
+pub fn restic_placeholder(_:&Path)->Result<Option<ResticInfo>>{Ok(None)}
+#[cfg(not(windows))]
+pub fn excluded_placeholder(_:&Path)->Result<bool>{Ok(false)}
 #[cfg(windows)]
 #[path="cloud_windows.rs"]
 mod windows;

@@ -40,6 +40,12 @@ enum ResticCommand{
     Export{#[arg(long)]snapshot:String,#[arg(long)]path:String,#[arg(long)]output:PathBuf},
     Check{#[arg(long)]read_data:bool},
     Backup{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String},
+    /// Attach an on-demand Windows repository workspace.
+    #[cfg(windows)]
+    Mount{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String,#[arg(long)]snapshot:Option<String>,
+        #[arg(long,default_value="workspace")]snapshot_path:String,#[arg(long,default_value_t=60)]remote_check_seconds:u64,
+        #[arg(long,default_value_t=30)]quiet_seconds:u64,#[arg(long,default_value_t=120)]max_delay_seconds:u64,
+        #[arg(long,default_value_t=30)]min_interval_seconds:u64},
     Watch{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String,
         #[arg(long,default_value_t=30)]quiet_seconds:u64,
         #[arg(long,default_value_t=120)]max_delay_seconds:u64,
@@ -73,6 +79,12 @@ fn main()->Result<()>{
                 ResticCommand::Export{snapshot,path,output}=>r::Session::open(&config,&password,None)?.export(&snapshot,&path,&output),
                 ResticCommand::Check{read_data}=>r::check(&config,&password,read_data),
                 ResticCommand::Backup{root,state,label}=>{println!("{}",serde_json::to_string(&r::backup(&root,&state,&config,&password,&label)?)?);Ok(())}
+                #[cfg(windows)]
+                ResticCommand::Mount{root,state,label,snapshot,snapshot_path,remote_check_seconds,quiet_seconds,max_delay_seconds,min_interval_seconds}=>{
+                    let mut workspace=cloudsync::restic_workspace::Mounted::open(&root,&state,&config,&password,&label)?;
+                    workspace.attach(snapshot.as_deref(),&snapshot_path)?;
+                    workspace.run(cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)},Duration::from_secs(remote_check_seconds))
+                }
                 ResticCommand::Watch{root,state,label,quiet_seconds,max_delay_seconds,min_interval_seconds}=>r::watch(&root,&state,&config,&password,&label,
                     cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)}),
             }

@@ -22,6 +22,7 @@ extern "C"{
     fn cs_root_owned(p:*const u16)->i32;
     fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
+    fn cs_create_version(dir:*const u16,name:*const u16,size:i64,modified:u64,id:*const u8,len:u32)->i32;
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
     fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
 }
@@ -55,9 +56,36 @@ pub fn placeholder_is_excluded(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map
 /// Pin a CloudSync file and make its complete data available locally.
 pub fn keep_local(p:&Path)->Result<()>{
     let d=details(p)?.ok_or_else(||anyhow::anyhow!("not a Cloud Filter file"))?;
-    parse(&d.identity)?;
+    validate_identity(&d.identity)?;
     ensure!(hr(unsafe{cs_keep_local(wide(p).as_ptr())})?==0,"placeholder changed");
     Ok(())
+}
+#[derive(Serialize,Deserialize)]
+struct ResticIdentity{provider:String,reference:crate::restic::Reference}
+fn restic_identity(r:&crate::restic::Reference)->Result<Vec<u8>>{
+    r.validate()?;
+    let b=serde_json::to_vec(&ResticIdentity{provider:"CloudSync.Restic".into(),reference:r.clone()})?;
+    ensure!(b.len()<=4096,"repository placeholder identity exceeds 4096 bytes");Ok(b)
+}
+fn parse_restic(b:&[u8])->Result<crate::restic::Reference>{
+    let i:ResticIdentity=serde_json::from_slice(b)?;
+    ensure!(i.provider=="CloudSync.Restic","foreign repository placeholder");i.reference.validate()?;Ok(i.reference)
+}
+fn validate_identity(b:&[u8])->Result<()>{
+    if b==EXCLUDED_ID{return Ok(())}
+    if parse(b).is_ok(){return Ok(())}
+    parse_restic(b).map(|_|())
+}
+pub fn restic_placeholder(p:&Path)->Result<Option<super::ResticInfo>>{
+    if !is_placeholder(p){return Ok(None)}
+    let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
+    if d.identity==EXCLUDED_ID{return Ok(None)}
+    let reference=parse_restic(&d.identity)?;
+    let clean=d.pin!=3&&d.state!=0&&d.size==reference.size;
+    Ok(Some(super::ResticInfo{reference,clean,pinned:d.pin,on_disk:d.on_disk}))
+}
+pub fn excluded_placeholder(p:&Path)->Result<bool>{
+    Ok(details(p)?.is_some_and(|d|d.identity==EXCLUDED_ID&&d.pin==3))
 }
 fn parse(b:&[u8])->Result<Identity>{let id:Identity=serde_json::from_slice(b)?;ensure!(id.provider=="CloudSync.Native"&&valid_path(&id.path)&&id.entry.kind=="file"&&id.entry.valid(),"invalid placeholder identity");Ok(id)}
 pub fn file_id(p:&Path)->Result<String>{let mut v=0;let mut i=0;hr(unsafe{cs_file_id(wide(p).as_ptr(),&mut v,&mut i)})?;Ok(format!("{v:x}:{i:x}"))}
@@ -244,7 +272,7 @@ pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
             if cloud{
                 if !m.is_dir(){
                     let (identity,_)=query(&p)?.context("placeholder disappeared")?;
-                    if identity!=EXCLUDED_ID{parse(&identity).context("foreign placeholder identity")?;}
+                    validate_identity(&identity).context("foreign placeholder identity")?;
                 }
                 hr(unsafe{cs_revert(wide(&p).as_ptr(),i32::from(allow))})
                     .with_context(||format!("could not keep {} locally; keep CloudSync installed and reconnect to the server",p.display()))?;
@@ -324,4 +352,100 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         }Ok(())
     });
     match r{Ok(Ok(()))=>0,_=>1}
+}
+
+
+/// Repository-backed Cloud Filter connection. The callback owns only a shared
+/// read session and never requires the synchronization database lock.
+pub struct ResticCloud{ptr:*mut c_void,_session:Box<crate::restic::SharedSession>}
+impl ResticCloud{
+    pub fn start(root:&Path,session:crate::restic::SharedSession)->Result<Self>{
+        expose_placeholders()?;
+        let mut context=Box::new(session);let mut ptr=std::ptr::null_mut();
+        hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),&mut ptr)})?;
+        Ok(Self{ptr,_session:context})
+    }
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    pub fn create(&self,p:&Path,r:&crate::restic::Reference,modified:u64)->Result<()>{
+        let b=restic_identity(r)?;
+        let parent=p.parent().ok_or_else(||anyhow::anyhow!("missing placeholder parent"))?;
+        let name=p.file_name().ok_or_else(||anyhow::anyhow!("missing placeholder name"))?;
+        hr(unsafe{cs_create_version(wide(parent).as_ptr(),wide(Path::new(name)).as_ptr(),i64::try_from(r.size)?,modified,b.as_ptr(),b.len() as u32)})?;Ok(())
+    }
+    pub fn update(&self,p:&Path,old:&crate::restic::Reference,new:&crate::restic::Reference)->Result<()>{
+        let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
+        ensure!(d.state!=0&&d.pin!=3&&parse_restic(&d.identity)?==*old&&d.size==old.size,"local file changed");
+        let next=restic_identity(new)?;
+        if next==d.identity{return Ok(())}
+        let status=if old.content_id==new.content_id&&old.size==new.size{
+            unsafe{cs_reidentify(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,next.as_ptr(),next.len() as u32,new.size)}
+        }else{
+            ensure!(d.state==1,"locally modified file");
+            unsafe{cs_replace(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,next.as_ptr(),next.len() as u32,i64::try_from(new.size)?,0)}
+        };
+        ensure!(hr(status)?==0,"placeholder changed");Ok(())
+    }
+    pub fn remove(&self,p:&Path,old:&crate::restic::Reference)->Result<()>{
+        let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
+        ensure!(d.state==1&&d.pin!=3&&parse_restic(&d.identity)?==*old,"local file changed");
+        ensure!(hr(unsafe{cs_replace(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,std::ptr::null(),0,0,1)})?==0,"placeholder changed");Ok(())
+    }
+    pub fn mark(&self,p:&Path,r:&crate::restic::Reference)->Result<bool>{
+        let stamp=||->Result<(String,u64,u64)>{
+            let m=std::fs::metadata(p)?;
+            Ok((file_id(p)?,m.len(),m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64))
+        };
+        let before=stamp()?;
+        // Do not hold the repository mutex while opening a potentially partial
+        // local file; its hydration callback may need the same session.
+        let verified={
+            let session=self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+            if let Some(d)=restic_placeholder(p)?{
+                if !d.clean&&d.on_disk<d.reference.size{
+                    drop(session);
+                    keep_local(p)?;
+                    let session=self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+                    session.verify_local(r,p)?
+                }else{session.verify_local(r,p)?}
+            }else{session.verify_local(r,p)?}
+        };
+        if !verified||before!=stamp()?||before.1!=r.size{return Ok(false)}
+        let b=restic_identity(r)?;
+        let (v,i)=before.0.split_once(':').ok_or_else(||anyhow::anyhow!("invalid local file identity"))?;
+        hr(unsafe{cs_mark(wide(p).as_ptr(),b.as_ptr(),b.len() as u32,r.size,before.2,u64::from_str_radix(v,16)?,u64::from_str_radix(i,16)?)})?;
+        Ok(true)
+    }
+    pub fn policy(&self,p:&Path,exclude:bool,allow_release:bool)->Result<()>{
+        use std::os::windows::fs::MetadataExt;
+        let m=std::fs::symlink_metadata(p)?;
+        if m.file_type().is_symlink(){return Ok(())}
+        let d=if is_placeholder(p){details(p)?}else{None};
+        let action=if exclude{1}else if let Some(d)=&d{
+            if d.pin==3||d.identity==EXCLUDED_ID||d.pin==1{0}
+            else if d.pin==2&&allow_release&&d.state==1&&d.on_disk>0{
+                let r=parse_restic(&d.identity)?;
+                self._session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.reference_node(&r)?;
+                2
+            }else{return Ok(())}
+        }else{return Ok(())};
+        if let Some(d)=&d{validate_identity(&d.identity)?;}
+        if d.is_none()&&m.file_attributes()&SPECIAL_ATTRS!=0{return Ok(())}
+        let id=d.as_ref().map_or(&[][..],|d|d.identity.as_slice());
+        let result=hr(unsafe{cs_cache_policy(wide(p).as_ptr(),id.as_ptr(),id.len() as u32,action)});
+        if exclude&&d.is_none(){if let Err(e)=result{eprintln!("Excluded local item: {e:#}");}return Ok(())}
+        result.map(|_|())
+    }
+}
+impl Drop for ResticCloud{fn drop(&mut self){unsafe{cs_disconnect(self.ptr)}}}
+extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
+    let result=std::panic::catch_unwind(||->Result<()>{
+        ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid repository read request");
+        let r=parse_restic(unsafe{std::slice::from_raw_parts(id,n as usize)})?;
+        let session=unsafe{&*(ctx as *const crate::restic::SharedSession)};
+        let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+        let bytes=session.read_reference(&r,offset as u64,len as usize)?;
+        unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
+        Ok(())
+    });
+    match result{Ok(Ok(()))=>0,_=>1}
 }

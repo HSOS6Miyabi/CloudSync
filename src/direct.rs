@@ -138,8 +138,8 @@ impl Direct{
                 }
                 self.apply(&p,&l,&r)?;
             }
-            self.publish_indexes()?;
         }
+        self.publish_indexes()?;
         let (files,bytes):(u64,u64)=self.db.db.query_row("SELECT COUNT(*),COALESCE(SUM(CAST(json_extract(entry,'$.size') AS INTEGER)),0) FROM direct_files WHERE json_extract(entry,'$.kind')='file'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes}));
         Ok(())
@@ -148,15 +148,20 @@ impl Direct{
         ensure!(!interval.is_zero(),"invalid interval");
         let mut last=std::time::Instant::now();
         loop{
-            if self.w.state.join("stop.request").exists(){return Ok(())}
-            if !self.w.state.join("pause.request").exists(){
+            let stop=self.w.state.join("stop.request");
+            if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
+            if !crate::client::pause_active(&self.w.state.join("pause.request"))?{
                 let force=last.elapsed()>=Duration::from_secs(900);
                 match self.sync(force){
                     Ok(())=>{if force{last=std::time::Instant::now();}println!("SYNC OK");}
                     Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
                 }
             }
-            std::thread::sleep(interval.min(Duration::from_secs(3600)));
+            let deadline=std::time::Instant::now()+interval.min(Duration::from_secs(3600));
+            while std::time::Instant::now()<deadline&&!self.w.state.join("stop.request").exists()&&!self.w.state.join("sync.request").exists(){
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let _=fs::remove_file(self.w.state.join("sync.request"));
         }
     }
 }

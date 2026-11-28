@@ -1,0 +1,295 @@
+//! A Restic repository projected into a Windows Cloud Files workspace.
+use crate::{cloud::{self,ResticCloud},exclusions::Rules,index::Index,model::{self,Workspace},observer::{Observer,Scan},remote_store::{Config,Store},restic::{self,FileVersion,Reference,Session,SharedSession},snapshot_policy::{Pending,Policy}};
+use anyhow::{ensure,Context,Result};
+use rusqlite::{params,OptionalExtension};
+use std::{fs,path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant}};
+
+pub struct Mounted{
+    w:Workspace,db:Index,config:Config,password:String,label:String,store:Store,
+    session:SharedSession,provider:Option<ResticCloud>,repository:String,
+}
+#[derive(serde::Serialize,serde::Deserialize)]
+struct Head{snapshot:String,root:String}
+impl Mounted{
+    pub fn open(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->Result<Self>{
+        ensure!(!label.is_empty()&&label.len()<=256,"invalid workspace label");
+        let w=Workspace::open(root,state)?;
+        let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
+        let session=Session::open(config,password,Some(&w.state.join("restic-cache")))?;
+        let repository=session.repository_id();
+        let session=Arc::new(Mutex::new(session));
+        let db=Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+        db.db.execute_batch("
+            CREATE TABLE IF NOT EXISTS restic_files(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,reference TEXT) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS restic_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,version TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS restic_pins(snapshot TEXT PRIMARY KEY) WITHOUT ROWID;
+        ")?;
+        let binding=serde_json::to_string(&(&repository,label))?;
+        let old:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional()?;
+        ensure!(old.as_deref().is_none_or(|v|v==binding),"workspace belongs to a different repository or label");
+        db.db.execute("INSERT OR IGNORE INTO meta VALUES('restic_binding',?1)",[binding])?;
+        let provider=ResticCloud::start(&w.root,session.clone())?;
+        Ok(Self{w,db,config:config.clone(),password:password.into(),label:label.into(),store,session,provider:Some(provider),repository})
+    }
+    fn provider(&self)->&ResticCloud{self.provider.as_ref().expect("repository provider connected")}
+    fn head(&self)->Result<Option<Head>>{
+        let s:Option<String>=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_head'",[],|r|r.get(0)).optional()?;
+        Ok(s.map(|v|serde_json::from_str(&v)).transpose()?)
+    }
+    fn save_head(&self,head:&Head)->Result<()>{
+        self.db.db.execute("INSERT INTO meta VALUES('restic_head',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(head)?])?;Ok(())
+    }
+    fn refresh_session(&self)->Result<()>{
+        let next=Session::open(&self.config,&self.password,Some(&self.w.state.join("restic-cache")))?;
+        ensure!(next.repository_id()==self.repository,"repository replaced");
+        *self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?=next;
+        Ok(())
+    }
+    fn protect(&self,snapshot:&str)->Result<()>{
+        ensure!(model::valid_hash(snapshot),"invalid snapshot ID");
+        self.db.db.execute("INSERT OR IGNORE INTO restic_pins VALUES(?1)",[snapshot])?;
+        let ids=self.db.db.prepare("SELECT snapshot FROM restic_pins ORDER BY snapshot")?.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let bytes=serde_json::to_vec(&serde_json::json!({"version":1,"repository":self.repository,"workspace":self.db.epoch()?,"snapshots":ids}))?;
+        self.store.put_bytes(&format!("cloudsync/refs/{}.json",self.db.epoch()?),&bytes)
+    }
+    fn stage(&self,head:&Head)->Result<()>{
+        self.w.verify()?;
+        let t=self.db.db.unchecked_transaction()?;
+        t.execute("DELETE FROM restic_stage",[])?;
+        {
+            let session=self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+            let mut insert=t.prepare_cached("INSERT INTO restic_stage VALUES(?1,?2,?3,?4)")?;
+            let prefix=if head.root.is_empty(){String::new()}else{format!("{}/",head.root)};
+            session.tree(&head.snapshot,&head.root,|v|{
+                let p=v.path.strip_prefix(&prefix).context("snapshot item outside selected directory")?;
+                ensure!(model::valid_path(p)&&matches!(v.kind.as_str(),"dir"|"file"),"unsupported repository entry {p}");
+                insert.execute(params![p,p.to_lowercase(),v.kind,serde_json::to_string(&v)?])?;
+                Ok(())
+            })?;
+        }
+        t.commit()?;self.protect(&head.snapshot)
+    }
+    fn remember(&self,p:&str,kind:&str,r:Option<&Reference>)->Result<()>{
+        self.db.db.execute("INSERT INTO restic_files VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET kind=excluded.kind,reference=excluded.reference",
+            params![p,p.to_lowercase(),kind,r.map(serde_json::to_string).transpose()?])?;Ok(())
+    }
+    /// Reconcile a complete staged namespace. Existing unverified data is
+    /// never replaced. A conflict leaves the prior head and files recoverable.
+    fn apply(&self,head:&Head,adopt:bool)->Result<()>{
+        let rules=Rules::read(&self.w.state)?;
+        let mut after=String::new();
+        loop{
+            let rows=self.db.db.prepare_cached("SELECT path,kind,version FROM restic_stage WHERE path>?1 ORDER BY path LIMIT 512")?
+                .query_map([&after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty(){break}
+            for(p,kind,raw)in rows{
+                after=p.clone();
+                if rules.excludes(&p){continue}
+                let target=self.w.path(&p)?;
+                let old:Option<(String,Option<String>)>=self.db.db.prepare_cached("SELECT kind,reference FROM restic_files WHERE path=?1")?.query_row([&p],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                let m=match fs::symlink_metadata(&target){Ok(m)=>Some(m),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,Err(e)=>return Err(e.into())};
+                if kind=="dir"{
+                    if let Some(m)=m{ensure!(m.is_dir()&&!m.file_type().is_symlink(),"directory conflict: {p}");}
+                    else if !adopt&&old.is_none(){fs::create_dir_all(&target)?;}
+                    else if !adopt{anyhow::bail!("directory removed locally: {p}")}
+                    self.remember(&p,"dir",None)?;continue
+                }
+                let v:FileVersion=serde_json::from_str(&raw)?;
+                let next=Reference::from_version(&self.repository,&v)?;
+                let previous=old.as_ref().and_then(|(_,r)|r.as_deref()).map(serde_json::from_str::<Reference>).transpose()?;
+                if let Some(m)=m{
+                    ensure!(m.is_file()&&!m.file_type().is_symlink(),"file type conflict: {p}");
+                    if let Some(info)=cloud::restic_placeholder(&target)?{
+                        ensure!(info.reference.repository==self.repository,"foreign repository file: {p}");
+                        if info.clean&&info.reference.content_id==next.content_id&&info.reference.size==next.size{
+                            self.provider().update(&target,&info.reference,&next)?;
+                        }else if !adopt&&info.clean&&previous.as_ref()==Some(&info.reference){
+                            self.provider().update(&target,&info.reference,&next)?;
+                        }else if !adopt&&previous.as_ref().is_some_and(|r|r.content_id==next.content_id){
+                            // The local edit will be included in the next snapshot.
+                            continue
+                        }else if !self.provider().mark(&target,&next)?{
+                            if adopt{continue}else{anyhow::bail!("local and repository versions differ: {p}")}
+                        }
+                    }else if !self.provider().mark(&target,&next)?{
+                        if adopt||previous.as_ref().is_some_and(|r|r.content_id==next.content_id){continue}
+                        anyhow::bail!("local and repository versions differ: {p}")
+                    }
+                    self.remember(&p,"file",Some(&next))?;
+                }else if adopt{
+                    // The file was removed after the snapshot. Never recreate it
+                    // during local publication.
+                    continue
+                }else if previous.is_some(){
+                    ensure!(previous.as_ref().is_some_and(|r|r.content_id==next.content_id),"local deletion conflicts with remote edit: {p}");
+                }else{
+                    self.provider().create(&target,&next,v.modified)?;
+                    self.remember(&p,"file",Some(&next))?;
+                }
+            }
+        }
+        // Remove only unmodified placeholders known to this workspace. An
+        // excluded or ordinary local file is never removed by remote refresh.
+        let mut before=String::from("\u{10ffff}");
+        loop{
+            let rows=self.db.db.prepare_cached("SELECT path,kind,reference FROM restic_files WHERE path<?1 AND NOT EXISTS(SELECT 1 FROM restic_stage s WHERE s.path=restic_files.path) ORDER BY path DESC LIMIT 512")?
+                .query_map([&before],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty(){break}
+            for(p,kind,r)in rows{
+                before=p.clone();
+                if rules.excludes(&p)||rules.intersects(&p){continue}
+                let target=self.w.path(&p)?;
+                if target.exists()&&!adopt{
+                    if kind=="dir"{
+                        if fs::read_dir(&target)?.next().is_none(){fs::remove_dir(&target)?;}
+                        else{continue}
+                    }else{
+                        let r:Reference=serde_json::from_str(r.as_deref().context("missing tracked reference")?)?;
+                        let info=cloud::restic_placeholder(&target)?.context("remote deletion conflicts with local data")?;
+                        ensure!(info.clean&&info.reference==r,"remote deletion conflicts with local edit: {p}");
+                        self.provider().remove(&target,&r)?;
+                    }
+                }else if target.exists(){continue}
+                self.db.db.execute("DELETE FROM restic_files WHERE path=?1",[&p])?;
+            }
+        }
+        self.save_head(head)?;
+        Ok(())
+    }
+    pub fn attach(&self,selected:Option<&str>,source:&str)->Result<()>{
+        if self.head()?.is_some(){ensure!(selected.is_none(),"workspace already attached");return Ok(())}
+        let selected={
+            let session=self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+            if let Some(s)=selected{Some(session.resolve(s)?)}else{session.latest(&self.label)?}
+        };
+        if let Some(snapshot)=selected{
+            let head=Head{snapshot,root:source.trim_matches('/').into()};
+            self.stage(&head)?;self.apply(&head,false)?;
+        }
+        Ok(())
+    }
+    fn refresh(&self)->Result<bool>{
+        self.refresh_session()?;
+        let latest=self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.latest(&self.label)?;
+        let Some(snapshot)=latest else{return Ok(false)};
+        if self.head()?.is_some_and(|h|h.snapshot==snapshot){return Ok(false)}
+        let head=Head{snapshot,root:"workspace".into()};
+        self.stage(&head)?;self.apply(&head,false)?;
+        Ok(true)
+    }
+    fn policy(&self,mode:Scan)->Result<()>{
+        let rules=Rules::read(&self.w.state)?;
+        let apply=|p:&Path|->Result<()>{
+            let relative=p.strip_prefix(&self.w.root)?.to_str().context("invalid workspace path")?.replace('\\',"/");
+            if !model::valid_path(&relative){return Ok(())}
+            self.provider().policy(p,rules.excludes(&relative),true)
+        };
+        let walk=|dir:&Path,depth:usize|->Result<()>{
+            for d in walkdir::WalkDir::new(dir).min_depth(depth).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(model::WORK)){
+                let d=d?;apply(d.path())?;
+            }Ok(())
+        };
+        match mode{
+            Scan::Unchanged=>{},
+            Scan::Full(_)=>walk(&self.w.root,1)?,
+            Scan::Paths(paths)=>for(p,structural)in paths{
+                let target=self.w.path(&p)?;
+                if target.is_dir()&&structural{walk(&target,0)?;}
+                else if target.exists(){apply(&target)?;}
+            }
+        }
+        Ok(())
+    }
+    pub fn commit(&self)->Result<()>{
+        self.w.verify()?;
+        self.provider().status(1);
+        let head=self.head()?;
+        let result=restic::backup_with_session(&self.w,&self.config,&self.password,&self.label,Some(self.session.clone()),head.as_ref().filter(|h|h.root=="workspace").map(|h|h.snapshot.as_str()))?;
+        if let Some(s)=result{
+            self.refresh_session()?;
+            let head=Head{snapshot:s.id.clone(),root:"workspace".into()};
+            self.stage(&head)?;self.apply(&head,true)?;
+            println!("SNAPSHOT {}",serde_json::to_string(&s)?);
+        }
+        let (files,bytes):(u64,u64)=self.db.db.query_row("SELECT COUNT(*),COALESCE(SUM(CAST(json_extract(reference,'$.size') AS INTEGER)),0) FROM restic_files WHERE kind='file'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes}));self.provider().status(0);Ok(())
+    }
+    pub fn run(&mut self,policy:Policy,remote_check:Duration)->Result<()>{
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        let observer=Observer::start(&self.w.root,move||{let _=tx.try_send(());}).ok();
+        let mut pending=Pending::new(policy)?;
+        let mut last_verify=Instant::now();let mut last_remote=Instant::now();
+        let mut rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
+        if self.head()?.is_none(){pending.changed(Instant::now());}
+        self.policy(Scan::Full(false))?;
+        if let Some(o)=&observer{let _=o.take(false);}
+        let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");
+        let pause=self.w.state.join("pause.request");let detach=self.w.state.join("detach.request");
+        loop{
+            if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
+            if detach.exists(){
+                fs::remove_file(&detach)?;
+                println!("DETACH START");
+                cloud::revert_tree(&self.w.root,true)?;
+                drop(self.provider.take());cloud::revert_tree(&self.w.root,false)?;cloud::unregister(&self.w.root)?;
+                println!("DETACH OK");return Ok(())
+            }
+            let now=Instant::now();
+            let mode=observer.as_ref().map(|o|o.take(false)).unwrap_or(Scan::Unchanged);
+            if !matches!(mode,Scan::Unchanged){
+                pending.changed(now);
+                if let Err(e)=self.policy(mode){eprintln!("SYNC ERROR: {e:#}");}
+            }
+            if sync.exists(){let _=fs::remove_file(&sync);pending.changed(now);}
+            let new_rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
+            if new_rules!=rules{
+                self.policy(Scan::Full(false))?;rules=new_rules;pending.changed(now);
+            }
+            if last_verify.elapsed()>=Duration::from_secs(900){
+                self.policy(Scan::Full(false))?;pending.changed(now);last_verify=now;
+            }
+            if !crate::client::pause_active(&pause)?{
+                if !remote_check.is_zero()&&last_remote.elapsed()>=remote_check{
+                    match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);eprintln!("SYNC ERROR: {e:#}");last_remote=now;let _=rx.recv_timeout(Duration::from_secs(1));continue}}
+                    last_remote=now;
+                }
+                if pending.due(now){
+                    pending.attempted(now);
+                    match self.commit(){
+                        Ok(())=>{pending.completed();println!("SYNC OK");}
+                        Err(e)=>{self.provider().status(2);eprintln!("SYNC ERROR: {e:#}");}
+                    }
+                }
+            }
+            let _=rx.recv_timeout(Duration::from_secs(1));
+        }
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn restic_workspace_hydration_and_backup(){
+        if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return}
+        let t=tempfile::tempdir().unwrap();
+        let source=t.path().join("source");let root=t.path().join("workspace");fs::create_dir(&source).unwrap();fs::create_dir(&root).unwrap();
+        let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let password="test-repository-password";
+        restic::init(&cfg,password).unwrap();
+        let bytes=vec![0xA3;2*1024*1024];fs::write(source.join("file.bin"),&bytes).unwrap();
+        let snap=restic::backup(&source,&t.path().join("source-state"),&cfg,password,"mount-test").unwrap().unwrap();
+        let mounted=Mounted::open(&root,&t.path().join("state"),&cfg,password,"mount-test").unwrap();
+        mounted.attach(Some(&snap.id),"workspace").unwrap();
+        let p=root.join("file.bin");
+        assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
+        assert_eq!(fs::read(&p).unwrap(),bytes);
+        std::fs::write(root.join("new.txt"),b"new local content").unwrap();
+        mounted.commit().unwrap();
+        let head=mounted.head().unwrap().unwrap();
+        assert_ne!(head.snapshot,snap.id);
+        let session=Session::open(&cfg,password,None).unwrap();
+        assert_eq!(session.read_range(&head.snapshot,"workspace/file.bin",0,16).unwrap(),vec![0xA3;16]);
+        assert_eq!(session.read_range(&head.snapshot,"workspace/new.txt",0,17).unwrap(),b"new local content");
+        cloud::revert_tree(&mounted.w.root,true).unwrap();drop(mounted);cloud::unregister(&root.canonicalize().unwrap()).unwrap();
+    }
+}

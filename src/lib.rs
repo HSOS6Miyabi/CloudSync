@@ -24,3 +24,6 @@ pub mod direct;
 
 pub mod restic;
 pub mod snapshot_policy;
+
+#[cfg(windows)]
+pub mod restic_workspace;

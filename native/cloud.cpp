@@ -437,6 +437,19 @@ int32_t cs_unregister(const wchar_t* root){
     if(FAILED(shell))return shell;
     return CfUnregisterSyncRoot(root);
 }
+int32_t cs_create_version(const wchar_t* dir,const wchar_t* name,int64_t size,uint64_t modified,const uint8_t* id,uint32_t len){
+    CF_PLACEHOLDER_CREATE_INFO p{};p.RelativeFileName=name;p.FsMetadata=metadata(size);
+    if(modified){
+        const auto ft=116444736000000000ULL+modified/100;
+        p.FsMetadata.BasicInfo.LastWriteTime.QuadPart=ft;
+        p.FsMetadata.BasicInfo.CreationTime.QuadPart=ft;
+        p.FsMetadata.BasicInfo.ChangeTime.QuadPart=ft;
+        p.FsMetadata.BasicInfo.LastAccessTime.QuadPart=ft;
+    }
+    p.FileIdentity=id;p.FileIdentityLength=len;p.Flags=CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+    DWORD processed=0;auto hr=CfCreatePlaceholders(dir,&p,1,CF_CREATE_FLAG_NONE,&processed);
+    if(FAILED(hr))return hr;if(processed!=1)return E_FAIL;return p.Result;
+}
 int32_t cs_create(const wchar_t* dir,const wchar_t* name,int64_t size,const uint8_t* id,uint32_t len){
     CF_PLACEHOLDER_CREATE_INFO p{};p.RelativeFileName=name;p.FsMetadata=metadata(size);
     p.FileIdentity=id;p.FileIdentityLength=len;p.Flags=CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
