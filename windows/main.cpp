@@ -204,7 +204,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     PasswordBox token{nullptr};
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr};
     ComboBox transport{nullptr};
-    Button connect{nullptr},disconnect{nullptr},apply{nullptr};
+    Button connect{nullptr},disconnect{nullptr},apply{nullptr},detachButton{nullptr};
     TextBlock status{nullptr},detail{nullptr},accountLabel{nullptr},summary{nullptr},settingsStatus{nullptr},empty{nullptr};
     FontIcon statusIcon{nullptr};
     ProgressRing progress{nullptr};
@@ -219,14 +219,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     UINT taskbarCreated=0;
     bool trayAdded=false,panelVisible=false,settingsVisible=false,quitting=false,restart=false,menuOpen=false,paused=false,wasError=false,wasBusy=false,smoke=false;
     int iconState=-1;
-    bool recentDirty=false;
+    bool recentDirty=false,activeCloud=false,detaching=false,detachOnly=false,detachSucceeded=false;
     fs::path activeState,activeRoot;
     std::wstring activeEndpoint;
     std::string pending;
     std::wstring log;
     struct Activity{std::wstring path,action;uint64_t size,time;};
     std::deque<Activity> events;
-    static constexpr UINT trayMessage=WM_APP+42,activateMessage=WM_APP+43;
+    static constexpr UINT trayMessage=WM_APP+42,activateMessage=WM_APP+43,shutdownMessage=WM_APP+44;
     static constexpr wchar_t trayClass[]=L"CloudSync.NotificationHost";
 
     void add_log(std::wstring const& line){
@@ -293,7 +293,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(end!=v.size()||n<1||n>3600)throw std::runtime_error("Enter a synchronization interval from 1 to 3600 seconds.");
         return static_cast<unsigned>(n);
     }
+    std::wstring registered_root(){
+        auto p=load_setting(L"RegisteredRoot");
+        if(p.empty()&&load_setting(L"Cloud",L"0")==L"1")p=load_setting(L"Root");
+        return p;
+    }
+    std::wstring registered_endpoint(){
+        return load_setting(L"RegisteredEndpoint",load_setting(L"Server"));
+    }
+    void check_workspace_settings(){
+        auto previous=registered_root();if(previous.empty())return;
+        auto next=std::wstring(root.Text());std::error_code ec;
+        bool same=!next.empty()&&fs::equivalent(fs::path(previous),fs::path(next),ec)&&!ec;
+        if(!same||!cloud.IsOn()||registered_endpoint()!=std::wstring(server.Text()))
+            throw std::runtime_error("Keep files locally and disconnect the existing Files On-Demand workspace before changing its folder, server or Files On-Demand setting.");
+    }
     void persist(){
+        check_workspace_settings();
         save_setting(L"Server",std::wstring(server.Text()));save_setting(L"Root",std::wstring(root.Text()));save_setting(L"State",std::wstring(state.Text()));
         save_setting(L"Cloud",cloud.IsOn()?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Interval",std::to_wstring(scan_interval()));
         save_setting(L"Autostart",autostart.IsOn()?L"1":L"0");save_setting(L"NotifyError",notifyError.IsOn()?L"1":L"0");save_setting(L"NotifyComplete",notifyComplete.IsOn()?L"1":L"0");
@@ -301,18 +317,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");
         startup_setting(autostart.IsOn());
     }
-    void launch(){
-        if(child)return;
-        std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
-        if(!fs::is_directory(folder)||(!endpoint.starts_with(L"http://")&&!endpoint.starts_with(L"https://"))||db.empty()||secret.size()<16)throw std::runtime_error("Enter a server URL, an existing folder, a separate index directory and an access token of at least 16 characters.");
-        auto secs=scan_interval();fs::create_directories(db);activeState=fs::canonical(db);activeRoot=fs::canonical(folder);activeEndpoint=endpoint;
-        persist();
-        std::error_code ec;fs::remove(activeState/L"stop.request",ec);fs::remove(activeState/L"sync.request",ec);
-        auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
-        const wchar_t* modes[]={L"sse",L"websocket",L"poll"};
-        int mode=std::clamp(transport.SelectedIndex(),0,2);
-        std::wstring cmd=quote(exe.wstring())+L" client --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs);
-        if(cloud.IsOn())cmd+=L" --cloud-files";
+    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret){
         auto env=child_environment(secret);
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
         if(!CreatePipe(&pipe,&writer,&sa,0))throw std::runtime_error("cannot create activity pipe");
@@ -324,17 +329,63 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!ok){CloseHandle(pipe);pipe=nullptr;throw std::runtime_error("cannot start synchronization agent");}
         child=pi.hProcess;CloseHandle(pi.hThread);
         if(job)AssignProcessToJobObject(job,child);
+    }
+    void launch(){
+        if(child)return;
+        std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
+        if(!fs::is_directory(folder)||(!endpoint.starts_with(L"http://")&&!endpoint.starts_with(L"https://"))||db.empty()||secret.size()<16)throw std::runtime_error("Enter a server URL, an existing folder, a separate index directory and an access token of at least 16 characters.");
+        auto secs=scan_interval();fs::create_directories(db);activeState=fs::canonical(db);activeRoot=fs::canonical(folder);activeEndpoint=endpoint;
+        persist();
+        activeCloud=cloud.IsOn();detaching=false;detachOnly=false;detachSucceeded=false;
+        if(activeCloud){save_setting(L"RegisteredRoot",activeRoot.wstring());save_setting(L"RegisteredEndpoint",endpoint);}
+        std::error_code ec;fs::remove(activeState/L"stop.request",ec);fs::remove(activeState/L"sync.request",ec);fs::remove(activeState/L"detach.request",ec);
+        auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
+        const wchar_t* modes[]={L"sse",L"websocket",L"poll"};
+        int mode=std::clamp(transport.SelectedIndex(),0,2);
+        std::wstring cmd=quote(exe.wstring())+L" client --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs);
+        if(cloud.IsOn())cmd+=L" --cloud-files";
+        spawn_agent(exe,cmd,secret);
+        detachButton.IsEnabled(activeCloud);
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
         events.clear();render_recent();summary.Text(L"Checking files…");pending.clear();paused=false;wasError=false;
         update_status(L"Connecting",L"Checking local and remote files.",true,1);add_log(L"Synchronization agent started.");
     }
+    void start_detach(){
+        if(detaching)return;
+        if(child){
+            if(!activeCloud)throw std::runtime_error("Disconnect the current connection before detaching the previous Files On-Demand workspace.");
+            request(L"detach.request");detaching=true;detachOnly=false;
+        }else{
+            auto previous=registered_root();
+            if(previous.empty()){settingsStatus.Text(L"No Files On-Demand workspace to detach");return;}
+            auto exe=executable_dir()/L"cloudsync.exe";
+            std::wstring secret(token.Password());
+            auto endpoint=registered_endpoint();
+            std::wstring cmd=quote(exe.wstring())+L" detach --root "+quote(previous);
+            if(secret.size()>=16&&!endpoint.empty())cmd+=L" --server "+quote(endpoint);
+            spawn_agent(exe,cmd,secret);
+            detaching=true;detachOnly=true;detachSucceeded=false;activeCloud=false;
+        }
+        connect.IsEnabled(false);disconnect.IsEnabled(false);apply.IsEnabled(false);detachButton.IsEnabled(false);
+        update_status(L"Keeping files on this device",L"Downloading online-only files before disconnecting. Your local edits are preserved.",true,1);
+    }
+    winrt::fire_and_forget confirm_detach(){
+        auto lifetime=get_strong();
+        ContentDialog dialog;dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());
+        dialog.Title(box_value(L"Keep files locally and disconnect?"));
+        dialog.Content(box_value(L"CloudSync will restore every online-only file to a normal local file. This may require network access and free disk space. Your existing local changes and server files will be preserved."));
+        dialog.PrimaryButtonText(L"Keep files");dialog.CloseButtonText(L"Cancel");dialog.DefaultButton(ContentDialogButton::Close);
+        try{if(co_await dialog.ShowAsync()==ContentDialogResult::Primary)safe([this]{start_detach();});}
+        catch(hresult_error const& e){safe([&]{throw e;});}
+    }
     void stop_agent(bool reconnect){
+        if(detaching)throw std::runtime_error("Wait for local file restoration to finish.");
         if(!child){if(reconnect)launch();return;}
         restart=reconnect;request(L"stop.request");disconnect.IsEnabled(false);apply.IsEnabled(false);update_status(L"Disconnecting",L"Finishing the current synchronization pass.",true,1);
     }
     void quit(){
         quitting=true;restart=false;hide_panel();settings.AppWindow().Hide();settingsVisible=false;
-        if(child){request(L"stop.request");return;}
+        if(child){if(!detaching)request(L"stop.request");return;}
         finish_quit();
     }
     void finish_quit(){
@@ -382,6 +433,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             summary.Text(hstring(std::to_wstring(static_cast<uint64_t>(value.GetNamedNumber(L"files")))+L" files · "+size_text(static_cast<uint64_t>(value.GetNamedNumber(L"bytes")))));
             return;
         }
+        if(line=="DETACH START"){update_status(L"Keeping files on this device",L"Restoring online-only files.",true,1);return;}
+        if(line=="DETACH OK"){
+            detachSucceeded=true;detaching=false;activeCloud=false;
+            save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"Cloud",L"0");cloud.IsOn(false);
+            add_log(L"Files restored locally. CloudSync disconnected.");
+            update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);return;
+        }
+        if(line.starts_with("DETACH ERROR")){
+            detaching=false;apply.IsEnabled(true);detachButton.IsEnabled(true);disconnect.IsEnabled(child&&!detachOnly);
+            add_log(to_hstring(line).c_str());update_status(L"Could not restore all files",L"Check your connection and free disk space, then try again.",false,2);
+            if(quitting&&child&&!detachOnly)request(L"stop.request");
+            return;
+        }
         if(line=="SYNC START"){update_status(L"Syncing files",L"Applying local and remote changes.",true,1);return;}
         if(line=="SYNC OK"){
             if(wasBusy&&notifyComplete.IsOn())balloon(L"CloudSync",L"Your files are backed up and synced.",NIIF_INFO);
@@ -409,8 +473,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(recentDirty){recentDirty=false;render_recent();}
         if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){
             DWORD code=0;GetExitCodeProcess(child,&code);CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;
-            connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);paused=false;
-            update_status(code?L"CloudSync needs attention":L"Not connected",code?L"Review the activity log in settings.":L"Connect to start synchronizing this workspace.",false,code?2:3);
+            bool completedDetach=detachSucceeded||(!code&&detachOnly);
+            if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
+            detaching=false;detachOnly=false;detachSucceeded=false;activeCloud=false;
+            connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty());paused=false;
+            if(completedDetach)update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);
+            else update_status(code?L"CloudSync needs attention":L"Not connected",code?L"Review the activity log in settings.":L"Connect to start synchronizing this workspace.",false,code?2:3);
             add_log(L"Agent exited with code "+std::to_wstring(code));
             if(quitting){finish_quit();return;}
             if(restart){restart=false;safe([this]{launch();});}
@@ -456,6 +524,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(self){
             if(msg==self->taskbarCreated){self->trayAdded=false;self->tray_add();return 0;}
             if(msg==activateMessage){self->safe([self]{self->show_panel();});return 0;}
+            if(msg==shutdownMessage){self->safe([self]{self->quit();});return 0;}
             if(msg==trayMessage){auto event=LOWORD(l);if(event==WM_CONTEXTMENU){self->tray_context();return 0;}if(event==NIN_SELECT||event==NIN_KEYSELECT){self->safe([self]{if(self->panelVisible)self->hide_panel();else self->show_panel();});return 0;}}
             if(msg==WM_QUERYENDSESSION){if(self->child)try{self->request(L"stop.request");}catch(...){}return TRUE;}
         }
@@ -542,7 +611,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         accountPage.Children().Append(setting_card(L"CloudSync account",L"Use the access token configured on your synchronization server.",connection));
         auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(L"CloudSync folder"));root.Text(hstring(load_setting(L"Root")));folders.Children().Append(folder_field(root));
         state=TextBox();state.Header(box_value(L"Index directory"));state.Text(hstring(load_setting(L"State",local_app_data()+L"\\CloudSync\\Workspace")));folders.Children().Append(folder_field(state));
-        accountPage.Children().Append(setting_card(L"Your folders",L"Choose any existing directory. The SQLite index is stored separately.",folders));pages.push_back(accountPage);
+        accountPage.Children().Append(setting_card(L"Your folders",L"Choose any existing directory. The SQLite index is stored separately.",folders));
+        detachButton=button(L"Keep files locally and disconnect");detachButton.IsEnabled(!registered_root().empty());
+        detachButton.Click([this](auto&&,auto&&){confirm_detach();});
+        accountPage.Children().Append(setting_card(L"Disconnect Files On-Demand",L"Restore every placeholder to an ordinary file before moving the workspace, switching servers or uninstalling CloudSync.",detachButton));
+        pages.push_back(accountPage);
         trace("settings: notifications page");auto notificationsPage=page(L"Notifications",L"Choose which CloudSync notifications appear in Windows.");
         auto options=StackPanel();options.Spacing(12);notifyError=toggle(L"Notify me when synchronization needs attention",load_setting(L"NotifyError",L"1")==L"1");notifyComplete=toggle(L"Notify me when synchronization completes",load_setting(L"NotifyComplete",L"0")==L"1");options.Children().Append(notifyError);options.Children().Append(notifyComplete);
         notificationsPage.Children().Append(setting_card(L"Notification preferences",L"Notifications appear near the taskbar.",options));pages.push_back(notificationsPage);
@@ -607,7 +680,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
 };
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
-    bool smoke=std::wstring(GetCommandLineW()).find(L"--smoke-test")!=std::wstring::npos;
+    std::wstring commandLine=GetCommandLineW();
+    bool smoke=commandLine.find(L"--smoke-test")!=std::wstring::npos;
+    if(commandLine.find(L"--shutdown")!=std::wstring::npos){
+        if(auto h=FindWindowW(L"CloudSync.NotificationHost",L"CloudSync"))
+            return PostMessageW(h,WM_APP+44,0,0)?0:1;
+        return 0;
+    }
     HANDLE instance=CreateMutexW(nullptr,TRUE,L"Local\\CloudSync.Desktop");
     if(!instance)return 1;
     if(GetLastError()==ERROR_ALREADY_EXISTS){if(auto h=FindWindowW(L"CloudSync.NotificationHost",L"CloudSync"))PostMessageW(h,WM_APP+43,0,0);CloseHandle(instance);return smoke?1:0;}
