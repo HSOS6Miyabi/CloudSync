@@ -38,6 +38,7 @@ func newServer(root,state,token string)(*Server,error){
  r,d,err:=openWorkspace(root,state);if err!=nil{return nil,err}
  s,err:=openStore(d);if err!=nil{r.Close();return nil,err}
  v:=&Server{root:r,store:s,token:token,hub:newHub(),locks:webdav.NewMemLS()}
+ if err=s.bindRoot(r);err!=nil{v.close();return nil,err}
  if err=s.recover(r,true);err==nil{_,err=s.refresh(r,true)}
  if err!=nil{v.close();return nil,err};return v,nil
 }
@@ -174,7 +175,7 @@ func(s *Server)putFile(w http.ResponseWriter,r *http.Request){
  f,stage,err:=stageFile(s.root);if err!=nil{fail(w,err);return}
  keep:=false
  defer func(){f.Close();if !keep{cleanupStage(s.root,stage)}}()
- if basis==nil{err=reconstruct(f,r.Body,nil,m)}else{err=reconstruct(f,r.Body,basis,m)}
+ if basis==nil{err=reconstruct(f,r.Body,nil,m)}else{err=reconstruct(f,r.Body,basis,m);basis.Close()}
  if err==nil{err=f.Sync()};if ce:=f.Close();err==nil{err=ce}
  if err!=nil{fail(w,err);return}
  if err=syncParent(s.root,workDir);err!=nil{fail(w,err);return}
@@ -231,7 +232,7 @@ func(s *Server)ws(w http.ResponseWriter,r *http.Request){
 
 type DAVFS struct{root *os.Root}
 func(d *DAVFS)name(n string)(string,error){
- n=strings.TrimPrefix(n,"/");if n==""||n=="."{return ".",nil}
+ n=strings.Trim(n,"/");if n==""||n=="."{return ".",nil}
  if !validPath(n){return "",fs.ErrInvalid};return n,checkPath(d.root,n)
 }
 func(d *DAVFS)Mkdir(ctx context.Context,n string,perm os.FileMode)error{

@@ -78,7 +78,6 @@ type cfFetch struct{Size uint32;_ uint32;Flags uint32;_ uint32;Offset,Length int
 type cfOperation struct{Size,Type uint32;Connection,Transfer int64;Correlation,Status unsafe.Pointer;Request int64}
 type cfTransfer struct{Size uint32;_ uint32;Flags uint32;Completion int32;Buffer unsafe.Pointer;Offset,Length int64}
 type cloudIdentity struct{Magic,Path string;Entry Entry}
-func ptr(p unsafe.Pointer)uintptr{return uintptr(p)}
 func hr(v uintptr)error{if int32(v)<0{return fmt.Errorf("Cloud Filter HRESULT 0x%08x",uint32(v))};return nil}
 func identity(p string,e Entry)([]byte,error){
  b,err:=json.Marshal(cloudIdentity{"CloudSync1",p,e});if err==nil&&len(b)>4096{err=fmt.Errorf("Cloud Files identity exceeds 4096 bytes")};return b,err
@@ -97,7 +96,7 @@ func cloudHandle(root *os.Root,p string,access,share uint32)(windows.Handle,erro
 }
 func isCloud(h windows.Handle)(bool,error){
  var data [2]uint32
- v,_,err:=getTag.Call(uintptr(h),9,ptr(unsafe.Pointer(&data[0])),8);if v==0{return false,err}
+ v,_,err:=getTag.Call(uintptr(h),9,uintptr(unsafe.Pointer(&data[0])),8);if v==0{return false,err}
  if data[0]&0x400==0{return false,nil}
  if err:=cfState.Find();err!=nil{return false,err}
  v,_,_=cfState.Call(uintptr(data[0]),uintptr(data[1]))
@@ -105,7 +104,7 @@ func isCloud(h windows.Handle)(bool,error){
 }
 func readCloud(h windows.Handle)(cloudIdentity,bool,uint32,error){
  var b [8192]byte;var used uint32
- v,_,_:=cfInfo.Call(uintptr(h),0,ptr(unsafe.Pointer(&b[0])),uintptr(len(b)),ptr(unsafe.Pointer(&used)))
+ v,_,_:=cfInfo.Call(uintptr(h),0,uintptr(unsafe.Pointer(&b[0])),uintptr(len(b)),uintptr(unsafe.Pointer(&used)))
  if err:=hr(v);err!=nil{return cloudIdentity{},false,0,err}
  n:=binary.LittleEndian.Uint32(b[24:28]);if n==0||n>4096||n+28>used{return cloudIdentity{},false,0,fs.ErrInvalid}
  id,err:=parseIdentity(b[28:28+n]);return id,binary.LittleEndian.Uint32(b[4:8])==1,binary.LittleEndian.Uint32(b[:4]),err
@@ -131,10 +130,10 @@ func startCloud(c *Client)(func(),error){
  if err=c.store.db.View(func(tx *bolt.Tx)error{registered=string(tx.Bucket(metaB).Get([]byte("cloudRoot")));return nil});err!=nil{return nil,err}
  if registered!=""&&registered!=c.root.Name(){return nil,fmt.Errorf("Cloud Files state belongs to another root")}
  if registered==""{
-  v,_,_:=cfRegister.Call(ptr(unsafe.Pointer(root)),ptr(unsafe.Pointer(&reg)),ptr(unsafe.Pointer(&policy)),0)
+  v,_,_:=cfRegister.Call(uintptr(unsafe.Pointer(root)),uintptr(unsafe.Pointer(&reg)),uintptr(unsafe.Pointer(&policy)),0)
   runtime.KeepAlive(name);runtime.KeepAlive(version);runtime.KeepAlive(reg);runtime.KeepAlive(policy)
   if err=hr(v);err!=nil{return nil,err}
-  if err=c.store.db.Update(func(tx *bolt.Tx)error{return tx.Bucket(metaB).Put([]byte("cloudRoot"),[]byte(c.root.Name()))});err!=nil{cfUnregister.Call(ptr(unsafe.Pointer(root)));return nil,err}
+  if err=c.store.db.Update(func(tx *bolt.Tx)error{return tx.Bucket(metaB).Put([]byte("cloudRoot"),[]byte(c.root.Name()))});err!=nil{cfUnregister.Call(uintptr(unsafe.Pointer(root)));return nil,err}
  }
  var requests sync.Map
  lifetime,cancelAll:=context.WithCancel(context.Background())
@@ -155,13 +154,13 @@ func startCloud(c *Client)(func(),error){
  })
  callbacks:=[3]cfRegistrationCallback{{0,fetch},{2,cancel},{0xffffffff,0}}
  var connection int64
- v,_,_:=cfConnect.Call(ptr(unsafe.Pointer(root)),ptr(unsafe.Pointer(&callbacks[0])),0,0,ptr(unsafe.Pointer(&connection)))
+ v,_,_:=cfConnect.Call(uintptr(unsafe.Pointer(root)),uintptr(unsafe.Pointer(&callbacks[0])),0,0,uintptr(unsafe.Pointer(&connection)))
  runtime.KeepAlive(callbacks);runtime.KeepAlive(root)
  if err=hr(v);err!=nil{cancelAll();return nil,err}
  return func(){cancelAll();cfDisconnect.Call(uintptr(connection))},nil
 }
 func metadata(e Entry)cfMetadata{
- var stamp int64;if e.Mtime>0{stamp=int64(windows.NsecToFiletime(e.Mtime).Nanoseconds()/100)+116444736000000000}
+ var stamp int64;if e.Mtime>0{stamp=e.Mtime/100+116444736000000000}
  return cfMetadata{Creation:stamp,Access:stamp,Write:stamp,Change:stamp,Attributes:0x80,Size:e.Size}
 }
 func createCloud(c *Client,p string,e Entry)error{
@@ -171,7 +170,7 @@ func createCloud(c *Client,p string,e Entry)error{
  id,err:=identity(p,e);if err!=nil{return err}
  ph:=cfPlaceholder{Name:name,Metadata:metadata(e),Identity:unsafe.Pointer(&id[0]),IdentityLength:uint32(len(id)),Flags:2}
  var processed uint32
- v,_,_:=cfCreate.Call(ptr(unsafe.Pointer(parent)),ptr(unsafe.Pointer(&ph)),1,0,ptr(unsafe.Pointer(&processed)))
+ v,_,_:=cfCreate.Call(uintptr(unsafe.Pointer(parent)),uintptr(unsafe.Pointer(&ph)),1,0,uintptr(unsafe.Pointer(&processed)))
  runtime.KeepAlive(id);runtime.KeepAlive(name);runtime.KeepAlive(parent)
  if err=hr(v);err!=nil{return err};if err=hr(uintptr(uint32(ph.Result)));err!=nil{return err};if processed!=1{return errChanged};return nil
 }
@@ -182,12 +181,12 @@ func changeCloud(c *Client,p string,old,next Entry)(bool,error){
  id,clean,pin,err:=readCloud(h);if err!=nil{return true,err}
  if !clean{return false,nil};if !equal(id.Entry,old){return true,errChanged}
  if next.Kind==""{
-  var remove uint32=1;v,_,err:=setInfo.Call(uintptr(h),4,ptr(unsafe.Pointer(&remove)),4);if v==0{return true,err};return true,nil
+  var remove uint32=1;v,_,err:=setInfo.Call(uintptr(h),4,uintptr(unsafe.Pointer(&remove)),4);if v==0{return true,err};return true,nil
  }
  if next.Kind!="file"{return true,errChanged}
  if pin==1{return true,fmt.Errorf("pinned placeholder requires hydration before remote update")}
  b,err:=identity(p,next);if err!=nil{return true,err};meta:=metadata(next)
- v,_,_:=cfUpdate.Call(uintptr(h),ptr(unsafe.Pointer(&meta)),ptr(unsafe.Pointer(&b[0])),uintptr(len(b)),0,0,7,0,0)
+ v,_,_:=cfUpdate.Call(uintptr(h),uintptr(unsafe.Pointer(&meta)),uintptr(unsafe.Pointer(&b[0])),uintptr(len(b)),0,0,7,0,0)
  runtime.KeepAlive(b);return true,hr(v)
 }
 func markCloud(c *Client,p string,e Entry)error{
@@ -198,7 +197,7 @@ func markCloud(c *Client,p string,e Entry)error{
   if clean&&equal(id.Entry,e)&&id.Path==p{windows.CloseHandle(h);return nil}
   if clean&&equal(id.Entry,e){
    b,err:=identity(p,e);if err!=nil{windows.CloseHandle(h);return err}
-   v,_,_:=cfUpdate.Call(uintptr(h),0,ptr(unsafe.Pointer(&b[0])),uintptr(len(b)),0,0,3,0,0)
+   v,_,_:=cfUpdate.Call(uintptr(h),0,uintptr(unsafe.Pointer(&b[0])),uintptr(len(b)),0,0,3,0,0)
    runtime.KeepAlive(b);windows.CloseHandle(h);return hr(v)
   }
  }
@@ -207,14 +206,14 @@ func markCloud(c *Client,p string,e Entry)error{
  m,err:=manifest(f);if err!=nil{return err};if m.Hash!=e.Hash||m.Size!=e.Size{return errChanged}
  b,err:=identity(p,e);if err!=nil{return err}
  var v uintptr
- if cloud{v,_,_=cfUpdate.Call(uintptr(h),0,ptr(unsafe.Pointer(&b[0])),uintptr(len(b)),0,0,2,0,0)}else{v,_,_=cfConvert.Call(uintptr(h),ptr(unsafe.Pointer(&b[0])),uintptr(len(b)),1,0,0)}
+ if cloud{v,_,_=cfUpdate.Call(uintptr(h),0,uintptr(unsafe.Pointer(&b[0])),uintptr(len(b)),0,0,2,0,0)}else{v,_,_=cfConvert.Call(uintptr(h),uintptr(unsafe.Pointer(&b[0])),uintptr(len(b)),1,0,0)}
  runtime.KeepAlive(b);return hr(v)
 }
 func transfer(i *cfCallbackInfo,off,n int64,b []byte,status int32)error{
  op:=cfOperation{Type:0,Connection:i.Connection,Transfer:i.Transfer,Correlation:i.Correlation,Request:i.Request}
  op.Size=uint32(unsafe.Sizeof(op))
  data:=cfTransfer{Completion:status,Offset:off,Length:n};data.Size=uint32(unsafe.Sizeof(data));if len(b)>0{data.Buffer=unsafe.Pointer(&b[0])}
- v,_,_:=cfExecute.Call(ptr(unsafe.Pointer(&op)),ptr(unsafe.Pointer(&data)));runtime.KeepAlive(b);return hr(v)
+ v,_,_:=cfExecute.Call(uintptr(unsafe.Pointer(&op)),uintptr(unsafe.Pointer(&data)));runtime.KeepAlive(b);return hr(v)
 }
 func hydrate(ctx context.Context,c *Client,i *cfCallbackInfo,p *cfFetch)error{
  if i.Identity==nil||i.IdentityLength==0||i.IdentityLength>4096{return fs.ErrInvalid}

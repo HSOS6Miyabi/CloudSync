@@ -93,7 +93,13 @@ func inspect(root *os.Root,p string,old Entry,force bool)(Entry,error){
  if n!=before.Size()||after.Size()!=n||!before.ModTime().Equal(after.ModTime())||!os.SameFile(before,current)||!after.ModTime().Equal(current.ModTime()){return Entry{},errChanged}
  return Entry{Kind:"file",Hash:hex.EncodeToString(h.Sum(nil)),Size:n,Mtime:after.ModTime().UnixNano()},nil
 }
+func verifyRoot(root *os.Root)error{
+ a,err:=os.Stat(root.Name());if err!=nil{return err}
+ b,err:=root.Stat(".");if err!=nil{return err}
+ if !a.IsDir()||!os.SameFile(a,b){return fmt.Errorf("workspace root changed or was unmounted")};return nil
+}
 func scan(root *os.Root,old map[string]Entry,force bool)(map[string]Entry,error){
+ if err:=verifyRoot(root);err!=nil{return nil,err}
  out:=map[string]Entry{}
  names:=map[string]string{}
  err:=fs.WalkDir(root.FS(),".",func(p string,d fs.DirEntry,err error)error{
@@ -103,7 +109,7 @@ func scan(root *os.Root,old map[string]Entry,force bool)(map[string]Entry,error)
   folded:=strings.ToLower(p);if prev,ok:=names[folded];ok&&prev!=p{return fmt.Errorf("case collision: %s and %s",prev,p)};names[folded]=p
   e,err:=inspect(root,p,old[p],force);if err!=nil{return fmt.Errorf("%s: %w",p,err)};if e.Kind==""{return errChanged};out[p]=e;return nil
  })
- return out,err
+ if err==nil{err=verifyRoot(root)};return out,err
 }
 
 type Chunk struct { Offset int64; Length int; Hash string }

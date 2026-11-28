@@ -22,7 +22,7 @@ func TestCloudHydration(t *testing.T){
  write(t,s.root.Name(),"cloud.txt",[]byte("hydration test"))
  if err:=s.refresh(true);err!=nil{t.Fatal(err)}
  root:=t.TempDir();c,err:=newClient(root,t.TempDir(),url,testToken,true);if err!=nil{t.Fatal(err)}
- defer func(){c.close();p,_:=windows.UTF16PtrFromString(root);cfUnregister.Call(ptr(unsafe.Pointer(p)))}()
+ defer func(){c.close();p,_:=windows.UTF16PtrFromString(root);cfUnregister.Call(uintptr(unsafe.Pointer(p)))}()
  if err=c.syncOnce(context.Background(),true);err!=nil{t.Fatal(err)}
  data,err:=os.ReadFile(filepath.Join(root,"cloud.txt"));if err!=nil||string(data)!="hydration test"{t.Fatalf("hydrate %q: %v",data,err)}
 }

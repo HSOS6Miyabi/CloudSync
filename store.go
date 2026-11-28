@@ -42,6 +42,11 @@ func readEntries(b *bolt.Bucket)(map[string]Entry,error){
  out:=map[string]Entry{}
  err:=b.ForEach(func(k,v []byte)error{var e Entry;if err:=json.Unmarshal(v,&e);err!=nil{return err};out[string(k)]=e;return nil});return out,err
 }
+func(s *Store)bindRoot(root *os.Root)error{return s.db.Update(func(tx *bolt.Tx)error{
+ m:=tx.Bucket(metaB);v:=string(m.Get([]byte("workspaceRoot")))
+ if v!=""&&v!=root.Name(){return fmt.Errorf("state directory belongs to another workspace")}
+ return m.Put([]byte("workspaceRoot"),[]byte(root.Name()))
+})}
 func(s *Store)snapshot()(Snapshot,error){
  var r Snapshot
  err:=s.db.View(func(tx *bolt.Tx)error{m:=tx.Bucket(metaB);r.Epoch=string(m.Get([]byte("epoch")));r.Seq=number(m.Get([]byte("seq")));var err error;r.Entries,err=readEntries(tx.Bucket(entriesB));return err});return r,err
@@ -75,7 +80,7 @@ func(s *Store)refresh(root *os.Root,force bool)(bool,error){
  now,err:=scan(root,snap.Entries,force);if err!=nil{return false,err}
  changed:=false
  err=s.db.Update(func(tx *bolt.Tx)error{
-  for _,p:=range union(snap.Entries,now,nil){_,ch,err:=commitEntry(tx,p,now[p]);if err!=nil{return err};changed=changed||ch};return nil
+  for _,p:=range union(snap.Entries,now,nil){if equal(snap.Entries[p],now[p])&&snap.Entries[p].Mtime==now[p].Mtime{continue};_,ch,err:=commitEntry(tx,p,now[p]);if err!=nil{return err};changed=changed||ch};return nil
  });return changed,err
 }
 type Receipt struct { Path, Operation, Basis, Target string; Entry Entry }
@@ -114,9 +119,10 @@ func syncParent(root *os.Root,p string)error{
 // Files are installed without overwriting an unexpected directory entry. Retired
 // files remain available for recovery, including writes through old open handles.
 func apply(root *os.Root,a Apply)error{
+ if err:=verifyRoot(root);err!=nil{return err}
  if err:=checkPath(root,a.Path);err!=nil{return err}
  current,err:=inspect(root,a.Path,Entry{},true);if err!=nil{return err}
- if equal(current,a.New){return nil}
+ if equal(current,a.New){return syncParent(root,filepath.ToSlash(filepath.Dir(filepath.FromSlash(a.Path))))}
  saved,err:=exists(root,a.Backup);if err!=nil{return err}
  if !saved && !equal(current,a.Old){return errChanged}
  if saved && current.Kind!=""{return errChanged}

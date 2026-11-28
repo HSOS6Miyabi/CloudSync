@@ -42,6 +42,7 @@ func newClient(root,state,endpoint,token string,cloud bool)(*Client,error){
   if prior:=string(b.Get([]byte("endpoint")));prior!=""&&prior!=c.endpoint{return fmt.Errorf("state belongs to another endpoint")}
   return b.Put([]byte("endpoint"),[]byte(c.endpoint))
  })
+ if err==nil{err=s.bindRoot(r)}
  if err==nil&&cloud{c.disconnect,err=startCloud(c)}
  if err==nil{err=s.recover(r,false)}
  if err!=nil{c.close();return nil,err};return c,nil
@@ -202,6 +203,7 @@ func conflictPath(p,id,hash string)string{
 }
 func(c *Client)reconcile(ctx context.Context,s ClientState,local map[string]Entry,p string)error{
  b,l,r:=s.Base[p],local[p],s.Remote[p]
+ if equal(l,b)&&equal(r,b)&&r.Revision==b.Revision{return nil}
  if equal(l,r){if c.cloud&&l.Kind=="file"{if err:=markCloud(c,p,r);err!=nil{return err}};return c.saveBase(p,r)}
  if equal(l,b){if err:=c.pull(ctx,p,r,l);err!=nil{return err};return c.saveBase(p,r)}
  if equal(r,b){
