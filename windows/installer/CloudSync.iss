@@ -100,6 +100,14 @@ const
   SettingsKey = 'Software\CloudSync\Desktop';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 
+var
+  ShellRegistrationFailed: Boolean;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  if ShellRegistrationFailed then Result := 9 else Result := 0;
+end;
+
 function RestartAfterUpdate(): Boolean;
 begin
   Result := ExpandConstant('{param:RESTARTAPP|0}') = '1';
@@ -150,8 +158,9 @@ begin
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
     '" -InstallDirectory "' + ExpandConstant('{app}') + '"';
   if Remove then Args := Args + ' -Remove';
-  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
-    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+  Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
+  if not Result then Log('Explorer registration exit code: ' + IntToStr(ExitCode));
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -200,7 +209,10 @@ begin
   if CurStep = ssPostInstall then
   begin
     if not ConfigureShell(False) then
+    begin
+      ShellRegistrationFailed := True;
       RaiseException('Could not register CloudSync Explorer integration.');
+    end;
     if WizardIsTaskSelected('autostart') then
       RegWriteStringValue(HKCU, SettingsKey, 'Autostart', '1');
     if RegQueryStringValue(HKCU, SettingsKey, 'Autostart', Autostart) and (Autostart = '1') then

@@ -19,10 +19,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: cloudsync-installer-x64
-          path: dist/installer
+          name: cloudsync-desktop-x64
+          path: windows/build/Release
           github-token: ${{ github.token }}
           run-id: ${{ inputs.run_id || '46172269039' }}
+      - shell: pwsh
+        run: ./tests/windows-shell-registration.ps1 -InstallDirectory windows/build/Release
+      - shell: pwsh
+        run: ./windows/installer/build.ps1 -Architecture x64 -AgentPath windows/build/Release/cloudsync.exe
       - shell: pwsh
         run: ./tests/windows-installer.ps1 -Architecture x64
   signed-update:
