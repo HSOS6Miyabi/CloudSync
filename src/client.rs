@@ -194,11 +194,27 @@ impl Client{
             });
         }
         let mut last=std::time::Instant::now()-Duration::from_secs(901);
-        let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");let pause=self.w.state.join("pause.request");
+        let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");let pause=self.w.state.join("pause.request");let detach=self.w.state.join("detach.request");
         for a in self.db.recent_activity()?{println!("ACTIVITY {}",serde_json::to_string(&a)?);}
         let mut paused=false;
         loop{
             if stop.exists(){fs::remove_file(&stop)?;return Ok(());}
+            if detach.exists(){
+                fs::remove_file(&detach)?;
+                if self.cloud.is_some(){
+                    println!("DETACH START");
+                    match crate::cloud::revert_tree(&self.w.root,true){
+                        Ok(())=>{
+                            drop(self.cloud.take());
+                            match crate::cloud::revert_tree(&self.w.root,false).and_then(|_|crate::cloud::unregister(&self.w.root)){
+                                Ok(())=>{println!("DETACH OK");return Ok(());}
+                                Err(e)=>{eprintln!("DETACH ERROR: {e:#}");return Err(e);}
+                            }
+                        }
+                        Err(e)=>eprintln!("DETACH ERROR: {e:#}"),
+                    }
+                }else{eprintln!("DETACH ERROR: Cloud Filter is not connected");}
+            }
             if pause_active(&pause)?{
                 if !paused{println!("SYNC PAUSED");paused=true;}
                 let _=rx.recv_timeout(Duration::from_millis(250));continue;
@@ -211,7 +227,7 @@ impl Client{
                 Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
             }
             let deadline=std::time::Instant::now()+interval;
-            while std::time::Instant::now()<deadline&&!stop.exists()&&!sync.exists()&&!pause.exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
+            while std::time::Instant::now()<deadline&&!stop.exists()&&!sync.exists()&&!pause.exists()&&!detach.exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
             std::thread::sleep(Duration::from_millis(150));while rx.try_recv().is_ok(){}
         }
     }

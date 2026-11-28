@@ -8,19 +8,22 @@ struct Args{
     #[command(subcommand)]
     command:Command,
     #[arg(long,env="CLOUDSYNC_TOKEN",hide_env_values=true,global=true)]
-    token:String,
+    token:Option<String>,
 }
 #[derive(Subcommand)]
 enum Command{
+    /// Restore CloudSync placeholders to ordinary files and remove the sync root.
+    Detach{#[arg(long)]root:PathBuf,#[arg(long)]server:Option<String>},
     Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64},
     Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64},
 }
 fn main()->Result<()>{
     let a=Args::parse();
     match a.command{
-        Command::Server{root,state,listen,unix_socket,socket_mode,interval}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let s=Server::open(&root,&state,a.token)?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
+        Command::Detach{root,server}=>cloudsync::cloud::detach(&root,server,a.token),
+        Command::Server{root,state,listen,unix_socket,socket_mode,interval}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let s=Server::open(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?)?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
         Command::Client{root,state,server,once,cloud_files,notify,interval}=>{
-            ensure!(interval>0,"invalid interval");let mut c=Client::open(&root,&state,server,a.token,cloud_files)?;
+            ensure!(interval>0,"invalid interval");let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
             if once{c.sync_once(true)}else{c.run(Duration::from_secs(interval),&notify)}
         }
     }

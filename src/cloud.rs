@@ -18,3 +18,12 @@ impl Provider{
     pub fn install(&self,_:&Path,_:&str,_:&Entry,_:&Entry)->Result<bool>{Ok(false)}
     pub fn mark(&self,_:&Path,_:&str,_:&Entry)->Result<()>{Ok(())}
 }
+
+#[cfg(not(windows))]
+pub fn owned_root(_: &Path)->Result<bool>{Ok(false)}
+#[cfg(not(windows))]
+pub fn revert_tree(_: &Path,_:bool)->Result<()>{anyhow::bail!("Cloud Filter requires Windows")}
+#[cfg(not(windows))]
+pub fn unregister(_: &Path)->Result<()>{anyhow::bail!("Cloud Filter requires Windows")}
+#[cfg(not(windows))]
+pub fn detach(_: &Path,_:Option<String>,_:Option<String>)->Result<()>{anyhow::bail!("Cloud Filter requires Windows")}

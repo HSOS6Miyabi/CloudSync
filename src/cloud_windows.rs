@@ -11,6 +11,8 @@ extern "C"{
     fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
     fn cs_disconnect(p:*mut c_void);
     fn cs_unregister(p:*const u16)->i32;
+    fn cs_root_owned(p:*const u16)->i32;
+    fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
     fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64)->i32;
@@ -71,6 +73,60 @@ impl Provider{
 }
 impl Drop for Provider{fn drop(&mut self){unsafe{cs_disconnect(self.ptr)}}}
 pub fn unregister(root:&Path)->Result<()>{hr(unsafe{cs_unregister(wide(root).as_ptr())})?;Ok(())}
+pub fn owned_root(root:&Path)->Result<bool>{
+    Ok(hr(unsafe{cs_root_owned(wide(root).as_ptr())})?==0)
+}
+// Revert individual placeholders while the provider is still connected.
+// Unlike unregistering an entire tree, CfRevertPlaceholder fails if data
+// cannot be hydrated and never deletes a missing remote-only file.
+pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
+    use anyhow::Context;
+    use std::os::windows::fs::MetadataExt;
+    ensure!(owned_root(root)?,"not a CloudSync sync root");
+    fn walk(root:&Path,dir:&Path,allow:bool)->Result<()>{
+        for entry in std::fs::read_dir(dir)?{
+            let entry=entry?;let p=entry.path();
+            let m=std::fs::symlink_metadata(&p)?;
+            let reparse=m.file_attributes()&0x400!=0;
+            let cloud=reparse&&is_placeholder(&p);
+            if reparse&&!cloud {
+                anyhow::bail!("unsupported reparse point: {}",p.display());
+            }
+            if m.is_dir(){
+                ensure!(!cloud||!owned_root(&p)?,"nested sync root: {}",p.display());
+                walk(root,&p,allow)?;
+            }
+            if cloud{
+                if !m.is_dir(){
+                    let (identity,_)=query(&p)?.context("placeholder disappeared")?;
+                    parse(&identity).context("foreign placeholder identity")?;
+                }
+                hr(unsafe{cs_revert(wide(&p).as_ptr(),i32::from(allow))})
+                    .with_context(||format!("could not keep {} locally; keep CloudSync installed and reconnect to the server",p.display()))?;
+            }
+        }
+        Ok(())
+    }
+    walk(root,root,allow_hydration)?;
+    Ok(())
+}
+pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<()>{
+    let root=root.canonicalize()?;
+    if !owned_root(&root)?{return Ok(());}
+    let provider=if let Some(endpoint)=endpoint{
+        let token=token.ok_or_else(||anyhow::anyhow!("access token required to download online-only files"))?;
+        ensure!(token.len()>=16,"token must contain at least 16 characters");
+        let u=reqwest::Url::parse(&endpoint)?;
+        ensure!(matches!(u.scheme(),"http"|"https")&&u.host().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none(),"invalid endpoint");
+        Some(Provider::start(&root,endpoint.trim_end_matches('/').into(),token)?)
+    }else{None};
+    revert_tree(&root,provider.is_some())?;
+    drop(provider);
+    // Recheck without network access before invoking an API that deletes
+    // dehydrated placeholders. No placeholder is left to remove.
+    revert_tree(&root,false)?;
+    unregister(&root)
+}
 extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
     let r=std::panic::catch_unwind(||->Result<()>{
         ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid Cloud Filter request");

@@ -98,3 +98,28 @@ fn pause_requests_and_activity_history(){
     assert!(page.contains("recent.txt"));assert!(!page.contains(".cloudsync-work"));
     let _=stop.send(());
 }
+
+#[cfg(windows)]
+#[test]
+fn cloud_filter_detach_preserves_files(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let root=t.path().join("detach-root");fs::create_dir(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    put(&s.w.root,"online.txt",b"online only");put(&s.w.root,"local.txt",b"will be edited");s.refresh(true).unwrap();
+    let mut c=Client::open(&root,&t.path().join("detach-index"),url.clone(),TOKEN.into(),true).unwrap();
+    c.sync_once(true).unwrap();
+    assert!(cloudsync::cloud::owned_root(&root).unwrap());
+    assert!(cloudsync::cloud::is_placeholder(&root.join("online.txt")));
+    assert_eq!(get(&root,"local.txt"),b"will be edited");
+    put(&root,"local.txt",b"unsynchronized local edit");
+    drop(c);
+    assert!(cloudsync::cloud::detach(&root,None,None).is_err());
+    assert!(root.join("online.txt").exists());
+    cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
+    assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+    assert!(!cloudsync::cloud::is_placeholder(&root.join("online.txt")));
+    assert_eq!(get(&root,"online.txt"),b"online only");
+    assert_eq!(get(&root,"local.txt"),b"unsynchronized local edit");
+    cloudsync::cloud::detach(&root,None,None).unwrap();
+    let _=stop.send(());
+}
