@@ -37,6 +37,7 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
+#include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 
@@ -179,6 +180,20 @@ HICON make_cloud_icon(int state){
 }
 
 struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
+    App(){
+        ResourceManagerRequested([](auto&&,ResourceManagerRequestedEventArgs const& args){
+            auto module=GetModuleHandleW(L"Microsoft.UI.Xaml.dll");
+            if(!module)module=LoadLibraryW(L"Microsoft.UI.Xaml.dll");
+            if(!module)throw_last_error();
+            wchar_t path[32768]{};
+            auto n=GetModuleFileNameW(module,path,32768);
+            if(!n||n>=32768)throw std::runtime_error("Cannot locate WinUI framework directory");
+            auto pri=fs::path(std::wstring(path,n)).parent_path()/L"resources.pri";
+            if(!fs::exists(pri))throw std::runtime_error("Windows App Runtime resources.pri is missing");
+            trace("WinUI resource index: "+to_string(hstring(pri.wstring())));
+            args.CustomResourceManager(Microsoft::Windows::ApplicationModel::Resources::ResourceManager(hstring(pri.wstring())));
+        });
+    }
     Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider metadata;
     Markup::IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const& type){return metadata.GetXamlType(type);}
     Markup::IXamlType GetXamlType(hstring const& name){return metadata.GetXamlType(name);}
