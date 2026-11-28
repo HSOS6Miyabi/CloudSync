@@ -462,3 +462,49 @@ fn ntfs_usn_server_and_client_recover_after_restart(){
     assert!(active(&c.db));
     drop(ss);let _=stop.send(());
 }
+
+#[cfg(windows)]
+#[test]
+fn ntfs_usn_server_reopens_with_retained_identity_and_invalid_cursor_fallback(){
+    use cloudsync::{journal,observer::Scan};
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("server-restart");let state=t.path().join("server-state");
+    fs::create_dir(&root).unwrap();
+    put(&root,"before/a",b"old");put(&root,"untouched",b"same");
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let original=s.db.lock().unwrap().entry("before/a").unwrap();
+    let seq=s.db.lock().unwrap().seq().unwrap();
+    let has_cursor=s.db.lock().unwrap().db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='ntfs_usn_cursor')",[],|r|r.get::<_,bool>(0)).unwrap();
+    if !has_cursor{
+        assert_ne!(std::env::var("CLOUDSYNC_REQUIRE_USN_TEST").as_deref(),Ok("1"),"USN journal must be active");
+        return;
+    }
+    drop(s);
+    fs::rename(root.join("before"),root.join("after")).unwrap();
+    put(&root,"after/a",b"changed");
+    {
+        let w=Workspace::open(&root,&state).unwrap();
+        let db=cloudsync::index::Index::open(&w.state.join("index.db"),&w.root).unwrap();
+        let (mode,_)=journal::plan_server(&w,&db,Scan::Full(true),true).unwrap();
+        match mode{
+            Scan::Paths(paths)=>{assert!(paths.contains_key("before"));assert!(paths.contains_key("after"));assert!(!paths.contains_key("untouched"));}
+            other=>panic!("expected bounded replay on restart, got {other:?}"),
+        }
+    }
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    {
+        let db=s.db.lock().unwrap();
+        assert_eq!(db.entry("after/a").unwrap().object_id,original.object_id);
+        assert_eq!(db.entry("after/a").unwrap().hash,digest(b"changed"));
+        assert!(!db.entry("before/a").unwrap().exists());
+        assert!(db.seq().unwrap()>seq);
+        let raw:String=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).unwrap();
+        let mut cursor:serde_json::Value=serde_json::from_str(&raw).unwrap();
+        cursor["journal"]=serde_json::json!(cursor["journal"].as_u64().unwrap()^1);
+        db.db.execute("UPDATE meta SET value=?1 WHERE key='ntfs_usn_cursor'",[cursor.to_string()]).unwrap();
+        let (mode,_)=journal::plan_server(&s.w,&db,Scan::Unchanged,true).unwrap();
+        assert!(matches!(mode,Scan::Full(true)));
+    }
+    s.refresh_paths(std::collections::BTreeMap::new()).unwrap();
+    assert_eq!(s.db.lock().unwrap().entry("after/a").unwrap().hash,digest(b"changed"));
+}

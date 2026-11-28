@@ -30,6 +30,34 @@ Handle open(const wchar_t* p,DWORD access,DWORD share){
     return Handle(CreateFileW(p,access,share,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
 }
 constexpr DWORD sharing=FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE;
+struct UsnVolume{
+    HANDLE value=INVALID_HANDLE_VALUE;
+    DWORD control=FSCTL_READ_USN_JOURNAL;
+    bool legacy=false;
+    ~UsnVolume(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
+};
+HRESULT read_usn(UsnVolume& volume,uint64_t journal,int64_t start,void* buffer,DWORD capacity,DWORD* used){
+    READ_USN_JOURNAL_DATA_V1 input{};
+    input.StartUsn=start;input.ReasonMask=0xffffffff;input.UsnJournalID=journal;
+    input.MinMajorVersion=2;input.MaxMajorVersion=2;
+    if(DeviceIoControl(volume.value,volume.control,&input,volume.legacy?sizeof(READ_USN_JOURNAL_DATA_V0):sizeof(input),buffer,capacity,used,nullptr))return S_OK;
+    auto error=GetLastError();
+    if(volume.control==FSCTL_READ_UNPRIVILEGED_USN_JOURNAL&&!volume.legacy&&error==ERROR_INVALID_PARAMETER){
+        // Older implementations accept the V0 request. The parser validates
+        // every returned record before a journal checkpoint can be saved.
+        if(DeviceIoControl(volume.value,volume.control,&input,sizeof(READ_USN_JOURNAL_DATA_V0),buffer,capacity,used,nullptr)){
+            volume.legacy=true;return S_OK;
+        }
+        error=GetLastError();
+    }
+    return HRESULT_FROM_WIN32(error);
+}
+HRESULT query_usn(UsnVolume& volume,USN_JOURNAL_DATA_V0& data){
+    DWORD used=0;
+    if(!DeviceIoControl(volume.value,FSCTL_QUERY_USN_JOURNAL,nullptr,0,&data,sizeof(data),&used,nullptr))
+        return HRESULT_FROM_WIN32(GetLastError());
+    return used>=sizeof(data)?S_OK:E_FAIL;
+}
 bool no_sync_root(HRESULT hr){
     return hr==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)||hr==HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION)||hr==HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE);
 }
@@ -102,6 +130,10 @@ CF_FS_METADATA metadata(int64_t size){
 extern "C" {
 int32_t cs_usn_open(const wchar_t* root,void** handle,uint64_t* volume,uint64_t* root_id){
     *handle=nullptr;
+    wchar_t setting[32]{};
+    GetEnvironmentVariableW(L"CLOUDSYNC_USN_ACCESS",setting,32);
+    if(wcscmp(setting,L"off")==0)return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    const bool limited=wcscmp(setting,L"limited")==0;
     Handle directory=open(root,FILE_READ_ATTRIBUTES,sharing);
     BY_HANDLE_FILE_INFORMATION info{};
     if(!directory||!GetFileInformationByHandle(directory,&info))return HRESULT_FROM_WIN32(GetLastError());
@@ -113,27 +145,39 @@ int32_t cs_usn_open(const wchar_t* root,void** handle,uint64_t* volume,uint64_t*
     size_t n=wcslen(guid);
     if(n<2||guid[n-1]!=L'\\')return E_INVALIDARG;
     guid[n-1]=0;
-    HANDLE h=CreateFileW(guid,GENERIC_READ,sharing,nullptr,OPEN_EXISTING,0,nullptr);
-    if(h==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
-    *volume=info.dwVolumeSerialNumber;
-    *root_id=(uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow;
-    *handle=h;return S_OK;
+    HRESULT last=HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+    for(int mode=limited?1:0;mode<2;++mode){
+        auto candidate=std::unique_ptr<UsnVolume>(new(std::nothrow) UsnVolume);
+        if(!candidate)return E_OUTOFMEMORY;
+        candidate->control=mode?FSCTL_READ_UNPRIVILEGED_USN_JOURNAL:FSCTL_READ_USN_JOURNAL;
+        candidate->value=CreateFileW(guid,mode?FILE_TRAVERSE:GENERIC_READ,sharing,nullptr,OPEN_EXISTING,0,nullptr);
+        if(candidate->value==INVALID_HANDLE_VALUE){last=HRESULT_FROM_WIN32(GetLastError());continue;}
+        USN_JOURNAL_DATA_V0 data{};
+        last=query_usn(*candidate,data);if(FAILED(last))continue;
+        // Check both query and read access before accepting a checkpoint.
+        uint64_t buffer[4096]{};DWORD used=0;
+        last=read_usn(*candidate,data.UsnJournalID,data.NextUsn,buffer,sizeof(buffer),&used);
+        if(FAILED(last))continue;
+        if(used<sizeof(USN)){last=E_FAIL;continue;}
+        *volume=info.dwVolumeSerialNumber;
+        *root_id=(uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow;
+        *handle=candidate.release();return S_OK;
+    }
+    return last;
 }
 int32_t cs_usn_query(void* h,uint64_t* journal,int64_t* first,int64_t* next){
-    USN_JOURNAL_DATA_V0 data{};DWORD used=0;
-    if(!DeviceIoControl(h,FSCTL_QUERY_USN_JOURNAL,nullptr,0,&data,sizeof data,&used,nullptr))return HRESULT_FROM_WIN32(GetLastError());
-    if(used<sizeof data)return E_FAIL;
+    if(!h)return E_INVALIDARG;
+    USN_JOURNAL_DATA_V0 data{};
+    auto hr=query_usn(*static_cast<UsnVolume*>(h),data);if(FAILED(hr))return hr;
     *journal=data.UsnJournalID;*first=std::max(data.FirstUsn,data.LowestValidUsn);*next=data.NextUsn;return S_OK;
 }
 int32_t cs_usn_read(void* h,uint64_t journal,int64_t start,uint8_t* buf,uint32_t cap,uint32_t* used){
-    READ_USN_JOURNAL_DATA_V1 in{};
-    in.StartUsn=start;in.ReasonMask=0xffffffff;in.UsnJournalID=journal;
-    in.MinMajorVersion=2;in.MaxMajorVersion=2;
-    DWORD n=0;
-    if(!DeviceIoControl(h,FSCTL_READ_USN_JOURNAL,&in,sizeof in,buf,cap,&n,nullptr))return HRESULT_FROM_WIN32(GetLastError());
+    if(!h)return E_INVALIDARG;
+    DWORD n=0;auto hr=read_usn(*static_cast<UsnVolume*>(h),journal,start,buf,cap,&n);
+    if(FAILED(hr))return hr;
     *used=n;return S_OK;
 }
-void cs_usn_close(void* h){if(h)CloseHandle(h);}
+void cs_usn_close(void* h){delete static_cast<UsnVolume*>(h);}
 int32_t cs_expose_placeholders(){
     using SetMode=CHAR(NTAPI*)(CHAR);
     auto ntdll=GetModuleHandleW(L"ntdll.dll");

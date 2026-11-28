@@ -31,7 +31,7 @@ mod records{
             let n=u32_at(b,0) as usize;
             ensure!(n>=60&&n<=b.len()&&n%8==0&&u16_at(b,4)==2,"unsupported USN record");
             let len=u16_at(b,56) as usize;let off=u16_at(b,58) as usize;
-            ensure!(off>=60&&off<=n&&len<=n-off&&len%2==0,"invalid USN filename");
+            ensure!(off>=60&&off<=n&&len>0&&len<=n-off&&len%2==0,"invalid or unavailable USN filename");
             let name=String::from_utf16(&b[off..off+len].chunks_exact(2).map(|x|u16::from_le_bytes([x[0],x[1]])).collect::<Vec<_>>())?;
             let usn=u64_at(b,24) as i64;
             ensure!(usn>=0&&usn<next,"invalid USN record position");
@@ -127,11 +127,21 @@ mod native{
             let mut paths=BTreeMap::<String,bool>::new();
             let lookup_sql=format!("SELECT path,json_extract(entry,'$.kind')='dir' FROM {source} json_extract(entry,'$.file_key')=?1 LIMIT 8193");
             let mut q=db.db.prepare_cached(&lookup_sql)?;
+            let mut cached=std::collections::HashMap::<u64,Vec<(String,bool)>>::new();
+            let mut cached_bytes=0usize;
             let mut lookup=|id:u64|->Result<Vec<(String,bool)>>{
+                if let Some(paths)=cached.get(&id){return Ok(paths.clone());}
                 let key=format!("{:x}:{id:x}",current.volume);
                 let rows=q.query_map([key],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                let out=rows.collect::<rusqlite::Result<Vec<_>>>()?;
-                ensure!(out.len()<=records::MAX_PATHS,"too many hard links");Ok(out)
+                let out:Vec<(String,bool)>=rows.collect::<rusqlite::Result<_>>()?;
+                ensure!(out.len()<=records::MAX_PATHS,"too many hard links");
+                // Repeated IDs and unrelated volume events are common.
+                let size=64+out.iter().map(|(p,_)|p.len()+32).sum::<usize>();
+                if out.len()<=16&&size<=64*1024{
+                    if cached.len()>=16384||cached_bytes+size>4*1024*1024{cached.clear();cached_bytes=0;}
+                    cached_bytes+=size;cached.insert(id,out.clone());
+                }
+                Ok(out)
             };
             let mut mark=|p:String,structural:bool|->Result<()>{
                 if p.split('/').any(|s|s.eq_ignore_ascii_case(crate::model::WORK)){return Ok(());}
@@ -208,12 +218,19 @@ mod native{
         let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
         let previous:Option<Cursor>=saved.as_deref().and_then(|s|serde_json::from_str(s).ok());
         let volume=match Volume::open(&w.root).and_then(|v|{let range=v.query()?;Ok((v,range))}){
-            Ok(v)=>v,Err(_)=>return Ok((if saved.is_some(){Scan::Full(true)}else{requested},None)),
+            Ok(v)=>v,Err(e)=>{
+                if saved.is_some(){eprintln!("USN journal unavailable; verifying workspace: {e:#}");}
+                return Ok((if saved.is_some(){Scan::Full(true)}else{requested},None));
+            },
         };
         let (volume,(current,first))=volume;
         if !resume{return Ok((requested,Some(current)));}
-        let Some(previous)=previous else{return Ok((Scan::Full(true),Some(current)));};
+        let Some(previous)=previous else{
+            println!("USN JOURNAL enabled");
+            return Ok((Scan::Full(true),Some(current)));
+        };
         if previous.volume!=current.volume||previous.root!=current.root||previous.journal!=current.journal||previous.next<first||previous.next>current.next{
+            eprintln!("USN journal checkpoint expired or changed; verifying workspace");
             return Ok((Scan::Full(true),Some(current)));
         }
         let mut paths=if previous.next==current.next{std::collections::BTreeMap::new()}else{
@@ -245,7 +262,7 @@ pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Res
 pub fn save(db:&Index,cursor:Option<&Cursor>)->Result<()>{
     #[cfg(windows)]{
         if let Some(c)=cursor{
-            db.db.execute("INSERT INTO meta VALUES ('ntfs_usn_cursor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(c)?])?;
+            db.db.execute("INSERT INTO meta VALUES ('ntfs_usn_cursor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value<>excluded.value",[serde_json::to_string(c)?])?;
         }else{db.db.execute("DELETE FROM meta WHERE key='ntfs_usn_cursor'",[])?;}
     }
     #[cfg(not(windows))]let _=(db,cursor);

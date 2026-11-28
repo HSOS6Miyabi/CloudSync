@@ -39,7 +39,7 @@ jobs:
         run: |
           cargo test journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --test sync ntfs_usn_server_and_client_recover_after_restart -- --nocapture
+          cargo test --test sync ntfs_usn_ -- --nocapture
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
       - run: cargo build --release
@@ -148,9 +148,10 @@ jobs:
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_EXPLORER_TEST: '1'
-      - run: cargo test --test sync ntfs_usn_server_and_client_recover_after_restart -- --nocapture
+      - run: cargo test --test sync ntfs_usn_ -- --nocapture
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
+          CLOUDSYNC_USN_ACCESS: limited
       - run: cargo build
       - name: Verify native Windows 11 Explorer menu and availability status
         shell: powershell

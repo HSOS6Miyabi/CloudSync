@@ -66,4 +66,13 @@ fn physical_file_tree(){
     db.observe_filesystem(&w,true).unwrap();
     let n:u64=db.db.query_row("SELECT COUNT(*) FROM content_paths",[],|r|r.get(0)).unwrap();assert_eq!(n,count as u64);
     println!("METRIC physical_files={} scan_ms={}",n,begin.elapsed().as_millis());
+    let before=db.entry("d000000/f0000000").unwrap();
+    fs::write(root.join("d000000/f0000000"),b"updated").unwrap();
+    let begin=Instant::now();
+    assert!(db.observe_paths(&w,std::collections::BTreeMap::from([("d000000/f0000000".into(),false)])).unwrap());
+    println!("METRIC physical_files={} incremental_paths=1 update_ms={}",n,begin.elapsed().as_millis());
+    let after=db.entry("d000000/f0000000").unwrap();
+    assert_eq!(after.object_id,before.object_id);
+    assert_eq!(after.hash,digest(b"updated"));
+    assert_eq!(db.db.query_row("SELECT COUNT(*) FROM content_paths",[],|r|r.get::<_,u64>(0)).unwrap(),n);
 }
