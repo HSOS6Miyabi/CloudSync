@@ -30,6 +30,9 @@ Handle open(const wchar_t* p,DWORD access,DWORD share){
     return Handle(CreateFileW(p,access,share,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
 }
 constexpr DWORD sharing=FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE;
+bool no_sync_root(HRESULT hr){
+    return hr==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)||hr==HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION)||hr==HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE);
+}
 using ReadRange=int(*)(void*,const uint8_t*,uint32_t,int64_t,uint8_t*,uint32_t);
 struct Context{CF_CONNECTION_KEY key{};ReadRange read;void* user;};
 bool placeholder(HANDLE h){
@@ -327,7 +330,7 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
         std::vector<uint8_t> data(8192);DWORD used=0;
         auto q=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
         if(SUCCEEDED(q))return E_ACCESSDENIED;
-        if(q!=HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT))return q;
+        if(!no_sync_root(q))return q;
     }
     auto shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity));
     own=cs_root_owned(root);
@@ -353,7 +356,7 @@ int32_t cs_root_owned(const wchar_t* root){
     if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return E_INVALIDARG;
     std::vector<uint8_t> data(8192);DWORD used=0;
     auto hr=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
-    if(hr==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT))return S_FALSE;
+    if(no_sync_root(hr)&&!(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return S_FALSE;
     if(FAILED(hr))return hr;
     auto* i=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO*>(data.data());
     const char id[]="CloudSync.Native";
