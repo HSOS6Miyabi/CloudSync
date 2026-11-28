@@ -1,8 +1,10 @@
+param([string]$Executable = 'windows/build/Release/CloudSyncDesktop.exe',[switch]$RequireInstalledRuntime)
 $ErrorActionPreference = 'Stop'
-$exe = Join-Path $PWD 'windows/build/Release/CloudSyncDesktop.exe'
+$exe = (Resolve-Path $Executable).Path
 if (-not (Test-Path $exe)) { throw "Missing native desktop executable" }
 $runtime = Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8
 if (-not $runtime) {
+    if ($RequireInstalledRuntime) { throw 'Windows App Runtime missing after setup' }
     $installer = Join-Path $env:RUNNER_TEMP 'windowsappruntimeinstall-x64.exe'
     Invoke-WebRequest -Uri 'https://aka.ms/windowsappsdk/1.8/latest/windowsappruntimeinstall-x64.exe' -OutFile $installer
     $p = Start-Process -FilePath $installer -ArgumentList '--quiet' -Wait -PassThru

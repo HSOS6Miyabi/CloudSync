@@ -27,13 +27,18 @@ Deploy behind a TLS reverse proxy with HTTP/1.1 upstream, forwarded Upgrade/Conn
 
 ## Windows desktop
 
+Use `CloudSync-Setup-<version>-x64.exe` from the Windows installer artifact or a release. Setup installs the desktop application and Rust synchronization agent for the current Windows user, includes the Windows App Runtime 1.8 redistributable, and adds a Start menu shortcut. A desktop shortcut and startup on sign-in are optional. Silent installation: `CloudSync-Setup-<version>-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
+
+Upgrades stop the desktop agent gracefully and retain the workspace, index and settings. Uninstall preserves user files and the index, removes the startup entry and remembered token, and removes the Cloud Filter registration only after all placeholders have been restored to ordinary files. If online-only files remain, use **Account → Keep files locally and disconnect** while connected before retrying uninstall. The equivalent CLI command is `cloudsync detach --root <directory> --server <URL>` with `CLOUDSYNC_TOKEN` set. Without `--server`, detachment only proceeds for locally available files.
+
+
 The native C++/WinRT desktop application uses WinUI 3. Build the Rust agent first, then run:
 
     cmake -S windows -B windows/build -A x64
     cmake --build windows/build --config Release
     Copy-Item target/release/cloudsync.exe windows/build/Release/
 
-Install the Windows App SDK 1.8 runtime before starting CloudSyncDesktop.exe. Choose the server URL, local folder and separate index directory. The desktop application runs in the Windows notification area. Select its icon to open the activity center, or use the gear menu to open the settings window. The activity center displays recent file operations, current synchronization state, and shortcuts to the local folder and authenticated server file browser. Settings are organized into Sync and backup, Account, Notifications, and About. Pause for 2, 8, or 24 hours, or until manually resumed; the agent remains connected to Cloud Filter during the pause. Closing the settings window keeps synchronization running in the notification area. Remembered access tokens are encrypted using Windows DPAPI.
+When running directly from the build directory, install the Windows App SDK 1.8 runtime before starting CloudSyncDesktop.exe. To build the offline installer after compiling both binaries, run `pwsh -File windows/installer/build.ps1`. Inno Setup 6.3 or later and the Visual Studio x64 CRT redistributables are used by the packaging script. The installer and its SHA-256 checksum are written to `dist/installer`. Choose the server URL, local folder and separate index directory. The desktop application runs in the Windows notification area. Select its icon to open the activity center, or use the gear menu to open the settings window. The activity center displays recent file operations, current synchronization state, and shortcuts to the local folder and authenticated server file browser. Settings are organized into Sync and backup, Account, Notifications, and About. Pause for 2, 8, or 24 hours, or until manually resumed; the agent remains connected to Cloud Filter during the pause. Closing the settings window keeps synchronization running in the notification area. Remembered access tokens are encrypted using Windows DPAPI.
 
 ## Unix domain socket upstream
 

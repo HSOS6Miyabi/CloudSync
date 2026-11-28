@@ -22,7 +22,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
       - if: runner.os == 'Windows'
-        run: cargo test --test sync cloud_filter_hydration -- --nocapture
+        run: cargo test --test sync cloud_filter -- --nocapture
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
       - run: cargo build --release
@@ -61,3 +61,23 @@ jobs:
         with:
           name: cloudsync-desktop-x64
           path: windows/build/Release/
+      - name: Build offline Windows installer
+        shell: pwsh
+        run: ./windows/installer/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-installer-x64
+          path: dist/installer/*
+          if-no-files-found: error
+  installer:
+    needs: desktop
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudsync-installer-x64
+          path: dist/installer
+      - name: Test installation, upgrade and safe uninstallation
+        shell: pwsh
+        run: ./tests/windows-installer.ps1
