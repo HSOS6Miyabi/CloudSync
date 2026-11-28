@@ -31,8 +31,10 @@ mod records{
             let n=u32_at(b,0) as usize;
             ensure!(n>=60&&n<=b.len()&&n%8==0&&u16_at(b,4)==2,"unsupported USN record");
             let len=u16_at(b,56) as usize;let off=u16_at(b,58) as usize;
-            ensure!(off>=60&&off<=n&&len>0&&len<=n-off&&len%2==0,"invalid or unavailable USN filename");
-            let name=String::from_utf16(&b[off..off+len].chunks_exact(2).map(|x|u16::from_le_bytes([x[0],x[1]])).collect::<Vec<_>>())?;
+            let name=if len==0{String::new()}else{
+                ensure!(off>=60&&off<=n&&len<=n-off&&len%2==0,"invalid USN filename");
+                String::from_utf16(&b[off..off+len].chunks_exact(2).map(|x|u16::from_le_bytes([x[0],x[1]])).collect::<Vec<_>>())?
+            };
             let usn=u64_at(b,24) as i64;
             ensure!(usn>=0&&usn<next,"invalid USN record position");
             out.push(Record{id:u64_at(b,8),parent:u64_at(b,16),usn,reason:u32_at(b,40),attrs:u32_at(b,52),name});
@@ -40,10 +42,66 @@ mod records{
         }
         Ok((next,out))
     }
+    // Limited-access reads can return file identities with the filename removed.
+    // Resolve only affected IDs in their indexed parents, once per directory.
+    #[derive(Default)]
+    pub struct MissingNames{
+        parents:BTreeMap<(String,u64),BTreeMap<u64,bool>>,
+        count:usize,
+    }
+    impl MissingNames{
+        #[cfg(test)]
+        pub fn count_for_test(&self)->usize{self.count}
+        pub fn queue(&mut self,parent:&str,parent_id:u64,id:u64,structural:bool)->Result<()>{
+            let ids=self.parents.entry((parent.to_owned(),parent_id)).or_default();
+            if !ids.contains_key(&id){self.count+=1;}
+            *ids.entry(id).or_default()|=structural;
+            ensure!(self.count<=MAX_PATHS,"USN filename resolution exceeds path budget");
+            Ok(())
+        }
+        #[cfg(windows)]
+        pub fn resolve(self,w:&Workspace,volume:u64,mut mark:impl FnMut(String,bool)->Result<()>)->Result<()>{
+            if self.parents.is_empty(){return Ok(());}
+            w.verify()?;
+            let mut inspected=0usize;
+            for ((parent,parent_id),ids) in self.parents{
+                if parent.split('/').any(|p|p.eq_ignore_ascii_case(WORK)){continue;}
+                let p=if parent.is_empty(){w.root.clone()}else{w.path(&parent)?};
+                let expected=format!("{volume:x}:{parent_id:x}");
+                let current=match std::fs::symlink_metadata(&p){
+                    Ok(m)=>Some(m),
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+                    Err(e)=>return Err(e.into()),
+                };
+                if !current.as_ref().is_some_and(|m|m.is_dir()&&!m.file_type().is_symlink()&&crate::model::file_key(&p,m)==expected){
+                    ensure!(!parent.is_empty(),"workspace root changed");
+                    mark(parent,true)?;
+                    continue;
+                }
+                for child in std::fs::read_dir(&p)?{
+                    inspected+=1;
+                    ensure!(inspected<=262144,"USN filename resolution exceeds directory entry budget");
+                    let child=child?;
+                    if child.file_name().to_string_lossy().eq_ignore_ascii_case(WORK){continue;}
+                    let meta=std::fs::symlink_metadata(child.path())?;
+                    let key=crate::model::file_key(&child.path(),&meta);
+                    let (v,id)=key.split_once(':').context("missing file identity while resolving USN records")?;
+                    ensure!(u64::from_str_radix(v,16)?==volume,"workspace crosses a volume boundary");
+                    let id=u64::from_str_radix(id,16)?;
+                    let Some(structural)=ids.get(&id) else{continue;};
+                    let filename=child.file_name().into_string().map_err(|_|anyhow::anyhow!("unsupported NTFS filename"))?;
+                    let name=if parent.is_empty(){filename}else{format!("{parent}/{filename}")};
+                    mark(name,*structural&&meta.is_dir())?;
+                }
+            }
+            w.verify()
+        }
+    }
     pub struct Paths<'a>{
         ids:HashMap<u64,Vec<(&'a str,bool)>>,
         root:u64,
         pub paths:BTreeMap<String,bool>,
+        pub missing:MissingNames,
     }
     impl<'a> Paths<'a>{
         pub fn new(old:&'a Entries,cursor:&Cursor)->Result<Self>{
@@ -54,9 +112,9 @@ mod records{
                 let id=u64::from_str_radix(i,16)?;
                 ids.entry(id).or_default().push((p,e.kind=="dir"));
             }
-            Ok(Self{ids,root:cursor.root,paths:BTreeMap::new()})
+            Ok(Self{ids,root:cursor.root,paths:BTreeMap::new(),missing:MissingNames::default()})
         }
-        fn mark(&mut self,p:String,structural:bool)->Result<()>{
+        pub fn mark_path(&mut self,p:String,structural:bool)->Result<()>{
             if p.split('/').any(|s|s.eq_ignore_ascii_case(WORK)){return Ok(());}
             ensure!(valid_path(&p),"unsupported NTFS journal path");
             *self.paths.entry(p).or_default()|=structural;
@@ -70,15 +128,20 @@ mod records{
                 return Ok(());
             }
             let known=self.ids.get(&r.id).cloned().unwrap_or_default();
-            for(p,dir)in known{self.mark(p.to_owned(),structural&&dir)?;}
+            let has_known=!known.is_empty();
+            for(p,dir)in known{self.mark_path(p.to_owned(),structural&&dir)?;}
             // A moved or newly created directory is scanned as a subtree.
             // Its children need not yet have entries in the file ID map.
             let parents=if r.parent==self.root{vec![("",true)]}else{self.ids.get(&r.parent).cloned().unwrap_or_default()};
             for(p,dir)in parents{
                 if !dir{continue;}
+                if r.name.is_empty(){
+                    if structural||!has_known{self.missing.queue(p,r.parent,r.id,structural||!has_known)?;}
+                    continue;
+                }
                 ensure!(!r.name.contains(['/', '\\', '\0']),"invalid NTFS filename");
                 let name=if p.is_empty(){r.name.clone()}else{format!("{p}/{}",r.name)};
-                self.mark(name,structural&&r.attrs&DIRECTORY!=0)?;
+                self.mark_path(name,structural&&r.attrs&DIRECTORY!=0)?;
             }
             Ok(())
         }
@@ -112,7 +175,7 @@ mod native{
             ensure!(first>=0&&first<=next,"invalid USN journal range");
             Ok((Cursor{volume:self.volume,root:self.root,journal,next},first))
         }
-        fn changes_indexed(&self,db:&Index,previous:&Cursor,current:&Cursor,client:bool)->Result<std::collections::BTreeMap<String,bool>>{
+        fn changes_indexed(&self,w:&Workspace,db:&Index,previous:&Cursor,current:&Cursor,client:bool)->Result<std::collections::BTreeMap<String,bool>>{
             use std::collections::BTreeMap;
             let prefix=format!("{:x}:",current.volume);
             let upper=format!("{:x};",current.volume);
@@ -149,9 +212,10 @@ mod native{
                 *paths.entry(p).or_default()|=structural;
                 ensure!(paths.len()<=records::MAX_PATHS,"NTFS journal replay exceeds path budget");Ok(())
             };
+            let mut missing=records::MissingNames::default();
             let mut at=previous.next;let mut buf=vec![0u8;1024*1024];
             for _ in 0..64{
-                if at>=current.next{drop(mark);return Ok(paths);}
+                if at>=current.next{break;}
                 let mut used=0;hr(unsafe{cs_usn_read(self.handle,current.journal,at,buf.as_mut_ptr(),buf.len() as u32,&mut used)})?;
                 ensure!(used as usize<=buf.len(),"invalid USN response length");
                 let(next,rs)=records::parse(&buf[..used as usize])?;ensure!(next>at,"USN journal did not advance");
@@ -160,10 +224,16 @@ mod native{
                     if r.usn>=current.next{continue;}
                     let structural=r.reason&(0x100|0x200|0x1000|0x2000|0x10000|0x100000)!=0;
                     if r.id==current.root{ensure!(!structural,"workspace root changed");continue;}
-                    for(p,dir)in lookup(r.id)?{mark(p,structural&&dir)?;}
+                    let known=lookup(r.id)?;
+                    let has_known=!known.is_empty();
+                    for(p,dir)in known{mark(p,structural&&dir)?;}
                     let parents=if r.parent==current.root{vec![(String::new(),true)]}else{lookup(r.parent)?};
                     for(p,dir)in parents{
                         if !dir{continue;}
+                        if r.name.is_empty(){
+                            if structural||!has_known{missing.queue(&p,r.parent,r.id,structural||!has_known)?;}
+                            continue;
+                        }
                         ensure!(!r.name.contains(['/', '\\', '\0']),"invalid NTFS filename");
                         let name=if p.is_empty(){r.name.clone()}else{format!("{p}/{}",r.name)};
                         mark(name,structural&&r.attrs&0x10!=0)?;
@@ -171,16 +241,17 @@ mod native{
                 }
                 at=next;
             }
-            if at>=current.next{drop(mark);return Ok(paths);}
-            anyhow::bail!("USN journal replay exceeds read budget")
+            ensure!(at>=current.next,"USN journal replay exceeds read budget");
+            missing.resolve(w,current.volume,&mut mark)?;
+            drop(mark);Ok(paths)
         }
-        fn changes(&self,old:&Entries,previous:&Cursor,current:&Cursor)->Result<std::collections::BTreeMap<String,bool>>{
+        fn changes(&self,w:&Workspace,old:&Entries,previous:&Cursor,current:&Cursor)->Result<std::collections::BTreeMap<String,bool>>{
             let mut paths=records::Paths::new(old,current)?;
             let mut at=previous.next;
             let mut buf=vec![0u8;1024*1024];
             // Work and memory are bounded even on a busy shared volume.
             for _ in 0..64{
-                if at>=current.next{return Ok(paths.paths);}
+                if at>=current.next{break;}
                 let mut used=0;
                 hr(unsafe{cs_usn_read(self.handle,current.journal,at,buf.as_mut_ptr(),buf.len() as u32,&mut used)})?;
                 ensure!(used as usize<=buf.len(),"invalid USN response length");
@@ -192,7 +263,10 @@ mod native{
                 }
                 at=next;
             }
-            anyhow::bail!("USN journal replay exceeds read budget")
+            ensure!(at>=current.next,"USN journal replay exceeds read budget");
+            let missing=std::mem::take(&mut paths.missing);
+            missing.resolve(w,current.volume,|p,structural|paths.mark_path(p,structural))?;
+            Ok(paths.paths)
         }
     }
     use rusqlite::OptionalExtension;
@@ -206,13 +280,13 @@ mod native{
         }
     }
     pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
-        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(db,previous,current,true))
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,previous,current,true))
     }
     pub fn plan_server(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
-        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(db,previous,current,false))
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,previous,current,false))
     }
     pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
-        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes(old,previous,current))
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes(w,previous,current))
     }
     fn plan_with(w:&Workspace,db:&Index,requested:Scan,resume:bool,replay:impl FnOnce(&Volume,&Cursor,&Cursor)->Result<std::collections::BTreeMap<String,bool>>)->Result<(Scan,Option<Cursor>)>{
         let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
@@ -282,7 +356,10 @@ mod tests{
         r[24..32].copy_from_slice(&100i64.to_le_bytes());r[40..44].copy_from_slice(&0x100u32.to_le_bytes());
         r[56..58].copy_from_slice(&2u16.to_le_bytes());r[58..60].copy_from_slice(&60u16.to_le_bytes());r[60..62].copy_from_slice(&65u16.to_le_bytes());
         let (next,rs)=parse(&b).unwrap();assert_eq!(next,200);assert_eq!(rs.len(),1);assert_eq!(rs[0].name,"A");assert_eq!(rs[0].usn,100);
-        assert!(parse(&b[..71]).is_err());b[12]=3;assert!(parse(&b).is_err());
+        assert!(parse(&b[..71]).is_err());
+        let mut redacted=b.clone();redacted[64..68].fill(0);
+        let (_,rs)=parse(&redacted).unwrap();assert_eq!(rs[0].id,3);assert_eq!(rs[0].parent,2);assert!(rs[0].name.is_empty());
+        b[12]=3;assert!(parse(&b).is_err());
     }
     #[test]
     fn journal_rename_hardlinks_and_unrelated_paths(){
@@ -294,6 +371,19 @@ mod tests{
         p.add(Record{id:88,parent:1,usn:103,reason:0x100,attrs:0x10,name:".cloudsync-work".into()}).unwrap();
         assert_eq!(p.paths.len(),4);assert_eq!(p.paths.get("moved"),Some(&true));assert_eq!(p.paths.get("dir"),Some(&true));assert!(p.paths.contains_key("dir/file")&&p.paths.contains_key("linked"));
         assert!(p.add(Record{id:1,parent:9,usn:104,reason:0x2000,attrs:0x10,name:"root".into()}).is_err());
+    }
+    #[test]
+    fn nameless_records_use_indexed_parents(){
+        let old=Entries::from([("folder".into(),Entry{kind:"dir".into(),file_key:"a:2".into(),..Entry::default()}),("folder/file".into(),Entry{kind:"file".into(),file_key:"a:3".into(),..Entry::default()})]);
+        let c=Cursor{volume:10,root:1,journal:1,next:200};
+        let mut p=Paths::new(&old,&c).unwrap();
+        p.add(Record{id:3,parent:2,usn:101,reason:1,attrs:0,name:String::new()}).unwrap();
+        assert_eq!(p.paths.get("folder/file"),Some(&false));
+        p.add(Record{id:4,parent:2,usn:102,reason:0x100,attrs:0,name:String::new()}).unwrap();
+        p.add(Record{id:5,parent:999,usn:103,reason:0x100,attrs:0,name:String::new()}).unwrap();
+        // Duplicate records coalesce; unrelated parents do not expand the work set.
+        p.add(Record{id:4,parent:2,usn:104,reason:0x100,attrs:0,name:String::new()}).unwrap();
+        assert_eq!(p.missing.count_for_test(),1);
     }
     #[cfg(windows)]
     #[test]
