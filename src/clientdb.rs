@@ -188,7 +188,7 @@ pub fn replace_range_leaves(db:&Index,summary:&crate::range_tree::TreeSummary,se
     ensure!(selected.len()<=tree::MAX_LEAVES,"too many changed range leaves");
     let t=db.db.unchecked_transaction()?;
     for key in selected{
-        t.prepare_cached("DELETE FROM client_entries WHERE scope=1 AND cloudsync_leaf(path)=?1")?.execute([i64::from(*key)])?;
+        t.prepare_cached("DELETE FROM client_entries INDEXED BY client_range_leaf WHERE scope=1 AND cloudsync_leaf(path)=?1")?.execute([i64::from(*key)])?;
     }
     for(p,e)in entries{
         ensure!(valid_path(&p)&&e.valid()&&e.exists()&&selected.contains(&tree::leaf(&p)),"invalid range record");

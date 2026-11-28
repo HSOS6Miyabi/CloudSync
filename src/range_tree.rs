@@ -73,8 +73,8 @@ pub fn init(db:&Connection)->Result<()>{
 }
 fn rows_sql(scope:i64)->Result<&'static str>{
     match scope{
-        SERVER=>Ok("SELECT path,entry FROM entries WHERE cloudsync_leaf(path)=?1 ORDER BY path"),
-        REMOTE=>Ok("SELECT path,entry FROM client_entries WHERE scope=1 AND cloudsync_leaf(path)=?1 ORDER BY path"),
+        SERVER=>Ok("SELECT path,entry FROM entries INDEXED BY entries_range_leaf WHERE cloudsync_leaf(path)=?1 ORDER BY path"),
+        REMOTE=>Ok("SELECT path,entry FROM client_entries INDEXED BY client_range_leaf WHERE scope=1 AND cloudsync_leaf(path)=?1 ORDER BY path"),
         _=>anyhow::bail!("invalid range scope"),
     }
 }
@@ -185,6 +185,20 @@ pub fn server_entries(db:&Index,q:&LeafRequest)->Result<Entries>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn range_queries_search_the_expression_index(){
+        let temp=tempfile::tempdir().unwrap();
+        let db=Index::open(&temp.path().join("index.db"),temp.path()).unwrap();
+        for (scope,index) in [(SERVER,"entries_range_leaf"),(REMOTE,"client_range_leaf")]{
+            let query=format!("EXPLAIN QUERY PLAN {}",rows_sql(scope).unwrap());
+            let mut stmt=db.db.prepare(&query).unwrap();
+            let details:Vec<String>=stmt.query_map([42i64],|row|row.get(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert!(details.iter().any(|detail|detail.contains("SEARCH")&&detail.contains(index)),"{details:?}");
+        }
+        let mut stmt=db.db.prepare("EXPLAIN QUERY PLAN DELETE FROM client_entries INDEXED BY client_range_leaf WHERE scope=1 AND cloudsync_leaf(path)=?1").unwrap();
+        let details:Vec<String>=stmt.query_map([42i64],|row|row.get(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert!(details.iter().any(|detail|detail.contains("SEARCH")&&detail.contains("client_range_leaf")),"{details:?}");
+    }
     #[test]
     fn persists_only_dirty_leaves_and_matches_the_peer(){
         let t=tempfile::tempdir().unwrap();
