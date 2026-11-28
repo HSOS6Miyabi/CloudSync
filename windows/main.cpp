@@ -79,7 +79,30 @@ void trace(std::string const& stage) noexcept{
         if(n&&n<32768){std::ofstream out(fs::path(p),std::ios::app);out<<stage<<"\n";out.flush();}
     }catch(...){}
 }
-constexpr wchar_t settingsKey[]=L"Software\\CloudSync\\Desktop";
+constexpr wchar_t baseSettings[]=L"Software\\CloudSync\\Desktop";
+std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
+const wchar_t* settingsKey=settingsPath.c_str();
+std::wstring profile_key(std::wstring const& id){return id==L"default"?std::wstring(baseSettings):std::wstring(baseSettings)+L"\\Profiles\\"+id;}
+void choose_profile(std::wstring const& id){
+    if(id.empty()||id.size()>64||id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")!=std::wstring::npos)throw std::runtime_error("Invalid workspace profile");
+    profileId=id;settingsPath=profile_key(id);settingsKey=settingsPath.c_str();
+}
+std::wstring profile_title(){return profileId==L"default"?L"CloudSync":L"CloudSync "+profileId;}
+std::vector<std::wstring> profile_ids(){
+    std::vector<std::wstring> ids{L"default"};HKEY key{};
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,(std::wstring(baseSettings)+L"\\Profiles").c_str(),0,KEY_READ,&key)==ERROR_SUCCESS){
+        for(DWORD i=0;;++i){wchar_t b[256]{};DWORD n=256;auto r=RegEnumKeyExW(key,i,b,&n,nullptr,nullptr,nullptr,nullptr);if(r==ERROR_NO_MORE_ITEMS)break;if(r!=ERROR_SUCCESS){RegCloseKey(key);throw std::runtime_error("Cannot enumerate profiles");}
+            std::wstring id(b,n);if(!id.empty()&&id.size()<=64&&id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")==std::wstring::npos)ids.push_back(id);}
+        RegCloseKey(key);
+    }return ids;
+}
+bool profile_autostart(std::wstring const& id){
+    wchar_t b[8]{};DWORD bytes=sizeof b;return RegGetValueW(HKEY_CURRENT_USER,profile_key(id).c_str(),L"Autostart",RRF_RT_REG_SZ,nullptr,b,&bytes)==ERROR_SUCCESS&&wcscmp(b,L"1")==0;
+}
+void open_profile(std::wstring const& id,bool background=false){
+    auto exe=executable_dir()/L"CloudSyncDesktop.exe";auto args=L"--profile "+quote(id)+(background?L" --background":L"");
+    if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",exe.c_str(),args.c_str(),nullptr,SW_SHOWNORMAL))<=32)throw std::runtime_error("Cannot open workspace profile");
+}
 std::wstring load_setting(wchar_t const* name,std::wstring fallback={}){
     DWORD bytes=0;
     if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,name,RRF_RT_REG_SZ,nullptr,nullptr,&bytes)!=ERROR_SUCCESS||bytes>131072)return fallback;
@@ -93,30 +116,41 @@ void save_setting(wchar_t const* name,std::wstring const& value){
     auto e=RegSetValueExW(key,name,0,REG_SZ,reinterpret_cast<const BYTE*>(value.c_str()),static_cast<DWORD>((value.size()+1)*sizeof(wchar_t)));
     RegCloseKey(key);if(e!=ERROR_SUCCESS)throw std::runtime_error("cannot save settings");
 }
-void save_secret(std::wstring const& secret){
+void save_secret(std::wstring const& secret,const wchar_t* name=L"Token"){
     DATA_BLOB input{static_cast<DWORD>(secret.size()*sizeof(wchar_t)),reinterpret_cast<BYTE*>(const_cast<wchar_t*>(secret.data()))},encrypted{};
     if(!CryptProtectData(&input,L"CloudSync",nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&encrypted))throw std::runtime_error("cannot protect credentials");
     HKEY key{};auto r=RegCreateKeyExW(HKEY_CURRENT_USER,settingsKey,0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr);
-    if(r==ERROR_SUCCESS){r=RegSetValueExW(key,L"Token",0,REG_BINARY,encrypted.pbData,encrypted.cbData);RegCloseKey(key);}
+    if(r==ERROR_SUCCESS){r=RegSetValueExW(key,name,0,REG_BINARY,encrypted.pbData,encrypted.cbData);RegCloseKey(key);}
     LocalFree(encrypted.pbData);if(r!=ERROR_SUCCESS)throw std::runtime_error("cannot save credentials");
 }
-std::wstring load_secret(){
+std::wstring load_secret(const wchar_t* name=L"Token"){
     DWORD bytes=0;
-    if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,L"Token",RRF_RT_REG_BINARY,nullptr,nullptr,&bytes)!=ERROR_SUCCESS||bytes>131072)return {};
+    if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,name,RRF_RT_REG_BINARY,nullptr,nullptr,&bytes)!=ERROR_SUCCESS||bytes>131072)return {};
     std::vector<BYTE> b(bytes);
-    if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,L"Token",RRF_RT_REG_BINARY,nullptr,b.data(),&bytes)!=ERROR_SUCCESS)return {};
+    if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,name,RRF_RT_REG_BINARY,nullptr,b.data(),&bytes)!=ERROR_SUCCESS)return {};
     DATA_BLOB input{bytes,b.data()},plain{};
     if(!CryptUnprotectData(&input,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&plain))return {};
     std::wstring out(reinterpret_cast<wchar_t*>(plain.pbData),plain.cbData/sizeof(wchar_t));
     SecureZeroMemory(plain.pbData,plain.cbData);LocalFree(plain.pbData);return out;
 }
-std::vector<wchar_t> child_environment(std::wstring const& token){
+std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring const& password={}){
     LPWCH block=GetEnvironmentStringsW();if(!block)throw std::runtime_error("cannot read environment");
     std::vector<std::wstring> entries;
-    for(auto p=block;*p;p+=wcslen(p)+1){std::wstring s(p);if(_wcsnicmp(s.c_str(),L"CLOUDSYNC_TOKEN=",16)!=0)entries.push_back(std::move(s));}
-    FreeEnvironmentStringsW(block);entries.push_back(L"CLOUDSYNC_TOKEN="+token);
+    for(auto p=block;*p;p+=wcslen(p)+1){std::wstring s(p);if(!s.starts_with(L"=")&&(_wcsnicmp(s.c_str(),L"CLOUDSYNC_TOKEN=",16)==0||_wcsnicmp(s.c_str(),L"RESTIC_PASSWORD=",16)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_DESKTOP_PROFILE=",26)==0))continue;entries.push_back(std::move(s));}
+    FreeEnvironmentStringsW(block);entries.push_back(L"CLOUDSYNC_TOKEN="+token);entries.push_back(L"RESTIC_PASSWORD="+password);entries.push_back(L"CLOUDSYNC_DESKTOP_PROFILE="+profileId);
     std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> out;for(auto const& s:entries){out.insert(out.end(),s.begin(),s.end());out.push_back(0);}out.push_back(0);return out;
+}
+std::string run_agent(std::wstring arguments,std::wstring password={}){
+    auto exe=executable_dir()/L"cloudsync.exe";auto cmd=quote(exe.wstring())+L" "+arguments;SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE reader=nullptr,writer=nullptr;
+    if(!CreatePipe(&reader,&writer,&sa,0))throw std::runtime_error("Cannot create command output pipe");SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0);
+    STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;
+    PROCESS_INFORMATION pi{};auto env=child_environment(L"",password);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
+    BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),exe.parent_path().c_str(),&si,&pi);
+    SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));CloseHandle(writer);if(!ok){CloseHandle(reader);throw std::runtime_error("Cannot start CloudSync command");}
+    CloseHandle(pi.hThread);std::string out;char b[8192];DWORD n=0;bool truncated=false;while(ReadFile(reader,b,sizeof b,&n,nullptr)&&n){if(out.size()+n<=16*1024*1024)out.append(b,n);else truncated=true;}
+    CloseHandle(reader);WaitForSingleObject(pi.hProcess,INFINITE);DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);
+    if(code)throw std::runtime_error(out.empty()?"CloudSync command failed":out);if(truncated)throw std::runtime_error("Command result exceeds the display limit");return out;
 }
 SolidColorBrush brush(uint8_t r,uint8_t g,uint8_t b,uint8_t a=255){return SolidColorBrush(Windows::UI::Color{a,r,g,b});}
 TextBlock text(hstring const& value,double size=14,bool bold=false){
@@ -308,10 +342,11 @@ std::wstring time_text(uint64_t stamp){
     wchar_t b[64]{};wcsftime(b,64,L"%b %d, %H:%M",&t);return b;
 }
 void startup_setting(bool enabled){
+    for(auto const& id:profile_ids())enabled=enabled||profile_autostart(id);
     constexpr wchar_t run[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     HKEY key{};if(RegCreateKeyExW(HKEY_CURRENT_USER,run,0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr)!=ERROR_SUCCESS)throw std::runtime_error("cannot update Windows startup");
     LONG result=ERROR_SUCCESS;
-    if(enabled){auto value=quote((executable_dir()/L"CloudSyncDesktop.exe").wstring())+L" --background";result=RegSetValueExW(key,L"CloudSync",0,REG_SZ,reinterpret_cast<const BYTE*>(value.c_str()),static_cast<DWORD>((value.size()+1)*sizeof(wchar_t)));}
+    if(enabled){auto value=quote((executable_dir()/L"CloudSyncDesktop.exe").wstring())+L" --all-profiles --background";result=RegSetValueExW(key,L"CloudSync",0,REG_SZ,reinterpret_cast<const BYTE*>(value.c_str()),static_cast<DWORD>((value.size()+1)*sizeof(wchar_t)));}
     else {result=RegDeleteValueW(key,L"CloudSync");if(result==ERROR_FILE_NOT_FOUND)result=ERROR_SUCCESS;}
     RegCloseKey(key);if(result!=ERROR_SUCCESS)throw std::runtime_error("cannot update Windows startup");
 }
@@ -359,7 +394,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 
     Window settings{nullptr},panel{nullptr};
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
-    PasswordBox token{nullptr};
+    PasswordBox token{nullptr},repositoryPassword{nullptr};
+    ComboBox storageMode{nullptr};TextBox storageConfig{nullptr},repositoryLabel{nullptr},remoteCheck{nullptr};
+    ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false;
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr};
     Button gearButton{nullptr};MenuFlyout settingsMenu{nullptr};MenuFlyoutSubItem pauseSubmenu{nullptr};
@@ -403,7 +440,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!trayAdded)return;
         if(iconState!=icon){auto next=make_cloud_icon(icon);if(next){if(trayIcon)DestroyIcon(trayIcon);trayIcon=next;}iconState=icon;}
         NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_TIP|NIF_SHOWTIP|NIF_ICON;n.hIcon=trayIcon;
-        std::wstring tip=L"CloudSync — "+std::wstring(title);wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
+        std::wstring tip=profile_title()+L" — "+std::wstring(title);wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
     }
     void update_status(hstring const& title,hstring const& description,bool busy,int icon=0){
         status.Text(title);detail.Text(description);settingsStatus.Text(title);progress.IsActive(busy);
@@ -416,9 +453,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         try{f();}catch(hresult_error const& e){update_status(L"Attention required",e.message(),false,2);add_log(e.message().c_str());}
         catch(std::exception const& e){auto message=to_hstring(e.what());update_status(L"Attention required",message,false,2);add_log(message.c_str());}
     }
-    void browse(TextBox const& target){
+    void browse(TextBox const& target,bool directory=true){
         auto dialog=create_instance<IFileOpenDialog>(CLSID_FileOpenDialog);
-        DWORD options{};check_hresult(dialog->GetOptions(&options));check_hresult(dialog->SetOptions(options|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST));
+        DWORD options{};check_hresult(dialog->GetOptions(&options));check_hresult(dialog->SetOptions(options|(directory?FOS_PICKFOLDERS:FOS_FILEMUSTEXIST)|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST));
         auto hr=dialog->Show(hwnd(settings));if(hr==HRESULT_FROM_WIN32(ERROR_CANCELLED))return;check_hresult(hr);
         com_ptr<IShellItem> item;check_hresult(dialog->GetResult(item.put()));
         PWSTR name=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&name));target.Text(hstring(name));CoTaskMemFree(name);
@@ -463,11 +500,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     std::wstring registered_endpoint(){
         return load_setting(L"RegisteredEndpoint",load_setting(L"Server"));
     }
+    int mode() const{return storageMode?std::clamp(storageMode.SelectedIndex(),0,2):0;}
+    uint64_t remote_check(){
+        std::wstring v(remoteCheck.Text());size_t end=0;auto n=std::stoull(v,&end);
+        if(end!=v.size()||n>86400)throw std::runtime_error("Remote checking interval must be 0 to 86400 seconds");return n;
+    }
     void check_workspace_settings(){
         auto previous=registered_root();if(previous.empty())return;
         auto next=std::wstring(root.Text());std::error_code ec;
         bool same=!next.empty()&&fs::equivalent(fs::path(previous),fs::path(next),ec)&&!ec;
-        if(!same||!cloud.IsOn()||registered_endpoint()!=std::wstring(server.Text()))
+        auto endpoint=mode()==0?std::wstring(server.Text()):std::wstring(storageConfig.Text());
+        if(!same||!(mode()==2||(mode()==0&&cloud.IsOn()))||load_setting(L"RegisteredMode",L"0")!=std::to_wstring(mode())||registered_endpoint()!=endpoint||
+            (mode()==2&&load_setting(L"RegisteredLabel",std::wstring(repositoryLabel.Text()))!=std::wstring(repositoryLabel.Text()))||
+            load_setting(L"RegisteredState",load_setting(L"State"))!=std::wstring(state.Text()))
             throw std::runtime_error("Keep files locally and disconnect the existing Files On-Demand workspace before changing its folder, server or Files On-Demand setting.");
     }
     unsigned transfer_parallelism(){
@@ -477,15 +522,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void persist(){
         check_workspace_settings();
+        save_setting(L"Mode",std::to_wstring(mode()));save_setting(L"StorageConfig",std::wstring(storageConfig.Text()));
+        save_setting(L"RepositoryLabel",std::wstring(repositoryLabel.Text()));save_setting(L"RemoteCheck",std::to_wstring(remote_check()));
+        save_setting(L"DirectInitialize",initializeDirect.IsOn()?L"1":L"0");save_setting(L"DirectMtime",checkMtime.IsOn()?L"1":L"0");save_setting(L"DirectDelete",deleteRemote.IsOn()?L"1":L"0");
         save_setting(L"Server",std::wstring(server.Text()));save_setting(L"Root",std::wstring(root.Text()));save_setting(L"State",std::wstring(state.Text()));
-        save_setting(L"Cloud",cloud.IsOn()?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Interval",std::to_wstring(scan_interval()));save_setting(L"Parallelism",std::to_wstring(transfer_parallelism()));
+        save_setting(L"Cloud",(mode()==2||(mode()==0&&cloud.IsOn()))?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Interval",std::to_wstring(scan_interval()));save_setting(L"Parallelism",std::to_wstring(transfer_parallelism()));
         save_setting(L"Autostart",autostart.IsOn()?L"1":L"0");save_setting(L"NotifyError",notifyError.IsOn()?L"1":L"0");save_setting(L"NotifyComplete",notifyComplete.IsOn()?L"1":L"0");
         if(remember.IsOn()){auto secret=std::wstring(token.Password());if(secret.size()>=16)save_secret(secret);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));}
         else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");
+        if(remember.IsOn()){auto pass=std::wstring(repositoryPassword.Password());if(!pass.empty())save_secret(pass,L"RepositoryPassword");else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RepositoryPassword");SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));}
+        else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RepositoryPassword");
         startup_setting(autostart.IsOn());
     }
-    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret){
-        auto env=child_environment(secret);
+    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={}){
+        auto env=child_environment(secret,password);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
         if(!CreatePipe(&pipe,&writer,&sa,0))throw std::runtime_error("cannot create activity pipe");
         SetHandleInformation(pipe,HANDLE_FLAG_INHERIT,0);
@@ -500,18 +550,25 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void launch(){
         if(child)return;
         std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
-        if(!fs::is_directory(folder)||(!endpoint.starts_with(L"http://")&&!endpoint.starts_with(L"https://"))||db.empty()||secret.size()<16)throw std::runtime_error("Enter a server URL, an existing folder, a separate index directory and an access token of at least 16 characters.");
+        auto selectedMode=mode();
+        std::wstring config(storageConfig.Text()),password(repositoryPassword.Password()),label(repositoryLabel.Text());
+        if(!fs::is_directory(folder)||db.empty())throw std::runtime_error("Choose an existing local folder and a separate index directory.");
+        if(selectedMode==0&&((!endpoint.starts_with(L"http://")&&!endpoint.starts_with(L"https://"))||secret.size()<16))throw std::runtime_error("Enter a server URL and an access token of at least 16 characters.");
+        if(selectedMode!=0&&!fs::is_regular_file(config))throw std::runtime_error("Select a storage configuration JSON file.");
+        if(selectedMode==2&&(password.empty()||label.empty()))throw std::runtime_error("Enter the repository password and workspace label.");
         auto secs=scan_interval();fs::create_directories(db);activeState=fs::canonical(db);activeRoot=fs::canonical(folder);activeEndpoint=endpoint;
         persist();
-        activeCloud=cloud.IsOn();detaching=false;detachOnly=false;detachSucceeded=false;
-        if(activeCloud){save_setting(L"RegisteredRoot",activeRoot.wstring());save_setting(L"RegisteredEndpoint",endpoint);}
+        activeCloud=selectedMode==2||(selectedMode==0&&cloud.IsOn());detaching=false;detachOnly=false;detachSucceeded=false;
+        if(activeCloud){save_setting(L"RegisteredRoot",activeRoot.wstring());save_setting(L"RegisteredEndpoint",selectedMode==0?endpoint:config);save_setting(L"RegisteredMode",std::to_wstring(selectedMode));save_setting(L"RegisteredLabel",label);save_setting(L"RegisteredState",db);}
         std::error_code ec;fs::remove(activeState/L"stop.request",ec);fs::remove(activeState/L"sync.request",ec);fs::remove(activeState/L"detach.request",ec);
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
         const wchar_t* modes[]={L"sse",L"websocket",L"poll"};
         int mode=std::clamp(transport.SelectedIndex(),0,2);
-        std::wstring cmd=quote(exe.wstring())+L" client --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(transfer_parallelism());
-        if(cloud.IsOn())cmd+=L" --cloud-files";
-        spawn_agent(exe,cmd,secret);
+        auto locations=L" --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring());std::wstring cmd=quote(exe.wstring());
+        if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(transfer_parallelism());if(cloud.IsOn())cmd+=L" --cloud-files";}
+        else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
+        else{cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(remote_check());}
+        spawn_agent(exe,cmd,secret,std::move(password));
         detachButton.IsEnabled(activeCloud);
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
         events.clear();render_recent();summary.Text(L"Checking files…");pending.clear();paused=false;wasError=false;
@@ -528,9 +585,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto exe=executable_dir()/L"cloudsync.exe";
             std::wstring secret(token.Password());
             auto endpoint=registered_endpoint();
-            std::wstring cmd=quote(exe.wstring())+L" detach --root "+quote(previous);
-            if(secret.size()>=16&&!endpoint.empty())cmd+=L" --server "+quote(endpoint);
-            spawn_agent(exe,cmd,secret);
+            std::wstring cmd=quote(exe.wstring());
+            if(load_setting(L"RegisteredMode",L"0")==L"2"){
+                cmd+=L" restic --storage "+quote(endpoint)+L" detach-workspace --root "+quote(previous)+L" --state "+quote(load_setting(L"RegisteredState",load_setting(L"State")))+L" --label "+quote(load_setting(L"RegisteredLabel",load_setting(L"RepositoryLabel")));
+                auto pass=std::wstring(repositoryPassword.Password());if(pass.empty())throw std::runtime_error("Enter the repository password to disconnect");
+                spawn_agent(exe,cmd,secret,std::move(pass));
+            }else{cmd+=L" detach --root "+quote(previous);if(secret.size()>=16&&!endpoint.empty())cmd+=L" --server "+quote(endpoint);spawn_agent(exe,cmd,secret);}
             detaching=true;detachOnly=true;detachSucceeded=false;activeCloud=false;
         }
         connect.IsEnabled(false);disconnect.IsEnabled(false);apply.IsEnabled(false);detachButton.IsEnabled(false);
@@ -609,7 +669,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(line=="DETACH START"){update_status(L"Keeping files on this device",L"Restoring online-only files.",true,1);return;}
         if(line=="DETACH OK"){
             detachSucceeded=true;detaching=false;activeCloud=false;
-            save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"Cloud",L"0");cloud.IsOn(false);
+            save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);
             add_log(L"Files restored locally. CloudSync disconnected.");
             update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);return;
         }
@@ -718,7 +778,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){
             DWORD code=0;GetExitCodeProcess(child,&code);CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;
             bool completedDetach=detachSucceeded||(!code&&detachOnly);
-            if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
+            if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
             detaching=false;detachOnly=false;detachSucceeded=false;activeCloud=false;
             connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty());paused=false;
             if(completedDetach)update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);
@@ -771,6 +831,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(msg==self->taskbarCreated){self->trayAdded=false;self->tray_add();return 0;}
             if(msg==activateMessage){self->safe([self]{self->show_panel();});return 0;}
             if(msg==shutdownMessage){self->safe([self]{self->quit();});return 0;}
+            if(msg==WM_COPYDATA){auto data=reinterpret_cast<COPYDATASTRUCT*>(l);if(data&&data->dwData==0x43534831&&data->cbData>=sizeof(wchar_t)&&data->cbData<=65536&&data->cbData%sizeof(wchar_t)==0){auto b=static_cast<const wchar_t*>(data->lpData);auto n=data->cbData/sizeof(wchar_t);if(b&&b[n-1]==0){self->show_history(std::wstring(b,n-1));return TRUE;}}return FALSE;}
             if(msg==trayMessage){auto event=LOWORD(l);if(event==WM_CONTEXTMENU){self->tray_context();return 0;}if(event==NIN_SELECT||event==NIN_KEYSELECT){self->safe([self]{if(self->panelVisible)self->hide_panel();else self->show_panel();});return 0;}}
             if(msg==WM_QUERYENDSESSION){if(self->child)try{self->request(L"stop.request");}catch(...){}return TRUE;}
         }
@@ -779,7 +840,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void create_tray(){
         taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");WNDCLASSW wc{};wc.lpfnWndProc=tray_proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=trayClass;
         if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)throw std::runtime_error("cannot register notification host");
-        trayWindow=CreateWindowExW(WS_EX_TOOLWINDOW,trayClass,L"CloudSync",WS_OVERLAPPED,0,0,0,0,nullptr,nullptr,wc.hInstance,this);
+        trayWindow=CreateWindowExW(WS_EX_TOOLWINDOW,trayClass,profile_title().c_str(),WS_OVERLAPPED,0,0,0,0,nullptr,nullptr,wc.hInstance,this);
         if(!trayWindow)throw std::runtime_error("cannot create notification host");tray_add();
         job=CreateJobObjectW(nullptr,nullptr);if(job){JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits));}
     }
@@ -841,8 +902,50 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         });
         auto row=Grid();row.ColumnSpacing(8);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);row.Children().Append(box);auto select=button(L"Browse…");select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);row.Children().Append(select);select.Click([this,box](auto&&,auto&&){safe([this,box]{browse(box);});});return row;
     }
+    winrt::fire_and_forget initialize_repository(){
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        if(child){settingsStatus.Text(L"Disconnect before initializing a repository");co_return;}
+        std::wstring config(storageConfig.Text()),password(repositoryPassword.Password());
+        if(config.empty()||password.empty()){settingsStatus.Text(L"Select a configuration and enter the repository password");co_return;}
+        auto dialog=ContentDialog();dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());dialog.Title(box_value(L"Initialize an empty repository?"));dialog.Content(box_value(L"An encrypted Restic repository will be created only if the destination is empty."));dialog.PrimaryButtonText(L"Initialize");dialog.CloseButtonText(L"Cancel");
+        if(co_await dialog.ShowAsync()!=ContentDialogResult::Primary){SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));co_return;}
+        settingsStatus.Text(L"Initializing repository…");std::string error;
+        co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" init",std::move(password));}catch(std::exception const& e){error=e.what();}
+        co_await ui;if(!quitting)settingsStatus.Text(error.empty()?hstring(L"Repository initialized"):to_hstring(error));
+    }
+    winrt::fire_and_forget show_history(std::wstring selected){
+        if(historyOpen||quitting)co_return;auto lifetime=get_strong();winrt::apartment_context ui;historyOpen=true;
+        show_settings(1);settingsStatus.Text(L"Loading file history…");auto config=std::wstring(storageConfig.Text()),password=std::wstring(repositoryPassword.Password()),label=std::wstring(repositoryLabel.Text());std::string result,error;std::wstring relative;
+        try{
+            co_await winrt::resume_background();
+            try{
+                auto selection=Windows::Data::Json::JsonObject::Parse(to_hstring(run_agent(L"shell-lookup --path "+quote(selected))));
+                auto w=selection.GetNamedObject(L"workspace");if(w.GetNamedString(L"profile")!=hstring(profileId)||w.GetNamedString(L"mode")!=L"restic")throw std::runtime_error("Select a file in this repository workspace");
+                relative=std::wstring(selection.GetNamedString(L"repository_path"));if(password.empty())throw std::runtime_error("Enter the repository password in Settings");
+                result=run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(relative)+L" --label "+quote(label),password);
+            }catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
+            co_await ui;if(quitting){historyOpen=false;co_return;}if(!error.empty())throw std::runtime_error(error);
+            auto versions=Windows::Data::Json::JsonArray::Parse(to_hstring(result));auto list=ListView();list.MaxHeight(380);list.SelectionMode(ListViewSelectionMode::Single);
+            std::vector<std::wstring> ids;
+            for(auto const& value:versions){auto v=value.GetObject();if(v.GetNamedString(L"kind")!=L"file")continue;auto id=std::wstring(v.GetNamedString(L"snapshot"));ids.push_back(id);auto row=StackPanel();row.Spacing(4);row.Padding({6,8,6,8});row.Children().Append(text(v.GetNamedString(L"time"),14,true));row.Children().Append(subdued(hstring(size_text(static_cast<uint64_t>(v.GetNamedNumber(L"size")))+L" · "+id.substr(0,12))));list.Items().Append(row);}
+            auto body=StackPanel();body.Spacing(12);body.Children().Append(text(hstring(fs::path(selected).filename().wstring()),16,true));body.Children().Append(subdued(L"Restore a copy of a historical version. Your current file is preserved."));
+            if(ids.empty())body.Children().Append(text(L"No file versions are available."));else{list.SelectedIndex(0);body.Children().Append(list);}
+            auto dialog=ContentDialog();dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());dialog.Title(box_value(L"File history"));dialog.Content(body);dialog.PrimaryButtonText(L"Restore copy");dialog.IsPrimaryButtonEnabled(!ids.empty());dialog.CloseButtonText(L"Close");
+            auto choice=co_await dialog.ShowAsync();if(choice==ContentDialogResult::Primary&&list.SelectedIndex()>=0&&static_cast<size_t>(list.SelectedIndex())<ids.size()){
+                auto id=ids[list.SelectedIndex()];auto source=fs::path(selected);auto save=create_instance<IFileSaveDialog>(CLSID_FileSaveDialog);auto name=source.stem().wstring()+L" (version "+id.substr(0,8)+L")"+source.extension().wstring();check_hresult(save->SetFileName(name.c_str()));
+                auto hr=save->Show(hwnd(settings));if(hr!=HRESULT_FROM_WIN32(ERROR_CANCELLED)){
+                    check_hresult(hr);com_ptr<IShellItem> item;check_hresult(save->GetResult(item.put()));PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));std::wstring output(raw);CoTaskMemFree(raw);
+                    if(fs::exists(output))throw std::runtime_error("Choose a new filename to preserve existing data.");
+                    settingsStatus.Text(L"Restoring file version…");
+                    co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relative)+L" --output "+quote(output),password);}catch(std::exception const& e){error=e.what();}
+                    co_await ui;if(!error.empty())throw std::runtime_error(error);if(!quitting)settingsStatus.Text(L"Historical version restored as a separate file");
+                }
+            }else if(!quitting)settingsStatus.Text(L"File history");
+        }catch(hresult_error const& e){if(!quitting)settingsStatus.Text(e.message());}catch(std::exception const& e){if(!quitting)settingsStatus.Text(to_hstring(e.what()));}
+        SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));historyOpen=false;
+    }
     void build_settings(){
-        trace("settings: create window");settings=Window();settings.Title(L"CloudSync Settings");settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
+        trace("settings: create window");settings=Window();settings.Title(hstring(profile_title()+L" Settings"));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
         auto layout=Grid();row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);col_def(layout,GridUnitType::Pixel,222);col_def(layout,GridUnitType::Star);
         auto navColumn=layout.ColumnDefinitions().GetAt(0);
         layout.SizeChanged([navColumn](auto&&,SizeChangedEventArgs const& e){
@@ -885,7 +988,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         syncPage.Children().Append(setting_card(L"Advanced settings",L"All notification methods use the same HTTP synchronization protocol.",advanced));
         pages.push_back(syncPage);
         trace("settings: account page");auto accountPage=page(L"Account",L"Manage your CloudSync connection and local workspace.");
+        auto profiles=StackPanel();profiles.Spacing(10);auto names=ComboBox();names.Header(box_value(L"Workspace profile"));names.HorizontalAlignment(HorizontalAlignment::Stretch);
+        auto ids=profile_ids();int current=0;for(auto const& id:ids){if(id==profileId)current=static_cast<int>(names.Items().Size());names.Items().Append(box_value(hstring(id)));}names.SelectedIndex(current);profiles.Children().Append(names);
+        auto switchProfile=button(L"Open selected workspace");switchProfile.Click([this,names](auto&&,auto&&){safe([&]{auto value=names.SelectedItem();if(value)open_profile(std::wstring(unbox_value<hstring>(value)));});});profiles.Children().Append(switchProfile);
+        auto newProfile=TextBox();newProfile.Header(box_value(L"New profile name"));newProfile.PlaceholderText(L"work, photos, backup");profiles.Children().Append(newProfile);
+        auto addProfile=button(L"Add workspace");addProfile.Click([this,newProfile](auto&&,auto&&){safe([&]{auto id=std::wstring(newProfile.Text());if(id.empty()||id==L"default"||id.size()>64||id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")!=std::wstring::npos)throw std::runtime_error("Use a unique name with lowercase letters, digits or hyphens");open_profile(id);});});profiles.Children().Append(addProfile);
+        accountPage.Children().Append(setting_card(L"Workspaces",L"Profiles have independent settings, credentials, synchronization processes and notification icons.",profiles));
         auto connection=StackPanel();connection.Spacing(12);
+        storageMode=ComboBox();storageMode.Header(box_value(L"Synchronization mode"));storageMode.HorizontalAlignment(HorizontalAlignment::Stretch);
+        for(auto name:{L"CloudSync server",L"Direct storage",L"Restic repository"})storageMode.Items().Append(box_value(hstring(name)));
+        int configuredMode=0;try{configuredMode=std::stoi(load_setting(L"Mode",L"0"));}catch(...){}storageMode.SelectedIndex(std::clamp(configuredMode,0,2));connection.Children().Append(storageMode);
         server=TextBox();server.Header(box_value(L"Server URL"));server.PlaceholderText(L"https://sync.example.com");server.Text(hstring(load_setting(L"Server")));connection.Children().Append(server);
         token=PasswordBox();token.Header(box_value(L"Access token"));token.PlaceholderText(L"Server access token");auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
         remember=toggle(L"Remember access token on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
@@ -893,9 +1005,30 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         connect=button(L"Connect");connect.Background(brush(23,110,199));connect.Foreground(brush(255,255,255));connect.HorizontalAlignment(HorizontalAlignment::Stretch);
         disconnect=button(L"Disconnect");disconnect.IsEnabled(false);disconnect.HorizontalAlignment(HorizontalAlignment::Stretch);Grid::SetColumn(disconnect,1);
         buttons.Children().Append(connect);buttons.Children().Append(disconnect);connection.Children().Append(buttons);
-        accountPage.Children().Append(setting_card(L"CloudSync account",L"Use the access token configured on your synchronization server.",connection));
+        accountPage.Children().Append(setting_card(L"Connection",L"Choose a synchronization mode and enter its credentials.",connection));
+        auto storage=StackPanel();storage.Spacing(10);
+        storageConfig=TextBox();storageConfig.Header(box_value(L"Storage configuration JSON"));storageConfig.Text(hstring(load_setting(L"StorageConfig")));storage.Children().Append(storageConfig);
+        auto selectConfig=button(L"Choose storage configuration…");selectConfig.Click([this](auto&&,auto&&){safe([this]{browse(storageConfig,false);});});storage.Children().Append(selectConfig);
+        storage.Children().Append(subdued(L"Local filesystem, S3, SFTP, WebDAV, FTP and FTPS. Configure backend options and credential environment variable names in the JSON file."));
+        initializeDirect=toggle(L"Initialize an empty direct-storage destination",load_setting(L"DirectInitialize",L"0")==L"1");storage.Children().Append(initializeDirect);
+        checkMtime=toggle(L"Check remote modification times",load_setting(L"DirectMtime",L"0")==L"1");storage.Children().Append(checkMtime);
+        deleteRemote=toggle(L"Propagate local file deletions",load_setting(L"DirectDelete",L"0")==L"1");storage.Children().Append(deleteRemote);
+        repositoryLabel=TextBox();repositoryLabel.Header(box_value(L"Repository workspace label"));repositoryLabel.Text(hstring(load_setting(L"RepositoryLabel",profileId)));storage.Children().Append(repositoryLabel);
+        repositoryPassword=PasswordBox();repositoryPassword.Header(box_value(L"Restic repository password"));auto pass=load_secret(L"RepositoryPassword");repositoryPassword.Password(hstring(pass));if(!pass.empty())remember.IsOn(true);SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));storage.Children().Append(repositoryPassword);
+        remoteCheck=TextBox();remoteCheck.Header(box_value(L"Remote snapshot check (seconds, 0 = single writer)"));remoteCheck.Text(hstring(load_setting(L"RemoteCheck",L"60")));storage.Children().Append(remoteCheck);
+        auto initRepo=button(L"Initialize Restic repository");initRepo.Click([this](auto&&,auto&&){initialize_repository();});storage.Children().Append(initRepo);
+        auto historyButton=button(L"File version history");historyButton.Click([this](auto&&,auto&&){safe([this]{TextBox selected;browse(selected,false);if(!selected.Text().empty())show_history(std::wstring(selected.Text()));});});storage.Children().Append(historyButton);
+        auto visibility=[this,storage,initRepo,historyButton]{
+            auto m=mode();auto native=m==0?Visibility::Visible:Visibility::Collapsed;auto direct=m==1?Visibility::Visible:Visibility::Collapsed;auto restic=m==2?Visibility::Visible:Visibility::Collapsed;
+            server.Visibility(native);token.Visibility(native);storage.Visibility(m==0?Visibility::Collapsed:Visibility::Visible);
+            initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);
+            repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
+            cloud.IsEnabled(m==0);if(m==2)cloud.IsOn(true);if(m==1)cloud.IsOn(false);
+        };
+        storageMode.SelectionChanged([visibility](auto&&,auto&&){visibility();});visibility();
+        accountPage.Children().Append(setting_card(L"Storage and repository",L"Configure direct transfers or a snapshot-backed workspace.",storage));
         auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(L"CloudSync folder"));root.Text(hstring(load_setting(L"Root")));folders.Children().Append(folder_field(root));
-        state=TextBox();state.Header(box_value(L"Index directory"));state.Text(hstring(load_setting(L"State",local_app_data()+L"\\CloudSync\\Workspace")));folders.Children().Append(folder_field(state));
+        state=TextBox();state.Header(box_value(L"Index directory"));state.Text(hstring(load_setting(L"State",local_app_data()+L"\\CloudSync\\Workspace"+(profileId==L"default"?L"":L"-"+profileId))));folders.Children().Append(folder_field(state));
         accountPage.Children().Append(setting_card(L"Your folders",L"Choose any existing directory. The SQLite index is stored separately.",folders));
         detachButton=button(L"Keep files locally and disconnect");detachButton.IsEnabled(!registered_root().empty());
         detachButton.Click([this](auto&&,auto&&){confirm_detach();});
@@ -1066,10 +1199,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         build_panel();trace("panel built");build_settings();trace("settings built");create_tray();trace("tray ready");update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
         timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));timer.Tick([this](auto&&,auto&&){poll();});timer.Start();nextUpdateCheck=unix_time()+10;
         if(smoke){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
-        if(!root.Text().empty()&&!server.Text().empty()&&token.Password().size()>=16)safe([this]{launch();});
+        if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())))safe([this]{launch();});
         else show_settings(1);
         if(child&&std::wstring(GetCommandLineW()).find(L"--background")==std::wstring::npos)show_panel();
         if(!trayAdded&&!settingsVisible)show_settings();
+        if(!historySelection.empty())show_history(historySelection);
       }catch(hresult_error const& e){trace("OnLaunched HRESULT: "+to_string(e.message()));throw;}
       catch(std::exception const& e){trace(std::string("OnLaunched error: ")+e.what());throw;}
     }
@@ -1077,22 +1211,39 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     std::wstring commandLine=GetCommandLineW();
     bool smoke=commandLine.find(L"--smoke-test")!=std::wstring::npos;
-    if(commandLine.find(L"--shutdown")!=std::wstring::npos){
-        if(auto h=FindWindowW(L"CloudSync.NotificationHost",L"CloudSync"))
-            return PostMessageW(h,WM_APP+44,0,0)?0:1;
-        return 0;
+    try{
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);if(!argv)return 1;
+        std::vector<std::wstring> args;for(int i=1;i<argc;++i)args.emplace_back(argv[i]);LocalFree(argv);
+        auto has=[&](std::wstring const& v){return std::find(args.begin(),args.end(),v)!=args.end();};
+        auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};
+        if(has(L"--shutdown")){EnumWindows([](HWND h,LPARAM)->BOOL{wchar_t cls[128]{};if(GetClassNameW(h,cls,128)&&wcscmp(cls,L"CloudSync.NotificationHost")==0)PostMessageW(h,WM_APP+44,0,0);return TRUE;},0);return 0;}
+        if(has(L"--all-profiles")){for(auto const& id:profile_ids())if(profile_autostart(id))open_profile(id,true);return 0;}
+        auto id=value(L"--profile");if(!id.empty())choose_profile(id);
+        for(auto const& action:{L"--shell-exclude",L"--shell-include",L"--shell-history"}){
+            auto path=value(action);if(path.empty())continue;
+            if(wcscmp(action,L"--shell-history")==0){auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(run_agent(L"shell-lookup --path "+quote(path))));auto workspace=result.GetNamedObject(L"workspace");if(workspace.GetNamedString(L"mode")!=L"restic")throw std::runtime_error("File history is available for repository workspaces");choose_profile(std::wstring(workspace.GetNamedString(L"profile")));historySelection=path;}
+            else{auto result=run_agent(L"shell-exclude --path "+quote(path)+(wcscmp(action,L"--shell-include")==0?L" --include":L""));if(wcscmp(action,L"--shell-include")==0&&Windows::Data::Json::JsonObject::Parse(to_hstring(result)).GetNamedBoolean(L"excluded"))MessageBoxW(nullptr,L"The file is still excluded by a custom or parent-directory rule.",L"CloudSync",MB_ICONINFORMATION);return 0;}
+        }
+    }catch(hresult_error const& e){MessageBoxW(nullptr,e.message().c_str(),L"CloudSync",MB_ICONERROR);return 1;}
+    catch(std::exception const& e){MessageBoxA(nullptr,e.what(),"CloudSync",MB_ICONERROR);return 1;}
+    HANDLE presence=CreateMutexW(nullptr,FALSE,L"Local\\CloudSync.Desktop");
+    auto mutexName=L"Local\\CloudSync.Desktop.Profile."+profileId;HANDLE instance=CreateMutexW(nullptr,TRUE,mutexName.c_str());
+    if(!instance){if(presence)CloseHandle(presence);return 1;}
+    if(GetLastError()==ERROR_ALREADY_EXISTS){
+        if(auto h=FindWindowW(L"CloudSync.NotificationHost",profile_title().c_str())){
+            if(!historySelection.empty()){COPYDATASTRUCT data{0x43534831,static_cast<DWORD>((historySelection.size()+1)*sizeof(wchar_t)),historySelection.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
+            else PostMessageW(h,WM_APP+43,0,0);
+        }CloseHandle(instance);if(presence)CloseHandle(presence);return smoke?1:0;
     }
-    HANDLE instance=CreateMutexW(nullptr,TRUE,L"Local\\CloudSync.Desktop");
-    if(!instance)return 1;
-    if(GetLastError()==ERROR_ALREADY_EXISTS){if(auto h=FindWindowW(L"CloudSync.NotificationHost",L"CloudSync"))PostMessageW(h,WM_APP+43,0,0);CloseHandle(instance);return smoke?1:0;}
     int result=0;
     try{
-        trace("main: initialize apartment");init_apartment(apartment_type::single_threaded);
+        trace("main: initialize apartment");
         PACKAGE_VERSION minVersion{};
         check_hresult(MddBootstrapInitialize2(0x00010008,L"",minVersion,0x0010));
         trace("main: runtime initialized");Application::Start([](auto&&){trace("main: application start");make<App>();});trace("main: application stopped");
         MddBootstrapShutdown();
     }catch(hresult_error const& e){trace("main HRESULT: "+to_string(e.message()));if(!smoke)MessageBoxW(nullptr,e.message().c_str(),L"CloudSync Desktop",MB_ICONERROR);result=1;}
     catch(std::exception const& e){trace(std::string("main error: ")+e.what());if(!smoke)MessageBoxA(nullptr,e.what(),"CloudSync Desktop",MB_ICONERROR);result=1;}
-    ReleaseMutex(instance);CloseHandle(instance);return result;
+    ReleaseMutex(instance);CloseHandle(instance);if(presence)CloseHandle(presence);return result;
 }

@@ -81,9 +81,22 @@ Name: "{autodesktop}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; Working
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "CloudSync"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "Token"; Flags: uninsdeletevalue
 
+Root: HKCU; Subkey: "Software\CloudSync\Desktop\Profiles"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "RepositoryPassword"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.Exclude"; ValueType: string; ValueData: "Exclude from CloudSync"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.Exclude\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-exclude ""%1"""
+Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.Include"; ValueType: string; ValueData: "Include in CloudSync"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.Include\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-include ""%1"""
+Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.History"; ValueType: string; ValueData: "CloudSync file history"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\CloudSync.History\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-history ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\CloudSync.Exclude"; ValueType: string; ValueData: "Exclude from CloudSync"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\CloudSync.Exclude\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-exclude ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\CloudSync.Include"; ValueType: string; ValueData: "Include in CloudSync"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\CloudSync.Include\command"; ValueType: string; ValueData: """{app}\CloudSyncDesktop.exe"" --shell-include ""%1"""
+
 [Run]
 Filename: "{app}\CloudSyncDesktop.exe"; Description: "Open CloudSync"; Flags: nowait postinstall skipifsilent unchecked
-Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--background"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
+Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--all-profiles --background"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
 
 [Code]
 const
@@ -171,7 +184,7 @@ begin
       RegWriteStringValue(HKCU, SettingsKey, 'Autostart', '1');
     if RegQueryStringValue(HKCU, SettingsKey, 'Autostart', Autostart) and (Autostart = '1') then
       RegWriteStringValue(HKCU, RunKey, 'CloudSync',
-        '"' + ExpandConstant('{app}\CloudSyncDesktop.exe') + '" --background');
+        '"' + ExpandConstant('{app}\CloudSyncDesktop.exe') + '" --all-profiles --background');
   end;
 end;
 

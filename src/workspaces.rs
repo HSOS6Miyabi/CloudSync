@@ -9,7 +9,7 @@ pub struct Registration{
     root_id:String,state_id:String,
 }
 #[derive(Debug,Serialize)]
-pub struct Selection{pub workspace:Registration,pub relative:String,pub excluded:bool}
+pub struct Selection{pub workspace:Registration,pub relative:String,pub excluded:bool,pub repository_path:String}
 pub struct Registry{directory:PathBuf}
 fn valid_profile(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')}
 fn identity(p:&Path)->Result<String>{
@@ -93,7 +93,16 @@ impl Registry{
             let relative=rel.to_str().context("unsupported workspace path")?.replace('\\',"/");
             ensure!(crate::model::valid_path(&relative),"invalid workspace selection");
             let excluded=crate::exclusions::Rules::read(&r.state)?.excludes(&relative);
-            return Ok(Selection{workspace:r,relative,excluded})
+            let mut prefix="workspace".to_owned();
+            if r.mode=="restic"{
+                use rusqlite::OptionalExtension;
+                let db=rusqlite::Connection::open_with_flags(r.state.join("restic-workspace.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                db.busy_timeout(std::time::Duration::from_secs(3))?;
+                let head:Option<String>=db.query_row("SELECT value FROM meta WHERE key='restic_head'",[],|r|r.get(0)).optional()?;
+                if let Some(head)=head{let head:serde_json::Value=serde_json::from_str(&head)?;prefix=head.get("root").and_then(|v|v.as_str()).context("invalid repository head")?.to_owned();}
+            }
+            let repository_path=if prefix.is_empty(){relative.clone()}else{format!("{prefix}/{relative}")};
+            return Ok(Selection{workspace:r,relative,excluded,repository_path})
         }
         anyhow::bail!("Select a file or directory inside a configured CloudSync workspace")
     }
