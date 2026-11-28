@@ -96,6 +96,98 @@ impl Client{
             if seq==p.seq{return Ok(());}
         }
     }
+    fn stream_snapshot(&self,epoch:&str,seq:u64,visit:&mut dyn FnMut(String,Entry)->Result<()>)->Result<()>{
+        let mut after=String::new();
+        loop{
+            let response=self.req(reqwest::Method::GET,"/v1/snapshot/page").query(&[("epoch",epoch.into()),("seq",seq.to_string()),("after",after.clone()),("limit","1024".into())]).send()?;
+            if after.is_empty()&&response.status()==reqwest::StatusCode::NOT_FOUND{
+                let v:Snapshot=self.get("/v1/snapshot",&[])?;
+                ensure!(v.epoch==epoch&&v.seq==seq,"snapshot changed");
+                for(p,e)in v.entries{visit(p,e)?;}return Ok(());
+            }
+            let page:SnapshotPage=response.error_for_status()?.json()?;
+            ensure!(page.epoch==epoch&&page.seq==seq&&page.entries.len()<=1024,"invalid snapshot page");
+            let mut last=after.clone();
+            for(p,e)in page.entries{
+                ensure!(p>last&&valid_path(&p)&&e.valid()&&e.exists(),"invalid snapshot entry");
+                last=p.clone();visit(p,e)?;
+            }
+            match page.next{
+                None=>return Ok(()),
+                Some(next)=>{ensure!(next==last&&next>after,"invalid snapshot continuation");after=next;}
+            }
+        }
+    }
+    fn fetch_index(&self)->Result<(String,u64)>{
+        use crate::clientdb as d;
+        let (mut epoch,mut seq)=d::cursor(&self.db)?;
+        loop{
+            let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
+            ensure!(epoch.is_empty()||p.epoch==epoch&&p.seq>=seq,"remote history changed; keep local files and recover from backup");
+            if p.reset{
+                if epoch.is_empty(){
+                    d::replace_remote(&self.db,&p.epoch,p.seq,None,|visit|self.stream_snapshot(&p.epoch,p.seq,visit))?;
+                    return Ok((p.epoch,p.seq));
+                }
+                let r:Ranges=self.get("/v1/ranges",&[])?;
+                ensure!(r.epoch==epoch&&r.seq>=seq,"history changed");
+                let own=d::remote_summaries(&self.db)?;
+                let diff:BTreeSet<u8>=own.keys().chain(r.groups.keys()).copied().filter(|k|own.get(k)!=r.groups.get(k)).collect();
+                if !diff.is_empty()&&d::count(&self.db,1)? >=1024{
+                    match self.sketch_recover_index(&r){
+                        Ok(())=>return Ok((r.epoch,r.seq)),
+                        Err(e)=>eprintln!("Sketch recovery will use partition summaries: {e:#}"),
+                    }
+                }
+                if diff.is_empty(){
+                    d::apply_sketch(&self.db,&r.epoch,r.seq,&[],&Entries::new(),&r.groups)?;
+                }else if diff.len()>128{
+                    d::replace_remote(&self.db,&r.epoch,r.seq,Some(&r.groups),|visit|self.stream_snapshot(&r.epoch,r.seq,visit))?;
+                }else{
+                    d::replace_remote(&self.db,&r.epoch,r.seq,Some(&r.groups),|visit|{
+                        d::for_remote(&self.db,|p,e|{if !diff.contains(&prefix(&p)){visit(p,e)?;}Ok(())})?;
+                        for k in &diff{
+                            let part:Entries=self.get("/v1/bucket",&[("epoch",r.epoch.clone()),("seq",r.seq.to_string()),("bucket",k.to_string())])?;
+                            for(p,e)in part{ensure!(prefix(&p)==*k,"invalid range");visit(p,e)?;}
+                        }
+                        Ok(())
+                    })?;
+                }
+                return Ok((r.epoch,r.seq));
+            }
+            ensure!(p.epoch==epoch,"history changed");
+            let mut next=seq;
+            for ch in &p.changes{
+                ensure!(ch.seq==next.checked_add(1).context("journal sequence overflow")?&&ch.seq<=p.seq&&valid_path(&ch.path)&&ch.entry.valid(),"invalid change");
+                next=ch.seq;
+            }
+            ensure!(next>seq||next==p.seq,"journal page did not advance");
+            if !p.changes.is_empty(){self.db.apply_remote_page(&epoch,seq,&p.changes)?;}
+            seq=next;epoch=p.epoch;
+            if seq==p.seq{return Ok((epoch,seq));}
+        }
+    }
+    fn sketch_recover_index(&self,summary:&Ranges)->Result<()>{
+        use std::io::Read;
+        use crate::sketch::{DiskRecovery,Lookup,CELL_BYTES,MAX_CELLS};
+        let mut dec=DiskRecovery::new(&self.db)?;
+        let mut start=0usize;let mut count=64usize;
+        while start<MAX_CELLS{
+            count=count.min(MAX_CELLS-start);
+            let r=self.req(reqwest::Method::GET,"/v1/sketch").query(&[("epoch",summary.epoch.clone()),("seq",summary.seq.to_string()),("start",start.to_string()),("count",count.to_string())]).send()?.error_for_status()?;
+            let mut bytes=Vec::with_capacity(count*CELL_BYTES);
+            r.take((count*CELL_BYTES+1) as u64).read_to_end(&mut bytes)?;
+            start+=count;
+            if dec.add(&bytes,count)?{
+                let (removed,ids)=dec.finish(&self.db)?;
+                let received=if ids.is_empty(){Entries::new()}else{self.post("/v1/sketch/lookup",&Lookup{epoch:summary.epoch.clone(),seq:summary.seq,tokens:ids.clone()})?};
+                crate::sketch::verify_lookup(&ids,&received)?;
+                return crate::clientdb::apply_sketch(&self.db,&summary.epoch,summary.seq,&removed,&received,&summary.groups);
+            }
+            count*=2;
+        }
+        anyhow::bail!("snapshot difference exceeded sketch budget")
+    }
     fn sketch_recover(&self,old:&Entries,summary:&Ranges)->Result<Entries>{
         use std::io::Read;
         use crate::sketch::{Recovery,Lookup,CELL_BYTES,MAX_CELLS};
@@ -193,32 +285,44 @@ impl Client{
         if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,e)?;}}
         Ok(())
     }
-    fn preserve_tree(&self,s:&ClientState,root:&str,local:&Entries)->Result<()>{
-        use crate::reconcile::subtree;
-        let changed:Vec<_>=subtree(local,root).filter(|(p,e)|!s.base.get(*p).is_some_and(|b|b.same(e))).collect();
-        if changed.is_empty(){return Ok(());}
-        let mut h=blake3::Hasher::new();
-        h.update(self.id.as_bytes());h.update(root.as_bytes());
-        for (p,e) in &changed{
-            h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());h.update(e.kind.as_bytes());h.update(e.hash.as_bytes());
-        }
-        let cp=format!("CloudSync-conflict-{}-{}",&self.id[..8],&h.finalize().to_hex().as_str()[..20]);
-        let mut copies=std::collections::BTreeMap::<String,(&str,Entry)>::new();
-        copies.insert(cp.clone(),("",Entry::directory()));
-        for (p,e) in changed{
-            let dest=format!("{cp}/{p}");
-            for (i,_) in dest.match_indices('/'){
-                copies.entry(dest[..i].to_string()).or_insert(("",Entry::directory()));
+    fn preserve_tree_indexed(&self,epoch:&str,root:&str)->Result<()>{
+        use crate::clientdb as d;
+        let mut h=blake3::Hasher::new();h.update(self.id.as_bytes());h.update(root.as_bytes());
+        let mut after=String::new();let mut found=false;
+        loop{
+            let rows=d::changed_local(&self.db,root,&after)?;
+            if rows.is_empty(){break;}
+            for(p,e)in rows{
+                found=true;h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());h.update(e.kind.as_bytes());h.update(e.hash.as_bytes());after=p;
             }
-            copies.insert(dest,(p.as_str(),e.clone()));
         }
-        for (p,(source,e)) in copies{
-            ensure!(valid_path(&p),"conflict destination exceeds supported path length");
-            let remote=s.remote.get(&p).cloned().unwrap_or_default();
-            ensure!(!remote.exists()||remote.same(&e),"conflict destination occupied: {p}");
-            if !remote.same(&e){
-                self.push(s,&p,source,&e,&remote)?;
-                if e.kind=="file"{self.activity(&p,"conflict",e.size);}
+        if !found{return Ok(());}
+        let cp=format!("CloudSync-conflict-{}-{}",&self.id[..8],&h.finalize().to_hex().as_str()[..20]);
+        let state=ClientState{epoch:epoch.into(),..ClientState::default()};
+        let ensure_dir=|name:&str|->Result<()>{
+            ensure!(valid_path(name),"conflict directory exceeds supported path length");
+            if d::remember_conflict_dir(&self.db,name)?{
+                let e=d::entry(&self.db.db,1,name)?;
+                ensure!(!e.exists()||e.kind=="dir","conflict destination occupied: {name}");
+                if !e.exists(){self.push(&state,name,"",&Entry::directory(),&e)?;}
+            }
+            Ok(())
+        };
+        ensure_dir(&cp)?;
+        after.clear();
+        loop{
+            let rows=d::changed_local(&self.db,root,&after)?;
+            if rows.is_empty(){break;}
+            for(p,e)in rows{
+                let dest=format!("{cp}/{p}");ensure!(valid_path(&dest),"conflict destination exceeds supported path length");
+                for(i,_)in dest.match_indices('/'){ensure_dir(&dest[..i])?;}
+                if e.kind=="dir"{ensure_dir(&dest)?;}
+                else{
+                    let remote=d::entry(&self.db.db,1,&dest)?;
+                    ensure!(!remote.exists()||remote.same(&e),"conflict destination occupied: {dest}");
+                    if !remote.same(&e){self.push(&state,&dest,&p,&e,&remote)?;self.activity(&dest,"conflict",e.size);}
+                }
+                after=p;
             }
         }
         eprintln!("Preserved concurrent directory changes: {cp}");Ok(())
@@ -265,7 +369,7 @@ impl Client{
             if l.kind=="file"{
                 let (parent,name)=p.rsplit_once('/').map_or(("",p),|(a,b)|(a,b));
                 let cp=format!("{}{}.conflict-{}-{}",if parent.is_empty(){String::new()}else{format!("{parent}/")},if name.len()<80{name.to_string()}else{digest(name.as_bytes())[..16].to_string()},&self.id[..8],&l.hash[..12]);
-                let prior=s.remote.get(&cp).cloned().unwrap_or_default();
+                let prior=crate::clientdb::entry(&self.db.db,1,&cp)?;
                 ensure!(!prior.exists()||prior.same(&l),"conflict destination occupied");
                 if !prior.same(&l){self.push(s,&cp,p,&l,&prior)?;}
                 self.activity(&cp,"conflict",l.size);
@@ -281,39 +385,52 @@ impl Client{
         if let Ok(line)=serde_json::to_string(&a){println!("ACTIVITY {line}");}
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None,false)}
-    fn reconcile_moves(&self,s:&mut ClientState,previous:&Entries)->Result<()>{
-        use crate::moves::{pairs,clean_move,digest_tree,MoveRequest,MoveReceipt};
+    fn reconcile_moves_indexed(&self,mut epoch:String,mut seq:u64)->Result<(String,u64)>{
+        use crate::clientdb as d;
+        use crate::moves::{MoveRequest,MoveReceipt};
         let mut pushed=false;
-        for(from,to)in pairs(previous,&s.observed,|e|&e.file_key){
-            if !clean_move(&s.base,&s.remote,&s.observed,&from,&to){continue;}
-            if digest_tree(&s.base,&from,true)!=digest_tree(&s.remote,&from,true){continue;}
-            if to.rsplit_once('/').is_some_and(|(p,_)|!s.remote.get(p).is_some_and(|e|e.kind=="dir")){continue;}
-            let actual=crate::moves::scan(&self.w,&to)?;
-            if digest_tree(&actual,&to,false)!=digest_tree(&s.observed,&to,false){continue;}
-            let basis=digest_tree(&s.remote,&from,true);
-            let id=digest(&serde_json::to_vec(&(&self.id,&s.epoch,&from,&to,&basis))?);
-            let request=MoveRequest{id,epoch:s.epoch.clone(),source:from,destination:to,basis};
-            let response=self.req(reqwest::Method::POST,"/v1/move").json(&request).send()?;
-            if matches!(response.status(),reqwest::StatusCode::NOT_FOUND|reqwest::StatusCode::NOT_IMPLEMENTED){continue;}
-            let _:MoveReceipt=response.error_for_status()?.json()?;pushed=true;
+        let mut after=String::new();
+        d::begin_moves(&self.db)?;
+        loop{
+            let rows=d::move_candidates(&self.db,true,&after)?;
+            if rows.is_empty(){break;}
+            for(from,to)in rows{
+                after=from.clone();
+                if d::move_handled(&self.db,&from)?{continue;}
+                if !d::clean_move(&self.db,1,2,&from,&to)?{continue;}
+                let basis=d::tree_digest(&self.db,1,&from,true)?;
+                if d::tree_digest(&self.db,0,&from,true)?!=basis{continue;}
+                if let Some((p,_))=to.rsplit_once('/'){if d::entry(&self.db.db,1,p)?.kind!="dir"{continue;}}
+                if !d::verify_tree(&self.w,&self.db,&to)?{continue;}
+                let id=digest(&serde_json::to_vec(&(&self.id,&epoch,&from,&to,&basis.1))?);
+                let request=MoveRequest{id,epoch:epoch.clone(),source:from.clone(),destination:to,basis:basis.1};
+                let response=self.req(reqwest::Method::POST,"/v1/move").json(&request).send()?;
+                if matches!(response.status(),reqwest::StatusCode::NOT_FOUND|reqwest::StatusCode::NOT_IMPLEMENTED){return Ok((epoch,seq));}
+                let _:MoveReceipt=response.error_for_status()?.json()?;
+                pushed=true;d::mark_move_handled(&self.db,&from)?;
+            }
         }
-        if pushed{self.fetch(s)?;}
-        for(from,to)in pairs(&s.base,&s.remote,|e|&e.object_id){
-            if !clean_move(&s.base,&s.observed,&s.remote,&from,&to){continue;}
-            if to.rsplit_once('/').is_some_and(|(p,_)|!s.observed.get(p).is_some_and(|e|e.kind=="dir")){continue;}
-            let actual=crate::moves::scan(&self.w,&from)?;
-            if digest_tree(&actual,&from,false)!=digest_tree(&s.observed,&from,false){continue;}
-            crate::moves::rename_no_replace(&self.w.path(&from)?,&self.w.path(&to)?)?;
-            let next=crate::moves::scan(&self.w,&to)?;
-            let former:Vec<_>=crate::reconcile::subtree(&s.observed,&from).map(|(p,_)|p.clone()).collect();
-            self.db.save_observed_delta(&former,&next)?;
-            for p in former{s.observed.remove(&p);}
-            s.observed.extend(next);
+        if pushed{(epoch,seq)=self.fetch_index()?;}
+        after.clear();d::begin_moves(&self.db)?;
+        loop{
+            let rows=d::move_candidates(&self.db,false,&after)?;
+            if rows.is_empty(){break;}
+            for(from,to)in rows{
+                after=from.clone();
+                if d::move_handled(&self.db,&from)?{continue;}
+                if !d::clean_move(&self.db,2,1,&from,&to)?{continue;}
+                if let Some((p,_))=to.rsplit_once('/'){if d::entry(&self.db.db,2,p)?.kind!="dir"{continue;}}
+                if !d::verify_tree(&self.w,&self.db,&from)?{continue;}
+                crate::moves::rename_no_replace(&self.w.path(&from)?,&self.w.path(&to)?)?;
+                d::observe(&self.w,&self.db,Scan::Paths(std::collections::BTreeMap::from([(from.clone(),true),(to,true)])))?;
+                d::mark_move_handled(&self.db,&from)?;
+            }
         }
-        Ok(())
+        Ok((epoch,seq))
     }
     fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool)->Result<()>{
-        if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&crate::journal::idle(&self.w,&self.db)?{
+        use crate::clientdb as d;
+        if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&!d::has_pending(&self.db)?&&crate::journal::idle(&self.w,&self.db)?{
             if let Some((epoch,seq,count,bytes))=&self.idle{
                 self.w.verify()?;
                 let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
@@ -325,46 +442,47 @@ impl Client{
         self.idle=None;
         let recovered=self.db.pending()?.is_some();
         self.db.recover(&self.w)?;
-        let mut s=self.db.client_state()?;
         let mode=if recovered{Scan::Full(true)}else{mode};
-        let (mode,cursor)=crate::journal::plan(&self.w,&self.db,&s.observed,mode,resume&&!recovered)?;
+        let (mode,cursor)=crate::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
         let scrub=matches!(mode,Scan::Full(true));
-        let previous=std::mem::take(&mut s.observed);
-        let local=match crate::catalog::observe_local(&self.w,&self.db,&previous,mode){Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}};
-        if let Err(e)=self.db.save_observed(&previous,&local){if let Some(o)=observer{o.invalidate();}return Err(e);}
+        if let Err(e)=d::observe(&self.w,&self.db,mode){
+            if let Some(o)=observer{o.invalidate();}return Err(e);
+        }
         crate::journal::save(&self.db,cursor.as_ref())?;
-        s.observed=local;
         if scrub{crate::catalog::prune(&self.db.db)?;crate::storage::cleanup_client(&self.w,&self.db,&crate::storage::Policy::default())?;}
-        self.fetch(&mut s)?;
-        if let Err(e)=self.reconcile_moves(&mut s,&previous){if let Some(o)=observer{o.invalidate();}return Err(e);}
-        drop(previous);
-        let plan=crate::reconcile::plan(&s.base,&s.observed,&s.remote);
-        for (p,d) in &plan{
-            if d.preserve{self.preserve_tree(&s,p,&s.observed)?;}
+        let (epoch,seq)=self.fetch_index()?;
+        let (epoch,seq)=match self.reconcile_moves_indexed(epoch,seq){
+            Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}
+        };
+        d::prepare(&self.db)?;
+        let mut after=String::new();
+        while let Some(root)=d::next_preserve(&self.db,&after)?{
+            self.preserve_tree_indexed(&epoch,&root)?;after=root;
         }
-        let absent=Entry::default();
-        let keys:BTreeSet<String>=s.base.keys().chain(s.remote.keys()).chain(s.observed.keys()).filter(|p|{
-            let b=s.base.get(*p).unwrap_or(&absent);let l=s.observed.get(*p).unwrap_or(&absent);let r=s.remote.get(*p).unwrap_or(&absent);
-            !(l.same(b)&&r.same(b)&&r.revision==b.revision)
-        }).cloned().collect();
-        let mut paths:Vec<_>=keys.into_iter().collect();
-        paths.sort_by_key(|p|crate::reconcile::rank(p,s.base.get(p).unwrap_or(&absent),s.observed.get(p).unwrap_or(&absent),s.remote.get(p).unwrap_or(&absent),&plan));
+        d::adopt_matching(&self.db,self.cloud.is_some())?;
         let mut errors=Vec::new();let mut started=false;
-        for p in paths{
-            let l=s.observed.get(&p).cloned().unwrap_or_default();let b=s.base.get(&p).cloned().unwrap_or_default();let r=s.remote.get(&p).cloned().unwrap_or_default();
-            if l.same(&b)&&r.same(&b)&&r.revision==b.revision{continue;}
-            if !started{println!("SYNC START");started=true;}
-            let outcome=match crate::reconcile::decision(&plan,&p){
-                Some(d)=>self.reconcile_forced(&mut s,&p,l,d.side),
-                None=>self.reconcile(&mut s,&p,l)
-            };
-            if let Err(e)=outcome{if let Some(o)=observer{o.invalidate();}errors.push(format!("{p}: {e}"));if errors.len()>=32{break;}}
+        loop{
+            let work=d::work(&self.db)?;
+            if work.is_empty(){break;}
+            for(p,side)in work{
+                let (mut state,local)=d::path_state(&self.db,&epoch,seq,&p)?;
+                if !started{println!("SYNC START");started=true;}
+                let outcome=match side{
+                    Some(side)=>self.reconcile_forced(&mut state,&p,local,side),
+                    None=>self.reconcile(&mut state,&p,local),
+                };
+                if let Err(e)=outcome{
+                    if let Some(o)=observer{o.invalidate();}errors.push(format!("{p}: {e}"));
+                }
+                d::done(&self.db,&p)?;
+                if errors.len()>=32{break;}
+            }
+            if errors.len()>=32{break;}
         }
+        d::settle(&self.db)?;
         ensure!(errors.is_empty(),"{}",errors.join("\n"));
-        let mut count=0u64;let mut bytes=0u64;for e in s.base.values(){if e.kind=="file"{count+=1;bytes=bytes.saturating_add(e.size);}}
-        if s.observed.len()==s.base.len()&&s.remote.len()==s.base.len()&&s.base.iter().all(|(p,e)|s.observed.get(p).is_some_and(|v|v.same(e))&&s.remote.get(p).is_some_and(|v|v.same(e)&&v.revision==e.revision)){
-            self.idle=Some((s.epoch,s.seq,count,bytes));
-        }
+        let (count,bytes)=d::summary(&self.db)?;
+        if !d::has_pending(&self.db)?{self.idle=Some((epoch,seq,count,bytes));}
         println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(())
     }
     pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{

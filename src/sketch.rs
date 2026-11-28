@@ -179,6 +179,54 @@ impl Recovery{
         Ok((next,added.into_iter().map(Token::text).collect()))
     }
 }
+pub struct DiskRecovery{
+    own:Vec<Cell>,
+    cells:Vec<Cell>,
+    decoded:Option<(BTreeSet<Token>,BTreeSet<Token>)>,
+}
+impl DiskRecovery{
+    pub fn new(db:&Index)->Result<Self>{
+        ensure!(crate::clientdb::count(db,1)?<=MAX_SYMBOLS as u64,"local snapshot is too large for sketch recovery");
+        let mut own=vec![Cell::empty();MAX_CELLS];
+        crate::clientdb::for_remote(db,|p,e|{
+            let t=token(&p,&e);let hash=t.hash();let mut seed=hash;let mut at=0;
+            while at<MAX_CELLS{
+                let c=&mut own[at];c.symbol=c.symbol.xor(&t);c.hash^=hash;c.count+=1;
+                at=next_index(at,&mut seed);
+            }
+            Ok(())
+        })?;
+        Ok(Self{own,cells:Vec::new(),decoded:None})
+    }
+    pub fn add(&mut self,data:&[u8],count:usize)->Result<bool>{
+        ensure!(count>0&&count<=MAX_CELLS-self.cells.len()&&data.len()==count*CELL_BYTES,"invalid sketch response size");
+        for cell in data.chunks_exact(CELL_BYTES){
+            let n=i64::from_le_bytes(cell[40..48].try_into().unwrap());
+            ensure!(n>=0&&n<=MAX_SYMBOLS as i64,"invalid sketch count");
+            let own=self.own[self.cells.len()];
+            self.cells.push(Cell{symbol:Token(cell[..32].try_into().unwrap()).xor(&own.symbol),hash:u64::from_le_bytes(cell[32..40].try_into().unwrap())^own.hash,count:n-own.count});
+        }
+        self.decoded=peel(&self.cells);
+        Ok(self.decoded.is_some())
+    }
+    pub fn finish(self,db:&Index)->Result<(Vec<String>,Vec<String>)>{
+        let (mut removed,added)=self.decoded.context("sketch is incomplete")?;
+        let mut paths=Vec::with_capacity(removed.len());
+        if !removed.is_empty(){
+            crate::clientdb::for_remote(db,|p,e|{
+                if removed.remove(&token(&p,&e)){paths.push(p);}
+                Ok(())
+            })?;
+        }
+        ensure!(removed.is_empty(),"decoded unknown local symbol");
+        Ok((paths,added.into_iter().map(Token::text).collect()))
+    }
+}
+pub fn verify_lookup(requested:&[String],received:&Entries)->Result<()>{
+    let expected:BTreeSet<_>=requested.iter().cloned().collect();
+    let actual:BTreeSet<_>=received.iter().map(|(p,e)|token(p,e).text()).collect();
+    ensure!(expected==actual&&received.len()==expected.len(),"sketch lookup mismatch");Ok(())
+}
 pub fn complete(mut entries:Entries,requested:&[String],received:Entries,summary:&Ranges)->Result<Entries>{
     let expected:BTreeSet<_>=requested.iter().cloned().collect();
     let actual:BTreeSet<_>=received.iter().map(|(p,e)|token(p,e).text()).collect();

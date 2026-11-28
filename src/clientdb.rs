@@ -14,6 +14,18 @@ pub fn register(db:&Connection)->Result<()>{
 }
 pub fn init(db:&Connection)->Result<()>{
     db.execute_batch("
+        CREATE TABLE IF NOT EXISTS client_totals(id INTEGER PRIMARY KEY CHECK(id=1),files INTEGER NOT NULL,bytes INTEGER NOT NULL);
+        INSERT OR IGNORE INTO client_totals VALUES(1,0,0);
+        CREATE TRIGGER IF NOT EXISTS client_total_insert AFTER INSERT ON client_entries WHEN new.scope=0 AND json_extract(new.entry,'$.kind')='file' BEGIN
+            UPDATE client_totals SET files=files+1,bytes=bytes+CAST(json_extract(new.entry,'$.size') AS INTEGER) WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS client_total_delete AFTER DELETE ON client_entries WHEN old.scope=0 AND json_extract(old.entry,'$.kind')='file' BEGIN
+            UPDATE client_totals SET files=files-1,bytes=bytes-CAST(json_extract(old.entry,'$.size') AS INTEGER) WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS client_total_update AFTER UPDATE ON client_entries WHEN old.scope=0 AND new.scope=0 BEGIN
+            UPDATE client_totals SET files=files+(json_extract(new.entry,'$.kind')='file')-(json_extract(old.entry,'$.kind')='file'),
+                bytes=bytes+CAST(json_extract(new.entry,'$.size') AS INTEGER)-CAST(json_extract(old.entry,'$.size') AS INTEGER) WHERE id=1;
+        END;
         CREATE TABLE IF NOT EXISTS client_pending(path TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS client_move_origins(path TEXT PRIMARY KEY,file_key TEXT NOT NULL) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS client_file_key ON client_entries(scope,json_extract(entry,'$.file_key'));
@@ -55,6 +67,12 @@ pub fn init(db:&Connection)->Result<()>{
         t.execute("INSERT INTO meta VALUES('client_disk_plan','1')",[])?;
         t.commit()?;
     }
+    let totals:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='client_totals_version')",[],|r|r.get(0))?;
+    if !totals{
+        let t=db.unchecked_transaction()?;
+        t.execute("UPDATE client_totals SET files=(SELECT COUNT(*) FROM client_entries WHERE scope=0 AND json_extract(entry,'$.kind')='file'),bytes=COALESCE((SELECT SUM(CAST(json_extract(entry,'$.size') AS INTEGER)) FROM client_entries WHERE scope=0),0) WHERE id=1",[])?;
+        t.execute("INSERT INTO meta VALUES('client_totals_version','1')",[])?;t.commit()?;
+    }
     Ok(())
 }
 pub fn cursor(db:&Index)->Result<(String,u64)>{
@@ -71,7 +89,7 @@ pub fn has_pending(db:&Index)->Result<bool>{
 }
 pub fn count(db:&Index,scope:i64)->Result<u64>{Ok(db.db.query_row("SELECT COUNT(*) FROM client_entries WHERE scope=?1",[scope],|r|r.get(0))?)}
 pub fn summary(db:&Index)->Result<(u64,u64)>{
-    let (n,bytes):(u64,u64)=db.db.query_row("SELECT COUNT(*),COALESCE(SUM(CAST(json_extract(entry,'$.size') AS INTEGER)),0) FROM client_entries WHERE scope=0 AND json_extract(entry,'$.kind')='file'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (n,bytes):(u64,u64)=db.db.query_row("SELECT files,bytes FROM client_totals WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
     Ok((n,bytes))
 }
 fn prefix_bounds(root:&str)->(String,String){(format!("{root}/"),format!("{root}0"))}
@@ -202,6 +220,19 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
         DROP TABLE observed_stage;DROP TABLE observed_remove;
     ")?;
     t.commit()?;Ok(())
+}
+pub fn begin_moves(db:&Index)->Result<()>{
+    db.db.execute_batch("DROP TABLE IF EXISTS temp.handled_moves;CREATE TEMP TABLE handled_moves(path TEXT PRIMARY KEY) WITHOUT ROWID;")?;Ok(())
+}
+pub fn move_handled(db:&Index,p:&str)->Result<bool>{
+    if db.db.query_row("SELECT EXISTS(SELECT 1 FROM handled_moves WHERE path=?1)",[p],|r|r.get::<_,bool>(0))?{return Ok(true);}
+    for(i,_)in p.match_indices('/'){
+        if db.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM handled_moves WHERE path=?1)")?.query_row([&p[..i]],|r|r.get::<_,bool>(0))?{return Ok(true);}
+    }
+    Ok(false)
+}
+pub fn mark_move_handled(db:&Index,p:&str)->Result<()>{
+    db.db.execute("INSERT OR IGNORE INTO handled_moves VALUES(?1)",[p])?;Ok(())
 }
 pub fn move_candidates(db:&Index,local:bool,after:&str)->Result<Vec<(String,String)>>{
     let sql=if local{

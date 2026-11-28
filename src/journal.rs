@@ -112,6 +112,51 @@ mod native{
             ensure!(first>=0&&first<=next,"invalid USN journal range");
             Ok((Cursor{volume:self.volume,root:self.root,journal,next},first))
         }
+        fn changes_indexed(&self,db:&Index,previous:&Cursor,current:&Cursor)->Result<std::collections::BTreeMap<String,bool>>{
+            use std::collections::BTreeMap;
+            let prefix=format!("{:x}:",current.volume);
+            let upper=format!("{:x};",current.volume);
+            let invalid:bool=db.db.query_row("SELECT EXISTS(SELECT 1 FROM client_entries WHERE scope=2 AND (json_extract(entry,'$.file_key') IS NULL OR json_extract(entry,'$.file_key')<?1 OR json_extract(entry,'$.file_key')>=?2))",rusqlite::params![prefix,upper],|r|r.get(0))?;
+            ensure!(!invalid,"workspace crosses a volume boundary");
+            let mut paths=BTreeMap::<String,bool>::new();
+            let mut q=db.db.prepare_cached("SELECT path,json_extract(entry,'$.kind')='dir' FROM client_entries WHERE scope=2 AND json_extract(entry,'$.file_key')=?1 LIMIT 8193")?;
+            let mut lookup=|id:u64|->Result<Vec<(String,bool)>>{
+                let key=format!("{:x}:{id:x}",current.volume);
+                let rows=q.query_map([key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                let out=rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                ensure!(out.len()<=records::MAX_PATHS,"too many hard links");Ok(out)
+            };
+            let mut mark=|p:String,structural:bool|->Result<()>{
+                if p.split('/').any(|s|s.eq_ignore_ascii_case(crate::model::WORK)){return Ok(());}
+                ensure!(crate::model::valid_path(&p),"unsupported NTFS journal path");
+                *paths.entry(p).or_default()|=structural;
+                ensure!(paths.len()<=records::MAX_PATHS,"NTFS journal replay exceeds path budget");Ok(())
+            };
+            let mut at=previous.next;let mut buf=vec![0u8;1024*1024];
+            for _ in 0..64{
+                if at>=current.next{drop(mark);return Ok(paths);}
+                let mut used=0;hr(unsafe{cs_usn_read(self.handle,current.journal,at,buf.as_mut_ptr(),buf.len() as u32,&mut used)})?;
+                ensure!(used as usize<=buf.len(),"invalid USN response length");
+                let(next,rs)=records::parse(&buf[..used as usize])?;ensure!(next>at,"USN journal did not advance");
+                for r in rs{
+                    ensure!(r.usn>=at,"USN journal moved backwards");
+                    if r.usn>=current.next{continue;}
+                    let structural=r.reason&(0x100|0x200|0x1000|0x2000|0x10000|0x100000)!=0;
+                    if r.id==current.root{ensure!(!structural,"workspace root changed");continue;}
+                    for(p,dir)in lookup(r.id)?{mark(p,structural&&dir)?;}
+                    let parents=if r.parent==current.root{vec![(String::new(),true)]}else{lookup(r.parent)?};
+                    for(p,dir)in parents{
+                        if !dir{continue;}
+                        ensure!(!r.name.contains(['/', '\\', '\0']),"invalid NTFS filename");
+                        let name=if p.is_empty(){r.name.clone()}else{format!("{p}/{}",r.name)};
+                        mark(name,structural&&r.attrs&0x10!=0)?;
+                    }
+                }
+                at=next;
+            }
+            if at>=current.next{drop(mark);return Ok(paths);}
+            anyhow::bail!("USN journal replay exceeds read budget")
+        }
         fn changes(&self,old:&Entries,previous:&Cursor,current:&Cursor)->Result<std::collections::BTreeMap<String,bool>>{
             let mut paths=records::Paths::new(old,current)?;
             let mut at=previous.next;
@@ -143,7 +188,13 @@ mod native{
             Err(_)=>Ok(false),
         }
     }
+    pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(db,previous,current))
+    }
     pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes(old,previous,current))
+    }
+    fn plan_with(w:&Workspace,db:&Index,requested:Scan,resume:bool,replay:impl FnOnce(&Volume,&Cursor,&Cursor)->Result<std::collections::BTreeMap<String,bool>>)->Result<(Scan,Option<Cursor>)>{
         let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
         let previous:Option<Cursor>=saved.as_deref().and_then(|s|serde_json::from_str(s).ok());
         let volume=match Volume::open(&w.root).and_then(|v|{let range=v.query()?;Ok((v,range))}){
@@ -155,13 +206,17 @@ mod native{
         if previous.volume!=current.volume||previous.root!=current.root||previous.journal!=current.journal||previous.next<first||previous.next>current.next{
             return Ok((Scan::Full(true),Some(current)));
         }
-        let mut paths=match volume.changes(old,&previous,&current){
+        let mut paths=match replay(&volume,&previous,&current){
             Ok(p)=>p,Err(_)=>return Ok((Scan::Full(true),Some(current))),
         };
         if let Scan::Paths(observed)=requested{for(p,structural)in observed{*paths.entry(p).or_default()|=structural;}}
         if paths.len()>records::MAX_PATHS{return Ok((Scan::Full(true),Some(current)));}
         Ok((if paths.is_empty(){Scan::Unchanged}else{Scan::Paths(paths)},Some(current)))
     }
+}
+pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+    #[cfg(windows)]{native::plan_client(w,db,requested,resume)}
+    #[cfg(not(windows))]{let _=(w,db,resume);Ok((requested,None))}
 }
 pub fn idle(w:&Workspace,db:&Index)->Result<bool>{
     #[cfg(windows)]{native::idle(w,db)}
