@@ -18,3 +18,6 @@ pub mod clientdb;
 pub mod exclusions;
 
 pub mod range_tree;
+
+pub mod remote_store;
+pub mod direct;

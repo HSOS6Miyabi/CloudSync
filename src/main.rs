@@ -25,6 +25,8 @@ enum Command{
     Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64,
         #[arg(long,default_value_t=30)]history_days:u64,#[arg(long,default_value_t=10*1024*1024*1024u64)]history_bytes:u64,
         #[arg(long,default_value_t=7)]staging_days:u64,#[arg(long,default_value_t=0)]staging_bytes:u64,#[arg(long,default_value_t=0)]workspace_bytes:u64},
+    /// Mirror local files directly to a client-owned storage destination.
+    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
     Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32},
 }
 fn main()->Result<()>{
@@ -43,6 +45,11 @@ fn main()->Result<()>{
             println!("RECOVERY HISTORY {epoch}");Ok(())
         },
         Command::Server{root,state,listen,unix_socket,socket_mode,interval,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy)?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
+        Command::Direct{root,state,storage,initialize,check_remote_mtime,delete_remote,once,interval}=>{
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let mut d=cloudsync::direct::Direct::open(&root,&state,&config,initialize,check_remote_mtime,delete_remote)?;
+            if once{d.sync(true)}else{d.run(Duration::from_secs(interval))}
+        }
         Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
             ensure!(interval>0,"invalid interval");let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
             c.set_parallelism(parallelism as usize)?;
