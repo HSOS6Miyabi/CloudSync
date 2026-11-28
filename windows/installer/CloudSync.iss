@@ -8,7 +8,20 @@
 #error OutputDir is required
 #endif
 
+#ifndef AppArch
+#define AppArch "x64"
+#endif
+#if AppArch == "arm64"
+#define AllowedArch "arm64"
+#else
+#define AllowedArch "x64os"
+#endif
+
 [Setup]
+#ifdef SignBuild
+SignTool=CloudSyncSign
+SignedUninstaller=yes
+#endif
 AppId={{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}
 AppName=CloudSync
 AppVersion={#AppVersion}
@@ -22,8 +35,8 @@ DefaultGroupName=CloudSync
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64os
-ArchitecturesInstallIn64BitMode=x64os
+ArchitecturesAllowed={#AllowedArch}
+ArchitecturesInstallIn64BitMode={#AllowedArch}
 MinVersion=10.0.17763
 SetupMutex=Local\CloudSync.Setup
 CloseApplications=no
@@ -31,7 +44,7 @@ RestartApplications=no
 UninstallDisplayName=CloudSync
 UninstallDisplayIcon={app}\CloudSyncDesktop.exe
 OutputDir={#OutputDir}
-OutputBaseFilename=CloudSync-Setup-{#AppVersion}-x64
+OutputBaseFilename=CloudSync-Setup-{#AppVersion}-{#AppArch}
 SetupIconFile={#StageDir}\cloudsync.ico
 WizardImageFile={#StageDir}\wizard.bmp
 WizardSmallImageFile={#StageDir}\wizard-small.bmp
@@ -57,7 +70,7 @@ Source: "{#StageDir}\CloudSyncDesktop.exe"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#StageDir}\cloudsync.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\Microsoft.WindowsAppRuntime.Bootstrap.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\crt\*.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\WindowsAppRuntimeInstall-x64.exe"; Flags: dontcopy
+Source: "{#StageDir}\WindowsAppRuntimeInstall-{#AppArch}.exe"; Flags: dontcopy
 
 [Icons]
 Name: "{autoprograms}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; WorkingDir: "{app}"
@@ -126,8 +139,8 @@ begin
     end;
   end;
   WizardForm.StatusLabel.Caption := 'Installing Windows App Runtime 1.8...';
-  ExtractTemporaryFile('WindowsAppRuntimeInstall-x64.exe');
-  if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-x64.exe'), '--quiet',
+  ExtractTemporaryFile('WindowsAppRuntimeInstall-{#AppArch}.exe');
+  if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-{#AppArch}.exe'), '--quiet',
     ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
   begin
     Result := 'Could not start the Windows App Runtime installer.';

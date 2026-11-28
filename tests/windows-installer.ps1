@@ -1,5 +1,6 @@
+param([ValidateSet('x64','arm64')][string]$Architecture='x64')
 $ErrorActionPreference = 'Stop'
-$setups = @(Get-ChildItem 'dist/installer' -Filter 'CloudSync-Setup-*-x64.exe')
+$setups = @(Get-ChildItem 'dist/installer' -Filter "CloudSync-Setup-*-$Architecture.exe")
 if ($setups.Count -ne 1) { throw 'Expected one Windows setup executable' }
 $setup = $setups[0].FullName
 $expected = ((Get-Content "$setup.sha256" -Raw).Trim() -split '\s+')[0]
@@ -45,7 +46,7 @@ try {
     foreach ($name in 'CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','vcruntime140.dll','unins000.exe') {
         if (-not (Test-Path (Join-Path $install $name))) { throw "Missing installed file $name" }
     }
-    if (-not (Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8)) { throw 'Windows App Runtime not registered after installation' }
+    if (-not (Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8 | Where-Object { $_.Architecture.ToString() -ieq $Architecture })) { throw 'Windows App Runtime not registered after installation' }
     $desktopExe = Join-Path $install 'CloudSyncDesktop.exe'
     $agentExe = Join-Path $install 'cloudsync.exe'
     $uninstaller = Join-Path $install 'unins000.exe'
@@ -55,7 +56,7 @@ try {
     if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'CloudSync.lnk'))) { throw 'Desktop shortcut missing' }
     if (-not (Get-ItemProperty $runKey -Name CloudSync -ErrorAction SilentlyContinue)) { throw 'Startup entry missing' }
 
-    & ./tests/windows-desktop.ps1 -Executable $desktopExe -RequireInstalledRuntime
+    & ./tests/windows-desktop.ps1 -Executable $desktopExe -RequireInstalledRuntime -Architecture $Architecture
     [IO.File]::WriteAllText((Join-Path $workspace 'local.txt'),'unsynced local data')
     [IO.File]::WriteAllText((Join-Path $state 'sentinel'),'preserve index')
     New-Item -Path $settings -Force | Out-Null

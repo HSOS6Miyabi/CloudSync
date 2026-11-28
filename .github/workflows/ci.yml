@@ -40,50 +40,80 @@ jobs:
             target/release/cloudsync
             target/release/cloudsync.exe
   desktop:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            cmake: x64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            arch: arm64
+            cmake: ARM64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - uses: actions/cache@v4
         with:
           path: |
             windows/.winapp
             windows/build/winapp-tools
-          key: windows-app-sdk-x64-${{ hashFiles('windows/winapp.yaml') }}
-      - run: cmake -S windows -B windows/build -A x64
+          key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
+      - run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
       - run: cmake --build windows/build --config Release --parallel
       - name: Launch WinUI 3 and validate the settings and activity center
         shell: pwsh
-        run: ./tests/windows-desktop.ps1
-      - run: cargo build --release
+        run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }}
+      - if: matrix.arch == 'arm64'
+        run: cargo test --target ${{ matrix.target }} --all-targets
+      - if: matrix.arch == 'arm64'
+        run: cargo test --target ${{ matrix.target }} --test sync cloud_filter -- --nocapture
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+      - run: cargo build --release --target ${{ matrix.target }}
       - shell: pwsh
-        run: Copy-Item target/release/cloudsync.exe windows/build/Release/
+        run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
       - uses: actions/upload-artifact@v4
         with:
-          name: cloudsync-desktop-x64
+          name: cloudsync-desktop-${{ matrix.arch }}
           path: windows/build/Release/
       - name: Build offline Windows installer
         shell: pwsh
-        run: ./windows/installer/build.ps1
+        run: ./windows/installer/build.ps1 -Architecture ${{ matrix.arch }} -AgentPath target/${{ matrix.target }}/release/cloudsync.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: cloudsync-installer-x64
+          name: cloudsync-installer-${{ matrix.arch }}
           path: dist/installer/*
           if-no-files-found: error
   installer:
     needs: desktop
-    runs-on: windows-latest
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: cloudsync-installer-x64
+          name: cloudsync-installer-${{ matrix.arch }}
           path: dist/installer
       - name: Test installation, upgrade and safe uninstallation
         shell: pwsh
-        run: ./tests/windows-installer.ps1
+        run: ./tests/windows-installer.ps1 -Architecture ${{ matrix.arch }}
   scale:
     runs-on: ubuntu-latest
     timeout-minutes: 30
