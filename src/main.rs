@@ -25,9 +25,25 @@ enum Command{
     Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64,
         #[arg(long,default_value_t=30)]history_days:u64,#[arg(long,default_value_t=10*1024*1024*1024u64)]history_bytes:u64,
         #[arg(long,default_value_t=7)]staging_days:u64,#[arg(long,default_value_t=0)]staging_bytes:u64,#[arg(long,default_value_t=0)]workspace_bytes:u64},
+    /// Access a Restic repository using the native Rust engine.
+    Restic{#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ResticCommand},
     /// Mirror local files directly to a client-owned storage destination.
     Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
     Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32},
+}
+#[derive(Subcommand)]
+enum ResticCommand{
+    Init,
+    Snapshots,
+    Tree{#[arg(long,default_value="latest")]snapshot:String,#[arg(long,default_value="")]path:String},
+    History{#[arg(long)]path:String,#[arg(long)]label:Option<String>},
+    Export{#[arg(long)]snapshot:String,#[arg(long)]path:String,#[arg(long)]output:PathBuf},
+    Check{#[arg(long)]read_data:bool},
+    Backup{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String},
+    Watch{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String,
+        #[arg(long,default_value_t=30)]quiet_seconds:u64,
+        #[arg(long,default_value_t=120)]max_delay_seconds:u64,
+        #[arg(long,default_value_t=30)]min_interval_seconds:u64},
 }
 fn main()->Result<()>{
     let a=Args::parse();
@@ -45,6 +61,22 @@ fn main()->Result<()>{
             println!("RECOVERY HISTORY {epoch}");Ok(())
         },
         Command::Server{root,state,listen,unix_socket,socket_mode,interval,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy)?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
+        Command::Restic{storage,command}=>{
+            use cloudsync::restic as r;
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let password=std::env::var("RESTIC_PASSWORD").map_err(|_|anyhow::anyhow!("RESTIC_PASSWORD is required"))?;
+            match command{
+                ResticCommand::Init=>r::init(&config,&password),
+                ResticCommand::Snapshots=>{println!("{}",serde_json::to_string(&r::snapshots(&config,&password)?)?);Ok(())}
+                ResticCommand::Tree{snapshot,path}=>r::Session::open(&config,&password,None)?.tree(&snapshot,&path,|v|{println!("{}",serde_json::to_string(&v)?);Ok(())}),
+                ResticCommand::History{path,label}=>{println!("{}",serde_json::to_string(&r::Session::open(&config,&password,None)?.history(&path,label.as_deref())?)?);Ok(())}
+                ResticCommand::Export{snapshot,path,output}=>r::Session::open(&config,&password,None)?.export(&snapshot,&path,&output),
+                ResticCommand::Check{read_data}=>r::check(&config,&password,read_data),
+                ResticCommand::Backup{root,state,label}=>{println!("{}",serde_json::to_string(&r::backup(&root,&state,&config,&password,&label)?)?);Ok(())}
+                ResticCommand::Watch{root,state,label,quiet_seconds,max_delay_seconds,min_interval_seconds}=>r::watch(&root,&state,&config,&password,&label,
+                    cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)}),
+            }
+        }
         Command::Direct{root,state,storage,initialize,check_remote_mtime,delete_remote,once,interval}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;
             let mut d=cloudsync::direct::Direct::open(&root,&state,&config,initialize,check_remote_mtime,delete_remote)?;

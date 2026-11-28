@@ -46,8 +46,9 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y nginx
+          sudo apt-get install -y nginx restic
           bash tests/nginx-unix.sh
+          bash tests/restic-compat.sh target/release/cloudsync
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-core-${{ matrix.os }}

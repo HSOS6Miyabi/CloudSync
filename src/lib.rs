@@ -21,3 +21,6 @@ pub mod range_tree;
 
 pub mod remote_store;
 pub mod direct;
+
+pub mod restic;
+pub mod snapshot_policy;

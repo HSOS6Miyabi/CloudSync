@@ -94,14 +94,14 @@ impl Sftp{
         let mut known=session.known_hosts()?;
         known.read_file(Path::new(required(opts,"known_hosts")?),ssh2::KnownHostFileKind::OpenSSH)?;
         let (key,_)=session.host_key().context("missing SSH host key")?;
-        ensure!(known.check_port(host,port,key)==ssh2::CheckResult::Match,"SSH host key verification failed");
+        ensure!(matches!(known.check_port(host,port,key),ssh2::CheckResult::Match),"SSH host key verification failed");
         let user=required(opts,"user")?;
         if let Some(key)=opts.get("private_key"){
             session.userauth_pubkey_file(user,None,Path::new(key),opts.get("passphrase").map(String::as_str))?;
         }else{session.userauth_password(user,required(opts,"password")?)?;}
         ensure!(session.authenticated(),"SFTP authentication failed");
         let sftp=session.sftp()?;
-        let root=required(opts,"root")?.trim_end_matches('/').to_owned();
+        let root=required(opts,"root")?.to_owned();
         ensure!(root.starts_with('/')&&!root.contains('\\')&&!root.chars().any(char::is_control),"SFTP root must be absolute");
         let root=if root.is_empty(){"/".to_owned()}else{root};
         ensure!(sftp.stat(Path::new(&root))?.is_dir(),"SFTP root must exist");
@@ -187,7 +187,7 @@ impl Store{
             Self::Local(root)=>{fs::create_dir_all(local_path(root,p)?)?;Ok(())}
             Self::Sftp(s)=>s.mkdir(p),
             Self::Remote{op,runtime,..}=>{
-                if op.info().full_capability().create_dir{runtime.block_on(op.create_dir(&format!("{p}/")))?;}
+                if op.info().capability().create_dir{runtime.block_on(op.create_dir(&format!("{p}/")))?;}
                 Ok(())
             }
         }
@@ -235,7 +235,7 @@ impl Store{
                 f.seek(SeekFrom::Start(offset))?;
                 let mut b=vec![0;len as usize];f.read_exact(&mut b)?;b
             }
-            Self::Remote{op,runtime,..}=>runtime.block_on(op.read_with(p).range(offset..end))?.to_vec(),
+            Self::Remote{op,runtime,..}=>runtime.block_on(async{op.read_with(p).range(offset..end).await})?.to_vec(),
         };
         ensure!(v.len() as u64==len,"short storage read");
         Ok(v)
@@ -279,7 +279,7 @@ impl Store{
                 result
             }
             Self::Remote{op,runtime,ftp}=>{
-                let cap=op.info().full_capability();
+                let cap=op.info().capability();
                 // S3 object replacement is atomic on completion of PUT/multipart.
                 // WebDAV and FTP use a staging object followed by a server rename.
                 let dest=if ftp.is_none()&&!cap.rename{ensure!(cap.copy,"storage cannot publish safely");p}else{&name};

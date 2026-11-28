@@ -1,0 +1,403 @@
+//! Native encrypted, deduplicated Restic repository operations.
+use crate::{exclusions::Rules,model::{self,Workspace},remote_store::{Config,Store},snapshot_policy::{Pending,Policy}};
+use anyhow::{ensure,Context,Result};
+use rustic_core::{self as rc,BackupOptions,BytesList,CheckOptions,ConfigOptions,Credentials,FileType,Id,IndexedFullStatus,KeyOptions,LocalSource,LocalSourceFilterOptions,LocalSourceSaveOptions,LsOptions,OpenStatus,ReadBackend,ReadSource,ReadSourceEntry,ReadSourceOpen,Repository,RepositoryBackends,RepositoryOptions,SnapshotOptions,WriteBackend};
+use rc::repofile::{Node,SnapshotFile};
+use serde::Serialize;
+use std::{fs::{self,File},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant}};
+
+#[derive(Clone)]
+struct Backend{
+    store:Store,
+    location:String,
+    // Hold the new snapshot until all source entries and readers have been
+    // verified. Packs and indexes may be safely written before publication.
+    pending:Option<Arc<Mutex<Option<(String,Vec<u8>)>>>>,
+}
+fn err(e:anyhow::Error)->Box<rc::RusticError>{rc::RusticError::new(rc::ErrorKind::Backend,e.to_string())}
+fn ioerr(e:std::io::Error)->Box<rc::RusticError>{rc::RusticError::with_source(rc::ErrorKind::InputOutput,"Could not read source file",e)}
+fn object(t:FileType,id:&Id)->String{
+    let hex=id.to_hex();
+    match t{
+        FileType::Config=>"config".into(),
+        FileType::Pack=>format!("data/{}/{}",&hex.as_str()[..2],hex.as_str()),
+        _=>format!("{}/{}",t.dirname(),hex.as_str()),
+    }
+}
+impl ReadBackend for Backend{
+    fn location(&self)->String{self.location.clone()}
+    fn list_with_size(&self,t:FileType)->rc::RusticResult<Vec<(Id,u32)>>{
+        (||->Result<_>{
+            if t==FileType::Config{
+                return match self.store.stat("config")?{
+                    Some(s)=>{ensure!(s.file,"repository config is not a file");Ok(vec![(Id::default(),u32::try_from(s.size)?)])}
+                    None=>Ok(Vec::new()),
+                };
+            }
+            let mut out=Vec::new();
+            let dirs=if t==FileType::Pack{(0..256).map(|i|format!("data/{i:02x}")).collect::<Vec<_>>()}else{vec![t.dirname().into()]};
+            for dir in dirs{
+                let prefix=format!("{dir}/");
+                for path in self.store.list(&dir)?{
+                    let Some(name)=path.strip_prefix(&prefix)else{continue};
+                    if name.contains('/'){continue}
+                    let Ok(id)=name.parse::<Id>()else{continue};
+                    if t==FileType::Pack&&object(t,&id)!=path{continue}
+                    let s=self.store.stat(&path)?.context("repository object disappeared")?;
+                    ensure!(s.file,"repository object is not a file");
+                    out.push((id,u32::try_from(s.size)?));
+                }
+            }
+            Ok(out)
+        })().map_err(err)
+    }
+    fn read_full(&self,t:FileType,id:&Id)->rc::RusticResult<bytes::Bytes>{
+        self.store.read_all(&object(t,id)).map(Into::into).map_err(err)
+    }
+    fn read_partial(&self,t:FileType,id:&Id,_:bool,offset:u32,len:u32)->rc::RusticResult<bytes::Bytes>{
+        self.store.read(&object(t,id),offset.into(),len.into()).map(Into::into).map_err(err)
+    }
+    fn warmup_path(&self,t:FileType,id:&Id)->String{object(t,id)}
+}
+impl WriteBackend for Backend{
+    fn create(&self)->rc::RusticResult<()>{
+        (||->Result<()>{
+            for d in ["keys","snapshots","index","locks","data"]{self.store.mkdir(d)?;}
+            for i in 0..256{self.store.mkdir(&format!("data/{i:02x}"))?;}
+            Ok(())
+        })().map_err(err)
+    }
+    fn write_bytes(&self,t:FileType,id:&Id,_:bool,content:BytesList)->rc::RusticResult<()>{
+        (||->Result<()>{
+            let path=object(t,id);
+            if t==FileType::Snapshot{
+                if let Some(pending)=&self.pending{
+                    let mut slot=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?;
+                    ensure!(slot.is_none(),"multiple snapshot publications in one backup");
+                    ensure!(content.size()<=16*1024*1024,"snapshot metadata too large");
+                    let mut b=Vec::with_capacity(content.size());
+                    for part in content.slice(){b.extend_from_slice(part);}
+                    *slot=Some((path,b));
+                    return Ok(())
+                }
+            }
+            let mut f=tempfile::NamedTempFile::new()?;
+            std::io::copy(&mut content.reader(),&mut f)?;
+            f.flush()?;
+            self.store.publish(&path,f.path())
+        })().map_err(err)
+    }
+    fn remove(&self,_:FileType,_:&Id,_:bool)->rc::RusticResult<()>{
+        Err(rc::RusticError::new(rc::ErrorKind::Unsupported,"Repository deletion requires coordinated workspace maintenance"))
+    }
+}
+fn backend(config:&Config,store:Store)->Result<Backend>{
+    Ok(Backend{store,location:format!("cloudsync:{}",config.fingerprint()?),pending:None})
+}
+fn repository(be:Backend,cache:Option<&Path>)->Result<Repository<()>>{
+    let backends=RepositoryBackends::new(Arc::new(be),None);
+    let mut opts=RepositoryOptions::default();
+    opts.cache_dir=cache.map(Path::to_path_buf);
+    Ok(Repository::new(&opts,&backends)?)
+}
+fn credentials(password:&str)->Result<Credentials>{
+    ensure!(!password.is_empty(),"repository password must not be empty");
+    Ok(Credentials::password(password))
+}
+pub fn init(config:&Config,password:&str)->Result<()>{
+    let store=config.open()?;
+    ensure!(store.list("")?.is_empty(),"repository initialization requires an empty destination");
+    let repo=repository(backend(config,store)?,None)?;
+    let mut opts=ConfigOptions::default();opts.set_version=Some(2);
+    repo.init(&credentials(password)?,&KeyOptions::default(),&opts)?;
+    Ok(())
+}
+fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<Repository<OpenStatus>>{
+    Ok(repository(backend(config,config.open()?)?,cache)?.open(&credentials(password)?)?)
+}
+#[derive(Clone,Debug,Serialize)]
+pub struct Snapshot{
+    pub id:String,pub time:String,pub hostname:String,pub label:String,pub paths:Vec<String>,
+    pub added_bytes:Option<u64>,
+}
+fn snapshot(s:&SnapshotFile)->Snapshot{
+    Snapshot{id:s.id.to_hex().as_str().into(),time:s.time.to_string(),hostname:s.hostname.clone(),label:s.label.clone(),paths:s.paths.iter().cloned().collect(),
+        added_bytes:s.summary.as_ref().map(|v|v.data_added_packed)}
+}
+pub fn snapshots(config:&Config,password:&str)->Result<Vec<Snapshot>>{
+    let repo=open(config,password,None)?;
+    let mut snaps=repo.get_all_snapshots()?;
+    snaps.sort_by(|a,b|b.time.cmp(&a.time).then_with(||b.id.cmp(&a.id)));
+    Ok(snaps.iter().map(snapshot).collect())
+}
+
+#[derive(Clone,Debug,Serialize)]
+pub struct FileVersion{pub path:String,pub snapshot:String,pub time:String,pub hostname:String,pub kind:String,pub size:u64,pub content_id:String}
+fn version(s:&SnapshotFile,p:&str,node:&Node)->Result<FileVersion>{
+    Ok(FileVersion{path:p.into(),snapshot:s.id.to_hex().as_str().into(),time:s.time.to_string(),hostname:s.hostname.clone(),
+        kind:node.node_type.to_string(),size:node.meta.size,content_id:model::digest(&serde_json::to_vec(&(node.node_type.clone(),&node.content,&node.subtree))?)})
+}
+fn snapshot_path(p:&str)->Result<&str>{
+    let p=p.strip_prefix('/').unwrap_or(p);
+    ensure!(p.is_empty()||model::valid_path(p),"invalid repository path");
+    Ok(p)
+}
+pub struct Session{repo:Repository<IndexedFullStatus>}
+impl Session{
+    pub fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<Self>{
+        Ok(Self{repo:open(config,password,cache)?.to_indexed()?})
+    }
+    fn node(&self,s:&SnapshotFile,p:&str)->Result<Option<Node>>{
+        let p=snapshot_path(p)?;
+        if p.is_empty(){return Ok(Some(self.repo.node_from_snapshot_and_path(s,"")?));}
+        let mut tree=s.tree;
+        let mut parts=p.split('/').peekable();
+        while let Some(part)=parts.next(){
+            let dir=self.repo.get_tree(&tree)?;
+            let Some(node)=dir.nodes.into_iter().find(|n|n.name().as_ref()==std::ffi::OsStr::new(part))else{return Ok(None)};
+            if parts.peek().is_none(){return Ok(Some(node))}
+            match node.subtree{Some(id)=>tree=id,None=>return Ok(None)}
+        }
+        Ok(None)
+    }
+    /// Enumerate the repository namespace and metadata without opening file data.
+    pub fn tree(&self,id:&str,root:&str,mut visit:impl FnMut(FileVersion)->Result<()>)->Result<()>{
+        let s=self.repo.get_snapshot_from_str(id,|_|true)?;
+        let root=snapshot_path(root)?;
+        let n=self.node(&s,root)?.context("snapshot path does not exist")?;
+        if !n.is_dir(){return visit(version(&s,root,&n)?)}
+        for item in self.repo.ls(&n,&LsOptions::default())?{
+            let (p,n)=item?;
+            let rel=p.to_str().context("non-Unicode snapshot path")?.replace('\\',"/");
+            ensure!(model::valid_path(&rel),"unsupported snapshot path");
+            let name=if root.is_empty(){rel}else{format!("{root}/{rel}")};
+            visit(version(&s,&name,&n)?)?;
+        }
+        Ok(())
+    }
+    pub fn history(&self,p:&str,label:Option<&str>)->Result<Vec<FileVersion>>{
+        let p=snapshot_path(p)?;ensure!(!p.is_empty(),"file history requires a path");
+        let mut snaps=self.repo.get_matching_snapshots(|s|label.is_none_or(|v|s.label==v))?;
+        snaps.sort_by(|a,b|b.time.cmp(&a.time).then_with(||b.id.cmp(&a.id)));
+        let mut out=Vec::new();
+        for s in snaps{if let Some(n)=self.node(&s,p)?{out.push(version(&s,p,&n)?);}}
+        Ok(out)
+    }
+    /// Resolve an immutable version and read only the requested content range.
+    pub fn read_range(&self,id:&str,p:&str,offset:u64,len:usize)->Result<Vec<u8>>{
+        ensure!(len<=16*1024*1024,"file range too large");
+        let s=self.repo.get_snapshot_from_str(id,|_|true)?;
+        let node=self.node(&s,p)?.context("file version no longer exists")?;
+        ensure!(node.is_file(),"snapshot path is not a file");
+        ensure!(offset.checked_add(len as u64).is_some_and(|end|end<=node.meta.size),"file range out of bounds");
+        let f=self.repo.open_file(&node)?;
+        let bytes=self.repo.read_file_at(&f,usize::try_from(offset)?,len)?;
+        ensure!(bytes.len()==len,"incomplete repository file read");
+        Ok(bytes.to_vec())
+    }
+    /// Export a version into a new local file without overwriting existing data.
+    pub fn export(&self,id:&str,p:&str,destination:&Path)->Result<()>{
+        let s=self.repo.get_snapshot_from_str(id,|_|true)?;
+        let n=self.node(&s,p)?.context("file version no longer exists")?;
+        ensure!(n.is_file(),"snapshot path is not a file");
+        let parent=destination.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+        let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
+        let f=self.repo.open_file(&n)?;
+        let mut offset=0u64;
+        while offset<n.meta.size{
+            let len=(n.meta.size-offset).min(4*1024*1024) as usize;
+            let b=self.repo.read_file_at(&f,usize::try_from(offset)?,len)?;
+            ensure!(b.len()==len,"incomplete repository file read");
+            tmp.write_all(&b)?;offset+=len as u64;
+        }
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(destination).map_err(|e|e.error)?;
+        model::sync_dir(parent)?;
+        Ok(())
+    }
+}
+pub fn check(config:&Config,password:&str,read_data:bool)->Result<()>{
+    let repo=open(config,password,None)?;
+    let mut opts=CheckOptions::default();opts.read_data=read_data;
+    repo.check(opts)?.is_ok()?;
+    Ok(())
+}
+
+// The upstream archiver can continue past an unreadable source entry. Record
+// every source failure and delay snapshot publication until the pass completes.
+type SourceOpen=<LocalSource as ReadSource>::Open;
+type SourceIter=<LocalSource as ReadSource>::Iter;
+type SourceReader=<SourceOpen as ReadSourceOpen>::Reader;
+#[derive(Default)]
+struct Verification{failed:AtomicBool,files:AtomicU64}
+struct CheckedSource{inner:LocalSource,root:PathBuf,rules:Rules,verify:Arc<Verification>}
+struct CheckedIter{inner:SourceIter,root:PathBuf,rules:Rules,verify:Arc<Verification>}
+struct CheckedOpen{inner:SourceOpen,path:PathBuf,size:u64,stamp:std::time::SystemTime,key:String,verify:Arc<Verification>}
+struct CheckedReader{inner:SourceReader,path:PathBuf,size:u64,stamp:std::time::SystemTime,key:String,read:u64,verify:Arc<Verification>}
+impl Read for CheckedReader{
+    fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
+        match self.inner.read(buf){
+            Ok(n)=>{self.read+=n as u64;Ok(n)}
+            Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);Err(e)}
+        }
+    }
+}
+impl Drop for CheckedReader{
+    fn drop(&mut self){
+        let good=fs::symlink_metadata(&self.path).ok().is_some_and(|m|
+            m.is_file()&&m.len()==self.size&&m.modified().ok()==Some(self.stamp)&&model::file_key(&self.path,&m)==self.key);
+        if !good||self.read!=self.size{self.verify.failed.store(true,Ordering::Relaxed);}
+    }
+}
+impl ReadSourceOpen for CheckedOpen{
+    type Reader=CheckedReader;
+    fn open(self)->rc::RusticResult<Self::Reader>{
+        let inner=self.inner.open().map_err(|e|{self.verify.failed.store(true,Ordering::Relaxed);e})?;
+        Ok(CheckedReader{inner,path:self.path,size:self.size,stamp:self.stamp,key:self.key,read:0,verify:self.verify})
+    }
+}
+impl Iterator for CheckedIter{
+    type Item=rc::RusticResult<ReadSourceEntry<CheckedOpen>>;
+    fn next(&mut self)->Option<Self::Item>{
+        loop{
+            let item=match self.inner.next()?{
+                Ok(v)=>v,Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(e));}
+            };
+            let result=(||->Result<Option<ReadSourceEntry<CheckedOpen>>>{
+                let rel=item.path.strip_prefix(&self.root)?.to_str().context("invalid source path")?.replace('\\',"/");
+                if rel.is_empty()||rel.split('/').any(|p|p.eq_ignore_ascii_case(model::WORK))||self.rules.excludes(&rel){return Ok(None)}
+                ensure!(model::valid_path(&rel),"unsupported source path");
+                // Repository workspaces use a separate range-based source for
+                // online-only files. Never treat a placeholder as local bytes.
+                ensure!(!crate::cloud::is_placeholder(&item.path),"source contains cloud placeholders");
+                let open=if item.node.is_file(){
+                    let m=fs::symlink_metadata(&item.path)?;
+                    ensure!(m.is_file()&&m.len()==item.node.meta.size,"source file changed");
+                    Some(CheckedOpen{inner:item.open.context("missing source reader")?,path:item.path.clone(),size:m.len(),stamp:m.modified()?,key:model::file_key(&item.path,&m),verify:self.verify.clone()})
+                }else{None};
+                if !item.node.is_dir(){self.verify.files.fetch_add(1,Ordering::Relaxed);}
+                Ok(Some(ReadSourceEntry{path:item.path,node:item.node,open}))
+            })();
+            match result{
+                Ok(Some(item))=>return Some(Ok(item)),
+                Ok(None)=>continue,
+                Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(err(e)));}
+            }
+        }
+    }
+}
+impl ReadSource for CheckedSource{
+    type Open=CheckedOpen;
+    type Iter=CheckedIter;
+    fn size(&self)->rc::RusticResult<Option<u64>>{Ok(None)}
+    fn entries(&self)->Self::Iter{
+        CheckedIter{inner:self.inner.entries(),root:self.root.clone(),rules:self.rules.clone(),verify:self.verify.clone()}
+    }
+}
+fn escape_glob(p:&str)->String{
+    let mut out=String::new();
+    for c in p.chars(){if matches!(c,'*'|'?'|'['|']'|'{'|'}'|'\\'){out.push('\\');}out.push(c);}
+    out
+}
+pub fn backup_workspace(w:&Workspace,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
+    w.verify()?;
+    ensure!(!label.is_empty()&&label.len()<=256,"invalid snapshot workspace label");
+    let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
+    let rules=Rules::read(&w.state)?;
+    let pending=Arc::new(Mutex::new(None));
+    let mut be=backend(config,store.clone())?;be.pending=Some(pending.clone());
+    let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(&credentials(password)?)?.to_indexed_ids()?;
+    let mut opts=BackupOptions::default();
+    opts.no_scan=true;
+    opts.as_path=Some(PathBuf::from("workspace"));
+    opts.parent_opts.skip_if_unchanged=true;
+    opts.excludes.iglobs.push(format!("!{}",model::WORK));
+    for p in rules.literals(){opts.excludes.iglobs.push(format!("!/{}",escape_glob(p)));}
+    for p in rules.globs(){opts.excludes.iglobs.push(if p.contains('/'){format!("!/{p}")}else{format!("!{p}")});}
+    let source=LocalSource::new(LocalSourceSaveOptions::default(),&opts.excludes,&LocalSourceFilterOptions::default(),std::slice::from_ref(&w.root))?;
+    let verify=Arc::new(Verification::default());
+    let source=CheckedSource{inner:source,root:w.root.clone(),rules,verify:verify.clone()};
+    let mut sn=SnapshotOptions::default();sn.label=Some(label.into());sn.host=Some(label.into());
+    let snap=repo.archive(&opts,&source,sn.to_snapshot()?,std::slice::from_ref(&w.root))?;
+    w.verify()?;
+    ensure!(!verify.failed.load(Ordering::Relaxed),"source changed or could not be read; snapshot was not published");
+    if let Some(summary)=&snap.summary{
+        ensure!(summary.total_files_processed==verify.files.load(Ordering::Relaxed),"incomplete snapshot; publication refused");
+    }
+    let publication=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
+    if let Some((p,b))=publication{
+        store.put_bytes(&p,&b)?;
+        Ok(Some(snapshot(&snap)))
+    }else{Ok(None)}
+}
+pub fn backup(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
+    let w=Workspace::open(root,state)?;
+    backup_workspace(&w,config,password,label)
+}
+pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,policy:Policy)->Result<()>{
+    use crate::observer::{Observer,Scan};
+    let w=Workspace::open(root,state)?;
+    let (tx,rx)=std::sync::mpsc::sync_channel(1);
+    let observer=Observer::start(&w.root,move||{let _=tx.try_send(());}).ok();
+    let mut gate=Pending::new(policy)?;
+    let mut last_verify=Instant::now();
+    gate.changed(Instant::now());
+    let stop=w.state.join("stop.request");
+    let request=w.state.join("sync.request");
+    let pause=w.state.join("pause.request");
+    loop{
+        if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
+        let now=Instant::now();
+        let manual=request.exists();
+        if manual{let _=fs::remove_file(&request);gate.changed(now);}
+        if let Some(o)=&observer{
+            if !matches!(o.take(false),Scan::Unchanged){gate.changed(now);}
+        }
+        if last_verify.elapsed()>=Duration::from_secs(900){
+            gate.changed(now);last_verify=now;
+        }
+        if !crate::client::pause_active(&pause)?&&gate.due(now){
+            gate.attempted(now);
+            match backup_workspace(&w,config,password,label){
+                Ok(result)=>{
+                    if let Some(s)=result{println!("SNAPSHOT {}",serde_json::to_string(&s)?);}
+                    println!("SYNC OK");gate.completed();
+                }
+                Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
+            }
+        }
+        let _=rx.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn local_repository_versions_ranges_and_identical_snapshot(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("source");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
+        let password="native-test-repository-password";
+        init(&config,password).unwrap();
+        fs::write(root.join("file"),b"original-data").unwrap();
+        fs::write(root.join("transient.tmp"),b"temporary").unwrap();
+        let a=backup(&root,&state,&config,password,"test").unwrap().unwrap();
+        assert!(backup(&root,&state,&config,password,"test").unwrap().is_none());
+        fs::write(root.join("file"),b"new-file-data").unwrap();
+        let b=backup(&root,&state,&config,password,"test").unwrap().unwrap();
+        let session=Session::open(&config,password,None).unwrap();
+        assert_eq!(session.read_range(&a.id,"workspace/file",1,4).unwrap(),b"rigi");
+        assert_eq!(session.read_range(&b.id,"workspace/file",0,3).unwrap(),b"new");
+        assert_eq!(session.history("workspace/file",Some("test")).unwrap().len(),2);
+        let mut names=Vec::new();
+        session.tree(&b.id,"workspace",|v|{names.push(v.path);Ok(())}).unwrap();
+        assert_eq!(names,vec!["workspace/file"]);
+        let out=t.path().join("export");
+        session.export(&a.id,"workspace/file",&out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(),b"original-data");
+        assert!(session.export(&b.id,"workspace/file",&out).is_err());
+        check(&config,password,true).unwrap();
+    }
+}
