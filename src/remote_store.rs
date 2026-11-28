@@ -167,23 +167,45 @@ impl Ftp{
         }))
     }
     fn read(&self,path:&str,offset:u64,len:u64)->Result<Vec<u8>>{
-        // REST has an offset but no end position. Close a short-range data
-        // connection without reusing its control channel; a complete transfer
-        // must consume the server's final response.
-        let mut c=self.connect()?;
-        let size=c.size(path).ok().map(|v|v as u64);
+        // Serialize range reads and reuse a control connection only after a
+        // completed transfer. REST cannot limit the number of returned bytes.
+        let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
         let end=offset.checked_add(len).context("invalid FTP range")?;
-        if let Some(size)=size{ensure!(end<=size,"FTP range outside file");}
-        if offset!=0{c.resume_transfer(usize::try_from(offset)?)?;}
-        let mut stream=c.retr_as_stream(path)?;
-        let mut buf=vec![0;usize::try_from(len)?];
-        stream.read_exact(&mut buf)?;
-        if size==Some(end){
-            let mut extra=[0;1];
-            ensure!(stream.read(&mut extra)?==0,"FTP file changed during read");
-            c.finalize_retr_stream(stream)?;
-        }else{drop(stream);}
-        Ok(buf)
+        for attempt in 0..3{
+            let result=(||->Result<Vec<u8>>{
+                let mut c=match guard.take(){Some(c)=>c,None=>self.connect()?};
+                let size=c.size(path)? as u64;
+                ensure!(end<=size,"FTP range outside file");
+                if offset!=0{c.resume_transfer(usize::try_from(offset)?)?;}
+                let mut stream=c.retr_as_stream(path)?;
+                let mut buf=vec![0;usize::try_from(len)?];
+                stream.read_exact(&mut buf)?;
+                // Drain small tails so short reads of pack headers and blobs
+                // can share the same session without aborting the data stream.
+                if size-end<=1024*1024{
+                    let remaining=size-end;
+                    ensure!(std::io::copy(&mut (&mut stream).take(remaining+1),&mut std::io::sink())?==remaining,"FTP file changed during read");
+                    c.finalize_retr_stream(stream)?;
+                    *guard=Some(c);
+                }else{drop(stream);}
+                Ok(buf)
+            })();
+            match result{
+                Ok(buf)=>return Ok(buf),
+                Err(e)=>{
+                    *guard=None;
+                    let transient=e.chain().any(|cause|{
+                        if let Some(io)=cause.downcast_ref::<std::io::Error>(){
+                            return matches!(io.kind(),std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted|std::io::ErrorKind::BrokenPipe|std::io::ErrorKind::UnexpectedEof|std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock);
+                        }
+                        matches!(cause.downcast_ref::<suppaftp::FtpError>(),Some(suppaftp::FtpError::ConnectionError(_)))
+                    });
+                    if !transient||attempt==2{return Err(e).with_context(||format!("read FTP range {path} at {offset}"));}
+                    std::thread::sleep(Duration::from_millis(100*(attempt+1) as u64));
+                }
+            }
+        }
+        unreachable!()
     }
     fn rename(&self,from:&str,to:&str)->Result<()>{
         let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;

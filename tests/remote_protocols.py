@@ -81,7 +81,8 @@ def exercise(directory, backend, options, read):
     base = (EXE, "restic", "--storage", config("repository"))
     run(*base, "init")
     run(*base, "backup", "--root", source, "--state", directory / "restic-state", "--label", "integration")
-    run(*base, "check", "--read-data")
+    for _ in range(3 if backend in ("ftp", "ftps") else 1):
+        run(*base, "check", "--read-data")
     output = directory / "export"
     run(*base, "export", "--snapshot", "latest", "--path", "workspace/sample", "--output", output)
     assert output.read_bytes() == b"restic payload"
