@@ -31,15 +31,18 @@ pub fn init(db:&Connection)->Result<()>{
         CREATE INDEX IF NOT EXISTS client_file_key ON client_entries(scope,json_extract(entry,'$.file_key'));
         CREATE INDEX IF NOT EXISTS client_object_id ON client_entries(scope,json_extract(entry,'$.object_id'));
         CREATE UNIQUE INDEX IF NOT EXISTS client_folded_path ON client_entries(scope,cloudsync_fold(path));
-        CREATE TRIGGER IF NOT EXISTS client_pending_insert AFTER INSERT ON client_entries BEGIN
-            INSERT OR IGNORE INTO client_pending VALUES(new.path);
+        DROP TRIGGER IF EXISTS client_pending_insert;
+        DROP TRIGGER IF EXISTS client_pending_update;
+        DROP TRIGGER IF EXISTS client_pending_delete;
+        CREATE TRIGGER client_pending_insert AFTER INSERT ON client_entries BEGIN
+            INSERT INTO client_pending VALUES(new.path) ON CONFLICT(path) DO NOTHING;
         END;
-        CREATE TRIGGER IF NOT EXISTS client_pending_update AFTER UPDATE ON client_entries WHEN old.entry<>new.entry OR old.path<>new.path BEGIN
-            INSERT OR IGNORE INTO client_pending VALUES(old.path);
-            INSERT OR IGNORE INTO client_pending VALUES(new.path);
+        CREATE TRIGGER client_pending_update AFTER UPDATE ON client_entries WHEN old.entry<>new.entry OR old.path<>new.path BEGIN
+            INSERT INTO client_pending VALUES(old.path) ON CONFLICT(path) DO NOTHING;
+            INSERT INTO client_pending VALUES(new.path) ON CONFLICT(path) DO NOTHING;
         END;
-        CREATE TRIGGER IF NOT EXISTS client_pending_delete AFTER DELETE ON client_entries BEGIN
-            INSERT OR IGNORE INTO client_pending VALUES(old.path);
+        CREATE TRIGGER client_pending_delete AFTER DELETE ON client_entries BEGIN
+            INSERT INTO client_pending VALUES(old.path) ON CONFLICT(path) DO NOTHING;
         END;
         DROP VIEW IF EXISTS temp.client_comparison;
         CREATE TEMP VIEW client_comparison AS
