@@ -71,7 +71,6 @@ try {
     $os = Get-CimInstance Win32_OperatingSystem
     if ($os.ProductType -eq 1 -and [int]$os.BuildNumber -ge 22000) {
         if (-not (Get-AppxPackage -Name 'CloudSync.Shell')) { throw 'Signed Explorer package registration failed' }
-        & ./tests/windows-explorer.ps1 -Executable (Join-Path $install 'cloudsync.exe') -CustomCommands
     }
     Assert-Signer $installedDesktop $cert.Thumbprint
     Assert-Signer (Join-Path $install 'cloudsync.exe') $cert.Thumbprint
@@ -156,6 +155,10 @@ try {
     Start-Process $installedDesktop -ArgumentList '--shutdown' -Wait
     if (-not $running.WaitForExit(15000)) { throw 'Updated desktop did not exit' }
     & ./tests/windows-desktop.ps1 -Executable $installedDesktop -RequireInstalledRuntime -Architecture $Architecture
+    if ($os.ProductType -eq 1 -and [int]$os.BuildNumber -ge 22000) {
+        if (-not (Get-AppxPackage -Name 'CloudSync.Shell')) { throw 'Explorer package is missing after upgrade' }
+        & ./tests/windows-explorer.ps1 -Executable (Join-Path $install 'cloudsync.exe') -CustomCommands
+    }
     $uninstall = Start-Process (Join-Path $install 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
     if ($uninstall.ExitCode -ne 0 -or (Test-Path $installedDesktop)) { throw 'Signed uninstallation failed' }
     if (Get-AppxPackage -Name 'CloudSync.Shell') { throw 'Explorer package remained after uninstall' }

@@ -58,6 +58,15 @@ impl Store {
         }
         Ok(names)
     }
+    fn visible_claims(&self, dir: &str, own: &str) -> Result<Vec<String>> {
+        let deadline=Instant::now()+Duration::from_secs(5);
+        loop {
+            let names=self.claim_names(dir)?;
+            if names.iter().any(|n| n==own){return Ok(names)}
+            ensure!(Instant::now()<deadline,"storage did not list its claim: {dir}/{own}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
     // Each contender writes only its own records. On a coherent directory listing,
     // Lamport's choosing phase prevents a lower ticket appearing after entry.
     // A crashed contender retains its records until explicit administrative recovery.
@@ -67,8 +76,7 @@ impl Store {
         self.put_bytes(&selecting, owner)?;
         let mut mine = None;
         let result = (|| -> Result<String> {
-            let names = self.claim_names(dir)?;
-            ensure!(names.iter().any(|n| n == &format!("choosing-{id}")), "storage did not list its new lock record");
+            let names = self.visible_claims(dir,&format!("choosing-{id}"))?;
             let highest = names.iter().filter_map(|n|ticket(n).map(|(v,_)|v)).max().unwrap_or(0);
             let number = highest.checked_add(1).context("storage ticket overflow")?;
             let name = format!("ticket-{number:020}-{id}");
@@ -78,8 +86,7 @@ impl Store {
             self.delete_file(&selecting)?;
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let names = self.claim_names(dir)?;
-                ensure!(names.contains(&name), "storage did not list its own ticket");
+                let names = self.visible_claims(dir,&name)?;
                 ensure!(!names.iter().filter_map(|n|ticket(n)).any(|key|key < (number,id)), "storage is locked: {dir}");
                 if !names.iter().any(|n|choosing(n)) { return Ok(record); }
                 ensure!(Instant::now() < deadline, "another client is selecting a storage ticket: {dir}");

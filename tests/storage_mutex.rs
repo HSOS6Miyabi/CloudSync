@@ -18,7 +18,7 @@ fn independent_remote_connections_exclude_competing_writers(){
             scope.spawn(move||{
                 let store=config.open().unwrap();start.wait();
                 let guard=store.lock("cloudsync/test.lock");
-                if guard.is_ok(){count.fetch_add(1,Ordering::SeqCst);}
+                match &guard {Ok(_)=>{count.fetch_add(1,Ordering::SeqCst);},Err(error)=>eprintln!("Competing writer: {error:#}")}
                 acquired.wait();
                 if let Ok(guard)=guard{guard.verify().unwrap();guard.release().unwrap();}
             });

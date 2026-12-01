@@ -19,6 +19,8 @@ public static class ExplorerInput {
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint process);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window,uint flags);
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X,Y; }
   [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
@@ -48,13 +50,24 @@ function Capture([string]$Name) {
 function Attr([string]$Name) { return [int][IO.File]::GetAttributes((Join-Path $local $Name)) }
 function Is-Online([string]$Name) { return ((Attr $Name) -band 0x401000) -ne 0 }
 function Start-Agent([string]$Arguments,[string]$Name) {
-    Start-Process -FilePath $exe -ArgumentList $Arguments -RedirectStandardOutput (Join-Path $out "$Name.stdout.log") -RedirectStandardError (Join-Path $out "$Name.stderr.log") -PassThru -WindowStyle Hidden
+    $process = Start-Process -FilePath $exe -ArgumentList $Arguments -RedirectStandardOutput (Join-Path $out "$Name.stdout.log") -RedirectStandardError (Join-Path $out "$Name.stderr.log") -PassThru -WindowStyle Hidden
+    # Retain the OS handle so Windows PowerShell can read the exit status after termination.
+    $null = $process.Handle
+    return $process
 }
 function Find-Menu([string]$Name) {
     $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty),$Name
     $root = [System.Windows.Automation.AutomationElement]::RootElement
     foreach ($item in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
-        try { if (-not $item.Current.IsOffscreen -and $item.Current.IsEnabled) { return $item } } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        try {
+            if ($item.Current.IsOffscreen -or -not $item.Current.IsEnabled -or $item.Current.ProcessId -ne $ui.Current.ProcessId) { continue }
+            $node = $item
+            while ($node -and $node.Current.ProcessId -eq $ui.Current.ProcessId) {
+                if ($node.Current.ControlType -eq [System.Windows.Automation.ControlType]::MenuItem) { return $node }
+                $node = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($node)
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+
     }
     return $null
 }
@@ -88,11 +101,32 @@ function Open-Menu([string]$Name) {
     [ExplorerInput]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
     $null = Wait-Until { Find-Menu 'Show more options' } 'Windows 11 primary context menu' 15
 }
+function Send-MenuKey([byte]$Key) {
+    [uint32]$processId=0
+    [void][ExplorerInput]::GetWindowThreadProcessId([ExplorerInput]::GetForegroundWindow(),[ref]$processId)
+    if ($processId -ne $ui.Current.ProcessId) { throw "Explorer menu lost foreground focus to process $processId" }
+    [ExplorerInput]::keybd_event($Key,0,0,[UIntPtr]::Zero)
+    [ExplorerInput]::keybd_event($Key,0,2,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 120
+}
 function Invoke-Menu($Item) {
-    $point = $Item.GetClickablePoint()
-    if (-not [ExplorerInput]::SetCursorPos([int]$point.X,[int]$point.Y)) { throw 'Could not position the pointer over the menu command' }
-    [ExplorerInput]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
-    [ExplorerInput]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    $name = $Item.Current.Name
+    $traceFile = Join-Path $out 'menu-input.txt'
+    "Target: $name, bounds: $($Item.Current.BoundingRectangle)" | Add-Content $traceFile
+    Send-MenuKey 0x24
+    for ($i=0;$i -lt 40;$i++) {
+        $node=[System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($node) { "Focus: $($node.Current.Name), $($node.Current.ClassName)" | Add-Content $traceFile }
+        while ($node -and $node.Current.ProcessId -eq $ui.Current.ProcessId) {
+            if ($node.Current.Name -eq $name -and $node.Current.ControlType -eq [System.Windows.Automation.ControlType]::MenuItem) {
+                if ($name -eq 'CloudSync') { Send-MenuKey 0x27 } else { Send-MenuKey 0x0D }
+                return
+            }
+            $node=[System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($node)
+        }
+        Send-MenuKey 0x28
+    }
+    throw "Explorer did not focus the menu command: $name"
 }
 $testBase = Join-Path $env:LOCALAPPDATA 'CloudSync\Tests'
 New-Item -ItemType Directory -Path $testBase -Force | Out-Null
@@ -201,6 +235,11 @@ try {
     if ([IO.File]::ReadAllText((Join-Path $local 'excluded.cloudsyncdemo')) -ne 'Local-only test data') {throw 'Detached excluded file content differs'}
     'PASS: native Windows 11 menu, pin, release, exclusions, and complete local file restoration' | Set-Content (Join-Path $out 'result.txt')
 } catch {
+    $_ | Out-String | Set-Content (Join-Path $out 'failure.txt')
+    foreach ($file in Get-ChildItem -LiteralPath $local -File) {
+        $row = '{0} attributes=0x{1:X8}' -f $file.Name,([int]$file.Attributes)
+        $row | Add-Content (Join-Path $out 'failure.txt')
+    }
     Capture 'failure-desktop'
     Get-ChildItem -LiteralPath $out -Filter '*.log' | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content $_.FullName -Tail 15 | Write-Host }
     Write-Host "Explorer handle: $hwnd, foreground: $([ExplorerInput]::GetForegroundWindow())"

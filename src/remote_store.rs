@@ -40,7 +40,10 @@ impl Config{
         if self.backend=="sftp"{
             return Ok(Store::Sftp(Arc::new(Sftp::connect(&options)?)));
         }
-        let runtime=Arc::new(tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build()?);
+        // OpenDAL shares its HTTP transport across operators. Keep its executor
+        // alive when one of several simultaneous storage sessions is closed.
+        static STORAGE_RUNTIME:std::sync::OnceLock<Result<Arc<tokio::runtime::Runtime>,String>>=std::sync::OnceLock::new();
+        let runtime=STORAGE_RUNTIME.get_or_init(||tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().map(Arc::new).map_err(|e|e.to_string())).as_ref().map_err(|e|anyhow::anyhow!("initialize storage runtime: {e}"))?.clone();
         let guard=runtime.enter();
         let ftp=if matches!(self.backend.as_str(),"ftp"|"ftps"){
             Some(Arc::new(Ftp::new(&options,&self.backend)?))
