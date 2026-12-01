@@ -570,3 +570,31 @@ async fn portal(State(s):State<Server>,Query(q):Query<PortalQuery>)->Api<Respons
     }).await?;
     Ok(([("cache-control","no-store"),("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),("referrer-policy","no-referrer")],axum::response::Html(page)).into_response())
 }
+
+#[cfg(test)]
+mod startup_tests{
+    use super::*;
+    #[test]
+    fn initial_index_and_subsequent_notifications(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("before.txt"),b"before").unwrap();
+        let server=Server::open(&root,&state,"startup-test-token".into()).unwrap();
+        assert!(server.db.lock().unwrap().entry("before.txt").unwrap().exists());
+        let (observer,mut events)=server.startup_observer.lock().unwrap().take().expect("filesystem watcher available");
+        let _=observer.take(false);
+        fs::write(root.join("after.txt"),b"after").unwrap();
+        let until=std::time::Instant::now()+Duration::from_secs(10);
+        loop{
+            while events.try_recv().is_ok(){}
+            let scan=observer.take(false);
+            if !matches!(scan,crate::observer::Scan::Unchanged){
+                server.refresh_scan(scan,false).unwrap();
+                if server.db.lock().unwrap().entry("after.txt").unwrap().exists(){break}
+            }
+            assert!(std::time::Instant::now()<until,"startup filesystem notification not observed");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
