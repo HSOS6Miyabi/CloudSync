@@ -18,6 +18,7 @@ jobs:
       CLOUDSYNC_BENCH_FILES: '10000000'
       CLOUDSYNC_CLIENT_BENCH_FILES: '10000000'
       CLOUDSYNC_BENCH_READY_SECONDS: '2400'
+      CLOUDSYNC_BENCH_INDEX_ROOT: /tmp
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -57,6 +58,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          export CLOUDSYNC_BENCH_SERVER_LOG="$PWD/capacity-server.log"
           export TMPDIR="$(mktemp -d "${CLOUDSYNC_CAPACITY_TMP:-/tmp}/cloudsync-capacity.XXXXXX")"
           case '${{ matrix.workload }}' in
             index) /usr/bin/time -v cargo test --release --test scale million_record_streaming_index -- --ignored --nocapture 2>&1 | tee capacity.log ;;
@@ -77,5 +79,7 @@ jobs:
         if: always()
         with:
           name: capacity-${{ matrix.workload }}
-          path: capacity.log
+          path: |
+            capacity.log
+            capacity-server.log
           if-no-files-found: warn
