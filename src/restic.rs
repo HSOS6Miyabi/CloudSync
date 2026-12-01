@@ -132,10 +132,9 @@ fn credentials(password:&str)->Result<Credentials>{
 pub fn init(config:&Config,password:&str)->Result<()>{
     let store=config.open()?;
     let _lock=operation_lock(&store,true)?;
+    let _writer=crate::remote_store::WriterLock::acquire(config,&store,"initialize")?;
     let items=store.list("")?;
-    let empty=if matches!(&store,Store::Local(_)){
-        items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/operation.lock"||p=="cloudsync/writer.lock")
-    }else{items.is_empty()};
+    let empty=items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|matches!(p.as_str(),"cloudsync/operation.lock"|"cloudsync/writer.lock"|"cloudsync/write-lock"));
     ensure!(empty,"repository initialization requires an empty destination");
     let repo=repository(backend(config,store)?,None)?;
     let mut opts=ConfigOptions::default();opts.set_version=Some(2);
@@ -417,6 +416,7 @@ pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusi
     let store=config.open()?;
     ensure!(!apply||exclusive,"stop all repository clients before applying retention");
     let _lock=operation_lock(&store,apply)?;
+    let _writer=if apply{Some(crate::remote_store::WriterLock::acquire(config,&store,"maintenance")?)}else{None};
     let mut be=backend(config,store.clone())?;
     be.remove_allowed=apply;
     if apply{ensure!(store.list("locks")?.is_empty(),"repository has active Restic locks");}
@@ -698,7 +698,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     ensure!(!label.is_empty()&&label.len()<=256,"invalid snapshot workspace label");
     let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
     let _lock=operation_lock(&store,false)?;
-    let _writer=repository_lock(&store,"writer.lock",true)?;
+    let _writer=crate::remote_store::WriterLock::acquire(config,&store,"snapshot")?;
     let mounted=session.is_some();
     let expected=base.map(|(snapshot,_)|snapshot);
     let rules=Rules::read(&w.state)?;

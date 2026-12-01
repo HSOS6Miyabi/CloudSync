@@ -80,6 +80,13 @@ def exercise(directory, backend, options, read):
     f.write_bytes(b"restic payload")
     base = (EXE, "restic", "--storage", config("repository"))
     run(*base, "init")
+    lock_test = os.environ.get("CLOUDSYNC_LOCK_TEST_BINARY")
+    if lock_test:
+        lock_env = dict(ENV, CLOUDSYNC_LOCK_TEST_CONFIG=str(config("repository")))
+        subprocess.run([lock_test, "--exact", "remote_writer_process_lifecycle", "--nocapture"], env=lock_env, check=True, timeout=180)
+    lock_env = {key: value for key, value in ENV.items() if key != "RESTIC_PASSWORD"}
+    lock_status = json.loads(subprocess.check_output([str(arg) for arg in (*base, "writer-lock")], env=lock_env, timeout=60))
+    assert not lock_status["locked"]
     run(*base, "backup", "--root", source, "--state", directory / "restic-state", "--label", "integration")
     for _ in range(3 if backend in ("ftp", "ftps") else 1):
         run(*base, "check", "--read-data")

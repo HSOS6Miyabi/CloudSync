@@ -40,6 +40,10 @@ enum Command{
 #[derive(Subcommand)]
 enum ResticCommand{
     Init,
+    /// Display repository writer ownership.
+    WriterLock,
+    /// Release an abandoned writer after all repository clients stop.
+    Unlock{#[arg(long,conflicts_with="incomplete")]owner:Option<String>,#[arg(long)]incomplete:bool,#[arg(long)]exclusive:bool},
     Snapshots,
     Tree{#[arg(long,default_value="latest")]snapshot:String,#[arg(long,default_value="")]path:String},
     History{#[arg(long)]path:String,#[arg(long)]label:Option<String>},
@@ -96,9 +100,11 @@ fn main()->Result<()>{
         Command::Restic{storage,command}=>{
             use cloudsync::restic as r;
             let config=cloudsync::remote_store::Config::read(&storage)?;
-            let password=std::env::var("RESTIC_PASSWORD").map_err(|_|anyhow::anyhow!("RESTIC_PASSWORD is required"))?;
+            let password=if matches!(&command,ResticCommand::WriterLock|ResticCommand::Unlock{..}){String::new()}else{std::env::var("RESTIC_PASSWORD").map_err(|_|anyhow::anyhow!("RESTIC_PASSWORD is required"))?};
             match command{
                 ResticCommand::Init=>r::init(&config,&password),
+                ResticCommand::WriterLock=>{println!("{}",serde_json::to_string(&cloudsync::remote_store::writer_status(&config.open()?)?)?);Ok(())},
+                ResticCommand::Unlock{owner,incomplete,exclusive}=>cloudsync::remote_store::unlock_writer(&config.open()?,owner.as_deref(),incomplete,exclusive),
                 ResticCommand::Snapshots=>{println!("{}",serde_json::to_string(&r::snapshots(&config,&password)?)?);Ok(())}
                 ResticCommand::Tree{snapshot,path}=>r::Session::open(&config,&password,None)?.tree(&snapshot,&path,|v|{println!("{}",serde_json::to_string(&v)?);Ok(())}),
                 ResticCommand::History{path,label}=>{println!("{}",serde_json::to_string(&r::Session::open(&config,&password,None)?.history(&path,label.as_deref())?)?);Ok(())}

@@ -17,7 +17,7 @@ globset = "0.4"
 opendal = { version = "=0.59.5", features = ["services-s3", "services-webdav", "services-ftp"] }
 bytes = "1"
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }
-suppaftp = { version = "=8.0.0", features = ["native-tls"] }
+suppaftp = { version = "=10.0.2", features = ["native-tls"] }
 rustic_core = "=0.13.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 notify = "8"

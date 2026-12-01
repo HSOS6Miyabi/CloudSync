@@ -4,6 +4,9 @@ use anyhow::{bail,ensure,Context,Result};
 use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,HashMap},fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf},sync::{Arc,Mutex},time::Duration};
 use opendal::{Operator,ErrorKind};
+#[path="repository_lock.rs"]
+mod repository_lock;
+pub use repository_lock::{WriterInfo,WriterStatus,WriterLock,writer_status,unlock_writer};
 
 pub fn initialize_tls(){
     static TLS:std::sync::OnceLock<()> = std::sync::OnceLock::new();

@@ -231,3 +231,23 @@ To inspect retention and pack usage:
 The default policy keeps 24 hourly, 30 daily, 12 weekly and 12 monthly snapshots, and at least the newest snapshot in each group. CloudSync also preserves snapshots tagged `cloudsync-keep` and snapshots listed in durable workspace reference manifests. Stop every repository client before running `maintain --apply --exclusive`. Official Restic does not interpret CloudSync's manifests; protect the referenced snapshots before running external forget or prune operations.
 
 In Windows Explorer, Cloud Files supplies the online-only, locally available and pinned file states, together with the keep-local and free-space commands. CloudSync adds exclusion, inclusion and file-version history commands for registered workspaces. The signed Windows 11 installer registers the modern Explorer extension using a sparse package; Windows 10 and unsigned installations use classic context-menu registration. The file history window can restore a separate copy without replacing the current file. To remove a mounted workspace, choose **Keep files locally and disconnect** while connected, so every referenced file is available locally before unregistering the sync root.
+
+## Repository writer ownership
+
+Repository initialization, snapshot publication and applied retention use an exclusive writer record. Local filesystems, SFTP, FTP, FTPS and WebDAV claim a directory atomically; S3 uses conditional object creation. Local writers also hold an operating-system file lock. Readers can continue using existing snapshots while a writer prepares a new snapshot.
+
+Writer records have no clock-based expiration. A stalled or disconnected writer keeps ownership until it finishes or an operator stops all repository clients and releases its recorded owner. Inspect the record with:
+
+```text
+cloudsync restic --storage repository.json writer-lock
+```
+
+After stopping every repository client, release the exact owner returned by that command:
+
+```text
+cloudsync restic --storage repository.json unlock --owner OWNER_ID --exclusive
+```
+
+An interrupted directory claim can have no owner record. After confirming that every client has stopped, an empty claim can be released with `unlock --incomplete --exclusive`. Unknown files inside the management directory are retained. Local writers recover an abandoned local record only after acquiring its operating-system lock.
+
+All concurrent writers must use this ownership protocol. Stop other Restic implementations before CloudSync publication or destructive maintenance. A mounted writer also checks its parent snapshot before publishing, so edits are reconciled with the latest repository state after another writer completes.
