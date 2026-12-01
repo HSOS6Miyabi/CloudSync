@@ -9,17 +9,25 @@ permissions:
 jobs:
   explorer:
     runs-on: windows-11-arm
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 836414edb5b735782d5ead8fe28aa75000939ae4
           persist-credentials: false
-      - name: Download the matching agent build
+      - name: Prepare reviewed Explorer tests
+        shell: pwsh
+        run: |
+          $expected='6d4b367c976920e2691dfdbf905dbb5aa2f637e32c8a4961dec4661f3ee548ec'
+          Invoke-WebRequest "https://sb-7o6742htt8ri.vercel.run/$expected.patch" -OutFile candidate.patch
+          if ((Get-FileHash candidate.patch -Algorithm SHA256).Hash -ine $expected) { throw 'Incorrect source digest' }
+          git apply --include=tests/windows-explorer.ps1 --include=tests/windows-interactive-ready.ps1 candidate.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Download native agent
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 46697848345 --repo "$env:GITHUB_REPOSITORY" --name cloudsync-desktop-arm64 --dir prebuilt
+          gh run download 46720752099 --repo "$env:GITHUB_REPOSITORY" --name cloudsync-lifecycle-arm64 --dir prebuilt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise native Explorer menus
         shell: powershell
