@@ -2,7 +2,7 @@ name: Installed Windows 11 Explorer commands
 on:
   push:
     branches: [cloudsync/offline-validation]
-    paths: ['.review/installed-explorer.json']
+    paths: ['.review/installed-explorer.json', '.github/workflows/signed-explorer.yml']
 permissions:
   contents: read
   actions: read
@@ -39,7 +39,7 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') { throw 'Disposable hosted runner required' }
           $test=Join-Path $env:RUNNER_TEMP ('shell-' + [guid]::NewGuid().ToString('N'))
           $null=New-Item -ItemType Directory $test
-          $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=CloudSync Explorer CI' -KeyExportPolicy Exportable -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
+          $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=CloudSync CI Test Explorer' -KeyExportPolicy Exportable -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(1)
           $thumb=$cert.Thumbprint; $install=Join-Path $test 'Application'
           try {
             $cer=Join-Path $test 'public.cer'; $pfx=Join-Path $test 'signer.pfx'
