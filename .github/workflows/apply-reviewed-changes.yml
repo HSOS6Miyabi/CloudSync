@@ -2,7 +2,7 @@ name: Apply reviewed source changes
 on:
   push:
     branches: [cloudsync/offline-validation]
-    paths: ['.review/request.json', '.github/workflows/apply-reviewed-changes.yml']
+    paths: ['.review/request.json']
 permissions:
   contents: write
 concurrency:
@@ -23,7 +23,7 @@ jobs:
           set -euo pipefail
           cp .review/request.json "$RUNNER_TEMP/review-request.json"
           python3 - <<'PY'
-          import base64, gzip, json, os, pathlib, re, subprocess
+          import base64,gzip,json,os,pathlib,re,subprocess,urllib.request,urllib.parse,hashlib
           request=json.loads(pathlib.Path(os.environ['RUNNER_TEMP'],'review-request.json').read_text())
           assert re.fullmatch('[0-9a-f]{40}',request['base'])
           assert isinstance(request['message'],str) and 1<=len(request['message'])<=200
@@ -33,7 +33,14 @@ jobs:
           subprocess.run(['git','fetch','origin',os.environ['TARGET_BRANCH']],check=True)
           actual=subprocess.check_output(['git','rev-parse','FETCH_HEAD'],text=True).strip()
           assert actual==request['base'],f'Branch changed: expected {request["base"]}, found {actual}'
-          patch=gzip.decompress(base64.b64decode(request['patch'],validate=True))
+          if 'patch_url' in request:
+              url=urllib.parse.urlsplit(request['patch_url'])
+              assert url.scheme=='https' and url.hostname.endswith('.vercel.run') and not url.username and not url.password
+              data=urllib.request.urlopen(request['patch_url'],timeout=60).read(2000001)
+              assert len(data)<=2000000 and hashlib.sha256(data).hexdigest()==request['patch_sha256']
+          else:
+              data=base64.b64decode(request['patch'],validate=True)
+          patch=gzip.decompress(data)
           assert len(patch)<2000000
           pathlib.Path(os.environ['RUNNER_TEMP'],'review.patch').write_bytes(patch)
           subprocess.run(['git','checkout','--detach',actual],check=True)
