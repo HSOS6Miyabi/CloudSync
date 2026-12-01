@@ -94,7 +94,12 @@ function Invoke-Menu($Item) {
     [ExplorerInput]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     [ExplorerInput]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
 }
-$testRoot = Join-Path $env:RUNNER_TEMP ("cloudsync-explorer-"+[Guid]::NewGuid())
+$testBase = Join-Path $env:LOCALAPPDATA 'CloudSync\Tests'
+New-Item -ItemType Directory -Path $testBase -Force | Out-Null
+$testVolume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($testBase))
+if ($testVolume.DriveFormat -ne 'NTFS') { throw "Cloud Files tests require NTFS: $($testVolume.Name) uses $($testVolume.DriveFormat)" }
+Write-Host "Cloud Files workspace volume: $($testVolume.Name) $($testVolume.DriveFormat)"
+$testRoot = Join-Path $testBase ("cloudsync-explorer-"+[Guid]::NewGuid())
 $remote = Join-Path $testRoot 'server'
 $local = Join-Path $testRoot 'workspace'
 $serverState = Join-Path $testRoot 'server-state'

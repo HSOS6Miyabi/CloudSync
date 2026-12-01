@@ -6,6 +6,7 @@ use reqwest::blocking::Client;
 type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
 extern "C"{
     fn cs_expose_placeholders()->i32;
+    fn cs_cloud_volume(root:*const u16)->i32;
     fn cs_desktop_root(out:*mut u16,cap:u32)->i32;
     fn cs_check_agent_idle()->i32;
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
@@ -31,6 +32,10 @@ struct Identity{provider:String,path:String,entry:Entry}
 fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
 fn hr(v:i32)->Result<i32>{ensure!(v>=0,"Cloud Filter HRESULT 0x{:08X}",v as u32);Ok(v)}
 pub fn expose_placeholders()->Result<()>{hr(unsafe{cs_expose_placeholders()})?;Ok(())}
+fn validate_cloud_volume(root:&Path)->Result<()>{
+    ensure!(hr(unsafe{cs_cloud_volume(wide(root).as_ptr())})?==0,"Files On-Demand requires an NTFS volume; choose an NTFS folder or disable Files On-Demand");
+    Ok(())
+}
 // REPARSE_POINT, OFFLINE, RECALL_ON_OPEN, and RECALL_ON_DATA_ACCESS.
 const SPECIAL_ATTRS:u32=0x400|0x1000|0x40000|0x400000;
 fn identity(p:&str,e:&Entry)->Result<Vec<u8>>{
@@ -108,6 +113,7 @@ struct Network{endpoint:String,token:String,http:Client}
 pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
+        validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut net=Box::new(Network{endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
@@ -389,6 +395,7 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
 pub struct ResticCloud{ptr:*mut c_void,_session:Option<Box<crate::restic::SharedSession>>}
 impl ResticCloud{
     pub fn start(root:&Path,session:crate::restic::SharedSession)->Result<Self>{
+        validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(session);let mut ptr=std::ptr::null_mut();
         hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),&mut ptr)})?;
