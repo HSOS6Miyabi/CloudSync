@@ -2,7 +2,7 @@ name: Prebuilt Windows 11 Explorer verification
 on:
   push:
     branches: [cloudsync/offline-validation]
-    paths: ['.github/workflows/explorer-prebuilt.yml']
+    paths: ['.github/workflows/explorer-prebuilt.yml', '.review/explorer.json']
 permissions:
   contents: read
   actions: read
@@ -13,15 +13,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0e171dcb017170690c85b65f1658016226731dbd
           persist-credentials: false
       - name: Prepare reviewed Explorer tests
         shell: pwsh
         run: |
-          $expected='145e3486adedee76545f6a2359d5a6082ffde846f3677749d60645bc997ba9c6'
+          $request = Get-Content .review/explorer.json -Raw | ConvertFrom-Json
+          $base = $request.base; $expected=$request.digest
+          if ($base -notmatch '^[a-f0-9]{40}$' -or $expected -notmatch '^[a-f0-9]{64}$') { throw 'Invalid revision or digest' }
+          git fetch --depth=1 origin $base
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Invoke-WebRequest "https://sb-7o6742htt8ri.vercel.run/$expected.patch" -OutFile candidate.patch
           if ((Get-FileHash candidate.patch -Algorithm SHA256).Hash -ine $expected) { throw 'Incorrect source digest' }
-          git apply --include=tests/windows-explorer.ps1 candidate.patch
+          git apply --include=tests/windows-explorer.ps1 --include=tests/windows-interactive-ready.ps1 candidate.patch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Download native agent
         env:
