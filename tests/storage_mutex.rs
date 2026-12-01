@@ -27,3 +27,56 @@ fn independent_remote_connections_exclude_competing_writers(){
     assert_eq!(count.load(Ordering::SeqCst),1);
     first.lock("cloudsync/test.lock").unwrap().release().unwrap();
 }
+
+#[test]
+fn writer_ownership_survives_process_boundaries() {
+    use std::{env, fs, path::PathBuf, process::Command};
+    const MODE: &str = "CLOUDSYNC_LOCK_PROCESS_MODE";
+    const CONFIG: &str = "CLOUDSYNC_MUTEX_TEST_CONFIG";
+    const LOCK: &str = "cloudsync/process-test.lock";
+    let temp;
+    let config_file = match env::var_os(CONFIG) {
+        Some(path) => PathBuf::from(path),
+        None => {
+            temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("storage.json");
+            let root = temp.path().join("repository");
+            fs::write(&path, serde_json::to_vec(&serde_json::json!({
+                "backend":"local", "options":{"root": root}
+            })).unwrap()).unwrap();
+            path
+        }
+    };
+    let config = Config::read(&config_file).unwrap();
+    let store = config.open().unwrap();
+    if let Ok(mode) = env::var(MODE) {
+        match mode.as_str() {
+            "busy" => assert!(store.lock(LOCK).is_err()),
+            "abandon" => {
+                let guard = store.lock(LOCK).unwrap();
+                guard.verify().unwrap();
+                // Model abrupt process termination without running the guard's destructor.
+                std::process::exit(0);
+            }
+            _ => panic!("unexpected test mode: {mode}"),
+        }
+        return;
+    }
+    let child = |mode: &str| {
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "writer_ownership_survives_process_boundaries", "--nocapture"])
+            .env(MODE, mode).env(CONFIG, &config_file).status().unwrap();
+        assert!(status.success(), "writer subprocess {mode}: {status}");
+    };
+    let guard = store.lock(LOCK).unwrap();
+    child("busy");
+    guard.verify().unwrap();
+    guard.release().unwrap();
+    child("abandon");
+    if config.backend != "local" {
+        assert!(store.lock(LOCK).is_err());
+        assert!(store.unlock(LOCK, false).is_err());
+        store.unlock(LOCK, true).unwrap();
+    }
+    store.lock(LOCK).unwrap().release().unwrap();
+}
