@@ -27,7 +27,7 @@ impl Mounted{
             CREATE TABLE IF NOT EXISTS restic_remove(path TEXT PRIMARY KEY) WITHOUT ROWID;
         ")?;
         db.db.execute_batch("CREATE TABLE IF NOT EXISTS restic_statistics(id INTEGER PRIMARY KEY CHECK(id=1),files INTEGER NOT NULL,bytes INTEGER NOT NULL);
-            INSERT OR IGNORE INTO restic_statistics SELECT 1,COUNT(*),COALESCE(SUM(CAST(json_extract(reference,'$.size') AS INTEGER)),0) FROM restic_files WHERE kind='file';
+            INSERT OR IGNORE INTO restic_statistics SELECT 1,(SELECT COUNT(*) FROM restic_files WHERE kind='file'),(SELECT COALESCE(SUM(CAST(json_extract(reference,'$.size') AS INTEGER)),0) FROM restic_files WHERE kind='file') WHERE NOT EXISTS(SELECT 1 FROM restic_statistics WHERE id=1);
             CREATE TRIGGER IF NOT EXISTS restic_count_insert AFTER INSERT ON restic_files WHEN NEW.kind='file' BEGIN
                 UPDATE restic_statistics SET files=files+1,bytes=bytes+CAST(json_extract(NEW.reference,'$.size') AS INTEGER) WHERE id=1;END;
             CREATE TRIGGER IF NOT EXISTS restic_count_delete AFTER DELETE ON restic_files WHEN OLD.kind='file' BEGIN

@@ -6,7 +6,7 @@ fn independent_remote_connections_exclude_competing_writers(){
     let Some(path)=std::env::var_os("CLOUDSYNC_MUTEX_TEST_CONFIG")else{return};
     let config=Config::read(std::path::Path::new(&path)).unwrap();
     let first=config.open().unwrap();let second=config.open().unwrap();
-    let mut guard=first.lock("cloudsync/test.lock").unwrap();
+    let guard=first.lock("cloudsync/test.lock").unwrap();
     assert!(second.lock("cloudsync/test.lock").is_err());
     guard.verify().unwrap();guard.release().unwrap();
     second.lock("cloudsync/test.lock").unwrap().release().unwrap();
@@ -20,7 +20,7 @@ fn independent_remote_connections_exclude_competing_writers(){
                 let guard=store.lock("cloudsync/test.lock");
                 if guard.is_ok(){count.fetch_add(1,Ordering::SeqCst);}
                 acquired.wait();
-                if let Ok(mut guard)=guard{guard.verify().unwrap();guard.release().unwrap();}
+                if let Ok(guard)=guard{guard.verify().unwrap();guard.release().unwrap();}
             });
         }
     });

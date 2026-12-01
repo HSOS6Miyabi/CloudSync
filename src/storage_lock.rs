@@ -1,10 +1,21 @@
 use super::*;
+use std::time::Instant;
 
-/// An exclusive claim without automatic expiry. An uncertain network result
-/// retains the remote claim until an administrator confirms all users stopped.
+fn claim_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn ticket(name: &str) -> Option<(u64, &str)> {
+    let (number, id) = name.strip_prefix("ticket-")?.split_once('-')?;
+    if number.len() != 20 || !number.bytes().all(|b| b.is_ascii_digit()) || !claim_id(id) { return None; }
+    let number = number.parse().ok()?;
+    (number != 0).then_some((number, id))
+}
+fn choosing(name: &str) -> bool { name.strip_prefix("choosing-").is_some_and(claim_id) }
+fn staging(name: &str) -> bool { name.strip_prefix(".cloudsync-upload-").is_some_and(claim_id) }
+
 pub struct StorageLock {
     store: Store,
-    path: String,
+    record: String,
     owner: Vec<u8>,
     local: Option<File>,
     active: bool,
@@ -13,174 +24,119 @@ impl StorageLock {
     pub fn verify(&self) -> Result<()> {
         ensure!(self.active, "storage lock already released");
         if self.local.is_none() {
-            let path=self.store.lock_owner_path(&self.path);
-            let stat=self.store.stat(&path)?.context("storage lock disappeared")?;
-            ensure!(stat.file&&stat.size==self.owner.len() as u64&&self.store.read_all(&path)? == self.owner,
-                "storage lock ownership changed: {}", self.path);
+            let stat = self.store.stat(&self.record)?.context("storage lock disappeared")?;
+            ensure!(stat.file && stat.size == self.owner.len() as u64 && self.store.read_all(&self.record)? == self.owner,
+                "storage lock ownership changed: {}", self.record);
         }
         Ok(())
     }
-    pub fn release(mut self) -> Result<()> {
-        self.release_inner()
-    }
+    pub fn release(mut self) -> Result<()> { self.release_inner() }
     fn release_inner(&mut self) -> Result<()> {
         if !self.active { return Ok(()); }
         self.verify()?;
-        if let Some(file) = &self.local {
-            fs2::FileExt::unlock(file)?;
-        } else {
-            self.store.delete_file(&self.store.lock_owner_path(&self.path))?;
-            self.store.remove_lock_directory(&self.path)?;
-        }
         self.active = false;
+        if let Some(file) = &self.local { fs2::FileExt::unlock(file)?; }
+        else { self.store.delete_file(&self.record)?; }
         Ok(())
     }
 }
 impl Drop for StorageLock {
     fn drop(&mut self) {
-        if let Err(error) = self.release_inner() {
-            eprintln!("Storage lock retained at {}: {error:#}", self.path);
-        }
+        if let Err(error) = self.release_inner() { eprintln!("Storage lock at {}: {error:#}", self.record); }
     }
 }
-
 impl Store {
-    fn lock_is_object(&self) -> bool {
-        matches!(self, Self::Remote{ftp:None,dav:None,..})
+    fn object_mutex(&self) -> bool { matches!(self, Self::Remote{op,..} if op.info().scheme()=="s3") }
+    fn claim_names(&self, dir: &str) -> Result<Vec<String>> {
+        let prefix = format!("{dir}/");
+        let mut names = Vec::new();
+        for path in self.list(dir)? {
+            let name = path.strip_prefix(&prefix).context("lock listing outside directory")?;
+            if staging(name) { continue; }
+            ensure!(choosing(name) || ticket(name).is_some(), "unexpected or legacy lock record at {path}");
+            names.push(name.to_owned());
+        }
+        Ok(names)
     }
-    fn lock_owner_path(&self, path: &str) -> String {
-        if self.lock_is_object() { path.into() } else { format!("{path}/owner.json") }
+    // Each contender writes only its own records. On a coherent directory listing,
+    // Lamport's choosing phase prevents a lower ticket appearing after entry.
+    // A crashed contender retains its records until explicit administrative recovery.
+    fn claim_ticket(&self, dir: &str, id: &str, owner: &[u8]) -> Result<String> {
+        self.mkdir(dir)?;
+        let selecting = format!("{dir}/choosing-{id}");
+        self.put_bytes(&selecting, owner)?;
+        let mut mine = None;
+        let result = (|| -> Result<String> {
+            let names = self.claim_names(dir)?;
+            ensure!(names.iter().any(|n| n == &format!("choosing-{id}")), "storage did not list its new lock record");
+            let highest = names.iter().filter_map(|n|ticket(n).map(|(v,_)|v)).max().unwrap_or(0);
+            let number = highest.checked_add(1).context("storage ticket overflow")?;
+            let name = format!("ticket-{number:020}-{id}");
+            let record = format!("{dir}/{name}");
+            mine = Some(record.clone());
+            self.put_bytes(&record,owner)?;
+            self.delete_file(&selecting)?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let names = self.claim_names(dir)?;
+                ensure!(names.contains(&name), "storage did not list its own ticket");
+                ensure!(!names.iter().filter_map(|n|ticket(n)).any(|key|key < (number,id)), "storage is locked: {dir}");
+                if !names.iter().any(|n|choosing(n)) { return Ok(record); }
+                ensure!(Instant::now() < deadline, "another client is selecting a storage ticket: {dir}");
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        })();
+        if result.is_err() {
+            if let Some(record) = mine { self.delete_file(&record)?; }
+            self.delete_file(&selecting)?;
+        }
+        result
     }
-    /// Acquire using a filesystem lock, S3 conditional PUT, or an atomic remote
-    /// directory creation. Idempotent create-directory APIs must not be used.
     pub fn lock(&self, path: &str) -> Result<StorageLock> {
         checked_relative(path)?;
-        if let Some((parent, _)) = path.rsplit_once('/') { self.mkdir(parent)?; }
-        let owner = serde_json::to_vec(&serde_json::json!({
-            "version":1,"owner":crate::model::new_id(),"pid":std::process::id(),
-            "created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()
-        }))?;
-        let mut result = StorageLock{store:self.clone(),path:path.into(),owner,local:None,active:false};
-        match self {
+        if let Some((parent,_)) = path.rsplit_once('/') { self.mkdir(parent)?; }
+        let id = crate::model::new_id();
+        let owner = serde_json::to_vec(&serde_json::json!({"version":1,"owner":id,"pid":std::process::id()}))?;
+        let (record,local) = match self {
             Self::Local(root) => {
-                let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(local_path(root,path)?)?;
+                let file=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(local_path(root,path)?)?;
                 fs2::FileExt::try_lock_exclusive(&file).with_context(||format!("storage is locked: {path}"))?;
-                result.local = Some(file);
+                (path.to_owned(),Some(file))
             }
-            Self::Sftp(s) => {
-                s.session.mkdir(&s.path(path),0o700).with_context(||format!("storage lock exists or cannot be created: {path}"))?;
-                self.put_bytes(&format!("{path}/owner.json"),&result.owner)?;
-            }
-            Self::Remote{ftp:Some(ftp),..} => {
-                let mut connection = ftp.connect()?;
-                connection.mkdir(path).with_context(||format!("storage lock exists or cannot be created: {path}"))?;
-                self.put_bytes(&format!("{path}/owner.json"),&result.owner)?;
-            }
-            Self::Remote{dav:Some(dav),..} => {
-                let response = dav.request("MKCOL",&format!("{path}/"))?.send()?;
-                ensure!(response.status()==reqwest::StatusCode::CREATED,
-                    "storage lock exists or cannot be created: {path} (HTTP {})", response.status());
-                self.put_bytes(&format!("{path}/owner.json"),&result.owner)?;
-            }
-            Self::Remote{op,runtime,..} => {
-                ensure!(op.info().capability().write_with_if_not_exists,"storage does not support atomic lock acquisition");
-                runtime.block_on(async{op.write_with(path,result.owner.clone()).if_not_exists(true).await})
+            Self::Remote{op,runtime,..} if self.object_mutex() => {
+                ensure!(op.info().capability().write_with_if_not_exists,"storage lacks conditional object creation");
+                runtime.block_on(async{op.write_with(path,owner.clone()).if_not_exists(true).await})
                     .with_context(||format!("storage lock exists or cannot be created: {path}"))?;
+                (path.to_owned(),None)
             }
-        }
-        result.active = true;
-        result.verify()?;
-        Ok(result)
+            _ => (self.claim_ticket(path,&id,&owner)?,None),
+        };
+        let guard=StorageLock{store:self.clone(),record,owner,local,active:true};
+        guard.verify()?; Ok(guard)
     }
-    fn remove_lock_directory(&self, path: &str) -> Result<()> {
-        match self {
-            Self::Local(_) => {}
-            Self::Sftp(s) => { s.session.rmdir(&s.path(path))?; }
-            Self::Remote{ftp:Some(ftp),..} => { ftp.connect()?.rmdir(path)?; }
-            Self::Remote{dav:Some(dav),..} => {
-                dav.request("DELETE",&format!("{path}/"))?.send()?.error_for_status()?;
-            }
-            Self::Remote{..} => {}
-        }
-        Ok(())
-    }
-    /// Administrative recovery only after all processes using the destination
-    /// have stopped. Never call this as an automatic retry of acquisition.
     pub fn unlock(&self, path: &str, all_clients_stopped: bool) -> Result<()> {
         ensure!(all_clients_stopped,"confirm that all destination clients have stopped before removing locks");
         checked_relative(path)?;
-        if let Self::Local(_) = self {
-            return self.lock(path)?.release();
+        if let Self::Local(_) = self { return self.lock(path)?.release(); }
+        if self.object_mutex() { return self.delete_file(path); }
+        let prefix=format!("{path}/"); let entries=self.list(path)?;
+        for entry in &entries {
+            let n=entry.strip_prefix(&prefix).context("unexpected lock path")?;
+            ensure!(n=="owner.json"||choosing(n)||ticket(n).is_some()||staging(n),"unexpected lock recovery entry: {entry}");
         }
-        let owner = self.lock_owner_path(path);
-        self.delete_file(&owner)?;
-        if !self.lock_is_object() && self.stat(path)?.is_some() {
-            ensure!(self.list(path)?.is_empty(),"lock directory contains unexpected objects");
-            self.remove_lock_directory(path)?;
-        }
-        Ok(())
+        for entry in entries { self.delete_file(&entry)?; } Ok(())
     }
 }
-
-pub struct Dav {
-    base: reqwest::Url,
-    http: reqwest::blocking::Client,
-    username: Option<String>,
-    password: Option<String>,
-    token: Option<String>,
-}
-impl Dav {
-    pub(super) fn new(options: &HashMap<String,String>) -> Result<Self> {
-        let endpoint = options.get("endpoint").context("WebDAV endpoint is required")?;
-        let mut base = reqwest::Url::parse(endpoint)?;
-        ensure!(matches!(base.scheme(),"http"|"https") && base.host_str().is_some() && base.username().is_empty() && base.password().is_none() && base.query().is_none() && base.fragment().is_none(),"invalid WebDAV endpoint");
-        {
-            let mut parts = base.path_segments_mut().map_err(|_|anyhow::anyhow!("invalid WebDAV endpoint"))?;
-            parts.pop_if_empty();
-            for part in options.get("root").map(String::as_str).unwrap_or("").split('/').filter(|part|!part.is_empty()) {
-                ensure!(part!="." && part!=".." && !part.chars().any(char::is_control),"invalid WebDAV root");
-                parts.push(part);
-            }
-            parts.push("");
-        }
-        let http=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self{base,http,username:options.get("username").cloned(),password:options.get("password").cloned(),token:options.get("token").cloned()})
-    }
-    fn request(&self, method: &str, path: &str) -> Result<reqwest::blocking::RequestBuilder> {
-        let mut url=self.base.clone();
-        {
-            let mut parts=url.path_segments_mut().map_err(|_|anyhow::anyhow!("invalid WebDAV endpoint"))?;
-            parts.pop_if_empty();
-            for part in path.split('/') { parts.push(part); }
-        }
-        let mut request=self.http.request(reqwest::Method::from_bytes(method.as_bytes())?,url);
-        if let Some(token)=&self.token { request=request.bearer_auth(token); }
-        else if let Some(username)=&self.username { request=request.basic_auth(username,self.password.as_ref()); }
-        Ok(request)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn local_mutex_is_exclusive_and_recovers_after_drop() {
-        let directory=tempfile::tempdir().unwrap();
-        let store=Store::Local(directory.path().to_owned());
-        let guard=store.lock("locks/writer").unwrap();
-        assert!(store.lock("locks/writer").is_err());
-        assert!(store.unlock("locks/writer",true).is_err());
-        guard.verify().unwrap();
-        guard.release().unwrap();
-        store.lock("locks/writer").unwrap().release().unwrap();
-        assert!(store.unlock("locks/writer",false).is_err());
-        store.unlock("locks/writer",true).unwrap();
-    }
-    #[test]
-    fn dav_paths_preserve_endpoint_prefix_and_escape_names() {
-        let dav=Dav::new(&HashMap::from([("endpoint".into(),"https://example.invalid/dav/user/".into()),("root".into(),"/data space/".into())])).unwrap();
-        let request=dav.request("MKCOL","cloudsync/a#b/").unwrap().build().unwrap();
-        assert_eq!(request.url().as_str(),"https://example.invalid/dav/user/data%20space/cloudsync/a%23b/");
-        assert!(Dav::new(&HashMap::from([("endpoint".into(),"https://name:secret@example.invalid".into())])).is_err());
+    fn local_mutex_and_ticket_ordering() {
+        let t=tempfile::tempdir().unwrap();let store=Store::Local(t.path().into());let path="locks/test";
+        let guard=store.lock(path).unwrap();assert!(store.lock(path).is_err());assert!(store.unlock(path,true).is_err());guard.release().unwrap();
+        let id=crate::model::new_id();let other=crate::model::new_id();let record=store.claim_ticket("tickets",&id,b"one").unwrap();
+        assert!(store.claim_ticket("tickets",&other,b"two").is_err());assert_eq!(store.list("tickets").unwrap(),vec![record.clone()]);
+        store.delete_file(&record).unwrap();assert!(store.claim_ticket("tickets",&other,b"two").is_ok());
+        assert!(!choosing("choosing-../escape"));assert!(ticket("ticket-00000000000000000001-invalid").is_none());
     }
 }

@@ -147,7 +147,11 @@ pub fn init(config:&Config,password:&str)->Result<()>{
     let items=store.list("")?;
     let empty=if matches!(&store,Store::Local(_)){
         items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/operation.lock"||p=="cloudsync/writer.lock")
-    }else{items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/maintenance.json")};
+    }else{
+        let management=store.list("cloudsync")?;
+        items.iter().all(|p|p=="cloudsync")&&management.iter().all(|p|p=="cloudsync/maintenance.json"||p=="cloudsync/coordination.lock")&&
+            (!management.iter().any(|p|p=="cloudsync/coordination.lock")||store.list("cloudsync/coordination.lock")?.is_empty())
+    };
     ensure!(empty,"repository initialization requires an empty destination");
     let repo=repository(backend(config,store)?,None)?;
     let mut opts=ConfigOptions::default();opts.set_version=Some(2);
@@ -754,7 +758,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     let authentication=cached.as_ref().map(|value|&value.0).or(password_credentials.as_ref()).context("missing repository credentials")?;
     let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(authentication)?;
     let native=restic_lock::Lock::acquire(store.clone(),repo.key(),false,health)?;
-    let recovered=publication::resume_locked(w,&store,repo.config().id.to_hex().as_str(),label)?;
+    let recovered=publication::resume_locked(w,&store,repo.config().id.to_hex().as_str(),label,||Ok(repo.get_matching_snapshots(|s|s.label==label)?.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned())))?;
     if let Some(snapshot)=&recovered{
         if mounted{return Ok(recovered)}
         publication::acknowledge(w,&snapshot.id)?;
@@ -792,9 +796,9 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     }
     let publication=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
     if let Some((p,b))=publication{
-        verify_head()?;native.verify()?;
+        verify_head()?;_writer.verify()?;native.verify()?;
         let snapshot=snapshot(&snap);
-        publication::publish(w,&store,repo.config().id.to_hex().as_str(),label,&p,&b,&snapshot)?;
+        publication::publish(w,&store,repo.config().id.to_hex().as_str(),label,&p,&b,&snapshot,mounted.then_some(expected))?;
         if !mounted{publication::acknowledge(w,&snapshot.id)?;}
         Ok(Some(snapshot))
     }else{Ok(recovered)}

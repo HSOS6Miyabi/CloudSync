@@ -38,6 +38,7 @@ pub fn observe(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<Scan>{
     let rules_changed=previous.as_deref()!=Some(rules.as_str());
     let requested=if rules_changed{Scan::Full(true)}else{requested};
     let (scan,cursor)=journal::plan_backup(w,db,requested,resume&&!rules_changed)?;
+    if !rules_changed&&matches!(scan,Scan::Unchanged)&&cursor.is_none(){return Ok(scan)}
     let transaction=db.db.unchecked_transaction()?;
     match &scan{
         Scan::Unchanged=>{},
@@ -70,7 +71,7 @@ pub fn observe(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<Scan>{
         }
     }
     w.verify()?;
-    transaction.execute("INSERT INTO meta VALUES('backup_rules',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[rules])?;
+    if rules_changed{transaction.execute("INSERT INTO meta VALUES('backup_rules',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[rules])?;}
     journal::save(db,cursor.as_ref())?;
     transaction.commit()?;
     Ok(scan)

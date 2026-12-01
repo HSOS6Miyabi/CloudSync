@@ -159,7 +159,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     partial.id=path.strip_prefix("snapshots/").context("invalid snapshot object path")?.parse()?;
     w.verify()?;verify_head()?;writer_lock.verify()?;native.verify()?;
     let mut snapshot=snapshot(&partial);snapshot.changed_paths=Some(selected.keys().cloned().collect());
-    publication::publish(w,&store,&repository_id,label,&path,&bytes,&snapshot)?;
+    publication::publish(w,&store,&repository_id,label,&path,&bytes,&snapshot,Some(Some(base)))?;
     Ok(Some(snapshot))
 }
 

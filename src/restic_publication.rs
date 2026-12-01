@@ -19,36 +19,60 @@ fn send(store:&Store,path:&str,payload:&[u8])->Result<()> {
     }
     Ok(())
 }
-pub(super) fn publish(w:&Workspace,store:&Store,repository:&str,label:&str,path:&str,payload:&[u8],snapshot:&Snapshot)->Result<()> {
+pub(super) fn publish(w:&Workspace,store:&Store,repository:&str,label:&str,path:&str,payload:&[u8],snapshot:&Snapshot,parent:Option<Option<&str>>)->Result<()> {
     w.verify()?;
     ensure!(payload.len()<=16*1024*1024,"snapshot metadata too large");
+    ensure!(model::valid_hash(&snapshot.id)&&path==format!("snapshots/{}",snapshot.id)&&crypto::hash(payload)==snapshot.id&&snapshot.label==label,"snapshot publication identity mismatch");
+    let mut saved=serde_json::to_value(snapshot)?;
+    if let Some(expected)=parent{saved["publication_parent"]=serde_json::to_value(expected)?;}
     let db=database(w)?;
     ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM publication)",[],|row|row.get::<_,bool>(0))?,"finish the pending snapshot before publishing another");
-    db.execute("INSERT INTO publication VALUES(1,?1,?2,?3,?4,?5)",params![repository,label,path,payload,serde_json::to_string(snapshot)?])?;
+    db.execute("INSERT INTO publication VALUES(1,?1,?2,?3,?4,?5)",params![repository,label,path,payload,serde_json::to_string(&saved)?])?;
     send(store,path,payload)
 }
-pub(super) fn resume(w:&Workspace,store:&Store,repository:&str,label:&str)->Result<Option<Snapshot>> {
+fn has_pending(w:&Workspace)->Result<bool>{
+    Ok(database(w)?.query_row("SELECT EXISTS(SELECT 1 FROM publication WHERE id=1)",[],|r|r.get(0))?)
+}
+fn resume(w:&Workspace,store:&Store,repository:&str,label:&str,current:impl FnOnce()->Result<Option<String>>)->Result<Option<Snapshot>> {
+    if !has_pending(w)?{return Ok(None)}
     let writer=store.lock("cloudsync/writer.lock")?;
-    let result=resume_locked(w,store,repository,label)?;
+    let result=resume_locked(w,store,repository,label,current)?;
     writer.verify()?;
     Ok(result)
 }
-pub(super) fn resume_locked(w:&Workspace,store:&Store,repository:&str,label:&str)->Result<Option<Snapshot>> {
-    let db=database(w)?;
+pub(super) fn resume_locked(w:&Workspace,store:&Store,repository:&str,label:&str,current:impl FnOnce()->Result<Option<String>>)->Result<Option<Snapshot>> {
+    let mut db=database(w)?;
     let row:Option<(String,String,String,Vec<u8>,String)>=db.query_row("SELECT repository,label,path,payload,snapshot FROM publication WHERE id=1",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional()?;
     let Some((expected,expected_label,path,payload,raw))=row else{return Ok(None)};
     ensure!(expected==repository&&expected_label==label,"pending snapshot belongs to a different repository or workspace");
+    let saved:serde_json::Value=serde_json::from_str(&raw)?;
+    let snapshot:Snapshot=serde_json::from_value(saved.clone())?;
+    ensure!(model::valid_hash(&snapshot.id)&&path==format!("snapshots/{}",snapshot.id)&&crypto::hash(&payload)==snapshot.id&&snapshot.label==label,"invalid pending snapshot identity");
     w.verify()?;
+    if let Some(parent)=saved.get("publication_parent"){
+        let expected:Option<String>=serde_json::from_value(parent.clone())?;
+        ensure!(expected.as_deref().is_none_or(model::valid_hash),"invalid pending snapshot parent");
+        if store.stat(&path)?.is_none() && current()?!=expected{
+            // Keep the candidate for recovery. Its original local edits remain queued.
+            // The next normal synchronization reconciles against the newer remote head.
+            let tx=db.transaction()?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS superseded_publications(path TEXT PRIMARY KEY,repository TEXT NOT NULL,label TEXT NOT NULL,payload BLOB NOT NULL,snapshot TEXT NOT NULL) WITHOUT ROWID;")?;
+            tx.execute("INSERT OR IGNORE INTO superseded_publications SELECT path,repository,label,payload,snapshot FROM publication WHERE id=1",[])?;
+            tx.execute("DELETE FROM publication WHERE id=1",[])?;tx.commit()?;
+            return Ok(None)
+        }
+    }
     send(store,&path,&payload)?;
-    Ok(Some(serde_json::from_str(&raw)?))
+    Ok(Some(snapshot))
 }
 pub fn acknowledge(w:&Workspace,snapshot:&str)->Result<()> {
     database(w)?.execute("DELETE FROM publication WHERE id=1 AND json_extract(snapshot,'$.id')=?1",[snapshot])?;
     Ok(())
 }
 pub fn recover(w:&Workspace,config:&Config,label:&str,session:&SharedSession)->Result<Option<Snapshot>> {
+    if !has_pending(w)?{return Ok(None)}
     let repository=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.repository_id();
-    resume(w,&config.open()?,&repository,label)
+    resume(w,&config.open()?,&repository,label,||session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.latest(label))
 }
 
 #[cfg(test)]
@@ -61,17 +85,35 @@ mod tests{
         let store=Store::Local(temp.path().join("repo"));fs::create_dir(temp.path().join("repo")).unwrap();
         let payload=b"authenticated snapshot bytes";let id=crypto::hash(payload);let path=format!("snapshots/{id}");
         let snapshot=Snapshot{id:id.clone(),time:"time".into(),hostname:"test".into(),label:"test".into(),paths:vec!["workspace".into()],added_bytes:None,changed_paths:Some(vec!["a".into()])};
-        publish(&w,&store,"repository","test",&path,payload,&snapshot).unwrap();
-        assert!(publish(&w,&store,"repository","test",&path,payload,&snapshot).is_err());
-        assert!(resume(&w,&store,"foreign","test").is_err());
-        for _ in 0..2{assert_eq!(resume(&w,&store,"repository","test").unwrap().unwrap().id,id);}
+        publish(&w,&store,"repository","test",&path,payload,&snapshot,None).unwrap();
+        assert!(publish(&w,&store,"repository","test",&path,payload,&snapshot,None).is_err());
+        assert!(resume(&w,&store,"foreign","test",||Ok(None)).is_err());
+        for _ in 0..2{assert_eq!(resume(&w,&store,"repository","test",||Ok(None)).unwrap().unwrap().id,id);}
         acknowledge(&w,"different").unwrap();
-        assert!(resume(&w,&store,"repository","test").unwrap().is_some());
-        acknowledge(&w,&id).unwrap();assert!(resume(&w,&store,"repository","test").unwrap().is_none());
+        assert!(resume(&w,&store,"repository","test",||Ok(None)).unwrap().is_some());
+        acknowledge(&w,&id).unwrap();assert!(resume(&w,&store,"repository","test",||Ok(None)).unwrap().is_none());
         database(&w).unwrap().execute("INSERT INTO publication VALUES(1,?1,?2,?3,?4,?5)",params!["repository","test",path,payload,serde_json::to_string(&snapshot).unwrap()]).unwrap();
         store.delete_file(&path).unwrap();
-        assert_eq!(resume(&w,&store,"repository","test").unwrap().unwrap().id,id);
+        assert_eq!(resume(&w,&store,"repository","test",||Ok(None)).unwrap().unwrap().id,id);
         assert_eq!(store.read_all(&path).unwrap(),payload);
+    }
+    #[test]
+    fn recovery_rechecks_the_parent_before_republishing_missing_objects(){
+        let tmp=tempfile::tempdir().unwrap();let root=tmp.path().join("root");fs::create_dir(&root).unwrap();
+        let w=Workspace::open(&root,&tmp.path().join("state")).unwrap();
+        let dir=tmp.path().join("repo");fs::create_dir(&dir).unwrap();let store=Store::Local(dir);
+        let bytes=b"verified candidate";let id=crypto::hash(bytes);let path=format!("snapshots/{id}");
+        let old=crypto::hash(b"old");let newer=crypto::hash(b"newer");
+        let snapshot=Snapshot{id:id.clone(),time:"t".into(),hostname:"test".into(),label:"test".into(),paths:vec![],added_bytes:None,changed_paths:None};
+        publish(&w,&store,"repo","test",&path,bytes,&snapshot,Some(Some(&old))).unwrap();
+        assert!(resume(&w,&store,"repo","test",||panic!("published objects need no head lookup")).unwrap().is_some());
+        store.delete_file(&path).unwrap();
+        assert!(resume(&w,&store,"repo","test",||Ok(Some(newer))).unwrap().is_none());
+        assert!(store.stat(&path).unwrap().is_none());assert!(!has_pending(&w).unwrap());
+        let original:Vec<u8>=database(&w).unwrap().query_row("SELECT payload FROM superseded_publications WHERE path=?1",[&path],|r|r.get(0)).unwrap();
+        assert_eq!(original,bytes);
+        let _busy=store.lock("cloudsync/writer.lock").unwrap();
+        assert!(resume(&w,&store,"repo","test",||panic!("idle recovery accessed repository")).unwrap().is_none());
     }
     #[test]
     fn standalone_backup_completes_pending_publication_before_new_edits(){
@@ -81,7 +123,7 @@ mod tests{
         let first=backup(&root,&state,&config,password,"retry").unwrap().unwrap();
         let w=Workspace::open(&root,&state).unwrap();let store=config.open().unwrap();let session=Session::open(&config,password,None).unwrap();
         let path=format!("snapshots/{}",first.id);let bytes=store.read_all(&path).unwrap();
-        publish(&w,&store,&session.repository_id(),"retry",&path,&bytes,&first).unwrap();
+        publish(&w,&store,&session.repository_id(),"retry",&path,&bytes,&first,None).unwrap();
         store.delete_file(&path).unwrap();drop(session);
         fs::write(root.join("file"),b"after").unwrap();
         let second=backup_workspace(&w,&config,password,"retry").unwrap().unwrap();
@@ -89,7 +131,7 @@ mod tests{
         let session=Session::open(&config,password,None).unwrap();
         assert_eq!(session.read_range(&first.id,"workspace/file",0,6).unwrap(),b"before");
         assert_eq!(session.read_range(&second.id,"workspace/file",0,5).unwrap(),b"after");
-        assert!(resume(&w,&store,&session.repository_id(),"retry").unwrap().is_none());
+        assert!(resume(&w,&store,&session.repository_id(),"retry",||Ok(None)).unwrap().is_none());
     }
 
 }

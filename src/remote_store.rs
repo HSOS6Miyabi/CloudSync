@@ -45,7 +45,10 @@ impl Config{
         let ftp=if matches!(self.backend.as_str(),"ftp"|"ftps"){
             Some(Arc::new(Ftp::new(&options,&self.backend)?))
         }else{None};
-        let dav=if self.backend=="webdav"{Some(Arc::new(Dav::new(&options)?))}else{None};
+        if self.backend=="webdav"{
+            let url=reqwest::Url::parse(options.get("endpoint").context("WebDAV endpoint required")?)?;
+            ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid WebDAV endpoint");
+        }
         let op=match self.backend.as_str(){
             "s3"=>Operator::from_iter::<opendal::services::S3>(options)?,
             "webdav"=>Operator::from_iter::<opendal::services::Webdav>(options)?,
@@ -53,7 +56,7 @@ impl Config{
             _=>bail!("unsupported storage backend"),
         };
         drop(guard);
-        Ok(Store::Remote{op,runtime,ftp,dav})
+        Ok(Store::Remote{op,runtime,ftp})
     }
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
@@ -61,7 +64,7 @@ pub struct Stat{pub file:bool,pub size:u64,pub modified:Option<String>}
 #[derive(Clone)]
 pub enum Store{
     Local(PathBuf),
-    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,ftp:Option<Arc<Ftp>>,dav:Option<Arc<Dav>>},
+    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,ftp:Option<Arc<Ftp>>},
     Sftp(Arc<Sftp>),
 }
 fn checked_relative(p:&str)->Result<()>{
@@ -378,4 +381,3 @@ impl Store{
 #[path="storage_lock.rs"]
 mod storage_lock;
 pub use storage_lock::StorageLock;
-use storage_lock::Dav;
