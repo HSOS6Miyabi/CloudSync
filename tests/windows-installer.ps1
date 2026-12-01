@@ -132,7 +132,6 @@ try {
     New-ItemProperty -Path $settings -Name 'Token' -PropertyType Binary -Value ([byte[]](1,2,3,4)) -Force | Out-Null
     $refused = Run-Wait $uninstaller "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=""$test\uninstall-refused.log""" $false
     if ($refused -eq 0 -or -not (Test-Path $agentExe) -or -not (Test-Path $placeholder)) { throw 'Unsafe uninstall of a remote-only workspace' }
-    if (-not (Get-ItemProperty $runKey -Name CloudSync -NameOnly -ErrorAction SilentlyContinue)) { }
     if (-not (Get-ItemProperty $runKey -Name CloudSync -ErrorAction SilentlyContinue)) { throw 'Refused uninstall removed the startup entry' }
     if (-not (Get-ItemProperty $settings -Name Token -ErrorAction SilentlyContinue)) { throw 'Refused uninstall removed stored credentials' }
     Run-Wait $agentExe "detach --root ""$workspace"" --server $url" | Out-Null
