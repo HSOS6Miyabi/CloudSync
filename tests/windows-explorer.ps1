@@ -7,8 +7,10 @@ if ([int]$os.BuildNumber -lt 22000 -or $os.ProductType -ne 1) { throw 'Windows 1
 $exe = (Resolve-Path $Executable).Path
 $out = [IO.Path]::GetFullPath('dist/explorer-review')
 New-Item -ItemType Directory -Path $out -Force | Out-Null
+Remove-Item (Join-Path $out 'result.txt') -ErrorAction SilentlyContinue
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,System.Windows.Forms
-Add-Type @'
+if (-not ('ExplorerInput' -as [type])) {
+    Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class ExplorerInput {
@@ -18,9 +20,6 @@ public static class ExplorerInput {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window,uint flags);
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X,Y; }
@@ -28,6 +27,7 @@ public static class ExplorerInput {
   public static IntPtr RootAt(int x,int y) { return GetAncestor(WindowFromPoint(new POINT {X=x,Y=y}),2); }
 }
 '@
+}
 [void][ExplorerInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
 function Wait-Until([scriptblock]$Condition,[string]$Label,[int]$Seconds=60) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
@@ -36,6 +36,9 @@ function Wait-Until([scriptblock]$Condition,[string]$Label,[int]$Seconds=60) {
         if ($value) { return $value }
         Start-Sleep -Milliseconds 400
     } while ([DateTime]::UtcNow -lt $deadline)
+    $foreground = [ExplorerInput]::GetForegroundWindow()
+    Write-Host "TIMEOUT $Label expected=$hwnd foreground=$foreground class=$([CloudSyncOobe]::ClassName($foreground)) title=$([CloudSyncOobe]::Title($foreground)) image=$([CloudSyncOobe]::ImagePath($foreground))"
+    Write-CloudSyncDesktopWindows
     throw "Timed out: $Label"
 }
 function Capture([string]$Name) {
@@ -75,9 +78,12 @@ function Open-Menu([string]$Name) {
     $null = Wait-Until {
         Hide-CloudSyncFirstLogon
         [void][ExplorerInput]::SetForegroundWindow($hwnd)
-        ([ExplorerInput]::GetForegroundWindow() -eq $hwnd) -and ([ExplorerInput]::RootAt($x,$y) -eq $hwnd)
-    } 'unobstructed foreground Explorer list item' 15
+        [ExplorerInput]::RootAt($x,$y) -eq $hwnd
+    } 'unobstructed Explorer list item' 15
     [void][ExplorerInput]::SetCursorPos($x,$y)
+    [ExplorerInput]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    [ExplorerInput]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    $null = Wait-Until { [ExplorerInput]::GetForegroundWindow() -eq $hwnd } 'Explorer activation after selecting the item' 15
     [ExplorerInput]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
     [ExplorerInput]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
     Start-Sleep -Milliseconds 500
@@ -119,9 +125,9 @@ try {
     $listener.Start();$port = $listener.LocalEndpoint.Port;$listener.Stop()
     $url = "http://127.0.0.1:$port"
     $server = Start-Agent ('server --root "{0}" --state "{1}" --listen 127.0.0.1:{2} --interval 1' -f $remote,$serverState,$port) 'server'
-    $null = Wait-Until { try { $tcp = New-Object Net.Sockets.TcpClient; try { $tcp.Connect("127.0.0.1",$port); $tcp.Connected } finally { $tcp.Dispose() } } catch { $false } } 'server TCP readiness'
+    $null = Wait-Until { if ($server.HasExited) {throw "Server exited with code $($server.ExitCode)"}; try { $tcp = New-Object Net.Sockets.TcpClient; try { $tcp.Connect("127.0.0.1",$port); $tcp.Connected } finally { $tcp.Dispose() } } catch { $false } } 'server TCP readiness'
     $client = Start-Agent ('client --root "{0}" --state "{1}" --server {2} --cloud-files --notify poll --interval 1' -f $local,$clientState,$url) 'client'
-    $null = Wait-Until { if ($client.HasExited) {throw 'Synchronization agent exited'}; (Test-Path (Join-Path $local 'online.cloudsyncdemo')) -and (Select-String -Path (Join-Path $out 'client.stdout.log') -Pattern '^SYNC OK' -Quiet) } 'initial synchronization'
+    $null = Wait-Until { if ($client.HasExited) {throw "Synchronization agent exited with code $($client.ExitCode)"}; (Test-Path (Join-Path $local 'online.cloudsyncdemo')) -and (Select-String -Path (Join-Path $out 'client.stdout.log') -Pattern '^SYNC OK' -Quiet) } 'initial synchronization'
     if (-not (Is-Online 'online.cloudsyncdemo')) {throw 'Expected an online-only file'}
     $actual = [IO.File]::ReadAllBytes((Join-Path $local 'cached.cloudsyncdemo'))
     if ([Convert]::ToBase64String($actual) -ne [Convert]::ToBase64String($bytes)) {throw 'Hydrated bytes differ'}
@@ -147,21 +153,21 @@ try {
         $item = Find-Item $ui 'online'
         if ($item) {
             $r = $item.Current.BoundingRectangle
-            if ($r.Width -gt 5 -and $r.Height -gt 5 -and [ExplorerInput]::GetForegroundWindow() -eq $hwnd -and
+            if ($r.Width -gt 5 -and $r.Height -gt 5 -and
                 [ExplorerInput]::RootAt([int]($r.Left+8),[int]($r.Top+$r.Height/2)) -eq $hwnd) { return $item }
         }
     } 'unobstructed Explorer details view'
     Capture '01-availability-states'
     Open-Menu 'online'
-    Capture '02-windows11-context-menu'
     $null = Wait-Until { Find-Menu 'Show more options' } 'Windows 11 primary context menu' 15
     $pin = Wait-Until { Find-Menu 'Always keep on this device' } 'native pin command in primary context menu' 15
+    Capture '02-windows11-context-menu'
     Invoke-Menu $pin
     $null = Wait-Until { ((Attr 'online.cloudsyncdemo') -band 0x80000) -and -not (Is-Online 'online.cloudsyncdemo') } 'pin through Explorer menu'
     Capture '03-pinned-through-menu'
     Open-Menu 'online'
-    Capture '04-free-space-menu'
     $free = Wait-Until { Find-Menu 'Free up space' } 'native free-space command in primary context menu' 15
+    Capture '04-free-space-menu'
     Invoke-Menu $free
     $null = Wait-Until { Is-Online 'online.cloudsyncdemo' } 'release space through Explorer menu'
     Capture '05-online-through-menu'
@@ -190,9 +196,20 @@ try {
         $null = Wait-Until { (Test-Path $manual) -and ((Get-Content $manual -Raw) -notmatch 'path:online.cloudsyncdemo') } 're-inclusion from Explorer'
         if (-not (Test-Path (Join-Path $remote 'online.cloudsyncdemo'))) {throw 'Exclusion removed remote content'}
     }
-    'PASS: native Windows 11 primary menu, pin, release, excluded file preservation' | Set-Content (Join-Path $out 'result.txt')
+    $window.Quit();$window = $null
+    New-Item -ItemType File -Path (Join-Path $clientState 'detach.request') -Force | Out-Null
+    if (-not $client.WaitForExit(60000)) {throw 'Restoring local files did not finish'}
+    if ($client.ExitCode -ne 0) {throw "Restoring local files failed with code $($client.ExitCode)"}
+    if (-not (Select-String -Path (Join-Path $out 'client.stdout.log') -Pattern '^DETACH OK$' -Quiet)) {throw 'Agent did not confirm successful detachment'}
+    foreach ($name in 'online.cloudsyncdemo','cached.cloudsyncdemo','pinned.cloudsyncdemo') {
+        if ((Attr $name) -band 0x400) {throw "Placeholder remained after detachment: $name"}
+        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $local $name))) -ne [Convert]::ToBase64String($bytes)) {throw "Detached file content differs: $name"}
+    }
+    if ([IO.File]::ReadAllText((Join-Path $local 'excluded.cloudsyncdemo')) -ne 'Local-only test data') {throw 'Detached excluded file content differs'}
+    'PASS: native Windows 11 menu, pin, release, exclusions, and complete local file restoration' | Set-Content (Join-Path $out 'result.txt')
 } catch {
     Capture 'failure-desktop'
+    Get-ChildItem -LiteralPath $out -Filter '*.log' | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content $_.FullName -Tail 30 | Write-Host }
     throw
 } finally {
     if ($window) {try {$window.Quit()} catch {}}
