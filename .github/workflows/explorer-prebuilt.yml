@@ -1,8 +1,15 @@
 name: Prebuilt Windows 11 Explorer verification
 on:
-  push:
-    branches: [cloudsync/offline-validation]
-    paths: ['.github/workflows/explorer-prebuilt.yml', '.review/explorer.json']
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Native build run containing the ARM64 desktop artifact
+        required: true
+        type: string
+      revision:
+        description: Full CloudSync source commit for the build
+        required: true
+        type: string
 permissions:
   contents: read
   actions: read
@@ -11,28 +18,26 @@ jobs:
     runs-on: windows-11-arm
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Prepare reviewed Explorer tests
-        shell: pwsh
-        run: |
-          $request = Get-Content .review/explorer.json -Raw | ConvertFrom-Json
-          $base = $request.base; $expected=$request.digest
-          if ($base -notmatch '^[a-f0-9]{40}$' -or $expected -notmatch '^[a-f0-9]{64}$') { throw 'Invalid revision or digest' }
-          git fetch --depth=1 origin $base
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git checkout --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Invoke-WebRequest "https://sb-7o6742htt8ri.vercel.run/$expected.patch" -OutFile candidate.patch
-          if ((Get-FileHash candidate.patch -Algorithm SHA256).Hash -ine $expected) { throw 'Incorrect source digest' }
-          git apply --include=tests/windows-explorer.ps1 --include=tests/windows-interactive-ready.ps1 candidate.patch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Download native agent
+      - name: Verify source and build provenance
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          REVISION: ${{ inputs.revision }}
+        shell: pwsh
         run: |
-          gh run download 46720752099 --repo "$env:GITHUB_REPOSITORY" --name cloudsync-lifecycle-arm64 --dir prebuilt
+          if ($env:BUILD_RUN -notmatch '^\d+$' -or $env:REVISION -notmatch '^[a-f0-9]{40}$') { throw 'Invalid build run or revision' }
+          $build=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $build.head_sha -ne $env:REVISION -or $build.path -ne '.github/workflows/ci.yml') { throw 'Build does not match the selected source' }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - name: Download the ARM64 desktop artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+        run: |
+          gh run download $env:BUILD_RUN --repo "$env:GITHUB_REPOSITORY" --name cloudsync-desktop-arm64 --dir prebuilt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise native Explorer menus
         shell: powershell
