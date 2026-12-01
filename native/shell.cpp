@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cwchar>
 #include <cstdio>
+#include <thread>
 
 namespace {
 using namespace winrt;
@@ -144,13 +145,25 @@ extern "C" int32_t cs_shell_unregister(const wchar_t* root){
     try{
         auto id=root_id(root);
         if(!registry_root(id,root))return S_FALSE;
-        Apartment apartment;
-        for(int attempt=0;attempt<3;++attempt){
-            try{StorageProviderSyncRootManager::Unregister(id);}
-            catch(hresult_error const& e){shell_error("unregister sync root",e);}
-            if(!registry_root(id,root))return S_OK;
-            Sleep(250*(attempt+1));
-        }
-        return E_FAIL;
+        // Run the Shell operation in its own MTA; the caller may already
+        // have used a different apartment or a Cloud Filter callback thread.
+        int32_t result=E_FAIL;
+        std::thread worker([&]{
+            const char* operation="initialize unregister apartment";
+            try{
+                Apartment apartment;
+                for(int attempt=0;attempt<3;++attempt){
+                    operation="unregister sync root";
+                    try{StorageProviderSyncRootManager::Unregister(id);}
+                    catch(hresult_error const& e){shell_error(operation,e);}
+                    operation="verify unregistered root";
+                    if(!registry_root(id,root)){result=S_OK;return;}
+                    Sleep(250*(attempt+1));
+                }
+            }catch(hresult_error const& e){shell_error(operation,e);result=e.code();}
+            catch(...){result=winrt::to_hresult();}
+        });
+        worker.join();
+        return result;
     }catch(...){return winrt::to_hresult();}
 }
