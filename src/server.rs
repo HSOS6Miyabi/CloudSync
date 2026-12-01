@@ -24,6 +24,7 @@ pub struct Server{
     sketch:Arc<Mutex<Option<crate::sketch::SketchCache>>>,
     storage:Arc<crate::storage::Policy>,
     staging_gate:Arc<Mutex<()>>,
+    startup_observer:Arc<Mutex<Option<(crate::observer::Observer,tokio::sync::mpsc::Receiver<()>)>>>,
 }
 type Api<T>=std::result::Result<T,ApiError>;
 pub struct ApiError(StatusCode,String);
@@ -57,6 +58,13 @@ impl Server{
         let w=Workspace::open(root,state)?;
         let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
         db.recover(&w)?;
+        // Subscribe before the initial observation so that changes made during
+        // startup are retained without immediately rescanning the entire tree.
+        let (tx,rx)=tokio::sync::mpsc::channel(1);
+        let startup_observer=match crate::observer::Observer::start(&w.root,move||{let _=tx.try_send(());}){
+            Ok(observer)=>{let _=observer.take(false);Some((observer,rx))}
+            Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
+        };
         let (mode,cursor)=crate::journal::plan_server(&w,&db,crate::observer::Scan::Full(true),true)?;
         Self::observe_mode(&w,&mut db,mode)?;
         crate::journal::save(&db,cursor.as_ref())?;
@@ -65,7 +73,7 @@ impl Server{
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(()))})
+        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
@@ -131,12 +139,17 @@ impl Server{
             tasks.spawn(async move{let _guard=guard;axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
         }
         let s=self.clone();
+        let startup=self.startup_observer.lock().unwrap().take();
         let watcher=tokio::spawn(async move{
-            let (tx,mut rx)=tokio::sync::mpsc::channel(1);
-            let observer=match crate::observer::Observer::start(&s.w.root,move||{let _=tx.try_send(());}){
-                Ok(o)=>Some(o),Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
+            let (observer,mut rx)=match startup{
+                Some((observer,rx))=>(Some(observer),rx),
+                None=>{
+                    let (_tx,rx)=tokio::sync::mpsc::channel(1);
+                    (None,rx)
+                }
             };
-            let mut tick=tokio::time::interval(interval);
+            let mut tick=tokio::time::interval_at(tokio::time::Instant::now()+interval,interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last=std::time::Instant::now();
             loop{
                 tokio::select!{_=tick.tick()=>{},Some(())=rx.recv()=>{tokio::time::sleep(Duration::from_millis(250)).await;while rx.try_recv().is_ok(){}}}
