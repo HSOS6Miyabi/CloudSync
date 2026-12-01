@@ -14,9 +14,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: cloudsync/client-storage-modes
-      - name: Initialize first-logon desktop before other work
+      - name: Initialize interactive desktop
         shell: powershell
-        run: . ./tests/windows-interactive-ready.ps1
+        run: |
+          . ./tests/windows-interactive-ready.ps1
+          $engagement = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement'
+          New-Item -Path $engagement -Force | Out-Null
+          Set-ItemProperty -Path $engagement -Name ScoobeSystemSettingEnabled -Type DWord -Value 0
+          $session = (Get-Process -Id $PID).SessionId
+          foreach ($name in 'UserOOBEBroker','WWAHost','SystemPropertiesPerformance') {
+            Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object {
+              $_.SessionId -eq $session -and $_.Path.StartsWith($env:WINDIR+'\',[StringComparison]::OrdinalIgnoreCase)
+            } | ForEach-Object {
+              Write-Host "Stop hosted first-logon process $($_.Id) $($_.Path)"
+              Stop-Process -Id $_.Id -Force
+            }
+          }
+          Start-Sleep -Seconds 2
+          Add-Type -AssemblyName System.Windows.Forms
+          [Windows.Forms.SendKeys]::SendWait('{ESC}')
       - uses: actions/download-artifact@v4
         with:
           name: cloudsync-desktop-arm64
