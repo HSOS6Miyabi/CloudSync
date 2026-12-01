@@ -1,0 +1,48 @@
+name: Capacity benchmark results
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Completed capacity workflow run
+        required: true
+        type: string
+  push:
+    branches: [cloudsync/offline-validation]
+    paths: ['.review/capacity-run.txt']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the original benchmark measurements
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then RUN_ID=$(cat .review/capacity-run.txt); fi
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
+          jq -e '.path == ".github/workflows/capacity.yml" and .conclusion == "success"' <<<"$run" >/dev/null
+          printf 'Source: %s\nRun: %s\n' "$(jq -r .head_sha <<<"$run")" "$(jq -r .html_url <<<"$run")" > capacity-results.txt
+          for workload in index filesystem client; do
+            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "capacity-$workload" --dir "$RUNNER_TEMP/$workload"
+            log="$RUNNER_TEMP/$workload/capacity.log"
+            grep -q '^test result: ok\.' "$log"
+            printf '\n%s\n' "$workload" >> capacity-results.txt
+            grep '^METRIC ' "$log" >> capacity-results.txt
+            grep -E 'Maximum resident set size|^test result: ok\.' "$log" >> capacity-results.txt
+          done
+          cat capacity-results.txt
+          { printf '## Capacity results\n\n```text\n'; cat capacity-results.txt; printf '```\n'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capacity-results
+          path: capacity-results.txt
