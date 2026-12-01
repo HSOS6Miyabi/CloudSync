@@ -293,7 +293,7 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
                 let subtree=!e.exists()||e.kind=="dir"&&(structural||old.kind!="dir")||old.kind=="dir"&&e.kind!="dir";
                 if subtree{
                     let (lo,hi)=prefix_bounds(&p);
-                    t.execute("INSERT OR IGNORE INTO observed_remove SELECT path FROM client_entries WHERE scope=2 AND (path=?1 OR (path>=?2 AND path<?3))",params![p,lo,hi])?;
+                    t.execute("INSERT OR IGNORE INTO observed_remove SELECT path FROM client_entries WHERE scope=2 AND path=?1 UNION ALL SELECT path FROM client_entries WHERE scope=2 AND path>=?2 AND path<?3",params![p,lo,hi])?;
                     covered.insert(p.clone());
                 }
                 if !e.exists(){continue;}
@@ -322,10 +322,10 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
         DELETE FROM observed_remove WHERE path IN (SELECT path FROM observed_stage);
         INSERT OR IGNORE INTO client_move_origins
           SELECT o.path,json_extract(o.entry,'$.file_key') FROM observed_remove d
-          JOIN client_entries o ON o.scope=2 AND o.path=d.path
-          JOIN client_entries b ON b.scope=0 AND b.path=d.path
+          CROSS JOIN client_entries o ON o.scope=2 AND o.path=d.path
+          CROSS JOIN client_entries b ON b.scope=0 AND b.path=d.path
           WHERE COALESCE(json_extract(o.entry,'$.file_key'),'')<>''
-            AND (SELECT COUNT(*) FROM client_entries x WHERE x.scope=2 AND json_extract(x.entry,'$.file_key')=json_extract(o.entry,'$.file_key'))=1;
+            AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=2 AND json_extract(x.entry,'$.file_key')=json_extract(o.entry,'$.file_key') LIMIT 1 OFFSET 1);
         DELETE FROM content_paths WHERE path IN (SELECT path FROM observed_remove);
         DELETE FROM client_entries WHERE scope=2 AND path IN (SELECT path FROM observed_remove);
         INSERT INTO client_entries(scope,path,entry) SELECT 2,path,entry FROM observed_stage WHERE 1
@@ -379,7 +379,7 @@ pub fn move_candidates(db:&Index,local:bool,after:&str)->Result<Vec<(String,Stri
 }
 pub fn tree_digest(db:&Index,scope:i64,root:&str,versioned:bool)->Result<(u64,String)>{
     let (lo,hi)=prefix_bounds(root);
-    let mut q=db.db.prepare_cached("SELECT path,entry FROM client_entries WHERE scope=?1 AND (path=?2 OR (path>=?3 AND path<?4)) ORDER BY path")?;
+    let mut q=db.db.prepare_cached("SELECT path,entry FROM client_entries WHERE scope=?1 AND path=?2 UNION ALL SELECT path,entry FROM client_entries WHERE scope=?1 AND path>=?3 AND path<?4 ORDER BY path")?;
     let mut rows=q.query(params![scope,root,lo,hi])?;let mut n=0;let mut h=crate::moves::tree_hasher(versioned);
     while let Some(r)=rows.next()?{
         let p:String=r.get(0)?;let e:Entry=serde_json::from_str(&r.get::<_,String>(1)?)?;
