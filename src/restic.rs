@@ -102,11 +102,14 @@ impl Drop for OperationLock{
     fn drop(&mut self){let _=fs2::FileExt::unlock(&self.0);}
 }
 fn operation_lock(store:&Store,exclusive:bool)->Result<Option<OperationLock>>{
+    repository_lock(store,"operation.lock",exclusive)
+}
+fn repository_lock(store:&Store,name:&str,exclusive:bool)->Result<Option<OperationLock>>{
     let Store::Local(root)=store else{return Ok(None)};
     let directory=root.join("cloudsync");
     fs::create_dir_all(&directory)?;
     ensure!(!fs::symlink_metadata(&directory)?.file_type().is_symlink(),"invalid repository management directory");
-    let path=directory.join("operation.lock");
+    let path=directory.join(name);
     if let Ok(m)=fs::symlink_metadata(&path){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid repository operation lock");}
     let file=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     if exclusive{fs2::FileExt::try_lock_exclusive(&file).context("repository is in use by another CloudSync process")?;}
@@ -131,7 +134,7 @@ pub fn init(config:&Config,password:&str)->Result<()>{
     let _lock=operation_lock(&store,true)?;
     let items=store.list("")?;
     let empty=if matches!(&store,Store::Local(_)){
-        items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/operation.lock")
+        items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/operation.lock"||p=="cloudsync/writer.lock")
     }else{items.is_empty()};
     ensure!(empty,"repository initialization requires an empty destination");
     let repo=repository(backend(config,store)?,None)?;
@@ -695,10 +698,21 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     ensure!(!label.is_empty()&&label.len()<=256,"invalid snapshot workspace label");
     let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
     let _lock=operation_lock(&store,false)?;
+    let _writer=repository_lock(&store,"writer.lock",true)?;
+    let mounted=session.is_some();
+    let expected=base.map(|(snapshot,_)|snapshot);
     let rules=Rules::read(&w.state)?;
     let pending=Arc::new(Mutex::new(None));
     let mut be=backend(config,store.clone())?;be.pending=Some(pending.clone());
     let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(&credentials(password)?)?.to_indexed_ids()?;
+    let verify_head=||->Result<()>{
+        if mounted{
+            let current=repo.get_matching_snapshots(|s|s.label==label)?.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned());
+            ensure!(current.as_deref()==expected,"repository head changed; refresh workspace before publishing");
+        }
+        Ok(())
+    };
+    verify_head()?;
     let mut opts=BackupOptions::default();
     opts.no_scan=true;
     opts.as_path=Some(PathBuf::from("workspace"));
@@ -723,6 +737,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     }
     let publication=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
     if let Some((p,b))=publication{
+        verify_head()?;
         store.put_bytes(&p,&b)?;
         Ok(Some(snapshot(&snap)))
     }else{Ok(None)}
@@ -817,6 +832,17 @@ mod tests{
         assert!(backup(&root,&state,&config,password,"test").unwrap().is_none());
         fs::write(root.join("file"),b"new-file-data").unwrap();
         let b=backup(&root,&state,&config,password,"test").unwrap().unwrap();
+        let stale=Arc::new(Mutex::new(Session::open(&config,password,None).unwrap()));
+        {
+            let w=Workspace::open(&root,&state).unwrap();
+            assert!(backup_with_session(&w,&config,password,"test",Some(stale.clone()),Some((&a.id,"workspace"))).unwrap_err().to_string().contains("repository head changed"));
+            assert_eq!(snapshots(&config,password).unwrap().len(),2);
+            let store=config.open().unwrap();
+            let writer=repository_lock(&store,"writer.lock",true).unwrap();
+            assert!(backup_with_session(&w,&config,password,"test",Some(stale.clone()),Some((&b.id,"workspace"))).is_err());
+            drop(writer);
+        }
+        drop(stale);
         let session=Session::open(&config,password,None).unwrap();
         assert_eq!(session.read_range(&a.id,"workspace/file",1,4).unwrap(),b"rigi");
         assert_eq!(session.read_range(&b.id,"workspace/file",0,3).unwrap(),b"new");
