@@ -1,0 +1,51 @@
+name: Release Cloud Files validation
+on:
+  push:
+    branches: [cloudsync/explorer-validation]
+    paths: ['native/**', 'src/**', 'tests/shell_lifetime.rs', '.github/workflows/native-lifecycle-validation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-cloud-files-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  lifecycle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: x64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CLOUDSYNC_CFAPI_TEST: '1'
+      CLOUDSYNC_EXPLORER_TEST: ${{ matrix.arch == 'arm64' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-lifecycle-${{ matrix.target }}
+          cache-on-failure: true
+      - name: Verify repeated registration across threads
+        run: cargo test --release --test shell_lifetime -- --nocapture --test-threads=1
+      - name: Verify native workspace hydration and detachment
+        run: cargo test --release --test sync cloud_filter -- --nocapture --test-threads=1
+      - name: Verify repository workspace hydration and detachment
+        run: cargo test --release --lib restic_workspace::tests -- --nocapture --test-threads=1
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-lifecycle-${{ matrix.arch }}
+          path: target/release/cloudsync.exe
+      - name: Record application crashes
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-45)} -ErrorAction SilentlyContinue | Select-Object -First 10 TimeCreated,Id,Message | Format-List
