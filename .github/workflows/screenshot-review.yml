@@ -1,0 +1,60 @@
+name: Captured interface review
+on:
+  push:
+    branches: [cloudsync/screenshot-review-20261202]
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  screenshots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retrieve isolated desktop captures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46697848345 --name cloudsync-ui-screenshots-x64 --dir review/x64
+          gh run download 46697848345 --name cloudsync-ui-screenshots-arm64 --dir review/arm64
+          gh run download 46721990538 --name explorer-validation --dir explorer-capture
+          mkdir -p review/explorer
+          cp explorer-capture/*.png review/explorer/
+      - name: Create numbered contact sheets
+        run: |
+          python3 -m pip install pillow
+          python3 - <<'PY'
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFont, ImageOps
+          root=Path('review')
+          font=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',16)
+          index=[]
+          for arch in ('x64','arm64','explorer'):
+              files=sorted((root/arch).glob('*.png'))
+              for i,p in enumerate(files):
+                  with Image.open(p) as image:
+                      index.append(f'{arch}/{p.name} {image.width}x{image.height}')
+              for batch in range(0,len(files),8):
+                  selected=files[batch:batch+8]
+                  sheet=Image.new('RGB',(1400,2160),'#e6e8eb')
+                  draw=ImageDraw.Draw(sheet)
+                  for cell,path in enumerate(selected):
+                      x=(cell%2)*700;y=(cell//2)*540
+                      draw.text((x+10,y+8),f'{batch+cell+1}: {path.name}',font=font,fill='#101820')
+                      with Image.open(path) as image:
+                          thumb=ImageOps.contain(image.convert('RGB'),(680,500))
+                          sheet.paste(thumb,(x+10,y+34))
+                  sheet.save(root/f'{arch}-sheet-{batch//8+1:02}.jpg',quality=94)
+          (root/'index.txt').write_text('\n'.join(index)+'\n')
+          print('\n'.join(index))
+          PY
+      - name: Save review images
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add review
+          if ! git diff --cached --quiet; then
+            git commit -m 'Add isolated desktop and Explorer review images'
+            git push origin HEAD:cloudsync/screenshot-review-20261202
+          fi
