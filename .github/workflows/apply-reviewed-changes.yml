@@ -1,0 +1,63 @@
+name: Apply reviewed source changes
+on:
+  push:
+    branches: [cloudsync/offline-validation]
+    paths: ['.review/request.json']
+permissions:
+  contents: write
+concurrency:
+  group: apply-reviewed-source
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate request and expected source revision
+        env:
+          TARGET_BRANCH: cloudsync/client-storage-modes
+        run: |
+          set -euo pipefail
+          cp .review/request.json "$RUNNER_TEMP/review-request.json"
+          python3 - <<'PY'
+          import base64, gzip, json, os, pathlib, re, subprocess
+          request=json.loads(pathlib.Path(os.environ['RUNNER_TEMP'],'review-request.json').read_text())
+          assert re.fullmatch('[0-9a-f]{40}',request['base'])
+          assert isinstance(request['message'],str) and 1<=len(request['message'])<=200
+          assert all(isinstance(path,str) and '..' not in path.split('/') and not path.startswith('/') and path.split('/')[0] in {'src','tests','native','windows','scripts','docs','README.md','Cargo.toml','Cargo.lock','.github'} for path in request['paths'])
+          subprocess.run(['git','fetch','origin',os.environ['TARGET_BRANCH']],check=True)
+          actual=subprocess.check_output(['git','rev-parse','FETCH_HEAD'],text=True).strip()
+          assert actual==request['base'],f'Branch changed: expected {request["base"]}, found {actual}'
+          patch=gzip.decompress(base64.b64decode(request['patch'],validate=True))
+          assert len(patch)<2000000
+          pathlib.Path(os.environ['RUNNER_TEMP'],'review.patch').write_bytes(patch)
+          subprocess.run(['git','checkout','--detach',actual],check=True)
+          subprocess.run(['git','apply','--check',str(pathlib.Path(os.environ['RUNNER_TEMP'],'review.patch'))],check=True)
+          subprocess.run(['git','apply',str(pathlib.Path(os.environ['RUNNER_TEMP'],'review.patch'))],check=True)
+          subprocess.run(['git','add','--',*request['paths']],check=True)
+          changed=set(subprocess.check_output(['git','diff','--cached','--name-only'],text=True).splitlines())
+          assert changed==set(request['paths']),(changed,request['paths'])
+          subprocess.run(['git','diff','--cached','--check'],check=True)
+          PY
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run native Linux tests
+        run: cargo test --all-targets
+      - name: Commit and publish without overwriting concurrent edits
+        env:
+          TARGET_BRANCH: cloudsync/client-storage-modes
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          request=json.loads(pathlib.Path(os.environ['RUNNER_TEMP'],'review-request.json').read_text())
+          current=subprocess.check_output(['git','ls-remote','origin',f'refs/heads/{os.environ["TARGET_BRANCH"]}'],text=True).split()[0]
+          assert current==request['base'],'Target branch changed during verification'
+          subprocess.run(['git','config','user.name','github-actions[bot]'],check=True)
+          subprocess.run(['git','config','user.email','41898282+github-actions[bot]@users.noreply.github.com'],check=True)
+          subprocess.run(['git','commit','-m',request['message']],check=True)
+          subprocess.run(['git','push','origin',f'HEAD:refs/heads/{os.environ["TARGET_BRANCH"]}'],check=True)
+          print('VERIFIED_COMMIT',subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip())
+          PY
