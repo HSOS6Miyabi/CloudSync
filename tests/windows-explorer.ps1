@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Explorer UI validation requires an isolated GitHub-hosted Windows runner' }
 $os = Get-CimInstance Win32_OperatingSystem
 if ([int]$os.BuildNumber -lt 22000 -or $os.ProductType -ne 1) { throw 'Windows 11 client is required' }
-& "$PSScriptRoot/windows-interactive-ready.ps1"
+. "$PSScriptRoot/windows-interactive-ready.ps1"
 $exe = (Resolve-Path $Executable).Path
 $out = [IO.Path]::GetFullPath('dist/explorer-review')
 New-Item -ItemType Directory -Path $out -Force | Out-Null
@@ -21,6 +21,11 @@ public static class ExplorerInput {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window,uint flags);
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X,Y; }
+  [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
+  public static IntPtr RootAt(int x,int y) { return GetAncestor(WindowFromPoint(new POINT {X=x,Y=y}),2); }
 }
 '@
 [void][ExplorerInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
@@ -63,11 +68,16 @@ function Find-Menu([string]$Name) {
     return $null
 }
 function Open-Menu([string]$Name) {
-    [void][ExplorerInput]::SetForegroundWindow($hwnd)
     $item = Wait-Until { Find-Item $ui $Name } "Explorer list item $Name"
     $r = $item.Current.BoundingRectangle
     if ($r.Width -lt 5 -or $r.Height -lt 5) { throw 'Invalid Explorer item rectangle' }
-    [void][ExplorerInput]::SetCursorPos([int]($r.Left+8),[int]($r.Top+$r.Height/2))
+    $x = [int]($r.Left+8); $y = [int]($r.Top+$r.Height/2)
+    $null = Wait-Until {
+        Hide-CloudSyncFirstLogon
+        [void][ExplorerInput]::SetForegroundWindow($hwnd)
+        ([ExplorerInput]::GetForegroundWindow() -eq $hwnd) -and ([ExplorerInput]::RootAt($x,$y) -eq $hwnd)
+    } 'unobstructed foreground Explorer list item' 15
+    [void][ExplorerInput]::SetCursorPos($x,$y)
     [ExplorerInput]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
     [ExplorerInput]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
     Start-Sleep -Milliseconds 500
@@ -96,17 +106,8 @@ if ($CustomCommands) {
 }
 $env:CLOUDSYNC_TOKEN = [Guid]::NewGuid().ToString('N')
 $server = $null; $client = $null; $window = $null
-$oobe = [IntPtr]::Zero
 try {
-    $candidate = [ExplorerInput]::FindWindow('UserOOBEWindowClass',$null)
-    if ($candidate -ne [IntPtr]::Zero -and [ExplorerInput]::IsWindowVisible($candidate)) {
-        [uint32]$ownerPid = 0
-        [void][ExplorerInput]::GetWindowThreadProcessId($candidate,[ref]$ownerPid)
-        if ((Get-Process -Id $ownerPid).Path -ieq (Join-Path $env:WINDIR 'explorer.exe')) {
-            $oobe=$candidate
-            [void][ExplorerInput]::ShowWindow($oobe,0)
-        }
-    }
+    Hide-CloudSyncFirstLogon
     $bytes = New-Object byte[] 1048576
     (New-Object Random 15).NextBytes($bytes)
     foreach ($n in 'online.cloudsyncdemo','cached.cloudsyncdemo','pinned.cloudsyncdemo') {
@@ -139,9 +140,17 @@ try {
     $hwnd = [IntPtr]([long]$window.HWND)
     [void][ExplorerInput]::ShowWindow($hwnd,3)
     [void][ExplorerInput]::SetWindowPos($hwnd,[IntPtr](-1),0,0,0,0,0x43)
-    [void][ExplorerInput]::SetForegroundWindow($hwnd)
     $ui = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    $null = Wait-Until { Find-Item $ui 'online' } 'online item in details view'
+    $null = Wait-Until {
+        Hide-CloudSyncFirstLogon
+        [void][ExplorerInput]::SetForegroundWindow($hwnd)
+        $item = Find-Item $ui 'online'
+        if ($item) {
+            $r = $item.Current.BoundingRectangle
+            if ($r.Width -gt 5 -and $r.Height -gt 5 -and [ExplorerInput]::GetForegroundWindow() -eq $hwnd -and
+                [ExplorerInput]::RootAt([int]($r.Left+8),[int]($r.Top+$r.Height/2)) -eq $hwnd) { return $item }
+        }
+    } 'unobstructed Explorer details view'
     Capture '01-availability-states'
     Open-Menu 'online'
     Capture '02-windows11-context-menu'
@@ -198,5 +207,4 @@ try {
         Remove-Item -LiteralPath $profileKey -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "CloudSync\Workspaces\$profile.json") -Force -ErrorAction SilentlyContinue
     }
-    if ($oobe -ne [IntPtr]::Zero) { [void][ExplorerInput]::ShowWindow($oobe,8) }
 }
