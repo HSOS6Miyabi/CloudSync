@@ -86,6 +86,9 @@ def exercise(directory, backend, options, read):
     output = directory / "export"
     run(*base, "export", "--snapshot", "latest", "--path", "workspace/sample", "--output", output)
     assert output.read_bytes() == b"restic payload"
+    subprocess.run(["cargo", "test", "--locked", "--release", "--test", "storage_mutex", "--", "--nocapture"],
+                   env=dict(ENV, CLOUDSYNC_MUTEX_TEST_CONFIG=str(config("mutex"))),
+                   check=True, timeout=600)
     print("PASS", backend, flush=True)
 
 def test(directory, backend):
@@ -93,7 +96,7 @@ def test(directory, backend):
     address = f"127.0.0.1:{p}"
     root = directory / "remote"
     root.mkdir()
-    for name in ("direct", "repository"):
+    for name in ("direct", "repository", "mutex"):
         (root / name).mkdir()
     def read(path):
         f = root / path

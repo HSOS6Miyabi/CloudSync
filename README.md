@@ -224,6 +224,10 @@ Use `snapshots`, `tree`, `history`, `export` and `check --read-data` to inspect,
 
 The mounted workspace groups changes into snapshots using a 30-second quiet period, a 120-second maximum delay and a 30-second minimum interval between attempts. Tune these with `--quiet-seconds`, `--max-delay-seconds` and `--min-interval-seconds`. Unchanged snapshots are skipped, and existing encrypted data packs are reused. Set `--remote-check-seconds 0` for a single writer without periodic remote checks.
 
+With a known parent snapshot, the backup agent records local changes in its state directory and reuses unchanged repository trees. A lost notification, an expired journal cursor, or a change in the exclusion rules triggers verification. Keep the state directory when restarting an interrupted publication: CloudSync retains the verified snapshot metadata there until it has confirmed the remote object and updated local state.
+
+CloudSync serializes snapshot writers using a filesystem lock on local storage, a conditional object write on S3, and exclusive directory creation on SFTP, FTP, FTPS and WebDAV. Multiple workspaces may read the same repository. A writer with an outdated parent must refresh before publishing. Stop all clients before using destructive maintenance or removing abandoned access records. For an abandoned CloudSync repository lock, run `cloudsync restic --storage storage.json unlock --all-clients-stopped`. For a direct-storage destination, use `cloudsync storage-unlock --storage storage.json --all-clients-stopped`.
+
 To inspect retention and pack usage:
 
     cloudsync restic --storage storage.json maintain

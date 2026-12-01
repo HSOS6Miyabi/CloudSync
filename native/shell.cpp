@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <combaseapi.h>
 #include <sddl.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -26,16 +27,21 @@ struct Handle {
     HANDLE h;
     ~Handle(){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
 };
+void process_apartment(){
+    // Shell activation factories and asynchronous notifications share the
+    // process lifetime. One MTA reference remains active until termination.
+    static const CO_MTA_USAGE_COOKIE cookie=[](){
+        CO_MTA_USAGE_COOKIE value{};
+        check_hresult(CoIncrementMTAUsage(&value));
+        return value;
+    }();
+    (void)cookie;
+}
 std::mutex apartment_mutex;
 struct Apartment {
     std::unique_lock<std::mutex> lock{apartment_mutex};
-    Apartment(){winrt::init_apartment(winrt::apartment_type::multi_threaded);}
-    ~Apartment(){
-        // All Shell WinRT operations share this lock. Release activation
-        // factories while COM and their implementing modules remain alive.
-        winrt::clear_factory_cache();
-        winrt::uninit_apartment();
-    }
+    Apartment(){process_apartment();winrt::init_apartment(winrt::apartment_type::multi_threaded);}
+    ~Apartment(){winrt::uninit_apartment();}
     Apartment(const Apartment&)=delete;
     Apartment& operator=(const Apartment&)=delete;
 };

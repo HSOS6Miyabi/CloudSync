@@ -380,6 +380,14 @@ int32_t cs_reidentify(const wchar_t* path,const uint8_t* old,uint32_t oldlen,con
         flags=static_cast<CF_UPDATE_FLAGS>(flags|CF_UPDATE_FLAG_VERIFY_IN_SYNC);
     return CfUpdatePlaceholder(h,nullptr,identity,len,nullptr,0,flags,nullptr,nullptr);
 }
+int32_t cs_cloud_volume(const wchar_t* root){
+    auto directory=open(root,FILE_READ_ATTRIBUTES,sharing);
+    if(!directory)return HRESULT_FROM_WIN32(GetLastError());
+    wchar_t filesystem[32]{};
+    if(!GetVolumeInformationByHandleW(directory,nullptr,0,nullptr,nullptr,nullptr,filesystem,32))
+        return HRESULT_FROM_WIN32(GetLastError());
+    return _wcsicmp(filesystem,L"NTFS")==0?S_OK:S_FALSE;
+}
 int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
     auto context=std::make_unique<Context>();context->read=read;context->user=user;
     CF_SYNC_REGISTRATION reg{};reg.StructSize=sizeof(reg);

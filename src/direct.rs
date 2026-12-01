@@ -23,9 +23,10 @@ impl Direct{
         let existing:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0)).optional()?;
         ensure!(existing.as_deref().is_none_or(|x|x==fingerprint),"state belongs to different storage");
         let owner=serde_json::to_vec(&serde_json::json!({"version":1,"workspace":db.epoch()?}))?;
+        let _writer=store.lock(".cloudsync-direct/write.lock")?;
         if store.stat(OWNER)?.is_none(){
             ensure!(initialize&&existing.is_none(),"destination is not initialized; use --initialize for an empty storage root");
-            ensure!(store.list("")?.is_empty(),"initialization requires an empty storage root");
+            ensure!(store.list("")?.iter().all(|p|p==".cloudsync-direct")&&store.list(".cloudsync-direct")?.iter().all(|p|p==".cloudsync-direct/write.lock"),"initialization requires an empty storage root");
             store.put_bytes(OWNER,&owner)?;
         }
         ensure!(store.read_all(OWNER)?==owner,"storage is owned by another synchronization instance");
@@ -109,7 +110,9 @@ impl Direct{
         Ok(())
     }
     pub fn sync(&mut self,force:bool)->Result<()>{
+        println!("SYNC START");
         self.w.verify()?;
+        let _writer=self.store.lock(".cloudsync-direct/write.lock")?;
         ensure!(self.store.read_all(OWNER)?==self.owner,"remote destination changed");
         self.publish_indexes()?;
         if self.check_remote{self.verify_remote()?;}

@@ -5,6 +5,9 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1"
+aes256ctr_poly1305aes = "=0.2.1"
+getrandom = "0.4"
+zeroize = "1"
 axum = { version = "0.8", features = ["ws", "http2"] }
 base64 = "0.22"
 blake3 = { version = "1.8", features = ["rayon"] }

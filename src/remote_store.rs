@@ -45,6 +45,7 @@ impl Config{
         let ftp=if matches!(self.backend.as_str(),"ftp"|"ftps"){
             Some(Arc::new(Ftp::new(&options,&self.backend)?))
         }else{None};
+        let dav=if self.backend=="webdav"{Some(Arc::new(Dav::new(&options)?))}else{None};
         let op=match self.backend.as_str(){
             "s3"=>Operator::from_iter::<opendal::services::S3>(options)?,
             "webdav"=>Operator::from_iter::<opendal::services::Webdav>(options)?,
@@ -52,7 +53,7 @@ impl Config{
             _=>bail!("unsupported storage backend"),
         };
         drop(guard);
-        Ok(Store::Remote{op,runtime,ftp})
+        Ok(Store::Remote{op,runtime,ftp,dav})
     }
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
@@ -60,7 +61,7 @@ pub struct Stat{pub file:bool,pub size:u64,pub modified:Option<String>}
 #[derive(Clone)]
 pub enum Store{
     Local(PathBuf),
-    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,ftp:Option<Arc<Ftp>>},
+    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,ftp:Option<Arc<Ftp>>,dav:Option<Arc<Dav>>},
     Sftp(Arc<Sftp>),
 }
 fn checked_relative(p:&str)->Result<()>{
@@ -339,7 +340,7 @@ impl Store{
                 if result.is_err(){let _=s.session.unlink(&s.path(&name));}
                 result
             }
-            Self::Remote{op,runtime,ftp}=>{
+            Self::Remote{op,runtime,ftp,..}=>{
                 let cap=op.info().capability();
                 // S3 object replacement is atomic on completion of PUT/multipart.
                 // WebDAV and FTP use a staging object followed by a server rename.
@@ -373,3 +374,8 @@ impl Store{
         self.publish(p,f.path())
     }
 }
+
+#[path="storage_lock.rs"]
+mod storage_lock;
+pub use storage_lock::StorageLock;
+use storage_lock::Dav;

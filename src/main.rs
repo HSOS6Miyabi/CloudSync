@@ -14,6 +14,8 @@ struct Args{
 }
 #[derive(Subcommand)]
 enum Command{
+    /// Remove an abandoned storage mutex after every destination client stops.
+    StorageUnlock{#[arg(long)]storage:PathBuf,#[arg(long,default_value=".cloudsync-direct/write.lock")]path:String,#[arg(long)]all_clients_stopped:bool},
     /// Locate the workspace containing a Shell selection.
     ShellLookup{#[arg(long)]path:PathBuf},
     /// Exclude or reinclude a file or directory without changing remote data.
@@ -40,6 +42,8 @@ enum Command{
 #[derive(Subcommand)]
 enum ResticCommand{
     Init,
+    /// Recover abandoned CloudSync locks after stopping every repository client.
+    Unlock{#[arg(long)]all_clients_stopped:bool},
     Snapshots,
     Tree{#[arg(long,default_value="latest")]snapshot:String,#[arg(long,default_value="")]path:String},
     History{#[arg(long)]path:String,#[arg(long)]label:Option<String>},
@@ -74,6 +78,10 @@ fn main()->Result<()>{
         if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.detached(profile)?;}Ok(())
     };
     match a.command{
+        Command::StorageUnlock{storage,path,all_clients_stopped}=>{
+            ensure!(matches!(path.as_str(),".cloudsync-direct/write.lock"|"cloudsync/writer.lock"|"cloudsync/coordination.lock"),"unsupported storage mutex path");
+            cloudsync::remote_store::Config::read(&storage)?.open()?.unlock(&path,all_clients_stopped)
+        },
         Command::ShellLookup{path}=>{println!("{}",serde_json::to_string(&cloudsync::workspaces::Registry::user()?.select(&path)?)?);Ok(())},
         Command::ShellExclude{path,include}=>{println!("{}",serde_json::to_string(&cloudsync::workspaces::Registry::user()?.exclude(&path,!include)?)?);Ok(())},
         Command::CheckUpdate{desktop,download}=>{println!("{}",serde_json::to_string(&cloudsync::update::check(&desktop,download)?)?);Ok(())},
@@ -99,6 +107,7 @@ fn main()->Result<()>{
             let password=std::env::var("RESTIC_PASSWORD").map_err(|_|anyhow::anyhow!("RESTIC_PASSWORD is required"))?;
             match command{
                 ResticCommand::Init=>r::init(&config,&password),
+                ResticCommand::Unlock{all_clients_stopped}=>r::unlock(&config,all_clients_stopped),
                 ResticCommand::Snapshots=>{println!("{}",serde_json::to_string(&r::snapshots(&config,&password)?)?);Ok(())}
                 ResticCommand::Tree{snapshot,path}=>r::Session::open(&config,&password,None)?.tree(&snapshot,&path,|v|{println!("{}",serde_json::to_string(&v)?);Ok(())}),
                 ResticCommand::History{path,label}=>{println!("{}",serde_json::to_string(&r::Session::open(&config,&password,None)?.history(&path,label.as_deref())?)?);Ok(())}

@@ -28,3 +28,5 @@ pub mod snapshot_policy;
 
 #[cfg(windows)]
 pub mod restic_workspace;
+
+pub mod backup_changes;

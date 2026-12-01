@@ -18,15 +18,25 @@ public static class CloudSyncOobe {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
   [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h,int command);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window,uint flags);
+  [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+  [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X,Y; }
+  [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h,StringBuilder name,int length);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr h,StringBuilder name,int length);
   [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access,bool inherit,uint id);
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder name,ref uint length);
   [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
   public static IntPtr[] VisibleWindows() {
-    var windows = new List<IntPtr>();
+    var windows = new HashSet<IntPtr>();
     EnumWindows((h,l) => { if (IsWindowVisible(h)) windows.Add(h); return true; }, IntPtr.Zero);
-    return windows.ToArray();
+    int width=GetSystemMetrics(0),height=GetSystemMetrics(1);
+    for(int y=1;y<=3;y++)for(int x=1;x<=3;x++) {
+      var h=WindowFromPoint(new POINT { X=width*x/4, Y=height*y/4 });
+      var root=GetAncestor(h,2);
+      if(root!=IntPtr.Zero)windows.Add(root);
+    }
+    return new List<IntPtr>(windows).ToArray();
   }
   public static IntPtr[] Descendants(IntPtr root) {
     var windows = new List<IntPtr>(); windows.Add(root);
@@ -46,6 +56,7 @@ public static class CloudSyncOobe {
     foreach(var h in Descendants(root)) {
       var image=ImagePath(h);var name=System.IO.Path.GetFileName(image);var title=Title(h);
       if(!image.StartsWith(windows+"\\",StringComparison.OrdinalIgnoreCase))continue;
+      if(image.Equals(windows+"\\System32\\SystemPropertiesPerformance.exe",StringComparison.OrdinalIgnoreCase) && ClassName(root)=="#32770" && Title(root)=="System Properties")return image;
       if(ClassName(h)=="UserOOBEWindowClass" && image.Equals(windows+"\\explorer.exe",StringComparison.OrdinalIgnoreCase))return image;
       if(name.Equals("CloudExperienceHost.exe",StringComparison.OrdinalIgnoreCase) || name.Equals("CloudExperienceHostBroker.exe",StringComparison.OrdinalIgnoreCase) || name.Equals("UserOOBEBroker.exe",StringComparison.OrdinalIgnoreCase) || name.Equals("msoobe.exe",StringComparison.OrdinalIgnoreCase))return image;
       if(image.IndexOf("\\SystemApps\\Microsoft.Windows.CloudExperienceHost_",StringComparison.OrdinalIgnoreCase)>=0)return image;

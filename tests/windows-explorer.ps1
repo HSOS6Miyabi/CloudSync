@@ -94,7 +94,12 @@ function Invoke-Menu($Item) {
     [ExplorerInput]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     [ExplorerInput]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
 }
-$testRoot = Join-Path $env:RUNNER_TEMP ("cloudsync-explorer-"+[Guid]::NewGuid())
+$testBase = Join-Path $env:LOCALAPPDATA 'CloudSync\Tests'
+New-Item -ItemType Directory -Path $testBase -Force | Out-Null
+$testVolume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($testBase))
+if ($testVolume.DriveFormat -ne 'NTFS') { throw "Cloud Files tests require NTFS: $($testVolume.Name) uses $($testVolume.DriveFormat)" }
+Write-Host "Cloud Files workspace volume: $($testVolume.Name) $($testVolume.DriveFormat)"
+$testRoot = Join-Path $testBase ("cloudsync-explorer-"+[Guid]::NewGuid())
 $remote = Join-Path $testRoot 'server'
 $local = Join-Path $testRoot 'workspace'
 $serverState = Join-Path $testRoot 'server-state'
@@ -127,7 +132,7 @@ try {
     $server = Start-Agent ('server --root "{0}" --state "{1}" --listen 127.0.0.1:{2} --interval 1' -f $remote,$serverState,$port) 'server'
     $null = Wait-Until { try { $tcp = New-Object Net.Sockets.TcpClient; try { $tcp.Connect("127.0.0.1",$port); $tcp.Connected } finally { $tcp.Dispose() } } catch { $false } } 'server TCP readiness'
     $client = Start-Agent ('client --root "{0}" --state "{1}" --server {2} --cloud-files --notify poll --interval 1' -f $local,$clientState,$url) 'client'
-    $null = Wait-Until { if ($client.HasExited) {throw 'Synchronization agent exited'}; (Test-Path (Join-Path $local 'online.cloudsyncdemo')) -and (Select-String -Path (Join-Path $out 'client.stdout.log') -Pattern '^SYNC OK' -Quiet) } 'initial synchronization'
+    $null = Wait-Until { if ($client.HasExited) {throw "Synchronization agent exited with code $($client.ExitCode)"}; (Test-Path (Join-Path $local 'online.cloudsyncdemo')) -and (Select-String -Path (Join-Path $out 'client.stdout.log') -Pattern '^SYNC OK' -Quiet) } 'initial synchronization'
     if (-not (Is-Online 'online.cloudsyncdemo')) {throw 'Expected an online-only file'}
     $actual = [IO.File]::ReadAllBytes((Join-Path $local 'cached.cloudsyncdemo'))
     if ([Convert]::ToBase64String($actual) -ne [Convert]::ToBase64String($bytes)) {throw 'Hydrated bytes differ'}
@@ -184,9 +189,20 @@ try {
         $null = Wait-Until { (Test-Path $manual) -and (([IO.File]::ReadAllText($manual)) -notmatch 'path:online\.cloudsyncdemo') } 're-inclusion from Explorer'
         if (-not (Test-Path (Join-Path $remote 'online.cloudsyncdemo'))) {throw 'Exclusion removed remote content'}
     }
-    'PASS: native Windows 11 primary menu, pin, release, excluded file preservation' | Set-Content (Join-Path $out 'result.txt')
+    $window.Quit();$window = $null
+    New-Item -ItemType File -Path (Join-Path $clientState 'detach.request') -Force | Out-Null
+    if (-not $client.WaitForExit(60000)) {throw 'Restoring local files did not finish'}
+    if ($client.ExitCode -ne 0) {throw "Restoring local files failed with code $($client.ExitCode)"}
+    if (-not (Select-String -Path (Join-Path $out 'client.stdout.log') -Pattern '^DETACH OK$' -Quiet)) {throw 'Agent did not confirm successful detachment'}
+    foreach ($name in 'online.cloudsyncdemo','cached.cloudsyncdemo','pinned.cloudsyncdemo') {
+        if ((Attr $name) -band 0x400) {throw "Placeholder remained after detachment: $name"}
+        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $local $name))) -ne [Convert]::ToBase64String($bytes)) {throw "Detached file content differs: $name"}
+    }
+    if ([IO.File]::ReadAllText((Join-Path $local 'excluded.cloudsyncdemo')) -ne 'Local-only test data') {throw 'Detached excluded file content differs'}
+    'PASS: native Windows 11 menu, pin, release, exclusions, and complete local file restoration' | Set-Content (Join-Path $out 'result.txt')
 } catch {
     Capture 'failure-desktop'
+    Get-ChildItem -LiteralPath $out -Filter '*.log' | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content $_.FullName -Tail 15 | Write-Host }
     Write-Host "Explorer handle: $hwnd, foreground: $([ExplorerInput]::GetForegroundWindow())"
     Write-CloudSyncDesktopWindows
     throw

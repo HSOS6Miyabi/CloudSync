@@ -14,6 +14,7 @@ struct Backend{
     // verified. Packs and indexes may be safely written before publication.
     pending:Option<Arc<Mutex<Option<(String,Vec<u8>)>>>>,
     remove_allowed:bool,
+    health:Arc<restic_lock::Health>,
 }
 fn err(e:anyhow::Error)->Box<rc::RusticError>{rc::RusticError::new(rc::ErrorKind::Backend,e.to_string())}
 fn ioerr(e:std::io::Error)->Box<rc::RusticError>{rc::RusticError::with_source(rc::ErrorKind::InputOutput,"Could not read source file",e)}
@@ -29,6 +30,7 @@ impl ReadBackend for Backend{
     fn location(&self)->String{self.location.clone()}
     fn list_with_size(&self,t:FileType)->rc::RusticResult<Vec<(Id,u32)>>{
         (||->Result<_>{
+            self.health.check()?;
             if t==FileType::Config{
                 return match self.store.stat("config")?{
                     Some(s)=>{ensure!(s.file,"repository config is not a file");Ok(vec![(Id::default(),u32::try_from(s.size)?)])}
@@ -53,9 +55,11 @@ impl ReadBackend for Backend{
         })().map_err(err)
     }
     fn read_full(&self,t:FileType,id:&Id)->rc::RusticResult<bytes::Bytes>{
+        self.health.check().map_err(err)?;
         self.store.read_all(&object(t,id)).map(Into::into).map_err(err)
     }
     fn read_partial(&self,t:FileType,id:&Id,_:bool,offset:u32,len:u32)->rc::RusticResult<bytes::Bytes>{
+        self.health.check().map_err(err)?;
         self.store.read(&object(t,id),offset.into(),len.into()).map(Into::into).map_err(err)
     }
     fn warmup_path(&self,t:FileType,id:&Id)->String{object(t,id)}
@@ -70,6 +74,7 @@ impl WriteBackend for Backend{
     }
     fn write_bytes(&self,t:FileType,id:&Id,_:bool,content:BytesList)->rc::RusticResult<()>{
         (||->Result<()>{
+            self.health.check()?;
             let path=object(t,id);
             if t==FileType::Snapshot{
                 if let Some(pending)=&self.pending{
@@ -89,6 +94,7 @@ impl WriteBackend for Backend{
         })().map_err(err)
     }
     fn remove(&self,t:FileType,id:&Id,_:bool)->rc::RusticResult<()>{
+        self.health.check().map_err(err)?;
         if !self.remove_allowed||matches!(t,FileType::Config|FileType::Key){
             return Err(rc::RusticError::new(rc::ErrorKind::Unsupported,"Repository deletion requires exclusive maintenance"));
         }
@@ -97,12 +103,18 @@ impl WriteBackend for Backend{
 }
 // The operation owner, not a cloned backend used by worker threads, owns
 // the lock. Drop explicitly unlocks before returning to the caller.
-struct OperationLock(File);
+enum OperationLock{Local(File),Remote(repository_lock::RemoteAccess)}
 impl Drop for OperationLock{
-    fn drop(&mut self){let _=fs2::FileExt::unlock(&self.0);}
+    fn drop(&mut self){
+        match self{
+            Self::Local(file)=>{let _=fs2::FileExt::unlock(file);}
+            Self::Remote(access)=>{if let Err(error)=access.release(){eprintln!("Repository access record retained: {error:#}");}}
+        }
+    }
 }
 fn operation_lock(store:&Store,exclusive:bool)->Result<Option<OperationLock>>{
-    repository_lock(store,"operation.lock",exclusive)
+    if matches!(store,Store::Local(_)){repository_lock(store,"operation.lock",exclusive)}
+    else{Ok(Some(OperationLock::Remote(repository_lock::RemoteAccess::acquire(store,exclusive)?)))}
 }
 fn repository_lock(store:&Store,name:&str,exclusive:bool)->Result<Option<OperationLock>>{
     let Store::Local(root)=store else{return Ok(None)};
@@ -114,10 +126,10 @@ fn repository_lock(store:&Store,name:&str,exclusive:bool)->Result<Option<Operati
     let file=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     if exclusive{fs2::FileExt::try_lock_exclusive(&file).context("repository is in use by another CloudSync process")?;}
     else{fs2::FileExt::try_lock_shared(&file).context("repository maintenance is in progress")?;}
-    Ok(Some(OperationLock(file)))
+    Ok(Some(OperationLock::Local(file)))
 }
 fn backend(config:&Config,store:Store)->Result<Backend>{
-    Ok(Backend{store,location:format!("cloudsync:{}",config.fingerprint()?),pending:None,remove_allowed:false})
+    Ok(Backend{store,location:format!("cloudsync:{}",config.fingerprint()?),pending:None,remove_allowed:false,health:restic_lock::Health::new()})
 }
 fn repository(be:Backend,cache:Option<&Path>)->Result<Repository<()>>{
     let backends=RepositoryBackends::new(Arc::new(be),None);
@@ -135,27 +147,44 @@ pub fn init(config:&Config,password:&str)->Result<()>{
     let items=store.list("")?;
     let empty=if matches!(&store,Store::Local(_)){
         items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/operation.lock"||p=="cloudsync/writer.lock")
-    }else{items.is_empty()};
+    }else{items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/maintenance.json")};
     ensure!(empty,"repository initialization requires an empty destination");
     let repo=repository(backend(config,store)?,None)?;
     let mut opts=ConfigOptions::default();opts.set_version=Some(2);
     repo.init(&credentials(password)?,&KeyOptions::default(),&opts)?;
     Ok(())
 }
-fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<(Repository<OpenStatus>,Option<OperationLock>)>{
+struct RepositoryLocks{_access:Option<OperationLock>,_native:restic_lock::Lock}
+struct CachedCredentials(Credentials);
+impl CachedCredentials{
+    fn new(key:rc::repofile::MasterKey)->Self{Self(Credentials::Masterkey(key))}
+}
+impl Drop for CachedCredentials{
+    fn drop(&mut self){
+        use zeroize::Zeroize;
+        if let Credentials::Masterkey(key)=&mut self.0{key.encrypt.zeroize();key.mac.k.zeroize();key.mac.r.zeroize();}
+    }
+}
+fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<(Repository<OpenStatus>,RepositoryLocks)>{
+    open_credentials(config,&credentials(password)?,cache)
+}
+fn open_credentials(config:&Config,credentials:&Credentials,cache:Option<&Path>)->Result<(Repository<OpenStatus>,RepositoryLocks)>{
     let store=config.open()?;
     let lock=operation_lock(&store,false)?;
-    let repo=repository(backend(config,store)?,cache)?.open(&credentials(password)?)?;
-    Ok((repo,lock))
+    let be=backend(config,store.clone())?;let health=be.health.clone();
+    let repo=repository(be,cache)?.open(credentials)?;
+    let native=restic_lock::Lock::acquire(store,repo.key(),false,health)?;
+    Ok((repo,RepositoryLocks{_access:lock,_native:native}))
 }
-#[derive(Clone,Debug,Serialize)]
+#[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Snapshot{
     pub id:String,pub time:String,pub hostname:String,pub label:String,pub paths:Vec<String>,
     pub added_bytes:Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub changed_paths:Option<Vec<String>>,
 }
 fn snapshot(s:&SnapshotFile)->Snapshot{
     Snapshot{id:s.id.to_hex().as_str().into(),time:s.time.to_string(),hostname:s.hostname.clone(),label:s.label.clone(),paths:s.paths.iter().cloned().collect(),
-        added_bytes:s.summary.as_ref().map(|v|v.data_added_packed)}
+        added_bytes:s.summary.as_ref().map(|v|v.data_added_packed),changed_paths:None}
 }
 pub fn snapshots(config:&Config,password:&str)->Result<Vec<Snapshot>>{
     let (repo,_lock)=open(config,password,None)?;
@@ -202,12 +231,24 @@ fn snapshot_path(p:&str)->Result<&str>{
     ensure!(p.is_empty()||valid_repository_path(p),"invalid repository path");
     Ok(p)
 }
-pub struct Session{repo:Repository<IndexedFullStatus>,store:Store,nodes:Mutex<std::collections::HashMap<(String,String),Node>>,catalog:Option<Mutex<rusqlite::Connection>>,_operation_lock:Option<OperationLock>}
+pub struct Session{repo:Repository<IndexedFullStatus>,store:Store,nodes:Mutex<std::collections::HashMap<(String,String),Node>>,catalog:Option<Mutex<rusqlite::Connection>>,_operation_lock:RepositoryLocks}
 impl Session{
     pub fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<Self>{
+        Self::with_credentials(config,&credentials(password)?,cache)
+    }
+    pub fn reopen(session:&SharedSession,config:&Config,cache:Option<&Path>)->Result<Self>{
+        let (credentials,expected)={
+            let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+            (CachedCredentials::new(session.repo.key()),session.repository_id())
+        };
+        let next=Self::with_credentials(config,&credentials.0,cache)?;
+        ensure!(next.repository_id()==expected,"repository replaced");
+        Ok(next)
+    }
+    fn with_credentials(config:&Config,credentials:&Credentials,cache:Option<&Path>)->Result<Self>{
         let store=config.open()?;
-        let lock=operation_lock(&store,false)?;
-        let repo=repository(backend(config,store.clone())?,cache)?.open(&credentials(password)?)?.to_indexed()?;
+        let (repo,lock)=open_credentials(config,credentials,cache)?;
+        let repo=repo.to_indexed()?;
         let catalog=if let Some(dir)=cache{
             fs::create_dir_all(dir)?;
             let path=dir.join(format!("nodes-{}.sqlite",repo.config().id.to_hex().as_str()));
@@ -419,8 +460,9 @@ pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusi
     let _lock=operation_lock(&store,apply)?;
     let mut be=backend(config,store.clone())?;
     be.remove_allowed=apply;
-    if apply{ensure!(store.list("locks")?.is_empty(),"repository has active Restic locks");}
+    let health=be.health.clone();
     let repo=repository(be,None)?.open(&credentials(password)?)?;
+    let native=restic_lock::Lock::acquire(store.clone(),repo.key(),apply,health)?;
     let repository=repo.config().id.to_hex().as_str().to_owned();
     let protected=protected_snapshots(&store,&repository)?;
     let snapshots=repo.get_all_snapshots()?;
@@ -446,7 +488,7 @@ pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusi
     }
     decisions.sort_by(|a,b|b.time.cmp(&a.time).then_with(||a.id.cmp(&b.id)));
     if apply{
-        ensure!(protected_snapshots(&store,&repository)?==protected&&store.list("locks")?.is_empty(),"repository references changed during maintenance");
+        ensure!(protected_snapshots(&store,&repository)?==protected&&native.verify().is_ok(),"repository references changed during maintenance");
         repo.delete_snapshots(&remove)?;
     }
     let prune=rc::PruneOptions::default();
@@ -455,7 +497,7 @@ pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusi
     let repository_bytes=stats.total().saturating_add(plan.stats.size_unref).saturating_add(plan.stats.size_to_delete.total());
     let unused_pack_bytes=stats.unused.saturating_add(plan.stats.size_unref).saturating_add(plan.stats.size_to_delete.remove);
     if apply{
-        ensure!(protected_snapshots(&store,&repository)?==protected&&store.list("locks")?.is_empty(),"repository references changed during maintenance");
+        ensure!(protected_snapshots(&store,&repository)?==protected&&native.verify().is_ok(),"repository references changed during maintenance");
         repo.prune(&prune,plan)?;
         check_results(repo.check(CheckOptions::default())?)?;
     }
@@ -698,13 +740,26 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     ensure!(!label.is_empty()&&label.len()<=256,"invalid snapshot workspace label");
     let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
     let _lock=operation_lock(&store,false)?;
-    let _writer=repository_lock(&store,"writer.lock",true)?;
+    let _writer=store.lock("cloudsync/writer.lock")?;
     let mounted=session.is_some();
     let expected=base.map(|(snapshot,_)|snapshot);
     let rules=Rules::read(&w.state)?;
     let pending=Arc::new(Mutex::new(None));
     let mut be=backend(config,store.clone())?;be.pending=Some(pending.clone());
-    let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(&credentials(password)?)?.to_indexed_ids()?;
+    let health=be.health.clone();
+    let cached=session.as_ref().map(|session|->Result<_>{
+        Ok(CachedCredentials::new(session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.repo.key()))
+    }).transpose()?;
+    let password_credentials=if cached.is_none(){Some(credentials(password)?)}else{None};
+    let authentication=cached.as_ref().map(|value|&value.0).or(password_credentials.as_ref()).context("missing repository credentials")?;
+    let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(authentication)?;
+    let native=restic_lock::Lock::acquire(store.clone(),repo.key(),false,health)?;
+    let recovered=publication::resume_locked(w,&store,repo.config().id.to_hex().as_str(),label)?;
+    if let Some(snapshot)=&recovered{
+        if mounted{return Ok(recovered)}
+        publication::acknowledge(w,&snapshot.id)?;
+    }
+    let repo=repo.to_indexed_ids()?;
     let verify_head=||->Result<()>{
         if mounted{
             let current=repo.get_matching_snapshots(|s|s.label==label)?.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned());
@@ -737,46 +792,65 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     }
     let publication=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
     if let Some((p,b))=publication{
-        verify_head()?;
-        store.put_bytes(&p,&b)?;
-        Ok(Some(snapshot(&snap)))
-    }else{Ok(None)}
+        verify_head()?;native.verify()?;
+        let snapshot=snapshot(&snap);
+        publication::publish(w,&store,repo.config().id.to_hex().as_str(),label,&p,&b,&snapshot)?;
+        if !mounted{publication::acknowledge(w,&snapshot.id)?;}
+        Ok(Some(snapshot))
+    }else{Ok(recovered)}
 }
 pub fn backup(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
     let w=Workspace::open(root,state)?;
     backup_workspace(&w,config,password,label)
 }
 pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,policy:Policy)->Result<()>{
-    use crate::observer::{Observer,Scan};
+    use crate::{backup_changes as changes,index::Index,observer::{Observer,Scan}};
+    use rusqlite::OptionalExtension;
     let w=Workspace::open(root,state)?;
+    let db=Index::open(&w.state.join("restic-watch.sqlite"),&w.root)?;changes::initialize(&db)?;
+    let session=Arc::new(Mutex::new(Session::open(config,password,Some(&w.state.join("restic-cache")))?));
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
     let observer=Observer::start(&w.root,move||{let _=tx.try_send(());}).ok();
-    let mut gate=Pending::new(policy)?;
+    if let Some(observer)=&observer{let _=observer.take(false);}
+    changes::observe(&w,&db,Scan::Full(true),true)?;
+    let mut gate=Pending::new(policy)?;gate.changed(Instant::now());
     let mut last_verify=Instant::now();
-    gate.changed(Instant::now());
-    let stop=w.state.join("stop.request");
-    let request=w.state.join("sync.request");
-    let pause=w.state.join("pause.request");
+    let mut rules=serde_json::to_string(&Rules::read(&w.state)?)?;
+    let stop=w.state.join("stop.request");let request=w.state.join("sync.request");let pause=w.state.join("pause.request");
     loop{
         if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
         let now=Instant::now();
+        let new_rules=serde_json::to_string(&Rules::read(&w.state)?)?;
         let manual=request.exists();
-        if manual{let _=fs::remove_file(&request);gate.changed(now);}
-        if let Some(o)=&observer{
-            if !matches!(o.take(false),Scan::Unchanged){gate.changed(now);}
-        }
-        if last_verify.elapsed()>=Duration::from_secs(900){
-            gate.changed(now);last_verify=now;
+        if manual{fs::remove_file(&request)?;}
+        let force=manual||new_rules!=rules||last_verify.elapsed()>=Duration::from_secs(900);
+        let scan=if force{Scan::Full(true)}else{observer.as_ref().map(|observer|observer.take(false)).unwrap_or(Scan::Unchanged)};
+        match changes::observe(&w,&db,scan,!force){
+            Ok(Scan::Unchanged)=>{},
+            Ok(_)=>{gate.changed(now);if force{last_verify=now;rules=new_rules;}},
+            Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}eprintln!("SYNC ERROR: {error:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue}
         }
         if !crate::client::pause_active(&pause)?&&gate.due(now){
-            gate.attempted(now);
-            match backup_workspace(&w,config,password,label){
-                Ok(result)=>{
-                    if let Some(s)=result{println!("SNAPSHOT {}",serde_json::to_string(&s)?);}
-                    println!("SYNC OK");gate.completed();
+            gate.attempted(now);println!("SYNC START");
+            let result=(||->Result<()>{
+                if let Some(snapshot)=recover_publication(&w,config,label,&session)?{
+                    acknowledge_publication(&w,&snapshot.id)?;
+                    db.db.execute("INSERT INTO meta VALUES('backup_head',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&snapshot.id])?;
                 }
-                Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
-            }
+                let fresh=Session::reopen(&session,config,Some(&w.state.join("restic-cache")))?;
+                let head=fresh.latest(label)?;*session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?=fresh;
+                let previous:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='backup_head'",[],|row|row.get(0)).optional()?;
+                let result=if let (Some(paths),Some(head))=(changes::pending(&db)?,head.as_deref().filter(|head|previous.as_deref()==Some(*head))){
+                    backup_changed(&w,config,label,session.clone(),head,&paths)?
+                }else{backup_with_session(&w,config,password,label,Some(session.clone()),head.as_deref().map(|head|(head,"workspace")))?};
+                if let Some(snapshot)=result{
+                    db.db.execute("INSERT INTO meta VALUES('backup_head',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&snapshot.id])?;
+                    acknowledge_publication(&w,&snapshot.id)?;
+                    println!("SNAPSHOT {}",serde_json::to_string(&snapshot)?);
+                }
+                changes::complete(&db)?;Ok(())
+            })();
+            match result{Ok(())=>{println!("SYNC OK");gate.completed();},Err(error)=>eprintln!("SYNC ERROR: {error:#}")}
         }
         let _=rx.recv_timeout(Duration::from_secs(1));
     }
@@ -838,7 +912,7 @@ mod tests{
             assert!(backup_with_session(&w,&config,password,"test",Some(stale.clone()),Some((&a.id,"workspace"))).unwrap_err().to_string().contains("repository head changed"));
             assert_eq!(snapshots(&config,password).unwrap().len(),2);
             let store=config.open().unwrap();
-            let writer=repository_lock(&store,"writer.lock",true).unwrap();
+            let writer=store.lock("cloudsync/writer.lock").unwrap();
             assert!(backup_with_session(&w,&config,password,"test",Some(stale.clone()),Some((&b.id,"workspace"))).is_err());
             drop(writer);
         }
@@ -873,3 +947,26 @@ mod tests{
         check(&config,password,true).unwrap();
     }
 }
+
+#[path="repository_lock.rs"]
+mod repository_lock;
+pub use repository_lock::unlock;
+
+#[path="restic_crypto.rs"]
+mod crypto;
+#[path="restic_tree.rs"]
+mod tree_writer;
+
+#[path="restic_lock.rs"]
+mod restic_lock;
+
+#[path="restic_delta.rs"]
+mod delta;
+pub use delta::backup_changed;
+
+#[path="restic_publication.rs"]
+mod publication;
+pub use publication::{recover as recover_publication,acknowledge as acknowledge_publication};
+
+#[path="restic_changes.rs"]
+mod repository_changes;
