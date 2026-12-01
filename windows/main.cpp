@@ -405,6 +405,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     MenuFlyoutItem pauseCommand{nullptr},resumeItem{nullptr},firstPauseItem{nullptr};
     bool openingPause=false;
     Button connect{nullptr},disconnect{nullptr},apply{nullptr},detachButton{nullptr},checkUpdateButton{nullptr},installUpdateButton{nullptr};
+    UIElement onDemandCard{nullptr},advancedCard{nullptr},detachCard{nullptr};
     TextBlock status{nullptr},detail{nullptr},accountLabel{nullptr},summary{nullptr},settingsStatus{nullptr},empty{nullptr},updateStatus{nullptr};
     FontIcon statusIcon{nullptr};
     ProgressRing progress{nullptr};
@@ -504,6 +505,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return load_setting(L"RegisteredEndpoint",load_setting(L"Server"));
     }
     int mode() const{return storageMode?std::clamp(storageMode.SelectedIndex(),0,2):0;}
+    void update_mode_cards(){
+        auto m=mode();
+        if(onDemandCard)onDemandCard.Visibility(m==1?Visibility::Collapsed:Visibility::Visible);
+        if(advancedCard)advancedCard.Visibility(m==0?Visibility::Visible:Visibility::Collapsed);
+        if(detachCard)detachCard.Visibility(m!=1||!registered_root().empty()||activeCloud?Visibility::Visible:Visibility::Collapsed);
+    }
     uint64_t remote_check(){
         std::wstring v(remoteCheck.Text());size_t end=0;auto n=std::stoull(v,&end);
         if(end!=v.size()||n>86400)throw std::runtime_error("Remote checking interval must be 0 to 86400 seconds");return n;
@@ -573,7 +580,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else{cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(remote_check());}
         spawn_agent(exe,cmd,secret,std::move(password));
         save_setting(L"ShellRoot",activeRoot.wstring());
-        detachButton.IsEnabled(activeCloud);
+        detachButton.IsEnabled(activeCloud);update_mode_cards();
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
         events.clear();render_recent();summary.Text(L"Checking files…");pending.clear();paused=false;wasError=false;
         update_status(L"Connecting",L"Checking local and remote files.",true,1);add_log(L"Synchronization agent started.");
@@ -784,7 +791,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             bool completedDetach=detachSucceeded||(!code&&detachOnly);
             if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
             detaching=false;detachOnly=false;detachSucceeded=false;activeCloud=false;
-            connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty());paused=false;
+            connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty());update_mode_cards();paused=false;
             if(completedDetach)update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);
             else update_status(code?L"CloudSync needs attention":L"Not connected",code?L"Review the activity log in settings.":L"Connect to start synchronizing this workspace.",false,code?2:3);
             add_log(L"Agent exited with code "+std::to_wstring(code));
@@ -994,7 +1001,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         interval=TextBox();interval.Header(box_value(L"Check for changes every (seconds)"));interval.Text(hstring(load_setting(L"Interval",L"5")));prefs.Children().Append(interval);syncPage.Children().Append(setting_card(L"Preferences",L"Synchronization also responds to local file changes and server notifications.",prefs));
         nativeCloudPreference=load_setting(L"NativeCloud",load_setting(L"Mode",L"0")==L"0"?load_setting(L"Cloud",L"1"):L"1")==L"1";
         auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",nativeCloudPreference);cloud.Toggled([this](auto&&,auto&&){if(mode()==0)nativeCloudPreference=cloud.IsOn();});onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
-        syncPage.Children().Append(setting_card(L"Files On-Demand",L"Save space by keeping remote files online until you need them.",onDemand));
+        onDemandCard=setting_card(L"Files On-Demand",L"Save space by keeping remote files online until you need them.",onDemand);syncPage.Children().Append(onDemandCard);
         auto editExclusions=button(L"Edit synchronization exclusions");
         editExclusions.Click([this](auto&&,auto&&){safe([this]{
             fs::path dir=child?activeState:fs::path(std::wstring(state.Text()));
@@ -1012,7 +1019,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         parallelism=TextBox();parallelism.Header(box_value(L"Simultaneous data transfers (1–32)"));parallelism.Text(hstring(load_setting(L"Parallelism",L"8")));
         advanced.Children().Append(parallelism);
         advanced.Children().Append(subdued(L"Increase concurrency on fast or high-latency networks. Reduce it on slower connections."));
-        syncPage.Children().Append(setting_card(L"Advanced settings",L"All notification methods use the same HTTP synchronization protocol.",advanced));
+        advancedCard=setting_card(L"Advanced settings",L"All notification methods use the same HTTP synchronization protocol.",advanced);syncPage.Children().Append(advancedCard);
         pages.push_back(syncPage);
         trace("settings: account page");auto accountPage=page(L"Account",L"Manage your CloudSync connection and local workspace.");
         auto profiles=StackPanel();profiles.Spacing(10);auto names=ComboBox();names.Header(box_value(L"Workspace profile"));names.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -1051,7 +1058,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             server.Visibility(native);token.Visibility(native);storageCard.Visibility(m==0?Visibility::Collapsed:Visibility::Visible);remember.Visibility(m==1?Visibility::Collapsed:Visibility::Visible);
             initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);
             repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
-            cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference));
+            cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference));update_mode_cards();
         };
         storageMode.SelectionChanged([visibility](auto&&,auto&&){visibility();});visibility();
         accountPage.Children().Append(storageCard);
@@ -1060,7 +1067,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         accountPage.Children().Append(setting_card(L"Your folders",L"Choose any existing directory. The SQLite index is stored separately.",folders));
         detachButton=button(L"Keep files locally and disconnect");detachButton.IsEnabled(!registered_root().empty());
         detachButton.Click([this](auto&&,auto&&){confirm_detach();});
-        accountPage.Children().Append(setting_card(L"Disconnect Files On-Demand",L"Restore every placeholder to an ordinary file before moving the workspace, switching servers or uninstalling CloudSync.",detachButton));
+        detachCard=setting_card(L"Disconnect Files On-Demand",L"Restore every placeholder to an ordinary file before moving the workspace, switching servers or uninstalling CloudSync.",detachButton);accountPage.Children().Append(detachCard);update_mode_cards();
         pages.push_back(accountPage);
         trace("settings: notifications page");auto notificationsPage=page(L"Notifications",L"Choose which CloudSync notifications appear in Windows.");
         auto options=StackPanel();options.Spacing(12);notifyError=toggle(L"Notify me when synchronization needs attention",load_setting(L"NotifyError",L"1")==L"1");notifyComplete=toggle(L"Notify me when synchronization completes",load_setting(L"NotifyComplete",L"0")==L"1");options.Children().Append(notifyError);options.Children().Append(notifyComplete);
@@ -1166,7 +1173,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                     if(server.Visibility()!=Visibility::Collapsed||token.Visibility()!=Visibility::Collapsed||cloud.IsEnabled()||cloud.IsOn()!=(selected==2)||
                         initializeDirect.Visibility()!=(selected==1?Visibility::Visible:Visibility::Collapsed)||
-                        repositoryPassword.Visibility()!=(selected==2?Visibility::Visible:Visibility::Collapsed))
+                        repositoryPassword.Visibility()!=(selected==2?Visibility::Visible:Visibility::Collapsed)||
+                        advancedCard.Visibility()!=Visibility::Collapsed||onDemandCard.Visibility()!=(selected==1?Visibility::Collapsed:Visibility::Visible)||
+                        detachCard.Visibility()!=((selected==1&&registered_root().empty()&&!activeCloud)?Visibility::Collapsed:Visibility::Visible))
                         throw std::runtime_error("Storage mode controls have incorrect visibility or availability");
                     auto scroll=pageHost.Content().as<ScrollViewer>();auto page=pages[1].as<FrameworkElement>();
                     auto target=storageConfig.TransformToVisual(page).TransformPoint({0,0});
