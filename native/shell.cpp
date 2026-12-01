@@ -14,6 +14,7 @@
 #include <cwchar>
 #include <cstdio>
 #include <thread>
+#include <mutex>
 
 namespace {
 using namespace winrt;
@@ -25,9 +26,18 @@ struct Handle {
     HANDLE h;
     ~Handle(){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
 };
+std::mutex apartment_mutex;
 struct Apartment {
+    std::unique_lock<std::mutex> lock{apartment_mutex};
     Apartment(){winrt::init_apartment(winrt::apartment_type::multi_threaded);}
-    ~Apartment(){winrt::uninit_apartment();}
+    ~Apartment(){
+        // All Shell WinRT operations share this lock. Release activation
+        // factories while COM and their implementing modules remain alive.
+        winrt::clear_factory_cache();
+        winrt::uninit_apartment();
+    }
+    Apartment(const Apartment&)=delete;
+    Apartment& operator=(const Apartment&)=delete;
 };
 std::wstring shell_path(const wchar_t* root){
     std::wstring p(root);
@@ -56,11 +66,6 @@ std::wstring root_id(const wchar_t* root){
     wchar_t suffix[64]{};
     swprintf_s(suffix,L"!%08lx-%08lx%08lx",f.dwVolumeSerialNumber,f.nFileIndexHigh,f.nFileIndexLow);
     return id+suffix;
-}
-bool exact(const StorageProviderSyncRootInfo& info,const wchar_t* root){
-    if(!info||info.ProviderId()!=provider)return false;
-    auto a=folder_id(info.Path().as<IStorageItem>().Path().c_str()),b=folder_id(root);
-    return a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow;
 }
 bool registry_root(const std::wstring& id,const wchar_t* root){
     auto key=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\"+id+L"\\UserSyncRoots";
@@ -145,8 +150,6 @@ extern "C" int32_t cs_shell_unregister(const wchar_t* root){
     try{
         auto id=root_id(root);
         if(!registry_root(id,root))return S_FALSE;
-        // Run the Shell operation in its own MTA; the caller may already
-        // have used a different apartment or a Cloud Filter callback thread.
         int32_t result=E_FAIL;
         std::thread worker([&]{
             const char* operation="initialize unregister apartment";
