@@ -1,0 +1,60 @@
+name: Prebuilt Windows installer verification
+on:
+  push:
+    branches: [cloudsync/offline-validation]
+    paths: ['.review/installer.json']
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full source commit containing the installer tests
+        required: true
+      build_run:
+        description: Native build run containing the installers
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify application sources and download the installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ inputs.revision }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $sha=$env:REVISION; $run=$env:BUILD_RUN
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $request=Get-Content .review/installer.json -Raw | ConvertFrom-Json
+            $sha=$request.revision; $run=$request.build_run
+          }
+          if ($sha -notmatch '^[a-f0-9]{40}$' -or $run -notmatch '^\d+$') { throw 'Invalid source revision or build run' }
+          $build=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$run" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $build.path -ne '.github/workflows/ci.yml') { throw 'Expected a native build' }
+          $built=$build.head_sha
+          git fetch --no-tags --depth=1 origin $sha $built
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code $built $sha -- . ':(exclude)tests' ':(exclude)docs' ':(exclude)README.md'
+          if ($LASTEXITCODE -ne 0) { throw 'Application or build inputs differ' }
+          git checkout --detach $sha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh run download $run --repo "$env:GITHUB_REPOSITORY" --name "cloudsync-installer-$env:ARCH" --dir dist/installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installation, upgrade, offline protection and clean removal
+        shell: pwsh
+        run: ./tests/windows-installer.ps1 -Architecture ${{ matrix.arch }}
