@@ -1,0 +1,176 @@
+name: Repository coordination validation
+on:
+  push:
+    branches: [cloudsync/repository-coordination]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: repository-coordination-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      source: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Integrate repository ownership operations
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p = Path(path)
+              text = p.read_text()
+              if new in text:
+                  return
+              if text.count(old) != 1:
+                  raise RuntimeError(f'Unexpected source at {path}: {old[:100]!r}')
+              p.write_text(text.replace(old, new))
+          replace('src/remote_store.rs', 'use opendal::{Operator,ErrorKind};', 'use opendal::{Operator,ErrorKind};\n#[path="repository_lock.rs"]\nmod repository_lock;\npub use repository_lock::{WriterInfo,WriterStatus,WriterLock,writer_status,unlock_writer};')
+          replace('Cargo.toml', 'suppaftp = { version = "=8.0.0", features = ["native-tls"] }', 'suppaftp = { version = "=10.0.2", features = ["native-tls"] }')
+          replace('src/restic.rs', '''    let _lock=operation_lock(&store,true)?;
+              let items=store.list("")?;
+              let empty=if matches!(&store,Store::Local(_)){
+                  items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/operation.lock"||p=="cloudsync/writer.lock")
+              }else{items.is_empty()};''', '''    let _lock=operation_lock(&store,true)?;
+              let _writer=crate::remote_store::WriterLock::acquire(config,&store,"initialize")?;
+              let items=store.list("")?;
+              let empty=items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|matches!(p.as_str(),"cloudsync/operation.lock"|"cloudsync/writer.lock"|"cloudsync/write-lock"));''')
+          replace('src/restic.rs', '    let _lock=operation_lock(&store,apply)?;', '    let _lock=operation_lock(&store,apply)?;\n    let _writer=if apply{Some(crate::remote_store::WriterLock::acquire(config,&store,"maintenance")?)}else{None};')
+          replace('src/restic.rs', '    let _writer=repository_lock(&store,"writer.lock",true)?;', '    let _writer=crate::remote_store::WriterLock::acquire(config,&store,"snapshot")?;')
+          replace('src/main.rs', '''enum ResticCommand{
+              Init,
+              Snapshots,''', '''enum ResticCommand{
+              Init,
+              /// Display repository writer ownership.
+              WriterLock,
+              /// Release an abandoned writer after all repository clients stop.
+              Unlock{#[arg(long,conflicts_with="incomplete")]owner:Option<String>,#[arg(long)]incomplete:bool,#[arg(long)]exclusive:bool},
+              Snapshots,''')
+          replace('src/main.rs', '            let password=std::env::var("RESTIC_PASSWORD").map_err(|_|anyhow::anyhow!("RESTIC_PASSWORD is required"))?;', '            let password=if matches!(&command,ResticCommand::WriterLock|ResticCommand::Unlock{..}){String::new()}else{std::env::var("RESTIC_PASSWORD").map_err(|_|anyhow::anyhow!("RESTIC_PASSWORD is required"))?};')
+          replace('src/main.rs', '                ResticCommand::Init=>r::init(&config,&password),', '''                ResticCommand::Init=>r::init(&config,&password),
+                          ResticCommand::WriterLock=>{println!("{}",serde_json::to_string(&cloudsync::remote_store::writer_status(&config.open()?)?)?);Ok(())},
+                          ResticCommand::Unlock{owner,incomplete,exclusive}=>cloudsync::remote_store::unlock_writer(&config.open()?,owner.as_deref(),incomplete,exclusive),''')
+          replace('tests/remote_protocols.py', '    run(*base, "init")\n', '''    run(*base, "init")
+              lock_test = os.environ.get("CLOUDSYNC_LOCK_TEST_BINARY")
+              if lock_test:
+                  lock_env = dict(ENV, CLOUDSYNC_LOCK_TEST_CONFIG=str(config("repository")))
+                  subprocess.run([lock_test, "--exact", "remote_writer_process_lifecycle", "--nocapture"], env=lock_env, check=True, timeout=180)
+              lock_env = {key: value for key, value in ENV.items() if key != "RESTIC_PASSWORD"}
+              lock_status = json.loads(subprocess.check_output([str(arg) for arg in (*base, "writer-lock")], env=lock_env, timeout=60))
+              assert not lock_status["locked"]
+          ''')
+          p = Path('README.md')
+          section = '''
+          ## Repository writer ownership
+
+          Repository initialization, snapshot publication and applied retention use an exclusive writer record. Local filesystems, SFTP, FTP, FTPS and WebDAV claim a directory atomically; S3 uses conditional object creation. Local writers also hold an operating-system file lock. Readers can continue using existing snapshots while a writer prepares a new snapshot.
+
+          Writer records have no clock-based expiration. A stalled or disconnected writer keeps ownership until it finishes or an operator stops all repository clients and releases its recorded owner. Inspect the record with:
+
+          ```text
+          cloudsync restic --storage repository.json writer-lock
+          ```
+
+          After stopping every repository client, release the exact owner returned by that command:
+
+          ```text
+          cloudsync restic --storage repository.json unlock --owner OWNER_ID --exclusive
+          ```
+
+          An interrupted directory claim can have no owner record. After confirming that every client has stopped, an empty claim can be released with `unlock --incomplete --exclusive`. Unknown files inside the management directory are retained. Local writers recover an abandoned local record only after acquiring its operating-system lock.
+
+          All concurrent writers must use this ownership protocol. Stop other Restic implementations before CloudSync publication or destructive maintenance. A mounted writer also checks its parent snapshot before publishing, so edits are reconciled with the latest repository state after another writer completes.
+          '''
+          if '## Repository writer ownership' not in p.read_text():
+              p.write_text(p.read_text().rstrip() + '\n' + section)
+          PY
+      - name: Save the source under test
+        id: source
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add src/remote_store.rs src/restic.rs src/main.rs Cargo.toml tests/remote_protocols.py README.md
+          if ! git diff --cached --quiet; then
+            git commit -m 'Integrate repository writer ownership and recovery commands'
+            git push origin HEAD:cloudsync/repository-coordination
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: repository-coordination-release
+          cache-on-failure: true
+      - name: Run release-mode unit and integration tests
+        run: cargo test --release --all-targets
+      - run: cargo build --release
+      - name: Stage verified executables
+        shell: bash
+        run: |
+          mkdir validation-build
+          cp target/release/cloudsync validation-build/
+          find target/release/deps -maxdepth 1 -type f -name 'writer_lock-*' -executable -print -quit | xargs -I{} cp '{}' validation-build/writer-lock-tests
+          test -x validation-build/writer-lock-tests
+          git rev-parse HEAD > validation-build/source.txt
+          cp Cargo.lock validation-build/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repository-validation-build
+          path: validation-build/
+  protocols:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [s3, webdav, sftp, ftp, ftps]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: repository-validation-build
+          path: validation-build
+      - name: Install loopback services
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y rclone python3-venv
+          python3 -m venv "$RUNNER_TEMP/protocol-tests"
+          "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
+          chmod +x validation-build/cloudsync validation-build/writer-lock-tests
+      - name: Verify writer ownership and repository transfers
+        run: |
+          export CLOUDSYNC_LOCK_TEST_BINARY="$PWD/validation-build/writer-lock-tests"
+          "$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py validation-build/cloudsync '${{ matrix.backend }}'
+  interoperability:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: repository-validation-build
+          path: validation-build
+      - run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y restic
+          chmod +x validation-build/cloudsync
+          bash tests/restic-compat.sh validation-build/cloudsync
