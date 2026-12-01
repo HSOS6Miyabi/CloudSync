@@ -122,6 +122,9 @@ pub fn refresh(db:&Connection,scope:i64)->Result<usize>{
         let mut q=db.prepare_cached("SELECT leaf FROM range_dirty WHERE scope=?1 ORDER BY leaf")?;
         let rows=q.query_map([scope],|r|r.get(0))?;rows.collect::<rusqlite::Result<_>>()?
     };
+    // A dense update is read in primary-key order. Grouped index lookups would
+    // repeatedly fetch unrelated database pages for a newly populated catalog.
+    if dirty.len()>=4096{return refresh_dense(db,scope,&dirty);}
     let mut changed=BTreeSet::new();
     let mut q=db.prepare_cached(sql)?;
     let mut put=db.prepare_cached("INSERT INTO range_leaves VALUES(?1,?2,?3) ON CONFLICT(scope,leaf) DO UPDATE SET hash=excluded.hash")?;
@@ -145,6 +148,43 @@ pub fn refresh(db:&Connection,scope:i64)->Result<usize>{
         }else{
             db.prepare_cached("DELETE FROM range_branches WHERE scope=?1 AND branch=?2")?.execute(params![scope,i64::from(key)])?;
         }
+    }
+    db.prepare_cached("DELETE FROM range_dirty WHERE scope=?1")?.execute([scope])?;
+    Ok(dirty.len())
+}
+fn refresh_dense(db:&Connection,scope:i64,dirty:&[u16])->Result<usize>{
+    let mut active=vec![false;65536];
+    for &key in dirty{active[usize::from(key)]=true;}
+    let mut hashes:Vec<Option<Box<blake3::Hasher>>>=(0..65536).map(|_|None).collect();
+    let sql=match scope{
+        SERVER=>"SELECT path,entry FROM entries ORDER BY path",
+        REMOTE=>"SELECT path,entry FROM client_entries WHERE scope=1 ORDER BY path",
+        _=>anyhow::bail!("invalid range scope"),
+    };
+    {
+        let mut query=db.prepare_cached(sql)?;let mut rows=query.query([])?;
+        while let Some(row)=rows.next()?{
+            let path:String=row.get(0)?;let key=usize::from(leaf(&path));
+            if !active[key]{continue;}
+            let raw:String=row.get(1)?;
+            let hash=hashes[key].get_or_insert_with(||Box::new(blake3::Hasher::new_derive_key("CloudSync range leaf v1")));
+            add_record(hash,&path,&serde_json::from_str(&raw)?)?;
+        }
+    }
+    let mut branches=BTreeSet::new();
+    for &key in dirty{
+        if let Some(hash)=hashes[usize::from(key)].take(){
+            db.prepare_cached("INSERT INTO range_leaves VALUES(?1,?2,?3) ON CONFLICT(scope,leaf) DO UPDATE SET hash=excluded.hash")?
+                .execute(params![scope,i64::from(key),hash.finalize().to_hex().to_string()])?;
+        }else{db.prepare_cached("DELETE FROM range_leaves WHERE scope=?1 AND leaf=?2")?.execute(params![scope,i64::from(key)])?;}
+        branches.insert(branch(key));
+    }
+    drop(hashes);
+    for key in branches{
+        let children=leaves(db,scope,&[key])?;
+        if let Some(hash)=branch_hashes(&children)?.get(&key){
+            db.prepare_cached("INSERT INTO range_branches VALUES(?1,?2,?3) ON CONFLICT(scope,branch) DO UPDATE SET hash=excluded.hash")?.execute(params![scope,i64::from(key),hash])?;
+        }else{db.prepare_cached("DELETE FROM range_branches WHERE scope=?1 AND branch=?2")?.execute(params![scope,i64::from(key)])?;}
     }
     db.prepare_cached("DELETE FROM range_dirty WHERE scope=?1")?.execute([scope])?;
     Ok(dirty.len())
@@ -227,4 +267,27 @@ mod tests{
         assert_eq!(summarize(&reopened.db,SERVER).unwrap(),expected);
         assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM range_dirty WHERE scope=0",[],|r|r.get::<_,u64>(0)).unwrap(),0);
     }
+    #[test]
+    fn dense_refresh_matches_individual_leaf_queries(){
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().join("root");std::fs::create_dir(&root).unwrap();
+        let index=Index::open(&temp.path().join("index.sqlite"),&root).unwrap();
+        let t=index.db.unchecked_transaction().unwrap();
+        for number in 0..20_000u64{
+            let path=format!("file-{number:06}");
+            let entry=Entry{kind:"file".into(),hash:crate::model::digest(&number.to_le_bytes()),size:8,revision:number+1,..Default::default()};
+            t.execute("INSERT INTO entries(path,entry,bucket) VALUES(?1,?2,?3)",params![path,serde_json::to_string(&entry).unwrap(),crate::model::prefix(&path)]).unwrap();
+        }
+        let keys:Vec<u16>=t.prepare("SELECT leaf FROM range_dirty WHERE scope=0 ORDER BY leaf").unwrap().query_map([],|row|row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert!(keys.len()>4096);
+        refresh(&t,SERVER).unwrap();
+        let dense=groups(&t,SERVER).unwrap();
+        t.execute_batch("DELETE FROM range_leaves;DELETE FROM range_branches").unwrap();
+        for batch in keys.chunks(1000){
+            for key in batch{t.execute("INSERT INTO range_dirty VALUES(0,?1)",[key]).unwrap();}
+            refresh(&t,SERVER).unwrap();
+        }
+        assert_eq!(groups(&t,SERVER).unwrap(),dense);
+        t.commit().unwrap();
+    }
+
 }

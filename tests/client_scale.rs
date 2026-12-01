@@ -22,15 +22,16 @@ fn create_tree(root:&Path,n:usize){
 fn million_file_client_initial_and_active_sync(){
     let n=std::env::var("CLOUDSYNC_CLIENT_BENCH_FILES").ok().and_then(|v|v.parse().ok()).unwrap_or(1_000_000usize);
     assert!(n>=1000);
+    let index_directory=tempfile::Builder::new().prefix("cloudsync-capacity-index-").tempdir_in(std::env::var_os("CLOUDSYNC_BENCH_INDEX_ROOT").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)).unwrap();
     let t=tempfile::tempdir().unwrap();let server=t.path().join("server");let local=t.path().join("client");
     let start=Instant::now();create_tree(&server,n);create_tree(&local,n);
     println!("METRIC peers_each_files={} create_ms={}",n,start.elapsed().as_millis());
     let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();drop(listener);
     let url=format!("http://{address}");
-    let log=t.path().join("server.log");
+    let log=std::env::var_os("CLOUDSYNC_BENCH_SERVER_LOG").map(std::path::PathBuf::from).unwrap_or_else(||index_directory.path().join("server.log"));
     let out=fs::File::create(&log).unwrap();let err=out.try_clone().unwrap();
     let mut process=ServerProcess(Command::new(env!("CARGO_BIN_EXE_cloudsync")).arg("server")
-        .arg("--root").arg(&server).arg("--state").arg(t.path().join("server-index"))
+        .arg("--root").arg(&server).arg("--state").arg(index_directory.path().join("server-index"))
         .arg("--listen").arg(address.to_string()).arg("--interval").arg("3600")
         .env("CLOUDSYNC_TOKEN",TOKEN).stdout(Stdio::from(out)).stderr(Stdio::from(err)).spawn().unwrap());
     let http=reqwest::blocking::Client::builder().timeout(Duration::from_secs(180)).build().unwrap();
@@ -40,10 +41,10 @@ fn million_file_client_initial_and_active_sync(){
         if http.get(format!("{url}/v1/changes")).bearer_auth(TOKEN).query(&[("epoch",""),("after","0")])
             .send().is_ok_and(|r|r.status().is_success()){break;}
         let ready_limit=std::env::var("CLOUDSYNC_BENCH_READY_SECONDS").ok().and_then(|v|v.parse().ok()).unwrap_or(600);
-        assert!(ready.elapsed()<Duration::from_secs(ready_limit),"server did not become ready");
+        assert!(ready.elapsed()<Duration::from_secs(ready_limit),"server did not become ready: {}",fs::read_to_string(&log).unwrap_or_default());
         std::thread::sleep(Duration::from_millis(250));
     }
-    let mut client=Client::open(&local,&t.path().join("client-index"),url,TOKEN.into(),false).unwrap();
+    let mut client=Client::open(&local,&index_directory.path().join("client-index"),url,TOKEN.into(),false).unwrap();
     let start=Instant::now();client.sync_once(true).unwrap();
     assert_eq!(clientdb::summary(&client.db).unwrap().0,n as u64);
     assert!(!clientdb::has_pending(&client.db).unwrap());

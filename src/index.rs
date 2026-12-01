@@ -222,6 +222,7 @@ impl Index{
     }
     fn observe_staged(&mut self,partial:bool,produce:impl FnOnce(&Connection,&mut dyn FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<()>)->Result<bool>{
         let before=self.seq()?;
+        let started=std::time::Instant::now();
         let t=self.db.transaction()?;
         t.execute_batch("DROP TABLE IF EXISTS temp.scan_remove;DROP TABLE IF EXISTS temp.scan_stage;
             CREATE TEMP TABLE scan_remove(path TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -237,6 +238,7 @@ impl Index{
             })?;
             batch.flush(&mut |ms|crate::catalog::store_in(&t,ms))?;
         }
+        if !partial{eprintln!("INDEX SCAN staged_ms={}",started.elapsed().as_millis());}
         t.execute_batch("CREATE INDEX scan_stage_key ON scan_stage(file_key);
             CREATE INDEX IF NOT EXISTS entries_file_key ON entries(json_extract(entry,'$.file_key'));")?;
         if partial{
@@ -309,7 +311,9 @@ impl Index{
             prune_changes(&t)?;
         }
         t.execute_batch("DROP TABLE scan_stage;DROP TABLE scan_remove;")?;
-        prune_changes(&t)?;t.commit()?;Ok(self.seq()?>before)
+        prune_changes(&t)?;t.commit()?;
+        if !partial{eprintln!("INDEX SCAN committed_ms={}",started.elapsed().as_millis());}
+        Ok(self.seq()?>before)
     }
     pub fn observe_filesystem(&mut self,w:&Workspace,force:bool)->Result<bool>{
         self.observe_stream(|db,visit|w.scan_each(force,|p|{
