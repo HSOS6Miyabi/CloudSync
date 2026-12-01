@@ -1,0 +1,53 @@
+name: Explorer interaction validation
+on:
+  push:
+    branches: [cloudsync/explorer-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  explorer:
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify GitHub CLI and download the tested application
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh --version
+          gh run download 46697848345 --repo HSOS6Miyabi/CloudSync --name cloudsync-desktop-arm64 --dir validation-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Include window diagnostics on a test timeout
+        shell: pwsh
+        run: |
+          $path = Join-Path $PWD 'tests/windows-explorer.ps1'
+          $source = [IO.File]::ReadAllText($path)
+          $target = '    throw "Timed out: $Label"'
+          $replacement = @'
+              Write-Host "TIMEOUT $Label expected=$hwnd foreground=$([ExplorerInput]::GetForegroundWindow())"
+              Write-CloudSyncDesktopWindows
+              if ($ui) {
+                  $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty),([System.Windows.Automation.ControlType]::ListItem)
+                  foreach ($entry in $ui.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
+                      $rect = $entry.Current.BoundingRectangle
+                      $pointRoot = [ExplorerInput]::RootAt([int]($rect.Left+8),[int]($rect.Top+$rect.Height/2))
+                      Write-Host "ITEM name=$($entry.Current.Name) offscreen=$($entry.Current.IsOffscreen) rect=$rect pointRoot=$pointRoot"
+                  }
+              }
+              Capture 'timeout-desktop'
+              throw "Timed out: $Label"
+          '@
+          if (-not $source.Contains($target)) { throw 'Timeout handler not found' }
+          [IO.File]::WriteAllText($path,$source.Replace($target,$replacement))
+      - name: Exercise the native Windows 11 context menu
+        shell: powershell
+        run: ./tests/windows-explorer.ps1 -Executable validation-build/cloudsync.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: explorer-validation
+          path: dist/explorer-review/
+          if-no-files-found: warn
