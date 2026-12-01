@@ -2,6 +2,12 @@ name: Offline Linux validation environment
 on:
   push:
     branches: [cloudsync/offline-validation]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain
+      - rust-toolchain.toml
+      - .github/workflows/offline-validation.yml
   workflow_dispatch:
 permissions:
   contents: read
