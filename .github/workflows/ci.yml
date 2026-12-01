@@ -36,7 +36,14 @@ jobs:
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
       - if: runner.os == 'Windows'
-        run: cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+        run: |
+          cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            $code = $LASTEXITCODE
+            Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue |
+              Select-Object -First 10 TimeCreated,Id,Message | Format-List
+            exit $code
+          }
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
       - if: runner.os == 'Windows'
@@ -49,8 +56,8 @@ jobs:
       - run: cargo build --release
       - if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y nginx restic
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y nginx restic
           bash tests/nginx-unix.sh
           bash tests/restic-compat.sh target/release/cloudsync
       - uses: actions/upload-artifact@v4
@@ -192,7 +199,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-pc-windows-msvc-explorer
-      - run: cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+      - run: |
+          cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            $code = $LASTEXITCODE
+            Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue |
+              Select-Object -First 10 TimeCreated,Id,Message | Format-List
+            exit $code
+          }
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
   installer:
@@ -231,8 +245,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
       - run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y rclone python3-venv
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y rclone python3-venv
           python3 -m venv "$RUNNER_TEMP/protocol-tests"
           "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
       - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ${{ matrix.backend }}'
