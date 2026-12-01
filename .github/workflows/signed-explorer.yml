@@ -1,0 +1,75 @@
+name: Installed Windows 11 Explorer commands
+on:
+  push:
+    branches: [cloudsync/offline-validation]
+    paths: ['.review/installed-explorer.json']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed-explorer:
+    runs-on: windows-11-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select the verified source and application binaries
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $request=Get-Content .review/installed-explorer.json -Raw | ConvertFrom-Json
+          $sha=$request.revision; $run=$request.build_run
+          if ($sha -notmatch '^[a-f0-9]{40}$' -or "$run" -notmatch '^\d+$') { throw 'Invalid revision or build run' }
+          $build=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$run" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $build.path -ne '.github/workflows/ci.yml') { throw 'Expected a native build' }
+          $built=$build.head_sha
+          git fetch --no-tags --depth=1 origin $sha $built
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code $built $sha -- Cargo.toml Cargo.lock build.rs src native windows
+          if ($LASTEXITCODE -ne 0) { throw 'Application sources differ from the build' }
+          git checkout --detach $sha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh run download $run --repo "$env:GITHUB_REPOSITORY" --name cloudsync-desktop-arm64 --dir windows/build/Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install the signed shell extension and exercise the primary menu
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') { throw 'Disposable hosted runner required' }
+          $test=Join-Path $env:RUNNER_TEMP ('shell-' + [guid]::NewGuid().ToString('N'))
+          $null=New-Item -ItemType Directory $test
+          $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=CloudSync Explorer CI' -KeyExportPolicy Exportable -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
+          $thumb=$cert.Thumbprint; $install=Join-Path $test 'Application'
+          try {
+            $cer=Join-Path $test 'public.cer'; $pfx=Join-Path $test 'signer.pfx'
+            $null=Export-Certificate -Cert $cert -FilePath $cer
+            foreach ($store in 'Root','TrustedPublisher','TrustedPeople') {
+              certutil.exe -f -addstore $store $cer | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "Cannot import test certificate: $store" }
+            }
+            $env:CLOUDSYNC_SIGNING_PASSWORD=[guid]::NewGuid().ToString('N')
+            $password=ConvertTo-SecureString $env:CLOUDSYNC_SIGNING_PASSWORD -AsPlainText -Force
+            $null=Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $password
+            $env:CLOUDSYNC_SIGNING_PFX_BASE64=[Convert]::ToBase64String([IO.File]::ReadAllBytes($pfx))
+            ./windows/installer/build.ps1 -Architecture arm64 -AgentPath windows/build/Release/cloudsync.exe -OutputDirectory $test -TestSigning
+            Remove-Item Env:CLOUDSYNC_SIGNING_PFX_BASE64,Env:CLOUDSYNC_SIGNING_PASSWORD
+            Remove-Item -LiteralPath $pfx
+            $setup=@(Get-ChildItem $test -Filter 'CloudSync-Setup-*-arm64.exe')
+            if ($setup.Count -ne 1 -or (Get-AuthenticodeSignature $setup[0].FullName).SignerCertificate.Thumbprint -ne $thumb) { throw 'Unexpected installer signer' }
+            $p=Start-Process $setup[0].FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$install`"" -Wait -PassThru
+            if ($p.ExitCode -ne 0 -or -not (Get-AppxPackage -Name CloudSync.Shell)) { throw 'Signed extension was not installed' }
+            ./tests/windows-explorer.ps1 -Executable (Join-Path $install 'cloudsync.exe') -CustomCommands
+          } finally {
+            if (Test-Path "$install/unins000.exe") { Start-Process "$install/unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait }
+            foreach ($store in 'Root','TrustedPublisher','TrustedPeople') { Remove-Item "Cert:\LocalMachine\$store\$thumb" -ErrorAction SilentlyContinue }
+            Remove-Item "Cert:\CurrentUser\My\$thumb" -ErrorAction SilentlyContinue
+            Remove-Item Env:CLOUDSYNC_SIGNING_PFX_BASE64,Env:CLOUDSYNC_SIGNING_PASSWORD -ErrorAction SilentlyContinue
+            if (Test-Path "$test/signer.pfx") { Remove-Item -LiteralPath "$test/signer.pfx" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installed-explorer-results
+          path: dist/explorer-review/
+          if-no-files-found: warn
