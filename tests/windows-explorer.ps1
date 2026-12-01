@@ -7,20 +7,17 @@ if ([int]$os.BuildNumber -lt 22000 -or $os.ProductType -ne 1) { throw 'Windows 1
 $exe = (Resolve-Path $Executable).Path
 $out = [IO.Path]::GetFullPath('dist/explorer-review')
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,System.Windows.Forms
-Add-Type @'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase,System.Drawing,System.Windows.Forms
+if (-not ('ExplorerInput' -as [type])) {
+    Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class ExplorerInput {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd,int command);
-  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int cx,int cy,uint flags);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window,uint flags);
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X,Y; }
@@ -28,7 +25,8 @@ public static class ExplorerInput {
   public static IntPtr RootAt(int x,int y) { return GetAncestor(WindowFromPoint(new POINT {X=x,Y=y}),2); }
 }
 '@
-[void][ExplorerInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
+}
+$oldDpi = [ExplorerInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
 function Wait-Until([scriptblock]$Condition,[string]$Label,[int]$Seconds=60) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
@@ -52,39 +50,47 @@ function Is-Online([string]$Name) { return ((Attr $Name) -band 0x401000) -ne 0 }
 function Start-Agent([string]$Arguments,[string]$Name) {
     Start-Process -FilePath $exe -ArgumentList $Arguments -RedirectStandardOutput (Join-Path $out "$Name.stdout.log") -RedirectStandardError (Join-Path $out "$Name.stderr.log") -PassThru -WindowStyle Hidden
 }
-function Find-Item([System.Windows.Automation.AutomationElement]$Root,[string]$Name) {
-    $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty),([System.Windows.Automation.ControlType]::ListItem)
-    foreach ($item in $Root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
-        try { if ($item.Current.Name -like "$Name*" -and -not $item.Current.IsOffscreen) {return $item} } catch {}
-    }
-    return $null
-}
 function Find-Menu([string]$Name) {
     $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty),$Name
     $root = [System.Windows.Automation.AutomationElement]::RootElement
     foreach ($item in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
-        try { if (-not $item.Current.IsOffscreen -and $item.Current.IsEnabled) { return $item } } catch {}
+        try { if (-not $item.Current.IsOffscreen -and $item.Current.IsEnabled) { return $item } } catch [System.Windows.Automation.ElementNotAvailableException] {}
     }
     return $null
 }
-function Open-Menu([string]$Name) {
-    $item = Wait-Until { Find-Item $ui $Name } "Explorer list item $Name"
-    $r = $item.Current.BoundingRectangle
-    if ($r.Width -lt 5 -or $r.Height -lt 5) { throw 'Invalid Explorer item rectangle' }
-    $x = [int]($r.Left+8); $y = [int]($r.Top+$r.Height/2)
-    $null = Wait-Until {
+function Select-ExplorerFile([string]$Name) {
+    $target = $window.Document.Folder.ParseName($Name)
+    if (-not $target -or $target.Path -ine (Join-Path $local $Name)) { throw "Explorer cannot resolve $Name" }
+    # Select, deselect other items, bring into view and set keyboard focus.
+    $window.Document.SelectItem($target,29)
+    $displayNames = @($target.Name,$Name,[IO.Path]::GetFileNameWithoutExtension($Name)) | Select-Object -Unique
+    $point = Wait-Until {
         Hide-CloudSyncFirstLogon
         [void][ExplorerInput]::SetForegroundWindow($hwnd)
-        ([ExplorerInput]::GetForegroundWindow() -eq $hwnd) -and ([ExplorerInput]::RootAt($x,$y) -eq $hwnd)
-    } 'unobstructed foreground Explorer list item' 15
-    [void][ExplorerInput]::SetCursorPos($x,$y)
+        $selected = $window.Document.SelectedItems()
+        if ($selected.Count -ne 1 -or $selected.Item(0).Path -ine $target.Path) { return }
+        foreach ($display in $displayNames) {
+            $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty),$display
+            foreach ($item in $ui.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
+                try {
+                    $p = $item.GetClickablePoint()
+                    if ([ExplorerInput]::RootAt([int]$p.X,[int]$p.Y) -eq $hwnd) { return $p }
+                } catch [System.Windows.Automation.NoClickablePointException] {} catch [System.Windows.Automation.ElementNotAvailableException] {}
+            }
+        }
+    } "visible selected file $Name"
+    return $point
+}
+function Open-Menu([string]$Name) {
+    $point = Select-ExplorerFile $Name
+    if (-not [ExplorerInput]::SetCursorPos([int]$point.X,[int]$point.Y) -or [ExplorerInput]::RootAt([int]$point.X,[int]$point.Y) -ne $hwnd) { throw 'Explorer file is no longer visible' }
     [ExplorerInput]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
     [ExplorerInput]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 500
+    $null = Wait-Until { Find-Menu 'Show more options' } 'Windows 11 primary context menu' 15
 }
 function Invoke-Menu($Item) {
-    $r = $Item.Current.BoundingRectangle
-    [void][ExplorerInput]::SetCursorPos([int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
+    $point = $Item.GetClickablePoint()
+    if (-not [ExplorerInput]::SetCursorPos([int]$point.X,[int]$point.Y)) { throw 'Could not position the pointer over the menu command' }
     [ExplorerInput]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     [ExplorerInput]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
 }
@@ -137,29 +143,18 @@ try {
         }
     } 'Explorer workspace window'
     $window.Document.CurrentViewMode = 4
-    $hwnd = [IntPtr]([long]$window.HWND)
+    $hwnd = [ExplorerInput]::GetAncestor([IntPtr]([long]$window.HWND),2)
     [void][ExplorerInput]::ShowWindow($hwnd,3)
-    [void][ExplorerInput]::SetWindowPos($hwnd,[IntPtr](-1),0,0,0,0,0x43)
     $ui = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    $null = Wait-Until {
-        Hide-CloudSyncFirstLogon
-        [void][ExplorerInput]::SetForegroundWindow($hwnd)
-        $item = Find-Item $ui 'online'
-        if ($item) {
-            $r = $item.Current.BoundingRectangle
-            if ($r.Width -gt 5 -and $r.Height -gt 5 -and [ExplorerInput]::GetForegroundWindow() -eq $hwnd -and
-                [ExplorerInput]::RootAt([int]($r.Left+8),[int]($r.Top+$r.Height/2)) -eq $hwnd) { return $item }
-        }
-    } 'unobstructed Explorer details view'
+    $null = Select-ExplorerFile 'online.cloudsyncdemo'
     Capture '01-availability-states'
-    Open-Menu 'online'
+    Open-Menu 'online.cloudsyncdemo'
     Capture '02-windows11-context-menu'
-    $null = Wait-Until { Find-Menu 'Show more options' } 'Windows 11 primary context menu' 15
     $pin = Wait-Until { Find-Menu 'Always keep on this device' } 'native pin command in primary context menu' 15
     Invoke-Menu $pin
     $null = Wait-Until { ((Attr 'online.cloudsyncdemo') -band 0x80000) -and -not (Is-Online 'online.cloudsyncdemo') } 'pin through Explorer menu'
     Capture '03-pinned-through-menu'
-    Open-Menu 'online'
+    Open-Menu 'online.cloudsyncdemo'
     Capture '04-free-space-menu'
     $free = Wait-Until { Find-Menu 'Free up space' } 'native free-space command in primary context menu' 15
     Invoke-Menu $free
@@ -170,8 +165,7 @@ try {
     if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $local 'online.cloudsyncdemo'))) -ne [Convert]::ToBase64String($bytes)) {throw 'Released file failed to hydrate'}
     if ($CustomCommands) {
         function Custom-Menu([string]$Title) {
-            Open-Menu 'online'
-            $null = Wait-Until { Find-Menu 'Show more options' } 'primary context menu'
+            Open-Menu 'online.cloudsyncdemo'
             $command = Find-Menu $Title
             if (-not $command) {
                 $group = Wait-Until { Find-Menu 'CloudSync' } 'CloudSync command group' 15
@@ -184,15 +178,17 @@ try {
         Capture '06-cloudsync-exclusion-command'
         Invoke-Menu $exclude
         $manual = Join-Path $clientState 'exclusions.manual.txt'
-        $null = Wait-Until { (Test-Path $manual) -and ((Get-Content $manual -Raw) -match 'path:online.cloudsyncdemo') } 'exclusion from Explorer'
+        $null = Wait-Until { (Test-Path $manual) -and ((Get-Content $manual -Raw) -match 'path:online\.cloudsyncdemo') } 'exclusion from Explorer'
         $include = Custom-Menu 'Include in synchronization'
         Invoke-Menu $include
-        $null = Wait-Until { (Test-Path $manual) -and ((Get-Content $manual -Raw) -notmatch 'path:online.cloudsyncdemo') } 're-inclusion from Explorer'
+        $null = Wait-Until { (Test-Path $manual) -and (([IO.File]::ReadAllText($manual)) -notmatch 'path:online\.cloudsyncdemo') } 're-inclusion from Explorer'
         if (-not (Test-Path (Join-Path $remote 'online.cloudsyncdemo'))) {throw 'Exclusion removed remote content'}
     }
     'PASS: native Windows 11 primary menu, pin, release, excluded file preservation' | Set-Content (Join-Path $out 'result.txt')
 } catch {
     Capture 'failure-desktop'
+    Write-Host "Explorer handle: $hwnd, foreground: $([ExplorerInput]::GetForegroundWindow())"
+    Write-CloudSyncDesktopWindows
     throw
 } finally {
     if ($window) {try {$window.Quit()} catch {}}
@@ -207,4 +203,5 @@ try {
         Remove-Item -LiteralPath $profileKey -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "CloudSync\Workspaces\$profile.json") -Force -ErrorAction SilentlyContinue
     }
+    if ($oldDpi -ne [IntPtr]::Zero) { [void][ExplorerInput]::SetThreadDpiAwarenessContext($oldDpi) }
 }
