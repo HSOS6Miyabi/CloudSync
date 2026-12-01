@@ -2,58 +2,30 @@ name: Explorer interaction validation
 on:
   push:
     branches: [cloudsync/explorer-validation]
+    paths: ['tests/windows-explorer.ps1', 'tests/windows-interactive-ready.ps1', '.github/workflows/explorer-validation.yml']
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: explorer-interaction-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   explorer:
     runs-on: windows-11-arm
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Download the tested application
+      - name: Download the verified release agent
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh --version
-          gh run download 46697848345 --repo HSOS6Miyabi/CloudSync --name cloudsync-desktop-arm64 --dir validation-build
+          gh run watch 46720752099 --repo HSOS6Miyabi/CloudSync --exit-status --interval 20
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Prepare Explorer input validation
-        shell: pwsh
-        run: |
-          $path = Join-Path $PWD 'tests/windows-explorer.ps1'
-          $source = [IO.File]::ReadAllText($path)
-          $target = '    throw "Timed out: $Label"'
-          $replacement = @'
-              $foreground = [ExplorerInput]::GetForegroundWindow()
-              Write-Host "TIMEOUT $Label expected=$hwnd foreground=$foreground class=$([CloudSyncOobe]::ClassName($foreground)) title=$([CloudSyncOobe]::Title($foreground)) image=$([CloudSyncOobe]::ImagePath($foreground)) visible=$([CloudSyncOobe]::IsWindowVisible($foreground))"
-              Write-CloudSyncDesktopWindows
-              if ($ui) {
-                  $itemsFilter = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty),([System.Windows.Automation.ControlType]::ListItem)
-                  foreach ($entry in $ui.FindAll([System.Windows.Automation.TreeScope]::Descendants,$itemsFilter)) {
-                      $rect = $entry.Current.BoundingRectangle
-                      $pointRoot = [ExplorerInput]::RootAt([int]($rect.Left+8),[int]($rect.Top+$rect.Height/2))
-                      Write-Host "ITEM name=$($entry.Current.Name) offscreen=$($entry.Current.IsOffscreen) rect=$rect pointRoot=$pointRoot"
-                  }
-              }
-              Capture 'timeout-desktop'
-              throw "Timed out: $Label"
-          '@
-          if (-not $source.Contains($target)) { throw 'Timeout handler not found' }
-          $source = $source.Replace($target,$replacement)
-          $source = $source.Replace('([ExplorerInput]::GetForegroundWindow() -eq $hwnd) -and ([ExplorerInput]::RootAt($x,$y) -eq $hwnd)','([ExplorerInput]::RootAt($x,$y) -eq $hwnd)')
-          $source = $source.Replace('$r.Width -gt 5 -and $r.Height -gt 5 -and [ExplorerInput]::GetForegroundWindow() -eq $hwnd -and','$r.Width -gt 5 -and $r.Height -gt 5 -and')
-          $target = '    [ExplorerInput]::mouse_event(8,0,0,0,[UIntPtr]::Zero)'
-          $replacement = @'
-              [ExplorerInput]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
-              [ExplorerInput]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
-              $null = Wait-Until { [ExplorerInput]::GetForegroundWindow() -eq $hwnd } 'Explorer activation after selecting the item' 15
-              [ExplorerInput]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
-          '@
-          if (-not $source.Contains($target)) { throw 'Right-click action not found' }
-          [IO.File]::WriteAllText($path,$source.Replace($target,$replacement))
+          gh run download 46720752099 --repo HSOS6Miyabi/CloudSync --name cloudsync-lifecycle-arm64 --dir validation-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise the native Windows 11 context menu
         shell: powershell
         run: ./tests/windows-explorer.ps1 -Executable validation-build/cloudsync.exe
@@ -62,7 +34,8 @@ jobs:
         shell: pwsh
         run: |
           Get-ChildItem dist/explorer-review -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content $_.FullName -Tail 30 }
-          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue | Select-Object -First 6 TimeCreated,Id,Message | Format-List
+          if (Test-Path dist/explorer-review/result.txt) { Get-Content dist/explorer-review/result.txt }
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-45)} -ErrorAction SilentlyContinue | Select-Object -First 6 TimeCreated,Id,Message | Format-List
       - uses: actions/upload-artifact@v4
         if: always()
         with:
