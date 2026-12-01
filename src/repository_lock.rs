@@ -36,7 +36,7 @@ fn local_lock(store: &Store) -> Result<Option<LocalLock>> {
     Ok(Some(LocalLock(file)))
 }
 fn object_store(store: &Store) -> bool {
-    matches!(store, Store::Remote { op, .. } if op.info().scheme() == opendal::Scheme::S3)
+    matches!(store, Store::Remote { op, .. } if op.info().scheme() == "s3")
 }
 fn read_owner(store: &Store) -> Result<Option<WriterInfo>> {
     let Some(metadata) = store.stat(OWNER)? else { return Ok(None) };
@@ -99,7 +99,7 @@ fn claim_directory(config: &Config, store: &Store) -> Result<bool> {
                 Err(error) => if store.stat(DIRECTORY)?.is_some() { Ok(false) } else { Err(error.into()) },
             }
         }
-        Store::Remote { op, .. } if op.info().scheme() == opendal::Scheme::Webdav => webdav_collection(config),
+        Store::Remote { op, .. } if op.info().scheme() == "webdav" => webdav_collection(config),
         _ => bail!("storage backend has no exclusive repository lock operation"),
     }
 }
@@ -153,8 +153,8 @@ impl WriterLock {
         let bytes = serde_json::to_vec(&owner)?;
         let claimed = if let Store::Remote { op, runtime, .. } = store {
             if object_store(store) {
-                ensure!(op.info().full_capability().write_with_if_not_exists, "S3 endpoint requires conditional object creation for repository writes");
-                match runtime.block_on(op.write_with(OWNER, bytes.clone()).if_not_exists(true)) {
+                ensure!(op.info().capability().write_with_if_not_exists, "S3 endpoint requires conditional object creation for repository writes");
+                match runtime.block_on(async { op.write_with(OWNER, bytes.clone()).if_not_exists(true).await }) {
                     Ok(_) => true,
                     Err(error) if matches!(error.kind(), opendal::ErrorKind::ConditionNotMatch | opendal::ErrorKind::AlreadyExists) => false,
                     Err(error) => return Err(error).context("acquire repository writer lock"),
