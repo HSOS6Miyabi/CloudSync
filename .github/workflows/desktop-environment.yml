@@ -1,0 +1,41 @@
+name: Windows desktop environment verification
+on:
+  push:
+    branches: [cloudsync/offline-validation]
+    paths: ['.github/workflows/desktop-environment.yml']
+permissions:
+  contents: read
+jobs:
+  environment:
+    runs-on: windows-11-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cloudsync/client-storage-modes
+      - name: Inspect desktop ownership and initialization
+        shell: powershell
+        run: |
+          . ./tests/windows-interactive-ready.ps1
+          $root = Join-Path $env:RUNNER_TEMP 'cloudsync-desktop-readiness'
+          New-Item -ItemType Directory $root -Force | Out-Null
+          Set-Content (Join-Path $root 'example.txt') 'desktop verification'
+          Start-Process explorer.exe -ArgumentList ('"{0}"' -f $root)
+          Start-Sleep -Seconds 8
+          Write-CloudSyncDesktopWindows
+          Hide-CloudSyncFirstLogon
+          Start-Sleep -Seconds 3
+          Write-CloudSyncDesktopWindows
+          Add-Type -AssemblyName System.Drawing,System.Windows.Forms
+          $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bitmap = New-Object Drawing.Bitmap $bounds.Width,$bounds.Height
+          $graphics = [Drawing.Graphics]::FromImage($bitmap)
+          try {
+            $graphics.CopyFromScreen($bounds.Location,[Drawing.Point]::Empty,$bounds.Size)
+            $bitmap.Save((Join-Path $env:RUNNER_TEMP 'desktop-readiness.png'),[Drawing.Imaging.ImageFormat]::Png)
+          } finally { $graphics.Dispose(); $bitmap.Dispose() }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-desktop-environment
+          path: ${{ runner.temp }}/desktop-readiness.png
