@@ -20,6 +20,9 @@ jobs:
           gh --version
           gh run download 46697848345 --repo HSOS6Miyabi/CloudSync --name cloudsync-desktop-arm64 --dir validation-build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh run download 46718201221 --repo HSOS6Miyabi/CloudSync --name explorer-validation --dir previous-validation
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem previous-validation -Filter '*.log' | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content $_.FullName -Tail 80 }
       - name: Include window diagnostics on a test timeout
         shell: pwsh
         run: |
@@ -45,6 +48,12 @@ jobs:
       - name: Exercise the native Windows 11 context menu
         shell: powershell
         run: ./tests/windows-explorer.ps1 -Executable validation-build/cloudsync.exe
+      - name: Record agent diagnostics
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/explorer-review -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content $_.FullName -Tail 100 }
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue | Select-Object -First 6 TimeCreated,Id,Message | Format-List
       - uses: actions/upload-artifact@v4
         if: always()
         with:
