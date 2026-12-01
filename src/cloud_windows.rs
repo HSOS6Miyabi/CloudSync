@@ -259,7 +259,12 @@ impl Drop for Provider{
         }
     }
 }
-pub fn unregister(root:&Path)->Result<()>{hr(unsafe{cs_unregister(wide(root).as_ptr())})?;Ok(())}
+pub fn unregister(root:&Path)->Result<()>{
+    hr(unsafe{cs_unregister(wide(root).as_ptr())})?;
+    ensure!(!owned_root(root)?,"CloudSync sync root remains registered");
+    ensure_plain_tree(root)?;
+    Ok(())
+}
 pub fn owned_root(root:&Path)->Result<bool>{
     Ok(hr(unsafe{cs_root_owned(wide(root).as_ptr())})?==0)
 }
