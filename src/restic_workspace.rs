@@ -37,9 +37,6 @@ impl Mounted{
         let s:Option<String>=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_head'",[],|r|r.get(0)).optional()?;
         Ok(s.map(|v|serde_json::from_str(&v)).transpose()?)
     }
-    fn save_head(&self,head:&Head)->Result<()>{
-        self.db.db.execute("INSERT INTO meta VALUES('restic_head',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(head)?])?;Ok(())
-    }
     fn refresh_session(&self)->Result<()>{
         let next=Session::open(&self.config,&self.password,Some(&self.w.state.join("restic-cache")))?;
         ensure!(next.repository_id()==self.repository,"repository replaced");
@@ -57,6 +54,12 @@ impl Mounted{
         let Ok(before)=crate::journal::capture(&self.w.root)else{return Ok(())};
         let mut snapshots=std::collections::BTreeSet::new();
         if let Some(head)=self.head()?{snapshots.insert(head.snapshot);}
+        for key in ["restic_refresh_pending","restic_publish_pending"]{
+            if let Some(raw)=self.db.db.query_row("SELECT value FROM meta WHERE key=?1",[key],|r|r.get::<_,String>(0)).optional()?{
+                let head:Head=serde_json::from_str(&raw)?;
+                snapshots.insert(head.snapshot);
+            }
+        }
         for item in walkdir::WalkDir::new(&self.w.root).min_depth(1).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(model::WORK)){
             let item=item?;
             if item.file_type().is_dir()||item.file_type().is_symlink(){continue}
@@ -201,11 +204,23 @@ impl Mounted{
                 self.db.db.execute("DELETE FROM restic_files WHERE path=?1",[&p])?;
             }
         }
-        self.save_head(head)?;
-        self.db.db.execute("DELETE FROM meta WHERE key='restic_refresh_pending'",[])?;
+        let t=self.db.db.unchecked_transaction()?;
+        t.execute("INSERT INTO meta VALUES('restic_head',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(head)?])?;
+        t.execute("DELETE FROM meta WHERE key=?1",[if adopt{"restic_publish_pending"}else{"restic_refresh_pending"}])?;
+        t.commit()?;
         Ok(())
     }
+    fn resume_published(&self)->Result<bool>{
+        let raw:Option<String>=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_publish_pending'",[],|r|r.get(0)).optional()?;
+        let Some(raw)=raw else{return Ok(false)};
+        let head:Head=serde_json::from_str(&raw)?;
+        self.refresh_session()?;
+        self.stage(&head)?;
+        self.apply(&head,true)?;
+        Ok(true)
+    }
     pub fn attach(&self,selected:Option<&str>,source:&str)->Result<()>{
+        self.resume_published()?;
         if let Some(raw)=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_refresh_pending'",[],|r|r.get::<_,String>(0)).optional()?{
             let head:Head=serde_json::from_str(&raw)?;
             self.stage(&head)?;self.apply(&head,false)?;return Ok(())
@@ -227,6 +242,7 @@ impl Mounted{
         Ok(())
     }
     fn refresh(&self)->Result<bool>{
+        self.resume_published()?;
         self.refresh_session()?;
         if let Some(raw)=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_refresh_pending'",[],|r|r.get::<_,String>(0)).optional()?{
             let head:Head=serde_json::from_str(&raw)?;self.stage(&head)?;self.apply(&head,false)?;return Ok(true)
@@ -294,6 +310,7 @@ impl Mounted{
     }
     pub fn commit(&self)->Result<()>{
         self.w.verify()?;
+        self.resume_published()?;
         let pending:bool=self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='restic_refresh_pending')",[],|r|r.get(0))?;
         ensure!(!pending,"resolve the pending remote change before publishing a snapshot");
         self.provider().status(1);
@@ -302,9 +319,9 @@ impl Mounted{
         let head=self.head()?;
         let result=restic::backup_with_session(&self.w,&self.config,&self.password,&self.label,Some(self.session.clone()),head.as_ref().map(|h|(h.snapshot.as_str(),h.root.as_str())))?;
         if let Some(s)=result{
-            self.refresh_session()?;
             let head=Head{snapshot:s.id.clone(),root:"workspace".into()};
-            self.stage(&head)?;self.apply(&head,true)?;
+            self.db.db.execute("INSERT INTO meta VALUES('restic_publish_pending',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&head)?])?;
+            self.resume_published()?;
             println!("SNAPSHOT {}",serde_json::to_string(&s)?);
         }
         let (files,bytes):(u64,u64)=self.db.db.query_row("SELECT COUNT(*),COALESCE(SUM(CAST(json_extract(reference,'$.size') AS INTEGER)),0) FROM restic_files WHERE kind='file'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -323,7 +340,9 @@ impl Mounted{
         #[cfg(test)] eprintln!("Unregister repository root");
         cloud::unregister(&self.w.root)?;
         self.store.delete_file(&format!("cloudsync/refs/{}.json",self.db.epoch()?))?;
-        self.db.db.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM restic_excluded;DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending');")?;
+        let t=self.db.db.unchecked_transaction()?;
+        t.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM restic_excluded;DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending','restic_publish_pending','restic_binding');")?;
+        t.commit()?;
         println!("DETACH OK");Ok(())
     }
     pub fn run(&mut self,policy:Policy,remote_check:Duration)->Result<()>{
@@ -418,6 +437,9 @@ mod tests{
         eprintln!("Detach repository workspace");
         let mut mounted=mounted;
         mounted.detach().unwrap();
+        assert!(mounted.head().unwrap().is_none());
+        let binding:Option<String>=mounted.db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional().unwrap();
+        assert!(binding.is_none());
         assert_eq!(fs::read(&p).unwrap(),bytes);
         assert_eq!(fs::read(root.join("new.txt")).unwrap(),b"new local content");
         assert!(!cloud::owned_root(&root).unwrap());
