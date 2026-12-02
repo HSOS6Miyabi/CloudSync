@@ -16,7 +16,7 @@ on:
         required: false
 concurrency:
   group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || 'test' }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
