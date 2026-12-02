@@ -16,7 +16,7 @@ on:
         required: false
 concurrency:
   group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || 'test' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -37,6 +37,17 @@ jobs:
           CLOUDSYNC_CFAPI_TEST: '1'
       - if: runner.os == 'Windows'
         run: |
+          cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            $code = $LASTEXITCODE
+            Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue |
+              Select-Object -First 10 TimeCreated,Id,Message | Format-List
+            exit $code
+          }
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+      - if: runner.os == 'Windows'
+        run: |
           cargo test journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --test sync ntfs_usn_ -- --nocapture
@@ -45,9 +56,10 @@ jobs:
       - run: cargo build --release
       - if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y nginx
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y nginx restic
           bash tests/nginx-unix.sh
+          bash tests/restic-compat.sh target/release/cloudsync
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-core-${{ matrix.os }}
@@ -84,6 +96,11 @@ jobs:
           key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
       - run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
       - run: cmake --build windows/build --config Release --parallel
+      - name: Verify native Explorer command COM classes
+        shell: pwsh
+        run: |
+          & windows/build/Release/CloudSyncShellTest.exe (Resolve-Path windows/build/Release/CloudSyncShell.dll).Path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Launch WinUI 3 and validate the settings and activity center
         shell: pwsh
         run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots
@@ -117,6 +134,12 @@ jobs:
         run: |
           Copy-Item windows/build/installer-stage/CloudSyncDesktop.exe windows/build/Release/ -Force
           Copy-Item windows/build/installer-stage/cloudsync.exe windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/CloudSyncShell.dll windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/CloudSyncShellHost.exe windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/register-shell.ps1 windows/build/Release/ -Force
+          if (Test-Path windows/build/installer-stage/CloudSync.Shell.msix) {
+            Copy-Item windows/build/installer-stage/CloudSync.Shell.msix windows/build/Release/ -Force
+          }
           Copy-Item windows/build/installer-stage/crt/*.dll windows/build/Release/ -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -124,6 +147,9 @@ jobs:
           path: |
             windows/build/Release/CloudSyncDesktop.exe
             windows/build/Release/cloudsync.exe
+            windows/build/Release/CloudSyncShellHost.exe
+            windows/build/Release/register-shell.ps1
+            windows/build/Release/CloudSync.Shell.msix
             windows/build/Release/*.dll
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
@@ -135,7 +161,7 @@ jobs:
           if-no-files-found: error
   explorer:
     runs-on: windows-11-arm
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -162,6 +188,27 @@ jobs:
           name: cloudsync-explorer-windows11-arm64
           path: dist/explorer-review/
           if-no-files-found: warn
+  restic-cloud:
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-pc-windows-msvc-explorer
+      - run: |
+          cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            $code = $LASTEXITCODE
+            Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue |
+              Select-Object -First 10 TimeCreated,Id,Message | Format-List
+            exit $code
+          }
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
   installer:
     needs: desktop
     strategy:
@@ -185,6 +232,24 @@ jobs:
         run: |
           $sign = '${{ inputs.sign_release }}' -eq 'true'
           ./tests/windows-installer.ps1 -Architecture ${{ matrix.arch }} -RequireSigning:$sign
+  storage-protocols:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [s3, webdav, sftp, ftp, ftps]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y rclone python3-venv
+          python3 -m venv "$RUNNER_TEMP/protocol-tests"
+          "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
+      - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ${{ matrix.backend }}'
   scale:
     runs-on: ubuntu-latest
     timeout-minutes: 30

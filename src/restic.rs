@@ -1,0 +1,976 @@
+//! Native encrypted, deduplicated Restic repository operations.
+use crate::{exclusions::Rules,model::{self,Workspace},remote_store::{Config,Store},snapshot_policy::{Pending,Policy}};
+use anyhow::{ensure,Context,Result};
+use rustic_core::{self as rc,BackupOptions,BytesList,CheckOptions,ConfigOptions,Credentials,FileType,Id,IndexedFullStatus,KeyOptions,LocalSource,LocalSourceFilterOptions,LocalSourceSaveOptions,OpenStatus,ReadBackend,ReadSource,ReadSourceEntry,ReadSourceOpen,Repository,RepositoryBackends,RepositoryOptions,SnapshotOptions,WriteBackend};
+use rc::repofile::{Node,SnapshotFile};
+use serde::{Serialize,Deserialize};
+use std::{fs::{self,File},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant}};
+
+#[derive(Clone)]
+struct Backend{
+    store:Store,
+    location:String,
+    // Hold the new snapshot until all source entries and readers have been
+    // verified. Packs and indexes may be safely written before publication.
+    pending:Option<Arc<Mutex<Option<(String,Vec<u8>)>>>>,
+    remove_allowed:bool,
+    health:Arc<restic_lock::Health>,
+}
+fn err(e:anyhow::Error)->Box<rc::RusticError>{rc::RusticError::new(rc::ErrorKind::Backend,e.to_string())}
+fn ioerr(e:std::io::Error)->Box<rc::RusticError>{rc::RusticError::with_source(rc::ErrorKind::InputOutput,"Could not read source file",e)}
+fn object(t:FileType,id:&Id)->String{
+    let hex=id.to_hex();
+    match t{
+        FileType::Config=>"config".into(),
+        FileType::Pack=>format!("data/{}/{}",&hex.as_str()[..2],hex.as_str()),
+        _=>format!("{}/{}",t.dirname(),hex.as_str()),
+    }
+}
+impl ReadBackend for Backend{
+    fn location(&self)->String{self.location.clone()}
+    fn list_with_size(&self,t:FileType)->rc::RusticResult<Vec<(Id,u32)>>{
+        (||->Result<_>{
+            self.health.check()?;
+            if t==FileType::Config{
+                return match self.store.stat("config")?{
+                    Some(s)=>{ensure!(s.file,"repository config is not a file");Ok(vec![(Id::default(),u32::try_from(s.size)?)])}
+                    None=>Ok(Vec::new()),
+                };
+            }
+            let mut out=Vec::new();
+            let dirs=if t==FileType::Pack{(0..256).map(|i|format!("data/{i:02x}")).collect::<Vec<_>>()}else{vec![t.dirname().into()]};
+            for dir in dirs{
+                let prefix=format!("{dir}/");
+                for path in self.store.list(&dir)?{
+                    let Some(name)=path.strip_prefix(&prefix)else{continue};
+                    if name.contains('/'){continue}
+                    let Ok(id)=name.parse::<Id>()else{continue};
+                    if t==FileType::Pack&&object(t,&id)!=path{continue}
+                    let s=self.store.stat(&path)?.context("repository object disappeared")?;
+                    ensure!(s.file,"repository object is not a file");
+                    out.push((id,u32::try_from(s.size)?));
+                }
+            }
+            Ok(out)
+        })().map_err(err)
+    }
+    fn read_full(&self,t:FileType,id:&Id)->rc::RusticResult<bytes::Bytes>{
+        self.health.check().map_err(err)?;
+        self.store.read_all(&object(t,id)).map(Into::into).map_err(err)
+    }
+    fn read_partial(&self,t:FileType,id:&Id,_:bool,offset:u32,len:u32)->rc::RusticResult<bytes::Bytes>{
+        self.health.check().map_err(err)?;
+        self.store.read(&object(t,id),offset.into(),len.into()).map(Into::into).map_err(err)
+    }
+    fn warmup_path(&self,t:FileType,id:&Id)->String{object(t,id)}
+}
+impl WriteBackend for Backend{
+    fn create(&self)->rc::RusticResult<()>{
+        (||->Result<()>{
+            for d in ["keys","snapshots","index","locks","data"]{self.store.mkdir(d)?;}
+            for i in 0..256{self.store.mkdir(&format!("data/{i:02x}"))?;}
+            Ok(())
+        })().map_err(err)
+    }
+    fn write_bytes(&self,t:FileType,id:&Id,_:bool,content:BytesList)->rc::RusticResult<()>{
+        (||->Result<()>{
+            self.health.check()?;
+            let path=object(t,id);
+            if t==FileType::Snapshot{
+                if let Some(pending)=&self.pending{
+                    let mut slot=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?;
+                    ensure!(slot.is_none(),"multiple snapshot publications in one backup");
+                    ensure!(content.size()<=16*1024*1024,"snapshot metadata too large");
+                    let mut b=Vec::with_capacity(content.size());
+                    for part in content.slice(){b.extend_from_slice(part);}
+                    *slot=Some((path,b));
+                    return Ok(())
+                }
+            }
+            let mut f=tempfile::NamedTempFile::new()?;
+            std::io::copy(&mut content.reader(),&mut f)?;
+            f.flush()?;
+            self.store.publish(&path,f.path())
+        })().map_err(err)
+    }
+    fn remove(&self,t:FileType,id:&Id,_:bool)->rc::RusticResult<()>{
+        self.health.check().map_err(err)?;
+        if !self.remove_allowed||matches!(t,FileType::Config|FileType::Key){
+            return Err(rc::RusticError::new(rc::ErrorKind::Unsupported,"Repository deletion requires exclusive maintenance"));
+        }
+        self.store.delete_file(&object(t,id)).map_err(err)
+    }
+}
+// The operation owner, not a cloned backend used by worker threads, owns
+// the lock. Drop explicitly unlocks before returning to the caller.
+enum OperationLock{Local(File),Remote(repository_lock::RemoteAccess)}
+impl Drop for OperationLock{
+    fn drop(&mut self){
+        match self{
+            Self::Local(file)=>{let _=fs2::FileExt::unlock(file);}
+            Self::Remote(access)=>{if let Err(error)=access.release(){eprintln!("Repository access record retained: {error:#}");}}
+        }
+    }
+}
+fn operation_lock(store:&Store,exclusive:bool)->Result<Option<OperationLock>>{
+    if matches!(store,Store::Local(_)){repository_lock(store,"operation.lock",exclusive)}
+    else{Ok(Some(OperationLock::Remote(repository_lock::RemoteAccess::acquire(store,exclusive)?)))}
+}
+fn repository_lock(store:&Store,name:&str,exclusive:bool)->Result<Option<OperationLock>>{
+    let Store::Local(root)=store else{return Ok(None)};
+    let directory=root.join("cloudsync");
+    fs::create_dir_all(&directory)?;
+    ensure!(!fs::symlink_metadata(&directory)?.file_type().is_symlink(),"invalid repository management directory");
+    let path=directory.join(name);
+    if let Ok(m)=fs::symlink_metadata(&path){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid repository operation lock");}
+    let file=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    if exclusive{fs2::FileExt::try_lock_exclusive(&file).context("repository is in use by another CloudSync process")?;}
+    else{fs2::FileExt::try_lock_shared(&file).context("repository maintenance is in progress")?;}
+    Ok(Some(OperationLock::Local(file)))
+}
+fn backend(config:&Config,store:Store)->Result<Backend>{
+    Ok(Backend{store,location:format!("cloudsync:{}",config.fingerprint()?),pending:None,remove_allowed:false,health:restic_lock::Health::new()})
+}
+fn repository(be:Backend,cache:Option<&Path>)->Result<Repository<()>>{
+    let backends=RepositoryBackends::new(Arc::new(be),None);
+    let mut opts=RepositoryOptions::default();
+    opts.cache_dir=cache.map(Path::to_path_buf);
+    Ok(Repository::new(&opts,&backends)?)
+}
+fn credentials(password:&str)->Result<Credentials>{
+    ensure!(!password.is_empty(),"repository password must not be empty");
+    Ok(Credentials::password(password))
+}
+pub fn init(config:&Config,password:&str)->Result<()>{
+    let store=config.open()?;
+    let _lock=operation_lock(&store,true)?;
+    let items=store.list("")?;
+    let empty=if matches!(&store,Store::Local(_)){
+        items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/operation.lock"||p=="cloudsync/writer.lock")
+    }else{
+        let management=store.list("cloudsync")?;
+        items.iter().all(|p|p=="cloudsync")&&management.iter().all(|p|p=="cloudsync/maintenance.json"||p=="cloudsync/coordination.lock")&&
+            (!management.iter().any(|p|p=="cloudsync/coordination.lock")||store.list("cloudsync/coordination.lock")?.is_empty())
+    };
+    ensure!(empty,"repository initialization requires an empty destination");
+    let repo=repository(backend(config,store)?,None)?;
+    let mut opts=ConfigOptions::default();opts.set_version=Some(2);
+    repo.init(&credentials(password)?,&KeyOptions::default(),&opts)?;
+    Ok(())
+}
+struct RepositoryLocks{_access:Option<OperationLock>,_native:restic_lock::Lock}
+struct CachedCredentials(Credentials);
+impl CachedCredentials{
+    fn new(key:rc::repofile::MasterKey)->Self{Self(Credentials::Masterkey(key))}
+}
+impl Drop for CachedCredentials{
+    fn drop(&mut self){
+        use zeroize::Zeroize;
+        if let Credentials::Masterkey(key)=&mut self.0{key.encrypt.zeroize();key.mac.k.zeroize();key.mac.r.zeroize();}
+    }
+}
+fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<(Repository<OpenStatus>,RepositoryLocks)>{
+    open_credentials(config,&credentials(password)?,cache)
+}
+fn open_credentials(config:&Config,credentials:&Credentials,cache:Option<&Path>)->Result<(Repository<OpenStatus>,RepositoryLocks)>{
+    let store=config.open()?;
+    let lock=operation_lock(&store,false)?;
+    let be=backend(config,store.clone())?;let health=be.health.clone();
+    let repo=repository(be,cache)?.open(credentials)?;
+    let native=restic_lock::Lock::acquire(store,repo.key(),false,health)?;
+    Ok((repo,RepositoryLocks{_access:lock,_native:native}))
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Snapshot{
+    pub id:String,pub time:String,pub hostname:String,pub label:String,pub paths:Vec<String>,
+    pub added_bytes:Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub changed_paths:Option<Vec<String>>,
+}
+fn snapshot(s:&SnapshotFile)->Snapshot{
+    Snapshot{id:s.id.to_hex().as_str().into(),time:s.time.to_string(),hostname:s.hostname.clone(),label:s.label.clone(),paths:s.paths.iter().cloned().collect(),
+        added_bytes:s.summary.as_ref().map(|v|v.data_added_packed),changed_paths:None}
+}
+pub fn snapshots(config:&Config,password:&str)->Result<Vec<Snapshot>>{
+    let (repo,_lock)=open(config,password,None)?;
+    let mut snaps=repo.get_all_snapshots()?;
+    snaps.sort_by(|a,b|b.time.cmp(&a.time).then_with(||b.id.cmp(&a.id)));
+    Ok(snaps.iter().map(snapshot).collect())
+}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct FileVersion{pub path:String,pub snapshot:String,pub time:String,pub hostname:String,pub kind:String,pub size:u64,pub content_id:String,#[serde(default)]pub modified:u64}
+fn content_id(node:&Node)->Result<String>{
+    Ok(model::digest(&serde_json::to_vec(&(node.node_type.clone(),&node.content,&node.subtree))?))
+}
+fn version(s:&SnapshotFile,p:&str,node:&Node)->Result<FileVersion>{
+    Ok(FileVersion{path:p.into(),snapshot:s.id.to_hex().as_str().into(),time:s.time.to_string(),hostname:s.hostname.clone(),
+        kind:node.node_type.to_string(),size:node.meta.size,content_id:content_id(node)?,
+        modified:node.meta.mtime.and_then(|t|u64::try_from(t.as_nanosecond()).ok()).unwrap_or(0)})
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub struct Reference{
+    pub repository:String,pub snapshot:String,pub path:String,pub content_id:String,pub size:u64,
+}
+impl Reference{
+    pub fn validate(&self)->Result<()>{
+        ensure!(model::valid_hash(&self.repository)&&model::valid_hash(&self.snapshot)&&model::valid_hash(&self.content_id)&&valid_repository_path(&self.path),"invalid repository reference");
+        Ok(())
+    }
+    pub fn from_version(repository:&str,v:&FileVersion)->Result<Self>{
+        ensure!(v.kind=="file","not a file version");
+        let r=Self{repository:repository.into(),snapshot:v.snapshot.clone(),path:v.path.clone(),content_id:v.content_id.clone(),size:v.size};
+        r.validate()?;Ok(r)
+    }
+}
+pub type SharedSession=Arc<Mutex<Session>>;
+// Repository paths describe names in an immutable snapshot, not local
+// workspace destinations. They can contain names reserved by Windows or
+// CloudSync. Workspace projection validates the relative destination separately.
+fn valid_repository_path(p:&str)->bool{
+    !p.is_empty()&&p.len()<=8192&&!p.contains('\0')&&
+        p.split('/').all(|part|!part.is_empty()&&part!="."&&part!="..")
+}
+fn snapshot_path(p:&str)->Result<&str>{
+    let p=p.strip_prefix('/').unwrap_or(p);
+    ensure!(p.is_empty()||valid_repository_path(p),"invalid repository path");
+    Ok(p)
+}
+pub struct Session{repo:Repository<IndexedFullStatus>,store:Store,nodes:Mutex<std::collections::HashMap<(String,String),Node>>,catalog:Option<Mutex<rusqlite::Connection>>,_operation_lock:RepositoryLocks}
+impl Session{
+    pub fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<Self>{
+        Self::with_credentials(config,&credentials(password)?,cache)
+    }
+    pub fn reopen(session:&SharedSession,config:&Config,cache:Option<&Path>)->Result<Self>{
+        let (credentials,expected)={
+            let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+            (CachedCredentials::new(session.repo.key()),session.repository_id())
+        };
+        let next=Self::with_credentials(config,&credentials.0,cache)?;
+        ensure!(next.repository_id()==expected,"repository replaced");
+        Ok(next)
+    }
+    fn with_credentials(config:&Config,credentials:&Credentials,cache:Option<&Path>)->Result<Self>{
+        let store=config.open()?;
+        let (repo,lock)=open_credentials(config,credentials,cache)?;
+        let repo=repo.to_indexed()?;
+        let catalog=if let Some(dir)=cache{
+            fs::create_dir_all(dir)?;
+            let path=dir.join(format!("nodes-{}.sqlite",repo.config().id.to_hex().as_str()));
+            let db=rusqlite::Connection::open(path)?;
+            db.busy_timeout(Duration::from_secs(10))?;
+            db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA cache_size=-16384;
+                CREATE TABLE IF NOT EXISTS nodes(snapshot TEXT NOT NULL,path TEXT NOT NULL,node TEXT NOT NULL,PRIMARY KEY(snapshot,path)) WITHOUT ROWID;")?;
+            Some(Mutex::new(db))
+        }else{None};
+        Ok(Self{repo,store,nodes:Mutex::new(std::collections::HashMap::new()),catalog,_operation_lock:lock})
+    }
+    fn node(&self,s:&SnapshotFile,p:&str)->Result<Option<Node>>{
+        let p=snapshot_path(p)?;
+        if p.is_empty(){return Ok(Some(self.repo.node_from_snapshot_and_path(s,"")?));}
+        let mut tree=s.tree;
+        let mut parts=p.split('/').peekable();
+        while let Some(part)=parts.next(){
+            let dir=self.repo.get_tree(&tree)?;
+            let Some(node)=dir.nodes.into_iter().find(|n|&*n.name()==std::ffi::OsStr::new(part))else{return Ok(None)};
+            if parts.peek().is_none(){return Ok(Some(node))}
+            match node.subtree{Some(id)=>tree=id,None=>return Ok(None)}
+        }
+        Ok(None)
+    }
+    pub fn repository_id(&self)->String{self.repo.config().id.to_hex().as_str().to_owned()}
+    pub fn latest(&self,label:&str)->Result<Option<String>>{
+        let snaps=self.repo.get_matching_snapshots(|s|s.label==label)?;
+        Ok(snaps.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned()))
+    }
+    pub fn resolve(&self,id:&str)->Result<String>{
+        Ok(self.repo.get_snapshot_from_str(id,|_|true)?.id.to_hex().as_str().to_owned())
+    }
+    pub fn reference_node(&self,r:&Reference)->Result<Node>{
+        r.validate()?;ensure!(r.repository==self.repository_id(),"placeholder belongs to another repository");
+        let key=(r.snapshot.clone(),r.path.clone());
+        let cached=self.nodes.lock().map_err(|_|anyhow::anyhow!("repository cache unavailable"))?.get(&key).cloned();
+        let cached=if cached.is_some(){cached}else if let Some(db)=&self.catalog{
+            use rusqlite::OptionalExtension;
+            let db=db.lock().map_err(|_|anyhow::anyhow!("repository metadata index unavailable"))?;
+            let s:Option<String>=db.prepare_cached("SELECT node FROM nodes WHERE snapshot=?1 AND path=?2")?
+                .query_row(rusqlite::params![r.snapshot,r.path],|row|row.get(0)).optional()?;
+            s.map(|s|serde_json::from_str::<Node>(&s)).transpose()?
+        }else{None};
+        let n=if let Some(n)=cached{n}else{
+            let s=self.repo.get_snapshot_from_str(&r.snapshot,|_|true)?;
+            let n=self.node(&s,&r.path)?.context("referenced file no longer exists")?;
+            // Bound memory use independently of the number of files in the workspace.
+            if n.content.as_ref().map_or(0,|v|v.len())<=4096{
+                let mut nodes=self.nodes.lock().map_err(|_|anyhow::anyhow!("repository cache unavailable"))?;
+                if nodes.len()>=256{nodes.clear();}
+                nodes.insert(key,n.clone());
+            }
+            n
+        };
+        ensure!(n.is_file()&&n.meta.size==r.size&&content_id(&n)?==r.content_id,"repository reference mismatch");
+        Ok(n)
+    }
+    pub fn read_reference(&self,r:&Reference,offset:u64,len:usize)->Result<Vec<u8>>{
+        ensure!(len<=16*1024*1024&&offset.checked_add(len as u64).is_some_and(|end|end<=r.size),"invalid referenced range");
+        let n=self.reference_node(r)?;
+        let f=self.repo.open_file(&n)?;
+        let b=self.repo.read_file_at(&f,usize::try_from(offset)?,len)?;
+        ensure!(b.len()==len,"short referenced read");Ok(b.to_vec())
+    }
+    pub fn snapshot_available(&self,r:&Reference)->Result<()>{
+        r.validate()?;
+        ensure!(r.repository==self.repository_id(),"placeholder belongs to another repository");
+        ensure!(self.store.stat(&format!("snapshots/{}",r.snapshot))?.is_some_and(|s|s.file),"referenced snapshot is missing");
+        Ok(())
+    }
+    pub fn verification_plan(&self,r:&Reference)->Result<VerificationPlan>{
+        let n=self.reference_node(r)?;
+        let mut chunks=Vec::new();let mut size=0u64;
+        for id in n.content.as_deref().unwrap_or(&[]){
+            let len=self.repo.get_index_entry(id)?.data_length();
+            size=size.checked_add(u64::from(len)).context("file length overflow")?;
+            chunks.push((id.to_hex().as_str().to_owned(),len));
+        }
+        ensure!(size==r.size,"repository data lengths do not match file metadata");
+        Ok(VerificationPlan{size,chunks})
+    }
+    pub fn verify_local(&self,r:&Reference,path:&Path)->Result<bool>{self.verification_plan(r)?.verify(path)}
+    /// Enumerate the repository namespace and metadata without opening file data.
+    pub fn tree(&self,id:&str,root:&str,mut visit:impl FnMut(FileVersion)->Result<()>)->Result<()>{
+        self.walk_nodes(id,root,|version,_|visit(version))
+    }
+    fn walk_nodes(&self,id:&str,root:&str,mut visit:impl FnMut(FileVersion,Node)->Result<()>)->Result<()>{
+        let s=self.repo.get_snapshot_from_str(id,|_|true)?;
+        let snapshot=s.id.to_hex().as_str().to_owned();
+        let mut db=if let Some(catalog)=&self.catalog{Some(catalog.lock().map_err(|_|anyhow::anyhow!("repository metadata index unavailable"))?)}else{None};
+        let tx=db.as_mut().map(|db|db.transaction()).transpose()?;
+        if let Some(tx)=&tx{tx.execute("DELETE FROM nodes WHERE snapshot<>?1",[&snapshot])?;}
+        let root=snapshot_path(root)?;
+        let n=self.node(&s,root)?.context("snapshot path does not exist")?;
+        if !n.is_dir(){return visit(version(&s,root,&n)?,n)}
+        // Traverse the stored tree names directly so a POSIX backslash or
+        // Windows-reserved name is not interpreted by the host path parser.
+        let subtree=n.subtree.context("snapshot directory has no tree")?;
+        let mut stack=vec![(root.to_owned(),self.repo.get_tree(&subtree)?.nodes.into_iter())];
+        while let Some((parent,children))=stack.last_mut(){
+            let Some(n)=children.next()else{stack.pop();continue};
+            let part=n.name().to_str().context("non-Unicode snapshot name")?.to_owned();
+            ensure!(!part.contains('/')&&valid_repository_path(&part),"unsupported snapshot name");
+            let name=if parent.is_empty(){part}else{format!("{parent}/{part}")};
+            ensure!(valid_repository_path(&name),"unsupported snapshot path");
+            let child=if n.is_dir(){Some(n.subtree.context("snapshot directory has no tree")?)}else{None};
+            if let Some(tx)=&tx{
+                tx.prepare_cached("INSERT INTO nodes VALUES(?1,?2,?3) ON CONFLICT(snapshot,path) DO UPDATE SET node=excluded.node")?
+                    .execute(rusqlite::params![snapshot,name,serde_json::to_string(&n)?])?;
+            }
+            visit(version(&s,&name,&n)?,n)?;
+            if let Some(id)=child{stack.push((name,self.repo.get_tree(&id)?.nodes.into_iter()));}
+        }
+        if let Some(tx)=tx{tx.commit()?;}
+        Ok(())
+    }
+    pub fn history(&self,p:&str,label:Option<&str>)->Result<Vec<FileVersion>>{
+        let p=snapshot_path(p)?;ensure!(!p.is_empty(),"file history requires a path");
+        let mut snaps=self.repo.get_matching_snapshots(|s|label.is_none_or(|v|s.label==v))?;
+        snaps.sort_by(|a,b|b.time.cmp(&a.time).then_with(||b.id.cmp(&a.id)));
+        let mut out=Vec::new();
+        for s in snaps{if let Some(n)=self.node(&s,p)?{out.push(version(&s,p,&n)?);}}
+        Ok(out)
+    }
+    /// Resolve an immutable version and read only the requested content range.
+    pub fn read_range(&self,id:&str,p:&str,offset:u64,len:usize)->Result<Vec<u8>>{
+        ensure!(len<=16*1024*1024,"file range too large");
+        let s=self.repo.get_snapshot_from_str(id,|_|true)?;
+        let node=self.node(&s,p)?.context("file version no longer exists")?;
+        ensure!(node.is_file(),"snapshot path is not a file");
+        ensure!(offset.checked_add(len as u64).is_some_and(|end|end<=node.meta.size),"file range out of bounds");
+        let f=self.repo.open_file(&node)?;
+        let bytes=self.repo.read_file_at(&f,usize::try_from(offset)?,len)?;
+        ensure!(bytes.len()==len,"incomplete repository file read");
+        Ok(bytes.to_vec())
+    }
+    /// Export a version into a new local file without overwriting existing data.
+    pub fn export(&self,id:&str,p:&str,destination:&Path)->Result<()>{
+        let s=self.repo.get_snapshot_from_str(id,|_|true)?;
+        let n=self.node(&s,p)?.context("file version no longer exists")?;
+        ensure!(n.is_file(),"snapshot path is not a file");
+        let parent=destination.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+        let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
+        let f=self.repo.open_file(&n)?;
+        let mut offset=0u64;
+        while offset<n.meta.size{
+            let len=(n.meta.size-offset).min(4*1024*1024) as usize;
+            let b=self.repo.read_file_at(&f,usize::try_from(offset)?,len)?;
+            ensure!(b.len()==len,"incomplete repository file read");
+            tmp.write_all(&b)?;offset+=len as u64;
+        }
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(destination).map_err(|e|e.error)?;
+        model::sync_dir(parent)?;
+        Ok(())
+    }
+}
+pub struct VerificationPlan{size:u64,chunks:Vec<(String,u32)>}
+impl VerificationPlan{
+    pub fn verify(&self,path:&Path)->Result<bool>{
+        use sha2::{Digest,Sha256};
+        let mut file=File::open(path)?;
+        if file.metadata()?.len()!=self.size{return Ok(false)}
+        let mut buf=vec![0u8;1024*1024];
+        for (id,len) in &self.chunks{
+            let mut left=*len as usize;let mut hash=Sha256::new();
+            while left>0{
+                let n=left.min(buf.len());file.read_exact(&mut buf[..n])?;hash.update(&buf[..n]);left-=n;
+            }
+            if format!("{:x}",hash.finalize())!=*id{return Ok(false)}
+        }
+        let mut extra=[0u8;1];Ok(file.read(&mut extra)?==0)
+    }
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Retention{pub hourly:i32,pub daily:i32,pub weekly:i32,pub monthly:i32,pub last:i32}
+impl Default for Retention{fn default()->Self{Self{hourly:24,daily:30,weekly:12,monthly:12,last:1}}}
+#[derive(Serialize)]
+pub struct RetentionDecision{pub id:String,pub time:String,pub label:String,pub keep:bool,pub reasons:Vec<String>}
+#[derive(Serialize)]
+pub struct MaintenanceReport{
+    pub snapshots:Vec<RetentionDecision>,pub protected_snapshots:usize,pub repository_bytes:u64,
+    pub unused_pack_bytes:u64,pub applied:bool,
+}
+fn protected_snapshots(store:&Store,repo_id:&str)->Result<std::collections::BTreeSet<String>>{
+    let mut protected=std::collections::BTreeSet::new();
+    for path in store.list("cloudsync/refs")?{
+        ensure!(path.starts_with("cloudsync/refs/")&&path.ends_with(".json"),"unrecognized repository reference manifest");
+        let bytes=store.read_all(&path)?;
+        ensure!(bytes.len()<=16*1024*1024,"repository reference manifest too large");
+        let v:serde_json::Value=serde_json::from_slice(&bytes)?;
+        ensure!(v.get("version").and_then(|x|x.as_u64())==Some(1)&&v.get("repository").and_then(|x|x.as_str())==Some(repo_id),"invalid repository reference manifest");
+        let ids=v.get("snapshots").and_then(|x|x.as_array()).context("missing protected snapshots")?;
+        for id in ids{
+            let id=id.as_str().context("invalid protected snapshot ID")?;
+            ensure!(model::valid_hash(id),"invalid protected snapshot ID");
+            protected.insert(id.to_owned());
+        }
+    }
+    Ok(protected)
+}
+/// Destructive maintenance requires exclusive repository use. Local CloudSync
+/// readers hold shared locks; official Restic users must also be stopped.
+pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusive:bool)->Result<MaintenanceReport>{
+    use std::collections::{BTreeMap,BTreeSet};
+    ensure!([policy.hourly,policy.daily,policy.weekly,policy.monthly].into_iter().all(|n|n>=0)&&policy.last>=1,"invalid retention policy");
+    let store=config.open()?;
+    ensure!(!apply||exclusive,"stop all repository clients before applying retention");
+    let _lock=operation_lock(&store,apply)?;
+    let mut be=backend(config,store.clone())?;
+    be.remove_allowed=apply;
+    let health=be.health.clone();
+    let repo=repository(be,None)?.open(&credentials(password)?)?;
+    let native=restic_lock::Lock::acquire(store.clone(),repo.key(),apply,health)?;
+    let repository=repo.config().id.to_hex().as_str().to_owned();
+    let protected=protected_snapshots(&store,&repository)?;
+    let snapshots=repo.get_all_snapshots()?;
+    let all:BTreeSet<String>=snapshots.iter().map(|s|s.id.to_hex().as_str().to_owned()).collect();
+    ensure!(protected.is_subset(&all),"a referenced snapshot is missing; retention refused");
+    let mut groups=BTreeMap::<(String,String,Vec<String>),Vec<SnapshotFile>>::new();
+    for s in snapshots{groups.entry((s.hostname.clone(),s.label.clone(),s.paths.iter().cloned().collect())).or_default().push(s);}
+    let mut opts=rc::KeepOptions::default();
+    opts.keep_last=Some(policy.last);opts.keep_hourly=Some(policy.hourly);opts.keep_daily=Some(policy.daily);
+    opts.keep_weekly=Some(policy.weekly);opts.keep_monthly=Some(policy.monthly);
+    opts.keep_ids=protected.iter().cloned().collect();
+    let now=rc::jiff::Zoned::now();
+    let mut decisions=Vec::new();let mut remove=Vec::new();
+    for (_,snaps) in groups{
+        for decision in opts.apply(snaps,&now)?{
+            let s=decision.snapshot;let id=s.id.to_hex().as_str().to_owned();
+            let pinned=protected.contains(&id)||s.must_keep(&now)||s.tags.contains("cloudsync-keep");
+            let keep=decision.keep||pinned;let mut reasons=decision.reasons;
+            if pinned{reasons.push("protected reference or keep tag".into());}
+            if !keep{remove.push(s.id);}
+            decisions.push(RetentionDecision{id,time:s.time.to_string(),label:s.label,keep,reasons});
+        }
+    }
+    decisions.sort_by(|a,b|b.time.cmp(&a.time).then_with(||a.id.cmp(&b.id)));
+    if apply{
+        ensure!(protected_snapshots(&store,&repository)?==protected&&native.verify().is_ok(),"repository references changed during maintenance");
+        repo.delete_snapshots(&remove)?;
+    }
+    let prune=rc::PruneOptions::default();
+    let plan=repo.prune_plan(&prune)?;
+    let stats=plan.stats.size_sum();
+    let repository_bytes=stats.total().saturating_add(plan.stats.size_unref).saturating_add(plan.stats.size_to_delete.total());
+    let unused_pack_bytes=stats.unused.saturating_add(plan.stats.size_unref).saturating_add(plan.stats.size_to_delete.remove);
+    if apply{
+        ensure!(protected_snapshots(&store,&repository)?==protected&&native.verify().is_ok(),"repository references changed during maintenance");
+        repo.prune(&prune,plan)?;
+        check_results(repo.check(CheckOptions::default())?)?;
+    }
+    Ok(MaintenanceReport{snapshots:decisions,protected_snapshots:protected.len(),repository_bytes,unused_pack_bytes,applied:apply})
+}
+fn check_results(results:rc::CheckResults)->Result<()>{
+    for (level,finding) in &results.0{eprintln!("Repository check {level:?}: {finding}");}
+    results.is_ok()?;
+    Ok(())
+}
+pub fn check(config:&Config,password:&str,read_data:bool)->Result<()>{
+    let (repo,_lock)=open(config,password,None)?;
+    let mut opts=CheckOptions::default();opts.read_data=read_data;
+    check_results(repo.check(opts)?)
+}
+
+// The upstream archiver can continue past an unreadable source entry. Record
+// every source failure and delay snapshot publication until the pass completes.
+type SourceOpen=<LocalSource as ReadSource>::Open;
+type SourceIter=<LocalSource as ReadSource>::Iter;
+type SourceReader=<SourceOpen as ReadSourceOpen>::Reader;
+#[derive(Default)]
+struct Verification{failed:AtomicBool,files:AtomicU64}
+struct CheckedSource{inner:LocalSource,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>,preserved:Option<Arc<tempfile::TempPath>>}
+struct CheckedIter{inner:SourceIter,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>}
+enum OpenKind{Local(SourceOpen),Reference(SharedSession,Reference)}
+enum ReaderKind{Local(SourceReader),Reference(SharedSession,Reference)}
+struct CheckedOpen{inner:OpenKind,path:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,verify:Arc<Verification>}
+struct CheckedReader{inner:ReaderKind,path:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,read:u64,verify:Arc<Verification>}
+impl Read for CheckedReader{
+    fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
+        let result=match &mut self.inner{
+            ReaderKind::Local(r)=>r.read(buf),
+            ReaderKind::Reference(session,r)=>{
+                let len=(r.size.saturating_sub(self.read)).min(buf.len() as u64).min(4*1024*1024) as usize;
+                if len==0{return Ok(0)}
+                (||->Result<usize>{
+                    let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+                    let b=session.read_reference(r,self.read,len)?;
+                    buf[..len].copy_from_slice(&b);Ok(len)
+                })().map_err(std::io::Error::other)
+            }
+        };
+        match result{
+            Ok(n)=>{self.read+=n as u64;Ok(n)}
+            Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);Err(e)}
+        }
+    }
+}
+impl Drop for CheckedReader{
+    fn drop(&mut self){
+        let good=self.stamp.is_none_or(|stamp|fs::symlink_metadata(&self.path).ok().is_some_and(|m|
+            m.is_file()&&m.len()==self.size&&m.modified().ok()==Some(stamp)&&model::file_key(&self.path,&m)==self.key));
+        if !good||self.read!=self.size{self.verify.failed.store(true,Ordering::Relaxed);}
+    }
+}
+impl ReadSourceOpen for CheckedOpen{
+    type Reader=CheckedReader;
+    fn open(self)->rc::RusticResult<Self::Reader>{
+        let inner=match self.inner{
+            OpenKind::Local(v)=>ReaderKind::Local(v.open().map_err(|e|{self.verify.failed.store(true,Ordering::Relaxed);e})?),
+            OpenKind::Reference(session,r)=>ReaderKind::Reference(session,r),
+        };
+        Ok(CheckedReader{inner,path:self.path,size:self.size,stamp:self.stamp,key:self.key,read:0,verify:self.verify})
+    }
+}
+impl Iterator for CheckedIter{
+    type Item=rc::RusticResult<ReadSourceEntry<CheckedOpen>>;
+    fn next(&mut self)->Option<Self::Item>{
+        loop{
+            let mut item=match self.inner.next()?{
+                Ok(v)=>v,Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(e));}
+            };
+            let result=(||->Result<Option<ReadSourceEntry<CheckedOpen>>>{
+                let rel=item.path.strip_prefix(&self.root)?.to_str().context("invalid source path")?.replace('\\',"/");
+                if rel.is_empty()||rel.split('/').any(|p|p.eq_ignore_ascii_case(model::WORK))||self.rules.excludes(&rel){return Ok(None)}
+                ensure!(model::valid_path(&rel),"unsupported source path");
+                let mut remote=None;
+                if crate::cloud::is_placeholder(&item.path){
+                    let session=self.session.as_ref().context("cloud workspace requires a connected repository")?;
+                    if let Some(info)=crate::cloud::restic_placeholder(&item.path)?{
+                        ensure!(info.reference.repository==session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.repository_id(),"foreign repository placeholder");
+                        if info.clean{
+                            let mut n=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.reference_node(&info.reference)?;
+                            n.name=item.node.name.clone();item.node=n;
+                            remote=Some(OpenKind::Reference(session.clone(),info.reference));
+                        }else{
+                            // Dirty placeholders are read through Cloud Filter; missing
+                            // ranges are fetched while modified local ranges are preserved.
+                            ensure!(item.node.is_file(),"unsupported modified placeholder");
+                        }
+                    }else{ensure!(item.node.is_dir()||crate::cloud::excluded_placeholder(&item.path)?,"foreign placeholder");}
+                }
+                let open=if item.node.is_file(){
+                    let m=fs::symlink_metadata(&item.path)?;
+                    ensure!(m.is_file()&&m.len()==item.node.meta.size,"source file changed");
+                    let inner=match remote{Some(r)=>r,None=>OpenKind::Local(item.open.context("missing source reader")?)};
+                    Some(CheckedOpen{inner,path:item.path.clone(),size:m.len(),stamp:Some(m.modified()?),key:model::file_key(&item.path,&m),verify:self.verify.clone()})
+                }else{None};
+                Ok(Some(ReadSourceEntry{path:item.path,node:item.node,open}))
+            })();
+            match result{
+                Ok(Some(item))=>return Some(Ok(item)),
+                Ok(None)=>continue,
+                Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(err(e)));}
+            }
+        }
+    }
+}
+// Preserve excluded repository entries in the new snapshot. The temporary
+// SQLite table permits a bounded-memory merge with the sorted local walk.
+fn preserve_entries(w:&Workspace,rules:&Rules,session:&SharedSession,base:(&str,&str))->Result<Option<Arc<tempfile::TempPath>>>{
+    if rules.is_empty(){return Ok(None)}
+    let temp=tempfile::NamedTempFile::new_in(&w.work)?.into_temp_path();
+    let mut db=rusqlite::Connection::open(&temp)?;
+    db.execute_batch("PRAGMA journal_mode=DELETE;PRAGMA cache_size=-8192;
+        CREATE TABLE preserved(sort_key TEXT PRIMARY KEY,path TEXT NOT NULL,node TEXT NOT NULL,reference TEXT,required INTEGER NOT NULL) WITHOUT ROWID;")?;
+    let t=db.transaction()?;
+    let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+    let repository=session.repository_id();
+    let prefix=if base.1.is_empty(){String::new()}else{format!("{}/",base.1)};
+    {
+        let mut insert=t.prepare_cached("INSERT INTO preserved VALUES(?1,?2,?3,?4,?5)")?;
+        let mut require=t.prepare_cached("UPDATE preserved SET required=1 WHERE sort_key=?1")?;
+        session.walk_nodes(base.0,base.1,|v,n|{
+            let p=v.path.strip_prefix(&prefix).context("repository path outside selected root")?;
+            ensure!(model::valid_path(p),"invalid preserved path");
+            let excluded=rules.excludes(p);
+            if !excluded&&!n.is_dir(){return Ok(())}
+            let reference=if n.is_file(){Some(serde_json::to_string(&Reference::from_version(&repository,&v)?)?)}else{None};
+            ensure!(n.is_dir()||n.is_file(),"unsupported excluded repository entry");
+            insert.execute(rusqlite::params![p.replace('/',"\u{1}"),p,serde_json::to_string(&n)?,reference,excluded])?;
+            if excluded{
+                // Parents may have been removed locally while an excluded
+                // descendant was still present in the repository.
+                for(i,_)in p.match_indices('/'){require.execute([p[..i].replace('/',"\u{1}")])?;}
+            }
+            Ok(())
+        })?;
+    }
+    t.execute("DELETE FROM preserved WHERE required=0",[])?;
+    let count:i64=t.query_row("SELECT COUNT(*) FROM preserved",[],|r|r.get(0))?;
+    t.commit()?;drop(db);
+    Ok(if count==0{None}else{Some(Arc::new(temp))})
+}
+type SourceItem=rc::RusticResult<ReadSourceEntry<CheckedOpen>>;
+struct PreservedIter{
+    db:rusqlite::Connection,_file:Arc<tempfile::TempPath>,after:String,root:PathBuf,session:SharedSession,verify:Arc<Verification>,finished:bool,
+}
+impl PreservedIter{
+    fn open(file:Arc<tempfile::TempPath>,root:PathBuf,session:SharedSession,verify:Arc<Verification>)->Result<Self>{
+        let db=rusqlite::Connection::open_with_flags(file.as_ref(),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self{db,_file:file,after:String::new(),root,session,verify,finished:false})
+    }
+}
+impl Iterator for PreservedIter{
+    type Item=SourceItem;
+    fn next(&mut self)->Option<Self::Item>{
+        use rusqlite::OptionalExtension;
+        if self.finished{return None}
+        let result=(||->Result<Option<ReadSourceEntry<CheckedOpen>>>{
+            let row=self.db.prepare_cached("SELECT sort_key,path,node,reference FROM preserved WHERE sort_key>?1 ORDER BY sort_key LIMIT 1")?
+                .query_row([&self.after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
+            let Some((key,path,node,reference))=row else{return Ok(None)};
+            self.after=key;
+            let node:Node=serde_json::from_str(&node)?;
+            let path=self.root.join(path);
+            let open=if let Some(raw)=reference{
+                let r:Reference=serde_json::from_str(&raw)?;
+                let size=r.size;
+                Some(CheckedOpen{inner:OpenKind::Reference(self.session.clone(),r),path:path.clone(),size,stamp:None,key:String::new(),verify:self.verify.clone()})
+            }else{None};
+            Ok(Some(ReadSourceEntry{path,node,open}))
+        })();
+        match result{
+            Ok(Some(v))=>Some(Ok(v)),
+            Ok(None)=>{self.finished=true;None},
+            Err(e)=>{self.finished=true;self.verify.failed.store(true,Ordering::Relaxed);Some(Err(err(e)))}
+        }
+    }
+}
+struct MergedIter{
+    local:std::iter::Peekable<CheckedIter>,
+    preserved:Option<std::iter::Peekable<PreservedIter>>,
+    initial_error:Option<Box<rc::RusticError>>,
+    verify:Arc<Verification>,
+}
+impl Iterator for MergedIter{
+    type Item=SourceItem;
+    fn next(&mut self)->Option<Self::Item>{
+        if let Some(e)=self.initial_error.take(){self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(e))}
+        let result=if let Some(remote)=&mut self.preserved{
+            match(self.local.peek(),remote.peek()){
+                (Some(Err(_)),_)=>self.local.next(),
+                (_,Some(Err(_)))=>remote.next(),
+                (Some(Ok(l)),Some(Ok(r)))=>match l.path.cmp(&r.path){
+                    std::cmp::Ordering::Less=>self.local.next(),
+                    std::cmp::Ordering::Greater=>remote.next(),
+                    std::cmp::Ordering::Equal=>{
+                        let l=self.local.next().unwrap().unwrap();
+                        let r=remote.next().unwrap().unwrap();
+                        if l.node.is_dir()&&r.node.is_dir(){Some(Ok(l))}
+                        else{self.verify.failed.store(true,Ordering::Relaxed);Some(Err(err(anyhow::anyhow!("local path conflicts with a preserved excluded entry: {}",l.path.display()))))}
+                    }
+                },
+                (None,_)=>remote.next(),
+                (_,None)=>self.local.next(),
+            }
+        }else{self.local.next()};
+        if let Some(Ok(v))=&result{if !v.node.is_dir(){self.verify.files.fetch_add(1,Ordering::Relaxed);}}
+        result
+    }
+}
+impl ReadSource for CheckedSource{
+    type Open=CheckedOpen;
+    type Iter=MergedIter;
+    fn size(&self)->rc::RusticResult<Option<u64>>{Ok(None)}
+    fn entries(&self)->Self::Iter{
+        let local=CheckedIter{inner:self.inner.entries(),root:self.root.clone(),rules:self.rules.clone(),verify:self.verify.clone(),session:self.session.clone()}.peekable();
+        let (preserved,initial_error)=match (&self.preserved,&self.session){
+            (Some(file),Some(session))=>match PreservedIter::open(file.clone(),self.root.clone(),session.clone(),self.verify.clone()){
+                Ok(iter)=>(Some(iter.peekable()),None),Err(e)=>(None,Some(err(e))),
+            },
+            (Some(_),None)=>(None,Some(err(anyhow::anyhow!("missing repository session")))),
+            _=>(None,None),
+        };
+        MergedIter{local,preserved,initial_error,verify:self.verify.clone()}
+    }
+}
+fn escape_glob(p:&str)->String{
+    let mut out=String::new();
+    for c in p.chars(){if matches!(c,'*'|'?'|'['|']'|'{'|'}'|'\\'){out.push('\\');}out.push(c);}
+    out
+}
+pub fn backup_workspace(w:&Workspace,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
+    backup_with_session(w,config,password,label,None,None)
+}
+pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,session:Option<SharedSession>,base:Option<(&str,&str)>)->Result<Option<Snapshot>>{
+    w.verify()?;
+    ensure!(!label.is_empty()&&label.len()<=256,"invalid snapshot workspace label");
+    let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
+    let _lock=operation_lock(&store,false)?;
+    let _writer=store.lock("cloudsync/writer.lock")?;
+    let mounted=session.is_some();
+    let expected=base.map(|(snapshot,_)|snapshot);
+    let rules=Rules::read(&w.state)?;
+    let pending=Arc::new(Mutex::new(None));
+    let mut be=backend(config,store.clone())?;be.pending=Some(pending.clone());
+    let health=be.health.clone();
+    let cached=session.as_ref().map(|session|->Result<_>{
+        Ok(CachedCredentials::new(session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.repo.key()))
+    }).transpose()?;
+    let password_credentials=if cached.is_none(){Some(credentials(password)?)}else{None};
+    let authentication=cached.as_ref().map(|value|&value.0).or(password_credentials.as_ref()).context("missing repository credentials")?;
+    let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(authentication)?;
+    let native=restic_lock::Lock::acquire(store.clone(),repo.key(),false,health)?;
+    let recovered=publication::resume_locked(w,&store,repo.config().id.to_hex().as_str(),label,||Ok(repo.get_matching_snapshots(|s|s.label==label)?.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned())))?;
+    if let Some(snapshot)=&recovered{
+        if mounted{return Ok(recovered)}
+        publication::acknowledge(w,&snapshot.id)?;
+    }
+    let repo=repo.to_indexed_ids()?;
+    let verify_head=||->Result<()>{
+        if mounted{
+            let current=repo.get_matching_snapshots(|s|s.label==label)?.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned());
+            ensure!(current.as_deref()==expected,"repository head changed; refresh workspace before publishing");
+        }
+        Ok(())
+    };
+    verify_head()?;
+    let mut opts=BackupOptions::default();
+    opts.no_scan=true;
+    opts.as_path=Some(PathBuf::from("workspace"));
+    opts.parent_opts.skip_if_unchanged=true;
+    if let Some((parent,"workspace"))=base{opts.parent_opts.parents=vec![parent.to_owned()];}
+    opts.excludes.iglobs.push(format!("!{}",model::WORK));
+    for p in rules.literals(){opts.excludes.iglobs.push(format!("!/{}",escape_glob(p)));}
+    for p in rules.globs(){opts.excludes.iglobs.push(if p.contains('/'){format!("!/{p}")}else{format!("!{p}")});}
+    let source=LocalSource::new(LocalSourceSaveOptions::default(),&opts.excludes,&LocalSourceFilterOptions::default(),std::slice::from_ref(&w.root))?;
+    let verify=Arc::new(Verification::default());
+    let preserved=match (&session,base){
+        (Some(session),Some(base))=>preserve_entries(w,&rules,session,base)?,
+        _=>None,
+    };
+    let source=CheckedSource{inner:source,root:w.root.clone(),rules,verify:verify.clone(),session,preserved};
+    let mut sn=SnapshotOptions::default();sn.label=Some(label.into());sn.host=Some(label.into());sn.command=Some("CloudSync workspace backup".into());
+    let snap=repo.archive(&opts,&source,sn.to_snapshot()?,std::slice::from_ref(&w.root))?;
+    w.verify()?;
+    ensure!(!verify.failed.load(Ordering::Relaxed),"source changed or could not be read; snapshot was not published");
+    if let Some(summary)=&snap.summary{
+        ensure!(summary.total_files_processed==verify.files.load(Ordering::Relaxed),"incomplete snapshot; publication refused");
+    }
+    let publication=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
+    if let Some((p,b))=publication{
+        verify_head()?;_writer.verify()?;native.verify()?;
+        let snapshot=snapshot(&snap);
+        publication::publish(w,&store,repo.config().id.to_hex().as_str(),label,&p,&b,&snapshot,mounted.then_some(expected))?;
+        if !mounted{publication::acknowledge(w,&snapshot.id)?;}
+        Ok(Some(snapshot))
+    }else{Ok(recovered)}
+}
+pub fn backup(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
+    let w=Workspace::open(root,state)?;
+    backup_workspace(&w,config,password,label)
+}
+pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,policy:Policy)->Result<()>{
+    use crate::{backup_changes as changes,index::Index,observer::{Observer,Scan}};
+    use rusqlite::OptionalExtension;
+    let w=Workspace::open(root,state)?;
+    let db=Index::open(&w.state.join("restic-watch.sqlite"),&w.root)?;changes::initialize(&db)?;
+    let session=Arc::new(Mutex::new(Session::open(config,password,Some(&w.state.join("restic-cache")))?));
+    let (tx,rx)=std::sync::mpsc::sync_channel(1);
+    let observer=Observer::start(&w.root,move||{let _=tx.try_send(());}).ok();
+    if let Some(observer)=&observer{let _=observer.take(false);}
+    changes::observe(&w,&db,Scan::Full(true),true)?;
+    let mut gate=Pending::new(policy)?;gate.changed(Instant::now());
+    let mut last_verify=Instant::now();
+    let mut rules=serde_json::to_string(&Rules::read(&w.state)?)?;
+    let stop=w.state.join("stop.request");let request=w.state.join("sync.request");let pause=w.state.join("pause.request");
+    loop{
+        if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
+        let now=Instant::now();
+        let new_rules=serde_json::to_string(&Rules::read(&w.state)?)?;
+        let manual=request.exists();
+        if manual{fs::remove_file(&request)?;}
+        let force=manual||new_rules!=rules||last_verify.elapsed()>=Duration::from_secs(900);
+        let scan=if force{Scan::Full(true)}else{observer.as_ref().map(|observer|observer.take(false)).unwrap_or(Scan::Unchanged)};
+        match changes::observe(&w,&db,scan,!force){
+            Ok(Scan::Unchanged)=>{},
+            Ok(_)=>{gate.changed(now);if force{last_verify=now;rules=new_rules;}},
+            Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}eprintln!("SYNC ERROR: {error:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue}
+        }
+        if !crate::client::pause_active(&pause)?&&gate.due(now){
+            gate.attempted(now);println!("SYNC START");
+            let result=(||->Result<()>{
+                if let Some(snapshot)=recover_publication(&w,config,label,&session)?{
+                    acknowledge_publication(&w,&snapshot.id)?;
+                    db.db.execute("INSERT INTO meta VALUES('backup_head',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&snapshot.id])?;
+                }
+                let fresh=Session::reopen(&session,config,Some(&w.state.join("restic-cache")))?;
+                let head=fresh.latest(label)?;*session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?=fresh;
+                let previous:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='backup_head'",[],|row|row.get(0)).optional()?;
+                let result=if let (Some(paths),Some(head))=(changes::pending(&db)?,head.as_deref().filter(|head|previous.as_deref()==Some(*head))){
+                    backup_changed(&w,config,label,session.clone(),head,&paths)?
+                }else{backup_with_session(&w,config,password,label,Some(session.clone()),head.as_deref().map(|head|(head,"workspace")))?};
+                if let Some(snapshot)=result{
+                    db.db.execute("INSERT INTO meta VALUES('backup_head',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&snapshot.id])?;
+                    acknowledge_publication(&w,&snapshot.id)?;
+                    println!("SNAPSHOT {}",serde_json::to_string(&snapshot)?);
+                }
+                changes::complete(&db)?;Ok(())
+            })();
+            match result{Ok(())=>{println!("SYNC OK");gate.completed();},Err(error)=>eprintln!("SYNC ERROR: {error:#}")}
+        }
+        let _=rx.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn repository_names_are_independent_of_workspace_restrictions(){
+        for p in [".cloudsync-work/item","source/CON","source/name:with-colon","source/name\\with-backslash","source/trailing."]{
+            assert!(valid_repository_path(p),"{p}");
+            assert!(!model::valid_path(p),"{p}");
+            assert_eq!(snapshot_path(&format!("/{p}")).unwrap(),p);
+        }
+        for p in ["","/x","x//y","x/..","x/./y","x/","x\0y"]{assert!(!valid_repository_path(p),"{p:?}");}
+    }
+    #[test]
+    fn mounted_backup_preserves_excluded_repository_entries(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir/keep.txt"),b"preserved remote file").unwrap();
+        fs::write(root.join("dir/remove.txt"),b"deleted remote file").unwrap();
+        fs::write(root.join("edit.txt"),b"old").unwrap();
+        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let password="preserve-test";
+        init(&config,password).unwrap();
+        let a=backup(&root,&state,&config,password,"preserve").unwrap().unwrap();
+        fs::write(state.join("exclusions.txt"),"dir/keep.txt\n").unwrap();
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("edit.txt"),b"new").unwrap();
+        let w=Workspace::open(&root,&state).unwrap();
+        let session=Arc::new(Mutex::new(Session::open(&config,password,None).unwrap()));
+        let b=backup_with_session(&w,&config,password,"preserve",Some(session),Some((&a.id,"workspace"))).unwrap().unwrap();
+        let s=Session::open(&config,password,None).unwrap();
+        assert_eq!(s.read_range(&b.id,"workspace/dir/keep.txt",0,21).unwrap(),b"preserved remote file");
+        assert!(s.read_range(&b.id,"workspace/dir/remove.txt",0,1).is_err());
+        assert_eq!(s.read_range(&b.id,"workspace/edit.txt",0,3).unwrap(),b"new");
+        assert!(!root.join("dir").exists());
+    }
+    #[test]
+    fn local_repository_versions_ranges_and_identical_snapshot(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("source");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
+        let password="native-test-repository-password";
+        init(&config,password).unwrap();
+        fs::write(root.join("file"),b"original-data").unwrap();
+        fs::write(root.join("transient.tmp"),b"temporary").unwrap();
+        let a=backup(&root,&state,&config,password,"test").unwrap().unwrap();
+        assert!(backup(&root,&state,&config,password,"test").unwrap().is_none());
+        fs::write(root.join("file"),b"new-file-data").unwrap();
+        let b=backup(&root,&state,&config,password,"test").unwrap().unwrap();
+        let stale=Arc::new(Mutex::new(Session::open(&config,password,None).unwrap()));
+        {
+            let w=Workspace::open(&root,&state).unwrap();
+            assert!(backup_with_session(&w,&config,password,"test",Some(stale.clone()),Some((&a.id,"workspace"))).unwrap_err().to_string().contains("repository head changed"));
+            assert_eq!(snapshots(&config,password).unwrap().len(),2);
+            let store=config.open().unwrap();
+            let writer=store.lock("cloudsync/writer.lock").unwrap();
+            assert!(backup_with_session(&w,&config,password,"test",Some(stale.clone()),Some((&b.id,"workspace"))).is_err());
+            drop(writer);
+        }
+        drop(stale);
+        let session=Session::open(&config,password,None).unwrap();
+        assert_eq!(session.read_range(&a.id,"workspace/file",1,4).unwrap(),b"rigi");
+        assert_eq!(session.read_range(&b.id,"workspace/file",0,3).unwrap(),b"new");
+        assert_eq!(session.history("workspace/file",Some("test")).unwrap().len(),2);
+        let mut names=Vec::new();
+        session.tree(&b.id,"workspace",|v|{names.push(v.path);Ok(())}).unwrap();
+        assert_eq!(names,vec!["workspace/file"]);
+        let out=t.path().join("export");
+        session.export(&a.id,"workspace/file",&out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(),b"original-data");
+        assert!(session.export(&b.id,"workspace/file",&out).is_err());
+        check(&config,password,true).unwrap();
+        let repo=session.repository_id();
+        let store=config.open().unwrap();
+        let manifest="cloudsync/refs/test.json";
+        store.put_bytes(manifest,&serde_json::to_vec(&serde_json::json!({"version":1,"repository":repo,"workspace":"test","snapshots":[a.id]})).unwrap()).unwrap();
+        let policy=||Retention{hourly:0,daily:0,weekly:0,monthly:0,last:1};
+        let preview=maintain(&config,password,policy(),false,false).unwrap();
+        assert_eq!(preview.protected_snapshots,1);
+        assert!(preview.snapshots.iter().all(|s|s.keep));
+        assert!(maintain(&config,password,policy(),true,true).is_err());
+        drop(session);
+        maintain(&config,password,policy(),true,true).unwrap();
+        assert_eq!(Session::open(&config,password,None).unwrap().history("workspace/file",Some("test")).unwrap().len(),2);
+        store.delete_file(manifest).unwrap();
+        maintain(&config,password,policy(),true,true).unwrap();
+        assert_eq!(Session::open(&config,password,None).unwrap().history("workspace/file",Some("test")).unwrap().len(),1);
+        check(&config,password,true).unwrap();
+    }
+}
+
+#[path="repository_lock.rs"]
+mod repository_lock;
+pub use repository_lock::unlock;
+
+#[path="restic_crypto.rs"]
+mod crypto;
+#[path="restic_tree.rs"]
+mod tree_writer;
+
+#[path="restic_lock.rs"]
+mod restic_lock;
+
+#[path="restic_delta.rs"]
+mod delta;
+pub use delta::backup_changed;
+
+#[path="restic_publication.rs"]
+mod publication;
+pub use publication::{recover as recover_publication,acknowledge as acknowledge_publication};
+
+#[path="restic_changes.rs"]
+mod repository_changes;

@@ -26,7 +26,7 @@ function Trust-TestCertificate([string]$Name) {
     $cer = Join-Path $test "$Name.cer"
     Export-Certificate -Cert $certificate -FilePath $cer | Out-Null
     Write-Host "Trusting disposable test certificate $Name"
-    foreach ($store in 'Root','TrustedPublisher') {
+    foreach ($store in 'Root','TrustedPublisher','TrustedPeople') {
         $process = Start-Process -FilePath "$env:SystemRoot\System32\certutil.exe" -ArgumentList "-f -addstore $store ""$cer""" -NoNewWindow -PassThru
         if (-not $process.WaitForExit(30000)) { Stop-Process -Id $process.Id -Force;throw "Certificate import timed out: $store" }
         if ($process.ExitCode -ne 0) { throw "Certificate import failed: $store ($($process.ExitCode))" }
@@ -66,6 +66,12 @@ try {
     Write-Host '=== Install initial signed version ==='
     Run-Setup $oldSetup (Join-Path $test 'initial.log')
     $installedDesktop = Join-Path $install 'CloudSyncDesktop.exe'
+    Assert-Signer (Join-Path $install 'CloudSyncShell.dll') $cert.Thumbprint
+    Assert-Signer (Join-Path $install 'CloudSyncShellHost.exe') $cert.Thumbprint
+    $os = Get-CimInstance Win32_OperatingSystem
+    if ($os.ProductType -eq 1 -and [int]$os.BuildNumber -ge 22000) {
+        if (-not (Get-AppxPackage -Name 'CloudSync.Shell')) { throw 'Signed Explorer package registration failed' }
+    }
     Assert-Signer $installedDesktop $cert.Thumbprint
     Assert-Signer (Join-Path $install 'cloudsync.exe') $cert.Thumbprint
     Assert-Signer (Join-Path $install 'unins000.exe') $cert.Thumbprint
@@ -149,8 +155,13 @@ try {
     Start-Process $installedDesktop -ArgumentList '--shutdown' -Wait
     if (-not $running.WaitForExit(15000)) { throw 'Updated desktop did not exit' }
     & ./tests/windows-desktop.ps1 -Executable $installedDesktop -RequireInstalledRuntime -Architecture $Architecture
+    if ($os.ProductType -eq 1 -and [int]$os.BuildNumber -ge 22000) {
+        if (-not (Get-AppxPackage -Name 'CloudSync.Shell')) { throw 'Explorer package is missing after upgrade' }
+        & ./tests/windows-explorer.ps1 -Executable (Join-Path $install 'cloudsync.exe') -CustomCommands
+    }
     $uninstall = Start-Process (Join-Path $install 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
     if ($uninstall.ExitCode -ne 0 -or (Test-Path $installedDesktop)) { throw 'Signed uninstallation failed' }
+    if (Get-AppxPackage -Name 'CloudSync.Shell') { throw 'Explorer package remained after uninstall' }
     Write-Host "PASS: actual signed $Architecture $old to $next upgrade, signature and checksum verification, restart, data and settings retention"
 } finally {
     if ($desktop -and -not $desktop.HasExited) { Stop-Process -Id $desktop.Id -Force -ErrorAction SilentlyContinue }
@@ -158,7 +169,7 @@ try {
     foreach ($c in @($cert,$other)) {
         if ($c) {
             Remove-Item "Cert:\CurrentUser\My\$($c.Thumbprint)" -Force -ErrorAction SilentlyContinue
-            foreach ($store in 'Root','TrustedPublisher') {
+            foreach ($store in 'Root','TrustedPublisher','TrustedPeople') {
                 Remove-Item "Cert:\LocalMachine\$store\$($c.Thumbprint)" -Force -ErrorAction SilentlyContinue
             }
         }

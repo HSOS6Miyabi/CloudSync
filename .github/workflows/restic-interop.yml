@@ -1,0 +1,19 @@
+name: Restic interoperability
+on:
+  push:
+    branches: [cloudsync/restic-interop]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  interoperability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update -qq && sudo apt-get install -y restic
+      - run: cargo test --lib restic::tests -- --nocapture
+      - run: cargo build
+      - run: bash tests/restic-compat.sh target/debug/cloudsync

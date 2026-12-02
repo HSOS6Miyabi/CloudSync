@@ -5,6 +5,9 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1"
+aes256ctr_poly1305aes = "=0.2.1"
+getrandom = "0.4"
+zeroize = "1"
 axum = { version = "0.8", features = ["ws", "http2"] }
 base64 = "0.22"
 blake3 = { version = "1.8", features = ["rayon"] }
@@ -13,6 +16,13 @@ clap = { version = "4.5", features = ["derive", "env"] }
 dav-server = "0.8"
 futures-util = "0.3"
 fs2 = "0.4"
+globset = "0.4"
+opendal = { version = "=0.59.5", features = ["services-s3", "services-webdav", "services-ftp"] }
+bytes = "1"
+ssh2 = { version = "0.9", features = ["vendored-openssl"] }
+suppaftp = { version = "=8.0.0", features = ["native-tls"] }
+rustic_core = "=0.13.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 notify = "8"
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2", "blocking", "stream"] }

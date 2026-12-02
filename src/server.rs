@@ -24,6 +24,7 @@ pub struct Server{
     sketch:Arc<Mutex<Option<crate::sketch::SketchCache>>>,
     storage:Arc<crate::storage::Policy>,
     staging_gate:Arc<Mutex<()>>,
+    startup_observer:Arc<Mutex<Option<(crate::observer::Observer,tokio::sync::mpsc::Receiver<()>)>>>,
 }
 type Api<T>=std::result::Result<T,ApiError>;
 pub struct ApiError(StatusCode,String);
@@ -54,18 +55,27 @@ impl Server{
     pub fn open_with_policy(root:&Path,state:&Path,token:String,storage:crate::storage::Policy)->Result<Self>{
         storage.validate()?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
+        let startup=std::time::Instant::now();
         let w=Workspace::open(root,state)?;
         let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
         db.recover(&w)?;
+        // Subscribe before the initial observation so that changes made during
+        // startup are retained without immediately rescanning the entire tree.
+        let (tx,rx)=tokio::sync::mpsc::channel(1);
+        let startup_observer=match crate::observer::Observer::start(&w.root,move||{let _=tx.try_send(());}){
+            Ok(observer)=>{let _=observer.take(false);Some((observer,rx))}
+            Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
+        };
+        eprintln!("INDEX STARTUP notifications_ready_ms={}",startup.elapsed().as_millis());
         let (mode,cursor)=crate::journal::plan_server(&w,&db,crate::observer::Scan::Full(true),true)?;
         Self::observe_mode(&w,&mut db,mode)?;
         crate::journal::save(&db,cursor.as_ref())?;
         crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
-        crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;
+        eprintln!("INDEX STARTUP ready_ms={}",startup.elapsed().as_millis());
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(()))})
+        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
@@ -131,12 +141,17 @@ impl Server{
             tasks.spawn(async move{let _guard=guard;axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
         }
         let s=self.clone();
+        let startup=self.startup_observer.lock().unwrap().take();
         let watcher=tokio::spawn(async move{
-            let (tx,mut rx)=tokio::sync::mpsc::channel(1);
-            let observer=match crate::observer::Observer::start(&s.w.root,move||{let _=tx.try_send(());}){
-                Ok(o)=>Some(o),Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
+            let (observer,mut rx)=match startup{
+                Some((observer,rx))=>(Some(observer),rx),
+                None=>{
+                    let (_tx,rx)=tokio::sync::mpsc::channel(1);
+                    (None,rx)
+                }
             };
-            let mut tick=tokio::time::interval(interval);
+            let mut tick=tokio::time::interval_at(tokio::time::Instant::now()+interval,interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last=std::time::Instant::now();
             loop{
                 tokio::select!{_=tick.tick()=>{},Some(())=rx.recv()=>{tokio::time::sleep(Duration::from_millis(250)).await;while rx.try_recv().is_ok(){}}}
@@ -533,27 +548,34 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
     match task.await{Ok(r)=>r,Err(e)=>internal(e).into_response()}
 }
 
-#[derive(Deserialize,Default)]
-struct PortalQuery{#[serde(default)]path:String}
-fn html(s:&str)->String{s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&#39;")}
-fn url_component(s:&str)->String{percent_encoding::utf8_percent_encode(s,percent_encoding::NON_ALPHANUMERIC).to_string()}
-async fn portal(State(s):State<Server>,Query(q):Query<PortalQuery>)->Api<Response>{
-    let page=blocking(move||{
-        if !q.path.is_empty(){ensure!(s.w.inspect(&q.path,None,false)?.kind=="dir","not a directory");}
-        let entries=s.db.lock().unwrap().snapshot()?.entries;
-        let prefix=if q.path.is_empty(){String::new()}else{format!("{}/",q.path)};
-        let mut body=String::from(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CloudSync files</title><style>body{font:15px system-ui;background:#f5f7fa;color:#1f2937;margin:0}main{max-width:950px;margin:40px auto;background:white;border:1px solid #dbe0e8;border-radius:14px;padding:26px}h1{font-size:24px;color:#176dc0}a{color:#155da5;text-decoration:none}a:hover{text-decoration:underline}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:13px;border-bottom:1px solid #edf0f5}td:last-child{text-align:right;color:#667085}small{color:#667085} @media(prefers-color-scheme:dark){body{background:#14171b;color:#edf0f5}main{background:#20242a;border-color:#3c444d}a{color:#77b8ff}h1{color:#77b8ff}th,td{border-color:#3c444d}}</style><main><h1>CloudSync</h1><h2>My files</h2>"#);
-        body.push_str(&format!("<p><a href=\"?\">Files</a> / {}</p>",html(&q.path)));
-        if !q.path.is_empty(){let parent=q.path.rsplit_once('/').map_or("",|(a,_)|a);body.push_str(&format!("<p><a href=\"?path={}\">Parent folder</a></p>",url_component(parent)));}
-        body.push_str("<table><thead><tr><th>Name</th><th>Type</th><th>Size</th></tr></thead><tbody>");
-        for(p,e)in entries{
-            let Some(name)=p.strip_prefix(&prefix)else{continue};
-            if name.is_empty()||name.contains('/'){continue;}
-            let (link,kind,size)=if e.kind=="dir"{(format!("?path={}",url_component(&p)),"Folder",String::new())}else{(format!("dav/{}",p.split('/').map(url_component).collect::<Vec<_>>().join("/")),"File",format!("{} B",e.size))};
-            body.push_str(&format!("<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td></tr>",html(&link),html(name),kind,size));
+#[path="web_portal.rs"]
+mod web_portal;
+use web_portal::{portal,component as url_component};
+
+#[cfg(test)]
+mod startup_tests{
+    use super::*;
+    #[test]
+    fn initial_index_and_subsequent_notifications(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("before.txt"),b"before").unwrap();
+        let server=Server::open(&root,&state,"startup-test-token".into()).unwrap();
+        assert!(server.db.lock().unwrap().entry("before.txt").unwrap().exists());
+        let (observer,mut events)=server.startup_observer.lock().unwrap().take().expect("filesystem watcher available");
+        let _=observer.take(false);
+        fs::write(root.join("after.txt"),b"after").unwrap();
+        let until=std::time::Instant::now()+Duration::from_secs(10);
+        loop{
+            while events.try_recv().is_ok(){}
+            let scan=observer.take(false);
+            if !matches!(scan,crate::observer::Scan::Unchanged){
+                server.refresh_scan(scan,false).unwrap();
+                if server.db.lock().unwrap().entry("after.txt").unwrap().exists(){break}
+            }
+            assert!(std::time::Instant::now()<until,"startup filesystem notification not observed");
+            std::thread::sleep(Duration::from_millis(25));
         }
-        body.push_str("</tbody></table></main></html>");
-        Ok(body)
-    }).await?;
-    Ok(([("cache-control","no-store"),("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),("referrer-policy","no-referrer")],axum::response::Html(page)).into_response())
+    }
 }

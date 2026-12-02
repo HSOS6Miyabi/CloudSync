@@ -1,11 +1,12 @@
 use crate::model::{digest,Entry,Manifest,valid_path};
-use anyhow::{ensure,Result};
+use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
 use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path, time::{Duration,UNIX_EPOCH}};
 use reqwest::blocking::Client;
 type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
 extern "C"{
     fn cs_expose_placeholders()->i32;
+    fn cs_cloud_volume(root:*const u16)->i32;
     fn cs_desktop_root(out:*mut u16,cap:u32)->i32;
     fn cs_check_agent_idle()->i32;
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
@@ -17,11 +18,12 @@ extern "C"{
     fn cs_shell_registered(p:*const u16)->i32;
     fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
     fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
-    fn cs_disconnect(p:*mut c_void);
+    fn cs_disconnect(p:*mut c_void)->i32;
     fn cs_unregister(p:*const u16)->i32;
     fn cs_root_owned(p:*const u16)->i32;
     fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
+    fn cs_create_version(dir:*const u16,name:*const u16,size:i64,modified:u64,id:*const u8,len:u32)->i32;
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
     fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
 }
@@ -30,6 +32,10 @@ struct Identity{provider:String,path:String,entry:Entry}
 fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
 fn hr(v:i32)->Result<i32>{ensure!(v>=0,"Cloud Filter HRESULT 0x{:08X}",v as u32);Ok(v)}
 pub fn expose_placeholders()->Result<()>{hr(unsafe{cs_expose_placeholders()})?;Ok(())}
+fn validate_cloud_volume(root:&Path)->Result<()>{
+    ensure!(hr(unsafe{cs_cloud_volume(wide(root).as_ptr())})?==0,"Files On-Demand requires an NTFS volume; choose an NTFS folder or disable Files On-Demand");
+    Ok(())
+}
 // REPARSE_POINT, OFFLINE, RECALL_ON_OPEN, and RECALL_ON_DATA_ACCESS.
 const SPECIAL_ATTRS:u32=0x400|0x1000|0x40000|0x400000;
 fn identity(p:&str,e:&Entry)->Result<Vec<u8>>{
@@ -55,9 +61,36 @@ pub fn placeholder_is_excluded(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map
 /// Pin a CloudSync file and make its complete data available locally.
 pub fn keep_local(p:&Path)->Result<()>{
     let d=details(p)?.ok_or_else(||anyhow::anyhow!("not a Cloud Filter file"))?;
-    parse(&d.identity)?;
+    validate_identity(&d.identity)?;
     ensure!(hr(unsafe{cs_keep_local(wide(p).as_ptr())})?==0,"placeholder changed");
     Ok(())
+}
+#[derive(Serialize,Deserialize)]
+struct ResticIdentity{provider:String,reference:crate::restic::Reference}
+fn restic_identity(r:&crate::restic::Reference)->Result<Vec<u8>>{
+    r.validate()?;
+    let b=serde_json::to_vec(&ResticIdentity{provider:"CloudSync.Restic".into(),reference:r.clone()})?;
+    ensure!(b.len()<=4096,"repository placeholder identity exceeds 4096 bytes");Ok(b)
+}
+fn parse_restic(b:&[u8])->Result<crate::restic::Reference>{
+    let i:ResticIdentity=serde_json::from_slice(b)?;
+    ensure!(i.provider=="CloudSync.Restic","foreign repository placeholder");i.reference.validate()?;Ok(i.reference)
+}
+fn validate_identity(b:&[u8])->Result<()>{
+    if b==EXCLUDED_ID{return Ok(())}
+    if parse(b).is_ok(){return Ok(())}
+    parse_restic(b).map(|_|())
+}
+pub fn restic_placeholder(p:&Path)->Result<Option<super::ResticInfo>>{
+    if !is_placeholder(p){return Ok(None)}
+    let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
+    if d.identity==EXCLUDED_ID{return Ok(None)}
+    let reference=parse_restic(&d.identity)?;
+    let clean=d.pin!=3&&d.state==1&&d.size==reference.size;
+    Ok(Some(super::ResticInfo{reference,clean,pinned:d.pin,on_disk:d.on_disk}))
+}
+pub fn excluded_placeholder(p:&Path)->Result<bool>{
+    Ok(details(p)?.is_some_and(|d|d.identity==EXCLUDED_ID&&d.pin==3))
 }
 fn parse(b:&[u8])->Result<Identity>{let id:Identity=serde_json::from_slice(b)?;ensure!(id.provider=="CloudSync.Native"&&valid_path(&id.path)&&id.entry.kind=="file"&&id.entry.valid(),"invalid placeholder identity");Ok(id)}
 pub fn file_id(p:&Path)->Result<String>{let mut v=0;let mut i=0;hr(unsafe{cs_file_id(wide(p).as_ptr(),&mut v,&mut i)})?;Ok(format!("{v:x}:{i:x}"))}
@@ -77,14 +110,15 @@ pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     Ok(None)
 }
 struct Network{endpoint:String,token:String,http:Client}
-pub struct Provider{ptr:*mut c_void,_net:Box<Network>}
+pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
+        validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut net=Box::new(Network{endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
         hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),&mut ptr)})?;
-        Ok(Self{ptr,_net:net})
+        Ok(Self{ptr,_net:Some(net)})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
     pub fn service_policy(&self,w:&crate::model::Workspace,scan:&crate::observer::Scan,rules:&crate::exclusions::Rules,db:&crate::index::Index)->Result<()>{
@@ -111,13 +145,29 @@ impl Provider{
                 if !exclude||attrs&SPECIAL_ATTRS!=0{return Ok(());}
                 Vec::new()
             };
-            hr(unsafe{cs_cache_policy(wide(path).as_ptr(),identity.as_ptr(),identity.len() as u32,i32::from(exclude))})
-                .with_context(||format!("apply file availability policy to {name}"))?;
-            Ok(())
+            let result=hr(unsafe{cs_cache_policy(wide(path).as_ptr(),identity.as_ptr(),identity.len() as u32,i32::from(exclude))})
+                .with_context(||format!("apply file availability policy to {name}"));
+            // A browser or editor may still hold an ordinary temporary file.
+            // Its exclusion is enforced independently of the optional icon.
+            if exclude&&identity.is_empty(){if let Err(e)=result{eprintln!("Excluded local item: {e:#}");}return Ok(());}
+            result.map(|_|())
         };
         let walk=|root:&Path,min_depth:usize|->Result<()>{
-            for d in walkdir::WalkDir::new(root).min_depth(min_depth).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK)){
-                let d=d?;apply(d.path())?;
+            let mut it=walkdir::WalkDir::new(root).min_depth(min_depth).into_iter();
+            while let Some(item)=it.next(){
+                let d=item?;
+                if d.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){if d.file_type().is_dir(){it.skip_current_dir();}continue;}
+                let name=d.path().strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
+                let excluded_directory=d.file_type().is_dir()&&rules.excludes(&name);
+                apply(d.path())?;
+                if excluded_directory{
+                    let lo=format!("{}/",name.to_lowercase());let hi=format!("{}0",name.to_lowercase());
+                    let known:bool=db.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM client_entries WHERE scope IN(0,2) AND cloudsync_fold(path)>=?1 AND cloudsync_fold(path)<?2)")?
+                        .query_row(rusqlite::params![lo,hi],|r|r.get(0))?;
+                    // An excluded directory that has never participated in
+                    // synchronization does not require per-child conversion.
+                    if !known{it.skip_current_dir();}
+                }
             }Ok(())
         };
         match scan{
@@ -199,20 +249,41 @@ impl Provider{
         hr(unsafe{cs_mark(wide(&target).as_ptr(),b.as_ptr(),b.len() as u32,e.size,before.2,u64::from_str_radix(volume,16)?,u64::from_str_radix(id,16)?)})?;Ok(())
     }
 }
-impl Drop for Provider{fn drop(&mut self){unsafe{cs_disconnect(self.ptr)}}}
-pub fn unregister(root:&Path)->Result<()>{hr(unsafe{cs_unregister(wide(root).as_ptr())})?;Ok(())}
+impl Provider{
+    pub fn disconnect(&mut self)->Result<()>{
+        hr(unsafe{cs_disconnect(self.ptr)})?;
+        self.ptr=std::ptr::null_mut();Ok(())
+    }
+}
+impl Drop for Provider{
+    fn drop(&mut self){
+        if let Err(e)=self.disconnect(){
+            eprintln!("Cloud Filter disconnect failed: {e:#}");
+            // The operating system may still invoke callbacks after a failed
+            // disconnect. Keep their context valid until process termination.
+            if let Some(net)=self._net.take(){let _=Box::leak(net);}
+        }
+    }
+}
+pub fn unregister(root:&Path)->Result<()>{
+    hr(unsafe{cs_unregister(wide(root).as_ptr())})?;
+    ensure!(!owned_root(root)?,"CloudSync sync root remains registered");
+    ensure_plain_tree(root)?;
+    Ok(())
+}
 pub fn owned_root(root:&Path)->Result<bool>{
     Ok(hr(unsafe{cs_root_owned(wide(root).as_ptr())})?==0)
 }
-// Revert individual placeholders while the provider is still connected.
-// Unlike unregistering an entire tree, CfRevertPlaceholder fails if data
-// cannot be hydrated and never deletes a missing remote-only file.
-pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
+// A detach first pins and hydrates all files while callbacks are available.
+// It then disconnects the provider and reverts the fully local placeholders.
+pub fn hydrate_tree(root:&Path)->Result<()>{walk_cloud_tree(root,true,false)}
+pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{walk_cloud_tree(root,allow_hydration,true)}
+fn walk_cloud_tree(root:&Path,hydrate:bool,revert:bool)->Result<()>{
     use anyhow::Context;
     use std::os::windows::fs::MetadataExt;
     expose_placeholders()?;
     ensure!(owned_root(root)?,"not a CloudSync sync root");
-    fn walk(root:&Path,dir:&Path,allow:bool)->Result<()>{
+    fn walk(dir:&Path,hydrate:bool,revert:bool)->Result<()>{
         for entry in std::fs::read_dir(dir)?{
             let entry=entry?;let p=entry.path();
             let m=std::fs::symlink_metadata(&p)?;
@@ -223,23 +294,28 @@ pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{
             }
             if m.is_dir(){
                 ensure!(!cloud||!owned_root(&p)?,"nested sync root: {}",p.display());
-                walk(root,&p,allow)?;
+                walk(&p,hydrate,revert)?;
             }
             if cloud{
                 if !m.is_dir(){
                     let (identity,_)=query(&p)?.context("placeholder disappeared")?;
-                    if identity!=EXCLUDED_ID{parse(&identity).context("foreign placeholder identity")?;}
+                    validate_identity(&identity).context("foreign placeholder identity")?;
+                    // Complete hydration before attempting to acquire the
+                    // exclusive handle used for reverting the placeholder.
+                    if hydrate{keep_local(&p).with_context(||format!("hydrate {}",p.display()))?;}
                 }
-                hr(unsafe{cs_revert(wide(&p).as_ptr(),i32::from(allow))})
-                    .with_context(||format!("could not keep {} locally; keep CloudSync installed and reconnect to the server",p.display()))?;
+                if revert{
+                    hr(unsafe{cs_revert(wide(&p).as_ptr(),0)})
+                        .with_context(||format!("could not keep {} locally; keep CloudSync installed and reconnect to the server",p.display()))?;
+                }
             }
         }
         Ok(())
     }
-    walk(root,root,allow_hydration)?;
+    walk(root,hydrate,revert)?;
     Ok(())
 }
-fn ensure_plain_tree(root:&Path)->Result<()>{
+pub fn ensure_plain_tree(root:&Path)->Result<()>{
     use std::os::windows::fs::MetadataExt;
     for entry in std::fs::read_dir(root)?{
         let p=entry?.path();
@@ -275,14 +351,17 @@ pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<(
         ensure!(std::fs::symlink_metadata(&root)?.file_attributes()&SPECIAL_ATTRS==0,"unresolved sync root");
         return ensure_plain_tree(&root);
     }
-    let provider=if let Some(endpoint)=endpoint{
+    let mut provider=if let Some(endpoint)=endpoint{
         let token=token.ok_or_else(||anyhow::anyhow!("access token required to download online-only files"))?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let u=reqwest::Url::parse(&endpoint)?;
         ensure!(matches!(u.scheme(),"http"|"https")&&u.host().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none(),"invalid endpoint");
         Some(Provider::start(&root,endpoint.trim_end_matches('/').into(),token)?)
     }else{None};
-    revert_tree(&root,provider.is_some())?;
+    if let Some(provider)=provider.as_mut(){
+        hydrate_tree(&root)?;
+        provider.disconnect()?;
+    }
     drop(provider);
     // Recheck without network access before invoking an API that deletes
     // dehydrated placeholders. No placeholder is left to remove.
@@ -308,4 +387,106 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         }Ok(())
     });
     match r{Ok(Ok(()))=>0,_=>1}
+}
+
+
+/// Repository-backed Cloud Filter connection. The callback owns only a shared
+/// read session and never requires the synchronization database lock.
+pub struct ResticCloud{ptr:*mut c_void,_session:Option<Box<crate::restic::SharedSession>>}
+impl ResticCloud{
+    pub fn start(root:&Path,session:crate::restic::SharedSession)->Result<Self>{
+        validate_cloud_volume(root)?;
+        expose_placeholders()?;
+        let mut context=Box::new(session);let mut ptr=std::ptr::null_mut();
+        hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),&mut ptr)})?;
+        Ok(Self{ptr,_session:Some(context)})
+    }
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    pub fn create(&self,p:&Path,r:&crate::restic::Reference,modified:u64)->Result<()>{
+        let b=restic_identity(r)?;
+        let parent=p.parent().ok_or_else(||anyhow::anyhow!("missing placeholder parent"))?;
+        let name=p.file_name().ok_or_else(||anyhow::anyhow!("missing placeholder name"))?;
+        hr(unsafe{cs_create_version(wide(parent).as_ptr(),wide(Path::new(name)).as_ptr(),i64::try_from(r.size)?,modified,b.as_ptr(),b.len() as u32)})?;Ok(())
+    }
+    pub fn update(&self,p:&Path,old:&crate::restic::Reference,new:&crate::restic::Reference)->Result<()>{
+        let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
+        ensure!(d.state!=0&&d.pin!=3&&parse_restic(&d.identity)?==*old&&d.size==old.size,"local file changed");
+        let next=restic_identity(new)?;
+        if next==d.identity{return Ok(())}
+        let status=if old.content_id==new.content_id&&old.size==new.size{
+            unsafe{cs_reidentify(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,next.as_ptr(),next.len() as u32,new.size)}
+        }else{
+            ensure!(d.state==1,"locally modified file");
+            unsafe{cs_replace(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,next.as_ptr(),next.len() as u32,i64::try_from(new.size)?,0)}
+        };
+        ensure!(hr(status)?==0,"placeholder changed");Ok(())
+    }
+    pub fn remove(&self,p:&Path,old:&crate::restic::Reference)->Result<()>{
+        let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
+        ensure!(d.state==1&&d.pin!=3&&parse_restic(&d.identity)?==*old,"local file changed");
+        ensure!(hr(unsafe{cs_replace(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,std::ptr::null(),0,0,1)})?==0,"placeholder changed");Ok(())
+    }
+    pub fn mark(&self,p:&Path,r:&crate::restic::Reference)->Result<bool>{
+        let stamp=||->Result<(String,u64,u64)>{
+            let m=std::fs::metadata(p)?;
+            Ok((file_id(p)?,m.len(),m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64))
+        };
+        let before=stamp()?;
+        // Release the session lock before reading: a partial file can invoke
+        // the hydration callback on a different thread.
+        let plan=self._session.as_ref().context("repository session unavailable")?.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.verification_plan(r)?;
+        let verified=plan.verify(p)?;
+        if !verified||before!=stamp()?||before.1!=r.size{return Ok(false)}
+        let b=restic_identity(r)?;
+        let (v,i)=before.0.split_once(':').ok_or_else(||anyhow::anyhow!("invalid local file identity"))?;
+        hr(unsafe{cs_mark(wide(p).as_ptr(),b.as_ptr(),b.len() as u32,r.size,before.2,u64::from_str_radix(v,16)?,u64::from_str_radix(i,16)?)})?;
+        Ok(true)
+    }
+    pub fn policy(&self,p:&Path,exclude:bool,allow_release:bool)->Result<()>{
+        use std::os::windows::fs::MetadataExt;
+        let m=std::fs::symlink_metadata(p)?;
+        if m.file_type().is_symlink(){return Ok(())}
+        let d=if is_placeholder(p){details(p)?}else{None};
+        let action=if exclude{1}else if let Some(d)=&d{
+            if d.pin==3||d.identity==EXCLUDED_ID||d.pin==1{0}
+            else if d.pin==2&&allow_release&&d.state==1&&d.on_disk>0{
+                let r=parse_restic(&d.identity)?;
+                let session=self._session.as_ref().context("repository session unavailable")?.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+                session.snapshot_available(&r)?;session.reference_node(&r)?;
+                2
+            }else{return Ok(())}
+        }else{return Ok(())};
+        if let Some(d)=&d{validate_identity(&d.identity)?;}
+        if d.is_none()&&m.file_attributes()&SPECIAL_ATTRS!=0{return Ok(())}
+        let id=d.as_ref().map_or(&[][..],|d|d.identity.as_slice());
+        let result=hr(unsafe{cs_cache_policy(wide(p).as_ptr(),id.as_ptr(),id.len() as u32,action)});
+        if exclude&&d.is_none(){if let Err(e)=result{eprintln!("Excluded local item: {e:#}");}return Ok(())}
+        result.map(|_|())
+    }
+}
+impl ResticCloud{
+    pub fn disconnect(&mut self)->Result<()>{
+        hr(unsafe{cs_disconnect(self.ptr)})?;
+        self.ptr=std::ptr::null_mut();Ok(())
+    }
+}
+impl Drop for ResticCloud{
+    fn drop(&mut self){
+        if let Err(e)=self.disconnect(){
+            eprintln!("Cloud Filter disconnect failed: {e:#}");
+            if let Some(session)=self._session.take(){let _=Box::leak(session);}
+        }
+    }
+}
+extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
+    let result=std::panic::catch_unwind(||->Result<()>{
+        ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid repository read request");
+        let r=parse_restic(unsafe{std::slice::from_raw_parts(id,n as usize)})?;
+        let session=unsafe{&*(ctx as *const crate::restic::SharedSession)};
+        let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+        let bytes=session.read_reference(&r,offset as u64,len as usize)?;
+        unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
+        Ok(())
+    });
+    match result{Ok(Ok(()))=>0,_=>1}
 }

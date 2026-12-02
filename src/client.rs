@@ -383,7 +383,7 @@ impl Client{
             for(from,to)in rows{
                 after=from.clone();
                 if d::move_handled(&self.db,&from)?{continue;}
-                if self.exclusions.intersects(&from)||self.exclusions.intersects(&to){continue;}
+                if self.exclusions.intersects(&from)||self.exclusions.intersects(&to)||d::move_intersects_rules(&self.db,&from,&to)?{continue;}
                 if !d::clean_move(&self.db,1,2,&from,&to)?{continue;}
                 let basis=d::tree_digest(&self.db,1,&from,true)?;
                 if d::tree_digest(&self.db,0,&from,true)?!=basis{continue;}
@@ -405,7 +405,7 @@ impl Client{
             for(from,to)in rows{
                 after=from.clone();
                 if d::move_handled(&self.db,&from)?{continue;}
-                if self.exclusions.intersects(&from)||self.exclusions.intersects(&to){continue;}
+                if self.exclusions.intersects(&from)||self.exclusions.intersects(&to)||d::move_intersects_rules(&self.db,&from,&to)?{continue;}
                 if !d::clean_move(&self.db,2,1,&from,&to)?{continue;}
                 if let Some((p,_))=to.rsplit_once('/'){if d::entry(&self.db.db,2,p)?.kind!="dir"{continue;}}
                 if !d::verify_tree(&self.w,&self.db,&from)?{continue;}
@@ -528,10 +528,10 @@ impl Client{
                 fs::remove_file(&detach)?;
                 if self.cloud.is_some(){
                     println!("DETACH START");
-                    match crate::cloud::revert_tree(&self.w.root,true){
+                    match crate::cloud::hydrate_tree(&self.w.root).and_then(|_|self.cloud.as_mut().expect("connected provider").disconnect()){
                         Ok(())=>{
                             drop(self.cloud.take());
-                            match crate::cloud::revert_tree(&self.w.root,false).and_then(|_|crate::cloud::unregister(&self.w.root)){
+                            match crate::cloud::revert_tree(&self.w.root,false).and_then(|_|crate::cloud::ensure_plain_tree(&self.w.root)).and_then(|_|crate::cloud::unregister(&self.w.root)){
                                 Ok(())=>{println!("DETACH OK");return Ok(());}
                                 Err(e)=>{eprintln!("DETACH ERROR: {e:#}");return Err(e);}
                             }

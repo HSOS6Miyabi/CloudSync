@@ -21,10 +21,11 @@ try {
     $stage = Join-Path $build 'installer-stage'
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Path $stage,(Join-Path $stage 'crt') -Force | Out-Null
-    foreach ($file in 'CloudSyncDesktop.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll') {
+    foreach ($file in 'CloudSyncDesktop.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe') {
         Copy-Item (Join-Path $build "Release/$file") $stage
     }
     Copy-Item $agent (Join-Path $stage 'cloudsync.exe')
+    Copy-Item "$PSScriptRoot/register-shell.ps1" $stage
     & "$root/windows/assets/make-assets.ps1" -OutputDirectory $stage
 
     # Embed the Microsoft redistributable for offline installation.
@@ -84,7 +85,7 @@ try {
             if ($machine -ne $expected) { throw "Incorrect PE architecture ($machine) in $File" }
         } finally { $f.Dispose() }
     }
-    foreach ($binary in 'CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll') {
+    foreach ($binary in 'CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe') {
         Assert-PEArchitecture (Join-Path $stage $binary)
     }
     $args = @("/DAppVersion=$version","/DStageDir=$stage","/DOutputDir=$out","/DAppArch=$Architecture")
@@ -113,7 +114,8 @@ try {
             } else {
                 $signingArgs += @('/tr','http://timestamp.digicert.com','/td','SHA256')
             }
-            foreach ($binary in 'CloudSyncDesktop.exe','cloudsync.exe') {
+            & "$PSScriptRoot/build-shell-package.ps1" -StageDirectory $stage -Version $version -Publisher $cert.Subject -SignTool $tool -SigningArguments $signingArgs
+            foreach ($binary in 'CloudSyncDesktop.exe','cloudsync.exe','CloudSyncShell.dll','CloudSyncShellHost.exe') {
                 $f = Join-Path $stage $binary
                 Write-Host "Signing $binary"
                 & $tool @signingArgs $f
@@ -124,7 +126,7 @@ try {
             }
             # Inno Setup invokes the same signer for Setup and its uninstaller.
             $sign = '/SCloudSyncSign=$q' + $tool + '$q ' + ($signingArgs -join ' ') + ' $f'
-            $args += @('/DSignBuild=1',$sign)
+            $args += @('/DSignBuild=1','/DShellPackage=1',$sign)
         } elseif ($RequireSigning -or $TestSigning) { throw 'Signing credentials are required' }
         Write-Host "Compiling $Architecture installer, version $version"
         & $InnoCompiler @args "$PSScriptRoot/CloudSync.iss"

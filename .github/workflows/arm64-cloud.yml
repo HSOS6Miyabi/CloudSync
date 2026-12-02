@@ -1,0 +1,67 @@
+name: Windows Cloud Files lifecycle
+on:
+  push:
+    branches: [cloudsync/restic-arm64]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archive exact verification source
+        run: git archive --format=zip --output=cloudsync-source.zip HEAD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-verification-source
+          path: cloudsync-source.zip
+          retention-days: 7
+  cloud-files:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CLOUDSYNC_CFAPI_TEST: '1'
+      CLOUDSYNC_EXPLORER_TEST: ${{ matrix.arch == 'arm64' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-explorer
+      - run: cargo test --test sync cloud_filter -- --nocapture --test-threads=1
+      - name: Verify COM apartment and activation factory lifetimes
+        if: always() && !cancelled()
+        run: cargo test --test shell_lifetime -- --nocapture --test-threads=1
+      - run: cargo build
+      - name: Verify Explorer UI independently
+        if: matrix.arch == 'arm64'
+        shell: powershell
+        run: ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe
+      - name: Verify repository placeholder lifecycle
+        if: always() && !cancelled()
+        run: cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+      - name: Collect application crash reports
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-40)} -ErrorAction SilentlyContinue |
+            Select-Object -First 10 TimeCreated,Id,Message | Format-List
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cloudsync-explorer-${{ matrix.arch }}
+          path: dist/explorer-review/
+          if-no-files-found: warn

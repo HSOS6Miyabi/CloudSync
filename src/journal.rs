@@ -175,11 +175,11 @@ mod native{
             ensure!(first>=0&&first<=next,"invalid USN journal range");
             Ok((Cursor{volume:self.volume,root:self.root,journal,next},first))
         }
-        fn changes_indexed(&self,w:&Workspace,db:&Index,previous:&Cursor,current:&Cursor,client:bool)->Result<std::collections::BTreeMap<String,bool>>{
+        fn changes_indexed(&self,w:&Workspace,db:&Index,previous:&Cursor,current:&Cursor,client:Option<bool>)->Result<std::collections::BTreeMap<String,bool>>{
             use std::collections::BTreeMap;
             let prefix=format!("{:x}:",current.volume);
             let upper=format!("{:x};",current.volume);
-            let source=if client{"client_entries WHERE scope=2 AND"}else{"entries WHERE"};
+            let source=match client{Some(true)=>"client_entries WHERE scope=2 AND",Some(false)=>"entries WHERE",None=>"backup_ids WHERE"};
             // Three index range lookups avoid traversing all known file IDs on
             // every journal read. Missing or foreign identities force a scan.
             let invalid_sql=format!("SELECT EXISTS(SELECT 1 FROM {source} json_extract(entry,'$.file_key') IS NULL)
@@ -270,6 +270,7 @@ mod native{
         }
     }
     use rusqlite::OptionalExtension;
+    pub fn capture(root:&Path)->Result<Cursor>{Ok(Volume::open(root)?.query()?.0)}
     pub fn idle(w:&Workspace,db:&Index)->Result<bool>{
         let saved:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).optional()?;
         let Some(saved)=saved else{return Ok(true);};
@@ -280,10 +281,13 @@ mod native{
         }
     }
     pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
-        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,db,previous,current,true))
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,db,previous,current,Some(true)))
+    }
+    pub fn plan_backup(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,db,previous,current,None))
     }
     pub fn plan_server(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
-        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,db,previous,current,false))
+        plan_with(w,db,requested,resume,|volume,previous,current|volume.changes_indexed(w,db,previous,current,Some(false)))
     }
     pub fn plan(w:&Workspace,db:&Index,old:&Entries,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
         plan_with(w,db,requested,resume,|volume,previous,current|volume.changes(w,old,previous,current))
@@ -317,8 +321,14 @@ mod native{
         Ok((if paths.is_empty(){Scan::Unchanged}else{Scan::Paths(paths)},Some(current)))
     }
 }
+#[cfg(windows)]
+pub fn capture(root:&std::path::Path)->Result<Cursor>{native::capture(root)}
 pub fn plan_client(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
     #[cfg(windows)]{native::plan_client(w,db,requested,resume)}
+    #[cfg(not(windows))]{let _=(w,db,resume);Ok((requested,None))}
+}
+pub fn plan_backup(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{
+    #[cfg(windows)]{native::plan_backup(w,db,requested,resume)}
     #[cfg(not(windows))]{let _=(w,db,resume);Ok((requested,None))}
 }
 pub fn plan_server(w:&Workspace,db:&Index,requested:Scan,resume:bool)->Result<(Scan,Option<Cursor>)>{

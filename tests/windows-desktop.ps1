@@ -15,6 +15,7 @@ $env:CLOUDSYNC_UI_TEST_TRACE = Join-Path $env:RUNNER_TEMP 'cloudsync-ui-trace.tx
 Remove-Item $env:CLOUDSYNC_UI_TEST_RESULT,$env:CLOUDSYNC_UI_TEST_TRACE -ErrorAction SilentlyContinue
 if ($CaptureScreenshots) {
     if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Desktop screenshots require an isolated GitHub-hosted Windows runner' }
+    & "$PSScriptRoot/windows-interactive-ready.ps1"
     $directory = [IO.Path]::GetFullPath($ScreenshotDirectory)
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
     Get-ChildItem -LiteralPath $directory -File | Remove-Item -Force
@@ -34,6 +35,11 @@ try {
             foreach ($size in 'regular','compact') {
                 foreach ($page in 'sync','account','notifications','about') {
                     if (-not (Test-Path (Join-Path $directory "$theme-$size-$page-top.bmp"))) { throw "Missing $theme $size $page screenshot" }
+                }
+            }
+            foreach ($size in 'regular','compact') {
+                foreach ($screen in 'direct-storage','direct-bottom','restic-storage','restic-bottom','history-dialog') {
+                    if (-not (Test-Path (Join-Path $directory "$theme-$size-$screen.bmp"))) { throw "Missing $theme $size $screen screenshot" }
                 }
             }
             foreach ($screen in 'activity-disconnected','activity-syncing','activity-synced','activity-paused','activity-error','activity-menu','activity-pause-options','transport-dropdown','detach-dialog') {

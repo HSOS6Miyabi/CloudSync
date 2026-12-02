@@ -82,15 +82,20 @@ For systemd, RuntimeDirectory=cloudsync and RuntimeDirectoryMode=0750 can manage
 
 ## Selective synchronization
 
-Create `exclusions.txt` in a client's separate index directory. Use one workspace-relative file or directory path per line (UTF-8, with forward slashes or Windows backslashes). A directory rule also excludes all descendants. For example:
+The client reads UTF-8 `exclusions.txt` from its separate index directory before each pass. Existing local and remote files are retained. Excluded paths do not participate in transfers or deletions. Use one rule per line:
 
+    # Literal workspace-relative paths
     Documents/Private
-    build
-    local-notes.txt
+    path:reports/literal[1]
+    # Match names at any directory depth
+    glob:node_modules
+    glob:*.bak
+    # Match workspace-relative paths
+    glob:projects/**/cache
 
-In the Windows desktop settings, open **Sync and backup → Selective synchronization → Edit synchronization exclusions** to edit this list.
+The default rules exclude `*.crdownload`, `*.tmp` and `*.temp`. Add `@no-defaults` to disable those defaults. Matching is case-insensitive, directory matches include all descendants, and literal paths accept Windows backslashes. Rules selected through the file exclusion commands are stored separately in `exclusions.manual.txt`. Removing a manual rule does not override a matching custom glob. Removing exclusions reconciles retained versions and preserves conflicts. Directory changes that would affect known excluded descendants are deferred.
 
-Paths use the same case-insensitive comparison as the synchronization index. Rules are reloaded before each synchronization pass. Existing local and server files are retained; excluded paths are not scanned, uploaded, downloaded or treated as deletions. A directory deletion or type replacement that would affect an excluded descendant is deferred. Remove a rule to reconcile the path against its retained common history, including conflict preservation. The rules are local to this client and do not change other devices or server-side permissions.
+In the Windows desktop settings, choose **Sync and backup → Selective synchronization → Edit synchronization exclusions**.
 
 ## Workspace safety
 
@@ -141,3 +146,92 @@ The client persists dirty paths, namespace observations and snapshot pages in SQ
 The signed-update CI matrix creates disposable trusted certificates on separate native x64 and ARM64 Windows runners, builds two different application versions, verifies a signed update using the production download-verification routine, rejects a modified installer and a different trusted publisher, and exercises upgrade, restart, and uninstall. These certificates are never used for production release artifacts. Signed release builds also sign the native Windows programs in the portable packages.
 
 Release tags must match the application version and reference a commit in `main`. Production signing validates the publisher and trusted timestamp of both native executables and the installer before packaging. The test signing job installs and removes temporary certificate trust only on disposable GitHub-hosted Windows runners.
+
+## Client-owned storage and Restic repositories
+
+Choose **CloudSync server**, **Direct storage**, or **Restic repository** in the desktop Account settings. Each named workspace has its own local folder, separate index directory, settings, exclusion rules and synchronization process. Use the workspace profile controls to create and open another independent workspace. Workspace and index directories must not overlap those of another profile.
+
+### Storage configuration
+
+Direct storage and Restic use a JSON file with a backend name, backend-specific options, and optional credential mappings. Credential mappings name environment variables containing secrets, so the JSON file need not contain passwords or access keys. Start the agent or desktop with those environment variables available.
+
+Local destination:
+
+```json
+{"backend":"local","options":{"root":"/path/to/destination"}}
+```
+
+S3 or compatible object storage:
+
+```json
+{
+  "backend":"s3",
+  "options":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"backups","root":"/documents"},
+  "credentials":{"access_key_id":"CLOUDSYNC_S3_ACCESS_KEY","secret_access_key":"CLOUDSYNC_S3_SECRET_KEY"}
+}
+```
+
+WebDAV:
+
+```json
+{
+  "backend":"webdav",
+  "options":{"endpoint":"https://dav.example.com","root":"/documents","username":"sync"},
+  "credentials":{"password":"CLOUDSYNC_DAV_PASSWORD"}
+}
+```
+
+SFTP, with an independently verified SSH host key in the OpenSSH known_hosts file:
+
+```json
+{
+  "backend":"sftp",
+  "options":{"endpoint":"sftp://ssh.example.com:22","root":"/documents","user":"sync","known_hosts":"/home/user/.ssh/known_hosts"},
+  "credentials":{"password":"CLOUDSYNC_SFTP_PASSWORD"}
+}
+```
+
+For SSH key authentication, specify `private_key` in options instead of a password, with a credential mapping for `passphrase` if required.
+
+Explicit FTPS:
+
+```json
+{
+  "backend":"ftps",
+  "options":{"endpoint":"ftps://ftp.example.com:21","root":"/documents","user":"sync"},
+  "credentials":{"password":"CLOUDSYNC_FTP_PASSWORD"}
+}
+```
+
+For unencrypted FTP, use backend `ftp` and an `ftp://` endpoint. Prefer a protected transport for remote storage. Create an empty destination dedicated to the selected workspace before initialization.
+
+### Direct storage
+
+Initialize and start mirroring:
+
+    cloudsync direct --root ./documents --state ./state --storage storage.json --initialize
+
+The agent uploads ordinary files under `files/` and maintains sharded SQLite indexes under `.cloudsync-direct/index/`. The destination belongs to one synchronization instance. Remote modification-time verification and propagation of local file deletions are opt-in (`--check-remote-mtime`, `--delete-remote`). Remote directories are retained, and a directory-to-file replacement requires resolving the existing remote directory. Exclusions retain the existing local and remote versions.
+
+### Restic repositories
+
+CloudSync uses a native Rust repository engine. Set `RESTIC_PASSWORD` in the agent environment, then initialize and back up:
+
+    cloudsync restic --storage storage.json init
+    cloudsync restic --storage storage.json backup --root ./documents --state ./state --label documents
+
+Use `snapshots`, `tree`, `history`, `export` and `check --read-data` to inspect, restore and verify repository contents. On Windows, `mount --root D:\Documents --state D:\Index --label documents` projects a snapshot as directories and online-only file placeholders. Choose a specific snapshot with `--snapshot` and a directory in it with `--snapshot-path`. The default snapshot path is `workspace`.
+
+The mounted workspace groups changes into snapshots using a 30-second quiet period, a 120-second maximum delay and a 30-second minimum interval between attempts. Tune these with `--quiet-seconds`, `--max-delay-seconds` and `--min-interval-seconds`. Unchanged snapshots are skipped, and existing encrypted data packs are reused. Set `--remote-check-seconds 0` for a single writer without periodic remote checks.
+
+With a known parent snapshot, the backup agent records local changes in its state directory and reuses unchanged repository trees. A lost notification, an expired journal cursor, or a change in the exclusion rules triggers verification. Keep the state directory when restarting an interrupted publication: CloudSync retains the verified snapshot metadata there until it has confirmed the remote object and updated local state.
+
+CloudSync serializes snapshot writers using a filesystem lock on local storage, a conditional object write on S3, and ordered, independently named claim records on SFTP, FTP, FTPS and WebDAV. Use one authoritative endpoint with read-after-write directory listings for these protocols. Clients using independent, eventually consistent gateways must not share a writable repository. Multiple workspaces may read the same repository. If another writer advanced the parent while publication was interrupted, CloudSync retains the unpublished metadata locally and reconciles the queued edits with the new snapshot. Stop older CloudSync clients before switching a shared repository to this locking format. Stop all clients before using destructive maintenance or removing abandoned access records. For an abandoned CloudSync repository lock, run `cloudsync restic --storage storage.json unlock --all-clients-stopped`. For a direct-storage destination, use `cloudsync storage-unlock --storage storage.json --all-clients-stopped`.
+
+To inspect retention and pack usage:
+
+    cloudsync restic --storage storage.json maintain
+
+The default policy keeps 24 hourly, 30 daily, 12 weekly and 12 monthly snapshots, and at least the newest snapshot in each group. CloudSync also preserves snapshots tagged `cloudsync-keep` and snapshots listed in durable workspace reference manifests. Stop every repository client before running `maintain --apply --exclusive`. Official Restic does not interpret CloudSync's manifests; protect the referenced snapshots before running external forget or prune operations.
+
+In Windows Explorer, Cloud Files supplies the online-only, locally available and pinned file states, together with the keep-local and free-space commands. CloudSync adds exclusion, inclusion and file-version history commands for registered workspaces. The signed Windows 11 installer registers the modern Explorer extension using a sparse package; Windows 10 and unsigned installations use classic context-menu registration. The file history window can restore a separate copy without replacing the current file. To remove a mounted workspace, choose **Keep files locally and disconnect** while connected, so every referenced file is available locally before unregistering the sync root.

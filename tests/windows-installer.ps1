@@ -14,7 +14,10 @@ if ($RequireSigning) {
 $test = Join-Path $env:RUNNER_TEMP ('cloudsync-install-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $test | Out-Null
 $install = Join-Path $test 'Application'
-$workspace = Join-Path $test 'Workspace'
+# A hosted runner may place its temporary directory on a ReFS development drive.
+$workspace = Join-Path $env:LOCALAPPDATA ([IO.Path]::GetFileName($test))
+$volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($workspace))
+if ($volume.DriveFormat -ne 'NTFS') { throw "Cloud Files installer test requires NTFS: $($volume.Name) uses $($volume.DriveFormat)" }
 $remote = Join-Path $test 'Server'
 $state = Join-Path $test 'Index'
 $serverState = Join-Path $test 'ServerIndex'
@@ -28,10 +31,18 @@ function Run-Wait([string]$File,[string]$Arguments,[bool]$ExpectSuccess=$true) {
     if ([IO.Path]::GetFileName($File) -like 'unins*.exe') {
         $p = Start-Process -FilePath $File -ArgumentList $Arguments -Wait -PassThru
     } else {
-        $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
+        $output = @{}
+        if ([IO.Path]::GetFileName($File) -ieq 'cloudsync.exe') {
+            $operation = ($Arguments -split ' ',2)[0]
+            $logName = '{0}-{1}' -f $operation,[guid]::NewGuid().ToString('N')
+            $output.RedirectStandardOutput = Join-Path $test "$logName-out.log"
+            $output.RedirectStandardError = Join-Path $test "$logName-err.log"
+        }
+        $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru @output
+        $null = $p.Handle
         if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force;throw "Timed out: $File" }
     }
-    if ($ExpectSuccess -and $p.ExitCode -ne 0) { throw "$File returned $($p.ExitCode)" }
+    if ($ExpectSuccess -and $p.ExitCode -ne 0) { throw "$File $Arguments returned $($p.ExitCode)" }
     return $p.ExitCode
 }
 function Assert-File([string]$File,[string]$Content) {

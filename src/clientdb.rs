@@ -293,7 +293,7 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
                 let subtree=!e.exists()||e.kind=="dir"&&(structural||old.kind!="dir")||old.kind=="dir"&&e.kind!="dir";
                 if subtree{
                     let (lo,hi)=prefix_bounds(&p);
-                    t.execute("INSERT OR IGNORE INTO observed_remove SELECT path FROM client_entries WHERE scope=2 AND (path=?1 OR (path>=?2 AND path<?3))",params![p,lo,hi])?;
+                    t.execute("INSERT OR IGNORE INTO observed_remove SELECT path FROM client_entries WHERE scope=2 AND path=?1 UNION ALL SELECT path FROM client_entries WHERE scope=2 AND path>=?2 AND path<?3",params![p,lo,hi])?;
                     covered.insert(p.clone());
                 }
                 if !e.exists(){continue;}
@@ -322,10 +322,10 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
         DELETE FROM observed_remove WHERE path IN (SELECT path FROM observed_stage);
         INSERT OR IGNORE INTO client_move_origins
           SELECT o.path,json_extract(o.entry,'$.file_key') FROM observed_remove d
-          JOIN client_entries o ON o.scope=2 AND o.path=d.path
-          JOIN client_entries b ON b.scope=0 AND b.path=d.path
+          CROSS JOIN client_entries o ON o.scope=2 AND o.path=d.path
+          CROSS JOIN client_entries b ON b.scope=0 AND b.path=d.path
           WHERE COALESCE(json_extract(o.entry,'$.file_key'),'')<>''
-            AND (SELECT COUNT(*) FROM client_entries x WHERE x.scope=2 AND json_extract(x.entry,'$.file_key')=json_extract(o.entry,'$.file_key'))=1;
+            AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=2 AND json_extract(x.entry,'$.file_key')=json_extract(o.entry,'$.file_key') LIMIT 1 OFFSET 1);
         DELETE FROM content_paths WHERE path IN (SELECT path FROM observed_remove);
         DELETE FROM client_entries WHERE scope=2 AND path IN (SELECT path FROM observed_remove);
         INSERT INTO client_entries(scope,path,entry) SELECT 2,path,entry FROM observed_stage WHERE 1
@@ -350,36 +350,49 @@ pub fn move_handled(db:&Index,p:&str)->Result<bool>{
 pub fn mark_move_handled(db:&Index,p:&str)->Result<()>{
     db.db.execute("INSERT OR IGNORE INTO handled_moves VALUES(?1)",[p])?;Ok(())
 }
+// Iterate the change queues in cursor order; the three namespace indexes can
+// each contain millions of entries. The recorded key remains SQLite TEXT, but
+// applying unary + discards its column affinity so the JSON expression index
+// can compare the key directly.
+const LOCAL_MOVE_CANDIDATES: &str = "
+    SELECT o.path,n.path FROM client_move_origins o
+      CROSS JOIN client_entries b ON b.scope=0 AND b.path=o.path
+      CROSS JOIN client_entries n ON n.scope=2 AND json_extract(n.entry,'$.file_key')=+o.file_key
+    WHERE o.path>?1 AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=2 AND x.path=o.path)
+      AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=0 AND x.path=n.path)
+      AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=2 AND json_extract(x.entry,'$.file_key')=+o.file_key LIMIT 1 OFFSET 1)
+    ORDER BY o.path LIMIT 512";
+const REMOTE_MOVE_CANDIDATES: &str = "
+    SELECT p.path,n.path FROM client_pending p
+      CROSS JOIN client_entries b ON b.scope=0 AND b.path=p.path
+      CROSS JOIN client_entries n ON n.scope=1 AND json_extract(n.entry,'$.object_id')=json_extract(b.entry,'$.object_id')
+    WHERE p.path>?1 AND COALESCE(json_extract(b.entry,'$.object_id'),'')<>''
+      AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=1 AND x.path=p.path)
+      AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=0 AND x.path=n.path)
+      AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=0 AND json_extract(x.entry,'$.object_id')=json_extract(b.entry,'$.object_id') LIMIT 1 OFFSET 1)
+      AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=1 AND json_extract(x.entry,'$.object_id')=json_extract(b.entry,'$.object_id') LIMIT 1 OFFSET 1)
+    ORDER BY p.path LIMIT 512";
 pub fn move_candidates(db:&Index,local:bool,after:&str)->Result<Vec<(String,String)>>{
-    let sql=if local{
-        "SELECT o.path,n.path FROM client_move_origins o JOIN client_entries n ON n.scope=2 AND json_extract(n.entry,'$.file_key')=o.file_key
-         JOIN client_entries b ON b.scope=0 AND b.path=o.path
-         WHERE o.path>?1 AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=2 AND x.path=o.path)
-           AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=0 AND x.path=n.path)
-           AND (SELECT count(*) FROM client_entries x WHERE x.scope=2 AND json_extract(x.entry,'$.file_key')=o.file_key)=1
-         ORDER BY o.path LIMIT 512"
-    }else{
-        "SELECT b.path,n.path FROM client_pending p JOIN client_entries b ON b.scope=0 AND b.path=p.path
-         JOIN client_entries n ON n.scope=1 AND json_extract(n.entry,'$.object_id')=json_extract(b.entry,'$.object_id')
-         WHERE b.path>?1 AND COALESCE(json_extract(b.entry,'$.object_id'),'')<>''
-           AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=1 AND x.path=b.path)
-           AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=0 AND x.path=n.path)
-           AND (SELECT count(*) FROM client_entries x WHERE x.scope=0 AND json_extract(x.entry,'$.object_id')=json_extract(b.entry,'$.object_id'))=1
-           AND (SELECT count(*) FROM client_entries x WHERE x.scope=1 AND json_extract(x.entry,'$.object_id')=json_extract(b.entry,'$.object_id'))=1
-         ORDER BY b.path LIMIT 512"
-    };
+    let sql=if local{LOCAL_MOVE_CANDIDATES}else{REMOTE_MOVE_CANDIDATES};
     let mut q=db.db.prepare_cached(sql)?;let rows=q.query_map([after],|r|Ok((r.get(0)?,r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 pub fn tree_digest(db:&Index,scope:i64,root:&str,versioned:bool)->Result<(u64,String)>{
     let (lo,hi)=prefix_bounds(root);
-    let mut q=db.db.prepare_cached("SELECT path,entry FROM client_entries WHERE scope=?1 AND (path=?2 OR (path>=?3 AND path<?4)) ORDER BY path")?;
+    let mut q=db.db.prepare_cached("SELECT path,entry FROM client_entries WHERE scope=?1 AND path=?2 UNION ALL SELECT path,entry FROM client_entries WHERE scope=?1 AND path>=?3 AND path<?4 ORDER BY path")?;
     let mut rows=q.query(params![scope,root,lo,hi])?;let mut n=0;let mut h=crate::moves::tree_hasher(versioned);
     while let Some(r)=rows.next()?{
         let p:String=r.get(0)?;let e:Entry=serde_json::from_str(&r.get::<_,String>(1)?)?;
         crate::moves::hash_entry(&mut h,&p[root.len()..],&e,versioned);n+=1;
     }
     Ok((n,h.finalize().to_hex().to_string()))
+}
+pub fn move_intersects_rules(db:&Index,from:&str,to:&str)->Result<bool>{
+    let (lo,hi)=prefix_bounds(&from.to_lowercase());
+    Ok(db.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope IN(0,1,2)
+        AND cloudsync_fold(e.path)>=?1 AND cloudsync_fold(e.path)<?2
+        AND (cloudsync_excluded(e.path) OR cloudsync_excluded(?3||substr(e.path,length(?4)+1))))")?
+        .query_row(params![lo,hi,to,from],|r|r.get(0))?)
 }
 pub fn clean_move(db:&Index,unchanged:i64,moved:i64,source:&str,destination:&str)->Result<bool>{
     if crate::moves::validate_paths(source,destination).is_err(){return Ok(false);}
@@ -415,9 +428,13 @@ pub fn prepare(db:&Index)->Result<()>{
         -- by synchronization. Leave its entire unresolved subtree pending.
         DROP TABLE IF EXISTS temp.sync_protected_roots;
         CREATE TEMP TABLE sync_protected_roots(path TEXT PRIMARY KEY) WITHOUT ROWID;
-        INSERT INTO sync_protected_roots SELECT path FROM sync_plan
-          WHERE cloudsync_overlap(path) AND lk<>rk
-          AND (bk='dir' OR (lk='dir' AND rk='file') OR (lk='file' AND rk='dir'));
+        INSERT INTO sync_protected_roots SELECT p.path FROM sync_plan p
+          WHERE lk<>rk AND (bk='dir' OR (lk='dir' AND rk='file') OR (lk='file' AND rk='dir'))
+          AND (cloudsync_overlap(p.path) OR EXISTS(
+            SELECT 1 FROM client_entries e WHERE e.scope IN(0,1,2)
+              AND cloudsync_fold(e.path)>=cloudsync_fold(p.path)||'/'
+              AND cloudsync_fold(e.path)<cloudsync_fold(p.path)||'0'
+              AND cloudsync_excluded(e.path)));
         DELETE FROM sync_plan WHERE EXISTS(SELECT 1 FROM sync_protected_roots r
           WHERE sync_plan.path=r.path OR (sync_plan.path>=r.path||'/' AND sync_plan.path<r.path||'0'));
         CREATE TEMP TABLE sync_dirs(path TEXT PRIMARY KEY,preserve INTEGER NOT NULL) WITHOUT ROWID;
@@ -492,4 +509,36 @@ pub fn path_state(db:&Index,epoch:&str,seq:u64,p:&str)->Result<(ClientState,Entr
     if r.exists(){s.remote.insert(p.into(),r);}
     if l.exists(){s.observed.insert(p.into(),l.clone());}
     Ok((s,l))
+}
+
+#[cfg(test)]
+mod move_query_tests {
+    use super::*;
+    use rusqlite::StatementStatus;
+
+    #[test]
+    fn move_lookup_work_is_bounded_by_pending_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Index::open(&dir.path().join("index.db"), dir.path()).unwrap();
+        db.db.execute_batch(r#"
+            BEGIN;
+            WITH RECURSIVE numbers(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM numbers WHERE i<12000)
+            INSERT INTO client_entries(scope,path,entry)
+                SELECT scopes.scope,printf('unchanged/%05d',i),json_object('kind','file','size',0,'file_key',printf('local:%d',i),'object_id',printf('remote:%d',i))
+                FROM numbers CROSS JOIN (SELECT 0 AS scope UNION ALL SELECT 1 UNION ALL SELECT 2) scopes;
+            INSERT INTO client_entries VALUES
+                (0,'old','{"kind":"file","size":0,"file_key":"v:move","object_id":"test-move"}'),
+                (1,'remote-new','{"kind":"file","size":0,"file_key":"other","object_id":"test-move"}'),
+                (2,'local-new','{"kind":"file","size":0,"file_key":"v:move","object_id":"other"}');
+            DELETE FROM client_pending; DELETE FROM client_move_origins;
+            INSERT INTO client_pending VALUES('old'); INSERT INTO client_move_origins VALUES('old','v:move');
+            COMMIT;"#).unwrap();
+        for (sql, destination) in [(LOCAL_MOVE_CANDIDATES,"local-new"),(REMOTE_MOVE_CANDIDATES,"remote-new")] {
+            let mut q = db.db.prepare(sql).unwrap();
+            let found = q.query_map([""], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert_eq!(found, vec![(String::from("old"),destination.to_owned())]);
+            assert!(q.get_status(StatementStatus::VmStep)<1000, "a single candidate scanned unrelated namespace entries");
+        }
+    }
 }

@@ -69,6 +69,12 @@ Name: "autostart"; Description: "Start CloudSync when I sign in to Windows"; Fla
 [Files]
 Source: "{#StageDir}\CloudSyncDesktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\cloudsync.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\CloudSyncShell.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\CloudSyncShellHost.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\register-shell.ps1"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef ShellPackage
+Source: "{#StageDir}\CloudSync.Shell.msix"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "{#StageDir}\Microsoft.WindowsAppRuntime.Bootstrap.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\crt\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\WindowsAppRuntimeInstall-{#AppArch}.exe"; Flags: dontcopy
@@ -81,15 +87,26 @@ Name: "{autodesktop}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; Working
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "CloudSync"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "Token"; Flags: uninsdeletevalue
 
+Root: HKCU; Subkey: "Software\CloudSync\Desktop\Profiles"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "RepositoryPassword"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\CloudSyncDesktop.exe"; Description: "Open CloudSync"; Flags: nowait postinstall skipifsilent unchecked
-Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--background"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
+Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--restart-profiles --background"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
 
 [Code]
 const
   DesktopMutex = 'Local\CloudSync.Desktop';
   SettingsKey = 'Software\CloudSync\Desktop';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+var
+  ShellRegistrationFailed: Boolean;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  if ShellRegistrationFailed then Result := 9 else Result := 0;
+end;
 
 function RestartAfterUpdate(): Boolean;
 begin
@@ -127,6 +144,25 @@ begin
   Result := not CheckForMutexes(DesktopMutex);
 end;
 
+function ConfigureShell(Remove: Boolean): Boolean;
+var
+  Args, Script: String;
+  ExitCode: Integer;
+begin
+  Script := ExpandConstant('{app}\register-shell.ps1');
+  if not FileExists(Script) then
+  begin
+    Result := Remove;
+    exit;
+  end;
+  Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
+    '" -InstallDirectory "' + ExpandConstant('{app}') + '"';
+  if Remove then Args := Args + ' -Remove';
+  Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
+  if not Result then Log('Explorer registration exit code: ' + IntToStr(ExitCode));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
@@ -144,6 +180,11 @@ begin
       Result := 'Quit the running CloudSync agent before upgrading.';
       exit;
     end;
+  end;
+  if not ConfigureShell(True) then
+  begin
+    Result := 'Could not unregister CloudSync Explorer integration before upgrade.';
+    exit;
   end;
   WizardForm.StatusLabel.Caption := 'Installing Windows App Runtime 1.8...';
   ExtractTemporaryFile('WindowsAppRuntimeInstall-{#AppArch}.exe');
@@ -167,11 +208,16 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
+    if not ConfigureShell(False) then
+    begin
+      ShellRegistrationFailed := True;
+      RaiseException('Could not register CloudSync Explorer integration.');
+    end;
     if WizardIsTaskSelected('autostart') then
       RegWriteStringValue(HKCU, SettingsKey, 'Autostart', '1');
     if RegQueryStringValue(HKCU, SettingsKey, 'Autostart', Autostart) and (Autostart = '1') then
       RegWriteStringValue(HKCU, RunKey, 'CloudSync',
-        '"' + ExpandConstant('{app}\CloudSyncDesktop.exe') + '" --background');
+        '"' + ExpandConstant('{app}\CloudSyncDesktop.exe') + '" --all-profiles --background');
   end;
 end;
 
@@ -204,6 +250,7 @@ begin
         mbError, MB_OK);
     exit;
   end;
+  if not ConfigureShell(True) then exit;
   Result := True;
 end;
 

@@ -7,11 +7,19 @@ use std::{path::PathBuf,time::Duration};
 struct Args{
     #[command(subcommand)]
     command:Command,
+    #[arg(long,env="CLOUDSYNC_DESKTOP_PROFILE",global=true,hide=true)]
+    desktop_profile:Option<String>,
     #[arg(long,env="CLOUDSYNC_TOKEN",hide_env_values=true,global=true)]
     token:Option<String>,
 }
 #[derive(Subcommand)]
 enum Command{
+    /// Remove an abandoned storage mutex after every destination client stops.
+    StorageUnlock{#[arg(long)]storage:PathBuf,#[arg(long,default_value=".cloudsync-direct/write.lock")]path:String,#[arg(long)]all_clients_stopped:bool},
+    /// Locate the workspace containing a Shell selection.
+    ShellLookup{#[arg(long)]path:PathBuf},
+    /// Exclude or reinclude a file or directory without changing remote data.
+    ShellExclude{#[arg(long)]path:PathBuf,#[arg(long)]include:bool},
     /// Discover updates and optionally download a verified installer.
     CheckUpdate{#[arg(long)]desktop:PathBuf,#[arg(long)]download:bool},
     /// Verify that the installed Windows agent is not in use.
@@ -25,16 +33,66 @@ enum Command{
     Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64,
         #[arg(long,default_value_t=30)]history_days:u64,#[arg(long,default_value_t=10*1024*1024*1024u64)]history_bytes:u64,
         #[arg(long,default_value_t=7)]staging_days:u64,#[arg(long,default_value_t=0)]staging_bytes:u64,#[arg(long,default_value_t=0)]workspace_bytes:u64},
+    /// Access a Restic repository using the native Rust engine.
+    Restic{#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ResticCommand},
+    /// Mirror local files directly to a client-owned storage destination.
+    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
     Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32},
 }
+#[derive(Subcommand)]
+enum ResticCommand{
+    Init,
+    /// Recover abandoned CloudSync locks after stopping every repository client.
+    Unlock{#[arg(long)]all_clients_stopped:bool},
+    Snapshots,
+    Tree{#[arg(long,default_value="latest")]snapshot:String,#[arg(long,default_value="")]path:String},
+    History{#[arg(long)]path:String,#[arg(long)]label:Option<String>},
+    Export{#[arg(long)]snapshot:String,#[arg(long)]path:String,#[arg(long)]output:PathBuf},
+    Check{#[arg(long)]read_data:bool},
+    /// Preview retention, or apply it while all repository clients are stopped.
+    Maintain{#[arg(long,default_value_t=24)]hourly:i32,#[arg(long,default_value_t=30)]daily:i32,
+        #[arg(long,default_value_t=12)]weekly:i32,#[arg(long,default_value_t=12)]monthly:i32,
+        #[arg(long,default_value_t=1)]last:i32,#[arg(long)]apply:bool,#[arg(long)]exclusive:bool},
+    Backup{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String},
+    /// Attach an on-demand Windows repository workspace.
+    #[cfg(windows)]
+    Mount{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String,#[arg(long)]snapshot:Option<String>,
+        #[arg(long,default_value="workspace")]snapshot_path:String,#[arg(long,default_value_t=60)]remote_check_seconds:u64,
+        #[arg(long,default_value_t=30)]quiet_seconds:u64,#[arg(long,default_value_t=120)]max_delay_seconds:u64,
+        #[arg(long,default_value_t=30)]min_interval_seconds:u64},
+    #[cfg(windows)]
+    DetachWorkspace{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String},
+    Watch{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String,
+        #[arg(long,default_value_t=30)]quiet_seconds:u64,
+        #[arg(long,default_value_t=120)]max_delay_seconds:u64,
+        #[arg(long,default_value_t=30)]min_interval_seconds:u64},
+}
 fn main()->Result<()>{
+    cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
     cloudsync::cloud::expose_placeholders()?;
+    let register=|root:&std::path::Path,state:&std::path::Path,mode:&str,cloud:bool|->Result<()>{
+        if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.register(profile,root,state,mode,cloud)?;}Ok(())
+    };
+    let detached=||->Result<()>{
+        if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.detached(profile)?;}Ok(())
+    };
     match a.command{
+        Command::StorageUnlock{storage,path,all_clients_stopped}=>{
+            ensure!(matches!(path.as_str(),".cloudsync-direct/write.lock"|"cloudsync/writer.lock"|"cloudsync/coordination.lock"),"unsupported storage mutex path");
+            cloudsync::remote_store::Config::read(&storage)?.open()?.unlock(&path,all_clients_stopped)
+        },
+        Command::ShellLookup{path}=>{println!("{}",serde_json::to_string(&cloudsync::workspaces::Registry::user()?.select(&path)?)?);Ok(())},
+        Command::ShellExclude{path,include}=>{println!("{}",serde_json::to_string(&cloudsync::workspaces::Registry::user()?.exclude(&path,!include)?)?);Ok(())},
         Command::CheckUpdate{desktop,download}=>{println!("{}",serde_json::to_string(&cloudsync::update::check(&desktop,download)?)?);Ok(())},
         Command::CheckAgentIdle=>cloudsync::cloud::check_agent_idle(),
-        Command::PrepareUninstall=>cloudsync::cloud::prepare_uninstall(),
-        Command::Detach{root,server}=>{cloudsync::cloud::detach(&root,server,a.token)?;println!("DETACH OK");Ok(())},
+        Command::PrepareUninstall=>{
+            cloudsync::cloud::check_agent_idle()?;
+            #[cfg(windows)]
+            cloudsync::workspaces::Registry::user()?.prepare_uninstall()?;
+            cloudsync::cloud::prepare_uninstall()
+        },
+        Command::Detach{root,server}=>{cloudsync::cloud::detach(&root,server,a.token)?;detached()?;println!("DETACH OK");Ok(())},
         Command::RecoverHistory{root,state}=>{
             ensure!(state.join("index.db").is_file(),"existing server index is required");
             let workspace=cloudsync::model::Workspace::open(&root,&state)?;
@@ -43,10 +101,50 @@ fn main()->Result<()>{
             println!("RECOVERY HISTORY {epoch}");Ok(())
         },
         Command::Server{root,state,listen,unix_socket,socket_mode,interval,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy)?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
+        Command::Restic{storage,command}=>{
+            use cloudsync::restic as r;
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let password=std::env::var("RESTIC_PASSWORD").map_err(|_|anyhow::anyhow!("RESTIC_PASSWORD is required"))?;
+            match command{
+                ResticCommand::Init=>r::init(&config,&password),
+                ResticCommand::Unlock{all_clients_stopped}=>r::unlock(&config,all_clients_stopped),
+                ResticCommand::Snapshots=>{println!("{}",serde_json::to_string(&r::snapshots(&config,&password)?)?);Ok(())}
+                ResticCommand::Tree{snapshot,path}=>r::Session::open(&config,&password,None)?.tree(&snapshot,&path,|v|{println!("{}",serde_json::to_string(&v)?);Ok(())}),
+                ResticCommand::History{path,label}=>{println!("{}",serde_json::to_string(&r::Session::open(&config,&password,None)?.history(&path,label.as_deref())?)?);Ok(())}
+                ResticCommand::Export{snapshot,path,output}=>r::Session::open(&config,&password,None)?.export(&snapshot,&path,&output),
+                ResticCommand::Check{read_data}=>r::check(&config,&password,read_data),
+                ResticCommand::Maintain{hourly,daily,weekly,monthly,last,apply,exclusive}=>{println!("{}",serde_json::to_string(&r::maintain(&config,&password,r::Retention{hourly,daily,weekly,monthly,last},apply,exclusive)?)?);Ok(())},
+                ResticCommand::Backup{root,state,label}=>{println!("{}",serde_json::to_string(&r::backup(&root,&state,&config,&password,&label)?)?);Ok(())}
+                #[cfg(windows)]
+                ResticCommand::Mount{root,state,label,snapshot,snapshot_path,remote_check_seconds,quiet_seconds,max_delay_seconds,min_interval_seconds}=>{
+                    register(&root,&state,"restic",true)?;
+                    let mut workspace=cloudsync::restic_workspace::Mounted::open(&root,&state,&config,&password,&label)?;
+                    workspace.attach(snapshot.as_deref(),&snapshot_path)?;
+                    workspace.run(cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)},Duration::from_secs(remote_check_seconds))?;
+                    if !cloudsync::cloud::owned_root(&root)?{detached()?;}Ok(())
+                }
+                #[cfg(windows)]
+                ResticCommand::DetachWorkspace{root,state,label}=>{
+                    let mut workspace=cloudsync::restic_workspace::Mounted::open(&root,&state,&config,&password,&label)?;
+                    workspace.detach()?;detached()
+                }
+                ResticCommand::Watch{root,state,label,quiet_seconds,max_delay_seconds,min_interval_seconds}=>r::watch(&root,&state,&config,&password,&label,
+                    cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)}),
+            }
+        }
+        Command::Direct{root,state,storage,initialize,check_remote_mtime,delete_remote,once,interval}=>{
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            register(&root,&state,"direct",false)?;
+            let mut d=cloudsync::direct::Direct::open(&root,&state,&config,initialize,check_remote_mtime,delete_remote)?;
+            if once{d.sync(true)}else{d.run(Duration::from_secs(interval))}
+        }
         Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
-            ensure!(interval>0,"invalid interval");let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
+            ensure!(interval>0,"invalid interval");register(&root,&state,"native",cloud_files)?;let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
             c.set_parallelism(parallelism as usize)?;
-            if once{c.sync_once(true)}else{c.run(Duration::from_secs(interval),&notify)}
+            if once{c.sync_once(true)?;}else{c.run(Duration::from_secs(interval),&notify)?;}
+            #[cfg(windows)]
+            if cloud_files&&!cloudsync::cloud::owned_root(&root)?{detached()?;}
+            Ok(())
         }
     }
 }

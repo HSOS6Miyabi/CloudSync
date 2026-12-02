@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <combaseapi.h>
 #include <sddl.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -13,6 +14,8 @@
 #include <cstdint>
 #include <cwchar>
 #include <cstdio>
+#include <thread>
+#include <mutex>
 
 namespace {
 using namespace winrt;
@@ -24,9 +27,23 @@ struct Handle {
     HANDLE h;
     ~Handle(){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
 };
+void process_apartment(){
+    // Shell activation factories and asynchronous notifications share the
+    // process lifetime. One MTA reference remains active until termination.
+    static const CO_MTA_USAGE_COOKIE cookie=[](){
+        CO_MTA_USAGE_COOKIE value{};
+        check_hresult(CoIncrementMTAUsage(&value));
+        return value;
+    }();
+    (void)cookie;
+}
+std::mutex apartment_mutex;
 struct Apartment {
-    Apartment(){winrt::init_apartment(winrt::apartment_type::multi_threaded);}
+    std::unique_lock<std::mutex> lock{apartment_mutex};
+    Apartment(){process_apartment();winrt::init_apartment(winrt::apartment_type::multi_threaded);}
     ~Apartment(){winrt::uninit_apartment();}
+    Apartment(const Apartment&)=delete;
+    Apartment& operator=(const Apartment&)=delete;
 };
 std::wstring shell_path(const wchar_t* root){
     std::wstring p(root);
@@ -55,11 +72,6 @@ std::wstring root_id(const wchar_t* root){
     wchar_t suffix[64]{};
     swprintf_s(suffix,L"!%08lx-%08lx%08lx",f.dwVolumeSerialNumber,f.nFileIndexHigh,f.nFileIndexLow);
     return id+suffix;
-}
-bool exact(const StorageProviderSyncRootInfo& info,const wchar_t* root){
-    if(!info||info.ProviderId()!=provider)return false;
-    auto a=folder_id(info.Path().as<IStorageItem>().Path().c_str()),b=folder_id(root);
-    return a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow;
 }
 bool registry_root(const std::wstring& id,const wchar_t* root){
     auto key=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\"+id+L"\\UserSyncRoots";
@@ -144,13 +156,23 @@ extern "C" int32_t cs_shell_unregister(const wchar_t* root){
     try{
         auto id=root_id(root);
         if(!registry_root(id,root))return S_FALSE;
-        Apartment apartment;
-        for(int attempt=0;attempt<3;++attempt){
-            try{StorageProviderSyncRootManager::Unregister(id);}
-            catch(hresult_error const& e){shell_error("unregister sync root",e);}
-            if(!registry_root(id,root))return S_OK;
-            Sleep(250*(attempt+1));
-        }
-        return E_FAIL;
+        int32_t result=E_FAIL;
+        std::thread worker([&]{
+            const char* operation="initialize unregister apartment";
+            try{
+                Apartment apartment;
+                for(int attempt=0;attempt<3;++attempt){
+                    operation="unregister sync root";
+                    try{StorageProviderSyncRootManager::Unregister(id);}
+                    catch(hresult_error const& e){shell_error(operation,e);}
+                    operation="verify unregistered root";
+                    if(!registry_root(id,root)){result=S_OK;return;}
+                    Sleep(250*(attempt+1));
+                }
+            }catch(hresult_error const& e){shell_error(operation,e);result=e.code();}
+            catch(...){result=winrt::to_hresult();}
+        });
+        worker.join();
+        return result;
     }catch(...){return winrt::to_hresult();}
 }
