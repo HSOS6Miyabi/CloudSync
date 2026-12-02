@@ -80,3 +80,28 @@ fn writer_ownership_survives_process_boundaries() {
     }
     store.lock(LOCK).unwrap().release().unwrap();
 }
+
+#[test]
+fn concurrent_webdav_directory_creation(){
+    let Some(path)=std::env::var_os("CLOUDSYNC_MUTEX_TEST_CONFIG")else{return};
+    let config=Config::read(std::path::Path::new(&path)).unwrap();
+    if config.backend!="webdav"{return}
+    let start=Arc::new(Barrier::new(12));
+    std::thread::scope(|scope|{
+        let mut workers=Vec::new();
+        for _ in 0..12{
+            let start=start.clone();
+            let config=&config;
+            workers.push(scope.spawn(move||{
+                let store=config.open().unwrap();
+                start.wait();
+                store.mkdir("cloudsync/shared-directory").unwrap();
+            }));
+        }
+        for worker in workers{worker.join().unwrap();}
+    });
+    let store=config.open().unwrap();
+    store.put_bytes("cloudsync/shared-directory/probe",b"verified").unwrap();
+    assert_eq!(store.read_all("cloudsync/shared-directory/probe").unwrap(),b"verified");
+    store.delete_file("cloudsync/shared-directory/probe").unwrap();
+}
