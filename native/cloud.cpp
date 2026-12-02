@@ -12,6 +12,11 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <cstdio>
+extern "C" int32_t cs_shell_register(const wchar_t*,const uint8_t*,uint32_t);
+extern "C" int32_t cs_shell_registered(const wchar_t*);
+extern "C" int32_t cs_shell_unregister(const wchar_t*);
+extern "C" int32_t cs_root_owned(const wchar_t*);
 
 namespace {
 struct Handle {
@@ -25,6 +30,37 @@ Handle open(const wchar_t* p,DWORD access,DWORD share){
     return Handle(CreateFileW(p,access,share,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
 }
 constexpr DWORD sharing=FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE;
+struct UsnVolume{
+    HANDLE value=INVALID_HANDLE_VALUE;
+    DWORD control=FSCTL_READ_USN_JOURNAL;
+    bool legacy=false;
+    ~UsnVolume(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
+};
+HRESULT read_usn(UsnVolume& volume,uint64_t journal,int64_t start,void* buffer,DWORD capacity,DWORD* used){
+    READ_USN_JOURNAL_DATA_V1 input{};
+    input.StartUsn=start;input.ReasonMask=0xffffffff;input.UsnJournalID=journal;
+    input.MinMajorVersion=2;input.MaxMajorVersion=2;
+    if(DeviceIoControl(volume.value,volume.control,&input,volume.legacy?sizeof(READ_USN_JOURNAL_DATA_V0):sizeof(input),buffer,capacity,used,nullptr))return S_OK;
+    auto error=GetLastError();
+    if(volume.control==FSCTL_READ_UNPRIVILEGED_USN_JOURNAL&&!volume.legacy&&error==ERROR_INVALID_PARAMETER){
+        // Older implementations accept the V0 request. The parser validates
+        // every returned record before a journal checkpoint can be saved.
+        if(DeviceIoControl(volume.value,volume.control,&input,sizeof(READ_USN_JOURNAL_DATA_V0),buffer,capacity,used,nullptr)){
+            volume.legacy=true;return S_OK;
+        }
+        error=GetLastError();
+    }
+    return HRESULT_FROM_WIN32(error);
+}
+HRESULT query_usn(UsnVolume& volume,USN_JOURNAL_DATA_V0& data){
+    DWORD used=0;
+    if(!DeviceIoControl(volume.value,FSCTL_QUERY_USN_JOURNAL,nullptr,0,&data,sizeof(data),&used,nullptr))
+        return HRESULT_FROM_WIN32(GetLastError());
+    return used>=sizeof(data)?S_OK:E_FAIL;
+}
+bool no_sync_root(HRESULT hr){
+    return hr==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)||hr==HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION)||hr==HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE);
+}
 using ReadRange=int(*)(void*,const uint8_t*,uint32_t,int64_t,uint8_t*,uint32_t);
 struct Context{CF_CONNECTION_KEY key{};ReadRange read;void* user;};
 bool placeholder(HANDLE h){
@@ -73,6 +109,8 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
     const int64_t end=std::min(size,(start+length+4095)&~int64_t(4095));
     try{
         while(off<end){
+            LARGE_INTEGER total{},completed{};total.QuadPart=end-start;completed.QuadPart=std::max<int64_t>(0,off-start);
+            CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
             const auto n=static_cast<uint32_t>(std::min<int64_t>(end-off,4*1024*1024));
             std::vector<uint8_t> data(n);
             if(ctx->read(ctx->user,static_cast<const uint8_t*>(ci->FileIdentity),ci->FileIdentityLength,off,data.data(),n)!=0){
@@ -81,6 +119,8 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
             if(FAILED(transfer(ci,off,n,data.data(),0)))return;
             off+=n;
         }
+        LARGE_INTEGER total{};total.QuadPart=end-start;
+        CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,total);
     }catch(...){if(off<end)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
 }
 CF_FS_METADATA metadata(int64_t size){
@@ -90,6 +130,10 @@ CF_FS_METADATA metadata(int64_t size){
 extern "C" {
 int32_t cs_usn_open(const wchar_t* root,void** handle,uint64_t* volume,uint64_t* root_id){
     *handle=nullptr;
+    wchar_t setting[32]{};
+    GetEnvironmentVariableW(L"CLOUDSYNC_USN_ACCESS",setting,32);
+    if(wcscmp(setting,L"off")==0)return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    const bool limited=wcscmp(setting,L"limited")==0;
     Handle directory=open(root,FILE_READ_ATTRIBUTES,sharing);
     BY_HANDLE_FILE_INFORMATION info{};
     if(!directory||!GetFileInformationByHandle(directory,&info))return HRESULT_FROM_WIN32(GetLastError());
@@ -101,27 +145,39 @@ int32_t cs_usn_open(const wchar_t* root,void** handle,uint64_t* volume,uint64_t*
     size_t n=wcslen(guid);
     if(n<2||guid[n-1]!=L'\\')return E_INVALIDARG;
     guid[n-1]=0;
-    HANDLE h=CreateFileW(guid,GENERIC_READ,sharing,nullptr,OPEN_EXISTING,0,nullptr);
-    if(h==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
-    *volume=info.dwVolumeSerialNumber;
-    *root_id=(uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow;
-    *handle=h;return S_OK;
+    HRESULT last=HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+    for(int mode=limited?1:0;mode<2;++mode){
+        auto candidate=std::unique_ptr<UsnVolume>(new(std::nothrow) UsnVolume);
+        if(!candidate)return E_OUTOFMEMORY;
+        candidate->control=mode?FSCTL_READ_UNPRIVILEGED_USN_JOURNAL:FSCTL_READ_USN_JOURNAL;
+        candidate->value=CreateFileW(guid,mode?FILE_TRAVERSE:GENERIC_READ,sharing,nullptr,OPEN_EXISTING,0,nullptr);
+        if(candidate->value==INVALID_HANDLE_VALUE){last=HRESULT_FROM_WIN32(GetLastError());continue;}
+        USN_JOURNAL_DATA_V0 data{};
+        last=query_usn(*candidate,data);if(FAILED(last))continue;
+        // Check both query and read access before accepting a checkpoint.
+        uint64_t buffer[4096]{};DWORD used=0;
+        last=read_usn(*candidate,data.UsnJournalID,data.NextUsn,buffer,sizeof(buffer),&used);
+        if(FAILED(last))continue;
+        if(used<sizeof(USN)){last=E_FAIL;continue;}
+        *volume=info.dwVolumeSerialNumber;
+        *root_id=(uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow;
+        *handle=candidate.release();return S_OK;
+    }
+    return last;
 }
 int32_t cs_usn_query(void* h,uint64_t* journal,int64_t* first,int64_t* next){
-    USN_JOURNAL_DATA_V0 data{};DWORD used=0;
-    if(!DeviceIoControl(h,FSCTL_QUERY_USN_JOURNAL,nullptr,0,&data,sizeof data,&used,nullptr))return HRESULT_FROM_WIN32(GetLastError());
-    if(used<sizeof data)return E_FAIL;
+    if(!h)return E_INVALIDARG;
+    USN_JOURNAL_DATA_V0 data{};
+    auto hr=query_usn(*static_cast<UsnVolume*>(h),data);if(FAILED(hr))return hr;
     *journal=data.UsnJournalID;*first=std::max(data.FirstUsn,data.LowestValidUsn);*next=data.NextUsn;return S_OK;
 }
 int32_t cs_usn_read(void* h,uint64_t journal,int64_t start,uint8_t* buf,uint32_t cap,uint32_t* used){
-    READ_USN_JOURNAL_DATA_V1 in{};
-    in.StartUsn=start;in.ReasonMask=0xffffffff;in.UsnJournalID=journal;
-    in.MinMajorVersion=2;in.MaxMajorVersion=2;
-    DWORD n=0;
-    if(!DeviceIoControl(h,FSCTL_READ_USN_JOURNAL,&in,sizeof in,buf,cap,&n,nullptr))return HRESULT_FROM_WIN32(GetLastError());
+    if(!h)return E_INVALIDARG;
+    DWORD n=0;auto hr=read_usn(*static_cast<UsnVolume*>(h),journal,start,buf,cap,&n);
+    if(FAILED(hr))return hr;
     *used=n;return S_OK;
 }
-void cs_usn_close(void* h){if(h)CloseHandle(h);}
+void cs_usn_close(void* h){delete static_cast<UsnVolume*>(h);}
 int32_t cs_expose_placeholders(){
     using SetMode=CHAR(NTAPI*)(CHAR);
     auto ntdll=GetModuleHandleW(L"ntdll.dll");
@@ -201,7 +257,7 @@ int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,i
     *state=i->InSyncState==CF_IN_SYNC_STATE_IN_SYNC?1:(i->ModifiedDataSize.QuadPart==0?2:0);
     *size=(uint64_t(f.nFileSizeHigh)<<32)|f.nFileSizeLow;
     *on_disk=static_cast<uint64_t>(i->OnDiskDataSize.QuadPart);
-    *pinned=i->PinState==CF_PIN_STATE_PINNED;
+    *pinned=static_cast<int32_t>(i->PinState);
     memcpy(bytes,i->FileIdentity,*len);return S_OK;
 }
 int32_t cs_keep_local(const wchar_t* path){
@@ -211,6 +267,82 @@ int32_t cs_keep_local(const wchar_t* path){
     if(FAILED(hr))return hr;
     LARGE_INTEGER offset{},length{};length.QuadPart=-1;
     return CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
+}
+// Operate on the identity observed by the agent. Never remove locally modified data.
+int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len,int action){
+    const bool exclude=action==1;
+    constexpr char marker[]="CloudSync.Excluded";
+    const auto matches=[&](CF_PLACEHOLDER_STANDARD_INFO* i){
+        return len==i->FileIdentityLength&&(!len||memcmp(expected,i->FileIdentity,len)==0);
+    };
+    bool cloud=false;
+    bool directory=false;
+    bool marked=false;
+    {
+        auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
+        directory=(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
+        cloud=placeholder(h);
+        if(!cloud){
+            if(!exclude)return S_OK;
+            if(len||(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }else{
+            std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;
+            auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
+            if(!matches(i))return HRESULT_FROM_WIN32(ERROR_RETRY);
+            marked=i->PinState==CF_PIN_STATE_EXCLUDED||
+                (i->FileIdentityLength==sizeof(marker)-1&&memcmp(i->FileIdentity,marker,sizeof(marker)-1)==0);
+            if(exclude&&i->PinState==CF_PIN_STATE_EXCLUDED)return S_OK;
+            if(!exclude&&!marked&&directory)return S_OK;
+            const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
+            const bool partial=(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK))!=0;
+            if(!directory&&(exclude||(!marked&&i->PinState==CF_PIN_STATE_PINNED))&&partial){
+                LARGE_INTEGER offset{},length{};length.QuadPart=-1;
+                hr=CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
+                if(FAILED(hr))return hr;
+                if(!exclude)return S_OK;
+            }
+            if(!exclude&&!marked&&(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||
+                i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||i->ModifiedDataSize.QuadPart!=0||
+                i->OnDiskDataSize.QuadPart==0))return S_OK;
+        }
+    }
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
+    if(((tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0)!=directory||placeholder(h)!=cloud)
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+    if(!cloud){
+        if(!exclude||(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return HRESULT_FROM_WIN32(ERROR_RETRY);
+        auto hr=CfConvertToPlaceholder(h,marker,sizeof(marker)-1,directory?CF_CONVERT_FLAG_NONE:CF_CONVERT_FLAG_ALWAYS_FULL,nullptr,nullptr);
+        if(FAILED(hr))return hr;
+        return CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
+    }
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;
+    auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
+    if(!matches(i))return HRESULT_FROM_WIN32(ERROR_RETRY);
+    auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
+    if(state&CF_PLACEHOLDER_STATE_SYNC_ROOT)return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+    if(exclude||marked){
+        if(!directory&&(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)))
+            return HRESULT_FROM_WIN32(ERROR_FILE_OFFLINE);
+        if(exclude)return CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
+        hr=CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
+        if(FAILED(hr))return hr;
+        return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
+    }
+    if(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
+        i->ModifiedDataSize.QuadPart!=0||i->OnDiskDataSize.QuadPart==0)return S_OK;
+    LARGE_INTEGER offset{},length{};length.QuadPart=-1;
+    hr=CfDehydratePlaceholder(h,offset,length,CF_DEHYDRATE_FLAG_NONE,nullptr);
+    if(FAILED(hr))return hr;
+    return CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
+}
+int32_t cs_provider_status(void* ptr,int32_t status){
+    if(!ptr)return E_INVALIDARG;
+    auto value=status==1?CF_PROVIDER_STATUS_SYNC_INCREMENTAL:status==2?CF_PROVIDER_STATUS_ERROR:CF_PROVIDER_STATUS_IDLE;
+    return CfUpdateSyncProviderStatus(static_cast<Context*>(ptr)->key,value);
 }
 int32_t cs_reidentify(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const uint8_t* identity,uint32_t len,uint64_t size){
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
@@ -237,15 +369,28 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
     pol.Hydration.Primary=CF_HYDRATION_POLICY_PROGRESSIVE;
     pol.Population.Primary=CF_POPULATION_POLICY_ALWAYS_FULL;
     pol.InSync=CF_INSYNC_POLICY_TRACK_FILE_ALL;
-    auto hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_NONE);
-    if(FAILED(hr)){
-        // Reconnect only to a root previously registered by this provider.
+    auto own=cs_root_owned(root);
+    if(FAILED(own))return own;
+    // Refuse a foreign or enclosing root before attempting registration.
+    if(own!=S_OK){
         std::vector<uint8_t> data(8192);DWORD used=0;
         auto q=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
-        if(FAILED(q))return hr;
-        auto* basic=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO*>(data.data());
-        if(basic->SyncRootIdentityLength!=sizeof(rootIdentity)||memcmp(basic->SyncRootIdentity,rootIdentity,sizeof(rootIdentity))!=0)return hr;
+        if(SUCCEEDED(q))return E_ACCESSDENIED;
+        if(!no_sync_root(q))return q;
     }
+    auto shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity));
+    own=cs_root_owned(root);
+    if(FAILED(own))return own;
+    HRESULT hr=S_OK;
+    if(own!=S_OK){
+        if(SUCCEEDED(shell))return E_ACCESSDENIED;
+        hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_NONE);
+        if(FAILED(hr))return hr;
+        // The initial driver registration can attach Cloud Filter to a volume.
+        // Retry Shell integration without unregistering any existing files.
+        shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity));
+    }
+    if(FAILED(shell))std::fprintf(stderr,"CloudSync: Explorer registration unavailable (0x%08lx); using Cloud Filter registration.\n",static_cast<unsigned long>(shell));
     const CF_CALLBACK_REGISTRATION callbacks[]={{CF_CALLBACK_TYPE_FETCH_DATA,fetch},CF_CALLBACK_REGISTRATION_END};
     hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_NONE,&context->key);
     if(FAILED(hr))return hr;
@@ -260,7 +405,7 @@ int32_t cs_root_owned(const wchar_t* root){
     if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return E_INVALIDARG;
     std::vector<uint8_t> data(8192);DWORD used=0;
     auto hr=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
-    if(hr==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT))return S_FALSE;
+    if(no_sync_root(hr)&&!(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return S_FALSE;
     if(FAILED(hr))return hr;
     auto* i=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO*>(data.data());
     const char id[]="CloudSync.Native";
@@ -282,7 +427,16 @@ int32_t cs_revert(const wchar_t* path,int allow_hydration){
         return HRESULT_FROM_WIN32(ERROR_FILE_OFFLINE);
     return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
 }
-int32_t cs_unregister(const wchar_t* root){return CfUnregisterSyncRoot(root);}
+int32_t cs_unregister(const wchar_t* root){
+    auto own=cs_root_owned(root);if(FAILED(own))return own;if(own!=S_OK)return E_ACCESSDENIED;
+    auto shell=cs_shell_unregister(root);
+    if(shell==S_OK){
+        own=cs_root_owned(root);if(FAILED(own))return own;
+        return own==S_OK?CfUnregisterSyncRoot(root):S_OK;
+    }
+    if(FAILED(shell))return shell;
+    return CfUnregisterSyncRoot(root);
+}
 int32_t cs_create(const wchar_t* dir,const wchar_t* name,int64_t size,const uint8_t* id,uint32_t len){
     CF_PLACEHOLDER_CREATE_INFO p{};p.RelativeFileName=name;p.FsMetadata=metadata(size);
     p.FileIdentity=id;p.FileIdentityLength=len;p.Flags=CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
@@ -314,7 +468,12 @@ int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size
     uint64_t ft=(uint64_t(i.ftLastWriteTime.dwHighDateTime)<<32)|i.ftLastWriteTime.dwLowDateTime;
     uint64_t ns=ft>=116444736000000000ULL?(ft-116444736000000000ULL)*100:0;
     if(currentSize!=size||ns!=modified||i.dwVolumeSerialNumber!=volume||((uint64_t(i.nFileIndexHigh)<<32)|i.nFileIndexLow)!=file_id)return HRESULT_FROM_WIN32(ERROR_RETRY);
-    if(placeholder(h))return CfUpdatePlaceholder(h,nullptr,id,len,nullptr,0,CF_UPDATE_FLAG_MARK_IN_SYNC,nullptr,nullptr);
-    return CfConvertToPlaceholder(h,id,len,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
+    auto hr=placeholder(h)?CfUpdatePlaceholder(h,nullptr,id,len,nullptr,0,CF_UPDATE_FLAG_MARK_IN_SYNC,nullptr,nullptr):
+        CfConvertToPlaceholder(h,id,len,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
+    if(FAILED(hr))return hr;
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
+    hr=info(h,buf,state);if(FAILED(hr))return hr;
+    if(state->PinState==CF_PIN_STATE_EXCLUDED)return CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
+    return S_OK;
 }
 }

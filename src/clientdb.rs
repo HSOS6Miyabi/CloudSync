@@ -10,7 +10,37 @@ pub fn register(db:&Connection)->Result<()>{
     db.create_scalar_function("cloudsync_fold",1,FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC,|ctx|{
         Ok(ctx.get::<String>(0)?.to_lowercase())
     })?;
+    register_rules(db,&crate::exclusions::Rules::default())
+}
+fn register_rules(db:&Connection,rules:&crate::exclusions::Rules)->Result<()>{
+    let excluded=rules.clone();
+    db.create_scalar_function("cloudsync_excluded",1,FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC,move|ctx|{
+        Ok(excluded.excludes(&ctx.get::<String>(0)?))
+    })?;
+    let overlap=rules.clone();
+    db.create_scalar_function("cloudsync_overlap",1,FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC,move|ctx|{
+        Ok(overlap.intersects(&ctx.get::<String>(0)?))
+    })?;
     Ok(())
+}
+/// Requeue retained common and remote states whenever the client's scope changes.
+pub fn configure_rules(db:&Index,rules:&crate::exclusions::Rules)->Result<bool>{
+    register_rules(&db.db,rules)?;
+    let next=serde_json::to_string(rules)?;
+    let old:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='client_exclusions'",[],|r|r.get(0)).optional()?;
+    if old.as_deref()!=Some(next.as_str()){
+        let t=db.db.unchecked_transaction()?;
+        t.execute("INSERT INTO meta VALUES('client_exclusions',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[next])?;
+        if old.is_some()||!rules.is_empty(){
+            t.execute("INSERT OR IGNORE INTO client_pending SELECT path FROM client_entries",[])?;
+            t.execute("INSERT OR REPLACE INTO meta VALUES('client_exclusions_rescan','1')",[])?;
+        }
+        t.commit()?;
+    }
+    Ok(db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='client_exclusions_rescan')",[],|r|r.get(0))?)
+}
+pub fn finish_rules_scan(db:&Index)->Result<()>{
+    db.db.execute("DELETE FROM meta WHERE key='client_exclusions_rescan'",[])?;Ok(())
 }
 pub fn init(db:&Connection)->Result<()>{
     db.execute_batch("
@@ -27,6 +57,8 @@ pub fn init(db:&Connection)->Result<()>{
                 bytes=bytes+CAST(json_extract(new.entry,'$.size') AS INTEGER)-CAST(json_extract(old.entry,'$.size') AS INTEGER) WHERE id=1;
         END;
         CREATE TABLE IF NOT EXISTS client_pending(path TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS client_cache_requests(path TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS client_cloud_remark(path TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS client_move_origins(path TEXT PRIMARY KEY,file_key TEXT NOT NULL) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS client_file_key ON client_entries(scope,json_extract(entry,'$.file_key'));
         CREATE INDEX IF NOT EXISTS client_object_id ON client_entries(scope,json_extract(entry,'$.object_id'));
@@ -107,6 +139,31 @@ pub fn entry(db:&Connection,scope:i64,p:&str)->Result<Entry>{
 }
 pub fn has_pending(db:&Index)->Result<bool>{
     Ok(db.db.query_row("SELECT EXISTS(SELECT 1 FROM client_pending)",[],|r|r.get(0))?)
+}
+pub fn queue_cache(db:&Index,path:&str)->Result<()>{
+    db.db.execute("INSERT OR IGNORE INTO client_cache_requests VALUES(?1)",[path])?;Ok(())
+}
+pub fn cache_pending(db:&Index)->Result<bool>{
+    Ok(db.db.query_row("SELECT EXISTS(SELECT 1 FROM client_cache_requests)",[],|r|r.get(0))?)
+}
+pub fn cache_page(db:&Index,after:&str)->Result<Vec<String>>{
+    let mut q=db.db.prepare_cached("SELECT path FROM client_cache_requests WHERE path>?1 ORDER BY path LIMIT 512")?;
+    let rows=q.query_map([after],|r|r.get(0))?;Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+pub fn finish_cache(db:&Index,path:&str)->Result<()>{
+    db.db.execute("DELETE FROM client_cache_requests WHERE path=?1",[path])?;Ok(())
+}
+pub fn queue_remark(db:&Index,path:&str)->Result<()>{
+    let t=db.db.unchecked_transaction()?;
+    t.execute("INSERT OR IGNORE INTO client_cloud_remark VALUES(?1)",[path])?;
+    t.execute("INSERT OR IGNORE INTO client_pending VALUES(?1)",[path])?;
+    t.commit()?;Ok(())
+}
+pub fn finish_remark(db:&Index,path:&str)->Result<()>{
+    db.db.execute("DELETE FROM client_cloud_remark WHERE path=?1",[path])?;Ok(())
+}
+pub fn protected_count(db:&Index)->Result<u64>{
+    Ok(db.db.query_row("SELECT count(*) FROM sync_protected_roots",[],|r|r.get(0))?)
 }
 pub fn count(db:&Index,scope:i64)->Result<u64>{Ok(db.db.query_row("SELECT COUNT(*) FROM client_entries WHERE scope=?1",[scope],|r|r.get(0))?)}
 pub fn summary(db:&Index)->Result<(u64,u64)>{
@@ -200,13 +257,16 @@ pub fn replace_range_leaves(db:&Index,summary:&crate::range_tree::TreeSummary,se
     t.commit()?;Ok(())
 }
 pub fn observe(w:&Workspace,db:&Index,mode:Scan)->Result<()>{
+    observe_filtered(w,db,mode,&crate::exclusions::Rules::default())
+}
+pub fn observe_filtered(w:&Workspace,db:&Index,mode:Scan,rules:&crate::exclusions::Rules)->Result<()>{
     match mode{
         Scan::Unchanged=>w.verify(),
-        Scan::Full(force)=>observe_inner(w,db,None,force),
-        Scan::Paths(paths)=>observe_inner(w,db,Some(paths),true).or_else(|_|observe_inner(w,db,None,true)),
+        Scan::Full(force)=>observe_inner(w,db,None,force,rules),
+        Scan::Paths(paths)=>observe_inner(w,db,Some(paths),true,rules).or_else(|_|observe_inner(w,db,None,true,rules)),
     }
 }
-fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,force:bool)->Result<()>{
+fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,force:bool,rules:&crate::exclusions::Rules)->Result<()>{
     w.verify()?;
     let t=db.db.unchecked_transaction()?;
     t.execute_batch("
@@ -226,6 +286,7 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
             let mut paths:Vec<_>=paths.into_iter().collect();paths.sort_by_key(|(p,_)|(p.matches('/').count(),p.clone()));
             let mut covered=BTreeSet::new();
             for (p,structural) in paths{
+                if rules.excludes(&p){continue;}
                 if p.match_indices('/').any(|(i,_)|covered.contains(&p[..i])){continue;}
                 let old=entry(&t,2,&p)?;
                 let (e,m)=w.inspect_content(&p,Some(&old),force,true,false)?;
@@ -240,7 +301,9 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
                 record(p.clone(),e,m)?;
                 if directory&&subtree{
                     let root=w.path(&p)?;
-                    for d in walkdir::WalkDir::new(root).min_depth(1).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)){
+                    for d in walkdir::WalkDir::new(root).min_depth(1).into_iter().filter_entry(|d|{
+                        !d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)&&d.path().strip_prefix(&w.root).ok().and_then(|p|p.to_str()).is_none_or(|p|!rules.excludes(&p.replace('\\',"/")))
+                    }){
                         let d=d?;let n=d.path().strip_prefix(&w.root)?.to_str().context("unsupported local path")?.replace('\\',"/");
                         let old=entry(&t,2,&n)?;let (e,m)=w.inspect_content(&n,Some(&old),force,true,false)?;
                         ensure!(e.exists(),"directory changed during observation");
@@ -249,7 +312,7 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
                 }
             }
         }else{
-            w.scan_each(force,|p|{let e=entry(&t,2,p)?;Ok(e.exists().then_some(e))},&mut record)?;
+            w.scan_each_filtered(force,|p|{let e=entry(&t,2,p)?;Ok(e.exists().then_some(e))},&mut record,|p|!rules.excludes(p))?;
             t.execute("INSERT INTO observed_remove SELECT path FROM client_entries WHERE scope=2 AND NOT EXISTS(SELECT 1 FROM observed_stage s WHERE s.path=client_entries.path)",[])?;
         }
         drop(record);batch.flush(&mut |v|catalog::store_in(&t,v))?;
@@ -346,8 +409,17 @@ pub fn prepare(db:&Index)->Result<()>{
     db.db.execute_batch("
         DROP TABLE IF EXISTS temp.sync_plan;DROP TABLE IF EXISTS temp.sync_dirs;DROP TABLE IF EXISTS temp.conflict_dirs;
         CREATE TEMP TABLE sync_plan AS SELECT *,0 AS side,0 AS phase,0 AS depth FROM client_comparison
-          WHERE NOT(lb AND rb AND br=rr);
+          WHERE (NOT(lb AND rb AND br=rr) OR path IN(SELECT path FROM client_cloud_remark)) AND NOT cloudsync_excluded(path);
         CREATE UNIQUE INDEX sync_plan_path ON sync_plan(path);
+        -- A directory containing an excluded item cannot be removed or replaced
+        -- by synchronization. Leave its entire unresolved subtree pending.
+        DROP TABLE IF EXISTS temp.sync_protected_roots;
+        CREATE TEMP TABLE sync_protected_roots(path TEXT PRIMARY KEY) WITHOUT ROWID;
+        INSERT INTO sync_protected_roots SELECT path FROM sync_plan
+          WHERE cloudsync_overlap(path) AND lk<>rk
+          AND (bk='dir' OR (lk='dir' AND rk='file') OR (lk='file' AND rk='dir'));
+        DELETE FROM sync_plan WHERE EXISTS(SELECT 1 FROM sync_protected_roots r
+          WHERE sync_plan.path=r.path OR (sync_plan.path>=r.path||'/' AND sync_plan.path<r.path||'0'));
         CREATE TEMP TABLE sync_dirs(path TEXT PRIMARY KEY,preserve INTEGER NOT NULL) WITHOUT ROWID;
         CREATE TEMP TABLE conflict_dirs(path TEXT PRIMARY KEY) WITHOUT ROWID;
     ")?;
@@ -409,7 +481,7 @@ pub fn work(db:&Index)->Result<Vec<(String,Option<Side>)>>{
 pub fn done(db:&Index,p:&str)->Result<()>{db.db.prepare_cached("DELETE FROM sync_plan WHERE path=?1")?.execute([p])?;Ok(())}
 pub fn settle(db:&Index)->Result<()>{
     let t=db.db.unchecked_transaction()?;
-    t.execute("DELETE FROM client_pending WHERE path IN(SELECT path FROM client_comparison WHERE lb AND rb AND br=rr)",[])?;
+    t.execute("DELETE FROM client_pending WHERE (path IN(SELECT path FROM client_comparison WHERE lb AND rb AND br=rr) AND path NOT IN(SELECT path FROM client_cloud_remark)) OR cloudsync_excluded(path)",[])?;
     t.execute("DELETE FROM client_move_origins WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=0 AND e.path=client_move_origins.path) OR EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=client_move_origins.path)",[])?;
     t.commit()?;Ok(())
 }

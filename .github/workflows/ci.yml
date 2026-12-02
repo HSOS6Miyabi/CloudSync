@@ -36,7 +36,12 @@ jobs:
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
       - if: runner.os == 'Windows'
-        run: cargo test journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
+        run: |
+          cargo test journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --test sync ntfs_usn_ -- --nocapture
+        env:
+          CLOUDSYNC_REQUIRE_USN_TEST: '1'
       - run: cargo build --release
       - if: runner.os == 'Linux'
         run: |
@@ -81,13 +86,21 @@ jobs:
       - run: cmake --build windows/build --config Release --parallel
       - name: Launch WinUI 3 and validate the settings and activity center
         shell: pwsh
-        run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }}
+        run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots
+      - name: Upload rendered Windows screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-ui-screenshots-${{ matrix.arch }}
+          path: dist/ui-screenshots/*.png
+          if-no-files-found: error
       - if: matrix.arch == 'arm64'
         run: cargo test --target ${{ matrix.target }} --all-targets
       - if: matrix.arch == 'arm64'
         run: cargo test --target ${{ matrix.target }} --test sync cloud_filter -- --nocapture
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
+          CLOUDSYNC_EXPLORER_TEST: '1'
       - run: cargo build --release --target ${{ matrix.target }}
       - shell: pwsh
         run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
@@ -120,6 +133,35 @@ jobs:
             dist/installer/CloudSync-Setup-*.exe
             dist/installer/CloudSync-Setup-*.exe.sha256
           if-no-files-found: error
+  explorer:
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-pc-windows-msvc-explorer
+      - run: cargo test --test sync cloud_filter -- --nocapture --test-threads=1
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+          CLOUDSYNC_EXPLORER_TEST: '1'
+      - run: cargo test --test sync ntfs_usn_ -- --nocapture
+        env:
+          CLOUDSYNC_REQUIRE_USN_TEST: '1'
+          CLOUDSYNC_USN_ACCESS: limited
+      - run: cargo build
+      - name: Verify native Windows 11 Explorer menu and availability status
+        shell: powershell
+        run: ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cloudsync-explorer-windows11-arm64
+          path: dist/explorer-review/
+          if-no-files-found: warn
   installer:
     needs: desktop
     strategy:

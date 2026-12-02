@@ -294,3 +294,217 @@ fn cloud_filter_rejects_marking_unverified_content(){
     assert!(!cloudsync::cloud::is_placeholder(&root.join("local")));
     drop(p);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
 }
+
+#[test]
+fn exclusions_preserve_both_sides_and_resume_after_restart(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"excluded",&url);
+    put(&s.w.root,"shared/private/file.txt",b"common");
+    put(&s.w.root,"shared/public.txt",b"old");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let state=c.w.state.clone();let root=c.w.root.clone();
+    fs::write(state.join("exclusions.txt"),"shared/private\nremote-only.txt\n").unwrap();
+    put(&root,"shared/private/file.txt",b"local change");
+    put(&root,"shared/private/local-only.txt",b"private");
+    put(&s.w.root,"shared/private/file.txt",b"remote change");
+    put(&s.w.root,"remote-only.txt",b"remote only");
+    put(&s.w.root,"shared/public.txt",b"new");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    assert_eq!(get(&root,"shared/private/file.txt"),b"local change");
+    assert_eq!(get(&s.w.root,"shared/private/file.txt"),b"remote change");
+    assert!(!s.w.root.join("shared/private/local-only.txt").exists());
+    assert!(!root.join("remote-only.txt").exists());
+    assert_eq!(get(&root,"shared/public.txt"),b"new");
+    drop(c);
+    let mut c=Client::open(&root,&state,url,TOKEN.into(),false).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&root,"shared/private/file.txt"),b"local change");
+    fs::remove_file(state.join("exclusions.txt")).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&root,"shared/private/file.txt"),b"remote change");
+    assert_eq!(get(&s.w.root,"shared/private/local-only.txt"),b"private");
+    assert_eq!(get(&root,"remote-only.txt"),b"remote only");
+    assert!(fs::read_dir(s.w.root.join("shared/private")).unwrap().any(|e|
+        fs::read(e.unwrap().path()).unwrap()==b"local change"));
+    let _=stop.send(());
+}
+
+#[test]
+fn excluded_descendant_blocks_parent_deletion(){
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"protected",&url);
+    put(&s.w.root,"folder/keep.txt",b"remote copy");
+    put(&s.w.root,"folder/other.txt",b"other");
+    s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    fs::write(c.w.state.join("exclusions.txt"),"folder/keep.txt\n").unwrap();
+    c.sync_once(true).unwrap();
+    fs::remove_dir_all(c.w.root.join("folder")).unwrap();
+    assert!(c.sync_once(true).is_err());
+    assert_eq!(get(&s.w.root,"folder/keep.txt"),b"remote copy");
+    assert_eq!(get(&s.w.root,"folder/other.txt"),b"other");
+    let _=stop.send(());
+}
+
+#[cfg(windows)]
+#[test]
+fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
+    fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);put(&s.w.root,"unchanged.bin",b"same");s.refresh(true).unwrap();
+    let mut c=Client::open(&root,&state,url,TOKEN.into(),true).unwrap();
+    c.sync_once(true).unwrap();
+    put(&root,"private.bin",b"local only");
+    fs::write(state.join("exclusions.txt"),"private.bin\nonline.bin\nunchanged.bin\n").unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("private.bin")).unwrap(),Some(true));
+    assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("online.bin")).unwrap(),Some(true));
+    assert_eq!(get(&root,"online.bin"),vec![42;MAX_CHUNK]);
+    assert!(!s.w.root.join("private.bin").exists());
+    put(&root,"online.bin",b"local edit while excluded");
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&s.w.root,"online.bin"),vec![42;MAX_CHUNK]);
+    fs::remove_file(state.join("exclusions.txt")).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&s.w.root,"private.bin"),b"local only");
+    assert_eq!(get(&s.w.root,"online.bin"),b"local edit while excluded");
+    assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("private.bin")).unwrap(),Some(false));
+    assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("unchanged.bin")).unwrap(),Some(false));
+    assert_eq!(get(&root,"unchanged.bin"),b"same");
+    drop(c);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
+}
+#[cfg(windows)]
+#[test]
+fn cloud_filter_honors_shell_pin_attributes(){
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    let(t,s,url,stop)=fixture();let root=t.path().join("cloud-policy");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    let payload=vec![7;2*MAX_CHUNK];put(&s.w.root,"file.bin",&payload);s.refresh(true).unwrap();
+    let mut c=Client::open(&root,&t.path().join("policy-index"),url,TOKEN.into(),true).unwrap();c.sync_once(true).unwrap();
+    let p=root.join("file.bin");
+    let attrib=|a:&str,b:&str|{assert!(std::process::Command::new("attrib.exe").args([a,b]).arg(&p).status().unwrap().success());};
+    attrib("+P","-U");c.sync_once(true).unwrap();
+    assert_eq!(cloudsync::cloud::placeholder_is_pinned(&p).unwrap(),Some(true));
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(payload.len() as u64));
+    attrib("-P","+U");c.sync_once(true).unwrap();
+    assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
+    assert_eq!(get(&root,"file.bin"),payload);
+    drop(c);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
+}
+
+#[cfg(windows)]
+#[test]
+fn cloud_filter_shell_registration_lifecycle(){
+    if std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1"){return;}
+    let(t,_s,url,stop)=fixture();let root=t.path().join("explorer-root");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    let c=Client::open(&root,&t.path().join("explorer-index"),url,TOKEN.into(),true).unwrap();
+    assert!(cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root was not registered");
+    drop(c);
+    assert!(cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root must persist while disconnected");
+    cloudsync::cloud::unregister(&root).unwrap();
+    assert!(!cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root must be removed");
+    let _=stop.send(());
+}
+
+#[test]
+fn server_incremental_observation_preserves_unaffected_paths_and_move_identity(){
+    let(t,s,_url,stop)=fixture();
+    put(&s.w.root,"old/a.txt",b"original");
+    put(&s.w.root,"unrelated.txt",b"indexed");
+    s.refresh(true).unwrap();
+    let before=s.db.lock().unwrap().entry("old/a.txt").unwrap();
+    std::fs::rename(s.w.root.join("old"),s.w.root.join("new")).unwrap();
+    put(&s.w.root,"new/a.txt",b"edited");
+    put(&s.w.root,"unrelated.txt",b"not in this notification batch");
+    {
+        let mut db=s.db.lock().unwrap();
+        assert!(db.observe_paths(&s.w,std::collections::BTreeMap::from([("old".into(),true),("new".into(),true),("new/a.txt".into(),false)])).unwrap());
+        assert!(!db.entry("old/a.txt").unwrap().exists());
+        assert_eq!(db.entry("new/a.txt").unwrap().object_id,before.object_id);
+        assert_eq!(db.entry("new/a.txt").unwrap().hash,digest(b"edited"));
+        assert_eq!(db.entry("unrelated.txt").unwrap().hash,digest(b"indexed"));
+        assert!(!db.observe_paths(&s.w,std::collections::BTreeMap::new()).unwrap());
+        assert!(db.observe_paths(&s.w,std::collections::BTreeMap::from([("unrelated.txt".into(),false)])).unwrap());
+        assert_eq!(db.entry("unrelated.txt").unwrap().hash,digest(b"not in this notification batch"));
+    }
+    drop(t);let _=stop.send(());
+}
+
+#[cfg(windows)]
+#[test]
+fn ntfs_usn_server_and_client_recover_after_restart(){
+    let(t,s,url,stop)=fixture();
+    let sr=s.w.root.clone();let ss=s.w.state.clone();
+    put(&sr,"before/file.txt",b"before");
+    s.refresh(true).unwrap();
+    let mut c=client(t.path(),"usn-client",&url);c.sync_once(true).unwrap();
+    let active=|db:&cloudsync::index::Index| db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='ntfs_usn_cursor')",[],|r|r.get::<_,bool>(0)).unwrap();
+    let both=active(&s.db.lock().unwrap())&&active(&c.db);
+    if !both{
+        assert_ne!(std::env::var("CLOUDSYNC_REQUIRE_USN_TEST").as_deref(),Ok("1"),"USN acceleration must be active on this runner");
+        let _=stop.send(());return;
+    }
+    let local=c.w.root.clone();let state=c.w.state.clone();
+    drop(c);
+    std::fs::rename(local.join("before"),local.join("after")).unwrap();
+    put(&local,"after/file.txt",b"local offline edit");
+    let mut c=Client::open(&local,&state,url,TOKEN.into(),false).unwrap();
+    let (mode,_)=cloudsync::journal::plan_client(&c.w,&c.db,cloudsync::observer::Scan::Full(true),true).unwrap();
+    assert!(matches!(mode,cloudsync::observer::Scan::Paths(_)),"client journal replay: {mode:?}");
+    c.sync_paths(std::collections::BTreeMap::new()).unwrap();
+    assert_eq!(get(&sr,"after/file.txt"),b"local offline edit");
+    put(&sr,"external.txt",b"server edit");
+    {
+        let db=s.db.lock().unwrap();
+        let (mode,_)=cloudsync::journal::plan_server(&s.w,&db,cloudsync::observer::Scan::Unchanged,true).unwrap();
+        assert!(matches!(mode,cloudsync::observer::Scan::Paths(_)),"server journal replay: {mode:?}");
+    }
+    s.refresh_paths(std::collections::BTreeMap::new()).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(get(&local,"external.txt"),b"server edit");
+    assert!(active(&c.db));
+    drop(ss);let _=stop.send(());
+}
+
+#[cfg(windows)]
+#[test]
+fn ntfs_usn_server_reopens_with_retained_identity_and_invalid_cursor_fallback(){
+    use cloudsync::{journal,observer::Scan};
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("server-restart");let state=t.path().join("server-state");
+    fs::create_dir(&root).unwrap();
+    put(&root,"before/a",b"old");put(&root,"untouched",b"same");
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let original=s.db.lock().unwrap().entry("before/a").unwrap();
+    let seq=s.db.lock().unwrap().seq().unwrap();
+    let has_cursor=s.db.lock().unwrap().db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='ntfs_usn_cursor')",[],|r|r.get::<_,bool>(0)).unwrap();
+    if !has_cursor{
+        assert_ne!(std::env::var("CLOUDSYNC_REQUIRE_USN_TEST").as_deref(),Ok("1"),"USN journal must be active");
+        return;
+    }
+    drop(s);
+    fs::rename(root.join("before"),root.join("after")).unwrap();
+    put(&root,"after/a",b"changed");
+    {
+        let w=Workspace::open(&root,&state).unwrap();
+        let db=cloudsync::index::Index::open(&w.state.join("index.db"),&w.root).unwrap();
+        let (mode,_)=journal::plan_server(&w,&db,Scan::Full(true),true).unwrap();
+        match mode{
+            Scan::Paths(paths)=>{assert!(paths.contains_key("before"));assert!(paths.contains_key("after"));assert!(!paths.contains_key("untouched"));}
+            other=>panic!("expected bounded replay on restart, got {other:?}"),
+        }
+    }
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    {
+        let db=s.db.lock().unwrap();
+        assert_eq!(db.entry("after/a").unwrap().object_id,original.object_id);
+        assert_eq!(db.entry("after/a").unwrap().hash,digest(b"changed"));
+        assert!(!db.entry("before/a").unwrap().exists());
+        assert!(db.seq().unwrap()>seq);
+        let raw:String=db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get(0)).unwrap();
+        let mut cursor:serde_json::Value=serde_json::from_str(&raw).unwrap();
+        cursor["journal"]=serde_json::json!(cursor["journal"].as_u64().unwrap()^1);
+        db.db.execute("UPDATE meta SET value=?1 WHERE key='ntfs_usn_cursor'",[cursor.to_string()]).unwrap();
+        let (mode,_)=journal::plan_server(&s.w,&db,Scan::Unchanged,true).unwrap();
+        assert!(matches!(mode,Scan::Full(true)));
+    }
+    s.refresh_paths(std::collections::BTreeMap::new()).unwrap();
+    assert_eq!(s.db.lock().unwrap().entry("after/a").unwrap().hash,digest(b"changed"));
+}

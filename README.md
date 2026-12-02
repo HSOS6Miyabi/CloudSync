@@ -80,13 +80,25 @@ Example nginx configuration (inside the http block):
 
 For systemd, RuntimeDirectory=cloudsync and RuntimeDirectoryMode=0750 can manage the socket directory. Set the service's Group to an appropriate shared group and grant the nginx workers membership. An empty Connection header for ordinary requests allows upstream keep-alive; WebSocket requests receive the upgrade header.
 
+## Selective synchronization
+
+Create `exclusions.txt` in a client's separate index directory. Use one workspace-relative file or directory path per line (UTF-8, with forward slashes or Windows backslashes). A directory rule also excludes all descendants. For example:
+
+    Documents/Private
+    build
+    local-notes.txt
+
+In the Windows desktop settings, open **Sync and backup → Selective synchronization → Edit synchronization exclusions** to edit this list.
+
+Paths use the same case-insensitive comparison as the synchronization index. Rules are reloaded before each synchronization pass. Existing local and server files are retained; excluded paths are not scanned, uploaded, downloaded or treated as deletions. A directory deletion or type replacement that would affect an excluded descendant is deferred. Remove a rule to reconcile the path against its retained common history, including conflict preservation. The rules are local to this client and do not change other devices or server-side permissions.
+
 ## Workspace safety
 
 The index is bound to the workspace's filesystem identity as well as its configured path. On Windows and Unix, a different directory or an unmounted volume exposing an underlying directory at the same path is rejected on restart. Reconnect the original volume before restarting synchronization. When intentionally migrating to a different filesystem, create a separate index after securing and reviewing existing data on both peers.
 
 ## Synchronization performance
 
-The native client uses eight simultaneous chunk transfers by default. Set `--parallelism 1` through `--parallelism 32`, or change the concurrency in the desktop advanced settings. Filesystem notifications restrict ordinary scans to affected paths and subtrees. On NTFS, the agent and server save a USN journal checkpoint in SQLite and replay affected file IDs and paths after restart. The journal is opened read-only when the current user's permissions allow it; CloudSync never creates or resets the volume journal or requests elevation. Journal rollover, unavailable access, unsupported records and replay limits trigger directory verification. Other filesystems use notification-driven scans and startup verification. Periodic full content verification remains enabled on every platform. Server WebDAV locks prevent native protocol mutations until the corresponding DAV lock is released.
+The native client uses eight simultaneous chunk transfers by default. Set `--parallelism 1` through `--parallelism 32`, or change the concurrency in the desktop advanced settings. Filesystem notifications restrict ordinary scans to affected paths and subtrees. On local NTFS volumes, the agent and server save a USN journal checkpoint in SQLite and replay affected file IDs and paths after restart. Both query indexed file identities, and the server stages only affected paths and subtrees in SQLite before committing changes. An idle or small incremental observation does not enumerate the complete server index. CloudSync first attempts read-only volume access and can use the Windows nonprivileged USN read control with limited access when ordinary volume access is denied. It checks both query and read capability before accepting a checkpoint. CloudSync never creates or resets the volume journal or requests elevation. Set `CLOUDSYNC_USN_ACCESS=limited` to restrict the agent to limited-access journal reads, or `CLOUDSYNC_USN_ACCESS=off` to use directory notifications and verification alone. Journal rollover, unavailable access, unsupported records and replay limits trigger directory verification. Other filesystems use notification-driven scans and startup verification. Periodic full content verification remains enabled on every platform. Server WebDAV locks prevent native protocol mutations until the corresponding DAV lock is released.
 
 The SQLite content catalog records verified chunk hashes and offsets in existing ordinary files. Uploads and downloads can reuse matching chunks from other indexed files, including copies and moved files. No separate permanent content store is required. Both transfer directions negotiate Zstandard compression when it reduces the payload.
 

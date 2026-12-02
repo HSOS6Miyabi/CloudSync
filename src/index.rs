@@ -5,6 +5,21 @@ use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,path::Path};
 
 pub const RETENTION:u64=65536;
+const PARTIAL_COLLISION_SQL:&str="SELECT EXISTS(SELECT 1 FROM entries e
+    WHERE cloudsync_fold(e.path)=?1 AND e.path<>?2
+    AND NOT EXISTS(SELECT 1 FROM scan_remove r WHERE r.path=e.path AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=e.path)))";
+const PARTIAL_MOVE_SQL:&str="SELECT json_extract(o.entry,'$.object_id') FROM entries o
+    WHERE json_extract(o.entry,'$.file_key')=?1
+    AND EXISTS(SELECT 1 FROM scan_remove r WHERE r.path=o.path)
+    AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=o.path)
+    AND (SELECT count(*) FROM (SELECT 1 FROM entries x WHERE json_extract(x.entry,'$.file_key')=?1 LIMIT 2))=1
+    AND (SELECT count(*) FROM (SELECT 1 FROM scan_stage x WHERE x.file_key=?1 LIMIT 2))=1 LIMIT 1";
+const FULL_MOVE_SQL:&str="SELECT json_extract(o.entry,'$.object_id') FROM entries o
+    WHERE json_extract(o.entry,'$.file_key')=?1
+    AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=o.path)
+    AND (SELECT count(*) FROM (SELECT 1 FROM entries x WHERE json_extract(x.entry,'$.file_key')=?1 LIMIT 2))=1
+    AND (SELECT count(*) FROM (SELECT 1 FROM scan_stage x WHERE x.file_key=?1 LIMIT 2))=1 LIMIT 1";
+
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Change{pub seq:u64,pub path:String,pub entry:Entry}
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -145,7 +160,9 @@ impl Index{
         crate::storage::init(&result.db)?;
         crate::clientdb::init(&result.db)?;
         crate::range_tree::init(&result.db)?;
-        result.db.execute_batch("CREATE INDEX IF NOT EXISTS entries_object_id ON entries(json_extract(entry,'$.object_id'));")?;
+        result.db.execute_batch("CREATE INDEX IF NOT EXISTS entries_object_id ON entries(json_extract(entry,'$.object_id'));
+            CREATE INDEX IF NOT EXISTS entries_file_key ON entries(json_extract(entry,'$.file_key'));
+            CREATE INDEX IF NOT EXISTS entries_folded_path ON entries(cloudsync_fold(path));")?;
         Ok(result)
     }
     pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
@@ -201,9 +218,13 @@ impl Index{
     // A complete scan is staged in a disk-backed SQLite temporary table.
     // No namespace change is published until enumeration and validation finish.
     pub fn observe_stream(&mut self,produce:impl FnOnce(&Connection,&mut dyn FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<()>)->Result<bool>{
+        self.observe_staged(false,produce)
+    }
+    fn observe_staged(&mut self,partial:bool,produce:impl FnOnce(&Connection,&mut dyn FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<()>)->Result<bool>{
         let before=self.seq()?;
         let t=self.db.transaction()?;
-        t.execute_batch("DROP TABLE IF EXISTS temp.scan_stage;
+        t.execute_batch("DROP TABLE IF EXISTS temp.scan_remove;DROP TABLE IF EXISTS temp.scan_stage;
+            CREATE TEMP TABLE scan_remove(path TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TEMP TABLE scan_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,entry TEXT NOT NULL,file_key TEXT NOT NULL,moved_id TEXT) WITHOUT ROWID;")?;
         {
             let mut insert=t.prepare_cached("INSERT INTO scan_stage(path,folded,entry,file_key) VALUES(?1,?2,?3,?4)")?;
@@ -218,21 +239,47 @@ impl Index{
         }
         t.execute_batch("CREATE INDEX scan_stage_key ON scan_stage(file_key);
             CREATE INDEX IF NOT EXISTS entries_file_key ON entries(json_extract(entry,'$.file_key'));")?;
-        // Match unambiguous identities before removing old namespace entries.
+        if partial{
+            // Bind the folded path as a parameter: a correlated expression
+            // comparison can cause SQLite to scan the complete entries index.
+            let mut staged=t.prepare("SELECT path,folded FROM scan_stage")?;
+            let mut rows=staged.query([])?;
+            let mut check=t.prepare_cached(PARTIAL_COLLISION_SQL)?;
+            while let Some(r)=rows.next()?{
+                let p:String=r.get(0)?;let folded:String=r.get(1)?;
+                let collision:bool=check.query_row(params![folded,p],|r|r.get(0))?;
+                ensure!(!collision,"case collision in changed paths: {p}");
+            }
+        }
+        // Match unambiguous file identities before removing old namespace
+        // entries. Use parameterized index lookups, including for partial scans.
         if before>0{
-            t.execute_batch("UPDATE scan_stage AS s SET moved_id=(
-                SELECT json_extract(o.entry,'$.object_id') FROM entries o
-                WHERE json_extract(o.entry,'$.file_key')=s.file_key
-                  AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=o.path)
-                  AND (SELECT count(*) FROM entries x WHERE json_extract(x.entry,'$.file_key')=s.file_key)=1
-                LIMIT 1
-            ) WHERE file_key<>'' AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.path=s.path)
-              AND (SELECT count(*) FROM scan_stage x WHERE x.file_key=s.file_key)=1;")?;
+            let sql=if partial{PARTIAL_MOVE_SQL}else{FULL_MOVE_SQL};
+            let mut after=String::new();
+            loop{
+                let candidates={
+                    let mut q=t.prepare_cached("SELECT s.path,s.file_key FROM scan_stage s LEFT JOIN entries e ON e.path=s.path
+                        WHERE s.path>?1 AND s.file_key<>'' AND e.path IS NULL ORDER BY s.path LIMIT 1024")?;
+                    let rows=q.query_map([&after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                if candidates.is_empty(){break;}
+                after=candidates.last().unwrap().0.clone();
+                let mut lookup=t.prepare_cached(sql)?;
+                let mut update_stage=t.prepare_cached("UPDATE scan_stage SET moved_id=?2 WHERE path=?1")?;
+                for(p,key)in candidates{
+                    let moved:Option<String>=lookup.query_row([&key],|r|r.get(0)).optional()?.flatten();
+                    if let Some(id)=moved{update_stage.execute(params![p,id])?;}
+                }
+            }
         }
         let mut after=String::new();
         loop{
             let removed={
-                let mut q=t.prepare_cached("SELECT e.path FROM entries e WHERE e.path>?1 AND NOT EXISTS(SELECT 1 FROM scan_stage s WHERE s.path=e.path) ORDER BY e.path LIMIT 1024")?;
+                let sql=if partial{
+                    "SELECT e.path FROM scan_remove e WHERE e.path>?1 AND NOT EXISTS(SELECT 1 FROM scan_stage s WHERE s.path=e.path) ORDER BY e.path LIMIT 1024"
+                }else{"SELECT e.path FROM entries e WHERE e.path>?1 AND NOT EXISTS(SELECT 1 FROM scan_stage s WHERE s.path=e.path) ORDER BY e.path LIMIT 1024"};
+                let mut q=t.prepare_cached(sql)?;
                 let rows=q.query_map([&after],|r|r.get::<_,String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
@@ -261,13 +308,50 @@ impl Index{
             }
             prune_changes(&t)?;
         }
-        t.execute_batch("DROP TABLE scan_stage;")?;
+        t.execute_batch("DROP TABLE scan_stage;DROP TABLE scan_remove;")?;
         prune_changes(&t)?;t.commit()?;Ok(self.seq()?>before)
     }
     pub fn observe_filesystem(&mut self,w:&Workspace,force:bool)->Result<bool>{
         self.observe_stream(|db,visit|w.scan_each(force,|p|{
             let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
         },|p,e,m|visit(p,e,m)))
+    }
+    /// Reconcile only affected paths, staging complete affected subtrees before
+    /// committing. Unrelated rows are neither enumerated nor deserialized.
+    pub fn observe_paths(&mut self,w:&Workspace,paths:BTreeMap<String,bool>)->Result<bool>{
+        if paths.is_empty(){w.verify()?;return Ok(false);}
+        self.observe_staged(true,|db,visit|{
+            w.verify()?;
+            let mut paths:Vec<_>=paths.into_iter().collect();
+            paths.sort_by_key(|(p,_)|(p.matches('/').count(),p.clone()));
+            let mut covered=std::collections::BTreeSet::new();
+            for(p,structural)in paths{
+                ensure!(valid_path(&p),"invalid changed path");
+                if p.match_indices('/').any(|(i,_)|covered.contains(&p[..i])){continue;}
+                let old=get_entry(db,&p)?;
+                let (e,m)=w.inspect_content(&p,Some(&old),true,true,false)?;
+                let subtree=!e.exists()||old.kind=="dir"&&e.kind!="dir"||e.kind=="dir"&&(structural||old.kind!="dir");
+                if subtree{
+                    let lo=format!("{p}/");let hi=format!("{p}0");
+                    db.execute("INSERT OR IGNORE INTO scan_remove SELECT path FROM entries WHERE path=?1 OR (path>=?2 AND path<?3)",params![p,lo,hi])?;
+                    covered.insert(p.clone());
+                }else{
+                    db.execute("INSERT OR IGNORE INTO scan_remove SELECT path FROM entries WHERE path=?1",[&p])?;
+                }
+                if !e.exists(){continue;}
+                let directory=e.kind=="dir";visit(p.clone(),e,m)?;
+                if directory&&subtree{
+                    for d in walkdir::WalkDir::new(w.path(&p)?).min_depth(1).into_iter()
+                        .filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)){
+                        let d=d?;let name=d.path().strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
+                        let old=get_entry(db,&name)?;
+                        let (e,m)=w.inspect_content(&name,Some(&old),true,true,false)?;
+                        ensure!(e.exists(),"entry changed during observation");visit(name,e,m)?;
+                    }
+                }
+            }
+            w.verify()
+        })
     }
     pub fn page(&self,epoch:&str,after:u64)->Result<Page>{
         let mut page=Page{epoch:self.epoch()?,seq:self.seq()?,floor:number(&self.db,"floor")?,reset:false,changes:Vec::new(),anchor:None,checkpoint:None,head_checkpoint:None};
@@ -464,5 +548,30 @@ impl Index{
         }
         t.execute("DELETE FROM client_operations WHERE path=?1",[p])?;
         t.commit()?;Ok(())
+    }
+}
+
+#[cfg(test)]
+mod indexed_observation_tests{
+    use super::*;
+    #[test]
+    fn partial_observation_uses_identity_and_path_indexes(){
+        let t=tempfile::tempdir().unwrap();
+        let db=Index::open(&t.path().join("index.db"),t.path()).unwrap();
+        db.db.execute_batch("CREATE TEMP TABLE scan_remove(path TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TEMP TABLE scan_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE,file_key TEXT) WITHOUT ROWID;
+            CREATE INDEX scan_stage_key ON scan_stage(file_key);").unwrap();
+        let plan=|sql:&str,args:&[&dyn rusqlite::ToSql]|{
+            let mut q=db.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows=q.query_map(args,|r|r.get::<_,String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let collision=plan(PARTIAL_COLLISION_SQL,&[&"a",&"A"]);
+        assert!(collision.iter().any(|s|s.contains("SEARCH")&&s.contains("entries_folded_path")),"{collision:?}");
+        for sql in [PARTIAL_MOVE_SQL,FULL_MOVE_SQL]{
+            let move_plan=plan(sql,&[&"a:1"]);
+            assert!(move_plan.iter().any(|s|s.contains("SEARCH")&&s.contains("entries_file_key")),"{move_plan:?}");
+            assert!(move_plan.iter().any(|s|s.contains("SEARCH")&&s.contains("scan_stage_key")),"{move_plan:?}");
+        }
     }
 }

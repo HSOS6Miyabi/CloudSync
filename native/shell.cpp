@@ -1,0 +1,156 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <sddl.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.Storage.Provider.h>
+#include <winrt/Windows.Security.Cryptography.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <string>
+#include <vector>
+#include <cstdint>
+#include <cwchar>
+#include <cstdio>
+
+namespace {
+using namespace winrt;
+using namespace Windows::Storage;
+using namespace Windows::Storage::Provider;
+using namespace Windows::Security::Cryptography;
+constexpr winrt::guid provider{0x47fd9afa,0x242a,0x4437,{0x91,0xf3,0x9a,0x5b,0x89,0x56,0x82,0x1c}};
+struct Handle {
+    HANDLE h;
+    ~Handle(){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
+};
+struct Apartment {
+    Apartment(){winrt::init_apartment(winrt::apartment_type::multi_threaded);}
+    ~Apartment(){winrt::uninit_apartment();}
+};
+std::wstring shell_path(const wchar_t* root){
+    std::wstring p(root);
+    if(p.rfind(L"\\\\?\\UNC\\",0)==0)return L"\\\\"+p.substr(8);
+    if(p.rfind(L"\\\\?\\",0)==0)return p.substr(4);
+    return p;
+}
+BY_HANDLE_FILE_INFORMATION folder_id(const wchar_t* root){
+    Handle f{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    if(f.h==INVALID_HANDLE_VALUE)throw_last_error();
+    BY_HANDLE_FILE_INFORMATION info{};
+    if(!GetFileInformationByHandle(f.h,&info))throw_last_error();
+    return info;
+}
+std::wstring root_id(const wchar_t* root){
+    Handle token{nullptr};
+    if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.h))throw_last_error();
+    DWORD size=0;GetTokenInformation(token.h,TokenUser,nullptr,0,&size);
+    if(!size)throw_last_error();
+    std::vector<uint8_t> data(size);
+    if(!GetTokenInformation(token.h,TokenUser,data.data(),size,&size))throw_last_error();
+    LPWSTR sid=nullptr;
+    if(!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(data.data())->User.Sid,&sid))throw_last_error();
+    std::wstring id=L"CloudSync!";id+=sid;LocalFree(sid);
+    auto f=folder_id(root);
+    wchar_t suffix[64]{};
+    swprintf_s(suffix,L"!%08lx-%08lx%08lx",f.dwVolumeSerialNumber,f.nFileIndexHigh,f.nFileIndexLow);
+    return id+suffix;
+}
+bool exact(const StorageProviderSyncRootInfo& info,const wchar_t* root){
+    if(!info||info.ProviderId()!=provider)return false;
+    auto a=folder_id(info.Path().as<IStorageItem>().Path().c_str()),b=folder_id(root);
+    return a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow;
+}
+bool registry_root(const std::wstring& id,const wchar_t* root){
+    auto key=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\"+id+L"\\UserSyncRoots";
+    auto sid=id.substr(id.find(L'!')+1,id.rfind(L'!')-id.find(L'!')-1);
+    DWORD bytes=0;
+    auto status=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),sid.c_str(),RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,nullptr,&bytes);
+    if(status==ERROR_FILE_NOT_FOUND||status==ERROR_PATH_NOT_FOUND)return false;
+    if(status!=ERROR_SUCCESS)throw_hresult(HRESULT_FROM_WIN32(status));
+    if(bytes>65536)return false;
+    std::vector<wchar_t> value(bytes/sizeof(wchar_t)+1);
+    status=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),sid.c_str(),RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,value.data(),&bytes);
+    if(status!=ERROR_SUCCESS)throw_hresult(HRESULT_FROM_WIN32(status));
+    auto a=folder_id(value.data()),b=folder_id(root);
+    if(a.dwVolumeSerialNumber!=b.dwVolumeSerialNumber||a.nFileIndexHigh!=b.nFileIndexHigh||a.nFileIndexLow!=b.nFileIndexLow)
+        throw_hresult(E_ACCESSDENIED);
+    return true;
+}
+void shell_error(const char* operation,hresult_error const& e){
+    std::fprintf(stderr,"CloudSync Explorer %s: 0x%08lx\n",operation,static_cast<unsigned long>(e.code().value));
+}
+std::wstring icon(){
+    wchar_t module[32768]{};
+    auto n=GetModuleFileNameW(nullptr,module,32768);
+    if(n&&n<32768){
+        std::wstring path(module,n);auto slash=path.find_last_of(L'\\');
+        if(slash!=std::wstring::npos){
+            path.resize(slash+1);path+=L"CloudSyncDesktop.exe";
+            if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)return path+L",0";
+        }
+    }
+    return L"%SystemRoot%\\System32\\shell32.dll,3";
+}
+}
+extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len){
+    const char* operation="initialize";
+    try{
+        Apartment apartment;
+        auto id=root_id(root);
+        operation="read existing registration";
+        const bool existing=registry_root(id,root);
+        operation="open storage folder";
+        auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
+        operation="configure registration";
+        StorageProviderSyncRootInfo info;
+        info.Id(id);
+        info.Path(folder);
+        info.ProviderId(provider);
+        info.DisplayNameResource(L"CloudSync");
+        info.IconResource(icon());
+        info.Version(L"0.1.0");
+        info.AllowPinning(true);
+        info.HydrationPolicy(StorageProviderHydrationPolicy::Progressive);
+        info.HydrationPolicyModifier(StorageProviderHydrationPolicyModifier::None);
+        info.PopulationPolicy(StorageProviderPopulationPolicy::AlwaysFull);
+        info.InSyncPolicy(StorageProviderInSyncPolicy::FileLastWriteTime);
+        info.HardlinkPolicy(StorageProviderHardlinkPolicy::None);
+        info.ShowSiblingsAsGroup(false);
+        info.Context(CryptographicBuffer::CreateFromByteArray(array_view<const uint8_t>(identity,identity+len)));
+        operation="register sync root";
+        for(int attempt=0;attempt<3;++attempt){
+            try{
+                StorageProviderSyncRootManager::Register(info);
+                operation="verify registry";
+                if(registry_root(id,root))return S_OK;
+                throw_hresult(E_FAIL);
+            }catch(hresult_error const& e){
+                shell_error(operation,e);
+                if(attempt==2)throw;
+                Sleep(250*(attempt+1));
+                operation="register sync root";
+            }
+        }
+        return existing&&registry_root(id,root)?S_OK:E_FAIL;
+    }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
+    catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_shell_registered(const wchar_t* root){
+    try{return registry_root(root_id(root),root)?S_OK:S_FALSE;}
+    catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_shell_unregister(const wchar_t* root){
+    try{
+        auto id=root_id(root);
+        if(!registry_root(id,root))return S_FALSE;
+        Apartment apartment;
+        for(int attempt=0;attempt<3;++attempt){
+            try{StorageProviderSyncRootManager::Unregister(id);}
+            catch(hresult_error const& e){shell_error("unregister sync root",e);}
+            if(!registry_root(id,root))return S_OK;
+            Sleep(250*(attempt+1));
+        }
+        return E_FAIL;
+    }catch(...){return winrt::to_hresult();}
+}
