@@ -254,7 +254,27 @@ impl Store{
             Self::Local(root)=>{fs::create_dir_all(local_path(root,p)?)?;Ok(())}
             Self::Sftp(s)=>s.mkdir(p),
             Self::Remote{op,runtime,..}=>{
-                if op.info().capability().create_dir{runtime.block_on(op.create_dir(&format!("{p}/")))?;}
+                if op.info().capability().create_dir {
+                    let path=format!("{p}/");
+                    let webdav=op.info().scheme()=="webdav";
+                    for attempt in 0..8 {
+                        match runtime.block_on(op.create_dir(&path)) {
+                            Ok(())=>return Ok(()),
+                            Err(error)=>{
+                                // Concurrent MKCOL requests can receive HTTP 423 until
+                                // the other request finishes creating this directory.
+                                if webdav && runtime.block_on(op.stat(&path)).is_ok_and(|entry|entry.is_dir()){
+                                    return Ok(());
+                                }
+                                if !webdav || !error.is_temporary() || attempt==7 {
+                                    return Err(error.into());
+                                }
+                                std::thread::sleep(Duration::from_millis((40u64<<attempt).min(1000)));
+                            }
+                        }
+                    }
+                    unreachable!()
+                }
                 Ok(())
             }
         }
