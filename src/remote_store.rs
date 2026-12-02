@@ -136,7 +136,14 @@ impl Sftp{
             if !path.is_empty(){path.push('/');}path.push_str(part);
             match self.stat(&path)?{
                 Some(s)=>ensure!(!s.file,"SFTP parent is not a directory"),
-                None=>self.session.mkdir(&self.path(&path),0o700)?,
+                None=>{
+                    if let Err(error)=self.session.mkdir(&self.path(&path),0o700){
+                        match self.stat(&path)?{
+                            Some(s)=>ensure!(!s.file,"SFTP parent is not a directory"),
+                            None=>return Err(error.into()),
+                        }
+                    }
+                },
             }
         }
         Ok(())
@@ -263,7 +270,7 @@ impl Store{
                             Err(error)=>{
                                 // Concurrent MKCOL requests can receive HTTP 423 until
                                 // the other request finishes creating this directory.
-                                if webdav && runtime.block_on(op.stat(&path)).is_ok_and(|entry|entry.is_dir()){
+                                if runtime.block_on(op.stat(&path)).is_ok_and(|entry|entry.is_dir()){
                                     return Ok(());
                                 }
                                 if !webdav || !error.is_temporary() || attempt==7 {

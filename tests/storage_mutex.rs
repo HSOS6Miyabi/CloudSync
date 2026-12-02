@@ -105,3 +105,28 @@ fn concurrent_webdav_directory_creation(){
     assert_eq!(store.read_all("cloudsync/shared-directory/probe").unwrap(),b"verified");
     store.delete_file("cloudsync/shared-directory/probe").unwrap();
 }
+
+#[test]
+fn concurrent_sftp_directory_creation(){
+    let Some(path)=std::env::var_os("CLOUDSYNC_MUTEX_TEST_CONFIG")else{return};
+    let config=Config::read(std::path::Path::new(&path)).unwrap();
+    if config.backend!="sftp"{return}
+    let start=Arc::new(Barrier::new(4));
+    std::thread::scope(|scope|{
+        let mut workers=Vec::new();
+        for _ in 0..4{
+            let config=&config;
+            let start=start.clone();
+            workers.push(scope.spawn(move||{
+                let store=config.open().unwrap();
+                start.wait();
+                store.mkdir("cloudsync/shared-sftp-directory").unwrap();
+            }));
+        }
+        for worker in workers{worker.join().unwrap();}
+    });
+    let store=config.open().unwrap();
+    store.put_bytes("cloudsync/shared-sftp-directory/probe",b"verified").unwrap();
+    assert_eq!(store.read_all("cloudsync/shared-sftp-directory/probe").unwrap(),b"verified");
+    store.delete_file("cloudsync/shared-sftp-directory/probe").unwrap();
+}
