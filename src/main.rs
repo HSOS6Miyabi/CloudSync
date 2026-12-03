@@ -89,7 +89,7 @@ fn main()->Result<()>{
                 let bytes=b"CloudSync storage connection test";
                 let result=(||->Result<()>{
                     store.put_bytes(&path,bytes)?;
-                    ensure!(store.read_all(&path)?==bytes,"storage connection test read-back differs");
+                    ensure!(store.read_all(&path)?.as_slice()==bytes,"storage connection test read-back differs");
                     Ok(())
                 })();
                 let cleanup=store.delete_file(&path);
