@@ -14,6 +14,8 @@ struct Args{
 }
 #[derive(Subcommand)]
 enum Command{
+    /// Check a storage destination without initializing a workspace.
+    StorageTest{#[arg(long)]storage:PathBuf,#[arg(long)]write:bool},
     /// Remove an abandoned storage mutex after every destination client stops.
     StorageUnlock{#[arg(long)]storage:PathBuf,#[arg(long,default_value=".cloudsync-direct/write.lock")]path:String,#[arg(long)]all_clients_stopped:bool},
     /// Locate the workspace containing a Shell selection.
@@ -78,6 +80,24 @@ fn main()->Result<()>{
         if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.detached(profile)?;}Ok(())
     };
     match a.command{
+        Command::StorageTest{storage,write}=>{
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let store=config.open()?;
+            store.list("")?;
+            if write{
+                let path=format!(".cloudsync-connection-test-{}",cloudsync::model::new_id());
+                let bytes=b"CloudSync storage connection test";
+                let result=(||->Result<()>{
+                    store.put_bytes(&path,bytes)?;
+                    ensure!(store.read_all(&path)?==bytes,"storage connection test read-back differs");
+                    Ok(())
+                })();
+                let cleanup=store.delete_file(&path);
+                result?;
+                cleanup?;
+            }
+            println!("Storage connection test passed");Ok(())
+        },
         Command::StorageUnlock{storage,path,all_clients_stopped}=>{
             ensure!(matches!(path.as_str(),".cloudsync-direct/write.lock"|"cloudsync/writer.lock"|"cloudsync/coordination.lock"),"unsupported storage mutex path");
             cloudsync::remote_store::Config::read(&storage)?.open()?.unlock(&path,all_clients_stopped)
