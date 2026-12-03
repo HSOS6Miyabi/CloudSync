@@ -62,8 +62,8 @@ struct StorageCredential{
     TextBox environment{nullptr};
 };
 struct StoragePane{
-    StackPanel page{nullptr};
-    Expander advanced{nullptr},environment{nullptr};
+    StackPanel page{nullptr},authentication{nullptr},transfers{nullptr},advancedPage{nullptr};
+    Expander environment{nullptr};
     std::vector<StorageField> fields;
     std::vector<StorageCredential> credentials;
 };
@@ -71,8 +71,37 @@ struct StorageEditor{
     ContentDialog dialog;
     ComboBox backend;
     ScrollViewer scroll;
-    StackPanel form;
+    StackPanel form,contents;
+    Grid categories;
+    std::vector<Button> categoryButtons;
     std::vector<StoragePane> panes;
+    static constexpr wchar_t const* categoryNames[]={L"Connection",L"Credentials",L"Transfer",L"Advanced"};
+    static constexpr wchar_t const* categoryKeys[]={L"connection",L"credentials",L"transfer",L"advanced"};
+    int activeCategory=0;
+    std::vector<int> available_categories(int selected)const{
+        if(selected==0)return {0};
+        if(selected==1)return {0,1,2,3};
+        if(selected==2)return {0,1,3};
+        return {0,1};
+    }
+    void select_category(int category){
+        int selected=backend.SelectedIndex();if(selected<0||selected>=static_cast<int>(panes.size()))return;
+        auto available=available_categories(selected);
+        if(std::find(available.begin(),available.end(),category)==available.end())category=0;
+        activeCategory=category;
+        categories.Visibility(available.size()>1?Visibility::Visible:Visibility::Collapsed);
+        for(int i=0;i<4;++i){
+            bool visible=std::find(available.begin(),available.end(),i)!=available.end();
+            categoryButtons[i].Visibility(visible?Visibility::Visible:Visibility::Collapsed);
+            categories.ColumnDefinitions().GetAt(i).Width({visible?1.0:0.0,visible?GridUnitType::Star:GridUnitType::Pixel});
+            categoryButtons[i].IsEnabled(i!=category);
+        }
+        for(size_t i=0;i<panes.size();++i){
+            auto& pane=panes[i];StackPanel panels[]={pane.page,pane.authentication,pane.transfers,pane.advancedPage};
+            for(int j=0;j<4;++j)panels[j].Visibility(static_cast<int>(i)==selected&&j==category?Visibility::Visible:Visibility::Collapsed);
+        }
+        scroll.ChangeView(nullptr,box_value(0.0).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+    }
     StorageMap originalOptions,originalCredentials;
     int originalBackend=-1;
     static constexpr wchar_t const* names[]={L"Local folder",L"S3 / S3-compatible",L"WebDAV",L"SFTP (SSH)",L"FTP",L"FTPS (explicit TLS)"};
@@ -102,8 +131,9 @@ struct StorageEditor{
         env.Children().Append(name);pane.credentials.push_back({key,L"",password,name});
     }
     void browse_field(StoragePane& pane,StackPanel const& parent,wchar_t const* key,wchar_t const* label,HWND owner,bool directory){
-        auto box=field(pane,parent,key,label).input;
-        auto select=button(directory?L"Choose folder…":L"Choose file…");
+        Grid row;ColumnDefinition mainColumn,buttonColumn;mainColumn.Width({1,GridUnitType::Star});buttonColumn.Width({1,GridUnitType::Auto});row.ColumnDefinitions().Append(mainColumn);row.ColumnDefinitions().Append(buttonColumn);row.ColumnSpacing(8);
+        StackPanel input;auto box=field(pane,input,key,label).input;row.Children().Append(input);
+        auto select=button(L"Browse…");Automation::AutomationProperties::SetName(select,hstring(std::wstring(L"Browse ")+label));select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);
         select.Click([box,owner,directory](auto&&,auto&&){
             try{
                 auto picker=create_instance<IFileOpenDialog>(CLSID_FileOpenDialog);
@@ -113,25 +143,29 @@ struct StorageEditor{
                 com_ptr<IShellItem> item;check_hresult(picker->GetResult(item.put()));
                 PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));box.Text(hstring(raw));CoTaskMemFree(raw);
             }catch(hresult_error const& e){MessageBoxW(owner,e.message().c_str(),L"CloudSync",MB_ICONERROR);}
-        });parent.Children().Append(select);
+        });row.Children().Append(select);parent.Children().Append(row);
     }
     explicit StorageEditor(Window const& window,std::wstring const& source){
         auto owner=hwnd(window);auto root=window.Content().as<FrameworkElement>();
         dialog.XamlRoot(root.XamlRoot());dialog.RequestedTheme(root.ActualTheme());dialog.Title(box_value(L"Configure storage"));
         dialog.PrimaryButtonText(L"Save configuration");dialog.CloseButtonText(L"Cancel");
-        form.Spacing(14);form.Padding({0,0,12,4});
-        form.Children().Append(subdued(L"Select a storage protocol. Credentials entered here are encrypted for your Windows account. You can also reference environment variables."));
+        form.Spacing(10);form.Padding({0,0,4,4});contents.Padding({0,4,12,4});
+        contents.Spacing(0);
         backend.Header(box_value(L"Storage backend"));backend.HorizontalAlignment(HorizontalAlignment::Stretch);
         Automation::AutomationProperties::SetName(backend,L"Storage backend");
         for(auto name:names)backend.Items().Append(box_value(name));
         form.Children().Append(backend);
+        categories.ColumnSpacing(4);
+        for(int i=0;i<4;++i){ColumnDefinition column;column.Width({1,GridUnitType::Star});categories.ColumnDefinitions().Append(column);Button tab;tab.Content(box_value(categoryNames[i]));tab.HorizontalAlignment(HorizontalAlignment::Stretch);tab.Padding({4,6,4,6});tab.Click([this,i](auto&&,auto&&){select_category(i);});Grid::SetColumn(tab,i);categories.Children().Append(tab);categoryButtons.push_back(tab);}
+        form.Children().Append(categories);
         panes.resize(std::size(keys));
         for(size_t i=0;i<panes.size();++i){
             auto& pane=panes[i];pane.page=StackPanel();pane.page.Spacing(12);
             auto main=pane.page;
-            auto auth=StackPanel();auth.Spacing(10);
+            pane.authentication=StackPanel();pane.authentication.Spacing(10);auto auth=pane.authentication;
             auto env=StackPanel();env.Spacing(10);
-            auto advanced=StackPanel();advanced.Spacing(10);
+            pane.transfers=StackPanel();pane.transfers.Spacing(10);auto transfers=pane.transfers;
+            pane.advancedPage=StackPanel();pane.advancedPage.Spacing(10);auto advanced=pane.advancedPage;
             if(i==0){
                 main.Children().Append(subdued(L"Use a local disk, removable drive or an operating-system mounted network share."));
                 browse_field(pane,main,L"root",L"Destination folder",owner,true);
@@ -141,17 +175,18 @@ struct StorageEditor{
                     field(pane,main,L"endpoint",L"Endpoint URL (optional for AWS)",L"",L"https://s3.example.com");
                     field(pane,main,L"bucket",L"Bucket name",L"",L"my-bucket");
                     field(pane,main,L"root",L"Object prefix",L"/",L"/documents");
-                    field(pane,main,L"region",L"Signing region (optional for custom endpoints)",L"",L"us-east-1 or auto");
-                    main.Children().Append(subdued(L"Custom endpoints with no region use us-east-1 for signing. Enter the provider’s required value if different."));
+                    field(pane,main,L"region",L"Signing region (optional)",L"",L"us-east-1");
+                    
                     choice(pane,main,L"enable_virtual_host_style",L"Bucket addressing",{{L"",L"Path style (default)"},{L"true",L"Virtual-host style"},{L"false",L"Path style (explicit)"}});
+                    main.Children().Append(subdued(L"Custom endpoint + empty region: sign with us-east-1. Use the region required by your provider if different."));
                     credential(pane,auth,env,L"access_key_id",L"Access key ID");
                     credential(pane,auth,env,L"secret_access_key",L"Secret access key");
                     credential(pane,auth,env,L"session_token",L"Session token (optional)");
                     auth.Children().Append(subdued(L"Leave both keys empty to use the AWS credential provider chain, or supply both keys."));
-                    advanced.Children().Append(text(L"Multipart uploads",15,true));
-                    field(pane,advanced,L"multipart_part_mib",L"Part size (MiB, 5–512)",L"16");
-                    field(pane,advanced,L"multipart_concurrency",L"Concurrent parts (1–16)",L"4");
-                    advanced.Children().Append(subdued(L"Maximum configured part buffers: 1024 MiB. Large objects automatically use larger parts to stay within the 10,000-part limit."));
+                    transfers.Children().Append(text(L"S3 multipart uploads",15,true));
+                    field(pane,transfers,L"multipart_part_mib",L"Part size (MiB, 5–512)",L"16");
+                    field(pane,transfers,L"multipart_concurrency",L"Concurrent parts (1–16)",L"4");
+                    transfers.Children().Append(subdued(L"Maximum configured part buffers: 1024 MiB. Large objects automatically use larger parts to stay within the 10,000-part limit."));
                     advanced.Children().Append(text(L"Compatibility and authentication",15,true));
                     field(pane,advanced,L"profile",L"AWS profile (optional)");
                     field(pane,advanced,L"role_arn",L"Assume-role ARN (optional)");
@@ -190,15 +225,12 @@ struct StorageEditor{
                     credential(pane,auth,env,L"password",L"Password");
                     auth.Children().Append(subdued(i==4?L"FTP transfers credentials and data without transport encryption. Prefer FTPS or SFTP.":L"Explicit TLS is used for authentication and data transfers. Server certificates are verified."));
                 }
-                main.Children().Append(separator());main.Children().Append(text(L"Authentication",15,true));main.Children().Append(auth);
+                auth.Children().Append(subdued(L"Credentials entered here are encrypted for your Windows account."));
                 if(!pane.credentials.empty()){
-                    pane.environment=Expander();pane.environment.Header(box_value(L"Environment variable credentials"));pane.environment.HorizontalAlignment(HorizontalAlignment::Stretch);pane.environment.Content(env);main.Children().Append(pane.environment);
-                }
-                if(advanced.Children().Size()){
-                    pane.advanced=Expander();pane.advanced.Header(box_value(L"Advanced settings"));pane.advanced.HorizontalAlignment(HorizontalAlignment::Stretch);pane.advanced.Content(advanced);main.Children().Append(pane.advanced);
+                    pane.environment=Expander();pane.environment.Header(box_value(L"Environment variable credentials"));pane.environment.HorizontalAlignment(HorizontalAlignment::Stretch);pane.environment.HorizontalContentAlignment(HorizontalAlignment::Stretch);env.HorizontalAlignment(HorizontalAlignment::Stretch);pane.environment.Content(env);auth.Children().Append(pane.environment);
                 }
             }
-            form.Children().Append(pane.page);
+            contents.Children().Append(pane.page);contents.Children().Append(pane.authentication);contents.Children().Append(pane.transfers);contents.Children().Append(pane.advancedPage);
         }
         if(!source.empty()){
             auto json=read_storage_json(fs::path(source));
@@ -216,13 +248,10 @@ struct StorageEditor{
                 }else if(auto it=originalOptions.find(f.key);it!=originalOptions.end())f.secret.Password(hstring(it->second));
             }
         }
-        auto select=[this]{
-            for(size_t i=0;i<panes.size();++i)panes[i].page.Visibility(backend.SelectedIndex()==static_cast<int>(i)?Visibility::Visible:Visibility::Collapsed);
-        };
-        backend.SelectionChanged([select](auto&&,auto&&){select();});backend.SelectedIndex(originalBackend<0?0:originalBackend);select();
-        scroll.Content(form);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
-        scroll.MaxHeight(std::max(180.0,std::min(560.0,root.ActualHeight()-180.0)));
-        dialog.Content(scroll);
+        scroll.Content(contents);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+        scroll.MaxHeight(std::max(120.0,std::min(460.0,root.ActualHeight()-245.0)));
+        form.Children().Append(scroll);dialog.Content(form);
+        backend.SelectionChanged([this](auto&&,auto&&){select_category(0);});backend.SelectedIndex(originalBackend<0?0:originalBackend);select_category(0);
     }
     std::pair<StorageJson,StorageMap> configuration(){
         int selected=backend.SelectedIndex();
@@ -297,7 +326,6 @@ struct StorageEditor{
         for(auto& credential:panes[selected].credentials){
             if(credential.key==L"access_key_id"||credential.key==L"secret_access_key"||credential.key==L"password")credential.secret.Password(L"sample-credential");
         }
-        if(panes[selected].advanced)panes[selected].advanced.IsExpanded(true);
         if(panes[selected].environment)panes[selected].environment.IsExpanded(true);
     }
 };
@@ -310,10 +338,13 @@ bool storage_configuration_can_update(std::wstring const& current,StorageJson co
         if(!fs::equivalent(path.parent_path(),managed_storage_directory())||path.extension()!=L".json")return false;
         auto previous=read_storage_json(path);
         auto type=previous.GetNamedString(L"backend");
-        if(type!=next.GetNamedString(L"backend")||storage_map(previous,L"credentials")!=storage_map(next,L"credentials"))return false;
+        if(type!=next.GetNamedString(L"backend"))return false;
         auto a=storage_map(previous,L"options"),b=storage_map(next,L"options");
-        if(type==L"s3")for(auto key:{L"multipart_part_mib",L"multipart_concurrency"}){a.erase(key);b.erase(key);}
-        return a==b;
+        auto ac=storage_map(previous,L"credentials"),bc=storage_map(next,L"credentials");
+        for(auto key:{L"endpoint",L"root",L"bucket"}){
+            if(a[key]!=b[key]||ac[key]!=bc[key])return false;
+        }
+        return true;
     }catch(...){return false;}
 }
 std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secrets,std::wstring const& current={}){
