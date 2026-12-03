@@ -109,7 +109,7 @@ struct StorageEditor{
                 auto picker=create_instance<IFileOpenDialog>(CLSID_FileOpenDialog);
                 DWORD options{};check_hresult(picker->GetOptions(&options));
                 check_hresult(picker->SetOptions(options|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|(directory?FOS_PICKFOLDERS:FOS_FILEMUSTEXIST)));
-                if(picker->Show(owner)==HRESULT_FROM_WIN32(ERROR_CANCELLED))return;
+                auto result=picker->Show(owner);if(result==HRESULT_FROM_WIN32(ERROR_CANCELLED))return;check_hresult(result);
                 com_ptr<IShellItem> item;check_hresult(picker->GetResult(item.put()));
                 PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));box.Text(hstring(raw));CoTaskMemFree(raw);
             }catch(hresult_error const& e){MessageBoxW(owner,e.message().c_str(),L"CloudSync",MB_ICONERROR);}
@@ -242,8 +242,13 @@ struct StorageEditor{
                 if(!value.empty())throw std::runtime_error("For each credential, enter a value or an environment variable, not both");
                 credentials[field.key]=name;
             }else if(!value.empty()){
-                auto variable=field.managedName.empty()?std::wstring(storage_secret_prefix)+storage_id():field.managedName;
-                credentials[field.key]=variable;secrets.emplace(variable,std::move(value));
+                auto previous=field.managedName.empty()?std::wstring{}:load_secret(field.managedName.c_str());
+                bool unchanged=!field.managedName.empty()&&previous==value;
+                SecureZeroMemory(previous.data(),previous.size()*sizeof(wchar_t));
+                auto variable=unchanged?field.managedName:std::wstring(storage_secret_prefix)+storage_id();
+                credentials[field.key]=variable;
+                if(unchanged)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));
+                else secrets.emplace(variable,std::move(value));
             }
         }
         auto entered=[&](std::wstring const& key){
@@ -296,15 +301,36 @@ struct StorageEditor{
         if(panes[selected].environment)panes[selected].environment.IsExpanded(true);
     }
 };
-std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secrets){
-    auto directory=fs::path(local_app_data())/L"CloudSync"/L"Storage"/profileId;
+fs::path managed_storage_directory(){
+    return fs::path(local_app_data())/L"CloudSync"/L"Storage"/profileId;
+}
+bool storage_configuration_can_update(std::wstring const& current,StorageJson const& next){
+    try{
+        auto path=fs::path(current);
+        if(!fs::equivalent(path.parent_path(),managed_storage_directory())||path.extension()!=L".json")return false;
+        auto previous=read_storage_json(path);
+        auto type=previous.GetNamedString(L"backend");
+        if(type!=next.GetNamedString(L"backend")||storage_map(previous,L"credentials")!=storage_map(next,L"credentials"))return false;
+        auto a=storage_map(previous,L"options"),b=storage_map(next,L"options");
+        if(type==L"s3")for(auto key:{L"multipart_part_mib",L"multipart_concurrency"}){a.erase(key);b.erase(key);}
+        return a==b;
+    }catch(...){return false;}
+}
+std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secrets,std::wstring const& current={}){
+    auto directory=managed_storage_directory();
     fs::create_directories(directory);
-    auto path=directory/(storage_id()+L".json");
+    auto path=current.empty()?directory/(storage_id()+L".json"):fs::path(current);
+    auto staged=directory/(storage_id()+L".tmp");
     try{
         for(auto& [name,value]:secrets){save_secret(value,name.c_str());SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}
-        std::ofstream output(path,std::ios::binary|std::ios::trunc);
+        std::ofstream output(staged,std::ios::binary|std::ios::trunc);
         auto data=to_string(json.Stringify());output.write(data.data(),static_cast<std::streamsize>(data.size()));output.close();
         if(!output)throw std::runtime_error("Cannot save storage configuration");
-    }catch(...){std::error_code ec;fs::remove(path,ec);for(auto& [name,value]:secrets)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));throw;}
+        if(!MoveFileExW(staged.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH|(current.empty()?0:MOVEFILE_REPLACE_EXISTING)))throw std::runtime_error("Cannot publish storage configuration");
+    }catch(...){
+        std::error_code ec;fs::remove(staged,ec);
+        for(auto& [name,value]:secrets){RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name.c_str());SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}
+        throw;
+    }
     return path.wstring();
 }
