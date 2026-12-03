@@ -21,7 +21,12 @@ impl Direct{
         ")?;
         let fingerprint=config.fingerprint()?;
         let existing:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0)).optional()?;
-        ensure!(existing.as_deref().is_none_or(|x|x==fingerprint),"state belongs to different storage");
+        let destination=config.destination_fingerprint()?;
+        let bound:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0)).optional()?;
+        ensure!(bound.as_deref().is_none_or(|x|x==destination),"state belongs to different storage");
+        // A legacy index can adopt new credentials only after the remote owner
+        // record below matches its existing workspace ID. It cannot initialize
+        // another destination using an existing index.
         let owner=serde_json::to_vec(&serde_json::json!({"version":1,"workspace":db.epoch()?}))?;
         let _writer=store.lock(".cloudsync-direct/write.lock")?;
         if store.stat(OWNER)?.is_none(){
@@ -30,7 +35,10 @@ impl Direct{
             store.put_bytes(OWNER,&owner)?;
         }
         ensure!(store.read_all(OWNER)?==owner,"storage is owned by another synchronization instance");
-        db.db.execute("INSERT OR IGNORE INTO meta VALUES('direct_storage',?1)",[fingerprint])?;
+        let binding=db.db.unchecked_transaction()?;
+        binding.execute("INSERT INTO meta VALUES('direct_storage',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[fingerprint])?;
+        binding.execute("INSERT OR IGNORE INTO meta VALUES('direct_destination',?1)",[destination])?;
+        binding.commit()?;
         Ok(Self{w,db,store,owner,check_remote,delete_remote})
     }
     fn remote_path(p:&str)->String{format!("files/{p}")}
