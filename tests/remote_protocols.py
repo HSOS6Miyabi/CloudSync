@@ -190,6 +190,29 @@ FTPServer(("127.0.0.1", int(sys.argv[2])), handler).serve_forever()
                 def head(path):
                     return client.head_object(Bucket=opts["bucket"], Key=path)
                 exercise(directory, backend, opts, read, head)
+                # Check real virtual-host requests through a local DNS alias.
+                # The runner is isolated; restore its hosts file after the test.
+                host = "s3.cloudsync.test"
+                bucket_host = opts["bucket"] + "." + host
+                hosts = Path("/etc/hosts")
+                original = hosts.read_bytes()
+                if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                    subprocess.run(["sudo", "tee", "-a", str(hosts)],
+                                   input=f"\n127.0.0.1 {host} {bucket_host}\n".encode(),
+                                   stdout=subprocess.DEVNULL, check=True)
+                    try:
+                        env = dict(ENV)
+                        bypass = ",".join(filter(None, [env.get("NO_PROXY", ""), host, bucket_host]))
+                        env.update(NO_PROXY=bypass, no_proxy=bypass)
+                        virtual = directory / "virtual.json"
+                        virtual.write_text(json.dumps({"backend": "s3", "options": dict(
+                            opts, endpoint=f"http://{host}:{p}", enable_virtual_host_style="true",
+                            root="/virtual")}))
+                        subprocess.run([EXE, "storage-test", "--storage", str(virtual), "--write"],
+                                       env=env, check=True, timeout=180)
+                    finally:
+                        subprocess.run(["sudo", "tee", str(hosts)], input=original,
+                                       stdout=subprocess.DEVNULL, check=True)
             else:
                 exercise(directory, backend, opts, read)
     finally:
