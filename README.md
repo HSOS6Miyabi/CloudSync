@@ -151,6 +151,18 @@ Release tags must match the application version and reference a commit in `main`
 
 Choose **CloudSync server**, **Direct storage**, or **Restic repository** in the desktop Account settings. Each named workspace has its own local folder, separate index directory, settings, exclusion rules and synchronization process. Use the workspace profile controls to create and open another independent workspace. Workspace and index directories must not overlap those of another profile.
 
+### Graphical storage configuration
+
+In Windows desktop **Account**, select **Direct storage** or **Restic repository**, then choose **Configure storage**. Select the protocol and fill in the Connection, Credentials, Transfer and Advanced categories as available. Local folders and operating-system mounted shares use a folder picker. The SFTP private-key and verified OpenSSH known_hosts paths have file pickers. Use **Import configuration** to edit an existing JSON configuration.
+
+Credentials entered in the editor are protected using Windows DPAPI for the current Windows account. The generated JSON contains environment-variable references; the desktop supplies the decrypted values to its agent processes. For externally managed secrets, enter environment variable names in the Credentials category. Keep the configuration and its credentials on the original Windows account, or provision equivalent environment variables when migrating.
+
+**Test connection** checks listing, writing, reading back and deleting a uniquely named temporary object. It does not initialize a repository or a synchronization index. Disconnect the agent before changing settings; changing the destination of a registered workspace requires keeping its files locally and disconnecting first.
+
+For S3, leave the endpoint empty for AWS or specify the provider's endpoint URL. An empty signing region on a non-AWS custom endpoint uses `us-east-1`; enter another signing region explicitly if required by the provider. Choose path-style addressing for compatible services that expect `endpoint/bucket/object`, or virtual-host addressing for services that expect `bucket.endpoint/object`. HTTPS and certificate validation remain enabled when an HTTPS endpoint is used.
+
+The Transfer category configures S3 multipart uploads: part size 5–512 MiB (default 16 MiB), concurrency 1–16 (default 4), with a configured part-buffer budget of 1024 MiB. Objects larger than one part use multipart upload. Part size grows automatically when necessary to stay within 10,000 parts. The same S3 upload implementation serves direct storage and Restic objects. The Advanced category includes AWS profile/role discovery, compatibility options, checksums, storage class and server-side encryption.
+
 ### Storage configuration
 
 Direct storage and Restic use a JSON file with a backend name, backend-specific options, and optional credential mappings. Credential mappings name environment variables containing secrets, so the JSON file need not contain passwords or access keys. Start the agent or desktop with those environment variables available.
@@ -166,10 +178,12 @@ S3 or compatible object storage:
 ```json
 {
   "backend":"s3",
-  "options":{"endpoint":"https://s3.example.com","region":"us-east-1","bucket":"backups","root":"/documents"},
+  "options":{"endpoint":"https://s3.example.com","bucket":"backups","root":"/documents","enable_virtual_host_style":"false","multipart_part_mib":"16","multipart_concurrency":"4"},
   "credentials":{"access_key_id":"CLOUDSYNC_S3_ACCESS_KEY","secret_access_key":"CLOUDSYNC_S3_SECRET_KEY"}
 }
 ```
+
+For CLI connection verification, run `cloudsync storage-test --storage storage.json` (list only) or add `--write` for the temporary-object write/read/delete check.
 
 WebDAV:
 
