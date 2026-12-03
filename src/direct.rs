@@ -199,4 +199,22 @@ mod tests{
         fs::write(remote.join("files/b"),b"external edit").unwrap();
         assert!(d.sync(true).is_err());assert_eq!(fs::read(remote.join("files/b")).unwrap(),b"external edit");
     }
+    #[test]
+    fn direct_destination_binding_survives_configuration_changes(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir(&root).unwrap();
+        let mut config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()};
+        let d=Direct::open(&root,&state,&config,true,false,false).unwrap();
+        d.db.db.execute("DELETE FROM meta WHERE key='direct_destination'",[]).unwrap();drop(d);
+        config.options.insert("extra".into(),"changed".into());
+        let d=Direct::open(&root,&state,&config,false,false,false).unwrap();drop(d);
+        config.options.insert("extra".into(),"changed-again".into());
+        let d=Direct::open(&root,&state,&config,false,false,false).unwrap();drop(d);
+        let other=t.path().join("other");
+        config.options.insert("root".into(),other.to_str().unwrap().into());
+        assert!(Direct::open(&root,&state,&config,true,false,false).is_err());
+        assert!(!other.join(OWNER).exists());
+    }
+
 }
