@@ -157,10 +157,12 @@ std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring co
     return out;
 }
 std::string run_agent(std::wstring arguments,std::wstring password={},std::wstring const& storage={}){
-    auto exe=executable_dir()/L"cloudsync.exe";auto cmd=quote(exe.wstring())+L" "+arguments;SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE reader=nullptr,writer=nullptr;
+    auto exe=executable_dir()/L"cloudsync.exe";auto cmd=quote(exe.wstring())+L" "+arguments;
+    auto env=child_environment(L"",password,storage);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
+    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE reader=nullptr,writer=nullptr;
     if(!CreatePipe(&reader,&writer,&sa,0))throw std::runtime_error("Cannot create command output pipe");SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0);
     STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;
-    PROCESS_INFORMATION pi{};auto env=child_environment(L"",password,storage);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
+    PROCESS_INFORMATION pi{};
     BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),exe.parent_path().c_str(),&si,&pi);
     SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));CloseHandle(writer);if(!ok){CloseHandle(reader);throw std::runtime_error("Cannot start CloudSync command");}
     CloseHandle(pi.hThread);std::string out;char b[8192];DWORD n=0;bool truncated=false;while(ReadFile(reader,b,sizeof b,&n,nullptr)&&n){if(out.size()+n<=16*1024*1024)out.append(b,n);else truncated=true;}
@@ -1212,7 +1214,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         server.Text(L"https://sync.example.com");root.Text(L"C:\\Users\\Example\\Documents\\CloudSync");
         state.Text(L"C:\\Users\\Example\\AppData\\Local\\CloudSync\\Workspace");
         token.Password(L"visual-test-placeholder");remember.IsOn(true);notifyComplete.IsOn(false);notifyError.IsOn(false);
-        storageConfig.Text(L"C:\\Users\\Example\\Documents\\storage.json");repositoryLabel.Text(L"Documents");repositoryPassword.Password(L"visual-test-repository-password");
+        storageConfig.Text(L"C:\\Users\\Example\\Documents\\storage.json");storageSummary.Text(L"s3 · https://s3.example.com / documents");repositoryLabel.Text(L"Documents");repositoryPassword.Password(L"visual-test-repository-password");
         detachButton.IsEnabled(true);activity.Text(L"Synchronization agent started.\r\nConnected to server.\r\nAll changes are up to date.");
         for(auto const& theme:std::vector<std::pair<ElementTheme,std::wstring>>{{ElementTheme::Light,L"light"},{ElementTheme::Dark,L"dark"}}){
             settingsRoot.RequestedTheme(theme.first);panelRoot.RequestedTheme(theme.first);
@@ -1292,6 +1294,53 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     scroll.ChangeView(nullptr,box_value(bottom).as<Windows::Foundation::IReference<double>>(),nullptr,true);
                     co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                     capture_visual(settings,directory,prefix+L"-bottom",false,&setup);
+                    if(selected==1){
+                        auto editTarget=configureStorage.TransformToVisual(page).TransformPoint({0,0});
+                        scroll.ChangeView(nullptr,box_value(std::min(std::max(0.0,static_cast<double>(editTarget.Y)-50.0),scroll.ScrollableHeight())).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                        co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                        StorageEditor editor(settings,L"");
+                        auto result=editor.dialog.ShowAsync();
+                        co_await winrt::resume_after(std::chrono::milliseconds(500));co_await ui;
+                        for(int backend=0;backend<static_cast<int>(std::size(StorageEditor::keys));++backend){
+                            editor.sample(backend);
+                            auto& pane=editor.panes[backend];
+                            if(pane.advanced)pane.advanced.IsExpanded(false);
+                            if(pane.environment)pane.environment.IsExpanded(false);
+                            auto [json,secrets]=editor.configuration();
+                            if(json.GetNamedString(L"backend")!=StorageEditor::keys[backend])throw std::runtime_error("Storage editor selected incorrect backend");
+                            auto options=storage_map(json,L"options");
+                            for(auto& [name,secret]:secrets)SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));
+                            for(auto const& field:pane.credentials)if(options.contains(field.key))throw std::runtime_error("Storage credentials were serialized as plaintext");
+                            if(backend==1&&(!options.contains(L"multipart_part_mib")||options.at(L"multipart_part_mib")!=L"16"))
+                                throw std::runtime_error("S3 multipart defaults were not serialized");
+                            editor.scroll.ChangeView(nullptr,box_value(0.0).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                            co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                            if(editor.dialog.ActualWidth()<=0||editor.scroll.ViewportHeight()<=0||pane.page.Visibility()!=Visibility::Visible)
+                                throw std::runtime_error("Storage editor has no usable viewport");
+                            auto name=theme.second+L"-"+viewport.second+L"-storage-editor-"+StorageEditor::keys[backend];
+                            capture_visual(settings,directory,name+L"-top",true,&setup);
+                            if(backend==1){
+                                editor.backend.IsDropDownOpen(true);
+                                co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                                if(!editor.backend.IsDropDownOpen())throw std::runtime_error("Storage backend dropdown did not open");
+                                capture_visual(settings,directory,name+L"-backend-dropdown",true,&setup);editor.backend.IsDropDownOpen(false);
+                            }
+                            if(pane.advanced)pane.advanced.IsExpanded(true);
+                            if(pane.environment)pane.environment.IsExpanded(true);
+                            co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                            auto finalOffset=editor.scroll.ScrollableHeight();auto step=std::max(60.0,editor.scroll.ViewportHeight()*.75);unsigned section=0;
+                            for(double at=step;at<finalOffset-2;at+=step){
+                                editor.scroll.ChangeView(nullptr,box_value(at).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                                co_await winrt::resume_after(std::chrono::milliseconds(250));co_await ui;
+                                capture_visual(settings,directory,name+L"-section-"+std::to_wstring(++section),true,&setup);
+                            }
+                            editor.scroll.ChangeView(nullptr,box_value(finalOffset).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                            co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                            if(editor.scroll.VerticalOffset()+2<editor.scroll.ScrollableHeight())throw std::runtime_error("Storage editor final setting is not reachable");
+                            capture_visual(settings,directory,name+L"-bottom",true,&setup);
+                        }
+                        editor.dialog.Hide();co_await result;
+                    }
                     if(selected==2){
                         auto versions=Windows::Data::Json::JsonArray::Parse(LR"([{"kind":"file","snapshot":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","time":"2026-11-29 10:00:00","size":10240},{"kind":"file","snapshot":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","time":"2026-11-28 10:00:00","size":8192}])");
                         auto history=make_history_dialog(L"Quarterly report.docx",versions);
