@@ -23,7 +23,7 @@ if ($CaptureScreenshots) {
 }
 $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru
 try {
-    $timeout = if ($CaptureScreenshots) { 420000 } else { 45000 }
+    $timeout = if ($CaptureScreenshots) { 600000 } else { 45000 }
     if (-not $p.WaitForExit($timeout)) { throw 'Desktop application did not finish its UI test' }
     if ($p.ExitCode -ne 0) { throw "Desktop application failed with exit code $($p.ExitCode)" }
     if (-not (Test-Path $env:CLOUDSYNC_UI_TEST_RESULT)) { throw 'No UI test result was written' }
@@ -42,6 +42,17 @@ try {
                     foreach ($position in 'top','bottom') {
                         $capture = "$theme-$size-storage-editor-$backend-$position.bmp"
                         if (-not (Test-Path (Join-Path $directory $capture))) { throw "Missing $capture" }
+                    }
+                }
+                foreach ($backend in 's3','webdav','sftp','ftp','ftps') {
+                    $categories = @('credentials')
+                    if ($backend -eq 's3') { $categories += @('transfer','advanced') }
+                    if ($backend -eq 'webdav') { $categories += 'advanced' }
+                    foreach ($category in $categories) {
+                        foreach ($position in 'top','bottom') {
+                            $capture = "$theme-$size-storage-editor-$backend-$category-$position.bmp"
+                            if (-not (Test-Path (Join-Path $directory $capture))) { throw "Missing $capture" }
+                        }
                     }
                 }
                 if (-not (Test-Path (Join-Path $directory "$theme-$size-storage-editor-s3-backend-dropdown.bmp"))) { throw "Missing storage backend dropdown" }
