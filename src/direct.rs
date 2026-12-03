@@ -21,7 +21,12 @@ impl Direct{
         ")?;
         let fingerprint=config.fingerprint()?;
         let existing:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0)).optional()?;
-        ensure!(existing.as_deref().is_none_or(|x|x==fingerprint),"state belongs to different storage");
+        let destination=config.destination_fingerprint()?;
+        let bound:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0)).optional()?;
+        ensure!(bound.as_deref().is_none_or(|x|x==destination),"state belongs to different storage");
+        // A legacy index can adopt new credentials only after the remote owner
+        // record below matches its existing workspace ID. It cannot initialize
+        // another destination using an existing index.
         let owner=serde_json::to_vec(&serde_json::json!({"version":1,"workspace":db.epoch()?}))?;
         let _writer=store.lock(".cloudsync-direct/write.lock")?;
         if store.stat(OWNER)?.is_none(){
@@ -30,7 +35,10 @@ impl Direct{
             store.put_bytes(OWNER,&owner)?;
         }
         ensure!(store.read_all(OWNER)?==owner,"storage is owned by another synchronization instance");
-        db.db.execute("INSERT OR IGNORE INTO meta VALUES('direct_storage',?1)",[fingerprint])?;
+        let binding=db.db.unchecked_transaction()?;
+        binding.execute("INSERT INTO meta VALUES('direct_storage',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[fingerprint])?;
+        binding.execute("INSERT OR IGNORE INTO meta VALUES('direct_destination',?1)",[destination])?;
+        binding.commit()?;
         Ok(Self{w,db,store,owner,check_remote,delete_remote})
     }
     fn remote_path(p:&str)->String{format!("files/{p}")}
@@ -191,4 +199,22 @@ mod tests{
         fs::write(remote.join("files/b"),b"external edit").unwrap();
         assert!(d.sync(true).is_err());assert_eq!(fs::read(remote.join("files/b")).unwrap(),b"external edit");
     }
+    #[test]
+    fn direct_destination_binding_survives_configuration_changes(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir(&root).unwrap();
+        let mut config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()};
+        let d=Direct::open(&root,&state,&config,true,false,false).unwrap();
+        d.db.db.execute("DELETE FROM meta WHERE key='direct_destination'",[]).unwrap();drop(d);
+        config.options.insert("extra".into(),"changed".into());
+        let d=Direct::open(&root,&state,&config,false,false,false).unwrap();drop(d);
+        config.options.insert("extra".into(),"changed-again".into());
+        let d=Direct::open(&root,&state,&config,false,false,false).unwrap();drop(d);
+        let other=t.path().join("other");
+        config.options.insert("root".into(),other.to_str().unwrap().into());
+        assert!(Direct::open(&root,&state,&config,true,false,false).is_err());
+        assert!(!other.join(OWNER).exists());
+    }
+
 }

@@ -1,6 +1,9 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <set>
+#include <map>
+#include <iterator>
+#include <cwctype>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
 #endif
@@ -135,19 +138,31 @@ std::wstring load_secret(const wchar_t* name=L"Token"){
     std::wstring out(reinterpret_cast<wchar_t*>(plain.pbData),plain.cbData/sizeof(wchar_t));
     SecureZeroMemory(plain.pbData,plain.cbData);LocalFree(plain.pbData);return out;
 }
-std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring const& password={}){
+std::vector<std::pair<std::wstring,std::wstring>> storage_environment(std::wstring const& path);
+std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring const& password={},std::wstring const& storage={}){
+    auto credentials=storage_environment(storage);
     LPWCH block=GetEnvironmentStringsW();if(!block)throw std::runtime_error("cannot read environment");
     std::vector<std::wstring> entries;
     for(auto p=block;*p;p+=wcslen(p)+1){std::wstring s(p);if(!s.starts_with(L"=")&&(_wcsnicmp(s.c_str(),L"CLOUDSYNC_TOKEN=",16)==0||_wcsnicmp(s.c_str(),L"RESTIC_PASSWORD=",16)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_DESKTOP_PROFILE=",26)==0))continue;entries.push_back(std::move(s));}
-    FreeEnvironmentStringsW(block);entries.push_back(L"CLOUDSYNC_TOKEN="+token);entries.push_back(L"RESTIC_PASSWORD="+password);entries.push_back(L"CLOUDSYNC_DESKTOP_PROFILE="+profileId);
+    FreeEnvironmentStringsW(block);
+    for(auto& [name,value]:credentials){
+        auto prefix=name+L"=";
+        std::erase_if(entries,[&](auto const& item){return _wcsnicmp(item.c_str(),prefix.c_str(),prefix.size())==0;});
+        entries.push_back(prefix+value);SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));
+    }
+    entries.push_back(L"CLOUDSYNC_TOKEN="+token);entries.push_back(L"RESTIC_PASSWORD="+password);entries.push_back(L"CLOUDSYNC_DESKTOP_PROFILE="+profileId);
     std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
-    std::vector<wchar_t> out;for(auto const& s:entries){out.insert(out.end(),s.begin(),s.end());out.push_back(0);}out.push_back(0);return out;
+    std::vector<wchar_t> out;for(auto const& s:entries){out.insert(out.end(),s.begin(),s.end());out.push_back(0);}out.push_back(0);
+    for(auto& entry:entries)SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));
+    return out;
 }
-std::string run_agent(std::wstring arguments,std::wstring password={}){
-    auto exe=executable_dir()/L"cloudsync.exe";auto cmd=quote(exe.wstring())+L" "+arguments;SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE reader=nullptr,writer=nullptr;
+std::string run_agent(std::wstring arguments,std::wstring password={},std::wstring const& storage={}){
+    auto exe=executable_dir()/L"cloudsync.exe";auto cmd=quote(exe.wstring())+L" "+arguments;
+    auto env=child_environment(L"",password,storage);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
+    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE reader=nullptr,writer=nullptr;
     if(!CreatePipe(&reader,&writer,&sa,0))throw std::runtime_error("Cannot create command output pipe");SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0);
     STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;
-    PROCESS_INFORMATION pi{};auto env=child_environment(L"",password);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
+    PROCESS_INFORMATION pi{};
     BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),exe.parent_path().c_str(),&si,&pi);
     SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));CloseHandle(writer);if(!ok){CloseHandle(reader);throw std::runtime_error("Cannot start CloudSync command");}
     CloseHandle(pi.hThread);std::string out;char b[8192];DWORD n=0;bool truncated=false;while(ReadFile(reader,b,sizeof b,&n,nullptr)&&n){if(out.size()+n<=16*1024*1024)out.append(b,n);else truncated=true;}
@@ -181,6 +196,20 @@ TextBlock subdued(hstring const& value,double size=13){auto t=text(value,size);t
 void ellipsis(TextBlock const& t){t.TextWrapping(TextWrapping::NoWrap);t.TextTrimming(TextTrimming::CharacterEllipsis);t.MaxLines(1);}
 Border separator(){Border b;b.Height(1);b.Background(brush(128,128,128,45));return b;}
 HWND hwnd(Window const& w){HWND h{};check_hresult(w.as<::IWindowNative>()->get_WindowHandle(&h));return h;}
+#include "storage_settings.h"
+std::vector<std::pair<std::wstring,std::wstring>> storage_environment(std::wstring const& path){
+    std::vector<std::pair<std::wstring,std::wstring>> result;
+    if(path.empty())return result;
+    auto credentials=storage_map(read_storage_json(fs::path(path)),L"credentials");
+    for(auto const& [key,name]:credentials){
+        if(managed_storage_secret(name)){
+            auto value=load_secret(name.c_str());
+            if(value.empty())throw std::runtime_error("A saved storage credential is unavailable. Open Configure storage and enter it again.");
+            result.emplace_back(name,std::move(value));
+        }
+    }
+    return result;
+}
 fs::path screenshot_directory(){
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_SCREENSHOTS",path,32768);
     return n&&n<32768?fs::path(path):fs::path{};
@@ -398,6 +427,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
     PasswordBox token{nullptr},repositoryPassword{nullptr};
     ComboBox storageMode{nullptr};TextBox storageConfig{nullptr},repositoryLabel{nullptr},remoteCheck{nullptr};
+    Button configureStorage{nullptr},testStorage{nullptr},importStorage{nullptr};TextBlock storageSummary{nullptr};
+    bool storageEditorOpen=false,storageTestBusy=false;
     ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr};
@@ -544,8 +575,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RepositoryPassword");
         startup_setting(autostart.IsOn());
     }
-    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={}){
-        auto env=child_environment(secret,password);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
+    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={}){
+        auto env=child_environment(secret,password,storage);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
         if(!CreatePipe(&pipe,&writer,&sa,0))throw std::runtime_error("cannot create activity pipe");
         SetHandleInformation(pipe,HANDLE_FLAG_INHERIT,0);
@@ -578,7 +609,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(transfer_parallelism());if(cloud.IsOn())cmd+=L" --cloud-files";}
         else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
         else{cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(remote_check());}
-        spawn_agent(exe,cmd,secret,std::move(password));
+        spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config);
         save_setting(L"ShellRoot",activeRoot.wstring());
         detachButton.IsEnabled(activeCloud);update_mode_cards();
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
@@ -600,7 +631,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(load_setting(L"RegisteredMode",L"0")==L"2"){
                 cmd+=L" restic --storage "+quote(endpoint)+L" detach-workspace --root "+quote(previous)+L" --state "+quote(load_setting(L"RegisteredState",load_setting(L"State")))+L" --label "+quote(load_setting(L"RegisteredLabel",load_setting(L"RepositoryLabel")));
                 auto pass=std::wstring(repositoryPassword.Password());if(pass.empty())throw std::runtime_error("Enter the repository password to disconnect");
-                spawn_agent(exe,cmd,secret,std::move(pass));
+                spawn_agent(exe,cmd,secret,std::move(pass),endpoint);
             }else{cmd+=L" detach --root "+quote(previous);if(secret.size()>=16&&!endpoint.empty())cmd+=L" --server "+quote(endpoint);spawn_agent(exe,cmd,secret);}
             detaching=true;detachOnly=true;detachSucceeded=false;activeCloud=false;
         }
@@ -929,6 +960,66 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         });
         auto row=Grid();row.ColumnSpacing(8);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);row.Children().Append(box);auto select=button(L"Browse…");select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);row.Children().Append(select);select.Click([this,box](auto&&,auto&&){safe([this,box]{browse(box);});});return row;
     }
+    void refresh_storage_summary(){
+        if(!storageSummary)return;
+        try{
+            auto path=std::wstring(storageConfig.Text());
+            if(path.empty()){storageSummary.Text(L"No storage configured");return;}
+            auto json=read_storage_json(fs::path(path));auto options=storage_map(json,L"options");
+            auto backend=std::wstring(json.GetNamedString(L"backend"));
+            std::wstring summary=backend;
+            if(options.contains(L"endpoint"))summary+=L" · "+options.at(L"endpoint");
+            if(options.contains(L"bucket"))summary+=L" / "+options.at(L"bucket");
+            if(options.contains(L"root"))summary+=L" · "+options.at(L"root");
+            storageSummary.Text(hstring(summary));
+        }catch(...){storageSummary.Text(L"Configuration file is unavailable or invalid");}
+    }
+    winrt::fire_and_forget edit_storage(bool import=false){
+        if(storageEditorOpen||storageTestBusy||quitting)co_return;
+        auto lifetime=get_strong();storageEditorOpen=true;
+        try{
+            if(child)throw std::runtime_error("Disconnect before editing storage configuration");
+            std::wstring current(storageConfig.Text()),source=current;
+            if(import){TextBox selected;browse(selected,false);source=std::wstring(selected.Text());if(source.empty()){storageEditorOpen=false;co_return;}}
+            StorageEditor editor(settings,source);
+            TextBlock error;error.TextWrapping(TextWrapping::Wrap);error.Foreground(brush(190,64,64));
+            editor.form.Children().Append(error);
+            editor.dialog.PrimaryButtonClick([this,&editor,&current,&error](auto const&,ContentDialogButtonClickEventArgs const& args){
+                try{
+                    auto [json,secrets]=editor.configuration();
+                    if(!registered_root().empty()){
+                        if(current.empty()||registered_endpoint()!=current||!storage_configuration_can_update(current,json)){
+                            for(auto& [name,value]:secrets)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));
+                            throw std::runtime_error("Keep files locally and disconnect the registered workspace before changing its storage destination.");
+                        }
+                        save_storage_configuration(json,secrets,current);
+                    }else storageConfig.Text(hstring(save_storage_configuration(json,secrets)));
+                    refresh_storage_summary();settingsStatus.Text(L"Storage configuration saved. Apply settings or connect to use it.");
+                }catch(hresult_error const& e){args.Cancel(true);error.Text(e.message());}
+                catch(std::exception const& e){args.Cancel(true);error.Text(to_hstring(e.what()));}
+            });
+            co_await editor.dialog.ShowAsync();
+        }catch(hresult_error const& e){if(!quitting)settingsStatus.Text(e.message());}
+        catch(std::exception const& e){if(!quitting)settingsStatus.Text(to_hstring(e.what()));}
+        storageEditorOpen=false;
+    }
+    winrt::fire_and_forget test_storage(){
+        if(storageTestBusy||storageEditorOpen||quitting)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        auto config=std::wstring(storageConfig.Text());
+        if(config.empty()){settingsStatus.Text(L"Configure a storage destination first");co_return;}
+        storageTestBusy=true;testStorage.IsEnabled(false);configureStorage.IsEnabled(false);importStorage.IsEnabled(false);
+        settingsStatus.Text(L"Testing storage connection…");
+        std::string error;
+        co_await winrt::resume_background();
+        try{run_agent(L"storage-test --storage "+quote(config)+L" --write",L"",config);}
+        catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
+        co_await ui;storageTestBusy=false;
+        if(!quitting){
+            testStorage.IsEnabled(true);configureStorage.IsEnabled(true);importStorage.IsEnabled(true);
+            settingsStatus.Text(error.empty()?hstring(L"Connection, listing, write, read and deletion verified"):to_hstring(error));
+        }
+    }
     winrt::fire_and_forget initialize_repository(){
         auto lifetime=get_strong();winrt::apartment_context ui;
         if(child){settingsStatus.Text(L"Disconnect before initializing a repository");co_return;}
@@ -937,7 +1028,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto dialog=ContentDialog();dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());dialog.Title(box_value(L"Initialize an empty repository?"));dialog.Content(box_value(L"An encrypted Restic repository will be created only if the destination is empty."));dialog.PrimaryButtonText(L"Initialize");dialog.CloseButtonText(L"Cancel");
         if(co_await dialog.ShowAsync()!=ContentDialogResult::Primary){SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));co_return;}
         settingsStatus.Text(L"Initializing repository…");std::string error;
-        co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" init",std::move(password));}catch(std::exception const& e){error=e.what();}
+        co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" init",std::move(password),config);}catch(std::exception const& e){error=e.what();}
         co_await ui;if(!quitting)settingsStatus.Text(error.empty()?hstring(L"Repository initialized"):to_hstring(error));
     }
     struct HistoryPresentation{ContentDialog dialog;ListView list;std::vector<std::wstring> ids;};
@@ -959,7 +1050,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto selection=Windows::Data::Json::JsonObject::Parse(to_hstring(run_agent(L"shell-lookup --path "+quote(selected))));
                 auto w=selection.GetNamedObject(L"workspace");if(w.GetNamedString(L"profile")!=hstring(profileId)||w.GetNamedString(L"mode")!=L"restic")throw std::runtime_error("Select a file in this repository workspace");
                 relative=std::wstring(selection.GetNamedString(L"repository_path"));if(password.empty())throw std::runtime_error("Enter the repository password in Settings");
-                result=run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(relative)+L" --label "+quote(label),password);
+                result=run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(relative)+L" --label "+quote(label),password,config);
             }catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
             co_await ui;if(quitting){historyOpen=false;co_return;}if(!error.empty())throw std::runtime_error(error);
             auto history=make_history_dialog(selected,Windows::Data::Json::JsonArray::Parse(to_hstring(result)));
@@ -970,7 +1061,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     check_hresult(hr);com_ptr<IShellItem> item;check_hresult(save->GetResult(item.put()));PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));std::wstring output(raw);CoTaskMemFree(raw);
                     if(fs::exists(output))throw std::runtime_error("Choose a new filename to preserve existing data.");
                     settingsStatus.Text(L"Restoring file version…");
-                    co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relative)+L" --output "+quote(output),password);}catch(std::exception const& e){error=e.what();}
+                    co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relative)+L" --output "+quote(output),password,config);}catch(std::exception const& e){error=e.what();}
                     co_await ui;if(!error.empty())throw std::runtime_error(error);if(!quitting)settingsStatus.Text(L"Historical version restored as a separate file");
                 }
             }else if(!quitting)settingsStatus.Text(L"File history");
@@ -1041,9 +1132,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         buttons.Children().Append(connect);buttons.Children().Append(disconnect);connection.Children().Append(buttons);
         accountPage.Children().Append(setting_card(L"Connection",L"Choose a synchronization mode and enter its credentials.",connection));
         auto storage=StackPanel();storage.Spacing(10);
-        storageConfig=TextBox();storageConfig.Header(box_value(L"Storage configuration JSON"));storageConfig.Text(hstring(load_setting(L"StorageConfig")));storage.Children().Append(storageConfig);
-        auto selectConfig=button(L"Choose storage configuration…");selectConfig.Click([this](auto&&,auto&&){safe([this]{browse(storageConfig,false);});});storage.Children().Append(selectConfig);
-        storage.Children().Append(subdued(L"Local filesystem, S3, SFTP, WebDAV, FTP and FTPS. Configure backend options and credential environment variable names in the JSON file."));
+        storageSummary=text(L"No storage configured",15,true);storage.Children().Append(storageSummary);
+        storageConfig=TextBox();storageConfig.Header(box_value(L"Configuration file"));storageConfig.IsReadOnly(true);storageConfig.Text(hstring(load_setting(L"StorageConfig")));storage.Children().Append(storageConfig);
+        refresh_storage_summary();
+        auto storageActions=StackPanel();storageActions.Spacing(8);
+        configureStorage=button(L"Configure storage…");configureStorage.HorizontalAlignment(HorizontalAlignment::Stretch);
+        configureStorage.Click([this](auto&&,auto&&){edit_storage();});storageActions.Children().Append(configureStorage);
+        importStorage=button(L"Import JSON configuration…");importStorage.HorizontalAlignment(HorizontalAlignment::Stretch);
+        importStorage.Click([this](auto&&,auto&&){edit_storage(true);});storageActions.Children().Append(importStorage);
+        testStorage=button(L"Test connection");testStorage.HorizontalAlignment(HorizontalAlignment::Stretch);
+        testStorage.Click([this](auto&&,auto&&){test_storage();});storageActions.Children().Append(testStorage);
+        storage.Children().Append(storageActions);
+        storage.Children().Append(subdued(L"Test connection lists the destination and writes, reads and removes one temporary test object."));
         initializeDirect=toggle(L"Initialize an empty direct-storage destination",load_setting(L"DirectInitialize",L"0")==L"1");storage.Children().Append(initializeDirect);
         checkMtime=toggle(L"Check remote modification times",load_setting(L"DirectMtime",L"0")==L"1");storage.Children().Append(checkMtime);
         deleteRemote=toggle(L"Propagate local file deletions",load_setting(L"DirectDelete",L"0")==L"1");storage.Children().Append(deleteRemote);
@@ -1113,7 +1213,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         server.Text(L"https://sync.example.com");root.Text(L"C:\\Users\\Example\\Documents\\CloudSync");
         state.Text(L"C:\\Users\\Example\\AppData\\Local\\CloudSync\\Workspace");
         token.Password(L"visual-test-placeholder");remember.IsOn(true);notifyComplete.IsOn(false);notifyError.IsOn(false);
-        storageConfig.Text(L"C:\\Users\\Example\\Documents\\storage.json");repositoryLabel.Text(L"Documents");repositoryPassword.Password(L"visual-test-repository-password");
+        storageConfig.Text(L"C:\\Users\\Example\\Documents\\storage.json");storageSummary.Text(L"s3 · https://s3.example.com / documents");repositoryLabel.Text(L"Documents");repositoryPassword.Password(L"visual-test-repository-password");
         detachButton.IsEnabled(true);activity.Text(L"Synchronization agent started.\r\nConnected to server.\r\nAll changes are up to date.");
         for(auto const& theme:std::vector<std::pair<ElementTheme,std::wstring>>{{ElementTheme::Light,L"light"},{ElementTheme::Dark,L"dark"}}){
             settingsRoot.RequestedTheme(theme.first);panelRoot.RequestedTheme(theme.first);
@@ -1193,6 +1293,61 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     scroll.ChangeView(nullptr,box_value(bottom).as<Windows::Foundation::IReference<double>>(),nullptr,true);
                     co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                     capture_visual(settings,directory,prefix+L"-bottom",false,&setup);
+                    if(selected==1){
+                        auto editTarget=configureStorage.TransformToVisual(page).TransformPoint({0,0});
+                        scroll.ChangeView(nullptr,box_value(std::min(std::max(0.0,static_cast<double>(editTarget.Y)-50.0),scroll.ScrollableHeight())).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                        co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                        StorageEditor editor(settings,L"");
+                        auto result=editor.dialog.ShowAsync();
+                        co_await winrt::resume_after(std::chrono::milliseconds(500));co_await ui;
+                        for(int backend=0;backend<static_cast<int>(std::size(StorageEditor::keys));++backend){
+                            editor.sample(backend);
+                            auto& pane=editor.panes[backend];
+                            if(pane.environment)pane.environment.IsExpanded(false);
+                            auto [json,secrets]=editor.configuration();
+                            if(json.GetNamedString(L"backend")!=StorageEditor::keys[backend])throw std::runtime_error("Storage editor selected incorrect backend");
+                            auto options=storage_map(json,L"options");
+                            for(auto& [name,secret]:secrets)SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));
+                            for(auto const& field:pane.credentials)if(options.contains(field.key))throw std::runtime_error("Storage credentials were serialized as plaintext");
+                            if(backend==1){
+                                if(options.at(L"multipart_part_mib")!=L"16"||options.at(L"multipart_concurrency")!=L"4"||options.contains(L"region"))
+                                    throw std::runtime_error("S3 multipart defaults or optional region are incorrect");
+                                for(auto& field:pane.fields)if(field.key==L"enable_virtual_host_style")field.set(L"true");
+                                auto [virtualConfig,virtualSecrets]=editor.configuration();
+                                for(auto& [name,secret]:virtualSecrets)SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));
+                                if(storage_map(virtualConfig,L"options").at(L"enable_virtual_host_style")!=L"true")throw std::runtime_error("Virtual-host addressing was not serialized");
+                                for(auto& field:pane.fields)if(field.key==L"enable_virtual_host_style")field.set(L"false");
+                            }
+                            auto base=theme.second+L"-"+viewport.second+L"-storage-editor-"+StorageEditor::keys[backend];
+                            for(int category:editor.available_categories(backend)){
+                                editor.select_category(category);
+                                co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                                if(editor.dialog.ActualWidth()<=0||editor.scroll.ViewportHeight()<=0||editor.activeCategory!=category)
+                                    throw std::runtime_error("Storage editor has no usable viewport");
+                                auto name=base+(category==0?std::wstring{}:std::wstring(L"-")+StorageEditor::categoryKeys[category]);
+                                capture_visual(settings,directory,name+L"-top",true,&setup);
+                                if(backend==1&&category==0){
+                                    editor.backend.IsDropDownOpen(true);
+                                    co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                                    if(!editor.backend.IsDropDownOpen())throw std::runtime_error("Storage backend dropdown did not open");
+                                    capture_visual(settings,directory,base+L"-backend-dropdown",true,&setup);editor.backend.IsDropDownOpen(false);
+                                }
+                                if(category==1&&pane.environment)pane.environment.IsExpanded(true);
+                                co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                                auto finalOffset=editor.scroll.ScrollableHeight();auto step=std::max(60.0,editor.scroll.ViewportHeight()*.75);unsigned section=0;
+                                for(double at=step;at<finalOffset-2;at+=step){
+                                    editor.scroll.ChangeView(nullptr,box_value(at).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                                    co_await winrt::resume_after(std::chrono::milliseconds(250));co_await ui;
+                                    capture_visual(settings,directory,name+L"-section-"+std::to_wstring(++section),true,&setup);
+                                }
+                                editor.scroll.ChangeView(nullptr,box_value(finalOffset).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                                co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                                if(editor.scroll.VerticalOffset()+2<editor.scroll.ScrollableHeight())throw std::runtime_error("Storage editor final setting is not reachable");
+                                capture_visual(settings,directory,name+L"-bottom",true,&setup);
+                            }
+                        }
+                        editor.dialog.Hide();co_await result;
+                    }
                     if(selected==2){
                         auto versions=Windows::Data::Json::JsonArray::Parse(LR"([{"kind":"file","snapshot":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","time":"2026-11-29 10:00:00","size":10240},{"kind":"file","snapshot":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","time":"2026-11-28 10:00:00","size":8192}])");
                         auto history=make_history_dialog(L"Quarterly report.docx",versions);

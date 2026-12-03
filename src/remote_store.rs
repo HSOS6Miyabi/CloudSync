@@ -24,7 +24,21 @@ impl Config{
         Ok(serde_json::from_reader(File::open(p)?)?)
     }
     pub fn fingerprint(&self)->Result<String>{
-        Ok(crate::model::digest(&serde_json::to_vec(self)?))
+        let mut identity=self.clone();
+        for key in ["multipart_part_mib","multipart_concurrency"]{
+            if identity.backend=="s3"{identity.options.remove(key);}
+        }
+        Ok(crate::model::digest(&serde_json::to_vec(&identity)?))
+    }
+    /// Identify the destination independently of credentials and transfer tuning.
+    pub fn destination_fingerprint(&self)->Result<String>{
+        let mut options=BTreeMap::new();
+        let mut credentials=BTreeMap::new();
+        for key in ["endpoint","root","bucket"]{
+            if let Some(value)=self.options.get(key){options.insert(key,value);}
+            if let Some(value)=self.credentials.get(key){credentials.insert(key,value);}
+        }
+        Ok(crate::model::digest(&serde_json::to_vec(&(&self.backend,options,credentials))?))
     }
     pub fn open(&self)->Result<Store>{
         initialize_tls();
@@ -32,6 +46,21 @@ impl Config{
         for (k,v) in &self.credentials{
             options.insert(k.clone(),std::env::var(v).with_context(||format!("missing credential environment variable {v}"))?);
         }
+        let multipart=if self.backend=="s3"{
+            if options.get("region").is_some_and(|v|v.trim().is_empty()){options.remove("region");}
+            // Compatible endpoints may not advertise a bucket region. SigV4
+            // still needs a signing region; an explicit region takes priority.
+            if let Some(endpoint)=options.get("endpoint").filter(|v|!v.is_empty()){
+                let url=reqwest::Url::parse(&if endpoint.contains("://"){endpoint.clone()}else{format!("https://{endpoint}")})?;
+                ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid S3 endpoint");
+                let host=url.host_str().unwrap();
+                let aws=host=="s3.amazonaws.com"||host.ends_with(".amazonaws.com")||host.ends_with(".amazonaws.com.cn");
+                if !options.contains_key("region")&&!aws{
+                    options.insert("region".into(),"us-east-1".into());
+                }
+            }
+            Some(Multipart::from_options(&mut options)?)
+        }else{None};
         if self.backend=="local"{
             let root=PathBuf::from(options.remove("root").context("local storage requires root")?);
             fs::create_dir_all(&root)?;
@@ -59,15 +88,34 @@ impl Config{
             _=>bail!("unsupported storage backend"),
         };
         drop(guard);
-        Ok(Store::Remote{op,runtime,ftp})
+        Ok(Store::Remote{op,runtime,ftp,multipart})
     }
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Stat{pub file:bool,pub size:u64,pub modified:Option<String>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Multipart{part:usize,concurrency:usize}
+impl Multipart{
+    fn from_options(options:&mut HashMap<String,String>)->Result<Self>{
+        let part=options.remove("multipart_part_mib").map(|v|v.parse::<usize>()).transpose().context("S3 multipart part size must be an integer in MiB")?.unwrap_or(16);
+        let concurrency=options.remove("multipart_concurrency").map(|v|v.parse::<usize>()).transpose().context("S3 multipart concurrency must be an integer")?.unwrap_or(4);
+        ensure!((5..=512).contains(&part),"S3 multipart part size must be 5–512 MiB");
+        ensure!((1..=16).contains(&concurrency),"S3 multipart concurrency must be 1–16");
+        ensure!(part*concurrency<=1024,"S3 multipart buffers must not exceed 1024 MiB");
+        Ok(Self{part:part*1024*1024,concurrency})
+    }
+    fn for_size(self,size:u64)->Result<Self>{
+        const MIB:u64=1024*1024;
+        let required=size.div_ceil(10000).div_ceil(MIB)*MIB;
+        let part=self.part.max(usize::try_from(required)?);
+        ensure!(part<=1024*1024*1024,"S3 object is too large for the 1024 MiB multipart buffer limit");
+        Ok(Self{part,concurrency:self.concurrency.min((1024*1024*1024/part).max(1))})
+    }
+}
 #[derive(Clone)]
 pub enum Store{
     Local(PathBuf),
-    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,ftp:Option<Arc<Ftp>>},
+    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,ftp:Option<Arc<Ftp>>,multipart:Option<Multipart>},
     Sftp(Arc<Sftp>),
 }
 fn checked_relative(p:&str)->Result<()>{
@@ -373,7 +421,7 @@ impl Store{
                 if result.is_err(){let _=s.session.unlink(&s.path(&name));}
                 result
             }
-            Self::Remote{op,runtime,ftp,..}=>{
+            Self::Remote{op,runtime,ftp,multipart}=>{
                 let cap=op.info().capability();
                 // S3 object replacement is atomic on completion of PUT/multipart.
                 // WebDAV and FTP use a staging object followed by a server rename.
@@ -381,14 +429,22 @@ impl Store{
                 let result=runtime.block_on(async{
                     let mut f=tokio::fs::File::open(source).await?;
                     let size=f.metadata().await?.len();
-                    if size<=8*1024*1024{
+                    let upload=multipart.map(|v|v.for_size(size)).transpose()?;
+                    let threshold=upload.map_or(8*1024*1024,|v|v.part) as u64;
+                    if size<=threshold{
                         op.write(dest,tokio::fs::read(source).await?).await?;
                     }else{
                         use tokio::io::AsyncReadExt;
-                        let mut w=op.writer(dest).await?;
-                        let mut buf=vec![0u8;1024*1024];
-                        loop{let n=f.read(&mut buf).await?;if n==0{break}w.write(bytes::Bytes::copy_from_slice(&buf[..n])).await?;}
-                        w.close().await?;
+                        let mut w=if let Some(v)=upload{
+                            op.writer_with(dest).chunk(v.part).concurrent(v.concurrency).await?
+                        }else{op.writer(dest).await?};
+                        let transfer=async{
+                            let mut buf=vec![0u8;1024*1024];
+                            loop{let n=f.read(&mut buf).await?;if n==0{break}w.write(bytes::Bytes::copy_from_slice(&buf[..n])).await?;}
+                            w.close().await?;
+                            Ok::<(),anyhow::Error>(())
+                        }.await;
+                        if let Err(error)=transfer{let _=w.abort().await;return Err(error);}
                     }
                     Ok::<(),anyhow::Error>(())
                 }).and_then(|_|{
@@ -411,3 +467,32 @@ impl Store{
 #[path="storage_lock.rs"]
 mod storage_lock;
 pub use storage_lock::StorageLock;
+
+#[cfg(test)]
+mod multipart_tests{
+    use super::*;
+    #[test]
+    fn options_and_part_count(){
+        let mut options=HashMap::from([("multipart_part_mib".into(),"5".into()),("multipart_concurrency".into(),"8".into()),("bucket".into(),"test".into())]);
+        let settings=Multipart::from_options(&mut options).unwrap();
+        assert_eq!(settings.part,5*1024*1024);
+        assert_eq!(settings.concurrency,8);
+        assert_eq!(options.len(),1);
+        let large=settings.for_size(100*1024*1024*1024).unwrap();
+        assert!(large.part as u64*10000>=100*1024*1024*1024);
+        for (part,concurrency) in [("4","1"),("513","1"),("16","0"),("512","16"),("bad","2")]{
+            let mut options=HashMap::from([("multipart_part_mib".into(),part.into()),("multipart_concurrency".into(),concurrency.into())]);
+            assert!(Multipart::from_options(&mut options).is_err());
+        }
+    }
+    #[test]
+    fn tuning_preserves_storage_identity(){
+        let mut config=Config{backend:"s3".into(),options:BTreeMap::from([("bucket".into(),"test".into())]),credentials:BTreeMap::new()};
+        let identity=config.fingerprint().unwrap();
+        config.options.insert("multipart_part_mib".into(),"32".into());
+        config.options.insert("multipart_concurrency".into(),"4".into());
+        assert_eq!(identity,config.fingerprint().unwrap());
+        config.options.insert("bucket".into(),"other".into());
+        assert_ne!(identity,config.fingerprint().unwrap());
+    }
+}

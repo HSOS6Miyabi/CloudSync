@@ -55,7 +55,7 @@ def serve(directory, args, p):
                 proc.kill()
                 proc.wait()
 
-def exercise(directory, backend, options, read):
+def exercise(directory, backend, options, read, head=None):
     def config(name):
         path = directory / (name + ".json")
         path.write_text(json.dumps({"backend": backend,
@@ -68,9 +68,20 @@ def exercise(directory, backend, options, read):
     (source / "skip.tmp").write_text("temporary")
     args = (EXE, "direct", "--root", source, "--state", directory / "state",
             "--storage", config("direct"), "--once")
+    run(EXE, "storage-test", "--storage", config("direct"), "--write")
     run(*args, "--initialize", "--delete-remote")
     assert read("direct/files/sample") == b"version one"
     assert read("direct/files/skip.tmp") is None
+    if backend == "s3":
+        # A 12 MiB object must use three S3 parts with the 5 MiB setting.
+        # Validate the object contents and the server's multipart ETag.
+        payload = os.urandom(12 * 1024 * 1024 + 13)
+        large = source / "large.bin"
+        large.write_bytes(payload)
+        run(*args, "--delete-remote")
+        assert read("direct/files/large.bin") == payload
+        assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
+        large.unlink()
     f.write_bytes(b"version two")
     run(*args, "--delete-remote")
     assert read("direct/files/sample") == b"version two"
@@ -105,8 +116,9 @@ def test(directory, backend):
     ca = None
     if backend == "s3":
         args = [str(Path(sys.executable).parent / "moto_server"), "-H", "127.0.0.1", "-p", str(p)]
-        opts = {"endpoint": f"http://{address}", "region": "us-east-1",
-                "bucket": "cloudsync-test", "access_key_id": "test", "secret_access_key": "test"}
+        opts = {"endpoint": f"http://{address}", "enable_virtual_host_style": "false",
+                "bucket": "cloudsync-test", "access_key_id": "test", "secret_access_key": "test",
+                "disable_config_load": "true", "multipart_part_mib": "5", "multipart_concurrency": "3"}
     elif backend == "webdav":
         args = ["rclone", "serve", "webdav", root, "--addr", address, "--user", USER, "--pass", PASSWORD]
         opts = {"endpoint": f"http://{address}", "username": USER, "password": PASSWORD}
@@ -175,7 +187,34 @@ FTPServer(("127.0.0.1", int(sys.argv[2])), handler).serve_forever()
                         if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
                             return None
                         raise
-            exercise(directory, backend, opts, read)
+                def head(path):
+                    return client.head_object(Bucket=opts["bucket"], Key=path)
+                exercise(directory, backend, opts, read, head)
+                # Check real virtual-host requests through a local DNS alias.
+                # The runner is isolated; restore its hosts file after the test.
+                host = "s3.cloudsync.test"
+                bucket_host = opts["bucket"] + "." + host
+                hosts = Path("/etc/hosts")
+                original = hosts.read_bytes()
+                if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                    subprocess.run(["sudo", "tee", "-a", str(hosts)],
+                                   input=f"\n127.0.0.1 {host} {bucket_host}\n".encode(),
+                                   stdout=subprocess.DEVNULL, check=True)
+                    try:
+                        env = dict(ENV)
+                        bypass = ",".join(filter(None, [env.get("NO_PROXY", ""), host, bucket_host]))
+                        env.update(NO_PROXY=bypass, no_proxy=bypass)
+                        virtual = directory / "virtual.json"
+                        virtual.write_text(json.dumps({"backend": "s3", "options": dict(
+                            opts, endpoint=f"http://{host}:{p}", enable_virtual_host_style="true",
+                            root="/virtual")}))
+                        subprocess.run([EXE, "storage-test", "--storage", str(virtual), "--write"],
+                                       env=env, check=True, timeout=180)
+                    finally:
+                        subprocess.run(["sudo", "tee", str(hosts)], input=original,
+                                       stdout=subprocess.DEVNULL, check=True)
+            else:
+                exercise(directory, backend, opts, read)
     finally:
         if ca:
             run("sudo", "rm", "-f", ca)

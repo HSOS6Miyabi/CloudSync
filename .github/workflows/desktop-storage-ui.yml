@@ -1,7 +1,8 @@
 name: Desktop storage mode verification
 on:
   push:
-    branches: [cloudsync/desktop-storage-ui]
+    branches: [cloudsync/desktop-storage-ui, cloudsync/graphical-storage-settings]
+    paths: ['windows/**', 'tests/windows-desktop.ps1', '.github/workflows/desktop-storage-ui.yml']
   workflow_dispatch:
 permissions:
   contents: read
