@@ -40,8 +40,14 @@ impl Config{
             if options.get("region").is_some_and(|v|v.trim().is_empty()){options.remove("region");}
             // Compatible endpoints may not advertise a bucket region. SigV4
             // still needs a signing region; an explicit region takes priority.
-            if options.get("endpoint").is_some_and(|v|!v.is_empty())&&!options.contains_key("region"){
-                options.insert("region".into(),"us-east-1".into());
+            if let Some(endpoint)=options.get("endpoint").filter(|v|!v.is_empty()){
+                let url=reqwest::Url::parse(&if endpoint.contains("://"){endpoint.clone()}else{format!("https://{endpoint}")})?;
+                ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid S3 endpoint");
+                let host=url.host_str().unwrap();
+                let aws=host=="s3.amazonaws.com"||host.ends_with(".amazonaws.com")||host.ends_with(".amazonaws.com.cn");
+                if !options.contains_key("region")&&!aws{
+                    options.insert("region".into(),"us-east-1".into());
+                }
             }
             Some(Multipart::from_options(&mut options)?)
         }else{None};
@@ -92,7 +98,7 @@ impl Multipart{
         const MIB:u64=1024*1024;
         let required=size.div_ceil(10000).div_ceil(MIB)*MIB;
         let part=self.part.max(usize::try_from(required)?);
-        ensure!(part<=512*1024*1024,"S3 object is too large for configured multipart limits");
+        ensure!(part<=1024*1024*1024,"S3 object is too large for the 1024 MiB multipart buffer limit");
         Ok(Self{part,concurrency:self.concurrency.min((1024*1024*1024/part).max(1))})
     }
 }
