@@ -990,14 +990,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(!registered_root().empty()){
                         if(current.empty()||registered_endpoint()!=current||!storage_configuration_can_update(current,json)){
                             for(auto& [name,value]:secrets)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));
-                            throw std::runtime_error("Keep files locally and disconnect the registered workspace before changing its storage destination or authentication configuration.");
+                            throw std::runtime_error("Keep files locally and disconnect the registered workspace before changing its storage destination.");
                         }
                         save_storage_configuration(json,secrets,current);
                     }else storageConfig.Text(hstring(save_storage_configuration(json,secrets)));
                     refresh_storage_summary();settingsStatus.Text(L"Storage configuration saved. Apply settings or connect to use it.");
                 }catch(hresult_error const& e){args.Cancel(true);error.Text(e.message());}
                 catch(std::exception const& e){args.Cancel(true);error.Text(to_hstring(e.what()));}
-                if(args.Cancel())editor.scroll.ChangeView(nullptr,box_value(editor.scroll.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(),nullptr,true);
             });
             co_await editor.dialog.ShowAsync();
         }catch(hresult_error const& e){if(!quitting)settingsStatus.Text(e.message());}
@@ -1304,40 +1303,48 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         for(int backend=0;backend<static_cast<int>(std::size(StorageEditor::keys));++backend){
                             editor.sample(backend);
                             auto& pane=editor.panes[backend];
-                            if(pane.advanced)pane.advanced.IsExpanded(false);
                             if(pane.environment)pane.environment.IsExpanded(false);
                             auto [json,secrets]=editor.configuration();
                             if(json.GetNamedString(L"backend")!=StorageEditor::keys[backend])throw std::runtime_error("Storage editor selected incorrect backend");
                             auto options=storage_map(json,L"options");
                             for(auto& [name,secret]:secrets)SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));
                             for(auto const& field:pane.credentials)if(options.contains(field.key))throw std::runtime_error("Storage credentials were serialized as plaintext");
-                            if(backend==1&&(!options.contains(L"multipart_part_mib")||options.at(L"multipart_part_mib")!=L"16"))
-                                throw std::runtime_error("S3 multipart defaults were not serialized");
-                            editor.scroll.ChangeView(nullptr,box_value(0.0).as<Windows::Foundation::IReference<double>>(),nullptr,true);
-                            co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
-                            if(editor.dialog.ActualWidth()<=0||editor.scroll.ViewportHeight()<=0||pane.page.Visibility()!=Visibility::Visible)
-                                throw std::runtime_error("Storage editor has no usable viewport");
-                            auto name=theme.second+L"-"+viewport.second+L"-storage-editor-"+StorageEditor::keys[backend];
-                            capture_visual(settings,directory,name+L"-top",true,&setup);
                             if(backend==1){
-                                editor.backend.IsDropDownOpen(true);
+                                if(options.at(L"multipart_part_mib")!=L"16"||options.at(L"multipart_concurrency")!=L"4"||options.contains(L"region"))
+                                    throw std::runtime_error("S3 multipart defaults or optional region are incorrect");
+                                for(auto& field:pane.fields)if(field.key==L"enable_virtual_host_style")field.set(L"true");
+                                auto [virtualConfig,virtualSecrets]=editor.configuration();
+                                for(auto& [name,secret]:virtualSecrets)SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));
+                                if(storage_map(virtualConfig,L"options").at(L"enable_virtual_host_style")!=L"true")throw std::runtime_error("Virtual-host addressing was not serialized");
+                                for(auto& field:pane.fields)if(field.key==L"enable_virtual_host_style")field.set(L"false");
+                            }
+                            auto base=theme.second+L"-"+viewport.second+L"-storage-editor-"+StorageEditor::keys[backend];
+                            for(int category:editor.available_categories(backend)){
+                                editor.select_category(category);
+                                co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                                if(editor.dialog.ActualWidth()<=0||editor.scroll.ViewportHeight()<=0||editor.activeCategory!=category)
+                                    throw std::runtime_error("Storage editor has no usable viewport");
+                                auto name=base+(category==0?std::wstring{}:std::wstring(L"-")+StorageEditor::categoryKeys[category]);
+                                capture_visual(settings,directory,name+L"-top",true,&setup);
+                                if(backend==1&&category==0){
+                                    editor.backend.IsDropDownOpen(true);
+                                    co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                                    if(!editor.backend.IsDropDownOpen())throw std::runtime_error("Storage backend dropdown did not open");
+                                    capture_visual(settings,directory,base+L"-backend-dropdown",true,&setup);editor.backend.IsDropDownOpen(false);
+                                }
+                                if(category==1&&pane.environment)pane.environment.IsExpanded(true);
                                 co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
-                                if(!editor.backend.IsDropDownOpen())throw std::runtime_error("Storage backend dropdown did not open");
-                                capture_visual(settings,directory,name+L"-backend-dropdown",true,&setup);editor.backend.IsDropDownOpen(false);
+                                auto finalOffset=editor.scroll.ScrollableHeight();auto step=std::max(60.0,editor.scroll.ViewportHeight()*.75);unsigned section=0;
+                                for(double at=step;at<finalOffset-2;at+=step){
+                                    editor.scroll.ChangeView(nullptr,box_value(at).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                                    co_await winrt::resume_after(std::chrono::milliseconds(250));co_await ui;
+                                    capture_visual(settings,directory,name+L"-section-"+std::to_wstring(++section),true,&setup);
+                                }
+                                editor.scroll.ChangeView(nullptr,box_value(finalOffset).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                                co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                                if(editor.scroll.VerticalOffset()+2<editor.scroll.ScrollableHeight())throw std::runtime_error("Storage editor final setting is not reachable");
+                                capture_visual(settings,directory,name+L"-bottom",true,&setup);
                             }
-                            if(pane.advanced)pane.advanced.IsExpanded(true);
-                            if(pane.environment)pane.environment.IsExpanded(true);
-                            co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
-                            auto finalOffset=editor.scroll.ScrollableHeight();auto step=std::max(60.0,editor.scroll.ViewportHeight()*.75);unsigned section=0;
-                            for(double at=step;at<finalOffset-2;at+=step){
-                                editor.scroll.ChangeView(nullptr,box_value(at).as<Windows::Foundation::IReference<double>>(),nullptr,true);
-                                co_await winrt::resume_after(std::chrono::milliseconds(250));co_await ui;
-                                capture_visual(settings,directory,name+L"-section-"+std::to_wstring(++section),true,&setup);
-                            }
-                            editor.scroll.ChangeView(nullptr,box_value(finalOffset).as<Windows::Foundation::IReference<double>>(),nullptr,true);
-                            co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
-                            if(editor.scroll.VerticalOffset()+2<editor.scroll.ScrollableHeight())throw std::runtime_error("Storage editor final setting is not reachable");
-                            capture_visual(settings,directory,name+L"-bottom",true,&setup);
                         }
                         editor.dialog.Hide();co_await result;
                     }
