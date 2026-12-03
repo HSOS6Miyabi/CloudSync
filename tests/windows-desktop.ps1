@@ -23,7 +23,7 @@ if ($CaptureScreenshots) {
 }
 $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru
 try {
-    $timeout = if ($CaptureScreenshots) { 180000 } else { 45000 }
+    $timeout = if ($CaptureScreenshots) { 420000 } else { 45000 }
     if (-not $p.WaitForExit($timeout)) { throw 'Desktop application did not finish its UI test' }
     if ($p.ExitCode -ne 0) { throw "Desktop application failed with exit code $($p.ExitCode)" }
     if (-not (Test-Path $env:CLOUDSYNC_UI_TEST_RESULT)) { throw 'No UI test result was written' }
@@ -38,6 +38,13 @@ try {
                 }
             }
             foreach ($size in 'regular','compact') {
+                foreach ($backend in 'local','s3','webdav','sftp','ftp','ftps') {
+                    foreach ($position in 'top','bottom') {
+                        $capture = "$theme-$size-storage-editor-$backend-$position.bmp"
+                        if (-not (Test-Path (Join-Path $directory $capture))) { throw "Missing $capture" }
+                    }
+                }
+                if (-not (Test-Path (Join-Path $directory "$theme-$size-storage-editor-s3-backend-dropdown.bmp"))) { throw "Missing storage backend dropdown" }
                 foreach ($screen in 'direct-storage','direct-bottom','restic-storage','restic-bottom','history-dialog') {
                     if (-not (Test-Path (Join-Path $directory "$theme-$size-$screen.bmp"))) { throw "Missing $theme $size $screen screenshot" }
                 }
