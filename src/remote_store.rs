@@ -30,6 +30,16 @@ impl Config{
         }
         Ok(crate::model::digest(&serde_json::to_vec(&identity)?))
     }
+    /// Identify the destination independently of credentials and transfer tuning.
+    pub fn destination_fingerprint(&self)->Result<String>{
+        let mut options=BTreeMap::new();
+        let mut credentials=BTreeMap::new();
+        for key in ["endpoint","root","bucket"]{
+            if let Some(value)=self.options.get(key){options.insert(key,value);}
+            if let Some(value)=self.credentials.get(key){credentials.insert(key,value);}
+        }
+        Ok(crate::model::digest(&serde_json::to_vec(&(&self.backend,options,credentials))?))
+    }
     pub fn open(&self)->Result<Store>{
         initialize_tls();
         let mut options:HashMap<String,String>=self.options.clone().into_iter().collect();
