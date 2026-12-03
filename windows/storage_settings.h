@@ -94,7 +94,10 @@ struct StorageEditor{
             bool visible=std::find(available.begin(),available.end(),i)!=available.end();
             categoryButtons[i].Visibility(visible?Visibility::Visible:Visibility::Collapsed);
             categories.ColumnDefinitions().GetAt(i).Width({visible?1.0:0.0,visible?GridUnitType::Star:GridUnitType::Pixel});
-            categoryButtons[i].IsEnabled(i!=category);
+            auto tab=categoryButtons[i];
+            if(i==category){tab.Background(brush(0,103,192));tab.Foreground(brush(255,255,255));}
+            else{tab.ClearValue(Control::BackgroundProperty());tab.ClearValue(Control::ForegroundProperty());}
+            Automation::AutomationProperties::SetItemStatus(tab,i==category?L"Selected":L"");
         }
         for(size_t i=0;i<panes.size();++i){
             auto& pane=panes[i];StackPanel panels[]={pane.page,pane.authentication,pane.transfers,pane.advancedPage};
@@ -149,7 +152,7 @@ struct StorageEditor{
         auto owner=hwnd(window);auto root=window.Content().as<FrameworkElement>();
         dialog.XamlRoot(root.XamlRoot());dialog.RequestedTheme(root.ActualTheme());dialog.Title(box_value(L"Configure storage"));
         dialog.PrimaryButtonText(L"Save configuration");dialog.CloseButtonText(L"Cancel");
-        form.Spacing(10);form.Padding({0,0,4,4});contents.Padding({0,4,12,4});
+        form.Width(std::max(300.0,std::min(480.0,root.ActualWidth()-100.0)));form.Spacing(10);form.Padding({0,0,4,4});contents.Padding({0,4,12,8});
         contents.Spacing(0);
         backend.Header(box_value(L"Storage backend"));backend.HorizontalAlignment(HorizontalAlignment::Stretch);
         Automation::AutomationProperties::SetName(backend,L"Storage backend");
@@ -191,8 +194,10 @@ struct StorageEditor{
                     field(pane,advanced,L"profile",L"AWS profile (optional)");
                     field(pane,advanced,L"role_arn",L"Assume-role ARN (optional)");
                     field(pane,advanced,L"external_id",L"External ID (optional)");
+                    field(pane,advanced,L"role_session_name",L"Role session name (optional)");
                     flag(pane,advanced,L"disable_config_load",L"Disable AWS environment and profile discovery");
                     flag(pane,advanced,L"disable_ec2_metadata",L"Disable EC2 metadata credentials");
+                    flag(pane,advanced,L"skip_signature",L"Unsigned requests (public storage)");
                     flag(pane,advanced,L"disable_list_objects_v2",L"Use legacy ListObjects V1");
                     flag(pane,advanced,L"enable_request_payer",L"Requester pays");
                     choice(pane,advanced,L"checksum_algorithm",L"Request checksum",{{L"",L"Default"},{L"crc32c",L"CRC32C"},{L"md5",L"MD5"}});
@@ -208,7 +213,8 @@ struct StorageEditor{
                     credential(pane,auth,env,L"token",L"Bearer token (optional)");
                     auth.Children().Append(subdued(L"Use username and password or a bearer token. HTTPS is recommended."));
                     flag(pane,advanced,L"disable_create_dir",L"Skip automatic directory creation");
-                    flag(pane,advanced,L"enable_conditional_read",L"Conditional HTTP reads");
+                    field(pane,advanced,L"user_metadata_prefix",L"Metadata XML prefix (optional)",L"",L"opendal");
+                    field(pane,advanced,L"user_metadata_uri",L"Metadata XML namespace (optional)",L"",L"https://opendal.apache.org/ns");
                 }else if(i==3){
                     field(pane,main,L"endpoint",L"SFTP endpoint URL",L"",L"sftp://ssh.example.com:22");
                     field(pane,main,L"root",L"Existing remote folder",L"/",L"/documents");
@@ -248,8 +254,8 @@ struct StorageEditor{
                 }else if(auto it=originalOptions.find(f.key);it!=originalOptions.end())f.secret.Password(hstring(it->second));
             }
         }
-        scroll.Content(contents);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
-        scroll.MaxHeight(std::max(120.0,std::min(460.0,root.ActualHeight()-245.0)));
+        scroll.Content(contents);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Visible);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+        scroll.MaxHeight(std::max(96.0,std::min(460.0,root.ActualHeight()-320.0)));
         form.Children().Append(scroll);dialog.Content(form);
         backend.SelectionChanged([this](auto&&,auto&&){select_category(0);});backend.SelectedIndex(originalBackend<0?0:originalBackend);select_category(0);
     }
