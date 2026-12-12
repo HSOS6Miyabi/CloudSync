@@ -268,6 +268,7 @@ The optional native API exposes:
   recursive and extensions; returns indexed passages with relative paths.
 - `GET /v1/index/document`: path, modified, size, offset, limit and optional revision.
 - `GET /v1/thumbnail`: path, modified and size; returns a PNG or JPEG thumbnail.
+  Both file endpoints also accept an optional existing synchronization hash.
 
 Here `modified` is the file's modification time in decimal Unix nanoseconds,
 encoded as a string. The server checks the current indexed version and rejects

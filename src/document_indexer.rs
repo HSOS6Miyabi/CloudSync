@@ -95,9 +95,18 @@ struct Hit {
 #[derive(Debug, Deserialize, Serialize)]
 struct Hits { hits: Vec<Hit> }
 #[derive(Deserialize)]
+pub(crate) struct Thumbnail {
+    path: String,
+    modified: String,
+    size: u64,
+    hash: Option<String>,
+}
+#[derive(Deserialize)]
 pub(crate) struct Document {
-    #[serde(flatten)]
-    version: Version,
+    path: String,
+    modified: String,
+    size: u64,
+    hash: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
     revision: Option<String>,
@@ -139,6 +148,23 @@ async fn entry(server: &Server, v: &Version) -> Option<Entry> {
     }).await.ok().flatten()
 }
 
+// The client's last remote modification time may differ after a metadata-only
+// change, which does not create a synchronization journal entry. An existing
+// content hash from the synchronization index can identify the same version
+// without reading the original file.
+async fn resolve(server: &Server, version: Version, hash: Option<String>) -> Option<(Version, Entry)> {
+    if !version.valid() || hash.as_ref().is_some_and(|h| !valid_hash(h)) { return None; }
+    let server = server.clone();
+    tokio::task::spawn_blocking(move || {
+        let e = server.db.lock().ok()?.entry(&version.path).ok()?;
+        if e.kind != "file" || e.size != version.size ||
+            !hash.as_ref().map_or_else(|| version.matches(&e), |h| h == &e.hash) {
+            return None;
+        }
+        Some((Version { modified: e.modified.to_string(), ..version }, e))
+    }).await.ok().flatten()
+}
+
 pub(crate) async fn search(State(server): State<Server>, Json(q): Json<Search>) -> Response {
     if q.query.trim().is_empty() || q.query.chars().count() > 8000 || !(1..=50).contains(&q.limit)
         || q.extensions.len() > 100 || q.extensions.iter().any(|e| e.len() > 128)
@@ -168,14 +194,14 @@ pub(crate) async fn search(State(server): State<Server>, Json(q): Json<Search>) 
 }
 
 pub(crate) async fn document(State(server): State<Server>, Query(q): Query<Document>) -> Response {
-    let v = &q.version;
-    if !v.valid() || !(1..=100_000).contains(&q.limit.unwrap_or(50_000))
+    let v = Version { path: q.path, modified: q.modified, size: q.size };
+    if !v.valid() || q.hash.as_ref().is_some_and(|h| !valid_hash(h)) || !(1..=100_000).contains(&q.limit.unwrap_or(50_000))
         || q.offset.unwrap_or(0) > 32 * 1024 * 1024 { return invalid() }
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
-    let Some(before) = entry(&server, v).await else { return stale() };
+    let Some((v, before)) = resolve(&server, v, q.hash).await else { return stale() };
     let response = indexer.request(reqwest::Method::GET, "api/cloud-export/document")
-        .query(&[("workspace", workspace)]).query(v)
+        .query(&[("workspace", workspace)]).query(&v)
         .query(&[("offset", q.offset.unwrap_or(0)), ("limit", q.limit.unwrap_or(50_000))])
         .query(&q.revision.as_ref().map(|s| vec![("revision", s)]).unwrap_or_default())
         .send().await;
@@ -185,17 +211,18 @@ pub(crate) async fn document(State(server): State<Server>, Query(q): Query<Docum
     if !response.status().is_success() { return unavailable() }
     let Ok(bytes) = limited(response, MAX_INDEX_RESPONSE).await else { return unavailable() };
     let Ok(page) = serde_json::from_slice::<IndexedPage>(&bytes) else { return unavailable() };
-    if page.hash != before.hash || !entry(&server, v).await.is_some_and(|e| e.hash == before.hash) {
+    if page.hash != before.hash || !entry(&server, &v).await.is_some_and(|e| e.hash == before.hash) {
         return stale();
     }
     Json(page.page).into_response()
 }
 
-pub(crate) async fn thumbnail(State(server): State<Server>, Query(v): Query<Version>) -> Response {
-    if !v.valid() { return invalid() }
+pub(crate) async fn thumbnail(State(server): State<Server>, Query(q): Query<Thumbnail>) -> Response {
+    let v = Version { path: q.path, modified: q.modified, size: q.size };
+    if !v.valid() || q.hash.as_ref().is_some_and(|h| !valid_hash(h)) { return invalid() }
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
-    let Some(before) = entry(&server, &v).await else { return stale() };
+    let Some((v, before)) = resolve(&server, v, q.hash).await else { return stale() };
     let response = indexer.request(reqwest::Method::GET, "api/cloud-export/thumbnail")
         .query(&[("workspace", workspace)]).query(&v).send().await;
     let Ok(response) = response else { return unavailable() };
