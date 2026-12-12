@@ -120,7 +120,7 @@ fn main()->Result<()>{
             let epoch=index.start_recovery_history(&workspace)?;
             println!("RECOVERY HISTORY {epoch}");Ok(())
         },
-        Command::Server{root,state,listen,unix_socket,socket_mode,interval,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy)?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
+        Command::Server{root,state,listen,unix_socket,socket_mode,interval,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy)?.with_document_indexer_from_env()?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
         Command::Restic{storage,command}=>{
             use cloudsync::restic as r;
             let config=cloudsync::remote_store::Config::read(&storage)?;
