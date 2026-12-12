@@ -19,6 +19,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
 jobs:
   core:
     strategy:
@@ -53,19 +57,54 @@ jobs:
           cargo test --test sync ntfs_usn_ -- --nocapture
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
+  linux-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
       - run: cargo build --release
-      - if: runner.os == 'Linux'
-        run: |
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-core-ubuntu-latest
+          path: target/release/cloudsync
+          if-no-files-found: error
+      - run: |
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y nginx restic
           bash tests/nginx-unix.sh
           bash tests/restic-compat.sh target/release/cloudsync
+  macos-release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
-          name: cloudsync-core-${{ matrix.os }}
-          path: |
-            target/release/cloudsync
-            target/release/cloudsync.exe
+          name: cloudsync-core-macos-latest
+          path: target/release/cloudsync
+          if-no-files-found: error
+  arm64-core:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-pc-windows-msvc-tests
+      - run: cargo test --target aarch64-pc-windows-msvc --all-targets
+      - run: cargo test --target aarch64-pc-windows-msvc --test sync cloud_filter -- --nocapture
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+          CLOUDSYNC_EXPLORER_TEST: '1'
   desktop:
     strategy:
       fail-fast: false
@@ -111,14 +150,13 @@ jobs:
           name: cloudsync-ui-screenshots-${{ matrix.arch }}
           path: dist/ui-screenshots/*.png
           if-no-files-found: error
-      - if: matrix.arch == 'arm64'
-        run: cargo test --target ${{ matrix.target }} --all-targets
-      - if: matrix.arch == 'arm64'
-        run: cargo test --target ${{ matrix.target }} --test sync cloud_filter -- --nocapture
-        env:
-          CLOUDSYNC_CFAPI_TEST: '1'
-          CLOUDSYNC_EXPLORER_TEST: '1'
       - run: cargo build --release --target ${{ matrix.target }}
+      - if: matrix.arch == 'x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-core-windows-latest
+          path: target/${{ matrix.target }}/release/cloudsync.exe
+          if-no-files-found: error
       - shell: pwsh
         run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
       - name: Build offline Windows installer
@@ -233,6 +271,7 @@ jobs:
           $sign = '${{ inputs.sign_release }}' -eq 'true'
           ./tests/windows-installer.ps1 -Architecture ${{ matrix.arch }} -RequireSigning:$sign
   storage-protocols:
+    needs: linux-release
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -241,9 +280,11 @@ jobs:
         backend: [s3, webdav, sftp, ftp, ftps]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudsync-core-ubuntu-latest
+          path: target/release
+      - run: chmod +x target/release/cloudsync
       - run: |
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y rclone python3-venv
@@ -312,7 +353,7 @@ jobs:
         shell: pwsh
         run: ./tests/windows-signed-update.ps1 -Architecture ${{ matrix.arch }}
   release-package:
-    needs: [core, desktop]
+    needs: [core, arm64-core, linux-release, macos-release, desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
