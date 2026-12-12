@@ -249,3 +249,48 @@ To inspect retention and pack usage:
 The default policy keeps 24 hourly, 30 daily, 12 weekly and 12 monthly snapshots, and at least the newest snapshot in each group. CloudSync also preserves snapshots tagged `cloudsync-keep` and snapshots listed in durable workspace reference manifests. Stop every repository client before running `maintain --apply --exclusive`. Official Restic does not interpret CloudSync's manifests; protect the referenced snapshots before running external forget or prune operations.
 
 In Windows Explorer, Cloud Files supplies the online-only, locally available and pinned file states, together with the keep-local and free-space commands. CloudSync adds exclusion, inclusion and file-version history commands for registered workspaces. The signed Windows 11 installer registers the modern Explorer extension using a sparse package; Windows 10 and unsigned installations use classic context-menu registration. The file history window can restore a separate copy without replacing the current file. To remove a mounted workspace, choose **Keep files locally and disconnect** while connected, so every referenced file is available locally before unregistering the sync root.
+
+## DocumentIndexer integration
+
+CloudSync's native server can provide full-text search, indexed document pages and
+file thumbnails through [DocumentIndexer](https://github.com/HSOS6Miyabi/DocumentIndexer).
+For managed deployment, start DocumentIndexer with its CloudSync executable,
+workspace, and server listen address configured. DocumentIndexer starts the native
+server as a child process. The two processes use inherited anonymous pipes with
+length-prefixed requests and binary responses, concurrent request identifiers and
+bounded message sizes. The server exits when its parent closes the pipes.
+No loopback HTTP listener is needed for this internal exchange.
+
+On Linux/macOS and Windows, managed deployment also supports an optional 32 MiB
+OS-backed shared-memory region (four 8 MiB slots). Replies of at least 64 KiB
+that fit in a reserved slot are published there; the pipe carries the response
+identifier, slot and length. Small replies, oversized replies, occupied slots
+and unavailable shared memory use the same inline binary pipe protocol. A slot
+is not reused until its reply is consumed, even after request cancellation.
+No shared-memory name or contents are sent over the network.
+
+For independent deployment, both services must use the same workspace directory;
+keep both state directories outside that workspace. Start DocumentIndexer with
+`DOCUMENT_INDEXER_CLOUD_EXPORT_ROOT` set to the workspace and
+`DOCUMENT_INDEXER_TOKEN` set to a private token of at least 24 characters.
+Then start CloudSync's server with `CLOUDSYNC_DOCUMENT_INDEXER_URL=http://127.0.0.1:9140`
+and `CLOUDSYNC_DOCUMENT_INDEXER_TOKEN` set to that token. The sidecar must bind
+to loopback; the existing CloudSync bearer token authenticates desktop requests.
+
+The optional native API exposes:
+
+- `POST /v1/index/search`: JSON query, limit (1–50), optional directory,
+  recursive and extensions; returns indexed passages with relative paths.
+- `GET /v1/index/document`: path, modified, size, offset, limit and optional revision.
+- `GET /v1/thumbnail`: path, modified and size; returns a PNG or JPEG thumbnail.
+  Both file endpoints also accept an optional existing synchronization hash.
+
+Here `modified` is the file's modification time in decimal Unix nanoseconds,
+encoded as a string. The server checks the current indexed version and rejects
+obsolete requests. Index results are limited to the native workspace and its
+current file versions. When the optional service is unavailable the endpoints
+return 503; the synchronization protocol is unaffected.
+
+DocumentIndexer can launch the existing `cloudsync client` agent for a desktop
+workspace. The integration sets `CLOUDSYNC_DOCUMENT_INDEXER_CLIENT=1` to keep
+DocumentIndexer's private temporary files out of synchronization.

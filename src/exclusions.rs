@@ -64,7 +64,8 @@ impl Rules{
     pub fn read(state:&Path)->Result<Self>{
         let custom=read_text(&state.join("exclusions.txt"))?;
         let manual=read_text(&state.join("exclusions.manual.txt"))?;
-        Self::parse(&format!("{custom}\n{manual}"))
+        let integration=if std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_CLIENT").as_deref()==Some(std::ffi::OsStr::new("1")){"\nglob:.document-indexer-*"}else{""};
+        Self::parse(&format!("{custom}\n{manual}{integration}"))
     }
     pub fn is_empty(&self)->bool{!self.defaults&&self.paths.is_empty()&&self.patterns.is_empty()}
     pub fn excludes(&self,p:&str)->bool{

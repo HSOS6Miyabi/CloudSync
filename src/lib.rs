@@ -30,3 +30,6 @@ pub mod snapshot_policy;
 pub mod restic_workspace;
 
 pub mod backup_changes;
+pub mod document_indexer;
+mod indexer_pipe;
+mod indexer_shared_memory;

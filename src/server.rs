@@ -12,6 +12,7 @@ use dav_server::{DavHandler,davpath::DavPath,ls::DavLockSystem,memls::MemLs};
 #[derive(Clone)]
 pub struct Server{
     pub w:Workspace,
+    pub(crate) document_indexer:Option<Arc<crate::document_indexer::DocumentIndexer>>,
     pub db:Arc<Mutex<Index>>,
     token:Arc<String>,
     pub notice:watch::Sender<u64>,
@@ -75,7 +76,7 @@ impl Server{
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
+        Ok(Self{w,document_indexer:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
@@ -114,6 +115,9 @@ impl Server{
         .route("/v1/commit",post(commit)).route("/v1/move",post(move_entry))
         .route("/v1/history",get(history_list)).route("/v1/history/file",get(history_file))
         .route("/v1/history/restore",post(history_restore)).route("/v1/usage",get(storage_usage))
+        .route("/v1/index/search",post(crate::document_indexer::search))
+        .route("/v1/index/document",get(crate::document_indexer::document))
+        .route("/v1/thumbnail",get(crate::document_indexer::thumbnail))
         .route("/v1/events",get(events)).route("/v1/ws",get(ws))
         .route("/dav",any(dav)).route("/dav/",any(dav)).route("/dav/{*path}",any(dav))
         .layer(DefaultBodyLimit::max(64*1024*1024))
@@ -130,13 +134,17 @@ impl Server{
         let mut tasks=tokio::task::JoinSet::new();
         let app=self.router();
         if let Some(listener)=tcp{
-            println!("CloudSync listening on {}",listener.local_addr()?);
+            if self.document_indexer.as_ref().is_some_and(|indexer|indexer.uses_pipe()){
+                eprintln!("CloudSync listening on {}",listener.local_addr()?);
+            }else{println!("CloudSync listening on {}",listener.local_addr()?);}
             let mut stop=shutdown.subscribe();let app=app.clone();
             tasks.spawn(async move{axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
         }
         #[cfg(unix)]
         if let Some((listener,guard))=unix{
-            println!("CloudSync listening on unix:{}",options.unix.as_ref().unwrap().display());
+            if self.document_indexer.as_ref().is_some_and(|indexer|indexer.uses_pipe()){
+                eprintln!("CloudSync listening on unix:{}",options.unix.as_ref().unwrap().display());
+            }else{println!("CloudSync listening on unix:{}",options.unix.as_ref().unwrap().display());}
             let mut stop=shutdown.subscribe();let app=app.clone();
             tasks.spawn(async move{let _guard=guard;axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
         }
@@ -164,8 +172,13 @@ impl Server{
                 }
             }
         });
+        let parent_closed=async{
+            if let Some(indexer)=&self.document_indexer{indexer.wait_parent_closed().await;}
+            else{std::future::pending::<()>().await;}
+        };
         let result=tokio::select!{
             _=crate::listener::shutdown_signal()=>Ok(()),
+            _=parent_closed=>Ok(()),
             result=tasks.join_next()=>match result{Some(Ok(v))=>v.map_err(anyhow::Error::from),Some(Err(e))=>Err(e.into()),None=>Ok(())},
         };
         watcher.abort();

@@ -1,0 +1,298 @@
+//! Versioned document index and thumbnail access for the native workspace.
+use crate::{indexer_pipe::{Pipe, Reply}, model::{Entry, valid_hash, valid_path}, server::Server};
+use anyhow::{Context, Result, ensure};
+use axum::{body::Body, extract::{Query, State}, http::{StatusCode, header},
+    response::{IntoResponse, Response}, Json};
+use serde::{Deserialize, Serialize};
+use std::{net::IpAddr, sync::Arc, time::Duration};
+
+const MAX_INDEX_RESPONSE: usize = 8 * 1024 * 1024;
+const MAX_THUMBNAIL: usize = 1024 * 1024;
+
+pub(crate) enum DocumentIndexer {
+    Http { url: reqwest::Url, token: String, http: reqwest::Client },
+    Pipe(Pipe),
+}
+
+impl DocumentIndexer {
+    fn new(url: &str, token: String) -> Result<Self> {
+        let url = reqwest::Url::parse(url)?;
+        let loopback = url.host_str().and_then(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+        ensure!(loopback && matches!(url.scheme(), "http" | "https")
+            && url.path() == "/" && url.query().is_none() && url.fragment().is_none()
+            && url.username().is_empty() && url.password().is_none(),
+            "DocumentIndexer must use a loopback HTTP(S) origin");
+        ensure!(token.len() >= 24, "DocumentIndexer token must contain at least 24 characters");
+        let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(20)).build()?;
+        Ok(Self::Http { url, token, http })
+    }
+
+    pub(crate) fn uses_pipe(&self) -> bool { matches!(self, Self::Pipe(_)) }
+
+    pub(crate) async fn wait_parent_closed(&self) {
+        match self {
+            Self::Pipe(pipe) => pipe.wait_closed().await,
+            Self::Http { .. } => std::future::pending::<()>().await,
+        }
+    }
+
+    async fn call(&self, operation: &str, params: serde_json::Value, max: usize) -> Result<Reply> {
+        match self {
+            Self::Pipe(pipe) => pipe.call(operation, params, max).await,
+            Self::Http { url, token, http } => {
+                let (method, path) = match operation {
+                    "search" => (reqwest::Method::POST, "api/cloud-export/search"),
+                    "document" => (reqwest::Method::GET, "api/cloud-export/document"),
+                    "thumbnail" => (reqwest::Method::GET, "api/cloud-export/thumbnail"),
+                    _ => anyhow::bail!("unknown document operation"),
+                };
+                let request = http.request(method.clone(), url.join(path)?).bearer_auth(token);
+                let request = if method == reqwest::Method::POST {
+                    request.json(&params)
+                } else {
+                    let query: Vec<(String,String)> = params.as_object().context("invalid query")?.iter()
+                        .filter(|(_,v)| !v.is_null())
+                        .map(|(k,v)| (k.clone(), v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string())))
+                        .collect();
+                    request.query(&query)
+                };
+                let response = request.send().await?;
+                let status = response.status();
+                let mime = match response.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()) {
+                    Some("application/json") => Some("application/json"),
+                    Some("image/png") => Some("image/png"),
+                    Some("image/jpeg") => Some("image/jpeg"),
+                    _ => None,
+                };
+                let bytes = limited(response, max).await?;
+                Ok(Reply { status, mime, bytes })
+            }
+        }
+    }
+}
+
+impl Server {
+    /// Attach a local DocumentIndexer process indexing this server's workspace.
+    pub fn with_document_indexer(mut self, url: &str, token: String) -> Result<Self> {
+        self.document_indexer = Some(Arc::new(DocumentIndexer::new(url, token)?));
+        Ok(self)
+    }
+    pub fn with_document_indexer_from_env(mut self) -> Result<Self> {
+        if std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_PIPE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            ensure!(std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_URL").is_none(),
+                "choose either inherited pipes or a DocumentIndexer URL");
+            self.document_indexer = Some(Arc::new(DocumentIndexer::Pipe(Pipe::new()?)));
+            return Ok(self);
+        }
+        match std::env::var("CLOUDSYNC_DOCUMENT_INDEXER_URL") {
+            Ok(url) => self.with_document_indexer(&url, std::env::var("CLOUDSYNC_DOCUMENT_INDEXER_TOKEN")
+                .context("CLOUDSYNC_DOCUMENT_INDEXER_TOKEN is required")?),
+            Err(std::env::VarError::NotPresent) => Ok(self),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Search {
+    query: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default)]
+    directory: Option<String>,
+    #[serde(default)]
+    recursive: bool,
+    #[serde(default)]
+    extensions: Vec<String>,
+}
+fn default_limit() -> usize { 20 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Version {
+    path: String,
+    // Decimal nanoseconds since the Unix epoch, represented as a string.
+    modified: String,
+    size: u64,
+}
+impl Version {
+    fn valid(&self) -> bool { valid_path(&self.path) && self.modified.parse::<u64>().is_ok() }
+    fn matches(&self, e: &Entry) -> bool {
+        e.kind == "file" && self.size == e.size && self.modified == e.modified.to_string()
+    }
+}
+#[derive(Debug, Deserialize, Serialize)]
+struct Hit {
+    #[serde(flatten)]
+    version: Version,
+    hash: String,
+    title: String,
+    extension: String,
+    text: String,
+    snippet: String,
+    chunk_index: usize,
+    score: f32,
+    #[serde(default)]
+    visual_source: Option<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+struct Hits { hits: Vec<Hit> }
+#[derive(Deserialize)]
+pub(crate) struct Thumbnail {
+    path: String,
+    modified: String,
+    size: u64,
+    hash: Option<String>,
+}
+#[derive(Deserialize)]
+pub(crate) struct Document {
+    path: String,
+    modified: String,
+    size: u64,
+    hash: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    revision: Option<String>,
+}
+#[derive(Deserialize)]
+struct IndexedPage { hash: String, page: serde_json::Value }
+
+fn unavailable() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, "DocumentIndexer service unavailable").into_response()
+}
+fn invalid() -> Response { (StatusCode::BAD_REQUEST, "Invalid document request").into_response() }
+fn stale() -> Response { (StatusCode::CONFLICT, "File version unavailable").into_response() }
+fn missing() -> Response { (StatusCode::NOT_FOUND, "Thumbnail or document unavailable").into_response() }
+
+async fn limited(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    ensure!(response.content_length().is_none_or(|n| n <= max as u64), "response too large");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(chunk.len() <= max.saturating_sub(bytes.len()), "response too large");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+fn in_scope(path: &str, directory: Option<&str>, recursive: bool) -> bool {
+    let Some(directory) = directory else { return true };
+    let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+    if recursive {
+        directory.is_empty() || parent == directory ||
+            parent.strip_prefix(directory).is_some_and(|p| p.starts_with('/'))
+    } else { parent == directory }
+}
+async fn entry(server: &Server, v: &Version) -> Option<Entry> {
+    let server = server.clone();
+    let v = v.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = server.db.lock().ok()?;
+        let e = db.entry(&v.path).ok()?;
+        v.matches(&e).then_some(e)
+    }).await.ok().flatten()
+}
+
+// The client's last remote modification time may differ after a metadata-only
+// change, which does not create a synchronization journal entry. An existing
+// content hash from the synchronization index can identify the same version
+// without reading the original file.
+async fn resolve(server: &Server, version: Version, hash: Option<String>) -> Option<(Version, Entry)> {
+    if !version.valid() || hash.as_ref().is_some_and(|h| !valid_hash(h)) { return None; }
+    let server = server.clone();
+    tokio::task::spawn_blocking(move || {
+        let e = server.db.lock().ok()?.entry(&version.path).ok()?;
+        if e.kind != "file" || e.size != version.size ||
+            !hash.as_ref().map_or_else(|| version.matches(&e), |h| h == &e.hash) {
+            return None;
+        }
+        Some((Version { modified: e.modified.to_string(), ..version }, e))
+    }).await.ok().flatten()
+}
+
+pub(crate) async fn search(State(server): State<Server>, Json(q): Json<Search>) -> Response {
+    if q.query.trim().is_empty() || q.query.chars().count() > 8000 || !(1..=50).contains(&q.limit)
+        || q.extensions.len() > 100 || q.extensions.iter().any(|e| e.len() > 128)
+        || q.directory.as_ref().is_some_and(|p| !p.is_empty() && !valid_path(p)) {
+        return invalid();
+    }
+    let Some(indexer) = &server.document_indexer else { return unavailable() };
+    let Some(workspace) = server.w.root.to_str() else { return unavailable() };
+    let response = indexer.call("search", serde_json::json!({"workspace": workspace, "query": q.query,
+        "limit": q.limit, "directory": q.directory, "recursive": q.recursive, "extensions": q.extensions}), MAX_INDEX_RESPONSE).await;
+    let Ok(response) = response else { return unavailable() };
+    if !response.status.is_success() { return unavailable() }
+    let Ok(mut hits) = serde_json::from_slice::<Hits>(&response.bytes) else { return unavailable() };
+    let result = tokio::task::spawn_blocking(move || -> Result<Hits> {
+        let db = server.db.lock().map_err(|_| anyhow::anyhow!("index unavailable"))?;
+        hits.hits.retain(|h| h.version.valid() && valid_hash(&h.hash)
+            && in_scope(&h.version.path, q.directory.as_deref(), q.recursive)
+            && (q.extensions.is_empty() || q.extensions.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&h.extension)))
+            && db.entry(&h.version.path).is_ok_and(|e| h.version.matches(&e) && e.hash == h.hash));
+        hits.hits.truncate(q.limit);
+        Ok(hits)
+    }).await;
+    match result { Ok(Ok(hits)) => Json(hits).into_response(), _ => unavailable() }
+}
+
+pub(crate) async fn document(State(server): State<Server>, Query(q): Query<Document>) -> Response {
+    let v = Version { path: q.path, modified: q.modified, size: q.size };
+    if !v.valid() || q.hash.as_ref().is_some_and(|h| !valid_hash(h)) || !(1..=100_000).contains(&q.limit.unwrap_or(50_000))
+        || q.offset.unwrap_or(0) > 32 * 1024 * 1024 { return invalid() }
+    let Some(indexer) = &server.document_indexer else { return unavailable() };
+    let Some(workspace) = server.w.root.to_str() else { return unavailable() };
+    let Some((v, before)) = resolve(&server, v, q.hash).await else { return stale() };
+    let response = indexer.call("document", serde_json::json!({"workspace":workspace,
+        "path":v.path,"modified":v.modified,"size":v.size,"offset":q.offset.unwrap_or(0),
+        "limit":q.limit.unwrap_or(50_000),"revision":q.revision}), MAX_INDEX_RESPONSE).await;
+    let Ok(response) = response else { return unavailable() };
+    if response.status == StatusCode::CONFLICT { return stale() }
+    if response.status == StatusCode::NOT_FOUND { return missing() }
+    if !response.status.is_success() { return unavailable() }
+    let Ok(page) = serde_json::from_slice::<IndexedPage>(&response.bytes) else { return unavailable() };
+    if page.hash != before.hash || !entry(&server, &v).await.is_some_and(|e| e.hash == before.hash) {
+        return stale();
+    }
+    Json(page.page).into_response()
+}
+
+pub(crate) async fn thumbnail(State(server): State<Server>, Query(q): Query<Thumbnail>) -> Response {
+    let v = Version { path: q.path, modified: q.modified, size: q.size };
+    if !v.valid() || q.hash.as_ref().is_some_and(|h| !valid_hash(h)) { return invalid() }
+    let Some(indexer) = &server.document_indexer else { return unavailable() };
+    let Some(workspace) = server.w.root.to_str() else { return unavailable() };
+    let Some((v, before)) = resolve(&server, v, q.hash).await else { return stale() };
+    let response = indexer.call("thumbnail", serde_json::json!({"workspace":workspace,
+        "path":v.path,"modified":v.modified,"size":v.size}), MAX_THUMBNAIL).await;
+    let Ok(response) = response else { return unavailable() };
+    if response.status == StatusCode::CONFLICT { return stale() }
+    if response.status == StatusCode::NOT_FOUND { return missing() }
+    if !response.status.is_success() { return unavailable() }
+    let mime = match response.mime {
+        Some("image/png") => "image/png",
+        Some("image/jpeg") => "image/jpeg",
+        _ => return unavailable(),
+    };
+    let bytes = response.bytes;
+    if !entry(&server, &v).await.is_some_and(|e| e.hash == before.hash) { return stale() }
+    if (mime == "image/png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+        || (mime == "image/jpeg" && !bytes.starts_with(b"\xff\xd8\xff")) { return unavailable() }
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], Body::from(bytes)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn version_and_directory_scope() {
+        let v = Version { path: "a/report.pdf".into(), modified: "1234567890123456789".into(), size: 12 };
+        let e = Entry { kind: "file".into(), modified: 1234567890123456789, size: 12, ..Entry::default() };
+        assert!(v.valid() && v.matches(&e));
+        assert!(!v.matches(&Entry { modified: e.modified + 1, ..e }));
+        assert!(in_scope("a/sub/file.pdf", Some("a"), true));
+        assert!(!in_scope("ab/file.pdf", Some("a"), true));
+        assert!(!in_scope("a/sub/file.pdf", Some("a"), false));
+        assert!(DocumentIndexer::new("http://127.0.0.1:9140", "a".repeat(24)).is_ok());
+        assert!(DocumentIndexer::new("http://192.0.2.1:9140", "a".repeat(24)).is_err());
+    }
+}
