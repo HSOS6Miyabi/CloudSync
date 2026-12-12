@@ -253,9 +253,16 @@ In Windows Explorer, Cloud Files supplies the online-only, locally available and
 ## DocumentIndexer integration
 
 CloudSync's native server can provide full-text search, indexed document pages and
-file thumbnails through a local [DocumentIndexer](https://github.com/HSOS6Miyabi/DocumentIndexer)
-service. Both services must use the same workspace directory; keep both state
-directories outside that workspace. Start DocumentIndexer with
+file thumbnails through [DocumentIndexer](https://github.com/HSOS6Miyabi/DocumentIndexer).
+For managed deployment, start DocumentIndexer with its CloudSync executable,
+workspace, and server listen address configured. DocumentIndexer starts the native
+server as a child process. The two processes use inherited anonymous pipes with
+length-prefixed requests and binary responses, concurrent request identifiers and
+bounded message sizes. The server exits when its parent closes the pipes.
+No loopback HTTP listener is needed for this internal exchange.
+
+For independent deployment, both services must use the same workspace directory;
+keep both state directories outside that workspace. Start DocumentIndexer with
 `DOCUMENT_INDEXER_CLOUD_EXPORT_ROOT` set to the workspace and
 `DOCUMENT_INDEXER_TOKEN` set to a private token of at least 24 characters.
 Then start CloudSync's server with `CLOUDSYNC_DOCUMENT_INDEXER_URL=http://127.0.0.1:9140`

@@ -304,7 +304,9 @@ mod native{
         let (volume,(current,first))=volume;
         if !resume{return Ok((requested,Some(current)));}
         let Some(previous)=previous else{
-            println!("USN JOURNAL enabled");
+            if std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_PIPE").as_deref()==Some(std::ffi::OsStr::new("1")){
+                eprintln!("USN JOURNAL enabled");
+            }else{println!("USN JOURNAL enabled");}
             return Ok((Scan::Full(true),Some(current)));
         };
         if previous.volume!=current.volume||previous.root!=current.root||previous.journal!=current.journal||previous.next<first||previous.next>current.next{

@@ -1,5 +1,5 @@
 //! Versioned document index and thumbnail access for the native workspace.
-use crate::{model::{Entry, valid_hash, valid_path}, server::Server};
+use crate::{indexer_pipe::{Pipe, Reply}, model::{Entry, valid_hash, valid_path}, server::Server};
 use anyhow::{Context, Result, ensure};
 use axum::{body::Body, extract::{Query, State}, http::{StatusCode, header},
     response::{IntoResponse, Response}, Json};
@@ -9,10 +9,9 @@ use std::{net::IpAddr, sync::Arc, time::Duration};
 const MAX_INDEX_RESPONSE: usize = 8 * 1024 * 1024;
 const MAX_THUMBNAIL: usize = 1024 * 1024;
 
-pub(crate) struct DocumentIndexer {
-    url: reqwest::Url,
-    token: String,
-    http: reqwest::Client,
+pub(crate) enum DocumentIndexer {
+    Http { url: reqwest::Url, token: String, http: reqwest::Client },
+    Pipe(Pipe),
 }
 
 impl DocumentIndexer {
@@ -27,11 +26,50 @@ impl DocumentIndexer {
         ensure!(token.len() >= 24, "DocumentIndexer token must contain at least 24 characters");
         let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(20)).build()?;
-        Ok(Self { url, token, http })
+        Ok(Self::Http { url, token, http })
     }
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        self.http.request(method, self.url.join(path).expect("fixed relative route"))
-            .bearer_auth(&self.token)
+
+    pub(crate) fn uses_pipe(&self) -> bool { matches!(self, Self::Pipe(_)) }
+
+    pub(crate) async fn wait_parent_closed(&self) {
+        match self {
+            Self::Pipe(pipe) => pipe.wait_closed().await,
+            Self::Http { .. } => std::future::pending::<()>().await,
+        }
+    }
+
+    async fn call(&self, operation: &str, params: serde_json::Value, max: usize) -> Result<Reply> {
+        match self {
+            Self::Pipe(pipe) => pipe.call(operation, params, max).await,
+            Self::Http { url, token, http } => {
+                let (method, path) = match operation {
+                    "search" => (reqwest::Method::POST, "api/cloud-export/search"),
+                    "document" => (reqwest::Method::GET, "api/cloud-export/document"),
+                    "thumbnail" => (reqwest::Method::GET, "api/cloud-export/thumbnail"),
+                    _ => anyhow::bail!("unknown document operation"),
+                };
+                let request = http.request(method.clone(), url.join(path)?).bearer_auth(token);
+                let request = if method == reqwest::Method::POST {
+                    request.json(&params)
+                } else {
+                    let query: Vec<(String,String)> = params.as_object().context("invalid query")?.iter()
+                        .filter(|(_,v)| !v.is_null())
+                        .map(|(k,v)| (k.clone(), v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string())))
+                        .collect();
+                    request.query(&query)
+                };
+                let response = request.send().await?;
+                let status = response.status();
+                let mime = match response.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()) {
+                    Some("application/json") => Some("application/json"),
+                    Some("image/png") => Some("image/png"),
+                    Some("image/jpeg") => Some("image/jpeg"),
+                    _ => None,
+                };
+                let bytes = limited(response, max).await?;
+                Ok(Reply { status, mime, bytes })
+            }
+        }
     }
 }
 
@@ -41,7 +79,13 @@ impl Server {
         self.document_indexer = Some(Arc::new(DocumentIndexer::new(url, token)?));
         Ok(self)
     }
-    pub fn with_document_indexer_from_env(self) -> Result<Self> {
+    pub fn with_document_indexer_from_env(mut self) -> Result<Self> {
+        if std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_PIPE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            ensure!(std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_URL").is_none(),
+                "choose either inherited pipes or a DocumentIndexer URL");
+            self.document_indexer = Some(Arc::new(DocumentIndexer::Pipe(Pipe::new()?)));
+            return Ok(self);
+        }
         match std::env::var("CLOUDSYNC_DOCUMENT_INDEXER_URL") {
             Ok(url) => self.with_document_indexer(&url, std::env::var("CLOUDSYNC_DOCUMENT_INDEXER_TOKEN")
                 .context("CLOUDSYNC_DOCUMENT_INDEXER_TOKEN is required")?),
@@ -173,14 +217,11 @@ pub(crate) async fn search(State(server): State<Server>, Json(q): Json<Search>) 
     }
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
-    let response = indexer.request(reqwest::Method::POST, "api/cloud-export/search")
-        .json(&serde_json::json!({"workspace": workspace, "query": q.query,
-            "limit": q.limit, "directory": q.directory, "recursive": q.recursive, "extensions": q.extensions}))
-        .send().await;
+    let response = indexer.call("search", serde_json::json!({"workspace": workspace, "query": q.query,
+        "limit": q.limit, "directory": q.directory, "recursive": q.recursive, "extensions": q.extensions}), MAX_INDEX_RESPONSE).await;
     let Ok(response) = response else { return unavailable() };
-    if !response.status().is_success() { return unavailable() }
-    let Ok(bytes) = limited(response, MAX_INDEX_RESPONSE).await else { return unavailable() };
-    let Ok(mut hits) = serde_json::from_slice::<Hits>(&bytes) else { return unavailable() };
+    if !response.status.is_success() { return unavailable() }
+    let Ok(mut hits) = serde_json::from_slice::<Hits>(&response.bytes) else { return unavailable() };
     let result = tokio::task::spawn_blocking(move || -> Result<Hits> {
         let db = server.db.lock().map_err(|_| anyhow::anyhow!("index unavailable"))?;
         hits.hits.retain(|h| h.version.valid() && valid_hash(&h.hash)
@@ -200,17 +241,14 @@ pub(crate) async fn document(State(server): State<Server>, Query(q): Query<Docum
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
     let Some((v, before)) = resolve(&server, v, q.hash).await else { return stale() };
-    let response = indexer.request(reqwest::Method::GET, "api/cloud-export/document")
-        .query(&[("workspace", workspace)]).query(&v)
-        .query(&[("offset", q.offset.unwrap_or(0)), ("limit", q.limit.unwrap_or(50_000))])
-        .query(&q.revision.as_ref().map(|s| vec![("revision", s)]).unwrap_or_default())
-        .send().await;
+    let response = indexer.call("document", serde_json::json!({"workspace":workspace,
+        "path":v.path,"modified":v.modified,"size":v.size,"offset":q.offset.unwrap_or(0),
+        "limit":q.limit.unwrap_or(50_000),"revision":q.revision}), MAX_INDEX_RESPONSE).await;
     let Ok(response) = response else { return unavailable() };
-    if response.status() == StatusCode::CONFLICT { return stale() }
-    if response.status() == StatusCode::NOT_FOUND { return missing() }
-    if !response.status().is_success() { return unavailable() }
-    let Ok(bytes) = limited(response, MAX_INDEX_RESPONSE).await else { return unavailable() };
-    let Ok(page) = serde_json::from_slice::<IndexedPage>(&bytes) else { return unavailable() };
+    if response.status == StatusCode::CONFLICT { return stale() }
+    if response.status == StatusCode::NOT_FOUND { return missing() }
+    if !response.status.is_success() { return unavailable() }
+    let Ok(page) = serde_json::from_slice::<IndexedPage>(&response.bytes) else { return unavailable() };
     if page.hash != before.hash || !entry(&server, &v).await.is_some_and(|e| e.hash == before.hash) {
         return stale();
     }
@@ -223,18 +261,18 @@ pub(crate) async fn thumbnail(State(server): State<Server>, Query(q): Query<Thum
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
     let Some((v, before)) = resolve(&server, v, q.hash).await else { return stale() };
-    let response = indexer.request(reqwest::Method::GET, "api/cloud-export/thumbnail")
-        .query(&[("workspace", workspace)]).query(&v).send().await;
+    let response = indexer.call("thumbnail", serde_json::json!({"workspace":workspace,
+        "path":v.path,"modified":v.modified,"size":v.size}), MAX_THUMBNAIL).await;
     let Ok(response) = response else { return unavailable() };
-    if response.status() == StatusCode::CONFLICT { return stale() }
-    if response.status() == StatusCode::NOT_FOUND { return missing() }
-    if !response.status().is_success() { return unavailable() }
-    let mime = match response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+    if response.status == StatusCode::CONFLICT { return stale() }
+    if response.status == StatusCode::NOT_FOUND { return missing() }
+    if !response.status.is_success() { return unavailable() }
+    let mime = match response.mime {
         Some("image/png") => "image/png",
         Some("image/jpeg") => "image/jpeg",
         _ => return unavailable(),
     };
-    let Ok(bytes) = limited(response, MAX_THUMBNAIL).await else { return unavailable() };
+    let bytes = response.bytes;
     if !entry(&server, &v).await.is_some_and(|e| e.hash == before.hash) { return stale() }
     if (mime == "image/png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
         || (mime == "image/jpeg" && !bytes.starts_with(b"\xff\xd8\xff")) { return unavailable() }

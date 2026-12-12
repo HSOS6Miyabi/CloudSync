@@ -31,3 +31,4 @@ pub mod restic_workspace;
 
 pub mod backup_changes;
 pub mod document_indexer;
+mod indexer_pipe;
