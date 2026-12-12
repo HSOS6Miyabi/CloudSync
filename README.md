@@ -261,6 +261,14 @@ length-prefixed requests and binary responses, concurrent request identifiers an
 bounded message sizes. The server exits when its parent closes the pipes.
 No loopback HTTP listener is needed for this internal exchange.
 
+On Linux/macOS and Windows, managed deployment also supports an optional 32 MiB
+OS-backed shared-memory region (four 8 MiB slots). Replies of at least 64 KiB
+that fit in a reserved slot are published there; the pipe carries the response
+identifier, slot and length. Small replies, oversized replies, occupied slots
+and unavailable shared memory use the same inline binary pipe protocol. A slot
+is not reused until its reply is consumed, even after request cancellation.
+No shared-memory name or contents are sent over the network.
+
 For independent deployment, both services must use the same workspace directory;
 keep both state directories outside that workspace. Start DocumentIndexer with
 `DOCUMENT_INDEXER_CLOUD_EXPORT_ROOT` set to the workspace and
