@@ -13,6 +13,9 @@ use dav_server::{DavHandler,davpath::DavPath,ls::DavLockSystem,memls::MemLs};
 pub struct Server{
     pub w:Workspace,
     pub(crate) document_indexer:Option<Arc<crate::document_indexer::DocumentIndexer>>,
+    /// Optional WPS native cloud thumbnail / cloud properties service. Absent
+    /// means `/v1/thumbnail` stays local-only and `/v1/wps/properties` is 503.
+    pub(crate) wps_media:Option<Arc<crate::wps::media::WpsMediaService>>,
     pub db:Arc<Mutex<Index>>,
     token:Arc<String>,
     pub notice:watch::Sender<u64>,
@@ -76,7 +79,7 @@ impl Server{
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,document_indexer:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
+        Ok(Self{w,document_indexer:None,wps_media:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
@@ -118,6 +121,7 @@ impl Server{
         .route("/v1/index/search",post(crate::document_indexer::search))
         .route("/v1/index/document",get(crate::document_indexer::document))
         .route("/v1/thumbnail",get(crate::document_indexer::thumbnail))
+        .route("/v1/wps/properties",get(crate::wps::media::properties))
         .route("/v1/events",get(events)).route("/v1/ws",get(ws))
         .route("/dav",any(dav)).route("/dav/",any(dav)).route("/dav/{*path}",any(dav))
         .layer(DefaultBodyLimit::max(64*1024*1024))

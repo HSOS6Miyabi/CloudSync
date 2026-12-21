@@ -23,6 +23,10 @@
 //!   delete flags and glob exclusions. See the [`sync`] module.
 //! * **Inspection helpers** — [`ops::inspect`] and [`ops::connection_test`]
 //!   back setup wizards without rotating a freshly entered session.
+//! * **Transparent transforms** — opt-in `compress` then `encrypt` stages on
+//!   the upload/download path using rclone/OpenList `crypt` content format
+//!   and gzip (`sgzip`) framing. See [`transform`], [`TransformConfig`] and
+//!   [`WpsClient::upload_file_with_stats`].
 //!
 //! ## Quick start
 //!
@@ -107,6 +111,15 @@
 //! | `plus_base` | Plus/KDocs base (default `https://365.kdocs.cn`) |
 //! | `cookie` | Inline Cookie header; prefer `credentials.cookie` (env var name) |
 //! | `scope`, `folders` | Used by inspection/connection-test helpers |
+//! | `transform_compress` | `off` (default) or `gzip`; runs before encryption |
+//! | `transform_encrypt`, `transform_crypt_password`, `transform_crypt_password2` | rclone/OpenList-compatible crypt stage (off by default); passwords may instead be referenced via `credentials.transform_crypt_password[_2]` |
+//! | `transform_compress_level` | gzip level 1–9, default `6` |
+//!
+//! With transforms enabled, `WpsClient::download_to` returns plaintext in
+//! `Download::{file,size,hash,sha1}` and the stored object identity in
+//! `Download::{stored_size,stored_sha1}`; `upload_file_with_stats` reports the
+//! stored size/SHA-1 for remote verification. [`Syncer`] and CloudSync handle
+//! this automatically.
 //!
 //! ## Security notes
 //!
@@ -124,14 +137,18 @@
 
 pub mod auth;
 pub mod client;
+pub mod cloud_media;
 pub mod cloudpush;
 pub mod config;
 pub mod cookie;
 pub mod model;
 pub mod ops;
 pub mod sync;
+pub mod transform;
 
-pub use client::{parse_folders, ApiError, Download, LoginInfo, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsSpace};
+pub use client::{parse_folders, ApiError, Download, LoginInfo, UploadOutcome, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsSpace};
+pub use cloud_media::{CloudFileProperties, CloudGroupInfo, CloudMedia, CloudMediaOptions, CloudStorageZone, CloudThumbnail, ThumbnailFormat, ThumbnailInfo, ThumbnailPolicy, ThumbnailSource};
 pub use cloudpush::CloudPushAuthProbe;
 pub use config::{Config, WpsConfig};
 pub use sync::{ConflictPolicy, SyncOptions, SyncReport, SyncScope, Syncer};
+pub use transform::{CompressMode, RcloneCompressedParts, RcloneCrypt, RcloneObjectMetadata, Transform, TransformConfig};

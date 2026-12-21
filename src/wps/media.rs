@@ -1,0 +1,442 @@
+//! WPS native cloud thumbnails and cloud properties for CloudSync's HTTP API.
+//!
+//! Requirement 6: CloudSync previously only served local DocumentIndexer
+//! thumbnails from `/v1/thumbnail`. It never called WPS's native cloud
+//! thumbnail or metadata endpoints. This module adds:
+//!
+//! * a validated `(group_id, file_id)` mapping from the WPS sync baseline
+//!   (`wps-sync.db`), so a local path is only mapped while it still represents
+//!   the synced version;
+//! * `/v1/thumbnail` source selection: `thumbnail_policy = local` (default,
+//!   old behaviour), `cloud`/`cloud_first` (cloud then automatic local
+//!   fallback), `local_first` (local, then cloud when local generation is
+//!   unavailable, e.g. encrypted/compressed or still-online files);
+//! * `GET /v1/wps/properties?path=…&modified=…&size=…[&hash=…]` returning the
+//!   typed [`CloudFileProperties`] plus flattened cloud attributes for the
+//!   synced WPS file without downloading its content.
+//!
+//! The cloud source is configured with `CLOUDSYNC_WPS_STORAGE=<wps storage
+//! config JSON>` on the `server` command. The same storage config's
+//! `options.thumbnail_policy` / `options.cloud_thumbnail_preferred` sets the
+//! policy; see [`wps365_sdk::cloud_media::ThumbnailPolicy`].
+//!
+//! Cloud failures (unsupported file type, expired session, network error,
+//! invalid/non-image bytes, oversized dimensions or disallowed signed-URL host)
+//! are logged without response bodies and degrade to the local thumbnail when
+//! the policy allows it. The local DocumentIndexer may be unavailable or unable
+//! to read encrypted/compressed content; those cases simply produce a 404/503
+//! from the local source so `local_first` can fall through to the cloud.
+
+use crate::document_indexer::{local_thumbnail, resolve_thumbnail, version_is_current, Thumbnail, Version};
+use crate::model::Entry;
+use crate::remote_store::Config as StorageConfig;
+use crate::server::Server;
+use anyhow::{ensure, Context, Result};
+use axum::body::Body;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use wps365_sdk::client::WpsIdentity;
+use wps365_sdk::cloud_media::{
+    CloudFileProperties, CloudMedia, CloudMediaOptions, ThumbnailPolicy, ThumbnailSource,
+    DEFAULT_CLOUD_THUMBNAIL_MAX_EDGE, MAX_CLOUD_THUMBNAIL_MAX_EDGE, MIN_CLOUD_THUMBNAIL_MAX_EDGE,
+};
+
+const THUMBNAIL_SOURCE_HEADER: &str = "x-cloudsync-thumbnail-source";
+
+/// The WPS baseline row fields needed to map a local path to a cloud object.
+///
+/// The baseline keeps local content identity (`hash`, `size`, of the plaintext
+/// local file even when transforms are enabled) and the remote stored fields
+/// (`remote_size`, `fsha`, `fver`) in the same row. A mapping is used only when
+/// the scanned local entry still matches one of those identities.
+#[derive(Debug, Clone, Deserialize)]
+struct BaselineRow {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    hash: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    group_id: i64,
+    #[serde(default)]
+    remote_id: i64,
+    #[serde(default)]
+    fver: i64,
+    #[serde(default)]
+    remote_size: u64,
+    #[serde(default)]
+    fsha: String,
+}
+
+/// A validated cloud file mapping taken from the synced baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WpsMapping {
+    pub(crate) group_id: i64,
+    pub(crate) file_id: i64,
+}
+
+impl BaselineRow {
+    fn mapping_for(&self, entry: &Entry) -> Option<WpsMapping> {
+        if self.kind != "file" || entry.kind != "file" || self.group_id <= 0 || self.remote_id <= 0 {
+            return None;
+        }
+        // Already downloaded / synced local file: the baseline records the
+        // local content hash and size (plaintext even when transforms are on).
+        let downloaded = self.hash == entry.hash && self.size == entry.size;
+        // Clean Cloud Filter placeholder: its synthetic identity is derived
+        // from the remote revision and must not be hydrated to be recognized.
+        let placeholder = self.remote_size == entry.size
+            && self.fsha.len() <= 512
+            && WpsIdentity::synthetic_hash(self.group_id, self.remote_id, self.fver, self.remote_size, &self.fsha)
+                == entry.hash;
+        (downloaded || placeholder).then_some(WpsMapping { group_id: self.group_id, file_id: self.remote_id })
+    }
+}
+
+/// Cloud thumbnail/properties service attached to the HTTP [`Server`].
+///
+/// Holds one cookie-authenticated SDK client (including automatic session
+/// renewal), the signed-URL/media policy, and the path of the WPS sync
+/// baseline database. The baseline is read on demand so a concurrently running
+/// `wps` agent is reflected without restarting the server.
+pub struct WpsMediaService {
+    client: wps365_sdk::WpsClient,
+    options: CloudMediaOptions,
+    policy: ThumbnailPolicy,
+    baseline_db: PathBuf,
+}
+
+impl WpsMediaService {
+    /// Open a service from a WPS storage configuration JSON and a state dir
+    /// containing `wps-sync.db`. No network call is made until a request.
+    pub fn open(storage_config: &Path, state: &Path) -> Result<Self> {
+        let config = StorageConfig::read(storage_config)
+            .with_context(|| format!("read WPS storage config {}", storage_config.display()))?;
+        ensure!(config.backend == "wps", "cloud thumbnail service requires a WPS storage configuration (backend 'wps')");
+        let policy = ThumbnailPolicy::from_config(&config).context("resolve WPS thumbnail_policy")?;
+        let options = CloudMediaOptions::from_config(&config).context("resolve WPS cloud thumbnail media options")?;
+        let client = wps365_sdk::WpsClient::from_config(&config, Some(state))
+            .context("initialize WPS client for cloud thumbnails and properties")?;
+        if client.transform_active() {
+            eprintln!(
+                "WPS transparent transforms are enabled; cloud thumbnails may be unavailable for transformed cloud objects ({}).",
+                if policy == ThumbnailPolicy::Local {
+                    "local-only policy is configured; local thumbnails depend on the DocumentIndexer reading the local plaintext"
+                } else {
+                    "cloud failures automatically fall back to the local thumbnail when the policy allows it"
+                }
+            );
+        }
+        Ok(Self { client, options, policy, baseline_db: state.join("wps-sync.db") })
+    }
+
+    /// Configured source preference. `local` never calls WPS.
+    pub fn policy(&self) -> ThumbnailPolicy {
+        self.policy
+    }
+
+    /// Resolve a local synced path against `wps-sync.db`.
+    ///
+    /// Returns `None` when the database is absent/unreadable, the row is
+    /// missing or invalid, or the local entry no longer matches the synced
+    /// version (so a stale cloud object is not shown for a locally edited
+    /// file). Any such case simply leaves the local thumbnail as the source.
+    pub(crate) fn lookup(&self, path: &str, entry: &Entry) -> Option<WpsMapping> {
+        if !self.baseline_db.is_file() {
+            return None;
+        }
+        let connection = Connection::open_with_flags(
+            &self.baseline_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let data: Option<String> = connection
+            .query_row("SELECT data FROM wps_base WHERE path=?1", [path], |row| row.get(0))
+            .optional()
+            .ok()?;
+        let row: BaselineRow = serde_json::from_str(&data?).ok()?;
+        row.mapping_for(entry)
+    }
+
+    /// Perform a blocking cloud thumbnail fetch. Called inside
+    /// `spawn_blocking` by the HTTP handler.
+    fn fetch_thumbnail(&self, file_id: i64, max_edge: u32) -> Result<wps365_sdk::CloudThumbnail> {
+        let media = CloudMedia::with_options(&self.client, self.options.clone())?;
+        media.thumbnail(file_id, max_edge)
+    }
+
+    fn fetch_properties(&self, group_id: i64, file_id: i64) -> Result<CloudFileProperties> {
+        let media = CloudMedia::with_options(&self.client, self.options.clone())?;
+        media.properties(group_id, file_id)
+    }
+}
+
+impl Server {
+    /// Enable WPS cloud thumbnails and properties using a WPS storage
+    /// configuration JSON. The server's workspace state directory must be the
+    /// same `--state` directory used by the WPS sync agent (`wps-sync.db`).
+    pub fn with_wps_cloud_media(mut self, storage_config: &Path) -> Result<Self> {
+        let state = self.w.state.clone();
+        let service = WpsMediaService::open(storage_config, &state)?;
+        eprintln!(
+            "WPS cloud media enabled: thumbnail_policy={} (storage config {})",
+            service.policy().as_str(),
+            storage_config.display()
+        );
+        self.wps_media = Some(Arc::new(service));
+        Ok(self)
+    }
+
+    /// Enable WPS cloud media when `CLOUDSYNC_WPS_STORAGE` is set. Unset keeps
+    /// the original local-only behaviour. The variable is a path to the WPS
+    /// storage JSON (never a Cookie value).
+    pub fn with_wps_cloud_media_from_env(self) -> Result<Self> {
+        match std::env::var_os("CLOUDSYNC_WPS_STORAGE") {
+            Some(path) if !path.is_empty() => self.with_wps_cloud_media(Path::new(&path)),
+            _ => Ok(self),
+        }
+    }
+}
+
+fn with_source(mut response: Response, source: &'static str) -> Response {
+    response.headers_mut().insert(THUMBNAIL_SOURCE_HEADER, HeaderValue::from_static(source));
+    response
+}
+
+fn stale() -> Response {
+    (StatusCode::CONFLICT, "File version unavailable").into_response()
+}
+
+/// `GET /v1/thumbnail` handler. Keeps the existing versioned query contract and
+/// adds optional `max_edge`; the configured policy decides the source order.
+pub(crate) async fn thumbnail(State(server): State<Server>, Query(q): Query<Thumbnail>) -> Response {
+    thumbnail_with(server, q).await
+}
+
+async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
+    let max_edge = match q.max_edge {
+        Some(edge) if !(MIN_CLOUD_THUMBNAIL_MAX_EDGE..=MAX_CLOUD_THUMBNAIL_MAX_EDGE).contains(&edge) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("max_edge must be between {MIN_CLOUD_THUMBNAIL_MAX_EDGE} and {MAX_CLOUD_THUMBNAIL_MAX_EDGE}"),
+            )
+                .into_response();
+        }
+        Some(edge) => edge,
+        None => DEFAULT_CLOUD_THUMBNAIL_MAX_EDGE,
+    };
+    let (version, before) = match resolve_thumbnail(&server, &q).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let service = server.wps_media.clone();
+    let mapping = service
+        .as_ref()
+        .filter(|service| service.policy.allows_cloud())
+        .and_then(|service| service.lookup(&version.path, &before));
+    let sources: &[ThumbnailSource] = match &service {
+        Some(service) => service.policy.sources(mapping.is_some()),
+        None => &[ThumbnailSource::Local],
+    };
+
+    let mut local_response: Option<Response> = None;
+    for source in sources {
+        match source {
+            ThumbnailSource::Local => {
+                let response = local_thumbnail(&server, &version, &before).await;
+                if response.status().is_success() {
+                    return with_source(response, "local");
+                }
+                if response.status() == StatusCode::CONFLICT {
+                    return response;
+                }
+                local_response = Some(response);
+            }
+            ThumbnailSource::Cloud => {
+                let (Some(service), Some(mapping)) = (service.as_ref(), mapping) else { continue };
+                let service = service.clone();
+                let file_id = mapping.file_id;
+                let outcome = tokio::task::spawn_blocking(move || service.fetch_thumbnail(file_id, max_edge)).await;
+                match outcome {
+                    Ok(Ok(thumb)) => {
+                        if !version_is_current(&server, &version, &before).await {
+                            return stale();
+                        }
+                        let mime = thumb.content_type();
+                        let response = (
+                            [
+                                (header::CONTENT_TYPE, mime),
+                                (header::CACHE_CONTROL, "private, no-store"),
+                                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                            ],
+                            Body::from(thumb.bytes),
+                        )
+                            .into_response();
+                        return with_source(response, "cloud");
+                    }
+                    Ok(Err(error)) => eprintln!(
+                        "WPS cloud thumbnail unavailable for {} (file_id {file_id}); falling back if policy allows: {error:#}",
+                        version.path
+                    ),
+                    Err(error) => eprintln!("WPS cloud thumbnail task failed for {}: {error}", version.path),
+                }
+            }
+        }
+    }
+    local_response.unwrap_or_else(|| (StatusCode::NOT_FOUND, "Thumbnail or document unavailable").into_response())
+}
+
+/// `GET /v1/wps/properties?path=…&modified=…&size=…[&hash=…]` handler.
+///
+/// Returns [`CloudFileProperties`] as JSON for the synced WPS object mapped to
+/// the versioned local path, without downloading the file content. It does not
+/// depend on the local thumbnail policy or on DocumentIndexer availability.
+pub(crate) async fn properties(State(server): State<Server>, Query(q): Query<Thumbnail>) -> Response {
+    properties_with(server, q).await
+}
+
+async fn properties_with(server: Server, q: Thumbnail) -> Response {
+    let (version, before) = match resolve_thumbnail(&server, &q).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(service) = server.wps_media.clone() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "WPS cloud media is not configured (set CLOUDSYNC_WPS_STORAGE)").into_response();
+    };
+    let Some(mapping) = service.lookup(&version.path, &before) else {
+        return (StatusCode::NOT_FOUND, "No synced WPS cloud mapping for this file").into_response();
+    };
+    let worker = service.clone();
+    let group_id = mapping.group_id;
+    let file_id = mapping.file_id;
+    let outcome = tokio::task::spawn_blocking(move || worker.fetch_properties(group_id, file_id)).await;
+    match outcome {
+        Ok(Ok(props)) => {
+            if !version_is_current(&server, &version, &before).await {
+                return stale();
+            }
+            let mut response = Json(props).into_response();
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+            response.headers_mut().insert("x-cloudsync-cloud-media-source", HeaderValue::from_static("wps-metadata"));
+            response
+        }
+        Ok(Err(error)) => {
+            eprintln!("WPS cloud properties unavailable for {}: {error:#}", version.path);
+            (StatusCode::BAD_GATEWAY, "WPS cloud properties unavailable").into_response()
+        }
+        Err(error) => {
+            eprintln!("WPS cloud properties task failed for {}: {error}", version.path);
+            (StatusCode::INTERNAL_SERVER_ERROR, "WPS cloud properties task failed").into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(hash: &str, size: u64) -> Entry {
+        Entry { kind: "file".into(), hash: hash.to_owned(), size, modified: 1, ..Entry::default() }
+    }
+
+    fn baseline(conn: &Connection, path: &str, row: &serde_json::Value) {
+        conn.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)", rusqlite::params![path, row.to_string()]).unwrap();
+    }
+
+    fn temp_baseline() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wps-sync.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID", []).unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn mapping_requires_matching_local_or_clean_placeholder_identity() {
+        let downloaded_hash = "a".repeat(64);
+        let downloaded = serde_json::json!({
+            "kind":"file","hash":downloaded_hash,"size":123,"group_id":7,"remote_id":8,
+            "fver":2,"remote_size":200,"fsha":"stored-sha1","local_mtime":1
+        });
+        let placeholder_hash = WpsIdentity::synthetic_hash(7, 9, 3, 456, "remote-sha1");
+        let placeholder = serde_json::json!({
+            "kind":"file","hash":placeholder_hash,"size":456,"group_id":7,"remote_id":9,
+            "fver":3,"remote_size":456,"fsha":"remote-sha1"
+        });
+        let mismatch = serde_json::json!({
+            "kind":"file","hash":"b".repeat(64),"size":55,"group_id":7,"remote_id":10,
+            "fver":1,"remote_size":55,"fsha":"x"
+        });
+        let directory = serde_json::json!({"kind":"dir","hash":"","size":0,"group_id":7,"remote_id":11});
+        let invalid_ids = serde_json::json!({"kind":"file","hash":downloaded_hash,"size":123,"group_id":0,"remote_id":8,"fver":2,"remote_size":200,"fsha":"x"});
+
+        let (dir, conn) = temp_baseline();
+        baseline(&conn, "photo.jpg", &downloaded);
+        baseline(&conn, "placeholder.png", &placeholder);
+        baseline(&conn, "edited.jpg", &mismatch);
+        baseline(&conn, "folder", &directory);
+        baseline(&conn, "bad-ids.jpg", &invalid_ids);
+        baseline(&conn, "corrupt.jpg", &serde_json::json!({"kind": 5}));
+        conn.execute("INSERT INTO wps_base(path,data) VALUES('broken','not json')", []).unwrap();
+        drop(conn);
+        let storage = dir.path().join("wps.json");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::copy(dir.path().join("wps-sync.db"), state.join("wps-sync.db")).unwrap();
+        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test"},"credentials":{}}"#).unwrap();
+        let service = WpsMediaService::open(&storage, &state).expect("open service offline");
+        assert_eq!(service.policy(), ThumbnailPolicy::Local);
+
+        let e = entry(&downloaded_hash, 123);
+        assert_eq!(service.lookup("photo.jpg", &e), Some(WpsMapping { group_id: 7, file_id: 8 }));
+        assert_eq!(service.lookup("placeholder.png", &entry(&placeholder_hash, 456)), Some(WpsMapping { group_id: 7, file_id: 9 }));
+        assert_eq!(service.lookup("edited.jpg", &e), None, "local content no longer matches the baseline");
+        assert_eq!(service.lookup("photo.jpg", &entry(&downloaded_hash, 124)), None, "size mismatch");
+        assert_eq!(service.lookup("placeholder.png", &entry(&placeholder_hash, 455)), None, "placeholder size mismatch");
+        assert_eq!(service.lookup("folder", &entry(&"c".repeat(64), 0)), None);
+        assert_eq!(service.lookup("bad-ids.jpg", &e), None);
+        assert_eq!(service.lookup("corrupt.jpg", &e), None);
+        assert_eq!(service.lookup("broken", &e), None);
+        assert_eq!(service.lookup("missing.jpg", &e), None);
+
+        // Missing baseline file: only the local source, no error.
+        let missing = WpsMediaService::open(&storage, &dir.path().join("empty-state")).unwrap();
+        assert_eq!(missing.lookup("photo.jpg", &e), None);
+    }
+
+    #[test]
+    fn local_policy_keeps_cloud_disabled_and_policy_is_read_from_storage_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("wps.json");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first"},"credentials":{}}"#).unwrap();
+        let cloud = WpsMediaService::open(&storage, &state).unwrap();
+        assert_eq!(cloud.policy(), ThumbnailPolicy::CloudFirst);
+        assert_eq!(cloud.policy().sources(true), &[ThumbnailSource::Cloud, ThumbnailSource::Local]);
+
+        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","cloud_thumbnail_preferred":"true"},"credentials":{}}"#).unwrap();
+        let preferred = WpsMediaService::open(&storage, &state).unwrap();
+        assert_eq!(preferred.policy(), ThumbnailPolicy::CloudFirst);
+
+        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"local_first"},"credentials":{}}"#).unwrap();
+        let local_first = WpsMediaService::open(&storage, &state).unwrap();
+        assert_eq!(local_first.policy(), ThumbnailPolicy::LocalFirst);
+        assert_eq!(local_first.policy().sources(true), &[ThumbnailSource::Local, ThumbnailSource::Cloud]);
+
+        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test"},"credentials":{}}"#).unwrap();
+        assert_eq!(WpsMediaService::open(&storage, &state).unwrap().policy(), ThumbnailPolicy::Local);
+
+        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"nonsense"},"credentials":{}}"#).unwrap();
+        assert!(WpsMediaService::open(&storage, &state).is_err());
+        std::fs::write(&storage, r#"{"backend":"local","options":{},"credentials":{}}"#).unwrap();
+        assert!(WpsMediaService::open(&storage, &state).is_err());
+    }
+}

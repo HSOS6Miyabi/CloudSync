@@ -68,6 +68,36 @@ impl Config {
         self
     }
 
+    /// Enable the transparent compress-then-encrypt pipeline using the values
+    /// in `transform` (writes `transform_*` options).
+    ///
+    /// Passwords are written inline by this helper; for configuration files
+    /// prefer [`Self::with_transform_secrets_from_env`] so only environment
+    /// variable names are persisted.
+    pub fn with_transform(mut self, transform: &crate::transform::TransformConfig) -> Self {
+        for (key, value) in transform.to_options() {
+            self.options.insert(key, value);
+        }
+        self
+    }
+
+    /// Reference crypt secrets through environment variables (recommended):
+    /// `transform_crypt_password` names `password_env`, and optionally
+    /// `transform_crypt_password2` names `password2_env` (the OpenList/rclone
+    /// salt). Credential references take precedence over inline options.
+    pub fn with_transform_secrets_from_env(mut self, password_env: &str, password2_env: Option<&str>) -> Self {
+        self.credentials.insert("transform_crypt_password".into(), password_env.into());
+        match password2_env {
+            Some(name) => {
+                self.credentials.insert("transform_crypt_password2".into(), name.into());
+            }
+            None => {
+                self.credentials.remove("transform_crypt_password2");
+            }
+        }
+        self
+    }
+
     /// Load a JSON configuration file.
     pub fn read(path: &Path) -> Result<Self> {
         ensure!(std::fs::metadata(path)?.len() <= 1024 * 1024, "storage configuration is too large");

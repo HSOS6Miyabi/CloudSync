@@ -14,5 +14,6 @@ pub use wps365_sdk::{client, cloudpush, cookie, ops};
 pub use wps365_sdk::client::{parse_folders, ApiError, Download, LoginInfo, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsSpace};
 
 pub mod sync;
+pub mod media;
 
 pub use sync::{detach, Options as WpsSyncOptions, WpsSync};

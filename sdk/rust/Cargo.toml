@@ -27,3 +27,8 @@ tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 walkdir = "2"
+crypto_secretbox = "0.1"
+flate2 = "1"
+crc32fast = "1"
+scrypt = "0.12"
+mime_guess = "2"

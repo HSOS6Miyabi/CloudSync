@@ -213,7 +213,15 @@ impl BrowserSession {
         Ok(Self { client, auth_cookies: BTreeMap::new(), wps_cookies: BTreeMap::new() })
     }
 
-    fn is_wps_host(url: &str) -> bool { url.contains("account.wps.cn") || url.contains("wps.cn") || url.contains("kdocs.cn") }
+    fn is_wps_host(url: &str) -> bool {
+        let Some(host) = reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_ascii_lowercase)) else { return false };
+        host == "wps.cn" || host.ends_with(".wps.cn") || host == "kdocs.cn" || host.ends_with(".kdocs.cn")
+    }
+
+    fn is_allowed_login_host(url: &str) -> bool {
+        let Some(host) = reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_ascii_lowercase)) else { return false };
+        Self::is_wps_host(url) || host == "authserver.nwafu.edu.cn"
+    }
 
     fn cookie_header_for(&self, url: &str) -> String {
         let jar = if Self::is_wps_host(url) { &self.wps_cookies } else { &self.auth_cookies };
@@ -229,7 +237,15 @@ impl BrowserSession {
             if name.is_empty() { continue; }
             let domain_wps = text.to_ascii_lowercase().contains("domain=.wps.cn") || text.to_ascii_lowercase().contains("domain=wps.cn") || text.to_ascii_lowercase().contains("domain=.kdocs.cn");
             let jar = if domain_wps || Self::is_wps_host(url) { &mut self.wps_cookies } else { &mut self.auth_cookies };
-            jar.insert(name.to_owned(), value.to_owned());
+            // Honor deletion cookies and never treat an empty `wps_sid=` as a
+            // live session. Expiry timestamps are not needed for this short
+            // login flow, but Max-Age=0 and empty values must remove a cookie.
+            let lowered = text.to_ascii_lowercase();
+            if value.is_empty() || lowered.contains("max-age=0") || lowered.contains("max-age=00") {
+                jar.remove(name);
+            } else {
+                jar.insert(name.to_owned(), value.to_owned());
+            }
         }
     }
 
@@ -260,6 +276,7 @@ impl BrowserSession {
             if (300..400).contains(&status) {
                 let location = response.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("NWAFU redirect without Location from {current}"))?;
                 current = reqwest::Url::parse(&current)?.join(location)?.to_string();
+                ensure!(Self::is_allowed_login_host(&current), "NWAFU login redirected to an untrusted host");
                 continue;
             }
             return Ok((current, response));
@@ -375,7 +392,10 @@ pub fn login(request: &NwafuLoginRequest) -> Result<WpsSession> {
             let wait = 30 - (now % 30) + 1;
             std::thread::sleep(Duration::from_secs(wait));
         }
-        let code = totp_code(&request.totp_secret, 0, SystemTime::now())?;
+        // Try the current window first; later windows allow one step of host
+        // clock skew without ever reusing a code from the same window.
+        let offset = [0i64, -1, 1][attempt];
+        let code = totp_code(&request.totp_secret, offset, SystemTime::now())?;
         let otp_form = vec![
             ("service".into(), service.clone()), ("reAuthType".into(), "10".into()), ("isMultifactor".into(), is_multifactor.clone()),
             ("password".into(), "".into()), ("dynamicCode".into(), "".into()), ("uuid".into(), "".into()),
@@ -424,7 +444,10 @@ pub fn login(request: &NwafuLoginRequest) -> Result<WpsSession> {
     let il_status = islogin.status().as_u16();
     let ij: Value = serde_json::from_slice(&islogin.bytes().unwrap_or_default()).context("islogin returned non-JSON")?;
     ensure!(il_status == 200 && ij.get("result").and_then(Value::as_str) == Some("ok"), "WPS session verification failed after login");
-    ensure!(session.wps_cookies.contains_key("wps_sid") && session.wps_cookies.contains_key("kso_sid"), "WPS login did not issue required session cookies");
+    ensure!(
+        session.wps_cookies.get("wps_sid").is_some_and(|v| !v.is_empty()) && session.wps_cookies.get("kso_sid").is_some_and(|v| !v.is_empty()),
+        "WPS login did not issue required session cookies"
+    );
     let cookie = session.wps_cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
     Ok(WpsSession {
         cookie,
@@ -482,5 +505,15 @@ mod tests {
         assert_eq!(input_value(html, "execution").as_deref(), Some("e1s1"));
         assert_eq!(id_value(html, "pwdEncryptSalt").as_deref(), Some("salt"));
         assert_eq!(input_value(html, "lt").as_deref(), Some("ltval"));
+    }
+
+    #[test]
+    fn cookie_host_allowlist_uses_parsed_hostname_not_substrings() {
+        assert!(BrowserSession::is_wps_host("https://account.wps.cn/v1/callback"));
+        assert!(BrowserSession::is_wps_host("https://hwc-bj.ag.kdocs.cn/a.jpg"));
+        assert!(!BrowserSession::is_wps_host("https://wps.cn.evil.example/callback"));
+        assert!(!BrowserSession::is_wps_host("https://evil.example/?next=wps.cn"));
+        assert!(BrowserSession::is_allowed_login_host("https://authserver.nwafu.edu.cn/authserver/login"));
+        assert!(!BrowserSession::is_allowed_login_host("https://authserver.nwafu.edu.cn.evil.example/"));
     }
 }

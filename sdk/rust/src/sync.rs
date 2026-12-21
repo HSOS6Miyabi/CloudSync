@@ -687,21 +687,28 @@ impl Syncer {
                     let (group_id, parent_id) = self.remote_parent_id(&path, remote, &created_dirs)?;
                     let name = path.rsplit('/').next().unwrap_or(&path);
                     let existing = remote.get(&path).map(RemoteNode::as_file);
-                    let committed = self.client.upload_file(group_id, parent_id, name, &source, existing.as_ref()).with_context(|| format!("upload {path} to WPS"))?;
-                    let committed = match committed {
+                    let outcome = self.client.upload_file_with_stats(group_id, parent_id, name, &source, existing.as_ref()).with_context(|| format!("upload {path} to WPS"))?;
+                    let stored_size = outcome.stored_size;
+                    let stored_sha1 = outcome.stored_sha1;
+                    let committed = match outcome.file {
                         Some(file) => file,
-                        None => self.client.list_children(group_id, parent_id).with_context(|| format!("list WPS parent of {path} after upload"))?.into_iter().find(|file| !file.is_folder() && file.fname == name && file.fsize == local_node.size as i64).with_context(|| format!("WPS upload of {path} committed but was not confirmed by the parent listing"))?,
+                        None => self.client.list_children(group_id, parent_id).with_context(|| format!("list WPS parent of {path} after upload"))?.into_iter().find(|file| !file.is_folder() && file.fname == name && file.fsize == stored_size as i64).with_context(|| format!("WPS upload of {path} committed but was not confirmed by the parent listing"))?,
                     };
+                    // Remote listings/baselines describe the stored object
+                    // (compressed and/or encrypted when transforms are on);
+                    // the baseline's local hash/size stay plaintext.
+                    let remote_size = if committed.fsize > 0 { committed.fsize as u64 } else { stored_size };
+                    let remote_sha1 = if committed.fsha.is_empty() { stored_sha1 } else { committed.fsha.clone() };
                     let node = RemoteNode {
                         group_id: if committed.groupid != 0 { committed.groupid } else { group_id },
                         id: committed.id,
                         parent_id,
                         kind: "file".into(),
                         name: path.clone(),
-                        size: local_node.size,
+                        size: remote_size,
                         mtime: committed.mtime,
                         fver: committed.fver,
-                        fsha: committed.fsha.clone(),
+                        fsha: remote_sha1,
                     };
                     // The remote hash is SHA-1; the baseline stores the local
                     // BLAKE3 of the exact bytes that were uploaded.
@@ -712,9 +719,9 @@ impl Syncer {
                     let node = remote.get(&path).with_context(|| format!("remote file disappeared before download: {path}"))?;
                     ensure!(node.kind == "file", "only regular files can be downloaded: {path}");
                     let download = self.client.download_to(node.group_id, node.id, &self.work).with_context(|| format!("download {path} from WPS"))?;
-                    ensure!(download.size == node.size, "WPS download size mismatch for {path}: expected {}, got {}", node.size, download.size);
+                    ensure!(download.stored_size == node.size, "WPS download size mismatch for {path}: expected {}, got {}", node.size, download.stored_size);
                     if !node.fsha.is_empty() {
-                        ensure!(download.sha1.eq_ignore_ascii_case(&node.fsha), "WPS download SHA-1 mismatch for {path}");
+                        ensure!(download.stored_sha1.eq_ignore_ascii_case(&node.fsha), "WPS download SHA-1 mismatch for {path}");
                     }
                     let destination = self.abs(&path);
                     if let Some(parent) = destination.parent() {

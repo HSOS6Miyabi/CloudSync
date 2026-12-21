@@ -45,6 +45,7 @@ WPS 的 Files On-Demand 使用 Windows Cloud Filter，在支持它的 NTFS 卷�
   - `latest`：关闭冲突副本，按修改时间较新的一方胜出；时间相同本地胜出。本地胜出时上传覆盖远端，远端胜出时下载覆盖本地。
   - `local` / `remote`：明确让本地或远端覆盖另一方，不生成冲突副本。
   - 文件↔目录类型变化仍始终先保留本地原内容副本再应用远端类型，避免目录子树被静默替换。
+- `thumbnail_policy`：仅影响 CloudSync HTTP 服务 `/v1/thumbnail` 的缩略图来源，默认 `local`（保持旧行为）；`cloud`/`cloud_first` 优先原生 WPS 云缩略图、失败自动回退本地；`local_first` 先本地、本地不可用再尝试云端。也可用 `cloud_thumbnail_preferred=true|false` 简写。详见下文「原生云缩略图与云属性」。
 - `check_seconds` 可作为向导元数据，同步进程实际轮询周期由命令行 `--interval`（桌面自动取所选值并限制 ≥10 秒）决定。
 - 命令行/手工配置可使用 `credentials.cookie` 指向环境变量（`CLOUDSYNC_WPS_COOKIE`），或在仅本地临时文件里用 `options.cookie`。**不要把真实 Cookie 提交到版本库。**
 - **NWAFU 直接登录配置**：`options.nwafu_username`、`options.nwafu_password`、`options.nwafu_totp_secret`（也支持在 `credentials` 里写环境变量名，或 `NWAFU_USERNAME`/`NWAFU_PASSWORD`/`NWAFU_TOTP_SECRET`）。仅填部分字段会报错；密码/TOTP 密钥建议存于用户私有配置或环境变量，日志/错误信息不输出它们。`cargo run -p wps365-sdk --example nwafu_login` 可独立验证登录并写入 `WPS_COOKIE_OUT`。
@@ -68,6 +69,27 @@ cloudsync.exe wps-history ... restore --group ... --file ... --version <history_
 `wps-cloudpush-probe --storage config.json [--protocol tcp]` 实现原生 CloudPush 的 connector 查询与未加密 Auth 握手：TCP v3/25 字节帧、`msg_type=0x1c05`、Thrift Compact Auth 11 字段、connector Token 作为 field7 authToken，并解析服务端 `msg_type=0x1c00` 的 `OK` 响应。connector 请求携带 `use_encrypt=1` 时服务端返回 `EncryptInfo{AlgorithmType:1,Key:32hex,Iv:16hex}`；CLI 已解析该字段并实测返回 `{"result":"OK","auth_bytes":262,"encryption_algorithm":1,"encryption_key_hex_len":32,"encryption_iv_hex_len":16}`。**限制**：认证后的业务帧是 AES/RC4/3DES 加密（1=AES-CBC、2=RC4、3=3DES-CBC）；当前 CLI 只覆盖 connector+EncryptInfo+未加密 Auth，AES-CBC 业务帧加解密/推送事件尚未并入同步事件源。
 
 加密业务帧已用真实配对抓包离线验证：AES-256-CBC + PKCS7，**Key 取32字符hex字符串的 ASCII 字节、Iv 取16字符hex字符串的 ASCII 字节**（不是 hex 解码）；解密 frame8 得 JSON `{"body":"<336B binary base64>","header":{"X-report":0},"operation":"register","ver":1}`，frame10 得 Thrift map `{content_type:"json",upmsgtype:"7"}` + field2 的 ack_status JSON。目前是 Python 原型验证，Rust CLI 尚未发送/解析加密 register；用新连接 Key/Iv 重加密旧 register 明文发送仍未获回复，说明336B register body 很可能尚需按会话生成。证据见 OpenList `drivers/wps/docs/evidence/cloudpush-paired-decryption-2026-12-22.json`。
+
+## 透明压缩与加密（OpenList / rclone 兼容）
+
+两个阶段都是同步写盘前置处理，**默认关闭**；由 `WpsClient::from_config` 读取下列选项并在同一实例内生效（CloudSync `wps` 与独立 SDK 的 `Syncer` 都走该客户端）：
+
+| 选项 | 默认 | 含义 |
+| --- | --- | --- |
+| `transform_compress` | `off` | `off` 或 `gzip`。启用后在加密**之前**压缩；下载时在解密**之后**解压。 |
+| `transform_encrypt` | `false` | `true` 时启用 rclone/OpenList `crypt` 内容加密；缺少密码直接报错，不会静默写明文。 |
+| `transform_crypt_password` | — | rclone `password` / OpenList crypt `password`。建议用 `credentials.transform_crypt_password` 指向环境变量。 |
+| `transform_crypt_password2` | 空 | 可选 rclone `password2` / OpenList crypt `salt`；为空时使用 rclone 内置默认 salt。 |
+| `transform_compress_level` | `6` | gzip 1–9；`-1` 等价默认（6）。 |
+
+组合启用时唯一顺序为 **compress → encrypt**，读取逆序 **decrypt → decompress**。组合对象不是嵌套容器：外层是标准 rclone crypt 密文，rclone/OpenList 用相同 `password`/`password2` 配置（`filename_encryption=off`、`directory_name_encryption=false`）即可解开；解开后是 gzip 流，再 gzip 解压得到明文。
+
+- **加密格式**：与 `rclone/backend/crypt`、OpenList `drivers/crypt` 一致——`RCLONE\0\0` + 24 字节随机 nonce；64 KiB 分块，每块 NaCl `secretbox`（XSalsa20-Poly1305，16 字节 tag）；nonce 逐块小端自增；数据密钥为 `scrypt(password, salt, N=16384, r=8, p=1, 80)` 的前 32 字节。支持 en/decrypt 双方向与 rclone v1.72.1 CLI 互操作；每块都验 tag、文件头验 magic，错误密码/篡改/截断（含块内截断）明确失败。和 rclone 一样，恰好在 64 KiB 块边界截断与更短文件不可区分。
+- **压缩格式**：使用与 rclone `compress` 的 `sgzip` 相同的 1 MiB 独立块 gzip 帧（每块 sync flush，末块结束，RFC 1952 头与 CRC32/ISIZE 尾），是标准 gzip。SDK 另外提供 `compress_rclone_parts` / `decompress_rclone_parts` 实现 rclone compress 的**双对象**布局（`<name>.<base64-url 原长度>.gz` 数据 + `<name>.json` 元数据，含不可压缩时的 `.bin`/`Mode:0` 回退），已用 rclone CLI 验证 `rclone cat`、`--offset/--count` 随机读和 rclone→我们的解码。WPS 同步是“一个逻辑文件 ↔ 一个 WPS 对象”，因此 WPS 路径只存数据对象、不写 `.json` sidecar（详见已知边界）。不实现 zstd（`Mode:4`）。
+- **名称与 OpenList 挂载**：WPS 路径保持逻辑文件名不变；OpenList crypt 在 `filename_encryption=off` 时默认追加 `.bin` 后缀，因此把同一存储挂到 OpenList/rclone crypt 时请设 `suffix = ""`（或让上层命名带 `.bin`）。只支持内容加密，不支持文件名 AES-EME 加密。WPS 的 `fsize/fsha` 与基线 `remote_size/fsha` 记录**实际存储的密文/压缩对象**；基线 `hash/size` 与本地文件保持**明文**，上传/下载校验分别使用 `Download.stored_size/stored_sha1` 与 `UploadOutcome.stored_size/stored_sha1`，否则加密/压缩后必然误报大小或哈希不一致。
+- **Files On-Demand**：启用任一 transform 时自动禁用 Cloud Filter 占位符（按普通文件下载；gzip+crypt 为单流，不能直接按密文偏移 range 读）。`read_range*` 在 transform 开启时退化为整对象解码后切片（上限仍 4 MiB 返回），`expected_size` 可传存储大小或明文大小。`.pof` 等服务端转换导出仍不做转换校验的原有边界不变。
+- **原子性与失败语义**：上传先在临时文件中完成压缩、加密、`flush`+`sync_all`，之后才做哈希/秒传查找/ticket/block 上传/commit；任何转换失败都不会上传半成品。下载先取回完整密文（原有重试/大小校验），再解密+解压到新的临时文件并计算明文 BLAKE3/SHA-1，最后才原子替换本地目标；错误密码或损坏数据不会发布半截文件。内存占用按 64 KiB/1 MiB 块有界，压缩/解密中间结果落匿名临时文件。
+- **已知边界**：仅支持 rclone/OpenList crypt 的内容加密（`filename_encryption=off`、`directory_name_encryption=false`）；不实现 zstd；WPS 单对象压缩输出不带 rclone compress 的 `.json` sidecar 和改名，因此直接用 `rclone compress` 后端读取 WPS 已存对象前需使用 `compress_rclone_parts` 的布局（`rclone crypt` 解外层 + gzip 解内层始终可用）；修改密码/算法不会自动迁移远端旧对象，需要新建工作区或重传；启用 transform 后的新工作区不要与未启用 transform 的旧基线混用（旧对象为明文，解码会报 bad magic）。`rclone` 仅在 oracle 测试中需要，可用 `RCLONE_BIN` 指定路径，否则自动跳过。
 
 ## 同步模型
 
@@ -186,6 +208,86 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 $env:PATH='D:\Users\azusa\.cargo\bin;D:\Users\azusa\tools\strawberry-perl\perl\bin;D:\Users\azusa\tools\strawberry-perl\c\bin;'+$env:PATH
 cargo test --lib wps
 cargo test --test wps_mock
+cargo test -p wps365-sdk --test transform
 ```
 
-`src/wps/cookie.rs` 与 `src/wps/sync.rs` 的单元测试覆盖 Cookie 属性不重写、轮换/新增/删除、TTL、选项边界、安全文件名、基线与远端修订比较；`tests/wps_mock.rs` 用本地回环假 WPS 服务覆盖授权续期、分页、下载、上传、更新、冲突与双向删除，不访问真实 WPS、不需要 Cookie。Live 测试为人工/代理执行，不作为默认 CI 依赖。
+`src/wps/cookie.rs` 与 `src/wps/sync.rs` 的单元测试覆盖 Cookie 属性不重写、轮换/新增/删除、TTL、选项边界、安全文件名、基线与远端修订比较；`tests/wps_mock.rs` 用本地回环假 WPS 服务覆盖授权续期、分页、下载、上传、更新、冲突与双向删除，并包含启用 `transform_compress=gzip` + `transform_encrypt=true` 的端到端上传/下载/远端更新/本地更新/错误密码用例（校验 WPS 中只出现 rclone crypt 密文、解密后为 gzip、再解压为原文），不访问真实 WPS、不需要 Cookie。`sdk/rust/tests/transform.rs` 覆盖各模式 roundtrip、错误密码/篡改/截断、组合顺序证明、8 MiB 流式文件与 rclone v1.72.1 的 crypt/compress 双向 oracle（不可用 `rclone` 时自动跳过 oracle）。Live 测试为人工/代理执行，不作为默认 CI 依赖。
+
+## 原生云缩略图与云属性（不下载内容）
+
+**此前状态**：CloudSync 的 WPS 没有接入 WPS 原生云缩略图，也没有云属性接口。`/v1/thumbnail` 只把请求转发给本机 DocumentIndexer，WPS 模块完全不调用任何缩略图/元数据 API；WPS Files On-Demand 占位符同样没有缩略图来源。本次补齐 SDK、HTTP 服务端与可配置回退，不改变同步协议。
+
+### 原生客户端证据
+
+- 注册表 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\WPSCloudProvider!S-1-5-21-…` 指向 `Provider=WPSCloudProvider`、`ThumbnailProvider={BD0EE609-3E41-4DA5-993F-4CA96C0B08F4}`；该 COM 类为 `WpsDriveThumbnailProvider`，`InProcServer32=...\office6\qingnse64.dll`。`qingnse64.dll` 包含 `KThumbnailProvider`、`getFileThumbnail`/`getFileThumbnailForWpsDrive` 等实现。
+- `ksyncengine.dll` 包含 `enableCfApiSyncFolderThumbnail`、`enableDriveThumbnail`、`clouddoc.getThumbnailV5`；`qingbangong.dll` 的 `getThumbnailV5` 拼接 `&fileids=%1&max_edge=%1` 并调用 `/api/v5/files/pic/thumbnail`（其旧版 `GetThumbnailCompleteHandler` 使用 `/api/v3/groups/%1/files/%2/thumbnail?redirect=false&w=%1&h=%2`）。
+- 原生 `KFileThumbnailStorage` 的 SQLite 表 `file_thumbnail_table` 只缓存 `uid,groupId,id,format,width,height,version,state,extendInfo`；这是本机缩略图缓存记账，不是服务端返回的图片元数据，HTTP 侧拿不到。
+- **没有发现独立的原生「云属性 / EXIF / 图片尺寸」HTTP 接口**。实测 `/api/v5/files/{file_id}/metadata?include=group&review=true&with_link=true` 只返回 `fileinfo`（fileid/groupid/parentid/fname/fsize/physical_size/fsha/ftype/fver/ctime/mtime/user_nickname/link_id/link_url）、`file_acl`、`user_acl`、`groupinfo`、`file_zone`、`result`；`include=group,exif|image|all`、`with_exif=true` 均无额外字段。因此「云属性」在实现中明确为**云文件元数据/权限/存储区/分享属性**；缩略图尺寸与格式由下载到的图片字节头解析。
+
+### 实测 API（2026-12-22，使用既有有效 WPS Cookie；Cookie 未入库）
+
+| 请求 | 结果 |
+| --- | --- |
+| `GET https://drive.wps.cn/api/v5/files/pic/thumbnail?fileids=512339766031&max_edge=256` | HTTP 200，`{"failed":{},"files_thumbnail_url":{"512339766031":"https://hwc-bj.ag.kdocs.cn/api/thumbnail/…"},"result":"ok"}`；签名地址不带 Cookie 取回 HTTP 200 `image/jpeg`，40018 字节，实际 256×192。 |
+| 同上 `max_edge=64` | 签名 URL 带 `image/resize,h_64,w_64,m_lfit`；取回 31083 字节 JPEG，64×48（经 CloudSync `/v1/thumbnail` 端到端实测）。 |
+| 同上 `fileids=512339766031,512339765942` | 两文件均返回 URL（还验证了 `410587359817` 的 `failed.thumbnailNotSupported`）。 |
+| 同一图片换旧候选参数 `file_id=…&width=256&height=256` | HTTP 403 `{"result":"InvalidArgument","msg":"请求参数错误"}`；**参数名必须是 `fileids`（复数）+ `max_edge`**。 |
+| `GET /api/v3/groups/2522670793/files/512339766031/thumbnail[?redirect=false&w=256&h=256]` | 对 JPEG、PPTX、PDF、POF 都返回 HTTP 403 `thumbnailNotSupported`；`/api/v1/thumbnail/{id}` 返回 405。两者不作为实现来源。 |
+| `GET /api/v5/files/512339766031/metadata?include=group&review=true&with_link=true` | HTTP 200；`fileinfo` 含 `IMG_6283.JPG`、fsize 2315841、fsha、fver=1、user_nickname、link_id/link_url；`groupinfo` 为「我的企业文档」；`file_zone={bucket:"wps-file",region:"beijing",vendor:"obscn"}`；`user_acl` 全量 ACL；`file_acl` 仅 `modify:"1"`。 |
+
+`file_acl`/`user_acl` 的取值可能是数字 `0/1` 或字符串 `"0"/"1"`（实测两种都出现）；实现统一归一化为布尔值，同时在 `attributes` 中保留原始字符串。PPTX/PDF/POF 的 `thumbnailNotSupported` 是正常“不支持”而非异常；`cloud_first` 下会自动回退本地缩略图，`local_first` 下不会请求云端。
+
+### SDK API（`sdk/rust/src/cloud_media.rs`）
+
+```rust
+use wps365_sdk::{Config, WpsClient, ThumbnailPolicy};
+
+let client = WpsClient::from_config(&Config::wps().with_cookie_env("WPS_COOKIE"), None)?;
+let thumb = client.cloud_thumbnail(file_id, 256)?;          // 已校验的 JPEG/PNG/GIF/WebP 字节 + 实测宽高
+let url   = client.cloud_thumbnail_url(file_id, 256)?;      // 短时签名 URL（仅允许白名单 HTTPS 主机）
+let props = client.cloud_properties(group_id, file_id)?;    // CloudFileProperties：类型化字段 + attributes 扁平表
+```
+
+- `CloudMedia::new(&client)` / `CloudMedia::with_options(&client, options)` 提供同样能力；`CloudMediaOptions::from_config` 读取 `cloud_thumbnail_hosts`（追加允许的签名 URL 主机）、`cloud_thumbnail_allow_http`（仅本地测试/私有环境）、`cloud_thumbnail_max_bytes`（64 KiB–16 MiB）。
+- `CloudThumbnail { file_id, format, width, height, max_edge, bytes, content_type() }`：`format` 与宽高由图片头解析（JPEG SOF、PNG IHDR、GIF、WebP VP8/VP8X/VP8L）；**不是**来自 metadata。
+- `CloudFileProperties`：`file_id, group_id, parent_id, name, kind, size, physical_size, sha1, version, created_at, modified_at, owner, link_id, link_url, group: Option<CloudGroupInfo>, storage: Option<CloudStorageZone>, file_acl/ user_acl: BTreeMap<String,bool>, attributes: BTreeMap<String,String>`。`attributes` 以 `fileinfo.*` / `groupinfo.*` / `file_zone.*` / `file_acl.*` / `user_acl.*` 扁平保存全部标量原始值（实测 42 项）；`attribute("file_acl.download")` 可直接查询。不包含 EXIF、原图尺寸或内容下载。
+- `ThumbnailPolicy::{Local, CloudFirst, LocalFirst}`（`parse` 接受 `cloud` 作为 `CloudFirst` 别名）；`sources(has_mapping)` 返回尝试顺序：`local → [Local]`，`cloud/cloud_first → [Cloud, Local]`，`local_first → [Local, Cloud]`；无有效 WPS 映射时一律 `[Local]`。
+- 安全校验：签名地址仅允许 HTTPS + 主机白名单（默认 `*.kdocs.cn`、`*.wps.cn`、`*.wpscdn.cn`，覆盖实测 `hwc-bj.ag.kdocs.cn` / `ksc-bj.ag.kdocs.cn`），拒绝 URL 内嵌凭据、片段、非白名单主机；**不跟随重定向**；签名 URL 请求不带 WPS Cookie/Authorization；响应体硬上限 4 MiB；必须通过 JPEG/PNG/GIF/WebP magic；宽高均 ≤4096、总像素 ≤8,000,000，且最长边 ≤ `2 * max_edge`（`max_edge` 允许 16–1024，默认 256）。任何校验失败都作为可回退的云端失败。
+
+### CloudSync 集成与配置
+
+- `src/wps/media.rs` 新增 `WpsMediaService`：按 `state/wps-sync.db` 的 `wps_base(path,data)` 把本地路径映射到 `(group_id, remote_id)`，并且只在本地条目仍与基线一致时使用云端源——已下载文件要求 `baseline.hash == entry.hash && baseline.size == entry.size`（基线保持本地明文哈希/大小，即使启用了 transform）；干净 Cloud Filter 占位符要求 `entry.hash == WpsIdentity::synthetic_hash(group_id, remote_id, fver, remote_size, fsha)` 且大小等于 `remote_size`。本地已修改但尚未同步的文件不会误用旧云端缩略图/属性，直接回退本地来源。
+- **`GET /v1/thumbnail`** 保持原查询参数 `path, modified, size, hash`，新增可选 `max_edge`（16–1024，默认 256）。来源顺序由 `thumbnail_policy` 决定；响应头 `x-cloudsync-thumbnail-source: cloud|local` 标记实际来源。云端任何失败（`thumbnailNotSupported`、会话/网络错误、非图片、尺寸/大小不符、主机不允许等）在 `cloud/cloud_first` 下自动继续本地源；`local_first` 先本地，DocumentIndexer 不可用、无索引或本地无法生成（例如本地内容被加密/压缩、或仍是在线占位符）时继续云端；`local` 只走本地，完全不发 WPS 请求。`source=local` 时返回的仍是通过现有长度/魔数/版本二次校验的本地缩略图。原有 `tests/document_indexer.rs` 行为不变。
+- **`GET /v1/wps/properties?path=…&modified=…&size=…[&hash=…]`**：返回 `CloudFileProperties` JSON（`cache-control: private, no-store`）；来自 WPS `metadata` 接口、不下载文件内容。未配置服务时为 503；路径无有效同步映射为 404；WPS 上游失败为 502。该接口与缩略图策略无关（即使 `thumbnail_policy=local` 也可读云属性；但 `wps_media` 本身仅在配置了 `CLOUDSYNC_WPS_STORAGE` 时启用）。
+- 启用方式（`server` 子命令；`wps` 同步/桌面代理仍照常使用同一 `--state`）：
+
+```powershell
+$env:CLOUDSYNC_WPS_STORAGE = 'C:\Users\me\AppData\Local\CloudSync\Storage\<profile>\<id>.json'  # WPS 存储 JSON 路径，不是 Cookie 值
+cloudsync.exe server --root <WPS同步根> --state <WPS同步的state目录> --listen 127.0.0.1:8080
+```
+
+  存储 JSON 的 `options` 可设 `thumbnail_policy`（`local` 默认 | `cloud` | `cloud_first` | `local_first`）或 `cloud_thumbnail_preferred`（布尔，`thumbnail_policy` 优先）；`WpsSyncOptions::from_config` 也会校验该选项。`wps_media` 未配置时 `/v1/wps/properties` 为 503，`/v1/thumbnail` 完全保持旧的本地行为。`server` 启动日志只打印策略与配置路径，不打印 Cookie。
+- **加密/压缩（transform）时**：WPS 云端存的是密文/gzip 对象，原生 WPS 缩略图服务对这类对象**可能**返回 `thumbnailNotSupported`（实测仅验证过普通 JPG/PPTX/PDF/POF；未对加密对象做 live 上传探测）；`cloud_first` 会因此自动回退本地缩略图，`local_first` 在本地 DocumentIndexer 失败（例如本地内容被加密/压缩）后回退云端。`local` 策略则完全依赖本地索引器。启用 transform 时 `WpsMediaService::open` 会打印这一边界；`wps` 同步中 transform 会禁用 Files On-Demand 占位符（见上一节）。
+
+### 兼容性与已知边界
+
+- 桌面 GUI 的 WPS 模式目前只启动 `wps` 同步代理，不启动 HTTP `server`；本轮提供的是 HTTP API/SDK 能力与后台服务接线，尚未在桌面 UI 新增缩略图/云属性展示面板，也未把 `CLOUDSYNC_WPS_STORAGE` 自动注入 GUI 启动的进程。
+- 云属性仅在本地基线与条目一致时可用；本地未同步修改后、或 WPS 新版本尚未同步完成时，返回 404（属性）或走本地（缩略图），不猜测旧云对象。已下载文件的 cloud-first 使用 `wps_base` 中同一个 `remote_id`（不会因本地修改上传新 `fver` 而改变）。
+- 未发现 EXIF/原图分辨率/相机参数的原生 HTTP 接口；云属性面板只能展示 metadata 字段；缩略图尺寸是缩略图本身的尺寸，不等同原图尺寸。原生 `KFileThumbnailStorage` 的缓存宽高/状态只在客户端本地 SQLite，未接入。
+- v3 group thumbnail 与 v1 thumbnail 实测对图片也不可用（403 thumbnailNotSupported / 405），保留为研究结论；`/api/v5/files/pic/thumbnail` 的 `failed.<id>.result`（如 `thumbnailNotSupported`）是唯一的“不支持”信号。签名 URL 为短时地址，SDK 每次按需获取，不持久化、不返回给 HTTP 客户端、不写日志。
+- 云端缩略图/属性调用不触碰 `/download`、range 或对象存储原文件；SDK mock 测试断言 metadata 路径不是下载路径。服务端对云请求的响应体严格限长，对签名 URL 主机做白名单，防止上游返回值造成 SSRF/超大图。
+- 当前 `wps` 同步结束后不会主动预热云端缩略图；`/v1/wps/properties` 的 ACL 字段中 `file_acl` 实测只含 `modify`，完整权限以 `user_acl` 为准（不同账号/文件可能不同）。
+
+### 测试与验证（本轮实跑）
+
+```powershell
+cargo test -p wps365-sdk --lib cloud_media                     # 6/6：策略、白名单、魔数/尺寸、metadata 解析
+cargo test -p wps365-sdk --test cloud_media                    # 4/4：本地 mock HTTP，参数/回退/不向签名 URL 发 Cookie/元数据不下载
+$env:WPS365_LIVE_COOKIE_FILE='<私有 cookie 文件>'
+cargo test -p wps365-sdk --test cloud_media_live -- --nocapture # 1/1 live：256x192 40018B JPEG + properties
+cargo test --test wps_media                                    # 1/1：CloudSync 路由端到端（cloud_first 成功/失败回退、local_first 不回退时机、local 不调云、max_edge、properties）
+cargo test --test wps_media_live -- --nocapture                # 1/1 live：CloudSync /v1/thumbnail cloud_first 64x48 31083B + /v1/wps/properties 42 属性、owner、obscn
+cargo test --test document_indexer                             # 1/1：既有本地 DocumentIndexer 行为保持
+```
+
+Live 证据（2026-12-22）：`live CloudSync /v1/thumbnail cloud_first ok: 64x48 31083 bytes source=cloud`；`live CloudSync /v1/wps/properties ok: name=IMG_6283.JPG size=2315841 owner_present=true attributes=42 zone_vendor=obscn`。SDK 端另验证 `max_edge=256 → 256x192 40018B image/jpeg`。Live 测试由 `WPS365_LIVE_COOKIE_FILE` 显式启用；普通测试不访问真实 WPS、不需要 Cookie。当前环境（NWAFU 账号）只读可访问的图片样本有限，加密/压缩对象的云端缩略图行为仍属未用真实账号验证的边界。

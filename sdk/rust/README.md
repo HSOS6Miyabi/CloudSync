@@ -11,6 +11,7 @@ It is the WPS protocol implementation extracted from [CloudSync](../../README.md
 - **Cloudpush probe** — `cloudpush::auth_probe` performs the recovered native TCP Auth handshake with a fresh connector token.
 - **Two-way sync** — `Syncer` with a SQLite baseline, conflict policies (`copy`, `latest`, `local`, `remote`), independent local/remote delete switches and glob exclusions. See [`src/sync.rs`](src/sync.rs).
 - **Inspection** — `ops::inspect` and `ops::connection_test` back setup wizards without rotating a freshly entered session.
+- **Transparent compression and encryption** — opt-in, rclone/OpenList-compatible `compress` then `encrypt` pre-write stages on the upload/download path, with streaming 64 KiB crypt blocks, per-block authentication, gzip framing and rclone oracle tests. See [`src/transform.rs`](src/transform.rs) and the section below.
 - **NWAFU direct login** — `auth::nwafu::login` performs the official pure-HTTP NWAFU campus SSO flow (CAS password AES encryption, RFC 6238 TOTP, WPS SSO ticket exchange) and returns WPS cookies; `WpsClient` can also use configured NWAFU credentials to log in on demand and automatically fall back to a full re-login when session renewal fails.
 
 ## Installation
@@ -45,6 +46,74 @@ let config = Config::wps()
 | `scope`, `folders` | `drive`, empty | Used by inspection/connection-test helpers |
 
 `credentials.cookie` names an environment variable; the SDK reads it when constructing the client, so secrets need not be stored in configuration files. The `CLOUDSYNC_WPS_COOKIE` environment variable is also accepted as a fallback.
+
+### Transparent compression and encryption
+
+The client can transparently **compress then encrypt** every uploaded object and
+**decrypt then decompress** every downloaded object. Both stages are off by
+default and are configured with `transform_*` options / credentials:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `transform_compress` | `off` | `gzip` enables the compression stage (applied before encryption) |
+| `transform_encrypt` | `false` | `true` enables rclone/OpenList `crypt` content encryption |
+| `transform_crypt_password` | — | rclone `password` / OpenList crypt `password`; prefer `credentials.transform_crypt_password` (env var name) |
+| `transform_crypt_password2` | empty | optional rclone `password2` / OpenList crypt `salt`; empty uses rclone's default salt |
+| `transform_compress_level` | `6` | gzip level 1–9 (`-1` selects the default) |
+
+```rust
+use wps365_sdk::{CompressMode, Config, TransformConfig};
+
+let config = Config::wps()
+    .with_cookie_env("WPS_COOKIE")
+    .with_transform(&TransformConfig {
+        encrypt: true,
+        compress: CompressMode::Gzip,
+        crypt_password: String::new(), // supplied through the env var below
+        crypt_password2: None,
+        gzip_level: 6,
+    })
+    .with_transform_secrets_from_env("CLOUDSYNC_WPS_CRYPT_PASSWORD", None);
+
+let client = wps365_sdk::WpsClient::from_config(&config, Some(std::path::Path::new("./state")))?;
+assert!(client.transform_active());
+```
+
+`upload_file` stages the transformed bytes in a synced temporary file before
+hashing/rapid-upload/ticket/block processing, so WPS only ever receives the
+transformed object and a failed transform uploads nothing. `download_to`
+returns `size`/`hash`/`sha1` of the decoded plaintext plus `stored_size`/
+`stored_sha1` of the object WPS actually stored; `upload_file_with_stats`
+returns the same stored values for remote-listing/baseline verification.
+`Syncer` and CloudSync use the stored values for remote identity and plaintext
+values for local identity.
+
+**Formats.** Encryption is byte-compatible with `rclone crypt` / OpenList
+`drivers/crypt`: `RCLONE\0\0` magic + 24-byte nonce, 64 KiB
+XSalsa20-Poly1305 (NaCl secretbox) blocks with a 16-byte tag and an
+incremented nonce, key = first 32 bytes of `scrypt(password, salt, N=16384,
+r=8, p=1, 80)`. Supported crypt options are `filename_encryption=off` and
+`directory_name_encryption=false`; content produced here decrypts in
+rclone/OpenList and vice versa (validated against rclone v1.72.1). Compression
+emits a standard gzip member with rclone `sgzip`'s 1 MiB independent-block
+framing. For the full two-object `rclone compress` layout (`<name>.<size>.gz`
++ `<name>.json`, plus `.bin` for incompressible data), use
+`transform::compress_rclone_parts` / `decompress_rclone_parts`; the WPS
+single-object path stores the gzip stream alone and leaves the logical name
+unchanged, so OpenList/rclone `crypt` should use an empty suffix
+(`suffix = ""`) and the rclone `compress` backend requires its metadata
+sidecar (the combined output is still readable as `rclone crypt` → gzip).
+
+**Operational notes.** With transforms enabled, Files On-Demand
+placeholders and encrypted range reads fall back to whole-object decode
+(`read_range*` decodes and slices). A wrong password, bad magic, corrupt
+block or truncated stream is an error; a ciphertext truncated exactly at a
+64 KiB block boundary is indistinguishable from a shorter file (same as
+rclone). Compression/decryption spills to unnamed temporary files, keeping
+memory bounded. `transform.rs` implements no zstd and no filename encryption.
+`cargo test -p wps365-sdk --test transform` runs the roundtrip/safety tests
+and the rclone crypt/compress oracle (set `RCLONE_BIN` or have `rclone` on
+`PATH`; oracle tests skip cleanly when rclone is absent).
 
 Any host configuration type can be used directly by implementing `wps365_sdk::WpsConfig`:
 

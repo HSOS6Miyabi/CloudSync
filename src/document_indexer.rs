@@ -111,10 +111,10 @@ fn default_limit() -> usize { 20 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Version {
-    path: String,
+    pub(crate) path: String,
     // Decimal nanoseconds since the Unix epoch, represented as a string.
-    modified: String,
-    size: u64,
+    pub(crate) modified: String,
+    pub(crate) size: u64,
 }
 impl Version {
     fn valid(&self) -> bool { valid_path(&self.path) && self.modified.parse::<u64>().is_ok() }
@@ -140,10 +140,14 @@ struct Hit {
 struct Hits { hits: Vec<Hit> }
 #[derive(Deserialize)]
 pub(crate) struct Thumbnail {
-    path: String,
-    modified: String,
-    size: u64,
-    hash: Option<String>,
+    pub(crate) path: String,
+    pub(crate) modified: String,
+    pub(crate) size: u64,
+    pub(crate) hash: Option<String>,
+    /// Optional cloud-thumbnail edge length (16..=1024); ignored by the local
+    /// DocumentIndexer and by WPS properties requests.
+    #[serde(default)]
+    pub(crate) max_edge: Option<u32>,
 }
 #[derive(Deserialize)]
 pub(crate) struct Document {
@@ -256,11 +260,28 @@ pub(crate) async fn document(State(server): State<Server>, Query(q): Query<Docum
 }
 
 pub(crate) async fn thumbnail(State(server): State<Server>, Query(q): Query<Thumbnail>) -> Response {
-    let v = Version { path: q.path, modified: q.modified, size: q.size };
-    if !v.valid() || q.hash.as_ref().is_some_and(|h| !valid_hash(h)) { return invalid() }
+    crate::wps::media::thumbnail(State(server), Query(q)).await
+}
+
+/// Validate a thumbnail request against the local entry without requiring the
+/// local DocumentIndexer. Both local and cloud thumbnail sources are gated on
+/// this exact path/modified/size/hash identity.
+pub(crate) async fn resolve_thumbnail(server: &Server, q: &Thumbnail) -> std::result::Result<(Version, Entry), Response> {
+    let v = Version { path: q.path.clone(), modified: q.modified.clone(), size: q.size };
+    if !v.valid() || q.hash.as_ref().is_some_and(|h| !valid_hash(h)) { return Err(invalid()); }
+    resolve(server, v, q.hash.clone()).await.ok_or_else(stale)
+}
+
+/// Whether the local entry still has the content identity captured before an
+/// asynchronous cloud request.
+pub(crate) async fn version_is_current(server: &Server, v: &Version, before: &Entry) -> bool {
+    entry(server, v).await.is_some_and(|e| e.hash == before.hash)
+}
+
+/// Local DocumentIndexer thumbnail for an already resolved version.
+pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry) -> Response {
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
-    let Some((v, before)) = resolve(&server, v, q.hash).await else { return stale() };
     let response = indexer.call("thumbnail", serde_json::json!({"workspace":workspace,
         "path":v.path,"modified":v.modified,"size":v.size}), MAX_THUMBNAIL).await;
     let Ok(response) = response else { return unavailable() };
@@ -273,7 +294,7 @@ pub(crate) async fn thumbnail(State(server): State<Server>, Query(q): Query<Thum
         _ => return unavailable(),
     };
     let bytes = response.bytes;
-    if !entry(&server, &v).await.is_some_and(|e| e.hash == before.hash) { return stale() }
+    if !version_is_current(server, v, before).await { return stale() }
     if (mime == "image/png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
         || (mime == "image/jpeg" && !bytes.starts_with(b"\xff\xd8\xff")) { return unavailable() }
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, no-store"),

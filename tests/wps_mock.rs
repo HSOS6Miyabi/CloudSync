@@ -183,6 +183,14 @@ struct MockState {
 }
 
 impl MockState {
+    /// A fixture with only the root folders, for scenarios that create all
+    /// file content themselves (e.g. transparently transformed uploads).
+    fn empty(addr: SocketAddr) -> Self {
+        let mut state = Self::new(addr);
+        state.nodes.retain(|id, _| *id == ROOT_ID || *id == OTHER_ROOT_ID);
+        state
+    }
+
     fn new(addr: SocketAddr) -> Self {
         let mut nodes = BTreeMap::new();
         let mut add = |id: i64, group_id: i64, parent_id: i64, name: &str, is_folder: bool, content: &[u8], fver: i64, mtime: i64| {
@@ -248,10 +256,18 @@ struct MockWps {
 
 impl MockWps {
     fn start() -> Self {
+        Self::start_with(false)
+    }
+
+    fn start_empty() -> Self {
+        Self::start_with(true)
+    }
+
+    fn start_with(empty: bool) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock WPS listener on an ephemeral loopback port");
         listener.set_nonblocking(true).expect("nonblocking mock WPS listener");
         let addr = listener.local_addr().expect("mock WPS local address");
-        let state = Arc::new(Mutex::new(MockState::new(addr)));
+        let state = Arc::new(Mutex::new(if empty { MockState::empty(addr) } else { MockState::new(addr) }));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
         let thread_stop = Arc::clone(&stop);
@@ -1227,12 +1243,20 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_server(MockWps::start())
+    }
+
+    /// No pre-existing remote files, only the pinned root folder.
+    fn empty() -> Self {
+        Self::with_server(MockWps::start_empty())
+    }
+
+    fn with_server(server: MockWps) -> Self {
         let temp = tempfile::tempdir().expect("temporary test directory");
         let root = temp.path().join("workspace");
         let state = temp.path().join("state");
         fs::create_dir_all(&root).expect("create workspace root");
         fs::create_dir_all(&state).expect("create state directory");
-        let server = MockWps::start();
         let base = format!("http://{}", server.addr);
         let mut options = BTreeMap::new();
         options.insert("drive_base".into(), base.clone());
@@ -1871,4 +1895,125 @@ fn renames_and_moves_keep_remote_id_and_do_not_reupload() {
     assert_eq!(h.server.mutations(), mutations);
     assert_eq!(h.server.blob_downloads().len(), blobs);
     assert_eq!(local_files(&h.root), h.server.remote_tree(ROOT_ID, "Root"));
+}
+
+/// (8) Transparent compress-then-encrypt pipeline end to end through WpsSync:
+/// WPS only stores ciphertext, local files/baselines keep plaintext identity,
+/// uploads, downloads, remote updates and local updates stay converged, and a
+/// wrong crypt password fails closed without publishing a partial file.
+#[test]
+fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
+    use wps365_sdk::transform::{gzip_decompress, CompressMode, RcloneCrypt, TransformConfig, CRYPT_MAGIC};
+    use wps365_sdk::Transform;
+
+    let h = Harness::empty();
+    let mut config = h.config.clone();
+    config.options.insert("transform_encrypt".into(), "true".into());
+    config.options.insert("transform_compress".into(), "gzip".into());
+    config.options.insert("transform_crypt_password".into(), "pipeline-password".into());
+    config.options.insert("transform_crypt_password2".into(), "pipeline-salt".into());
+
+    let plain = b"transparent transform payload; ".repeat(4000);
+    h.write_local("Root/secret.txt", &plain);
+    let mut up = WpsSync::open(&h.root, &h.state, &config).expect("open transformed WPS sync");
+    sync_ok(&h, &mut up);
+
+    let node = h.server.child(ROOT_ID, "secret.txt").expect("uploaded transformed node");
+    assert!(node.content.starts_with(CRYPT_MAGIC), "WPS must receive rclone crypt ciphertext, not plaintext");
+    assert_ne!(node.content, plain);
+    assert!(node.content.len() < plain.len() + 128, "compression must happen before encryption (ciphertext must not grow like uncompressed input)");
+    // Peel the layers in the inverse pipeline order: decrypt, then gunzip.
+    let crypt = RcloneCrypt::new("pipeline-password", Some("pipeline-salt")).unwrap();
+    let mut inner = Vec::new();
+    crypt.decrypt(&node.content[..], &mut inner).unwrap();
+    assert_eq!(&inner[..2], &[0x1f, 0x8b], "after decrypting, the stored body must be gzip (compress first)");
+    let mut recovered = Vec::new();
+    gzip_decompress(&inner[..], &mut recovered).unwrap();
+    assert_eq!(recovered, plain);
+
+    // Baseline: local identity is plaintext, remote identity is the stored ciphertext.
+    let rows = baseline_rows(&h.state);
+    let base = &rows["Root/secret.txt"];
+    assert_eq!(base["size"], plain.len());
+    assert_eq!(base["hash"], *blake3::hash(&plain).to_hex().to_string());
+    assert_eq!(base["remote_size"], node.content.len());
+    assert_eq!(base["fsha"], sha1_hex(&node.content));
+    assert_eq!(h.server.mutations().len(), 1, "exactly one commit");
+
+    // A second pass must be a no-op (stored vs logical sizes are not confused).
+    let mutations = h.server.mutations();
+    let downloads = h.server.blob_downloads();
+    sync_ok(&h, &mut up);
+    assert_eq!(h.server.mutations(), mutations, "converged pass must not re-upload");
+    assert_eq!(h.server.blob_downloads(), downloads, "converged pass must not re-download");
+
+    // A fresh workspace downloads and transparently decrypts/decompresses.
+    let root2 = h.temp.path().join("workspace-down");
+    let state2 = h.temp.path().join("state-down");
+    fs::create_dir_all(&root2).unwrap();
+    fs::create_dir_all(&state2).unwrap();
+    let mut down = WpsSync::open(&root2, &state2, &config).expect("open fresh transformed WPS sync");
+    sync_ok(&h, &mut down);
+    assert_eq!(local_files(&root2).get("Root/secret.txt").map(Vec::as_slice), Some(plain.as_slice()), "download must yield plaintext");
+    let rows2 = baseline_rows(&state2);
+    assert_eq!(rows2["Root/secret.txt"]["size"], plain.len());
+    assert_eq!(rows2["Root/secret.txt"]["remote_size"], node.content.len());
+    let downloads = h.server.blob_downloads();
+    sync_ok(&h, &mut down);
+    assert_eq!(h.server.blob_downloads(), downloads, "downloader's converged pass must not re-download");
+
+    // Remote update written by "another client" as new ciphertext.
+    let transform = Transform::new(TransformConfig {
+        encrypt: true,
+        compress: CompressMode::Gzip,
+        crypt_password: "pipeline-password".into(),
+        crypt_password2: Some("pipeline-salt".into()),
+        gzip_level: 6,
+    })
+    .unwrap();
+    let plain2 = b"remote changed payload; ".repeat(500);
+    let stored2 = transform.encode_bytes(&plain2).unwrap();
+    h.server.fixture_update(node.id, &stored2);
+    sync_ok(&h, &mut down);
+    assert_eq!(fs::read(root2.join("Root/secret.txt")).unwrap(), plain2, "remote ciphertext update must decode to new plaintext");
+    assert_eq!(baseline_rows(&state2)["Root/secret.txt"]["remote_size"], stored2.len());
+    // The uploader also converges to the new remote plaintext by downloading it.
+    sync_ok(&h, &mut up);
+    assert_eq!(h.read_local("Root/secret.txt"), plain2);
+    let mutations = h.server.mutations();
+    sync_ok(&h, &mut up);
+    assert_eq!(h.server.mutations(), mutations, "remote-update convergence must not echo an upload");
+
+    // Local edit: the upload path compresses then encrypts the replacement.
+    let plain3 = b"local edit after remote change; ".repeat(700);
+    fs::write(h.root.join("Root/secret.txt"), &plain3).unwrap();
+    sync_ok(&h, &mut up);
+    let updated = h.server.node(node.id).expect("updated node");
+    assert!(updated.content.starts_with(CRYPT_MAGIC));
+    assert_ne!(updated.content, plain3);
+    let mut inner = Vec::new();
+    crypt.decrypt(&updated.content[..], &mut inner).unwrap();
+    assert_eq!(&inner[..2], &[0x1f, 0x8b]);
+    let mut recovered = Vec::new();
+    gzip_decompress(&inner[..], &mut recovered).unwrap();
+    assert_eq!(recovered, plain3);
+    assert_eq!(baseline_rows(&h.state)["Root/secret.txt"]["size"], plain3.len());
+    assert_eq!(baseline_rows(&h.state)["Root/secret.txt"]["remote_size"], updated.content.len());
+    let mutations = h.server.mutations();
+    sync_ok(&h, &mut up);
+    assert_eq!(h.server.mutations(), mutations, "the updated file must converge without another upload");
+
+    // Wrong password: decoding fails closed and no file is published.
+    let mut wrong = config.clone();
+    wrong.options.insert("transform_crypt_password".into(), "wrong-password".into());
+    let root3 = h.temp.path().join("workspace-wrong");
+    let state3 = h.temp.path().join("state-wrong");
+    fs::create_dir_all(&root3).unwrap();
+    fs::create_dir_all(&state3).unwrap();
+    let mut bad = WpsSync::open(&root3, &state3, &wrong).expect("open wrong-password sync");
+    let error = bad.sync(false).expect_err("wrong crypt password must fail");
+    let message = format!("{error:#}");
+    assert!(message.contains("authentication failed") || message.contains("bad magic"), "unexpected error: {message}");
+    assert!(!root3.join("Root/secret.txt").exists(), "a failed decode must not publish plaintext or ciphertext");
+    assert!(h.server.protocol_errors().is_empty(), "mock protocol errors: {:?}", h.server.protocol_errors());
 }

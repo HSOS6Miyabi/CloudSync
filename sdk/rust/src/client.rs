@@ -10,6 +10,7 @@ use super::cookie::{self, advertised_ttl_secs};
 use crate::auth::nwafu::{self, NwafuLoginRequest};
 use crate::config::WpsConfig;
 use crate::model::{valid_path, Entry};
+use crate::transform::{Transform, TransformConfig};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ORIGIN, RANGE, REFERER, SET_COOKIE, USER_AGENT};
@@ -21,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -174,10 +175,31 @@ impl WpsFile {
 
 #[derive(Debug)]
 pub struct Download {
+    /// Temporary file holding the logical (decrypted/decompressed) content.
     pub file: tempfile::NamedTempFile,
+    /// Logical plaintext length (same as the stored object when transforms are off).
     pub size: u64,
+    /// BLAKE3 of the logical plaintext.
     pub hash: String,
+    /// SHA-1 of the logical plaintext.
     pub sha1: String,
+    /// Size of the object actually stored in WPS (ciphertext when transforms are on).
+    pub stored_size: u64,
+    /// SHA-1 used by WPS for the stored object (ciphertext when transforms are on).
+    pub stored_sha1: String,
+}
+
+/// Result of an upload that may pass through the transparent transform
+/// pipeline. [`Self::stored_size`] / [`Self::stored_sha1`] describe what WPS
+/// persisted (ciphertext and/or gzip when transforms are enabled), which is
+/// what remote listings and baseline reconciliation must compare against.
+#[derive(Debug)]
+pub struct UploadOutcome {
+    pub file: Option<WpsFile>,
+    pub stored_size: u64,
+    /// SHA-1 of the stored object; empty when transforms are off and the
+    /// caller already knows the plaintext SHA-1 (avoids an extra hash pass).
+    pub stored_sha1: String,
 }
 
 /// Identity embedded in a Windows Cloud Filter placeholder for a WPS file.
@@ -338,6 +360,13 @@ pub struct WpsClient {
     refresh_lock: Mutex<()>,
     failures: AtomicU32,
     nwafu: Option<NwafuLoginRequest>,
+    transform: Option<Transform>,
+    /// True when a fresh NWAFU login was just performed, so callers do not
+    /// immediately spend another TOTP window on a proactive grant refresh.
+    just_logged_in: AtomicBool,
+    /// True when `ensure_fresh` already attempted a renewal (and, in NWAFU
+    /// mode, a full re-login) before the current request.
+    last_refresh_failed: AtomicBool,
 }
 
 impl WpsClient {
@@ -350,12 +379,10 @@ impl WpsClient {
     pub fn from_config<C: WpsConfig + ?Sized>(config: &C, state_dir: Option<&Path>) -> Result<Self> {
         ensure!(config.backend() == "wps", "WPS client requires backend 'wps'");
         let nwafu = resolve_nwafu(config)?;
-        let cookie = match resolve_cookie(config) {
-            Ok(cookie) => cookie,
-            Err(cookie_error) => match &nwafu {
-                Some(request) => nwafu::login(request).context("initial NWAFU direct login failed")?.cookie,
-                None => return Err(cookie_error),
-            },
+        let configured_cookie = match resolve_cookie(config) {
+            Ok(cookie) => Some(cookie),
+            Err(_) if nwafu.is_some() => None,
+            Err(cookie_error) => return Err(cookie_error),
         };
         let drive_base = config.option("drive_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_DRIVE.into());
         let account_base = config.option("account_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_ACCOUNT.into());
@@ -365,26 +392,42 @@ impl WpsClient {
             ensure!(matches!(url.scheme(), "http" | "https") && url.host_str().is_some() && url.username().is_empty() && url.password().is_none(), "invalid WPS option {name}");
         }
         let state_path = state_dir.map(|dir| dir.join("wps-session.json"));
-        let source_hash = blake3::hash(cookie.as_bytes()).to_hex().to_string();
-        let mut active_cookie = cookie.clone();
-        let mut next_refresh = SystemTime::now() + ttl_or_default(&cookie);
+        // Cookie mode keys the rotated session by the configured cookie.
+        // Credential-only mode has no stable seed cookie (every NWAFU login
+        // mints a new one), so key it by the campus username + account base.
+        // This lets subsequent processes reuse wps-session.json instead of
+        // performing another password+TOTP login (which can also trip the
+        // campus account-freeze limit).
+        let source_material = match &configured_cookie {
+            Some(cookie) => cookie.clone(),
+            None => format!("nwafu-login-v1:{}:{}", nwafu.as_ref().context("WPS cookie or NWAFU credentials are required")?.username, account_base.trim_end_matches('/')),
+        };
+        let source_hash = blake3::hash(source_material.as_bytes()).to_hex().to_string();
+        let mut active_cookie = configured_cookie.clone().unwrap_or_default();
+        let mut fresh_login = false;
         if let Some(path) = &state_path {
             if let Ok(bytes) = fs::read(path) {
                 if let Ok(session) = serde_json::from_slice::<SessionFile>(&bytes) {
-                    if session.source_hash == source_hash && !session.cookie.is_empty() {
+                    if session.source_hash == source_hash && !session.cookie.trim().is_empty() {
                         active_cookie = session.cookie;
-                        next_refresh = SystemTime::now() + ttl_or_default(&active_cookie);
                     }
                 }
             }
         }
+        if active_cookie.trim().is_empty() {
+            let request = nwafu.as_ref().context("WPS storage requires credentials.cookie (environment variable name) or options.cookie")?;
+            active_cookie = nwafu::login(request).context("initial NWAFU direct login failed")?.cookie;
+            fresh_login = true;
+        }
+        let next_refresh = SystemTime::now() + ttl_or_default(&active_cookie);
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
             .user_agent(DEFAULT_UA)
             .build()
             .context("build WPS HTTP client")?;
-        Ok(Self {
+        let transform = resolve_transform(config).context("initialize WPS transparent transform pipeline")?;
+        let client = Self {
             http,
             drive_base: drive_base.trim_end_matches('/').to_owned(),
             account_base: account_base.trim_end_matches('/').to_owned(),
@@ -398,7 +441,35 @@ impl WpsClient {
             refresh_lock: Mutex::new(()),
             failures: AtomicU32::new(0),
             nwafu,
-        })
+            transform,
+            just_logged_in: AtomicBool::new(fresh_login),
+            last_refresh_failed: AtomicBool::new(false),
+        };
+        if fresh_login {
+            client.save_session(&client.cookie_header())?;
+        }
+        Ok(client)
+    }
+
+    /// Whether transparent compression and/or encryption is active for this
+    /// client (configured through `transform_*` options).
+    pub fn transform_active(&self) -> bool {
+        self.transform.is_some()
+    }
+
+    /// Non-secret fingerprint of the active transparent transform settings.
+    pub fn transform_fingerprint(&self) -> Option<String> {
+        self.transform.as_ref().map(|transform| transform.config().fingerprint())
+    }
+
+    /// Configured WPS drive API base, used by `cloud_media` endpoints.
+    pub(crate) fn drive_endpoint(&self) -> &str {
+        &self.drive_base
+    }
+
+    /// WPS client User-Agent, reused for signed thumbnail requests.
+    pub(crate) fn media_user_agent(&self) -> &str {
+        &self.user_agent
     }
 
     pub fn cookie_header(&self) -> String {
@@ -428,7 +499,7 @@ impl WpsClient {
         Ok(())
     }
 
-    fn ensure_fresh(&self) -> Result<()> {
+    pub(crate) fn ensure_fresh(&self) -> Result<()> {
         let due = self.next_refresh.lock().map(|t| *t <= SystemTime::now()).unwrap_or(false);
         if !due {
             return Ok(());
@@ -445,6 +516,9 @@ impl WpsClient {
                 if let Ok(mut guard) = self.next_refresh.lock() {
                     *guard = SystemTime::now() + delay;
                 }
+                if self.nwafu.is_some() {
+                    self.last_refresh_failed.store(true, Ordering::Relaxed);
+                }
                 eprintln!("WPS session renewal failed (attempt {failures}); keeping existing cookie and retrying later: {error:#}");
                 Ok(())
             }
@@ -459,7 +533,11 @@ impl WpsClient {
         // never applied concurrently.
         let _refresh = self.refresh_lock.lock().map_err(|_| anyhow!("WPS refresh lock is poisoned"))?;
         match self.refresh_session_grant_locked() {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.just_logged_in.store(false, Ordering::Relaxed);
+                self.last_refresh_failed.store(false, Ordering::Relaxed);
+                Ok(())
+            }
             Err(grant_error) => {
                 let Some(request) = &self.nwafu else { return Err(grant_error) };
                 let session = nwafu::login(request).context("NWAFU automatic re-login after WPS renewal failure")?;
@@ -469,6 +547,8 @@ impl WpsClient {
                 if let Ok(mut guard) = self.next_refresh.lock() { *guard = SystemTime::now() + ttl; }
                 if let Ok(mut guard) = self.retry_delay.lock() { *guard = DEFAULT_RETRY; }
                 self.failures.store(0, Ordering::Relaxed);
+                self.just_logged_in.store(true, Ordering::Relaxed);
+                self.last_refresh_failed.store(false, Ordering::Relaxed);
                 Ok(())
             }
         }
@@ -526,6 +606,9 @@ impl WpsClient {
     /// remains usable; an invalid cookie is an error.
     pub fn authenticate(&self) -> Result<LoginInfo> {
         let info = self.login_info()?;
+        if self.just_logged_in.swap(false, Ordering::Relaxed) {
+            return Ok(info);
+        }
         match self.refresh_session() {
             Ok(()) => {}
             Err(error) => {
@@ -591,9 +674,14 @@ impl WpsClient {
             };
             if !auth_retried && is_auth_error(&anyhow::Error::new(ApiError { ..error.clone() })) {
                 auth_retried = true;
-                let refreshed = self.refresh_session();
-                if refreshed.is_ok() {
-                    continue;
+                // If ensure_fresh already failed a full NWAFU renewal just before
+                // this request, do not immediately start another TOTP login.
+                let skip = self.nwafu.is_some() && self.last_refresh_failed.swap(false, Ordering::Relaxed);
+                if !skip {
+                    let refreshed = self.refresh_session();
+                    if refreshed.is_ok() {
+                        continue;
+                    }
                 }
             }
             let transient = matches!(error.result.as_str(), "fileTaskDuplicated" | "apiRateLimitExceede" | "serviceUnavailable" | "tryLate") || error.status == 429;
@@ -607,7 +695,7 @@ impl WpsClient {
         }
     }
 
-    fn request_json(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
+    pub(crate) fn request_json(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
         self.send_json(method, url, query, body)
     }
 
@@ -821,9 +909,31 @@ impl WpsClient {
         Ok(url)
     }
 
-    /// Download a file to a temporary file under `work`, computing CloudSync's
-    /// BLAKE3 content hash and SHA-1 for WPS verification.
+    /// Download and decode a file to a temporary file under `work`, computing
+    /// CloudSync's BLAKE3 content hash and SHA-1 of the logical plaintext.
+    ///
+    /// When the transparent transform pipeline is enabled, the stored object
+    /// is decrypted and then decompressed; `stored_size`/`stored_sha1` keep
+    /// the WPS listing values (ciphertext) for remote-version verification,
+    /// while `size`/`hash`/`sha1` describe the plaintext written to `file`.
     pub fn download_to(&self, group_id: i64, file_id: i64, work: &Path) -> Result<Download> {
+        let stored = self.download_stored(group_id, file_id, work)?;
+        let Some(transform) = &self.transform else { return Ok(stored) };
+        let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
+        {
+            let input = File::open(stored.file.path()).context("open stored download for decoding")?;
+            transform
+                .decode_reader(input, &mut plain)
+                .with_context(|| format!("decode WPS file {group_id}/{file_id} (decrypt then decompress)"))?;
+        }
+        plain.flush().context("flush decoded download")?;
+        plain.as_file().sync_all().context("sync decoded download")?;
+        let (size, hash, sha1) = hash_file_blake3(plain.path()).context("verify decoded download")?;
+        Ok(Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 })
+    }
+
+    /// Download the raw stored object (ciphertext when transforms are on).
+    fn download_stored(&self, group_id: i64, file_id: i64, work: &Path) -> Result<Download> {
         self.ensure_fresh()?;
         let url = self.get_download_url(group_id, file_id)?;
         let mut last_error = None;
@@ -890,7 +1000,8 @@ impl WpsClient {
             }
             tmp.flush()?;
             tmp.as_file().sync_all()?;
-            return Ok(Download { file: tmp, size, hash: blake.finalize().to_hex().to_string(), sha1: hex(&sha1.finalize()) });
+            let sha1_hex = hex(&sha1.finalize());
+            return Ok(Download { file: tmp, size, hash: blake.finalize().to_hex().to_string(), sha1: sha1_hex.clone(), stored_size: size, stored_sha1: sha1_hex });
         }
         Err(last_error.unwrap_or_else(|| anyhow!("WPS download failed"))).with_context(|| format!("download WPS file {group_id}/{file_id}"))
     }
@@ -915,11 +1026,31 @@ impl WpsClient {
     pub fn read_range_with_size(&self, group_id: i64, file_id: i64, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>> {
         ensure!(len <= 4 * 1024 * 1024, "WPS range read exceeds 4 MiB");
         let end = offset.checked_add(len as u64).ok_or_else(|| anyhow!("WPS range overflow"))?;
-        if let Some(total) = expected_size {
-            ensure!(end <= total, "WPS range {offset}..{end} exceeds the expected file size {total}");
-        }
         if len == 0 {
             return Ok(Vec::new());
+        }
+        if self.transform.is_some() {
+            // The stored object is a single compressed/encrypted stream, so
+            // seek-based range reads are not possible without decoding it.
+            // Decode the whole object and serve the requested plaintext slice.
+            let dir = tempfile::tempdir().context("create transformed range-read work directory")?;
+            let decoded = self.download_to(group_id, file_id, dir.path())?;
+            if let Some(expected) = expected_size {
+                ensure!(
+                    expected == decoded.size || expected == decoded.stored_size,
+                    "WPS range expected size {expected} differs from decoded size {} (stored {})",
+                    decoded.size, decoded.stored_size
+                );
+            }
+            ensure!(end <= decoded.size, "WPS range {offset}..{end} exceeds the decoded file size {}", decoded.size);
+            let mut file = File::open(decoded.file.path()).context("open decoded file for range read")?;
+            file.seek(SeekFrom::Start(offset))?;
+            let mut body = vec![0u8; len];
+            file.read_exact(&mut body)?;
+            return Ok(body);
+        }
+        if let Some(total) = expected_size {
+            ensure!(end <= total, "WPS range {offset}..{end} exceeds the expected file size {total}");
         }
         let mut last_error = None;
         for attempt in 0..3u64 {
@@ -1048,7 +1179,15 @@ impl WpsClient {
         let actual = hex(&sha1::Sha1::digest(&bytes));
         ensure!(actual == entry.fsha, "WPS historical revision SHA-1 mismatch: expected {}, got {actual}", entry.fsha);
         if let Some(parent) = output.parent() { fs::create_dir_all(parent)?; }
-        fs::write(output, &bytes)?;
+        if let Some(transform) = &self.transform {
+            // History entries store the same transformed object bytes as the
+            // current revision. Verify stored size/SHA-1 above, then expose the
+            // historical version as plaintext just like a normal download.
+            let decoded = transform.decode_bytes(&bytes).context("decode WPS historical revision through transparent transform")?;
+            fs::write(output, decoded)?;
+        } else {
+            fs::write(output, &bytes)?;
+        }
         Ok(entry)
     }
 
@@ -1504,16 +1643,45 @@ impl WpsClient {
 
     /// Upload a local file. When `existing` is supplied the write is intended as
     /// a new version; callers can verify the resulting listing and retry.
+    ///
+    /// With transparent transforms enabled the local plaintext is compressed
+    /// then encrypted into a synced staging file before any hashing, rapid
+    /// upload lookup, upload or commit happens; WPS only ever sees the
+    /// transformed bytes. The staged file is fully written and synced before
+    /// upload, so a failed transform leaves the remote untouched.
     pub fn upload_file(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
+        Ok(self.upload_file_with_stats(group_id, parent_id, name, source, existing)?.file)
+    }
+
+    /// Like [`Self::upload_file`], but also reports the size and (when
+    /// transforms are active) the SHA-1 of the object actually stored in WPS.
+    /// Sync engines must verify remote listings against these stored values,
+    /// not against the plaintext size/hash of the local file.
+    pub fn upload_file_with_stats(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<UploadOutcome> {
         ensure!(!name.starts_with('.') && !name.is_empty(), "WPS cannot store names beginning with a dot");
         let metadata = fs::metadata(source)?;
         ensure!(metadata.is_file(), "WPS upload source is not a regular file");
-        self.upload_data(group_id, parent_id, name, source, metadata.len(), existing)
+        let Some(transform) = &self.transform else {
+            let file = self.upload_data(group_id, parent_id, name, source, metadata.len(), existing)?;
+            return Ok(UploadOutcome { file, stored_size: metadata.len(), stored_sha1: String::new() });
+        };
+        let work = self.state_path.as_ref().and_then(|path| path.parent().map(Path::to_path_buf)).unwrap_or_else(std::env::temp_dir);
+        let (staged, stored_size) = transform.encode_to_temp(source, &work).with_context(|| format!("stage transparent transforms for WPS upload {name}"))?;
+        let (stored_sha1, _, _) = hash_file(staged.path()).context("hash transformed WPS upload")?;
+        let file = self.upload_data(group_id, parent_id, name, staged.path(), stored_size, existing)?;
+        Ok(UploadOutcome { file, stored_size, stored_sha1 })
     }
 
     /// Upload small in-memory content for a connection test.
     pub fn upload_bytes(&self, group_id: i64, parent_id: i64, name: &str, bytes: &[u8]) -> Result<()> {
         ensure!(!name.starts_with('.') && !name.is_empty(), "WPS upload test name is invalid");
+        if let Some(transform) = &self.transform {
+            let stored = transform.encode_bytes(bytes).context("transform WPS connection-test content")?;
+            let mut staged = tempfile::NamedTempFile::new()?;
+            staged.write_all(&stored)?;
+            staged.flush()?;
+            return self.upload_data(group_id, parent_id, name, staged.path(), stored.len() as u64, None).map(|_| ());
+        }
         let mut input = tempfile::NamedTempFile::new()?;
         input.write_all(bytes)?;
         input.flush()?;
@@ -1590,6 +1758,37 @@ fn resolve_cookie<C: WpsConfig + ?Sized>(config: &C) -> Result<String> {
         }
     }
     bail!("WPS storage requires credentials.cookie (environment variable name) or options.cookie")
+}
+
+/// Resolve the optional transparent transform pipeline from WPS options.
+/// Both stages default to off; an enabled encrypt stage without a password is
+/// rejected instead of silently storing plaintext.
+fn resolve_transform<C: WpsConfig + ?Sized>(config: &C) -> Result<Option<Transform>> {
+    let parsed = TransformConfig::from_sources(|key| config.option(key).map(str::to_owned), |key| config.credential(key).map(str::to_owned))?;
+    if parsed.active() {
+        Ok(Some(Transform::new(parsed)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Stream a file once to compute `(size, BLAKE3 hex, SHA-1 hex)`.
+fn hash_file_blake3(path: &Path) -> Result<(u64, String, String)> {
+    let mut file = File::open(path)?;
+    let mut blake = blake3::Hasher::new();
+    let mut sha1 = sha1::Sha1::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut size = 0u64;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        blake.update(&buffer[..count]);
+        sha1.update(&buffer[..count]);
+        size += count as u64;
+    }
+    Ok((size, blake.finalize().to_hex().to_string(), hex(&sha1.finalize())))
 }
 
 /// Resolve NWAFU credentials from environment-variable references or inline
@@ -1734,5 +1933,22 @@ mod tests {
         assert_eq!(request.username, "student");
         assert!(!request.redacted().contains("pw"));
         assert!(resolve_nwafu(&crate::Config::wps()).unwrap().is_none());
+    }
+
+    #[test]
+    fn nwafu_credential_mode_reuses_persisted_session_without_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::Config::wps()
+            .with_option("nwafu_username", "20260001")
+            .with_option("nwafu_password", "pw")
+            .with_option("nwafu_totp_secret", "BASE32SECRET");
+        let source = format!("nwafu-login-v1:20260001:{DEFAULT_ACCOUNT}");
+        let source_hash = blake3::hash(source.as_bytes()).to_hex().to_string();
+        fs::write(dir.path().join("wps-session.json"), serde_json::json!({
+            "source_hash": source_hash,
+            "cookie": "wps_sid=persisted-cookie; kso_sid=persisted-kso",
+        }).to_string()).unwrap();
+        let client = WpsClient::from_config(&config, Some(dir.path())).unwrap();
+        assert_eq!(client.cookie_header(), "wps_sid=persisted-cookie; kso_sid=persisted-kso");
     }
 }

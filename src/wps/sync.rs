@@ -54,6 +54,13 @@ pub struct Options {
     /// mismatches always preserve a conflict copy.
     #[serde(default = "default_conflict_policy")]
     pub conflict_policy: String,
+    /// Preferred thumbnail source for the CloudSync HTTP `/v1/thumbnail`
+    /// endpoint: `local` (default, old behaviour), `cloud`/`cloud_first`
+    /// (native WPS cloud thumbnail, automatic local fallback on any cloud
+    /// failure) or `local_first` (local, then cloud when local is unavailable).
+    /// Normalised to `local`, `cloud_first` or `local_first`.
+    #[serde(default = "default_thumbnail_policy")]
+    pub thumbnail_policy: String,
 }
 
 fn yes() -> bool {
@@ -64,6 +71,9 @@ fn default_interval() -> u64 {
 }
 fn default_conflict_policy() -> String {
     "copy".into()
+}
+fn default_thumbnail_policy() -> String {
+    "local".into()
 }
 
 impl Options {
@@ -92,6 +102,10 @@ impl Options {
         };
         let conflict_policy = config.options.get("conflict_policy").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_else(|| "copy".into());
         ensure!(matches!(conflict_policy.as_str(), "copy" | "latest" | "local" | "remote"), "WPS option conflict_policy must be copy, latest, local, or remote");
+        let thumbnail_policy = wps365_sdk::cloud_media::ThumbnailPolicy::from_config(config)
+            .context("validate WPS thumbnail policy option")?
+            .as_str()
+            .to_owned();
         Ok(Self {
             scope,
             folders,
@@ -100,6 +114,7 @@ impl Options {
             check_seconds,
             cloud_files: boolean("cloud_files", false)?,
             conflict_policy,
+            thumbnail_policy,
         })
     }
 }
@@ -293,6 +308,7 @@ impl WpsSync {
         ensure!(!options.cloud_files, "WPS option cloud_files (Files On-Demand) requires Windows");
         let w = Workspace::open(root, state)?;
         let client = Arc::new(WpsClient::from_config(config, Some(&w.state))?);
+        let transforms_active = client.transform_active();
         let info = client.authenticate().context("sign in to WPS")?;
         let spaces = client.list_spaces().context("list WPS spaces")?;
         let mut roots = resolve_roots(config, &options, &spaces, &client)?;
@@ -319,6 +335,24 @@ impl WpsSync {
         } else {
             db.execute("INSERT INTO wps_meta VALUES('binding',?1)", [&binding])?;
         }
+        // Transparent compression/encryption changes the bytes stored in WPS.
+        // Bind the workspace to the non-secret transform fingerprint so a
+        // changed key/mode cannot silently mix plaintext and ciphertext objects.
+        let transform_fingerprint = client.transform_fingerprint().unwrap_or_else(|| "off".to_owned());
+        let previous_transform: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'", [], |r| r.get(0)).optional()?;
+        if let Some(previous) = previous_transform {
+            ensure!(
+                previous == transform_fingerprint,
+                "WPS transparent transform configuration changed for this workspace; restore the original transform settings or use a new index directory"
+            );
+        } else {
+            let baseline_count: i64 = db.query_row("SELECT COUNT(*) FROM wps_base", [], |r| r.get(0))?;
+            ensure!(
+                baseline_count == 0 || transform_fingerprint == "off",
+                "enabling transparent transform on an existing plaintext WPS workspace requires a new index directory or a fresh full upload"
+            );
+            db.execute("INSERT INTO wps_meta VALUES('transform_fingerprint',?1)", [&transform_fingerprint])?;
+        }
         let mut baseline = BTreeMap::new();
         {
             let mut query = db.prepare("SELECT path,data FROM wps_base ORDER BY path")?;
@@ -341,7 +375,10 @@ impl WpsSync {
             }
         }
         let mut provider = None;
-        if options.cloud_files {
+        if options.cloud_files && transforms_active {
+            eprintln!("WPS transparent transforms are enabled; Files On-Demand is disabled and files are downloaded as ordinary local files");
+        }
+        if options.cloud_files && !transforms_active {
             match WpsCloud::start(&w.root, client.clone()) {
                 Ok(connected) => provider = Some(connected),
                 Err(error) => {
@@ -399,7 +436,7 @@ impl WpsSync {
     /// Build the placeholder identity for a remote file if this version is a
     /// regular, non-converted file that fits in a Cloud Filter identity.
     fn placeholder_identity(&self, path: &str, node: &RemoteNode) -> Option<WpsIdentity> {
-        if node.kind != "file" || !Self::placeholder_eligible(path) {
+        if self.client.transform_active() || node.kind != "file" || !Self::placeholder_eligible(path) {
             return None;
         }
         let identity = WpsIdentity::new(path, node.group_id, node.id, node.fver, node.size, node.mtime, &node.fsha);
@@ -1258,9 +1295,11 @@ impl WpsSync {
         // Converted `.pof` exports may legitimately differ, so they keep only
         // the streamed download's own BLAKE3/size verification below.
         if Self::placeholder_eligible(path) {
-            ensure!(download.size == node.size, "downloaded file size mismatch for {path}: expected {}, got {}", node.size, download.size);
+            // Remote listing size/sha1 describe the stored object; download.size
+            // and download.sha1 describe the decoded plaintext.
+            ensure!(download.stored_size == node.size, "downloaded file size mismatch for {path}: expected {}, got {}", node.size, download.stored_size);
             if !node.fsha.is_empty() {
-                ensure!(download.sha1.eq_ignore_ascii_case(&node.fsha), "downloaded file sha1 mismatch for {path}");
+                ensure!(download.stored_sha1.eq_ignore_ascii_case(&node.fsha), "downloaded file sha1 mismatch for {path}");
             }
         }
         // The local file may have changed while the download was in flight.
@@ -1532,9 +1571,14 @@ impl WpsSync {
                     }
                 };
                 let (temp, actual_hash, actual_sha1, actual_size) = self.snapshot_local(&path, &le)?;
-                let committed = self.client.upload_file(group_id, parent_id, &remote_name, temp.path(), existing.as_ref().map(|n| n.as_file()).as_ref())
+                let outcome = self.client.upload_file_with_stats(group_id, parent_id, &remote_name, temp.path(), existing.as_ref().map(|n| n.as_file()).as_ref())
                     .with_context(|| format!("upload {path} to WPS"))?;
-                let uploaded = self.find_uploaded(group_id, parent_id, &remote_name, existing.as_ref(), committed.as_ref(), actual_size, &actual_sha1)?;
+                // WPS listings and the baseline describe the stored bytes
+                // (compressed/encrypted when transforms are on). The local
+                // entry stays plaintext: hash/size below are of the local file.
+                let stored_size = outcome.stored_size;
+                let stored_sha1 = if outcome.stored_sha1.is_empty() { actual_sha1.clone() } else { outcome.stored_sha1.clone() };
+                let uploaded = self.find_uploaded(group_id, parent_id, &remote_name, existing.as_ref(), outcome.file.as_ref(), stored_size, &stored_sha1)?;
                 let actual = Entry {
                     kind: "file".into(),
                     hash: actual_hash,
