@@ -2353,7 +2353,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 throw std::runtime_error("WPS 365 mode did not show the dedicated setup panel");
             auto setup=make_wps_setup();wpsSetup=setup;
             auto operation=setup->dialog.ShowAsync();
-            co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
+            for(int attempt=0;attempt<40&&(setup->dialog.ActualWidth()<=0||setup->scroll.ViewportHeight()<=0||setup->cookie.ActualWidth()<=0||setup->verify.ActualWidth()<=0||setup->test.ActualWidth()<=0);++attempt){
+                co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+            }
             if(setup->dialog.ActualWidth()<=0||setup->scroll.ViewportHeight()<=0||setup->cookie.ActualWidth()<=0||setup->verify.ActualWidth()<=0||setup->test.ActualWidth()<=0)
                 throw std::runtime_error("WPS 365 setup dialog did not lay out");
             if(!setup->conflictCopies||setup->conflictCopies.ActualWidth()<=0||!setup->conflictCopies.IsOn()||!setup->conflictCopies.IsEnabled())
