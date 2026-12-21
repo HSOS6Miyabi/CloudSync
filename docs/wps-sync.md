@@ -64,6 +64,8 @@ cloudsync.exe wps-history ... restore --group ... --file ... --version <history_
 
 `wps-cloudpush-probe --storage config.json [--protocol tcp]` 实现原生 CloudPush 的 connector 查询与未加密 Auth 握手：TCP v3/25 字节帧、`msg_type=0x1c05`、Thrift Compact Auth 11 字段、connector Token 作为 field7 authToken，并解析服务端 `msg_type=0x1c00` 的 `OK` 响应。connector 请求携带 `use_encrypt=1` 时服务端返回 `EncryptInfo{AlgorithmType:1,Key:32hex,Iv:16hex}`；CLI 已解析该字段并实测返回 `{"result":"OK","auth_bytes":262,"encryption_algorithm":1,"encryption_key_hex_len":32,"encryption_iv_hex_len":16}`。**限制**：认证后的业务帧是 AES/RC4/3DES 加密（1=AES-CBC、2=RC4、3=3DES-CBC）；当前 CLI 只覆盖 connector+EncryptInfo+未加密 Auth，AES-CBC 业务帧加解密/推送事件尚未并入同步事件源。
 
+加密业务帧已用真实配对抓包离线验证：AES-256-CBC + PKCS7，**Key 取32字符hex字符串的 ASCII 字节、Iv 取16字符hex字符串的 ASCII 字节**（不是 hex 解码）；解密 frame8 得 JSON `{"body":"<336B binary base64>","header":{"X-report":0},"operation":"register","ver":1}`，frame10 得 Thrift map `{content_type:"json",upmsgtype:"7"}` + field2 的 ack_status JSON。目前是 Python 原型验证，Rust CLI 尚未发送/解析加密 register；用新连接 Key/Iv 重加密旧 register 明文发送仍未获回复，说明336B register body 很可能尚需按会话生成。证据见 OpenList `drivers/wps/docs/evidence/cloudpush-paired-decryption-2026-12-22.json`。
+
 ## 同步模型
 
 代码位于 `src/wps/client.rs`（WPS REST/会话/上传下载）、`src/wps/sync.rs`（三向调和）、`src/wps/cookie.rs`（Cookie 轮换合并）、`src/wps/ops.rs`（向导只读检查/连接测试）。状态目录使用独立的 `wps-sync.db`，不会向用户的 WPS 云盘写入 `.cloudsync-direct`、锁文件或索引分片。
