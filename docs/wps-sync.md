@@ -165,6 +165,18 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 - WPS Files On-Demand 只把远端普通文件做成占位符；本地新建/上传的普通文件保留为普通文件（原本是 WPS 占位符的，上传成功后恢复占位符）。`.pof` 等服务端导出可能改变长度/格式的文件总是完整下载。Cloud Filter 仅支持 NTFS，其他卷或不可用环境自动回退普通文件。
 - 初始无基线的同路径两边都有文件时不会静默覆盖已有 WPS 内容：下载校验后若内容哈希相同仅采纳基线；不同则保留冲突副本。
 
+### 明确跳过/未纳入实现的项（不阻塞当前同步）
+
+以下项目已在账号权限/服务端灰度或内部 RPC 可观测性边界处充分确认；按当前产品范围保留为研究结论并在 OpenList `drivers/wps/docs/` 记录，不把 CloudSync 阻塞在这些能力上：
+
+| 能力 | 当前状态 | 已确认原因 / 处理 |
+| --- | --- | --- |
+| fcsync 增量补丁上传 | **研究完成，未启用** | `PUT /api/v5/files/upload/fcsync_update` 对现有 PDF、CloudSync 上传的最小 DOCX 和真实原生 `苏武.pptx` 以及校园账号均返回 `403 NotSupportFcsyncUpload`；未取得补丁票，无法验证 patch/commit。OpenAPI 保留 schema/依赖，CloudSync 上传走 rapid（新文件命中时）、block（≥20 MiB 新文件）或普通 v5 ticket/commit。 |
+| `checkConflictBeforeCommit2Server` 原生 RPC | **未接入，使用等价保守策略** | 属于内部 Yunkit RPC，不是已确认 HTTP 路由，参数/原子性需原生运行时抓包；CloudSync 在上传前和 commit 前复核 `fver/fsize/fsha`，不一致返回版本冲突并按 `conflict_policy` 处理。罕见检查→commit 间隙仍非原子。 |
+| CloudPush 持久订阅事件源 | **外层通道已逆向/部分实现，暂不作为同步触发源** | connector（`use_encrypt=1` 返回 EncryptInfo）、未加密 Auth、AES-256-CBC 配对帧解密均在 OpenList 报告07/证据中；336B `register.body` 为独立 SoftBus/ksoqing 加密载荷，尚未合成可接受的新 register，因此业务推送未接入。当前继续使用已验证的原生 HTTP `GET /api/v3/events/status_info` 事件游标 + 定时完整对账。 |
+| 原生 `.cache` 零重传续传 | **部分实现（保守回退）** | `wps-block-cache.json` 保存会话与已完成 part ETag 并尝试复用；旧会话失效/异常时删除缓存，下次新建；不保证零重传。 |
+| 桌面 GUI 历史版本浏览器 | **CLI/库已实现，GUI 跳过** | `wps-history list/download/restore` 可用；桌面 UI 暂不增加历史版本窗口。 |
+
 ## 测试
 
 ```powershell
