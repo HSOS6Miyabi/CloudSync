@@ -6,7 +6,7 @@ CloudSync 的第四种连接方式是 **WPS 365**。它不是把 WPS 当作普�
 
 Windows 设置 → Account → Synchronization mode → **WPS 365** → **Set up WPS…**
 
-1. **登录 WPS**：点 **Open WPS sign-in** 在系统浏览器登录 WPS。向导不会收集 WPS 密码，也不模拟验证码。登录后从浏览器开发者工具的任意 WPS 请求复制 `Cookie` 请求头，粘贴到掩码输入框并点 **Verify & load WPS folders**。会话只发送到 WPS 的 HTTPS 主机；不写入日志或普通配置 JSON。
+1. **登录 WPS**：首选 **Sign in in CloudSync** 在应用内嵌 WebView2 打开官方 `account.wps.cn/v1/accountlogin?keeponline=true&loginpageiframe=true` 登录页；用户直接在 WPS 官方页面输入密码/完成 Geetest，CloudSync 不读取密码。检测到 `wps_sid` 与 `kso_sid` 后点 **Use this session**，由 `CoreWebView2.CookieManager` 读取 `account.wps.cn` 根、`/passport/`、`/passport/secure/`、`drive.wps.cn`、`www.kdocs.cn` 各路径范围的 Cookie（含 HttpOnly，按 name/domain/path 去重），自动填入掩码字段并校验；不需要 F12 或手工找 Cookie。仍保留 **Open WPS sign-in** + **Paste from clipboard** 作为浏览器/WebView2 不可用时的兜底。会话只发送到 WPS 的 HTTPS 主机；不写入日志或普通配置 JSON。
 2. **选择范围**：
    - **Entire WPS drive**：同步该账号可访问的全部空间，包括「我的企业文档」「自动备份」以及所有团队/共享团队空间；当前账号实测发现 4 个根。
    - **Selected folders**：列出可访问团队与嵌套文件夹供勾选。可勾选整个团队根，也可只勾选任意几个具体文件夹。若同时勾选父目录和子目录，只保留父目录选择。
@@ -82,8 +82,9 @@ cloudsync.exe wps ... --once
 
 远端写入、上传票据、对象存储直传 + `/api/v5/files/file` commit、rename/move/batch delete 以及返回对象的 `fver/fsha/fsize/groupid/parentid` 均来自 WPS 原生客户端实际使用的私有 HTTP API（逆向与 live 验证），不是通过挂载/普通文件复制或第三方 WebDAV 协议操作远端。WPS 原生同步设置 RPC、`localedit/check` 和 `developer/fileoplog/query` 在当前普通网页会话返回 404，不能作为唯一权威；CloudSync 在已验证的原生变更事件端点上补充了同步通知：
 
-- `GET /api/v3/events/status_info`（实测 200）返回每个团队空间的 `last_event.id`/`unread`。WPS `run` 成功完成一次完整对账后记录所选根的最新事件游标；空闲时每 `min(interval,15s)`（下限 5 秒）读取一次原生事件状态。若所选团队空间的 `last_event.id` 改变，则提前触发下一次完整对账，而不是机械等待 60 秒轮询。
-- 若事件接口失败、范围包含不报告事件状态的私有/自动备份空间，或事件数据不完整，则自动退回固定间隔轮询；任何事件只作为“可能变化”的触发器，最终的增删改、删除确认、冲突和幂等仍以完整 WPS v5 列表、对象 ID 与 `fver/fsha/fsize` 比较为准，避免把通知丢失或未知事件类型误当作完成状态。
+- **原生通知机制核实**：安装的 WPS 12.1 客户端确实不是只轮询。`addons\cloudpushsdk\cloudpushsdk.dll` 通过 `KCloudNotify`/`KConnection` 建立持久 TCP/UDP 加密通道（`push.psvr.wps.cn`、`login.psvr.wps.cn/api/v1/connectors`、`KAuth`、`KCloudChannelEncrypt`、心跳/重连），`qingbangong.dll` 的 `KCloudPushBizSdkInstance::registerPush`/`KFileoplogAgent` 接收后交给 `ksyncengine.dll` 的 `KSyncEngineNotifySyncTask` / `KSyncEngine::slot_folderHasChange` 驱动同步。该通道是 WPS 私有的 Thrift/加密长连接，未公开为普通 HTTP/WebSocket；纯 Cookie 独立客户端无法直接订阅，除非移植整套 cloudpush 协议。`KQingNotifyServices`/`qingipc` 是 WPS 本机进程间通知，不是远端接口。
+- 因此 CloudSync 采用**事件驱动的原生 HTTP 事件游标 + 定时安全校准**：`GET /api/v3/events/status_info`（实测 200，原生 qingbangong 同样调用 `/api/v3/events*`）返回每个团队空间的 `last_event.id`/`unread`。`WPS run` 在一次完整对账成功后记录所选根的事件游标；空闲时每 `min(interval,15s)`（下限 5 秒）读取原生事件状态，`last_event.id` 变化即立即触发同步，而不是等完整轮询周期。事件状态接口和完整对账的固定间隔只作为丢通知/私有空间/网络故障的兜底；若业务要求严格实时，需要另行移植 cloudpushsdk 的 TCP/UDP 协议或在本机桥接 WPS 服务。
+- 若事件接口失败、范围包含不报告事件状态的私有/自动备份空间，或事件数据不完整，则自动退回固定间隔校准；任何事件只作为“可能变化”的触发器，最终的增删改、删除确认、冲突和幂等仍以完整 WPS v5 列表、对象 ID 与 `fver/fsha/fsize` 比较为准，避免把通知丢失或未知事件类型误当作完成状态。
 - 完整列表仍分页 `GET /api/v5/groups/{gid}/files?...`，看到 `next_offset=-1` 才形成快照；空页/无进展/错误均不当作删除。普通文件上传走原生同款 `create_update` 票据和 commit，同父同名更新同一 file ID并递增 `fver`，不使用本地目录镜像或简单覆盖复制。
 
 远程删除只在之前的基线对象已不在完整快照中时发生；首次连接时云端已有文件与本地已有文件按无基线冲突保留两边。此路径不依赖本机安装或运行 WPS 客户端（`wpscloudsvr.exe`）。
@@ -140,6 +141,7 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 - 完整目录列表保证删除不漏，但目录特别大时请求量随条目增长；默认 60 秒、最小 10 秒。原生事件游标只作提前触发提示，不单独决定增删改；事件接口失败的私有/自动备份空间退回固定轮询。
 - 支持普通文件及 WPS 可下载导出的文件。ProcessOn `.pof` 等服务端导出内容可能与 `fsize` 不同（导出 PNG），基线分离保存云端原 `remote_size` 与实际本地内容 `size`/hash，不把长度不同误报为下载损坏；某些原生在线文档若下载 URL 为空/格式无法往返，会按文件错误报告，不会生成空文件。未逐个验证所有在线文档类型。
 - 目录级 rename 尚无 ID 保持优化，回退会删除旧远端目录并上传/重建新目录；文件级 rename/move 已优化（同目录）、跨目录已实现 rename+move。
+- 原生逆向补充：WPS 12.1 上传器确有 `fileVerConflict` 检查、`checkConflictBeforeCommit2Server` RPC 以及 `.CONFLICTBK`/`.QINGBACKUP` 冲突备份痕迹（`qingbangong.dll`/`ksyncengine.dll`）；但常见 v5 `create_update`/普通 `commit` JSON 字段列表中没有发现可用的期望 `fver` 条件字段，`checkConflictBeforeCommit2Server` 的线上契约与原子性尚未验证。CloudSync 因此不假称使用了原子条件提交，而是上传前后比对 `fver/fsha/size`、校验 commit 返回 fileinfo 与后续列表，并默认保留冲突副本；极窄的并发覆盖窗口仍依赖 WPS 服务端同名更新行为与下一轮校验。
 - 普通上传走 v5 的 create_update 票据路径；不含 rapid 秒传、分块续传、fcsync 差异上传、WPS 在线编辑回调或原文恢复历史。单文件失败则本轮报错下一轮重试。
 - 单目录列表超过 500 页（每页 200 项）会按“不完整快照”报错并留待下一轮，不会删除本地文件；删除/重命名在更新基线前会在有限次列表/元数据轮询内确认结果，确认不了则下轮重试。上传后校验提交返回的 fileinfo 与后续列表的 fver/size/SHA-1，下载要求完整 HTTP 200 并核对大小/SHA-1（`.pof` 等服务端转换文件除外），减少并发写入或截断响应造成的错误基线。
 - 占位符在离线期间若远端版本改了长度且 agent 尚未同步到新身份，此时直接写该占位符可能水合失败；等待下一轮（或事件唤醒）更新占位符 identity 后即可正常读写。同长度远端更新不受影响。
