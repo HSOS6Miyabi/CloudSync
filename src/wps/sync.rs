@@ -430,6 +430,25 @@ impl WpsSync {
         }
     }
 
+    /// The single visibility predicate shared by local scanning, remote
+    /// snapshotting and baseline pruning: only paths under a selected root,
+    /// not excluded and without hidden/dot segments may participate in sync.
+    /// Excluded and hidden cloud items are therefore left untouched and are
+    /// not represented in the baseline.
+    fn is_synced_path(&self, rules: &Rules, name: &str) -> bool {
+        let under_root = self.roots.iter().any(|root| name == root.display || name.starts_with(&format!("{}/", root.display)));
+        under_root && !rules.excludes(name) && !name.split('/').any(|segment| segment.starts_with('.'))
+    }
+
+    fn prune_unsynced_baseline(&mut self, rules: &Rules) -> Result<()> {
+        let stale: Vec<String> = self.baseline.keys().filter(|path| !self.is_synced_path(rules, path)).cloned().collect();
+        for path in stale {
+            self.remove_baseline(&path)?;
+            self.baseline.remove(&path);
+        }
+        Ok(())
+    }
+
     /// Resolve a file/file conflict where both sides changed according to
     /// `conflict_policy`. `copy` keeps the existing conflict-copy behavior.
     fn conflict_policy_action(&self, path: &str, local: &Entry, remote: &RemoteNode) -> Action {
@@ -480,7 +499,7 @@ impl WpsSync {
         Ok(found.clone())
     }
 
-    fn remote_snapshot(&self) -> Result<BTreeMap<String, RemoteNode>> {
+    fn remote_snapshot(&self, rules: &Rules) -> Result<BTreeMap<String, RemoteNode>> {
         let mut nodes = BTreeMap::new();
         for root in &self.roots {
             let virtual_file = WpsFile {
@@ -492,12 +511,12 @@ impl WpsSync {
                 ..WpsFile::default()
             };
             nodes.insert(root.display.clone(), RemoteNode::from_file(root.display.clone(), &virtual_file, -1, true));
-            self.walk_remote(&root.display, root.group_id, root.folder_id, 1, &mut nodes)?;
+            self.walk_remote(&root.display, root.group_id, root.folder_id, 1, rules, &mut nodes)?;
         }
         Ok(nodes)
     }
 
-    fn walk_remote(&self, prefix: &str, group_id: i64, parent_id: i64, depth: usize, out: &mut BTreeMap<String, RemoteNode>) -> Result<()> {
+    fn walk_remote(&self, prefix: &str, group_id: i64, parent_id: i64, depth: usize, rules: &Rules, out: &mut BTreeMap<String, RemoteNode>) -> Result<()> {
         ensure!(depth <= MAX_DEPTH, "WPS directory nesting exceeds {MAX_DEPTH} levels below {prefix}");
         let mut children = self.client.list_children(group_id, parent_id)?;
         children.sort_by(|a, b| a.fname.to_lowercase().cmp(&b.fname.to_lowercase()).then(a.id.cmp(&b.id)));
@@ -518,6 +537,9 @@ impl WpsSync {
             }
             let path = format!("{prefix}/{segment}");
             ensure!(model::valid_path(&path), "WPS entry sanitized to an unsupported local path: {path}");
+            if !self.is_synced_path(rules, &path) {
+                continue;
+            }
             if out.len() >= MAX_REMOTE_NODES {
                 bail!("WPS folder contains more than {MAX_REMOTE_NODES} entries below {prefix}; narrow the selected folders");
             }
@@ -526,15 +548,13 @@ impl WpsSync {
             let path_for_children = path.clone();
             out.insert(path, node);
             if is_dir {
-                self.walk_remote(&path_for_children, group_id, child.id, depth + 1, out)?;
+                self.walk_remote(&path_for_children, group_id, child.id, depth + 1, rules, out)?;
             }
         }
         Ok(())
     }
 
     fn scan_local(&self, rules: &Rules) -> Result<BTreeMap<String, Entry>> {
-        let root_paths: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
-        let under_root = move |path: &str| root_paths.iter().any(|root| path == root || path.starts_with(&format!("{root}/")));
         let prefixes: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
         for prefix in &prefixes {
             let path = self.w.path(prefix)?;
@@ -553,10 +573,7 @@ impl WpsSync {
             false,
             |name| Ok(old_lookup.get(name).cloned()),
             |name, entry, _| {
-                if !under_root(&name) || rules.excludes(&name) {
-                    return Ok(());
-                }
-                if name.split('/').any(|segment| segment.starts_with('.')) {
+                if !self.is_synced_path(rules, &name) {
                     return Ok(());
                 }
                 if is_root(&prefixes, &name) {
@@ -699,8 +716,10 @@ impl WpsSync {
                 bail!("WPS rename target has no root: {new_path}");
             } else if let Some(root) = self.roots.iter().find(|r| r.display == new_parent) {
                 (root.group_id, root.folder_id)
-            } else if let Some(parent_base) = self.baseline.get(new_parent).filter(|b| b.kind == "dir") {
-                (parent_base.group_id, parent_base.remote_id)
+            } else if let Some(parent_node) = remote.get(new_parent).filter(|node| node.kind == "dir") {
+                // The rename/move target parent must still exist in the current
+                // remote snapshot; a stale baseline parent is not enough.
+                (parent_node.group_id, parent_node.id)
             } else {
                 continue;
             };
@@ -722,7 +741,7 @@ impl WpsSync {
                 self.client.move_node(base.group_id, base.remote_id, target_group, target_parent).with_context(|| format!("move WPS file {old} -> {new_path}"))?;
             }
             if renamed || moved {
-                let metadata = self.client.metadata(base.remote_id)?;
+                let metadata = self.confirm_rename_move(base.remote_id, &new_segment, target_parent, target_group)?;
                 let node = RemoteNode::from_file(new_path.clone(), &metadata, target_parent, false);
                 remote.remove(&old);
                 remote.insert(new_path.clone(), node.clone());
@@ -752,6 +771,26 @@ impl WpsSync {
             }
         }
         Ok(())
+    }
+
+    /// Rename/move API calls may be eventually consistent. Require metadata to
+    /// confirm the exact target name/parent/group before moving the local entry
+    /// or baseline; a stale or failed move must not be recorded as successful.
+    fn confirm_rename_move(&self, file_id: i64, expected_name: &str, expected_parent: i64, expected_group: i64) -> Result<WpsFile> {
+        let mut last = None;
+        for attempt in 0..8 {
+            let metadata = self.client.metadata(file_id)?;
+            if metadata.id == file_id && metadata.fname == expected_name && metadata.parentid == expected_parent && metadata.groupid == expected_group {
+                return Ok(metadata);
+            }
+            last = Some(metadata);
+            if attempt < 7 {
+                std::thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1).min(4)));
+            }
+        }
+        bail!(
+            "WPS rename/move was not confirmed for file {file_id}: expected name {expected_name:?}, parent {expected_parent}, group {expected_group}; last metadata {last:?}"
+        );
     }
 
     fn plan(&mut self, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<Vec<Action>> {
@@ -833,6 +872,18 @@ impl WpsSync {
             // simply adopts the baseline in that case.
             let both = l.zip(r);
             if let Some((le, re)) = both {
+                if base.is_none() && le.kind == "dir" && re.kind == "dir" {
+                    // Directories are containers with no content of their own.
+                    // Matching directories that predate the baseline are
+                    // adopted instead of renamed into a spurious conflict copy;
+                    // their children are reconciled individually below.
+                    let mut refreshed = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
+                    refreshed.local_mtime = le.modified;
+                    refreshed.local_file_key = le.file_key.clone();
+                    self.save_baseline(&path, &refreshed)?;
+                    self.baseline.insert(path.clone(), refreshed);
+                    continue;
+                }
                 if le.kind == "file" && re.kind == "file" {
                     if let Some(identity) = self.clean_placeholder(&path, le) {
                         if identity.group_id == re.group_id && identity.file_id == re.id && identity.fver == re.fver && identity.size == re.size && identity.fsha == re.fsha {
@@ -1046,13 +1097,15 @@ impl WpsSync {
     /// Copy a local file to a temporary upload source and return its actual
     /// BLAKE3 hash. Clean WPS placeholders carry a synthetic entry hash, so the
     /// real content is computed while the read callback hydrates the file.
-    fn snapshot_local(&self, path: &str, entry: &Entry) -> Result<(tempfile::NamedTempFile, String, u64)> {
+    fn snapshot_local(&self, path: &str, entry: &Entry) -> Result<(tempfile::NamedTempFile, String, String, u64)> {
+        use sha1::Digest;
         let source = self.w.path(path)?;
         let placeholder = entry.kind == "file"
             && wps_placeholder_at(&source, path).ok().flatten().is_some_and(|id| id.hash() == entry.hash && id.size == entry.size);
         let mut file = fs::File::open(&source)?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.w.work)?;
         let mut hasher = blake3::Hasher::new();
+        let mut sha1 = sha1::Sha1::new();
         let mut size = 0u64;
         let mut buffer = vec![0u8; 1024 * 1024];
         use std::io::{Read, Write};
@@ -1062,6 +1115,7 @@ impl WpsSync {
                 break;
             }
             hasher.update(&buffer[..count]);
+            sha1.update(&buffer[..count]);
             temp.write_all(&buffer[..count])?;
             size += count as u64;
         }
@@ -1072,27 +1126,90 @@ impl WpsSync {
         } else {
             ensure!(size == entry.size && hash == entry.hash, "local file changed while staging: {path}");
         }
-        Ok((temp, hash, size))
+        let sha1 = sha1.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        Ok((temp, hash, sha1, size))
     }
 
-    fn find_uploaded(&self, group_id: i64, parent_id: i64, name: &str, existing: Option<&RemoteNode>) -> Result<WpsFile> {
+    fn find_uploaded(&self, group_id: i64, parent_id: i64, name: &str, existing: Option<&RemoteNode>, committed: Option<&WpsFile>, expected_size: u64, expected_sha1: &str) -> Result<WpsFile> {
+        let sha_matches = |a: &str, b: &str| -> bool { a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b) };
+        if let Some(committed) = committed {
+            ensure!(committed.id != 0, "WPS commit returned an invalid file id for {name}");
+            ensure!(committed.fname == name, "WPS commit returned unexpected name {:?} for {name}", committed.fname);
+            ensure!(committed.parentid == 0 || committed.parentid == parent_id, "WPS commit returned unexpected parent {} for {name}", committed.parentid);
+            ensure!(committed.groupid == 0 || committed.groupid == group_id, "WPS commit returned unexpected group {} for {name}", committed.groupid);
+            ensure!(committed.fsize.max(0) as u64 == expected_size, "WPS commit returned size {} for {name}, expected {expected_size}", committed.fsize);
+            ensure!(sha_matches(&committed.fsha, expected_sha1), "WPS commit returned checksum {:?} for {name}, expected {expected_sha1}", committed.fsha);
+            if let Some(existing) = existing {
+                ensure!(committed.id == existing.id, "WPS commit changed file id from {} to {} for {name}", existing.id, committed.id);
+            }
+        }
         let mut last = Vec::new();
         for attempt in 0..12 {
             last = self.client.list_children(group_id, parent_id)?;
             let matches: Vec<WpsFile> = last.iter().filter(|f| f.fname == name).cloned().collect();
-            if let Some(existing) = existing {
-                if matches.iter().any(|f| f.id == existing.id && (f.fver != existing.fver || f.mtime != existing.mtime || f.fsize as u64 != existing.size)) {
-                    return Ok(matches.into_iter().find(|f| f.id == existing.id).unwrap());
-                }
+            let candidate = if let Some(committed) = committed {
+                matches
+                    .iter()
+                    .find(|f| f.id == committed.id && f.fver == committed.fver && f.fsize == committed.fsize && sha_matches(&f.fsha, &committed.fsha))
+                    .cloned()
+            } else if let Some(existing) = existing {
+                matches
+                    .iter()
+                    .find(|f| f.id == existing.id && (f.fver != existing.fver || f.mtime != existing.mtime || f.fsize as u64 != existing.size))
+                    .cloned()
             } else if matches.len() == 1 {
-                return Ok(matches.into_iter().next().unwrap());
+                Some(matches[0].clone())
+            } else {
+                None
+            };
+            if let Some(file) = candidate {
+                let size_matches = file.fsize.max(0) as u64 == expected_size;
+                let checksum_matches = sha_matches(&file.fsha, expected_sha1);
+                if size_matches && checksum_matches {
+                    return Ok(file);
+                }
             }
             if attempt < 11 {
                 std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1).min(4)));
             }
         }
         let summary: Vec<String> = last.iter().filter(|f| f.fname == name).map(|f| format!("id={} fver={} mtime={} size={}", f.id, f.fver, f.mtime, f.fsize)).collect();
-        bail!("WPS upload was committed but the resulting file could not be resolved unambiguously (matches: {summary:?})");
+        bail!("WPS upload was committed but no listing entry confirmed size {expected_size} and sha1 {expected_sha1} for {name} (matches: {summary:?})");
+    }
+
+    /// Re-inspect a path at action time and require it to still match the
+    /// snapshot the planner used. `None` means the path must still be absent.
+    fn ensure_local_unchanged(&self, path: &str, expected: Option<&Entry>) -> Result<()> {
+        let current = self.w.inspect(path, None, true)?;
+        match expected {
+            Some(expected) => ensure!(current.same(expected), "local file changed since scan; retrying next pass: {path}"),
+            None => ensure!(!current.exists(), "local path appeared since scan; retrying next pass: {path}"),
+        }
+        Ok(())
+    }
+
+    /// Verify a directory delete against the scanned snapshot, including newly
+    /// appearing or modified visible children. Excluded/hidden children are
+    /// outside synchronization and do not block the directory removal.
+    fn verify_local_subtree(&self, path: &str, local: &BTreeMap<String, Entry>) -> Result<()> {
+        let rules = Rules::read(&self.w.state)?;
+        let dest = self.w.path(path)?;
+        for entry in walkdir::WalkDir::new(&dest).min_depth(1) {
+            let entry = entry?;
+            let name = entry.path().strip_prefix(&self.w.root)?.to_str().context("non-UTF8 path")?.replace('\\', "/");
+            if !self.is_synced_path(&rules, &name) {
+                continue;
+            }
+            let current = self.w.inspect(&name, None, true)?;
+            ensure!(local.get(&name).is_some_and(|expected| expected.same(&current)), "local directory changed since scan; retrying next pass: {name}");
+        }
+        for (name, expected) in local.iter() {
+            if (name == path || is_descendant(name, path)) && self.is_synced_path(&rules, name) {
+                let current = self.w.inspect(name, None, true)?;
+                ensure!(current.same(expected), "local directory changed since scan; retrying next pass: {name}");
+            }
+        }
+        Ok(())
     }
 
     fn unique_conflict_path(&self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<String> {
@@ -1124,18 +1241,30 @@ impl WpsSync {
                 self.save_baseline(&node.path, &base)?;
                 self.baseline.insert(node.path.clone(), base);
             } else {
-                self.apply_download(&node.path, remote)?;
+                self.apply_download(&node.path, remote, None)?;
             }
         }
         Ok(())
     }
 
-    fn apply_download(&mut self, path: &str, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
+    fn apply_download(&mut self, path: &str, remote: &BTreeMap<String, RemoteNode>, expected_local: Option<&Entry>) -> Result<()> {
         let node = self.resolve_remote_node(remote, path, "file")?;
+        self.ensure_local_unchanged(path, expected_local)?;
         if let Some(parent) = self.w.path(path)?.parent() {
             fs::create_dir_all(parent)?;
         }
         let download = self.client.download_to(node.group_id, node.id, &self.w.work)?;
+        // WPS listing size/sha1 describe the real bytes for regular files.
+        // Converted `.pof` exports may legitimately differ, so they keep only
+        // the streamed download's own BLAKE3/size verification below.
+        if Self::placeholder_eligible(path) {
+            ensure!(download.size == node.size, "downloaded file size mismatch for {path}: expected {}, got {}", node.size, download.size);
+            if !node.fsha.is_empty() {
+                ensure!(download.sha1.eq_ignore_ascii_case(&node.fsha), "downloaded file sha1 mismatch for {path}");
+            }
+        }
+        // The local file may have changed while the download was in flight.
+        self.ensure_local_unchanged(path, expected_local)?;
         let dest = self.w.path(path)?;
         if dest.is_dir() {
             bail!("cannot replace local directory with downloaded file: {path}");
@@ -1162,14 +1291,15 @@ impl WpsSync {
 
     fn apply_create_placeholder(&mut self, path: &str, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
         let node = self.resolve_remote_node(remote, path, "file")?;
-        let Some(identity) = self.placeholder_identity(path, &node) else { return self.apply_download(path, remote) };
-        let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote) };
+        self.ensure_local_unchanged(path, None)?;
+        let Some(identity) = self.placeholder_identity(path, &node) else { return self.apply_download(path, remote, None) };
+        let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote, None) };
         if let Some(parent) = self.w.path(path)?.parent() {
             fs::create_dir_all(parent)?;
         }
         let dest = self.w.path(path)?;
         if dest.exists() {
-            return self.apply_download(path, remote);
+            bail!("local path appeared before placeholder creation; retrying next pass: {path}");
         }
         match provider.create(&dest, &identity) {
             Ok(()) => {
@@ -1184,7 +1314,7 @@ impl WpsSync {
             }
             Err(error) => {
                 eprintln!("WPS Files On-Demand placeholder creation failed for {path}: {error:#}; downloading normally");
-                self.apply_download(path, remote)
+                self.apply_download(path, remote, None)
             }
         }
     }
@@ -1194,14 +1324,17 @@ impl WpsSync {
     /// local state falls back to a normal verified download.
     fn apply_update_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
         let node = self.resolve_remote_node(remote, path, "file")?;
-        let Some(base) = self.baseline.get(path).cloned() else { return self.apply_download(path, remote) };
-        let Some(le) = local.get(path).cloned() else { return self.apply_download(path, remote) };
-        let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote) };
-        let Some(next) = self.placeholder_identity(path, &node) else { return self.apply_download(path, remote) };
+        let Some(base) = self.baseline.get(path).cloned() else { return self.apply_download(path, remote, local.get(path)) };
+        let Some(le) = local.get(path).cloned() else { return self.apply_download(path, remote, None) };
+        let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote, Some(&le)) };
+        let Some(next) = self.placeholder_identity(path, &node) else { return self.apply_download(path, remote, Some(&le)) };
         let dest = self.w.path(path)?;
-        let Some(current) = wps_placeholder_at(&dest, path)? else { return self.apply_download(path, remote) };
+        // A dirty placeholder (local edit since the scan) must not be replaced
+        // by a download here: abort so the next pass reconciles/ uploads it.
+        self.ensure_local_unchanged(path, Some(&le))?;
+        let Some(current) = wps_placeholder_at(&dest, path)? else { return self.apply_download(path, remote, Some(&le)) };
         if le.kind != "file" || le.hash != current.hash() || le.size != current.size || current.group_id != base.group_id || current.file_id != base.remote_id {
-            return self.apply_download(path, remote);
+            return self.apply_download(path, remote, Some(&le));
         }
         match provider.update(&dest, &current, &next) {
             Ok(()) => {
@@ -1217,7 +1350,7 @@ impl WpsSync {
             }
             Err(error) => {
                 eprintln!("WPS placeholder update failed for {path}: {error:#}; downloading normally");
-                self.apply_download(path, remote)
+                self.apply_download(path, remote, Some(&le))
             }
         }
     }
@@ -1225,14 +1358,17 @@ impl WpsSync {
     /// The remote file was deleted while our local copy is still the clean
     /// placeholder for that version. Remove it through Cloud Filter so no
     /// hydration or ordinary file deletion is involved.
-    fn apply_delete_placeholder(&mut self, path: &str) -> Result<()> {
+    fn apply_delete_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>) -> Result<()> {
         let Some(base) = self.baseline.get(path).cloned() else { return Ok(()) };
+        let le = local.get(path).with_context(|| format!("missing local entry for placeholder delete {path}"))?;
+        self.ensure_local_unchanged(path, Some(le))?;
         let dest = self.w.path(path)?;
         if dest.exists() {
             if let Some(provider) = self.provider.as_ref() {
                 let Some(current) = wps_placeholder_at(&dest, path)? else {
                     return Err(anyhow!("WPS placeholder changed before removal: {path}"));
                 };
+                ensure!(current.hash() == le.hash && current.size == le.size, "WPS placeholder changed before removal: {path}");
                 provider.remove(&dest, &current)?;
             } else {
                 fs::remove_file(&dest)?;
@@ -1249,8 +1385,11 @@ impl WpsSync {
         let Some(re) = remote.get(path).cloned() else {
             bail!("conflict planner lost remote entry {path}");
         };
+        self.ensure_local_unchanged(path, Some(&le))?;
         if le.kind == "file" && re.kind == "file" {
             let download = self.client.download_to(re.group_id, re.id, &self.w.work)?;
+            // Preserve edits made while the remote version was downloading.
+            self.ensure_local_unchanged(path, Some(&le))?;
             if download.size == le.size && download.hash == le.hash {
                 let base = Baseline::from_parts(&le, &re.as_file(), re.parent_id);
                 self.save_baseline(path, &base)?;
@@ -1287,7 +1426,7 @@ impl WpsSync {
                 self.baseline.insert(path.to_owned(), base);
                 self.materialize_remote_subtree(path, remote)?;
             } else {
-                self.apply_download(path, remote)?;
+                self.apply_download(path, remote, None)?;
             }
         }
         Ok(())
@@ -1345,6 +1484,7 @@ impl WpsSync {
                 // The root container has no baseline entry; root children are
                 // protected only from accidental path replacement.
                 self.client.delete_node(base.group_id, base.remote_id).with_context(|| format!("delete WPS item {path}"))?;
+                self.confirm_remote_deleted(base.group_id, base.parent_id, base.remote_id, &path)?;
                 self.remove_baseline_tree(&path)?;
                 self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
                 Self::activity(&path, "removed", base.size);
@@ -1352,12 +1492,18 @@ impl WpsSync {
             }
             Action::DeleteLocalFile { path } | Action::DeleteLocalDir { path } => {
                 let base = self.baseline.get(&path).cloned().with_context(|| format!("missing baseline for local delete {path}"))?;
+                let le = local.get(&path).cloned().with_context(|| format!("missing local entry for local delete {path}"))?;
+                self.ensure_local_unchanged(&path, Some(&le))?;
                 let dest = self.w.path(&path)?;
                 let metadata = fs::symlink_metadata(&dest)?;
                 if metadata.is_dir() {
+                    ensure!(le.kind == "dir", "local path changed type since scan: {path}");
                     ensure!(!metadata.file_type().is_symlink(), "refusing to remove symlinked directory {path}");
+                    self.verify_local_subtree(&path, local)?;
                     fs::remove_dir_all(&dest)?;
                 } else {
+                    ensure!(le.kind == "file", "local path changed type since scan: {path}");
+                    ensure!(!metadata.file_type().is_symlink(), "refusing to remove symlinked file {path}");
                     fs::remove_file(&dest)?;
                 }
                 self.remove_baseline_tree(&path)?;
@@ -1385,10 +1531,10 @@ impl WpsSync {
                         (group_id, parent_id, segment.to_owned(), None)
                     }
                 };
-                let (temp, actual_hash, actual_size) = self.snapshot_local(&path, &le)?;
-                self.client.upload_file(group_id, parent_id, &remote_name, temp.path(), existing.as_ref().map(|n| n.as_file()).as_ref())
+                let (temp, actual_hash, actual_sha1, actual_size) = self.snapshot_local(&path, &le)?;
+                let committed = self.client.upload_file(group_id, parent_id, &remote_name, temp.path(), existing.as_ref().map(|n| n.as_file()).as_ref())
                     .with_context(|| format!("upload {path} to WPS"))?;
-                let uploaded = self.find_uploaded(group_id, parent_id, &remote_name, existing.as_ref())?;
+                let uploaded = self.find_uploaded(group_id, parent_id, &remote_name, existing.as_ref(), committed.as_ref(), actual_size, &actual_sha1)?;
                 let actual = Entry {
                     kind: "file".into(),
                     hash: actual_hash,
@@ -1434,11 +1580,30 @@ impl WpsSync {
                 Self::activity(&path, "uploaded", actual_size);
                 Ok(())
             }
-            Action::DownloadFile { path } => self.apply_download(&path, remote),
+            Action::DownloadFile { path } => {
+                let expected = local.get(&path);
+                self.apply_download(&path, remote, expected)
+            }
             Action::CreatePlaceholder { path } => self.apply_create_placeholder(&path, remote),
             Action::UpdatePlaceholder { path } => self.apply_update_placeholder(&path, local, remote),
-            Action::DeleteLocalPlaceholder { path } => self.apply_delete_placeholder(&path),
+            Action::DeleteLocalPlaceholder { path } => self.apply_delete_placeholder(&path, local),
         }
+    }
+
+    /// Deleting is acknowledged asynchronously by WPS. Do not drop the baseline
+    /// until a bounded fresh listing shows that the object is really gone.
+    fn confirm_remote_deleted(&self, group_id: i64, parent_id: i64, file_id: i64, path: &str) -> Result<()> {
+        let mut seen = Vec::new();
+        for attempt in 0..6 {
+            seen = self.client.list_children(group_id, parent_id)?;
+            if !seen.iter().any(|f| f.id == file_id) {
+                return Ok(());
+            }
+            if attempt < 5 {
+                std::thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1).min(4)));
+            }
+        }
+        bail!("WPS delete of {path} was acknowledged but file {file_id} is still listed under parent {parent_id}");
     }
 
     fn remote_parent_for(&self, path: &str, _local: &BTreeMap<String, Entry>, _remote: &BTreeMap<String, RemoteNode>) -> Result<(i64, i64)> {
@@ -1470,13 +1635,17 @@ impl WpsSync {
         println!("SYNC START");
         self.w.verify()?;
         let rules = Rules::read(&self.w.state)?;
+        // Baseline rows for excluded/hidden paths are dropped before planning:
+        // excluded cloud items stay untouched and future inclusion starts from
+        // a clean local-vs-remote comparison rather than stale metadata.
+        self.prune_unsynced_baseline(&rules)?;
         // Always finish a full, consistent snapshot before planning. Paginated
         // listings are terminal-only, so a truncated listing can never be
         // interpreted as remote deletions.
-        let mut remote = self.remote_snapshot().context("enumerate WPS drive")?;
+        let mut remote = self.remote_snapshot(&rules).context("enumerate WPS drive")?;
         let mut local = self.scan_local(&rules).context("scan local WPS workspace")?;
-        self.reconcile_file_renames(&mut local, &mut remote)?;
-        let actions = self.plan(&local, &remote)?;
+        self.reconcile_file_renames(&mut local, &mut remote).context("reconcile WPS renames")?;
+        let actions = self.plan(&local, &remote).context("plan WPS actions")?;
         let mut failed: Option<anyhow::Error> = None;
         for action in actions {
             let label = format!("{:?}", action);

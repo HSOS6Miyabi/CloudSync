@@ -16,7 +16,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -624,33 +624,56 @@ impl WpsClient {
     }
 
     /// List all children of a group folder. `parent_id == 0` means group root.
+    ///
+    /// A listing is only complete after a page with `next_offset < 0`. Empty
+    /// non-terminal pages, repeated/stalled offsets, a missing terminal marker
+    /// and exhausting the page budget all fail closed so a partial listing can
+    /// never be mistaken for remote deletions. Duplicate file ids are returned
+    /// once.
     pub fn list_children(&self, group_id: i64, parent_id: i64) -> Result<Vec<WpsFile>> {
+        const MAX_LIST_PAGES: usize = 500;
         let mut out: Vec<WpsFile> = Vec::new();
+        let mut seen_ids: BTreeSet<i64> = BTreeSet::new();
+        let mut seen_offsets: BTreeSet<i64> = BTreeSet::new();
         let mut offset = 0i64;
-        for _ in 0..100 {
+        for page in 0..MAX_LIST_PAGES {
+            ensure!(offset >= 0, "WPS listing returned a negative pagination offset");
+            ensure!(!seen_offsets.is_empty() || offset == 0, "WPS listing did not start at offset 0");
+            ensure!(seen_offsets.insert(offset), "WPS listing repeated pagination offset {offset} under parent {parent_id}; refusing a partial snapshot");
             let query = vec![
                 ("parentid".into(), parent_id.to_string()),
                 ("offset".into(), offset.to_string()),
                 ("count".into(), "200".into()),
             ];
-            let value = self.request_json(Method::GET, &self.drive(&format!("/api/v5/groups/{group_id}/files")), &query, None)?;
+            let value = self
+                .request_json(Method::GET, &self.drive(&format!("/api/v5/groups/{group_id}/files")), &query, None)
+                .with_context(|| format!("list WPS folder {group_id}/{parent_id} page {page} at offset {offset}"))?;
+            let next = value
+                .get("next_offset")
+                .and_then(json_i64)
+                .with_context(|| format!("WPS listing page {page} for parent {parent_id} omitted next_offset; refusing a partial snapshot"))?;
             let files: Vec<WpsFile> = value.get("files").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
             if files.is_empty() {
+                ensure!(next < 0, "WPS listing returned an empty non-terminal page at offset {offset} (next_offset={next}); refusing a partial snapshot");
                 break;
             }
-            out.extend(files.into_iter().filter(|f| !f.deleted && f.id != 0).map(|mut f| {
+            for mut f in files.into_iter().filter(|f| !f.deleted && f.id != 0) {
                 if f.groupid == 0 {
                     f.groupid = group_id;
                 }
                 if f.parentid == 0 {
                     f.parentid = parent_id;
                 }
-                f
-            }));
-            let next = value.get("next_offset").and_then(json_i64).unwrap_or(-1);
+                if seen_ids.insert(f.id) {
+                    out.push(f);
+                }
+            }
             if next < 0 {
                 break;
             }
+            ensure!(!seen_offsets.contains(&next), "WPS listing repeated pagination offset {next} under parent {parent_id}; refusing a partial snapshot");
+            ensure!(next > offset, "WPS listing did not advance at offset {offset} (next_offset={next}); refusing a partial snapshot");
+            ensure!(page + 1 < MAX_LIST_PAGES, "WPS listing exceeded {MAX_LIST_PAGES} pages under parent {parent_id}; refusing a partial snapshot");
             offset = next;
         }
         Ok(out)
@@ -730,14 +753,15 @@ impl WpsClient {
                     break;
                 }
             };
-            if !response.status().is_success() {
-                last_error = Some(anyhow!("WPS download HTTP {}", response.status()));
+            if response.status() != reqwest::StatusCode::OK {
+                last_error = Some(anyhow!("WPS download HTTP {} (expected a complete 200 response)", response.status()));
                 if attempt < 2 {
                     std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
                     continue;
                 }
                 break;
             }
+            let expected_len = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
             let mut tmp = tempfile::NamedTempFile::new_in(work)?;
             let mut response = response;
             let mut blake = blake3::Hasher::new();
@@ -758,9 +782,18 @@ impl WpsClient {
                 Ok(())
             })();
             if let Err(error) = transfer {
-                last_error = Some(error);
+                last_error = Some(error.context("WPS download was truncated or interrupted"));
                 // A truncated stream is resumed by requesting a fresh URL.
                 continue;
+            }
+            if let Some(expected) = expected_len {
+                if size != expected {
+                    last_error = Some(anyhow!("WPS download was truncated: expected {expected} bytes, got {size}"));
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                    }
+                    continue;
+                }
             }
             tmp.flush()?;
             tmp.as_file().sync_all()?;
@@ -778,14 +811,26 @@ impl WpsClient {
     /// (server ignored `Range`) is sliced locally, which also handles servers
     /// that only support whole-object downloads.
     pub fn read_range(&self, group_id: i64, file_id: i64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.read_range_with_size(group_id, file_id, offset, len, None)
+    }
+
+    /// Like `read_range`, with the expected complete object size when known
+    /// (Cloud Filter's callback knows it from the placeholder identity). Then a
+    /// 206 `Content-Range` must carry that exact total and a 200 whole-object
+    /// fallback must have exactly that length; a truncated or unexpected object
+    /// is never copied into the placeholder cache.
+    pub fn read_range_with_size(&self, group_id: i64, file_id: i64, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>> {
         ensure!(len <= 4 * 1024 * 1024, "WPS range read exceeds 4 MiB");
         let end = offset.checked_add(len as u64).ok_or_else(|| anyhow!("WPS range overflow"))?;
+        if let Some(total) = expected_size {
+            ensure!(end <= total, "WPS range {offset}..{end} exceeds the expected file size {total}");
+        }
         if len == 0 {
             return Ok(Vec::new());
         }
         let mut last_error = None;
         for attempt in 0..3u64 {
-            match self.read_range_once(group_id, file_id, offset, end) {
+            match self.read_range_once(group_id, file_id, offset, end, expected_size) {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) => {
                     last_error = Some(error);
@@ -799,10 +844,10 @@ impl WpsClient {
             .with_context(|| format!("read WPS file {group_id}/{file_id} range {offset}..{end}"))
     }
 
-    fn read_range_once(&self, group_id: i64, file_id: i64, offset: u64, end: u64) -> Result<Vec<u8>> {
+    fn read_range_once(&self, group_id: i64, file_id: i64, offset: u64, end: u64, expected_size: Option<u64>) -> Result<Vec<u8>> {
         let len = usize::try_from(end - offset).context("WPS range length is too large")?;
         let url = self.get_download_url(group_id, file_id)?;
-        let response = self
+        let mut response = self
             .http
             .get(&url)
             .header(USER_AGENT, &self.user_agent)
@@ -814,18 +859,23 @@ impl WpsClient {
             .context("request WPS storage range")?;
         let status = response.status();
         if status == reqwest::StatusCode::PARTIAL_CONTENT {
-            if let Some(value) = response.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
-                let (start, stop, total) = parse_content_range(value).with_context(|| format!("invalid WPS Content-Range: {value}"))?;
-                ensure!(start == offset && stop + 1 == end, "WPS returned a different range: {value}");
-                if let Some(total) = total {
-                    ensure!(end <= total, "WPS range ends beyond the file size");
-                }
+            let value = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .context("WPS 206 range response is missing Content-Range")?;
+            let (start, stop, total) = parse_content_range(value).with_context(|| format!("invalid WPS Content-Range: {value}"))?;
+            ensure!(start == offset && stop + 1 == end, "WPS returned a different range: {value}");
+            let total = total.context("WPS 206 Content-Range is missing the complete object size")?;
+            ensure!(end <= total, "WPS range ends beyond the file size");
+            if let Some(expected) = expected_size {
+                ensure!(total == expected, "WPS Content-Range total {total} differs from expected file size {expected}");
             }
             if let Some(length) = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
                 ensure!(length == len as u64, "WPS range Content-Length mismatch: expected {len}, got {length}");
             }
             let mut body = vec![0u8; len];
-            read_response_exact(response, &mut body)?;
+            read_response_exact(&mut response, &mut body)?;
             return Ok(body);
         }
         if status == reqwest::StatusCode::OK {
@@ -833,9 +883,12 @@ impl WpsClient {
             // requested offset without buffering the prefix.
             if let Some(length) = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
                 ensure!(length >= end, "WPS storage ignored Range but returned only {length} bytes for range {offset}..{end}");
+                if let Some(expected) = expected_size {
+                    ensure!(length == expected, "WPS storage returned {length} bytes for a 200 fallback, expected complete file size {expected}");
+                }
             }
             let mut body = vec![0u8; len];
-            read_response_at(response, offset, &mut body)?;
+            read_response_at(response, offset, &mut body, expected_size)?;
             return Ok(body);
         }
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
@@ -880,7 +933,37 @@ impl WpsClient {
 
     pub fn delete_node(&self, group_id: i64, file_id: i64) -> Result<()> {
         let body = json!({"fileids": [file_id]});
-        self.request_json(Method::POST, &self.drive(&format!("/api/v3/groups/{group_id}/files/batch/delete")), &[], Some(&body))?;
+        let value = self.request_json(Method::POST, &self.drive(&format!("/api/v3/groups/{group_id}/files/batch/delete")), &[], Some(&body))?;
+        // Batch endpoints may report `result:"ok"` while listing per-item
+        // failures. Never treat those as a successful deletion.
+        for key in ["failed", "failures", "failed_files", "failed_list"] {
+            if let Some(items) = value.get(key).and_then(Value::as_array) {
+                ensure!(items.is_empty(), "WPS delete reported failed item(s) for file {file_id}: {}", items.iter().map(Value::to_string).collect::<Vec<_>>().join(", "));
+            }
+        }
+        if let Some(count) = value.get("failed_count").and_then(json_i64) {
+            ensure!(count <= 0, "WPS delete reported {count} failed item(s) for file {file_id}");
+        }
+        let entries: Vec<&Value> = match value.get("fileinfo") {
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(item @ Value::Object(_)) => vec![item],
+            _ => Vec::new(),
+        };
+        for item in entries {
+            if item.get("success").and_then(Value::as_bool) == Some(false) {
+                bail!("WPS delete reported per-item failure for file {file_id}: {item}");
+            }
+            let status = item.get("result").and_then(Value::as_str).or_else(|| item.get("status").and_then(Value::as_str)).or_else(|| item.get("state").and_then(Value::as_str));
+            if let Some(status) = status {
+                ensure!(
+                    matches!(status.to_ascii_lowercase().as_str(), "ok" | "success" | "succeed" | "succeeded" | "deleted"),
+                    "WPS delete reported per-item status {status} for file {file_id}: {item}"
+                );
+            }
+            if let Some(code) = item.get("code").and_then(json_i64) {
+                ensure!(code == 0, "WPS delete reported per-item code {code} for file {file_id}: {item}");
+            }
+        }
         Ok(())
     }
 
@@ -926,7 +1009,7 @@ impl WpsClient {
         serde_json::from_value(value).context("decode WPS upload ticket")
     }
 
-    fn upload_data(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, expected_size: u64, existing: Option<&WpsFile>) -> Result<()> {
+    fn upload_data(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, expected_size: u64, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
         let (sha1_hex, sha256_hex) = hash_file(source)?;
         let ticket = self.create_upload(group_id, parent_id, name, expected_size, &sha1_hex, &sha256_hex, existing)?;
         let store = if ticket.store.trim().is_empty() { "ks3".to_owned() } else { ticket.store.trim().to_owned() };
@@ -1016,13 +1099,31 @@ impl WpsClient {
             "store": store,
             "storekey": commit_key,
         });
-        self.request_json(Method::POST, &self.drive("/api/v5/files/file"), &[], Some(&body))?;
-        Ok(())
+        let committed = self.request_json(Method::POST, &self.drive("/api/v5/files/file"), &[], Some(&body))?;
+        // The v5 commit response normally embeds the committed fileinfo. Return
+        // it so the caller can verify that the listing entry it later observes
+        // is exactly this commit instead of an unrelated concurrent version.
+        let Some(info) = committed.get("fileinfo").filter(|value| !value.is_null()) else { return Ok(None) };
+        let mut file: WpsFile = serde_json::from_value(info.clone()).context("decode WPS commit fileinfo")?;
+        ensure!(file.id != 0, "WPS commit response has no file id");
+        if file.groupid == 0 {
+            file.groupid = group_id;
+        }
+        if file.parentid == 0 {
+            file.parentid = parent_id;
+        }
+        if file.fname.is_empty() {
+            file.fname = name.to_owned();
+        }
+        if file.ftype.is_empty() {
+            file.ftype = "file".into();
+        }
+        Ok(Some(file))
     }
 
     /// Upload a local file. When `existing` is supplied the write is intended as
     /// a new version; callers can verify the resulting listing and retry.
-    pub fn upload_file(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<()> {
+    pub fn upload_file(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
         ensure!(!name.starts_with('.') && !name.is_empty(), "WPS cannot store names beginning with a dot");
         let metadata = fs::metadata(source)?;
         ensure!(metadata.is_file(), "WPS upload source is not a regular file");
@@ -1035,7 +1136,7 @@ impl WpsClient {
         let mut input = tempfile::NamedTempFile::new()?;
         input.write_all(bytes)?;
         input.flush()?;
-        self.upload_data(group_id, parent_id, name, input.path(), bytes.len() as u64, None)
+        self.upload_data(group_id, parent_id, name, input.path(), bytes.len() as u64, None).map(|_| ())
     }
 }
 
@@ -1058,7 +1159,7 @@ fn parse_content_range(value: &str) -> Result<(u64, u64, Option<u64>)> {
     Ok((start, end, total))
 }
 
-fn read_response_exact(mut response: reqwest::blocking::Response, body: &mut [u8]) -> Result<()> {
+fn read_response_exact(response: &mut reqwest::blocking::Response, body: &mut [u8]) -> Result<()> {
     let mut at = 0;
     while at < body.len() {
         match response.read(&mut body[at..]) {
@@ -1072,10 +1173,21 @@ fn read_response_exact(mut response: reqwest::blocking::Response, body: &mut [u8
     Ok(())
 }
 
-fn read_response_at(mut response: reqwest::blocking::Response, offset: u64, body: &mut [u8]) -> Result<()> {
+fn read_response_at(mut response: reqwest::blocking::Response, offset: u64, body: &mut [u8], expected_size: Option<u64>) -> Result<()> {
     let skipped = std::io::copy(&mut response.by_ref().take(offset), &mut std::io::sink())?;
     ensure!(skipped == offset, "WPS storage response ended before offset {offset}");
-    read_response_exact(response, body)
+    read_response_exact(&mut response, body)?;
+    if let Some(total) = expected_size {
+        let end = offset + body.len() as u64;
+        let remaining = total.saturating_sub(end);
+        if remaining > 0 {
+            let drained = std::io::copy(&mut response.by_ref().take(remaining), &mut std::io::sink())?;
+            ensure!(drained == remaining, "WPS 200 fallback ended after {end}+{drained} of {total} bytes");
+        }
+        let mut extra = [0u8; 1];
+        ensure!(response.read(&mut extra)? == 0, "WPS 200 fallback returned more than the expected {total} bytes");
+    }
+    Ok(())
 }
 
 fn ttl_or_default(header: &str) -> Duration {

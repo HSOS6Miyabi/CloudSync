@@ -668,7 +668,7 @@ extern "C" fn wps_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:
         ensure!(end<=identity.size,"WPS range out of bounds");
         if len==0{return Ok(());}
         let context=unsafe{&*(ctx as *const WpsReadContext)};
-        let bytes=context.client.read_range(identity.group_id,identity.file_id,start,len as usize)?;
+        let bytes=context.client.read_range_with_size(identity.group_id,identity.file_id,start,len as usize,Some(identity.size))?;
         ensure!(bytes.len()==len as usize,"WPS range length mismatch");
         unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
         Ok(())

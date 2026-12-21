@@ -72,6 +72,7 @@ cloudsync.exe wps ... --once
 - 若配置 `conflict_policy=latest|local|remote`，文件-文件冲突不再生成副本，按对应策略直接覆盖；默认 `copy` 保持上述双保留。
 - 类型变化（文件↔目录）同样走冲突保留，不静默覆盖。
 - 目录是容器；递归删除只在完整列表和基线都确认后才进行。
+- 本地与远端共用同一过滤规则：选中根之外、排除规则（默认含 `*.tmp/*.temp/*.crdownload`）以及任一段以 `.` 开头的隐藏项都不进入基线，也不会被下载或因“本地缺失”被删除；WPS 上已有这些名称的文件保持原样，移出排除后重新纳入对账。分页必须看到终止标记，否则本轮报错而不是把部分列表当删除。
 - 文件重命名/移动：
   - 远端按稳定 `(group_id,file_id)` 找到新路径时直接移动本地文件，不重新下载。
   - 本地重命名仅在“恰好一个缺失基线的旧文件与一个新本地文件同 BLAKE3”时用 WPS rename/move，不重新上传。
@@ -122,7 +123,8 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
    - 本地删除文件→WPS 文件消失；远端删除文件→本地删除；本地新建嵌套文件夹/文件→远端同样出现；远端新建嵌套文件夹/文件→本地出现；删除远端目录→本地递归删除；删除本地目录→远端目录消失；
    - 本地重命名文件→WPS 同 ID rename（`fver` 保持，mtime 更新），无重传；远端重命名→本地改名，无重下；次轮幂等。
 4. 累计旧/新会话只读探测 120 次、原生 `/api/v3/events/status_info` 返回团队事件游标；真实上传版本探测与上述双向写测试；所有测试对象已从正常列表清理，WPS 回收站可能保留删除记录。
-5. Windows 本机（Server 2025 build26100、NTFS、`cldflt` 运行）Cloud Filter 测试全部通过：WPS 离线占位符创建不触发下载、打开时 Range 水合且不向对象存储发送 Cookie、远端更新原地更新占位符不水合、远端删除/重命名、本地编辑上传后重新标记、远程事件提前唤醒空闲 agent、`detach.request` 及离线 `wps-detach` 水合并恢复普通文件、冲突副本默认策略与 `latest/local/remote` opt-out 策略。真实 WPS 账号上还验证了签名 URL 的 256+64 字节重叠 Range 与 206 `Content-Range`。
+5. Windows 本机（Server 2025 build26100、NTFS、`cldflt` 运行）Cloud Filter mock 生命周期测试全部通过：WPS 离线占位符创建不触发下载、打开时 Range 水合且不向对象存储发送 Cookie、远端更新原地更新占位符不水合、远端删除/重命名、本地编辑上传后重新标记、远程事件提前唤醒空闲 agent、`detach.request` 及离线 `wps-detach` 水合并恢复普通文件、冲突副本默认策略与 `latest/local/remote` opt-out 策略。真实 WPS 账号上还验证了签名 URL 的 256+64 字节重叠 Range 与 206 `Content-Range`。
+6. **真实 WPS 账号 FOD 端到端验证通过**（release `cloudsync.exe`）：在 MoeTeam 新测试目录上传 `report.txt` 9000B、`notes.txt` 700B、`docs/guide.txt` 4200B；清空本地/状态后以 `cloud_files=true` 常驻同步，3 个文件均为离线 Cloud Filter 占位符（attributes `0x401620` 含 `O`、reparse tag `0x9000401a`、CF state `0x39`、`onDiskDataSize=0`、`inSync=1`、extents `LCN=-1`、`fver=1`）。读取 `report.txt` 后返回 9000B 且 SHA-256 匹配，`O` 消失、`onDiskDataSize=9000`、分配实际 LCN；另外两个文件仍离线。用原生 `create_update` + ks3 PUT + commit 只改远端 `notes.txt` 至 fver2/843B/新 SHA-1 后，agent 在 60 秒间隔下 **4.408s 内被原生事件唤醒**，更新 `notes.txt` 占位符 identity 为新 fver/size/fsha，仍保持 `onDiskDataSize=0` 未水合。停止 agent 后占位符仍离线；`wps-detach` 1.31s 完成，注册移除、所有文件恢复普通且字节匹配（含更新后 notes）；远端目录已删除清理。证据：`target/fod-live-verifier.log`。
 
 ## Files On-Demand（Windows Cloud Filter）
 
@@ -139,6 +141,8 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 - 支持普通文件及 WPS 可下载导出的文件。ProcessOn `.pof` 等服务端导出内容可能与 `fsize` 不同（导出 PNG），基线分离保存云端原 `remote_size` 与实际本地内容 `size`/hash，不把长度不同误报为下载损坏；某些原生在线文档若下载 URL 为空/格式无法往返，会按文件错误报告，不会生成空文件。未逐个验证所有在线文档类型。
 - 目录级 rename 尚无 ID 保持优化，回退会删除旧远端目录并上传/重建新目录；文件级 rename/move 已优化（同目录）、跨目录已实现 rename+move。
 - 普通上传走 v5 的 create_update 票据路径；不含 rapid 秒传、分块续传、fcsync 差异上传、WPS 在线编辑回调或原文恢复历史。单文件失败则本轮报错下一轮重试。
+- 单目录列表超过 500 页（每页 200 项）会按“不完整快照”报错并留待下一轮，不会删除本地文件；删除/重命名在更新基线前会在有限次列表/元数据轮询内确认结果，确认不了则下轮重试。上传后校验提交返回的 fileinfo 与后续列表的 fver/size/SHA-1，下载要求完整 HTTP 200 并核对大小/SHA-1（`.pof` 等服务端转换文件除外），减少并发写入或截断响应造成的错误基线。
+- 占位符在离线期间若远端版本改了长度且 agent 尚未同步到新身份，此时直接写该占位符可能水合失败；等待下一轮（或事件唤醒）更新占位符 identity 后即可正常读写。同长度远端更新不受影响。
 - WPS Files On-Demand 只把远端普通文件做成占位符；本地新建/上传的普通文件保留为普通文件（原本是 WPS 占位符的，上传成功后恢复占位符）。`.pof` 等服务端导出可能改变长度/格式的文件总是完整下载。Cloud Filter 仅支持 NTFS，其他卷或不可用环境自动回退普通文件。
 - 初始无基线的同路径两边都有文件时不会静默覆盖已有 WPS 内容：下载校验后若内容哈希相同仅采纳基线；不同则保留冲突副本。
 

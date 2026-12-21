@@ -175,7 +175,12 @@ fn main()->Result<()>{
             let cloud=cloudsync::wps::WpsSyncOptions::from_config(&config)?.cloud_files;
             register(&root,&state,"wps",cloud)?;
             let mut sync=cloudsync::wps::WpsSync::open(&root,&state,&config)?;
-            if once{sync.sync(true)}else{sync.run(Duration::from_secs(interval))}
+            if once{sync.sync(true)?;}else{sync.run(Duration::from_secs(interval))?;}
+            // A detach.request (or a fallback run without a registered Cloud
+            // Filter root) clears the desktop registration just like native mode.
+            #[cfg(windows)]
+            if cloud&&!cloudsync::cloud::owned_root(&root)?{detached()?;}
+            Ok(())
         }
         Command::WpsDetach{root,state,storage}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;

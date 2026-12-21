@@ -8,13 +8,13 @@
 use cloudsync::remote_store::Config;
 use cloudsync::wps::{WpsClient, WpsSync, WpsSyncOptions};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const GROUP: i64 = 7001;
 const SEED_COOKIE: &str = "wps_sid=seed; wps_aux=seed";
@@ -110,6 +110,21 @@ struct State {
     events: BTreeMap<i64, i64>,
     event_requests: u32,
     event_error: bool,
+    list_page_size: Option<usize>,
+    list_overlap: bool,
+    list_empty_nonterminal: bool,
+    list_repeat_offset_at: Option<i64>,
+    list_missing_next: bool,
+    list_requests: u32,
+    omit_content_range: bool,
+    delete_report_failed: bool,
+    delete_ignored: bool,
+    delete_requests: u32,
+    blob_full_206: bool,
+    blob_truncate: bool,
+    blob_corrupt: bool,
+    blob_response_delay_ms: u64,
+    commit_bad_fsha: bool,
     protocol_errors: Vec<String>,
 }
 
@@ -129,6 +144,21 @@ impl State {
             events: BTreeMap::new(),
             event_requests: 0,
             event_error: false,
+            list_page_size: None,
+            list_overlap: false,
+            list_empty_nonterminal: false,
+            list_repeat_offset_at: None,
+            list_missing_next: false,
+            list_requests: 0,
+            omit_content_range: false,
+            delete_report_failed: false,
+            delete_ignored: false,
+            delete_requests: 0,
+            blob_full_206: false,
+            blob_truncate: false,
+            blob_corrupt: false,
+            blob_response_delay_ms: 0,
+            commit_bad_fsha: false,
             protocol_errors: Vec::new(),
         }
     }
@@ -261,6 +291,43 @@ impl MockWps {
     fn event_requests(&self) -> u32 {
         lock(&self.state).event_requests
     }
+    fn configure_list(&self, page_size: usize, overlap: bool) {
+        let mut st = lock(&self.state);
+        st.list_page_size = Some(page_size);
+        st.list_overlap = overlap;
+    }
+    fn break_list(&self, empty_nonterminal: bool, repeat_offset_at: Option<i64>, missing_next: bool) {
+        let mut st = lock(&self.state);
+        st.list_empty_nonterminal = empty_nonterminal;
+        st.list_repeat_offset_at = repeat_offset_at;
+        st.list_missing_next = missing_next;
+    }
+    fn list_requests(&self) -> u32 {
+        lock(&self.state).list_requests
+    }
+    fn set_omit_content_range(&self, value: bool) {
+        lock(&self.state).omit_content_range = value;
+    }
+    fn set_delete_behavior(&self, report_failed: bool, ignored: bool) {
+        let mut st = lock(&self.state);
+        st.delete_report_failed = report_failed;
+        st.delete_ignored = ignored;
+    }
+    fn set_blob_behavior(&self, full_206: bool, truncate: bool, corrupt: bool) {
+        let mut st = lock(&self.state);
+        st.blob_full_206 = full_206;
+        st.blob_truncate = truncate;
+        st.blob_corrupt = corrupt;
+    }
+    fn set_blob_response_delay(&self, delay_ms: u64) {
+        lock(&self.state).blob_response_delay_ms = delay_ms;
+    }
+    fn set_commit_bad_fsha(&self, value: bool) {
+        lock(&self.state).commit_bad_fsha = value;
+    }
+    fn shared(&self) -> Arc<Mutex<State>> {
+        Arc::clone(&self.state)
+    }
     fn errors(&self) -> Vec<String> {
         lock(&self.state).protocol_errors.clone()
     }
@@ -311,20 +378,25 @@ struct HttpResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    declared_length: Option<usize>,
 }
 
 impl HttpResponse {
     fn json(status: u16, value: Value) -> Self {
-        Self { status, headers: vec![("Content-Type".into(), "application/json".into())], body: value.to_string().into_bytes() }
+        Self { status, headers: vec![("Content-Type".into(), "application/json".into())], body: value.to_string().into_bytes(), declared_length: None }
     }
     fn ok() -> Self {
         Self::json(200, json!({"result": "ok"}))
     }
     fn bytes(status: u16, body: Vec<u8>) -> Self {
-        Self { status, headers: vec![("Content-Type".into(), "application/octet-stream".into())], body }
+        Self { status, headers: vec![("Content-Type".into(), "application/octet-stream".into())], body, declared_length: None }
     }
     fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
         self.headers.push((name.to_owned(), value.into()));
+        self
+    }
+    fn with_declared_length(mut self, length: usize) -> Self {
+        self.declared_length = Some(length);
         self
     }
 }
@@ -406,7 +478,8 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
         404 => "Not Found", 416 => "Range Not Satisfiable", 500 => "Internal Server Error", _ => "Status",
     };
     let mut out = Vec::new();
-    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n", response.status, reason, response.body.len()).as_bytes());
+    let declared = response.declared_length.unwrap_or(response.body.len());
+    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\nContent-Length: {declared}\r\nConnection: close\r\n", response.status, reason).as_bytes());
     for (name, value) in &response.headers {
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
@@ -419,6 +492,12 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
 fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
     let Some(request) = read_request(&mut stream)? else { return Ok(()) };
     let response = handle(state, &request);
+    if request.path.starts_with("/blob/") {
+        let delay = lock(state).blob_response_delay_ms;
+        if delay > 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
+    }
     write_response(&mut stream, response)
 }
 
@@ -447,8 +526,27 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
         let cookie = req.header("cookie").map(str::to_owned);
         let range = req.header("range").map(str::to_owned);
         if st.force_200 || range.is_none() {
-            st.blob_requests.push(BlobRequest { file_id, range, cookie, status: 200 });
-            return HttpResponse::bytes(200, node.content);
+            let status = if st.blob_full_206 { 206 } else { 200 };
+            let total = node.content.len();
+            let mut body = node.content;
+            if st.blob_corrupt && !body.is_empty() {
+                body[0] ^= 0xff;
+            }
+            let mut declared = None;
+            if st.blob_truncate {
+                declared = Some(body.len());
+                body.truncate(body.len() / 2);
+            }
+            let served = body.len();
+            st.blob_requests.push(BlobRequest { file_id, range, cookie, status });
+            let mut response = HttpResponse::bytes(status, body);
+            if let Some(length) = declared {
+                response = response.with_declared_length(length);
+            }
+            if status == 206 {
+                response = response.with_header("Content-Range", format!("bytes 0-{}/{total}", served.saturating_sub(1)));
+            }
+            return response;
         }
         let Some(spec) = range.as_deref().and_then(|value| value.strip_prefix("bytes=")) else {
             return HttpResponse::json(400, json!({"error": "unsupported range unit"}));
@@ -462,7 +560,8 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
         }
         let end = end.min(total - 1);
         st.blob_requests.push(BlobRequest { file_id, range, cookie, status: 206 });
-        return HttpResponse::bytes(206, node.content[start..=end].to_vec()).with_header("Content-Range", format!("bytes {start}-{end}/{total}"));
+        let response = HttpResponse::bytes(206, node.content[start..=end].to_vec());
+        return if st.omit_content_range { response } else { response.with_header("Content-Range", format!("bytes {start}-{end}/{total}")) };
     }
     if let Some(token) = path.strip_prefix("/upload/") {
         let Some(mut pending) = st.pending.get(token).cloned() else { return HttpResponse::json(404, json!({"error": "upload token"})) };
@@ -496,9 +595,30 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
         }
         ("GET", ["api", "v5", "groups", group, "files"]) if *group == GROUP.to_string() => {
             let parent: i64 = req.query("parentid").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let mut files: Vec<Value> = st.nodes.values().filter(|n| n.parent_id == parent).map(Node::listing_json).collect();
-            files.sort_by_key(|v| v.get("id").and_then(Value::as_i64).unwrap_or(0));
-            HttpResponse::json(200, json!({"result": "ok", "files": files, "next_offset": -1}))
+            st.list_requests += 1;
+            let all: Vec<Node> = {
+                let mut nodes: Vec<Node> = st.nodes.values().filter(|n| n.parent_id == parent).cloned().collect();
+                nodes.sort_by_key(|n| n.id);
+                nodes
+            };
+            let offset: usize = req.query("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let requested: usize = req.query("count").and_then(|v| v.parse().ok()).unwrap_or(200);
+            let page_size = st.list_page_size.unwrap_or(requested).max(1);
+            if st.list_empty_nonterminal {
+                return HttpResponse::json(200, json!({"result": "ok", "files": [], "next_offset": offset as i64 + 1}));
+            }
+            if st.list_missing_next {
+                let end = (offset + page_size).min(all.len());
+                let files: Vec<Value> = all[offset.min(all.len())..end].iter().map(Node::listing_json).collect();
+                return HttpResponse::json(200, json!({"result": "ok", "files": files}));
+            }
+            let end = (offset + page_size).min(all.len());
+            let files: Vec<Value> = all[offset.min(all.len())..end].iter().map(Node::listing_json).collect();
+            if st.list_repeat_offset_at == Some(offset as i64) {
+                return HttpResponse::json(200, json!({"result": "ok", "files": files, "next_offset": offset as i64}));
+            }
+            let next = if end < all.len() { if st.list_overlap { (end - 1) as i64 } else { end as i64 } } else { -1 };
+            HttpResponse::json(200, json!({"result": "ok", "files": files, "next_offset": next}))
         }
         ("GET", ["api", "v5", "groups", group, "files", file_id, "download"]) if *group == GROUP.to_string() => {
             let Some(id) = parse_file_id(file_id) else { return HttpResponse::json(400, json!({"error": "file id"})) };
@@ -624,7 +744,10 @@ fn handle_commit(st: &mut State, req: &HttpRequest) -> Result<HttpResponse, Stri
     let fver = st.nodes.get(&id).map(|n| n.fver).unwrap_or(0);
     st.commits.push((id, name.clone(), fver));
     st.pending.remove(&pending.token);
-    let info = st.nodes.get(&id).expect("node").metadata_json();
+    let mut info = st.nodes.get(&id).expect("node").metadata_json();
+    if st.commit_bad_fsha {
+        info["fsha"] = json!("0".repeat(40));
+    }
     Ok(HttpResponse::json(200, json!({"result": "ok", "fileinfo": info})))
 }
 
@@ -657,8 +780,18 @@ fn handle_rename(st: &mut State, req: &HttpRequest, file_id: &str) -> Result<Htt
 }
 
 fn handle_delete(st: &mut State, req: &HttpRequest) -> Result<HttpResponse, String> {
+    st.delete_requests += 1;
     let body = json_body(req)?;
     let ids: Vec<i64> = body.get("fileids").and_then(Value::as_array).ok_or("fileids missing")?.iter().filter_map(Value::as_i64).collect();
+    if ids.is_empty() {
+        return Err("fileids is empty".into());
+    }
+    if st.delete_report_failed {
+        return Ok(HttpResponse::json(200, json!({"result": "ok", "failed": [{"id": ids[0], "msg": "busy"}]})));
+    }
+    if st.delete_ignored {
+        return Ok(HttpResponse::ok());
+    }
     for id in ids {
         let mut stack = vec![id];
         while let Some(next) = stack.pop() {
@@ -706,6 +839,109 @@ fn options_default_to_ordinary_files_and_validate_cloud_files() {
 
 fn conflict_copies(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(dir).unwrap().filter_map(|entry| entry.ok().map(|e| e.path())).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("(conflict copy "))).collect()
+}
+
+fn baseline_paths(state: &std::path::Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(state.join("wps-sync.db")).unwrap();
+    let mut query = db.prepare("SELECT path FROM wps_base ORDER BY path").unwrap();
+    query.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|row| row.unwrap()).collect()
+}
+
+#[test]
+fn remote_excluded_and_hidden_items_are_untouched_and_not_baselined() {
+    let mock = MockWps::start();
+    let keep = mock.add_file(0, "keep.txt", &data(71, 300));
+    let temp = mock.add_file(0, "notes.tmp", &data(72, 120));
+    let docs = mock.add_folder(0, "docs");
+    let guide = mock.add_file(docs, "guide.txt", &data(73, 400));
+    let hidden = mock.add_file(0, ".hidden.txt", &data(74, 90));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let state = dir.path().join("state");
+    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    sync.sync(true).unwrap();
+    let team = root.join("Team");
+    assert_eq!(std::fs::read(team.join("keep.txt")).unwrap(), data(71, 300));
+    assert!(team.join("docs").join("guide.txt").exists());
+    assert!(!team.join("notes.tmp").exists(), "default *.tmp exclusion must not download remotely");
+    assert!(!team.join(".hidden.txt").exists(), "dot-prefixed remote entries stay cloud-only");
+    let baseline = baseline_paths(&state);
+    assert!(baseline.iter().any(|p| p == "Team/keep.txt"));
+    assert!(baseline.iter().any(|p| p == "Team/docs/guide.txt"));
+    assert!(!baseline.iter().any(|p| p.contains("notes.tmp") || p.contains(".hidden")), "{baseline:?}");
+    // A second pass must not turn the skipped remote items into remote deletions.
+    sync.sync(true).unwrap();
+    assert_eq!(mock.content(temp), data(72, 120));
+    assert_eq!(mock.content(hidden), data(74, 90));
+    assert_eq!(mock.content(keep), data(71, 300));
+    assert!(!team.join("notes.tmp").exists());
+
+    // Excluding an already-synced directory leaves both sides untouched and
+    // removes its baseline rows. Re-including later reconciles equal content
+    // without a conflict copy.
+    std::fs::write(state.join("exclusions.txt"), "Team/docs\n").unwrap();
+    sync.sync(true).unwrap();
+    assert_eq!(std::fs::read(team.join("docs").join("guide.txt")).unwrap(), data(73, 400), "excluded local tree stays untouched");
+    assert_eq!(mock.content(guide), data(73, 400), "excluded remote tree stays untouched");
+    assert!(!baseline_paths(&state).iter().any(|p| p.starts_with("Team/docs")), "{:?}", baseline_paths(&state));
+    std::fs::write(state.join("exclusions.txt"), "").unwrap();
+    sync.sync(true).unwrap();
+    assert_eq!(std::fs::read(team.join("docs").join("guide.txt")).unwrap(), data(73, 400));
+    assert_eq!(mock.content(guide), data(73, 400));
+    assert!(conflict_copies(&team).is_empty(), "re-included equal content must not create a conflict copy");
+    assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+}
+
+#[test]
+fn pagination_dedupes_overlaps_requires_terminal_marker_and_enforces_budget() {
+    let mock = MockWps::start();
+    let client = WpsClient::from_config(&config(&mock, false), None).unwrap();
+    for index in 0..5 {
+        mock.add_file(0, &format!("f{index}.txt"), &data(80 + index, 10 + index as usize));
+    }
+    mock.configure_list(2, false);
+    let files = client.list_children(GROUP, 0).unwrap();
+    assert_eq!(files.len(), 5);
+    assert_eq!(mock.list_requests(), 3, "5 items at 2/page need 3 terminal pages");
+    mock.configure_list(2, true);
+    let before = mock.list_requests();
+    let files = client.list_children(GROUP, 0).unwrap();
+    assert_eq!(files.len(), 5, "overlapping pages must be de-duplicated by file id");
+    assert_eq!(files.iter().map(|file| file.id).collect::<BTreeSet<_>>().len(), 5);
+    assert!(mock.list_requests() - before > 3, "overlapping pagination must actually be exercised");
+
+    mock.configure_list(2, false);
+    mock.break_list(true, None, false);
+    let error = client.list_children(GROUP, 0).unwrap_err();
+    assert!(format!("{error:#}").contains("empty non-terminal page"), "{error:#}");
+    mock.break_list(false, Some(2), false);
+    let error = client.list_children(GROUP, 0).unwrap_err();
+    assert!(format!("{error:#}").contains("repeated pagination offset 2"), "{error:#}");
+    mock.break_list(false, None, true);
+    let error = client.list_children(GROUP, 0).unwrap_err();
+    assert!(format!("{error:#}").contains("omitted next_offset"), "{error:#}");
+    mock.break_list(false, None, false);
+
+    // More than 100 pages must succeed; exceeding the 500-page budget must fail
+    // closed instead of returning a partial listing.
+    for index in 0..100 {
+        mock.add_file(0, &format!("p{index}.txt"), b"p");
+    }
+    mock.configure_list(1, false);
+    let before = mock.list_requests();
+    let files = client.list_children(GROUP, 0).unwrap();
+    assert_eq!(files.len(), 105);
+    assert_eq!(mock.list_requests() - before, 105);
+    for index in 0..400 {
+        mock.add_file(0, &format!("q{index}.txt"), b"q");
+    }
+    mock.configure_list(1, false);
+    let before = mock.list_requests();
+    let error = client.list_children(GROUP, 0).unwrap_err();
+    assert!(format!("{error:#}").contains("exceeded 500 pages"), "{error:#}");
+    assert_eq!(mock.list_requests() - before, 500, "budget exhaustion must be detected at the page limit");
+    assert!(mock.errors().is_empty(), "{:?}", mock.errors());
 }
 
 #[test]
@@ -821,6 +1057,16 @@ fn signed_range_reads_use_fresh_urls_and_no_cookie_with_206_and_200_fallback() {
     assert_eq!(requests.last().unwrap().status, 200);
     assert!(requests.iter().all(|r| r.cookie.is_none()));
     assert_eq!(mock.download_url_requests(), 4);
+    mock.set_force_200(false);
+    assert_eq!(client.read_range_with_size(GROUP, id, 100, 50, Some(513)).unwrap(), content[100..150]);
+    assert!(client.read_range_with_size(GROUP, id, 100, 50, Some(512)).is_err(), "206 total must equal the expected size");
+    mock.set_force_200(true);
+    assert_eq!(client.read_range_with_size(GROUP, id, 123, 77, Some(513)).unwrap(), content[123..200]);
+    assert!(client.read_range_with_size(GROUP, id, 123, 77, Some(512)).is_err(), "200 fallback must have the expected complete length");
+    mock.set_force_200(false);
+    mock.set_omit_content_range(true);
+    assert!(client.read_range(GROUP, id, 100, 50).is_err(), "206 without Content-Range must be rejected");
+    mock.set_omit_content_range(false);
     assert!(mock.errors().is_empty(), "{:?}", mock.errors());
 }
 
@@ -916,6 +1162,163 @@ fn native_event_hint_wakes_an_idle_agent_before_the_polling_interval() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("SYNC OK"), "stdout={stdout}");
+    assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+}
+
+#[test]
+fn delete_item_failures_and_unconfirmed_deletes_keep_baseline_until_confirmed() {
+    let mock = MockWps::start();
+    let content = data(95, 300);
+    let id = mock.add_file(0, "gone.txt", &content);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let state = temp.path().join("state");
+    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    sync.sync(true).unwrap();
+    let path = root.join("Team").join("gone.txt");
+    assert_eq!(std::fs::read(&path).unwrap(), content);
+
+    // Local deletion -> batch delete. A per-item failure must not drop baseline.
+    std::fs::remove_file(&path).unwrap();
+    mock.set_delete_behavior(true, false);
+    let error = sync.sync(true).unwrap_err();
+    assert!(format!("{error:#}").contains("failed item"), "{error:#}");
+    assert!(baseline_paths(&state).iter().any(|p| p == "Team/gone.txt"), "baseline must survive a failed delete");
+    assert_eq!(mock.content(id), content);
+    mock.set_delete_behavior(false, false);
+    sync.sync(true).unwrap();
+    assert!(!baseline_paths(&state).iter().any(|p| p == "Team/gone.txt"));
+    assert!(lock(&mock.state).nodes.get(&id).is_none());
+
+    // Acknowledged but not yet effective deletion: poll listing before dropping
+    // the baseline, and fail explicitly if it is still listed.
+    let lag = data(96, 120);
+    let lag_id = mock.add_file(0, "lag.txt", &lag);
+    sync.sync(true).unwrap();
+    let lag_path = root.join("Team").join("lag.txt");
+    assert!(lag_path.exists());
+    std::fs::remove_file(&lag_path).unwrap();
+    mock.set_delete_behavior(false, true);
+    let error = sync.sync(true).unwrap_err();
+    assert!(format!("{error:#}").contains("still listed"), "{error:#}");
+    assert!(baseline_paths(&state).iter().any(|p| p == "Team/lag.txt"), "unconfirmed delete must keep baseline for retry");
+    assert_eq!(mock.content(lag_id), lag);
+    mock.set_delete_behavior(false, false);
+    sync.sync(true).unwrap();
+    assert!(!baseline_paths(&state).iter().any(|p| p == "Team/lag.txt"));
+    assert!(lock(&mock.state).nodes.get(&lag_id).is_none());
+    assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+}
+
+#[test]
+fn downloads_require_complete_200_and_verified_size_sha1() {
+    let mock = MockWps::start();
+    let content = data(97, 500);
+    let id = mock.add_file(0, "f.bin", &content);
+    let work = tempfile::tempdir().unwrap();
+    let client = WpsClient::from_config(&config(&mock, false), None).unwrap();
+    mock.set_blob_behavior(true, false, false);
+    let error = client.download_to(GROUP, id, work.path()).unwrap_err();
+    assert!(format!("{error:#}").contains("expected a complete 200"), "{error:#}");
+    mock.set_blob_behavior(false, true, false);
+    let error = client.download_to(GROUP, id, work.path()).unwrap_err();
+    assert!(format!("{error:#}").contains("truncated"), "{error:#}");
+    mock.set_blob_behavior(false, false, true);
+    let downloaded = client.download_to(GROUP, id, work.path()).unwrap();
+    assert_eq!(downloaded.size, content.len() as u64);
+    assert_ne!(downloaded.sha1, sha1_hex(&content), "mock corrupts one byte for the checksum test");
+
+    // End-to-end: apply_download verifies the listing's sha1 before replacing
+    // anything locally.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let state = temp.path().join("state");
+    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    let error = sync.sync(true).unwrap_err();
+    assert!(format!("{error:#}").contains("sha1 mismatch"), "{error:#}");
+    let path = root.join("Team").join("f.bin");
+    assert!(!path.exists(), "a corrupt download must not be installed");
+    assert!(baseline_paths(&state).is_empty());
+    mock.set_blob_behavior(false, false, false);
+    sync.sync(true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), content);
+    assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+}
+
+#[test]
+fn upload_commit_metadata_is_verified_before_baseline() {
+    let mock = MockWps::start();
+    let content = data(98, 777);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    std::fs::create_dir_all(root.join("Team")).unwrap();
+    std::fs::write(root.join("Team").join("new.txt"), &content).unwrap();
+    let state = temp.path().join("state");
+    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    mock.set_commit_bad_fsha(true);
+    let error = sync.sync(true).unwrap_err();
+    assert!(format!("{error:#}").contains("WPS commit returned checksum"), "{error:#}");
+    let id = lock(&mock.state).nodes.values().find(|n| n.name == "new.txt").map(|n| n.id).expect("server committed the upload");
+    assert_eq!(mock.content(id), content);
+    assert_eq!(std::fs::read(root.join("Team").join("new.txt")).unwrap(), content);
+    assert!(baseline_paths(&state).is_empty(), "baseline must wait for a verified commit");
+    mock.set_commit_bad_fsha(false);
+    sync.sync(true).unwrap();
+    assert_eq!(mock.content(id), content);
+    assert!(conflict_copies(&root.join("Team")).is_empty());
+    assert!(baseline_paths(&state).iter().any(|p| p == "Team/new.txt"));
+    assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+}
+
+#[test]
+fn download_does_not_overwrite_local_edits_made_after_scan() {
+    let mock = MockWps::start();
+    let base = data(100, 600);
+    let remote = data(101, 700);
+    let local = data(102, 800);
+    let id = mock.add_file(0, "race.txt", &base);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let state = temp.path().join("state");
+    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    sync.sync(true).unwrap();
+    let path = root.join("Team").join("race.txt");
+    assert_eq!(std::fs::read(&path).unwrap(), base);
+    mock.fixture_update(id, &remote);
+    mock.set_blob_response_delay(400);
+    let before = lock(&mock.state).blob_requests.iter().filter(|r| r.range.is_none()).count();
+    let shared = mock.shared();
+    let local_path = path.clone();
+    let local_for_writer = local.clone();
+    let writer = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let current = lock(&shared).blob_requests.iter().filter(|r| r.range.is_none()).count();
+            if current > before {
+                std::fs::write(&local_path, &local_for_writer).unwrap();
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!("remote download did not start in time");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let error = sync.sync(true).unwrap_err();
+    writer.join().unwrap();
+    assert!(format!("{error:#}").contains("local file changed since scan"), "{error:#}");
+    assert_eq!(std::fs::read(&path).unwrap(), local, "the in-flight local edit must survive the aborted download");
+    assert_eq!(mock.content(id), remote);
+    mock.set_blob_response_delay(0);
+    sync.sync(true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), remote, "next pass keeps the remote version canonical");
+    let copies = conflict_copies(&root.join("Team"));
+    assert_eq!(copies.len(), 1, "the local edit is preserved as a conflict copy");
+    assert_eq!(std::fs::read(&copies[0]).unwrap(), local);
+    assert_eq!(mock.content(id), remote);
     assert!(mock.errors().is_empty(), "{:?}", mock.errors());
 }
 
@@ -1121,11 +1524,15 @@ mod windows_cloud {
         sync.sync(true).unwrap();
         let conflict_path = team.join("conflict.txt");
         assert!(cloudsync::cloud::is_placeholder(&conflict_path));
-        let remote_edit = data(10, 950);
+        // Keep the same length as the placeholder identity: writing to an
+        // offline placeholder hydrates it before the agent has seen this remote
+        // revision, and the strict range callback requires the signed URL's
+        // total to match the identity size.
+        let remote_edit = data(10, 800);
         let local_edit = data(11, 777);
         mock.fixture_update(conflict_id, &remote_edit);
         fs::write(&conflict_path, &local_edit).unwrap();
-        sync.sync(true).unwrap();
+        sync.sync(true).unwrap_or_else(|error| panic!("conflict sync failed: {error:#}"));
         assert_eq!(fs::read(&conflict_path).unwrap(), remote_edit, "remote version stays canonical at the original path");
         let mut copies: Vec<PathBuf> = fs::read_dir(&team).unwrap().filter_map(|entry| entry.ok().map(|e| e.path())).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("conflict (conflict copy "))).collect();
         assert_eq!(copies.len(), 1, "local placeholder edit should be preserved as one conflict copy");
