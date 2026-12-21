@@ -9,6 +9,7 @@
 
 namespace wps_ui {
 constexpr wchar_t sign_in_url[]=L"https://www.kdocs.cn/latest";
+constexpr wchar_t login_url[]=L"https://account.wps.cn/v1/accountlogin?keeponline=true&loginpageiframe=true";
 constexpr size_t max_cookie_chars=64*1024;
 constexpr size_t max_inspect_depth=8;
 constexpr size_t max_inspect_nodes=2000;
@@ -219,6 +220,7 @@ struct WpsSetup{
     ProgressRing progress{nullptr};
     PasswordBox cookie{nullptr};
     Button openSignIn{nullptr},paste{nullptr},verify{nullptr},test{nullptr};
+    Button webSignIn{nullptr};
     RadioButton scopeDrive{nullptr},scopeFolders{nullptr};
     TextBox root{nullptr},state{nullptr},interval{nullptr};
     ToggleSwitch deleteBoth{nullptr};

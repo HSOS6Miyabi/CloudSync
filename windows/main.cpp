@@ -48,6 +48,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Windowing.h>
+#include <winrt/Microsoft.Web.WebView2.Core.h>
 
 extern "C" {
 HRESULT __stdcall MddBootstrapInitialize2(UINT32,PCWSTR,PACKAGE_VERSION,UINT32) noexcept;
@@ -526,6 +527,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ComboBox transport{nullptr};
     ComboBox languagePicker{nullptr};
     bool rebuilding=false;
+    Window wpsLoginWindow{nullptr};
+    WebView2 wpsLoginView{nullptr};
+    TextBlock wpsLoginStatus{nullptr};
+    Button wpsLoginUse{nullptr},wpsLoginCancel{nullptr};
+    ProgressRing wpsLoginProgress{nullptr};
+    Microsoft::UI::Dispatching::DispatcherQueueTimer wpsLoginTimer{nullptr};
+    bool wpsLoginOpen=false,wpsLoginSignedIn=false,wpsLoginChecking=false,wpsLoginCapturing=false;
     Button gearButton{nullptr};MenuFlyout settingsMenu{nullptr},pauseOptions{nullptr};
     MenuFlyoutItem pauseCommand{nullptr},resumeItem{nullptr},firstPauseItem{nullptr};
     bool openingPause=false;
@@ -817,6 +825,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void finish_quit(){
         if(timer)timer.Stop();
+        if(wpsLoginOpen||wpsLoginWindow||wpsLoginView)close_wps_login();
         if(trayAdded){NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;Shell_NotifyIconW(NIM_DELETE,&n);trayAdded=false;}
         if(trayIcon){DestroyIcon(trayIcon);trayIcon=nullptr;}
         if(trayWindow){DestroyWindow(trayWindow);trayWindow=nullptr;}
@@ -1278,7 +1287,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         bool busy=wps_busy(s),idle=!busy&&!s->closed;
         if(s->progress){s->progress.IsActive(busy);s->progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);}
         if(s->dialog){s->dialog.IsPrimaryButtonEnabled(idle);s->dialog.IsSecondaryButtonEnabled(idle);}
-        for(auto button:{s->openSignIn,s->paste,s->verify,s->test})if(button)button.IsEnabled(idle);
+        for(auto button:{s->openSignIn,s->paste,s->webSignIn,s->verify,s->test})if(button)button.IsEnabled(idle);
+        if(s->webSignIn)s->webSignIn.IsEnabled(idle&&!wpsLoginOpen);
         if(s->cookie)s->cookie.IsEnabled(idle);
         if(s->scopeDrive)s->scopeDrive.IsEnabled(idle);
         if(s->scopeFolders)s->scopeFolders.IsEnabled(idle);
@@ -1455,11 +1465,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         s->form.Children().Append(subdued(L"Sync a local folder with your WPS 365 drive. CloudSync signs in with your browser session cookie; it never asks for or stores your WPS password."));
 
         step(L"1 · Sign in to WPS 365");
-        note(L"Open WPS in your default browser and sign in. Then copy the Cookie request header from your browser developer tools, paste it below, and verify it. The cookie is masked and never written to logs or status text.");
+        note(L"Sign in directly in CloudSync (recommended), or open WPS in your default browser, copy the Cookie request header from browser developer tools, paste it below, and verify it. The cookie is masked and never written to logs or status text.");
         auto signInRow=StackPanel();signInRow.Orientation(Orientation::Horizontal);signInRow.Spacing(8);
         s->openSignIn=button(L"Open WPS sign-in");s->openSignIn.HorizontalAlignment(HorizontalAlignment::Left);
+        s->webSignIn=button(L"Sign in in CloudSync");s->webSignIn.HorizontalAlignment(HorizontalAlignment::Left);
         s->paste=button(L"Paste from clipboard");s->paste.HorizontalAlignment(HorizontalAlignment::Left);
-        signInRow.Children().Append(s->openSignIn);signInRow.Children().Append(s->paste);s->form.Children().Append(signInRow);
+        signInRow.Children().Append(s->openSignIn);signInRow.Children().Append(s->webSignIn);signInRow.Children().Append(s->paste);s->form.Children().Append(signInRow);
         auto guide=Expander();guide.Header(box_value(ui::htr(L"How to copy your WPS cookie")));guide.HorizontalAlignment(HorizontalAlignment::Stretch);guide.HorizontalContentAlignment(HorizontalAlignment::Stretch);
         guide.Content(text(L"1. Select Open WPS sign-in and sign in to your WPS 365 account in the browser.\n2. Press F12, open the Network tab, and refresh the kdocs.cn page.\n3. Select a request to kdocs.cn and copy the full value of its Cookie request header (not the Set-Cookie response header).\n4. Paste it above, select Verify & load WPS folders, then choose what to sync.",13));
         s->form.Children().Append(guide);
@@ -1527,6 +1538,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",wps_ui::sign_in_url,nullptr,nullptr,SW_SHOWNORMAL))<=32)
                 set_wps_status(s,L"Could not open the default browser. Open https://www.kdocs.cn/latest manually.",2);
         });
+        s->webSignIn.Click([this,s](auto&&,auto&&){open_wps_web_login(s);});
         s->paste.Click([this,s](auto&&,auto&&){
             if(wps_busy(s)||s->closed)return;
             std::wstring text;
@@ -1682,6 +1694,155 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             set_wps_status(s,L"WPS 365 test passed: sign-in, listing, upload, read-back and deletion verified.",1);
         }
     }
+    static bool wps_cookie_header_signed_in(std::wstring const& header){
+        bool hasKso=false,hasWps=false;size_t start=0;
+        while(start<=header.size()){
+            auto end=header.find(L';',start);if(end==std::wstring::npos)end=header.size();
+            auto part=wps_ui::trim_copy(header.substr(start,end-start));
+            if(part.starts_with(L"kso_sid=")&&part.size()>8)hasKso=true;
+            if(part.starts_with(L"wps_sid=")&&part.size()>8)hasWps=true;
+            if(end==header.size())break;start=end+1;
+        }
+        return hasKso&&hasWps;
+    }
+    Windows::Foundation::IAsyncOperation<hstring> collect_wps_cookie_header(WebView2 view){
+        auto core=view.CoreWebView2();if(!core)co_return hstring{};
+        auto manager=core.CookieManager();
+        const wchar_t* uris[]={L"https://account.wps.cn/",L"https://account.wps.cn/passport/",L"https://account.wps.cn/passport/secure/",L"https://drive.wps.cn/",L"https://www.kdocs.cn/"};
+        std::vector<std::pair<std::wstring,std::wstring>> ordered;std::set<std::wstring> seen;
+        for(auto uri:uris){
+            auto cookies=co_await manager.GetCookiesAsync(hstring(uri));
+            for(auto const& cookie:cookies){
+                auto name=std::wstring(cookie.Name());auto value=std::wstring(cookie.Value());
+                auto domain=std::wstring(cookie.Domain()),path=std::wstring(cookie.Path());
+                if(name.empty())continue;
+                auto key=name+L"\n"+domain+L"\n"+path;
+                if(!seen.insert(key).second||value.empty())continue;
+                if(!value.empty())ordered.emplace_back(std::move(name),std::move(value));
+            }
+        }
+        std::wstring header;
+        for(auto& [name,value]:ordered){
+            if(!header.empty())header+=L"; ";
+            header+=name;header.push_back(L'=');header+=value;
+            if(!value.empty())SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));
+        }
+        co_return hstring(header);
+    }
+    void close_wps_login(){
+        if(!wpsLoginOpen&&!wpsLoginWindow&&!wpsLoginView)return;
+        wpsLoginOpen=false;
+        if(wpsLoginTimer){try{wpsLoginTimer.Stop();}catch(...){}wpsLoginTimer=nullptr;}
+        auto view=wpsLoginView;auto window=wpsLoginWindow;
+        wpsLoginView=nullptr;wpsLoginStatus=nullptr;wpsLoginUse=nullptr;wpsLoginCancel=nullptr;wpsLoginProgress=nullptr;wpsLoginWindow=nullptr;
+        if(view){try{view.Close();}catch(...){}}
+        if(window){try{window.Close();}catch(...){}}
+        if(settings)EnableWindow(hwnd(settings),TRUE);
+        wpsLoginSignedIn=false;wpsLoginChecking=false;wpsLoginCapturing=false;
+    }
+    winrt::fire_and_forget wps_login_probe(){
+        if(!wpsLoginOpen||wpsLoginChecking||wpsLoginCapturing||!wpsLoginView)co_return;
+        wpsLoginChecking=true;
+        try{
+            auto view=wpsLoginView;
+            if(view){
+                auto raw=co_await collect_wps_cookie_header(view);std::wstring header(raw);
+                bool signedIn=wps_cookie_header_signed_in(header);wps_ui::zero_string(header);
+                if(wpsLoginOpen&&!wpsLoginCapturing&&wpsLoginStatus&&signedIn!=wpsLoginSignedIn){
+                    wpsLoginSignedIn=signedIn;
+                    if(wpsLoginUse)wpsLoginUse.IsEnabled(wpsLoginSignedIn);
+                    wpsLoginStatus.Foreground(wpsLoginSignedIn?success_brush(settings_theme()):brush(128,128,128));
+                    wpsLoginStatus.Opacity(wpsLoginSignedIn?1.0:.72);
+                    wpsLoginStatus.Text(ui::htr(wpsLoginSignedIn?L"Signed in — use this session":L"Waiting for WPS sign-in…"));
+                }
+            }
+        }catch(...){}
+        wpsLoginChecking=false;
+    }
+    winrt::fire_and_forget wps_login_use(std::shared_ptr<wps_ui::WpsSetup> s){
+        if(!s||s->closed||wpsLoginCapturing||!wpsLoginOpen||!wpsLoginView||!wpsLoginUse||!wpsLoginCancel||!wpsLoginStatus)co_return;
+        auto lifetime=get_strong();
+        wpsLoginCapturing=true;wpsLoginUse.IsEnabled(false);wpsLoginCancel.IsEnabled(false);
+        wpsLoginStatus.Foreground(brush(128,128,128));wpsLoginStatus.Opacity(.72);wpsLoginStatus.Text(ui::htr(L"Capturing WPS session…"));
+        if(wpsLoginProgress){wpsLoginProgress.IsActive(true);wpsLoginProgress.Visibility(Visibility::Visible);}
+        std::wstring cookie;std::string error;
+        try{auto raw=co_await collect_wps_cookie_header(wpsLoginView);cookie=std::wstring(raw);}catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
+        if(error.empty()&&wps_cookie_header_signed_in(cookie)&&!cookie.empty()){
+            try{cookie=wps_ui::normalize_cookie(cookie);}catch(std::exception const& e){error=e.what();}
+        }
+        if(error.empty()&&!wps_cookie_header_signed_in(cookie))wps_ui::zero_string(cookie);
+        if(!wpsLoginOpen||s->closed){wps_ui::zero_string(cookie);co_return;}
+        wpsLoginCapturing=false;
+        if(error.empty()&&!cookie.empty()){
+            if(s->cookie)s->cookie.Password(hstring(cookie));
+            wps_ui::zero_string(cookie);
+            close_wps_login();
+            set_wps_status(s,L"WPS session captured. Verifying…",0);
+            wps_verify(s,false);
+            co_return;
+        }
+        wps_ui::zero_string(cookie);
+        if(wpsLoginProgress){wpsLoginProgress.IsActive(false);wpsLoginProgress.Visibility(Visibility::Collapsed);}
+        if(wpsLoginCancel)wpsLoginCancel.IsEnabled(true);
+        if(wpsLoginUse)wpsLoginUse.IsEnabled(wpsLoginSignedIn);
+        if(wpsLoginStatus){
+            std::wstring message=error.empty()?ui::tr(L"No WPS session cookie was found yet. Finish signing in, then try again."):ui::tr(L"Could not read the WPS session cookies: ")+ui::tr(std::wstring(to_hstring(error)));
+            wpsLoginStatus.Text(hstring(message));wpsLoginStatus.Opacity(1.0);wpsLoginStatus.Foreground(critical_brush(settings_theme()));
+        }
+    }
+    winrt::fire_and_forget open_wps_web_login(std::shared_ptr<wps_ui::WpsSetup> s){
+        if(!s||s->closed||wps_busy(s)||wpsLoginOpen)co_return;
+        auto lifetime=get_strong();
+        try{
+            auto folder=(fs::path(local_app_data())/L"CloudSync"/L"WpsLogin");
+            fs::create_directories(folder);
+            SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER",folder.c_str());
+            wpsLoginWindow=Window();wpsLoginWindow.Title(ui::htr(L"Sign in to WPS 365"));
+            auto rootGrid=Grid();row_def(rootGrid,GridUnitType::Auto);row_def(rootGrid,GridUnitType::Star);row_def(rootGrid,GridUnitType::Auto);
+            auto header=StackPanel();header.Padding({20,16,20,8});header.Spacing(6);
+            header.Children().Append(text(ui::htr(L"Sign in to WPS 365"),20,true));
+            header.Children().Append(subdued(L"Sign in with your WPS account in this window. CloudSync reads the session cookies only after you choose Use this session; your password is entered directly on the official WPS page."));
+            wpsLoginStatus=subdued(L"Opening WPS sign-in…");wpsLoginStatus.TextWrapping(TextWrapping::Wrap);
+            Automation::AutomationProperties::SetLiveSetting(wpsLoginStatus,Automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(wpsLoginStatus);
+            rootGrid.Children().Append(header);
+            wpsLoginView=WebView2();wpsLoginView.Margin({20,0,20,0});Grid::SetRow(wpsLoginView,1);rootGrid.Children().Append(wpsLoginView);
+            auto footer=StackPanel();footer.Orientation(Orientation::Horizontal);footer.Spacing(8);footer.HorizontalAlignment(HorizontalAlignment::Right);footer.Padding({20,12,20,16});
+            wpsLoginProgress=ProgressRing();wpsLoginProgress.Width(18);wpsLoginProgress.Height(18);wpsLoginProgress.IsActive(true);footer.Children().Append(wpsLoginProgress);
+            wpsLoginUse=button(L"Use this session");wpsLoginUse.IsEnabled(false);footer.Children().Append(wpsLoginUse);
+            wpsLoginCancel=button(L"Cancel sign-in");footer.Children().Append(wpsLoginCancel);
+            Grid::SetRow(footer,2);rootGrid.Children().Append(footer);
+            wpsLoginWindow.Content(rootGrid);
+            wpsLoginWindow.Closed([this](auto&&,auto&&){if(wpsLoginOpen)close_wps_login();});
+            wpsLoginUse.Click([this,s](auto&&,auto&&){wps_login_use(s);});
+            wpsLoginCancel.Click([this](auto&&,auto&&){close_wps_login();});
+            RECT sr{};GetWindowRect(hwnd(settings),&sr);MONITORINFO mi{sizeof(mi)};int width=800,height=700,x=0,y=0;
+            if(GetMonitorInfoW(MonitorFromWindow(hwnd(settings),MONITOR_DEFAULTTONEAREST),&mi)){
+                width=std::min(width,static_cast<int>(mi.rcWork.right-mi.rcWork.left)-40);height=std::min(height,static_cast<int>(mi.rcWork.bottom-mi.rcWork.top)-40);
+                x=std::clamp(static_cast<int>(sr.left+(sr.right-sr.left-width)/2),static_cast<int>(mi.rcWork.left),static_cast<int>(mi.rcWork.right)-width);
+                y=std::clamp(static_cast<int>(sr.top+(sr.bottom-sr.top-height)/2),static_cast<int>(mi.rcWork.top),static_cast<int>(mi.rcWork.bottom)-height);
+            }
+            wpsLoginWindow.AppWindow().MoveAndResize({x,y,width,height});
+            SetWindowLongPtrW(hwnd(wpsLoginWindow),GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(hwnd(settings)));
+            wpsLoginOpen=true;wpsLoginSignedIn=false;wpsLoginChecking=false;wpsLoginCapturing=false;
+            EnableWindow(hwnd(settings),FALSE);wpsLoginWindow.Activate();
+            try{
+                co_await wpsLoginView.EnsureCoreWebView2Async();
+                if(!wpsLoginOpen)co_return;
+                wpsLoginView.Source(Windows::Foundation::Uri(hstring(wps_ui::login_url)));
+                if(wpsLoginStatus){wpsLoginStatus.Text(ui::htr(L"Waiting for WPS sign-in…"));}
+                wpsLoginTimer=settings.DispatcherQueue().CreateTimer();wpsLoginTimer.Interval(std::chrono::milliseconds(1000));
+                wpsLoginTimer.Tick([this](auto&&,auto&&){wps_login_probe();});wpsLoginTimer.Start();
+            }catch(hresult_error const& e){
+                if(wpsLoginOpen&&wpsLoginStatus){wpsLoginStatus.Text(hstring(ui::tr(L"The embedded WPS sign-in could not start: ")+std::wstring(e.message())));wpsLoginStatus.Opacity(1.0);wpsLoginStatus.Foreground(critical_brush(settings_theme()));}
+                if(wpsLoginProgress){wpsLoginProgress.IsActive(false);wpsLoginProgress.Visibility(Visibility::Collapsed);}
+            }
+            catch(std::exception const& e){
+                if(wpsLoginOpen&&wpsLoginStatus){wpsLoginStatus.Text(hstring(ui::tr(L"The embedded WPS sign-in could not start: ")+std::wstring(to_hstring(e.what()))));wpsLoginStatus.Opacity(1.0);wpsLoginStatus.Foreground(critical_brush(settings_theme()));}
+                if(wpsLoginProgress){wpsLoginProgress.IsActive(false);wpsLoginProgress.Visibility(Visibility::Collapsed);}
+            }
+        }catch(hresult_error const& e){close_wps_login();set_wps_status(s,ui::tr(L"Could not open WPS sign-in: ")+std::wstring(e.message()),2);}
+        catch(std::exception const& e){close_wps_login();set_wps_status(s,ui::tr(L"Could not open WPS sign-in: ")+std::wstring(to_hstring(e.what())),2);}
+    }
     winrt::fire_and_forget edit_wps_setup(){
         if(wpsSetup||storageEditorOpen||storageTestBusy||quitting)co_return;
         auto lifetime=get_strong();
@@ -1699,6 +1860,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!s->savedCookie.empty())wps_verify(s,true);
             auto result=co_await operation;
             s->closed=true;
+            if(wpsLoginOpen||wpsLoginWindow||wpsLoginView)close_wps_login();
             if(s->themeHooked){themeRoot.ActualThemeChanged(s->themeToken);s->themeHooked=false;}
             wpsSetup.reset();
             if(s->saved){
@@ -2360,6 +2522,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 throw std::runtime_error("WPS 365 setup dialog did not lay out");
             if(!setup->conflictCopies||setup->conflictCopies.ActualWidth()<=0||!setup->conflictCopies.IsOn()||!setup->conflictCopies.IsEnabled())
                 throw std::runtime_error("WPS 365 conflict-copy toggle does not default to on and enabled");
+            if(!setup->webSignIn||setup->webSignIn.ActualWidth()<=0||!setup->webSignIn.IsEnabled()||
+                std::wstring(setup->webSignIn.Content().as<TextBlock>().Text())!=ui::tr(L"Sign in in CloudSync"))
+                throw std::runtime_error("WPS 365 in-app sign-in button is missing or incorrectly labelled");
+            wchar_t webTest[8]{};auto webTestLength=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_WEBVIEW",webTest,8);
+            if(webTestLength&&webTestLength<8&&webTest[0]==L'1'){
+                open_wps_web_login(setup);
+                for(int attempt=0;attempt<160&&wpsLoginOpen&&!wpsLoginTimer;++attempt){
+                    if(wpsLoginStatus&&std::wstring(wpsLoginStatus.Text()).find(L"could not start")!=std::wstring::npos)break;
+                    co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                }
+                if(!wpsLoginOpen||!wpsLoginTimer)throw std::runtime_error("WebView2 WPS sign-in window did not initialize");
+                co_await winrt::resume_after(std::chrono::milliseconds(1200));co_await ui;
+                close_wps_login();
+                co_await winrt::resume_after(std::chrono::milliseconds(250));co_await ui;
+            }
             bool cloudSupported=wps_cloud_filter_supported();
             bool expectedCloud=cloudSupported&&nativeCloudPreference;
             if(!setup->cloudFiles||setup->cloudFiles.ActualWidth()<=0||setup->cloudFiles.IsOn()!=expectedCloud||setup->cloudFiles.IsEnabled()!=cloudSupported||

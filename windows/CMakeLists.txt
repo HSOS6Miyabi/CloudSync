@@ -53,6 +53,16 @@ if(NOT EXISTS "${BOOTSTRAP_DLL}")
 endif()
 add_custom_command(TARGET CloudSyncDesktop POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${BOOTSTRAP_DLL}" "$<TARGET_FILE_DIR:CloudSyncDesktop>")
+set(WEBVIEW2_CORE_DLL "${CMAKE_CURRENT_SOURCE_DIR}/webview2/${APP_ARCH}/Microsoft.Web.WebView2.Core.dll")
+set(WEBVIEW2_LOADER_DLL "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/bin/${APP_ARCH}/WebView2Loader.dll")
+if(EXISTS "${WEBVIEW2_CORE_DLL}")
+    add_custom_command(TARGET CloudSyncDesktop POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${WEBVIEW2_CORE_DLL}" "$<TARGET_FILE_DIR:CloudSyncDesktop>")
+endif()
+if(EXISTS "${WEBVIEW2_LOADER_DLL}")
+    add_custom_command(TARGET CloudSyncDesktop POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${WEBVIEW2_LOADER_DLL}" "$<TARGET_FILE_DIR:CloudSyncDesktop>")
+endif()
 
 add_library(CloudSyncShell SHARED shell_command.cpp shell_command.def)
 add_executable(CloudSyncShellHost WIN32 shell_host.cpp)
