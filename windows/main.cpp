@@ -10,6 +10,7 @@
 #include <appmodel.h>
 #include <shobjidl.h>
 #include <shellapi.h>
+#include <winsvc.h>
 #include <microsoft.ui.xaml.window.h>
 #include <cmath>
 #include <ctime>
@@ -56,6 +57,7 @@ using namespace winrt;
 using namespace Microsoft::UI::Xaml;
 using namespace Microsoft::UI::Xaml::Controls;
 using namespace Microsoft::UI::Xaml::Media;
+#include "ui_language.h"
 extern "C" int32_t cs_lock_verified_update(const wchar_t*,const wchar_t*,const uint8_t*,HANDLE*);
 namespace fs=std::filesystem;
 namespace {
@@ -171,13 +173,17 @@ std::string run_agent(std::wstring arguments,std::wstring password={},std::wstri
 }
 SolidColorBrush brush(uint8_t r,uint8_t g,uint8_t b,uint8_t a=255){return SolidColorBrush(Windows::UI::Color{a,r,g,b});}
 TextBlock text(hstring const& value,double size=14,bool bold=false){
+    TextBlock t;t.Text(hstring(ui::tr(std::wstring(value))));t.FontSize(size);t.TextWrapping(TextWrapping::Wrap);
+    if(bold)t.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());return t;
+}
+TextBlock raw_text(hstring const& value,double size=14,bool bold=false){
     TextBlock t;t.Text(value);t.FontSize(size);t.TextWrapping(TextWrapping::Wrap);
     if(bold)t.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());return t;
 }
 Button button(hstring const& title){
-    Button b;auto label=text(title);label.TextAlignment(TextAlignment::Center);
+    Button b;auto localized=ui::tr(std::wstring(title));auto label=text(hstring(localized));label.TextAlignment(TextAlignment::Center);
     b.Content(label);b.Padding({14,8,14,8});b.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetName(b,title);return b;
+    Automation::AutomationProperties::SetName(b,hstring(localized));return b;
 }
 Border card(UIElement const& body){
     Border b;b.CornerRadius({12,12,12,12});b.Padding({22,20,22,20});
@@ -188,15 +194,89 @@ FontIcon glyph(hstring const& symbol,double size=18){
 }
 Button icon_button(hstring const& label,hstring const& symbol){
     Button b;b.Content(glyph(symbol));b.Padding({8,8,8,8});b.Background(brush(0,0,0,0));
-    Automation::AutomationProperties::SetName(b,label);ToolTipService::SetToolTip(b,box_value(label));return b;
+    auto localized=ui::tr(std::wstring(label));Automation::AutomationProperties::SetName(b,hstring(localized));ToolTipService::SetToolTip(b,box_value(hstring(localized)));return b;
 }
 void row_def(Grid const& grid,GridUnitType unit,double value=1){RowDefinition r;r.Height({value,unit});grid.RowDefinitions().Append(r);}
 void col_def(Grid const& grid,GridUnitType unit,double value=1){ColumnDefinition c;c.Width({value,unit});grid.ColumnDefinitions().Append(c);}
 TextBlock subdued(hstring const& value,double size=13){auto t=text(value,size);t.Opacity(.72);return t;}
+TextBlock raw_subdued(hstring const& value,double size=13){auto t=raw_text(value,size);t.Opacity(.72);return t;}
 void ellipsis(TextBlock const& t){t.TextWrapping(TextWrapping::NoWrap);t.TextTrimming(TextTrimming::CharacterEllipsis);t.MaxLines(1);}
 Border separator(){Border b;b.Height(1);b.Background(brush(128,128,128,45));return b;}
+SolidColorBrush critical_brush(ElementTheme theme){return theme==ElementTheme::Dark?brush(255,163,163):brush(176,32,32);}
+SolidColorBrush success_brush(ElementTheme theme){return theme==ElementTheme::Dark?brush(112,225,158):brush(20,122,62);}
+SolidColorBrush warning_brush(ElementTheme theme){return theme==ElementTheme::Dark?brush(255,205,128):brush(148,82,0);}
+std::wstring capped_text(std::wstring const& value,size_t limit=1200){
+    if(value.size()<=limit)return value;
+    std::wstring result=value.substr(0,limit);
+    while(!result.empty()&&(result.back()==L'\r'||result.back()==L'\n'))result.pop_back();
+    return result+L"…";
+}
+unsigned parse_interval(std::wstring raw,unsigned low,unsigned high,wchar_t const* message){
+    size_t first=0,last=raw.size();while(first<last&&iswspace(raw[first]))++first;while(last>first&&iswspace(raw[last-1]))--last;
+    auto value=raw.substr(first,last-first);size_t end=0;unsigned long number=0;
+    auto fail=[&]{throw std::runtime_error(to_string(hstring(message)));};
+    try{number=std::stoul(value,&end);}catch(...){fail();}
+    if(value.empty()||end!=value.size()||number<low||number>high)fail();
+    return static_cast<unsigned>(number);
+}
+bool toggle_checked(Microsoft::UI::Xaml::Controls::Primitives::ToggleButton const& control){auto value=control.IsChecked();return value&&value.Value();}
+bool wps_cloud_filter_supported(){
+    static int cached=-1;if(cached>=0)return cached==1;
+    bool api=false;
+    auto ntdll=GetModuleHandleW(L"ntdll.dll");
+    if(ntdll&&GetProcAddress(ntdll,"RtlSetProcessPlaceholderCompatibilityMode")){
+        if(HMODULE cldapi=LoadLibraryExW(L"cldapi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32)){
+            api=GetProcAddress(cldapi,"CfRegisterSyncRoot")&&GetProcAddress(cldapi,"CfConnectSyncRoot")&&GetProcAddress(cldapi,"CfUpdatePlaceholder");
+            FreeLibrary(cldapi);
+        }
+    }
+    bool driver=false;
+    if(api){
+        SC_HANDLE manager=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT);
+        if(manager){
+            SC_HANDLE service=OpenServiceW(manager,L"cldflt",SERVICE_QUERY_STATUS);
+            if(service){driver=true;CloseServiceHandle(service);}
+            CloseServiceHandle(manager);
+        }
+        if(!driver){
+            wchar_t system[32768]{};auto length=GetSystemDirectoryW(system,32768);
+            if(length&&length<32768){std::error_code ec;driver=fs::is_regular_file(fs::path(std::wstring(system,length))/L"drivers"/L"cldflt.sys",ec)&&!ec;}
+        }
+    }
+    cached=api&&driver?1:0;return cached==1;
+}
+std::wstring volume_filesystem(std::wstring const& path){
+    if(path.empty())return {};
+    std::error_code ec;if(!fs::is_directory(path,ec)||ec)return {};
+    wchar_t mount[32768]{};if(!GetVolumePathNameW(path.c_str(),mount,32768))return {};
+    wchar_t filesystem[64]{};if(!GetVolumeInformationW(mount,nullptr,0,nullptr,nullptr,nullptr,filesystem,64))return {};
+    return filesystem;
+}
+std::wstring cloud_files_state(bool enabled,bool available){
+    if(enabled&&available)return ui::tr(L"On — online-only files may hydrate when opened; files created or edited locally remain ordinary files unless WPS sync marks them as placeholders.");
+    if(enabled&&!available)return ui::tr(L"On in the configuration, but Windows Cloud Filter is unavailable on this PC — files download normally.");
+    if(!available)return ui::tr(L"Unavailable on this PC (requires NTFS and Windows Cloud Filter) — files download normally.");
+    return ui::tr(L"Off — files download normally.");
+}
+std::wstring read_clipboard_text(){
+    if(!OpenClipboard(nullptr))throw std::runtime_error("Cannot open the clipboard. Try copying the cookie again.");
+    std::wstring result;
+    if(auto handle=GetClipboardData(CF_UNICODETEXT)){
+        if(auto pointer=static_cast<wchar_t*>(GlobalLock(handle))){
+            result=pointer;GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    if(result.size()>2*1024*1024)result.resize(2*1024*1024);
+    return result;
+}
+void heading(TextBlock const& block){
+    block.FontSize(18);block.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());
+    Automation::AutomationProperties::SetHeadingLevel(block,Automation::Peers::AutomationHeadingLevel::Level2);
+}
 HWND hwnd(Window const& w){HWND h{};check_hresult(w.as<::IWindowNative>()->get_WindowHandle(&h));return h;}
 #include "storage_settings.h"
+#include "wps_setup.h"
 std::vector<std::pair<std::wstring,std::wstring>> storage_environment(std::wstring const& path){
     std::vector<std::pair<std::wstring,std::wstring>> result;
     if(path.empty())return result;
@@ -300,6 +380,12 @@ struct SetupWindowGuard{
 void capture_visual(Window const& w,fs::path const& directory,std::wstring const& name,bool popup=false,SetupWindowGuard* setup=nullptr){
     auto h=hwnd(w);
     if(!IsWindowVisible(h)||IsIconic(h))throw std::runtime_error("Screenshot window is not visible");
+    wchar_t skip[8]{};auto skipLength=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_SKIP_CAPTURE",skip,8);
+    if(skipLength&&skipLength<8&&wcscmp(skip,L"1")==0){
+        RECT bounds{};if(!GetWindowRect(h,&bounds)||bounds.right-bounds.left<200||bounds.bottom-bounds.top<150)
+            throw std::runtime_error("Test window has an invalid size");
+        fs::create_directories(directory);trace("screenshot skipped (local test hook) "+to_string(hstring(name)));return;
+    }
     // The runner may display first-run system windows. Capture only when
     // the intended application is actually visible above other processes.
     if(!popup){
@@ -370,7 +456,7 @@ std::wstring size_text(uint64_t n){
 std::wstring time_text(uint64_t stamp){
     std::time_t value=static_cast<std::time_t>(stamp);std::tm t{};
     if(localtime_s(&t,&value)!=0)return {};
-    wchar_t b[64]{};wcsftime(b,64,L"%b %d, %H:%M",&t);return b;
+    wchar_t b[64]{};wcsftime(b,64,ui::chinese()?L"%m月%d日 %H:%M":L"%b %d, %H:%M",&t);return b;
 }
 void startup_setting(bool enabled){
     for(auto const& id:profile_ids())enabled=enabled||profile_autostart(id);
@@ -427,11 +513,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
     PasswordBox token{nullptr},repositoryPassword{nullptr};
     ComboBox storageMode{nullptr};TextBox storageConfig{nullptr},repositoryLabel{nullptr},remoteCheck{nullptr};
-    Button configureStorage{nullptr},testStorage{nullptr},importStorage{nullptr};TextBlock storageSummary{nullptr};
+    Button configureStorage{nullptr},testStorage{nullptr},importStorage{nullptr};TextBlock storageSummary{nullptr},storageTestNote{nullptr};
+    UIElement storageCard{nullptr},wpsCard{nullptr};Button wpsConfigure{nullptr},wpsTestStorage{nullptr};TextBlock wpsSummary{nullptr},wpsCloudSummary{nullptr},wpsTestNote{nullptr},wpsConnectionHint{nullptr};
+    TextBox wpsConfigPath{nullptr};
+    std::shared_ptr<wps_ui::WpsSetup> wpsSetup;
+    std::wstring wpsPolling=L"60";
+    ProgressRing storageProgress{nullptr};
+    int settingsStatusKind=0;
     bool storageEditorOpen=false,storageTestBusy=false;
     ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr};
+    ComboBox languagePicker{nullptr};
+    bool rebuilding=false;
     Button gearButton{nullptr};MenuFlyout settingsMenu{nullptr},pauseOptions{nullptr};
     MenuFlyoutItem pauseCommand{nullptr},resumeItem{nullptr},firstPauseItem{nullptr};
     bool openingPause=false;
@@ -465,28 +559,55 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 
     void add_log(std::wstring const& line){
         log+=line+L"\r\n";if(log.size()>24000)log.erase(0,log.size()-18000);
-        if(activity)activity.Text(hstring(log));
+        if(activity)activity.Text(hstring(ui::tr_multiline(log)));
+    }
+    ElementTheme settings_theme() const{
+        if(settings)if(auto root=settings.Content().try_as<FrameworkElement>())return root.ActualTheme();
+        return ElementTheme::Light;
+    }
+    ElementTheme panel_theme() const{
+        if(panel)if(auto root=panel.Content().try_as<FrameworkElement>())return root.ActualTheme();
+        return ElementTheme::Light;
+    }
+    void apply_settings_status_style(){
+        if(!settingsStatus)return;
+        settingsStatus.Opacity(settingsStatusKind==0?.72:1.0);
+        if(settingsStatusKind==2)settingsStatus.Foreground(critical_brush(settings_theme()));
+        else if(settingsStatusKind==1)settingsStatus.Foreground(success_brush(settings_theme()));
+        else settingsStatus.ClearValue(TextBlock::ForegroundProperty());
+        Automation::AutomationProperties::SetLiveSetting(settingsStatus,settingsStatusKind==2?Automation::Peers::AutomationLiveSetting::Assertive:Automation::Peers::AutomationLiveSetting::Polite);
+    }
+    void settings_message(std::wstring const& message,int kind=0){
+        if(!settingsStatus)return;
+        auto shown=ui::tr(message);settingsStatusKind=kind;settingsStatus.Text(hstring(kind==2?capped_text(shown):shown));apply_settings_status_style();
+    }
+    void settings_failure(std::wstring const& prefix,std::wstring const& detail){
+        add_log(prefix+detail);settings_message(ui::tr(prefix)+ui::tr(detail),2);
     }
     void balloon(std::wstring const& title,std::wstring const& message,DWORD flags){
         if(!trayAdded)return;NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_INFO;n.dwInfoFlags=flags;
-        wcsncpy_s(n.szInfoTitle,title.c_str(),_TRUNCATE);wcsncpy_s(n.szInfo,message.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
+        auto shownTitle=ui::tr(title),shownMessage=ui::tr(message);
+        wcsncpy_s(n.szInfoTitle,shownTitle.c_str(),_TRUNCATE);wcsncpy_s(n.szInfo,shownMessage.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
     }
     void tray_update(int icon,hstring const& title){
         if(!trayAdded)return;
         if(iconState!=icon){auto next=make_cloud_icon(icon);if(next){if(trayIcon)DestroyIcon(trayIcon);trayIcon=next;}iconState=icon;}
         NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_TIP|NIF_SHOWTIP|NIF_ICON;n.hIcon=trayIcon;
-        std::wstring tip=profile_title()+L" — "+std::wstring(title);wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
+        std::wstring tip=profile_title()+L" — "+ui::tr(std::wstring(title));wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
     }
     void update_status(hstring const& title,hstring const& description,bool busy,int icon=0){
-        status.Text(title);detail.Text(description);settingsStatus.Text(title);progress.IsActive(busy);
+        auto rawTitle=std::wstring(title),shownTitle=ui::tr(rawTitle),shownDescription=ui::tr(std::wstring(description));
+        status.Text(hstring(shownTitle));detail.Text(hstring(capped_text(shownDescription)));settingsStatus.Text(hstring(shownTitle));settingsStatusKind=icon==2?2:0;apply_settings_status_style();
+        Automation::AutomationProperties::SetLiveSetting(detail,icon==2?Automation::Peers::AutomationLiveSetting::Assertive:Automation::Peers::AutomationLiveSetting::Polite);
+        progress.IsActive(busy);
         progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);statusIcon.Visibility(busy?Visibility::Collapsed:Visibility::Visible);
-        statusIcon.Glyph(icon==2?L"\uEA39":icon==3?(title==L"Syncing is paused"||title==L"Pausing synchronization"?L"\uE769":L"\uE753"):L"\uE73E");
-        statusIcon.Foreground(icon==2?brush(205,94,30):icon==3?brush(128,128,128):brush(23,153,75));
-        wasBusy=busy;tray_update(icon,title);
+        statusIcon.Glyph(icon==2?L"\uEA39":icon==3?(rawTitle==L"Syncing is paused"||rawTitle==L"Pausing synchronization"?L"\uE769":L"\uE753"):L"\uE73E");
+        statusIcon.Foreground(icon==2?critical_brush(panel_theme()):icon==3?brush(128,128,128):success_brush(panel_theme()));
+        wasBusy=busy;tray_update(icon,hstring(shownTitle));
     }
     void safe(std::function<void()> f){
-        try{f();}catch(hresult_error const& e){update_status(L"Attention required",e.message(),false,2);add_log(e.message().c_str());}
-        catch(std::exception const& e){auto message=to_hstring(e.what());update_status(L"Attention required",message,false,2);add_log(message.c_str());}
+        try{f();}catch(hresult_error const& e){auto message=std::wstring(e.message());add_log(message);update_status(L"Attention required",hstring(message),false,2);settings_message(message,2);}
+        catch(std::exception const& e){auto message=to_hstring(e.what());add_log(message.c_str());update_status(L"Attention required",message,false,2);settings_message(std::wstring(message),2);}
     }
     void browse(TextBox const& target,bool directory=true){
         auto dialog=create_instance<IFileOpenDialog>(CLSID_FileOpenDialog);
@@ -516,7 +637,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         hide_panel();
     }
     void open_online(){
-        auto endpoint=child?activeEndpoint:std::wstring(server.Text());
+        auto endpoint=child?activeEndpoint:(mode()==3?std::wstring(wps_ui::sign_in_url):std::wstring(server.Text()));
         if(!endpoint.starts_with(L"https://")&&!endpoint.starts_with(L"http://")){show_settings(1);return;}
         if(!endpoint.ends_with(L"/"))endpoint+=L"/";
         if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",endpoint.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)throw std::runtime_error("cannot open server in browser");
@@ -527,6 +648,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(end!=v.size()||n<1||n>3600)throw std::runtime_error("Enter a synchronization interval from 1 to 3600 seconds.");
         return static_cast<unsigned>(n);
     }
+    unsigned wps_polling_interval()const{
+        return parse_interval(wpsPolling,10,3600,L"Enter a WPS 365 polling interval from 10 to 3600 seconds.");
+    }
     std::wstring registered_root(){
         auto p=load_setting(L"RegisteredRoot");
         if(p.empty()&&load_setting(L"Cloud",L"0")==L"1")p=load_setting(L"Root");
@@ -535,12 +659,24 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     std::wstring registered_endpoint(){
         return load_setting(L"RegisteredEndpoint",load_setting(L"Server"));
     }
-    int mode() const{return storageMode?std::clamp(storageMode.SelectedIndex(),0,2):0;}
+    bool wps_config_cloud_files() const{
+        try{
+            auto json=read_storage_json(fs::path(std::wstring(storageConfig.Text())));
+            if(std::wstring(json.GetNamedString(L"backend"))!=L"wps")return false;
+            auto options=storage_map(json,L"options");
+            return options.contains(L"cloud_files")&&options.at(L"cloud_files")==L"true";
+        }catch(...){return false;}
+    }
+    int mode() const{return storageMode?std::clamp(storageMode.SelectedIndex(),0,3):0;}
     void update_mode_cards(){
         auto m=mode();
-        if(onDemandCard)onDemandCard.Visibility(m==1?Visibility::Collapsed:Visibility::Visible);
+        auto wpsCloud=m==3&&wps_config_cloud_files();
+        if(onDemandCard)onDemandCard.Visibility((m==0||m==2||wpsCloud)?Visibility::Visible:Visibility::Collapsed);
+        if(m==3&&cloud)cloud.IsOn(wpsCloud);
         if(advancedCard)advancedCard.Visibility(m==0?Visibility::Visible:Visibility::Collapsed);
-        if(detachCard)detachCard.Visibility(m!=1||!registered_root().empty()||activeCloud?Visibility::Visible:Visibility::Collapsed);
+        // Files On-Demand detachment applies to registered cloud-backed
+        // workspaces (native, Restic, and WPS 365 with cloud_files enabled).
+        if(detachCard)detachCard.Visibility((!registered_root().empty()||activeCloud)?Visibility::Visible:Visibility::Collapsed);
     }
     uint64_t remote_check(){
         std::wstring v(remoteCheck.Text());size_t end=0;auto n=std::stoull(v,&end);
@@ -551,7 +687,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto next=std::wstring(root.Text());std::error_code ec;
         bool same=!next.empty()&&fs::equivalent(fs::path(previous),fs::path(next),ec)&&!ec;
         auto endpoint=mode()==0?std::wstring(server.Text()):std::wstring(storageConfig.Text());
-        if(!same||!(mode()==2||(mode()==0&&cloud.IsOn()))||load_setting(L"RegisteredMode",L"0")!=std::to_wstring(mode())||registered_endpoint()!=endpoint||
+        auto wpsCloud=mode()==3&&wps_config_cloud_files();
+        if(!same||!(mode()==2||(mode()==0&&cloud.IsOn())||wpsCloud)||load_setting(L"RegisteredMode",L"0")!=std::to_wstring(mode())||registered_endpoint()!=endpoint||
             (mode()==2&&load_setting(L"RegisteredLabel",std::wstring(repositoryLabel.Text()))!=std::wstring(repositoryLabel.Text()))||
             load_setting(L"RegisteredState",load_setting(L"State"))!=std::wstring(state.Text()))
             throw std::runtime_error("Keep files locally and disconnect the existing Files On-Demand workspace before changing its folder, server or Files On-Demand setting.");
@@ -567,7 +704,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         save_setting(L"RepositoryLabel",std::wstring(repositoryLabel.Text()));save_setting(L"RemoteCheck",std::to_wstring(remote_check()));
         save_setting(L"DirectInitialize",initializeDirect.IsOn()?L"1":L"0");save_setting(L"DirectMtime",checkMtime.IsOn()?L"1":L"0");save_setting(L"DirectDelete",deleteRemote.IsOn()?L"1":L"0");
         save_setting(L"Server",std::wstring(server.Text()));save_setting(L"Root",std::wstring(root.Text()));save_setting(L"State",std::wstring(state.Text()));
-        save_setting(L"Cloud",(mode()==2||(mode()==0&&cloud.IsOn()))?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Interval",std::to_wstring(scan_interval()));save_setting(L"Parallelism",std::to_wstring(transfer_parallelism()));
+        auto wpsCloud=mode()==3&&wps_config_cloud_files();
+        save_setting(L"Cloud",(mode()==2||(mode()==0&&cloud.IsOn())||wpsCloud)?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Parallelism",std::to_wstring(transfer_parallelism()));
+        if(mode()==3)save_setting(L"WpsInterval",std::to_wstring(wps_polling_interval()));
+        else save_setting(L"Interval",std::to_wstring(scan_interval()));
         save_setting(L"Autostart",autostart.IsOn()?L"1":L"0");save_setting(L"NotifyError",notifyError.IsOn()?L"1":L"0");save_setting(L"NotifyComplete",notifyComplete.IsOn()?L"1":L"0");
         if(remember.IsOn()){auto secret=std::wstring(token.Password());if(secret.size()>=16)save_secret(secret);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));}
         else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");
@@ -590,16 +730,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void launch(){
         if(child)return;
-        std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
         auto selectedMode=mode();
-        std::wstring config(storageConfig.Text()),password(repositoryPassword.Password()),label(repositoryLabel.Text());
+        std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
+        std::wstring config(storageConfig.Text()),password(selectedMode==2?std::wstring(repositoryPassword.Password()):L""),label(repositoryLabel.Text());
         if(!fs::is_directory(folder)||db.empty())throw std::runtime_error("Choose an existing local folder and a separate index directory.");
         if(selectedMode==0&&((!endpoint.starts_with(L"http://")&&!endpoint.starts_with(L"https://"))||secret.size()<16))throw std::runtime_error("Enter a server URL and an access token of at least 16 characters.");
         if(selectedMode!=0&&!fs::is_regular_file(config))throw std::runtime_error("Select a storage configuration JSON file.");
         if(selectedMode==2&&(password.empty()||label.empty()))throw std::runtime_error("Enter the repository password and workspace label.");
-        auto secs=scan_interval();fs::create_directories(db);activeState=fs::canonical(db);activeRoot=fs::canonical(folder);activeEndpoint=endpoint;
+        bool wpsCloud=false;
+        if(selectedMode==3){
+            auto json=read_storage_json(fs::path(config));
+            if(std::wstring(json.GetNamedString(L"backend"))!=L"wps")throw std::runtime_error("Choose a WPS 365 storage configuration, or finish WPS 365 setup first.");
+            auto options=storage_map(json,L"options");wpsCloud=options.contains(L"cloud_files")&&options.at(L"cloud_files")==L"true";
+        }
+        auto secs=selectedMode==3?std::max(10u,wps_polling_interval()):scan_interval();
+        fs::create_directories(db);activeState=fs::canonical(db);activeRoot=fs::canonical(folder);activeEndpoint=selectedMode==3?std::wstring(wps_ui::sign_in_url):endpoint;
         persist();
-        activeCloud=selectedMode==2||(selectedMode==0&&cloud.IsOn());detaching=false;detachOnly=false;detachSucceeded=false;
+        activeCloud=selectedMode==2||(selectedMode==0&&cloud.IsOn())||(selectedMode==3&&wpsCloud);detaching=false;detachOnly=false;detachSucceeded=false;
         if(activeCloud){save_setting(L"RegisteredRoot",activeRoot.wstring());save_setting(L"RegisteredEndpoint",selectedMode==0?endpoint:config);save_setting(L"RegisteredMode",std::to_wstring(selectedMode));save_setting(L"RegisteredLabel",label);save_setting(L"RegisteredState",db);}
         std::error_code ec;fs::remove(activeState/L"stop.request",ec);fs::remove(activeState/L"sync.request",ec);fs::remove(activeState/L"detach.request",ec);
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
@@ -608,12 +755,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto locations=L" --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring());std::wstring cmd=quote(exe.wstring());
         if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(transfer_parallelism());if(cloud.IsOn())cmd+=L" --cloud-files";}
         else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
-        else{cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(remote_check());}
+        else if(selectedMode==2){cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(remote_check());}
+        else{cmd+=L" wps"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
         spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config);
         save_setting(L"ShellRoot",activeRoot.wstring());
-        detachButton.IsEnabled(activeCloud);update_mode_cards();
+        detachButton.IsEnabled(activeCloud);update_mode_cards();refresh_wps_card();
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
-        events.clear();render_recent();summary.Text(L"Checking files…");pending.clear();paused=false;wasError=false;
+        events.clear();render_recent();summary.Text(ui::htr(L"Checking files…"));pending.clear();paused=false;wasError=false;
         update_status(L"Connecting",L"Checking local and remote files.",true,1);add_log(L"Synchronization agent started.");
     }
     void start_detach(){
@@ -623,15 +771,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             request(L"detach.request");detaching=true;detachOnly=false;
         }else{
             auto previous=registered_root();
-            if(previous.empty()){settingsStatus.Text(L"No Files On-Demand workspace to detach");return;}
+            if(previous.empty()){settings_message(L"No Files On-Demand workspace to detach",0);return;}
             auto exe=executable_dir()/L"cloudsync.exe";
             std::wstring secret(token.Password());
             auto endpoint=registered_endpoint();
             std::wstring cmd=quote(exe.wstring());
-            if(load_setting(L"RegisteredMode",L"0")==L"2"){
+            auto registeredMode=load_setting(L"RegisteredMode",L"0");
+            if(registeredMode==L"2"){
                 cmd+=L" restic --storage "+quote(endpoint)+L" detach-workspace --root "+quote(previous)+L" --state "+quote(load_setting(L"RegisteredState",load_setting(L"State")))+L" --label "+quote(load_setting(L"RegisteredLabel",load_setting(L"RepositoryLabel")));
                 auto pass=std::wstring(repositoryPassword.Password());if(pass.empty())throw std::runtime_error("Enter the repository password to disconnect");
                 spawn_agent(exe,cmd,secret,std::move(pass),endpoint);
+            }else if(registeredMode==L"3"){
+                cmd+=L" wps-detach --root "+quote(previous)+L" --state "+quote(load_setting(L"RegisteredState",load_setting(L"State")))+L" --storage "+quote(endpoint);
+                SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));secret.clear();
+                spawn_agent(exe,cmd,secret,L"",endpoint);
             }else{cmd+=L" detach --root "+quote(previous);if(secret.size()>=16&&!endpoint.empty())cmd+=L" --server "+quote(endpoint);spawn_agent(exe,cmd,secret);}
             detaching=true;detachOnly=true;detachSucceeded=false;activeCloud=false;
         }
@@ -641,9 +794,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ContentDialog make_detach_dialog(){
         ContentDialog dialog;auto content=settings.Content().as<FrameworkElement>();
         dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());
-        dialog.Title(text(L"Keep files locally and disconnect?",20,true));
-        dialog.Content(text(L"CloudSync will restore every online-only file to a normal local file. This may require network access and free disk space. Your existing local changes and server files will be preserved."));
-        dialog.PrimaryButtonText(L"Keep files");dialog.CloseButtonText(L"Cancel");dialog.DefaultButton(ContentDialogButton::Close);
+        dialog.Title(text(hstring(ui::tr(L"Keep files locally and disconnect?")),20,true));
+        dialog.Content(text(hstring(ui::tr(L"CloudSync will restore every online-only file to a normal local file. This may require network access and free disk space. Your existing local changes and server files will be preserved."))));
+        dialog.PrimaryButtonText(hstring(ui::tr(L"Keep files")));dialog.CloseButtonText(hstring(ui::tr(L"Cancel")));dialog.DefaultButton(ContentDialogButton::Close);
         return dialog;
     }
     winrt::fire_and_forget confirm_detach(){
@@ -685,13 +838,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto row=Grid();row.Padding({12,10,12,10});row.ColumnSpacing(12);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);
             auto tile=Border();tile.Width(36);tile.Height(40);tile.CornerRadius({5,5,5,5});tile.Background(brush(44,125,206,25));auto file=glyph(L"\uE7C3",23);file.Foreground(brush(33,120,205));tile.Child(file);row.Children().Append(tile);
             auto labels=StackPanel();labels.Spacing(3);
-            auto p=fs::path(a.path);auto name=text(hstring(p.filename().wstring()),14,true);ellipsis(name);labels.Children().Append(name);
-            auto action=a.action==L"uploaded"?L"Uploaded":a.action==L"downloaded"?L"Synced":a.action==L"removed"?L"Removed":L"Conflict copy saved";
-            auto sub=subdued(hstring(std::wstring(action)+(a.action==L"removed"?L"":L" · "+size_text(a.size))),12);ellipsis(sub);labels.Children().Append(sub);
-            auto location=subdued(hstring(p.parent_path().wstring()),11);ellipsis(location);if(!p.parent_path().empty())labels.Children().Append(location);
+            auto p=fs::path(a.path);auto name=raw_text(hstring(p.filename().wstring()),14,true);ellipsis(name);labels.Children().Append(name);
+            auto action=ui::tr(std::wstring(a.action==L"uploaded"?L"Uploaded":a.action==L"downloaded"?L"Synced":a.action==L"removed"?L"Removed":L"Conflict copy saved"));
+            auto sub=raw_subdued(hstring(std::wstring(action)+(a.action==L"removed"?L"":L" · "+size_text(a.size))),12);ellipsis(sub);labels.Children().Append(sub);
+            auto location=raw_subdued(hstring(p.parent_path().wstring()),11);ellipsis(location);if(!p.parent_path().empty())labels.Children().Append(location);
             Grid::SetColumn(labels,1);row.Children().Append(labels);
             auto right=StackPanel();right.Spacing(5);right.HorizontalAlignment(HorizontalAlignment::Right);auto mark=glyph(a.action==L"conflict"?L"\uEA39":L"\uE73E",13);mark.Foreground(a.action==L"conflict"?brush(205,94,30):brush(31,157,82));mark.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(mark);
-            auto stamp=subdued(hstring(time_text(a.time)),10);stamp.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(stamp);Grid::SetColumn(right,2);row.Children().Append(right);
+            auto stamp=raw_subdued(hstring(time_text(a.time)),10);stamp.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(stamp);Grid::SetColumn(right,2);row.Children().Append(right);
             ToolTipService::SetToolTip(row,box_value(hstring(a.path)));recent.Children().Append(row);recent.Children().Append(separator());
         }
     }
@@ -705,7 +858,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(line.starts_with("SYNC SUMMARY ")){
             auto value=JsonObject::Parse(to_hstring(line.substr(13)));
             auto count=static_cast<uint64_t>(value.GetNamedNumber(L"files"));
-            summary.Text(hstring(std::to_wstring(count)+(count==1?L" file · ":L" files · ")+size_text(static_cast<uint64_t>(value.GetNamedNumber(L"bytes")))));
+            summary.Text(hstring(std::to_wstring(count)+ui::tr(std::wstring(count==1?L" file · ":L" files · "))+size_text(static_cast<uint64_t>(value.GetNamedNumber(L"bytes")))));
             return;
         }
         if(line=="DETACH START"){update_status(L"Keeping files on this device",L"Restoring online-only files.",true,1);return;}
@@ -759,7 +912,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(updateBusy||quitting||smoke)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
         updateBusy=true;checkUpdateButton.IsEnabled(false);installUpdateButton.IsEnabled(false);
-        updateStatus.Text(download?L"Downloading and verifying update…":L"Checking for updates…");
+        updateStatus.Text(ui::htr(download?L"Downloading and verifying update…":L"Checking for updates…"));
         std::string result,error;
         co_await winrt::resume_background();
         try{result=update_tool(download);}catch(std::exception const& e){error=e.what();}
@@ -768,22 +921,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         updateBusy=false;checkUpdateButton.IsEnabled(true);
         nextUpdateCheck=unix_time()+86400;
         if(!error.empty()){
-            try{updateStatus.Text(to_hstring(error));}catch(...){updateStatus.Text(L"Update check failed. Try again later.");}
+            try{updateStatus.Text(ui::htr(std::wstring(to_hstring(error))));}catch(...){updateStatus.Text(ui::htr(L"Update check failed. Try again later."));}
             co_return;
         }
         try{
             auto data=Windows::Data::Json::JsonObject::Parse(to_hstring(result));
             bool available=data.GetNamedBoolean(L"available"),trusted=data.GetNamedBoolean(L"can_install");
-            if(!available){updateStatus.Text(L"CloudSync is up to date.");co_return;}
+            if(!available){updateStatus.Text(ui::htr(L"CloudSync is up to date."));co_return;}
             auto version=std::wstring(data.GetNamedString(L"version"));
-            if(!trusted){updateStatus.Text(hstring(L"Version "+version+L" is available. Download it from GitHub Releases."));co_return;}
-            updateStatus.Text(hstring(L"Version "+version+L" is available."));
+            if(!trusted){updateStatus.Text(hstring(ui::tr(L"Version ")+version+ui::tr(L" is available. Download it from GitHub Releases.")));co_return;}
+            updateStatus.Text(hstring(ui::tr(L"Version ")+version+ui::tr(L" is available.")));
             installUpdateButton.IsEnabled(true);
             if(download){
                 auto path=std::wstring(data.GetNamedString(L"installer"));
                 if(path.empty()||!fs::is_regular_file(path))throw std::runtime_error("Verified installer missing");
                 if(automatic&&(!automaticUpdates.IsOn()||wasBusy||detaching)){
-                    updateStatus.Text(L"Update ready. Install it when synchronization has finished.");co_return;
+                    updateStatus.Text(ui::htr(L"Update ready. Install it when synchronization has finished."));co_return;
                 }
                 auto checksum=to_string(data.GetNamedString(L"sha256"));
                 if(checksum.size()!=64)throw std::runtime_error("Invalid verified installer checksum");
@@ -795,12 +948,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto launched=reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",path.c_str(),args,nullptr,SW_SHOWNORMAL));
                 CloseHandle(verified);
                 if(launched<=32)throw std::runtime_error("Could not launch the verified installer");
-                updateStatus.Text(L"Installer started. CloudSync will close safely during the upgrade.");
+                updateStatus.Text(ui::htr(L"Installer started. CloudSync will close safely during the upgrade."));
             }else if(automatic&&automaticUpdates.IsOn()){
                 check_updates(true,true);
             }
-        }catch(hresult_error const& e){updateStatus.Text(e.message());}
-        catch(std::exception const& e){updateStatus.Text(to_hstring(e.what()));}
+        }catch(hresult_error const& e){updateStatus.Text(ui::htr(std::wstring(e.message())));}
+        catch(std::exception const& e){updateStatus.Text(ui::htr(std::wstring(to_hstring(e.what()))));}
     }
     void poll(){
         if(!smoke&&!quitting&&automaticUpdates&&automaticUpdates.IsOn()&&!updateBusy&&unix_time()>=nextUpdateCheck&&!wasBusy&&!detaching){
@@ -822,7 +975,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             bool completedDetach=detachSucceeded||(!code&&detachOnly);
             if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
             detaching=false;detachOnly=false;detachSucceeded=false;activeCloud=false;
-            connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty());update_mode_cards();paused=false;
+            connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty());update_mode_cards();refresh_wps_card();paused=false;
             if(completedDetach)update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);
             else update_status(code?L"CloudSync needs attention":L"Not connected",code?L"Review the activity log in settings.":L"Connect to start synchronizing this workspace.",false,code?2:3);
             add_log(L"Agent exited with code "+std::to_wstring(code));
@@ -852,10 +1005,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void tray_context(){
         HMENU menu=CreatePopupMenu();if(!menu)return;
-        AppendMenuW(menu,MF_STRING,1,L"Open CloudSync");AppendMenuW(menu,MF_STRING,2,L"Settings");
+        auto openLabel=ui::tr(L"Open CloudSync"),settingsLabel=ui::tr(L"Settings"),pauseLabel=ui::tr(paused?L"Resume syncing":L"Pause syncing"),folderLabel=ui::tr(L"Open folder"),quitLabel=ui::tr(L"Quit CloudSync");
+        AppendMenuW(menu,MF_STRING,1,openLabel.c_str());AppendMenuW(menu,MF_STRING,2,settingsLabel.c_str());
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-        AppendMenuW(menu,MF_STRING,3,paused?L"Resume syncing":L"Pause syncing");if(!child)EnableMenuItem(menu,3,MF_BYCOMMAND|MF_GRAYED);
-        AppendMenuW(menu,MF_STRING,4,L"Open folder");AppendMenuW(menu,MF_STRING,5,L"Quit CloudSync");
+        AppendMenuW(menu,MF_STRING,3,pauseLabel.c_str());if(!child)EnableMenuItem(menu,3,MF_BYCOMMAND|MF_GRAYED);
+        AppendMenuW(menu,MF_STRING,4,folderLabel.c_str());AppendMenuW(menu,MF_STRING,5,quitLabel.c_str());
         POINT p{};GetCursorPos(&p);SetForegroundWindow(trayWindow);
         auto selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,p.x,p.y,0,trayWindow,nullptr);DestroyMenu(menu);PostMessageW(trayWindow,WM_NULL,0,0);
         safe([this,selected]{switch(selected){case 1:show_panel();break;case 2:show_settings();break;case 3:if(paused)resume();else pause_for(7200);break;case 4:open_folder();break;case 5:quit();break;}});
@@ -898,14 +1052,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto gear=icon_button(L"Help & settings",L"\uE713");gearButton=gear;Grid::SetColumn(gear,2);header.Children().Append(gear);layout.Children().Append(header);
         auto menu=MenuFlyout();settingsMenu=menu;
         menu.Placement(Microsoft::UI::Xaml::Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedRight);
-        auto item=[this,&menu](hstring title,hstring symbol,std::function<void()> action){MenuFlyoutItem i;i.Text(title);i.Icon(glyph(symbol));i.Click([this,action](auto&&,auto&&){safe(action);});menu.Items().Append(i);return i;};
+        auto item=[this,&menu](hstring title,hstring symbol,std::function<void()> action){MenuFlyoutItem i;i.Text(hstring(ui::tr(std::wstring(title))));i.Icon(glyph(symbol));i.Click([this,action](auto&&,auto&&){safe(action);});menu.Items().Append(i);return i;};
         item(L"Settings",L"\uE713",[this]{show_settings();});item(L"Sync now",L"\uE895",[this]{sync_now();});
         pauseOptions=MenuFlyout();
         pauseOptions.Placement(Microsoft::UI::Xaml::Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedRight);
         pauseOptions.Opened([this](auto&&,auto&&){menuOpen=true;});
         pauseOptions.Closed([this](auto&&,auto&&){menuOpen=false;});
         for(auto const& [label,seconds]:std::vector<std::pair<hstring,uint64_t>>{{L"Pause for 2 hours",7200},{L"Pause for 8 hours",28800},{L"Pause for 24 hours",86400},{L"Pause until resumed",0}}){
-            MenuFlyoutItem i;i.Text(label);i.Icon(glyph(L"\uE769"));
+            MenuFlyoutItem i;i.Text(hstring(ui::tr(std::wstring(label))));i.Icon(glyph(L"\uE769"));
             i.Click([this,seconds](auto&&,auto&&){safe([this,seconds]{pause_for(seconds);});});
             pauseOptions.Items().Append(i);if(!firstPauseItem)firstPauseItem=i;
         }
@@ -933,46 +1087,637 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto buttons=Grid();buttons.Padding({8,0,8,0});buttons.ColumnSpacing(6);for(int i=0;i<3;++i)col_def(buttons,GridUnitType::Star);
         auto action=[&](int col,hstring label,hstring symbol,std::function<void()> f){
             auto b=Button();b.HorizontalAlignment(HorizontalAlignment::Stretch);b.Background(brush(0,0,0,0));b.Padding({4,8,4,8});
-            auto p=StackPanel();p.Spacing(6);p.HorizontalAlignment(HorizontalAlignment::Center);auto icon=glyph(symbol,20);icon.HorizontalAlignment(HorizontalAlignment::Center);p.Children().Append(icon);auto t=text(label,12);t.TextAlignment(TextAlignment::Center);p.Children().Append(t);b.Content(p);Automation::AutomationProperties::SetName(b,label);
+            auto p=StackPanel();p.Spacing(6);p.HorizontalAlignment(HorizontalAlignment::Center);auto icon=glyph(symbol,20);icon.HorizontalAlignment(HorizontalAlignment::Center);p.Children().Append(icon);auto t=text(label,12);t.TextAlignment(TextAlignment::Center);p.Children().Append(t);b.Content(p);Automation::AutomationProperties::SetName(b,hstring(ui::tr(std::wstring(label))));
             b.Click([this,f](auto&&,auto&&){safe(f);});Grid::SetColumn(b,col);buttons.Children().Append(b);
         };
         action(0,L"Open folder",L"\uE8B7",[this]{open_folder();});action(1,L"View online",L"\uE774",[this]{open_online();});action(2,L"Sync now",L"\uE895",[this]{sync_now();});
         footer.Children().Append(buttons);Grid::SetRow(footer,3);layout.Children().Append(footer);trace("panel: set content");panel.Content(layout);
-        aw.Closing([this](auto&&,auto const& args){if(!quitting){args.Cancel(true);hide_panel();}});
+        aw.Closing([this](auto&&,auto const& args){if(!quitting&&!rebuilding){args.Cancel(true);hide_panel();}});
         panel.Activated([this](auto&&,WindowActivatedEventArgs const& e){if(e.WindowActivationState()==WindowActivationState::Deactivated&&!menuOpen&&!smoke)hide_panel();});
     }
     UIElement setting_card(hstring heading,hstring description,UIElement const& control){
-        auto p=StackPanel();p.Spacing(9);p.Children().Append(text(heading,16,true));if(!description.empty())p.Children().Append(subdued(description));p.Children().Append(control);return card(p);
+        auto p=StackPanel();p.Spacing(9);p.Children().Append(text(hstring(ui::tr(std::wstring(heading))),16,true));if(!description.empty())p.Children().Append(subdued(hstring(ui::tr(std::wstring(description)))));p.Children().Append(control);return card(p);
     }
     StackPanel page(hstring const& title,hstring const& description){
-        StackPanel p;p.Spacing(14);p.Padding({24,20,24,24});p.Children().Append(text(title,27,true));p.Children().Append(subdued(description));return p;
+        StackPanel p;p.Spacing(14);p.Padding({24,20,24,24});p.Children().Append(text(hstring(ui::tr(std::wstring(title))),27,true));p.Children().Append(subdued(hstring(ui::tr(std::wstring(description)))));return p;
     }
-    ToggleSwitch toggle(hstring const& label,bool on){ToggleSwitch t;t.Header(text(label));Automation::AutomationProperties::SetName(t,label);t.IsOn(on);return t;}
+    ToggleSwitch toggle(hstring const& label,bool on){ToggleSwitch t;auto shown=ui::tr(std::wstring(label));t.Header(text(hstring(shown)));Automation::AutomationProperties::SetName(t,hstring(shown));t.IsOn(on);return t;}
     UIElement folder_field(TextBox const& box){
         box.AcceptsReturn(true);box.TextWrapping(TextWrapping::Wrap);
         box.MinHeight(64);box.MaxHeight(128);
-        box.BeforeTextChanging([](auto&&,TextBoxBeforeTextChangingEventArgs const& args){
-            if(std::wstring(args.NewText()).find_first_of(L"\r\n")!=std::wstring::npos)args.Cancel(true);
-        });
+        auto sanitizing=std::make_shared<bool>(false);
         ToolTipService::SetToolTip(box,box_value(box.Text()));
-        box.TextChanged([](auto const& sender,auto&&){
-            auto field=sender.template as<TextBox>();ToolTipService::SetToolTip(field,box_value(field.Text()));
+        box.TextChanged([box,sanitizing](auto const& sender,auto&&){
+            auto field=sender.template as<TextBox>();auto value=std::wstring(field.Text());
+            std::wstring cleaned;cleaned.reserve(value.size());bool hadBreak=false;
+            for(wchar_t ch:value){
+                if(ch==L'\r'||ch==L'\n'){hadBreak=true;continue;}
+                cleaned.push_back(ch);
+            }
+            if(hadBreak)while(!cleaned.empty()&&(cleaned.back()==L' '||cleaned.back()==L'\t'))cleaned.pop_back();
+            if(cleaned!=value){
+                if(*sanitizing)return;
+                *sanitizing=true;field.Text(hstring(cleaned));*sanitizing=false;
+                ToolTipService::SetToolTip(field,box_value(hstring(cleaned)));return;
+            }
+            ToolTipService::SetToolTip(field,box_value(hstring(value)));
         });
         auto row=Grid();row.ColumnSpacing(8);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);row.Children().Append(box);auto select=button(L"Browse…");select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);row.Children().Append(select);select.Click([this,box](auto&&,auto&&){safe([this,box]{browse(box);});});return row;
+    }
+    static std::wstring friendly_storage_summary(StorageJson const& json){
+        auto options=storage_map(json,L"options");auto backend=std::wstring(json.GetNamedString(L"backend"));
+        if(backend==L"wps"){
+        auto scope=options.contains(L"scope")?options.at(L"scope"):L"drive";
+        auto cloud=options.contains(L"cloud_files")&&options.at(L"cloud_files")==L"true"?ui::tr(L" · Files On-Demand"):L"";
+        std::wstring extras=cloud;
+        extras+=(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest")?ui::tr(L" · Conflicts: latest"):ui::tr(L" · Conflicts: copies");
+        if(scope==L"folders"){
+            auto count=wps_ui::split_folders(options.contains(L"folders")?options.at(L"folders"):L"").size();
+            return ui::tr(L"WPS 365 · ")+std::to_wstring(count)+ui::tr(count==1?L" selected folder":L" selected folders")+extras;
+        }
+        return ui::tr(L"WPS 365 · Entire WPS drive")+extras;
+        }
+        std::wstring summary;
+        if(backend==L"local")summary=ui::tr(L"Local folder");
+        else if(backend==L"s3")summary=ui::tr(L"S3-compatible object storage");
+        else if(backend==L"webdav")summary=L"WebDAV";
+        else if(backend==L"sftp")summary=L"SFTP (SSH)";
+        else if(backend==L"ftp")summary=L"FTP";
+        else if(backend==L"ftps")summary=L"FTPS";
+        else summary=backend.empty()?ui::tr(L"Storage"):backend;
+        if(options.contains(L"endpoint"))summary+=L" · "+options.at(L"endpoint");
+        if(options.contains(L"bucket"))summary+=L" / "+options.at(L"bucket");
+        if(options.contains(L"root"))summary+=L" · "+options.at(L"root");
+        return summary;
     }
     void refresh_storage_summary(){
         if(!storageSummary)return;
         try{
             auto path=std::wstring(storageConfig.Text());
-            if(path.empty()){storageSummary.Text(L"No storage configured");return;}
-            auto json=read_storage_json(fs::path(path));auto options=storage_map(json,L"options");
-            auto backend=std::wstring(json.GetNamedString(L"backend"));
-            std::wstring summary=backend;
-            if(options.contains(L"endpoint"))summary+=L" · "+options.at(L"endpoint");
-            if(options.contains(L"bucket"))summary+=L" / "+options.at(L"bucket");
-            if(options.contains(L"root"))summary+=L" · "+options.at(L"root");
-            storageSummary.Text(hstring(summary));
-        }catch(...){storageSummary.Text(L"Configuration file is unavailable or invalid");}
+            if(path.empty()){storageSummary.Text(ui::htr(L"No storage configured"));return;}
+            auto json=read_storage_json(fs::path(path));
+            storageSummary.Text(hstring(friendly_storage_summary(json)));
+        }catch(...){storageSummary.Text(ui::htr(L"Configuration file is unavailable or invalid"));}
+    }
+    static bool load_wps_config(StorageJson& json,std::wstring const& path){
+        if(path.empty())return false;
+        try{
+            auto candidate=read_storage_json(fs::path(path));
+            if(std::wstring(candidate.GetNamedString(L"backend"))!=L"wps")return false;
+            json=std::move(candidate);return true;
+        }catch(...){return false;}
+    }
+    void refresh_wps_card(){
+        if(!wpsCard)return;
+        auto path=std::wstring(storageConfig.Text());StorageJson json;bool valid=load_wps_config(json,path);
+        bool invalid=!path.empty()&&!valid&&fs::exists(fs::path(path));
+        if(valid)wpsSummary.Text(hstring(friendly_storage_summary(json)));
+        else wpsSummary.Text(ui::htr(invalid?L"WPS 365 configuration is unavailable or invalid":L"WPS 365 is not configured yet"));
+        if(wpsConfigPath)wpsConfigPath.Text(hstring(path));
+        if(wpsCloudSummary){
+            auto options=valid?storage_map(json,L"options"):StorageMap{};
+            bool cloudEnabled=valid&&options.contains(L"cloud_files")&&options.at(L"cloud_files")==L"true";
+            wpsCloudSummary.Text(hstring(cloud_files_state(cloudEnabled,wps_cloud_filter_supported())));
+            wpsCloudSummary.Visibility(valid?Visibility::Visible:Visibility::Collapsed);
+        }
+        if(wpsConfigure){
+            auto label=ui::tr(valid?L"Edit WPS 365 settings…":L"Set up WPS 365…");
+            if(auto content=wpsConfigure.Content().try_as<TextBlock>())content.Text(hstring(label));
+            Automation::AutomationProperties::SetName(wpsConfigure,hstring(label));
+            wpsConfigure.IsEnabled(!child&&!storageTestBusy&&!wpsSetup);
+        }
+        if(wpsTestStorage)wpsTestStorage.IsEnabled(!storageTestBusy&&!wpsSetup);
+        if(wpsConnectionHint){
+            bool connected=child&&mode()==3;
+            bool registered=mode()==3&&!registered_root().empty();
+            wpsConnectionHint.Visibility((connected||registered)?Visibility::Visible:Visibility::Collapsed);
+            if(connected)wpsConnectionHint.Text(ui::htr(L"WPS 365 is connected. Disconnect before changing WPS 365 settings. A normal disconnect keeps Files-On-Demand placeholders and registration; use Keep files locally and disconnect to detach them."));
+            else if(registered)wpsConnectionHint.Text(ui::htr(L"Files-On-Demand placeholders are registered. Reconnect to resume syncing, or use Keep files locally and disconnect to detach them. Changing the local folder, index, scope or turning off Files On-Demand requires detaching first."));
+        }
+    }
+    void set_storage_test_busy(bool busy){
+        storageTestBusy=busy;
+        if(testStorage)testStorage.IsEnabled(!busy);
+        if(configureStorage)configureStorage.IsEnabled(!busy);
+        if(importStorage)importStorage.IsEnabled(!busy);
+        if(wpsTestStorage)wpsTestStorage.IsEnabled(!busy&&!wpsSetup);
+        if(wpsConfigure)wpsConfigure.IsEnabled(!busy&&!child&&!wpsSetup);
+        if(storageProgress){storageProgress.IsActive(busy);storageProgress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);}
+    }
+    struct WpsFormData{
+        std::wstring cookie;
+        std::vector<std::wstring> folders;
+        std::wstring root,state;
+        unsigned interval=0;
+        bool foldersScope=false,deleteBoth=true,cloudFiles=false;
+        std::wstring conflictPolicy=L"copy";
+    };
+    static bool wps_busy(std::shared_ptr<wps_ui::WpsSetup> const& s){
+        return s&&(s->verifying||s->testing||s->saving);
+    }
+    std::vector<std::wstring> effective_wps_folders(std::shared_ptr<wps_ui::WpsSetup> const& s) const{
+        std::vector<std::wstring> result;if(!s)return result;
+        std::set<std::wstring> selected(s->selectedKeys.begin(),s->selectedKeys.end());
+        std::vector<bool> effective(s->rows.size(),false);
+        std::set<std::wstring> known;
+        auto group_of=[](std::wstring const& key){return key.substr(0,key.find(L':'));};
+        auto row_group=[&](size_t index){return std::to_wstring(s->rows[index].folder.group_id);};
+        for(size_t i=0;i<s->rows.size();++i){
+            auto const& row=s->rows[i];auto key=wps_ui::folder_key(row.folder);known.insert(key);
+            bool has_ancestor=row.parent>=0&&static_cast<size_t>(row.parent)<i&&effective[static_cast<size_t>(row.parent)];
+            effective[i]=selected.contains(key)&&!has_ancestor;
+            if(effective[i])result.push_back(key);
+        }
+        // Keep a previously saved selection whose row fell outside a truncated
+        // or changed folder listing, unless a selected space root covers it.
+        for(auto const& key:s->selectedKeys){
+            if(known.contains(key))continue;
+            bool covered=false;
+            for(size_t i=0;i<s->rows.size();++i)
+                if(effective[i]&&s->rows[i].folder.is_space()&&row_group(i)==group_of(key)){covered=true;break;}
+            if(!covered)result.push_back(key);
+        }
+        return result;
+    }
+    std::wstring wps_form_problem(std::shared_ptr<wps_ui::WpsSetup> const& s,WpsFormData& data,bool for_save) const{
+        try{data.cookie=wps_ui::normalize_cookie(std::wstring(s->cookie.Password()));}
+        catch(std::exception const& e){return std::wstring(to_hstring(e.what()));}
+        data.foldersScope=toggle_checked(s->scopeFolders);
+        bool tree_current=s->treeLoaded&&!s->verifiedCookie.empty()&&s->verifiedCookie==data.cookie;
+        if(for_save&&!tree_current)return L"Select Verify & load WPS folders to confirm your WPS sign-in before saving.";
+        if(data.foldersScope){
+            if(!tree_current)return L"Select Verify & load WPS folders to choose folders and teams.";
+            data.folders=effective_wps_folders(s);
+            if(data.folders.empty())return L"Choose at least one folder or team space, or switch to Entire WPS drive.";
+        }
+        data.root=wps_ui::trim_copy(std::wstring(s->root.Text()));
+        data.state=wps_ui::trim_copy(std::wstring(s->state.Text()));
+        data.deleteBoth=s->deleteBoth.IsOn();
+        data.cloudFiles=s->cloudFiles.IsOn()&&s->cloudAvailable;
+        data.conflictPolicy=(s->conflictCopies&&s->conflictCopies.IsOn())?L"copy":L"latest";
+        if(for_save){
+            if(data.root.empty()||!fs::is_directory(fs::path(data.root)))return L"Choose an existing local folder.";
+            if(data.state.empty())return L"Choose an index directory for synchronization state.";
+            data.interval=parse_interval(std::wstring(s->interval.Text()),10,3600,L"Enter a WPS 365 polling interval from 10 to 3600 seconds.");
+        }
+        return {};
+    }
+    void set_wps_status(std::shared_ptr<wps_ui::WpsSetup> const& s,std::wstring const& message,int kind=0){
+        if(!s||!s->status)return;
+        s->statusKind=kind;
+        auto theme=s->dialog?s->dialog.RequestedTheme():settings_theme();
+        auto shown=ui::tr(message);s->status.Text(hstring(kind==2?capped_text(shown):shown));
+        s->status.Opacity(kind==0?.72:1.0);
+        if(kind==2)s->status.Foreground(critical_brush(theme));
+        else if(kind==1)s->status.Foreground(success_brush(theme));
+        else s->status.ClearValue(TextBlock::ForegroundProperty());
+        Automation::AutomationProperties::SetLiveSetting(s->status,kind==2?Automation::Peers::AutomationLiveSetting::Assertive:Automation::Peers::AutomationLiveSetting::Polite);
+    }
+    void refresh_wps_controls(std::shared_ptr<wps_ui::WpsSetup> const& s){
+        if(!s)return;
+        bool busy=wps_busy(s),idle=!busy&&!s->closed;
+        if(s->progress){s->progress.IsActive(busy);s->progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);}
+        if(s->dialog){s->dialog.IsPrimaryButtonEnabled(idle);s->dialog.IsSecondaryButtonEnabled(idle);}
+        for(auto button:{s->openSignIn,s->paste,s->verify,s->test})if(button)button.IsEnabled(idle);
+        if(s->cookie)s->cookie.IsEnabled(idle);
+        if(s->scopeDrive)s->scopeDrive.IsEnabled(idle);
+        if(s->scopeFolders)s->scopeFolders.IsEnabled(idle);
+        if(s->root)s->root.IsEnabled(idle);
+        if(s->state)s->state.IsEnabled(idle);
+        if(s->interval)s->interval.IsEnabled(idle);
+        if(s->deleteBoth)s->deleteBoth.IsEnabled(idle);
+        if(s->cloudFiles)s->cloudFiles.IsEnabled(idle&&s->cloudAvailable);
+        if(s->conflictCopies)s->conflictCopies.IsEnabled(idle);
+        for(auto& row:s->rows)if(row.check)row.check.IsEnabled(idle&&s->scopeFolders&&toggle_checked(s->scopeFolders));
+    }
+    void update_wps_cloud_availability(std::shared_ptr<wps_ui::WpsSetup> const& s){
+        if(!s||!s->cloudFiles)return;
+        bool supported=wps_cloud_filter_supported();
+        auto filesystem=volume_filesystem(wps_ui::trim_copy(std::wstring(s->root.Text())));
+        bool ntfs=filesystem.empty()||_wcsicmp(filesystem.c_str(),L"NTFS")==0;
+        bool available=supported&&ntfs;
+        s->cloudAvailable=available;
+        s->suppressCloud=true;
+        s->cloudFiles.IsOn(available?s->cloudPreferred:false);
+        s->suppressCloud=false;
+        s->cloudFiles.IsEnabled(!wps_busy(s)&&!s->closed&&available);
+        if(s->cloudNote){
+            auto theme=s->dialog?s->dialog.RequestedTheme():settings_theme();
+            std::wstring note;
+            if(!supported)note=ui::tr(L"Files On-Demand requires NTFS and the Windows Cloud Filter driver (cldflt), which is unavailable on this PC. Files will download normally; this option is disabled.");
+            else if(!ntfs)note=ui::tr(L"Files On-Demand requires an NTFS local folder. The selected folder is on ")+filesystem+ui::tr(L"; files will download normally and this option is disabled for this folder.");
+            else note=ui::tr(L"Files On-Demand requires an NTFS local folder and the Windows Cloud Filter driver (cldflt). Online-only files may hydrate when you open them; files you create or edit locally remain ordinary files unless WPS sync marks them as placeholders. If Cloud Filter cannot be used for this folder, CloudSync falls back to downloading files normally.");
+            s->cloudNote.Text(hstring(note));s->cloudNote.Opacity(available?.72:1.0);
+            if(available)s->cloudNote.ClearValue(TextBlock::ForegroundProperty());
+            else s->cloudNote.Foreground(warning_brush(theme));
+        }
+    }
+    void update_wps_scope(std::shared_ptr<wps_ui::WpsSetup> const& s){
+        if(!s)return;
+        bool folders=s->scopeFolders&&toggle_checked(s->scopeFolders);
+        if(s->folderScroll)s->folderScroll.Visibility(folders&&s->treeLoaded?Visibility::Visible:Visibility::Collapsed);
+        if(s->folderHint){
+            std::wstring hint;
+            if(!folders)hint=ui::tr(L"All private and team spaces in your WPS 365 account are synchronized.");
+            else if(!s->treeLoaded)hint=ui::tr(L"Select Verify & load WPS folders to choose teams and folders.");
+            else if(s->missingSaved>0)hint=std::to_wstring(s->missingSaved)+ui::tr(L" previously saved selection(s) were not in the loaded folder list and are kept. Selecting a parent covers everything inside it.");
+            else hint=ui::tr(L"Check the folders and team spaces to sync. Selecting a parent covers everything inside it; children of a selected parent are skipped.");
+            s->folderHint.Text(hstring(hint));
+        }
+        refresh_wps_controls(s);
+    }
+    void clear_wps_rows(std::shared_ptr<wps_ui::WpsSetup> const& s){
+        if(!s)return;
+        if(s->folderPanel)s->folderPanel.Children().Clear();
+        s->rows.clear();
+    }
+    void build_wps_rows(std::shared_ptr<wps_ui::WpsSetup> const& s){
+        if(!s)return;clear_wps_rows(s);
+        std::map<std::pair<long long,long long>,int> index;
+        s->missingSaved=0;
+        for(auto const& key:s->selectedKeys){
+            bool found=false;
+            for(auto const& folder:s->inspect.folders)if(wps_ui::folder_key(folder)==key){found=true;break;}
+            if(!found)++s->missingSaved;
+        }
+        for(auto const& folder:s->inspect.folders){
+            int parent=-1;
+            if(!folder.is_space()){
+                auto found=index.find({folder.group_id,folder.parent_id});
+                if(found!=index.end())parent=found->second;
+            }
+            auto key=wps_ui::folder_key(folder);
+            auto box=CheckBox();box.MinHeight(30);
+            box.Margin({std::min(90.0,static_cast<double>(folder.depth)*18.0),0,0,2});
+            auto label=raw_text(hstring(wps_ui::space_label(folder)),14);label.TextWrapping(TextWrapping::Wrap);label.MaxLines(2);label.TextTrimming(TextTrimming::CharacterEllipsis);label.MaxWidth(520);
+            box.Content(label);box.IsChecked(std::find(s->selectedKeys.begin(),s->selectedKeys.end(),key)!=s->selectedKeys.end());
+            Automation::AutomationProperties::SetName(box,hstring(ui::tr(L"Sync ")+folder.path));
+            ToolTipService::SetToolTip(box,box_value(hstring(folder.path)));
+            auto position=s->rows.size();
+            auto toggled=[this,s,position](auto const& sender,auto&&){
+                if(!s||s->closed||position>=s->rows.size())return;
+                auto rowKey=wps_ui::folder_key(s->rows[position].folder);
+                auto found=std::find(s->selectedKeys.begin(),s->selectedKeys.end(),rowKey);
+                bool checked=false;
+                if(auto control=sender.template as<CheckBox>()){auto state=control.IsChecked();checked=state&&state.Value();}
+                if(checked){if(found==s->selectedKeys.end())s->selectedKeys.push_back(rowKey);}
+                else if(found!=s->selectedKeys.end())s->selectedKeys.erase(found);
+                update_wps_review(s);
+            };
+            box.Checked(toggled);box.Unchecked(toggled);
+            s->rows.push_back({box,folder,parent});
+            index[{folder.group_id,folder.file_id}]=static_cast<int>(position);
+            s->folderPanel.Children().Append(box);
+        }
+        update_wps_scope(s);
+    }
+    void update_wps_review(std::shared_ptr<wps_ui::WpsSetup> const& s){
+        if(!s||!s->reviewPanel)return;
+        s->reviewPanel.Children().Clear();
+        auto theme=s->dialog?s->dialog.RequestedTheme():settings_theme();
+        auto add_row=[&](hstring label,std::wstring value,Brush valueBrush=nullptr,bool translateValue=true){
+            auto row=Grid();row.ColumnSpacing(12);row.Padding({0,3,0,3});col_def(row,GridUnitType::Pixel,148);col_def(row,GridUnitType::Star);
+            auto left=text(hstring(ui::tr(std::wstring(label))),13,true);left.Opacity(.82);row.Children().Append(left);
+            auto right=translateValue?text(hstring(ui::tr(value)),13):raw_text(hstring(value),13);Grid::SetColumn(right,1);if(valueBrush)right.Foreground(valueBrush);row.Children().Append(right);
+            s->reviewPanel.Children().Append(row);
+        };
+        std::wstring cookieState=ui::tr(L"Not entered");
+        try{
+            auto cookie=wps_ui::normalize_cookie(std::wstring(s->cookie.Password()));
+            if(!cookie.empty())cookieState=ui::tr((s->treeLoaded&&s->verifiedCookie==cookie)?L"Verified · saved encrypted with Windows DPAPI":L"Entered · select Verify & load WPS folders");
+        }catch(std::exception const& e){cookieState=std::wstring(to_hstring(e.what()));}
+        add_row(L"WPS 365 sign-in",cookieState);
+        WpsFormData data;auto problem=wps_form_problem(s,data,true);
+        if(data.foldersScope){
+            std::wstring scope=ui::tr(L"Selected folders and teams");
+            if(!data.folders.empty()){
+                scope+=L" ("+std::to_wstring(data.folders.size())+L")";
+                size_t shown=0;for(auto const& key:data.folders){if(shown>=6){scope+=L", …";break;}for(auto const& row:s->rows)if(wps_ui::folder_key(row.folder)==key){scope+=(shown?L"; ":(L" · "))+row.folder.path;++shown;break;}}
+            }
+            add_row(L"Scope",scope,nullptr,false);
+            if(s->inspect.truncated)add_row(L"Folder list warning",L"The WPS folder listing was truncated. Select a parent folder or team space to cover everything inside it.",warning_brush(theme));
+            if(s->missingSaved>0)add_row(L"Saved selections",std::to_wstring(s->missingSaved)+ui::tr(L" selection(s) were not in the loaded list and are kept unchanged."),warning_brush(theme),false);
+        }else add_row(L"Scope",ui::tr(L"Entire WPS drive — all accessible private and team spaces"),nullptr,false);
+        add_row(L"Local folder",data.root.empty()?ui::tr(L"Not chosen"):data.root,nullptr,false);
+        add_row(L"Index directory",data.state.empty()?ui::tr(L"Not chosen"):data.state,nullptr,false);
+        add_row(L"Polling interval",wps_ui::trim_copy(std::wstring(s->interval.Text()))+ui::tr(L" seconds (minimum 10)"),nullptr,false);
+        add_row(L"Propagate deletions",ui::tr(data.deleteBoth?L"Both directions — deletions on either side delete the counterpart":L"Off — deletions stay on the side where they happened"),data.deleteBoth?warning_brush(theme):nullptr,false);
+        add_row(L"Files On-Demand",s->cloudAvailable?(data.cloudFiles?L"On — online-only files may hydrate when opened; locally created or edited files stay ordinary unless WPS sync marks them":L"Off — files download normally"):L"Unavailable on this PC (requires NTFS and Windows Cloud Filter) — files download normally");
+        auto preserveConflicts=!s->conflictCopies||s->conflictCopies.IsOn();
+        add_row(L"Conflicts",preserveConflicts
+            ?L"Copies — the WPS original stays canonical, and your local edit is saved as “name (conflict copy <unix time>).ext” and uploaded on the next pass"
+            :L"Newest edit wins — ties go to local; the other side is replaced. Only file/file conflicts; file/folder type changes still keep a copy");
+        if(s->reviewHint)s->reviewHint.Text(hstring(problem.empty()?ui::tr(L"Ready to save. Save & connect stores this configuration and starts WPS 365 synchronization."):ui::tr(L"Before saving: ")+ui::tr(problem)));
+    }
+    std::shared_ptr<wps_ui::WpsSetup> make_wps_setup(){
+        auto s=std::make_shared<wps_ui::WpsSetup>();
+        auto settingsRoot=settings.Content().as<FrameworkElement>();
+        auto theme=settingsRoot.ActualTheme();
+        StorageJson saved;bool hasSaved=load_wps_config(saved,std::wstring(storageConfig.Text()));
+        bool scopeFolders=false,deleteBoth=true,cloudPreferred=wps_cloud_filter_supported()&&nativeCloudPreference,conflictCopies=true;
+        if(hasSaved){
+            s->existingConfigPath=std::wstring(storageConfig.Text());
+            auto options=storage_map(saved,L"options");auto credentials=storage_map(saved,L"credentials");
+            scopeFolders=(options.contains(L"scope")?options.at(L"scope"):L"drive")==L"folders";
+            if(scopeFolders)s->selectedKeys=wps_ui::split_folders(options.contains(L"folders")?options.at(L"folders"):L"");
+            deleteBoth=!(options.contains(L"delete_remote")&&options.at(L"delete_remote")==L"false")&&
+                        !(options.contains(L"delete_local")&&options.at(L"delete_local")==L"false");
+            cloudPreferred=options.contains(L"cloud_files")&&options.at(L"cloud_files")==L"true";
+            conflictCopies=!(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest");
+            if(auto it=credentials.find(L"cookie");it!=credentials.end()){
+                if(managed_storage_secret(it->second)){
+                    s->existingManagedCookie=it->second;auto value=load_secret(it->second.c_str());s->savedCookie=value;wps_ui::zero_string(value);
+                }else if(!it->second.empty()&&it->second.size()<=256){
+                    auto needed=GetEnvironmentVariableW(it->second.c_str(),nullptr,0);
+                    if(needed&&needed<=131072){
+                        std::vector<wchar_t> value(needed);
+                        auto length=GetEnvironmentVariableW(it->second.c_str(),value.data(),needed);
+                        if(length&&length<needed)s->savedCookie.assign(value.data(),length);
+                        if(!value.empty())SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));
+                    }
+                }
+            }
+            if(s->savedCookie.empty()&&options.contains(L"cookie"))s->savedCookie=options.at(L"cookie");
+        }
+        s->dialog=ContentDialog();s->dialog.XamlRoot(settingsRoot.XamlRoot());s->dialog.RequestedTheme(theme);
+        s->dialog.Title(box_value(ui::htr(hasSaved?L"WPS 365 settings":L"Set up WPS 365")));
+        s->dialog.PrimaryButtonText(ui::htr(L"Save & connect"));s->dialog.SecondaryButtonText(ui::htr(L"Save only"));s->dialog.CloseButtonText(ui::htr(L"Cancel"));
+        s->dialog.DefaultButton(ContentDialogButton::Primary);
+        s->dialog.MaxWidth(std::min(820.0,std::max(380.0,settingsRoot.ActualWidth()-40.0)));
+        try{s->dialog.Resources().Insert(box_value(hstring(L"ContentDialogMaxWidth")),box_value(820.0));}catch(...){}
+        auto formWidth=std::max(340.0,std::min(720.0,settingsRoot.ActualWidth()-120.0));
+        s->form=StackPanel();s->form.Width(formWidth);s->form.Spacing(12);s->form.Padding({0,0,4,4});
+        auto step=[&](hstring title){
+            auto headingText=text(title,18,true);heading(headingText);s->form.Children().Append(headingText);
+            auto line=Border();line.Height(1);line.Background(brush(128,128,128,38));s->form.Children().Append(line);
+        };
+        auto note=[&](hstring value){s->form.Children().Append(subdued(value));};
+        s->form.Children().Append(subdued(L"Sync a local folder with your WPS 365 drive. CloudSync signs in with your browser session cookie; it never asks for or stores your WPS password."));
+
+        step(L"1 · Sign in to WPS 365");
+        note(L"Open WPS in your default browser and sign in. Then copy the Cookie request header from your browser developer tools, paste it below, and verify it. The cookie is masked and never written to logs or status text.");
+        auto signInRow=StackPanel();signInRow.Orientation(Orientation::Horizontal);signInRow.Spacing(8);
+        s->openSignIn=button(L"Open WPS sign-in");s->openSignIn.HorizontalAlignment(HorizontalAlignment::Left);
+        s->paste=button(L"Paste from clipboard");s->paste.HorizontalAlignment(HorizontalAlignment::Left);
+        signInRow.Children().Append(s->openSignIn);signInRow.Children().Append(s->paste);s->form.Children().Append(signInRow);
+        auto guide=Expander();guide.Header(box_value(ui::htr(L"How to copy your WPS cookie")));guide.HorizontalAlignment(HorizontalAlignment::Stretch);guide.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        guide.Content(text(L"1. Select Open WPS sign-in and sign in to your WPS 365 account in the browser.\n2. Press F12, open the Network tab, and refresh the kdocs.cn page.\n3. Select a request to kdocs.cn and copy the full value of its Cookie request header (not the Set-Cookie response header).\n4. Paste it above, select Verify & load WPS folders, then choose what to sync.",13));
+        s->form.Children().Append(guide);
+        s->cookie=PasswordBox();s->cookie.Header(box_value(ui::htr(L"WPS Cookie header")));s->cookie.PlaceholderText(ui::htr(L"Paste the Cookie request header value"));s->cookie.PasswordRevealMode(PasswordRevealMode::Peek);s->cookie.MaxLength(65536);
+        Automation::AutomationProperties::SetName(s->cookie,ui::htr(L"WPS Cookie header"));s->form.Children().Append(s->cookie);
+        s->verify=button(L"Verify & load WPS folders");s->verify.HorizontalAlignment(HorizontalAlignment::Left);
+        s->form.Children().Append(s->verify);
+        s->accountStatus=text(L"",13);s->accountStatus.TextWrapping(TextWrapping::Wrap);s->accountStatus.Opacity(.84);s->accountStatus.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetLiveSetting(s->accountStatus,Automation::Peers::AutomationLiveSetting::Polite);
+        s->form.Children().Append(s->accountStatus);
+
+        step(L"2 · Choose what to sync");
+        note(L"Sync every space in your WPS 365 account, or limit synchronization to the folders and team spaces you select. WPS 365 is polled on an interval rather than using realtime server events.");
+        s->scopeDrive=RadioButton();s->scopeDrive.Content(box_value(ui::htr(L"Entire WPS drive")));s->scopeDrive.GroupName(L"WpsSetupScope");
+        Automation::AutomationProperties::SetName(s->scopeDrive,ui::htr(L"Entire WPS drive — all accessible private and team spaces"));
+        s->scopeFolders=RadioButton();s->scopeFolders.Content(box_value(ui::htr(L"Selected folders and teams")));s->scopeFolders.GroupName(L"WpsSetupScope");
+        Automation::AutomationProperties::SetName(s->scopeFolders,ui::htr(L"Selected folders and teams"));
+        s->form.Children().Append(s->scopeDrive);
+        s->form.Children().Append(subdued(L"All accessible private and team spaces are synchronized."));
+        s->form.Children().Append(s->scopeFolders);
+        s->folderHint=subdued(L"Verify your sign-in to load folders and teams.");s->folderHint.TextWrapping(TextWrapping::Wrap);s->form.Children().Append(s->folderHint);
+        s->folderPanel=StackPanel();s->folderPanel.Spacing(2);
+        s->folderScroll=ScrollViewer();s->folderScroll.Content(s->folderPanel);s->folderScroll.MaxHeight(240);s->folderScroll.MinHeight(48);
+        s->folderScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);s->folderScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+        s->folderScroll.Visibility(Visibility::Collapsed);s->folderScroll.Padding({4,4,4,4});
+        s->form.Children().Append(s->folderScroll);
+
+        step(L"3 · Local folder and options");
+        s->root=TextBox();s->root.Header(box_value(ui::htr(L"Local folder")));s->root.PlaceholderText(L"C:\\Users\\You\\Documents\\WPS 365");s->root.Text(root.Text());
+        s->form.Children().Append(folder_field(s->root));s->root.MinHeight(44);s->root.MaxHeight(96);
+        s->state=TextBox();s->state.Header(box_value(ui::htr(L"Index directory (stores synchronization state)")));s->state.Text(state.Text());
+        s->form.Children().Append(folder_field(s->state));s->state.MinHeight(44);s->state.MaxHeight(96);
+        s->interval=TextBox();s->interval.Header(box_value(ui::htr(L"Polling interval in seconds (minimum 10)")));s->interval.Text(hstring(wpsPolling));
+        Automation::AutomationProperties::SetName(s->interval,ui::htr(L"WPS 365 polling interval in seconds, minimum 10"));s->form.Children().Append(s->interval);
+        s->deleteBoth=toggle(L"Propagate deletions in both directions",deleteBoth);s->form.Children().Append(s->deleteBoth);
+        note(L"Files deleted locally are also deleted in WPS 365, and files deleted in WPS 365 are also deleted on this PC. Review deletions carefully before they are applied.");
+        s->cloudFiles=toggle(L"Files On-Demand",cloudPreferred);s->form.Children().Append(s->cloudFiles);
+        s->cloudNote=subdued(L"");s->cloudNote.TextWrapping(TextWrapping::Wrap);s->form.Children().Append(s->cloudNote);
+        note(L"Polling checks for changes on this interval; WPS 365 does not push realtime events. Dot-prefixed or hidden local files are skipped. File renames and moves are optimized; a folder rename is applied as a remove and recreate.");
+        s->conflictCopies=toggle(L"Preserve conflict copies",conflictCopies);s->form.Children().Append(s->conflictCopies);
+        note(L"On, both edits are kept: the WPS original stays canonical and your local edit is saved as “name (conflict copy <unix time>).ext”, then uploaded on the next pass. Off, the newer edit wins (ties go to the local file) and the other side is replaced. This applies only to file/file conflicts; file/folder type changes still keep a copy.");
+
+        step(L"4 · Review and connect");
+        s->reviewPanel=StackPanel();s->reviewPanel.Spacing(2);s->form.Children().Append(s->reviewPanel);
+        auto deletionWarning=text(L"Deletion warning: With deletion propagation on, deleting a file on either side deletes its counterpart on the other side. Deleted files may be recoverable only from WPS version history or local backups. Keep a backup before the first sync.",13);
+        deletionWarning.Foreground(warning_brush(theme));deletionWarning.TextWrapping(TextWrapping::Wrap);deletionWarning.Opacity(1.0);
+        s->form.Children().Append(deletionWarning);
+        s->reviewHint=subdued(L"Review the settings above before saving.");s->reviewHint.TextWrapping(TextWrapping::Wrap);s->form.Children().Append(s->reviewHint);
+        s->test=button(L"Test access");s->test.HorizontalAlignment(HorizontalAlignment::Left);s->form.Children().Append(s->test);
+        note(L"Test access writes one uniquely named temporary test file in the chosen scope (prefers a team space), reads it back and removes it.");
+        note(L"Save & connect stores this configuration, starts WPS 365 synchronization and enables the connection on Account. Cancel leaves any existing configuration unchanged.");
+
+        s->scroll=ScrollViewer();s->scroll.Content(s->form);s->scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);s->scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+        s->scroll.MaxHeight(std::max(170.0,std::min(500.0,settingsRoot.ActualHeight()-300.0)));
+        auto live=Grid();live.ColumnSpacing(8);col_def(live,GridUnitType::Auto);col_def(live,GridUnitType::Star);
+        s->progress=ProgressRing();s->progress.Width(18);s->progress.Height(18);s->progress.IsActive(false);s->progress.Visibility(Visibility::Collapsed);s->progress.VerticalAlignment(VerticalAlignment::Top);live.Children().Append(s->progress);
+        s->status=text(L"",13);s->status.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetLiveSetting(s->status,Automation::Peers::AutomationLiveSetting::Polite);Grid::SetColumn(s->status,1);live.Children().Append(s->status);
+        auto layout=Grid();row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);layout.Children().Append(s->scroll);Grid::SetRow(live,1);live.Margin({0,8,0,0});layout.Children().Append(live);
+        s->dialog.Content(layout);
+        s->cookie.Password(hstring(s->savedCookie));
+        s->cloudPreferred=cloudPreferred;
+        s->scopeFolders.IsChecked(scopeFolders);s->scopeDrive.IsChecked(!scopeFolders);
+        s->openSignIn.Click([this,s](auto&&,auto&&){
+            if(wps_busy(s)||s->closed)return;
+            if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",wps_ui::sign_in_url,nullptr,nullptr,SW_SHOWNORMAL))<=32)
+                set_wps_status(s,L"Could not open the default browser. Open https://www.kdocs.cn/latest manually.",2);
+        });
+        s->paste.Click([this,s](auto&&,auto&&){
+            if(wps_busy(s)||s->closed)return;
+            std::wstring text;
+            try{
+                text=read_clipboard_text();
+                if(text.empty())throw std::runtime_error("The clipboard does not contain text. Copy the Cookie request header in your browser first.");
+                auto cookie=wps_ui::normalize_cookie(text);wps_ui::zero_string(text);
+                s->cookie.Password(hstring(cookie));wps_ui::zero_string(cookie);
+                set_wps_status(s,L"Cookie pasted from the clipboard. Select Verify & load WPS folders to check it.",0);
+            }catch(std::exception const& e){wps_ui::zero_string(text);set_wps_status(s,std::wstring(to_hstring(e.what())),2);}
+            update_wps_review(s);
+        });
+        s->verify.Click([this,s](auto&&,auto&&){wps_verify(s,false);});
+        s->test.Click([this,s](auto&&,auto&&){wps_test(s);});
+        s->scopeDrive.Checked([this,s](auto&&,auto&&){update_wps_scope(s);update_wps_review(s);});
+        s->scopeFolders.Checked([this,s](auto&&,auto&&){update_wps_scope(s);update_wps_review(s);});
+        s->deleteBoth.Toggled([this,s](auto&&,auto&&){update_wps_review(s);});
+        s->conflictCopies.Toggled([this,s](auto&&,auto&&){update_wps_review(s);});
+        s->cloudFiles.Toggled([this,s](auto&&,auto&&){
+            if(!s||s->suppressCloud||s->closed)return;
+            s->cloudPreferred=s->cloudFiles.IsOn()&&s->cloudAvailable;update_wps_review(s);
+        });
+        s->cookie.PasswordChanged([this,s](auto&&,auto&&){update_wps_review(s);});
+        s->root.TextChanged([this,s](auto&&,auto&&){update_wps_cloud_availability(s);update_wps_review(s);});
+        s->state.TextChanged([this,s](auto&&,auto&&){update_wps_review(s);});
+        s->interval.TextChanged([this,s](auto&&,auto&&){update_wps_review(s);});
+        auto store=[this,s](ContentDialogButtonClickEventArgs const& args){
+            if(wps_busy(s)){args.Cancel(true);return;}
+            WpsFormData data;auto problem=wps_form_problem(s,data,true);
+            if(!problem.empty()){args.Cancel(true);set_wps_status(s,problem,2);return;}
+            s->saving=true;refresh_wps_controls(s);
+            try{save_wps_setup(s,data);s->saved=true;}
+            catch(hresult_error const& e){s->saving=false;refresh_wps_controls(s);args.Cancel(true);auto full=std::wstring(e.message());add_log(L"WPS 365 save failed: "+full);set_wps_status(s,full,2);}
+            catch(std::exception const& e){s->saving=false;refresh_wps_controls(s);args.Cancel(true);auto full=std::wstring(to_hstring(e.what()));add_log(L"WPS 365 save failed: "+full);set_wps_status(s,full,2);}
+            wps_ui::zero_string(data.cookie);
+        };
+        s->dialog.PrimaryButtonClick([store](auto const&,ContentDialogButtonClickEventArgs const& args){store(args);});
+        s->dialog.SecondaryButtonClick([store](auto const&,ContentDialogButtonClickEventArgs const& args){store(args);});
+        if(hasSaved&&s->savedCookie.empty())set_wps_status(s,L"Saved WPS 365 settings loaded, but the cookie is unavailable. Paste a new cookie and select Verify & load WPS folders.",2);
+        else if(hasSaved)set_wps_status(s,L"Saved WPS 365 settings loaded. Verifying the saved sign-in and loading folders…",0);
+        else set_wps_status(s,L"Paste a cookie from your WPS browser session, then select Verify & load WPS folders.",0);
+        update_wps_cloud_availability(s);update_wps_review(s);update_wps_scope(s);refresh_wps_controls(s);
+        return s;
+    }
+    void save_wps_setup(std::shared_ptr<wps_ui::WpsSetup> const& s,WpsFormData& data){
+        std::wstring managed;StorageMap secrets;
+        bool reuse=!s->existingManagedCookie.empty()&&data.cookie==s->savedCookie;
+        if(reuse)managed=s->existingManagedCookie;
+        else{managed=std::wstring(storage_secret_prefix)+storage_id();secrets.emplace(managed,data.cookie);}
+        auto json=wps_ui::make_config(data.cookie,data.foldersScope,wps_ui::join_folders(data.folders),data.deleteBoth,false,managed,data.cloudFiles,data.conflictPolicy);
+        if(!registered_root().empty()){
+            auto registeredMode=load_setting(L"RegisteredMode",L"0");
+            std::error_code sameEc;
+            bool sameRoot=!data.root.empty()&&fs::equivalent(fs::path(registered_root()),fs::path(data.root),sameEc)&&!sameEc;
+            auto fail=[&](wchar_t const* message){
+                for(auto& [name,value]:secrets)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));
+                throw std::runtime_error(to_string(hstring(message)));
+            };
+            if(!sameRoot||load_setting(L"RegisteredState",load_setting(L"State"))!=data.state)
+                fail(L"Keep files locally and disconnect the existing Files On-Demand workspace before changing its local folder or index directory.");
+            if(registeredMode==L"3"&&!data.cloudFiles)
+                fail(L"Keep files locally and disconnect the Files On-Demand workspace before turning off Files On-Demand for WPS 365.");
+            if(registeredMode!=L"3"||s->existingConfigPath.empty()||registered_endpoint()!=s->existingConfigPath||!storage_configuration_can_update(s->existingConfigPath,json))
+                fail(L"Keep files locally and disconnect the registered workspace before changing its WPS 365 scope or folder selection.");
+        }
+        std::wstring path;
+        try{path=save_storage_configuration(json,secrets,s->existingConfigPath);}
+        catch(...){for(auto& [name,value]:secrets)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));throw;}
+        storageConfig.Text(hstring(path));root.Text(hstring(data.root));state.Text(hstring(data.state));wpsPolling=std::to_wstring(data.interval);s->interval.Text(hstring(wpsPolling));
+        s->existingConfigPath=path;s->existingManagedCookie=managed;
+        wps_ui::zero_string(s->savedCookie);s->savedCookie=data.cookie;
+        refresh_storage_summary();refresh_wps_card();update_mode_cards();
+    }
+    winrt::fire_and_forget wps_verify(std::shared_ptr<wps_ui::WpsSetup> s,bool automatic=false){
+        if(!s||s->closed||wps_busy(s))co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        std::wstring cookie;
+        try{cookie=wps_ui::normalize_cookie(std::wstring(s->cookie.Password()));}
+        catch(std::exception const& e){set_wps_status(s,std::wstring(to_hstring(e.what())),2);update_wps_review(s);co_return;}
+        s->verifying=true;refresh_wps_controls(s);update_wps_scope(s);
+        set_wps_status(s,automatic?L"Verifying the saved WPS 365 sign-in and loading folders…":L"Verifying WPS sign-in and loading folders…",0);
+        bool useSaved=!s->existingConfigPath.empty()&&cookie==s->savedCookie&&fs::is_regular_file(fs::path(s->existingConfigPath));
+        std::string output,error;
+        co_await winrt::resume_background();
+        try{
+            auto depth=std::to_wstring(wps_ui::max_inspect_depth),limit=std::to_wstring(wps_ui::max_inspect_nodes);
+            if(useSaved)output=run_agent(L"wps-inspect --storage "+quote(s->existingConfigPath)+L" --max-depth "+depth+L" --max-nodes "+limit,L"",s->existingConfigPath);
+            else{
+                wps_ui::TemporaryFile candidate;
+                auto json=wps_ui::make_config(cookie,true,L"",true,true);
+                wps_ui::write_candidate(json,candidate);
+                try{output=run_agent(L"wps-inspect --storage "+quote(candidate.path.wstring())+L" --max-depth "+depth+L" --max-nodes "+limit);}
+                catch(...){wps_ui::remove_candidate(candidate);throw;}
+                wps_ui::remove_candidate(candidate);
+            }
+        }catch(hresult_error const& e){error=to_string(e.message());}
+        catch(std::exception const& e){error=e.what();}
+        co_await ui;
+        s->verifying=false;
+        if(s->closed||quitting){wps_ui::zero_string(cookie);co_return;}
+        if(!error.empty()){
+            clear_wps_rows(s);s->treeLoaded=false;wps_ui::zero_string(s->verifiedCookie);s->accountStatus.Visibility(Visibility::Collapsed);
+            update_wps_scope(s);refresh_wps_controls(s);update_wps_review(s);
+            auto full=std::wstring(to_hstring(error));add_log(L"WPS 365 verification failed: "+full);
+            set_wps_status(s,std::wstring(L"Could not verify WPS sign-in: ")+capped_text(full),2);
+            wps_ui::zero_string(cookie);co_return;
+        }
+        try{
+            auto parsed=wps_ui::parse_inspect(std::wstring(to_hstring(output)));
+            s->inspect=std::move(parsed);s->treeLoaded=true;wps_ui::zero_string(s->verifiedCookie);s->verifiedCookie=cookie;
+            build_wps_rows(s);
+            auto accountSummaryText=wps_ui::account_summary(s->inspect);
+            s->accountStatus.Text(hstring(accountSummaryText));s->accountStatus.Visibility(Visibility::Visible);s->accountStatus.Opacity(.84);
+            update_wps_scope(s);refresh_wps_controls(s);update_wps_review(s);
+            if(s->inspect.truncated)set_wps_status(s,L"Sign-in verified, but the folder list was truncated at 2,000 items. Choose a parent folder or team space to cover everything inside it.",0);
+            else set_wps_status(s,L"WPS 365 sign-in verified. Choose a scope, then review before saving.",1);
+            add_log(L"WPS 365 sign-in verified; "+accountSummaryText);
+        }catch(std::exception const& e){
+            auto full=std::wstring(to_hstring(e.what()));clear_wps_rows(s);s->treeLoaded=false;wps_ui::zero_string(s->verifiedCookie);
+            update_wps_scope(s);refresh_wps_controls(s);update_wps_review(s);add_log(L"WPS 365 folder listing was invalid: "+full);
+            set_wps_status(s,std::wstring(L"Could not read the WPS folder listing: ")+capped_text(full),2);
+        }
+        wps_ui::zero_string(cookie);
+    }
+    winrt::fire_and_forget wps_test(std::shared_ptr<wps_ui::WpsSetup> s){
+        if(!s||s->closed||wps_busy(s))co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        WpsFormData data;auto problem=wps_form_problem(s,data,false);
+        if(!problem.empty()){set_wps_status(s,problem,2);update_wps_review(s);co_return;}
+        s->testing=true;refresh_wps_controls(s);update_wps_scope(s);
+        set_wps_status(s,L"Testing WPS 365 access — one temporary test file is written, read back and removed…",0);
+        std::string error;
+        co_await winrt::resume_background();
+        try{
+            wps_ui::TemporaryFile candidate;
+            auto json=wps_ui::make_config(data.cookie,data.foldersScope,wps_ui::join_folders(data.folders),data.deleteBoth,true,L"",data.cloudFiles,data.conflictPolicy);
+            wps_ui::write_candidate(json,candidate);
+            try{run_agent(L"storage-test --storage "+quote(candidate.path.wstring())+L" --write");}
+            catch(...){wps_ui::remove_candidate(candidate);throw;}
+            wps_ui::remove_candidate(candidate);
+        }catch(hresult_error const& e){error=to_string(e.message());}
+        catch(std::exception const& e){error=e.what();}
+        co_await ui;
+        wps_ui::zero_string(data.cookie);
+        s->testing=false;
+        if(s->closed||quitting)co_return;
+        refresh_wps_controls(s);update_wps_scope(s);
+        if(!error.empty()){
+            auto full=std::wstring(to_hstring(error));add_log(L"WPS 365 access test failed: "+full);
+            set_wps_status(s,std::wstring(L"WPS 365 test failed: ")+capped_text(full),2);
+        }else{
+            add_log(L"WPS 365 access test passed (one temporary test file was written, read back and removed).");
+            set_wps_status(s,L"WPS 365 test passed: sign-in, listing, upload, read-back and deletion verified.",1);
+        }
+    }
+    winrt::fire_and_forget edit_wps_setup(){
+        if(wpsSetup||storageEditorOpen||storageTestBusy||quitting)co_return;
+        auto lifetime=get_strong();
+        if(child){settings_message(L"Disconnect before changing WPS 365 settings.",0);co_return;}
+        try{
+            auto s=make_wps_setup();wpsSetup=s;
+            auto themeRoot=settings.Content().as<FrameworkElement>();
+            s->themeHooked=true;
+            s->themeToken=themeRoot.ActualThemeChanged([this,s](FrameworkElement const&,auto&&){
+                if(!s||s->closed)return;
+                s->dialog.RequestedTheme(settings_theme());update_wps_review(s);update_wps_scope(s);
+                set_wps_status(s,std::wstring(s->status.Text()),s->statusKind);
+            });
+            auto operation=s->dialog.ShowAsync();
+            if(!s->savedCookie.empty())wps_verify(s,true);
+            auto result=co_await operation;
+            s->closed=true;
+            if(s->themeHooked){themeRoot.ActualThemeChanged(s->themeToken);s->themeHooked=false;}
+            wpsSetup.reset();
+            if(s->saved){
+                bool applied=true;
+                try{persist();}catch(hresult_error const& e){applied=false;settings_failure(L"WPS 365 settings were saved, but could not be applied: ",std::wstring(e.message()));}
+                catch(std::exception const& e){applied=false;settings_failure(L"WPS 365 settings were saved, but could not be applied: ",std::wstring(to_hstring(e.what())));}
+                refresh_storage_summary();refresh_wps_card();
+                if(applied){
+                    if(result==ContentDialogResult::Primary){
+                        try{launch();}catch(hresult_error const& e){settings_failure(L"WPS 365 settings were saved, but connecting failed: ",std::wstring(e.message()));}
+                        catch(std::exception const& e){settings_failure(L"WPS 365 settings were saved, but connecting failed: ",std::wstring(to_hstring(e.what())));}
+                        if(!child){connect.IsEnabled(true);disconnect.IsEnabled(false);}
+                    }else{
+                        connect.IsEnabled(true);settings_message(L"WPS 365 configuration saved. Select Connect to start synchronizing.",1);
+                    }
+                }
+            }
+        }catch(hresult_error const& e){wpsSetup.reset();if(!quitting)settings_failure(L"WPS 365 setup failed: ",std::wstring(e.message()));}
+        catch(std::exception const& e){wpsSetup.reset();if(!quitting)settings_failure(L"WPS 365 setup failed: ",std::wstring(to_hstring(e.what())));}
     }
     winrt::fire_and_forget edit_storage(bool import=false){
         if(storageEditorOpen||storageTestBusy||quitting)co_return;
@@ -982,7 +1727,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             std::wstring current(storageConfig.Text()),source=current;
             if(import){TextBox selected;browse(selected,false);source=std::wstring(selected.Text());if(source.empty()){storageEditorOpen=false;co_return;}}
             StorageEditor editor(settings,source);
-            TextBlock error;error.TextWrapping(TextWrapping::Wrap);error.Foreground(brush(190,64,64));
+            TextBlock error;error.TextWrapping(TextWrapping::Wrap);error.Foreground(critical_brush(settings_theme()));
+            Automation::AutomationProperties::SetLiveSetting(error,Automation::Peers::AutomationLiveSetting::Assertive);
+            editor.dialog.ActualThemeChanged([error](FrameworkElement const& sender,auto&&){error.Foreground(critical_brush(sender.ActualTheme()));});
             editor.form.Children().Append(error);
             editor.dialog.PrimaryButtonClick([this,&editor,&current,&error](auto const&,ContentDialogButtonClickEventArgs const& args){
                 try{
@@ -994,56 +1741,61 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         }
                         save_storage_configuration(json,secrets,current);
                     }else storageConfig.Text(hstring(save_storage_configuration(json,secrets)));
-                    refresh_storage_summary();settingsStatus.Text(L"Storage configuration saved. Apply settings or connect to use it.");
-                }catch(hresult_error const& e){args.Cancel(true);error.Text(e.message());}
-                catch(std::exception const& e){args.Cancel(true);error.Text(to_hstring(e.what()));}
+                    refresh_storage_summary();refresh_wps_card();settings_message(L"Storage configuration saved. Apply settings or connect to use it.",1);
+                }catch(hresult_error const& e){args.Cancel(true);error.Text(ui::htr(std::wstring(e.message())));}
+                catch(std::exception const& e){args.Cancel(true);error.Text(ui::htr(std::wstring(to_hstring(e.what()))));}
             });
             co_await editor.dialog.ShowAsync();
-        }catch(hresult_error const& e){if(!quitting)settingsStatus.Text(e.message());}
-        catch(std::exception const& e){if(!quitting)settingsStatus.Text(to_hstring(e.what()));}
+        }catch(hresult_error const& e){if(!quitting){auto message=std::wstring(e.message());add_log(message);settings_message(message,2);}}
+        catch(std::exception const& e){if(!quitting){auto message=to_hstring(e.what());add_log(message.c_str());settings_message(std::wstring(message),2);}}
         storageEditorOpen=false;
     }
     winrt::fire_and_forget test_storage(){
-        if(storageTestBusy||storageEditorOpen||quitting)co_return;
+        if(storageTestBusy||storageEditorOpen||wpsSetup||quitting)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
         auto config=std::wstring(storageConfig.Text());
-        if(config.empty()){settingsStatus.Text(L"Configure a storage destination first");co_return;}
-        storageTestBusy=true;testStorage.IsEnabled(false);configureStorage.IsEnabled(false);importStorage.IsEnabled(false);
-        settingsStatus.Text(L"Testing storage connection…");
+        auto selectedMode=mode();
+        if(config.empty()){settings_message(selectedMode==3?L"Set up WPS 365 and save the configuration before testing.":L"Configure a storage destination first.",2);co_return;}
+        set_storage_test_busy(true);
+        settings_message(selectedMode==3?L"Testing WPS 365 access — writes, reads and removes one temporary test file…":L"Testing storage access — writes, reads and removes one temporary test object…",0);
         std::string error;
         co_await winrt::resume_background();
         try{run_agent(L"storage-test --storage "+quote(config)+L" --write",L"",config);}
         catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
-        co_await ui;storageTestBusy=false;
+        co_await ui;set_storage_test_busy(false);
         if(!quitting){
-            testStorage.IsEnabled(true);configureStorage.IsEnabled(true);importStorage.IsEnabled(true);
-            settingsStatus.Text(error.empty()?hstring(L"Connection, listing, write, read and deletion verified"):to_hstring(error));
+            refresh_wps_card();
+            if(error.empty())settings_message(selectedMode==3?L"WPS 365 test passed: sign-in, listing, upload, read-back and deletion verified.":L"Storage test passed: connection, listing, write, read-back and deletion verified.",1);
+            else{
+                auto full=std::wstring(to_hstring(error));add_log(L"Storage access test failed: "+full);
+                settings_message(std::wstring(L"Storage access test failed: ")+capped_text(full),2);
+            }
         }
     }
     winrt::fire_and_forget initialize_repository(){
         auto lifetime=get_strong();winrt::apartment_context ui;
-        if(child){settingsStatus.Text(L"Disconnect before initializing a repository");co_return;}
+        if(child){settings_message(L"Disconnect before initializing a repository",2);co_return;}
         std::wstring config(storageConfig.Text()),password(repositoryPassword.Password());
-        if(config.empty()||password.empty()){settingsStatus.Text(L"Select a configuration and enter the repository password");co_return;}
-        auto dialog=ContentDialog();dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());dialog.Title(box_value(L"Initialize an empty repository?"));dialog.Content(box_value(L"An encrypted Restic repository will be created only if the destination is empty."));dialog.PrimaryButtonText(L"Initialize");dialog.CloseButtonText(L"Cancel");
+        if(config.empty()||password.empty()){settings_message(L"Select a configuration and enter the repository password",2);co_return;}
+        auto dialog=ContentDialog();dialog.XamlRoot(settings.Content().as<FrameworkElement>().XamlRoot());dialog.Title(box_value(ui::htr(L"Initialize an empty repository?")));dialog.Content(box_value(ui::htr(L"An encrypted Restic repository will be created only if the destination is empty.")));dialog.PrimaryButtonText(ui::htr(L"Initialize"));dialog.CloseButtonText(ui::htr(L"Cancel"));
         if(co_await dialog.ShowAsync()!=ContentDialogResult::Primary){SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));co_return;}
-        settingsStatus.Text(L"Initializing repository…");std::string error;
+        settings_message(L"Initializing repository…",0);std::string error;
         co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" init",std::move(password),config);}catch(std::exception const& e){error=e.what();}
-        co_await ui;if(!quitting)settingsStatus.Text(error.empty()?hstring(L"Repository initialized"):to_hstring(error));
+        co_await ui;if(!quitting){if(error.empty())settings_message(L"Repository initialized",1);else settings_failure(L"",std::wstring(to_hstring(error)));}
     }
     struct HistoryPresentation{ContentDialog dialog;ListView list;std::vector<std::wstring> ids;};
     HistoryPresentation make_history_dialog(std::wstring const& selected,Windows::Data::Json::JsonArray const& versions){
         auto list=ListView();list.MaxHeight(380);list.SelectionMode(ListViewSelectionMode::Single);
         std::vector<std::wstring> ids;
-        for(auto const& value:versions){auto v=value.GetObject();if(v.GetNamedString(L"kind")!=L"file")continue;auto id=std::wstring(v.GetNamedString(L"snapshot"));ids.push_back(id);auto row=StackPanel();row.Spacing(4);row.Padding({6,8,6,8});row.Children().Append(text(v.GetNamedString(L"time"),14,true));row.Children().Append(subdued(hstring(size_text(static_cast<uint64_t>(v.GetNamedNumber(L"size")))+L" · "+id.substr(0,12))));list.Items().Append(row);}
-        auto body=StackPanel();body.Spacing(12);body.Children().Append(text(hstring(fs::path(selected).filename().wstring()),16,true));body.Children().Append(subdued(L"Restore a copy of a historical version. Your current file is preserved."));
+        for(auto const& value:versions){auto v=value.GetObject();if(v.GetNamedString(L"kind")!=L"file")continue;auto id=std::wstring(v.GetNamedString(L"snapshot"));ids.push_back(id);auto row=StackPanel();row.Spacing(4);row.Padding({6,8,6,8});row.Children().Append(raw_text(v.GetNamedString(L"time"),14,true));row.Children().Append(raw_subdued(hstring(size_text(static_cast<uint64_t>(v.GetNamedNumber(L"size")))+L" · "+id.substr(0,12))));list.Items().Append(row);}
+        auto body=StackPanel();body.Spacing(12);body.Children().Append(raw_text(hstring(fs::path(selected).filename().wstring()),16,true));body.Children().Append(subdued(L"Restore a copy of a historical version. Your current file is preserved."));
         if(ids.empty())body.Children().Append(text(L"No file versions are available."));else{list.SelectedIndex(0);body.Children().Append(list);}
-        auto dialog=ContentDialog();auto content=settings.Content().as<FrameworkElement>();dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());dialog.Title(box_value(L"File history"));dialog.Content(body);dialog.PrimaryButtonText(L"Restore copy");dialog.IsPrimaryButtonEnabled(!ids.empty());dialog.CloseButtonText(L"Close");
+        auto dialog=ContentDialog();auto content=settings.Content().as<FrameworkElement>();dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());dialog.Title(box_value(ui::htr(L"File history")));dialog.Content(body);dialog.PrimaryButtonText(ui::htr(L"Restore copy"));dialog.IsPrimaryButtonEnabled(!ids.empty());dialog.CloseButtonText(ui::htr(L"Close"));
         return {dialog,list,std::move(ids)};
     }
     winrt::fire_and_forget show_history(std::wstring selected){
         if(historyOpen||quitting)co_return;auto lifetime=get_strong();winrt::apartment_context ui;historyOpen=true;
-        show_settings(1);settingsStatus.Text(L"Loading file history…");auto config=std::wstring(storageConfig.Text()),password=std::wstring(repositoryPassword.Password()),label=std::wstring(repositoryLabel.Text());std::string result,error;std::wstring relative;
+        show_settings(1);settings_message(L"Loading file history…",0);auto config=std::wstring(storageConfig.Text()),password=std::wstring(repositoryPassword.Password()),label=std::wstring(repositoryLabel.Text());std::string result,error;std::wstring relative;
         try{
             co_await winrt::resume_background();
             try{
@@ -1060,16 +1812,42 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto hr=save->Show(hwnd(settings));if(hr!=HRESULT_FROM_WIN32(ERROR_CANCELLED)){
                     check_hresult(hr);com_ptr<IShellItem> item;check_hresult(save->GetResult(item.put()));PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));std::wstring output(raw);CoTaskMemFree(raw);
                     if(fs::exists(output))throw std::runtime_error("Choose a new filename to preserve existing data.");
-                    settingsStatus.Text(L"Restoring file version…");
+                    settings_message(L"Restoring file version…",0);
                     co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relative)+L" --output "+quote(output),password,config);}catch(std::exception const& e){error=e.what();}
-                    co_await ui;if(!error.empty())throw std::runtime_error(error);if(!quitting)settingsStatus.Text(L"Historical version restored as a separate file");
+                    co_await ui;if(!error.empty())throw std::runtime_error(error);if(!quitting)settings_message(L"Historical version restored as a separate file",1);
                 }
-            }else if(!quitting)settingsStatus.Text(L"File history");
-        }catch(hresult_error const& e){if(!quitting)settingsStatus.Text(e.message());}catch(std::exception const& e){if(!quitting)settingsStatus.Text(to_hstring(e.what()));}
+            }else if(!quitting)settings_message(L"File history",0);
+        }catch(hresult_error const& e){if(!quitting)settings_message(std::wstring(e.message()),2);}catch(std::exception const& e){if(!quitting)settings_message(std::wstring(to_hstring(e.what())),2);}
         SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));historyOpen=false;
     }
+    void rebuild_ui_for_language(int pageIndex){
+        if(rebuilding||quitting)return;
+        rebuilding=true;
+        auto oldAccount=accountLabel?std::wstring(accountLabel.Text()):L"";
+        if(timer){timer.Stop();timer=nullptr;}
+        auto oldSettings=settings;auto oldPanel=panel;
+        settings=nullptr;panel=nullptr;panelVisible=false;settingsVisible=false;
+        build_panel();build_settings();
+        try{if(oldPanel)oldPanel.Close();if(oldSettings)oldSettings.Close();}catch(...){}
+        rebuilding=false;
+        timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));timer.Tick([this](auto&&,auto&&){poll();});timer.Start();
+        if(child){
+            summary.Text(ui::htr(L"Checking files…"));if(!oldAccount.empty())accountLabel.Text(hstring(oldAccount));
+            connect.IsEnabled(false);disconnect.IsEnabled(true);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty()||activeCloud);
+            update_mode_cards();refresh_wps_card();
+            if(detaching)update_status(L"Keeping files on this device",L"Downloading online-only files before disconnecting. Your local edits are preserved.",true,1);
+            else if(paused)update_status(L"Syncing is paused",L"Your local and on-demand files remain available.",false,3);
+            else if(wasError)update_status(L"Syncing is interrupted",L"CloudSync will retry automatically.",false,2);
+            else update_status(L"Syncing files",L"Checking for changes.",false,1);
+        }else{
+            connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);update_mode_cards();refresh_wps_card();
+            update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
+        }
+        show_settings(pageIndex);
+    }
     void build_settings(){
-        trace("settings: create window");settings=Window();settings.Title(hstring(profile_title()+L" Settings"));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
+        trace("settings: create window");settings=Window();settings.Title(hstring(profile_title()+ui::tr(L" Settings")));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
+        try{wpsPolling=std::to_wstring(parse_interval(load_setting(L"WpsInterval",L"60"),10,3600,L""));}catch(...){wpsPolling=L"60";}
         auto layout=Grid();row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);col_def(layout,GridUnitType::Pixel,222);col_def(layout,GridUnitType::Star);
         auto navColumn=layout.ColumnDefinitions().GetAt(0);
         layout.SizeChanged([navColumn](auto&&,SizeChangedEventArgs const& e){
@@ -1083,13 +1861,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             ListBoxItem i;auto row=Grid();row.ColumnSpacing(10);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);
             row.Children().Append(glyph(symbol,17));auto label=text(name,14);Grid::SetColumn(label,1);row.Children().Append(label);
             i.HorizontalContentAlignment(HorizontalAlignment::Stretch);i.Content(row);i.Padding({10,12,10,12});
-            Automation::AutomationProperties::SetName(i,name);navigation.Items().Append(i);
+            Automation::AutomationProperties::SetName(i,hstring(ui::tr(std::wstring(name))));navigation.Items().Append(i);
         };
         nav(L"Sync and backup",L"\uE895");nav(L"Account",L"\uE77B");nav(L"Notifications",L"\uEA8F");nav(L"About",L"\uE946");sidebar.Children().Append(navigation);layout.Children().Append(sidebar);
         pageHost=ContentControl();pageHost.HorizontalContentAlignment(HorizontalAlignment::Stretch);pageHost.VerticalContentAlignment(VerticalAlignment::Stretch);Grid::SetColumn(pageHost,1);layout.Children().Append(pageHost);
         trace("settings: sync page");auto syncPage=page(L"Sync and backup",L"Choose how CloudSync keeps this computer synchronized.");
         auto prefs=StackPanel();prefs.Spacing(14);autostart=toggle(L"Start CloudSync when I sign in to Windows",load_setting(L"Autostart",L"0")==L"1");prefs.Children().Append(autostart);
-        interval=TextBox();interval.Header(box_value(L"Check for changes every (seconds)"));interval.Text(hstring(load_setting(L"Interval",L"5")));prefs.Children().Append(interval);syncPage.Children().Append(setting_card(L"Preferences",L"Synchronization also responds to local file changes and server notifications.",prefs));
+        interval=TextBox();interval.Header(box_value(ui::htr(L"Check for changes every (seconds)")));interval.Text(hstring(load_setting(L"Interval",L"5")));prefs.Children().Append(interval);syncPage.Children().Append(setting_card(L"Preferences",L"Synchronization also responds to local file changes and server notifications.",prefs));
         nativeCloudPreference=load_setting(L"NativeCloud",load_setting(L"Mode",L"0")==L"0"?load_setting(L"Cloud",L"1"):L"1")==L"1";
         auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",nativeCloudPreference);cloud.Toggled([this](auto&&,auto&&){if(mode()==0)nativeCloudPreference=cloud.IsOn();});onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
         onDemandCard=setting_card(L"Files On-Demand",L"Save space by keeping remote files online until you need them.",onDemand);syncPage.Children().Append(onDemandCard);
@@ -1105,26 +1883,26 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 throw std::runtime_error("Cannot open the exclusion list.");
         });});
         syncPage.Children().Append(setting_card(L"Selective synchronization",L"Enter one relative file or folder path per line. Excluded items stay on the device and server; remove a line to synchronize it again.",editExclusions));
-        transport=ComboBox();transport.Header(box_value(L"Server change notifications"));transport.HorizontalAlignment(HorizontalAlignment::Stretch);for(auto v:{L"Server-Sent Events",L"WebSocket",L"HTTP polling"})transport.Items().Append(box_value(v));int selected=0;try{selected=std::stoi(load_setting(L"Transport",L"0"));}catch(...){}transport.SelectedIndex(std::clamp(selected,0,2));
+        transport=ComboBox();transport.Header(box_value(ui::htr(L"Server change notifications")));transport.HorizontalAlignment(HorizontalAlignment::Stretch);for(auto v:{L"Server-Sent Events",L"WebSocket",L"HTTP polling"})transport.Items().Append(box_value(ui::htr(v)));int selected=0;try{selected=std::stoi(load_setting(L"Transport",L"0"));}catch(...){}transport.SelectedIndex(std::clamp(selected,0,2));
         auto advanced=StackPanel();advanced.Spacing(12);advanced.Children().Append(transport);
-        parallelism=TextBox();parallelism.Header(box_value(L"Simultaneous data transfers (1–32)"));parallelism.Text(hstring(load_setting(L"Parallelism",L"8")));
+        parallelism=TextBox();parallelism.Header(box_value(ui::htr(L"Simultaneous data transfers (1–32)")));parallelism.Text(hstring(load_setting(L"Parallelism",L"8")));
         advanced.Children().Append(parallelism);
         advanced.Children().Append(subdued(L"Increase concurrency on fast or high-latency networks. Reduce it on slower connections."));
         advancedCard=setting_card(L"Advanced settings",L"All notification methods use the same HTTP synchronization protocol.",advanced);syncPage.Children().Append(advancedCard);
         pages.push_back(syncPage);
         trace("settings: account page");auto accountPage=page(L"Account",L"Manage your CloudSync connection and local workspace.");
-        auto profiles=StackPanel();profiles.Spacing(10);auto names=ComboBox();names.Header(box_value(L"Workspace profile"));names.HorizontalAlignment(HorizontalAlignment::Stretch);
+        auto profiles=StackPanel();profiles.Spacing(10);auto names=ComboBox();names.Header(box_value(ui::htr(L"Workspace profile")));names.HorizontalAlignment(HorizontalAlignment::Stretch);
         auto ids=profile_ids();int current=0;for(auto const& id:ids){if(id==profileId)current=static_cast<int>(names.Items().Size());names.Items().Append(box_value(hstring(id)));}names.SelectedIndex(current);profiles.Children().Append(names);
         auto switchProfile=button(L"Open selected workspace");switchProfile.Click([this,names](auto&&,auto&&){safe([&]{auto value=names.SelectedItem();if(value)open_profile(std::wstring(unbox_value<hstring>(value)));});});profiles.Children().Append(switchProfile);
-        auto newProfile=TextBox();newProfile.Header(box_value(L"New profile name"));newProfile.PlaceholderText(L"work, photos, backup");profiles.Children().Append(newProfile);
+        auto newProfile=TextBox();newProfile.Header(box_value(ui::htr(L"New profile name")));newProfile.PlaceholderText(ui::htr(L"work, photos, backup"));profiles.Children().Append(newProfile);
         auto addProfile=button(L"Add workspace");addProfile.Click([this,newProfile](auto&&,auto&&){safe([&]{auto id=std::wstring(newProfile.Text());if(id.empty()||id==L"default"||id.size()>64||id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")!=std::wstring::npos)throw std::runtime_error("Use a unique name with lowercase letters, digits or hyphens");open_profile(id);});});profiles.Children().Append(addProfile);
         accountPage.Children().Append(setting_card(L"Workspaces",L"Profiles have independent settings, credentials, synchronization processes and notification icons.",profiles));
         auto connection=StackPanel();connection.Spacing(12);
-        storageMode=ComboBox();storageMode.Header(box_value(L"Synchronization mode"));storageMode.HorizontalAlignment(HorizontalAlignment::Stretch);
-        for(auto name:{L"CloudSync server",L"Direct storage",L"Restic repository"})storageMode.Items().Append(box_value(hstring(name)));
-        int configuredMode=0;try{configuredMode=std::stoi(load_setting(L"Mode",L"0"));}catch(...){}storageMode.SelectedIndex(std::clamp(configuredMode,0,2));connection.Children().Append(storageMode);
-        server=TextBox();server.Header(box_value(L"Server URL"));server.PlaceholderText(L"https://sync.example.com");server.Text(hstring(load_setting(L"Server")));connection.Children().Append(server);
-        token=PasswordBox();token.Header(box_value(L"Access token"));token.PlaceholderText(L"Server access token");auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
+        storageMode=ComboBox();storageMode.Header(box_value(ui::htr(L"Synchronization mode")));storageMode.HorizontalAlignment(HorizontalAlignment::Stretch);
+        for(auto name:{L"CloudSync server",L"Direct storage",L"Restic repository",L"WPS 365"})storageMode.Items().Append(box_value(ui::htr(name)));
+        int configuredMode=0;try{configuredMode=std::stoi(load_setting(L"Mode",L"0"));}catch(...){}storageMode.SelectedIndex(std::clamp(configuredMode,0,3));connection.Children().Append(storageMode);
+        server=TextBox();server.Header(box_value(ui::htr(L"Server URL")));server.PlaceholderText(L"https://sync.example.com");server.Text(hstring(load_setting(L"Server")));connection.Children().Append(server);
+        token=PasswordBox();token.Header(box_value(ui::htr(L"Access token")));token.PlaceholderText(ui::htr(L"Server access token"));auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
         remember=toggle(L"Remember credentials on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
         auto buttons=Grid();buttons.ColumnSpacing(8);col_def(buttons,GridUnitType::Star);col_def(buttons,GridUnitType::Star);
         connect=button(L"Connect");connect.Background(brush(23,110,199));connect.Foreground(brush(255,255,255));connect.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -1133,37 +1911,57 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         accountPage.Children().Append(setting_card(L"Connection",L"Choose a synchronization mode and enter its credentials.",connection));
         auto storage=StackPanel();storage.Spacing(10);
         storageSummary=text(L"No storage configured",15,true);storage.Children().Append(storageSummary);
-        storageConfig=TextBox();storageConfig.Header(box_value(L"Configuration file"));storageConfig.IsReadOnly(true);storageConfig.Text(hstring(load_setting(L"StorageConfig")));storage.Children().Append(storageConfig);
+        storageConfig=TextBox();storageConfig.Header(box_value(ui::htr(L"Configuration file")));storageConfig.IsReadOnly(true);storageConfig.Text(hstring(load_setting(L"StorageConfig")));storage.Children().Append(storageConfig);
         refresh_storage_summary();
         auto storageActions=StackPanel();storageActions.Spacing(8);
         configureStorage=button(L"Configure storage…");configureStorage.HorizontalAlignment(HorizontalAlignment::Stretch);
         configureStorage.Click([this](auto&&,auto&&){edit_storage();});storageActions.Children().Append(configureStorage);
         importStorage=button(L"Import JSON configuration…");importStorage.HorizontalAlignment(HorizontalAlignment::Stretch);
         importStorage.Click([this](auto&&,auto&&){edit_storage(true);});storageActions.Children().Append(importStorage);
-        testStorage=button(L"Test connection");testStorage.HorizontalAlignment(HorizontalAlignment::Stretch);
+        testStorage=button(L"Test storage access");testStorage.HorizontalAlignment(HorizontalAlignment::Stretch);
         testStorage.Click([this](auto&&,auto&&){test_storage();});storageActions.Children().Append(testStorage);
         storage.Children().Append(storageActions);
-        storage.Children().Append(subdued(L"Test connection lists the destination and writes, reads and removes one temporary test object."));
+        storageTestNote=subdued(L"Tests storage access by listing the destination and writing, reading and removing one temporary test object.");storage.Children().Append(storageTestNote);
+        auto directRememberNote=subdued(L"Direct storage credentials are always saved encrypted with Windows DPAPI for this Windows account, even though the Remember credentials toggle is hidden for Direct storage.");storage.Children().Append(directRememberNote);
         initializeDirect=toggle(L"Initialize an empty direct-storage destination",load_setting(L"DirectInitialize",L"0")==L"1");storage.Children().Append(initializeDirect);
         checkMtime=toggle(L"Check remote modification times",load_setting(L"DirectMtime",L"0")==L"1");storage.Children().Append(checkMtime);
         deleteRemote=toggle(L"Propagate local file deletions",load_setting(L"DirectDelete",L"0")==L"1");storage.Children().Append(deleteRemote);
-        repositoryLabel=TextBox();repositoryLabel.Header(box_value(L"Repository workspace label"));repositoryLabel.Text(hstring(load_setting(L"RepositoryLabel",profileId)));storage.Children().Append(repositoryLabel);
-        repositoryPassword=PasswordBox();repositoryPassword.Header(box_value(L"Restic repository password"));auto pass=load_secret(L"RepositoryPassword");repositoryPassword.Password(hstring(pass));if(!pass.empty())remember.IsOn(true);SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));storage.Children().Append(repositoryPassword);
-        remoteCheck=TextBox();remoteCheck.Header(box_value(L"Remote snapshot check (seconds, 0 = single writer)"));remoteCheck.Text(hstring(load_setting(L"RemoteCheck",L"60")));storage.Children().Append(remoteCheck);
+        repositoryLabel=TextBox();repositoryLabel.Header(box_value(ui::htr(L"Repository workspace label")));repositoryLabel.Text(hstring(load_setting(L"RepositoryLabel",profileId)));storage.Children().Append(repositoryLabel);
+        repositoryPassword=PasswordBox();repositoryPassword.Header(box_value(ui::htr(L"Restic repository password")));auto pass=load_secret(L"RepositoryPassword");repositoryPassword.Password(hstring(pass));if(!pass.empty())remember.IsOn(true);SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));storage.Children().Append(repositoryPassword);
+        remoteCheck=TextBox();remoteCheck.Header(box_value(ui::htr(L"Remote snapshot check (seconds, 0 = single writer)")));remoteCheck.Text(hstring(load_setting(L"RemoteCheck",L"60")));storage.Children().Append(remoteCheck);
         auto initRepo=button(L"Initialize Restic repository");initRepo.Click([this](auto&&,auto&&){initialize_repository();});storage.Children().Append(initRepo);
         auto historyButton=button(L"File version history");historyButton.Click([this](auto&&,auto&&){safe([this]{TextBox selected;browse(selected,false);if(!selected.Text().empty())show_history(std::wstring(selected.Text()));});});storage.Children().Append(historyButton);
-        auto storageCard=setting_card(L"Storage and repository",L"Configure direct transfers or a snapshot-backed workspace.",storage);
-        auto visibility=[this,storageCard,initRepo,historyButton]{
-            auto m=mode();auto native=m==0?Visibility::Visible:Visibility::Collapsed;auto direct=m==1?Visibility::Visible:Visibility::Collapsed;auto restic=m==2?Visibility::Visible:Visibility::Collapsed;
-            server.Visibility(native);token.Visibility(native);storageCard.Visibility(m==0?Visibility::Collapsed:Visibility::Visible);remember.Visibility(m==1?Visibility::Collapsed:Visibility::Visible);
+        storageCard=setting_card(L"Storage and repository",L"Configure direct transfers or a snapshot-backed workspace.",storage);
+        auto wps=StackPanel();wps.Spacing(10);
+        wpsSummary=text(L"WPS 365 is not configured yet",15,true);wpsSummary.TextWrapping(TextWrapping::Wrap);wps.Children().Append(wpsSummary);
+        wpsCloudSummary=subdued(L"");wpsCloudSummary.TextWrapping(TextWrapping::Wrap);wpsCloudSummary.Visibility(Visibility::Collapsed);wps.Children().Append(wpsCloudSummary);
+        wps.Children().Append(subdued(L"Guided setup signs in with a browser session cookie, loads your spaces and folders, and stores the cookie encrypted with Windows DPAPI. WPS 365 polls on an interval instead of using realtime server events."));
+        wpsConfigPath=TextBox();wpsConfigPath.Header(box_value(ui::htr(L"Configuration file")));wpsConfigPath.IsReadOnly(true);wpsConfigPath.Text(hstring(load_setting(L"StorageConfig")));wps.Children().Append(wpsConfigPath);
+        auto wpsActions=StackPanel();wpsActions.Spacing(8);
+        wpsConfigure=button(L"Set up WPS 365…");wpsConfigure.HorizontalAlignment(HorizontalAlignment::Stretch);
+        wpsConfigure.Click([this](auto&&,auto&&){edit_wps_setup();});wpsActions.Children().Append(wpsConfigure);
+        wpsTestStorage=button(L"Test storage access");wpsTestStorage.HorizontalAlignment(HorizontalAlignment::Stretch);
+        wpsTestStorage.Click([this](auto&&,auto&&){test_storage();});wpsActions.Children().Append(wpsTestStorage);
+        wps.Children().Append(wpsActions);
+        wpsTestNote=subdued(L"Tests WPS 365 sign-in, listing, upload, read-back and deletion by writing one uniquely named temporary test file in the configured scope (prefers a team space) and removing it. It does not verify or change your synchronized files.");wps.Children().Append(wpsTestNote);
+        wps.Children().Append(subdued(L"WPS 365 polls on an interval instead of using realtime events and skips dot-prefixed or hidden local files. Files On-Demand requires an NTFS local folder and Windows Cloud Filter; online-only files may hydrate when opened, while files you create or edit locally remain ordinary files. File renames and moves are optimized; folder renames are applied as remove and recreate."));
+        wpsConnectionHint=subdued(L"WPS 365 is connected. Disconnect before changing WPS 365 settings.");wpsConnectionHint.TextWrapping(TextWrapping::Wrap);wpsConnectionHint.Visibility(Visibility::Collapsed);wps.Children().Append(wpsConnectionHint);
+        wpsCard=setting_card(L"WPS 365",L"Choose a scope, local folder and polling interval. WPS 365 is polled, not realtime; optional Files-On-Demand placeholders need an NTFS folder and Windows Cloud Filter.",wps);
+        auto visibility=[this,initRepo,historyButton,directRememberNote]{
+            auto m=mode();auto native=m==0?Visibility::Visible:Visibility::Collapsed;auto direct=m==1?Visibility::Visible:Visibility::Collapsed;auto restic=m==2?Visibility::Visible:Visibility::Collapsed;auto wpsVisible=m==3?Visibility::Visible:Visibility::Collapsed;
+            server.Visibility(native);token.Visibility(native);storageCard.Visibility((m==1||m==2)?Visibility::Visible:Visibility::Collapsed);wpsCard.Visibility(wpsVisible);remember.Visibility((m==1||m==3)?Visibility::Collapsed:Visibility::Visible);
+            interval.Visibility(m==3?Visibility::Collapsed:Visibility::Visible);directRememberNote.Visibility(direct);
             initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);
             repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
-            cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference));update_mode_cards();
+            auto wpsCloud=m==3&&wps_config_cloud_files();
+            cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference)||wpsCloud);update_mode_cards();refresh_wps_card();
+            if(storageTestNote)storageTestNote.Text(ui::htr(m==2?L"Tests storage access by listing the destination and writing, reading and removing one temporary object. It does not verify the Restic repository password.":L"Tests storage access by listing the destination and writing, reading and removing one temporary object."));
         };
         storageMode.SelectionChanged([visibility](auto&&,auto&&){visibility();});visibility();
         accountPage.Children().Append(storageCard);
-        auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(L"CloudSync folder"));root.Text(hstring(load_setting(L"Root")));folders.Children().Append(folder_field(root));
-        state=TextBox();state.Header(box_value(L"Index directory"));state.Text(hstring(load_setting(L"State",local_app_data()+L"\\CloudSync\\Workspace"+(profileId==L"default"?L"":L"-"+profileId))));folders.Children().Append(folder_field(state));
+        accountPage.Children().Append(wpsCard);
+        auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(ui::htr(L"CloudSync folder")));root.Text(hstring(load_setting(L"Root")));folders.Children().Append(folder_field(root));
+        state=TextBox();state.Header(box_value(ui::htr(L"Index directory")));state.Text(hstring(load_setting(L"State",local_app_data()+L"\\CloudSync\\Workspace"+(profileId==L"default"?L"":L"-"+profileId))));folders.Children().Append(folder_field(state));
         accountPage.Children().Append(setting_card(L"Your folders",L"Choose any existing directory. The SQLite index is stored separately.",folders));
         detachButton=button(L"Keep files locally and disconnect");detachButton.IsEnabled(!registered_root().empty());
         detachButton.Click([this](auto&&,auto&&){confirm_detach();});
@@ -1175,6 +1973,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         trace("settings: about page");auto aboutPage=page(L"About",L"CloudSync for Windows");
         auto version=StackPanel();version.Spacing(8);version.Children().Append(text(L"Version " CLOUDSYNC_VERSION,15,true));version.Children().Append(subdued(L"Native Rust synchronization engine · WinUI 3"));auto repo=button(L"Project on GitHub");repo.Click([](auto&&,auto&&){ShellExecuteW(nullptr,L"open",L"https://github.com/HSOS6Miyabi/CloudSync",nullptr,nullptr,SW_SHOWNORMAL);});version.Children().Append(repo);
         aboutPage.Children().Append(setting_card(L"Application information",L"",version));
+        auto languagePanel=StackPanel();languagePanel.Spacing(8);
+        languagePicker=ComboBox();languagePicker.Header(box_value(ui::htr(L"Display language")));languagePicker.HorizontalAlignment(HorizontalAlignment::Stretch);
+        languagePicker.Items().Append(box_value(hstring(L"English")));languagePicker.Items().Append(box_value(hstring(L"简体中文")));
+        languagePicker.SelectedIndex(ui::chinese()?1:0);
+        Automation::AutomationProperties::SetName(languagePicker,ui::htr(L"Display language"));
+        languagePanel.Children().Append(languagePicker);
+        languagePanel.Children().Append(subdued(L"Changes apply immediately and are saved for this Windows account."));
+        languagePicker.SelectionChanged([this](auto&&,auto&&){
+            if(rebuilding||!languagePicker)return;
+            auto code=languagePicker.SelectedIndex()==1?L"zh-CN":L"en-US";
+            if(ui::language_code()==code)return;
+            try{auto pageIndex=navigation?navigation.SelectedIndex():3;save_setting(L"UiLanguage",code);ui::set_language(code);rebuild_ui_for_language(pageIndex);}
+            catch(hresult_error const& e){safe([&]{throw e;});}
+            catch(std::exception const& e){safe([&]{throw e;});}
+        });
+        aboutPage.Children().Append(setting_card(L"Language",L"",languagePanel));
         auto updates=StackPanel();updates.Spacing(12);
         automaticUpdates=toggle(L"Automatically install trusted updates",load_setting(L"AutomaticUpdates",L"0")==L"1");
         automaticUpdates.Toggled([this](auto&&,auto&&){safe([this]{save_setting(L"AutomaticUpdates",automaticUpdates.IsOn()?L"1":L"0");if(automaticUpdates.IsOn())nextUpdateCheck=unix_time()+5;});});
@@ -1189,20 +2003,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto releases=button(L"Release notes");releases.Click([](auto&&,auto&&){ShellExecuteW(nullptr,L"open",L"https://github.com/HSOS6Miyabi/CloudSync/releases",nullptr,nullptr,SW_SHOWNORMAL);});
         releases.HorizontalAlignment(HorizontalAlignment::Stretch);releases.VerticalAlignment(VerticalAlignment::Stretch);Grid::SetColumn(releases,2);updateActions.Children().Append(releases);updates.Children().Append(updateActions);
         aboutPage.Children().Append(setting_card(L"Updates",L"Automatic installation is available for signed releases from the current trusted publisher.",updates));
-        activity=TextBox();activity.IsReadOnly(true);activity.AcceptsReturn(true);activity.TextWrapping(TextWrapping::Wrap);activity.Height(220);activity.PlaceholderText(L"Synchronization messages appear here.");activity.Text(hstring(log));
+        activity=TextBox();activity.IsReadOnly(true);activity.AcceptsReturn(true);activity.TextWrapping(TextWrapping::Wrap);activity.Height(220);activity.PlaceholderText(ui::htr(L"Synchronization messages appear here."));activity.Text(hstring(ui::tr_multiline(log)));
         aboutPage.Children().Append(setting_card(L"Activity log",L"Details about synchronization, connection and recovery.",activity));pages.push_back(aboutPage);
         navigation.SelectionChanged([this](auto&&,auto&&){int i=navigation.SelectedIndex();if(i>=0&&static_cast<size_t>(i)<pages.size()){auto scroll=ScrollViewer();scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);if(auto old=pageHost.Content().try_as<ScrollViewer>())old.Content(nullptr);scroll.Content(pages[i]);pageHost.Content(scroll);}});
-        auto bottom=Grid();bottom.Padding({18,12,18,12});bottom.ColumnSpacing(12);bottom.Background(brush(128,128,128,10));col_def(bottom,GridUnitType::Star);col_def(bottom,GridUnitType::Auto);col_def(bottom,GridUnitType::Auto);settingsStatus=subdued(L"Not connected");settingsStatus.VerticalAlignment(VerticalAlignment::Center);bottom.Children().Append(settingsStatus);
+        auto bottom=Grid();bottom.Padding({18,12,18,12});bottom.ColumnSpacing(12);bottom.Background(brush(128,128,128,10));col_def(bottom,GridUnitType::Star);col_def(bottom,GridUnitType::Auto);col_def(bottom,GridUnitType::Auto);
+        auto statusArea=StackPanel();statusArea.Orientation(Orientation::Horizontal);statusArea.Spacing(8);statusArea.VerticalAlignment(VerticalAlignment::Center);
+        storageProgress=ProgressRing();storageProgress.Width(16);storageProgress.Height(16);storageProgress.IsActive(false);storageProgress.Visibility(Visibility::Collapsed);storageProgress.VerticalAlignment(VerticalAlignment::Center);statusArea.Children().Append(storageProgress);
+        settingsStatus=subdued(L"Not connected");settingsStatus.VerticalAlignment(VerticalAlignment::Center);statusArea.Children().Append(settingsStatus);bottom.Children().Append(statusArea);
         apply=button(L"Apply");apply.Background(brush(23,110,199));apply.Foreground(brush(255,255,255));Grid::SetColumn(apply,1);bottom.Children().Append(apply);auto close=button(L"Close");Grid::SetColumn(close,2);bottom.Children().Append(close);Grid::SetRow(bottom,1);Grid::SetColumnSpan(bottom,2);layout.Children().Append(bottom);
         connect.Click([this](auto&&,auto&&){safe([this]{launch();});});disconnect.Click([this](auto&&,auto&&){safe([this]{stop_agent(false);});});
-        apply.Click([this](auto&&,auto&&){safe([this]{persist();if(child)stop_agent(true);else settingsStatus.Text(L"Settings saved");});});close.Click([this](auto&&,auto&&){settings.AppWindow().Hide();settingsVisible=false;});
+        apply.Click([this](auto&&,auto&&){
+            try{persist();if(child)stop_agent(true);else settings_message(L"Settings saved",1);}
+            catch(hresult_error const& e){auto message=std::wstring(e.message());add_log(message);settings_message(message,2);}
+            catch(std::exception const& e){auto message=to_hstring(e.what());add_log(message.c_str());settings_message(std::wstring(message),2);}
+        });close.Click([this](auto&&,auto&&){settings.AppWindow().Hide();settingsVisible=false;});
         trace("settings: set content");settings.Content(layout);navigation.SelectedIndex(0);
         auto icon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(101));
         if(icon){SendMessageW(hwnd(settings),WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(icon));SendMessageW(hwnd(settings),WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(icon));}
         apply_title_theme(settings,layout.ActualTheme());
-        layout.ActualThemeChanged([this](FrameworkElement const& element,auto&&){apply_title_theme(settings,element.ActualTheme());});
+        layout.ActualThemeChanged([this](FrameworkElement const& element,auto&&){apply_title_theme(settings,element.ActualTheme());apply_settings_status_style();});
         trace("settings: content set");
-        settings.AppWindow().Closing([this](auto&&,auto const& args){if(!quitting){args.Cancel(true);settings.AppWindow().Hide();settingsVisible=false;}});
+        settings.AppWindow().Closing([this](auto&&,auto const& args){if(!quitting&&!rebuilding){args.Cancel(true);settings.AppWindow().Hide();settingsVisible=false;}});
     }
     Windows::Foundation::IAsyncAction visual_test(fs::path directory){
         auto lifetime=get_strong();winrt::apartment_context ui;
@@ -1213,20 +2034,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         server.Text(L"https://sync.example.com");root.Text(L"C:\\Users\\Example\\Documents\\CloudSync");
         state.Text(L"C:\\Users\\Example\\AppData\\Local\\CloudSync\\Workspace");
         token.Password(L"visual-test-placeholder");remember.IsOn(true);notifyComplete.IsOn(false);notifyError.IsOn(false);
-        storageConfig.Text(L"C:\\Users\\Example\\Documents\\storage.json");storageSummary.Text(L"s3 · https://s3.example.com / documents");repositoryLabel.Text(L"Documents");repositoryPassword.Password(L"visual-test-repository-password");
-        detachButton.IsEnabled(true);activity.Text(L"Synchronization agent started.\r\nConnected to server.\r\nAll changes are up to date.");
+        storageConfig.Text(L"C:\\Users\\Example\\Documents\\storage.json");storageSummary.Text(ui::htr(L"s3 · https://s3.example.com / documents"));repositoryLabel.Text(L"Documents");repositoryPassword.Password(L"visual-test-repository-password");
+        detachButton.IsEnabled(true);activity.Text(hstring(ui::tr_multiline(L"Synchronization agent started.\r\nConnected to server.\r\nAll changes are up to date.")));
         for(auto const& theme:std::vector<std::pair<ElementTheme,std::wstring>>{{ElementTheme::Light,L"light"},{ElementTheme::Dark,L"dark"}}){
             settingsRoot.RequestedTheme(theme.first);panelRoot.RequestedTheme(theme.first);
             update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
-            activity.Text(L"Synchronization agent started.\r\nConnected to server.\r\nAll changes are up to date.");
+            activity.Text(hstring(ui::tr_multiline(L"Synchronization agent started.\r\nConnected to server.\r\nAll changes are up to date.")));
             apply_title_theme(settings,theme.first);
             for(auto const& viewport:std::vector<std::pair<int,std::wstring>>{{940,L"regular"},{700,L"compact"}}){
                 show_settings(0);fit_settings(settings,viewport.first,viewport.first==940?740:540);
                 co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
                 for(int i=0;i<4;++i){
                     navigation.SelectedIndex(i);
-                    co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                     auto scroll=pageHost.Content().as<ScrollViewer>();auto page=pages[i].as<FrameworkElement>();
+                    for(int attempt=0;attempt<30&&(page.ActualWidth()<=0||page.ActualHeight()<=0||scroll.ViewportWidth()<=0||scroll.ViewportHeight()<=0);++attempt){
+                        co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                    }
                     if(page.ActualWidth()<=0||page.ActualHeight()<=0||scroll.ViewportWidth()<=0||scroll.ViewportHeight()<=0)
                         throw std::runtime_error("Settings page has no usable viewport");
                     auto prefix=theme.second+L"-"+viewport.second+L"-"+names[i];
@@ -1275,7 +2098,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         initializeDirect.Visibility()!=(selected==1?Visibility::Visible:Visibility::Collapsed)||
                         repositoryPassword.Visibility()!=(selected==2?Visibility::Visible:Visibility::Collapsed)||
                         advancedCard.Visibility()!=Visibility::Collapsed||onDemandCard.Visibility()!=(selected==1?Visibility::Collapsed:Visibility::Visible)||
-                        detachCard.Visibility()!=((selected==1&&registered_root().empty()&&!activeCloud)?Visibility::Collapsed:Visibility::Visible))
+                        detachCard.Visibility()!=((registered_root().empty()&&!activeCloud)?Visibility::Collapsed:Visibility::Visible))
                         throw std::runtime_error("Storage mode controls have incorrect visibility or availability");
                     auto scroll=pageHost.Content().as<ScrollViewer>();auto page=pages[1].as<FrameworkElement>();
                     auto target=storageConfig.TransformToVisual(page).TransformPoint({0,0});
@@ -1321,7 +2144,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                             auto base=theme.second+L"-"+viewport.second+L"-storage-editor-"+StorageEditor::keys[backend];
                             for(int category:editor.available_categories(backend)){
                                 editor.select_category(category);
-                                co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                                for(int attempt=0;attempt<30&&(editor.dialog.ActualWidth()<=0||editor.scroll.ViewportHeight()<=0);++attempt){
+                                    co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                                }
                                 if(editor.dialog.ActualWidth()<=0||editor.scroll.ViewportHeight()<=0||editor.activeCategory!=category)
                                     throw std::runtime_error("Storage editor has no usable viewport");
                                 auto name=base+(category==0?std::wstring{}:std::wstring(L"-")+StorageEditor::categoryKeys[category]);
@@ -1341,7 +2166,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                                     capture_visual(settings,directory,name+L"-section-"+std::to_wstring(++section),true,&setup);
                                 }
                                 editor.scroll.ChangeView(nullptr,box_value(finalOffset).as<Windows::Foundation::IReference<double>>(),nullptr,true);
-                                co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                                for(int attempt=0;attempt<20&&editor.scroll.VerticalOffset()+2<editor.scroll.ScrollableHeight();++attempt){
+                                    co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                                    if(editor.scroll.VerticalOffset()+2<editor.scroll.ScrollableHeight())
+                                        editor.scroll.ChangeView(nullptr,box_value(editor.scroll.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                                }
                                 if(editor.scroll.VerticalOffset()+2<editor.scroll.ScrollableHeight())throw std::runtime_error("Storage editor final setting is not reachable");
                                 capture_visual(settings,directory,name+L"-bottom",true,&setup);
                             }
@@ -1360,12 +2189,55 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         history.dialog.Hide();co_await result;
                     }
                 }
+                // WPS 365 is a dedicated guided setup, not the generic storage editor.
+                storageMode.SelectedIndex(3);
+                co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                if(storageMode.SelectedIndex()!=3||wpsCard.Visibility()!=Visibility::Visible||storageCard.Visibility()!=Visibility::Collapsed||
+                    onDemandCard.Visibility()!=Visibility::Collapsed||initializeDirect.Visibility()!=Visibility::Collapsed||
+                    checkMtime.Visibility()!=Visibility::Collapsed||deleteRemote.Visibility()!=Visibility::Collapsed||!wpsConfigure.IsEnabled()||
+                    wpsTestStorage.Visibility()!=Visibility::Visible||wpsConfigPath.Visibility()!=Visibility::Visible)
+                    throw std::runtime_error("WPS 365 mode controls have incorrect visibility or availability");
+                wpsSummary.Text(ui::htr(L"WPS 365 · Entire WPS drive"));wpsCloudSummary.Text(hstring(cloud_files_state(true,wps_cloud_filter_supported())));wpsCloudSummary.Visibility(Visibility::Visible);
+                auto wpsScroll=pageHost.Content().as<ScrollViewer>();auto wpsPage=pages[1].as<FrameworkElement>();
+                auto wpsTarget=wpsCard.as<FrameworkElement>().TransformToVisual(wpsPage).TransformPoint({0,0});
+                wpsScroll.ChangeView(nullptr,box_value(std::min(std::max(0.0,static_cast<double>(wpsTarget.Y)-65.0),wpsScroll.ScrollableHeight())).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                capture_visual(settings,directory,theme.second+L"-"+viewport.second+L"-wps-storage",false,&setup);
+                wpsScroll.ChangeView(nullptr,box_value(wpsScroll.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                capture_visual(settings,directory,theme.second+L"-"+viewport.second+L"-wps-storage-bottom",false,&setup);
+                auto wps=make_wps_setup();wpsSetup=wps;
+                auto wpsOperation=wps->dialog.ShowAsync();
+                for(int attempt=0;attempt<30&&(wps->dialog.ActualWidth()<=0||wps->scroll.ViewportHeight()<=0);++attempt){
+                    co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                }
+                if(wps->dialog.ActualWidth()<=0||wps->scroll.ViewportHeight()<=0||wps->cookie.ActualWidth()<=0||wps->verify.ActualWidth()<=0||wps->test.ActualWidth()<=0)
+                    throw std::runtime_error("WPS 365 setup dialog has no usable viewport");
+                capture_visual(settings,directory,theme.second+L"-"+viewport.second+L"-wps-wizard-top",true,&setup);
+                auto fixture=wps_ui::parse_inspect(std::wstring(LR"WPS({"version":1,"account":{"userid":100001,"companyid":200002,"is_company_account":true,"is_plus":false,"loginmode":"visual"},"spaces":[{"kind":"team","group_id":2438391622,"company_id":200002,"name":"Design team"},{"kind":"private","group_id":2438391623,"company_id":200002,"name":"My files"}],"folders":[{"kind":"space","root_kind":"team","group_id":2438391622,"file_id":0,"parent_id":0,"depth":0,"name":"Design team","path":"Design team"},{"kind":"folder","root_kind":"team","group_id":2438391622,"file_id":401509158112,"parent_id":0,"depth":1,"name":"Contracts","path":"Design team/Contracts"},{"kind":"folder","root_kind":"team","group_id":2438391622,"file_id":401509158113,"parent_id":401509158112,"depth":2,"name":"2026","path":"Design team/Contracts/2026"},{"kind":"space","root_kind":"private","group_id":2438391623,"file_id":0,"parent_id":0,"depth":0,"name":"My files","path":"My files"},{"kind":"folder","root_kind":"private","group_id":2438391623,"file_id":888,"parent_id":0,"depth":1,"name":"Writing","path":"My files/Writing"}],"truncated":false})WPS"));
+                auto sampleCookie=std::wstring(L"sid=visual-test-session; csrf=visual-test-token");
+                wps->cookie.Password(hstring(sampleCookie));wps->inspect=std::move(fixture);wps->treeLoaded=true;wps->verifiedCookie=sampleCookie;
+                wps->selectedKeys={L"2438391622:401509158112"};wps->root.Text(L"C:\\Users\\Example\\Documents\\WPS 365");wps->state.Text(L"C:\\Users\\Example\\AppData\\Local\\CloudSync\\Workspace-WPS");wps->interval.Text(L"60");
+                build_wps_rows(wps);wps->scopeFolders.IsChecked(true);
+                wps->accountStatus.Text(hstring(wps_ui::account_summary(wps->inspect)));wps->accountStatus.Visibility(Visibility::Visible);wps->accountStatus.Opacity(.84);
+                set_wps_status(wps,L"WPS 365 sign-in verified. Choose a scope, then review before saving.",1);
+                update_wps_scope(wps);update_wps_review(wps);
+                if(wps->rows.size()!=5||wps->reviewPanel.Children().Size()<5||effective_wps_folders(wps).size()!=1)
+                    throw std::runtime_error("WPS 365 fixture folder selection was not rendered");
+                auto foldersOffset=wps->scopeFolders.TransformToVisual(wps->form).TransformPoint({0,0});
+                wps->scroll.ChangeView(nullptr,box_value(std::max(0.0,static_cast<double>(foldersOffset.Y)-10.0)).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
+                capture_visual(settings,directory,theme.second+L"-"+viewport.second+L"-wps-wizard-folders",true,&setup);
+                wps->scroll.ChangeView(nullptr,box_value(wps->scroll.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                capture_visual(settings,directory,theme.second+L"-"+viewport.second+L"-wps-wizard-review",true,&setup);
+                wps->dialog.Hide();co_await wpsOperation;wps->closed=true;wpsSetup.reset();wps_ui::zero_string(sampleCookie);
                 storageMode.SelectedIndex(0);
                 if(!cloud.IsEnabled()||cloud.IsOn())throw std::runtime_error("Native Files On-Demand preference changed while switching modes");
                 cloud.IsOn(true);
             }
             settings.AppWindow().Hide();settingsVisible=false;events.clear();render_recent();
-            accountLabel.Text(L"Personal workspace");summary.Text(L"No workspace connected");
+            accountLabel.Text(ui::htr(L"Personal workspace"));summary.Text(ui::htr(L"No workspace connected"));
             update_status(L"Not connected",L"Connect to start syncing your files.",false,3);show_panel();
             co_await winrt::resume_after(std::chrono::milliseconds(500));co_await ui;
             capture_visual(panel,directory,theme.second+L"-activity-disconnected",false,&setup);
@@ -1410,8 +2282,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!directory.empty())co_await visual_test(directory);
             for(int i=0;i<4;++i){
                 navigation.SelectedIndex(i);
-                co_await winrt::resume_after(std::chrono::milliseconds(350));co_await ui;
                 auto page=pages[i].as<FrameworkElement>();
+                for(int attempt=0;attempt<25&&(page.ActualWidth()<=0||page.ActualHeight()<=0);++attempt){
+                    co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                }
                 if(page.ActualWidth()<=0||page.ActualHeight()<=0)throw std::runtime_error("settings page not laid out");
             }
             settings.AppWindow().Hide();settingsVisible=false;
@@ -1422,11 +2296,164 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             handle_line(R"(ACTIVITY {"path":"Projects/example.txt","action":"downloaded","size":1024,"time":1700000000})");
             handle_line(R"(SYNC SUMMARY {"files":1,"bytes":1024})");
             render_recent();handle_line("SYNC OK");
-            if(events.size()!=1||summary.Text()!=L"1 file · 1.0 KB")throw std::runtime_error("activity message not displayed");
+            if(events.size()!=1||std::wstring(summary.Text())!=std::to_wstring(1)+ui::tr(L" file · ")+L"1.0 KB")throw std::runtime_error("activity message not displayed");
             hide_panel();show_settings(1);
             co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;
             if(navigation.SelectedIndex()!=1)throw std::runtime_error("account navigation failed");
-            report("PASS: settings navigation, activity center, real layout, event rendering");
+            // WPS 365 onboarding invariants and a real layout/selection pass.
+            auto normalized=wps_ui::normalize_cookie(L"  Cookie: sid=smoke; csrf=smoke-token\r\n");
+            if(normalized!=L"sid=smoke; csrf=smoke-token")throw std::runtime_error("WPS cookie normalization is incorrect");
+            bool rejected=false;try{wps_ui::normalize_cookie(L" \r\n\t ");}catch(std::exception const&){rejected=true;}
+            if(!rejected)throw std::runtime_error("Empty WPS cookie was accepted");
+            rejected=false;try{wps_ui::normalize_cookie(L"sid=smoke\x01");}catch(std::exception const&){rejected=true;}
+            if(!rejected)throw std::runtime_error("WPS cookie with a control character was accepted");
+            rejected=false;try{wps_ui::normalize_cookie(std::wstring(65537,L'a'));}catch(std::exception const&){rejected=true;}
+            if(!rejected)throw std::runtime_error("Oversized WPS cookie was accepted");
+            auto managedName=std::wstring(L"CLOUDSYNC_UI_STORAGE_")+std::wstring(32,L'a');
+            auto savedWps=wps_ui::make_config(normalized,false,L"",true,false,managedName,true);
+            auto savedOptions=storage_map(savedWps,L"options");
+            if(savedOptions.contains(L"cookie")||!savedWps.HasKey(L"credentials")||storage_map(savedWps,L"credentials").at(L"cookie")!=managedName||
+                savedOptions.at(L"cloud_files")!=L"true"||savedOptions.at(L"conflict_policy")!=L"copy")
+                throw std::runtime_error("Saved WPS configuration does not keep the cookie as a managed credential");
+            auto candidateWps=wps_ui::make_config(normalized,true,L"10:5",true,true);
+            auto candidateOptions=storage_map(candidateWps,L"options");
+            if(candidateWps.HasKey(L"credentials")||candidateOptions.at(L"cookie")!=normalized||
+                candidateOptions.at(L"cloud_files")!=L"false"||candidateOptions.at(L"conflict_policy")!=L"copy")
+                throw std::runtime_error("Temporary WPS candidate configuration is incorrect");
+            auto latestWps=wps_ui::make_config(normalized,false,L"",true,false,managedName,true,L"latest");
+            if(storage_map(latestWps,L"options").at(L"conflict_policy")!=L"latest"||
+                friendly_storage_summary(latestWps).find(ui::tr(L"Conflicts: latest"))==std::wstring::npos||
+                friendly_storage_summary(savedWps).find(ui::tr(L"Conflicts: copies"))==std::wstring::npos)
+                throw std::runtime_error("WPS conflict policy serialization or summary is incorrect");
+            auto guardDir=managed_storage_directory();fs::create_directories(guardDir);
+            auto guardPath=guardDir/(L"smoke-"+storage_id()+L".json");
+            {std::ofstream out(guardPath,std::ios::binary|std::ios::trunc);auto data=to_string(savedWps.Stringify());out.write(data.data(),static_cast<std::streamsize>(data.size()));}
+            auto scopedWps=wps_ui::make_config(normalized,true,L"10:5",true,false,managedName,true);
+            bool guardSame=storage_configuration_can_update(guardPath.wstring(),savedWps),guardChanged=!storage_configuration_can_update(guardPath.wstring(),scopedWps);
+            std::error_code guardEc;fs::remove(guardPath,guardEc);
+            if(!guardSame||!guardChanged)throw std::runtime_error("WPS configuration scope guard is incorrect");
+            auto latestPath=guardDir/(L"smoke-latest-"+storage_id()+L".json");
+            {std::ofstream out(latestPath,std::ios::binary|std::ios::trunc);auto data=to_string(latestWps.Stringify());out.write(data.data(),static_cast<std::streamsize>(data.size()));}
+            auto previousConfig=std::wstring(storageConfig.Text());
+            storageConfig.Text(hstring(latestPath.wstring()));
+            auto loadedSetup=make_wps_setup();
+            storageConfig.Text(hstring(previousConfig));
+            bool loadedConflict=false;
+            if(loadedSetup->conflictCopies)loadedConflict=!loadedSetup->conflictCopies.IsOn();
+            loadedSetup->closed=true;
+            std::error_code latestEc;fs::remove(latestPath,latestEc);
+            if(!loadedConflict)throw std::runtime_error("Saved WPS conflict_policy=latest was not loaded on edit");
+            storageMode.SelectedIndex(3);
+            co_await winrt::resume_after(std::chrono::milliseconds(300));co_await ui;
+            auto wpsCloudState=wps_config_cloud_files();
+            if(storageMode.SelectedIndex()!=3||wpsCard.Visibility()!=Visibility::Visible||storageCard.Visibility()!=Visibility::Collapsed||
+                onDemandCard.Visibility()!=(wpsCloudState?Visibility::Visible:Visibility::Collapsed)||cloud.IsOn()!=wpsCloudState||initializeDirect.Visibility()!=Visibility::Collapsed||
+                checkMtime.Visibility()!=Visibility::Collapsed||deleteRemote.Visibility()!=Visibility::Collapsed||!wpsConfigure.IsEnabled()||
+                std::wstring(wpsSummary.Text()).find(L"WPS 365")==std::wstring::npos)
+                throw std::runtime_error("WPS 365 mode did not show the dedicated setup panel");
+            auto setup=make_wps_setup();wpsSetup=setup;
+            auto operation=setup->dialog.ShowAsync();
+            co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
+            if(setup->dialog.ActualWidth()<=0||setup->scroll.ViewportHeight()<=0||setup->cookie.ActualWidth()<=0||setup->verify.ActualWidth()<=0||setup->test.ActualWidth()<=0)
+                throw std::runtime_error("WPS 365 setup dialog did not lay out");
+            if(!setup->conflictCopies||setup->conflictCopies.ActualWidth()<=0||!setup->conflictCopies.IsOn()||!setup->conflictCopies.IsEnabled())
+                throw std::runtime_error("WPS 365 conflict-copy toggle does not default to on and enabled");
+            bool cloudSupported=wps_cloud_filter_supported();
+            bool expectedCloud=cloudSupported&&nativeCloudPreference;
+            if(!setup->cloudFiles||setup->cloudFiles.ActualWidth()<=0||setup->cloudFiles.IsOn()!=expectedCloud||setup->cloudFiles.IsEnabled()!=cloudSupported||
+                setup->cloudNote.ActualHeight()<=0)
+                throw std::runtime_error("WPS 365 Files-On-Demand availability toggle is incorrect");
+            auto fixture=wps_ui::parse_inspect(std::wstring(LR"WPS({"version":1,"account":{"userid":7,"companyid":9,"is_company_account":true,"is_plus":false,"loginmode":"smoke"},"spaces":[{"kind":"team","group_id":10,"company_id":9,"name":"Team"}],"folders":[{"kind":"space","root_kind":"team","group_id":10,"file_id":0,"parent_id":0,"depth":0,"name":"Team","path":"Team"},{"kind":"folder","root_kind":"team","group_id":10,"file_id":5,"parent_id":0,"depth":1,"name":"Parent","path":"Team/Parent"},{"kind":"folder","root_kind":"team","group_id":10,"file_id":6,"parent_id":5,"depth":2,"name":"Child","path":"Team/Parent/Child"}],"truncated":false})WPS"));
+            setup->cookie.Password(hstring(normalized));setup->inspect=std::move(fixture);setup->treeLoaded=true;setup->verifiedCookie=normalized;
+            setup->selectedKeys={L"10:5",L"10:6"};
+            build_wps_rows(setup);setup->scopeFolders.IsChecked(true);update_wps_scope(setup);update_wps_review(setup);
+            auto effective=effective_wps_folders(setup);
+            if(setup->rows.size()!=3||effective.size()!=1||effective[0]!=L"10:5"||setup->reviewPanel.Children().Size()<5)
+                throw std::runtime_error("WPS 365 parent-before-child selection or review did not render");
+            auto reviewHas=[&](std::wstring const& needle){
+                for(auto const& child:setup->reviewPanel.Children()){
+                    if(auto grid=child.try_as<Grid>()){
+                        for(auto const& element:grid.Children()){
+                            if(auto label=element.try_as<TextBlock>())if(std::wstring(label.Text()).find(needle)!=std::wstring::npos)return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            if(!reviewHas(ui::tr(L"conflict copy")))throw std::runtime_error("WPS conflict-copy review text is missing");
+            setup->conflictCopies.IsOn(false);update_wps_review(setup);
+            WpsFormData conflictData;wps_form_problem(setup,conflictData,true);
+            if(conflictData.conflictPolicy!=L"latest"||!reviewHas(ui::tr(L"Newest edit wins"))||!reviewHas(ui::tr(L"type changes still keep a copy")))
+                throw std::runtime_error("WPS latest-wins conflict policy was not reflected in review or form data");
+            setup->conflictCopies.IsOn(true);update_wps_review(setup);
+            if(!reviewHas(ui::tr(L"Copies —")))throw std::runtime_error("WPS conflict-copy review did not restore");
+            setup->root.Text(L"C:\\Temp\\WPS 365\r\n");
+            for(int attempt=0;attempt<25&&std::wstring(setup->root.Text())!=L"C:\\Temp\\WPS 365";++attempt){
+                co_await winrt::resume_after(std::chrono::milliseconds(60));co_await ui;
+            }
+            if(std::wstring(setup->root.Text())!=L"C:\\Temp\\WPS 365")throw std::runtime_error("Folder field did not sanitize a trailing newline");
+            setup->dialog.Hide();co_await operation;setup->closed=true;wpsSetup.reset();wps_ui::zero_string(normalized);
+            storageMode.SelectedIndex(0);
+            // WPS Files-On-Demand registration state and the native detached-workspace guard.
+            {
+                struct RegistryBackup{
+                    wchar_t const* name;bool existed=false;std::wstring value;
+                    explicit RegistryBackup(wchar_t const* n):name(n){
+                        DWORD bytes=0;
+                        if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,n,RRF_RT_REG_SZ,nullptr,nullptr,&bytes)==ERROR_SUCCESS&&bytes>=sizeof(wchar_t)&&bytes<=131072){
+                            std::vector<wchar_t> buffer(bytes/sizeof(wchar_t)+1);
+                            if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,n,RRF_RT_REG_SZ,nullptr,buffer.data(),&bytes)==ERROR_SUCCESS){existed=true;value.assign(buffer.data());}
+                        }
+                    }
+                    ~RegistryBackup(){try{if(existed)save_setting(name,value);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name);}catch(...){}}
+                };
+                RegistryBackup backupRoot(L"RegisteredRoot"),backupEndpoint(L"RegisteredEndpoint"),backupMode(L"RegisteredMode"),
+                    backupLabel(L"RegisteredLabel"),backupState(L"RegisteredState"),backupCloud(L"Cloud"),backupLanguage(L"UiLanguage");
+                auto oldStorage=std::wstring(storageConfig.Text()),oldRootText=std::wstring(root.Text()),oldStateText=std::wstring(state.Text());
+                auto cloudPath=managed_storage_directory()/(L"smoke-cloud-"+storage_id()+L".json");
+                auto cloudOffPath=managed_storage_directory()/(L"smoke-cloud-off-"+storage_id()+L".json");
+                std::error_code smokeEc;
+                auto smokeRoot=fs::temp_directory_path(smokeEc)/L"cloudsync-wps-smoke-root";
+                auto smokeState=fs::temp_directory_path(smokeEc)/L"cloudsync-wps-smoke-state";
+                fs::create_directories(smokeRoot,smokeEc);fs::create_directories(smokeState,smokeEc);
+                {std::ofstream out(cloudPath,std::ios::binary|std::ios::trunc);auto data=to_string(savedWps.Stringify());out.write(data.data(),static_cast<std::streamsize>(data.size()));}
+                auto cloudOff=wps_ui::make_config(normalized,false,L"",true,false,managedName,false);
+                {std::ofstream out(cloudOffPath,std::ios::binary|std::ios::trunc);auto data=to_string(cloudOff.Stringify());out.write(data.data(),static_cast<std::streamsize>(data.size()));}
+                auto canonicalRoot=fs::canonical(smokeRoot,smokeEc).wstring(),canonicalState=fs::canonical(smokeState,smokeEc).wstring();
+                storageConfig.Text(hstring(cloudPath.wstring()));root.Text(hstring(canonicalRoot));state.Text(hstring(canonicalState));
+                storageMode.SelectedIndex(3);
+                co_await winrt::resume_after(std::chrono::milliseconds(250));co_await ui;
+                if(!wps_config_cloud_files()||!cloud.IsOn()||onDemandCard.Visibility()!=Visibility::Visible)
+                    throw std::runtime_error("WPS cloud_files did not enable Files-On-Demand state");
+                save_setting(L"RegisteredRoot",canonicalRoot);save_setting(L"RegisteredEndpoint",cloudPath.wstring());save_setting(L"RegisteredMode",L"3");
+                save_setting(L"RegisteredState",canonicalState);save_setting(L"Cloud",L"1");save_setting(L"RegisteredLabel",L"");
+                activeCloud=false;update_mode_cards();
+                if(detachCard.Visibility()!=Visibility::Visible)throw std::runtime_error("WPS cloud registration did not expose Detach");
+                try{check_workspace_settings();}catch(std::exception const& e){throw std::runtime_error(std::string("WPS cloud registration guard rejected unchanged settings: ")+e.what());}
+                storageConfig.Text(hstring(cloudOffPath.wstring()));update_mode_cards();
+                bool cloudOffRejected=false;try{check_workspace_settings();}catch(std::exception const&){cloudOffRejected=true;}
+                if(!cloudOffRejected||onDemandCard.Visibility()!=Visibility::Collapsed||cloud.IsOn())
+                    throw std::runtime_error("WPS Files-On-Demand disable was not guarded by the registered workspace");
+                fs::remove(cloudPath,smokeEc);fs::remove(cloudOffPath,smokeEc);fs::remove_all(smokeRoot,smokeEc);fs::remove_all(smokeState,smokeEc);
+                storageConfig.Text(hstring(oldStorage));root.Text(hstring(oldRootText));state.Text(hstring(oldStateText));storageMode.SelectedIndex(0);
+                auto languageApplied=[&](bool chinese,const wchar_t* titlePart){
+                    if(ui::chinese()!=chinese||!languagePicker||languagePicker.SelectedIndex()!=(chinese?1:0))return false;
+                    if(std::wstring(unbox_value<hstring>(languagePicker.Header())).find(chinese?L"显示语言":L"Display language")==std::wstring::npos)return false;
+                    return std::wstring(settings.Title()).find(titlePart)!=std::wstring::npos;
+                };
+                if(ui::chinese()){
+                    languagePicker.SelectedIndex(0);co_await winrt::resume_after(std::chrono::milliseconds(700));co_await ui;
+                    if(!languageApplied(false,L"Settings"))throw std::runtime_error("Switching to English did not rebuild the UI");
+                    languagePicker.SelectedIndex(1);co_await winrt::resume_after(std::chrono::milliseconds(700));co_await ui;
+                    if(!languageApplied(true,L"设置"))throw std::runtime_error("Switching back to Simplified Chinese did not rebuild the UI");
+                }else{
+                    languagePicker.SelectedIndex(1);co_await winrt::resume_after(std::chrono::milliseconds(700));co_await ui;
+                    if(!languageApplied(true,L"设置"))throw std::runtime_error("Switching to Simplified Chinese did not rebuild the UI");
+                    languagePicker.SelectedIndex(0);co_await winrt::resume_after(std::chrono::milliseconds(700));co_await ui;
+                    if(!languageApplied(false,L"Settings"))throw std::runtime_error("Switching back to English did not rebuild the UI");
+                }
+            }
+            report("PASS: settings navigation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy");
         }catch(hresult_error const& e){report("FAIL: "+to_string(e.message()));}
         catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
         quit();
@@ -1440,7 +2467,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         build_panel();trace("panel built");build_settings();trace("settings built");create_tray();trace("tray ready");update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
         timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));timer.Tick([this](auto&&,auto&&){poll();});timer.Start();nextUpdateCheck=unix_time()+10;
         if(smoke){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
-        if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())))safe([this]{launch();});
+        bool wpsAuto=false;
+        if(mode()==3){std::error_code ec;wpsAuto=fs::is_regular_file(fs::path(std::wstring(storageConfig.Text())),ec)&&!ec;}
+        if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||(mode()==3&&wpsAuto)))safe([this]{launch();});
         else show_settings(1);
         if(child&&std::wstring(GetCommandLineW()).find(L"--background")==std::wstring::npos)show_panel();
         if(!trayAdded&&!settingsVisible)show_settings();
@@ -1459,16 +2488,62 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         auto has=[&](std::wstring const& v){return std::find(args.begin(),args.end(),v)!=args.end();};
         auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};
         if(has(L"--shutdown")){EnumWindows([](HWND h,LPARAM)->BOOL{wchar_t cls[128]{};if(GetClassNameW(h,cls,128)&&wcscmp(cls,L"CloudSync.NotificationHost")==0)PostMessageW(h,WM_APP+44,0,0);return TRUE;},0);return 0;}
+        if(has(L"--cleanup-storage-secrets")){
+            auto registryValue=[&](wchar_t const* name){
+                wchar_t buffer[32768]{};DWORD bytes=sizeof(buffer);
+                if(RegGetValueW(HKEY_CURRENT_USER,baseSettings,name,RRF_RT_REG_SZ,nullptr,buffer,&bytes)!=ERROR_SUCCESS)return std::wstring{};
+                return std::wstring(buffer);
+            };
+            auto registeredMode=registryValue(L"RegisteredMode"),registeredRoot=registryValue(L"RegisteredRoot");
+            auto registeredStorage=registryValue(L"RegisteredEndpoint"),registeredState=registryValue(L"RegisteredState");
+            if(registeredState.empty())registeredState=registryValue(L"State");
+            std::error_code storageEc;bool storagePresent=!registeredStorage.empty()&&fs::is_regular_file(fs::path(registeredStorage),storageEc)&&!storageEc;
+            if(registeredMode==L"3"&&!registeredRoot.empty()&&!registeredState.empty()&&storagePresent){
+                // The uninstaller calls prepare-uninstall first; if a WPS
+                // Files-On-Demand registration is still present, detach it
+                // through the agent while the DPAPI cookie and binaries exist.
+                try{run_agent(L"wps-detach --root "+quote(registeredRoot)+L" --state "+quote(registeredState)+L" --storage "+quote(registeredStorage),L"",registeredStorage);}catch(...){}
+            }
+            auto cleanup=[&](std::wstring const& keyPath){
+                HKEY key{};
+                if(RegOpenKeyExW(HKEY_CURRENT_USER,keyPath.c_str(),0,KEY_READ|KEY_SET_VALUE,&key)!=ERROR_SUCCESS)return;
+                for(DWORD index=0;;){
+                    wchar_t name[1024]{};DWORD length=1024;
+                    auto result=RegEnumValueW(key,index,name,&length,nullptr,nullptr,nullptr,nullptr);
+                    if(result==ERROR_NO_MORE_ITEMS)break;
+                    if(result==ERROR_SUCCESS&&managed_storage_secret(name)){
+                        if(RegDeleteValueW(key,name)==ERROR_SUCCESS)continue;
+                    }
+                    ++index;
+                }
+                RegCloseKey(key);
+            };
+            cleanup(baseSettings);
+            HKEY profiles{};
+            if(RegOpenKeyExW(HKEY_CURRENT_USER,(std::wstring(baseSettings)+L"\\Profiles").c_str(),0,KEY_READ,&profiles)==ERROR_SUCCESS){
+                for(DWORD index=0;;++index){
+                    wchar_t name[256]{};DWORD length=256;auto result=RegEnumKeyExW(profiles,index,name,&length,nullptr,nullptr,nullptr,nullptr);
+                    if(result==ERROR_NO_MORE_ITEMS)break;
+                    if(result==ERROR_SUCCESS)cleanup(std::wstring(baseSettings)+L"\\Profiles\\"+name);
+                }
+                RegCloseKey(profiles);
+            }
+            return 0;
+        }
         if(has(L"--all-profiles")||has(L"--restart-profiles")){
             bool restartProfiles=has(L"--restart-profiles");
             for(auto const& id:profile_ids())if(restartProfiles||profile_autostart(id))open_profile(id,true);
             return 0;
         }
         auto id=value(L"--profile");if(!id.empty())choose_profile(id);
+        auto language=load_setting(L"UiLanguage");
+        wchar_t forcedLanguage[32]{};auto forcedLength=GetEnvironmentVariableW(L"CLOUDSYNC_UI_LANGUAGE",forcedLanguage,32);
+        if(forcedLength&&forcedLength<32&&forcedLanguage[0])language=forcedLanguage;
+        ui::set_language(language.empty()?ui::system_language_code():language);
         for(auto const& action:{L"--shell-exclude",L"--shell-include",L"--shell-history"}){
             auto path=value(action);if(path.empty())continue;
             if(wcscmp(action,L"--shell-history")==0){auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(run_agent(L"shell-lookup --path "+quote(path))));auto workspace=result.GetNamedObject(L"workspace");if(workspace.GetNamedString(L"mode")!=L"restic")throw std::runtime_error("File history is available for repository workspaces");choose_profile(std::wstring(workspace.GetNamedString(L"profile")));historySelection=path;}
-            else{auto result=run_agent(L"shell-exclude --path "+quote(path)+(wcscmp(action,L"--shell-include")==0?L" --include":L""));if(wcscmp(action,L"--shell-include")==0&&Windows::Data::Json::JsonObject::Parse(to_hstring(result)).GetNamedBoolean(L"excluded"))MessageBoxW(nullptr,L"The file is still excluded by a custom or parent-directory rule.",L"CloudSync",MB_ICONINFORMATION);return 0;}
+            else{auto result=run_agent(L"shell-exclude --path "+quote(path)+(wcscmp(action,L"--shell-include")==0?L" --include":L""));if(wcscmp(action,L"--shell-include")==0&&Windows::Data::Json::JsonObject::Parse(to_hstring(result)).GetNamedBoolean(L"excluded"))MessageBoxW(nullptr,ui::tr(L"The file is still excluded by a custom or parent-directory rule.").c_str(),L"CloudSync",MB_ICONINFORMATION);return 0;}
         }
     }catch(hresult_error const& e){MessageBoxW(nullptr,e.message().c_str(),L"CloudSync",MB_ICONERROR);return 1;}
     catch(std::exception const& e){MessageBoxA(nullptr,e.what(),"CloudSync",MB_ICONERROR);return 1;}

@@ -1,0 +1,242 @@
+// WPS 365 onboarding support: cookie hygiene, bounded inspection parsing,
+// temporary candidate configurations and the wizard state container.
+//
+// Cookie values are never written to logs or status text. Temporary candidate
+// files exist only for the duration of one wps-inspect / storage-test call and
+// are removed even when the command fails.
+#pragma once
+#include <climits>
+
+namespace wps_ui {
+constexpr wchar_t sign_in_url[]=L"https://www.kdocs.cn/latest";
+constexpr size_t max_cookie_chars=64*1024;
+constexpr size_t max_inspect_depth=8;
+constexpr size_t max_inspect_nodes=2000;
+
+inline void zero_string(std::wstring& value){
+    if(!value.empty()){SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));value.clear();}
+}
+inline std::wstring trim_copy(std::wstring value){
+    size_t first=0,last=value.size();
+    while(first<last&&iswspace(value[first]))++first;
+    while(last>first&&iswspace(value[last-1]))--last;
+    return value.substr(first,last-first);
+}
+// Accept the raw Cookie request header value, including a copied "Cookie:"
+// prefix and wrapped newlines. Other control characters are rejected rather
+// than silently corrupting the header.
+inline std::wstring normalize_cookie(std::wstring const& input){
+    auto value=trim_copy(input);
+    if(value.size()>=7&&_wcsnicmp(value.c_str(),L"Cookie:",7)==0)value=trim_copy(value.substr(7));
+    std::wstring cleaned;
+    cleaned.reserve(value.size());
+    for(wchar_t ch:value){
+        if(ch==L'\r'||ch==L'\n')continue;
+        if(ch==L'\t'){cleaned.push_back(L' ');continue;}
+        cleaned.push_back(ch);
+    }
+    value=trim_copy(std::move(cleaned));
+    if(value.empty())throw std::runtime_error("Paste your WPS cookie request header first.");
+    if(value.size()>max_cookie_chars)throw std::runtime_error("The WPS cookie is too large (maximum 64 KiB).");
+    for(wchar_t ch:value){
+        if(ch<0x20||ch==0x7f)throw std::runtime_error("The WPS cookie contains control characters. Copy the Cookie request header value again.");
+    }
+    const auto utf8=to_string(hstring(value));
+    if(utf8.size()>max_cookie_chars)throw std::runtime_error("The WPS cookie is too large (maximum 64 KiB).");
+    return value;
+}
+
+struct InspectSpace{
+    std::wstring kind,name;
+    long long group_id=0,company_id=0;
+};
+struct InspectFolder{
+    std::wstring kind,root_kind,name,path;
+    long long group_id=0,file_id=0,parent_id=0;
+    int depth=0;
+    bool is_space()const{return kind==L"space";}
+};
+struct InspectAccount{
+    long long userid=0,companyid=0;
+    bool is_company_account=false,is_plus=false;
+    std::wstring loginmode;
+};
+struct InspectResult{
+    int version=0;
+    InspectAccount account;
+    std::vector<InspectSpace> spaces;
+    std::vector<InspectFolder> folders;
+    bool truncated=false;
+};
+inline std::wstring folder_key(long long group_id,long long file_id){
+    return std::to_wstring(group_id)+L":"+std::to_wstring(file_id);
+}
+inline std::wstring folder_key(InspectFolder const& folder){return folder_key(folder.group_id,folder.file_id);}
+inline std::vector<std::wstring> split_folders(std::wstring const& value){
+    std::vector<std::wstring> result;
+    size_t start=0;
+    while(start<=value.size()){
+        auto end=value.find(L',',start);
+        if(end==std::wstring::npos)end=value.size();
+        auto part=trim_copy(value.substr(start,end-start));
+        if(!part.empty()&&std::find(result.begin(),result.end(),part)==result.end())result.push_back(std::move(part));
+        if(end==value.size())break;
+        start=end+1;
+    }
+    return result;
+}
+inline std::wstring join_folders(std::vector<std::wstring> const& values){
+    std::wstring result;
+    for(auto const& value:values){if(value.empty())continue;if(!result.empty())result.push_back(L',');result+=value;}
+    return result;
+}
+inline long long json_integer(StorageJson const& object,wchar_t const* key){
+    if(!object.HasKey(key))return 0;
+    auto number=object.GetNamedNumber(key);
+    if(!std::isfinite(number)||number<static_cast<double>(LLONG_MIN)||number>static_cast<double>(LLONG_MAX))
+        throw std::runtime_error("The WPS folder listing contains an out-of-range identifier.");
+    return static_cast<long long>(number);
+}
+inline std::wstring json_text(StorageJson const& object,wchar_t const* key){
+    return object.HasKey(key)?std::wstring(object.GetNamedString(key)):std::wstring{};
+}
+inline InspectResult parse_inspect(std::wstring const& payload){
+    auto json=StorageJson::Parse(hstring(payload));
+    InspectResult result;
+    result.version=static_cast<int>(json_integer(json,L"version"));
+    if(result.version!=1)throw std::runtime_error("Unsupported WPS folder listing version. Update CloudSync and try again.");
+    if(json.HasKey(L"account")){
+        auto account=json.GetNamedObject(L"account");
+        result.account.userid=json_integer(account,L"userid");
+        result.account.companyid=json_integer(account,L"companyid");
+        if(account.HasKey(L"is_company_account"))result.account.is_company_account=account.GetNamedBoolean(L"is_company_account");
+        if(account.HasKey(L"is_plus"))result.account.is_plus=account.GetNamedBoolean(L"is_plus");
+        result.account.loginmode=json_text(account,L"loginmode");
+    }
+    if(json.HasKey(L"truncated"))result.truncated=json.GetNamedBoolean(L"truncated");
+    if(json.HasKey(L"spaces"))for(auto const& item:json.GetNamedArray(L"spaces")){
+        auto space=item.GetObject();InspectSpace row;row.kind=json_text(space,L"kind");row.name=json_text(space,L"name");
+        row.group_id=json_integer(space,L"group_id");row.company_id=json_integer(space,L"company_id");result.spaces.push_back(std::move(row));
+    }
+    if(json.HasKey(L"folders"))for(auto const& item:json.GetNamedArray(L"folders")){
+        auto object=item.GetObject();InspectFolder folder;folder.kind=json_text(object,L"kind");folder.root_kind=json_text(object,L"root_kind");
+        folder.group_id=json_integer(object,L"group_id");folder.file_id=json_integer(object,L"file_id");folder.parent_id=json_integer(object,L"parent_id");
+        folder.depth=static_cast<int>(json_integer(object,L"depth"));folder.name=json_text(object,L"name");folder.path=json_text(object,L"path");
+        if(folder.depth<0||folder.depth>64)folder.depth=0;
+        result.folders.push_back(std::move(folder));
+    }
+    return result;
+}
+inline std::wstring account_summary(InspectResult const& inspect){
+    std::wstring text=ui::tr(L"WPS 365 sign-in verified");
+    if(inspect.account.userid)text+=ui::tr(L" · user ")+std::to_wstring(inspect.account.userid);
+    if(inspect.account.companyid)text+=ui::tr(L" · company ")+std::to_wstring(inspect.account.companyid);
+    text+=ui::tr(inspect.account.is_company_account?L" · Company account":L" · Personal account");
+    if(inspect.account.is_plus)text+=ui::tr(L" · WPS Plus");
+    size_t folders=0;for(auto const& folder:inspect.folders)if(folder.kind==L"folder")++folders;
+    text+=L" · "+std::to_wstring(inspect.spaces.size())+ui::tr(L" spaces · ")+std::to_wstring(folders)+ui::tr(L" folders");
+    if(inspect.truncated)text+=ui::tr(L" · folder list truncated");
+    return text;
+}
+inline std::wstring space_label(InspectFolder const& folder){
+    if(folder.is_space()){
+        if(folder.root_kind==L"team")return ui::tr(L"Team space: ")+folder.name;
+        if(folder.root_kind==L"private")return ui::tr(L"Private space: ")+folder.name;
+        return ui::tr(L"Space: ")+folder.name;
+    }
+    return folder.name;
+}
+
+// Build the WPS storage configuration. Saved configurations carry only the
+// managed DPAPI variable name in credentials.cookie; disposable candidate
+// files carry a plaintext options.cookie and no credentials object.
+inline StorageJson make_config(std::wstring const& cookie,bool folders_scope,std::wstring const& folders,
+                               bool delete_both,bool plaintext_cookie,std::wstring const& managed_name={},bool cloud_files=false,
+                               std::wstring const& conflict_policy=L"copy"){
+    StorageJson options;
+    options.Insert(L"scope",StorageValue::CreateStringValue(folders_scope?L"folders":L"drive"));
+    if(folders_scope)options.Insert(L"folders",StorageValue::CreateStringValue(hstring(folders)));
+    options.Insert(L"delete_remote",StorageValue::CreateStringValue(delete_both?L"true":L"false"));
+    options.Insert(L"delete_local",StorageValue::CreateStringValue(delete_both?L"true":L"false"));
+    options.Insert(L"cloud_files",StorageValue::CreateStringValue(cloud_files?L"true":L"false"));
+    options.Insert(L"conflict_policy",StorageValue::CreateStringValue(conflict_policy==L"latest"?L"latest":L"copy"));
+    if(plaintext_cookie)options.Insert(L"cookie",StorageValue::CreateStringValue(hstring(cookie)));
+    StorageJson result;
+    result.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));
+    result.Insert(L"options",options);
+    if(!plaintext_cookie){
+        StorageJson credentials;
+        credentials.Insert(L"cookie",StorageValue::CreateStringValue(hstring(managed_name)));
+        result.Insert(L"credentials",credentials);
+    }
+    return result;
+}
+
+struct TemporaryFile{
+    fs::path path;
+    bool active=false;
+    TemporaryFile()=default;
+    TemporaryFile(TemporaryFile const&)=delete;
+    TemporaryFile& operator=(TemporaryFile const&)=delete;
+    ~TemporaryFile(){if(active){std::error_code ec;fs::remove(path,ec);}}
+};
+inline fs::path temporary_candidate_path(){
+    wchar_t buffer[32768]{};auto n=GetTempPathW(32768,buffer);
+    if(!n||n>=32768)throw std::runtime_error("Cannot locate the temporary folder for the WPS candidate configuration.");
+    return fs::path(std::wstring(buffer,n))/(L"cloudsync-wps-"+storage_id()+L".json");
+}
+inline void write_candidate(StorageJson const& json,TemporaryFile& target){
+    auto path=temporary_candidate_path();
+    auto data=to_string(json.Stringify());
+    try{
+        std::ofstream output(path,std::ios::binary|std::ios::trunc);
+        output.write(data.data(),static_cast<std::streamsize>(data.size()));output.close();
+        if(!output)throw std::runtime_error("Cannot write the temporary WPS configuration file.");
+        target.path=path;target.active=true;
+    }catch(...){
+        std::error_code ec;fs::remove(path,ec);throw;
+    }
+    if(!data.empty())SecureZeroMemory(data.data(),data.size());
+}
+inline void remove_candidate(TemporaryFile& target){
+    if(target.active){std::error_code ec;fs::remove(target.path,ec);target.active=false;target.path.clear();}
+}
+
+// State for the WPS 365 onboarding dialog. The dialog is rebuilt for every
+// open; cookie copies are zeroed when the state is released.
+struct WpsSetup;
+struct WpsFolderRow{
+    CheckBox check{nullptr};
+    InspectFolder folder;
+    int parent=-1;
+};
+struct WpsSetup{
+    ContentDialog dialog{nullptr};
+    ScrollViewer scroll{nullptr};
+    ScrollViewer folderScroll{nullptr};
+    StackPanel form{nullptr},folderPanel{nullptr},reviewPanel{nullptr};
+    TextBlock accountStatus{nullptr},folderHint{nullptr},status{nullptr},reviewHint{nullptr};
+    ProgressRing progress{nullptr};
+    PasswordBox cookie{nullptr};
+    Button openSignIn{nullptr},paste{nullptr},verify{nullptr},test{nullptr};
+    RadioButton scopeDrive{nullptr},scopeFolders{nullptr};
+    TextBox root{nullptr},state{nullptr},interval{nullptr};
+    ToggleSwitch deleteBoth{nullptr};
+    ToggleSwitch cloudFiles{nullptr};
+    TextBlock cloudNote{nullptr};
+    ToggleSwitch conflictCopies{nullptr};
+    std::vector<WpsFolderRow> rows;
+    std::vector<std::wstring> selectedKeys;
+    InspectResult inspect;
+    std::wstring existingConfigPath,savedCookie,existingManagedCookie,verifiedCookie;
+    bool treeLoaded=false,verifying=false,testing=false,saving=false,closed=false,saved=false,autoVerified=false;
+    int missingSaved=0,statusKind=0;
+    bool cloudPreferred=false,cloudAvailable=false,suppressCloud=false;
+    winrt::event_token themeToken{};
+    bool themeHooked=false;
+    ~WpsSetup(){
+        zero_string(savedCookie);zero_string(verifiedCookie);
+        zero_string(existingManagedCookie);
+    }
+};
+} // namespace wps_ui

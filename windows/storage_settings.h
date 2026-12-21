@@ -97,7 +97,7 @@ struct StorageEditor{
             auto tab=categoryButtons[i];
             if(i==category){tab.Background(brush(0,103,192));tab.Foreground(brush(255,255,255));}
             else{tab.ClearValue(Control::BackgroundProperty());tab.ClearValue(Control::ForegroundProperty());}
-            Automation::AutomationProperties::SetItemStatus(tab,i==category?L"Selected":L"");
+            Automation::AutomationProperties::SetItemStatus(tab,i==category?ui::htr(L"Selected"):hstring{});
         }
         for(size_t i=0;i<panes.size();++i){
             auto& pane=panes[i];StackPanel panels[]={pane.page,pane.authentication,pane.transfers,pane.advancedPage};
@@ -110,33 +110,33 @@ struct StorageEditor{
     static constexpr wchar_t const* names[]={L"Local folder",L"S3 / S3-compatible",L"WebDAV",L"SFTP (SSH)",L"FTP",L"FTPS (explicit TLS)"};
     static constexpr wchar_t const* keys[]={L"local",L"s3",L"webdav",L"sftp",L"ftp",L"ftps"};
     StorageField& field(StoragePane& pane,StackPanel const& parent,wchar_t const* key,wchar_t const* label,wchar_t const* fallback=L"",wchar_t const* placeholder=L""){
-        TextBox box;box.Header(box_value(label));box.PlaceholderText(placeholder);box.Text(fallback);
-        Automation::AutomationProperties::SetName(box,label);
+        TextBox box;box.Header(box_value(ui::htr(label)));box.PlaceholderText(ui::htr(placeholder));box.Text(fallback);
+        Automation::AutomationProperties::SetName(box,ui::htr(label));
         parent.Children().Append(box);
         pane.fields.push_back({key,fallback,box,nullptr,{}});
         return pane.fields.back();
     }
     void choice(StoragePane& pane,StackPanel const& parent,wchar_t const* key,wchar_t const* label,
                 std::initializer_list<std::pair<wchar_t const*,wchar_t const*>> options,int selected=0){
-        ComboBox box;box.Header(box_value(label));box.HorizontalAlignment(HorizontalAlignment::Stretch);
+        ComboBox box;box.Header(box_value(ui::htr(label)));box.HorizontalAlignment(HorizontalAlignment::Stretch);
         std::vector<std::wstring> values;
-        for(auto const& [value,caption]:options){values.emplace_back(value);box.Items().Append(box_value(caption));}
-        box.SelectedIndex(selected);Automation::AutomationProperties::SetName(box,label);parent.Children().Append(box);
+        for(auto const& [value,caption]:options){values.emplace_back(value);box.Items().Append(box_value(ui::htr(caption)));}
+        box.SelectedIndex(selected);Automation::AutomationProperties::SetName(box,ui::htr(label));parent.Children().Append(box);
         auto initial=values.at(selected);pane.fields.push_back({key,initial,nullptr,box,std::move(values)});
     }
     void flag(StoragePane& pane,StackPanel const& parent,wchar_t const* key,wchar_t const* label){
         choice(pane,parent,key,label,{{L"",L"Default"},{L"true",L"Enabled"},{L"false",L"Disabled"}});
     }
     void credential(StoragePane& pane,StackPanel const& parent,StackPanel const& env,wchar_t const* key,wchar_t const* label){
-        PasswordBox password;password.Header(box_value(label));password.PlaceholderText(L"Enter value or use an environment variable");
-        Automation::AutomationProperties::SetName(password,label);parent.Children().Append(password);
-        TextBox name;name.Header(box_value(hstring(std::wstring(label)+L" environment variable")));name.PlaceholderText(L"Optional variable name");
+        PasswordBox password;password.Header(box_value(ui::htr(label)));password.PlaceholderText(ui::htr(L"Enter value or use an environment variable"));
+        Automation::AutomationProperties::SetName(password,ui::htr(label));parent.Children().Append(password);
+        TextBox name;name.Header(box_value(hstring(ui::tr(label)+ui::tr(L" environment variable"))));name.PlaceholderText(ui::htr(L"Optional variable name"));
         env.Children().Append(name);pane.credentials.push_back({key,L"",password,name});
     }
     void browse_field(StoragePane& pane,StackPanel const& parent,wchar_t const* key,wchar_t const* label,HWND owner,bool directory){
         Grid row;ColumnDefinition mainColumn,buttonColumn;mainColumn.Width({1,GridUnitType::Star});buttonColumn.Width({1,GridUnitType::Auto});row.ColumnDefinitions().Append(mainColumn);row.ColumnDefinitions().Append(buttonColumn);row.ColumnSpacing(8);
         StackPanel input;auto box=field(pane,input,key,label).input;row.Children().Append(input);
-        auto select=button(L"Browse…");Automation::AutomationProperties::SetName(select,hstring(std::wstring(L"Browse ")+label));select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);
+        auto select=button(L"Browse…");Automation::AutomationProperties::SetName(select,hstring(ui::tr(L"Browse ")+ui::tr(label)));select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);
         select.Click([box,owner,directory](auto&&,auto&&){
             try{
                 auto picker=create_instance<IFileOpenDialog>(CLSID_FileOpenDialog);
@@ -150,16 +150,16 @@ struct StorageEditor{
     }
     explicit StorageEditor(Window const& window,std::wstring const& source){
         auto owner=hwnd(window);auto root=window.Content().as<FrameworkElement>();
-        dialog.XamlRoot(root.XamlRoot());dialog.RequestedTheme(root.ActualTheme());dialog.Title(box_value(L"Configure storage"));
-        dialog.PrimaryButtonText(L"Save configuration");dialog.CloseButtonText(L"Cancel");
+        dialog.XamlRoot(root.XamlRoot());dialog.RequestedTheme(root.ActualTheme());dialog.Title(box_value(ui::htr(L"Configure storage")));
+        dialog.PrimaryButtonText(ui::htr(L"Save configuration"));dialog.CloseButtonText(ui::htr(L"Cancel"));
         form.Width(std::max(300.0,std::min(480.0,root.ActualWidth()-100.0)));form.Spacing(10);form.Padding({0,0,4,4});contents.Padding({0,4,12,8});
         contents.Spacing(0);
-        backend.Header(box_value(L"Storage backend"));backend.HorizontalAlignment(HorizontalAlignment::Stretch);
-        Automation::AutomationProperties::SetName(backend,L"Storage backend");
-        for(auto name:names)backend.Items().Append(box_value(name));
+        backend.Header(box_value(ui::htr(L"Storage backend")));backend.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetName(backend,ui::htr(L"Storage backend"));
+        for(auto name:names)backend.Items().Append(box_value(ui::htr(name)));
         form.Children().Append(backend);
         categories.ColumnSpacing(4);
-        for(int i=0;i<4;++i){ColumnDefinition column;column.Width({1,GridUnitType::Star});categories.ColumnDefinitions().Append(column);Button tab;tab.Content(box_value(categoryNames[i]));tab.HorizontalAlignment(HorizontalAlignment::Stretch);tab.Padding({4,6,4,6});tab.Click([this,i](auto&&,auto&&){select_category(i);});Grid::SetColumn(tab,i);categories.Children().Append(tab);categoryButtons.push_back(tab);}
+        for(int i=0;i<4;++i){ColumnDefinition column;column.Width({1,GridUnitType::Star});categories.ColumnDefinitions().Append(column);Button tab;tab.Content(box_value(ui::htr(categoryNames[i])));tab.HorizontalAlignment(HorizontalAlignment::Stretch);tab.Padding({4,6,4,6});tab.Click([this,i](auto&&,auto&&){select_category(i);});Grid::SetColumn(tab,i);categories.Children().Append(tab);categoryButtons.push_back(tab);}
         form.Children().Append(categories);
         panes.resize(std::size(keys));
         for(size_t i=0;i<panes.size();++i){
@@ -231,9 +231,9 @@ struct StorageEditor{
                     credential(pane,auth,env,L"password",L"Password");
                     auth.Children().Append(subdued(i==4?L"FTP transfers credentials and data without transport encryption. Prefer FTPS or SFTP.":L"Explicit TLS is used for authentication and data transfers. Server certificates are verified."));
                 }
-                auth.Children().Append(subdued(L"Credentials entered here are encrypted for your Windows account."));
+                auth.Children().Append(subdued(L"Credentials entered here are encrypted with Windows DPAPI for your Windows account and stay saved on this PC after you close CloudSync. Direct storage always remembers its credentials, even though the Remember credentials toggle is hidden for that mode."));
                 if(!pane.credentials.empty()){
-                    pane.environment=Expander();pane.environment.Header(box_value(L"Environment variable credentials"));pane.environment.HorizontalAlignment(HorizontalAlignment::Stretch);pane.environment.HorizontalContentAlignment(HorizontalAlignment::Stretch);env.HorizontalAlignment(HorizontalAlignment::Stretch);pane.environment.Content(env);auth.Children().Append(pane.environment);
+                    pane.environment=Expander();pane.environment.Header(box_value(ui::htr(L"Environment variable credentials")));pane.environment.HorizontalAlignment(HorizontalAlignment::Stretch);pane.environment.HorizontalContentAlignment(HorizontalAlignment::Stretch);env.HorizontalAlignment(HorizontalAlignment::Stretch);pane.environment.Content(env);auth.Children().Append(pane.environment);
                 }
             }
             contents.Children().Append(pane.page);contents.Children().Append(pane.authentication);contents.Children().Append(pane.transfers);contents.Children().Append(pane.advancedPage);
@@ -343,10 +343,15 @@ bool storage_configuration_can_update(std::wstring const& current,StorageJson co
         auto path=fs::path(current);
         if(!fs::equivalent(path.parent_path(),managed_storage_directory())||path.extension()!=L".json")return false;
         auto previous=read_storage_json(path);
-        auto type=previous.GetNamedString(L"backend");
-        if(type!=next.GetNamedString(L"backend"))return false;
+        auto type=std::wstring(previous.GetNamedString(L"backend"));
+        if(type!=std::wstring(next.GetNamedString(L"backend")))return false;
         auto a=storage_map(previous,L"options"),b=storage_map(next,L"options");
         auto ac=storage_map(previous,L"credentials"),bc=storage_map(next,L"credentials");
+        if(type==L"wps"){
+            auto scope=[](StorageMap const& values){auto found=values.find(L"scope");return found!=values.end()&&!found->second.empty()?found->second:L"drive";};
+            auto folders=[](StorageMap const& values){auto found=values.find(L"folders");return found!=values.end()?found->second:L"";};
+            return scope(a)==scope(b)&&folders(a)==folders(b);
+        }
         for(auto key:{L"endpoint",L"root",L"bucket"}){
             if(a[key]!=b[key]||ac[key]!=bc[key])return false;
         }
@@ -358,6 +363,13 @@ std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secr
     fs::create_directories(directory);
     auto path=current.empty()?directory/(storage_id()+L".json"):fs::path(current);
     auto staged=directory/(storage_id()+L".tmp");
+    std::vector<std::wstring> previousManaged;
+    if(!current.empty())try{
+        auto previous=read_storage_json(fs::path(current));
+        for(auto const& [key,name]:storage_map(previous,L"credentials"))if(managed_storage_secret(name))previousManaged.push_back(name);
+    }catch(...){}
+    std::set<std::wstring> retained;
+    for(auto const& [key,name]:storage_map(json,L"credentials"))if(managed_storage_secret(name))retained.insert(name);
     try{
         for(auto& [name,value]:secrets){save_secret(value,name.c_str());SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}
         std::ofstream output(staged,std::ios::binary|std::ios::trunc);
@@ -369,5 +381,9 @@ std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secr
         for(auto& [name,value]:secrets){RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name.c_str());SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}
         throw;
     }
+    // The new configuration is published. Only now retire DPAPI values that
+    // belonged to replaced or removed managed credentials, so a failed save
+    // leaves the previous configuration and its secrets intact.
+    for(auto const& name:previousManaged)if(!retained.contains(name))RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name.c_str());
     return path.wstring();
 }

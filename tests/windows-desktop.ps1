@@ -12,6 +12,7 @@ if (-not $runtime) {
 }
 $env:CLOUDSYNC_UI_TEST_RESULT = Join-Path $env:RUNNER_TEMP 'cloudsync-ui-result.txt'
 $env:CLOUDSYNC_UI_TEST_TRACE = Join-Path $env:RUNNER_TEMP 'cloudsync-ui-trace.txt'
+$env:CLOUDSYNC_UI_LANGUAGE = 'zh-CN'
 Remove-Item $env:CLOUDSYNC_UI_TEST_RESULT,$env:CLOUDSYNC_UI_TEST_TRACE -ErrorAction SilentlyContinue
 if ($CaptureScreenshots) {
     if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Desktop screenshots require an isolated GitHub-hosted Windows runner' }
@@ -69,6 +70,7 @@ try {
         }
     }
 } finally {
+    Remove-Item Env:CLOUDSYNC_UI_LANGUAGE -ErrorAction SilentlyContinue
     if ($CaptureScreenshots) {
         Remove-Item Env:CLOUDSYNC_UI_SCREENSHOTS -ErrorAction SilentlyContinue
         Add-Type -AssemblyName System.Drawing
