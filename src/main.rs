@@ -45,7 +45,18 @@ enum Command{
     WpsDetach{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf},
     /// Inspect WPS sign-in and folder tree for the setup UI (read-only).
     WpsInspect{#[arg(long)]storage:PathBuf,#[arg(long,default_value_t=8)]max_depth:usize,#[arg(long,default_value_t=2000)]max_nodes:usize},
+    /// Inspect or restore WPS native file history (remote versions).
+    WpsHistory{#[arg(long)]storage:PathBuf,#[arg(long)]state:Option<PathBuf>,#[command(subcommand)]command:WpsHistoryCommand},
     Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32},
+}
+#[derive(Subcommand)]
+enum WpsHistoryCommand{
+    /// List historical revisions (current version has history id 0).
+    List{#[arg(long)]group:i64,#[arg(long)]file:i64,#[arg(long,default_value_t=0)]offset:u32,#[arg(long,default_value_t=20)]count:u32},
+    /// Download a verified historical revision to a new local file.
+    Download{#[arg(long)]group:i64,#[arg(long)]file:i64,#[arg(long)]version:i64,#[arg(long)]output:PathBuf},
+    /// Restore a historical revision as a new current version in WPS.
+    Restore{#[arg(long)]group:i64,#[arg(long)]file:i64,#[arg(long)]version:i64},
 }
 #[derive(Subcommand)]
 enum ResticCommand{
@@ -189,13 +200,32 @@ fn main()->Result<()>{
                 Err(error)=>{eprintln!("DETACH ERROR: {error:#}");Err(error)}
             }
         }
-        Command::WpsInspect{storage,max_depth,max_nodes}=>{
-            let config=cloudsync::remote_store::Config::read(&storage)?;
-            let value=cloudsync::wps::ops::inspect(&config,max_depth,max_nodes)?;
-            println!("{}",serde_json::to_string(&value)?);
-            Ok(())
-        }
-        Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
+  Command::WpsInspect{storage,max_depth,max_nodes}=>{
+  let config=cloudsync::remote_store::Config::read(&storage)?;
+  let value=cloudsync::wps::ops::inspect(&config,max_depth,max_nodes)?;
+  println!("{}",serde_json::to_string(&value)?);
+  Ok(())
+  }
+  Command::WpsHistory{storage,state,command}=>{
+  let config=cloudsync::remote_store::Config::read(&storage)?;
+  let client=cloudsync::wps::WpsClient::from_config(&config,state.as_deref())?;
+  match command{
+  WpsHistoryCommand::List{group,file,offset,count}=>{
+  let entries=client.list_histories(group,file,offset,count)?;
+  println!("{}",serde_json::to_string(&entries)?);
+  }
+  WpsHistoryCommand::Download{group,file,version,output}=>{
+  let entry=client.download_history_to(group,file,version,&output)?;
+  println!("{}",serde_json::to_string(&serde_json::json!({"saved":output,"history_id":entry.id,"file_id":entry.fileid,"fver":entry.fver,"size":entry.fsize,"sha1":entry.fsha}))?);
+  }
+  WpsHistoryCommand::Restore{group,file,version}=>{
+  let value=client.recover_history(group,file,version)?;
+  println!("{}",serde_json::to_string(&value)?);
+  }
+  }
+  Ok(())
+  }
+  Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
             ensure!(interval>0,"invalid interval");register(&root,&state,"native",cloud_files)?;let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
             c.set_parallelism(parallelism as usize)?;
             if once{c.sync_once(true)?;}else{c.run(Duration::from_secs(interval),&notify)?;}

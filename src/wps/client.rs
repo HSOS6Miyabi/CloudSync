@@ -128,6 +128,40 @@ pub struct WpsFile {
     pub deleted: bool,
 }
 
+/// Entry returned by the native WPS file-history API. The `id` field is the
+/// history revision identifier used by detail/download/recover calls (the
+/// current version is represented by id 0), while `fileid` is the file's
+/// stable object id. Older version entries carry a non-zero history id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WpsHistoryEntry {
+    #[serde(default, alias = "Id")]
+    pub id: i64,
+    #[serde(default, alias = "FileId")]
+    pub fileid: i64,
+    #[serde(default, alias = "GroupId")]
+    pub groupid: i64,
+    #[serde(default, alias = "ParentId")]
+    pub parentid: i64,
+    #[serde(default, alias = "Name")]
+    pub fname: String,
+    #[serde(default, alias = "Size")]
+    pub fsize: i64,
+    #[serde(default, alias = "MTime")]
+    pub mtime: i64,
+    #[serde(default, alias = "CTime")]
+    pub ctime: i64,
+    #[serde(default, alias = "Version")]
+    pub fver: i64,
+    #[serde(default, alias = "HexSha1")]
+    pub fsha: String,
+    #[serde(default)]
+    pub devicename: String,
+    #[serde(default)]
+    pub reason: i64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
 impl WpsFile {
     pub fn is_folder(&self) -> bool {
         self.ftype.eq_ignore_ascii_case("folder")
@@ -917,6 +951,54 @@ impl WpsClient {
                     .with_context(|| format!("WPS created folder {name} but it was not listed"))
             }
         }
+    }
+
+    /// List WPS native file history. The first entry is normally the current
+    /// version (history id 0); older entries have non-zero opaque history ids.
+    pub fn list_histories(&self, group_id: i64, file_id: i64, offset: u32, count: u32) -> Result<Vec<WpsHistoryEntry>> {
+        ensure!(file_id > 0 && group_id > 0, "WPS history requires positive group and file ids");
+        let query = vec![("groupid".to_owned(), group_id.to_string()), ("offset".to_owned(), offset.to_string()), ("count".to_owned(), count.to_string())];
+        let value = self.request_json(Method::GET, &self.drive(&format!("/api/v3/files/{file_id}/histories")), &query, None)?;
+        let items = value.get("histories").and_then(Value::as_array).context("WPS history response has no histories array")?;
+        items.iter().cloned().map(|item| serde_json::from_value::<WpsHistoryEntry>(item).context("decode WPS history entry")).collect()
+    }
+
+    /// Signed download URL for a historical revision; requires the group
+    /// context on this endpoint, unlike ordinary current-file downloads.
+    fn history_download_info(&self, group_id: i64, file_id: i64, history_id: i64) -> Result<Value> {
+        ensure!(history_id > 0, "history id 0 refers to the current version, not a stored historical revision");
+        let query = vec![("groupid".to_owned(), group_id.to_string())];
+        let value = self.request_json(Method::GET, &self.drive(&format!("/api/v3/files/{file_id}/histories/{history_id}/download")), &query, None)?;
+        let info = value.get("fileinfo").context("WPS history download response has no fileinfo")?;
+        ensure!(info.get("url").and_then(Value::as_str).is_some_and(|u| !u.is_empty()), "WPS history download response has no URL");
+        Ok(info.clone())
+    }
+
+    /// Download a historical revision to a new local path, verifying its size
+    /// and SHA-1 against the signed ticket/history metadata.
+    pub fn download_history_to(&self, group_id: i64, file_id: i64, history_id: i64, output: &Path) -> Result<WpsHistoryEntry> {
+        ensure!(!output.exists(), "history output path already exists: {}", output.display());
+        let histories = self.list_histories(group_id, file_id, 0, 50)?;
+        let entry = histories.iter().find(|h| h.id == history_id).context("WPS historical revision was not found in the first 50 history entries")?.clone();
+        let info = self.history_download_info(group_id, file_id, history_id)?;
+        let url = info.get("url").and_then(Value::as_str).unwrap();
+        let response = self.http.get(url).header(USER_AGENT, &self.user_agent).timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
+        ensure!(response.status().as_u16() == 200, "WPS historical revision download returned HTTP {}", response.status());
+        let bytes = response.bytes().context("read WPS historical revision body")?;
+        ensure!(bytes.len() as i64 == entry.fsize, "WPS historical revision size mismatch: expected {}, got {}", entry.fsize, bytes.len());
+        let actual = hex(&sha1::Sha1::digest(&bytes));
+        ensure!(actual == entry.fsha, "WPS historical revision SHA-1 mismatch: expected {}, got {actual}", entry.fsha);
+        if let Some(parent) = output.parent() { fs::create_dir_all(parent)?; }
+        fs::write(output, &bytes)?;
+        Ok(entry)
+    }
+
+    /// Restore a historical revision. WPS creates a new current fver (fver+1)
+    /// with the old content; it is not a destructive rollback in place.
+    pub fn recover_history(&self, group_id: i64, file_id: i64, history_id: i64) -> Result<Value> {
+        ensure!(history_id > 0, "history id 0 refers to the current version");
+        let query = vec![("groupid".to_owned(), group_id.to_string())];
+        self.request_json(Method::POST, &self.drive(&format!("/api/v3/files/{file_id}/histories/{history_id}/recover")), &query, Some(&json!({})))
     }
 
     pub fn rename(&self, group_id: i64, file_id: i64, new_name: &str) -> Result<()> {

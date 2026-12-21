@@ -53,9 +53,14 @@ cloudsync.exe wps-inspect --storage temp.json --max-depth 8 --max-nodes 2000
 cloudsync.exe storage-test --storage config.json [--write]
 cloudsync.exe wps --root D:\Sync\WPS --state D:\Sync\State --storage config.json --interval 60
 cloudsync.exe wps ... --once
+cloudsync.exe wps-history --storage config.json [--state D:\Sync\State] list --group 2438391622 --file 602609380873
+cloudsync.exe wps-history ... download --group ... --file ... --version <history_id> --output old.txt
+cloudsync.exe wps-history ... restore --group ... --file ... --version <history_id>
 ```
 
 `wps-inspect` 只读输出账号和可选文件夹树（供向导使用），不会主动调用 `grant_token` 轮换 Cookie。`storage-test --write` 只创建/删除唯一命名的临时对象。`wps --once` 执行单次同步并输出与 Direct 相同格式的 `SYNC START`、`ACTIVITY`、`SYNC SUMMARY`、`SYNC OK/ERROR` 行，桌面活动中心可直接显示。
+
+`wps-history` 调用 WPS 原生文件历史接口：`list` 返回新到旧版本（当前版本 `id=0`，旧版本为不透明 `history_id`，不能用 `fver` 代替）；`download` 获取签名 URL、无 Cookie 下载并按历史 `fsize/fsha` 校验 SHA-1，写入不存在的新路径；`restore` 请求 WPS 将旧版本恢复（通常生成新 fver，当前内容未变时不递增）。实测三版文件的列表、旧版 fver2 下载字节与 SHA-1、恢复及 CLI 全部通过。历史回滚后再运行 `wps` 会把新版本作为正常远端更新同步。目前是 CLI/库层集成，桌面 GUI 尚未加专门历史浏览器。接口实测与边界见 OpenList `drivers/wps/docs/09-file-history-protocol.md`。
 
 ## 同步模型
 
