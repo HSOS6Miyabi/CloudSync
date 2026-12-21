@@ -468,26 +468,102 @@ void startup_setting(bool enabled){
     else {result=RegDeleteValueW(key,L"CloudSync");if(result==ERROR_FILE_NOT_FOUND)result=ERROR_SUCCESS;}
     RegCloseKey(key);if(result!=ERROR_SUCCESS)throw std::runtime_error("cannot update Windows startup");
 }
-HICON make_cloud_icon(int state){
-    constexpr int dim=32;BITMAPV5HEADER h{};h.bV5Size=sizeof(h);h.bV5Width=dim;h.bV5Height=-dim;h.bV5Planes=1;h.bV5BitCount=32;h.bV5Compression=BI_BITFIELDS;
+constexpr int state_icon_count=5;
+constexpr int state_synced=0,state_syncing=1,state_error=2,state_offline=3,state_paused=4;
+bool state_inside_circle(double x,double y,double cx,double cy,double r){double dx=x-cx,dy=y-cy;return dx*dx+dy*dy<=r*r;}
+bool state_inside_round_rect(double x,double y,double x0,double y0,double x1,double y1,double r){
+    if(x<x0||x>x1||y<y0||y>y1)return false;
+    double cx=std::clamp(x,x0+r,x1-r),cy=std::clamp(y,y0+r,y1-r);
+    return (x-cx)*(x-cx)+(y-cy)*(y-cy)<=r*r;
+}
+bool state_inside_cloud(double x,double y){
+    return state_inside_circle(x,y,0.30,0.59,0.16)||state_inside_circle(x,y,0.49,0.42,0.20)||
+        state_inside_circle(x,y,0.67,0.58,0.17)||state_inside_round_rect(x,y,0.20,0.52,0.73,0.76,0.11);
+}
+double state_segment_distance(double px,double py,double ax,double ay,double bx,double by){
+    double vx=bx-ax,vy=by-ay,len=vx*vx+vy*vy;double t=len>0?std::clamp(((px-ax)*vx+(py-ay)*vy)/len,0.0,1.0):0;
+    double dx=px-(ax+vx*t),dy=py-(ay+vy*t);return std::sqrt(dx*dx+dy*dy);
+}
+bool state_inside_triangle(double px,double py,double ax,double ay,double bx,double by,double cx,double cy){
+    auto edge=[](double x,double y,double ax,double ay,double bx,double by){return (x-ax)*(by-ay)-(y-ay)*(bx-ax);};
+    double d1=edge(px,py,ax,ay,bx,by),d2=edge(px,py,bx,by,cx,cy),d3=edge(px,py,cx,cy,ax,ay);
+    bool neg=d1<0||d2<0||d3<0,pos=d1>0||d2>0||d3>0;return !(neg&&pos);
+}
+bool state_icon_glyph(int state,double x,double y){
+    // (x,y) are normalized around the badge centre.
+    if(state==state_synced)return state_segment_distance(x,y,-0.42,0.03,-0.11,0.34)<=0.23||state_segment_distance(x,y,-0.11,0.34,0.47,-0.34)<=0.23;
+    if(state==state_paused)return (x>=-0.40&&x<=-0.11&&y>=-0.45&&y<=0.45)||(x>=0.11&&x<=0.40&&y>=-0.45&&y<=0.45);
+    if(state==state_error)return (std::fabs(x)<=0.15&&y>=-0.54&&y<=0.10)||state_inside_circle(x,y,0,0.42,0.12);
+    if(state==state_offline)return state_segment_distance(x,y,-0.48,0.48,0.48,-0.48)<=0.20;
+    if(state==state_syncing){
+        double ang=std::atan2(y,x)*180.0/3.14159265358979323846;if(ang<0)ang+=360.0;double rad=std::sqrt(x*x+y*y);
+        auto arc=[&](double a0,double a1){return std::fabs(rad-0.58)<=0.14&&ang>=a0&&ang<=a1;};
+        if(arc(198,326)||arc(18,146))return true;
+        auto arrow=[&](double deg){
+            double a=deg*3.14159265358979323846/180.0,tx=-std::sin(a),ty=std::cos(a),rx=std::cos(a),ry=std::sin(a);
+            double bx=0.58*rx,by=0.58*ry,base=0.26,tip=0.68;
+            return state_inside_triangle(x,y,bx+rx*base-0.02*tx,by+ry*base-0.02*ty,bx-rx*base-0.02*tx,by-ry*base-0.02*ty,bx+tx*tip,by+ty*tip);
+        };
+        return arrow(326)||arrow(146);
+    }
+    return false;
+}
+HICON make_state_icon(int state,int dim,bool overlay=false){
+    if(dim<8||dim>64||state<0||state>=state_icon_count)return nullptr;
+    BITMAPV5HEADER h{};h.bV5Size=sizeof(h);h.bV5Width=dim;h.bV5Height=-dim;h.bV5Planes=1;h.bV5BitCount=32;h.bV5Compression=BI_BITFIELDS;
     h.bV5RedMask=0x00ff0000;h.bV5GreenMask=0x0000ff00;h.bV5BlueMask=0x000000ff;h.bV5AlphaMask=0xff000000;
     void* raw=nullptr;auto bitmap=CreateDIBSection(nullptr,reinterpret_cast<BITMAPINFO*>(&h),DIB_RGB_COLORS,&raw,nullptr,0);
     if(!bitmap)return nullptr;
     auto* pixels=static_cast<uint32_t*>(raw);
-    auto inside=[](double x,double y,double cx,double cy,double rx,double ry){double a=(x-cx)/rx,b=(y-cy)/ry;return a*a+b*b<=1;};
+    const double cx=overlay?0.5:0.735,cy=overlay?0.5:0.735,ring=overlay?0.49:0.335,fill=overlay?0.44:0.292;
+    const double cloud_top[3]={102,196,255},cloud_bottom[3]={14,101,192};
+    const double offline_top[3]={166,174,184},offline_bottom[3]={98,106,118};
+    const double badge_top[5][3]={{52,190,108},{48,150,246},{238,92,72},{156,164,174},{250,190,60}};
+    const double badge_bottom[5][3]={{12,116,62},{10,92,188},{186,36,28},{94,102,114},{198,120,12}};
+    constexpr int samples=6;
     for(int y=0;y<dim;++y)for(int x=0;x<dim;++x){
-        int alpha=0,red=0,green=0,blue=0;
-        for(int sy=0;sy<4;++sy)for(int sx=0;sx<4;++sx){
-            double px=x+(sx+.5)/4,py=y+(sy+.5)/4;
-            bool cloud=inside(px,py,8.5,19.5,7.2,6.5)||inside(px,py,16,13,9.2,9.2)||inside(px,py,24,19,7,7)|| (px>=8&&px<=24&&py>=17&&py<=26);
-            bool badge=state!=0&&inside(px,py,25,25,6,6);
-            if(cloud||badge){++alpha;if(badge){red+=state==2?215:state==3?133:20;green+=state==2?90:state==3?133:163;blue+=state==2?28:state==3?133:77;}else{red+=35;green+=125;blue+=217;}}
+        double alpha=0,red=0,green=0,blue=0;
+        for(int sy=0;sy<samples;++sy)for(int sx=0;sx<samples;++sx){
+            double px=(x+(sx+.5)/samples)/dim,py=(y+(sy+.5)/samples)/dim;
+            bool has=false;double r=0,g=0,b=0;
+            if(overlay){
+                if(state_inside_circle(px,py,cx,cy,ring)){has=true;r=g=b=255;}
+                if(state_inside_circle(px,py,cx,cy,fill)){
+                    double t=std::clamp((py-(cy-fill))/(2*fill),0.0,1.0);has=true;
+                    r=badge_top[state][0]+(badge_bottom[state][0]-badge_top[state][0])*t;
+                    g=badge_top[state][1]+(badge_bottom[state][1]-badge_top[state][1])*t;
+                    b=badge_top[state][2]+(badge_bottom[state][2]-badge_top[state][2])*t;
+                }
+                if(state_inside_circle(px,py,cx,cy,fill)&&state_icon_glyph(state,(px-cx)/fill,(py-cy)/fill)){has=true;r=g=b=255;}
+            }else{
+                if(state_inside_cloud(px,py)){
+                    double t=std::clamp((py-0.28)/0.48,0.0,1.0);has=true;
+                    auto top=state==state_offline?offline_top:cloud_top;auto bottom=state==state_offline?offline_bottom:cloud_bottom;
+                    r=top[0]+(bottom[0]-top[0])*t;g=top[1]+(bottom[1]-top[1])*t;b=top[2]+(bottom[2]-top[2])*t;
+                }
+                if(state_inside_circle(px,py,cx,cy,ring)){has=true;r=g=b=255;}
+                if(state_inside_circle(px,py,cx,cy,fill)){
+                    double t=std::clamp((py-(cy-fill))/(2*fill),0.0,1.0);has=true;
+                    r=badge_top[state][0]+(badge_bottom[state][0]-badge_top[state][0])*t;
+                    g=badge_top[state][1]+(badge_bottom[state][1]-badge_top[state][1])*t;
+                    b=badge_top[state][2]+(badge_bottom[state][2]-badge_top[state][2])*t;
+                }
+                if(state_inside_circle(px,py,cx,cy,fill)&&state_icon_glyph(state,(px-cx)/fill,(py-cy)/fill)){has=true;r=g=b=255;}
+            }
+            if(has){alpha+=1;red+=r;green+=g;blue+=b;}
         }
-        pixels[y*dim+x]=(uint32_t(alpha*255/16)<<24)|(uint32_t(red/16)<<16)|(uint32_t(green/16)<<8)|uint32_t(blue/16);
+        double total=samples*samples;double a=alpha/total;
+        uint32_t A=static_cast<uint32_t>(std::lround(a*255.0));
+        uint32_t R=alpha>0?static_cast<uint32_t>(std::lround(red/alpha)):0;
+        uint32_t G=alpha>0?static_cast<uint32_t>(std::lround(green/alpha)):0;
+        uint32_t B=alpha>0?static_cast<uint32_t>(std::lround(blue/alpha)):0;
+        pixels[y*dim+x]=(A<<24)|(R<<16)|(G<<8)|B;
     }
-    uint8_t maskBits[dim*dim/8]{};auto mask=CreateBitmap(dim,dim,1,1,maskBits);
+    uint8_t maskBits[64*64/8]{};auto mask=CreateBitmap(dim,dim,1,1,maskBits);
     ICONINFO i{};i.fIcon=TRUE;i.hbmColor=bitmap;i.hbmMask=mask;auto icon=CreateIconIndirect(&i);DeleteObject(bitmap);DeleteObject(mask);return icon;
 }
+HICON make_cloud_icon(int state){return make_state_icon(state,32,false);}
+HICON make_overlay_icon(int state){return make_state_icon(state,16,true);}
 }
 
 struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
@@ -550,6 +626,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     HANDLE child=nullptr,pipe=nullptr,job=nullptr;
     HWND trayWindow=nullptr;
     HICON trayIcon=nullptr;
+    com_ptr<ITaskbarList3> taskbarList;
+    HICON overlayIcons[state_icon_count]{};
+    int overlayIconState=-1;
     UINT taskbarCreated=0;
     bool trayAdded=false,panelVisible=false,settingsVisible=false,quitting=false,restart=false,menuOpen=false,paused=false,wasError=false,wasBusy=false,smoke=false;
     int iconState=-1;
@@ -597,21 +676,57 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto shownTitle=ui::tr(title),shownMessage=ui::tr(message);
         wcsncpy_s(n.szInfoTitle,shownTitle.c_str(),_TRUNCATE);wcsncpy_s(n.szInfo,shownMessage.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
     }
+    static wchar_t const* taskbar_overlay_description(int icon){
+        switch(icon){
+            case state_synced:return L"CloudSync: Synced";
+            case state_syncing:return L"CloudSync: Syncing";
+            case state_error:return L"CloudSync: Error";
+            case state_paused:return L"CloudSync: Paused";
+            default:return L"CloudSync: Offline";
+        }
+    }
+    void ensure_taskbar_list(){
+        if(taskbarList)return;
+        com_ptr<ITaskbarList3> list;
+        check_hresult(CoCreateInstance(CLSID_TaskbarList,nullptr,CLSCTX_INPROC_SERVER,__uuidof(ITaskbarList3),reinterpret_cast<void**>(list.put())));
+        check_hresult(list->HrInit());taskbarList=list;
+    }
+    void apply_taskbar_overlay(int icon){
+        if(icon<0||icon>=state_icon_count)icon=state_offline;
+        if(!settings)return;
+        try{
+            ensure_taskbar_list();
+            if(!taskbarList)return;
+            if(!overlayIcons[icon])overlayIcons[icon]=make_overlay_icon(icon);
+            if(overlayIcons[icon]){
+                auto description=ui::tr(std::wstring(taskbar_overlay_description(icon)));
+                taskbarList->SetOverlayIcon(hwnd(settings),overlayIcons[icon],description.c_str());
+                overlayIconState=icon;
+            }
+        }catch(...){}
+    }
+    void release_taskbar_state(){
+        try{if(taskbarList&&settings)taskbarList->SetOverlayIcon(hwnd(settings),nullptr,nullptr);}catch(...){}
+        for(auto& icon:overlayIcons){if(icon){DestroyIcon(icon);icon=nullptr;}}
+        overlayIconState=-1;taskbarList=nullptr;
+    }
     void tray_update(int icon,hstring const& title){
         if(!trayAdded)return;
+        if(icon<0||icon>=state_icon_count)icon=state_offline;
         if(iconState!=icon){auto next=make_cloud_icon(icon);if(next){if(trayIcon)DestroyIcon(trayIcon);trayIcon=next;}iconState=icon;}
         NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_TIP|NIF_SHOWTIP|NIF_ICON;n.hIcon=trayIcon;
         std::wstring tip=profile_title()+L" — "+ui::tr(std::wstring(title));wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
     }
     void update_status(hstring const& title,hstring const& description,bool busy,int icon=0){
+        if(icon<0||icon>=state_icon_count)icon=state_offline;
         auto rawTitle=std::wstring(title),shownTitle=ui::tr(rawTitle),shownDescription=ui::tr(std::wstring(description));
         status.Text(hstring(shownTitle));detail.Text(hstring(capped_text(shownDescription)));settingsStatus.Text(hstring(shownTitle));settingsStatusKind=icon==2?2:0;apply_settings_status_style();
         Automation::AutomationProperties::SetLiveSetting(detail,icon==2?Automation::Peers::AutomationLiveSetting::Assertive:Automation::Peers::AutomationLiveSetting::Polite);
         progress.IsActive(busy);
         progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);statusIcon.Visibility(busy?Visibility::Collapsed:Visibility::Visible);
-        statusIcon.Glyph(icon==2?L"\uEA39":icon==3?(rawTitle==L"Syncing is paused"||rawTitle==L"Pausing synchronization"?L"\uE769":L"\uE753"):L"\uE73E");
-        statusIcon.Foreground(icon==2?critical_brush(panel_theme()):icon==3?brush(128,128,128):success_brush(panel_theme()));
-        wasBusy=busy;tray_update(icon,hstring(shownTitle));
+        statusIcon.Glyph(icon==state_error?L"\uEA39":icon==state_paused?L"\uE769":icon==state_offline?L"\uE753":L"\uE73E");
+        statusIcon.Foreground(icon==state_error?critical_brush(panel_theme()):icon==state_paused?warning_brush(panel_theme()):icon==state_offline?brush(128,128,128):success_brush(panel_theme()));
+        wasBusy=busy;tray_update(icon,hstring(shownTitle));apply_taskbar_overlay(icon);
     }
     void safe(std::function<void()> f){
         try{f();}catch(hresult_error const& e){auto message=std::wstring(e.message());add_log(message);update_status(L"Attention required",hstring(message),false,2);settings_message(message,2);}
@@ -630,7 +745,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void pause_for(uint64_t seconds){
         if(!child)return;request(L"pause.request",seconds?unix_time()+seconds:0);
-        paused=true;update_status(L"Pausing synchronization",L"Finishing the current file. On-demand files remain available.",true,3);
+        paused=true;update_status(L"Pausing synchronization",L"Finishing the current file. On-demand files remain available.",true,4);
     }
     void resume(){
         if(!child){show_settings(1);return;}
@@ -826,6 +941,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void finish_quit(){
         if(timer)timer.Stop();
         if(wpsLoginOpen||wpsLoginWindow||wpsLoginView)close_wps_login();
+        release_taskbar_state();
         if(trayAdded){NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;Shell_NotifyIconW(NIM_DELETE,&n);trayAdded=false;}
         if(trayIcon){DestroyIcon(trayIcon);trayIcon=nullptr;}
         if(trayWindow){DestroyWindow(trayWindow);trayWindow=nullptr;}
@@ -888,7 +1004,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(wasBusy&&notifyComplete.IsOn())balloon(L"CloudSync",L"Your files are backed up and synced.",NIIF_INFO);
             wasError=false;paused=false;update_status(L"Your files are synced",L"All changes are up to date.",false);return;
         }
-        if(line=="SYNC PAUSED"){paused=true;update_status(L"Syncing is paused",L"Your local and on-demand files remain available.",false,3);return;}
+        if(line=="SYNC PAUSED"){paused=true;update_status(L"Syncing is paused",L"Your local and on-demand files remain available.",false,4);return;}
         if(line=="SYNC RESUMED"){paused=false;update_status(L"Syncing files",L"Checking for changes.",true,1);return;}
         add_log(to_hstring(line).c_str());
         if(line.starts_with("SYNC ERROR")){
@@ -1010,7 +1126,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         panel.AppWindow().MoveAndResize({x,y,width,height});panelVisible=true;panel.Activate();
     }
     void show_settings(int page=0){
-        if(quitting)return;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;settings.Activate();
+        if(quitting)return;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;settings.Activate();if(iconState>=0)apply_taskbar_overlay(iconState);
     }
     void tray_context(){
         HMENU menu=CreatePopupMenu();if(!menu)return;
@@ -1998,7 +2114,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             connect.IsEnabled(false);disconnect.IsEnabled(true);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty()||activeCloud);
             update_mode_cards();refresh_wps_card();
             if(detaching)update_status(L"Keeping files on this device",L"Downloading online-only files before disconnecting. Your local edits are preserved.",true,1);
-            else if(paused)update_status(L"Syncing is paused",L"Your local and on-demand files remain available.",false,3);
+            else if(paused)update_status(L"Syncing is paused",L"Your local and on-demand files remain available.",false,4);
             else if(wasError)update_status(L"Syncing is interrupted",L"CloudSync will retry automatically.",false,2);
             else update_status(L"Syncing files",L"Checking for changes.",false,1);
         }else{
@@ -2630,9 +2746,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(!languageApplied(true,L"设置"))throw std::runtime_error("Switching to Simplified Chinese did not rebuild the UI");
                     languagePicker.SelectedIndex(0);co_await winrt::resume_after(std::chrono::milliseconds(700));co_await ui;
                     if(!languageApplied(false,L"Settings"))throw std::runtime_error("Switching back to English did not rebuild the UI");
-                }
             }
-            report("PASS: settings navigation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy");
+            }
+            for(int iconIndex=0;iconIndex<state_icon_count;++iconIndex){
+                for(int dim:{16,20,24,32}){
+                    auto tray=make_state_icon(iconIndex,dim,false);if(!tray)throw std::runtime_error("state icon generation failed");
+                    auto overlay=make_state_icon(iconIndex,dim,true);if(!overlay)throw std::runtime_error("overlay icon generation failed");
+                    DestroyIcon(tray);DestroyIcon(overlay);
+                }
+                if(ui::tr(std::wstring(taskbar_overlay_description(iconIndex))).empty())throw std::runtime_error("taskbar overlay description missing");
+            }
+            apply_taskbar_overlay(state_paused);
+            if(!taskbarList||overlayIconState!=state_paused)throw std::runtime_error("taskbar overlay helper is unavailable");
+            apply_taskbar_overlay(state_offline);
+            report("PASS: settings navigation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar overlay");
         }catch(hresult_error const& e){report("FAIL: "+to_string(e.message()));}
         catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
         quit();
