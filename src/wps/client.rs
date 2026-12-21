@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -63,6 +63,9 @@ fn is_auth_error(error: &anyhow::Error) -> bool {
 
 fn json_i64(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| value.as_str()?.parse().ok())
+}
+fn json_u64(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
 fn json_string(value: &Value) -> String {
@@ -1174,6 +1177,9 @@ impl WpsClient {
                 // object upload/commit that could race with the first one.
                 bail!("WPS rapid upload committed without a fileinfo result for {name}");
             }
+            if expected_size >= 20 * 1024 * 1024 {
+                return self.upload_block_new(group_id, parent_id, name, source, expected_size, &sha1_hex);
+            }
         }
         let rapid_context = if existing.is_none() { Some(md5_hex.as_str()) } else { None };
         let ticket = self.create_upload(group_id, parent_id, name, expected_size, &sha1_hex, &sha256_hex, existing, rapid_context)?;
@@ -1292,6 +1298,105 @@ impl WpsClient {
             file.ftype = "file".into();
         }
         Ok(Some(file))
+    }
+
+    /// Native multipart upload for new files at/above WPS's 20 MiB threshold.
+    /// Mirrors the live-verified block create -> part tickets -> ks3 multipart
+    /// PUT -> merge ticket XML POST -> commit state machine.
+    fn upload_block_new(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, size: u64, sha1: &str) -> Result<Option<WpsFile>> {
+        let created = self.request_json(Method::POST, &self.drive("/api/v5/files/upload/block"), &[], Some(&json!({
+            "file_id": "0", "group_id": group_id.to_string(), "parent_id": parent_id.to_string(),
+            "name": name, "hash": sha1, "size": size.to_string(), "tried_store": []
+        })))?;
+        let key = created.get("key").and_then(Value::as_str).context("WPS block create response has no key")?.to_owned();
+        let store = created.get("store").and_then(Value::as_str).context("WPS block create response has no store")?.to_owned();
+        let upload_id = created.get("upload_id").and_then(Value::as_str).context("WPS block create response has no upload_id")?.to_owned();
+        let limit = created.get("limit").cloned().unwrap_or(Value::Null);
+        let min_part = limit.get("min_part_size").and_then(json_u64).unwrap_or(5 * 1024 * 1024);
+        let max_part = limit.get("max_part_size").and_then(json_u64).unwrap_or(5 * 1024 * 1024 * 1024);
+        let max_parts = limit.get("max_parts").and_then(json_u64).unwrap_or(10_000);
+        let mut part_size = min_part.max(10 * 1024 * 1024).min(max_part);
+        let minimum_parts = size.div_ceil(part_size);
+        ensure!(minimum_parts <= max_parts, "WPS block upload would need {minimum_parts} parts, above server max {max_parts}");
+        if part_size > 0 && size.div_ceil(part_size) > max_parts {
+            part_size = size.div_ceil(max_parts).max(min_part).min(max_part);
+        }
+        ensure!(part_size >= min_part && part_size <= max_part, "WPS block limits unusable: part_size={part_size} min={min_part} max={max_part}");
+        let count = size.div_ceil(part_size);
+        ensure!(count >= 1 && count <= max_parts, "WPS block part count {count} out of range");
+        let mut file = File::open(source)?;
+        let mut part_infos = Vec::with_capacity(count as usize);
+        let mut last_len = 0u64;
+        for part in 1..=count {
+            let offset = (part - 1) * part_size;
+            let len = (size - offset).min(part_size);
+            last_len = len;
+            let mut data = vec![0u8; len as usize];
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut data)?;
+            let md5 = hex(&md5::Md5::digest(&data));
+            let ticket = self.block_part_ticket(&key, &store, &upload_id, part, &md5, len)?;
+            let (_body, etag) = self.execute_ticket_upload(&ticket, &data)?;
+            ensure!(!etag.is_empty(), "WPS block part {part} returned no ETag");
+            part_infos.push(json!({"part_number": part, "etag": etag, "md5": md5}));
+        }
+        let merge = self.request_json(Method::POST, &self.drive("/api/v5/files/upload/block/merge"), &[], Some(&json!({
+            "group_id": group_id.to_string(), "parent_id": parent_id.to_string(), "upload_id": upload_id,
+            "part_number": count, "part_size": last_len, "store": store, "key": key, "part_infos": part_infos
+        })))?;
+        let (merge_xml, _merge_etag_header) = self.execute_ticket_upload(&merge, &[])?;
+        let merge_text = String::from_utf8_lossy(&merge_xml);
+        let etag = xml_tag(&merge_text, "ETag").trim_matches('"').to_owned();
+        ensure!(!etag.is_empty(), "WPS block merge response has no ETag");
+        let body = json!({"etag": etag, "groupid": group_id, "key": upload_id, "name": name, "parentid": parent_id,
+            "sha1": sha1, "size": size, "store": store, "storekey": key});
+        let committed = self.request_json(Method::POST, &self.drive("/api/v5/files/file"), &[], Some(&body))?;
+        let Some(info) = committed.get("fileinfo").filter(|v| !v.is_null()).or_else(|| committed.get("id").map(|_| &committed)) else {
+            bail!("WPS block commit response has no fileinfo for {name}");
+        };
+        let mut file: WpsFile = serde_json::from_value(info.clone()).context("decode WPS block commit fileinfo")?;
+        ensure!(file.id != 0, "WPS block commit response has no file id");
+        if file.groupid == 0 { file.groupid = group_id; }
+        if file.parentid == 0 { file.parentid = parent_id; }
+        if file.fname.is_empty() { file.fname = name.to_owned(); }
+        if file.ftype.is_empty() { file.ftype = "file".into(); }
+        Ok(Some(file))
+    }
+
+    fn block_part_ticket(&self, key: &str, store: &str, upload_id: &str, part: u64, md5: &str, len: u64) -> Result<Value> {
+        let cookie = self.cookie_header();
+        let response = self.http.put(self.drive("/api/v5/files/upload/block"))
+            .header(COOKIE, cookie).header(ACCEPT, "application/json").header(USER_AGENT, &self.user_agent)
+            .header(ORIGIN, "https://365.kdocs.cn").header(REFERER, "https://365.kdocs.cn/")
+            .header(CONTENT_TYPE, "application/json").header("X-Content-MD5", md5)
+            .json(&json!({"key": key, "store": store, "upload_id": upload_id, "part_number": part, "md5": md5, "part_size": len}))
+            .send().context("request WPS block part ticket")?;
+        let status = response.status().as_u16();
+        let value: Value = response.json().unwrap_or(Value::Null);
+        ensure!((200..300).contains(&status) && value.get("url").and_then(Value::as_str).is_some(), "WPS block part ticket failed (HTTP {status}): {}", summarize_ticket(&value));
+        Ok(value)
+    }
+
+    /// Execute a direct-storage ticket (`request.headers`, raw file/body_data).
+    /// Adds the response ETag under `_response_etag` for the caller.
+    fn execute_ticket_upload(&self, ticket: &Value, bytes: &[u8]) -> Result<(Vec<u8>, String)> {
+        let method = ticket.get("method").and_then(Value::as_str).unwrap_or("PUT");
+        let url = ticket.get("url").and_then(Value::as_str).context("WPS upload ticket has no URL")?;
+        let request = ticket.get("request").unwrap_or(&Value::Null);
+        let mut builder = self.http.request(Method::from_bytes(method.as_bytes()).unwrap_or(Method::PUT), url);
+        if let Some(headers) = request.get("headers").and_then(Value::as_object) {
+            for (name, value) in headers {
+                if let Some(value) = value.as_str() { builder = builder.header(name, value); }
+            }
+        }
+        let body = if let Some(data) = request.get("body_data").and_then(Value::as_str) { data.as_bytes().to_vec() } else { bytes.to_vec() };
+        let response = builder.body(body).send().context("upload WPS ticket data")?;
+        let status = response.status().as_u16();
+        let allowed = ticket.pointer("/response/expect_code").and_then(Value::as_array).is_none_or(|codes| codes.iter().any(|c| c.as_u64() == Some(status as u64)));
+        let etag = response.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().trim_matches('"').to_owned();
+        let result = response.bytes().unwrap_or_default().to_vec();
+        ensure!(allowed, "WPS ticket upload returned HTTP {status}");
+        Ok((result, etag))
     }
 
     /// Upload a local file. When `existing` is supplied the write is intended as
