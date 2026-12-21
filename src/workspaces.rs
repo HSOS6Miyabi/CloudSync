@@ -50,14 +50,14 @@ impl Registry{
             let m=p.metadata()?;ensure!(p.file_type()?.is_file()&&m.len()<=65536,"invalid workspace record");
             let v:Registration=serde_json::from_reader(File::open(&path)?)?;
             ensure!(valid_profile(&v.profile)&&path.file_stem().and_then(|s|s.to_str())==Some(&v.profile),"invalid profile record");
-            ensure!(matches!(v.mode.as_str(),"native"|"direct"|"restic"),"invalid profile mode");
+        ensure!(matches!(v.mode.as_str(),"native"|"direct"|"restic"|"wps"),"invalid profile mode");
             out.push(v);
         }
         Ok(out)
     }
     pub fn list(&self)->Result<Vec<Registration>>{let _lock=self.lock()?;self.list_unlocked()}
     pub fn register(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<()>{
-        ensure!(valid_profile(profile)&&matches!(mode,"native"|"direct"|"restic"),"invalid desktop profile");
+        ensure!(valid_profile(profile)&&matches!(mode,"native"|"direct"|"restic"|"wps"),"invalid desktop profile");
         let _lock=self.lock()?;
         let root=root.canonicalize()?;fs::create_dir_all(state)?;let state=state.canonicalize()?;
         ensure!(!overlap(&root,&state),"workspace and index must be disjoint");

@@ -85,10 +85,14 @@ impl Direct{
     }
     fn apply(&self,p:&str,e:&Entry,old:&Entry)->Result<()>{
         let dest=Self::remote_path(p);
-        // Directory type replacement is intentionally refused unless the old
-        // directory is explicitly cleared by the administrator.
-        if old.exists()&&e.exists(){ensure!(old.kind==e.kind,"remote path type changed: {p}");}
+        let type_changed=old.exists()&&e.exists()&&old.kind!=e.kind;
+        // A type replacement removes the old remote entry only when deletion
+        // propagation is explicitly enabled; otherwise the administrator must
+        // resolve the existing remote path first.
+        if type_changed{ensure!(self.delete_remote,"remote path type changed: {p}");}
         let stamp=if e.kind=="file"{
+            if type_changed&&old.kind=="file"{self.store.delete_file(&dest)?;}
+            if type_changed&&old.kind=="dir"{self.store.delete_dir(&dest)?;}
             if !old.same(e){
                 let src=self.verified_source(p,e)?;
                 self.store.publish(&dest,src.path())?;
@@ -97,18 +101,34 @@ impl Direct{
             ensure!(s.file&&s.size==e.size,"uploaded file length mismatch");
             s
         }else if e.kind=="dir"{
+            if type_changed&&old.kind=="file"{self.store.delete_file(&dest)?;}
             self.store.mkdir(&dest)?;
             Stat{file:false,size:0,modified:None}
         }else{
-            if self.delete_remote&&old.kind=="file"{self.store.delete_file(&dest)?;}
-            if !self.delete_remote||old.kind=="dir"{
-                self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[p])?;
-                return Ok(())
+            if old.exists(){
+                if !self.delete_remote{
+                    self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[p])?;
+                    return Ok(())
+                }
+                match old.kind.as_str(){
+                    "file"=>self.store.delete_file(&dest)?,
+                    "dir"=>self.store.delete_dir(&dest)?,
+                    _=>anyhow::bail!("invalid direct baseline entry kind: {p}"),
+                }
             }
             Stat{file:false,size:0,modified:None}
         };
         let shard=model::prefix(p) as i64;
+        // Removing or replacing a baseline directory removes every baseline row
+        // below it too; their remote objects were just removed recursively.
+        let clear_subtree=self.delete_remote&&old.kind=="dir"&&old.kind!=e.kind;
         let t=self.db.db.unchecked_transaction()?;
+        if clear_subtree{
+            let lo=format!("{p}/");let hi=format!("{p}0");
+            t.execute("INSERT OR IGNORE INTO direct_dirty SELECT DISTINCT shard FROM direct_files WHERE path>=?1 AND path<?2",[&lo,&hi])?;
+            t.execute("DELETE FROM direct_files WHERE path>=?1 AND path<?2",[&lo,&hi])?;
+            t.execute("DELETE FROM client_pending WHERE path>=?1 AND path<?2",[&lo,&hi])?;
+        }
         if e.exists(){
             t.execute("INSERT INTO direct_files VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry,stamp=excluded.stamp",params![p,shard,serde_json::to_string(&e.wire())?,serde_json::to_string(&stamp)?])?;
         }else{t.execute("DELETE FROM direct_files WHERE path=?1",[p])?;}
@@ -131,7 +151,9 @@ impl Direct{
         journal::save(&self.db,cursor.as_ref())?;
         if changed{clientdb::finish_rules_scan(&self.db)?;}
         if self.delete_remote{
-            self.db.db.execute("INSERT OR IGNORE INTO client_pending SELECT path FROM direct_files WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=direct_files.path)",[])?;
+            // Excluded paths retain their remote and baseline versions, so do
+            // not requeue them on every pass just to clear them again.
+            self.db.db.execute("INSERT OR IGNORE INTO client_pending SELECT path FROM direct_files WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=direct_files.path) AND NOT cloudsync_excluded(direct_files.path)",[])?;
         }
         loop{
             let mut q=self.db.db.prepare_cached("SELECT p.path,l.entry,r.entry FROM client_pending p LEFT JOIN client_entries l ON l.scope=2 AND l.path=p.path LEFT JOIN direct_files r ON r.path=p.path ORDER BY p.path LIMIT ?1")?;
@@ -179,6 +201,33 @@ impl Direct{
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn local_config(remote:&Path)->Config{
+        Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()}
+    }
+    fn baseline_paths(d:&Direct)->Vec<String>{
+        d.db.db.prepare("SELECT path FROM direct_files ORDER BY path").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+    fn pending_count(d:&Direct)->u64{
+        d.db.db.query_row("SELECT COUNT(*) FROM client_pending",[],|r|r.get(0)).unwrap()
+    }
+    fn remote_index_paths(remote:&Path)->Vec<String>{
+        let mut out=Vec::new();
+        for entry in fs::read_dir(remote.join(".cloudsync-direct/index")).unwrap(){
+            let path=entry.unwrap().path();
+            if path.extension().and_then(|x|x.to_str())!=Some("sqlite"){continue;}
+            let c=Connection::open(path).unwrap();
+            out.extend(c.prepare("SELECT path FROM files ORDER BY path").unwrap().query_map([],|r|r.get::<_,String>(0)).unwrap().map(|r|r.unwrap()));
+        }
+        out.sort();out
+    }
+    fn directory_tree(root:&Path){
+        for p in ["dir/sub/deeper","dir2","keep"]{fs::create_dir_all(root.join(p)).unwrap();}
+        fs::write(root.join("dir/a.txt"),b"a").unwrap();
+        fs::write(root.join("dir/sub/b.txt"),b"b").unwrap();
+        fs::write(root.join("dir/sub/deeper/c.txt"),b"c").unwrap();
+        fs::write(root.join("dir2/sibling.txt"),b"sibling").unwrap();
+        fs::write(root.join("keep/kept.txt"),b"kept").unwrap();
+    }
     #[test]
     fn direct_local_copy_index_resume_and_exclusions(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
@@ -215,6 +264,90 @@ mod tests{
         config.options.insert("root".into(),other.to_str().unwrap().into());
         assert!(Direct::open(&root,&state,&config,true,false,false).is_err());
         assert!(!other.join(OWNER).exists());
+    }
+    #[test]
+    fn direct_delete_remote_removes_directory_tree_and_baseline_rows(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        directory_tree(&root);
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/dir/sub/deeper/c.txt")).unwrap(),b"c");
+        assert_eq!(fs::read(remote.join("files/dir2/sibling.txt")).unwrap(),b"sibling");
+        let before=baseline_paths(&d);
+        for p in ["dir","dir/a.txt","dir/sub","dir/sub/b.txt","dir/sub/deeper","dir/sub/deeper/c.txt","dir2/sibling.txt","keep/kept.txt"]{assert!(before.contains(&p.to_string()),"missing baseline {p}");}
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        d.sync(true).unwrap();
+        for p in ["files/dir","files/dir/sub","files/dir/sub/deeper","files/dir/a.txt","files/dir/sub/b.txt","files/dir/sub/deeper/c.txt"]{
+            assert!(!remote.join(p).exists(),"leftover remote path {p}");
+        }
+        assert_eq!(fs::read(remote.join("files/dir2/sibling.txt")).unwrap(),b"sibling");
+        assert_eq!(fs::read(remote.join("files/keep/kept.txt")).unwrap(),b"kept");
+        let after=baseline_paths(&d);
+        assert!(after.iter().all(|p|p!="dir"&&!p.starts_with("dir/")),"stale baseline rows: {after:?}");
+        assert_eq!(after,vec!["dir2","dir2/sibling.txt","keep","keep/kept.txt"]);
+        assert_eq!(pending_count(&d),0);
+        let indexed=remote_index_paths(&remote);
+        assert!(indexed.iter().all(|p|p!="dir"&&!p.starts_with("dir/")),"stale remote index rows: {indexed:?}");
+        assert!(indexed.iter().any(|p|p=="dir2/sibling.txt"));
+        assert!(indexed.iter().any(|p|p=="keep/kept.txt"));
+        // A second pass must neither resurrect pending rows nor recreate paths.
+        d.sync(true).unwrap();
+        assert_eq!(baseline_paths(&d),after);
+        assert_eq!(pending_count(&d),0);
+        assert!(!remote.join("files/dir").exists());
+        // Unrelated stale pending rows are still drained.
+        d.db.db.execute("INSERT OR IGNORE INTO client_pending VALUES('ghost')",[]).unwrap();
+        d.sync(true).unwrap();
+        assert_eq!(pending_count(&d),0);
+        assert_eq!(baseline_paths(&d),after);
+    }
+    #[test]
+    fn direct_without_delete_remote_retains_directory_baseline_and_pending_clean(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        directory_tree(&root);
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,false).unwrap();d.sync(true).unwrap();
+        let before=baseline_paths(&d);
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        d.sync(true).unwrap();
+        for p in ["files/dir","files/dir/sub","files/dir/sub/deeper"]{assert!(remote.join(p).is_dir(),"remote directory {p} was removed");}
+        assert_eq!(fs::read(remote.join("files/dir/sub/deeper/c.txt")).unwrap(),b"c");
+        assert_eq!(baseline_paths(&d),before);
+        assert_eq!(pending_count(&d),0);
+        assert!(remote_index_paths(&remote).iter().any(|p|p=="dir/sub/deeper/c.txt"));
+        // Repeating the scan keeps retaining the remote versions without a stuck queue.
+        d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/dir/a.txt")).unwrap(),b"a");
+        assert_eq!(baseline_paths(&d),before);
+        assert_eq!(pending_count(&d),0);
+    }
+    #[test]
+    fn direct_delete_remote_replaces_directory_with_file(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        directory_tree(&root);
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();d.sync(true).unwrap();
+        fs::remove_dir_all(root.join("dir")).unwrap();fs::write(root.join("dir"),b"now a file").unwrap();
+        d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/dir")).unwrap(),b"now a file");
+        assert!(!remote.join("files/dir/sub").exists());
+        let after=baseline_paths(&d);
+        assert!(after.iter().all(|p|p!="dir/sub"&&!p.starts_with("dir/sub/")),"stale child baseline rows: {after:?}");
+        assert!(after.iter().any(|p|p=="dir"));
+        assert_eq!(pending_count(&d),0);
+        assert!(remote_index_paths(&remote).iter().all(|p|p!="dir/sub"&&!p.starts_with("dir/sub/")));
+        // Without --delete-remote a type change is still refused before any deletion.
+        let root2=t.path().join("root2");let state2=t.path().join("state2");let remote2=t.path().join("remote2");
+        directory_tree(&root2);
+        let config2=local_config(&remote2);
+        let mut d2=Direct::open(&root2,&state2,&config2,true,false,false).unwrap();d2.sync(true).unwrap();
+        fs::remove_dir_all(root2.join("dir")).unwrap();fs::write(root2.join("dir"),b"file").unwrap();
+        assert!(d2.sync(true).is_err());
+        assert!(remote2.join("files/dir/sub/deeper/c.txt").is_file());
+        assert!(!remote2.join("files/dir").is_file());
     }
 
 }

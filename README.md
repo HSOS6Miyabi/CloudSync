@@ -7,6 +7,7 @@ Native file synchronization for ordinary filesystem directories.
 - Content-defined BLAKE3 chunks, resumable transfers, bounded parallel data transfers and optional Zstandard compression.
 - Incremental filesystem observation, periodic verification, and directory-aware conflict preservation.
 - Windows Cloud Filter integration for on-demand files.
+- Bidirectional WPS 365 drive synchronization (whole drive or selected team folders) with native Cookie rotation and conflict copies.
 
 ## Build and run
 
@@ -225,7 +226,7 @@ Initialize and start mirroring:
 
     cloudsync direct --root ./documents --state ./state --storage storage.json --initialize
 
-The agent uploads ordinary files under `files/` and maintains sharded SQLite indexes under `.cloudsync-direct/index/`. The destination belongs to one synchronization instance. Remote modification-time verification and propagation of local file deletions are opt-in (`--check-remote-mtime`, `--delete-remote`). Remote directories are retained, and a directory-to-file replacement requires resolving the existing remote directory. Exclusions retain the existing local and remote versions.
+The agent uploads ordinary files under `files/` and maintains sharded SQLite indexes under `.cloudsync-direct/index/`. The destination belongs to one synchronization instance. Remote modification-time verification and propagation of local file deletions are opt-in (`--check-remote-mtime`, `--delete-remote`). With `--delete-remote`, local file and directory deletions propagate, including recursive remote directory removal and cleanup of matching index rows; otherwise remote files and directories are retained. A directory-to-file replacement requires `--delete-remote` or resolving the existing remote directory first. Exclusions retain the existing local and remote versions.
 
 ### Restic repositories
 
@@ -249,6 +250,14 @@ To inspect retention and pack usage:
 The default policy keeps 24 hourly, 30 daily, 12 weekly and 12 monthly snapshots, and at least the newest snapshot in each group. CloudSync also preserves snapshots tagged `cloudsync-keep` and snapshots listed in durable workspace reference manifests. Stop every repository client before running `maintain --apply --exclusive`. Official Restic does not interpret CloudSync's manifests; protect the referenced snapshots before running external forget or prune operations.
 
 In Windows Explorer, Cloud Files supplies the online-only, locally available and pinned file states, together with the keep-local and free-space commands. CloudSync adds exclusion, inclusion and file-version history commands for registered workspaces. The signed Windows 11 installer registers the modern Explorer extension using a sparse package; Windows 10 and unsigned installations use classic context-menu registration. The file history window can restore a separate copy without replacing the current file. To remove a mounted workspace, choose **Keep files locally and disconnect** while connected, so every referenced file is available locally before unregistering the sync root.
+
+## WPS 365 synchronization
+
+CloudSync also supports WPS 365 as a two-way synchronized destination without requiring the WPS desktop client to be installed. In Windows settings choose **Synchronization mode → WPS 365**, then follow the guided setup: sign in to WPS in your browser, paste the browser `Cookie` header (stored encrypted with Windows DPAPI), verify the account, choose either the entire WPS drive or specific teams/folders, choose the local folder, test access, and connect. Folder discovery uses stable numeric WPS IDs; display names are never used to target destructive operations. The agent renews the native session with `account.wps.cn/passport/secure/api/grant_token`, merges rotated cookies into `<state>/wps-session.json`, and continues after restarts.
+
+WPS mode is a complete two-way reconciliation: initial remote files become Files On-Demand placeholders by default on supported NTFS volumes (or ordinary downloads when Cloud Filter is unavailable); local creates and edits upload (updating the same WPS file ID); remote edits/downloads and deletions propagate; local deletions move WPS items to the WPS recycle bin; by default concurrent edits preserve the cloud original at its path and save the local edit as a conflict copy (`conflict_policy=copy`) that is uploaded on the next pass. Conflict copies can be opted out with `conflict_policy=latest` (newer edit wins, tie local) or forced with `local`/`remote`. File renames use WPS rename/move; folder rename falls back to safe remove-and-recreate. Communication uses WPS's private cookie-authenticated v5 upload-ticket/commit and file-operation APIs, plus native `/api/v3/events/status_info` change hints for faster wake-up; full-listing revision reconciliation remains authoritative. WPS uses a local baseline (`wps-sync.db`) instead of writing CloudSync metadata into the user's drive, skips dot-prefixed local names (which WPS cannot upload), and is intended for one CloudSync writer per selected WPS scope.
+
+See [docs/wps-sync.md](docs/wps-sync.md) for setup, configuration, security, limitations, and live validation details, and [docs/build-verification.md](docs/build-verification.md) for the local Rust/WinUI toolchain and test evidence.
 
 ## DocumentIndexer integration
 

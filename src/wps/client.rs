@@ -1,0 +1,1201 @@
+//! Cookie-authenticated WPS cloud-drive client used by the WPS sync engine.
+//!
+//! This speaks the same private endpoints as the desktop client and the
+//! OpenList WPS driver: account renewal uses `grant_token` on
+//! `account.wps.cn`; directory/transfer APIs use `drive.wps.cn`. Tokens are
+//! carried only in Cookie headers. Refreshed cookies are written to a
+//! user-private state file so that automatic rotation survives agent restart.
+
+use super::cookie::{self, advertised_ttl_secs};
+use crate::model::{valid_path, Entry};
+use crate::remote_store::Config;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use reqwest::blocking::Client;
+use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ORIGIN, RANGE, REFERER, SET_COOKIE, USER_AGENT};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::Digest;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_DRIVE: &str = "https://drive.wps.cn";
+const DEFAULT_ACCOUNT: &str = "https://account.wps.cn";
+const DEFAULT_PLUS: &str = "https://365.kdocs.cn";
+const DEFAULT_RETRY: Duration = Duration::from_secs(30);
+const MAX_RETRY: Duration = Duration::from_secs(15 * 60);
+const DEFAULT_RENEWAL: Duration = Duration::from_secs(9 * 3600);
+const MIN_RENEWAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: u16,
+    pub result: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() {
+            write!(f, "WPS API error {} (HTTP {})", self.result, self.status)
+        } else {
+            write!(f, "WPS API error {}: {} (HTTP {})", self.result, self.message, self.status)
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+fn is_auth_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ApiError>().is_some_and(|e| {
+        matches!(
+            e.result.as_str(),
+            "TokenInvalid" | "InvalidWpssid" | "PopTokenInvalid" | "userNotLogin" | "SessionIDNotExist" | "InvalidGrant" | "TokenExpired"
+        ) || e.status == 401
+    })
+}
+
+fn json_i64(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn json_string(value: &Value) -> String {
+    value.as_str().map(str::to_owned).unwrap_or_default()
+}
+
+/// Account identity returned by `/api/v3/islogin`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LoginInfo {
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub companyid: i64,
+    #[serde(default)]
+    pub userid: i64,
+    #[serde(default)]
+    pub account_num: i64,
+    #[serde(default)]
+    pub is_company_account: bool,
+    #[serde(default)]
+    pub is_plus: bool,
+    #[serde(default)]
+    pub loginmode: String,
+}
+
+/// One top-level WPS space that can be synchronized.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WpsSpace {
+    /// `team`, `private`, or `personal`.
+    pub kind: String,
+    pub group_id: i64,
+    #[serde(default)]
+    pub company_id: i64,
+    pub name: String,
+    /// Zero denotes the group root. Selected subfolders use their file id.
+    #[serde(default)]
+    pub root_folder_id: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WpsFile {
+    #[serde(default, alias = "fileid")]
+    pub id: i64,
+    #[serde(default)]
+    pub groupid: i64,
+    #[serde(default)]
+    pub parentid: i64,
+    #[serde(default)]
+    pub fname: String,
+    #[serde(default)]
+    pub fsize: i64,
+    #[serde(default)]
+    pub ftype: String,
+    #[serde(default)]
+    pub ctime: i64,
+    #[serde(default)]
+    pub mtime: i64,
+    #[serde(default)]
+    pub fver: i64,
+    #[serde(default)]
+    pub fsha: String,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+impl WpsFile {
+    pub fn is_folder(&self) -> bool {
+        self.ftype.eq_ignore_ascii_case("folder")
+    }
+}
+
+#[derive(Debug)]
+pub struct Download {
+    pub file: tempfile::NamedTempFile,
+    pub size: u64,
+    pub hash: String,
+    pub sha1: String,
+}
+
+/// Identity embedded in a Windows Cloud Filter placeholder for a WPS file.
+///
+/// WPS has no CloudSync content hash of its own. A placeholder therefore
+/// carries the remote revision fields needed to recognize the version it
+/// represents. `hash()` is a synthetic BLAKE3 digest over those fields; it is
+/// deliberately *not* the BLAKE3 of the file contents, so a clean placeholder
+/// can be scanned without hydrating it. `Entry::hash == hash()` only for the
+/// version described by this identity; a dirty placeholder is hashed normally.
+///
+/// The path is not part of the synthetic digest. A rename or move of the same
+/// remote version therefore keeps the same local content identity and can be
+/// re-identified without replacing or hydrating the file.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WpsIdentity {
+    pub provider: String,
+    pub group_id: i64,
+    pub file_id: i64,
+    pub fver: i64,
+    pub size: u64,
+    pub remote_mtime: i64,
+    pub fsha: String,
+    pub path: String,
+}
+
+impl WpsIdentity {
+    pub const PROVIDER: &'static str = "CloudSync.Wps";
+
+    pub fn new(path: &str, group_id: i64, file_id: i64, fver: i64, size: u64, remote_mtime: i64, fsha: &str) -> Self {
+        Self {
+            provider: Self::PROVIDER.to_owned(),
+            group_id,
+            file_id,
+            fver,
+            size,
+            remote_mtime,
+            fsha: fsha.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    /// Deterministic 64-hex synthetic content identity derived only from the
+    /// remote revision fields. Length-prefixing the SHA-1 avoids ambiguity.
+    pub fn synthetic_hash(group_id: i64, file_id: i64, fver: i64, size: u64, fsha: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"CloudSync.Wps.Placeholder\0");
+        hasher.update(&group_id.to_le_bytes());
+        hasher.update(&file_id.to_le_bytes());
+        hasher.update(&fver.to_le_bytes());
+        hasher.update(&size.to_le_bytes());
+        hasher.update(&(fsha.len() as u64).to_le_bytes());
+        hasher.update(fsha.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
+    pub fn hash(&self) -> String {
+        Self::synthetic_hash(self.group_id, self.file_id, self.fver, self.size, &self.fsha)
+    }
+
+    /// WPS timestamps are seconds; `Entry::modified` carries nanoseconds.
+    pub fn modified_nanos(&self) -> u64 {
+        (self.remote_mtime.max(0) as u64).saturating_mul(1_000_000_000)
+    }
+
+    /// The synthetic local entry used by the WPS baseline while this clean
+    /// placeholder is in sync.
+    pub fn entry(&self) -> Entry {
+        Entry {
+            kind: "file".into(),
+            hash: self.hash(),
+            size: self.size,
+            modified: self.modified_nanos(),
+            ..Entry::default()
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.provider == Self::PROVIDER, "invalid WPS placeholder provider");
+        ensure!(self.group_id > 0 && self.file_id > 0, "invalid WPS placeholder file identity");
+        ensure!(self.fver >= 0 && (0..=4_000_000_000).contains(&self.remote_mtime), "invalid WPS placeholder revision");
+        ensure!(self.size <= i64::MAX as u64, "invalid WPS placeholder size");
+        ensure!(self.fsha.len() <= 512 && !self.fsha.bytes().any(|b| b.is_ascii_control()), "invalid WPS placeholder checksum");
+        ensure!(valid_path(&self.path), "invalid WPS placeholder path");
+        Ok(())
+    }
+
+    pub fn parsed(bytes: &[u8]) -> Result<Self> {
+        let identity: Self = serde_json::from_slice(bytes).context("decode WPS placeholder identity")?;
+        identity.validate()?;
+        Ok(identity)
+    }
+
+    /// Compare the remote object/version fields, ignoring path and mtime.
+    /// Used only to validate an old identity before updating/re-identifying.
+    pub fn same_version(&self, other: &Self) -> bool {
+        self.group_id == other.group_id
+            && self.file_id == other.file_id
+            && self.fver == other.fver
+            && self.size == other.size
+            && self.fsha == other.fsha
+    }
+
+    pub fn same_object(&self, other: &Self) -> bool {
+        self.group_id == other.group_id && self.file_id == other.file_id
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionFile {
+    source_hash: String,
+    cookie: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TicketRequest {
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default, rename = "formData")]
+    form_data: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TicketResponse {
+    #[serde(default)]
+    expect_code: Vec<u16>,
+    #[serde(default)]
+    args_etag: String,
+    #[serde(default)]
+    args_key: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UploadTicket {
+    #[serde(default)]
+    method: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    store: String,
+    #[serde(default)]
+    request: TicketRequest,
+    #[serde(default)]
+    response: TicketResponse,
+}
+
+pub struct WpsClient {
+    http: Client,
+    drive_base: String,
+    account_base: String,
+    plus_base: String,
+    user_agent: String,
+    cookie: Mutex<String>,
+    source_hash: String,
+    state_path: Option<PathBuf>,
+    next_refresh: Mutex<SystemTime>,
+    retry_delay: Mutex<Duration>,
+    refresh_lock: Mutex<()>,
+    failures: AtomicU32,
+}
+
+impl WpsClient {
+    pub fn from_config(config: &Config, state_dir: Option<&Path>) -> Result<Self> {
+        ensure!(config.backend == "wps", "WPS client requires backend 'wps'");
+        let cookie = resolve_cookie(config)?;
+        let drive_base = config.options.get("drive_base").cloned().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_DRIVE.into());
+        let account_base = config.options.get("account_base").cloned().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_ACCOUNT.into());
+        let plus_base = config.options.get("plus_base").cloned().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_PLUS.into());
+        for (name, base) in [("drive_base", &drive_base), ("account_base", &account_base), ("plus_base", &plus_base)] {
+            let url = reqwest::Url::parse(base).with_context(|| format!("invalid WPS option {name}"))?;
+            ensure!(matches!(url.scheme(), "http" | "https") && url.host_str().is_some() && url.username().is_empty() && url.password().is_none(), "invalid WPS option {name}");
+        }
+        let state_path = state_dir.map(|dir| dir.join("wps-session.json"));
+        let source_hash = blake3::hash(cookie.as_bytes()).to_hex().to_string();
+        let mut active_cookie = cookie.clone();
+        let mut next_refresh = SystemTime::now() + ttl_or_default(&cookie);
+        if let Some(path) = &state_path {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(session) = serde_json::from_slice::<SessionFile>(&bytes) {
+                    if session.source_hash == source_hash && !session.cookie.is_empty() {
+                        active_cookie = session.cookie;
+                        next_refresh = SystemTime::now() + ttl_or_default(&active_cookie);
+                    }
+                }
+            }
+        }
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(300))
+            .user_agent(DEFAULT_UA)
+            .build()
+            .context("build WPS HTTP client")?;
+        Ok(Self {
+            http,
+            drive_base: drive_base.trim_end_matches('/').to_owned(),
+            account_base: account_base.trim_end_matches('/').to_owned(),
+            plus_base: plus_base.trim_end_matches('/').to_owned(),
+            user_agent: DEFAULT_UA.into(),
+            cookie: Mutex::new(active_cookie),
+            source_hash,
+            state_path,
+            next_refresh: Mutex::new(next_refresh),
+            retry_delay: Mutex::new(DEFAULT_RETRY),
+            refresh_lock: Mutex::new(()),
+            failures: AtomicU32::new(0),
+        })
+    }
+
+    pub fn cookie_header(&self) -> String {
+        self.cookie.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+
+    fn set_cookie(&self, value: String) {
+        if let Ok(mut guard) = self.cookie.lock() {
+            *guard = value;
+        }
+    }
+
+    fn save_session(&self, cookie: &str) -> Result<()> {
+        let Some(path) = &self.state_path else { return Ok(()) };
+        let dir = path.parent().context("WPS session path has no parent")?;
+        fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut tmp, &SessionFile { source_hash: self.source_hash.clone(), cookie: cookie.to_owned() })?;
+        tmp.write_all(b"\n")?;
+        tmp.as_file().sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
+        }
+        tmp.persist(path).map_err(|e| anyhow!("persist WPS session: {}", e.error))?;
+        Ok(())
+    }
+
+    fn ensure_fresh(&self) -> Result<()> {
+        let due = self.next_refresh.lock().map(|t| *t <= SystemTime::now()).unwrap_or(false);
+        if !due {
+            return Ok(());
+        }
+        match self.refresh_session() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut delay = self.retry_delay.lock().map(|v| *v).unwrap_or(DEFAULT_RETRY);
+                delay = (delay * 2).min(MAX_RETRY);
+                if let Ok(mut guard) = self.retry_delay.lock() {
+                    *guard = delay;
+                }
+                if let Ok(mut guard) = self.next_refresh.lock() {
+                    *guard = SystemTime::now() + delay;
+                }
+                eprintln!("WPS session renewal failed (attempt {failures}); keeping existing cookie and retrying later: {error:#}");
+                Ok(())
+            }
+        }
+    }
+
+    /// Renew the cookie jar with the native `refresh_token` grant. Applies
+    /// cookies only after HTTP success and JSON `result == "ok"`.
+    pub fn refresh_session(&self) -> Result<()> {
+        // Cloud Filter callbacks and the synchronization thread share one
+        // client. Serialize renewals so a rotated refresh token/cookie jar is
+        // never applied concurrently.
+        let _refresh = self.refresh_lock.lock().map_err(|_| anyhow!("WPS refresh lock is poisoned"))?;
+        let current = self.cookie_header();
+        let url = format!("{}/passport/secure/api/grant_token", self.account_base);
+        let response = self
+            .http
+            .post(&url)
+            .header(COOKIE, &current)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header(ORIGIN, "https://365.kdocs.cn")
+            .header(REFERER, "https://365.kdocs.cn/")
+            .header(USER_AGENT, &self.user_agent)
+            .timeout(Duration::from_secs(15))
+            .body(r#"{"grant_type":"refresh_token"}"#)
+            .send()
+            .context("request WPS session renewal")?;
+        let status = response.status().as_u16();
+        let set_cookies: Vec<String> = response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_owned))
+            .collect();
+        let bytes = response.bytes().unwrap_or_default();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let result = body.get("result").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let message = body.get("msg").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if !(200..300).contains(&status) || result != "ok" {
+            bail!(ApiError { status, result: if result.is_empty() { "HTTP error".into() } else { result }, message });
+        }
+        ensure!(!set_cookies.is_empty(), "WPS renewal returned no Set-Cookie headers");
+        let (merged, changed) = cookie::merge_set_cookies(&current, &set_cookies);
+        let ttl = advertised_ttl_secs(&merged).map(Duration::from_secs).unwrap_or(DEFAULT_RENEWAL).max(MIN_RENEWAL);
+        self.set_cookie(merged.clone());
+        if changed {
+            self.save_session(&merged)?;
+        }
+        if let Ok(mut guard) = self.next_refresh.lock() {
+            *guard = SystemTime::now() + ttl;
+        }
+        if let Ok(mut guard) = self.retry_delay.lock() {
+            *guard = DEFAULT_RETRY;
+        }
+        self.failures.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Validate the cookie and proactively renew it just like the native
+    /// account SDK. A failed proactive renewal is non-fatal while the cookie
+    /// remains usable; an invalid cookie is an error.
+    pub fn authenticate(&self) -> Result<LoginInfo> {
+        let info = self.login_info()?;
+        match self.refresh_session() {
+            Ok(()) => {}
+            Err(error) => {
+                eprintln!("WPS proactive session renewal failed; continuing with the existing cookie: {error:#}");
+                if let Ok(mut guard) = self.next_refresh.lock() {
+                    *guard = SystemTime::now() + DEFAULT_RETRY;
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    pub fn login_info(&self) -> Result<LoginInfo> {
+        let value = self.request_json(Method::GET, &format!("{}/api/v3/islogin", self.account_base), &[], None)?;
+        let info: LoginInfo = serde_json::from_value(value).context("decode WPS login info")?;
+        ensure!(info.result == "ok", "WPS login check did not return ok");
+        Ok(info)
+    }
+
+    fn send_json(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
+        self.ensure_fresh()?;
+        let mut auth_retried = false;
+        let mut transient_retries = 0u32;
+        loop {
+            let cookie = self.cookie_header();
+            let mut request = self
+                .http
+                .request(method.clone(), url)
+                .header(COOKIE, cookie)
+                .header(ACCEPT, "application/json")
+                .header(USER_AGENT, &self.user_agent);
+            if !query.is_empty() {
+                request = request.query(query);
+            }
+            if let Some(body) = body {
+                request = request
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ORIGIN, "https://365.kdocs.cn")
+                    .header(REFERER, "https://365.kdocs.cn/")
+                    .json(body);
+            }
+            let response = request.send().with_context(|| format!("WPS request {method} {url}"))?;
+            let status = response.status().as_u16();
+            let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+            let bytes = response.bytes().unwrap_or_default();
+            let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let result = value.get("result").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let message = value.get("msg").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let success_status = (200..300).contains(&status);
+            let ok_result = result.is_empty() || result == "ok";
+            if success_status && ok_result {
+                ensure!(!value.is_null(), "WPS returned a non-JSON response from {url}");
+                return Ok(value);
+            }
+            let error = ApiError {
+                status,
+                result: if result.is_empty() {
+                    if success_status { format!("unexpected response ({content_type})") } else { format!("HTTP {status}") }
+                } else {
+                    result
+                },
+                message,
+            };
+            if !auth_retried && is_auth_error(&anyhow::Error::new(ApiError { ..error.clone() })) {
+                auth_retried = true;
+                let refreshed = self.refresh_session();
+                if refreshed.is_ok() {
+                    continue;
+                }
+            }
+            let transient = matches!(error.result.as_str(), "fileTaskDuplicated" | "apiRateLimitExceede" | "serviceUnavailable" | "tryLate") || error.status == 429;
+            if transient && transient_retries < 8 {
+                transient_retries += 1;
+                let delay = 400u64.saturating_mul(1u64 << transient_retries.min(5));
+                std::thread::sleep(Duration::from_millis(delay.min(10_000)));
+                continue;
+            }
+            return Err(error.into());
+        }
+    }
+
+    fn request_json(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
+        self.send_json(method, url, query, body)
+    }
+
+    fn drive(&self, path: &str) -> String {
+        format!("{}{}", self.drive_base, path)
+    }
+
+    /// Enumerate the authenticated account's top-level spaces.
+    pub fn list_spaces(&self) -> Result<Vec<WpsSpace>> {
+        let info = self.login_info()?;
+        self.list_spaces_for(&info)
+    }
+
+    fn list_spaces_for(&self, info: &LoginInfo) -> Result<Vec<WpsSpace>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        if info.is_company_account && info.companyid != 0 {
+            let private_url = format!(
+                "{}/3rd/plus/groups/v1/companies/{}/users/self/groups/private",
+                self.plus_base, info.companyid
+            );
+            let private = self.request_json(Method::GET, &private_url, &[], None)?;
+            if let Some(groups) = private.get("groups").and_then(Value::as_array) {
+                for group in groups {
+                    let id = group.get("group_id").and_then(json_i64).unwrap_or(0);
+                    if id == 0 || !seen.insert(id) {
+                        continue;
+                    }
+                    out.push(WpsSpace {
+                        kind: "private".into(),
+                        group_id: id,
+                        company_id: group.get("company_id").and_then(json_i64).unwrap_or(info.companyid),
+                        name: group.get("name").map(json_string).unwrap_or_else(|| format!("Company space {id}")),
+                        root_folder_id: 0,
+                    });
+                }
+            }
+            let mut offset = 0i64;
+            for _ in 0..100 {
+                let query = vec![
+                    ("companyid".into(), info.companyid.to_string()),
+                    ("with_external_type".into(), "true".into()),
+                    ("offset".into(), offset.to_string()),
+                    ("count".into(), "100".into()),
+                ];
+                let page = self.request_json(Method::GET, &self.drive("/api/v5/groups"), &query, None)?;
+                let groups = page.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
+                if groups.is_empty() {
+                    break;
+                }
+                let count = groups.len() as i64;
+                for group in groups {
+                    let id = group.get("id").and_then(json_i64).or_else(|| group.get("group_id").and_then(json_i64)).unwrap_or(0);
+                    if id == 0 || !seen.insert(id) {
+                        continue;
+                    }
+                    out.push(WpsSpace {
+                        kind: "team".into(),
+                        group_id: id,
+                        company_id: group.get("corpid").and_then(json_i64).or_else(|| group.get("company_id").and_then(json_i64)).unwrap_or(info.companyid),
+                        name: group.get("name").map(json_string).unwrap_or_else(|| format!("Team {id}")),
+                        root_folder_id: 0,
+                    });
+                }
+                offset += count;
+            }
+        } else {
+            let page = self.request_json(Method::GET, &self.drive("/api/v3/groups"), &[], None)?;
+            for group in page.get("groups").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let id = group.get("id").and_then(json_i64).or_else(|| group.get("group_id").and_then(json_i64)).unwrap_or(0);
+                if id == 0 || !seen.insert(id) {
+                    continue;
+                }
+                out.push(WpsSpace {
+                    kind: "personal".into(),
+                    group_id: id,
+                    company_id: 0,
+                    name: group.get("name").map(json_string).unwrap_or_else(|| format!("Personal space {id}")),
+                    root_folder_id: 0,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// List all children of a group folder. `parent_id == 0` means group root.
+    pub fn list_children(&self, group_id: i64, parent_id: i64) -> Result<Vec<WpsFile>> {
+        let mut out: Vec<WpsFile> = Vec::new();
+        let mut offset = 0i64;
+        for _ in 0..100 {
+            let query = vec![
+                ("parentid".into(), parent_id.to_string()),
+                ("offset".into(), offset.to_string()),
+                ("count".into(), "200".into()),
+            ];
+            let value = self.request_json(Method::GET, &self.drive(&format!("/api/v5/groups/{group_id}/files")), &query, None)?;
+            let files: Vec<WpsFile> = value.get("files").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
+            if files.is_empty() {
+                break;
+            }
+            out.extend(files.into_iter().filter(|f| !f.deleted && f.id != 0).map(|mut f| {
+                if f.groupid == 0 {
+                    f.groupid = group_id;
+                }
+                if f.parentid == 0 {
+                    f.parentid = parent_id;
+                }
+                f
+            }));
+            let next = value.get("next_offset").and_then(json_i64).unwrap_or(-1);
+            if next < 0 {
+                break;
+            }
+            offset = next;
+        }
+        Ok(out)
+    }
+
+    pub fn metadata(&self, file_id: i64) -> Result<WpsFile> {
+        let value = self.request_json(Method::GET, &self.drive(&format!("/api/v5/files/{file_id}/metadata")), &[("include".into(), "group".into())], None)?;
+        let file = value.get("fileinfo").cloned().unwrap_or(value);
+        let parsed: WpsFile = serde_json::from_value(file).context("decode WPS file metadata")?;
+        ensure!(parsed.id != 0, "WPS metadata response has no file id");
+        Ok(parsed)
+    }
+
+    /// Query WPS's native change-status cursor: the newest event id per group.
+    ///
+    /// This is only a wake-up hint for the synchronization loop. It is not an
+    /// authoritative change list: the full paginated v5 listing plus the
+    /// `fver`/`mtime`/`fsize`/`fsha` comparison still decides every action.
+    /// A non-`ok` API result is returned as an error by `request_json`; a
+    /// response without event groups yields an empty map (the caller falls
+    /// back to its normal polling interval).
+    pub fn latest_group_events(&self) -> Result<BTreeMap<i64, i64>> {
+        let value = self.request_json(Method::GET, &self.drive("/api/v3/events/status_info"), &[], None).context("query WPS native event status")?;
+        let mut out = BTreeMap::new();
+        for group in value.get("groups").and_then(Value::as_array).into_iter().flatten() {
+            let Some(id) = group.get("id").and_then(json_i64).or_else(|| group.get("group_id").and_then(json_i64)) else { continue };
+            if id == 0 {
+                continue;
+            }
+            let last = group.get("last_event");
+            let Some(event) = last.and_then(json_i64).or_else(|| last.and_then(|value| value.get("id")).and_then(json_i64)) else { continue };
+            out.insert(id, event);
+        }
+        Ok(out)
+    }
+
+    /// Resolve selected folder ids to displayable roots, including the group
+    /// name returned by metadata.
+    pub fn resolve_folder(&self, group_id: i64, file_id: i64) -> Result<WpsSpace> {
+        let file = self.metadata(file_id)?;
+        let actual_group = if file.groupid != 0 { file.groupid } else { group_id };
+        ensure!(group_id == 0 || actual_group == group_id, "WPS folder {file_id} belongs to a different group");
+        ensure!(file.is_folder(), "WPS selection {file_id} is not a folder");
+        Ok(WpsSpace { kind: "folder".into(), group_id: actual_group, company_id: 0, name: file.fname, root_folder_id: file_id })
+    }
+
+    fn get_download_url(&self, group_id: i64, file_id: i64) -> Result<String> {
+        let path = format!("/api/v5/groups/{group_id}/files/{file_id}/download");
+        let value = self.request_json(Method::GET, &self.drive(&path), &[("support_checksums".into(), "sha1".into())], None)?;
+        let url = value.get("url").and_then(Value::as_str).unwrap_or_default().to_owned();
+        ensure!(!url.is_empty(), "WPS returned an empty download URL for file {file_id}");
+        Ok(url)
+    }
+
+    /// Download a file to a temporary file under `work`, computing CloudSync's
+    /// BLAKE3 content hash and SHA-1 for WPS verification.
+    pub fn download_to(&self, group_id: i64, file_id: i64, work: &Path) -> Result<Download> {
+        self.ensure_fresh()?;
+        let url = self.get_download_url(group_id, file_id)?;
+        let mut last_error = None;
+        for attempt in 0..3 {
+            let response = match self
+                .http
+                .get(&url)
+                .header(USER_AGENT, &self.user_agent)
+                .header(REFERER, "https://drive.wps.cn/")
+                .timeout(Duration::from_secs(300))
+                .send()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_error = Some(anyhow!(e));
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                        continue;
+                    }
+                    break;
+                }
+            };
+            if !response.status().is_success() {
+                last_error = Some(anyhow!("WPS download HTTP {}", response.status()));
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                    continue;
+                }
+                break;
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(work)?;
+            let mut response = response;
+            let mut blake = blake3::Hasher::new();
+            let mut sha1 = sha1::Sha1::new();
+            let mut size = 0u64;
+            let mut buffer = vec![0u8; 1024 * 1024];
+            let transfer: Result<()> = (|| {
+                loop {
+                    let count = response.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    blake.update(&buffer[..count]);
+                    sha1.update(&buffer[..count]);
+                    tmp.write_all(&buffer[..count])?;
+                    size += count as u64;
+                }
+                Ok(())
+            })();
+            if let Err(error) = transfer {
+                last_error = Some(error);
+                // A truncated stream is resumed by requesting a fresh URL.
+                continue;
+            }
+            tmp.flush()?;
+            tmp.as_file().sync_all()?;
+            return Ok(Download { file: tmp, size, hash: blake.finalize().to_hex().to_string(), sha1: hex(&sha1.finalize()) });
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("WPS download failed"))).with_context(|| format!("download WPS file {group_id}/{file_id}"))
+    }
+
+    /// Read one byte range of a WPS file for Cloud Filter hydration.
+    ///
+    /// A fresh signed download URL is requested for every call. The storage
+    /// request carries only the user agent, referer and `Range`; it never
+    /// receives the WPS Cookie header. Storage servers answering `206 Partial
+    /// Content` are validated against `Content-Range`; a `200 OK` response
+    /// (server ignored `Range`) is sliced locally, which also handles servers
+    /// that only support whole-object downloads.
+    pub fn read_range(&self, group_id: i64, file_id: i64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        ensure!(len <= 4 * 1024 * 1024, "WPS range read exceeds 4 MiB");
+        let end = offset.checked_add(len as u64).ok_or_else(|| anyhow!("WPS range overflow"))?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut last_error = None;
+        for attempt in 0..3u64 {
+            match self.read_range_once(group_id, file_id, offset, end) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("WPS range read failed")))
+            .with_context(|| format!("read WPS file {group_id}/{file_id} range {offset}..{end}"))
+    }
+
+    fn read_range_once(&self, group_id: i64, file_id: i64, offset: u64, end: u64) -> Result<Vec<u8>> {
+        let len = usize::try_from(end - offset).context("WPS range length is too large")?;
+        let url = self.get_download_url(group_id, file_id)?;
+        let response = self
+            .http
+            .get(&url)
+            .header(USER_AGENT, &self.user_agent)
+            .header(REFERER, "https://drive.wps.cn/")
+            .header(ACCEPT, "application/octet-stream")
+            .header(RANGE, format!("bytes={offset}-{}", end - 1))
+            .timeout(Duration::from_secs(120))
+            .send()
+            .context("request WPS storage range")?;
+        let status = response.status();
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            if let Some(value) = response.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+                let (start, stop, total) = parse_content_range(value).with_context(|| format!("invalid WPS Content-Range: {value}"))?;
+                ensure!(start == offset && stop + 1 == end, "WPS returned a different range: {value}");
+                if let Some(total) = total {
+                    ensure!(end <= total, "WPS range ends beyond the file size");
+                }
+            }
+            if let Some(length) = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
+                ensure!(length == len as u64, "WPS range Content-Length mismatch: expected {len}, got {length}");
+            }
+            let mut body = vec![0u8; len];
+            read_response_exact(response, &mut body)?;
+            return Ok(body);
+        }
+        if status == reqwest::StatusCode::OK {
+            // Storage ignored Range and sent the complete object. Skip to the
+            // requested offset without buffering the prefix.
+            if let Some(length) = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
+                ensure!(length >= end, "WPS storage ignored Range but returned only {length} bytes for range {offset}..{end}");
+            }
+            let mut body = vec![0u8; len];
+            read_response_at(response, offset, &mut body)?;
+            return Ok(body);
+        }
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            bail!("WPS storage rejected range {offset}..{end}: HTTP 416");
+        }
+        bail!("WPS storage range request failed with HTTP {status}");
+    }
+
+    pub fn create_folder(&self, group_id: i64, parent_id: i64, name: &str) -> Result<WpsFile> {
+        let body = json!({"groupid": group_id, "parentid": parent_id, "name": name, "retrieve_existent": true});
+        let value = self.request_json(Method::POST, &self.drive("/api/v5/files/folder"), &[], Some(&body))?;
+        let file = value.get("fileinfo").cloned().or_else(|| value.get("data").filter(|v| v.get("id").is_some()).cloned()).unwrap_or(value);
+        match serde_json::from_value::<WpsFile>(file) {
+            Ok(mut parsed) if parsed.id != 0 => {
+                parsed.groupid = group_id;
+                parsed.parentid = parent_id;
+                parsed.ftype = "folder".into();
+                Ok(parsed)
+            }
+            _ => {
+                // Some versions return only the id or an empty result. Resolve
+                // the created directory from its parent listing.
+                self.list_children(group_id, parent_id)?
+                    .into_iter()
+                    .find(|item| item.is_folder() && item.fname == name)
+                    .with_context(|| format!("WPS created folder {name} but it was not listed"))
+            }
+        }
+    }
+
+    pub fn rename(&self, group_id: i64, file_id: i64, new_name: &str) -> Result<()> {
+        let body = json!({"fname": new_name});
+        self.request_json(Method::PUT, &self.drive(&format!("/api/v3/groups/{group_id}/files/{file_id}")), &[], Some(&body))?;
+        Ok(())
+    }
+
+    pub fn move_node(&self, source_group: i64, file_id: i64, target_group: i64, target_parent: i64) -> Result<()> {
+        let body = json!({"fileids": [file_id], "target_groupid": target_group, "target_parentid": target_parent});
+        self.request_json(Method::POST, &self.drive(&format!("/api/v3/groups/{source_group}/files/batch/move")), &[], Some(&body))?;
+        Ok(())
+    }
+
+    pub fn delete_node(&self, group_id: i64, file_id: i64) -> Result<()> {
+        let body = json!({"fileids": [file_id]});
+        self.request_json(Method::POST, &self.drive(&format!("/api/v3/groups/{group_id}/files/batch/delete")), &[], Some(&body))?;
+        Ok(())
+    }
+
+    /// Request a v5 create/update upload ticket. `existing` is included for
+    /// updates so the server can version the upload and detect conflicts.
+    fn create_upload(
+        &self,
+        group_id: i64,
+        parent_id: i64,
+        name: &str,
+        size: u64,
+        sha1: &str,
+        sha256: &str,
+        existing: Option<&WpsFile>,
+    ) -> Result<UploadTicket> {
+        let mut body = serde_json::Map::new();
+        let mut put = |key: &str, value: String| {
+            body.insert(key.to_owned(), Value::String(value));
+        };
+        put("group_id", group_id.to_string());
+        put("parent_id", parent_id.to_string());
+        put("name", name.to_owned());
+        put("size", size.to_string());
+        put("sha1", sha1.to_owned());
+        put("sha256", sha256.to_owned());
+        if let Some(existing) = existing {
+            // New versions keep the existing file id/version. Both snake_case
+            // and compact names are accepted by different WPS uploader builds.
+            put("file_id", existing.id.to_string());
+            put("fileid", existing.id.to_string());
+            put("file_version", existing.fver.to_string());
+            put("fver", existing.fver.to_string());
+            if !existing.fsha.is_empty() {
+                put("file_sha1", existing.fsha.clone());
+            }
+        }
+        let value = self.request_json(Method::PUT, &self.drive("/api/v5/files/upload/create_update"), &[], Some(&Value::Object(body)))?;
+        if value.get("url").and_then(Value::as_str).unwrap_or_default().is_empty()
+            && value.get("upload_url").and_then(Value::as_str).unwrap_or_default().is_empty()
+        {
+            bail!("WPS upload ticket did not include a URL: {}", summarize_ticket(&value));
+        }
+        serde_json::from_value(value).context("decode WPS upload ticket")
+    }
+
+    fn upload_data(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, expected_size: u64, existing: Option<&WpsFile>) -> Result<()> {
+        let (sha1_hex, sha256_hex) = hash_file(source)?;
+        let ticket = self.create_upload(group_id, parent_id, name, expected_size, &sha1_hex, &sha256_hex, existing)?;
+        let store = if ticket.store.trim().is_empty() { "ks3".to_owned() } else { ticket.store.trim().to_owned() };
+        let method = if ticket.method.trim().is_empty() { "PUT".to_owned() } else { ticket.method.trim().to_ascii_uppercase() };
+        let upload_url = if !ticket.url.trim().is_empty() { ticket.url.trim().to_owned() } else { String::new() };
+        ensure!(!upload_url.is_empty(), "WPS upload ticket is missing a direct upload URL");
+        let multipart = method == "POST" && !ticket.request.form_data.is_empty();
+        let mut request = self.http.request(Method::from_bytes(method.as_bytes()).unwrap_or(Method::PUT), &upload_url);
+        for (key, value) in &ticket.request.headers {
+            if key.eq_ignore_ascii_case("content-length") || key.eq_ignore_ascii_case("content-type") && multipart {
+                continue;
+            }
+            request = request.header(key, value);
+        }
+        request = request.header(USER_AGENT, &self.user_agent).timeout(Duration::from_secs(600));
+        let response = if multipart {
+            let mut form = reqwest::blocking::multipart::Form::new();
+            for (key, value) in &ticket.request.form_data {
+                form = form.text(key.clone(), value.clone());
+            }
+            let part = reqwest::blocking::multipart::Part::reader_with_length(File::open(source)?, expected_size).file_name(name.to_owned());
+            form = form.part("file", part);
+            request.multipart(form).send().context("upload WPS multipart object")?
+        } else {
+            let file = File::open(source)?;
+            let body = reqwest::blocking::Body::sized(file, expected_size);
+            request.header(CONTENT_TYPE, "application/octet-stream").body(body).send().context("upload WPS object body")?
+        };
+        let status = response.status().as_u16();
+        let allowed = ticket.response.expect_code.is_empty() || ticket.response.expect_code.contains(&status);
+        let headers = response.headers().clone();
+        let bytes = response.bytes().unwrap_or_default();
+        if !allowed {
+            bail!("WPS object upload failed with HTTP {status}");
+        }
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let pick = |pointer: &str| -> String {
+            if pointer.is_empty() {
+                return String::new();
+            }
+            if pointer.starts_with('/') {
+                return json.pointer(pointer).map(json_string).unwrap_or_default();
+            }
+            json.get(pointer).map(json_string).unwrap_or_default()
+        };
+        let header_text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+        let mut etag = normalize_etag(&pick(&ticket.response.args_etag));
+        if etag.is_empty() {
+            etag = normalize_etag(&header_text("etag"));
+        }
+        let mut key = pick(&ticket.response.args_key).trim().to_owned();
+        if key.is_empty() {
+            key = header_text("x-obs-save-key").trim().to_owned();
+        }
+        let mut server_sha1 = pick("/newfilename");
+        if server_sha1.is_empty() {
+            server_sha1 = pick("/sha1");
+        }
+        if server_sha1.is_empty() {
+            server_sha1 = xml_tag(&String::from_utf8_lossy(&bytes), "ETag");
+        }
+        if server_sha1.is_empty() && key.len() == 40 {
+            server_sha1 = key.clone();
+        }
+        if server_sha1.is_empty() {
+            server_sha1 = sha1_hex.clone();
+        }
+        if etag.is_empty() {
+            if let Some(md5) = json.get("md5").map(json_string).filter(|v| !v.is_empty()) {
+                etag = normalize_etag(&md5);
+            }
+        }
+        ensure!(!etag.is_empty(), "WPS object storage returned no ETag");
+        let commit_key = if !ticket.response.args_key.is_empty() {
+            if key.is_empty() { server_sha1.clone() } else { key }
+        } else {
+            String::new()
+        };
+        let body = json!({
+            "etag": etag,
+            "groupid": group_id,
+            "key": commit_key,
+            "name": name,
+            "parentid": parent_id,
+            "sha1": server_sha1,
+            "size": expected_size,
+            "store": store,
+            "storekey": commit_key,
+        });
+        self.request_json(Method::POST, &self.drive("/api/v5/files/file"), &[], Some(&body))?;
+        Ok(())
+    }
+
+    /// Upload a local file. When `existing` is supplied the write is intended as
+    /// a new version; callers can verify the resulting listing and retry.
+    pub fn upload_file(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<()> {
+        ensure!(!name.starts_with('.') && !name.is_empty(), "WPS cannot store names beginning with a dot");
+        let metadata = fs::metadata(source)?;
+        ensure!(metadata.is_file(), "WPS upload source is not a regular file");
+        self.upload_data(group_id, parent_id, name, source, metadata.len(), existing)
+    }
+
+    /// Upload small in-memory content for a connection test.
+    pub fn upload_bytes(&self, group_id: i64, parent_id: i64, name: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(!name.starts_with('.') && !name.is_empty(), "WPS upload test name is invalid");
+        let mut input = tempfile::NamedTempFile::new()?;
+        input.write_all(bytes)?;
+        input.flush()?;
+        self.upload_data(group_id, parent_id, name, input.path(), bytes.len() as u64, None)
+    }
+}
+
+fn summarize_ticket(value: &Value) -> String {
+    let keys = value.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    format!("keys={keys:?}, result={}", value.get("result").and_then(Value::as_str).unwrap_or(""))
+}
+
+fn parse_content_range(value: &str) -> Result<(u64, u64, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ").ok_or_else(|| anyhow!("unsupported Content-Range unit"))?;
+    let (range, total) = rest.split_once('/').ok_or_else(|| anyhow!("missing Content-Range total"))?;
+    let (start, end) = range.split_once('-').ok_or_else(|| anyhow!("missing Content-Range span"))?;
+    let start: u64 = start.trim().parse().context("invalid Content-Range start")?;
+    let end: u64 = end.trim().parse().context("invalid Content-Range end")?;
+    ensure!(start <= end, "invalid Content-Range span");
+    let total = match total.trim() {
+        "*" => None,
+        other => Some(other.parse::<u64>().context("invalid Content-Range total")?),
+    };
+    Ok((start, end, total))
+}
+
+fn read_response_exact(mut response: reqwest::blocking::Response, body: &mut [u8]) -> Result<()> {
+    let mut at = 0;
+    while at < body.len() {
+        match response.read(&mut body[at..]) {
+            Ok(0) => break,
+            Ok(n) => at += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    ensure!(at == body.len(), "WPS range response ended after {at} of {} bytes", body.len());
+    Ok(())
+}
+
+fn read_response_at(mut response: reqwest::blocking::Response, offset: u64, body: &mut [u8]) -> Result<()> {
+    let skipped = std::io::copy(&mut response.by_ref().take(offset), &mut std::io::sink())?;
+    ensure!(skipped == offset, "WPS storage response ended before offset {offset}");
+    read_response_exact(response, body)
+}
+
+fn ttl_or_default(header: &str) -> Duration {
+    advertised_ttl_secs(header).map(Duration::from_secs).unwrap_or(DEFAULT_RENEWAL).max(MIN_RENEWAL)
+}
+
+fn resolve_cookie(config: &Config) -> Result<String> {
+    if let Some(name) = config.credentials.get("cookie") {
+        let value = std::env::var(name).with_context(|| format!("missing WPS credential environment variable {name}"))?;
+        ensure!(!value.trim().is_empty(), "WPS cookie environment variable {name} is empty");
+        return Ok(value.trim().to_owned());
+    }
+    if let Some(value) = config.options.get("cookie").filter(|v| !v.trim().is_empty()) {
+        return Ok(value.trim().to_owned());
+    }
+    if let Ok(value) = std::env::var("CLOUDSYNC_WPS_COOKIE") {
+        if !value.trim().is_empty() {
+            return Ok(value.trim().to_owned());
+        }
+    }
+    bail!("WPS storage requires credentials.cookie (environment variable name) or options.cookie")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hash_file(path: &Path) -> Result<(String, String)> {
+    let mut file = File::open(path)?;
+    let mut sha1 = sha1::Sha1::new();
+    let mut sha256 = sha2::Sha256::new();
+    // Keep large buffers on the heap: the Windows main thread's stack can be
+    // as small as 1 MiB in debug builds.
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        sha1.update(&buffer[..count]);
+        sha256.update(&buffer[..count]);
+    }
+    Ok((hex(&sha1.finalize()), hex(&sha256.finalize())))
+}
+
+fn normalize_etag(value: &str) -> String {
+    let mut value = value.trim();
+    if let Some(rest) = value.strip_prefix("W/") {
+        value = rest.trim();
+    }
+    value.trim_matches('"').to_owned()
+}
+
+fn xml_tag(value: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    value.find(&open).and_then(|start| {
+        let rest = &value[start + open.len()..];
+        rest.find(&close).map(|end| rest[..end].trim_matches('"').to_owned())
+    }).unwrap_or_default()
+}
+
+/// Parse selected-folder options: comma-separated `group:file` pairs. A zero
+/// file id selects an entire team/group root.
+pub fn parse_folders(value: &str) -> Result<Vec<(i64, i64)>> {
+    let mut out = Vec::new();
+    for item in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+        let (group, file) = item.split_once(':').with_context(|| format!("invalid WPS folder selection {item:?}; expected group:file"))?;
+        let group: i64 = group.parse().context("invalid WPS group id")?;
+        let file: i64 = file.parse().context("invalid WPS file id")?;
+        ensure!(group > 0 && file >= 0, "invalid WPS folder selection");
+        if !out.contains(&(group, file)) {
+            out.push((group, file));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wps_placeholder_hash_is_deterministic_and_revision_bound() {
+        let identity = WpsIdentity::new("Team/report.bin", 11, 22, 3, 128, 1_700_000_000, "aabbcc");
+        identity.validate().unwrap();
+        assert!(crate::model::valid_hash(&identity.hash()));
+        assert_eq!(identity.hash(), WpsIdentity::synthetic_hash(11, 22, 3, 128, "aabbcc"));
+        assert_eq!(identity.entry().hash, identity.hash());
+        assert_eq!(identity.entry().size, 128);
+        assert_eq!(identity.entry().modified, 1_700_000_000_000_000_000);
+        assert_eq!(identity.entry().kind, "file");
+        // Every revision field contributes to the synthetic digest.
+        for other in [
+            WpsIdentity::new("Team/report.bin", 12, 22, 3, 128, 1_700_000_000, "aabbcc"),
+            WpsIdentity::new("Team/report.bin", 11, 23, 3, 128, 1_700_000_000, "aabbcc"),
+            WpsIdentity::new("Team/report.bin", 11, 22, 4, 128, 1_700_000_000, "aabbcc"),
+            WpsIdentity::new("Team/report.bin", 11, 22, 3, 129, 1_700_000_000, "aabbcc"),
+            WpsIdentity::new("Team/report.bin", 11, 22, 3, 128, 1_700_000_000, "aabbcd"),
+        ] {
+            assert_ne!(identity.hash(), other.hash());
+        }
+        // A rename/move changes the identity document but not its content hash.
+        let moved = WpsIdentity::new("Archive/report.bin", 11, 22, 3, 128, 1_700_000_001, "aabbcc");
+        assert_ne!(identity, moved);
+        assert_eq!(identity.hash(), moved.hash());
+        assert!(identity.same_version(&moved));
+        assert!(identity.validate().is_ok());
+        assert!(WpsIdentity { path: "../escape".into(), ..identity.clone() }.validate().is_err());
+        assert!(WpsIdentity { provider: "CloudSync.Native".into(), ..identity.clone() }.validate().is_err());
+        assert!(WpsIdentity { size: u64::MAX, ..identity }.validate().is_err());
+        assert!(WpsIdentity::parsed(b"{}").is_err());
+    }
+
+    #[test]
+    fn content_range_parser_accepts_bounded_and_open_ranges() {
+        assert_eq!(parse_content_range("bytes 0-99/1000").unwrap(), (0, 99, Some(1000)));
+        assert_eq!(parse_content_range("bytes 100-299/*").unwrap(), (100, 299, None));
+        assert!(parse_content_range("items 0-1/2").is_err());
+        assert!(parse_content_range("bytes 9-3/10").is_err());
+        assert!(parse_content_range("bytes 0-9").is_err());
+    }
+}

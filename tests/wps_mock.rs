@@ -1,0 +1,1873 @@
+//! Deterministic local mock-server integration tests for `WpsSync`.
+//!
+//! Every test owns its loopback `TcpListener` on an OS-assigned ephemeral port
+//! and its own temporary workspace/state directories, so tests are parallel
+//! safe and never touch the live WPS service or a real cookie. The cookie is a
+//! synthetic fixture; the mock validates upload tickets, commit bodies and the
+//! exact cookie header sent on each authenticated request.
+//!
+//! The mock follows the payload shapes the client expects: metadata uses
+//! `fileinfo.fileid`, listings use `files[].id`, and an upload is three steps
+//! (create_update ticket -> PUT object bytes with ETag -> commit).
+
+use cloudsync::remote_store::Config;
+use cloudsync::wps::{WpsClient, WpsSync};
+use serde_json::{json, Value};
+use sha1::Digest as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use tempfile::TempDir;
+
+const INITIAL_COOKIE: &str = "wps_sid=test; exp=60; nexp=60";
+const USER_ID: i64 = 10001;
+const COMPANY_ID: i64 = 1001;
+const GROUP_ID: i64 = 100;
+const ROOT_ID: i64 = 200;
+const OTHER_ROOT_ID: i64 = 210;
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    hex(&sha1::Sha1::digest(bytes))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&sha2::Sha256::digest(bytes))
+}
+
+// ---------------------------------------------------------------------------
+// In-memory WPS fixture and mock HTTP server
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Node {
+    id: i64,
+    group_id: i64,
+    parent_id: i64,
+    name: String,
+    is_folder: bool,
+    content: Vec<u8>,
+    fver: i64,
+    ctime: i64,
+    mtime: i64,
+}
+
+impl Node {
+    fn fsize(&self) -> i64 {
+        self.content.len() as i64
+    }
+
+    fn fsha(&self) -> String {
+        if self.is_folder {
+            String::new()
+        } else {
+            sha1_hex(&self.content)
+        }
+    }
+
+    /// Listing entries in the real API use `id`.
+    fn listing_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "groupid": self.group_id,
+            "parentid": self.parent_id,
+            "fname": self.name,
+            "fsize": self.fsize(),
+            "ftype": if self.is_folder { "folder" } else { "file" },
+            "ctime": self.ctime,
+            "mtime": self.mtime,
+            "fver": self.fver,
+            "fsha": self.fsha(),
+            "deleted": false,
+        })
+    }
+
+    /// Metadata `fileinfo` objects use `fileid` (the client's `WpsFile::id` alias).
+    fn metadata_json(&self) -> Value {
+        json!({
+            "fileid": self.id,
+            "groupid": self.group_id,
+            "parentid": self.parent_id,
+            "fname": self.name,
+            "fsize": self.fsize(),
+            "ftype": if self.is_folder { "folder" } else { "file" },
+            "ctime": self.ctime,
+            "mtime": self.mtime,
+            "fver": self.fver,
+            "fsha": self.fsha(),
+            "deleted": false,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    cookie: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingUpload {
+    token: String,
+    group_id: i64,
+    parent_id: i64,
+    name: String,
+    size: usize,
+    sha1: String,
+    sha256: String,
+    existing_id: Option<i64>,
+    etag: String,
+    uploaded: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+struct CommitRecord {
+    id: i64,
+    name: String,
+    parent_id: i64,
+    fver: i64,
+    updated: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CreateTicket {
+    group_id: i64,
+    parent_id: i64,
+    name: String,
+    size: usize,
+    sha1: String,
+    sha256: String,
+    existing_id: Option<i64>,
+}
+
+struct MockState {
+    addr: SocketAddr,
+    nodes: BTreeMap<i64, Node>,
+    next_id: i64,
+    clock: i64,
+    pending: BTreeMap<String, PendingUpload>,
+    next_token: u64,
+    userid: i64,
+    companyid: i64,
+    rot: u64,
+    current_kso: Option<String>,
+    requests: Vec<RecordedRequest>,
+    protocol_errors: Vec<String>,
+    auth_rejections: Vec<String>,
+    mutations: Vec<String>,
+    commits: Vec<CommitRecord>,
+    blob_downloads: Vec<i64>,
+    download_urls: Vec<i64>,
+    create_update_bodies: Vec<Value>,
+    commit_bodies: Vec<Value>,
+    folder_bodies: Vec<Value>,
+    rename_requests: Vec<(i64, i64, Value)>,
+    move_requests: Vec<Value>,
+    delete_requests: Vec<Value>,
+}
+
+impl MockState {
+    fn new(addr: SocketAddr) -> Self {
+        let mut nodes = BTreeMap::new();
+        let mut add = |id: i64, group_id: i64, parent_id: i64, name: &str, is_folder: bool, content: &[u8], fver: i64, mtime: i64| {
+            nodes.insert(
+                id,
+                Node {
+                    id,
+                    group_id,
+                    parent_id,
+                    name: name.to_owned(),
+                    is_folder,
+                    content: content.to_vec(),
+                    fver,
+                    ctime: mtime,
+                    mtime,
+                },
+            );
+        };
+        add(ROOT_ID, GROUP_ID, 0, "Root", true, b"", 5, 1_700_000_000);
+        add(201, GROUP_ID, ROOT_ID, "hello.txt", false, b"hello from remote\n", 3, 1_700_000_100);
+        add(202, GROUP_ID, ROOT_ID, "docs", true, b"", 2, 1_700_000_150);
+        add(203, GROUP_ID, 202, "nested.txt", false, b"nested remote content\n", 4, 1_700_000_300);
+        add(OTHER_ROOT_ID, GROUP_ID, 0, "Other", true, b"", 1, 1_700_000_400);
+        add(211, GROUP_ID, OTHER_ROOT_ID, "outside.txt", false, b"outside the selected root\n", 1, 1_700_000_500);
+        Self {
+            addr,
+            nodes,
+            next_id: 1000,
+            clock: 1_700_001_000,
+            pending: BTreeMap::new(),
+            next_token: 0,
+            userid: USER_ID,
+            companyid: COMPANY_ID,
+            rot: 0,
+            current_kso: None,
+            requests: Vec::new(),
+            protocol_errors: Vec::new(),
+            auth_rejections: Vec::new(),
+            mutations: Vec::new(),
+            commits: Vec::new(),
+            blob_downloads: Vec::new(),
+            download_urls: Vec::new(),
+            create_update_bodies: Vec::new(),
+            commit_bodies: Vec::new(),
+            folder_bodies: Vec::new(),
+            rename_requests: Vec::new(),
+            move_requests: Vec::new(),
+            delete_requests: Vec::new(),
+        }
+    }
+}
+
+fn state_lock(state: &Arc<Mutex<MockState>>) -> MutexGuard<'_, MockState> {
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct MockWps {
+    addr: SocketAddr,
+    state: Arc<Mutex<MockState>>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl MockWps {
+    fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock WPS listener on an ephemeral loopback port");
+        listener.set_nonblocking(true).expect("nonblocking mock WPS listener");
+        let addr = listener.local_addr().expect("mock WPS local address");
+        let state = Arc::new(Mutex::new(MockState::new(addr)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_state = Arc::clone(&state);
+        let thread_stop = Arc::clone(&stop);
+        let join = thread::Builder::new()
+            .name("mock-wps-server".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            // On Windows an accepted socket can inherit the
+                            // listener's non-blocking mode; force blocking reads
+                            // so a request whose bytes arrive just after accept
+                            // is never mistaken for a closed connection.
+                            let _ = stream.set_nonblocking(false);
+                            let connection_state = Arc::clone(&thread_state);
+                            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                serve_connection(stream, Arc::clone(&connection_state))
+                            }));
+                            match outcome {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    state_lock(&connection_state).protocol_errors.push(format!("mock connection I/O error: {error}"));
+                                }
+                                Err(_) => {
+                                    state_lock(&connection_state).protocol_errors.push("mock connection handler panicked".into());
+                                }
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            state_lock(&thread_state).protocol_errors.push(format!("accept failed: {error}"));
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("spawn mock WPS server thread");
+        Self { addr, state, stop, join: Some(join) }
+    }
+
+    fn node(&self, id: i64) -> Option<Node> {
+        state_lock(&self.state).nodes.get(&id).cloned()
+    }
+
+    fn child(&self, parent_id: i64, name: &str) -> Option<Node> {
+        state_lock(&self.state).nodes.values().find(|n| n.parent_id == parent_id && n.name == name).cloned()
+    }
+
+    fn children(&self, parent_id: i64) -> Vec<Node> {
+        state_lock(&self.state).nodes.values().filter(|n| n.parent_id == parent_id).cloned().collect()
+    }
+
+    fn remote_tree(&self, root_id: i64, root_name: &str) -> BTreeMap<String, Vec<u8>> {
+        let st = state_lock(&self.state);
+        let mut out = BTreeMap::new();
+        collect_remote_files(&st.nodes, root_id, root_name, &mut out);
+        out
+    }
+
+    fn mutations(&self) -> Vec<String> {
+        state_lock(&self.state).mutations.clone()
+    }
+
+    fn protocol_errors(&self) -> Vec<String> {
+        state_lock(&self.state).protocol_errors.clone()
+    }
+
+    fn auth_rejections(&self) -> Vec<String> {
+        state_lock(&self.state).auth_rejections.clone()
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        state_lock(&self.state).requests.clone()
+    }
+
+    fn cookies_for(&self, path_suffix: &str) -> Vec<String> {
+        state_lock(&self.state)
+            .requests
+            .iter()
+            .filter(|r| r.path == path_suffix)
+            .filter_map(|r| r.cookie.clone())
+            .collect()
+    }
+
+    fn blob_downloads(&self) -> Vec<i64> {
+        state_lock(&self.state).blob_downloads.clone()
+    }
+
+    fn commits(&self) -> Vec<CommitRecord> {
+        state_lock(&self.state).commits.clone()
+    }
+
+    fn create_updates(&self) -> Vec<Value> {
+        state_lock(&self.state).create_update_bodies.clone()
+    }
+
+    fn commit_bodies(&self) -> Vec<Value> {
+        state_lock(&self.state).commit_bodies.clone()
+    }
+
+    fn folder_requests(&self) -> Vec<Value> {
+        state_lock(&self.state).folder_bodies.clone()
+    }
+
+    fn delete_requests(&self) -> Vec<Value> {
+        state_lock(&self.state).delete_requests.clone()
+    }
+
+    fn move_requests(&self) -> Vec<Value> {
+        state_lock(&self.state).move_requests.clone()
+    }
+
+    fn rename_requests(&self) -> Vec<(i64, i64, Value)> {
+        state_lock(&self.state).rename_requests.clone()
+    }
+
+    fn rot(&self) -> u64 {
+        state_lock(&self.state).rot
+    }
+
+    fn set_userid(&self, userid: i64) {
+        state_lock(&self.state).userid = userid;
+    }
+
+    // Fixture-side remote edits (what another WPS client would do); these do
+    // not appear in `mutations()`, which records client-driven sync writes.
+    fn fixture_update(&self, id: i64, bytes: &[u8]) -> i64 {
+        let mut st = state_lock(&self.state);
+        let mtime = st.clock + 1;
+        st.clock = mtime;
+        let node = st.nodes.get_mut(&id).expect("fixture update of an existing node");
+        assert!(!node.is_folder, "fixture_update targets files");
+        node.content = bytes.to_vec();
+        node.fver += 1;
+        node.mtime = mtime;
+        node.fver
+    }
+
+    fn fixture_rename(&self, id: i64, new_name: &str) -> i64 {
+        let mut st = state_lock(&self.state);
+        let mtime = st.clock + 1;
+        st.clock = mtime;
+        let node = st.nodes.get_mut(&id).expect("fixture rename of an existing node");
+        node.name = new_name.to_owned();
+        node.fver += 1;
+        node.mtime = mtime;
+        node.fver
+    }
+
+    fn fixture_move(&self, id: i64, parent_id: i64) {
+        let mut st = state_lock(&self.state);
+        let mtime = st.clock + 1;
+        st.clock = mtime;
+        let node = st.nodes.get_mut(&id).expect("fixture move of an existing node");
+        node.parent_id = parent_id;
+        node.fver += 1;
+        node.mtime = mtime;
+    }
+
+    fn fixture_delete(&self, id: i64) {
+        let mut st = state_lock(&self.state);
+        let mut doomed = BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(next) = stack.pop() {
+            if doomed.insert(next) {
+                stack.extend(st.nodes.values().filter(|n| n.parent_id == next).map(|n| n.id).collect::<Vec<_>>());
+            }
+        }
+        for id in doomed {
+            st.nodes.remove(&id);
+        }
+    }
+}
+
+impl Drop for MockWps {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn collect_remote_files(nodes: &BTreeMap<i64, Node>, parent_id: i64, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+    for node in nodes.values().filter(|n| n.parent_id == parent_id) {
+        let path = format!("{prefix}/{}", node.name);
+        if node.is_folder {
+            collect_remote_files(nodes, node.id, &path, out);
+        } else {
+            out.insert(path, node.content.clone());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 server plumbing (one request per connection, `Connection: close`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    fn cookie(&self) -> Option<&str> {
+        self.header("cookie")
+    }
+
+    fn query(&self, name: &str) -> Option<&str> {
+        self.query.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+    }
+}
+
+struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(status: u16, value: Value) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: value.to_string().into_bytes(),
+        }
+    }
+
+    fn ok() -> Self {
+        Self::json(200, json!({"result": "ok"}))
+    }
+
+    fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_owned(), value.into()));
+        self
+    }
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n").map(|pos| pos + 4)
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok().and_then(|v| u8::from_str_radix(v, 16).ok());
+                match hex {
+                    Some(byte) => {
+                        out.push(byte);
+                        index += 3;
+                    }
+                    None => {
+                        out.push(b'%');
+                        index += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(end) = find_header_end(&buffer) {
+            break end;
+        }
+        if buffer.len() > 2 * 1024 * 1024 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request headers too large"));
+        }
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end - 4]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut fields = request_line.split_whitespace();
+    let method = fields.next().unwrap_or_default().to_ascii_uppercase();
+    let target = fields.next().unwrap_or_default().to_owned();
+    let (path, query_text) = match target.split_once('?') {
+        Some((path, query)) => (path.to_owned(), query),
+        None => (target, ""),
+    };
+    let query = query_text
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value)) => (percent_decode(key), percent_decode(value)),
+            None => (percent_decode(pair), String::new()),
+        })
+        .collect::<Vec<_>>();
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect::<Vec<_>>();
+    if headers.iter().any(|(name, value)| name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "chunked request bodies are not supported by this mock"));
+    }
+    let expects_continue = headers.iter().any(|(name, value)| name == "expect" && value.eq_ignore_ascii_case("100-continue"));
+    if expects_continue {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        stream.flush()?;
+    }
+    let content_length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "request body ended early"));
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    Ok(Some(HttpRequest { method, path, query, headers, body }))
+}
+
+fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Result<()> {
+    let reason = match response.status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "Status",
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", response.status, reason).as_bytes());
+    out.extend_from_slice(format!("Content-Length: {}\r\nConnection: close\r\n", response.body.len()).as_bytes());
+    for (name, value) in &response.headers {
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(&response.body);
+    stream.write_all(&out)?;
+    stream.flush()
+}
+
+fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std::io::Result<()> {
+    let request = match read_request(&mut stream)? {
+        Some(request) => request,
+        None => return Ok(()),
+    };
+    let (addr, _) = {
+        let mut st = state_lock(&state);
+        st.requests.push(RecordedRequest {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            query: request.query.clone(),
+            cookie: request.cookie().map(str::to_owned),
+        });
+        (st.addr, ())
+    };
+    let response = handle_request(&state, addr, &request);
+    write_response(&mut stream, response)
+}
+
+// ---------------------------------------------------------------------------
+// Mock endpoint handlers and protocol validation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum AuthKind {
+    None,
+    Account,
+    Drive,
+}
+
+fn cookie_value<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
+    cookie.split(';').filter_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        (key.trim() == name).then_some(value.trim())
+    }).next()
+}
+
+fn check_auth(st: &mut MockState, req: &HttpRequest, kind: AuthKind) -> Option<HttpResponse> {
+    match kind {
+        AuthKind::None => None,
+        AuthKind::Account => {
+            if cookie_value(req.cookie().unwrap_or(""), "wps_sid") == Some("test") {
+                None
+            } else {
+                let result = if req.path == "/api/v3/islogin" { "userNotLogin" } else { "InvalidGrant" };
+                st.auth_rejections.push(format!("account auth failed for {} {}: {:?}", req.method, req.path, req.cookie()));
+                Some(HttpResponse::json(401, json!({"result": result, "msg": "test session cookie is missing"})))
+            }
+        }
+        AuthKind::Drive => {
+            let cookie = req.cookie().unwrap_or("");
+            let valid = cookie_value(cookie, "wps_sid") == Some("test")
+                && st.current_kso.as_deref().is_some_and(|want| cookie_value(cookie, "kso_sid") == Some(want));
+            if valid {
+                None
+            } else {
+                st.auth_rejections.push(format!(
+                    "stale/missing drive cookie for {} {}: {:?}; expected kso_sid={:?}",
+                    req.method, req.path, cookie, st.current_kso
+                ));
+                Some(HttpResponse::json(401, json!({"result": "InvalidWpssid", "msg": "stale or missing WPS session"})))
+            }
+        }
+    }
+}
+
+fn handle_request(state: &Arc<Mutex<MockState>>, _addr: SocketAddr, req: &HttpRequest) -> HttpResponse {
+    let mut st = state_lock(state);
+    let auth_kind = if req.path.starts_with("/blob/") || req.path.starts_with("/upload/") {
+        AuthKind::None
+    } else if req.path == "/api/v3/islogin" || req.path == "/passport/secure/api/grant_token" {
+        AuthKind::Account
+    } else {
+        AuthKind::Drive
+    };
+    if let Some(response) = check_auth(&mut st, req, auth_kind) {
+        return response;
+    }
+    let parts: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
+    let outcome: Result<HttpResponse, String> = match (req.method.as_str(), parts.as_slice()) {
+        ("GET", ["api", "v3", "islogin"]) => handle_islogin(&mut st),
+        ("POST", ["passport", "secure", "api", "grant_token"]) => handle_grant_token(&mut st),
+        ("GET", ["3rd", "plus", "groups", "v1", "companies", company, "users", "self", "groups", "private"]) => {
+            parse_id(company).and_then(|company| handle_private_groups(&mut st, company))
+        }
+        ("GET", ["api", "v5", "groups"]) => handle_team_groups(&mut st, req),
+        ("GET", ["api", "v3", "groups"]) => handle_personal_groups(&mut st),
+        ("GET", ["api", "v5", "files", file_id, "metadata"]) => {
+            parse_id(file_id).and_then(|file_id| handle_metadata(&mut st, req, file_id))
+        }
+        ("GET", ["api", "v5", "groups", group, "files"]) => {
+            parse_id(group).and_then(|group| handle_list_files(&mut st, req, group))
+        }
+        ("GET", ["api", "v5", "groups", group, "files", file_id, "download"]) => {
+            match (parse_id(group), parse_id(file_id)) {
+                (Ok(group), Ok(file_id)) => handle_download_url(&mut st, req, group, file_id),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            }
+        }
+        ("GET", ["blob", file_id]) => parse_id(file_id).and_then(|file_id| handle_blob(&mut st, file_id)),
+        ("PUT", ["api", "v5", "files", "upload", "create_update"]) => handle_create_update(&mut st, req),
+        ("PUT", ["upload", token]) => handle_upload(&mut st, req, token),
+        ("POST", ["api", "v5", "files", "file"]) => handle_commit(&mut st, req),
+        ("POST", ["api", "v5", "files", "folder"]) => handle_create_folder(&mut st, req),
+        ("PUT", ["api", "v3", "groups", group, "files", file_id]) => match (parse_id(group), parse_id(file_id)) {
+            (Ok(group), Ok(file_id)) => handle_rename(&mut st, req, group, file_id),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        },
+        ("POST", ["api", "v3", "groups", group, "files", "batch", "move"]) => {
+            parse_id(group).and_then(|group| handle_move(&mut st, req, group))
+        }
+        ("POST", ["api", "v3", "groups", group, "files", "batch", "delete"]) => {
+            parse_id(group).and_then(|group| handle_delete(&mut st, req, group))
+        }
+        _ => Err(format!("unexpected mock endpoint {} {}", req.method, req.path)),
+    };
+    match outcome {
+        Ok(response) => response,
+        Err(message) => {
+            st.protocol_errors.push(format!("{} {}: {}", req.method, req.path, message));
+            HttpResponse::json(400, json!({"result": "InvalidArgument", "msg": message}))
+        }
+    }
+}
+
+fn parse_id(text: &str) -> Result<i64, String> {
+    text.parse::<i64>().map_err(|_| format!("path segment {text:?} is not an integer id"))
+}
+
+fn req_json_str(body: &Value, key: &str) -> Result<String, String> {
+    body.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("missing string field {key:?}"))
+}
+
+fn req_json_i64(body: &Value, key: &str) -> Result<i64, String> {
+    body.get(key).and_then(Value::as_i64).ok_or_else(|| format!("missing integer field {key:?}"))
+}
+
+fn req_str_int(body: &Value, key: &str) -> Result<i64, String> {
+    let value = req_json_str(body, key)?;
+    value.parse::<i64>().map_err(|_| format!("field {key:?} is not an integer: {value:?}"))
+}
+
+fn json_object(req: &HttpRequest) -> Result<Value, String> {
+    let value: Value = serde_json::from_slice(&req.body).map_err(|error| format!("body is not JSON: {error}"))?;
+    if !value.is_object() {
+        return Err("body is not a JSON object".into());
+    }
+    Ok(value)
+}
+
+fn validate_file_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\\') {
+        return Err(format!("invalid WPS file name {name:?}"));
+    }
+    Ok(())
+}
+
+fn handle_islogin(st: &mut MockState) -> Result<HttpResponse, String> {
+    Ok(HttpResponse::json(
+        200,
+        json!({
+            "result": "ok",
+            "userid": st.userid,
+            "companyid": st.companyid,
+            "account_num": st.userid,
+            "is_company_account": true,
+            "is_plus": true,
+            "loginmode": "company",
+        }),
+    ))
+}
+
+fn handle_grant_token(st: &mut MockState) -> Result<HttpResponse, String> {
+    st.rot += 1;
+    let rot = st.rot;
+    let kso = format!("rot{rot}");
+    st.current_kso = Some(kso.clone());
+    let exp = 60 + 60 * rot;
+    let nexp = 120 + 60 * rot;
+    Ok(HttpResponse::json(200, json!({"result": "ok"}))
+        .with_header("Set-Cookie", format!("kso_sid={kso}; Path=/; HttpOnly"))
+        .with_header("Set-Cookie", format!("exp={exp}; Path=/; Max-Age={exp}"))
+        .with_header("Set-Cookie", format!("nexp={nexp}; Path=/; Max-Age={nexp}")))
+}
+
+fn handle_private_groups(st: &mut MockState, company: i64) -> Result<HttpResponse, String> {
+    if company != st.companyid {
+        return Err(format!("private groups requested for company {company}, expected {}", st.companyid));
+    }
+    Ok(HttpResponse::json(200, json!({"result": "ok", "groups": []})))
+}
+
+fn handle_team_groups(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, String> {
+    let company = req.query("companyid").map(parse_id).transpose()?.ok_or("team groups request is missing companyid")?;
+    if company != st.companyid {
+        return Err(format!("team groups requested for company {company}, expected {}", st.companyid));
+    }
+    if req.query("with_external_type") != Some("true") {
+        return Err(format!("team groups request must set with_external_type=true, got {:?}", req.query("with_external_type")));
+    }
+    let offset = req.query("offset").map(parse_id).transpose()?.unwrap_or(0);
+    let groups = if offset == 0 {
+        json!([{
+            "id": GROUP_ID,
+            "group_id": GROUP_ID,
+            "corpid": st.companyid,
+            "company_id": st.companyid,
+            "name": "Mock Team",
+            "type": "team",
+            "group_type": "team",
+        }])
+    } else {
+        json!([])
+    };
+    Ok(HttpResponse::json(200, json!({"result": "ok", "groups": groups})))
+}
+
+fn handle_personal_groups(_st: &mut MockState) -> Result<HttpResponse, String> {
+    Ok(HttpResponse::json(200, json!({"result": "ok", "groups": [{"id": GROUP_ID, "name": "Mock Team"}]})))
+}
+
+fn handle_metadata(st: &mut MockState, req: &HttpRequest, file_id: i64) -> Result<HttpResponse, String> {
+    if req.query("include") != Some("group") {
+        return Err(format!("metadata must request include=group, got {:?}", req.query("include")));
+    }
+    let node = st.nodes.get(&file_id).ok_or_else(|| format!("metadata for unknown file {file_id}"))?;
+    let mut info = node.metadata_json();
+    info["groupname"] = json!("Mock Team");
+    Ok(HttpResponse::json(200, json!({"result": "ok", "fileinfo": info})))
+}
+
+fn handle_list_files(st: &mut MockState, req: &HttpRequest, group: i64) -> Result<HttpResponse, String> {
+    if group != GROUP_ID {
+        return Err(format!("list files for unknown group {group}"));
+    }
+    let parent = req.query("parentid").map(parse_id).transpose()?.ok_or("list files request is missing parentid")?;
+    let offset = req.query("offset").map(parse_id).transpose()?.unwrap_or(0);
+    let files: Vec<Value> = if offset == 0 {
+        st.nodes.values().filter(|n| n.group_id == group && n.parent_id == parent).map(Node::listing_json).collect()
+    } else {
+        Vec::new()
+    };
+    Ok(HttpResponse::json(200, json!({"result": "ok", "files": files, "next_offset": -1})))
+}
+
+fn handle_download_url(st: &mut MockState, req: &HttpRequest, group: i64, file_id: i64) -> Result<HttpResponse, String> {
+    if req.query("support_checksums") != Some("sha1") {
+        return Err(format!("download must request support_checksums=sha1, got {:?}", req.query("support_checksums")));
+    }
+    let node = st.nodes.get(&file_id).ok_or_else(|| format!("download URL for unknown file {file_id}"))?;
+    if node.is_folder {
+        return Err(format!("download URL requested for folder {file_id}"));
+    }
+    if node.group_id != group {
+        return Err(format!("file {file_id} belongs to group {}, not {group}", node.group_id));
+    }
+    st.download_urls.push(file_id);
+    Ok(HttpResponse::json(200, json!({"result": "ok", "url": format!("http://{}/blob/{file_id}", st.addr)})))
+}
+
+fn handle_blob(st: &mut MockState, file_id: i64) -> Result<HttpResponse, String> {
+    let node = st.nodes.get(&file_id).ok_or_else(|| format!("blob for unknown file {file_id}"))?;
+    if node.is_folder {
+        return Err(format!("blob requested for folder {file_id}"));
+    }
+    st.blob_downloads.push(file_id);
+    Ok(HttpResponse {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+        body: node.content.clone(),
+    })
+}
+
+fn validate_create_update(st: &MockState, body: &Value) -> Result<CreateTicket, String> {
+    let group_id = req_str_int(body, "group_id")?;
+    let parent_id = req_str_int(body, "parent_id")?;
+    if group_id != GROUP_ID {
+        return Err(format!("unexpected upload group_id {group_id}"));
+    }
+    let parent = st.nodes.get(&parent_id).ok_or_else(|| format!("upload parent {parent_id} does not exist"))?;
+    if !parent.is_folder || parent.group_id != group_id {
+        return Err(format!("upload parent {parent_id} is not a folder in group {group_id}"));
+    }
+    let name = req_json_str(body, "name")?;
+    validate_file_name(&name)?;
+    let size = req_str_int(body, "size")?;
+    if size < 0 {
+        return Err(format!("negative upload size {size}"));
+    }
+    let sha1 = req_json_str(body, "sha1")?;
+    let sha256 = req_json_str(body, "sha256")?;
+    if sha1.len() != 40 || sha1.bytes().any(|byte| !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte)) {
+        return Err(format!("invalid lowercase sha1 {sha1:?}"));
+    }
+    if sha256.len() != 64 || sha256.bytes().any(|byte| !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte)) {
+        return Err(format!("invalid lowercase sha256 {sha256:?}"));
+    }
+    let existing = st.nodes.values().find(|n| !n.is_folder && n.group_id == group_id && n.parent_id == parent_id && n.name == name).cloned();
+    let existing_id = match (&existing, body.get("file_id")) {
+        (Some(file), Some(_)) => {
+            let file_id = req_str_int(body, "file_id")?;
+            let fileid = req_str_int(body, "fileid")?;
+            let file_version = req_str_int(body, "file_version")?;
+            let fver = req_str_int(body, "fver")?;
+            if file_id != file.id || fileid != file.id {
+                return Err(format!("update ids ({file_id}, {fileid}) do not match existing file id {}", file.id));
+            }
+            if file_version != file.fver || fver != file.fver {
+                return Err(format!("update versions ({file_version}, {fver}) do not match existing fver {}", file.fver));
+            }
+            let file_sha1 = req_json_str(body, "file_sha1")?;
+            if file_sha1 != file.fsha() {
+                return Err(format!("update file_sha1 {file_sha1} does not match existing fsha {}", file.fsha()));
+            }
+            Some(file.id)
+        }
+        (Some(file), None) => return Err(format!("new upload {name:?} collides with existing file id {}", file.id)),
+        (None, Some(_)) => return Err(format!("update for missing file {name:?}")),
+        (None, None) => None,
+    };
+    Ok(CreateTicket { group_id, parent_id, name, size: size as usize, sha1, sha256, existing_id })
+}
+
+fn handle_create_update(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, String> {
+    let body = json_object(req)?;
+    st.create_update_bodies.push(body.clone());
+    let ticket = validate_create_update(st, &body)?;
+    st.next_token += 1;
+    let token = format!("tok{}", st.next_token);
+    let etag = format!("etag-{token}");
+    st.pending.insert(
+        token.clone(),
+        PendingUpload {
+            token: token.clone(),
+            group_id: ticket.group_id,
+            parent_id: ticket.parent_id,
+            name: ticket.name,
+            size: ticket.size,
+            sha1: ticket.sha1,
+            sha256: ticket.sha256,
+            existing_id: ticket.existing_id,
+            etag: etag.clone(),
+            uploaded: None,
+        },
+    );
+    Ok(HttpResponse::json(
+        200,
+        json!({
+            "result": "ok",
+            "method": "PUT",
+            "url": format!("http://{}/upload/{}", st.addr, token),
+            "store": "ks3",
+            "request": {"headers": {}},
+            "response": {
+                "expect_code": [200],
+                "args_etag": "header.ETag",
+                "args_key": "header.newfilename",
+            },
+        }),
+    ))
+}
+
+fn handle_upload(st: &mut MockState, req: &HttpRequest, token: &str) -> Result<HttpResponse, String> {
+    let pending = st.pending.get(token).cloned().ok_or_else(|| format!("unknown upload token {token}"))?;
+    if pending.uploaded.is_some() {
+        return Err(format!("upload token {token} used twice"));
+    }
+    let content_type = req.header("content-type").unwrap_or_default();
+    if !content_type.starts_with("application/octet-stream") {
+        return Err(format!("object upload Content-Type must be application/octet-stream, got {content_type:?}"));
+    }
+    if req.body.len() != pending.size {
+        return Err(format!("uploaded {} bytes, ticket expected {}", req.body.len(), pending.size));
+    }
+    let got_sha1 = sha1_hex(&req.body);
+    let got_sha256 = sha256_hex(&req.body);
+    if got_sha1 != pending.sha1 {
+        return Err(format!("uploaded sha1 {got_sha1} differs from ticket {}", pending.sha1));
+    }
+    if got_sha256 != pending.sha256 {
+        return Err(format!("uploaded sha256 {got_sha256} differs from ticket {}", pending.sha256));
+    }
+    let etag = pending.etag.clone();
+    let sha1 = pending.sha1.clone();
+    st.pending.get_mut(token).expect("pending token exists").uploaded = Some(req.body.clone());
+    Ok(HttpResponse::json(200, json!({"newfilename": sha1, "sha1": sha1, "md5": etag}))
+        .with_header("ETag", format!("\"{etag}\""))
+        .with_header("x-obs-save-key", sha1))
+}
+
+fn handle_commit(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, String> {
+    let body = json_object(req)?;
+    st.commit_bodies.push(body.clone());
+    let etag = req_json_str(&body, "etag")?;
+    let group_id = req_json_i64(&body, "groupid")?;
+    let key = req_json_str(&body, "key")?;
+    let name = req_json_str(&body, "name")?;
+    let parent_id = req_json_i64(&body, "parentid")?;
+    let sha1 = req_json_str(&body, "sha1")?;
+    let size = req_json_i64(&body, "size")?;
+    let store = req_json_str(&body, "store")?;
+    let storekey = req_json_str(&body, "storekey")?;
+    let pending = st
+        .pending
+        .values()
+        .find(|p| p.etag == etag && p.uploaded.is_some())
+        .cloned()
+        .ok_or_else(|| format!("commit etag {etag:?} does not match a completed upload ticket"))?;
+    if group_id != pending.group_id || parent_id != pending.parent_id || name != pending.name {
+        return Err(format!(
+            "commit target ({group_id}, {parent_id}, {name:?}) differs from ticket ({}, {}, {:?})",
+            pending.group_id, pending.parent_id, pending.name
+        ));
+    }
+    if size < 0 || size as usize != pending.size {
+        return Err(format!("commit size {size} differs from ticket size {}", pending.size));
+    }
+    if sha1 != pending.sha1 {
+        return Err(format!("commit sha1 {sha1} differs from ticket sha1 {}", pending.sha1));
+    }
+    if store != "ks3" {
+        return Err(format!("commit store {store:?} differs from ticket store 'ks3'"));
+    }
+    if key != pending.sha1 || storekey != pending.sha1 {
+        return Err(format!("commit key/storekey ({key:?}, {storekey:?}) should both be ticket sha1 {}", pending.sha1));
+    }
+    let bytes = pending.uploaded.clone().ok_or("uploaded bytes missing from completed ticket")?;
+    let existing = st.nodes.values().find(|n| !n.is_folder && n.group_id == group_id && n.parent_id == parent_id && n.name == name).cloned();
+    let (id, fver, updated) = match (&existing, pending.existing_id) {
+        (Some(file), Some(expected)) if file.id == expected => (file.id, file.fver + 1, true),
+        (Some(file), Some(expected)) => return Err(format!("existing file id {} differs from ticket id {expected}", file.id)),
+        (Some(file), None) => return Err(format!("new upload collides with existing file id {}", file.id)),
+        (None, Some(expected)) => return Err(format!("update target id {expected} no longer exists")),
+        (None, None) => {
+            let id = st.next_id;
+            st.next_id += 1;
+            (id, 1, false)
+        }
+    };
+    let mtime = st.clock + 1;
+    st.clock = mtime;
+    if updated {
+        let node = st.nodes.get_mut(&id).expect("existing node");
+        node.content = bytes;
+        node.fver = fver;
+        node.mtime = mtime;
+    } else {
+        st.nodes.insert(
+            id,
+            Node { id, group_id, parent_id, name: name.clone(), is_folder: false, content: bytes, fver: 1, ctime: mtime, mtime },
+        );
+    }
+    let info = st.nodes.get(&id).expect("committed node").metadata_json();
+    let bytes_len = st.nodes.get(&id).expect("committed node").content.len();
+    st.commits.push(CommitRecord { id, name: name.clone(), parent_id, fver, updated });
+    st.mutations.push(format!("commit:{}:{name}:{id}:fver{fver}", if updated { "update" } else { "new" }));
+    st.pending.remove(&pending.token);
+    debug_assert_eq!(bytes_len, pending.size);
+    Ok(HttpResponse::json(200, json!({"result": "ok", "fileinfo": info})))
+}
+
+fn handle_create_folder(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, String> {
+    let body = json_object(req)?;
+    st.folder_bodies.push(body.clone());
+    let group_id = req_json_i64(&body, "groupid")?;
+    let parent_id = req_json_i64(&body, "parentid")?;
+    let name = req_json_str(&body, "name")?;
+    if group_id != GROUP_ID {
+        return Err(format!("unexpected folder groupid {group_id}"));
+    }
+    if body.get("retrieve_existent").and_then(Value::as_bool) != Some(true) {
+        return Err("folder request must set retrieve_existent=true".into());
+    }
+    validate_file_name(&name)?;
+    let parent = st.nodes.get(&parent_id).ok_or_else(|| format!("folder parent {parent_id} does not exist"))?;
+    if !parent.is_folder || parent.group_id != group_id {
+        return Err(format!("folder parent {parent_id} is not a folder in group {group_id}"));
+    }
+    if let Some(existing) = st.nodes.values().find(|n| n.is_folder && n.group_id == group_id && n.parent_id == parent_id && n.name == name).cloned() {
+        return Ok(HttpResponse::json(200, json!({"result": "ok", "fileinfo": existing.metadata_json()})));
+    }
+    let id = st.next_id;
+    st.next_id += 1;
+    let mtime = st.clock + 1;
+    st.clock = mtime;
+    let node = Node { id, group_id, parent_id, name: name.clone(), is_folder: true, content: Vec::new(), fver: 1, ctime: mtime, mtime };
+    let info = node.metadata_json();
+    st.nodes.insert(id, node);
+    st.mutations.push(format!("mkdir:{name}:{id}"));
+    Ok(HttpResponse::json(200, json!({"result": "ok", "fileinfo": info})))
+}
+
+fn handle_rename(st: &mut MockState, req: &HttpRequest, group: i64, file_id: i64) -> Result<HttpResponse, String> {
+    let body = json_object(req)?;
+    st.rename_requests.push((group, file_id, body.clone()));
+    let new_name = req_json_str(&body, "fname")?;
+    validate_file_name(&new_name)?;
+    let node = st.nodes.get(&file_id).cloned().ok_or_else(|| format!("rename of unknown file {file_id}"))?;
+    if node.group_id != group {
+        return Err(format!("file {file_id} belongs to group {}, not {group}", node.group_id));
+    }
+    if st.nodes.values().any(|n| n.id != file_id && n.group_id == group && n.parent_id == node.parent_id && n.name == new_name) {
+        return Err(format!("rename target {new_name:?} already exists in parent {}", node.parent_id));
+    }
+    if node.name != new_name {
+        let mtime = st.clock + 1;
+        st.clock = mtime;
+        let node = st.nodes.get_mut(&file_id).expect("rename node");
+        node.name = new_name.clone();
+        node.fver += 1;
+        node.mtime = mtime;
+        st.mutations.push(format!("rename:{file_id}:{new_name}"));
+    }
+    Ok(HttpResponse::ok())
+}
+
+fn handle_move(st: &mut MockState, req: &HttpRequest, group: i64) -> Result<HttpResponse, String> {
+    let body = json_object(req)?;
+    st.move_requests.push(body.clone());
+    let fileids = body
+        .get("fileids")
+        .and_then(Value::as_array)
+        .ok_or("move request is missing the fileids array")?
+        .iter()
+        .map(|value| value.as_i64().ok_or_else(|| "move fileids must be integers".to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if fileids.is_empty() {
+        return Err("move fileids is empty".into());
+    }
+    let target_group = req_json_i64(&body, "target_groupid")?;
+    let target_parent = req_json_i64(&body, "target_parentid")?;
+    if target_group != GROUP_ID {
+        return Err(format!("unexpected move target_groupid {target_group}"));
+    }
+    let parent = st.nodes.get(&target_parent).ok_or_else(|| format!("move target parent {target_parent} does not exist"))?;
+    if !parent.is_folder || parent.group_id != target_group {
+        return Err(format!("move target parent {target_parent} is not a folder in group {target_group}"));
+    }
+    for id in &fileids {
+        let node = st.nodes.get(id).ok_or_else(|| format!("move of unknown file {id}"))?;
+        if node.group_id != group {
+            return Err(format!("file {id} belongs to group {}, not {group}", node.group_id));
+        }
+        if *id == target_parent {
+            return Err("cannot move a folder into itself".into());
+        }
+    }
+    for id in fileids {
+        let mtime = st.clock + 1;
+        st.clock = mtime;
+        let node = st.nodes.get_mut(&id).expect("move node");
+        node.group_id = target_group;
+        node.parent_id = target_parent;
+        node.fver += 1;
+        node.mtime = mtime;
+        st.mutations.push(format!("move:{id}:{target_parent}"));
+    }
+    Ok(HttpResponse::ok())
+}
+
+fn handle_delete(st: &mut MockState, req: &HttpRequest, group: i64) -> Result<HttpResponse, String> {
+    let body = json_object(req)?;
+    st.delete_requests.push(body.clone());
+    let fileids = body
+        .get("fileids")
+        .and_then(Value::as_array)
+        .ok_or("delete request is missing the fileids array")?
+        .iter()
+        .map(|value| value.as_i64().ok_or_else(|| "delete fileids must be integers".to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if fileids.is_empty() {
+        return Err("delete fileids is empty".into());
+    }
+    let mut doomed = BTreeSet::new();
+    let mut stack = fileids;
+    while let Some(id) = stack.pop() {
+        let node = st.nodes.get(&id).ok_or_else(|| format!("delete of unknown file {id}"))?;
+        if node.group_id != group {
+            return Err(format!("file {id} belongs to group {}, not {group}", node.group_id));
+        }
+        if doomed.insert(id) {
+            let children: Vec<i64> = st.nodes.values().filter(|n| n.parent_id == id).map(|n| n.id).collect();
+            stack.extend(children);
+        }
+    }
+    for id in doomed {
+        st.nodes.remove(&id);
+        st.mutations.push(format!("delete:{id}"));
+    }
+    Ok(HttpResponse::ok())
+}
+
+// ---------------------------------------------------------------------------
+// Test harness and helpers
+// ---------------------------------------------------------------------------
+
+struct Harness {
+    server: MockWps,
+    temp: TempDir,
+    root: PathBuf,
+    state: PathBuf,
+    config: Config,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("temporary test directory");
+        let root = temp.path().join("workspace");
+        let state = temp.path().join("state");
+        fs::create_dir_all(&root).expect("create workspace root");
+        fs::create_dir_all(&state).expect("create state directory");
+        let server = MockWps::start();
+        let base = format!("http://{}", server.addr);
+        let mut options = BTreeMap::new();
+        options.insert("drive_base".into(), base.clone());
+        options.insert("account_base".into(), base.clone());
+        options.insert("plus_base".into(), base);
+        options.insert("scope".into(), "folders".into());
+        options.insert("folders".into(), "100:200".into());
+        options.insert("delete_remote".into(), "true".into());
+        options.insert("delete_local".into(), "true".into());
+        options.insert("cookie".into(), INITIAL_COOKIE.into());
+        let config = Config { backend: "wps".into(), options, credentials: BTreeMap::new() };
+        Self { server, temp, root, state, config }
+    }
+
+    fn config_with_folders(&self, folders: &str) -> Config {
+        let mut config = self.config.clone();
+        config.options.insert("folders".into(), folders.into());
+        config
+    }
+
+    fn open(&self) -> WpsSync {
+        WpsSync::open(&self.root, &self.state, &self.config).expect("WpsSync::open with local mock server")
+    }
+
+    fn try_open(&self, config: &Config) -> anyhow::Result<WpsSync> {
+        WpsSync::open(&self.root, &self.state, config)
+    }
+
+    fn write_local(&self, relative: &str, bytes: &[u8]) {
+        let path = self.root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create local parent directories");
+        }
+        fs::write(&path, bytes).expect("write local fixture file");
+    }
+
+    fn read_local(&self, relative: &str) -> Vec<u8> {
+        fs::read(self.root.join(relative)).unwrap_or_else(|error| panic!("read local file {relative}: {error}"))
+    }
+
+    fn session_path(&self) -> PathBuf {
+        self.state.join("wps-session.json")
+    }
+}
+
+fn sync_ok(harness: &Harness, sync: &mut WpsSync) {
+    let result = sync.sync(false);
+    let errors = harness.server.protocol_errors();
+    if !errors.is_empty() {
+        panic!("mock WPS saw protocol violations before/during sync: {errors:#?}; sync result: {result:?}");
+    }
+    if let Err(error) = result {
+        panic!("sync failed: {error:#}");
+    }
+}
+
+fn local_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).expect("read local directory").map(|entry| entry.expect("directory entry")).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).expect("local metadata");
+            if metadata.is_dir() {
+                if name != ".cloudsync-work" {
+                    walk(base, &path, out);
+                }
+            } else {
+                let relative = path.strip_prefix(base).expect("local path is under root").to_string_lossy().replace('\\', "/");
+                out.insert(relative, fs::read(&path).expect("read local file"));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn baseline_rows(state: &Path) -> BTreeMap<String, Value> {
+    let db = rusqlite::Connection::open(state.join("wps-sync.db")).expect("open WPS sync state database");
+    let mut statement = db.prepare("SELECT path,data FROM wps_base ORDER BY path").expect("prepare WPS baseline query");
+    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).expect("query WPS baseline");
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (path, data) = row.expect("WPS baseline row");
+        out.insert(path, serde_json::from_str(&data).expect("WPS baseline JSON"));
+    }
+    out
+}
+
+fn read_session(state: &Path) -> Value {
+    let bytes = fs::read(state.join("wps-session.json")).expect("read persisted WPS session");
+    serde_json::from_slice(&bytes).expect("WPS session JSON")
+}
+
+/// The mock's cookie jar after rotation `rot`: Set-Cookie updates `kso_sid` and
+/// both advertised TTL fields, and the client merges them in the original order.
+fn expected_cookie(rot: u64) -> String {
+    format!("wps_sid=test; exp={}; nexp={}; kso_sid=rot{rot}", 60 + 60 * rot, 120 + 60 * rot)
+}
+
+fn is_drive_path(path: &str) -> bool {
+    path != "/api/v3/islogin" && path != "/passport/secure/api/grant_token" && !path.starts_with("/blob/") && !path.starts_with("/upload/")
+}
+
+fn initial_remote_files() -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([
+        ("Root/docs/nested.txt".to_string(), b"nested remote content\n".to_vec()),
+        ("Root/hello.txt".to_string(), b"hello from remote\n".to_vec()),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// (1) The first pass materializes only the selected folder (`Root`), including
+/// its nested directory, and an unchanged second pass is a no-op.
+#[test]
+fn initial_sync_downloads_selected_root_and_second_pass_is_stable() {
+    let h = Harness::new();
+    // A sibling of the selected root changes before the first sync; it must stay
+    // out of the local tree because the selection is folder 100:200.
+    h.server.fixture_update(211, b"outside changed before the first sync\n");
+
+    let mut sync = h.open();
+    sync_ok(&h, &mut sync);
+
+    assert!(h.root.join("Root").is_dir(), "selected folder must exist as the local sync root");
+    assert!(h.root.join("Root/docs").is_dir());
+    assert_eq!(local_files(&h.root), initial_remote_files());
+    assert!(!h.root.join("Other").exists(), "a sibling folder outside the selection must not be materialized");
+    assert_eq!(h.server.node(211).expect("outside fixture").content, b"outside changed before the first sync\n");
+    assert!(h.server.mutations().is_empty(), "downloading must not mutate the remote tree");
+    assert!(h.server.auth_rejections().is_empty(), "all drive requests must carry the rotated cookie: {:?}", h.server.auth_rejections());
+    assert_eq!(h.server.blob_downloads(), vec![203, 201], "both remote files are downloaded, nested first");
+    let list_requests: Vec<_> = h.server.requests().into_iter().filter(|request| request.path == "/api/v5/groups/100/files").collect();
+    assert_eq!(list_requests.len(), 2, "only the selected root and its remote subfolder are listed");
+    assert!(list_requests.iter().all(|request| request.method == "GET"));
+    assert_eq!(
+        list_requests.iter().map(|request| request.query.iter().find(|(key, _)| key == "parentid").map(|(_, value)| value.as_str())).collect::<Vec<_>>(),
+        vec![Some("200"), Some("202")],
+        "folder scoping must list children of 200 and then its subfolder 202, never the group root 0"
+    );
+
+    let rows = baseline_rows(&h.state);
+    assert_eq!(rows.keys().cloned().collect::<Vec<_>>(), vec!["Root/docs", "Root/docs/nested.txt", "Root/hello.txt"]);
+    let hello = &rows["Root/hello.txt"];
+    assert_eq!(hello["remote_id"], 201);
+    assert_eq!(hello["group_id"], 100);
+    assert_eq!(hello["parent_id"], 200);
+    assert_eq!(hello["remote_name"], "hello.txt");
+    assert_eq!(hello["fver"], 3);
+    assert_eq!(hello["hash"], cloudsync::model::digest(b"hello from remote\n"));
+    assert_eq!(hello["fsha"], sha1_hex(b"hello from remote\n"));
+    assert_eq!(rows["Root/docs/nested.txt"]["remote_id"], 203);
+
+    // Unchanged pass: no downloads, uploads, deletes or baseline changes.
+    sync_ok(&h, &mut sync);
+    assert!(h.server.mutations().is_empty());
+    assert_eq!(h.server.blob_downloads(), vec![203, 201]);
+    assert_eq!(local_files(&h.root), initial_remote_files());
+    // File baselines are untouched; the directory baseline only refreshes its
+    // cached local metadata (mtime/file key), and is stable from here on.
+    let rows_after = baseline_rows(&h.state);
+    for path in ["Root/docs/nested.txt", "Root/hello.txt"] {
+        assert_eq!(rows_after[path], rows[path], "file baseline {path} must not drift on an unchanged pass");
+    }
+    assert_eq!(rows_after["Root/docs"]["remote_id"], 202);
+    sync_ok(&h, &mut sync);
+    assert_eq!(baseline_rows(&h.state), rows_after);
+    assert_eq!(h.server.blob_downloads(), vec![203, 201]);
+    assert!(h.server.mutations().is_empty());
+}
+
+/// (2) Local creates (file, folder, nested file), local edit as same-id/fver+1
+/// update, and a remote fixture edit all converge through the mock's validated
+/// upload ticket + commit protocol.
+#[test]
+fn local_create_update_and_remote_edit_round_trip() {
+    let h = Harness::new();
+    let mut sync = h.open();
+    sync_ok(&h, &mut sync);
+    let blobs_after_initial = h.server.blob_downloads();
+
+    h.write_local("Root/local-new.txt", b"created locally\n");
+    h.write_local("Root/docs/local-note.txt", b"nested local note\n");
+    h.write_local("Root/newdir/inside.txt", b"inside new local directory\n");
+    sync_ok(&h, &mut sync);
+
+    let local_new = h.server.child(200, "local-new.txt").expect("local-new.txt was created remotely");
+    assert_eq!(local_new.content, b"created locally\n");
+    assert_eq!(local_new.fver, 1);
+    assert_eq!(local_new.fsize(), b"created locally\n".len() as i64);
+    assert_eq!(local_new.fsha(), sha1_hex(b"created locally\n"));
+    let note = h.server.child(202, "local-note.txt").expect("nested local file uploaded into the existing remote folder");
+    assert_eq!(note.content, b"nested local note\n");
+    assert_eq!(note.parent_id, 202);
+    let newdir = h.server.child(200, "newdir").expect("local directory created remotely");
+    assert!(newdir.is_folder);
+    assert_eq!(newdir.fver, 1);
+    let inside = h.server.child(newdir.id, "inside.txt").expect("file uploaded inside the newly created remote folder");
+    assert_eq!(inside.content, b"inside new local directory\n");
+    assert_eq!(inside.parent_id, newdir.id);
+    assert_eq!(h.server.folder_requests().len(), 1, "exactly one folder creation request");
+    assert_eq!(h.server.folder_requests()[0]["name"], "newdir");
+    assert_eq!(h.server.commits().len(), 3);
+    assert!(h.server.create_updates().iter().all(|body| body.get("file_id").is_none()), "new uploads must not carry update identity");
+
+    let mut expected = initial_remote_files();
+    expected.insert("Root/local-new.txt".into(), b"created locally\n".to_vec());
+    expected.insert("Root/docs/local-note.txt".into(), b"nested local note\n".to_vec());
+    expected.insert("Root/newdir/inside.txt".into(), b"inside new local directory\n".to_vec());
+    assert_eq!(local_files(&h.root), expected);
+    let rows = baseline_rows(&h.state);
+    assert_eq!(rows["Root/local-new.txt"]["remote_id"], local_new.id);
+    assert_eq!(rows["Root/local-new.txt"]["hash"], cloudsync::model::digest(b"created locally\n"));
+    assert_eq!(rows["Root/newdir"]["remote_id"], newdir.id);
+    assert_eq!(rows["Root/newdir"]["kind"], "dir");
+    assert_eq!(rows["Root/newdir/inside.txt"]["remote_id"], inside.id);
+    assert_eq!(rows["Root/docs/local-note.txt"]["remote_id"], note.id);
+
+    // Unchanged pass: no more remote work and no baseline drift.
+    let mutations = h.server.mutations();
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.mutations(), mutations);
+    assert_eq!(h.server.blob_downloads(), blobs_after_initial);
+    assert_eq!(local_files(&h.root), expected);
+
+    // Local edit -> update ticket carries the existing id/fver/fsha; commit keeps
+    // the id and bumps fver rather than creating a second remote file.
+    let edited_bytes = b"edited local content with a different length\n";
+    h.write_local("Root/local-new.txt", edited_bytes);
+    sync_ok(&h, &mut sync);
+    let updates = h.server.create_updates();
+    let edit = updates.last().expect("update ticket");
+    assert_eq!(edit["name"], "local-new.txt");
+    assert_eq!(edit["file_id"], local_new.id.to_string());
+    assert_eq!(edit["fileid"], local_new.id.to_string());
+    assert_eq!(edit["file_version"], "1");
+    assert_eq!(edit["fver"], "1");
+    assert_eq!(edit["file_sha1"], local_new.fsha());
+    assert_eq!(edit["sha1"], sha1_hex(edited_bytes));
+    assert_eq!(edit["sha256"], sha256_hex(edited_bytes));
+    let updated = h.server.node(local_new.id).expect("the same remote id exists after the update");
+    assert_eq!(updated.content, edited_bytes);
+    assert_eq!(updated.fver, 2, "existing remote id must get a bumped fver");
+    assert_eq!(updated.parent_id, 200);
+    assert_eq!(h.server.children(200).iter().filter(|node| node.name == "local-new.txt").count(), 1);
+    assert!(
+        h.server.commits().iter().any(|commit| {
+            commit.id == local_new.id && commit.name == "local-new.txt" && commit.parent_id == ROOT_ID && commit.fver == 2 && commit.updated
+        }),
+        "commit log must show an in-place update of the existing remote id: {:?}",
+        h.server.commits()
+    );
+    let commit = h.server.commit_bodies().pop().expect("commit body for the update");
+    assert_eq!(commit["name"], "local-new.txt");
+    assert_eq!(commit["groupid"], GROUP_ID);
+    assert_eq!(commit["parentid"], ROOT_ID);
+    assert_eq!(commit["size"], json!(edited_bytes.len()));
+    assert_eq!(commit["sha1"], sha1_hex(edited_bytes));
+    assert_eq!(commit["store"], "ks3");
+    assert_eq!(commit["etag"], "etag-tok4");
+    assert_eq!(commit["key"], sha1_hex(edited_bytes));
+    assert_eq!(commit["storekey"], sha1_hex(edited_bytes));
+    let rows = baseline_rows(&h.state);
+    assert_eq!(rows["Root/local-new.txt"]["remote_id"], local_new.id);
+    assert_eq!(rows["Root/local-new.txt"]["fver"], 2);
+    assert_eq!(rows["Root/local-new.txt"]["hash"], cloudsync::model::digest(edited_bytes));
+    expected.insert("Root/local-new.txt".into(), edited_bytes.to_vec());
+    assert_eq!(local_files(&h.root), expected);
+    let mutations = h.server.mutations();
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.mutations(), mutations);
+    assert_eq!(h.server.blob_downloads(), blobs_after_initial);
+
+    // Remote fixture edit -> downloaded, baseline tracks the new fver/hash, and
+    // the remote is not rewritten.
+    let remote_bytes = b"remote fixture edit downloaded\n";
+    let bumped = h.server.fixture_update(201, remote_bytes);
+    assert_eq!(bumped, 4);
+    let mutations = h.server.mutations();
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.mutations(), mutations, "a download must not mutate the remote");
+    expected.insert("Root/hello.txt".into(), remote_bytes.to_vec());
+    assert_eq!(local_files(&h.root), expected);
+    assert_eq!(h.server.blob_downloads().last(), Some(&201));
+    let rows = baseline_rows(&h.state);
+    assert_eq!(rows["Root/hello.txt"]["remote_id"], 201);
+    assert_eq!(rows["Root/hello.txt"]["fver"], 4);
+    assert_eq!(rows["Root/hello.txt"]["hash"], cloudsync::model::digest(remote_bytes));
+    let blobs = h.server.blob_downloads().len();
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.blob_downloads().len(), blobs);
+    assert_eq!(h.server.mutations(), mutations);
+}
+
+/// (3) Simultaneous edits keep the remote version at the original path, move
+/// the local edit to a conflict copy, upload that copy next pass and then stop.
+#[test]
+fn simultaneous_edit_keeps_remote_canonical_and_uploads_conflict_copy_without_loop() {
+    let h = Harness::new();
+    let mut sync = h.open();
+    sync_ok(&h, &mut sync);
+    let initial_rows = baseline_rows(&h.state);
+    assert_eq!(initial_rows["Root/hello.txt"]["fver"], 3);
+
+    let local_edit = b"local concurrent edit\n";
+    let remote_edit = b"remote concurrent edit wins\n";
+    h.write_local("Root/hello.txt", local_edit);
+    let remote_fver = h.server.fixture_update(201, remote_edit);
+    assert_eq!(remote_fver, 4);
+    let mutations_before = h.server.mutations();
+    let blobs_before = h.server.blob_downloads().len();
+
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.mutations(), mutations_before, "resolving a conflict only downloads the canonical remote body");
+    assert_eq!(h.server.blob_downloads().len(), blobs_before + 1);
+    assert_eq!(h.read_local("Root/hello.txt"), remote_edit, "remote content replaces the original local path");
+
+    let tree = local_files(&h.root);
+    let conflict_paths: Vec<String> = tree.keys().filter(|path| path.starts_with("Root/hello (conflict copy ") && path.ends_with(".txt")).cloned().collect();
+    assert_eq!(conflict_paths.len(), 1, "exactly one local conflict copy expected, got {tree:?}");
+    let conflict_path = conflict_paths[0].clone();
+    assert_eq!(tree[&conflict_path], local_edit, "the conflict copy holds the local edit");
+    let rows = baseline_rows(&h.state);
+    assert_eq!(rows["Root/hello.txt"]["remote_id"], 201);
+    assert_eq!(rows["Root/hello.txt"]["fver"], 4);
+    assert_eq!(rows["Root/hello.txt"]["hash"], cloudsync::model::digest(remote_edit));
+    assert!(!rows.contains_key(&conflict_path), "conflict copy is not in the baseline until it is uploaded");
+    let conflict_name = conflict_path.strip_prefix("Root/").expect("conflict copy lives under the selected root").to_owned();
+    assert!(h.server.child(200, &conflict_name).is_none(), "conflict copy upload is deferred to the next pass");
+
+    // Next pass uploads the preserved local edit as a brand-new remote file.
+    sync_ok(&h, &mut sync);
+    let uploaded = h.server.child(200, &conflict_name).expect("conflict copy uploaded on the next pass");
+    assert_eq!(uploaded.content, local_edit);
+    assert_eq!(uploaded.fver, 1);
+    assert_ne!(uploaded.id, 201);
+    assert_eq!(h.server.children(200).iter().filter(|node| node.name == conflict_name).count(), 1);
+    let original = h.server.node(201).expect("canonical remote file remains");
+    assert_eq!(original.content, remote_edit);
+    assert_eq!(original.fver, 4, "uploading the copy must not modify the canonical remote revision");
+    assert_eq!(local_files(&h.root), tree);
+    let rows = baseline_rows(&h.state);
+    assert_eq!(rows[&conflict_path]["remote_id"], uploaded.id);
+    assert_eq!(rows[&conflict_path]["hash"], cloudsync::model::digest(local_edit));
+    assert_eq!(rows["Root/hello.txt"]["remote_id"], 201);
+
+    // Converged: further passes create no new conflict copies, downloads, commits or deletes.
+    let mutations = h.server.mutations();
+    let blobs = h.server.blob_downloads().len();
+    let commits = h.server.commits().len();
+    sync_ok(&h, &mut sync);
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.mutations(), mutations);
+    assert_eq!(h.server.commits().len(), commits);
+    assert_eq!(h.server.blob_downloads().len(), blobs);
+    assert_eq!(local_files(&h.root), tree);
+    assert_eq!(tree.keys().filter(|path| path.starts_with("Root/hello (conflict copy ")).count(), 1);
+    assert_eq!(h.server.children(200).len(), 3, "hello.txt, docs folder and the conflict copy");
+}
+
+/// (4) Local delete removes the remote file (delete_remote=true); remote delete
+/// removes the local file (delete_local=true); both settle into a stable state.
+#[test]
+fn local_and_remote_deletes_are_propagated() {
+    let h = Harness::new();
+    let mut sync = h.open();
+    sync_ok(&h, &mut sync);
+
+    h.write_local("Root/doomed.txt", b"delete me locally\n");
+    sync_ok(&h, &mut sync);
+    let doomed_id = h.server.child(200, "doomed.txt").expect("doomed.txt uploaded").id;
+    let nested_id = h.server.child(202, "nested.txt").expect("nested fixture").id;
+    assert_eq!(nested_id, 203);
+    assert_eq!(h.server.mutations().len(), 1);
+
+    fs::remove_file(h.root.join("Root/doomed.txt")).expect("delete local fixture file");
+    sync_ok(&h, &mut sync);
+    assert!(h.server.node(doomed_id).is_none(), "local delete must remove the remote file");
+    assert!(h.server.child(200, "doomed.txt").is_none());
+    assert_eq!(h.server.delete_requests().len(), 1);
+    assert_eq!(h.server.delete_requests()[0]["fileids"], json!([doomed_id]));
+    assert!(!h.root.join("Root/doomed.txt").exists());
+    assert!(!baseline_rows(&h.state).contains_key("Root/doomed.txt"));
+    let mutations = h.server.mutations();
+    assert!(mutations.iter().any(|entry| entry == &format!("delete:{doomed_id}")), "mutation log: {mutations:?}");
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.mutations(), mutations);
+
+    // Remote fixture deletion: local file and baseline disappear; empty folder remains.
+    h.server.fixture_delete(nested_id);
+    sync_ok(&h, &mut sync);
+    assert!(!h.root.join("Root/docs/nested.txt").exists(), "remote delete must remove the local file");
+    assert!(h.root.join("Root/docs").is_dir(), "the still-existing remote folder stays materialized");
+    let rows = baseline_rows(&h.state);
+    assert!(!rows.contains_key("Root/docs/nested.txt"));
+    assert!(rows.contains_key("Root/docs"));
+    let expected = BTreeMap::from([("Root/hello.txt".to_string(), b"hello from remote\n".to_vec())]);
+    assert_eq!(local_files(&h.root), expected);
+
+    let mutations = h.server.mutations();
+    let blobs = h.server.blob_downloads().len();
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.mutations(), mutations);
+    assert_eq!(h.server.blob_downloads().len(), blobs);
+    assert_eq!(local_files(&h.root), expected);
+}
+
+/// (5) The selected folder is pinned by numeric id: a changed selection (or a
+/// changed account id) is rejected for an existing state, while a fresh state
+/// accepts and maps the other folder.
+#[test]
+fn folder_selection_is_pinned_and_binding_rejects_changes() {
+    let h = Harness::new();
+    {
+        let mut sync = h.open();
+        sync_ok(&h, &mut sync);
+        assert!(h.root.join("Root").is_dir());
+        assert_eq!(local_files(&h.root), initial_remote_files());
+        assert!(!h.root.join("Other").exists());
+    }
+
+    for (label, config) in [("other folder", h.config_with_folders("100:210")), ("group root", h.config_with_folders("100:0"))] {
+        let error = match h.try_open(&config) {
+            Ok(_) => panic!("changed selection ({label}) must be rejected for an existing state"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("different account or folder selection"), "unexpected {label} binding error: {error}");
+    }
+
+    // Changing the account id also invalidates the existing binding.
+    h.server.set_userid(10002);
+    let error = match h.try_open(&h.config) {
+        Ok(_) => panic!("a different account id must be rejected for an existing state"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("different account or folder selection"), "unexpected account binding error: {error}");
+    h.server.set_userid(USER_ID);
+
+    // Original selection still opens and stays converged.
+    {
+        let mut sync = h.open();
+        sync_ok(&h, &mut sync);
+        assert!(h.server.mutations().is_empty());
+        assert_eq!(local_files(&h.root), initial_remote_files());
+    }
+    assert!(h.server.auth_rejections().is_empty(), "reopening via the persisted cookie must not produce stale auth: {:?}", h.server.auth_rejections());
+
+    // A fresh state with another selection is valid and maps that folder to its own root.
+    let other_root = h.temp.path().join("workspace-other");
+    let other_state = h.temp.path().join("state-other");
+    fs::create_dir_all(&other_root).expect("create second workspace");
+    let other_config = h.config_with_folders("100:210");
+    let mut other = WpsSync::open(&other_root, &other_state, &other_config).expect("fresh state accepts the other folder selection");
+    sync_ok(&h, &mut other);
+    assert_eq!(
+        local_files(&other_root),
+        BTreeMap::from([("Other/outside.txt".to_string(), b"outside the selected root\n".to_vec())])
+    );
+    assert!(other_root.join("Other").is_dir());
+    assert!(!other_root.join("Root").exists());
+    assert!(h.server.auth_rejections().is_empty());
+}
+
+/// (6) Cookie refresh is persisted, a stale in-memory session recovers via 401
+/// + grant_token, later requests use the new cookie, and the SQLite baseline
+/// does not store the cookie.
+#[test]
+fn cookie_rotation_is_persisted_and_stale_session_recovers() {
+    let h = Harness::new();
+    let mut sync = h.open();
+    assert_eq!(h.server.rot(), 1);
+    let session = read_session(&h.state);
+    assert_eq!(session["cookie"], expected_cookie(1));
+    let source_hash = blake3::hash(INITIAL_COOKIE.as_bytes()).to_hex().to_string();
+    assert_eq!(session["source_hash"], source_hash);
+    assert_ne!(session["source_hash"], INITIAL_COOKIE);
+    assert_eq!(h.server.cookies_for("/passport/secure/api/grant_token"), vec![INITIAL_COOKIE.to_string()]);
+    assert!(h.server.requests().iter().filter(|request| request.path == "/passport/secure/api/grant_token").all(|request| request.method == "POST"));
+
+    sync_ok(&h, &mut sync);
+    assert!(h.server.auth_rejections().is_empty(), "{:?}", h.server.auth_rejections());
+    let drive_cookies: Vec<String> = h.server.requests().into_iter().filter(|request| is_drive_path(&request.path)).filter_map(|request| request.cookie).collect();
+    assert!(!drive_cookies.is_empty());
+    assert!(drive_cookies.iter().all(|cookie| cookie == &expected_cookie(1)), "all drive requests must carry the merged rotated cookie: {drive_cookies:?}");
+
+    // Another client loads the persisted cookie and rotates the server's session.
+    let replay = WpsClient::from_config(&h.config, Some(&h.state)).expect("load WPS client from persisted state");
+    assert_eq!(replay.cookie_header(), expected_cookie(1));
+    replay.refresh_session().expect("manual renewal from persisted cookie");
+    assert_eq!(replay.cookie_header(), expected_cookie(2));
+    assert_eq!(read_session(&h.state)["cookie"], expected_cookie(2));
+    drop(replay);
+    assert_eq!(h.server.rot(), 2);
+
+    // The running sync still has rot1 in memory: its next request is rejected
+    // with InvalidWpssid, it grants a new token with the old cookie and retries.
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.rot(), 3);
+    assert_eq!(h.server.auth_rejections().len(), 1, "exactly one stale-session rejection expected: {:?}", h.server.auth_rejections());
+    assert_eq!(read_session(&h.state)["cookie"], expected_cookie(3));
+    let last_drive = h.server.requests().into_iter().rev().find(|request| is_drive_path(&request.path)).expect("drive requests were made");
+    assert_eq!(last_drive.cookie.as_deref(), Some(expected_cookie(3).as_str()), "requests after recovery use the refreshed cookie");
+    assert_eq!(
+        h.server.cookies_for("/passport/secure/api/grant_token"),
+        vec![INITIAL_COOKIE.to_string(), expected_cookie(1), expected_cookie(1)],
+        "grant_token is called with the original fixture cookie, then the persisted rot1 cookie, then rot1 again on recovery"
+    );
+    assert!(h.server.mutations().is_empty());
+
+    // The following pass is accepted with rot3 and needs no further refresh.
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.rot(), 3);
+    assert_eq!(h.server.auth_rejections().len(), 1);
+    assert_eq!(h.server.blob_downloads(), vec![203, 201]);
+
+    // A fresh WpsSync loads rot3 from the session file and rotates again on open.
+    drop(sync);
+    let mut next = h.open();
+    assert_eq!(h.server.rot(), 4);
+    assert_eq!(read_session(&h.state)["cookie"], expected_cookie(4));
+    assert_eq!(h.server.cookies_for("/passport/secure/api/grant_token").last(), Some(&expected_cookie(3)));
+    sync_ok(&h, &mut next);
+    assert_eq!(h.server.rot(), 4);
+    assert_eq!(h.server.auth_rejections().len(), 1);
+    let late_drive = h.server.requests().into_iter().filter(|request| is_drive_path(&request.path)).filter_map(|request| request.cookie).collect::<Vec<_>>();
+    assert!(late_drive.iter().any(|cookie| cookie == &expected_cookie(4)), "new session requests use rot4");
+    assert_eq!(local_files(&h.root), initial_remote_files());
+    assert!(h.server.mutations().is_empty());
+    drop(next);
+
+    // Baseline storage is plain JSON with remote ids/hashes, never the cookie.
+    let rows = baseline_rows(&h.state);
+    assert!(!rows.is_empty());
+    let serialized = serde_json::to_string(&rows).expect("serialize baseline rows");
+    assert!(!serialized.contains("wps_sid"));
+    assert!(!serialized.contains("kso_sid"));
+    let mut db_bytes = fs::read(h.state.join("wps-sync.db")).expect("read WPS sync state DB");
+    if let Ok(wal) = fs::read(h.state.join("wps-sync.db-wal")) {
+        db_bytes.extend_from_slice(&wal);
+    }
+    let db_text = String::from_utf8_lossy(&db_bytes);
+    assert!(!db_text.contains("wps_sid=test"), "the SQLite state files should not contain the session cookie");
+    assert!(!db_text.contains("kso_sid=rot"));
+    let session_text = fs::read_to_string(h.session_path()).expect("read WPS session file");
+    assert!(session_text.contains("wps_sid=test"));
+    assert!(session_text.contains("kso_sid=rot4"));
+    assert!(session_text.contains(&format!("\"source_hash\":\"{source_hash}\"")));
+}
+
+/// (7) Remote renames/moves are applied by renaming local files in place;
+/// local renames/moves use PUT rename and POST batch/move on the existing
+/// remote id. Neither path re-uploads content or downloads it again.
+#[test]
+fn renames_and_moves_keep_remote_id_and_do_not_reupload() {
+    let h = Harness::new();
+    let mut sync = h.open();
+    sync_ok(&h, &mut sync);
+    let blobs = h.server.blob_downloads().len();
+
+    // Another WPS client renames hello.txt and moves+renames nested.txt to the root.
+    let hello_fver = h.server.fixture_rename(201, "hello-renamed.txt");
+    assert_eq!(hello_fver, 4);
+    h.server.fixture_move(203, ROOT_ID);
+    h.server.fixture_rename(203, "nested-moved.txt");
+    sync_ok(&h, &mut sync);
+    let after_remote_rename = BTreeMap::from([
+        ("Root/hello-renamed.txt".to_string(), b"hello from remote\n".to_vec()),
+        ("Root/nested-moved.txt".to_string(), b"nested remote content\n".to_vec()),
+    ]);
+    assert_eq!(local_files(&h.root), after_remote_rename, "old local paths must not survive or be re-downloaded");
+    assert_eq!(h.server.blob_downloads().len(), blobs, "remote rename/move is applied by a local rename, not a download");
+    assert!(h.server.mutations().is_empty(), "remote rename/move must not be echoed back as client writes");
+    let rows = baseline_rows(&h.state);
+    assert!(!rows.contains_key("Root/hello.txt"));
+    assert!(!rows.contains_key("Root/docs/nested.txt"));
+    assert_eq!(rows["Root/hello-renamed.txt"]["remote_id"], 201);
+    assert_eq!(rows["Root/hello-renamed.txt"]["fver"], 4);
+    assert_eq!(rows["Root/nested-moved.txt"]["remote_id"], 203);
+    assert_eq!(rows["Root/nested-moved.txt"]["parent_id"], ROOT_ID);
+    assert_eq!(h.server.node(201).expect("hello node").fver, 4);
+
+    // Local rename: the same content hash is paired with the old baseline, so
+    // the existing remote id is renamed in place (PUT rename), no upload.
+    let commits_before = h.server.commits().len();
+    fs::rename(h.root.join("Root/hello-renamed.txt"), h.root.join("Root/hello-local-renamed.txt")).expect("local rename");
+    sync_ok(&h, &mut sync);
+    let renamed = h.server.node(201).expect("id preserved after local rename");
+    assert_eq!(renamed.name, "hello-local-renamed.txt");
+    assert_eq!(renamed.parent_id, ROOT_ID);
+    assert_eq!(renamed.fver, 5);
+    assert_eq!(h.server.commits().len(), commits_before, "a local rename must not upload a new object");
+    assert_eq!(h.server.blob_downloads().len(), blobs);
+    let rename_calls = h.server.rename_requests();
+    let rename_call = rename_calls.last().expect("PUT rename request");
+    assert_eq!((rename_call.0, rename_call.1), (GROUP_ID, 201));
+    assert_eq!(rename_call.2["fname"], "hello-local-renamed.txt");
+    let rows = baseline_rows(&h.state);
+    assert_eq!(rows["Root/hello-local-renamed.txt"]["remote_id"], 201);
+    assert_eq!(rows["Root/hello-local-renamed.txt"]["fver"], 5);
+    assert!(!rows.contains_key("Root/hello-renamed.txt"));
+
+    // Local rename + move into docs: PUT rename then POST batch/move, same id.
+    fs::rename(h.root.join("Root/hello-local-renamed.txt"), h.root.join("Root/docs/hello-moved.txt")).expect("local move");
+    sync_ok(&h, &mut sync);
+    let moved = h.server.node(201).expect("id preserved after local move");
+    assert_eq!(moved.name, "hello-moved.txt");
+    assert_eq!(moved.parent_id, 202);
+    assert_eq!(moved.fver, 7, "rename bumps fver once and move bumps it once");
+    let move_calls = h.server.move_requests();
+    let move_call = move_calls.last().expect("POST batch/move request");
+    assert_eq!(move_call["fileids"], json!([201]));
+    assert_eq!(move_call["target_groupid"], GROUP_ID);
+    assert_eq!(move_call["target_parentid"], 202);
+    assert_eq!(h.server.commits().len(), commits_before);
+    assert_eq!(h.server.blob_downloads().len(), blobs);
+    assert!(h.server.children(ROOT_ID).iter().all(|node| node.id != 201));
+    assert!(h.server.children(202).iter().any(|node| node.id == 201 && node.name == "hello-moved.txt"));
+    let expected = BTreeMap::from([
+        ("Root/docs/hello-moved.txt".to_string(), b"hello from remote\n".to_vec()),
+        ("Root/nested-moved.txt".to_string(), b"nested remote content\n".to_vec()),
+    ]);
+    assert_eq!(local_files(&h.root), expected);
+    let rows = baseline_rows(&h.state);
+    assert_eq!(rows["Root/docs/hello-moved.txt"]["remote_id"], 201);
+    assert_eq!(rows["Root/docs/hello-moved.txt"]["parent_id"], 202);
+    assert_eq!(rows["Root/docs/hello-moved.txt"]["fver"], 7);
+
+    // Converged; the local tree and the remote tree agree.
+    let mutations = h.server.mutations();
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.server.mutations(), mutations);
+    assert_eq!(h.server.blob_downloads().len(), blobs);
+    assert_eq!(local_files(&h.root), h.server.remote_tree(ROOT_ID, "Root"));
+}

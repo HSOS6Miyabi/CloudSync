@@ -1,7 +1,8 @@
 use crate::model::{digest,Entry,Manifest,valid_path};
+use crate::wps::{WpsClient,WpsIdentity};
 use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
-use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path, time::{Duration,UNIX_EPOCH}};
+use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path,sync::Arc, time::{Duration,UNIX_EPOCH}};
 use reqwest::blocking::Client;
 type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
 extern "C"{
@@ -76,10 +77,17 @@ fn parse_restic(b:&[u8])->Result<crate::restic::Reference>{
     let i:ResticIdentity=serde_json::from_slice(b)?;
     ensure!(i.provider=="CloudSync.Restic","foreign repository placeholder");i.reference.validate()?;Ok(i.reference)
 }
+fn wps_identity(i:&WpsIdentity)->Result<Vec<u8>>{
+    i.validate()?;
+    let b=serde_json::to_vec(i)?;
+    ensure!(b.len()<=4096,"WPS placeholder identity exceeds 4096 bytes");Ok(b)
+}
+fn parse_wps(b:&[u8])->Result<WpsIdentity>{WpsIdentity::parsed(b)}
 fn validate_identity(b:&[u8])->Result<()>{
     if b==EXCLUDED_ID{return Ok(())}
     if parse(b).is_ok(){return Ok(())}
-    parse_restic(b).map(|_|())
+    if parse_restic(b).is_ok(){return Ok(())}
+    parse_wps(b).map(|_|())
 }
 pub fn restic_placeholder(p:&Path)->Result<Option<super::ResticInfo>>{
     if !is_placeholder(p){return Ok(None)}
@@ -96,16 +104,51 @@ fn parse(b:&[u8])->Result<Identity>{let id:Identity=serde_json::from_slice(b)?;e
 pub fn file_id(p:&Path)->Result<String>{let mut v=0;let mut i=0;hr(unsafe{cs_file_id(wide(p).as_ptr(),&mut v,&mut i)})?;Ok(format!("{v:x}:{i:x}"))}
 pub fn is_placeholder(p:&Path)->bool{unsafe{cs_is_cloud(wide(p).as_ptr())==1}}
 pub fn placeholder(p:&Path)->Result<Option<Entry>>{placeholder_at(p,"")}
+/// Parse a WPS placeholder identity regardless of its sync state. Used only to
+/// decide whether a local upload source was a Cloud Filter placeholder; clean
+/// placeholders are recognized through `wps_placeholder_at`.
+pub fn wps_identity_at(p:&Path)->Result<Option<WpsIdentity>>{
+    if !is_placeholder(p){return Ok(None);}
+    let Some(d)=details(p)? else{return Ok(None);};
+    if d.pin==3||d.identity==EXCLUDED_ID{return Ok(None);}
+    Ok(match parse_wps(&d.identity){Ok(id)=>Some(id),Err(_)=>None})
+}
+/// Return the WPS identity of a clean placeholder. Dirty placeholders (including
+/// partial local edits) return `None` so normal hashing sees the actual bytes.
+/// The same namespace-only exception as native placeholders applies: a rename
+/// can clear the in-sync bit without touching data, so a same-length state 2
+/// placeholder at a different name still represents its unchanged remote version.
+pub fn wps_placeholder_at(p:&Path,name:&str)->Result<Option<WpsIdentity>>{
+    if !is_placeholder(p){return Ok(None);}
+    let Some(d)=details(p)? else{return Ok(None);};
+    if d.pin==3||d.identity==EXCLUDED_ID{return Ok(None);}
+    let Ok(id)=parse_wps(&d.identity) else{return Ok(None);};
+    let clean=d.size==id.size&&(d.state==1||d.state==2&&!name.is_empty()&&name!=id.path);
+    Ok(clean.then_some(id))
+}
 pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     if !is_placeholder(p){return Ok(None);}
     if let Some(d)=details(p)?{
         if d.pin==3||d.identity==EXCLUDED_ID{return Ok(None);}
-        let id=parse(&d.identity)?;
-        // Renaming may clear the in-sync bit without changing any data.
-        // Only reuse that identity for a namespace change of the same length.
-        if d.size==id.entry.size&&(d.state==1||d.state==2&&!name.is_empty()&&name!=id.path){
-            return Ok(Some(id.entry));
+        if let Ok(id)=parse(&d.identity){
+            // Renaming may clear the in-sync bit without changing any data.
+            // Only reuse that identity for a namespace change of the same length.
+            if d.size==id.entry.size&&(d.state==1||d.state==2&&!name.is_empty()&&name!=id.path){
+                return Ok(Some(id.entry));
+            }
+            return Ok(None);
         }
+        if let Ok(id)=parse_wps(&d.identity){
+            if d.size==id.size&&(d.state==1||d.state==2&&!name.is_empty()&&name!=id.path){
+                return Ok(Some(id.entry()));
+            }
+            return Ok(None);
+        }
+        // Repository placeholders are owned by the Restic workspace, which
+        // validates their reference separately. Treat them as ordinary files
+        // here so a generic content scan hashes real (hydrated) data.
+        if parse_restic(&d.identity).is_ok(){return Ok(None);}
+        return Err(anyhow::anyhow!("invalid placeholder identity"));
     }
     Ok(None)
 }
@@ -485,6 +528,148 @@ extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,da
         let session=unsafe{&*(ctx as *const crate::restic::SharedSession)};
         let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
         let bytes=session.read_reference(&r,offset as u64,len as usize)?;
+        unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
+        Ok(())
+    });
+    match result{Ok(Ok(()))=>0,_=>1}
+}
+
+/// State shared with Cloud Filter callbacks for a WPS-backed sync root.
+/// The callback only needs the shared HTTP/session client; it never takes the
+/// synchronization database lock, so reading a placeholder can proceed while
+/// the agent is scanning or planning.
+pub struct WpsReadContext{client:Arc<WpsClient>}
+/// Online-only Cloud Filter projection of WPS cloud files.
+pub struct WpsCloud{ptr:*mut c_void,_context:Option<Box<WpsReadContext>>}
+impl WpsCloud{
+    pub fn start(root:&Path,client:Arc<WpsClient>)->Result<Self>{
+        validate_cloud_volume(root)?;
+        expose_placeholders()?;
+        let mut context=Box::new(WpsReadContext{client});let mut ptr=std::ptr::null_mut();
+        hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),&mut ptr)})?;
+        Ok(Self{ptr,_context:Some(context)})
+    }
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    /// Create a new offline placeholder with the remote size and timestamp.
+    pub fn create(&self,p:&Path,id:&WpsIdentity)->Result<()>{
+        let b=wps_identity(id)?;
+        let parent=p.parent().ok_or_else(||anyhow::anyhow!("missing placeholder parent"))?;
+        let name=p.file_name().ok_or_else(||anyhow::anyhow!("missing placeholder name"))?;
+        hr(unsafe{cs_create_version(wide(parent).as_ptr(),wide(Path::new(name)).as_ptr(),i64::try_from(id.size)?,id.modified_nanos(),b.as_ptr(),b.len() as u32)})?;
+        Ok(())
+    }
+    /// Update only the namespace/version identity of a renamed placeholder while
+    /// preserving hydrated ranges, data and pin state.
+    pub fn reidentify(&self,p:&Path,old:&WpsIdentity,new:&WpsIdentity)->Result<()>{
+        let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
+        ensure!(d.pin!=3&&d.identity!=EXCLUDED_ID,"placeholder is excluded");
+        let current=parse_wps(&d.identity)?;
+        ensure!(current==*old&&d.size==old.size,"placeholder changed before identity update");
+        ensure!(new.group_id==old.group_id&&new.file_id==old.file_id&&new.size==old.size,"placeholder content changed during rename");
+        let next=wps_identity(new)?;
+        if next==d.identity&&d.state==1{return Ok(())}
+        ensure!(d.state!=0,"locally modified placeholder");
+        let r=unsafe{cs_reidentify(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,next.as_ptr(),next.len() as u32,new.size)};
+        ensure!(hr(r)?==0,"placeholder changed before identity update");Ok(())
+    }
+    /// Replace a clean placeholder with a newer remote version without
+    /// hydrating it. An unchanged version only needs a namespace/mtime update.
+    pub fn update(&self,p:&Path,old:&WpsIdentity,new:&WpsIdentity)->Result<()>{
+        let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
+        ensure!(d.pin!=3&&d.identity!=EXCLUDED_ID,"placeholder is excluded");
+        let current=parse_wps(&d.identity)?;
+        ensure!(current.same_object(old)&&d.size==old.size,"placeholder changed before update");
+        let next=wps_identity(new)?;
+        ensure!(d.state!=0,"locally modified placeholder");
+        if d.identity==next{
+            if d.state==1{return Ok(())}
+            ensure!(hr(unsafe{cs_reidentify(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,next.as_ptr(),next.len() as u32,new.size)})?==0,"placeholder changed before update");
+            return Ok(());
+        }
+        if current.same_version(new){
+            ensure!(hr(unsafe{cs_reidentify(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,next.as_ptr(),next.len() as u32,new.size)})?==0,"placeholder changed before update");
+            return Ok(());
+        }
+        // A renamed placeholder may have lost its in-sync bit without any data
+        // changes. Mark the previous version in sync first so it can be replaced.
+        let mut previous=d.identity.clone();
+        if d.state==2{
+            let settled=WpsIdentity::new(&new.path,current.group_id,current.file_id,current.fver,current.size,current.remote_mtime,&current.fsha);
+            let settled_bytes=wps_identity(&settled)?;
+            ensure!(hr(unsafe{cs_reidentify(wide(p).as_ptr(),previous.as_ptr(),previous.len() as u32,settled_bytes.as_ptr(),settled_bytes.len() as u32,settled.size)})?==0,"placeholder changed before update");
+            previous=settled_bytes;
+        }
+        ensure!(hr(unsafe{cs_replace(wide(p).as_ptr(),previous.as_ptr(),previous.len() as u32,next.as_ptr(),next.len() as u32,i64::try_from(new.size)?,0)})?==0,"placeholder changed before update");
+        Ok(())
+    }
+    /// Remove a clean placeholder without hydrating or touching unrelated data.
+    pub fn remove(&self,p:&Path,current:&WpsIdentity)->Result<()>{
+        let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
+        ensure!(d.pin!=3&&d.identity!=EXCLUDED_ID,"placeholder is excluded");
+        let observed=parse_wps(&d.identity)?;
+        ensure!(observed==*current&&d.size==current.size,"placeholder changed before removal");
+        ensure!(d.state!=0,"locally modified placeholder");
+        let mut previous=d.identity.clone();
+        if d.state==2{
+            let settled=WpsIdentity::new(&current.path,current.group_id,current.file_id,current.fver,current.size,current.remote_mtime,&current.fsha);
+            let settled_bytes=wps_identity(&settled)?;
+            ensure!(hr(unsafe{cs_reidentify(wide(p).as_ptr(),previous.as_ptr(),previous.len() as u32,settled_bytes.as_ptr(),settled_bytes.len() as u32,settled.size)})?==0,"placeholder changed before removal");
+            previous=settled_bytes;
+        }
+        ensure!(hr(unsafe{cs_replace(wide(p).as_ptr(),previous.as_ptr(),previous.len() as u32,std::ptr::null(),0,0,1)})?==0,"placeholder changed before removal");
+        Ok(())
+    }
+    /// Turn a locally edited (now uploaded) placeholder back into a clean
+    /// placeholder for the new remote version. The caller has already verified
+    /// that the file content matches `expected`.
+    pub fn mark(&self,p:&Path,id:&WpsIdentity,expected:&Entry)->Result<()>{
+        let b=wps_identity(id)?;
+        let stamp=||->Result<(String,u64,u64)>{
+            let m=std::fs::metadata(p)?;
+            Ok((file_id(p)?,m.len(),m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64))
+        };
+        let before=stamp()?;
+        crate::model::verify_file(p,expected)?;
+        ensure!(before==stamp()?&&before.1==id.size,"local file changed before marking it in sync");
+        let (volume,file)=before.0.split_once(':').ok_or_else(||anyhow::anyhow!("invalid local file identity"))?;
+        hr(unsafe{cs_mark(wide(p).as_ptr(),b.as_ptr(),b.len() as u32,id.size,before.2,u64::from_str_radix(volume,16)?,u64::from_str_radix(file,16)?)})?;
+        Ok(())
+    }
+    /// Convert one placeholder to an ordinary local file, keeping its data.
+    pub fn revert_local(&self,p:&Path)->Result<()>{
+        if !is_placeholder(p){return Ok(())}
+        keep_local(p)?;
+        ensure!(hr(unsafe{cs_revert(wide(p).as_ptr(),0)})?==0,"placeholder changed before restoring the local file");
+        Ok(())
+    }
+}
+impl WpsCloud{
+    pub fn disconnect(&mut self)->Result<()>{
+        hr(unsafe{cs_disconnect(self.ptr)})?;
+        self.ptr=std::ptr::null_mut();Ok(())
+    }
+}
+impl Drop for WpsCloud{
+    fn drop(&mut self){
+        if let Err(e)=self.disconnect(){
+            eprintln!("Cloud Filter disconnect failed: {e:#}");
+            // The driver may still invoke the read callback after a failed
+            // disconnect. Keep the shared client context valid until exit.
+            if let Some(context)=self._context.take(){let _=Box::leak(context);}
+        }
+    }
+}
+extern "C" fn wps_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
+    let result=std::panic::catch_unwind(||->Result<()>{
+        ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid WPS Cloud Filter read request");
+        let identity=parse_wps(unsafe{std::slice::from_raw_parts(id,n as usize)})?;
+        let start=offset as u64;
+        let end=start.checked_add(len as u64).ok_or_else(||anyhow::anyhow!("range overflow"))?;
+        ensure!(end<=identity.size,"WPS range out of bounds");
+        if len==0{return Ok(());}
+        let context=unsafe{&*(ctx as *const WpsReadContext)};
+        let bytes=context.client.read_range(identity.group_id,identity.file_id,start,len as usize)?;
+        ensure!(bytes.len()==len as usize,"WPS range length mismatch");
         unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
         Ok(())
     });

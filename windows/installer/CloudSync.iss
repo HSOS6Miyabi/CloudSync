@@ -255,12 +255,26 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ExitCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
     Log('Removing CloudSync startup registration and stored credentials.');
+    { DPAPI storage secrets (Direct storage, WPS 365 cookies and profile
+      overrides) are per-user registry values; the desktop helper removes
+      every CLOUDSYNC_UI_STORAGE_* value for the default and all profiles. }
+    if FileExists(ExpandConstant('{app}\CloudSyncDesktop.exe')) then
+    begin
+      if not Exec(ExpandConstant('{app}\CloudSyncDesktop.exe'), '--cleanup-storage-secrets',
+        ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+        Log('Could not start the storage credential cleanup helper.')
+      else
+        Log('Storage credential cleanup exit code: ' + IntToStr(ExitCode));
+    end;
     RegDeleteValue(HKCU, RunKey, 'CloudSync');
     RegDeleteValue(HKCU, SettingsKey, 'Token');
+    RegDeleteValue(HKCU, SettingsKey, 'WpsInterval');
     RegWriteStringValue(HKCU, SettingsKey, 'RegisteredRoot', '');
     RegWriteStringValue(HKCU, SettingsKey, 'RegisteredEndpoint', '');
     RegWriteStringValue(HKCU, SettingsKey, 'Cloud', '0');

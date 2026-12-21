@@ -122,6 +122,7 @@ fn checked_relative(p:&str)->Result<()>{
     ensure!(!p.is_empty()&&!p.starts_with('/')&&!p.ends_with('/')&&!p.contains(['\\',':','\0'])&&!p.chars().any(char::is_control)&&p.split('/').all(|s|!s.is_empty()&&s!="."&&s!=".."),"invalid storage path");
     Ok(())
 }
+const MAX_DELETE_DEPTH:usize=128;
 fn local_path(root:&Path,p:&str)->Result<PathBuf>{
     if p.is_empty(){return Ok(root.to_owned())}
     checked_relative(p)?;
@@ -396,6 +397,83 @@ impl Store{
             Self::Remote{op,runtime,..}=>{runtime.block_on(op.delete(p))?;Ok(())}
         }
     }
+    /// Recursively delete a directory and everything below it, or a regular
+    /// file at `p`. Missing paths are successful no-ops, so a deletion
+    /// interrupted part-way can be retried. Symbolic links are never followed.
+    pub fn delete_dir(&self,p:&str)->Result<()>{
+        checked_relative(p)?;
+        self.delete_dir_at(p,0)
+    }
+    fn delete_dir_at(&self,p:&str,depth:usize)->Result<()>{
+        ensure!(depth<=MAX_DELETE_DEPTH,"storage directory nesting exceeds {MAX_DELETE_DEPTH} levels");
+        let Some(stat)=self.stat(p)? else{
+            // Object stores may represent a directory only as a common prefix
+            // with no object of its own. Remove any children before returning.
+            let children=self.list_typed(p)?;
+            for(child,dir)in children{
+                if dir{self.delete_dir_at(&child,depth+1)?;}else{self.delete_file(&child)?;}
+            }
+            return self.delete_empty_dir(p);
+        };
+        if stat.file{return self.delete_file(p);}
+        for(child,dir)in self.list_typed(p)?{
+            if dir{self.delete_dir_at(&child,depth+1)?;}else{self.delete_file(&child)?;}
+        }
+        self.delete_empty_dir(p)
+    }
+    fn delete_empty_dir(&self,p:&str)->Result<()>{
+        match self{
+            Self::Local(root)=>match fs::remove_dir(local_path(root,p)?){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())},
+            Self::Sftp(s)=>match s.session.rmdir(&s.path(p)){Ok(())=>Ok(()),Err(e) if e.code()==ssh2::ErrorCode::SFTP(2)=>Ok(()),Err(e)=>Err(e.into())},
+            Self::Remote{op,runtime,..}=>{
+                // FTP needs the trailing slash to choose RMD rather than DELE.
+                // WebDAV accepts it for collections, and object stores treat
+                // deleting an absent directory marker as a no-op.
+                match runtime.block_on(op.delete(&format!("{p}/"))){
+                    Ok(())=>Ok(()),
+                    Err(e) if e.kind()==ErrorKind::NotFound=>Ok(()),
+                    Err(e)=>Err(e.into()),
+                }
+            }
+        }
+    }
+    fn list_typed(&self,p:&str)->Result<Vec<(String,bool)>>{
+        if !p.is_empty(){checked_relative(p)?;}
+        match self{
+            Self::Local(root)=>{
+                let iter=match fs::read_dir(local_path(root,p)?){Ok(i)=>i,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                let mut out=Vec::new();
+                for item in iter{
+                    let item=item?;let kind=item.file_type()?;
+                    ensure!(!kind.is_symlink(),"symbolic link in storage");
+                    ensure!(kind.is_file()||kind.is_dir(),"unsupported storage entry");
+                    let name=item.file_name().into_string().map_err(|_|anyhow::anyhow!("non-Unicode storage path"))?;
+                    out.push((if p.is_empty(){name}else{format!("{p}/{name}")},kind.is_dir()));
+                }
+                Ok(out)
+            }
+            Self::Sftp(s)=>{
+                let entries=match s.session.readdir(&s.path(p)){Ok(v)=>v,Err(e) if e.code()==ssh2::ErrorCode::SFTP(2)=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                entries.into_iter().map(|(path,m)|{
+                    ensure!(m.is_file()||m.is_dir(),"unsupported SFTP file type");
+                    let name=path.file_name().and_then(|s|s.to_str()).context("invalid SFTP filename")?;
+                    Ok((if p.is_empty(){name.into()}else{format!("{p}/{name}")},m.is_dir()))
+                }).collect()
+            }
+            Self::Remote{op,runtime,..}=>{
+                let path=if p.is_empty(){String::new()}else{format!("{p}/")};
+                let entries=match runtime.block_on(op.list(&path)){Ok(v)=>v,Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                let mut out=Vec::new();
+                for entry in entries{
+                    let name=entry.path().trim_end_matches('/');
+                    if name.is_empty()||name==p{continue;}
+                    ensure!(p.is_empty()||name.starts_with(&format!("{p}/")),"unexpected storage listing entry");
+                    out.push((name.to_owned(),entry.metadata().is_dir()));
+                }
+                Ok(out)
+            }
+        }
+    }
     pub fn publish(&self,p:&str,source:&Path)->Result<()>{
         checked_relative(p)?;
         if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
@@ -471,6 +549,29 @@ pub use storage_lock::StorageLock;
 #[cfg(test)]
 mod multipart_tests{
     use super::*;
+    #[test]
+    fn local_delete_dir_is_recursive_idempotent_and_prefix_safe(){
+        let t=tempfile::tempdir().unwrap();
+        let store=Store::Local(t.path().to_path_buf());
+        store.mkdir("tree/sub/deeper").unwrap();
+        store.put_bytes("tree/a.txt",b"a").unwrap();
+        store.put_bytes("tree/sub/b.txt",b"b").unwrap();
+        store.put_bytes("tree/sub/deeper/c.txt",b"c").unwrap();
+        store.put_bytes("tree2/keep.txt",b"keep").unwrap();
+        store.mkdir("empty").unwrap();
+        store.delete_dir("tree").unwrap();
+        assert!(!t.path().join("tree").exists());
+        assert_eq!(store.read_all("tree2/keep.txt").unwrap(),b"keep");
+        store.delete_dir("tree").unwrap();
+        store.delete_dir("missing").unwrap();
+        store.delete_dir("empty").unwrap();
+        assert!(!t.path().join("empty").exists());
+        store.put_bytes("single",b"one").unwrap();
+        store.delete_dir("single").unwrap();
+        assert!(!t.path().join("single").exists());
+        assert!(store.delete_dir("").is_err());
+        assert!(store.delete_dir("tree2/../tree").is_err());
+    }
     #[test]
     fn options_and_part_count(){
         let mut options=HashMap::from([("multipart_part_mib".into(),"5".into()),("multipart_concurrency".into(),"8".into()),("bucket".into(),"test".into())]);

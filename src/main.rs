@@ -39,6 +39,12 @@ enum Command{
     Restic{#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ResticCommand},
     /// Mirror local files directly to a client-owned storage destination.
     Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
+    /// Synchronize WPS 365 spaces or selected folders bidirectionally.
+    Wps{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]once:bool,#[arg(long,default_value_t=60)]interval:u64},
+    /// Restore online-only WPS files locally and remove their Cloud Filter registration.
+    WpsDetach{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf},
+    /// Inspect WPS sign-in and folder tree for the setup UI (read-only).
+    WpsInspect{#[arg(long)]storage:PathBuf,#[arg(long,default_value_t=8)]max_depth:usize,#[arg(long,default_value_t=2000)]max_nodes:usize},
     Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32},
 }
 #[derive(Subcommand)]
@@ -82,6 +88,10 @@ fn main()->Result<()>{
     match a.command{
         Command::StorageTest{storage,write}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;
+            if config.backend=="wps"{
+                cloudsync::wps::ops::connection_test(&config,write)?;
+                return Ok(());
+            }
             let store=config.open()?;
             store.list("")?;
             if write{
@@ -157,6 +167,28 @@ fn main()->Result<()>{
             register(&root,&state,"direct",false)?;
             let mut d=cloudsync::direct::Direct::open(&root,&state,&config,initialize,check_remote_mtime,delete_remote)?;
             if once{d.sync(true)}else{d.run(Duration::from_secs(interval))}
+        }
+        Command::Wps{root,state,storage,once,interval}=>{
+            ensure!(interval>=10,"WPS polling interval must be at least 10 seconds");
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            ensure!(config.backend=="wps","WPS sync requires a storage configuration with backend 'wps'");
+            let cloud=cloudsync::wps::WpsSyncOptions::from_config(&config)?.cloud_files;
+            register(&root,&state,"wps",cloud)?;
+            let mut sync=cloudsync::wps::WpsSync::open(&root,&state,&config)?;
+            if once{sync.sync(true)}else{sync.run(Duration::from_secs(interval))}
+        }
+        Command::WpsDetach{root,state,storage}=>{
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            match cloudsync::wps::detach(&root,&state,&config){
+                Ok(())=>{detached()?;println!("DETACH OK");Ok(())}
+                Err(error)=>{eprintln!("DETACH ERROR: {error:#}");Err(error)}
+            }
+        }
+        Command::WpsInspect{storage,max_depth,max_nodes}=>{
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let value=cloudsync::wps::ops::inspect(&config,max_depth,max_nodes)?;
+            println!("{}",serde_json::to_string(&value)?);
+            Ok(())
         }
         Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
             ensure!(interval>0,"invalid interval");register(&root,&state,"native",cloud_files)?;let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;

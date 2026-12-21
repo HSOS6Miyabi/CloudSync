@@ -1,0 +1,153 @@
+# WPS 365 双向同步
+
+CloudSync 的第四种连接方式是 **WPS 365**。它不是把 WPS 当作普通网盘做单向镜像，而是使用 WPS 原生客户端的文件标识、版本与 Cookie 续期语义，完成本地目录与 WPS 云盘之间的双向同步。
+
+## 用户流程
+
+Windows 设置 → Account → Synchronization mode → **WPS 365** → **Set up WPS…**
+
+1. **登录 WPS**：点 **Open WPS sign-in** 在系统浏览器登录 WPS。向导不会收集 WPS 密码，也不模拟验证码。登录后从浏览器开发者工具的任意 WPS 请求复制 `Cookie` 请求头，粘贴到掩码输入框并点 **Verify & load WPS folders**。会话只发送到 WPS 的 HTTPS 主机；不写入日志或普通配置 JSON。
+2. **选择范围**：
+   - **Entire WPS drive**：同步该账号可访问的全部空间，包括「我的企业文档」「自动备份」以及所有团队/共享团队空间；当前账号实测发现 4 个根。
+   - **Selected folders**：列出可访问团队与嵌套文件夹供勾选。可勾选整个团队根，也可只勾选任意几个具体文件夹。若同时勾选父目录和子目录，只保留父目录选择。
+3. **本地目录与选项**：选本地文件夹和独立索引目录；默认勾选双向删除传播，轮询间隔默认 60 秒（最小 10 秒）。在支持 Cloud Filter 的 NTFS 卷上，向导默认勾选 **Files On-Demand**（配置项 `cloud_files`），也可关闭“保留冲突副本”让较新修改胜出。可选配 `exclusions.txt` 保留排除项。
+4. **Review & connect**：审查账号、范围、本地目录和删除设置；**Test access** 会真实校验登录/列目录，并上传、回读、删除一个名称唯一的临时文件（默认在首个团队根，优先选择普通团队而不是自动备份空间；若清理失败会如实报告临时文件名）。保存后 Cookie 通过 Windows DPAPI 加密，启动时由桌面注入子进程环境。
+
+WPS 的 Files On-Demand 使用 Windows Cloud Filter，在支持它的 NTFS 卷默认启用；非 NTFS、无 `cldflt`/`cldapi` 的系统会明确提示并自动回退普通本地文件同步。离线时无法读取尚未水合的占位符，需要常驻 CloudSync WPS agent（仅 `--once` 结束后进程退出，无法水合，直到下次启动）。
+
+## 配置
+
+保存的配置（`%LOCALAPPDATA%\CloudSync\Storage\<profile>\<id>.json`）只包含环境变量引用，不包含 Cookie 明文：
+
+```json
+{
+  "backend": "wps",
+  "options": {
+    "scope": "folders",
+    "folders": "2438391622:401509158112,2438391622:0",
+    "delete_remote": "true",
+    "delete_local": "true",
+    "cloud_files": "true",
+    "conflict_policy": "copy"
+  },
+  "credentials": { "cookie": "CLOUDSYNC_UI_STORAGE_<32 hex>" }
+}
+```
+
+- `scope:"drive"` 忽略 `folders`，使用账号当前可访问的全部根。根集合在首次同步时绑定进状态库；以后账号新增团队不会悄悄进入旧工作区，应新建工作区或明确重绑。
+- `scope:"folders"` 的 `folders` 是逗号分隔 `group_id:file_id`；`file_id=0` 表示整个团队根，非零表示选中的文件夹。只允许数字 ID，不使用显示名称作为身份。
+- `delete_remote` / `delete_local` 分别控制本地删除是否传播到 WPS 回收站、WPS 删除是否传播到本地。默认均为 `true`，对应原生同步盘的删除传播行为；若希望保守保留，可在 JSON 或向导关闭。禁用的方向会把缺失项重新拉回/重传，而不是忽略基线造成循环。
+- `cloud_files`（Files On-Demand）：配置缺失时默认 `false`；Windows 向导在支持 Cloud Filter 时默认写入 `true`。开启后，远端新文件（除服务端导出可能改变长度的 `.pof`）创建为离线占位符，不立即下载；打开时由 Cloud Filter range 回调按需请求 WPS 签名 URL 的 HTTP Range（实测 206）。远端更新/删除/重命名会原地更新身份或移除占位符；本地编辑过的占位符在水合后走正常上传，上传成功后按新版本身份恢复为 in-sync 占位符。
+- `conflict_policy`：
+  - `copy`（默认）：两边同时修改同一普通文件且内容不同时，保留 WPS 原路径版本，并把本地编辑重命名为 `name (conflict copy <unix>).ext` 保留；下一轮上传副本，不丢任何一边。
+  - `latest`：关闭冲突副本，按修改时间较新的一方胜出；时间相同本地胜出。本地胜出时上传覆盖远端，远端胜出时下载覆盖本地。
+  - `local` / `remote`：明确让本地或远端覆盖另一方，不生成冲突副本。
+  - 文件↔目录类型变化仍始终先保留本地原内容副本再应用远端类型，避免目录子树被静默替换。
+- `check_seconds` 可作为向导元数据，同步进程实际轮询周期由命令行 `--interval`（桌面自动取所选值并限制 ≥10 秒）决定。
+- 命令行/手工配置可使用 `credentials.cookie` 指向环境变量（`CLOUDSYNC_WPS_COOKIE`），或在仅本地临时文件里用 `options.cookie`。**不要把真实 Cookie 提交到版本库。**
+
+CLI：
+
+```text
+cloudsync.exe wps-inspect --storage temp.json --max-depth 8 --max-nodes 2000
+cloudsync.exe storage-test --storage config.json [--write]
+cloudsync.exe wps --root D:\Sync\WPS --state D:\Sync\State --storage config.json --interval 60
+cloudsync.exe wps ... --once
+```
+
+`wps-inspect` 只读输出账号和可选文件夹树（供向导使用），不会主动调用 `grant_token` 轮换 Cookie。`storage-test --write` 只创建/删除唯一命名的临时对象。`wps --once` 执行单次同步并输出与 Direct 相同格式的 `SYNC START`、`ACTIVITY`、`SYNC SUMMARY`、`SYNC OK/ERROR` 行，桌面活动中心可直接显示。
+
+## 同步模型
+
+代码位于 `src/wps/client.rs`（WPS REST/会话/上传下载）、`src/wps/sync.rs`（三向调和）、`src/wps/cookie.rs`（Cookie 轮换合并）、`src/wps/ops.rs`（向导只读检查/连接测试）。状态目录使用独立的 `wps-sync.db`，不会向用户的 WPS 云盘写入 `.cloudsync-direct`、锁文件或索引分片。
+
+### 身份与基线
+
+基线按本地显示路径保存：云对象 `(group_id,file_id,parent_id,fver,size,mtime,fsha)`、根类型，以及上次同步时的本地 BLAKE3 内容和本地 mtime/文件标识。三向模式为：
+
+- 基线、本地、云端三者。
+- **只本地变化**：上传新文件或对同一 WPS ID 提交新版本。
+- **只云端变化**：下载到临时文件、校验 BLAKE3、原子替换本地文件并更新基线。
+- **两边同时变化且内容不同**：远端版本保留原路径（canonical），本地内容先改名为 `name (conflict copy <unix seconds>).ext` 保留；下一轮本地冲突副本作为新文件上传到云端。两边内容实际相同（例如上传后提交响应丢失）则只修复基线，不制造无意义冲突。
+- 若配置 `conflict_policy=latest|local|remote`，文件-文件冲突不再生成副本，按对应策略直接覆盖；默认 `copy` 保持上述双保留。
+- 类型变化（文件↔目录）同样走冲突保留，不静默覆盖。
+- 目录是容器；递归删除只在完整列表和基线都确认后才进行。
+- 文件重命名/移动：
+  - 远端按稳定 `(group_id,file_id)` 找到新路径时直接移动本地文件，不重新下载。
+  - 本地重命名仅在“恰好一个缺失基线的旧文件与一个新本地文件同 BLAKE3”时用 WPS rename/move，不重新上传。
+  - 有歧义、新父目录尚未在云端存在或目录整体改名时，使用安全的“新内容上传 + 旧对象删除”回退，最终内容一致；目录改名不保证保留 WPS 对象 ID。
+
+### 原生同步事件与完整列表
+
+远端写入、上传票据、对象存储直传 + `/api/v5/files/file` commit、rename/move/batch delete 以及返回对象的 `fver/fsha/fsize/groupid/parentid` 均来自 WPS 原生客户端实际使用的私有 HTTP API（逆向与 live 验证），不是通过挂载/普通文件复制或第三方 WebDAV 协议操作远端。WPS 原生同步设置 RPC、`localedit/check` 和 `developer/fileoplog/query` 在当前普通网页会话返回 404，不能作为唯一权威；CloudSync 在已验证的原生变更事件端点上补充了同步通知：
+
+- `GET /api/v3/events/status_info`（实测 200）返回每个团队空间的 `last_event.id`/`unread`。WPS `run` 成功完成一次完整对账后记录所选根的最新事件游标；空闲时每 `min(interval,15s)`（下限 5 秒）读取一次原生事件状态。若所选团队空间的 `last_event.id` 改变，则提前触发下一次完整对账，而不是机械等待 60 秒轮询。
+- 若事件接口失败、范围包含不报告事件状态的私有/自动备份空间，或事件数据不完整，则自动退回固定间隔轮询；任何事件只作为“可能变化”的触发器，最终的增删改、删除确认、冲突和幂等仍以完整 WPS v5 列表、对象 ID 与 `fver/fsha/fsize` 比较为准，避免把通知丢失或未知事件类型误当作完成状态。
+- 完整列表仍分页 `GET /api/v5/groups/{gid}/files?...`，看到 `next_offset=-1` 才形成快照；空页/无进展/错误均不当作删除。普通文件上传走原生同款 `create_update` 票据和 commit，同父同名更新同一 file ID并递增 `fver`，不使用本地目录镜像或简单覆盖复制。
+
+远程删除只在之前的基线对象已不在完整快照中时发生；首次连接时云端已有文件与本地已有文件按无基线冲突保留两边。此路径不依赖本机安装或运行 WPS 客户端（`wpscloudsvr.exe`）。
+
+### 上传与版本
+
+普通文件使用 WPS v5 `create_update` 票据 + 对象存储 PUT/兼容 multipart POST + `/api/v5/files/file` commit。live 实测同一父目录同名 `create_update` 会更新**同一个 file ID**，`fver` 递增；CloudSync 在上传后重新分页列出该目录，按名称与 ID 解析新版本，只有确认结果唯一后才更新基线。上传期间本地内容会先复制到工作临时文件并校验 BLAKE3，防止边改边传。
+
+API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`、`header.x-obs-save-key` 等“位置描述”而不是字面 JSON 字段；客户端按实际响应头/JSON/XML 兼容解析，并以 `store` 与 key 语义提交。文件存储 URL 是独立的签名地址，**不向对象存储发送 WPS Cookie**，只带必要 UA/Referer。未实现 native 的后台分块/秒传/fcsync 补丁与专用策略，普通上传在单个 HTTP 请求中完成，受 WPS 普通票据支持范围内运行。
+
+### 删除与冲突恢复
+
+- 本地删除→云端调用 batch delete（进入 WPS 回收站），随后清理基线与 pending 状态。目录删除不逐文件调用：如果子项均未修改，直接删除整个远端目录；若子树有新修改/新文件，则把这些本地内容重新上传保留。
+- 云端删除→本地仅在基线确认原对象未被其他端修改时删除本地文件/目录；若云端对象已更新而本地缺失，会恢复云端版本；若本地也被修改而云端被删，则保留并重新上传本地版本。
+- 云端 `fileTaskDuplicated`、`apiRateLimitExceede`、`serviceUnavailable`、`tryLate`、HTTP 429 有有界指数退避重试（最长约 8 次），不会像旧 OpenList WPS 驱动那样无限 500ms 重试。普通网络错误本轮失败后整轮稍后重试，不更新未确认的基线。
+- 所有操作完成一部分后即持久化对应基线；中断后下一轮可续。写入云端后、保存基线前崩溃时，若两端内容哈希相同会直接修复基线。
+
+## 登录续期与安全
+
+- 原生参考实现和 `kaccountsdk` 的 `grant_token(refresh_token)` 已实盘确认。`account.wps.cn` 是完整原生会话的通用续期主机；`account.kdocs.cn` 只适合旧混合/仅根 Cookie，对含路径限定 `rtk/rtk_p/itk` 的新会话返回 401 `TokenInvalid: authorization unsupported`。CloudSync 统一请求 `https://account.wps.cn/passport/secure/api/grant_token`，JSON 仅 `{"grant_type":"refresh_token"}`。
+- 成功需 HTTP 成功、JSON `result=="ok"` 且至少返回一个 `Set-Cookie`。`exp/nexp` 是 TTL 秒（`nexp` 优先、`exp` 回退，最小 30s，默认 9h），原生新会话实测 `nexp=129600`（36h）。单次刷新 15s 超时。
+- Cookie 以完整有序扁平 Jar 合并：同名更新且保留位置，新名追加，`Max-Age=0`/空值删除；只改属性且值不变不重写文件。新会话续期会真实轮换 `kso_sid/cv/rtk/itk/rtk_p`、删除 `rtk_s`，旧驱动式“只写 exp/nexp”不够。
+- 启动认证先 `/api/v3/islogin` 校验账户，再主动续期。刷新失败保留旧 Cookie，退避 30s→15min 后重试；API 若返回 `TokenInvalid/userNotLogin` 等认证错误仅重试刷新一次。若账户侧已重置会话（如 `RESET_MY_PASSWORD`），同步报错并停止循环重试，等待用户重新粘贴 Cookie。
+- 界面保存的种子 Cookie 由 DPAPI 保护。Agent 首轮续期后把轮换后的完整 Cookie 原子写入 `<state>/wps-session.json`（Unix 0600；Windows 继承当前用户状态目录 ACL），只保存当前用户可读。文件不进入 WPS 云盘、不写日志。若用户换了新的种子 Cookie，其 hash 不同会自动覆盖旧轮换状态；相同种子保留轮换结果以便重启继续。
+- 一个本地工作区一个进程锁（`Workspace::open`）且一个账号/范围一个状态库；WPS 没有 CloudSync 服务端锁，**多个设备/客户端同时写同一 WPS 文件夹时无法原子互斥**，依赖 WPS 的 `fver` 检测、同名更新和冲突副本。建议同一范围一次只由一个 CloudSync 工作区同步；对强一致多写需要等待 WPS 提供条件写/原生同步锁语义。
+
+## 实测记录
+
+用真实授权账号新登录会话（密码登录经 Geetest 滑块）验证，Cookie 从未写入仓库：
+
+1. `wps-inspect` 返回账号 1662033382 / company 619603640，4 个根：我的企业文档（44项）、自动备份（2项）、MoeTeam（3项）、数据集（1项），以及文件夹树。
+2. `storage-test --write` 在 MoeTeam 上传、下载校验、删除唯一测试对象成功并确认列表消失。
+3. 在 MoeTeam 专用 `CloudSync-SyncProbe-*` 文件夹（现已清理/进回收站）做端到端：
+   - 初始空本地→下载 `remote-origin.txt`；无变化次轮无操作；
+   - 本地新增→上传；本地改已有文件→同一 WPS file ID 更新，`fver` 增加；
+   - 远端修改/新增→下载并校验；同时两边改同一文件→远端原路径保留，本地生成 `remote-origin (conflict copy 1797853001).txt` 保存本地编辑，次轮该副本上传为新远端文件（新 ID），再下一轮幂等；
+   - 本地删除文件→WPS 文件消失；远端删除文件→本地删除；本地新建嵌套文件夹/文件→远端同样出现；远端新建嵌套文件夹/文件→本地出现；删除远端目录→本地递归删除；删除本地目录→远端目录消失；
+   - 本地重命名文件→WPS 同 ID rename（`fver` 保持，mtime 更新），无重传；远端重命名→本地改名，无重下；次轮幂等。
+4. 累计旧/新会话只读探测 120 次、原生 `/api/v3/events/status_info` 返回团队事件游标；真实上传版本探测与上述双向写测试；所有测试对象已从正常列表清理，WPS 回收站可能保留删除记录。
+5. Windows 本机（Server 2025 build26100、NTFS、`cldflt` 运行）Cloud Filter 测试全部通过：WPS 离线占位符创建不触发下载、打开时 Range 水合且不向对象存储发送 Cookie、远端更新原地更新占位符不水合、远端删除/重命名、本地编辑上传后重新标记、远程事件提前唤醒空闲 agent、`detach.request` 及离线 `wps-detach` 水合并恢复普通文件、冲突副本默认策略与 `latest/local/remote` opt-out 策略。真实 WPS 账号上还验证了签名 URL 的 256+64 字节重叠 Range 与 206 `Content-Range`。
+
+## Files On-Demand（Windows Cloud Filter）
+
+- WPS 模式在 `cloud_files=true`（向导在支持的 Windows 上默认开启）注册 Cloud Filter sync root；占位符 identity 是 `CloudSync.Wps`，包含稳定 `group_id/file_id/fver/size/fsha`，用确定性合成哈希区分“仍与远端版本一致的未水合占位符”和“用户已本地修改的脏占位符”。本地修改/写回以真实 BLAKE3 识别并正常上传。
+- Cloud Filter range 回调重新申请 WPS 签名下载 URL（不向对象存储发送 Cookie），只带必要 UA/Referer 请求 Range；验证 206 `Content-Range` 并兼容忽略 Range 的 200 回退。真实 WPS 私有空间文件的 Range 206 已 live 验证（736,228 字节文件），重叠范围结果逐字节匹配。
+- 远端新文件创建离线占位符；远端新版本更新身份不水合；远端删除通过 Cloud Filter 删除占位符；远端重命名保留 identity 并重新识别；本地编辑上传后按新版本身份恢复 in-sync 占位符。Cloud Filter 不可用/非 NTFS/单次创建失败时自动回退普通下载，绝不把普通文件误记为合成哈希基线。
+- 断开连接保留注册与离线占位符（下次 WPS agent 启动重新连接可水合）；**Keep files locally / Detach** 会水合所有占位符、解除注册并清理；断开状态 UI 调用 `cloudsync wps-detach --root … --state … --storage …`，卸载器尽力清理。`--once` 退出后没有 provider，未水合占位符不能读取，直到常驻 WPS agent 再次启动。
+- 本机 `cldflt` / `CldFlt` 已运行，D: 为 NTFS，无需额外 Windows 可选功能；release 原生 Cloud Filter 也用 `attrib O`、reparse tag `0x9000401a`、未分配簇 `LCN:-1` 和运行时水合验证。
+
+## 已知边界
+
+- WPS 禁止直接上传以 `.` 开头的名称；同步扫描会跳过任何路径段以 `.` 开头的本地项（工作目录 `.cloudsync-work` 本来也排除），UI/文档明确提示。若用户将普通文件改名为隐藏名，它会被当作本地删除传播，改名回可见名后再出现；不会把 `_name` 偷偷当成原名。
+- 完整目录列表保证删除不漏，但目录特别大时请求量随条目增长；默认 60 秒、最小 10 秒。原生事件游标只作提前触发提示，不单独决定增删改；事件接口失败的私有/自动备份空间退回固定轮询。
+- 支持普通文件及 WPS 可下载导出的文件。ProcessOn `.pof` 等服务端导出内容可能与 `fsize` 不同（导出 PNG），基线分离保存云端原 `remote_size` 与实际本地内容 `size`/hash，不把长度不同误报为下载损坏；某些原生在线文档若下载 URL 为空/格式无法往返，会按文件错误报告，不会生成空文件。未逐个验证所有在线文档类型。
+- 目录级 rename 尚无 ID 保持优化，回退会删除旧远端目录并上传/重建新目录；文件级 rename/move 已优化（同目录）、跨目录已实现 rename+move。
+- 普通上传走 v5 的 create_update 票据路径；不含 rapid 秒传、分块续传、fcsync 差异上传、WPS 在线编辑回调或原文恢复历史。单文件失败则本轮报错下一轮重试。
+- WPS Files On-Demand 只把远端普通文件做成占位符；本地新建/上传的普通文件保留为普通文件（原本是 WPS 占位符的，上传成功后恢复占位符）。`.pof` 等服务端导出可能改变长度/格式的文件总是完整下载。Cloud Filter 仅支持 NTFS，其他卷或不可用环境自动回退普通文件。
+- 初始无基线的同路径两边都有文件时不会静默覆盖已有 WPS 内容：下载校验后若内容哈希相同仅采纳基线；不同则保留冲突副本。
+
+## 测试
+
+```powershell
+$env:PATH='D:\Users\azusa\.cargo\bin;D:\Users\azusa\tools\strawberry-perl\perl\bin;D:\Users\azusa\tools\strawberry-perl\c\bin;'+$env:PATH
+cargo test --lib wps
+cargo test --test wps_mock
+```
+
+`src/wps/cookie.rs` 与 `src/wps/sync.rs` 的单元测试覆盖 Cookie 属性不重写、轮换/新增/删除、TTL、选项边界、安全文件名、基线与远端修订比较；`tests/wps_mock.rs` 用本地回环假 WPS 服务覆盖授权续期、分页、下载、上传、更新、冲突与双向删除，不访问真实 WPS、不需要 Cookie。Live 测试为人工/代理执行，不作为默认 CI 依赖。

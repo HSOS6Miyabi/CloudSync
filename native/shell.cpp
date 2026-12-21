@@ -11,6 +11,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <string>
 #include <vector>
+#include <filesystem>
 #include <cstdint>
 #include <cwchar>
 #include <cstdio>
@@ -96,10 +97,21 @@ std::wstring icon(){
     wchar_t module[32768]{};
     auto n=GetModuleFileNameW(nullptr,module,32768);
     if(n&&n<32768){
-        std::wstring path(module,n);auto slash=path.find_last_of(L'\\');
-        if(slash!=std::wstring::npos){
-            path.resize(slash+1);path+=L"CloudSyncDesktop.exe";
-            if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)return path+L",0";
+        std::filesystem::path location(module);
+        auto directory=location.parent_path();
+        auto desktop=directory/L"CloudSyncDesktop.exe";
+        if(GetFileAttributesW(desktop.c_str())!=INVALID_FILE_ATTRIBUTES)return desktop.wstring()+L",0";
+        // Always give registered sync roots the branded folder icon, including
+        // development agents running from target/ without the desktop shell
+        // binary beside them. The .ico is a tracked application asset.
+        for(auto candidate: {directory/L"cloudsync.ico",directory/L"CloudSync.ico",directory/L"windows"/L"assets"/L"cloudsync.ico"}){
+            if(GetFileAttributesW(candidate.c_str())!=INVALID_FILE_ATTRIBUTES)return candidate.wstring()+L",0";
+        }
+        // target/<profile>/cloudsync.exe -> repository windows/assets.
+        auto parent=directory.parent_path();
+        if(!parent.empty()){
+            auto repo= parent.parent_path()/L"windows"/L"assets"/L"cloudsync.ico";
+            if(GetFileAttributesW(repo.c_str())!=INVALID_FILE_ATTRIBUTES)return repo.wstring()+L",0";
         }
     }
     return L"%SystemRoot%\\System32\\shell32.dll,3";

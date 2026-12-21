@@ -1,0 +1,1805 @@
+//! Bidirectional, ID-aware WPS Cloud Drive synchronization.
+//!
+//! WPS has no endpoint that accepts CloudSync's native protocol, and its
+//! folders may already contain user data. This engine therefore keeps a local
+//! SQLite baseline of WPS file identities plus last-synced local content hashes:
+//! * remote/cloud changes are discovered by complete, paginated listings and
+//!   WPS revision fields (`fver`, `mtime`, `fsize`, `fsha`);
+//! * local changes use CloudSync's BLAKE3 entry hashes with an mtime/size cache;
+//! * only one-sided changes apply automatically;
+//! * concurrent edits preserve both copies: the cloud version stays canonical
+//!   and the local edit is renamed to a conflict copy and uploaded next pass;
+//! * roots are pinned by numeric IDs so changing a display name cannot redirect
+//!   a destructive operation. Root containers are never renamed or deleted.
+
+use super::client::{WpsClient, WpsFile, WpsIdentity, WpsSpace};
+use crate::cloud::{self, wps_placeholder_at, WpsCloud};
+use crate::exclusions::Rules;
+use crate::model::{self, Entry, Entries, Workspace};
+use crate::remote_store::Config;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_REMOTE_NODES: usize = 500_000;
+const MAX_DEPTH: usize = 96;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Options {
+    /// `drive` synchronizes every accessible WPS space. `folders` uses the
+    /// explicit `folders=group:file,...` selection.
+    pub scope: String,
+    #[serde(default)]
+    pub folders: String,
+    #[serde(default = "yes")]
+    pub delete_remote: bool,
+    #[serde(default = "yes")]
+    pub delete_local: bool,
+    #[serde(default = "default_interval")]
+    pub check_seconds: u64,
+    /// Optional Windows Cloud Filter Files-On-Demand projection. Off by default
+    /// so WPS workspaces remain ordinary local files unless explicitly enabled.
+    #[serde(default)]
+    pub cloud_files: bool,
+    /// How two concurrently changed files are reconciled. `copy` (default)
+    /// preserves the local edit as a conflict copy and keeps the remote version
+    /// canonical; `latest` lets the newer mtime win (a tie favours local);
+    /// `local` uploads the local file over the remote version; `remote`
+    /// downloads the remote version over the local file. File/directory type
+    /// mismatches always preserve a conflict copy.
+    #[serde(default = "default_conflict_policy")]
+    pub conflict_policy: String,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_interval() -> u64 {
+    60
+}
+fn default_conflict_policy() -> String {
+    "copy".into()
+}
+
+impl Options {
+    pub fn from_config(config: &Config) -> Result<Self> {
+        let scope = config.options.get("scope").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_else(|| "drive".into());
+        ensure!(matches!(scope.as_str(), "drive" | "folders"), "WPS option scope must be 'drive' or 'folders'");
+        let folders = config.options.get("folders").cloned().unwrap_or_default();
+        if scope == "folders" {
+            ensure!(!super::parse_folders(&folders)?.is_empty(), "WPS folders scope requires at least one selected folder");
+        }
+        let boolean = |key: &str, fallback: bool| -> Result<bool> {
+            match config.options.get(key).map(|v| v.trim().to_ascii_lowercase()) {
+                None => Ok(fallback),
+                Some(value) if matches!(value.as_str(), "true" | "1" | "yes" | "on") => Ok(true),
+                Some(value) if matches!(value.as_str(), "false" | "0" | "no" | "off") => Ok(false),
+                Some(_) => bail!("WPS option {key} must be true or false"),
+            }
+        };
+        let check_seconds = match config.options.get("check_seconds") {
+            Some(value) => {
+                let seconds: u64 = value.parse().context("WPS check_seconds must be a positive integer")?;
+                ensure!((10..=86_400).contains(&seconds), "WPS check_seconds must be between 10 and 86400");
+                seconds
+            }
+            None => default_interval(),
+        };
+        let conflict_policy = config.options.get("conflict_policy").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_else(|| "copy".into());
+        ensure!(matches!(conflict_policy.as_str(), "copy" | "latest" | "local" | "remote"), "WPS option conflict_policy must be copy, latest, local, or remote");
+        Ok(Self {
+            scope,
+            folders,
+            delete_remote: boolean("delete_remote", true)?,
+            delete_local: boolean("delete_local", true)?,
+            check_seconds,
+            cloud_files: boolean("cloud_files", false)?,
+            conflict_policy,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Baseline {
+    kind: String,
+    hash: String,
+    size: u64,
+    local_mtime: u64,
+    local_file_key: String,
+    group_id: i64,
+    remote_id: i64,
+    parent_id: i64,
+    remote_name: String,
+    fver: i64,
+    remote_mtime: i64,
+    remote_size: u64,
+    fsha: String,
+}
+
+impl Baseline {
+    fn local_entry(&self) -> Entry {
+        Entry {
+            kind: self.kind.clone(),
+            hash: self.hash.clone(),
+            size: self.size,
+            modified: self.local_mtime,
+            file_key: self.local_file_key.clone(),
+            ..Entry::default()
+        }
+    }
+    fn from_parts(local: &Entry, remote: &WpsFile, parent_id: i64) -> Self {
+        Self {
+            kind: if remote.is_folder() { "dir".into() } else { "file".into() },
+            hash: local.hash.clone(),
+            size: local.size,
+            local_mtime: local.modified,
+            local_file_key: local.file_key.clone(),
+            group_id: remote.groupid,
+            remote_id: remote.id,
+            parent_id,
+            remote_name: remote.fname.clone(),
+            fver: remote.fver,
+            remote_mtime: remote.mtime,
+            remote_size: remote.fsize.max(0) as u64,
+            fsha: remote.fsha.clone(),
+        }
+    }
+    fn dir(group_id: i64, remote_id: i64, parent_id: i64, remote_name: &str, remote_mtime: i64, fver: i64) -> Self {
+        Self {
+            kind: "dir".into(),
+            hash: String::new(),
+            size: 0,
+            local_mtime: 0,
+            local_file_key: String::new(),
+            group_id,
+            remote_id,
+            parent_id,
+            remote_name: remote_name.to_owned(),
+            fver,
+            remote_mtime,
+            remote_size: 0,
+            fsha: String::new(),
+        }
+    }
+    fn local_matches(&self, local: &Entry) -> bool {
+        self.kind == local.kind && self.hash == local.hash && self.size == local.size
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Root {
+    display: String,
+    group_id: i64,
+    folder_id: i64,
+}
+
+#[derive(Clone, Debug)]
+struct RemoteNode {
+    path: String,
+    group_id: i64,
+    id: i64,
+    parent_id: i64,
+    kind: String,
+    remote_name: String,
+    size: u64,
+    mtime: i64,
+    fver: i64,
+    fsha: String,
+    is_root: bool,
+}
+
+impl RemoteNode {
+    fn from_file(path: String, file: &WpsFile, parent_id: i64, is_root: bool) -> Self {
+        Self {
+            path,
+            group_id: file.groupid,
+            id: file.id,
+            parent_id,
+            kind: if file.is_folder() { "dir".into() } else { "file".into() },
+            remote_name: file.fname.clone(),
+            size: file.fsize.max(0) as u64,
+            mtime: file.mtime,
+            fver: file.fver,
+            fsha: file.fsha.clone(),
+            is_root,
+        }
+    }
+    fn as_file(&self) -> WpsFile {
+        WpsFile {
+            id: self.id,
+            groupid: self.group_id,
+            parentid: self.parent_id,
+            fname: self.remote_name.clone(),
+            fsize: self.size as i64,
+            ftype: if self.kind == "dir" { "folder".into() } else { "file".into() },
+            ctime: 0,
+            mtime: self.mtime,
+            fver: self.fver,
+            fsha: self.fsha.clone(),
+            deleted: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Action {
+    Conflict { path: String },
+    CreateRemoteDir { path: String },
+    CreateLocalDir { path: String },
+    DeleteRemoteDir { path: String },
+    DeleteLocalDir { path: String },
+    UploadNew { path: String },
+    UpdateFile { path: String },
+    DownloadFile { path: String },
+    CreatePlaceholder { path: String },
+    UpdatePlaceholder { path: String },
+    DeleteLocalPlaceholder { path: String },
+    DeleteRemoteFile { path: String },
+    DeleteLocalFile { path: String },
+}
+
+impl Action {
+    fn path(&self) -> &str {
+        match self {
+            Self::Conflict { path }
+            | Self::CreateRemoteDir { path }
+            | Self::CreateLocalDir { path }
+            | Self::DeleteRemoteDir { path }
+            | Self::DeleteLocalDir { path }
+            | Self::UploadNew { path }
+            | Self::UpdateFile { path }
+            | Self::DownloadFile { path }
+            | Self::CreatePlaceholder { path }
+            | Self::UpdatePlaceholder { path }
+            | Self::DeleteLocalPlaceholder { path }
+            | Self::DeleteRemoteFile { path }
+            | Self::DeleteLocalFile { path } => path,
+        }
+    }
+    fn phase(&self) -> u8 {
+        match self {
+            Self::Conflict { .. } => 0,
+            Self::CreateRemoteDir { .. } | Self::CreateLocalDir { .. } => 1,
+            Self::UploadNew { .. } | Self::UpdateFile { .. } | Self::DownloadFile { .. } | Self::CreatePlaceholder { .. } | Self::UpdatePlaceholder { .. } => 2,
+            Self::DeleteRemoteFile { .. } | Self::DeleteLocalFile { .. } | Self::DeleteLocalPlaceholder { .. } => 3,
+            Self::DeleteRemoteDir { .. } | Self::DeleteLocalDir { .. } => 4,
+        }
+    }
+    fn depth(&self) -> usize {
+        self.path().matches('/').count()
+    }
+}
+
+pub struct WpsSync {
+    w: Workspace,
+    db: Connection,
+    client: Arc<WpsClient>,
+    options: Options,
+    roots: Vec<Root>,
+    baseline: BTreeMap<String, Baseline>,
+    provider: Option<WpsCloud>,
+}
+
+impl WpsSync {
+    pub fn open(root: &Path, state: &Path, config: &Config) -> Result<Self> {
+        ensure!(config.backend == "wps", "WPS sync requires backend 'wps'");
+        let options = Options::from_config(config)?;
+        #[cfg(not(windows))]
+        ensure!(!options.cloud_files, "WPS option cloud_files (Files On-Demand) requires Windows");
+        let w = Workspace::open(root, state)?;
+        let client = Arc::new(WpsClient::from_config(config, Some(&w.state))?);
+        let info = client.authenticate().context("sign in to WPS")?;
+        let spaces = client.list_spaces().context("list WPS spaces")?;
+        let mut roots = resolve_roots(config, &options, &spaces, &client)?;
+        ensure!(!roots.is_empty(), "no WPS spaces or folders are available for this account");
+        // Stable identity binding: account + numeric selected roots. Display
+        // names and cookies are deliberately excluded.
+        let selections: Vec<(i64, i64)> = roots.iter().map(|r| (r.group_id, r.folder_id)).collect();
+        let binding = model::digest(&serde_json::to_vec(&serde_json::json!({
+            "userid": info.userid,
+            "companyid": info.companyid,
+            "scope": options.scope,
+            "roots": selections,
+        }))?);
+        let db = Connection::open(w.state.join("wps-sync.db")).context("open WPS sync state")?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             CREATE TABLE IF NOT EXISTS wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;",
+        )?;
+        let previous: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0)).optional()?;
+        if let Some(previous) = previous {
+            ensure!(previous == binding, "WPS sync state belongs to a different account or folder selection; use a new index directory or the original selection");
+        } else {
+            db.execute("INSERT INTO wps_meta VALUES('binding',?1)", [&binding])?;
+        }
+        let mut baseline = BTreeMap::new();
+        {
+            let mut query = db.prepare("SELECT path,data FROM wps_base ORDER BY path")?;
+            let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (path, data) = row?;
+                let item: Baseline = serde_json::from_str(&data).with_context(|| format!("decode WPS baseline {path}"))?;
+                baseline.insert(path, item);
+            }
+        }
+        // Root display labels are pinned only by ID. Keep names in memory for
+        // presentation; duplicate/colliding names are disambiguated by ID.
+        let mut used = HashSet::new();
+        for root_item in roots.iter_mut() {
+            let base = root_item.display.clone();
+            let mut suffix = if root_item.folder_id != 0 { root_item.folder_id } else { root_item.group_id };
+            while !used.insert(root_item.display.to_lowercase()) {
+                root_item.display = format!("{base} ({suffix})");
+                suffix = suffix.wrapping_add(1);
+            }
+        }
+        let mut provider = None;
+        if options.cloud_files {
+            match WpsCloud::start(&w.root, client.clone()) {
+                Ok(connected) => provider = Some(connected),
+                Err(error) => {
+                    if cloud::owned_root(&w.root)? {
+                        return Err(error).context("WPS Files On-Demand is enabled but the existing Cloud Filter root could not be connected");
+                    }
+                    // The configuration may be shared with a machine that has
+                    // no Cloud Filter. Match the UI promise: keep synchronizing
+                    // normally and download files unless placeholders are live.
+                    eprintln!("WPS Files On-Demand unavailable ({error:#}); downloading files normally");
+                }
+            }
+        } else if cloud::owned_root(&w.root)? {
+            // A previous WPS Files-On-Demand (or other CloudSync cloud) run
+            // left this root registered. With the option off, restore ordinary
+            // local files so later reads do not depend on a provider callback.
+            let mut connected = WpsCloud::start(&w.root, client.clone()).context("connect WPS Files On-Demand to restore existing online-only files")?;
+            let hydrated = cloud::hydrate_tree(&w.root);
+            let disconnected = connected.disconnect();
+            drop(connected);
+            hydrated.context("download online-only files before disabling WPS Files On-Demand")?;
+            disconnected.context("disconnect WPS Cloud Filter provider")?;
+            cloud::revert_tree(&w.root, false)?;
+            cloud::ensure_plain_tree(&w.root)?;
+            cloud::unregister(&w.root)?;
+        }
+        Ok(Self { w, db, client, options, roots, baseline, provider })
+    }
+
+    fn save_baseline(&self, path: &str, value: &Baseline) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",
+            params![path, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    fn remove_baseline(&self, path: &str) -> Result<()> {
+        self.db.execute("DELETE FROM wps_base WHERE path=?1", [path])?;
+        Ok(())
+    }
+
+    fn remove_baseline_tree(&self, path: &str) -> Result<()> {
+        self.db.execute("DELETE FROM wps_base WHERE path=?1 OR path LIKE ?2 ESCAPE '\\'", params![path, format!("{}/%", escape_like(path))])?;
+        Ok(())
+    }
+
+    /// Files with server-converted download content (ProcessOn `.pof`) may not
+    /// have a local length equal to the listing's `fsize`, so they are always
+    /// downloaded normally. Everything else regular can be an online placeholder.
+    fn placeholder_eligible(path: &str) -> bool {
+        !path.to_ascii_lowercase().ends_with(".pof")
+    }
+
+    /// Build the placeholder identity for a remote file if this version is a
+    /// regular, non-converted file that fits in a Cloud Filter identity.
+    fn placeholder_identity(&self, path: &str, node: &RemoteNode) -> Option<WpsIdentity> {
+        if node.kind != "file" || !Self::placeholder_eligible(path) {
+            return None;
+        }
+        let identity = WpsIdentity::new(path, node.group_id, node.id, node.fver, node.size, node.mtime, &node.fsha);
+        identity.validate().ok()?;
+        if serde_json::to_vec(&identity).ok()?.len() > 4096 {
+            return None;
+        }
+        Some(identity)
+    }
+
+    /// Identity of the WPS placeholder that a clean scanned entry represents,
+    /// or `None` when the local path is an ordinary file or a dirty placeholder
+    /// (whose actual contents must be hashed and uploaded).
+    fn clean_placeholder(&self, path: &str, entry: &Entry) -> Option<WpsIdentity> {
+        if self.provider.is_none() || entry.kind != "file" {
+            return None;
+        }
+        let p = self.w.path(path).ok()?;
+        let identity = wps_placeholder_at(&p, path).ok()??;
+        (entry.hash == identity.hash() && entry.size == identity.size).then_some(identity)
+    }
+
+    fn new_file_action(&self, path: &str, node: &RemoteNode) -> Action {
+        if self.provider.is_some() && self.placeholder_identity(path, node).is_some() {
+            Action::CreatePlaceholder { path: path.to_owned() }
+        } else {
+            Action::DownloadFile { path: path.to_owned() }
+        }
+    }
+
+    /// Resolve a file/file conflict where both sides changed according to
+    /// `conflict_policy`. `copy` keeps the existing conflict-copy behavior.
+    fn conflict_policy_action(&self, path: &str, local: &Entry, remote: &RemoteNode) -> Action {
+        match self.options.conflict_policy.as_str() {
+            "local" => Action::UpdateFile { path: path.to_owned() },
+            "remote" => Action::DownloadFile { path: path.to_owned() },
+            "latest" => {
+                let remote_nanos = (remote.mtime.max(0) as u64).saturating_mul(1_000_000_000);
+                if local.modified >= remote_nanos {
+                    Action::UpdateFile { path: path.to_owned() }
+                } else {
+                    Action::DownloadFile { path: path.to_owned() }
+                }
+            }
+            _ => Action::Conflict { path: path.to_owned() },
+        }
+    }
+
+    /// After a rename/move keep a clean placeholder's Cloud Filter identity
+    /// pointing at the new path and revision without hydrating its data.
+    fn settle_placeholder_after_move(&mut self, path: &str, next: &WpsIdentity, entry: &mut Entry, base: &mut Baseline) -> Result<()> {
+        let Some(provider) = self.provider.as_ref() else { return Ok(()) };
+        let p = self.w.path(path)?;
+        let Ok(Some(current)) = wps_placeholder_at(&p, path) else { return Ok(()) };
+        if entry.kind != "file" || current.hash() != entry.hash || current.size != entry.size {
+            return Ok(());
+        }
+        if current.path == next.path && current.fver == next.fver && current.remote_mtime == next.remote_mtime && current.size == next.size && current.fsha == next.fsha {
+            return Ok(());
+        }
+        match provider.reidentify(&p, &current, next) {
+            Ok(()) => {
+                base.hash = next.hash();
+                base.size = next.size;
+                base.local_mtime = next.modified_nanos();
+                entry.hash = base.hash.clone();
+                entry.size = base.size;
+                entry.modified = base.local_mtime;
+            }
+            Err(error) => eprintln!("WPS placeholder identity update after rename failed for {path}: {error:#}"),
+        }
+        Ok(())
+    }
+
+    fn resolve_remote_node(&self, remote: &BTreeMap<String, RemoteNode>, path: &str, kind: &str) -> Result<RemoteNode> {
+        let found = remote.get(path).with_context(|| format!("WPS node disappeared during sync: {path}"))?;
+        ensure!(found.kind == kind, "WPS node changed type during sync: {path}");
+        Ok(found.clone())
+    }
+
+    fn remote_snapshot(&self) -> Result<BTreeMap<String, RemoteNode>> {
+        let mut nodes = BTreeMap::new();
+        for root in &self.roots {
+            let virtual_file = WpsFile {
+                id: root.folder_id,
+                groupid: root.group_id,
+                parentid: -1,
+                fname: root.display.clone(),
+                ftype: "folder".into(),
+                ..WpsFile::default()
+            };
+            nodes.insert(root.display.clone(), RemoteNode::from_file(root.display.clone(), &virtual_file, -1, true));
+            self.walk_remote(&root.display, root.group_id, root.folder_id, 1, &mut nodes)?;
+        }
+        Ok(nodes)
+    }
+
+    fn walk_remote(&self, prefix: &str, group_id: i64, parent_id: i64, depth: usize, out: &mut BTreeMap<String, RemoteNode>) -> Result<()> {
+        ensure!(depth <= MAX_DEPTH, "WPS directory nesting exceeds {MAX_DEPTH} levels below {prefix}");
+        let mut children = self.client.list_children(group_id, parent_id)?;
+        children.sort_by(|a, b| a.fname.to_lowercase().cmp(&b.fname.to_lowercase()).then(a.id.cmp(&b.id)));
+        let mut used: HashSet<String> = HashSet::new();
+        for child in children {
+            ensure!(child.id != 0 && !child.fname.is_empty(), "WPS returned an invalid directory entry under {prefix}");
+            let base = safe_segment(&child.fname, child.id);
+            let mut segment = base.clone();
+            let mut suffix = child.id;
+            if !used.insert(segment.to_lowercase()) {
+                loop {
+                    segment = truncate_utf8(&format!("{base} ({suffix})"), 180);
+                    if used.insert(segment.to_lowercase()) {
+                        break;
+                    }
+                    suffix = suffix.wrapping_add(1);
+                }
+            }
+            let path = format!("{prefix}/{segment}");
+            ensure!(model::valid_path(&path), "WPS entry sanitized to an unsupported local path: {path}");
+            if out.len() >= MAX_REMOTE_NODES {
+                bail!("WPS folder contains more than {MAX_REMOTE_NODES} entries below {prefix}; narrow the selected folders");
+            }
+            let node = RemoteNode::from_file(path.clone(), &child, parent_id, false);
+            let is_dir = node.kind == "dir";
+            let path_for_children = path.clone();
+            out.insert(path, node);
+            if is_dir {
+                self.walk_remote(&path_for_children, group_id, child.id, depth + 1, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_local(&self, rules: &Rules) -> Result<BTreeMap<String, Entry>> {
+        let root_paths: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
+        let under_root = move |path: &str| root_paths.iter().any(|root| path == root || path.starts_with(&format!("{root}/")));
+        let prefixes: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
+        for prefix in &prefixes {
+            let path = self.w.path(prefix)?;
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(), "WPS sync root is not a local directory: {prefix}"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&path).with_context(|| format!("create local WPS sync root {prefix}"))?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut old: Entries = self.baseline.iter().map(|(path, base)| (path.clone(), base.local_entry())).collect();
+        let mut out = BTreeMap::new();
+        let old_lookup = std::mem::take(&mut old);
+        self.w.scan_each(
+            false,
+            |name| Ok(old_lookup.get(name).cloned()),
+            |name, entry, _| {
+                if !under_root(&name) || rules.excludes(&name) {
+                    return Ok(());
+                }
+                if name.split('/').any(|segment| segment.starts_with('.')) {
+                    return Ok(());
+                }
+                if is_root(&prefixes, &name) {
+                    return Ok(());
+                }
+                out.insert(name, entry);
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+
+    fn subtree_remote_changed(&self, prefix: &str, remote: &BTreeMap<String, RemoteNode>) -> bool {
+        for (path, base) in self.baseline.iter() {
+            if !is_descendant(path, prefix) {
+                continue;
+            }
+            let Some(node) = remote.get(path) else { return true };
+            if !matches_base_remote(base, node) {
+                return true;
+            }
+        }
+        remote.iter().any(|(path, node)| {
+            !node.is_root && is_descendant(path, prefix) && !self.baseline.contains_key(path)
+        })
+    }
+
+    fn subtree_local_changed(&self, prefix: &str, local: &BTreeMap<String, Entry>) -> bool {
+        for (path, entry) in local.iter() {
+            if !is_descendant(path, prefix) {
+                continue;
+            }
+            match self.baseline.get(path) {
+                None => return true,
+                Some(base) if !base.local_matches(entry) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Detect unambiguous file renames/moves before the ordinary three-way
+    /// plan. Remote moves are paired by stable `(group_id, file_id)`; local
+    /// moves are paired only when exactly one missing baseline file and one new
+    /// local file share the same content hash. Unpaired cases fall back to
+    /// ordinary upload-new/remove-old reconciliation, which is slower but safe.
+    fn reconcile_file_renames(
+        &mut self,
+        local: &mut BTreeMap<String, Entry>,
+        remote: &mut BTreeMap<String, RemoteNode>,
+    ) -> Result<()> {
+        let root_display: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
+        let parent_ready_local = |parent: &str, local: &BTreeMap<String, Entry>| {
+            parent.is_empty() || root_display.iter().any(|r| r == parent) || local.get(parent).is_some_and(|e| e.kind == "dir")
+        };
+        // 1. Remote renames/moves by stable ID -> rename local in place.
+        let baseline_snapshot: Vec<(String, Baseline)> = self.baseline.iter().map(|(p, b)| (p.clone(), b.clone())).collect();
+        for (old, base) in &baseline_snapshot {
+            if base.kind != "file" || remote.contains_key(old) {
+                continue;
+            }
+            let Some((new_path, node)) = remote
+                .iter()
+                .find(|(path, n)| n.id == base.remote_id && n.group_id == base.group_id && path.as_str() != old.as_str() && n.kind == "file")
+                .map(|(p, n)| (p.clone(), n.clone()))
+            else {
+                continue;
+            };
+            let Some(local_old) = local.get(old).cloned() else { continue };
+            if local_old.kind != "file" || local.contains_key(&new_path) {
+                continue;
+            }
+            let (parent, _) = split_parent(&new_path);
+            if !parent_ready_local(parent, local) {
+                // If the remote parent is a known directory, materialize the
+                // local parent directory; otherwise let ordinary planning
+                // download into a newly discovered folder first.
+                if remote.get(parent).is_some_and(|n| n.kind == "dir") {
+                    fs::create_dir_all(self.w.path(parent)?)?;
+                } else {
+                    continue;
+                }
+            }
+            fs::rename(self.w.path(old)?, self.w.path(&new_path)?).with_context(|| format!("apply remote WPS rename {old} -> {new_path}"))?;
+            self.baseline.remove(old);
+            self.remove_baseline(old)?;
+            let mut moved_local = local_old.clone();
+            let mut refreshed = base.clone();
+            refreshed.group_id = node.group_id;
+            refreshed.remote_id = node.id;
+            refreshed.parent_id = node.parent_id;
+            refreshed.remote_name = node.remote_name.clone();
+            refreshed.remote_mtime = node.mtime;
+            refreshed.remote_size = node.size;
+            refreshed.fver = node.fver;
+            refreshed.fsha = node.fsha.clone();
+            refreshed.local_mtime = local_old.modified;
+            refreshed.local_file_key = local_old.file_key.clone();
+            if let Some(next) = self.placeholder_identity(&new_path, &node) {
+                self.settle_placeholder_after_move(&new_path, &next, &mut moved_local, &mut refreshed)?;
+            }
+            local.remove(old);
+            local.insert(new_path.clone(), moved_local);
+            self.save_baseline(&new_path, &refreshed)?;
+            self.baseline.insert(new_path.clone(), refreshed);
+            Self::activity(&new_path, "downloaded", base.size);
+        }
+
+        // 2. Local renames/moves: unique same-hash pairing.
+        let mut missing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (path, base) in &self.baseline {
+            if base.kind == "file" && !local.contains_key(path) && remote.get(path).is_some_and(|n| n.kind == "file" && matches_base_remote(base, n)) {
+                missing.entry(base.hash.clone()).or_default().push(path.clone());
+            }
+        }
+        let mut new_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (path, entry) in local.iter() {
+            if entry.kind == "file" && !self.baseline.contains_key(path) && !remote.contains_key(path) {
+                new_files.entry(entry.hash.clone()).or_default().push(path.clone());
+            }
+        }
+        for (hash, old_paths) in missing {
+            if old_paths.len() != 1 {
+                continue;
+            }
+            let Some(candidates) = new_files.get(&hash) else { continue };
+            if candidates.len() != 1 {
+                continue;
+            }
+            let old = old_paths[0].clone();
+            let new_path = candidates[0].clone();
+            let Some(base) = self.baseline.get(&old).cloned() else { continue };
+            let Some(entry) = local.get(&new_path).cloned() else { continue };
+            let Some(old_remote) = remote.get(&old).cloned() else { continue };
+            let (new_parent, new_segment) = split_parent(&new_path);
+            if new_segment.starts_with('.') || !parent_ready_local(new_parent, local) {
+                continue;
+            }
+            let (target_group, target_parent) = if new_parent.is_empty() {
+                bail!("WPS rename target has no root: {new_path}");
+            } else if let Some(root) = self.roots.iter().find(|r| r.display == new_parent) {
+                (root.group_id, root.folder_id)
+            } else if let Some(parent_base) = self.baseline.get(new_parent).filter(|b| b.kind == "dir") {
+                (parent_base.group_id, parent_base.remote_id)
+            } else {
+                continue;
+            };
+            if let Some(parent_node) = remote.get(new_parent) {
+                if parent_node.kind != "dir" || parent_node.group_id != target_group || parent_node.id != target_parent {
+                    continue;
+                }
+            }
+            if new_parent.is_empty() {
+                // Root path itself is never a child; handled by empty parent
+                // only if a root display name was passed above.
+            }
+            let renamed = new_segment != base.remote_name;
+            let moved = target_group != base.group_id || target_parent != base.parent_id;
+            if renamed {
+                self.client.rename(base.group_id, base.remote_id, new_segment).with_context(|| format!("rename WPS file {old} -> {new_segment}"))?;
+            }
+            if moved {
+                self.client.move_node(base.group_id, base.remote_id, target_group, target_parent).with_context(|| format!("move WPS file {old} -> {new_path}"))?;
+            }
+            if renamed || moved {
+                let metadata = self.client.metadata(base.remote_id)?;
+                let node = RemoteNode::from_file(new_path.clone(), &metadata, target_parent, false);
+                remote.remove(&old);
+                remote.insert(new_path.clone(), node.clone());
+                self.baseline.remove(&old);
+                self.remove_baseline(&old)?;
+                let mut updated = base.clone();
+                updated.group_id = target_group;
+                updated.parent_id = target_parent;
+                updated.remote_name = new_segment.to_owned();
+                updated.remote_mtime = metadata.mtime;
+                updated.remote_size = metadata.fsize.max(0) as u64;
+                updated.fver = metadata.fver;
+                updated.fsha = metadata.fsha.clone();
+                updated.local_mtime = entry.modified;
+                updated.local_file_key = entry.file_key.clone();
+                let mut moved_entry = entry.clone();
+                if let Some(next) = self.placeholder_identity(&new_path, &node) {
+                    self.settle_placeholder_after_move(&new_path, &next, &mut moved_entry, &mut updated)?;
+                }
+                local.insert(new_path.clone(), moved_entry.clone());
+                self.save_baseline(&new_path, &updated)?;
+                self.baseline.insert(new_path.clone(), updated);
+                // Keep the old remote entry visible in the map? The old path
+                // no longer exists; planning will see missing old baseline.
+                let _ = old_remote;
+                Self::activity(&new_path, "uploaded", moved_entry.size);
+            }
+        }
+        Ok(())
+    }
+
+    fn plan(&mut self, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<Vec<Action>> {
+        let mut paths: BTreeSet<String> = BTreeSet::new();
+        paths.extend(local.keys().cloned());
+        paths.extend(remote.iter().filter(|(_, n)| !n.is_root).map(|(p, _)| p.clone()));
+        paths.extend(self.baseline.keys().cloned());
+        let mut actions = Vec::new();
+        let mut skip: BTreeSet<String> = BTreeSet::new();
+        let mut restore_local: Vec<String> = Vec::new();
+        let mut restore_remote: Vec<String> = Vec::new();
+
+        for path in paths {
+            if skip.iter().any(|prefix| path == *prefix || is_descendant(&path, prefix)) {
+                continue;
+            }
+            let base = self.baseline.get(&path).cloned();
+            let l = local.get(&path);
+            let r = remote.get(&path);
+
+            if restore_local.iter().any(|prefix| path == *prefix || is_descendant(&path, prefix)) {
+                if let Some(node) = r {
+                    if node.kind == "dir" {
+                        if !l.is_some_and(|e| e.kind == "dir") {
+                            actions.push(Action::CreateLocalDir { path: path.clone() });
+                        } else {
+                            self.save_baseline(&path, &Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver))?;
+                            self.baseline.insert(path.clone(), Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver));
+                        }
+                    } else if !l.is_some_and(|e| e.kind == "dir") {
+                        if l.is_none() {
+                            actions.push(self.new_file_action(&path, node));
+                        } else {
+                            actions.push(Action::DownloadFile { path: path.clone() });
+                        }
+                    } else {
+                        // Local directory survived at a path where remote now
+                        // has a file. Resolve via conflict rather than replace
+                        // silently.
+                        actions.push(Action::Conflict { path: path.clone() });
+                    }
+                } else if self.baseline.contains_key(&path) {
+                    // Remote deleted this previously synced path while another
+                    // part of the subtree changed: restore the current remote
+                    // shape, which no longer contains this entry.
+                    self.remove_baseline(&path)?;
+                    self.baseline.remove(&path);
+                }
+                continue;
+            }
+            if restore_remote.iter().any(|prefix| path == *prefix || is_descendant(&path, prefix)) {
+                if let Some(entry) = l {
+                    if entry.kind == "dir" {
+                        if !r.is_some_and(|n| n.kind == "dir") {
+                            actions.push(Action::CreateRemoteDir { path: path.clone() });
+                        }
+                    } else {
+                        let remote_is_unchanged_same = match (&base, r) {
+                            (Some(b), Some(n)) if b.kind == "file" && n.kind == "file" => b.local_matches(entry) && matches_base_remote(b, n),
+                            _ => false,
+                        };
+                        if remote_is_unchanged_same {
+                            actions.push(Action::DownloadFile { path: path.clone() });
+                        } else {
+                            actions.push(Action::UploadNew { path: path.clone() });
+                        }
+                    }
+                } else if self.baseline.contains_key(&path) {
+                    // Local deleted this path while another part of the subtree
+                    // changed: recreate the remote from what remains locally.
+                    self.remove_baseline(&path)?;
+                    self.baseline.remove(&path);
+                }
+                continue;
+            }
+
+            // Kind changes and simultaneous edits are handled as conflict
+            // operations. The conflict executor also detects equal content and
+            // simply adopts the baseline in that case.
+            let both = l.zip(r);
+            if let Some((le, re)) = both {
+                if le.kind == "file" && re.kind == "file" {
+                    if let Some(identity) = self.clean_placeholder(&path, le) {
+                        if identity.group_id == re.group_id && identity.file_id == re.id && identity.fver == re.fver && identity.size == re.size && identity.fsha == re.fsha {
+                            // The local clean placeholder already represents the
+                            // current remote version (for example after a crash
+                            // between updating the placeholder and committing the
+                            // baseline). Adopt it instead of treating the
+                            // synthetic hash as a local edit or conflict.
+                            let mut refreshed = Baseline::from_parts(&identity.entry(), &re.as_file(), re.parent_id);
+                            refreshed.local_file_key = le.file_key.clone();
+                            self.save_baseline(&path, &refreshed)?;
+                            self.baseline.insert(path.clone(), refreshed);
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some((le, re)) = both {
+                let kind_changed = le.kind != re.kind;
+                let both_changed = match &base {
+                    Some(base) if base.kind != le.kind || base.kind != re.kind => true,
+                    Some(base) if base.kind == "file" && le.kind == "file" && re.kind == "file" => !base.local_matches(le) && !matches_base_remote(base, re),
+                    Some(_) => false,
+                    None => true,
+                };
+                if kind_changed || both_changed {
+                    let file_policy = !kind_changed
+                        && le.kind == "file"
+                        && re.kind == "file"
+                        && base.as_ref().is_none_or(|b| b.kind == "file")
+                        && self.options.conflict_policy != "copy";
+                    if file_policy {
+                        actions.push(self.conflict_policy_action(&path, le, re));
+                    } else {
+                        actions.push(Action::Conflict { path: path.clone() });
+                    }
+                    skip.insert(path.clone());
+                    continue;
+                }
+            }
+
+            match base {
+                Some(base) if base.kind == "dir" => {
+                    match (l, r) {
+                        (Some(le), Some(re)) if le.kind == "dir" && re.kind == "dir" => {
+                            // Directories are containers. Identity changes and
+                            // metadata changes are recorded; children drive work.
+                            let mut refreshed = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
+                            refreshed.local_mtime = le.modified;
+                            refreshed.local_file_key = le.file_key.clone();
+                            self.save_baseline(&path, &refreshed)?;
+                            self.baseline.insert(path.clone(), refreshed);
+                        }
+                        (None, Some(re)) if re.kind == "dir" => {
+                            if self.subtree_remote_changed(&path, remote) || !self.options.delete_remote {
+                                restore_local.push(path.clone());
+                                actions.push(Action::CreateLocalDir { path: path.clone() });
+                            } else {
+                                actions.push(Action::DeleteRemoteDir { path: path.clone() });
+                                skip.insert(path.clone());
+                            }
+                        }
+                        (Some(le), None) if le.kind == "dir" => {
+                            if self.subtree_local_changed(&path, local) || !self.options.delete_local {
+                                restore_remote.push(path.clone());
+                                actions.push(Action::CreateRemoteDir { path: path.clone() });
+                            } else {
+                                actions.push(Action::DeleteLocalDir { path: path.clone() });
+                                skip.insert(path.clone());
+                            }
+                        }
+                        (Some(le), Some(_)) if le.kind == "file" => {
+                            actions.push(Action::Conflict { path: path.clone() });
+                            skip.insert(path.clone());
+                        }
+                        (Some(le), None) if le.kind == "file" => {
+                            // Remote directory disappeared and the local side is
+                            // now a file: upload the replacement as a new file.
+                            actions.push(Action::UploadNew { path: path.clone() });
+                            skip.insert(path.clone());
+                        }
+                        (None, Some(re)) => {
+                            // Remote directory became a file while local dir is gone.
+                            actions.push(self.new_file_action(&path, re));
+                            skip.insert(path.clone());
+                        }
+                        (None, None) => {
+                            self.remove_baseline_tree(&path)?;
+                            self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
+                        }
+                        _ => {
+                            actions.push(Action::Conflict { path: path.clone() });
+                            skip.insert(path.clone());
+                        }
+                    }
+                }
+                Some(base) if base.kind == "file" => match (l, r) {
+                    (None, None) => {
+                        self.remove_baseline(&path)?;
+                        self.baseline.remove(&path);
+                    }
+                    (None, Some(re)) if re.kind == "file" => {
+                        if matches_base_remote(&base, re) && !self.options.delete_remote {
+                            actions.push(self.new_file_action(&path, re));
+                        } else if matches_base_remote(&base, re) {
+                            actions.push(Action::DeleteRemoteFile { path: path.clone() });
+                        } else {
+                            actions.push(self.new_file_action(&path, re));
+                        }
+                    }
+                    (Some(le), None) if le.kind == "file" => {
+                        if base.local_matches(le) && !self.options.delete_local {
+                            actions.push(Action::UploadNew { path: path.clone() });
+                        } else if base.local_matches(le) {
+                            if self.clean_placeholder(&path, le).is_some() {
+                                actions.push(Action::DeleteLocalPlaceholder { path: path.clone() });
+                            } else {
+                                actions.push(Action::DeleteLocalFile { path: path.clone() });
+                            }
+                        } else {
+                            actions.push(Action::UploadNew { path: path.clone() });
+                        }
+                    }
+                    (Some(le), None) if le.kind == "dir" => {
+                        // A former file was replaced by a local directory after
+                        // the remote file was deleted. Recreate remotely.
+                        actions.push(Action::CreateRemoteDir { path: path.clone() });
+                    }
+                    (None, Some(re)) if re.kind == "dir" => {
+                        // A former file was deleted locally and replaced by a
+                        // remote directory. Remove the stale file baseline.
+                        self.remove_baseline(&path)?;
+                        self.baseline.remove(&path);
+                        actions.push(Action::CreateLocalDir { path: path.clone() });
+                        skip.insert(path.clone());
+                    }
+                    (Some(le), Some(re)) if le.kind == "file" && re.kind == "file" => {
+                        let lc = !base.local_matches(le);
+                        let rc = !matches_base_remote(&base, re);
+                        if lc && rc {
+                            actions.push(Action::Conflict { path: path.clone() });
+                        } else if lc {
+                            actions.push(Action::UpdateFile { path: path.clone() });
+                        } else if rc {
+                            if self.clean_placeholder(&path, le).is_some() && self.placeholder_identity(&path, re).is_some() {
+                                actions.push(Action::UpdatePlaceholder { path: path.clone() });
+                            } else {
+                                actions.push(Action::DownloadFile { path: path.clone() });
+                            }
+                        } else {
+                            // Content and remote revision are unchanged. Update
+                            // the cached local metadata without writing a file.
+                            let mut refreshed = base.clone();
+                            refreshed.local_mtime = le.modified;
+                            refreshed.local_file_key = le.file_key.clone();
+                            self.save_baseline(&path, &refreshed)?;
+                            self.baseline.insert(path.clone(), refreshed);
+                        }
+                    }
+                    _ => {
+                        actions.push(Action::Conflict { path: path.clone() });
+                        skip.insert(path.clone());
+                    }
+                },
+                _ => match (l, r) {
+                    (Some(le), Some(re)) if le.kind == "dir" && re.kind == "dir" => {
+                        let refreshed = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
+                        let mut refreshed = refreshed;
+                        refreshed.local_mtime = le.modified;
+                        refreshed.local_file_key = le.file_key.clone();
+                        self.save_baseline(&path, &refreshed)?;
+                        self.baseline.insert(path.clone(), refreshed);
+                    }
+                    (Some(le), None) if le.kind == "dir" => {
+                        actions.push(Action::CreateRemoteDir { path: path.clone() });
+                    }
+                    (None, Some(re)) if re.kind == "dir" => {
+                        actions.push(Action::CreateLocalDir { path: path.clone() });
+                    }
+                    (Some(le), None) if le.kind == "file" => {
+                        actions.push(Action::UploadNew { path: path.clone() });
+                    }
+                    (None, Some(re)) if re.kind == "file" => {
+                        actions.push(self.new_file_action(&path, re));
+                    }
+                    (Some(_), Some(_)) => {
+                        // Both exist with no baseline (already-covered equal
+                        // kinds were handled above). Preserve both sides.
+                        actions.push(Action::Conflict { path: path.clone() });
+                        skip.insert(path.clone());
+                    }
+                    (None, None) => {}
+                    _ => {}
+                },
+            }
+        }
+        actions.sort_by(|a, b| a.phase().cmp(&b.phase()).then_with(|| match a.phase() {
+            1 => a.depth().cmp(&b.depth()).then_with(|| a.path().cmp(b.path())),
+            3 if matches!(a, Action::DeleteRemoteDir { .. } | Action::DeleteLocalDir { .. }) => b.depth().cmp(&a.depth()),
+            0 => b.depth().cmp(&a.depth()),
+            _ => a.path().cmp(b.path()),
+        }));
+        Ok(actions)
+    }
+
+    fn activity(path: &str, action: &str, size: u64) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        println!("ACTIVITY {}", serde_json::json!({"path": path, "action": action, "size": size, "time": now}));
+    }
+
+    /// Copy a local file to a temporary upload source and return its actual
+    /// BLAKE3 hash. Clean WPS placeholders carry a synthetic entry hash, so the
+    /// real content is computed while the read callback hydrates the file.
+    fn snapshot_local(&self, path: &str, entry: &Entry) -> Result<(tempfile::NamedTempFile, String, u64)> {
+        let source = self.w.path(path)?;
+        let placeholder = entry.kind == "file"
+            && wps_placeholder_at(&source, path).ok().flatten().is_some_and(|id| id.hash() == entry.hash && id.size == entry.size);
+        let mut file = fs::File::open(&source)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut size = 0u64;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        use std::io::{Read, Write};
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+            temp.write_all(&buffer[..count])?;
+            size += count as u64;
+        }
+        temp.flush()?;
+        let hash = hasher.finalize().to_hex().to_string();
+        if placeholder {
+            ensure!(size == entry.size, "placeholder changed while staging: {path}");
+        } else {
+            ensure!(size == entry.size && hash == entry.hash, "local file changed while staging: {path}");
+        }
+        Ok((temp, hash, size))
+    }
+
+    fn find_uploaded(&self, group_id: i64, parent_id: i64, name: &str, existing: Option<&RemoteNode>) -> Result<WpsFile> {
+        let mut last = Vec::new();
+        for attempt in 0..12 {
+            last = self.client.list_children(group_id, parent_id)?;
+            let matches: Vec<WpsFile> = last.iter().filter(|f| f.fname == name).cloned().collect();
+            if let Some(existing) = existing {
+                if matches.iter().any(|f| f.id == existing.id && (f.fver != existing.fver || f.mtime != existing.mtime || f.fsize as u64 != existing.size)) {
+                    return Ok(matches.into_iter().find(|f| f.id == existing.id).unwrap());
+                }
+            } else if matches.len() == 1 {
+                return Ok(matches.into_iter().next().unwrap());
+            }
+            if attempt < 11 {
+                std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1).min(4)));
+            }
+        }
+        let summary: Vec<String> = last.iter().filter(|f| f.fname == name).map(|f| format!("id={} fver={} mtime={} size={}", f.id, f.fver, f.mtime, f.fsize)).collect();
+        bail!("WPS upload was committed but the resulting file could not be resolved unambiguously (matches: {summary:?})");
+    }
+
+    fn unique_conflict_path(&self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let (parent, name) = split_parent(path);
+        let (stem, suffix) = split_extension(name);
+        for attempt in 0..1000u32 {
+            let extra = if attempt == 0 { String::new() } else { format!(" {}", attempt + 1) };
+            let segment = format!("{stem} (conflict copy {now}{extra}){suffix}");
+            let candidate = if parent.is_empty() { segment } else { format!("{parent}/{segment}") };
+            if !model::valid_path(&candidate) {
+                continue;
+            }
+            if !local.contains_key(&candidate) && !remote.contains_key(&candidate) && !self.w.path(&candidate).is_ok_and(|p| p.exists()) {
+                return Ok(candidate);
+            }
+        }
+        bail!("cannot allocate a conflict-copy filename for {path}");
+    }
+
+    fn materialize_remote_subtree(&mut self, prefix: &str, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
+        let mut nodes: Vec<&RemoteNode> = remote.values().filter(|n| !n.is_root && (n.path == prefix || is_descendant(&n.path, prefix))).collect();
+        nodes.sort_by(|a, b| a.path.matches('/').count().cmp(&b.path.matches('/').count()).then_with(|| a.path.cmp(&b.path)));
+        for node in nodes {
+            if node.kind == "dir" {
+                let path = self.w.path(&node.path)?;
+                fs::create_dir_all(&path)?;
+                let base = Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver);
+                self.save_baseline(&node.path, &base)?;
+                self.baseline.insert(node.path.clone(), base);
+            } else {
+                self.apply_download(&node.path, remote)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_download(&mut self, path: &str, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
+        let node = self.resolve_remote_node(remote, path, "file")?;
+        if let Some(parent) = self.w.path(path)?.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let download = self.client.download_to(node.group_id, node.id, &self.w.work)?;
+        let dest = self.w.path(path)?;
+        if dest.is_dir() {
+            bail!("cannot replace local directory with downloaded file: {path}");
+        }
+        let expected_hash = download.hash.clone();
+        let downloaded_size = download.size;
+        // MoveFileEx cannot reliably replace a Cloud Filter placeholder with an
+        // ordinary file; detach the placeholder first. Clean placeholders are
+        // normally updated in place, so this is the safe fallback path.
+        if cloud::is_placeholder(&dest) {
+            fs::remove_file(&dest).with_context(|| format!("remove online-only placeholder before replacing {path}"))?;
+        }
+        download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
+        let local = self.w.inspect(path, None, true)?;
+        ensure!(local.kind == "file" && local.hash == expected_hash && local.size == downloaded_size, "downloaded file failed local verification: {path}");
+        let base = Baseline::from_parts(&local, &node.as_file(), node.parent_id);
+        self.remove_baseline_tree(path)?;
+        self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
+        self.save_baseline(path, &base)?;
+        self.baseline.insert(path.to_owned(), base);
+        Self::activity(path, "downloaded", downloaded_size);
+        Ok(())
+    }
+
+    fn apply_create_placeholder(&mut self, path: &str, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
+        let node = self.resolve_remote_node(remote, path, "file")?;
+        let Some(identity) = self.placeholder_identity(path, &node) else { return self.apply_download(path, remote) };
+        let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote) };
+        if let Some(parent) = self.w.path(path)?.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let dest = self.w.path(path)?;
+        if dest.exists() {
+            return self.apply_download(path, remote);
+        }
+        match provider.create(&dest, &identity) {
+            Ok(()) => {
+                let mut base = Baseline::from_parts(&identity.entry(), &node.as_file(), node.parent_id);
+                base.local_file_key = model::file_key(&dest, &fs::symlink_metadata(&dest)?);
+                self.remove_baseline_tree(path)?;
+                self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
+                self.save_baseline(path, &base)?;
+                self.baseline.insert(path.to_owned(), base);
+                Self::activity(path, "downloaded", node.size);
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("WPS Files On-Demand placeholder creation failed for {path}: {error:#}; downloading normally");
+                self.apply_download(path, remote)
+            }
+        }
+    }
+
+    /// A clean placeholder received a new remote revision. Replace its identity
+    /// and size in place while keeping the file online-only. Any unexpected
+    /// local state falls back to a normal verified download.
+    fn apply_update_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
+        let node = self.resolve_remote_node(remote, path, "file")?;
+        let Some(base) = self.baseline.get(path).cloned() else { return self.apply_download(path, remote) };
+        let Some(le) = local.get(path).cloned() else { return self.apply_download(path, remote) };
+        let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote) };
+        let Some(next) = self.placeholder_identity(path, &node) else { return self.apply_download(path, remote) };
+        let dest = self.w.path(path)?;
+        let Some(current) = wps_placeholder_at(&dest, path)? else { return self.apply_download(path, remote) };
+        if le.kind != "file" || le.hash != current.hash() || le.size != current.size || current.group_id != base.group_id || current.file_id != base.remote_id {
+            return self.apply_download(path, remote);
+        }
+        match provider.update(&dest, &current, &next) {
+            Ok(()) => {
+                let synthetic = next.entry();
+                let mut updated = Baseline::from_parts(&synthetic, &node.as_file(), node.parent_id);
+                updated.local_file_key = le.file_key.clone();
+                self.remove_baseline_tree(path)?;
+                self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
+                self.save_baseline(path, &updated)?;
+                self.baseline.insert(path.to_owned(), updated);
+                Self::activity(path, "downloaded", node.size);
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("WPS placeholder update failed for {path}: {error:#}; downloading normally");
+                self.apply_download(path, remote)
+            }
+        }
+    }
+
+    /// The remote file was deleted while our local copy is still the clean
+    /// placeholder for that version. Remove it through Cloud Filter so no
+    /// hydration or ordinary file deletion is involved.
+    fn apply_delete_placeholder(&mut self, path: &str) -> Result<()> {
+        let Some(base) = self.baseline.get(path).cloned() else { return Ok(()) };
+        let dest = self.w.path(path)?;
+        if dest.exists() {
+            if let Some(provider) = self.provider.as_ref() {
+                let Some(current) = wps_placeholder_at(&dest, path)? else {
+                    return Err(anyhow!("WPS placeholder changed before removal: {path}"));
+                };
+                provider.remove(&dest, &current)?;
+            } else {
+                fs::remove_file(&dest)?;
+            }
+        }
+        self.remove_baseline_tree(path)?;
+        self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
+        Self::activity(path, "removed", base.size);
+        Ok(())
+    }
+
+    fn apply_conflict(&mut self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
+        let le = local.get(path).with_context(|| format!("conflict planner lost local entry {path}"))?.clone();
+        let Some(re) = remote.get(path).cloned() else {
+            bail!("conflict planner lost remote entry {path}");
+        };
+        if le.kind == "file" && re.kind == "file" {
+            let download = self.client.download_to(re.group_id, re.id, &self.w.work)?;
+            if download.size == le.size && download.hash == le.hash {
+                let base = Baseline::from_parts(&le, &re.as_file(), re.parent_id);
+                self.save_baseline(path, &base)?;
+                self.baseline.insert(path.to_owned(), base);
+                return Ok(());
+            }
+            let conflict = self.unique_conflict_path(path, local, remote)?;
+            let original = self.w.path(path)?;
+            let target = self.w.path(&conflict)?;
+            fs::rename(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
+            Self::activity(&conflict, "conflict", le.size);
+            let downloaded_size = download.size;
+            let expected_hash = download.hash.clone();
+            download.file.persist(&original).map_err(|e| anyhow!("install canonical conflict file {path}: {}", e.error))?;
+            let local_remote = self.w.inspect(path, None, true)?;
+            ensure!(local_remote.kind == "file" && local_remote.hash == expected_hash && local_remote.size == downloaded_size, "conflict file verification failed: {path}");
+            self.remove_baseline_tree(path)?;
+            self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
+            let base = Baseline::from_parts(&local_remote, &re.as_file(), re.parent_id);
+            self.save_baseline(path, &base)?;
+            self.baseline.insert(path.to_owned(), base);
+        } else {
+            let conflict = self.unique_conflict_path(path, local, remote)?;
+            let original = self.w.path(path)?;
+            let target = self.w.path(&conflict)?;
+            fs::rename(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
+            Self::activity(&conflict, "conflict", le.size);
+            self.remove_baseline_tree(path)?;
+            self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
+            if re.kind == "dir" {
+                fs::create_dir(&original)?;
+                let base = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
+                self.save_baseline(path, &base)?;
+                self.baseline.insert(path.to_owned(), base);
+                self.materialize_remote_subtree(path, remote)?;
+            } else {
+                self.apply_download(path, remote)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
+        let action_path = action.path().to_owned();
+        let is_update = matches!(&action, Action::UpdateFile { .. });
+        match action {
+            Action::Conflict { path } => self.apply_conflict(&path, local, remote),
+            Action::CreateRemoteDir { path } => {
+                let le = local.get(&path).with_context(|| format!("missing local directory {path}"))?;
+                ensure!(le.kind == "dir", "local entry is not a directory: {path}");
+                let (_, segment) = split_parent(&path);
+                let (group_id, parent_id) = self.remote_parent_for(&path, local, remote)?;
+                // Reuse an existing same-name directory when WPS reports it.
+                if let Some(existing) = remote.values().find(|n| n.kind == "dir" && n.group_id == group_id && n.parent_id == parent_id && !n.is_root && n.path == path && n.remote_name == segment) {
+                    let mut base = Baseline::dir(existing.group_id, existing.id, existing.parent_id, &existing.remote_name, existing.mtime, existing.fver);
+                    base.local_mtime = le.modified;
+                    base.local_file_key = le.file_key.clone();
+                    self.save_baseline(&path, &base)?;
+                    self.baseline.insert(path, base);
+                    return Ok(());
+                }
+                let created = self.client.create_folder(group_id, parent_id, segment)?;
+                let mut created = created;
+                created.groupid = group_id;
+                created.parentid = parent_id;
+                created.ftype = "folder".into();
+                if created.fname.is_empty() {
+                    created.fname = segment.to_owned();
+                }
+                let mut base = Baseline::dir(group_id, created.id, parent_id, &created.fname, created.mtime, created.fver);
+                base.local_mtime = le.modified;
+                base.local_file_key = le.file_key.clone();
+                self.save_baseline(&path, &base)?;
+                self.baseline.insert(path, base);
+                Self::activity(&action_path, "uploaded", 0);
+                Ok(())
+            }
+            Action::CreateLocalDir { path } => {
+                let re = self.resolve_remote_node(remote, &path, "dir")?;
+                fs::create_dir_all(self.w.path(&path)?)?;
+                let base = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
+                self.save_baseline(&path, &base)?;
+                self.baseline.insert(path.clone(), base);
+                Self::activity(&path, "downloaded", 0);
+                Ok(())
+            }
+            Action::DeleteRemoteDir { path } | Action::DeleteRemoteFile { path } => {
+                let Some(base) = self.baseline.get(&path).cloned() else { return Ok(()) };
+                if base.remote_id == 0 || base.group_id == 0 {
+                    bail!("refusing to delete protected WPS root {path}");
+                }
+                // The root container has no baseline entry; root children are
+                // protected only from accidental path replacement.
+                self.client.delete_node(base.group_id, base.remote_id).with_context(|| format!("delete WPS item {path}"))?;
+                self.remove_baseline_tree(&path)?;
+                self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
+                Self::activity(&path, "removed", base.size);
+                Ok(())
+            }
+            Action::DeleteLocalFile { path } | Action::DeleteLocalDir { path } => {
+                let base = self.baseline.get(&path).cloned().with_context(|| format!("missing baseline for local delete {path}"))?;
+                let dest = self.w.path(&path)?;
+                let metadata = fs::symlink_metadata(&dest)?;
+                if metadata.is_dir() {
+                    ensure!(!metadata.file_type().is_symlink(), "refusing to remove symlinked directory {path}");
+                    fs::remove_dir_all(&dest)?;
+                } else {
+                    fs::remove_file(&dest)?;
+                }
+                self.remove_baseline_tree(&path)?;
+                self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
+                Self::activity(&path, "removed", base.size);
+                Ok(())
+            }
+            Action::UploadNew { path } | Action::UpdateFile { path } => {
+                let le = local.get(&path).cloned().with_context(|| format!("missing local file {path}"))?;
+                ensure!(le.kind == "file", "upload source is not a regular file: {path}");
+                let source_path = self.w.path(&path)?;
+                // A WPS placeholder (clean or locally edited/dirty) may become a
+                // clean placeholder again after its content is uploaded.
+                let was_wps_placeholder = self.provider.is_some() && cloud::is_placeholder(&source_path) && cloud::wps_identity_at(&source_path)?.is_some();
+                let (group_id, parent_id, remote_name, existing) = match remote.get(&path) {
+                    Some(re) if re.kind == "file" && is_update => (re.group_id, re.parent_id, re.remote_name.clone(), Some(re.clone())),
+                    Some(re) if re.kind == "file" => {
+                        // Recreate after remote deletion. If a same-name node
+                        // still exists (race), use it as the update target.
+                        (re.group_id, re.parent_id, re.remote_name.clone(), Some(re.clone()))
+                    }
+                    _ => {
+                        let (group_id, parent_id) = self.remote_parent_for(&path, local, remote)?;
+                        let (_, segment) = split_parent(&path);
+                        (group_id, parent_id, segment.to_owned(), None)
+                    }
+                };
+                let (temp, actual_hash, actual_size) = self.snapshot_local(&path, &le)?;
+                self.client.upload_file(group_id, parent_id, &remote_name, temp.path(), existing.as_ref().map(|n| n.as_file()).as_ref())
+                    .with_context(|| format!("upload {path} to WPS"))?;
+                let uploaded = self.find_uploaded(group_id, parent_id, &remote_name, existing.as_ref())?;
+                let actual = Entry {
+                    kind: "file".into(),
+                    hash: actual_hash,
+                    size: actual_size,
+                    modified: le.modified,
+                    file_key: le.file_key.clone(),
+                    ..Entry::default()
+                };
+                let mut base = Baseline::from_parts(&actual, &uploaded, parent_id);
+                base.group_id = group_id;
+                if was_wps_placeholder {
+                    let next = WpsIdentity::new(&path, group_id, uploaded.id, uploaded.fver, actual_size, uploaded.mtime, &uploaded.fsha);
+                    let mark = if uploaded.fsize.max(0) as u64 == actual_size && next.validate().is_ok() && serde_json::to_vec(&next).is_ok_and(|bytes| bytes.len() <= 4096) {
+                        self.provider.as_ref().map(|provider| provider.mark(&source_path, &next, &actual))
+                    } else {
+                        None
+                    };
+                    let marked = match mark {
+                        Some(Ok(())) => true,
+                        Some(Err(error)) => {
+                            eprintln!("WPS placeholder re-mark after upload failed for {path}: {error:#}");
+                            false
+                        }
+                        None => false,
+                    };
+                    if marked {
+                        let synthetic = next.entry();
+                        base.hash = synthetic.hash;
+                        base.size = synthetic.size;
+                        base.local_mtime = synthetic.modified;
+                    } else if let Some(provider) = self.provider.as_ref() {
+                        // Leave an ordinary local file rather than a placeholder
+                        // with a stale identity and an ordinary (real-hash) baseline.
+                        if let Err(error) = provider.revert_local(&source_path) {
+                            eprintln!("WPS placeholder could not be restored to an ordinary file after upload for {path}: {error:#}");
+                        }
+                    }
+                }
+                self.remove_baseline_tree(&path)?;
+                self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
+                self.save_baseline(&path, &base)?;
+                self.baseline.insert(path.clone(), base);
+                Self::activity(&path, "uploaded", actual_size);
+                Ok(())
+            }
+            Action::DownloadFile { path } => self.apply_download(&path, remote),
+            Action::CreatePlaceholder { path } => self.apply_create_placeholder(&path, remote),
+            Action::UpdatePlaceholder { path } => self.apply_update_placeholder(&path, local, remote),
+            Action::DeleteLocalPlaceholder { path } => self.apply_delete_placeholder(&path),
+        }
+    }
+
+    fn remote_parent_for(&self, path: &str, _local: &BTreeMap<String, Entry>, _remote: &BTreeMap<String, RemoteNode>) -> Result<(i64, i64)> {
+        let (parent, _) = split_parent(path);
+        if parent.is_empty() {
+            bail!("WPS path has no root: {path}");
+        }
+        if let Some(root) = self.roots.iter().find(|r| r.display == parent) {
+            return Ok((root.group_id, root.folder_id));
+        }
+        let base = self.baseline.get(parent).with_context(|| format!("parent directory has no WPS identity yet: {parent} (for {path})"))?;
+        ensure!(base.kind == "dir", "WPS parent is not a directory: {parent}");
+        Ok((base.group_id, base.remote_id))
+    }
+
+    /// Run one reconciliation pass and report provider activity to the Shell.
+    pub fn sync(&mut self, _force: bool) -> Result<()> {
+        if let Some(provider) = &self.provider {
+            provider.status(1);
+        }
+        let result = self.sync_pass();
+        if let Some(provider) = &self.provider {
+            provider.status(if result.is_ok() { 0 } else { 2 });
+        }
+        result
+    }
+
+    fn sync_pass(&mut self) -> Result<()> {
+        println!("SYNC START");
+        self.w.verify()?;
+        let rules = Rules::read(&self.w.state)?;
+        // Always finish a full, consistent snapshot before planning. Paginated
+        // listings are terminal-only, so a truncated listing can never be
+        // interpreted as remote deletions.
+        let mut remote = self.remote_snapshot().context("enumerate WPS drive")?;
+        let mut local = self.scan_local(&rules).context("scan local WPS workspace")?;
+        self.reconcile_file_renames(&mut local, &mut remote)?;
+        let actions = self.plan(&local, &remote)?;
+        let mut failed: Option<anyhow::Error> = None;
+        for action in actions {
+            let label = format!("{:?}", action);
+            match self.apply_action(action, &local, &remote) {
+                Ok(()) => {}
+                Err(error) => {
+                    failed = Some(error.context(format!("WPS sync action {label}")));
+                    break;
+                }
+            }
+        }
+        if let Some(error) = failed {
+            bail!(error);
+        }
+        let (files, bytes): (u64, u64) = self.db.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CAST(json_extract(data,'$.size') AS INTEGER)),0) FROM wps_base WHERE json_extract(data,'$.kind')='file'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        println!("SYNC SUMMARY {}", serde_json::json!({"files": files, "bytes": bytes}));
+        Ok(())
+    }
+
+    /// Download every online-only file through the live WPS provider, then
+    /// disconnect Cloud Filter and remove the sync-root registration. Local
+    /// files and edits are preserved. When the root is no longer registered
+    /// this is a no-op; it never guesses a foreign sync root.
+    pub fn detach(&mut self) -> Result<()> {
+        let root = self.w.root.clone();
+        if self.provider.is_none() && !cloud::owned_root(&root)? {
+            bail!("Cloud Filter is not connected");
+        }
+        if self.provider.is_none() {
+            self.provider = Some(WpsCloud::start(&root, self.client.clone()).context("connect WPS Files On-Demand provider for detach")?);
+        }
+        let mut provider = self.provider.take().expect("provider connected");
+        let hydrated = cloud::hydrate_tree(&root);
+        let disconnected = provider.disconnect();
+        drop(provider);
+        hydrated.context("download online-only WPS files before detaching")?;
+        disconnected.context("disconnect WPS Cloud Filter provider")?;
+        cloud::revert_tree(&root, false).context("restore local WPS files")?;
+        cloud::ensure_plain_tree(&root)?;
+        cloud::unregister(&root).context("remove CloudSync sync root registration")?;
+        Ok(())
+    }
+
+    pub fn run(&mut self, interval: Duration) -> Result<()> {
+        ensure!(!interval.is_zero(), "invalid interval");
+        let mut consecutive_errors = 0u32;
+        let detach = self.w.state.join("detach.request");
+        let pause = self.w.state.join("pause.request");
+        let selected_groups: BTreeSet<i64> = self.roots.iter().map(|r| r.group_id).collect();
+        // WPS's native change status is only a wake-up hint; the full v5 listing
+        // remains authoritative. Poll no faster than every 5s or slower than 15s.
+        let event_poll = interval.min(Duration::from_secs(15)).max(Duration::from_secs(5));
+        let mut event_cursor: Option<BTreeMap<i64, i64>> = None;
+        let mut events_warned = false;
+        loop {
+            let stop = self.w.state.join("stop.request");
+            if stop.exists() {
+                fs::remove_file(&stop)?;
+                return Ok(());
+            }
+            if detach.exists() {
+                let _ = fs::remove_file(&detach);
+                println!("DETACH START");
+                match self.detach() {
+                    Ok(()) => {
+                        println!("DETACH OK");
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        eprintln!("DETACH ERROR: {error:#}");
+                        return Err(error);
+                    }
+                }
+            }
+            let mut synced = false;
+            if !crate::client::pause_active(&pause)? {
+                match self.sync(false) {
+                    Ok(()) => {
+                        consecutive_errors = 0;
+                        synced = true;
+                        println!("SYNC OK");
+                    }
+                    Err(error) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        event_cursor = None;
+                        println!("SYNC ERROR {error:#}");
+                    }
+                }
+            }
+            if synced {
+                // Seed/refresh the event cursor only after a complete, successful
+                // listing pass. Missing private groups or endpoint errors fall
+                // back to ordinary interval polling.
+                match self.client.latest_group_events() {
+                    Ok(latest) if selected_groups.iter().all(|group| latest.contains_key(group)) => {
+                        event_cursor = Some(latest.into_iter().filter(|(group, _)| selected_groups.contains(group)).collect());
+                        events_warned = false;
+                    }
+                    Ok(_) => event_cursor = None,
+                    Err(error) => {
+                        event_cursor = None;
+                        if !events_warned {
+                            eprintln!("WPS native change notifications unavailable ({error:#}); using interval polling only");
+                            events_warned = true;
+                        }
+                    }
+                }
+            }
+            let retry_factor = 1u64 << consecutive_errors.min(4);
+            let wait = interval.min(Duration::from_secs(3600)).saturating_mul(retry_factor as u32);
+            let deadline = Instant::now() + wait;
+            let mut next_event_poll = Instant::now() + event_poll;
+            while Instant::now() < deadline
+                && !self.w.state.join("stop.request").exists()
+                && !self.w.state.join("sync.request").exists()
+                && !detach.exists()
+            {
+                if let Some(cursor) = event_cursor.as_mut() {
+                    if !pause.exists() && Instant::now() >= next_event_poll {
+                        next_event_poll = Instant::now() + event_poll;
+                        match self.client.latest_group_events() {
+                            Ok(latest) => {
+                                let changed = selected_groups.iter().any(|group| latest.get(group).is_some_and(|event| cursor.get(group) != Some(event)));
+                                if changed {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                event_cursor = None;
+                                if !events_warned {
+                                    eprintln!("WPS native change notifications unavailable ({error:#}); using interval polling only");
+                                    events_warned = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let _ = fs::remove_file(self.w.state.join("sync.request"));
+        }
+    }
+}
+
+/// Restore and unregister a WPS Files-On-Demand root without a running WPS
+/// agent. This connects a temporary Cloud Filter provider backed by the
+/// configured WPS client to hydrate online-only files, then reverts every
+/// placeholder and removes the registration. If the root is already plain the
+/// command succeeds; foreign/unregistered reparse points still fail explicitly.
+pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
+    ensure!(config.backend == "wps", "WPS detach requires a storage configuration with backend 'wps'");
+    #[cfg(not(windows))]
+    {
+        let _ = (root, state, config);
+        anyhow::bail!("WPS Files On-Demand requires Windows");
+    }
+    #[cfg(windows)]
+    {
+        let root = root.canonicalize().context("open WPS sync root")?;
+        ensure!(root.is_dir(), "WPS sync root must be a directory");
+        if !cloud::owned_root(&root)? {
+            cloud::ensure_plain_tree(&root)?;
+            return Ok(());
+        }
+        let client = Arc::new(WpsClient::from_config(config, Some(state))?);
+        let mut provider = WpsCloud::start(&root, client).context("connect WPS Files On-Demand provider for detach")?;
+        let hydrated = cloud::hydrate_tree(&root);
+        let disconnected = provider.disconnect();
+        drop(provider);
+        hydrated.context("download online-only WPS files before detaching")?;
+        disconnected.context("disconnect WPS Cloud Filter provider")?;
+        cloud::revert_tree(&root, false).context("restore local WPS files")?;
+        cloud::ensure_plain_tree(&root)?;
+        cloud::unregister(&root).context("remove CloudSync sync root registration")?;
+        Ok(())
+    }
+}
+
+fn resolve_roots(config: &Config, options: &Options, spaces: &[WpsSpace], client: &WpsClient) -> Result<Vec<Root>> {
+    let mut roots = Vec::new();
+    if options.scope == "drive" {
+        for space in spaces {
+            roots.push(Root {
+                display: safe_segment(&space.name, space.group_id),
+                group_id: space.group_id,
+                folder_id: 0,
+            });
+        }
+        // Persist the pinned selection for diagnostics and change detection.
+        let _ = config;
+    } else {
+        for (group_id, folder_id) in super::parse_folders(&options.folders)? {
+            if folder_id == 0 {
+                let space = spaces.iter().find(|s| s.group_id == group_id).with_context(|| format!("WPS group {group_id} is not accessible"))?;
+                roots.push(Root { display: safe_segment(&space.name, group_id), group_id, folder_id });
+            } else {
+                let folder = client.resolve_folder(group_id, folder_id)?;
+                roots.push(Root { display: safe_segment(&folder.name, folder_id), group_id: folder.group_id, folder_id });
+            }
+        }
+    }
+    Ok(roots)
+}
+
+fn matches_base_remote(base: &Baseline, node: &RemoteNode) -> bool {
+    base.kind == node.kind
+        && base.group_id == node.group_id
+        && base.remote_id == node.id
+        && base.fver == node.fver
+        && base.remote_mtime == node.mtime
+        && base.remote_size == node.size
+        && base.fsha == node.fsha
+}
+
+fn is_descendant(path: &str, prefix: &str) -> bool {
+    path.len() > prefix.len() && path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+fn is_root(roots: &[String], path: &str) -> bool {
+    roots.iter().any(|root| root == path)
+}
+
+fn split_parent(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some((parent, name)) => (parent, name),
+        None => ("", path),
+    }
+}
+
+fn split_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    }
+}
+
+fn escape_like(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = 0;
+    for (index, ch) in value.char_indices() {
+        if index + ch.len_utf8() > max_bytes {
+            break;
+        }
+        end = index + ch.len_utf8();
+    }
+    value[..end].trim_end().to_owned()
+}
+
+/// Convert a WPS display name into a safe Windows filename component. WPS may
+/// allow characters that Windows cannot store; such characters are replaced
+/// with `_`. The actual remote name is preserved separately in the baseline.
+fn safe_segment(name: &str, id: i64) -> String {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        let mapped = if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { ch };
+        out.push(mapped);
+    }
+    let mut out = out.trim().trim_end_matches('.').trim().to_owned();
+    if out.is_empty() {
+        out = format!("WPS item {id}");
+    }
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit();
+    if reserved {
+        out.insert(0, '_');
+    }
+    truncate_utf8(out.trim_end_matches([' ', '.']), 170)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_are_safe_and_stable() {
+        assert_eq!(safe_segment("normal.txt", 1), "normal.txt");
+        assert_eq!(safe_segment("a/b:c?.txt", 2), "a_b_c_.txt");
+        assert_eq!(safe_segment("CON", 3), "_CON");
+        assert_eq!(safe_segment("  report.  ", 4), "report");
+        assert_eq!(safe_segment(" ", 5), "WPS item 5");
+        let long = "文".repeat(100);
+        assert!(safe_segment(&long, 6).len() <= 170);
+        assert!(model::valid_path(&safe_segment("foo/bar", 7)));
+    }
+
+    #[test]
+    fn option_validation_bounds_polling_and_requires_folders() {
+        let mut options = BTreeMap::new();
+        options.insert("scope".into(), "folders".into());
+        options.insert("folders".into(), "".into());
+        let config = Config { backend: "wps".into(), options: options.clone(), credentials: BTreeMap::new() };
+        assert!(Options::from_config(&config).is_err());
+        options.insert("folders".into(), "2438391622:401509158112".into());
+        let parsed = Options::from_config(&Config { backend: "wps".into(), options: options.clone(), credentials: BTreeMap::new() }).unwrap();
+        assert_eq!(parsed.check_seconds, 60);
+        assert!(parsed.delete_remote && parsed.delete_local);
+        options.insert("check_seconds".into(), "2".into());
+        assert!(Options::from_config(&Config { backend: "wps".into(), options, credentials: BTreeMap::new() }).is_err());
+    }
+
+    #[test]
+    fn baseline_compares_local_content_not_mtime_and_remote_revision() {
+        let local = Entry { kind: "file".into(), hash: model::digest(b"x"), size: 1, modified: 10, file_key: "k".into(), ..Entry::default() };
+        let file = WpsFile { id: 7, groupid: 3, parentid: 0, fname: "x".into(), fsize: 1, ftype: "file".into(), mtime: 100, fver: 2, fsha: "abc".into(), ..WpsFile::default() };
+        let base = Baseline::from_parts(&local, &file, 0);
+        let mut touched = local.clone();
+        touched.modified = 11;
+        assert!(base.local_matches(&touched));
+        let node = RemoteNode { path: "T/x".into(), group_id: 3, id: 7, parent_id: 0, kind: "file".into(), remote_name: "x".into(), size: 1, mtime: 100, fver: 2, fsha: "abc".into(), is_root: false };
+        assert!(matches_base_remote(&base, &node));
+        let mut changed = node.clone();
+        changed.fver = 3;
+        assert!(!matches_base_remote(&base, &changed));
+    }
+}

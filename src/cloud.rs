@@ -21,6 +21,24 @@ pub fn placeholder_at(_: &Path,_:&str)->Result<Option<Entry>>{Ok(None)}
 #[cfg(not(windows))]
 pub fn is_placeholder(_: &Path)->bool{false}
 #[cfg(not(windows))]
+pub fn wps_placeholder_at(_: &Path,_:&str)->Result<Option<crate::wps::WpsIdentity>>{Ok(None)}
+#[cfg(not(windows))]
+pub fn wps_identity_at(_: &Path)->Result<Option<crate::wps::WpsIdentity>>{Ok(None)}
+#[cfg(not(windows))]
+pub struct WpsCloud;
+#[cfg(not(windows))]
+impl WpsCloud{
+    pub fn start(_: &Path,_:std::sync::Arc<crate::wps::WpsClient>)->Result<Self>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn status(&self,_:i32){}
+    pub fn create(&self,_:&Path,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn reidentify(&self,_:&Path,_:&crate::wps::WpsIdentity,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn update(&self,_:&Path,_:&crate::wps::WpsIdentity,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn remove(&self,_:&Path,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn mark(&self,_:&Path,_:&crate::wps::WpsIdentity,_:&Entry)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn revert_local(&self,_:&Path)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn disconnect(&mut self)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+}
+#[cfg(not(windows))]
 pub struct Provider;
 #[cfg(not(windows))]
 impl Provider{
