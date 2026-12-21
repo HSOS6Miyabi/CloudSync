@@ -12,7 +12,7 @@
 //! * roots are pinned by numeric IDs so changing a display name cannot redirect
 //!   a destructive operation. Root containers are never renamed or deleted.
 
-use super::client::{WpsClient, WpsFile, WpsIdentity, WpsSpace};
+use wps365_sdk::client::{WpsClient, WpsFile, WpsIdentity, WpsSpace};
 use crate::cloud::{self, wps_placeholder_at, WpsCloud};
 use crate::exclusions::Rules;
 use crate::model::{self, Entry, Entries, Workspace};

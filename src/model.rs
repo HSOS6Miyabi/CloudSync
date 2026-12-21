@@ -3,49 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::{self, File}, io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, time::UNIX_EPOCH};
 use walkdir::WalkDir;
 
-pub const WORK: &str = ".cloudsync-work";
+pub use wps365_sdk::model::{digest, valid_hash, valid_path, Entry, WORK};
+
 pub const MAX_CHUNK: usize = 1024 * 1024;
 pub type Entries = BTreeMap<String, Entry>;
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Entry {
-    pub kind: String,
-    pub hash: String,
-    pub size: u64,
-    pub revision: u64,
-    #[serde(default)]
-    pub modified: u64,
-    #[serde(default)]
-    pub object_id: String,
-    #[serde(default, skip_serializing_if="String::is_empty")]
-    pub file_key: String,
-}
-
-impl Entry {
-    pub fn directory() -> Self { Self {kind: "dir".into(), ..Self::default()} }
-    pub fn same(&self, b: &Self) -> bool { self.kind == b.kind && self.hash == b.hash && self.size == b.size }
-    pub fn exists(&self) -> bool { !self.kind.is_empty() }
-    pub fn wire(&self) -> Self { let mut x=self.clone(); x.file_key.clear(); x }
-    pub fn valid(&self) -> bool {
-        match self.kind.as_str() {
-            "" | "dir" => self.size==0 && self.hash.is_empty(),
-            "file" => valid_hash(&self.hash),
-            _ => false
-        }
-    }
-}
-pub fn digest(bytes: &[u8]) -> String { blake3::hash(bytes).to_hex().to_string() }
-pub fn valid_hash(s: &str) -> bool { s.len()==64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) }
-pub fn valid_path(s: &str) -> bool {
-    !s.is_empty() && s.len()<=8192 && !s.contains(['\\', ':', '\0']) &&
-    s.split('/').all(|p| {
-        let stem=p.split('.').next().unwrap_or("").to_ascii_uppercase();
-        !p.is_empty() && p!="." && p!=".." && !p.eq_ignore_ascii_case(WORK)
-        && !p.ends_with([' ','.']) && !p.chars().any(|c| c.is_control() || "<>\"|?*".contains(c))
-        && !matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$")
-        && !(stem.len()==4 && (stem.starts_with("COM")||stem.starts_with("LPT")) && matches!(stem.as_bytes()[3],b'1'..=b'9'))
-    })
-}
 #[derive(Clone)]
 pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, _locks: std::sync::Arc<(File,File)> }
 impl Workspace {

@@ -3,6 +3,11 @@ name = "cloudsync"
 version = "0.1.0"
 edition = "2021"
 
+[workspace]
+members = ["sdk/rust"]
+default-members = ["."]
+resolver = "2"
+
 [dependencies]
 anyhow = "1"
 aes256ctr_poly1305aes = "=0.2.1"
@@ -41,6 +46,7 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 zstd = "0.13"
+wps365-sdk = { path = "sdk/rust" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

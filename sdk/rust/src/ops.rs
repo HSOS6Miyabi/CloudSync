@@ -4,8 +4,8 @@
 //! entered in the wizard remains usable when the saved configuration starts.
 
 use super::client::{parse_folders, WpsClient, WpsFile};
+use crate::config::WpsConfig;
 use crate::model;
-use crate::remote_store::Config;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -30,14 +30,14 @@ fn safe_label(name: &str, id: i64) -> String {
     out
 }
 
-fn client_for(config: &Config) -> Result<WpsClient> {
+fn client_for<C: WpsConfig + ?Sized>(config: &C) -> Result<WpsClient> {
     WpsClient::from_config(config, None)
 }
 
 /// Return account identity and a bounded folder tree for the setup wizard.
 /// `folders` is flat and pre-order; every entry is a selectable folder.
-pub fn inspect(config: &Config, max_depth: usize, max_nodes: usize) -> Result<Value> {
-    ensure!(config.backend == "wps", "wps-inspect requires backend 'wps'");
+pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: usize) -> Result<Value> {
+    ensure!(config.backend() == "wps", "wps-inspect requires backend 'wps'");
     ensure!((1..=32).contains(&max_depth), "max-depth must be between 1 and 32");
     ensure!((1..=10_000).contains(&max_nodes), "max-nodes must be between 1 and 10000");
     let client = client_for(config)?;
@@ -122,11 +122,11 @@ pub fn inspect(config: &Config, max_depth: usize, max_nodes: usize) -> Result<Va
     }))
 }
 
-fn choose_write_target(client: &WpsClient, config: &Config) -> Result<(i64, i64, String)> {
+fn choose_write_target<C: WpsConfig + ?Sized>(client: &WpsClient, config: &C) -> Result<(i64, i64, String)> {
     let spaces = client.list_spaces()?;
-    let scope = config.options.get("scope").map(String::as_str).unwrap_or("drive");
+    let scope = config.option("scope").unwrap_or("drive");
     if scope == "folders" {
-        let selections = parse_folders(config.options.get("folders").map(String::as_str).unwrap_or(""))?;
+        let selections = parse_folders(config.option("folders").unwrap_or(""))?;
         let (group_id, file_id) = selections.first().copied().context("no selected WPS folder")?;
         if file_id == 0 {
             let space = spaces.iter().find(|s| s.group_id == group_id).with_context(|| format!("WPS group {group_id} is not accessible"))?;
@@ -157,7 +157,7 @@ fn find_child(client: &WpsClient, group_id: i64, parent_id: i64, name: &str) -> 
 /// Verify sign-in and listing. With `write`, upload and read back one uniquely
 /// named temporary file, then delete it. A cleanup failure is reported explicitly
 /// with the temporary item name; it is never silently treated as success.
-pub fn connection_test(config: &Config, write: bool) -> Result<()> {
+pub fn connection_test<C: WpsConfig + ?Sized>(config: &C, write: bool) -> Result<()> {
     let client = client_for(config)?;
     let _info = client.login_info().context("verify WPS sign-in")?;
     let spaces = client.list_spaces().context("list WPS spaces")?;

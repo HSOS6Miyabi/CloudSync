@@ -91,6 +91,12 @@ impl Config{
         Ok(Store::Remote{op,runtime,ftp,multipart})
     }
 }
+
+impl wps365_sdk::WpsConfig for Config {
+    fn backend(&self)->&str{&self.backend}
+    fn option(&self,key:&str)->Option<&str>{self.options.get(key).map(String::as_str)}
+    fn credential(&self,key:&str)->Option<&str>{self.credentials.get(key).map(String::as_str)}
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Stat{pub file:bool,pub size:u64,pub modified:Option<String>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

@@ -576,6 +576,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "windows-sys 0.59.0",
+ "wps365-sdk",
  "zeroize",
  "zstd",
 ]
@@ -4670,6 +4671,30 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wps365-sdk"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "base64 0.22.1",
+ "blake3",
+ "getrandom 0.4.3",
+ "globset",
+ "md-5 0.10.6",
+ "regex",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+ "uuid",
+ "walkdir",
+]
 
 [[package]]
 name = "writeable"

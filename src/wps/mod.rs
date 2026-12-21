@@ -1,10 +1,18 @@
 //! WPS Cloud Drive storage and bidirectional synchronization.
+//!
+//! The protocol client, cookie jar helpers, inspection helpers and cloudpush
+//! probe now live in the reusable [`wps365_sdk`] crate and are re-exported here
+//! so existing CloudSync call sites and tests keep working unchanged.
+//!
+//! CloudSync keeps its desktop-specific sync orchestration in [`sync`] because
+//! it integrates Windows Cloud Filter Files-On-Demand placeholders, local
+//! exclusion rules and the agent's pause/detach protocol. Every WPS protocol
+//! call it makes goes through the SDK's [`WpsClient`]. The SDK also exposes a
+//! standalone two-way sync engine (`wps365_sdk::Syncer`) for other consumers.
 
-pub mod client;
-pub mod cookie;
-pub mod cloudpush;
-pub mod ops;
+pub use wps365_sdk::{client, cloudpush, cookie, ops};
+pub use wps365_sdk::client::{parse_folders, ApiError, Download, LoginInfo, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsSpace};
+
 pub mod sync;
 
-pub use client::{parse_folders, ApiError, Download, LoginInfo, WpsClient, WpsFile, WpsIdentity, WpsSpace};
 pub use sync::{detach, Options as WpsSyncOptions, WpsSync};

@@ -261,6 +261,11 @@ WPS mode is a complete two-way reconciliation: initial remote files become Files
 
 See [docs/wps-sync.md](docs/wps-sync.md) for setup, configuration, security, limitations, and live validation details, and [docs/build-verification.md](docs/build-verification.md) for the local Rust/WinUI toolchain and test evidence.
 
+### SDKs
+
+- **Rust SDK** (`sdk/rust`, crate `wps365-sdk`): the CloudSync WPS client/cookie/cloudpush/ops modules extracted into a reusable crate, plus a standalone two-way `Syncer`, pure-HTTP NWAFU SSO+TOTP login and automatic re-login. CloudSync now calls this SDK for all WPS protocol operations. See [sdk/rust/README.md](sdk/rust/README.md).
+- **Java SDK** (`sdk/java`): standalone JDK17 library with a direct `Wps365Client` API and a `wps365://` `java.nio.file.FileSystemProvider`, folder sync (`WpsFolderSync`), history/upload/download and NWAFU direct login/auto re-login. See [sdk/java/README.md](sdk/java/README.md).
+
 ## DocumentIndexer integration
 
 CloudSync's native server can provide full-text search, indexed document pages and

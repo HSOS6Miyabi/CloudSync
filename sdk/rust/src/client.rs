@@ -7,8 +7,9 @@
 //! user-private state file so that automatic rotation survives agent restart.
 
 use super::cookie::{self, advertised_ttl_secs};
+use crate::auth::nwafu::{self, NwafuLoginRequest};
+use crate::config::WpsConfig;
 use crate::model::{valid_path, Entry};
-use crate::remote_store::Config;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ORIGIN, RANGE, REFERER, SET_COOKIE, USER_AGENT};
@@ -336,15 +337,29 @@ pub struct WpsClient {
     retry_delay: Mutex<Duration>,
     refresh_lock: Mutex<()>,
     failures: AtomicU32,
+    nwafu: Option<NwafuLoginRequest>,
 }
 
 impl WpsClient {
-    pub fn from_config(config: &Config, state_dir: Option<&Path>) -> Result<Self> {
-        ensure!(config.backend == "wps", "WPS client requires backend 'wps'");
-        let cookie = resolve_cookie(config)?;
-        let drive_base = config.options.get("drive_base").cloned().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_DRIVE.into());
-        let account_base = config.options.get("account_base").cloned().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_ACCOUNT.into());
-        let plus_base = config.options.get("plus_base").cloned().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_PLUS.into());
+    /// Build a client from any [`WpsConfig`], e.g. the SDK's own [`crate::Config`]
+    /// or a host application's configuration type.
+    ///
+    /// `state_dir` enables persistent session rotation in
+    /// `state_dir/wps-session.json`; pass `None` to keep the rotated cookie in
+    /// memory only.
+    pub fn from_config<C: WpsConfig + ?Sized>(config: &C, state_dir: Option<&Path>) -> Result<Self> {
+        ensure!(config.backend() == "wps", "WPS client requires backend 'wps'");
+        let nwafu = resolve_nwafu(config)?;
+        let cookie = match resolve_cookie(config) {
+            Ok(cookie) => cookie,
+            Err(cookie_error) => match &nwafu {
+                Some(request) => nwafu::login(request).context("initial NWAFU direct login failed")?.cookie,
+                None => return Err(cookie_error),
+            },
+        };
+        let drive_base = config.option("drive_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_DRIVE.into());
+        let account_base = config.option("account_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_ACCOUNT.into());
+        let plus_base = config.option("plus_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_PLUS.into());
         for (name, base) in [("drive_base", &drive_base), ("account_base", &account_base), ("plus_base", &plus_base)] {
             let url = reqwest::Url::parse(base).with_context(|| format!("invalid WPS option {name}"))?;
             ensure!(matches!(url.scheme(), "http" | "https") && url.host_str().is_some() && url.username().is_empty() && url.password().is_none(), "invalid WPS option {name}");
@@ -382,6 +397,7 @@ impl WpsClient {
             retry_delay: Mutex::new(DEFAULT_RETRY),
             refresh_lock: Mutex::new(()),
             failures: AtomicU32::new(0),
+            nwafu,
         })
     }
 
@@ -442,6 +458,23 @@ impl WpsClient {
         // client. Serialize renewals so a rotated refresh token/cookie jar is
         // never applied concurrently.
         let _refresh = self.refresh_lock.lock().map_err(|_| anyhow!("WPS refresh lock is poisoned"))?;
+        match self.refresh_session_grant_locked() {
+            Ok(()) => Ok(()),
+            Err(grant_error) => {
+                let Some(request) = &self.nwafu else { return Err(grant_error) };
+                let session = nwafu::login(request).context("NWAFU automatic re-login after WPS renewal failure")?;
+                let ttl = ttl_or_default(&session.cookie);
+                self.set_cookie(session.cookie.clone());
+                self.save_session(&session.cookie)?;
+                if let Ok(mut guard) = self.next_refresh.lock() { *guard = SystemTime::now() + ttl; }
+                if let Ok(mut guard) = self.retry_delay.lock() { *guard = DEFAULT_RETRY; }
+                self.failures.store(0, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+
+    fn refresh_session_grant_locked(&self) -> Result<()> {
         let current = self.cookie_header();
         let url = format!("{}/passport/secure/api/grant_token", self.account_base);
         let response = self
@@ -1542,13 +1575,13 @@ fn ttl_or_default(header: &str) -> Duration {
     advertised_ttl_secs(header).map(Duration::from_secs).unwrap_or(DEFAULT_RENEWAL).max(MIN_RENEWAL)
 }
 
-fn resolve_cookie(config: &Config) -> Result<String> {
-    if let Some(name) = config.credentials.get("cookie") {
+fn resolve_cookie<C: WpsConfig + ?Sized>(config: &C) -> Result<String> {
+    if let Some(name) = config.credential("cookie") {
         let value = std::env::var(name).with_context(|| format!("missing WPS credential environment variable {name}"))?;
         ensure!(!value.trim().is_empty(), "WPS cookie environment variable {name} is empty");
         return Ok(value.trim().to_owned());
     }
-    if let Some(value) = config.options.get("cookie").filter(|v| !v.trim().is_empty()) {
+    if let Some(value) = config.option("cookie").filter(|v| !v.trim().is_empty()) {
         return Ok(value.trim().to_owned());
     }
     if let Ok(value) = std::env::var("CLOUDSYNC_WPS_COOKIE") {
@@ -1557,6 +1590,34 @@ fn resolve_cookie(config: &Config) -> Result<String> {
         }
     }
     bail!("WPS storage requires credentials.cookie (environment variable name) or options.cookie")
+}
+
+/// Resolve NWAFU credentials from environment-variable references or inline
+/// options. Accepted names: `nwafu_username`, `nwafu_password`,
+/// `nwafu_totp_secret`; when no credential reference is configured the
+/// environment variables `NWAFU_USERNAME`, `NWAFU_PASSWORD`,
+/// `NWAFU_TOTP_SECRET` are used as a final fallback. Partial credential sets
+/// are an error rather than silently falling back to cookie-only mode.
+fn resolve_nwafu<C: WpsConfig + ?Sized>(config: &C) -> Result<Option<NwafuLoginRequest>> {
+    fn field<C: WpsConfig + ?Sized>(config: &C, key: &str, env_fallback: &str) -> Result<Option<String>> {
+        if let Some(name) = config.credential(key) {
+            let value = std::env::var(name).with_context(|| format!("missing NWAFU credential environment variable {name}"))?;
+            if !value.trim().is_empty() { return Ok(Some(value)); }
+        }
+        if let Some(value) = config.option(key).filter(|v| !v.trim().is_empty()) {
+            return Ok(Some(value.to_owned()));
+        }
+        Ok(std::env::var(env_fallback).ok().filter(|v| !v.trim().is_empty()))
+    }
+    let username = field(config, "nwafu_username", "NWAFU_USERNAME")?;
+    let password = field(config, "nwafu_password", "NWAFU_PASSWORD")?;
+    let totp = field(config, "nwafu_totp_secret", "NWAFU_TOTP_SECRET")?;
+    if username.is_none() && password.is_none() && totp.is_none() { return Ok(None); }
+    Ok(Some(NwafuLoginRequest::new(
+        username.context("NWAFU login requires nwafu_username")?,
+        password.context("NWAFU login requires nwafu_password")?,
+        totp.context("NWAFU login requires nwafu_totp_secret")?,
+    )))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1659,5 +1720,19 @@ mod tests {
         assert!(parse_content_range("items 0-1/2").is_err());
         assert!(parse_content_range("bytes 9-3/10").is_err());
         assert!(parse_content_range("bytes 0-9").is_err());
+    }
+
+    #[test]
+    fn nwafu_credentials_resolution_requires_all_three_fields() {
+        let partial = crate::Config::wps().with_option("nwafu_username", "student");
+        assert!(resolve_nwafu(&partial).unwrap_err().to_string().contains("nwafu_password"));
+        let complete = crate::Config::wps()
+            .with_option("nwafu_username", "student")
+            .with_option("nwafu_password", "pw")
+            .with_option("nwafu_totp_secret", "BASE32SECRET");
+        let request = resolve_nwafu(&complete).unwrap().unwrap();
+        assert_eq!(request.username, "student");
+        assert!(!request.redacted().contains("pw"));
+        assert!(resolve_nwafu(&crate::Config::wps()).unwrap().is_none());
     }
 }

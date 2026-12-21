@@ -1,0 +1,137 @@
+//! # wps365-sdk
+//!
+//! A reusable Rust SDK for WPS365 cloud-drive file operations and file sync.
+//! It was extracted from CloudSync's WPS modules so other applications (and
+//! CloudSync itself) can use the same protocol implementation.
+//!
+//! ## What is included
+//!
+//! * **Authentication and session renewal** — Cookie-authenticated [`WpsClient`]
+//!   with the native `grant_token` renewal flow, cookie rotation persistence,
+//!   retry/backoff and automatic re-authentication on auth errors. The
+//!   [`auth`] module provides pure-HTTP NWAFU campus SSO + TOTP login; a client
+//!   with NWAFU credentials automatically falls back to a fresh campus login
+//!   when renewal fails.
+//! * **File operations** — space/account discovery, paginated listing, metadata,
+//!   folder creation, rename, move, delete, streaming download, random-access
+//!   range reads, upload (rapid upload, direct tickets, and block/multipart
+//!   upload for large files) and native file history (list, download, recover).
+//! * **Cloudpush probe** — [`cloudpush::auth_probe`] speaks the recovered native
+//!   TCP Auth handshake with a fresh connector token.
+//! * **Two-way file sync** — [`Syncer`] with a SQLite baseline, configurable
+//!   [`ConflictPolicy`] (`copy`, `latest`, `local`, `remote`), independent
+//!   delete flags and glob exclusions. See the [`sync`] module.
+//! * **Inspection helpers** — [`ops::inspect`] and [`ops::connection_test`]
+//!   back setup wizards without rotating a freshly entered session.
+//!
+//! ## Quick start
+//!
+//! ```no_run
+//! use wps365_sdk::{Config, WpsClient};
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! // The cookie can come from an environment variable (recommended) or
+//! // `options.cookie`. No secret is stored in configuration files.
+//! let config = Config::wps().with_cookie_env("WPS_COOKIE");
+//! let client = WpsClient::from_config(&config, Some(std::path::Path::new("./state")))?;
+//!
+//! let account = client.login_info()?;
+//! let spaces = client.list_spaces()?;
+//! println!("user {} has {} accessible space(s)", account.userid, spaces.len());
+//!
+//! if let Some(space) = spaces.first() {
+//!     let entries = client.list_children(space.group_id, 0)?;
+//!     println!("{} entries under {}", entries.len(), space.name);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Upload a file (the client picks rapid upload, a direct ticket, or block
+//! upload automatically based on size and server capabilities), download a
+//! file, and inspect history:
+//!
+//! ```no_run
+//! use std::path::Path;
+//! use wps365_sdk::{Config, WpsClient};
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! let config = Config::wps().with_cookie_env("WPS_COOKIE");
+//! let client = WpsClient::from_config(&config, Some(Path::new("./state")))?;
+//! let group_id = 12345i64;
+//!
+//! let saved = client.upload_file(group_id, 0, "report.pdf", Path::new("./report.pdf"), None)?;
+//! let file = saved.expect("the server returned the committed file");
+//! let download = client.download_to(group_id, file.id, Path::new("./work"))?;
+//! assert_eq!(download.size, file.fsize.max(0) as u64);
+//!
+//! let history = client.list_histories(group_id, file.id, 0, 20)?;
+//! if let Some(old) = history.iter().find(|entry| entry.id != 0) {
+//!     client.download_history_to(group_id, file.id, old.id, Path::new("./old-report.pdf"))?;
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Two-way sync:
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use wps365_sdk::{Config, ConflictPolicy, SyncOptions, SyncScope, Syncer, WpsClient};
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! let config = Config::wps().with_cookie_env("WPS_COOKIE");
+//! let client = Arc::new(WpsClient::from_config(&config, Some(std::path::Path::new("./state")))?);
+//! let options = SyncOptions::default()
+//!     .with_conflict_policy(ConflictPolicy::Copy)
+//!     .with_excludes(["node_modules/**", "*.tmp"]);
+//! let mut syncer = Syncer::open(
+//!     std::path::Path::new("./local-root"),
+//!     std::path::Path::new("./state"),
+//!     client,
+//!     SyncScope::folder(12345, 0),
+//!     options,
+//! )?;
+//! let report = syncer.sync_once()?;
+//! println!("uploaded={} downloaded={} conflicts={}", report.uploaded, report.downloaded, report.conflicts);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Options
+//!
+//! | Option | Meaning |
+//! | --- | --- |
+//! | `drive_base` | WPS drive API base (default `https://drive.wps.cn`) |
+//! | `account_base` | Account API base (default `https://account.wps.cn`) |
+//! | `plus_base` | Plus/KDocs base (default `https://365.kdocs.cn`) |
+//! | `cookie` | Inline Cookie header; prefer `credentials.cookie` (env var name) |
+//! | `scope`, `folders` | Used by inspection/connection-test helpers |
+//!
+//! ## Security notes
+//!
+//! * Credentials are referenced by environment variable name through
+//!   `credentials.cookie`; `options.cookie` is supported for compatibility.
+//! * Cookies are sent only in `Cookie` headers to WPS API hosts. Rotated cookies
+//!   are stored in `state_dir/wps-session.json` when a state directory is given.
+//! * Token values are never logged or embedded in URLs by this crate.
+//! * NWAFU credentials can be supplied inline (`nwafu_username`,
+//!   `nwafu_password`, `nwafu_totp_secret`) or as env-variable references;
+//!   passwords and TOTP secrets are never logged. The pure-HTTP login performs
+//!   the official campus SSO + TOTP flow and captures fresh WPS session cookies.
+
+#![forbid(unsafe_code)]
+
+pub mod auth;
+pub mod client;
+pub mod cloudpush;
+pub mod config;
+pub mod cookie;
+pub mod model;
+pub mod ops;
+pub mod sync;
+
+pub use client::{parse_folders, ApiError, Download, LoginInfo, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsSpace};
+pub use cloudpush::CloudPushAuthProbe;
+pub use config::{Config, WpsConfig};
+pub use sync::{ConflictPolicy, SyncOptions, SyncReport, SyncScope, Syncer};

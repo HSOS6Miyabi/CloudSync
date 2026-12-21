@@ -7,6 +7,8 @@ CloudSync 的第四种连接方式是 **WPS 365**。它不是把 WPS 当作普�
 Windows 设置 → Account → Synchronization mode → **WPS 365** → **Set up WPS…**
 
 1. **登录 WPS**：首选 **Sign in in CloudSync** 在应用内嵌 WebView2 打开官方 `account.wps.cn/v1/accountlogin?keeponline=true&loginpageiframe=true` 登录页；用户直接在 WPS 官方页面输入密码/完成 Geetest，CloudSync 不读取密码。检测到 `wps_sid` 与 `kso_sid` 后点 **Use this session**，由 `CoreWebView2.CookieManager` 读取 `account.wps.cn` 根、`/passport/`、`/passport/secure/`、`drive.wps.cn`、`www.kdocs.cn` 各路径范围的 Cookie（含 HttpOnly，按 name/domain/path 去重），自动填入掩码字段并校验；不需要 F12 或手工找 Cookie。仍保留 **Open WPS sign-in** + **Paste from clipboard** 作为浏览器/WebView2 不可用时的兜底。会话只发送到 WPS 的 HTTPS 主机；不写入日志或普通配置 JSON。
+
+   **NWAFU 校园账号直接登录（无浏览器/无交互）**：在配置中填写 `nwafu_username`、`nwafu_password`、`nwafu_totp_secret`（或 env 引用）后，CloudSync/SDK 会纯 HTTP 调用 WPS 专属账号入口 → 西北农林科技大学统一身份认证（AES 密码加密）→ 安全令牌 OTP（RFC6238 TOTP）→ WPS `verify_active`/选账号/`passport/secure/api/login`，自动取得全部 WPS 会话 Cookie。Cookie 缺失时首次使用即自动登录；`grant_token` 轮换失败/失效时自动重做完整 NWAFU 登录并持久化新 Cookie（`wps-session.json`）。同一会话也可供 `wps --once`、`wps-inspect`、`wps-history` 使用，无需人工登录或粘贴 Cookie。TOTP 每30秒单次有效；失败/重登会等下一窗口再试，最多3次。详细协议见 OpenList `drivers/wps/docs/11-nwafu-direct-login-and-sdks.md`。
 2. **选择范围**：
    - **Entire WPS drive**：同步该账号可访问的全部空间，包括「我的企业文档」「自动备份」以及所有团队/共享团队空间；当前账号实测发现 4 个根。
    - **Selected folders**：列出可访问团队与嵌套文件夹供勾选。可勾选整个团队根，也可只勾选任意几个具体文件夹。若同时勾选父目录和子目录，只保留父目录选择。
@@ -45,6 +47,7 @@ WPS 的 Files On-Demand 使用 Windows Cloud Filter，在支持它的 NTFS 卷�
   - 文件↔目录类型变化仍始终先保留本地原内容副本再应用远端类型，避免目录子树被静默替换。
 - `check_seconds` 可作为向导元数据，同步进程实际轮询周期由命令行 `--interval`（桌面自动取所选值并限制 ≥10 秒）决定。
 - 命令行/手工配置可使用 `credentials.cookie` 指向环境变量（`CLOUDSYNC_WPS_COOKIE`），或在仅本地临时文件里用 `options.cookie`。**不要把真实 Cookie 提交到版本库。**
+- **NWAFU 直接登录配置**：`options.nwafu_username`、`options.nwafu_password`、`options.nwafu_totp_secret`（也支持在 `credentials` 里写环境变量名，或 `NWAFU_USERNAME`/`NWAFU_PASSWORD`/`NWAFU_TOTP_SECRET`）。仅填部分字段会报错；密码/TOTP 密钥建议存于用户私有配置或环境变量，日志/错误信息不输出它们。`cargo run -p wps365-sdk --example nwafu_login` 可独立验证登录并写入 `WPS_COOKIE_OUT`。
 
 CLI：
 

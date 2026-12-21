@@ -71,6 +71,7 @@ fn auth_body(token: &str) -> Vec<u8> {
     out
 }
 
+#[allow(dead_code)]
 fn read_varint(data: &[u8], pos: &mut usize) -> Result<u64> {
     let mut value = 0u64;
     let mut shift = 0;
@@ -124,8 +125,8 @@ pub fn auth_probe(client: &WpsClient, protocol: &str) -> Result<CloudPushAuthPro
     let hlen = u16::from_le_bytes(header[6..8].try_into().unwrap()) as usize;
     let blen = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
     if hlen != 25 || blen > 1024 * 1024 { bail!("cloudpush unexpected response header hlen={hlen} blen={blen}"); }
-    let msg_type = u32::from_le_bytes(header[12..16].try_into().unwrap());
-    let msg_id = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let _msg_type = u32::from_le_bytes(header[12..16].try_into().unwrap());
+    let _msg_id = u64::from_le_bytes(header[16..24].try_into().unwrap());
     let mut response = vec![0u8; blen];
     stream.read_exact(&mut response).context("cloudpush Auth response body")?;
     let result = response_result(&response).unwrap_or_default();
