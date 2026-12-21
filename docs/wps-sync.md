@@ -62,7 +62,7 @@ cloudsync.exe wps-history ... restore --group ... --file ... --version <history_
 
 `wps-history` 调用 WPS 原生文件历史接口：`list` 返回新到旧版本（当前版本 `id=0`，旧版本为不透明 `history_id`，不能用 `fver` 代替）；`download` 获取签名 URL、无 Cookie 下载并按历史 `fsize/fsha` 校验 SHA-1，写入不存在的新路径；`restore` 请求 WPS 将旧版本恢复（通常生成新 fver，当前内容未变时不递增）。实测三版文件的列表、旧版 fver2 下载字节与 SHA-1、恢复及 CLI 全部通过。历史回滚后再运行 `wps` 会把新版本作为正常远端更新同步。目前是 CLI/库层集成，桌面 GUI 尚未加专门历史浏览器。接口实测与边界见 OpenList `drivers/wps/docs/09-file-history-protocol.md`。
 
-`wps-cloudpush-probe --storage config.json [--protocol tcp]` 实现原生 CloudPush 的 connector 查询与未加密 Auth 握手：TCP v3/25 字节帧、`msg_type=0x1c05`、Thrift Compact Auth 11 字段、connector Token 作为 field7 authToken，并解析服务端 `msg_type=0x1c00` 的 `OK` 响应。该握手是在管理员 Wireshark 抓包后用真实 Token 重放证明并已由 CLI 实测返回 `{"result":"OK","auth_bytes":262}`。**限制**：认证后的业务帧是 AES/RC4/3DES 加密，需要 connector 响应的 `EncryptInfo.{AlgorithmType,Key,Iv}`；目前在线 connector 常省略该字段，CLI 仅覆盖 connector+Auth 阶段，尚未把解密业务帧/事件并入同步事件源。
+`wps-cloudpush-probe --storage config.json [--protocol tcp]` 实现原生 CloudPush 的 connector 查询与未加密 Auth 握手：TCP v3/25 字节帧、`msg_type=0x1c05`、Thrift Compact Auth 11 字段、connector Token 作为 field7 authToken，并解析服务端 `msg_type=0x1c00` 的 `OK` 响应。connector 请求携带 `use_encrypt=1` 时服务端返回 `EncryptInfo{AlgorithmType:1,Key:32hex,Iv:16hex}`；CLI 已解析该字段并实测返回 `{"result":"OK","auth_bytes":262,"encryption_algorithm":1,"encryption_key_hex_len":32,"encryption_iv_hex_len":16}`。**限制**：认证后的业务帧是 AES/RC4/3DES 加密（1=AES-CBC、2=RC4、3=3DES-CBC）；当前 CLI 只覆盖 connector+EncryptInfo+未加密 Auth，AES-CBC 业务帧加解密/推送事件尚未并入同步事件源。
 
 ## 同步模型
 

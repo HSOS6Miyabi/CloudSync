@@ -594,7 +594,9 @@ impl WpsClient {
         ensure!(matches!(protocol, "tcp" | "udp"), "cloudpush protocol must be tcp or udp");
         self.ensure_fresh()?;
         let response = self.http.get("https://login.psvr.wps.cn/api/v1/connectors")
-            .query(&[("protocol", protocol)])
+            // Native requests ask for encrypted channel keys; without this flag
+            // the service returns Token/Connectors only.
+            .query(&[("protocol", protocol), ("use_encrypt", "1")])
             .header(COOKIE, self.cookie_header())
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, &self.user_agent)

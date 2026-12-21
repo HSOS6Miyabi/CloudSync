@@ -18,6 +18,9 @@ pub struct CloudPushAuthProbe {
     pub endpoint: String,
     pub result: String,
     pub auth_bytes: usize,
+    pub encryption_algorithm: Option<i64>,
+    pub encryption_key_hex_len: usize,
+    pub encryption_iv_hex_len: usize,
 }
 
 fn varint(mut n: u64, out: &mut Vec<u8>) {
@@ -126,7 +129,13 @@ pub fn auth_probe(client: &WpsClient, protocol: &str) -> Result<CloudPushAuthPro
     let mut response = vec![0u8; blen];
     stream.read_exact(&mut response).context("cloudpush Auth response body")?;
     let result = response_result(&response).unwrap_or_default();
-    Ok(CloudPushAuthProbe { protocol: protocol.to_owned(), endpoint: addr.to_string(), result, auth_bytes: body.len() + 25 })
+    let enc = connector.get("EncryptInfo");
+    Ok(CloudPushAuthProbe {
+        protocol: protocol.to_owned(), endpoint: addr.to_string(), result, auth_bytes: body.len() + 25,
+        encryption_algorithm: enc.and_then(|e| e.get("AlgorithmType")).and_then(Value::as_i64),
+        encryption_key_hex_len: enc.and_then(|e| e.get("Key")).and_then(Value::as_str).map(str::len).unwrap_or(0),
+        encryption_iv_hex_len: enc.and_then(|e| e.get("Iv")).and_then(Value::as_str).map(str::len).unwrap_or(0),
+    })
 }
 
 fn ensure_tcp(protocol: &str) -> Result<()> {
