@@ -100,6 +100,8 @@ cloudsync.exe wps-history ... restore --group ... --file ... --version <history_
 
 新建文件在普通上传前增加了官方 **rapid upload** 尝试：计算 MD5/SHA-1/SHA-256 后 `GET /api/v5/files/rapidupload`，命中（`result=ok` 且 `store/etag/key` 非空）则按原生语义带 `with_rapid:true` 的 `create_update` 上下文直接 commit（不再 PUT 正文）；未命中/403 `fileNotExists`/网络错误自动回退普通票据上传。已在真实 WPS 上用已有 4.5MB 文件哈希命中（`etag=MD5,key=SHA1,store=obscn`），并通过 CloudSync `wps --once` 实际上传了一个新副本，远端 file ID/fsha/size 正确。更新已有版本目前仍走普通更新上传，待条件版本预检进一步验证后再启用 rapid 更新。
 
+更新已有文件时加入乐观版本预检：上传前与 commit 前各读取一次目标 metadata，核对 `fver/fsize/fsha` 仍等于本轮调和的基线；若云端已被其他写者修改，本轮返回版本冲突而不提交（下轮默认策略会转为冲突副本；`conflict_policy=local/latest` 则按策略重试覆盖）。这不是服务端原子条件提交，WPS `checkConflictBeforeCommit2Server` RPC 的完整参数/原子语义仍未复现，极窄的检查→commit 间隙仍存在。
+
 API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`、`header.x-obs-save-key` 等“位置描述”而不是字面 JSON 字段；客户端按实际响应头/JSON/XML 兼容解析，并以 `store` 与 key 语义提交。文件存储 URL 是独立的签名地址，**不向对象存储发送 WPS Cookie**，只带必要 UA/Referer。未实现 native 的后台分块/秒传/fcsync 补丁与专用策略，普通上传在单个 HTTP 请求中完成，受 WPS 普通票据支持范围内运行。
 
 ### 删除与冲突恢复

@@ -1153,6 +1153,14 @@ impl WpsClient {
 
     fn upload_data(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, expected_size: u64, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
         let (sha1_hex, sha256_hex, md5_hex) = hash_file(source)?;
+        if let Some(existing) = existing {
+            let current = self.metadata(existing.id)?;
+            ensure!(
+                current.fver == existing.fver && current.fsize == existing.fsize && (existing.fsha.is_empty() || current.fsha.eq_ignore_ascii_case(&existing.fsha)),
+                "WPS file version conflict before upload for {name}: target changed from fver {} to {}; re-run reconciliation instead of overwriting",
+                existing.fver, current.fver
+            );
+        }
         if existing.is_none() {
             if let Some((store, etag, key)) = self.rapid_upload_lookup(expected_size, &md5_hex, &sha1_hex, &sha256_hex) {
                 // Some deployments expect the rapid-capable create_update
@@ -1256,6 +1264,14 @@ impl WpsClient {
             "store": store,
             "storekey": commit_key,
         });
+        if let Some(existing) = existing {
+            let current = self.metadata(existing.id)?;
+            ensure!(
+                current.fver == existing.fver && current.fsize == existing.fsize && (existing.fsha.is_empty() || current.fsha.eq_ignore_ascii_case(&existing.fsha)),
+                "WPS file version conflict before commit for {name}: target changed from fver {} to {}",
+                existing.fver, current.fver
+            );
+        }
         let committed = self.request_json(Method::POST, &self.drive("/api/v5/files/file"), &[], Some(&body))?;
         // The v5 commit response normally embeds the committed fileinfo. Return
         // it so the caller can verify that the listing entry it later observes
