@@ -588,6 +588,27 @@ impl WpsClient {
         self.list_spaces_for(&info)
     }
 
+    /// Native cloudpush connector discovery. Requires the same Cookie session
+    /// and WPS client headers as the desktop client; no secrets are logged.
+    pub fn cloudpush_connector(&self, protocol: &str) -> Result<Value> {
+        ensure!(matches!(protocol, "tcp" | "udp"), "cloudpush protocol must be tcp or udp");
+        self.ensure_fresh()?;
+        let response = self.http.get("https://login.psvr.wps.cn/api/v1/connectors")
+            .query(&[("protocol", protocol)])
+            .header(COOKIE, self.cookie_header())
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, &self.user_agent)
+            .header("client-type", "wps-pc")
+            .header("client-chan", "wps-pc")
+            .header("client-ver", "12.1.0.20784")
+            .timeout(Duration::from_secs(30)).send().context("request WPS cloudpush connectors")?;
+        let status = response.status().as_u16();
+        let value: Value = response.json().unwrap_or(Value::Null);
+        ensure!((200..300).contains(&status) && value.get("Token").and_then(Value::as_str).is_some_and(|t| !t.is_empty()),
+            "WPS cloudpush connector failed (HTTP {status})");
+        Ok(value)
+    }
+
     fn list_spaces_for(&self, info: &LoginInfo) -> Result<Vec<WpsSpace>> {
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();

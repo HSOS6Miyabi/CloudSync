@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod cookie;
+pub mod cloudpush;
 pub mod ops;
 pub mod sync;
 

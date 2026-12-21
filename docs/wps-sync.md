@@ -62,6 +62,8 @@ cloudsync.exe wps-history ... restore --group ... --file ... --version <history_
 
 `wps-history` 调用 WPS 原生文件历史接口：`list` 返回新到旧版本（当前版本 `id=0`，旧版本为不透明 `history_id`，不能用 `fver` 代替）；`download` 获取签名 URL、无 Cookie 下载并按历史 `fsize/fsha` 校验 SHA-1，写入不存在的新路径；`restore` 请求 WPS 将旧版本恢复（通常生成新 fver，当前内容未变时不递增）。实测三版文件的列表、旧版 fver2 下载字节与 SHA-1、恢复及 CLI 全部通过。历史回滚后再运行 `wps` 会把新版本作为正常远端更新同步。目前是 CLI/库层集成，桌面 GUI 尚未加专门历史浏览器。接口实测与边界见 OpenList `drivers/wps/docs/09-file-history-protocol.md`。
 
+`wps-cloudpush-probe --storage config.json [--protocol tcp]` 实现原生 CloudPush 的 connector 查询与未加密 Auth 握手：TCP v3/25 字节帧、`msg_type=0x1c05`、Thrift Compact Auth 11 字段、connector Token 作为 field7 authToken，并解析服务端 `msg_type=0x1c00` 的 `OK` 响应。该握手是在管理员 Wireshark 抓包后用真实 Token 重放证明并已由 CLI 实测返回 `{"result":"OK","auth_bytes":262}`。**限制**：认证后的业务帧是 AES/RC4/3DES 加密，需要 connector 响应的 `EncryptInfo.{AlgorithmType,Key,Iv}`；目前在线 connector 常省略该字段，CLI 仅覆盖 connector+Auth 阶段，尚未把解密业务帧/事件并入同步事件源。
+
 ## 同步模型
 
 代码位于 `src/wps/client.rs`（WPS REST/会话/上传下载）、`src/wps/sync.rs`（三向调和）、`src/wps/cookie.rs`（Cookie 轮换合并）、`src/wps/ops.rs`（向导只读检查/连接测试）。状态目录使用独立的 `wps-sync.db`，不会向用户的 WPS 云盘写入 `.cloudsync-direct`、锁文件或索引分片。

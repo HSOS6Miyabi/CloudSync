@@ -47,6 +47,8 @@ enum Command{
     WpsInspect{#[arg(long)]storage:PathBuf,#[arg(long,default_value_t=8)]max_depth:usize,#[arg(long,default_value_t=2000)]max_nodes:usize},
     /// Inspect or restore WPS native file history (remote versions).
     WpsHistory{#[arg(long)]storage:PathBuf,#[arg(long)]state:Option<PathBuf>,#[command(subcommand)]command:WpsHistoryCommand},
+    /// Probe the native CloudPush connector and unencrypted Auth handshake.
+    WpsCloudpushProbe{#[arg(long)]storage:PathBuf,#[arg(long)]state:Option<PathBuf>,#[arg(long,default_value="tcp")]protocol:String},
     Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32},
 }
 #[derive(Subcommand)]
@@ -223,6 +225,13 @@ fn main()->Result<()>{
   println!("{}",serde_json::to_string(&value)?);
   }
   }
+  Ok(())
+  }
+  Command::WpsCloudpushProbe{storage,state,protocol}=>{
+  let config=cloudsync::remote_store::Config::read(&storage)?;
+  let client=cloudsync::wps::WpsClient::from_config(&config,state.as_deref())?;
+  let result=cloudsync::wps::cloudpush::auth_probe(&client,&protocol)?;
+  println!("{}",serde_json::to_string(&result)?);
   Ok(())
   }
   Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
