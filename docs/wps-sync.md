@@ -211,7 +211,7 @@ cargo test --test wps_mock
 cargo test -p wps365-sdk --test transform
 ```
 
-`src/wps/cookie.rs` 与 `src/wps/sync.rs` 的单元测试覆盖 Cookie 属性不重写、轮换/新增/删除、TTL、选项边界、安全文件名、基线与远端修订比较；`tests/wps_mock.rs` 用本地回环假 WPS 服务覆盖授权续期、分页、下载、上传、更新、冲突与双向删除，并包含启用 `transform_compress=gzip` + `transform_encrypt=true` 的端到端上传/下载/远端更新/本地更新/错误密码用例（校验 WPS 中只出现 rclone crypt 密文、解密后为 gzip、再解压为原文），不访问真实 WPS、不需要 Cookie。`sdk/rust/tests/transform.rs` 覆盖各模式 roundtrip、错误密码/篡改/截断、组合顺序证明、8 MiB 流式文件与 rclone v1.72.1 的 crypt/compress 双向 oracle（不可用 `rclone` 时自动跳过 oracle）。Live 测试为人工/代理执行，不作为默认 CI 依赖。
+`src/wps/cookie.rs` 与 `src/wps/sync.rs` 的单元测试覆盖 Cookie 属性不重写、轮换/新增/删除、TTL、选项边界、安全文件名、基线与远端修订比较；`tests/wps_mock.rs` 用本地回环假 WPS 服务覆盖授权续期、分页、下载、上传、更新、冲突与双向删除，并包含启用 `transform_compress=gzip` + `transform_encrypt=true` 的端到端上传/下载/远端更新/本地更新/错误密码用例（校验 WPS 中只出现 rclone crypt 密文、解密后为 gzip、再解压为原文），不访问真实 WPS、不需要 Cookie。`sdk/rust/tests/transform.rs` 覆盖各模式 roundtrip、错误密码/篡改/截断、组合顺序证明、8 MiB 流式文件与 rclone v1.72.1 的 crypt/compress 双向 oracle（不可用 `rclone` 时自动跳过 oracle）。**性能实测**：release 优化构建下 8 MiB 明文经 gzip→rclone crypt→临时文件 staging 用时约 **0.85 秒**（debug 约 8.2 秒），处理按 64 KiB 加密块 / 1 MiB gzip 块流式进行。Live 测试为人工/代理执行，不作为默认 CI 依赖。
 
 ## 原生云缩略图与云属性（不下载内容）
 
