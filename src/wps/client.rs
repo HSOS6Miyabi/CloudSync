@@ -978,6 +978,7 @@ impl WpsClient {
         sha1: &str,
         sha256: &str,
         existing: Option<&WpsFile>,
+        rapid_checksums: Option<&str>,
     ) -> Result<UploadTicket> {
         let mut body = serde_json::Map::new();
         let mut put = |key: &str, value: String| {
@@ -989,6 +990,9 @@ impl WpsClient {
         put("size", size.to_string());
         put("sha1", sha1.to_owned());
         put("sha256", sha256.to_owned());
+        if let Some(md5) = rapid_checksums {
+            put("md5", md5.to_owned());
+        }
         if let Some(existing) = existing {
             // New versions keep the existing file id/version. Both snake_case
             // and compact names are accepted by different WPS uploader builds.
@@ -1000,6 +1004,9 @@ impl WpsClient {
                 put("file_sha1", existing.fsha.clone());
             }
         }
+        if rapid_checksums.is_some() {
+            body.insert("with_rapid".into(), Value::Bool(true));
+        }
         let value = self.request_json(Method::PUT, &self.drive("/api/v5/files/upload/create_update"), &[], Some(&Value::Object(body)))?;
         if value.get("url").and_then(Value::as_str).unwrap_or_default().is_empty()
             && value.get("upload_url").and_then(Value::as_str).unwrap_or_default().is_empty()
@@ -1009,9 +1016,77 @@ impl WpsClient {
         serde_json::from_value(value).context("decode WPS upload ticket")
     }
 
+    /// Official rapid-upload lookup. A 200 response with `store`, `etag` and
+    /// `key` identifies content already present in WPS object storage and lets
+    /// the client skip the object upload. Business misses (`fileNotExists`)
+    /// and transient failures fall back to the ordinary ticket upload.
+    fn rapid_upload_lookup(&self, size: u64, md5: &str, sha1: &str, sha256: &str) -> Option<(String, String, String)> {
+        let query = vec![
+            ("size".to_owned(), size.to_string()),
+            ("md5".to_owned(), md5.to_owned()),
+            ("sha1".to_owned(), sha1.to_owned()),
+            ("sha256".to_owned(), sha256.to_owned()),
+        ];
+        let value = self.request_json(Method::GET, &self.drive("/api/v5/files/rapidupload"), &query, None).ok()?;
+        let payload = value.get("result").filter(|v| v.is_object()).unwrap_or(&value);
+        let store = payload.get("store").map(json_string).unwrap_or_default();
+        let etag = normalize_etag(&payload.get("etag").map(json_string).unwrap_or_default());
+        let key = payload.get("key").map(json_string).unwrap_or_default();
+        if store.is_empty() || etag.is_empty() || key.is_empty() { return None; }
+        Some((store, etag, key))
+    }
+
+    fn commit_upload(
+        &self,
+        group_id: i64,
+        parent_id: i64,
+        name: &str,
+        size: u64,
+        sha1: &str,
+        etag: &str,
+        key: &str,
+        store: &str,
+    ) -> Result<Option<WpsFile>> {
+        let body = json!({
+            "etag": etag,
+            "groupid": group_id,
+            "key": key,
+            "name": name,
+            "parentid": parent_id,
+            "sha1": sha1,
+            "size": size,
+            "store": store,
+            "storekey": key,
+        });
+        let committed = self.request_json(Method::POST, &self.drive("/api/v5/files/file"), &[], Some(&body))?;
+        let Some(info) = committed.get("fileinfo").filter(|value| !value.is_null()).or_else(|| committed.get("id").map(|_| &committed)) else { return Ok(None) };
+        let mut file: WpsFile = serde_json::from_value(info.clone()).context("decode WPS rapid commit fileinfo")?;
+        ensure!(file.id != 0, "WPS rapid commit response has no file id");
+        if file.groupid == 0 { file.groupid = group_id; }
+        if file.parentid == 0 { file.parentid = parent_id; }
+        if file.fname.is_empty() { file.fname = name.to_owned(); }
+        if file.ftype.is_empty() { file.ftype = "file".into(); }
+        Ok(Some(file))
+    }
+
     fn upload_data(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, expected_size: u64, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
-        let (sha1_hex, sha256_hex) = hash_file(source)?;
-        let ticket = self.create_upload(group_id, parent_id, name, expected_size, &sha1_hex, &sha256_hex, existing)?;
+        let (sha1_hex, sha256_hex, md5_hex) = hash_file(source)?;
+        if existing.is_none() {
+            if let Some((store, etag, key)) = self.rapid_upload_lookup(expected_size, &md5_hex, &sha1_hex, &sha256_hex) {
+                // Some deployments expect the rapid-capable create_update
+                // context before accepting the direct commit. Its returned
+                // ticket may be unused when the server already has the object.
+                let _ = self.create_upload(group_id, parent_id, name, expected_size, &sha1_hex, &sha256_hex, None, Some(&md5_hex))?;
+                if let Some(file) = self.commit_upload(group_id, parent_id, name, expected_size, &sha1_hex, &etag, &key, &store)? {
+                    return Ok(Some(file));
+                }
+                // An ambiguous success response must not trigger a second
+                // object upload/commit that could race with the first one.
+                bail!("WPS rapid upload committed without a fileinfo result for {name}");
+            }
+        }
+        let rapid_context = if existing.is_none() { Some(md5_hex.as_str()) } else { None };
+        let ticket = self.create_upload(group_id, parent_id, name, expected_size, &sha1_hex, &sha256_hex, existing, rapid_context)?;
         let store = if ticket.store.trim().is_empty() { "ks3".to_owned() } else { ticket.store.trim().to_owned() };
         let method = if ticket.method.trim().is_empty() { "PUT".to_owned() } else { ticket.method.trim().to_ascii_uppercase() };
         let upload_url = if !ticket.url.trim().is_empty() { ticket.url.trim().to_owned() } else { String::new() };
@@ -1215,10 +1290,11 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hash_file(path: &Path) -> Result<(String, String)> {
+fn hash_file(path: &Path) -> Result<(String, String, String)> {
     let mut file = File::open(path)?;
     let mut sha1 = sha1::Sha1::new();
     let mut sha256 = sha2::Sha256::new();
+    let mut md5 = md5::Md5::new();
     // Keep large buffers on the heap: the Windows main thread's stack can be
     // as small as 1 MiB in debug builds.
     let mut buffer = vec![0u8; 64 * 1024];
@@ -1229,8 +1305,9 @@ fn hash_file(path: &Path) -> Result<(String, String)> {
         }
         sha1.update(&buffer[..count]);
         sha256.update(&buffer[..count]);
+        md5.update(&buffer[..count]);
     }
-    Ok((hex(&sha1.finalize()), hex(&sha256.finalize())))
+    Ok((hex(&sha1.finalize()), hex(&sha256.finalize()), hex(&md5.finalize())))
 }
 
 fn normalize_etag(value: &str) -> String {

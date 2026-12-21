@@ -93,6 +93,8 @@ cloudsync.exe wps ... --once
 
 普通文件使用 WPS v5 `create_update` 票据 + 对象存储 PUT/兼容 multipart POST + `/api/v5/files/file` commit。live 实测同一父目录同名 `create_update` 会更新**同一个 file ID**，`fver` 递增；CloudSync 在上传后重新分页列出该目录，按名称与 ID 解析新版本，只有确认结果唯一后才更新基线。上传期间本地内容会先复制到工作临时文件并校验 BLAKE3，防止边改边传。
 
+新建文件在普通上传前增加了官方 **rapid upload** 尝试：计算 MD5/SHA-1/SHA-256 后 `GET /api/v5/files/rapidupload`，命中（`result=ok` 且 `store/etag/key` 非空）则按原生语义带 `with_rapid:true` 的 `create_update` 上下文直接 commit（不再 PUT 正文）；未命中/403 `fileNotExists`/网络错误自动回退普通票据上传。已在真实 WPS 上用已有 4.5MB 文件哈希命中（`etag=MD5,key=SHA1,store=obscn`），并通过 CloudSync `wps --once` 实际上传了一个新副本，远端 file ID/fsha/size 正确。更新已有版本目前仍走普通更新上传，待条件版本预检进一步验证后再启用 rapid 更新。
+
 API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`、`header.x-obs-save-key` 等“位置描述”而不是字面 JSON 字段；客户端按实际响应头/JSON/XML 兼容解析，并以 `store` 与 key 语义提交。文件存储 URL 是独立的签名地址，**不向对象存储发送 WPS Cookie**，只带必要 UA/Referer。未实现 native 的后台分块/秒传/fcsync 补丁与专用策略，普通上传在单个 HTTP 请求中完成，受 WPS 普通票据支持范围内运行。
 
 ### 删除与冲突恢复
@@ -142,7 +144,7 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 - 支持普通文件及 WPS 可下载导出的文件。ProcessOn `.pof` 等服务端导出内容可能与 `fsize` 不同（导出 PNG），基线分离保存云端原 `remote_size` 与实际本地内容 `size`/hash，不把长度不同误报为下载损坏；某些原生在线文档若下载 URL 为空/格式无法往返，会按文件错误报告，不会生成空文件。未逐个验证所有在线文档类型。
 - 目录级 rename 尚无 ID 保持优化，回退会删除旧远端目录并上传/重建新目录；文件级 rename/move 已优化（同目录）、跨目录已实现 rename+move。
 - 原生逆向补充：WPS 12.1 上传器确有 `fileVerConflict` 检查、`checkConflictBeforeCommit2Server` RPC 以及 `.CONFLICTBK`/`.QINGBACKUP` 冲突备份痕迹（`qingbangong.dll`/`ksyncengine.dll`）；但常见 v5 `create_update`/普通 `commit` JSON 字段列表中没有发现可用的期望 `fver` 条件字段，`checkConflictBeforeCommit2Server` 的线上契约与原子性尚未验证。CloudSync 因此不假称使用了原子条件提交，而是上传前后比对 `fver/fsha/size`、校验 commit 返回 fileinfo 与后续列表，并默认保留冲突副本；极窄的并发覆盖窗口仍依赖 WPS 服务端同名更新行为与下一轮校验。
-- 普通上传走 v5 的 create_update 票据路径；不含 rapid 秒传、分块续传、fcsync 差异上传、WPS 在线编辑回调或原文恢复历史。单文件失败则本轮报错下一轮重试。
+- 普通上传走 v5 的 create_update 票据路径；新文件命中服务器已有内容时使用 rapid 秒传（已实现并 live 验证），暂不含分块续传、fcsync 差异上传、WPS 在线编辑回调或原文恢复历史。单文件失败则本轮报错下一轮重试。
 - 单目录列表超过 500 页（每页 200 项）会按“不完整快照”报错并留待下一轮，不会删除本地文件；删除/重命名在更新基线前会在有限次列表/元数据轮询内确认结果，确认不了则下轮重试。上传后校验提交返回的 fileinfo 与后续列表的 fver/size/SHA-1，下载要求完整 HTTP 200 并核对大小/SHA-1（`.pof` 等服务端转换文件除外），减少并发写入或截断响应造成的错误基线。
 - 占位符在离线期间若远端版本改了长度且 agent 尚未同步到新身份，此时直接写该占位符可能水合失败；等待下一轮（或事件唤醒）更新占位符 identity 后即可正常读写。同长度远端更新不受影响。
 - WPS Files On-Demand 只把远端普通文件做成占位符；本地新建/上传的普通文件保留为普通文件（原本是 WPS 占位符的，上传成功后恢复占位符）。`.pof` 等服务端导出可能改变长度/格式的文件总是完整下载。Cloud Filter 仅支持 NTFS，其他卷或不可用环境自动回退普通文件。

@@ -720,6 +720,7 @@ fn handle_request(state: &Arc<Mutex<MockState>>, _addr: SocketAddr, req: &HttpRe
             }
         }
         ("GET", ["blob", file_id]) => parse_id(file_id).and_then(|file_id| handle_blob(&mut st, file_id)),
+        ("GET", ["api", "v5", "files", "rapidupload"]) => Ok(HttpResponse::json(403, json!({"result": "fileNotExists", "msg": "not cached"}))),
         ("PUT", ["api", "v5", "files", "upload", "create_update"]) => handle_create_update(&mut st, req),
         ("PUT", ["upload", token]) => handle_upload(&mut st, req, token),
         ("POST", ["api", "v5", "files", "file"]) => handle_commit(&mut st, req),

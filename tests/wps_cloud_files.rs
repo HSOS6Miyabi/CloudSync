@@ -643,6 +643,7 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
                 None => HttpResponse::json(404, json!({"error": "metadata"})),
             }
         }
+        ("GET", ["api", "v5", "files", "rapidupload"]) => HttpResponse::json(403, json!({"result": "fileNotExists", "msg": "not cached"})),
         ("PUT", ["api", "v5", "files", "upload", "create_update"]) => match handle_create_update(&mut st, req) {
             Ok(response) => response,
             Err(error) => { st.protocol_errors.push(format!("create_update: {error}")); HttpResponse::json(400, json!({"result": "error", "msg": error})) }
