@@ -1302,65 +1302,112 @@ impl WpsClient {
 
     /// Native multipart upload for new files at/above WPS's 20 MiB threshold.
     /// Mirrors the live-verified block create -> part tickets -> ks3 multipart
-    /// PUT -> merge ticket XML POST -> commit state machine.
+    /// PUT -> merge ticket XML POST -> commit state machine, and persists part
+    /// ETags in <state>/wps-block-cache.json so a restarted sync can skip
+    /// already-uploaded parts. On failure the cache is removed so the next
+    /// reconciliation starts a clean server session.
     fn upload_block_new(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, size: u64, sha1: &str) -> Result<Option<WpsFile>> {
-        let created = self.request_json(Method::POST, &self.drive("/api/v5/files/upload/block"), &[], Some(&json!({
-            "file_id": "0", "group_id": group_id.to_string(), "parent_id": parent_id.to_string(),
-            "name": name, "hash": sha1, "size": size.to_string(), "tried_store": []
-        })))?;
-        let key = created.get("key").and_then(Value::as_str).context("WPS block create response has no key")?.to_owned();
-        let store = created.get("store").and_then(Value::as_str).context("WPS block create response has no store")?.to_owned();
-        let upload_id = created.get("upload_id").and_then(Value::as_str).context("WPS block create response has no upload_id")?.to_owned();
-        let limit = created.get("limit").cloned().unwrap_or(Value::Null);
-        let min_part = limit.get("min_part_size").and_then(json_u64).unwrap_or(5 * 1024 * 1024);
-        let max_part = limit.get("max_part_size").and_then(json_u64).unwrap_or(5 * 1024 * 1024 * 1024);
-        let max_parts = limit.get("max_parts").and_then(json_u64).unwrap_or(10_000);
-        let mut part_size = min_part.max(10 * 1024 * 1024).min(max_part);
-        let minimum_parts = size.div_ceil(part_size);
-        ensure!(minimum_parts <= max_parts, "WPS block upload would need {minimum_parts} parts, above server max {max_parts}");
-        if part_size > 0 && size.div_ceil(part_size) > max_parts {
-            part_size = size.div_ceil(max_parts).max(min_part).min(max_part);
-        }
-        ensure!(part_size >= min_part && part_size <= max_part, "WPS block limits unusable: part_size={part_size} min={min_part} max={max_part}");
-        let count = size.div_ceil(part_size);
-        ensure!(count >= 1 && count <= max_parts, "WPS block part count {count} out of range");
-        let mut file = File::open(source)?;
-        let mut part_infos = Vec::with_capacity(count as usize);
-        let mut last_len = 0u64;
-        for part in 1..=count {
-            let offset = (part - 1) * part_size;
-            let len = (size - offset).min(part_size);
-            last_len = len;
-            let mut data = vec![0u8; len as usize];
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(&mut data)?;
-            let md5 = hex(&md5::Md5::digest(&data));
-            let ticket = self.block_part_ticket(&key, &store, &upload_id, part, &md5, len)?;
-            let (_body, etag) = self.execute_ticket_upload(&ticket, &data)?;
-            ensure!(!etag.is_empty(), "WPS block part {part} returned no ETag");
-            part_infos.push(json!({"part_number": part, "etag": etag, "md5": md5}));
-        }
-        let merge = self.request_json(Method::POST, &self.drive("/api/v5/files/upload/block/merge"), &[], Some(&json!({
-            "group_id": group_id.to_string(), "parent_id": parent_id.to_string(), "upload_id": upload_id,
-            "part_number": count, "part_size": last_len, "store": store, "key": key, "part_infos": part_infos
-        })))?;
-        let (merge_xml, _merge_etag_header) = self.execute_ticket_upload(&merge, &[])?;
-        let merge_text = String::from_utf8_lossy(&merge_xml);
-        let etag = xml_tag(&merge_text, "ETag").trim_matches('"').to_owned();
-        ensure!(!etag.is_empty(), "WPS block merge response has no ETag");
-        let body = json!({"etag": etag, "groupid": group_id, "key": upload_id, "name": name, "parentid": parent_id,
-            "sha1": sha1, "size": size, "store": store, "storekey": key});
-        let committed = self.request_json(Method::POST, &self.drive("/api/v5/files/file"), &[], Some(&body))?;
-        let Some(info) = committed.get("fileinfo").filter(|v| !v.is_null()).or_else(|| committed.get("id").map(|_| &committed)) else {
-            bail!("WPS block commit response has no fileinfo for {name}");
+        let cache_path = self.state_path.as_ref().and_then(|p| p.parent()).map(|d| d.join("wps-block-cache.json"));
+        let cached = cache_path.as_ref().and_then(|p| fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|c| {
+            c.get("group_id").and_then(json_i64) == Some(group_id)
+                && c.get("parent_id").and_then(json_i64) == Some(parent_id)
+                && c.get("name").and_then(Value::as_str) == Some(name)
+                && c.get("size").and_then(json_u64) == Some(size)
+                && c.get("sha1").and_then(Value::as_str) == Some(sha1)
+        });
+        let mut etags = cached.as_ref().and_then(|c| c.get("etags").and_then(Value::as_object)).cloned().unwrap_or_default();
+        let (key, store, upload_id, part_size, count) = if let Some(c) = cached.as_ref() {
+            (
+                c.get("key").and_then(Value::as_str).context("block cache has no key")?.to_owned(),
+                c.get("store").and_then(Value::as_str).context("block cache has no store")?.to_owned(),
+                c.get("upload_id").and_then(Value::as_str).context("block cache has no upload_id")?.to_owned(),
+                c.get("part_size").and_then(json_u64).context("block cache has no part_size")?,
+                c.get("count").and_then(json_u64).context("block cache has no count")?,
+            )
+        } else {
+            let created = self.request_json(Method::POST, &self.drive("/api/v5/files/upload/block"), &[], Some(&json!({
+                "file_id": "0", "group_id": group_id.to_string(), "parent_id": parent_id.to_string(),
+                "name": name, "hash": sha1, "size": size.to_string(), "tried_store": []
+            })))?;
+            let key = created.get("key").and_then(Value::as_str).context("WPS block create response has no key")?.to_owned();
+            let store = created.get("store").and_then(Value::as_str).context("WPS block create response has no store")?.to_owned();
+            let upload_id = created.get("upload_id").and_then(Value::as_str).context("WPS block create response has no upload_id")?.to_owned();
+            let limit = created.get("limit").cloned().unwrap_or(Value::Null);
+            let min_part = limit.get("min_part_size").and_then(json_u64).unwrap_or(5 * 1024 * 1024);
+            let max_part = limit.get("max_part_size").and_then(json_u64).unwrap_or(5 * 1024 * 1024 * 1024);
+            let max_parts = limit.get("max_parts").and_then(json_u64).unwrap_or(10_000);
+            let mut part_size = min_part.max(10 * 1024 * 1024).min(max_part);
+            let minimum_parts = size.div_ceil(part_size);
+            ensure!(minimum_parts <= max_parts, "WPS block upload would need {minimum_parts} parts, above server max {max_parts}");
+            if part_size > 0 && size.div_ceil(part_size) > max_parts {
+                part_size = size.div_ceil(max_parts).max(min_part).min(max_part);
+            }
+            ensure!(part_size >= min_part && part_size <= max_part, "WPS block limits unusable: part_size={part_size} min={min_part} max={max_part}");
+            let count = size.div_ceil(part_size);
+            ensure!(count >= 1 && count <= max_parts, "WPS block part count {count} out of range");
+            (key, store, upload_id, part_size, count)
         };
-        let mut file: WpsFile = serde_json::from_value(info.clone()).context("decode WPS block commit fileinfo")?;
-        ensure!(file.id != 0, "WPS block commit response has no file id");
-        if file.groupid == 0 { file.groupid = group_id; }
-        if file.parentid == 0 { file.parentid = parent_id; }
-        if file.fname.is_empty() { file.fname = name.to_owned(); }
-        if file.ftype.is_empty() { file.ftype = "file".into(); }
-        Ok(Some(file))
+        let save = |etags: &serde_json::Map<String, Value>| -> Result<()> {
+            if let Some(path) = &cache_path {
+                let tmp = path.with_extension("json.tmp");
+                fs::write(&tmp, serde_json::to_vec(&json!({
+                    "group_id": group_id, "parent_id": parent_id, "name": name, "size": size, "sha1": sha1,
+                    "key": key, "store": store, "upload_id": upload_id, "part_size": part_size, "count": count, "etags": etags
+                }))?)?;
+                let _ = fs::remove_file(path);
+                fs::rename(&tmp, path)?;
+            }
+            Ok(())
+        };
+        save(&etags)?;
+        let attempt = (|| -> Result<Option<WpsFile>> {
+            let mut file = File::open(source)?;
+            let mut part_infos = Vec::with_capacity(count as usize);
+            let mut last_len = 0u64;
+            for part in 1..=count {
+                let offset = (part - 1) * part_size;
+                let len = (size - offset).min(part_size);
+                last_len = len;
+                let mut data = vec![0u8; len as usize];
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut data)?;
+                let md5 = hex(&md5::Md5::digest(&data));
+                let etag = if let Some(etag) = etags.get(&part.to_string()).and_then(Value::as_str) {
+                    etag.to_owned()
+                } else {
+                    let ticket = self.block_part_ticket(&key, &store, &upload_id, part, &md5, len)?;
+                    let (_body, etag) = self.execute_ticket_upload(&ticket, &data)?;
+                    ensure!(!etag.is_empty(), "WPS block part {part} returned no ETag");
+                    etags.insert(part.to_string(), json!(etag));
+                    save(&etags)?;
+                    etag
+                };
+                part_infos.push(json!({"part_number": part, "etag": etag, "md5": md5}));
+            }
+            let merge = self.request_json(Method::POST, &self.drive("/api/v5/files/upload/block/merge"), &[], Some(&json!({
+                "group_id": group_id.to_string(), "parent_id": parent_id.to_string(), "upload_id": upload_id,
+                "part_number": count, "part_size": last_len, "store": store, "key": key, "part_infos": part_infos
+            })))?;
+            let (merge_xml, _merge_etag_header) = self.execute_ticket_upload(&merge, &[])?;
+            let merge_text = String::from_utf8_lossy(&merge_xml);
+            let etag = xml_tag(&merge_text, "ETag").trim_matches('"').to_owned();
+            ensure!(!etag.is_empty(), "WPS block merge response has no ETag");
+            let body = json!({"etag": etag, "groupid": group_id, "key": upload_id, "name": name, "parentid": parent_id,
+                "sha1": sha1, "size": size, "store": store, "storekey": key});
+            let committed = self.request_json(Method::POST, &self.drive("/api/v5/files/file"), &[], Some(&body))?;
+            let Some(info) = committed.get("fileinfo").filter(|v| !v.is_null()).or_else(|| committed.get("id").map(|_| &committed)) else {
+                bail!("WPS block commit response has no fileinfo for {name}");
+            };
+            let mut file: WpsFile = serde_json::from_value(info.clone()).context("decode WPS block commit fileinfo")?;
+            ensure!(file.id != 0, "WPS block commit response has no file id");
+            if file.groupid == 0 { file.groupid = group_id; }
+            if file.parentid == 0 { file.parentid = parent_id; }
+            if file.fname.is_empty() { file.fname = name.to_owned(); }
+            if file.ftype.is_empty() { file.ftype = "file".into(); }
+            Ok(Some(file))
+        })();
+        if let Some(path) = &cache_path { let _ = fs::remove_file(path); }
+        attempt
     }
 
     fn block_part_ticket(&self, key: &str, store: &str, upload_id: &str, part: u64, md5: &str, len: u64) -> Result<Value> {
