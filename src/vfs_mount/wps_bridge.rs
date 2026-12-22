@@ -537,6 +537,28 @@ fn temporary_move_name(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, grou
     Err(ApiError::new(StatusCode::CONFLICT, "could not allocate a temporary WPS name for move"))
 }
 
+/// Walk real parent IDs from `(group, parent)` up to a space root and report
+/// whether `ancestor` is among them. Used to block moving a folder into its
+/// own subtree even when virtual-root aliases make the path strings differ.
+fn folder_is_within(ops: &Arc<dyn WpsMountOps>, ancestor_group: i64, ancestor_id: i64, mut group: i64, mut parent: i64) -> Result<bool, ApiError> {
+    for _ in 0..MAX_TREE_DEPTH {
+        if group == ancestor_group && parent == ancestor_id {
+            return Ok(true);
+        }
+        if parent == 0 {
+            return Ok(false);
+        }
+        let node = ops.metadata(parent).map_err(ApiError::from_wps)?;
+        let next_group = if node.groupid != 0 { node.groupid } else { group };
+        if node.parentid == parent {
+            return Ok(false);
+        }
+        parent = node.parentid;
+        group = next_group;
+    }
+    Ok(false)
+}
+
 fn list_children_fresh(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, dir_id: i64) -> Result<Vec<WpsFile>, ApiError> {
     ensure_dir_loaded(ops, state, group, dir_id, true)?;
     Ok(state.dirs.get(&(group, dir_id)).map(|c| c.children.clone()).unwrap_or_default())
@@ -1049,7 +1071,8 @@ impl WpsBridgeCore {
                 // Moving a folder into itself or a descendant would detach or
                 // loop the subtree on the remote side.
                 let descendant_of_old = target_parent == old.file.id
-                    || new_rel.to_lowercase().starts_with(&format!("{}/", old_rel.to_lowercase()));
+                    || new_rel.to_lowercase().starts_with(&format!("{}/", old_rel.to_lowercase()))
+                    || folder_is_within(&self.ops, old.group, old.file.id, target_group, target_parent)?;
                 if descendant_of_old {
                     return Err(ApiError::new(StatusCode::CONFLICT, format!("cannot move WPS folder {old_raw} into itself or one of its descendants")));
                 }

@@ -108,7 +108,8 @@ func bridgeError(status int, body []byte) error {
 		msg = http.StatusText(status)
 	}
 	if lower := strings.ToLower(msg); strings.Contains(lower, "directory is not empty") ||
-		strings.Contains(lower, "directory not empty") || strings.Contains(lower, "is not empty") {
+		strings.Contains(lower, "directory not empty") || strings.Contains(lower, "is not empty") ||
+		strings.Contains(lower, "still contains items") || strings.Contains(lower, "gained items") {
 		return directoryNotEmptyError()
 	}
 	switch status {
