@@ -7,7 +7,10 @@
 //! into WPS, exchanges it with `verify_active`, selects the returned account
 //! and receives WPS session cookies from `/passport/secure/api/login`.
 //!
-//! No browser, Geetest or JavaScript engine is required. Credentials are only
+//! No browser, Geetest or JavaScript engine is required. If CAS asks for its
+//! jigsaw slider captcha (`captchaSwitch=2`), [`crate::captcha`] solves it
+//! automatically on the same session and the password POST is retried; the
+//! behavior is controlled by [`NwafuCaptchaConfig`]. Credentials are only
 //! held in the request/session structures and are never logged; debug output
 //! redacts cookies and passwords.
 //!
@@ -33,6 +36,48 @@ const AUTH: &str = "https://authserver.nwafu.edu.cn";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36";
 const AES_CHARS: &[u8] = b"ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678";
 
+/// Automatic slider-captcha handling for the NWAFU CAS password step.
+///
+/// Enabled by default. Set `solve_slider = false` (or the environment variable
+/// `NWAFU_CAPTCHA_SLIDER=off`) to fail fast when CAS asks for a captcha, e.g.
+/// for callers that solve it out of band.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NwafuCaptchaConfig {
+    /// Automatically fetch, solve and verify the CAS jigsaw slider captcha.
+    #[serde(default = "default_true")]
+    pub solve_slider: bool,
+    /// Maximum number of fresh slider challenges to try per login.
+    #[serde(default = "default_slider_max_attempts")]
+    pub slider_max_attempts: u32,
+}
+
+fn default_true() -> bool { true }
+fn default_slider_max_attempts() -> u32 { 3 }
+
+impl Default for NwafuCaptchaConfig {
+    fn default() -> Self {
+        Self { solve_slider: true, slider_max_attempts: 3 }
+    }
+}
+
+impl NwafuCaptchaConfig {
+    /// Defaults with `NWAFU_CAPTCHA_SLIDER=off|0|false|no|disabled` honored.
+    pub fn from_env() -> Self {
+        let mut config = Self::default();
+        if let Ok(value) = std::env::var("NWAFU_CAPTCHA_SLIDER") {
+            if matches!(value.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no" | "disabled") {
+                config.solve_slider = false;
+            }
+        }
+        config
+    }
+
+    /// Automatic solving disabled.
+    pub fn disabled() -> Self {
+        Self { solve_slider: false, ..Self::default() }
+    }
+}
+
 /// Input for the NWAFU campus-network sign-in flow.
 ///
 /// Avoid deriving `Debug` on values containing the password; use
@@ -48,19 +93,40 @@ pub struct NwafuLoginRequest {
     /// Reserved optional service URL override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_url: Option<String>,
+    /// Slider-captcha automation. Enabled by default; see [`NwafuCaptchaConfig`].
+    #[serde(default)]
+    pub captcha: NwafuCaptchaConfig,
 }
 
 impl NwafuLoginRequest {
     /// Create a login request from a campus username, password and TOTP secret.
     pub fn new(username: impl Into<String>, password: impl Into<String>, totp_secret: impl Into<String>) -> Self {
-        Self { username: username.into(), password: password.into(), totp_secret: totp_secret.into(), service_url: None }
+        Self {
+            username: username.into(),
+            password: password.into(),
+            totp_secret: totp_secret.into(),
+            service_url: None,
+            captcha: NwafuCaptchaConfig::from_env(),
+        }
+    }
+
+    /// Override the slider-captcha automation settings.
+    pub fn with_captcha_config(mut self, captcha: NwafuCaptchaConfig) -> Self {
+        self.captcha = captcha;
+        self
+    }
+
+    /// Disable automatic slider-captcha solving for this request.
+    pub fn without_captcha(mut self) -> Self {
+        self.captcha = NwafuCaptchaConfig::disabled();
+        self
     }
 
     /// A credential-free summary safe to print in diagnostics.
     pub fn redacted(&self) -> String {
         format!(
-            "NwafuLoginRequest {{ username: {:?}, password: <redacted>, totp_secret: <redacted>, service_url: {:?} }}",
-            self.username, self.service_url
+            "NwafuLoginRequest {{ username: {:?}, password: <redacted>, totp_secret: <redacted>, service_url: {:?}, captcha: {:?} }}",
+            self.username, self.service_url, self.captcha
         )
     }
 }
@@ -309,6 +375,155 @@ fn response_text(response: reqwest::blocking::Response) -> Result<String> {
     String::from_utf8(bytes.to_vec()).context("NWAFU response is not UTF-8")
 }
 
+fn now_millis() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Extract the human-readable CAS error from `<span id="showErrorTip">…</span>`
+/// and strip nested tags/whitespace. Used to distinguish a wrong password
+/// (do not retry) from a captcha rejection (retry after solving the slider).
+fn extract_cas_error(html: &str) -> Option<String> {
+    let outer = Regex::new(r#"(?s)<span[^>]*id=["']showErrorTip["'][^>]*>(.*?)</span>\s*(?:</span>|</div>)"#).ok()?;
+    let caps = outer.captures(html)?;
+    let tags = Regex::new(r"<[^>]+>").ok()?;
+    let text = tags.replace_all(&caps[1], " ");
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() { None } else { Some(cleaned) }
+}
+
+/// Ask CAS whether the next password submission for `username` needs a
+/// captcha: `GET /authserver/checkNeedCaptcha.htl?username=…&_=<ms>`.
+///
+/// This is a best-effort hint: callers must treat a transient failure
+/// (gateway 5xx, WAF HTML, malformed JSON) as "not known to need a captcha"
+/// rather than aborting the login; see [`captcha_needed`].
+fn check_need_captcha(session: &mut BrowserSession, username: &str, referer: &str) -> Result<bool> {
+    let url = format!("{AUTH}/authserver/checkNeedCaptcha.htl?username={}&_={}", urlencode(username.trim()), now_millis());
+    let response = session.send(Method::GET, &url, None, None, &[
+        ("Referer", referer), ("X-Requested-With", "XMLHttpRequest"),
+        ("Accept", "application/json, text/javascript, */*; q=0.01"),
+    ])?;
+    let status = response.status();
+    let body = response.text().unwrap_or_default();
+    ensure!(status.is_success(), "NWAFU checkNeedCaptcha failed (HTTP {status})");
+    let json: Value = serde_json::from_str(&body).with_context(|| format!("decode NWAFU checkNeedCaptcha response (HTTP {status})"))?;
+    Ok(json.get("isNeed").or_else(|| json.get("isNeeded")).and_then(Value::as_bool).unwrap_or(false))
+}
+
+/// Decide whether to solve a slider before the password POST.
+///
+/// `checkNeedCaptcha` is only a hint and can fail transiently (HTTP 5xx, a
+/// WAF/interstitial HTML page, truncated JSON, or a connection reset). Such a
+/// failure must not abort an otherwise valid login: degrade to
+/// `needs_captcha = false`, remember that the precheck failed, and let the
+/// password POST response decide. A 401 that is not a clear wrong-credential
+/// error then forces a fresh slider solve on the rotated execution token
+/// (see [`should_retry_with_captcha`]).
+///
+/// Returns `(needs_captcha, precheck_failed)`.
+fn captcha_needed(force: bool, precheck: Result<bool>) -> (bool, bool) {
+    match precheck {
+        Ok(needed) => (force || needed, false),
+        Err(error) => {
+            if env_flag("NWAFU_CAPTCHA_TRACE") {
+                eprintln!("[nwafu-captcha] checkNeedCaptcha unavailable; deferring to login response: {error:#}");
+            }
+            // Keep an explicit force request; otherwise continue without a
+            // captcha and let the password POST tell us whether one was needed.
+            (force, true)
+        }
+    }
+}
+
+/// Whether a rejected password POST should be retried after a forced slider
+/// solve on the refreshed form (`execution`/salt rotate after every 401).
+///
+/// * A captcha-worded error always retries.
+/// * When `checkNeedCaptcha` itself failed, ambiguous non-credential errors
+///   also retry, covering servers that phrase the captcha requirement
+///   differently or return a generic error page.
+/// * A clear wrong-username/password error never retries, to conserve the
+///   account's bad-credential budget.
+fn should_retry_with_captcha(attempt: u32, max_attempts: u32, refreshed_form: bool, precheck_failed: bool, error: &str) -> bool {
+    if !refreshed_form || attempt >= max_attempts {
+        return false;
+    }
+    let lowercase = error.to_ascii_lowercase();
+    let captcha_problem = error.contains("验证码") || error.contains("动态码") || error.contains("滑块") || lowercase.contains("captcha");
+    let wrong_credentials = error.contains("用户名或者密码有误")
+        || error.contains("用户名或密码有误")
+        || error.contains("密码有误")
+        || error.contains("密码错误");
+    captcha_problem || (precheck_failed && !wrong_credentials)
+}
+
+/// Fetch fresh slider challenges until one is accepted or the configured
+/// attempt budget is exhausted. Each attempt is a brand-new `toSliderCaptcha`
+/// → `openSliderCaptcha` → solve → `verifySliderCaptcha` round on the same
+/// CAS session.
+fn solve_slider_captcha(session: &mut BrowserSession, config: &NwafuCaptchaConfig, referer: &str) -> Result<()> {
+    let attempts = config.slider_max_attempts.max(1);
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 1..=attempts {
+        match verify_slider_once(session, referer) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error.context(format!("NWAFU CAS slider captcha attempt {attempt}/{attempts}"))),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("NWAFU CAS slider captcha failed")))
+}
+
+fn verify_slider_once(session: &mut BrowserSession, referer: &str) -> Result<()> {
+    let xhr = [("X-Requested-With", "XMLHttpRequest"), ("Accept", "application/json, text/javascript, */*; q=0.01")];
+    let to_slider = format!("{AUTH}/authserver/common/toSliderCaptcha.htl");
+    let init = session.send(Method::GET, &to_slider, None, None, &[("Referer", referer), xhr[0], xhr[1]])?;
+    let init_status = init.status();
+    let init_body = init.text().unwrap_or_default();
+    ensure!(init_status.is_success() && init_body.contains("sliderDiv"), "NWAFU CAS slider page was unavailable (HTTP {init_status})");
+
+    let open = session.send(Method::GET, &format!("{AUTH}/authserver/common/openSliderCaptcha.htl"), None, None,
+        &[("Referer", &to_slider), xhr[0], xhr[1]])?;
+    let open_status = open.status();
+    let open_body = open.text().unwrap_or_default();
+    ensure!(open_status.is_success(), "NWAFU CAS openSliderCaptcha failed (HTTP {open_status})");
+    let challenge: crate::captcha::SliderChallenge = serde_json::from_str(&open_body).context("decode NWAFU CAS slider challenge")?;
+    let solution = crate::captcha::solve_slider_challenge(&challenge).context("solve NWAFU CAS slider captcha")?;
+    if env_flag("NWAFU_CAPTCHA_TRACE") {
+        // Diagnostics only: target/score/track metadata contain no credentials.
+        eprintln!(
+            "[nwafu-captcha] hole x={} y={} score={:.1} big={}x{} piece={}x{} moveLength={:.3} waitMs={}",
+            solution.target.x, solution.target.y, solution.target.score,
+            solution.target.big_width, solution.target.big_height,
+            solution.target.piece_width, solution.target.piece_height,
+            solution.target.move_length, solution.wait_ms,
+        );
+    }
+    // The server expects the drag to have taken about sum(tracks[].c) ms.
+    std::thread::sleep(Duration::from_millis(solution.wait_ms));
+
+    let form = [("sign".to_owned(), solution.sign)];
+    let verify = session.send(Method::POST, &format!("{AUTH}/authserver/common/verifySliderCaptcha.htl"), Some(&form), None,
+        &[("Referer", &to_slider), ("Origin", AUTH), xhr[0], xhr[1]])?;
+    let status = verify.status();
+    let body = verify.text().unwrap_or_default();
+    let json: Value = serde_json::from_str(&body).with_context(|| format!("decode NWAFU CAS slider verification (HTTP {status})"))?;
+    let accepted = json.get("errorCode").and_then(json_i64) == Some(1) || json.get("errorMsg").and_then(Value::as_str) == Some("success");
+    if env_flag("NWAFU_CAPTCHA_TRACE") {
+        eprintln!("[nwafu-captcha] verify errorCode={} errorMsg={}", json.get("errorCode").and_then(json_i64).unwrap_or(-1), json.get("errorMsg").and_then(Value::as_str).unwrap_or("?"));
+    }
+    ensure!(
+        accepted,
+        "NWAFU CAS slider captcha was rejected (errorCode={}, errorMsg={})",
+        json.get("errorCode").and_then(json_i64).unwrap_or(-1),
+        json.get("errorMsg").and_then(Value::as_str).unwrap_or("?")
+    );
+    Ok(())
+}
+
 /// Sign in through the NWAFU campus SSO and return a WPS session cookie.
 ///
 /// The returned cookie contains the WPS-side cookies issued by the final
@@ -334,34 +549,78 @@ pub fn login(request: &NwafuLoginRequest) -> Result<WpsSession> {
     let login_url = oauth_json.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()).ok_or_else(|| anyhow!("WPS oauth/url did not return a login URL"))?;
     let (login_page_url, login_page) = session.get_follow(login_url, 8)?;
     let html = response_text(login_page)?;
-    // Prefer the password form itself: the CAS page contains other login
-    // forms (QR/mobile) with their own hidden execution/salt fields.
-    let password_form = Regex::new(r#"(?s)<form[^>]*id=["']pwdFromId["'][^>]*>(.*?)</form>"#)
-        .context("compile CAS password form regex")?
-        .captures(&html)
-        .map(|caps| caps[1].to_owned())
-        .context("CAS password form pwdFromId not found")?;
-    let execution = input_value(&password_form, "execution").context("CAS password form missing execution")?;
-    let lt = input_value(&password_form, "lt").unwrap_or_default();
-    let salt = id_value(&password_form, "pwdEncryptSalt").context("CAS password form missing pwdEncryptSalt")?;
-    let encrypted_password = encrypt_cas_password(&request.password, &salt)?;
-    let password_referer = session.cookie_header_for(login_url);
-    let _ = password_referer;
-    let referer = session.cookie_header_for(login_url);
-    let _ = referer;
-    // We need the actual login page URL for Referer; get_follow returned it but we ignored it.
-    // Recompute from the redirect target in the redirect chain isn't necessary for CAS validation,
-    // but using the campus login host is accepted by the server.
-    let form = vec![
-        ("_eventId".into(), "submit".into()), ("username".into(), request.username.trim().into()),
-        ("password".into(), encrypted_password), ("captcha".into(), "".into()), ("cllt".into(), "userNameLogin".into()),
-        ("dllt".into(), "generalLogin".into()), ("lt".into(), lt), ("execution".into(), execution),
-    ];
-    let posted = session.send(Method::POST, &format!("{AUTH}/authserver/login"), Some(&form),
-        None, &[("Referer", &login_page_url), ("Origin", AUTH)])?;
-    let status = posted.status().as_u16();
-    let location = posted.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-    ensure!(status == 302 && location.contains("reAuthLoginView"), "CAS password login failed (HTTP {status}, redirect path {})", location.split('?').next().unwrap_or_default());
+    // The CAS password form, execution token, salt and captcha state all belong
+    // to this session. `checkNeedCaptcha` is what the login page calls after
+    // the username is entered; when CAS answers `isNeed: true` (captchaSwitch
+    // "2") the browser shows a jigsaw slider instead of submitting the form.
+    // We do the same: solve the slider on this session, then POST the password.
+    // After any failed POST CAS rotates `execution` and the password salt, so
+    // a retry re-parses the refreshed form from the 401 response body. Never
+    // retry a plain "wrong username or password" error to avoid burning the
+    // account's bad-credential budget.
+    let mut current_html = html;
+    // `NWAFU_CAPTCHA_FORCE=1` solves a slider even when checkNeedCaptcha says
+    // false; useful for self-tests and when a proxy/cache hides the state.
+    let mut force_captcha = env_flag("NWAFU_CAPTCHA_FORCE");
+    let mut location = String::new();
+    let mut password_accepted = false;
+    const MAX_PASSWORD_ATTEMPTS: u32 = 3;
+    for attempt in 1..=MAX_PASSWORD_ATTEMPTS {
+        // Prefer the password form itself: the CAS page contains other login
+        // forms (QR/mobile) with their own hidden execution/salt fields.
+        let password_form = Regex::new(r#"(?s)<form[^>]*id=["']pwdFromId["'][^>]*>(.*?)</form>"#)
+            .context("compile CAS password form regex")?
+            .captures(&current_html)
+            .map(|caps| caps[1].to_owned())
+            .context("CAS password form pwdFromId not found")?;
+        let execution = input_value(&password_form, "execution").context("CAS password form missing execution")?;
+        let lt = input_value(&password_form, "lt").unwrap_or_default();
+        let salt = id_value(&password_form, "pwdEncryptSalt").context("CAS password form missing pwdEncryptSalt")?;
+        let encrypted_password = encrypt_cas_password(&request.password, &salt)?;
+
+        // A failed precheck (transient HTTP/JSON error) must not abort the
+        // login: continue without a captcha and let the password response
+        // trigger a forced solve/retry when needed.
+        let precheck = check_need_captcha(&mut session, &request.username, &login_page_url);
+        let (needs_captcha, precheck_failed) = captcha_needed(force_captcha, precheck);
+        if needs_captcha {
+            if !request.captcha.solve_slider {
+                bail!("NWAFU CAS requires a slider captcha but automatic solving is disabled (NwafuCaptchaConfig::solve_slider=false or NWAFU_CAPTCHA_SLIDER=off)");
+            }
+            solve_slider_captcha(&mut session, &request.captcha, &login_page_url)?;
+        }
+
+        let form = vec![
+            ("_eventId".into(), "submit".into()), ("username".into(), request.username.trim().into()),
+            ("password".into(), encrypted_password), ("captcha".into(), "".into()), ("cllt".into(), "userNameLogin".into()),
+            ("dllt".into(), "generalLogin".into()), ("lt".into(), lt), ("execution".into(), execution),
+        ];
+        let posted = session.send(Method::POST, &format!("{AUTH}/authserver/login"), Some(&form),
+            None, &[("Referer", &login_page_url), ("Origin", AUTH)])?;
+        let status = posted.status().as_u16();
+        let redirected = posted.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+        if status == 302 && redirected.contains("reAuthLoginView") {
+            location = redirected;
+            password_accepted = true;
+            break;
+        }
+        let body = String::from_utf8_lossy(&posted.bytes().unwrap_or_default()).to_string();
+        let cas_error = extract_cas_error(&body).unwrap_or_else(|| format!("HTTP {status}"));
+        let refreshed_form = body.contains("pwdFromId");
+        if should_retry_with_captcha(attempt, MAX_PASSWORD_ATTEMPTS, refreshed_form, precheck_failed, &cas_error) {
+            // Captcha was missing/rejected, or the precheck was unavailable
+            // and the rejection is not a clear credential error: retry on the
+            // refreshed form and force a slider solve.
+            if env_flag("NWAFU_CAPTCHA_TRACE") {
+                eprintln!("[nwafu-captcha] password POST rejected ({cas_error}); retrying with forced slider solve");
+            }
+            current_html = body;
+            force_captcha = true;
+            continue;
+        }
+        bail!("CAS password login failed (HTTP {status}, attempt {attempt}/{MAX_PASSWORD_ATTEMPTS}): {cas_error}");
+    }
+    ensure!(password_accepted, "CAS password login failed after {MAX_PASSWORD_ATTEMPTS} attempts");
     let reauth_url = reqwest::Url::parse(&format!("{AUTH}/authserver/login"))?.join(&location)?.to_string();
     let mfa_response = session.send(Method::GET, &reauth_url, None, None, &[])?;
     let mfa_html = response_text(mfa_response)?;
@@ -515,5 +774,75 @@ mod tests {
         assert!(!BrowserSession::is_wps_host("https://evil.example/?next=wps.cn"));
         assert!(BrowserSession::is_allowed_login_host("https://authserver.nwafu.edu.cn/authserver/login"));
         assert!(!BrowserSession::is_allowed_login_host("https://authserver.nwafu.edu.cn.evil.example/"));
+    }
+
+    #[test]
+    fn slider_captcha_config_is_enabled_by_default_and_can_be_disabled() {
+        let config = NwafuCaptchaConfig::default();
+        assert!(config.solve_slider);
+        assert_eq!(config.slider_max_attempts, 3);
+        let request = NwafuLoginRequest::new("20260001", "test-only-password", "TESTSECRET");
+        assert!(request.captcha.solve_slider);
+        let disabled = NwafuLoginRequest::new("20260001", "test-only-password", "TESTSECRET").without_captcha();
+        assert!(!disabled.captcha.solve_slider);
+        // Old serialized requests without a `captcha` field keep working and
+        // get automatic solving enabled by serde default.
+        let parsed: NwafuLoginRequest = serde_json::from_str(
+            r#"{"username":"20260001","password":"p","totp_secret":"s"}"#,
+        )
+        .unwrap();
+        assert!(parsed.captcha.solve_slider);
+        assert!(parsed.captcha.slider_max_attempts >= 1);
+        let mut overridden = NwafuLoginRequest::new("20260001", "test-only-password", "TESTSECRET");
+        overridden.captcha.slider_max_attempts = 1;
+        assert_eq!(overridden.captcha.slider_max_attempts, 1);
+    }
+
+    #[test]
+    fn cas_error_extraction_handles_nested_markup_and_captcha_messages() {
+        let wrong_password = r#"<span id="showErrorTip"><span>您提供的用户名或者密码有误</span></span>"#;
+        assert_eq!(extract_cas_error(wrong_password).as_deref(), Some("您提供的用户名或者密码有误"));
+        let captcha = r#"<span id="showErrorTip" class="form-error"><span>图形动态码错误</span></span>"#;
+        assert_eq!(extract_cas_error(captcha).as_deref(), Some("图形动态码错误"));
+        assert!(extract_cas_error(&captcha.replace("图形动态码错误", "验证码错误")).unwrap().contains("验证码"));
+        assert_eq!(extract_cas_error("<html>no error span</html>"), None);
+        // The static template's alt text alone must not count as an error.
+        let template = r#"<img id="captchaImg" alt="验证码错误" height="30px">"#;
+        assert_eq!(extract_cas_error(template), None);
+    }
+
+    #[test]
+    fn failed_captcha_precheck_degrades_to_no_captcha_and_requests_deferred_retry() {
+        // Normal precheck answers.
+        assert_eq!(captcha_needed(false, Ok(false)), (false, false));
+        assert_eq!(captcha_needed(false, Ok(true)), (true, false));
+        // An explicit force flag is still honored even when the precheck is healthy.
+        assert_eq!(captcha_needed(true, Ok(false)), (true, false));
+        // Transient precheck failures (non-2xx / invalid JSON / transport) do
+        // not abort the login: continue without a captcha and mark it deferred.
+        let transient_http = Err(anyhow!("NWAFU checkNeedCaptcha failed (HTTP 502)"));
+        let transient_json = Err(anyhow!("decode NWAFU checkNeedCaptcha response: expected value"));
+        assert_eq!(captcha_needed(false, transient_http), (false, true));
+        assert_eq!(captcha_needed(false, transient_json), (false, true));
+        // With force set, a failed precheck still runs the slider.
+        assert_eq!(captcha_needed(true, Err(anyhow!("offline"))), (true, true));
+    }
+
+    #[test]
+    fn retry_policy_handles_deferred_precheck_without_retrying_wrong_passwords() {
+        let max = 3;
+        // Clear captcha errors retry on the refreshed form.
+        assert!(should_retry_with_captcha(1, max, true, false, "图形动态码错误"));
+        assert!(should_retry_with_captcha(1, max, true, false, "验证码错误"));
+        assert!(should_retry_with_captcha(1, max, true, false, "Captcha rejected"));
+        // Deferred precheck: ambiguous non-credential errors retry...
+        assert!(should_retry_with_captcha(1, max, true, true, "HTTP 401"));
+        assert!(should_retry_with_captcha(1, max, true, true, "登录失败，请稍后再试"));
+        // ...but a clear wrong-password error does not (save bad-credential budget).
+        assert!(!should_retry_with_captcha(1, max, true, true, "您提供的用户名或者密码有误"));
+        assert!(!should_retry_with_captcha(1, max, true, false, "您提供的用户名或者密码有误"));
+        // Retry needs a refreshed form and remaining attempt budget.
+        assert!(!should_retry_with_captcha(1, max, false, true, "图形动态码错误"));
+        assert!(!should_retry_with_captcha(max, max, true, true, "图形动态码错误"));
     }
 }

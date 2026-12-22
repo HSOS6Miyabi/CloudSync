@@ -69,9 +69,14 @@ Name: "autostart"; Description: "Start CloudSync when I sign in to Windows"; Fla
 [Files]
 Source: "{#StageDir}\CloudSyncDesktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\cloudsync.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\cloudsync-mount-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef CaptchaAvailable
+Source: "{#StageDir}\nwafu-captcha.exe"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "{#StageDir}\CloudSyncShell.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\CloudSyncShellHost.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\register-shell.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\unmount-drives.ps1"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef ShellPackage
 Source: "{#StageDir}\CloudSync.Shell.msix"; DestDir: "{app}"; Flags: ignoreversion
 #endif
@@ -88,6 +93,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "Token"; Flags: uninsdeletevalue
 
 Root: HKCU; Subkey: "Software\CloudSync\Desktop\Profiles"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\CloudSync\Desktop\MountOwners"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "RepositoryPassword"; Flags: uninsdeletevalue
 
 [Run]
@@ -163,6 +169,25 @@ begin
   if not Result then Log('Explorer registration exit code: ' + IntToStr(ExitCode));
 end;
 
+function UnmountCloudDrives(): Boolean;
+var
+  Script, Args: String;
+  ExitCode: Integer;
+begin
+  Result := True;
+  Script := ExpandConstant('{app}\unmount-drives.ps1');
+  if not FileExists(Script) then
+  begin
+    Log('Cloud drive cleanup script is not installed; skipping mount cleanup.');
+    exit;
+  end;
+  Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
+    '" -InstallDirectory "' + ExpandConstant('{app}') + '"';
+  Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
+  Log('Cloud drive unmount cleanup exit code: ' + IntToStr(ExitCode));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
@@ -181,6 +206,10 @@ begin
       exit;
     end;
   end;
+  { Unmount CloudSync WinFsp drives before replacing the mount helper and
+    binaries; the helper process can otherwise keep its exe locked. }
+  if not UnmountCloudDrives() then
+    Log('Some Cloud drives could not be unmounted before upgrade; continuing.');
   if not ConfigureShell(True) then
   begin
     Result := 'Could not unregister CloudSync Explorer integration before upgrade.';
@@ -234,6 +263,12 @@ begin
     exit;
   end;
   Log('Checking installed agent and Files On-Demand workspace.');
+  { Unmount CloudSync WinFsp drives and stop their helpers before removing or
+    replacing the mount helper executable. Best effort: Setup continues even if
+    a drive cannot be unmounted, and Inno can schedule a restart if a file is
+    still locked. }
+  if not UnmountCloudDrives() then
+    Log('Some Cloud drives could not be unmounted before uninstall; continuing.');
   if not Exec(ExpandConstant('{app}\cloudsync.exe'), 'prepare-uninstall',
     ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
   begin

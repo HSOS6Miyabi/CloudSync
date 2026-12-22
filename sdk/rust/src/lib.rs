@@ -136,6 +136,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod captcha;
 pub mod client;
 pub mod cloud_media;
 pub mod cloudpush;

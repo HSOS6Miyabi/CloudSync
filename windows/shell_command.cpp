@@ -2,7 +2,10 @@
 #include <shobjidl.h>
 #include <atomic>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <new>
 #include <string>
 #include <vector>
@@ -13,10 +16,21 @@ std::atomic<long> objects{0};
 constexpr CLSID ids[]={
     {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x41}},
     {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x42}},
-    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x43}}
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x43}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x44}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x45}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x46}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}}
 };
-const wchar_t* titles[]={L"Exclude from synchronization",L"Include in synchronization",L"File version history"};
-const wchar_t* args[]={L"--shell-exclude",L"--shell-include",L"--shell-history"};
+const wchar_t* titles[]={
+    L"Exclude from synchronization",L"Include in synchronization",L"File version history",
+    L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access"
+};
+const wchar_t* args[]={
+    L"--shell-exclude",L"--shell-include",L"--shell-history",
+    L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin"
+};
+constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6;
 HRESULT duplicate(std::wstring const& s,LPWSTR* out){
     if(!out)return E_POINTER;*out=nullptr;
     auto n=(s.size()+1)*sizeof(wchar_t);auto p=static_cast<LPWSTR>(CoTaskMemAlloc(n));if(!p)return E_OUTOFMEMORY;
@@ -40,20 +54,188 @@ std::wstring normal(std::wstring p){
     }
     while(p.size()>3&&p.back()==L'\\')p.pop_back();return p;
 }
+bool same_ci(std::wstring const& a,std::wstring const& b){
+    return a.size()==b.size()&&CompareStringOrdinal(a.data(),static_cast<int>(a.size()),b.data(),static_cast<int>(b.size()),TRUE)==CSTR_EQUAL;
+}
+bool under_root(std::wstring const& p,std::wstring const& root){
+    if(root.empty())return false;
+    if(same_ci(p,root))return true;
+    if(p.size()<=root.size())return false;
+    if(CompareStringOrdinal(p.data(),static_cast<int>(root.size()),root.data(),static_cast<int>(root.size()),TRUE)!=CSTR_EQUAL)return false;
+    return root.back()==L'\\'||p[root.size()]==L'\\';
+}
 bool within(std::wstring const& p,std::wstring const& key,bool history){
     auto root=normal(read(key,L"ShellRoot"));if(root.empty())root=normal(read(key,L"RegisteredRoot"));
     if(root.empty()||(history&&read(key,L"Mode")!=L"2"))return false;
     if(p.size()<=root.size()||CompareStringOrdinal(p.data(),static_cast<int>(root.size()),root.data(),static_cast<int>(root.size()),TRUE)!=CSTR_EQUAL)return false;
     return root.back()==L'\\'||p[root.size()]==L'\\';
 }
-bool workspace(std::wstring const& path,bool history){
+bool workspace(std::wstring const& path,bool history,std::wstring* profile=nullptr,bool includeRoot=false){
     auto p=normal(path);std::wstring base=L"Software\\CloudSync\\Desktop";
-    if(within(p,base,history))return true;
+    auto check=[&](std::wstring const& key)->bool{
+        auto root=normal(read(key,L"ShellRoot"));if(root.empty())root=normal(read(key,L"RegisteredRoot"));
+        if(root.empty()||(history&&read(key,L"Mode")!=L"2"))return false;
+        if(includeRoot&&same_ci(p,root))return true;
+        if(p.size()<=root.size())return false;
+        if(CompareStringOrdinal(p.data(),static_cast<int>(root.size()),root.data(),static_cast<int>(root.size()),TRUE)!=CSTR_EQUAL)return false;
+        return root.back()==L'\\'||p[root.size()]==L'\\';
+    };
+    if(check(base)){if(profile)*profile=L"default";return true;}
     HKEY profiles{};auto key=base+L"\\Profiles";
     if(RegOpenKeyExW(HKEY_CURRENT_USER,key.c_str(),0,KEY_READ,&profiles)!=ERROR_SUCCESS)return false;
     bool found=false;
-    for(DWORD i=0;i<1024&&!found;++i){wchar_t b[256]{};DWORD n=256;if(RegEnumKeyExW(profiles,i,b,&n,nullptr,nullptr,nullptr,nullptr)!=ERROR_SUCCESS)break;found=within(p,key+L"\\"+std::wstring(b,n),history);}
+    for(DWORD i=0;i<1024&&!found;++i){wchar_t b[256]{};DWORD n=256;if(RegEnumKeyExW(profiles,i,b,&n,nullptr,nullptr,nullptr,nullptr)!=ERROR_SUCCESS)break;auto candidate=key+L"\\"+std::wstring(b,n);found=check(candidate);if(found&&profile)*profile=std::wstring(b,n);}
     RegCloseKey(profiles);return found;
+}
+bool is_root_drive(std::wstring const& point){
+    auto p=normal(point);
+    return p.size()==2&&iswalpha(p[0])&&p[1]==L':';
+}
+bool path_within_point(std::wstring const& rawPath,std::wstring const& rawPoint){
+    auto p=normal(rawPath);auto point=normal(rawPoint);
+    if(point.empty())return false;
+    if(is_root_drive(point))return p.size()>=2&&towupper(p[0])==towupper(point[0])&&p[1]==L':'&&(p.size()==2||p[2]==L'\\');
+    return under_root(p,point);
+}
+std::wstring widen(std::string const& value){
+    if(value.empty())return {};
+    auto size=MultiByteToWideChar(CP_UTF8,0,value.data(),static_cast<int>(value.size()),nullptr,0);
+    if(size<=0)return {};
+    std::wstring out(size,L'\0');MultiByteToWideChar(CP_UTF8,0,value.data(),static_cast<int>(value.size()),out.data(),size);return out;
+}
+std::wstring state_file(){
+    wchar_t directory[32768]{};auto length=GetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",directory,32768);
+    std::filesystem::path root;
+    if(length&&length<32768)root=std::wstring(directory,length);
+    else{
+        wchar_t local[32768]{};auto n=GetEnvironmentVariableW(L"LOCALAPPDATA",local,32768);
+        if(!n||n>=32768)return {};
+        root=std::filesystem::path(std::wstring(local,n))/L"CloudSync"/L"mounts";
+    }
+    return (root/L"state.json").wstring();
+}
+struct MountRef{std::wstring mountpoint,remote,root;};
+bool read_json_string(std::string const& text,size_t from,size_t limit,const char* key,std::wstring& out){
+    auto marker=std::string("\"")+key+"\"";
+    auto pos=text.find(marker,from);
+    if(pos==std::string::npos||pos>=limit)return false;
+    auto colon=text.find(':',pos+marker.size());
+    if(colon==std::string::npos||colon>=limit)return false;
+    auto first=text.find('"',colon+1);
+    if(first==std::string::npos||first>=limit)return false;
+    std::string raw;size_t i=first+1;
+    for(;i<limit&&text[i]!='"';++i){
+        if(text[i]=='\\'&&i+1<limit){
+            auto c=text[i+1];
+            if(c=='\\'||c=='"'){raw.push_back(c);++i;continue;}
+            if(c=='n'){raw.push_back('\n');++i;continue;}
+            if(c=='u'&&i+6<limit){
+                wchar_t code=static_cast<wchar_t>(std::stoul(text.substr(i+2,4),nullptr,16));
+                if(code<0x80)raw.push_back(static_cast<char>(code));
+                i+=5;continue;
+            }
+        }
+        raw.push_back(text[i]);
+    }
+    out=widen(raw);return true;
+}
+std::vector<MountRef> active_mounts(){
+    std::vector<MountRef> result;
+    std::ifstream in(state_file(),std::ios::binary);
+    if(!in)return result;
+    std::string data((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+    if(data.size()>1048576)data.resize(1048576);
+    auto start=data.find("\"mounts\"");
+    if(start==std::string::npos)return result;
+    auto end=data.find("\"stale\"",start);
+    auto section=data.substr(start,end==std::string::npos?std::string::npos:end-start);
+    size_t pos=0;
+    while((pos=section.find("\"mountpoint\"",pos))!=std::string::npos){
+        auto next=section.find("\"mountpoint\"",pos+12);
+        auto limit=next==std::string::npos?section.size():next;
+        MountRef mount;
+        read_json_string(section,pos,limit,"mountpoint",mount.mountpoint);
+        read_json_string(section,pos,limit,"remote",mount.remote);
+        read_json_string(section,pos,limit,"root",mount.root);
+        if(!mount.mountpoint.empty())result.push_back(std::move(mount));
+        pos=limit;
+    }
+    return result;
+}
+bool cloud_drive_label(std::wstring const& path){
+    auto p=normal(path);
+    if(p.size()<2||p[1]!=L':')return false;
+    wchar_t root[4]={static_cast<wchar_t>(towupper(p[0])),L':',L'\\',0};
+    wchar_t label[64]{};DWORD serial=0,maximum=0,flags=0;
+    if(!GetVolumeInformationW(root,label,64,&serial,&maximum,&flags,nullptr,0))return false;
+    return _wcsicmp(label,L"CloudSync")==0&&GetDriveTypeW(root)==DRIVE_REMOTE;
+}
+std::wstring matching_mount_point(std::wstring const& path){
+    for(auto const& mount:active_mounts())if(path_within_point(path,mount.mountpoint))return mount.mountpoint;
+    auto p=normal(path);
+    if(p.size()>=2&&p[1]==L':'&&cloud_drive_label(p))return std::wstring(1,towupper(p[0]))+L":";
+    return {};
+}
+bool mounted_root(std::wstring const& path){
+    auto mounts=active_mounts();
+    for(auto const& mount:mounts)if(path_within_point(path,mount.mountpoint))return true;
+    if(!mounts.empty())return false;
+    return cloud_drive_label(path);
+}
+std::wstring profile_key_for(std::wstring const& profile){
+    return profile==L"default"?std::wstring(L"Software\\CloudSync\\Desktop"):L"Software\\CloudSync\\Desktop\\Profiles\\"+profile;
+}
+bool profile_exists(std::wstring const& profile){
+    if(profile==L"default")return true;
+    HKEY key{};
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,profile_key_for(profile).c_str(),0,KEY_READ,&key)!=ERROR_SUCCESS)return false;
+    RegCloseKey(key);return true;
+}
+bool profile_matches_mount(std::wstring const& profile,MountRef const& mount){
+    auto key=profile_key_for(profile);
+    auto root=normal(read(key,L"Root"));auto shellRoot=normal(read(key,L"ShellRoot"));auto cfg=normal(read(key,L"StorageConfig"));
+    auto remoteRoot=normal(mount.remote.rfind(L"local:",0)==0?mount.remote.substr(6):L"");
+    auto mountRoot=normal(mount.root);
+    if(!root.empty()){
+        if(!remoteRoot.empty()&&(same_ci(root,remoteRoot)||under_root(remoteRoot,root)))return true;
+        if(!mountRoot.empty()&&(same_ci(root,mountRoot)||under_root(mountRoot,root)))return true;
+    }
+    if(!shellRoot.empty()){
+        if(!remoteRoot.empty()&&(same_ci(shellRoot,remoteRoot)||under_root(remoteRoot,shellRoot)))return true;
+        if(!mountRoot.empty()&&(same_ci(shellRoot,mountRoot)||under_root(mountRoot,shellRoot)))return true;
+    }
+    if(!cfg.empty()){
+        auto lower=[](std::wstring value){for(auto& c:value)c=static_cast<wchar_t>(towlower(c));return value;};
+        auto remote=lower(mount.remote);auto config=lower(cfg);
+        if(remote==config||remote==L"storage:"+config||remote==L"wps:"+config||
+            remote.rfind(L"storage:"+config+L":",0)==0||remote.rfind(L"wps:"+config+L":",0)==0)return true;
+    }
+    return false;
+}
+// "Open CloudSync" on a mounted drive should open the profile that mounted it.
+// Prefer the owner recorded by the GUI, then infer it from the mount's
+// remote/root against each registered workspace profile. Empty means fall back
+// to the default profile.
+std::wstring mount_owner_profile(std::wstring const& path){
+    MountRef matched;bool found=false;
+    for(auto const& mount:active_mounts())if(path_within_point(path,mount.mountpoint)){matched=mount;found=true;break;}
+    if(!found)return {};
+    auto recorded=read(L"Software\\CloudSync\\Desktop\\MountOwners",matched.mountpoint.c_str());
+    if(!recorded.empty()&&profile_exists(recorded))return recorded;
+    if(profile_matches_mount(L"default",matched))return L"default";
+    HKEY profiles{};auto key=std::wstring(L"Software\\CloudSync\\Desktop\\Profiles");
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,key.c_str(),0,KEY_READ,&profiles)!=ERROR_SUCCESS)return {};
+    std::wstring result;
+    for(DWORD i=0;i<1024;++i){
+        wchar_t b[256]{};DWORD n=256;
+        if(RegEnumKeyExW(profiles,i,b,&n,nullptr,nullptr,nullptr,nullptr)!=ERROR_SUCCESS)break;
+        std::wstring candidate(b,n);
+        if(profile_matches_mount(candidate,matched)){result=candidate;break;}
+    }
+    RegCloseKey(profiles);return result;
+}
+bool is_directory(std::wstring const& path){
+    auto attr=GetFileAttributesW(path.c_str());return attr!=INVALID_FILE_ATTRIBUTES&&(attr&FILE_ATTRIBUTE_DIRECTORY);
 }
 HRESULT selection(IShellItemArray* items,std::wstring& path){
     if(!items)return E_INVALIDARG;DWORD n=0;if(FAILED(items->GetCount(&n))||n!=1)return E_INVALIDARG;
@@ -86,15 +268,54 @@ public:
     HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{if(!out)return E_POINTER;*out=ids[action];return S_OK;}
     HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL,EXPCMDSTATE* out) override{
         if(!out)return E_POINTER;*out=ECS_HIDDEN;
-        try{std::wstring p;if(FAILED(selection(items,p))||!workspace(p,action==2))return S_OK;
-            if(action==2){auto attr=GetFileAttributesW(p.c_str());if(attr==INVALID_FILE_ATTRIBUTES||(attr&FILE_ATTRIBUTE_DIRECTORY))return S_OK;}
-            *out=ECS_ENABLED;
+        try{
+            std::wstring p;if(FAILED(selection(items,p)))return S_OK;
+            std::wstring profile;bool inWorkspace=workspace(p,action==historyAction,&profile,true);
+            bool mounted=mounted_root(p);
+            switch(action){
+                case excludeAction:case includeAction:
+                    if(!workspace(p,false))return S_OK;
+                    *out=ECS_ENABLED;break;
+                case historyAction:
+                    if(!workspace(p,true))return S_OK;
+                    {auto attr=GetFileAttributesW(p.c_str());if(attr==INVALID_FILE_ATTRIBUTES||(attr&FILE_ATTRIBUTE_DIRECTORY))return S_OK;}
+                    *out=ECS_ENABLED;break;
+                case mountAction:
+                    if(inWorkspace&&!mounted)*out=ECS_ENABLED;
+                    break;
+                case unmountAction:
+                    if(mounted)*out=ECS_ENABLED;
+                    break;
+                case openAction:
+                    if(inWorkspace||mounted)*out=ECS_ENABLED;
+                    break;
+                case pinAction:
+                    if((inWorkspace||mounted)&&is_directory(p))*out=ECS_ENABLED;
+                    break;
+            }
         }catch(...){}return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray* items,IBindCtx*) override{
         try{EXPCMDSTATE state{};GetState(items,TRUE,&state);if(state!=ECS_ENABLED)return E_ACCESSDENIED;
             std::wstring p;auto hr=selection(items,p);if(FAILED(hr))return hr;auto exe=desktop();if(exe.empty())return E_FAIL;
-            auto cmd=quote(exe.wstring())+L" "+args[action]+L" "+quote(p);STARTUPINFOW si{};si.cb=sizeof si;PROCESS_INFORMATION pi{};
+            std::wstring profile;bool inWorkspace=workspace(p,action==historyAction,&profile,true);
+            if(action==openAction&&mounted_root(p)){auto owner=mount_owner_profile(p);if(!owner.empty())profile=owner;}
+            std::wstring cmd=quote(exe.wstring());
+            if(action==unmountAction){
+                auto point=matching_mount_point(p);if(point.empty())return E_FAIL;
+                cmd+=L" --shell-unmount "+quote(point);
+            }else if(action==mountAction||action==pinAction){
+                if(!inWorkspace&&action==pinAction&&mounted_root(p)){}else if(!inWorkspace)return E_ACCESSDENIED;
+                if(!profile.empty())cmd+=L" --profile "+quote(profile);
+                cmd+=L" "+std::wstring(args[action])+L" "+quote(p);
+            }else if(action==openAction){
+                if(!profile.empty())cmd+=L" --profile "+quote(profile);
+                cmd+=L" --shell-open";
+            }else{
+                if(!profile.empty())cmd+=L" --profile "+quote(profile);
+                cmd+=L" "+std::wstring(args[action])+L" "+quote(p);
+            }
+            STARTUPINFOW si{};si.cb=sizeof si;PROCESS_INFORMATION pi{};
             if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,0,nullptr,exe.parent_path().c_str(),&si,&pi))return HRESULT_FROM_WIN32(GetLastError());
             CloseHandle(pi.hThread);CloseHandle(pi.hProcess);return S_OK;
         }catch(...){return E_FAIL;}
@@ -121,7 +342,7 @@ public:
 }
 BOOL WINAPI DllMain(HINSTANCE h,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){module=h;DisableThreadLibraryCalls(h);}return TRUE;}
 STDAPI DllGetClassObject(REFCLSID id,REFIID iid,void** out){
-    if(!out)return E_POINTER;*out=nullptr;unsigned action=0;while(action<3&&id!=ids[action])++action;if(action==3)return CLASS_E_CLASSNOTAVAILABLE;
+    if(!out)return E_POINTER;*out=nullptr;unsigned action=0;while(action<std::size(ids)&&id!=ids[action])++action;if(action==std::size(ids))return CLASS_E_CLASSNOTAVAILABLE;
     auto p=new(std::nothrow) Factory(action);if(!p)return E_OUTOFMEMORY;auto hr=p->QueryInterface(iid,out);p->Release();return hr;
 }
 STDAPI DllCanUnloadNow(){return objects.load()==0?S_OK:S_FALSE;}

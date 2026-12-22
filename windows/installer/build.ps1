@@ -25,7 +25,34 @@ try {
         Copy-Item (Join-Path $build "Release/$file") $stage
     }
     Copy-Item $agent (Join-Path $stage 'cloudsync.exe')
+    $mountHelper = Join-Path $root 'mount-helper/cloudsync-mount-helper.exe'
+    if (-not (Test-Path -LiteralPath $mountHelper -PathType Leaf)) { throw 'Mount helper is missing: mount-helper/cloudsync-mount-helper.exe' }
+    Copy-Item $mountHelper (Join-Path $stage 'cloudsync-mount-helper.exe')
+    # The distributable captcha helper (sdk/rust, binary nwafu-captcha) is built
+    # for the same target as the agent. Cargo's default-members only build the
+    # cloudsync package, so build it on demand when it is not beside the agent.
+    $agentDirectory = Split-Path $agent
+    $captchaHelper = Join-Path $agentDirectory 'nwafu-captcha.exe'
+    if (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf)) {
+        $triple = $null
+        if ((Split-Path $agentDirectory -Leaf) -eq 'release') {
+            $candidate = Split-Path (Split-Path $agentDirectory) -Leaf
+            if ($candidate -and $candidate -ne 'target') { $triple = $candidate }
+        }
+        $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+        if (-not $cargo) { throw "nwafu-captcha.exe is missing beside the agent and cargo was not found to build it" }
+        Write-Host 'Building nwafu-captcha.exe for the installer'
+        $cargoArguments = @('build','--release','-p','wps365-sdk','--bin','nwafu-captcha')
+        if ($triple) { $cargoArguments += @('--target',$triple) }
+        & $cargo.Source @cargoArguments
+        if ($LASTEXITCODE -ne 0) { throw "nwafu-captcha.exe build failed: $LASTEXITCODE" }
+        $captchaHelper = if ($triple) { Join-Path $root "target/$triple/release/nwafu-captcha.exe" } else { Join-Path $root 'target/release/nwafu-captcha.exe' }
+    }
+    if (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf)) { throw "nwafu-captcha.exe is missing: $captchaHelper" }
+    $captchaAvailable = $true
+    Copy-Item $captchaHelper (Join-Path $stage 'nwafu-captcha.exe')
     Copy-Item "$PSScriptRoot/register-shell.ps1" $stage
+    Copy-Item "$PSScriptRoot/unmount-drives.ps1" $stage
     & "$root/windows/assets/make-assets.ps1" -OutputDirectory $stage
 
     # Embed the Microsoft redistributable for offline installation.
@@ -73,22 +100,37 @@ try {
         }
     }
     if (-not $InnoCompiler -or -not (Test-Path $InnoCompiler)) { throw 'Inno Setup compiler not found' }
-    function Assert-PEArchitecture([string]$File) {
+    function Get-PEMachine([string]$File) {
         $f = [IO.File]::OpenRead($File)
         try {
             $r = [IO.BinaryReader]::new($f)
             $f.Position = 0x3c
             $f.Position = $r.ReadInt32()
             if ($r.ReadUInt32() -ne 0x4550) { throw "Invalid PE file: $File" }
-            $machine = $r.ReadUInt16()
-            $expected = if ($Architecture -eq 'arm64') { 0xaa64 } else { 0x8664 }
-            if ($machine -ne $expected) { throw "Incorrect PE architecture ($machine) in $File" }
+            return $r.ReadUInt16()
         } finally { $f.Dispose() }
     }
-    foreach ($binary in 'CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe') {
-        Assert-PEArchitecture (Join-Path $stage $binary)
+    function Assert-PEArchitecture([string]$File, [switch]$AllowX64Emulation) {
+        $machine = Get-PEMachine $File
+        $expected = if ($Architecture -eq 'arm64') { 0xaa64 } else { 0x8664 }
+        if ($machine -ne $expected) {
+            # The Go mount helper currently ships as an x64 binary. Windows 11
+            # ARM64 runs it under x64 emulation; every other mismatch fails.
+            if ($AllowX64Emulation -and $expected -eq 0xaa64 -and $machine -eq 0x8664) {
+                Write-Host "Note: $File is x64 and will run under Windows 11 ARM64 x64 emulation"
+                return
+            }
+            throw "Incorrect PE architecture (0x$('{0:x4}' -f $machine)) in $File; expected 0x$('{0:x4}' -f $expected)"
+        }
+    }
+    $architectureBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','cloudsync-mount-helper.exe')
+    if ($captchaAvailable) { $architectureBinaries += 'nwafu-captcha.exe' }
+    foreach ($binary in $architectureBinaries) {
+        if ($binary -eq 'cloudsync-mount-helper.exe') { Assert-PEArchitecture (Join-Path $stage $binary) -AllowX64Emulation }
+        else { Assert-PEArchitecture (Join-Path $stage $binary) }
     }
     $args = @("/DAppVersion=$version","/DStageDir=$stage","/DOutputDir=$out","/DAppArch=$Architecture")
+    if ($captchaAvailable) { $args += '/DCaptchaAvailable=1' }
     if ($TestSigning -and $RequireSigning) { throw 'Test signing is not valid for production releases' }
     $cert = $null
     $pfx = $null
@@ -115,7 +157,12 @@ try {
                 $signingArgs += @('/tr','http://timestamp.digicert.com','/td','SHA256')
             }
             & "$PSScriptRoot/build-shell-package.ps1" -StageDirectory $stage -Version $version -Publisher $cert.Subject -SignTool $tool -SigningArguments $signingArgs
-            foreach ($binary in 'CloudSyncDesktop.exe','cloudsync.exe','CloudSyncShell.dll','CloudSyncShellHost.exe') {
+            # Sign the x64 mount helper on every architecture (including ARM64,
+            # where it runs under x64 emulation) so all shipped executables are
+            # covered by the same publisher signature.
+            $signingBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','CloudSyncShell.dll','CloudSyncShellHost.exe','cloudsync-mount-helper.exe')
+            if ($captchaAvailable) { $signingBinaries += 'nwafu-captcha.exe' }
+            foreach ($binary in $signingBinaries) {
                 $f = Join-Path $stage $binary
                 Write-Host "Signing $binary"
                 & $tool @signingArgs $f

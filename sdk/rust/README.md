@@ -260,6 +260,22 @@ NWAFU login and persists the new cookie atomically in `wps-session.json`.
 resulting cookie to a file. Passwords/TOTP secrets/cookies are redacted from
 `Debug`/error output and are not stored in source code.
 
+**CAS slider captcha (automatic):** If CAS requests its jigsaw captcha
+(`captchaSwitch=2`, `checkNeedCaptcha` → `isNeed:true`), the SDK solves it in
+the same session and retries the password POST: `auth::captcha` detects the
+hole from the alpha outline of `smallImage` and the white outline in
+`bigImage`, builds a human-like 19–22 point drag track, encrypts
+`{canvasLength:280,moveLength,tracks}` with the challenge's last-16-`atob`-
+character key, and posts `verifySliderCaptcha.htl`. No browser, OCR model or
+external API is used; the code and three challenge fixtures ship with the
+crate and the standalone `nwafu-captcha` binary. Enabled by default; disable
+with `NwafuLoginRequest::without_captcha()` or `NWAFU_CAPTCHA_SLIDER=off`
+(`NwafuCaptchaConfig::disabled()`). `NWAFU_CAPTCHA_TRACE=1` prints
+target/score/moveLength diagnostics; `NWAFU_CAPTCHA_FORCE=1` forces a slider
+self-test even when CAS currently reports `isNeed:false`. Protocol, live
+evidence and limitations (image-code `captchaSwitch=1` OCR is not covered) are
+in [`sdk/captcha/README.md`](../captcha/README.md).
+
 ### Cloudpush probe
 
 ```rust

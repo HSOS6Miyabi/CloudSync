@@ -16,10 +16,27 @@ ComPtr<IShellItemArray> items(fs::path const& p){
     ComPtr<IShellItem> item;check(SHCreateItemFromParsingName(p.c_str(),nullptr,IID_PPV_ARGS(&item)));
     ComPtr<IShellItemArray> array;check(SHCreateShellItemArrayFromShellItem(item.Get(),IID_PPV_ARGS(&array)));return array;
 }
+void write_mount_state(fs::path const& directory,std::wstring const& mountpoint){
+    std::error_code ec;fs::create_directories(directory,ec);
+    std::wstring json=L"{\"version\":1,\"mounts\":[";
+    if(!mountpoint.empty()){
+        std::wstring escaped;for(wchar_t c:mountpoint){if(c==L'\\')escaped+=L"\\\\";else if(c==L'"')escaped+=L"\\\"";else escaped.push_back(c);}
+        json+=L"{\"mountpoint\":\""+escaped+L"\",\"state\":\"mounted\",\"network_mode\":true,\"drive_type\":4,\"cache_mode\":\"auto\"}";
+    }
+    json+=L"],\"stale\":[]}";
+    std::ofstream out(directory/L"state.json",std::ios::binary|std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(json.data()),static_cast<std::streamsize>(json.size()*sizeof(wchar_t)));
+    // JSON is expected to be UTF-8; rewrite as narrow ASCII for this test.
+    out.close();
+    std::ofstream narrow(directory/L"state.json",std::ios::binary|std::ios::trunc);
+    std::string ascii;for(wchar_t c:json)ascii.push_back(static_cast<char>(c));
+    narrow<<ascii;
+}
 int wmain(int argc,wchar_t** argv){
     if(argc!=2)return 2;
     check(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
     auto root=fs::temp_directory_path()/(L"cloudsync-shell-test-"+std::to_wstring(GetCurrentProcessId()));
+    auto stateDir=root/L"mount-state";
     auto key=L"Software\\CloudSync\\Desktop\\Profiles\\shell-test-"+std::to_wstring(GetCurrentProcessId());
     HKEY registry=nullptr;HMODULE dll=nullptr;int result=0;
     try{
@@ -29,6 +46,7 @@ int wmain(int argc,wchar_t** argv){
         require(RegCreateKeyExW(HKEY_CURRENT_USER,key.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&registry,nullptr)==ERROR_SUCCESS,"profile registry creation failed");
         const auto canonicalRoot=fs::canonical(root/L"workspace");
         set(registry,L"ShellRoot",canonicalRoot.wstring());set(registry,L"Mode",L"2");
+        SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",stateDir.c_str());
         std::wcout<<L"Registered root: "<<canonicalRoot.wstring()<<L"\n";
         dll=LoadLibraryW(argv[1]);require(dll!=nullptr,"shell DLL could not load");
         using GetFactory=HRESULT(__stdcall*)(REFCLSID,REFIID,void**);
@@ -36,25 +54,67 @@ int wmain(int argc,wchar_t** argv){
         constexpr CLSID ids[]={
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x41}},
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x42}},
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x43}}
+            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x43}},
+            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x44}},
+            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x45}},
+            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x46}},
+            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}}
         };
-        auto file=items(canonicalRoot/L"file.txt"),folder=items(canonicalRoot/L"folder"),outside=items(fs::canonical(root/L"outside.txt"));
+        const wchar_t* expectedTitles[]={
+            L"Exclude from synchronization",L"Include in synchronization",L"File version history",
+            L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access"
+        };
+        auto file=items(canonicalRoot/L"file.txt"),folder=items(canonicalRoot/L"folder"),rootFolder=items(canonicalRoot),outside=items(fs::canonical(root/L"outside.txt"));
         ComPtr<IShellItem> selected;check(file->GetItemAt(0,&selected));
         PWSTR selectedPath=nullptr;check(selected->GetDisplayName(SIGDN_FILESYSPATH,&selectedPath));
         std::wcout<<L"Shell selection: "<<selectedPath<<L"\n";CoTaskMemFree(selectedPath);
-        for(unsigned i=0;i<3;++i){
+        ComPtr<IExplorerCommand> commands[7];
+        for(unsigned i=0;i<7;++i){
             ComPtr<IClassFactory> f;check(factory(ids[i],IID_PPV_ARGS(&f)));
-            ComPtr<IExplorerCommand> cmd;check(f->CreateInstance(nullptr,IID_PPV_ARGS(&cmd)));
-            EXPCMDSTATE state{};check(cmd->GetState(file.Get(),TRUE,&state));require(state==ECS_ENABLED,"command not enabled for workspace file");
-            check(cmd->GetState(folder.Get(),TRUE,&state));require(state==(i==2?ECS_HIDDEN:ECS_ENABLED),"incorrect folder command visibility");
-            check(cmd->GetState(outside.Get(),TRUE,&state));require(state==ECS_HIDDEN,"command visible outside workspace");
-            PWSTR title=nullptr;check(cmd->GetTitle(file.Get(),&title));require(title&&*title,"missing command title");CoTaskMemFree(title);
+            check(f->CreateInstance(nullptr,IID_PPV_ARGS(&commands[i])));
+            PWSTR title=nullptr;check(commands[i]->GetTitle(file.Get(),&title));
+            require(title&&std::wstring(title)==expectedTitles[i],"incorrect command title");CoTaskMemFree(title);
+        }
+        auto expectState=[](ComPtr<IExplorerCommand>& cmd,IShellItemArray* target,EXPCMDSTATE expected,const char* message){
+            EXPCMDSTATE state{};check(cmd->GetState(target,TRUE,&state));
+            if(state!=expected)throw std::runtime_error(message);
+        };
+        // Existing workspace commands keep their behaviour.
+        for(unsigned i=0;i<3;++i){
+            expectState(commands[i],file.Get(),ECS_ENABLED,"command not enabled for workspace file");
+            expectState(commands[i],folder.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect folder command visibility");
+            expectState(commands[i],outside.Get(),ECS_HIDDEN,"command visible outside workspace");
             set(registry,L"Mode",L"0");
-            check(cmd->GetState(file.Get(),TRUE,&state));require(state==(i==2?ECS_HIDDEN:ECS_ENABLED),"incorrect non-Restic command visibility");
+            expectState(commands[i],file.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect non-Restic command visibility");
             set(registry,L"Mode",L"2");
         }
-        std::cout<<"PASS: Explorer command factory, workspace and folder filtering, Restic history visibility\n";
+        // No mount state: Mount, Open and Pin (folder only) are available in the workspace; Unmount is hidden.
+        write_mount_state(stateDir,L"");
+        expectState(commands[3],file.Get(),ECS_ENABLED,"Mount was not enabled for a workspace file");
+        expectState(commands[3],folder.Get(),ECS_ENABLED,"Mount was not enabled for a workspace folder");
+        expectState(commands[3],rootFolder.Get(),ECS_ENABLED,"Mount was not enabled for the workspace root");
+        expectState(commands[4],file.Get(),ECS_HIDDEN,"Unmount was visible without an active Cloud drive mount");
+        expectState(commands[5],file.Get(),ECS_ENABLED,"Open CloudSync was not enabled for a workspace file");
+        expectState(commands[5],outside.Get(),ECS_HIDDEN,"Open CloudSync was visible outside a workspace");
+        expectState(commands[6],folder.Get(),ECS_ENABLED,"Pin to Quick Access was not enabled for a workspace folder");
+        expectState(commands[6],file.Get(),ECS_HIDDEN,"Pin to Quick Access was visible for a file");
+        for(unsigned i=3;i<7;++i)expectState(commands[i],outside.Get(),ECS_HIDDEN,"Cloud drive command visible outside workspace");
+        // Active mount state: Unmount is enabled for the mount root and items within; Mount is hidden.
+        write_mount_state(stateDir,canonicalRoot.wstring());
+        expectState(commands[4],file.Get(),ECS_ENABLED,"Unmount was not enabled for a file inside a Cloud drive");
+        expectState(commands[4],folder.Get(),ECS_ENABLED,"Unmount was not enabled for a folder inside a Cloud drive");
+        expectState(commands[4],rootFolder.Get(),ECS_ENABLED,"Unmount was not enabled for the Cloud drive root");
+        expectState(commands[4],outside.Get(),ECS_HIDDEN,"Unmount was visible outside the active Cloud drive");
+        expectState(commands[3],file.Get(),ECS_HIDDEN,"Mount was visible inside an already mounted Cloud drive");
+        expectState(commands[5],folder.Get(),ECS_ENABLED,"Open CloudSync was not enabled inside a Cloud drive");
+        expectState(commands[6],folder.Get(),ECS_ENABLED,"Pin was not enabled for a folder inside a Cloud drive");
+        // A missing state file falls back to the workspace rules without enabling Unmount.
+        std::error_code ec;fs::remove(stateDir/L"state.json",ec);
+        expectState(commands[4],file.Get(),ECS_HIDDEN,"Unmount was visible without mount state");
+        expectState(commands[3],file.Get(),ECS_ENABLED,"Mount was not enabled without mount state");
+        std::cout<<"PASS: Explorer command factory, workspace/folder filtering, Restic history visibility, mount/unmount/Open/Pin state and active-drive unmount\n";
     }catch(std::exception const& e){std::cerr<<e.what()<<"\n";result=1;}
+    SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",nullptr);
     if(registry)RegCloseKey(registry);
     RegDeleteTreeW(HKEY_CURRENT_USER,key.c_str());
     if(dll)FreeLibrary(dll);

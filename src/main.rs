@@ -49,6 +49,15 @@ enum Command{
     WpsHistory{#[arg(long)]storage:PathBuf,#[arg(long)]state:Option<PathBuf>,#[command(subcommand)]command:WpsHistoryCommand},
     /// Probe the native CloudPush connector and unencrypted Auth handshake.
     WpsCloudpushProbe{#[arg(long)]storage:PathBuf,#[arg(long)]state:Option<PathBuf>,#[arg(long,default_value="tcp")]protocol:String},
+    /// Mount a CloudSync workspace or storage as a native WinFsp virtual disk.
+    Mount(cloudsync::vfs_mount::MountArgs),
+    /// Unmount a CloudSync virtual disk.
+    Unmount(cloudsync::vfs_mount::UnmountArgs),
+    /// List active CloudSync virtual disk mounts.
+    MountStatus(cloudsync::vfs_mount::StatusArgs),
+    /// Report local volume or provider storage capacity for the settings panel.
+    #[command(alias="capacity")]
+    StorageUsage(cloudsync::vfs_mount::StorageUsageArgs),
     Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32},
 }
 #[derive(Subcommand)]
@@ -89,6 +98,14 @@ enum ResticCommand{
         #[arg(long,default_value_t=30)]min_interval_seconds:u64},
 }
 fn main()->Result<()>{
+    // clap's generated subcommand tree for this large CLI needs more stack
+    // than the 1 MiB Windows main-thread default in debug builds. Run the
+    // real entry point on a dedicated thread with a generous, fixed stack.
+    let stack_size=32*1024*1024;
+    let result=std::thread::Builder::new().name("cloudsync-main".into()).stack_size(stack_size).spawn(run)?.join();
+    match result{Ok(r)=>r,Err(_)=>Err(anyhow::anyhow!("main thread panicked"))}
+}
+fn run()->Result<()>{
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
     cloudsync::cloud::expose_placeholders()?;
@@ -234,6 +251,10 @@ fn main()->Result<()>{
   println!("{}",serde_json::to_string(&result)?);
   Ok(())
   }
+  Command::Mount(args)=>cloudsync::vfs_mount::run_mount(args),
+  Command::Unmount(args)=>cloudsync::vfs_mount::run_unmount(args),
+  Command::MountStatus(args)=>cloudsync::vfs_mount::run_status(args),
+  Command::StorageUsage(args)=>cloudsync::vfs_mount::run_storage_usage(args),
   Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
             ensure!(interval>0,"invalid interval");register(&root,&state,"native",cloud_files)?;let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
             c.set_parallelism(parallelism as usize)?;

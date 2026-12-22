@@ -89,6 +89,8 @@ void trace(std::string const& stage) noexcept{
 }
 constexpr wchar_t baseSettings[]=L"Software\\CloudSync\\Desktop";
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
+std::wstring shellMountPath,shellPinPath;
+bool shellOpenRequested=false;
 const wchar_t* settingsKey=settingsPath.c_str();
 std::wstring profile_key(std::wstring const& id){return id==L"default"?std::wstring(baseSettings):std::wstring(baseSettings)+L"\\Profiles\\"+id;}
 void choose_profile(std::wstring const& id){
@@ -564,6 +566,176 @@ HICON make_state_icon(int state,int dim,bool overlay=false){
 }
 HICON make_cloud_icon(int state){return make_state_icon(state,32,false);}
 HICON make_overlay_icon(int state){return make_state_icon(state,16,true);}
+
+// ---- Cloud drive mount and storage-capacity helpers -----------------------
+std::wstring trim_copy(std::wstring value){
+    size_t first=0,last=value.size();
+    while(first<last&&iswspace(value[first]))++first;
+    while(last>first&&iswspace(value[last-1]))--last;
+    return value.substr(first,last-first);
+}
+std::string narrow_text(std::wstring const& value){return to_string(hstring(value));}
+std::wstring widen_text(std::string const& value){auto text=to_hstring(value);return std::wstring(text.c_str(),text.size());}
+std::wstring lower_copy(std::wstring value){for(auto& c:value)c=static_cast<wchar_t>(towlower(c));return value;}
+bool same_text_ci(std::wstring const& a,std::wstring const& b){
+    return a.size()==b.size()&&CompareStringOrdinal(a.data(),static_cast<int>(a.size()),b.data(),static_cast<int>(b.size()),TRUE)==CSTR_EQUAL;
+}
+struct MountInfo{
+    std::wstring mountpoint,remote,backend,state,cacheMode,cacheDir,cacheMaxSize,readAhead,dirCacheTime,volname,error;
+    uint64_t pid=0,startedAt=0;bool networkMode=false,readOnly=false;int driveType=0;
+};
+struct MountSnapshot{
+    bool available=false;std::vector<MountInfo> mounts,stale;std::wstring error;
+};
+std::wstring json_string(Windows::Data::Json::JsonObject const& object,wchar_t const* key){
+    if(!object.HasKey(key))return {};
+    auto value=object.GetNamedValue(key);
+    return value.ValueType()==Windows::Data::Json::JsonValueType::String?std::wstring(value.GetString()):std::wstring{};
+}
+bool json_bool(Windows::Data::Json::JsonObject const& object,wchar_t const* key,bool fallback=false){
+    if(!object.HasKey(key))return fallback;
+    auto value=object.GetNamedValue(key);
+    return value.ValueType()==Windows::Data::Json::JsonValueType::Boolean?value.GetBoolean():fallback;
+}
+bool json_uint(Windows::Data::Json::JsonObject const& object,wchar_t const* key,uint64_t& out){
+    if(!object.HasKey(key))return false;
+    auto value=object.GetNamedValue(key);
+    if(value.ValueType()!=Windows::Data::Json::JsonValueType::Number)return false;
+    auto number=value.GetNumber();if(!(number>=0))return false;
+    out=static_cast<uint64_t>(std::llround(number));return true;
+}
+bool json_double(Windows::Data::Json::JsonObject const& object,wchar_t const* key,double& out){
+    if(!object.HasKey(key))return false;
+    auto value=object.GetNamedValue(key);
+    if(value.ValueType()!=Windows::Data::Json::JsonValueType::Number)return false;
+    out=value.GetNumber();return std::isfinite(out);
+}
+MountInfo mount_info_from_json(Windows::Data::Json::JsonObject const& o){
+    MountInfo m;
+    m.mountpoint=json_string(o,L"mountpoint");m.remote=json_string(o,L"remote");m.backend=json_string(o,L"backend");
+    m.state=json_string(o,L"state");m.cacheMode=json_string(o,L"cache_mode");m.cacheDir=json_string(o,L"cache_dir");
+    m.cacheMaxSize=json_string(o,L"cache_max_size");m.readAhead=json_string(o,L"read_ahead");m.dirCacheTime=json_string(o,L"dir_cache_time");
+    m.volname=json_string(o,L"volname");m.error=json_string(o,L"error");
+    json_uint(o,L"pid",m.pid);json_uint(o,L"started_at",m.startedAt);
+    m.networkMode=json_bool(o,L"network_mode",true);m.readOnly=json_bool(o,L"read_only",false);
+    uint64_t driveType=0;if(json_uint(o,L"drive_type",driveType))m.driveType=static_cast<int>(driveType);
+    return m;
+}
+MountSnapshot parse_mount_status(std::string const& raw){
+    MountSnapshot snapshot;
+    try{
+        auto root=Windows::Data::Json::JsonObject::Parse(to_hstring(raw));
+        if(!root.HasKey(L"mounts"))throw std::runtime_error("mounts array missing");
+        auto mounts=root.GetNamedArray(L"mounts");
+        for(auto const& item:mounts){
+            if(item.ValueType()!=Windows::Data::Json::JsonValueType::Object)continue;
+            auto info=mount_info_from_json(item.GetObject());
+            if(!info.mountpoint.empty())snapshot.mounts.push_back(std::move(info));
+        }
+        if(root.HasKey(L"stale")){
+            auto stale=root.GetNamedArray(L"stale");
+            for(auto const& item:stale){
+                if(item.ValueType()!=Windows::Data::Json::JsonValueType::Object)continue;
+                auto info=mount_info_from_json(item.GetObject());
+                if(!info.mountpoint.empty())snapshot.stale.push_back(std::move(info));
+            }
+        }
+        snapshot.available=true;
+    }catch(std::exception const& e){snapshot.error=widen_text(e.what());}
+    catch(hresult_error const& e){snapshot.error=std::wstring(e.message());}
+    return snapshot;
+}
+struct CapacityInfo{
+    std::wstring state=L"unknown",backend,source,detail,error;
+    bool valid=false,hasTotal=false,hasUsed=false,hasFree=false,hasPercent=false,hasWorkspace=false;
+    uint64_t total=0,used=0,free=0,workspace=0,collectedAt=0;double percent=0;
+};
+CapacityInfo parse_capacity(std::string const& raw){
+    CapacityInfo info;
+    try{
+        auto root=Windows::Data::Json::JsonObject::Parse(to_hstring(raw));
+        info.valid=true;
+        auto state=json_string(root,L"state");if(!state.empty())info.state=state;
+        info.backend=json_string(root,L"backend");info.source=json_string(root,L"source");
+        info.detail=json_string(root,L"detail");info.error=json_string(root,L"error");
+        info.hasTotal=json_uint(root,L"total_bytes",info.total);info.hasUsed=json_uint(root,L"used_bytes",info.used);
+        info.hasFree=json_uint(root,L"free_bytes",info.free);info.hasWorkspace=json_uint(root,L"workspace_bytes",info.workspace);
+        info.hasPercent=json_double(root,L"percent_used",info.percent);
+        json_uint(root,L"collected_at",info.collectedAt);
+    }catch(std::exception const& e){info.valid=false;info.state=L"error";info.error=widen_text(e.what());}
+    catch(hresult_error const& e){info.valid=false;info.state=L"error";info.error=std::wstring(e.message());}
+    return info;
+}
+std::wstring mounted_drive_type_label(MountInfo const& m){
+    if(m.networkMode||m.driveType==DRIVE_REMOTE)return ui::tr(L"Network drive");
+    return ui::tr(L"Local disk");
+}
+int mount_cache_mode_index(std::wstring const& mode){
+    if(mode==L"off")return 1;if(mode==L"minimal")return 2;if(mode==L"writes")return 3;if(mode==L"full")return 4;return 0;
+}
+wchar_t const* mount_cache_mode_key(int index){
+    switch(index){case 1:return L"off";case 2:return L"minimal";case 3:return L"writes";case 4:return L"full";default:return L"auto";}
+}
+bool valid_cache_size(std::wstring const& raw){
+    auto v=trim_copy(raw);
+    if(v.empty()||same_text_ci(v,L"auto")||same_text_ci(v,L"off"))return true;
+    bool digit=false;size_t i=0;
+    for(;i<v.size();++i){auto c=v[i];if(c>=L'0'&&c<=L'9'){digit=true;continue;}if(c==L'.'&&digit)continue;break;}
+    if(!digit)return false;
+    auto suffix=lower_copy(v.substr(i));
+    return suffix.empty()||suffix==L"b"||suffix==L"k"||suffix==L"kb"||suffix==L"ki"||suffix==L"kib"||suffix==L"m"||suffix==L"mb"||suffix==L"mi"||suffix==L"mib"||
+        suffix==L"g"||suffix==L"gb"||suffix==L"gi"||suffix==L"gib"||suffix==L"t"||suffix==L"tb"||suffix==L"ti"||suffix==L"tib";
+}
+std::wstring normalize_mount_point(std::wstring raw){
+    raw=trim_copy(raw);
+    if(raw.size()>=2&&iswalpha(raw[0])&&raw[1]==L':'){
+        raw[0]=static_cast<wchar_t>(towupper(raw[0]));
+        if(raw.size()==2||(raw.size()==3&&raw[2]==L'\\'))return raw.substr(0,2);
+    }
+    while(raw.size()>3&&(raw.back()==L'\\'||raw.back()==L'/'))raw.pop_back();
+    return raw;
+}
+std::wstring next_free_drive_letter(){
+    DWORD mask=GetLogicalDrives();
+    for(wchar_t letter=L'Z';letter>=L'D';--letter){
+        auto bit=1u<<(letter-L'A');
+        if(!(mask&bit))return std::wstring(1,letter)+L":";
+    }
+    return {};
+}
+// Shell "Open CloudSync" from a mounted drive needs the owning workspace
+// profile. Remember which profile mounted each point (best effort; the Shell
+// extension also infers it from the mount's remote/root when this is absent).
+void save_mount_owner(std::wstring const& point,std::wstring const& profile){
+    auto keyPath=std::wstring(baseSettings)+L"\\MountOwners";
+    HKEY key{};
+    if(RegCreateKeyExW(HKEY_CURRENT_USER,keyPath.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr)==ERROR_SUCCESS){
+        RegSetValueExW(key,point.c_str(),0,REG_SZ,reinterpret_cast<const BYTE*>(profile.c_str()),static_cast<DWORD>((profile.size()+1)*sizeof(wchar_t)));
+        RegCloseKey(key);
+    }
+}
+void clear_mount_owner(std::wstring const& point){
+    auto keyPath=std::wstring(baseSettings)+L"\\MountOwners";
+    HKEY key{};
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,keyPath.c_str(),0,KEY_SET_VALUE,&key)==ERROR_SUCCESS){
+        RegDeleteValueW(key,point.c_str());RegCloseKey(key);
+    }
+}
+bool is_drive_root_point(std::wstring const& point){return point.size()==2&&iswalpha(point[0])&&point[1]==L':';}
+bool path_within_point(std::wstring const& rawPath,std::wstring const& rawPoint){
+    auto p=rawPath;for(auto& c:p)if(c==L'/')c=L'\\';
+    if(p.starts_with(L"\\\\?\\"))p=p.substr(4);
+    while(p.size()>3&&p.back()==L'\\')p.pop_back();
+    auto point=normalize_mount_point(rawPoint);if(point.empty())return false;
+    if(is_drive_root_point(point)){
+        if(p.size()<2||towupper(p[0])!=point[0]||p[1]!=L':')return false;
+        return p.size()==2||p[2]==L'\\';
+    }
+    while(point.size()>3&&point.back()==L'\\')point.pop_back();
+    if(p.size()<point.size())return false;
+    if(CompareStringOrdinal(p.data(),static_cast<int>(point.size()),point.data(),static_cast<int>(point.size()),TRUE)!=CSTR_EQUAL)return false;
+    return p.size()==point.size()||p[point.size()]==L'\\';
+}
 }
 
 struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
@@ -596,6 +768,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     std::shared_ptr<wps_ui::WpsSetup> wpsSetup;
     std::wstring wpsPolling=L"60";
     ProgressRing storageProgress{nullptr};
+    // OneDrive-style storage capacity and Cloud drive (WinFsp mount) state.
+    struct CapacityView{TextBlock summary{nullptr},detail{nullptr},source{nullptr},status{nullptr};ProgressBar bar{nullptr};Button refresh{nullptr};ProgressRing progress{nullptr};bool compact=false;};
+    CapacityView capacitySettings,capacityPanel;
+    TextBox mountPoint{nullptr},mountCacheSize{nullptr},mountCacheDir{nullptr};
+    ComboBox mountCacheMode{nullptr};
+    ToggleSwitch mountReadOnly{nullptr},mountNetwork{nullptr};
+    TextBlock mountStatusText{nullptr},mountStatusDetail{nullptr},mountSourceText{nullptr},mountHint{nullptr};
+    Button mountButton{nullptr},unmountButton{nullptr},mountRefreshButton{nullptr},mountNextLetter{nullptr};
+    ProgressRing mountProgress{nullptr};
+    UIElement mountCard{nullptr};
+    std::vector<MountInfo> mountList,staleMountList;
+    bool mountStatusAvailable=false,mountBusy=false,mountStatusBusy=false,capacityBusy=false;
+    uint64_t nextMountPoll=0,nextCapacityPoll=0;
+    std::wstring mountStatusError;
+    CapacityInfo capacity;
     int settingsStatusKind=0;
     bool storageEditorOpen=false,storageTestBusy=false;
     ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
@@ -836,6 +1023,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");
         if(remember.IsOn()){auto pass=std::wstring(repositoryPassword.Password());if(!pass.empty())save_secret(pass,L"RepositoryPassword");else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RepositoryPassword");SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));}
         else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RepositoryPassword");
+        if(mountPoint){
+            try{save_setting(L"MountPoint",normalize_mount_point(std::wstring(mountPoint.Text())));}catch(...){}
+            save_setting(L"MountCacheMode",mount_cache_mode_key(mountCacheMode?mountCacheMode.SelectedIndex():0));
+            save_setting(L"MountCacheSize",trim_copy(std::wstring(mountCacheSize.Text())));
+            save_setting(L"MountCacheDir",trim_copy(std::wstring(mountCacheDir.Text())));
+            save_setting(L"MountReadOnly",mountReadOnly&&mountReadOnly.IsOn()?L"1":L"0");
+            save_setting(L"MountNetwork",mountNetwork&&mountNetwork.IsOn()?L"1":L"0");
+        }
         startup_setting(autostart.IsOn());
     }
     void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={}){
@@ -1081,6 +1276,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         catch(std::exception const& e){updateStatus.Text(ui::htr(std::wstring(to_hstring(e.what()))));}
     }
     void poll(){
+        if(!smoke&&!quitting){
+            // Keep the cached mount list fresh even when only the tray is
+            // visible, so opening the tray menu never runs the CLI on the UI
+            // thread. Capacity is only queried while a UI surface is visible.
+            bool visible=settingsVisible||panelVisible;
+            if(!mountBusy&&!mountStatusBusy&&unix_time()>=nextMountPoll){nextMountPoll=unix_time()+(visible?5:15);refresh_mount_status();}
+            if(visible&&!capacityBusy&&unix_time()>=nextCapacityPoll){nextCapacityPoll=unix_time()+30;refresh_capacity();}
+        }
         if(!smoke&&!quitting&&automaticUpdates&&automaticUpdates.IsOn()&&!updateBusy&&unix_time()>=nextUpdateCheck&&!wasBusy&&!detaching){
             nextUpdateCheck=unix_time()+86400;check_updates(false,true);
         }
@@ -1111,6 +1314,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void hide_panel(){if(panel&&panelVisible){panel.AppWindow().Hide();panelVisible=false;}}
     void show_panel(){
         if(quitting)return;
+        nextMountPoll=0;nextCapacityPoll=0;
         RECT iconRect{};NOTIFYICONIDENTIFIER n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;
         POINT anchor{};if(SUCCEEDED(Shell_NotifyIconGetRect(&n,&iconRect))){anchor={(iconRect.left+iconRect.right)/2,(iconRect.top+iconRect.bottom)/2};}else GetCursorPos(&anchor);
         HMONITOR monitor=MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST);MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(monitor,&mi))throw std::runtime_error("cannot locate the taskbar monitor");
@@ -1126,18 +1330,32 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         panel.AppWindow().MoveAndResize({x,y,width,height});panelVisible=true;panel.Activate();
     }
     void show_settings(int page=0){
-        if(quitting)return;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;settings.Activate();if(iconState>=0)apply_taskbar_overlay(iconState);
+        if(quitting)return;nextMountPoll=0;nextCapacityPoll=0;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;settings.Activate();if(iconState>=0)apply_taskbar_overlay(iconState);
     }
     void tray_context(){
         HMENU menu=CreatePopupMenu();if(!menu)return;
+        // Use the cached mount list populated by the background poll; opening
+        // the tray menu must not block the UI thread on a CLI call. Kick off a
+        // refresh for the next open (and for the selected action).
+        if(!mountBusy&&!mountStatusBusy){nextMountPoll=0;refresh_mount_status();}
         auto openLabel=ui::tr(L"Open CloudSync"),settingsLabel=ui::tr(L"Settings"),pauseLabel=ui::tr(paused?L"Resume syncing":L"Pause syncing"),folderLabel=ui::tr(L"Open folder"),quitLabel=ui::tr(L"Quit CloudSync");
         AppendMenuW(menu,MF_STRING,1,openLabel.c_str());AppendMenuW(menu,MF_STRING,2,settingsLabel.c_str());
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
         AppendMenuW(menu,MF_STRING,3,pauseLabel.c_str());if(!child)EnableMenuItem(menu,3,MF_BYCOMMAND|MF_GRAYED);
-        AppendMenuW(menu,MF_STRING,4,folderLabel.c_str());AppendMenuW(menu,MF_STRING,5,quitLabel.c_str());
+        AppendMenuW(menu,MF_STRING,4,folderLabel.c_str());
+        if(!mountList.empty()){
+            auto driveLabel=ui::tr(L"Open Cloud drive")+L" ("+mountList.front().mountpoint+L")";auto unmountLabel=ui::tr(L"Unmount Cloud drive");
+            AppendMenuW(menu,MF_STRING,6,driveLabel.c_str());AppendMenuW(menu,MF_STRING,7,unmountLabel.c_str());
+        }
+        AppendMenuW(menu,MF_STRING,8,ui::tr(L"Mount or unmount Cloud drive…").c_str());
+        AppendMenuW(menu,MF_STRING,5,quitLabel.c_str());
         POINT p{};GetCursorPos(&p);SetForegroundWindow(trayWindow);
         auto selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,p.x,p.y,0,trayWindow,nullptr);DestroyMenu(menu);PostMessageW(trayWindow,WM_NULL,0,0);
-        safe([this,selected]{switch(selected){case 1:show_panel();break;case 2:show_settings();break;case 3:if(paused)resume();else pause_for(7200);break;case 4:open_folder();break;case 5:quit();break;}});
+        safe([this,selected]{switch(selected){
+            case 1:show_panel();break;case 2:show_settings();break;case 3:if(paused)resume();else pause_for(7200);break;case 4:open_folder();break;case 5:quit();break;
+            case 6:if(!mountList.empty()){auto point=mountList.front().mountpoint;if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",point.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)throw std::runtime_error("cannot open Cloud drive");}break;
+            case 7:unmount_drive();break;case 8:show_settings(0);break;
+        }});
     }
     void tray_add(){
         if(!trayIcon)trayIcon=make_cloud_icon(3);
@@ -1152,7 +1370,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(msg==self->taskbarCreated){self->trayAdded=false;self->tray_add();return 0;}
             if(msg==activateMessage){self->safe([self]{self->show_panel();});return 0;}
             if(msg==shutdownMessage){self->safe([self]{self->quit();});return 0;}
-            if(msg==WM_COPYDATA){auto data=reinterpret_cast<COPYDATASTRUCT*>(l);if(data&&data->dwData==0x43534831&&data->cbData>=sizeof(wchar_t)&&data->cbData<=65536&&data->cbData%sizeof(wchar_t)==0){auto b=static_cast<const wchar_t*>(data->lpData);auto n=data->cbData/sizeof(wchar_t);if(b&&b[n-1]==0){self->show_history(std::wstring(b,n-1));return TRUE;}}return FALSE;}
+            if(msg==WM_COPYDATA){
+                auto data=reinterpret_cast<COPYDATASTRUCT*>(l);
+                if(data&&data->dwData==0x43534834){self->safe([self]{self->show_settings(0);});return TRUE;}
+                if(data&&(data->dwData==0x43534831||data->dwData==0x43534832)&&data->cbData>=sizeof(wchar_t)&&data->cbData<=65536&&data->cbData%sizeof(wchar_t)==0){
+                    auto b=static_cast<const wchar_t*>(data->lpData);auto n=data->cbData/sizeof(wchar_t);
+                    if(b&&b[n-1]==0){
+                        if(data->dwData==0x43534831)self->show_history(std::wstring(b,n-1));
+                        else{
+                            self->mountPoint.Text(hstring(next_free_drive_letter()));self->show_settings(0);
+                            self->safe([self]{self->mount_drive();});
+                        }
+                        return TRUE;
+                    }
+                }
+                return FALSE;
+            }
             if(msg==trayMessage){auto event=LOWORD(l);if(event==WM_CONTEXTMENU){self->tray_context();return 0;}if(event==NIN_SELECT||event==NIN_KEYSELECT){self->safe([self]{if(self->panelVisible)self->hide_panel();else self->show_panel();});return 0;}}
             if(msg==WM_QUERYENDSESSION){if(self->child)try{self->request(L"stop.request");}catch(...){}return TRUE;}
         }
@@ -1170,7 +1403,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         trace("panel: apply backdrop");panel.SystemBackdrop(DesktopAcrylicBackdrop());
         trace("panel: configure presenter");auto aw=panel.AppWindow();aw.IsShownInSwitchers(false);
         if(auto p=aw.Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>()){p.SetBorderAndTitleBar(false,false);p.IsResizable(false);p.IsMaximizable(false);p.IsMinimizable(false);p.IsAlwaysOnTop(true);}
-        trace("panel: build layout");auto layout=Grid();row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);
+        trace("panel: build layout");auto layout=Grid();row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);
         auto header=Grid();header.Padding({16,12,12,10});header.ColumnSpacing(10);col_def(header,GridUnitType::Auto);col_def(header,GridUnitType::Star);col_def(header,GridUnitType::Auto);
         auto logo=glyph(L"\uE753",24);logo.Foreground(brush(30,120,214));header.Children().Append(logo);
         auto title=StackPanel();title.Spacing(2);title.Children().Append(text(L"CloudSync",16,true));accountLabel=subdued(L"Personal workspace",12);ellipsis(accountLabel);title.Children().Append(accountLabel);Grid::SetColumn(title,1);header.Children().Append(title);
@@ -1205,9 +1438,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto symbol=Grid();symbol.Width(28);symbol.Height(28);statusIcon=glyph(L"\uE73E",24);symbol.Children().Append(statusIcon);
         progress=ProgressRing();progress.Width(25);progress.Height(25);progress.IsActive(false);progress.Visibility(Visibility::Collapsed);symbol.Children().Append(progress);stateBox.Children().Append(symbol);
         auto labels=StackPanel();labels.Spacing(4);status=text(L"Not connected",17,true);detail=subdued(L"Connect to a server to start syncing.",12);labels.Children().Append(status);labels.Children().Append(detail);Grid::SetColumn(labels,1);stateBox.Children().Append(labels);Grid::SetRow(stateBox,1);layout.Children().Append(stateBox);
+        auto capacityPanelCard=Border();capacityPanelCard.Padding({16,8,16,10});capacityPanelCard.Background(brush(128,128,128,10));capacityPanelCard.Child(make_capacity_view(capacityPanel,true));Grid::SetRow(capacityPanelCard,2);layout.Children().Append(capacityPanelCard);
         auto activityGrid=Grid();row_def(activityGrid,GridUnitType::Auto);row_def(activityGrid,GridUnitType::Star);
         auto heading=Grid();heading.Padding({16,8,16,8});heading.Background(brush(128,128,128,16));heading.Children().Append(text(L"Recent activity",12,true));activityGrid.Children().Append(heading);
-        recent=StackPanel();auto scroll=ScrollViewer();scroll.Content(recent);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);Grid::SetRow(scroll,1);activityGrid.Children().Append(scroll);Grid::SetRow(activityGrid,2);layout.Children().Append(activityGrid);render_recent();
+        recent=StackPanel();auto scroll=ScrollViewer();scroll.Content(recent);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);Grid::SetRow(scroll,1);activityGrid.Children().Append(scroll);Grid::SetRow(activityGrid,3);layout.Children().Append(activityGrid);render_recent();
         auto footer=StackPanel();footer.Spacing(8);footer.Padding({0,0,0,10});footer.Children().Append(separator());summary=subdued(L"No workspace connected",12);summary.TextAlignment(TextAlignment::Center);footer.Children().Append(summary);
         auto buttons=Grid();buttons.Padding({8,0,8,0});buttons.ColumnSpacing(6);for(int i=0;i<3;++i)col_def(buttons,GridUnitType::Star);
         auto action=[&](int col,hstring label,hstring symbol,std::function<void()> f){
@@ -1216,7 +1450,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             b.Click([this,f](auto&&,auto&&){safe(f);});Grid::SetColumn(b,col);buttons.Children().Append(b);
         };
         action(0,L"Open folder",L"\uE8B7",[this]{open_folder();});action(1,L"View online",L"\uE774",[this]{open_online();});action(2,L"Sync now",L"\uE895",[this]{sync_now();});
-        footer.Children().Append(buttons);Grid::SetRow(footer,3);layout.Children().Append(footer);trace("panel: set content");panel.Content(layout);
+        footer.Children().Append(buttons);Grid::SetRow(footer,4);layout.Children().Append(footer);trace("panel: set content");panel.Content(layout);
         aw.Closing([this](auto&&,auto const& args){if(!quitting&&!rebuilding){args.Cancel(true);hide_panel();}});
         panel.Activated([this](auto&&,WindowActivatedEventArgs const& e){if(e.WindowActivationState()==WindowActivationState::Deactivated&&!menuOpen&&!smoke)hide_panel();});
     }
@@ -1283,6 +1517,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto json=read_storage_json(fs::path(path));
             storageSummary.Text(hstring(friendly_storage_summary(json)));
         }catch(...){storageSummary.Text(ui::htr(L"Configuration file is unavailable or invalid"));}
+        update_mount_controls();
     }
     static bool load_wps_config(StorageJson& json,std::wstring const& path){
         if(path.empty())return false;
@@ -1319,6 +1554,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(connected)wpsConnectionHint.Text(ui::htr(L"WPS 365 is connected. Disconnect before changing WPS 365 settings. A normal disconnect keeps Files-On-Demand placeholders and registration; use Keep files locally and disconnect to detach them."));
             else if(registered)wpsConnectionHint.Text(ui::htr(L"Files-On-Demand placeholders are registered. Reconnect to resume syncing, or use Keep files locally and disconnect to detach them. Changing the local folder, index, scope or turning off Files On-Demand requires detaching first."));
         }
+        update_mount_controls();
     }
     void set_storage_test_busy(bool busy){
         storageTestBusy=busy;
@@ -1328,6 +1564,370 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(wpsTestStorage)wpsTestStorage.IsEnabled(!busy&&!wpsSetup);
         if(wpsConfigure)wpsConfigure.IsEnabled(!busy&&!child&&!wpsSetup);
         if(storageProgress){storageProgress.IsActive(busy);storageProgress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);}
+    }
+
+    // ---- OneDrive-style storage capacity (Settings + sync panel) ----------
+    UIElement make_capacity_view(CapacityView& view,bool compact){
+        view.compact=compact;
+        auto content=StackPanel();content.Spacing(6);
+        auto top=Grid();top.ColumnSpacing(8);col_def(top,GridUnitType::Star);col_def(top,GridUnitType::Auto);col_def(top,GridUnitType::Auto);
+        view.summary=text(L"Storage usage",compact?14:16,true);view.summary.TextWrapping(TextWrapping::Wrap);
+        if(!compact)heading(view.summary);
+        Automation::AutomationProperties::SetAutomationId(view.summary,hstring(compact?L"PanelStorageSummary":L"SettingsStorageSummary"));
+        top.Children().Append(view.summary);
+        view.progress=ProgressRing();view.progress.Width(16);view.progress.Height(16);view.progress.IsActive(false);view.progress.Visibility(Visibility::Collapsed);view.progress.VerticalAlignment(VerticalAlignment::Center);Grid::SetColumn(view.progress,1);top.Children().Append(view.progress);
+        view.refresh=icon_button(L"Refresh storage usage",L"\uE72C");view.refresh.VerticalAlignment(VerticalAlignment::Center);Grid::SetColumn(view.refresh,2);top.Children().Append(view.refresh);
+        Automation::AutomationProperties::SetAutomationId(view.refresh,hstring(compact?L"PanelStorageRefresh":L"SettingsStorageRefresh"));
+        view.refresh.Click([this](auto&&,auto&&){refresh_capacity(true);});
+        content.Children().Append(top);
+        view.bar=ProgressBar();view.bar.Minimum(0);view.bar.Maximum(100);view.bar.Value(0);view.bar.Height(8);view.bar.Foreground(brush(31,121,218));view.bar.Visibility(Visibility::Collapsed);view.bar.Margin({0,2,0,2});
+        Automation::AutomationProperties::SetAutomationId(view.bar,hstring(compact?L"CapacityBarPanel":L"CapacityBarSettings"));
+        Automation::AutomationProperties::SetName(view.bar,hstring(ui::tr(L"Storage used")));
+        content.Children().Append(view.bar);
+        view.detail=subdued(L"",12);view.detail.TextWrapping(TextWrapping::Wrap);view.detail.Visibility(Visibility::Collapsed);content.Children().Append(view.detail);
+        view.source=subdued(L"",12);view.source.TextWrapping(TextWrapping::Wrap);view.source.Visibility(Visibility::Collapsed);content.Children().Append(view.source);
+        view.status=subdued(L"",12);view.status.TextWrapping(TextWrapping::Wrap);view.status.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetLiveSetting(view.status,Automation::Peers::AutomationLiveSetting::Polite);content.Children().Append(view.status);
+        return content;
+    }
+    void apply_capacity(){
+        auto apply=[this](CapacityView& v,ElementTheme theme){
+            if(!v.summary)return;
+            std::wstring summary,detail,source,status;double percent=0;bool showBar=false,loading=capacityBusy,error=false;
+            auto backendLabel=[&]() -> std::wstring {
+                auto b=capacity.backend;
+                if(b==L"local")return ui::tr(L"Local folder");
+                if(b==L"wps")return L"WPS 365";
+                if(b==L"s3")return ui::tr(L"S3-compatible object storage");
+                if(b==L"webdav")return L"WebDAV";
+                if(b==L"direct")return ui::tr(L"Direct storage");
+                return b.empty()?ui::tr(L"Storage"):b;
+            };
+            auto sourceLabel=[&]() -> std::wstring {
+                auto s=capacity.source;
+                if(s==L"local-volume")return ui::tr(L"local disk volume");
+                if(s==L"provider-quota")return ui::tr(L"storage provider quota");
+                if(s==L"workspace-usage")return ui::tr(L"workspace usage");
+                return s.empty()?ui::tr(L"storage backend"):s;
+            };
+            if(loading){
+                summary=ui::tr(L"Checking storage usage…");detail=ui::tr(L"Contacting the storage backend. This can take a moment.");
+            }else if(capacity.state==L"ok"){
+                auto total=capacity.total,used=capacity.used,free=capacity.free;
+                bool haveUsed=capacity.hasUsed,haveTotal=capacity.hasTotal,haveFree=capacity.hasFree;
+                if(haveTotal&&!haveUsed&&haveFree&&total>=free){used=total-free;haveUsed=true;}
+                if(haveTotal&&haveUsed&&!haveFree&&total>=used){free=total-used;haveFree=true;}
+                if(haveTotal&&haveUsed&&total>0){
+                    percent=capacity.hasPercent?capacity.percent:static_cast<double>(used)*100.0/static_cast<double>(total);
+                    percent=std::clamp(percent,0.0,100.0);showBar=true;
+                    std::wostringstream pct;pct<<std::fixed<<std::setprecision(1)<<percent;
+                    if(ui::chinese()){
+                        summary=L"已使用 "+size_text(used)+L"，共 "+size_text(total);
+                        detail=L"可用 "+size_text(haveFree?free:0)+L" · 已使用 "+pct.str()+L"%";
+                    }else{
+                        summary=size_text(used)+L" of "+size_text(total)+L" used";
+                        detail=size_text(haveFree?free:0)+L" free · "+pct.str()+L"% used";
+                    }
+                }else if(haveUsed||capacity.hasWorkspace){
+                    auto amount=haveUsed?used:capacity.workspace;
+                    summary=(ui::chinese()?L"工作区已使用 ":(L"Workspace uses "))+size_text(amount);
+                    detail=ui::tr(L"Total storage capacity isn't reported by this backend.");
+                }else{
+                    summary=ui::tr(L"Storage usage unavailable");
+                    detail=ui::tr(L"Total storage capacity isn't reported by this backend.");
+                }
+                if(!capacity.backend.empty()||!capacity.source.empty())source=ui::tr(L"Source: ")+backendLabel()+L" · "+sourceLabel();
+                if(!capacity.detail.empty())status=capped_text(capacity.detail,240);
+            }else if(capacity.state==L"unknown"||capacity.state==L"unsupported"){
+                summary=ui::tr(L"Storage usage unavailable");
+                if(capacity.hasWorkspace&&capacity.workspace>0)detail=ui::tr(L"Workspace uses ")+size_text(capacity.workspace);
+                if(!capacity.detail.empty()){if(!detail.empty())detail+=L" · ";detail+=capped_text(capacity.detail,240);}
+                if(detail.empty())detail=ui::tr(L"Total storage capacity isn't reported by this backend.");
+                if(!capacity.backend.empty()||!capacity.source.empty())source=ui::tr(L"Source: ")+backendLabel()+L" · "+sourceLabel();
+                status=ui::tr(L"Quota information is unavailable for this backend.");
+            }else{
+                error=true;summary=ui::tr(L"Couldn't load storage usage");
+                if(!capacity.detail.empty())detail=capped_text(capacity.detail,240);
+                if(!capacity.error.empty()){if(!detail.empty())detail+=L" · ";detail+=capped_text(capacity.error,300);}
+                if(detail.empty())detail=ui::tr(L"Check your connection and try again.");
+                if(!capacity.backend.empty()||!capacity.source.empty())source=ui::tr(L"Source: ")+backendLabel()+L" · "+sourceLabel();
+                status=ui::tr(L"Refresh to check storage usage again.");
+            }
+            if(v.compact){
+                if(!status.empty()){detail=detail.empty()?status:detail+L" · "+status;status.clear();}
+            }
+            v.summary.Text(hstring(summary));
+            v.bar.Visibility(showBar?Visibility::Visible:Visibility::Collapsed);
+            v.bar.Value(showBar?percent:0.0);
+            Automation::AutomationProperties::SetName(v.bar,hstring(ui::tr(L"Storage used")));
+            Automation::AutomationProperties::SetHelpText(v.bar,hstring(summary));
+            v.detail.Text(hstring(detail));v.detail.Visibility(detail.empty()?Visibility::Collapsed:Visibility::Visible);
+            v.source.Text(hstring(source));v.source.Visibility((!v.compact&&!source.empty())?Visibility::Visible:Visibility::Collapsed);
+            v.status.Text(hstring(status));v.status.Visibility((!v.compact&&!status.empty())?Visibility::Visible:Visibility::Collapsed);
+            if(error&&!v.compact)v.status.Foreground(critical_brush(theme));else v.status.ClearValue(TextBlock::ForegroundProperty());
+            v.progress.IsActive(loading);v.progress.Visibility(loading?Visibility::Visible:Visibility::Collapsed);
+            v.refresh.IsEnabled(!loading);
+        };
+        apply(capacitySettings,settings_theme());apply(capacityPanel,panel_theme());
+    }
+    winrt::fire_and_forget refresh_capacity(bool announce=false){
+        if(capacityBusy||quitting)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        auto m=mode();auto cfg=storageConfig?trim_copy(std::wstring(storageConfig.Text())):std::wstring{};
+        auto folder=child&&!activeRoot.empty()?activeRoot.wstring():(root?trim_copy(std::wstring(root.Text())):std::wstring{});
+        auto index=child&&!activeState.empty()?activeState.wstring():(state?trim_copy(std::wstring(state.Text())):std::wstring{});
+        std::wstring args,storage;std::error_code ec;
+        if(m==1||m==3){
+            if(cfg.empty()||!fs::is_regular_file(fs::path(cfg),ec)||ec){
+                capacity=CapacityInfo{};capacity.state=L"unknown";capacity.detail=ui::tr(L"Choose a direct-storage or WPS 365 configuration in Account to check storage usage.");apply_capacity();co_return;
+            }
+            args=L"storage-usage --storage "+quote(cfg)+L" --json";
+            if(!folder.empty()&&fs::is_directory(fs::path(folder),ec)&&!ec)args+=L" --root "+quote(folder);
+            if(m==3&&!index.empty())args+=L" --state "+quote(index);
+            storage=cfg;
+        }else{
+            if(folder.empty()||!fs::is_directory(fs::path(folder),ec)||ec){
+                capacity=CapacityInfo{};capacity.state=L"unknown";capacity.detail=ui::tr(L"Choose an existing CloudSync folder in Account to check storage usage.");apply_capacity();co_return;
+            }
+            args=L"storage-usage --root "+quote(folder)+L" --json";
+            if(!index.empty())args+=L" --state "+quote(index);
+        }
+        capacityBusy=true;apply_capacity();
+        std::string output,error;bool ok=false;
+        co_await winrt::resume_background();
+        try{output=run_agent(args,L"",storage);ok=true;}catch(std::exception const& e){error=e.what();}
+        co_await ui;capacityBusy=false;
+        CapacityInfo next=parse_capacity(ok?output:error);
+        if(!next.valid){next=CapacityInfo{};next.state=L"error";next.error=capped_text(widen_text(ok?output:error),400);}
+        if(next.state==L"error"&&next.error.empty())next.error=next.detail;
+        capacity=std::move(next);nextCapacityPoll=unix_time()+30;apply_capacity();
+        if(announce)trace("capacity: "+to_string(hstring(capacity.state)));
+    }
+
+    // ---- Cloud drive mount controls ---------------------------------------
+    struct MountSource{
+        bool ok=false,local=false;std::wstring reason,label,root,storage,state;
+    };
+    MountSource mount_source() const{
+        MountSource src;auto m=mode();std::error_code ec;
+        auto cfg=storageConfig?trim_copy(std::wstring(storageConfig.Text())):std::wstring{};
+        auto folder=child&&!activeRoot.empty()?activeRoot.wstring():(root?trim_copy(std::wstring(root.Text())):std::wstring{});
+        auto index=child&&!activeState.empty()?activeState.wstring():(state?trim_copy(std::wstring(state.Text())):std::wstring{});
+        bool folderOk=!folder.empty()&&fs::is_directory(fs::path(folder),ec)&&!ec;
+        if(m==1){
+            if(cfg.empty()||!fs::is_regular_file(fs::path(cfg),ec)||ec){src.reason=L"Configure direct storage in Account before mounting a drive.";return src;}
+            try{auto json=read_storage_json(fs::path(cfg));src.label=ui::tr(L"Direct storage")+L" · "+friendly_storage_summary(json);}catch(...){src.reason=L"The direct-storage configuration file is unavailable or invalid.";return src;}
+            src.ok=true;src.storage=cfg;return src;
+        }
+        if(m==3){
+            if(cfg.empty()||!fs::is_regular_file(fs::path(cfg),ec)||ec){src.reason=L"Set up WPS 365 in Account before mounting a drive.";return src;}
+            if(!folderOk){src.reason=L"Choose an existing CloudSync folder in Account before mounting a drive.";return src;}
+            src.ok=true;src.storage=cfg;src.root=folder;src.state=index;src.label=ui::tr(L"WPS 365 synced folder")+L" · "+folder;return src;
+        }
+        if(!folderOk){src.reason=L"Choose an existing CloudSync folder in Account before mounting a drive.";return src;}
+        src.ok=true;src.local=true;src.root=folder;
+        src.label=(m==2?ui::tr(L"Restic workspace folder (local files)"):ui::tr(L"Synced folder"))+L" · "+folder;
+        return src;
+    }
+    std::wstring build_mount_arguments(std::wstring const& point,MountSource const& src,std::wstring const& cacheSize,std::wstring const& cacheDir) const{
+        std::wstring args=L"mount --background --json";
+        if(src.local)args+=L" "+quote(L"local:"+src.root);
+        else{
+            args+=L" --storage "+quote(src.storage);
+            if(!src.root.empty())args+=L" --root "+quote(src.root);
+            if(!src.state.empty())args+=L" --state "+quote(src.state);
+        }
+        args+=L" "+quote(point);
+        args+=L" --volname CloudSync";
+        // WinFsp network drives require a drive letter. Folder mount points
+        // use a local junction instead (--network-mode=false).
+        args+=L" --network-mode="+(effective_network_mode(point)?std::wstring(L"true"):std::wstring(L"false"));
+        args+=L" --vfs-cache-mode ";args+=mount_cache_mode_key(mountCacheMode?mountCacheMode.SelectedIndex():0);
+        if(!cacheSize.empty()&&!same_text_ci(cacheSize,L"auto"))args+=L" --vfs-cache-max-size "+quote(cacheSize);
+        if(!cacheDir.empty())args+=L" --vfs-cache-dir "+quote(cacheDir);
+        if(mountReadOnly&&mountReadOnly.IsOn())args+=L" --read-only";
+        return args;
+    }
+    bool effective_network_mode(std::wstring const& point) const{
+        return is_drive_root_point(normalize_mount_point(point))&&mountNetwork&&mountNetwork.IsOn();
+    }
+    void update_mount_controls(){
+        if(!mountStatusText)return;
+        auto src=mount_source();auto busy=mountBusy||mountStatusBusy;
+        std::wstring status,detail;
+        if(mountBusy){status=ui::tr(L"Mounting the Cloud drive…");detail=ui::tr(L"This can take a moment while the drive is prepared.");}
+        else if(!mountStatusAvailable){
+            if(mountStatusError.empty())status=ui::tr(L"Checking drive status…");
+            else{status=ui::tr(L"Cloud drive status unavailable");detail=ui::tr(L"Check that the CloudSync core supports virtual drives, then refresh drive status.")+L" "+capped_text(mountStatusError,300);}
+        }else if(mountList.empty()){
+            status=ui::tr(L"Not mounted");
+            detail=ui::tr(L"No CloudSync drive is mounted. Mount a drive to browse CloudSync storage in File Explorer.");
+            if(!staleMountList.empty())detail+=L" "+ui::tr(L"A previous drive is no longer running and was ignored.");
+        }else{
+            status=ui::tr(L"Mounted")+L": ";
+            for(size_t i=0;i<mountList.size();++i){if(i)status+=L" · ";status+=mountList[i].mountpoint+L" ("+mounted_drive_type_label(mountList[i])+L")";}
+            for(auto const& mount:mountList){
+                if(!detail.empty())detail+=L"\n";
+                detail+=mount.mountpoint+L" · "+ui::tr(L"cache ")+(mount.cacheMode.empty()?L"auto":mount.cacheMode);
+                if(!mount.cacheMaxSize.empty()&&mount.cacheMaxSize!=L"0")detail+=L" / "+mount.cacheMaxSize;
+                if(mount.readOnly)detail+=L" · "+ui::tr(L"read-only");
+                if(!mount.backend.empty())detail+=L" · "+mount.backend;
+                if(!mount.error.empty())detail+=L" · "+capped_text(mount.error,160);
+            }
+        }
+        mountStatusText.Text(hstring(status));
+        bool statusError=mountStatusError.size()>0&&!mountStatusAvailable&&!mountBusy;
+        if(statusError)mountStatusText.Foreground(critical_brush(settings_theme()));else mountStatusText.ClearValue(TextBlock::ForegroundProperty());
+        Automation::AutomationProperties::SetLiveSetting(mountStatusText,Automation::Peers::AutomationLiveSetting::Polite);
+        mountStatusDetail.Text(hstring(detail));mountStatusDetail.Visibility(detail.empty()?Visibility::Collapsed:Visibility::Visible);
+        if(mountSourceText){
+            mountSourceText.Text(hstring(ui::tr(L"Mount source: ")+(src.ok?src.label:ui::tr(src.reason))));
+            mountSourceText.Opacity(src.ok?.72:.95);
+        }
+        mountProgress.IsActive(busy);mountProgress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);
+        if(mountButton)mountButton.IsEnabled(!busy&&src.ok);
+        if(unmountButton)unmountButton.IsEnabled(!busy&&!mountList.empty());
+        if(mountRefreshButton)mountRefreshButton.IsEnabled(!busy);
+        if(mountNextLetter)mountNextLetter.IsEnabled(!busy);
+    }
+    winrt::fire_and_forget refresh_mount_status(bool announce=false){
+        if(mountStatusBusy||quitting)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        mountStatusBusy=true;update_mount_controls();
+        std::string output;std::wstring error;
+        co_await winrt::resume_background();
+        try{output=run_agent(L"mount-status --json");}catch(std::exception const& e){error=widen_text(e.what());}
+        co_await ui;mountStatusBusy=false;
+        if(error.empty()){
+            auto snapshot=parse_mount_status(output);
+            if(snapshot.available){mountStatusAvailable=true;mountStatusError.clear();mountList=std::move(snapshot.mounts);staleMountList=std::move(snapshot.stale);}
+            else{mountStatusAvailable=false;mountStatusError=ui::tr(L"The drive status response was not recognized.");mountList.clear();staleMountList.clear();}
+        }else{
+            mountStatusAvailable=false;mountList.clear();staleMountList.clear();
+            std::wstring parsedError=error;
+            try{auto parsed=Windows::Data::Json::JsonObject::Parse(hstring(error));auto field=json_string(parsed,L"error");if(!field.empty())parsedError=field;}catch(...){}
+            mountStatusError=capped_text(parsedError,400);
+        }
+        nextMountPoll=unix_time()+((settingsVisible||panelVisible)?(mountStatusAvailable?5:10):15);
+        update_mount_controls();
+        if(announce)trace(std::string("mount status: ")+(mountStatusAvailable?"available":"error")+" count="+std::to_string(mountList.size()));
+    }
+    winrt::fire_and_forget mount_drive(){
+        if(mountBusy||quitting)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        std::wstring point,error,args;std::string output;bool ok=false;
+        auto src=mount_source();
+        try{
+            if(!src.ok)throw std::runtime_error(narrow_text(src.reason));
+            point=normalize_mount_point(std::wstring(mountPoint.Text()));mountPoint.Text(hstring(point));
+            if(point.empty())throw std::runtime_error("Choose a drive letter or folder for the Cloud drive.");
+            auto cacheSize=trim_copy(std::wstring(mountCacheSize.Text()));
+            if(!valid_cache_size(cacheSize))throw std::runtime_error("Enter a cache size such as 10G, 500M or Auto.");
+            auto cacheDir=trim_copy(std::wstring(mountCacheDir.Text()));
+            if(!cacheDir.empty()&&!fs::path(cacheDir).is_absolute())throw std::runtime_error("Choose an absolute folder for the cache, or leave it empty for Automatic.");
+            if(is_drive_root_point(point)){
+                for(auto const& mount:mountList)if(same_text_ci(normalize_mount_point(mount.mountpoint),point))throw std::runtime_error(narrow_text(L"This drive letter already has a CloudSync drive. Choose another drive letter."));
+                if(GetDriveTypeW((point+L"\\").c_str())!=DRIVE_NO_ROOT_DIR)throw std::runtime_error(narrow_text(L"Drive letter is already in use. Choose a free drive letter."));
+            }else{
+                std::error_code ec;
+                auto parent=fs::path(point).parent_path();
+                if(!fs::path(point).is_absolute()||fs::exists(fs::path(point),ec)||ec||parent.empty()||!fs::is_directory(parent,ec)||ec)
+                    throw std::runtime_error("Choose a not-yet-existing folder for the mount point, or use a drive letter such as R:.");
+            }
+            args=build_mount_arguments(point,src,cacheSize,cacheDir);
+        }catch(std::exception const& e){error=widen_text(e.what());}
+        if(error.empty()){
+            mountBusy=true;mountStatusError.clear();update_mount_controls();
+            // Read XAML state on the UI thread; the coroutine resumes on a
+            // thread-pool thread after resume_background.
+            std::wstring environmentStorage=(mode()==1||mode()==3)?std::wstring(storageConfig.Text()):L"";
+            settings_message(ui::tr(L"Mounting the Cloud drive at ")+point+L"…",0);trace("mount: start "+to_string(hstring(point)));
+            co_await winrt::resume_background();
+            try{output=run_agent(args,L"",environmentStorage);ok=true;}catch(std::exception const& e){error=widen_text(e.what());}
+            co_await ui;mountBusy=false;
+        }
+        if(error.empty()&&ok){
+            try{auto parsed=Windows::Data::Json::JsonObject::Parse(to_hstring(output));if(parsed.HasKey(L"ok")&&!json_bool(parsed,L"ok",true)){error=json_string(parsed,L"error");if(error.empty())error=ui::tr(L"The mount helper reported a failure.");}}catch(...){}
+        }
+        if(!error.empty()){
+            // run_agent reports a failed CLI as the captured stdout in
+            // `error`; successful output is in `output`. Parse whichever holds
+            // the mount helper's JSON so the real backend reason is shown.
+            std::string raw=!error.empty()?narrow_text(error):output;
+            try{auto parsed=Windows::Data::Json::JsonObject::Parse(to_hstring(raw));auto field=json_string(parsed,L"error");if(!field.empty())error=field;}catch(...){}
+            error=capped_text(error,500);mountStatusError=error;
+            settings_message(ui::tr(L"Could not mount the Cloud drive: ")+error,2);trace("mount: failed "+to_string(hstring(error)));
+        }else{
+            save_setting(L"MountPoint",point);save_mount_owner(point,profileId);
+            settings_message(ui::tr(L"Cloud drive mounted at ")+point+L" · "+(effective_network_mode(point)?ui::tr(L"Network drive"):ui::tr(L"Local disk")),1);
+            trace("mount: ready "+to_string(hstring(point)));
+        }
+        nextMountPoll=0;refresh_mount_status();
+    }
+    winrt::fire_and_forget unmount_drive(){
+        if(mountBusy||quitting)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        if(mountList.empty()){settings_message(L"No mounted CloudSync drive was found. Refresh the drive status and try again.",2);co_return;}
+        auto wanted=normalize_mount_point(std::wstring(mountPoint.Text()));
+        std::wstring point;
+        for(auto const& mount:mountList)if(!wanted.empty()&&same_text_ci(normalize_mount_point(mount.mountpoint),wanted)){point=normalize_mount_point(mount.mountpoint);break;}
+        if(point.empty())point=normalize_mount_point(mountList.front().mountpoint);
+        mountBusy=true;update_mount_controls();settings_message(ui::tr(L"Unmounting ")+point+L"…",0);trace("unmount: start "+to_string(hstring(point)));
+        std::string output,error;
+        co_await winrt::resume_background();
+        try{output=run_agent(L"unmount "+quote(point)+L" --json");}catch(std::exception const& e){error=e.what();}
+        co_await ui;mountBusy=false;
+        std::wstring detail=widen_text(error);
+        if(detail.empty()){
+            try{auto parsed=Windows::Data::Json::JsonObject::Parse(to_hstring(output));if(parsed.HasKey(L"ok")&&!json_bool(parsed,L"ok",true)){detail=json_string(parsed,L"error");if(detail.empty())detail=ui::tr(L"The unmount helper reported a failure.");}}catch(...){}
+        }else{
+            try{auto parsed=Windows::Data::Json::JsonObject::Parse(to_hstring(error));auto field=json_string(parsed,L"error");if(!field.empty())detail=field;}catch(...){}
+        }
+        if(!detail.empty()){detail=capped_text(detail,400);settings_message(ui::tr(L"Could not unmount the Cloud drive: ")+detail,2);trace("unmount: failed "+to_string(hstring(detail)));}
+        else{clear_mount_owner(point);settings_message(ui::tr(L"Cloud drive unmounted")+L" · "+point,1);trace("unmount: done "+to_string(hstring(point)));}
+        nextMountPoll=0;refresh_mount_status();
+    }
+    UIElement make_mount_card(){
+        auto body=StackPanel();body.Spacing(10);
+        auto top=Grid();top.ColumnSpacing(10);col_def(top,GridUnitType::Star);col_def(top,GridUnitType::Auto);
+        auto labels=StackPanel();labels.Spacing(3);
+        mountStatusText=text(L"Checking drive status…",15,true);labels.Children().Append(mountStatusText);
+        mountStatusDetail=subdued(L"",12);mountStatusDetail.TextWrapping(TextWrapping::Wrap);labels.Children().Append(mountStatusDetail);
+        top.Children().Append(labels);
+        auto right=StackPanel();right.Orientation(Orientation::Horizontal);right.Spacing(4);right.VerticalAlignment(VerticalAlignment::Top);
+        mountProgress=ProgressRing();mountProgress.Width(18);mountProgress.Height(18);mountProgress.IsActive(false);mountProgress.Visibility(Visibility::Collapsed);mountProgress.VerticalAlignment(VerticalAlignment::Center);right.Children().Append(mountProgress);
+        mountRefreshButton=icon_button(L"Refresh drive status",L"\uE72C");Automation::AutomationProperties::SetAutomationId(mountRefreshButton,hstring(L"MountRefresh"));right.Children().Append(mountRefreshButton);Grid::SetColumn(right,1);top.Children().Append(right);
+        mountRefreshButton.Click([this](auto&&,auto&&){nextMountPoll=0;refresh_mount_status(true);});
+        body.Children().Append(top);
+        mountSourceText=subdued(L"",12);mountSourceText.TextWrapping(TextWrapping::Wrap);body.Children().Append(mountSourceText);
+        body.Children().Append(separator());
+        mountPoint=TextBox();mountPoint.Header(box_value(ui::htr(L"Drive letter or mount folder")));mountPoint.PlaceholderText(ui::htr(L"R: or C:\\CloudSyncDrive"));
+        Automation::AutomationProperties::SetAutomationId(mountPoint,hstring(L"MountPoint"));
+        auto initialPoint=load_setting(L"MountPoint",next_free_drive_letter());if(initialPoint.empty())initialPoint=next_free_drive_letter();mountPoint.Text(hstring(initialPoint));
+        mountPoint.TextChanged([this](auto&&,auto&&){update_mount_controls();});
+        auto pointRow=Grid();pointRow.ColumnSpacing(8);col_def(pointRow,GridUnitType::Star);col_def(pointRow,GridUnitType::Auto);col_def(pointRow,GridUnitType::Auto);
+        pointRow.Children().Append(mountPoint);
+        mountNextLetter=button(L"Next free letter");mountNextLetter.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(mountNextLetter,1);pointRow.Children().Append(mountNextLetter);
+        auto browsePoint=button(L"Browse…");browsePoint.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(browsePoint,2);pointRow.Children().Append(browsePoint);
+        browsePoint.Click([this](auto&&,auto&&){safe([this]{browse(mountPoint);});});
+        mountNextLetter.Click([this](auto&&,auto&&){safe([this]{auto next=next_free_drive_letter();if(next.empty())throw std::runtime_error("No free drive letter is available. Choose an existing folder as the mount point.");mountPoint.Text(hstring(next));});});
+        body.Children().Append(pointRow);
+        body.Children().Append(subdued(L"Use a free drive letter such as R: (recommended) for a network drive, or a not-yet-existing folder path for a local WinFsp junction. Network drives appear in File Explorer under This PC.",12));
+        mountNetwork=toggle(L"Mount as a network drive (recommended)",load_setting(L"MountNetwork",L"1")==L"1");Automation::AutomationProperties::SetAutomationId(mountNetwork,hstring(L"MountNetworkMode"));mountNetwork.Toggled([this](auto&&,auto&&){update_mount_controls();});body.Children().Append(mountNetwork);
+        mountCacheMode=ComboBox();mountCacheMode.Header(box_value(ui::htr(L"Cache mode")));mountCacheMode.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(mountCacheMode,hstring(L"MountCacheMode"));
+        for(auto name:{L"Auto — tuned per backend (recommended)",L"Off",L"Minimal",L"Writes",L"Full"})mountCacheMode.Items().Append(box_value(ui::htr(name)));
+        mountCacheMode.SelectedIndex(std::clamp(mount_cache_mode_index(load_setting(L"MountCacheMode",L"auto")),0,4));body.Children().Append(mountCacheMode);
+        mountCacheSize=TextBox();mountCacheSize.Header(box_value(ui::htr(L"Cache size limit")));mountCacheSize.PlaceholderText(ui::htr(L"Auto (backend-tuned)"));mountCacheSize.Text(hstring(load_setting(L"MountCacheSize")));Automation::AutomationProperties::SetAutomationId(mountCacheSize,hstring(L"MountCacheSize"));body.Children().Append(mountCacheSize);
+        mountCacheDir=TextBox();mountCacheDir.Header(box_value(ui::htr(L"Cache folder (optional)")));mountCacheDir.PlaceholderText(ui::htr(L"Automatic (%LOCALAPPDATA%\\CloudSync\\mount-cache)"));mountCacheDir.Text(hstring(load_setting(L"MountCacheDir")));Automation::AutomationProperties::SetAutomationId(mountCacheDir,hstring(L"MountCacheDir"));body.Children().Append(mountCacheDir);
+        mountReadOnly=toggle(L"Mount as read-only",load_setting(L"MountReadOnly",L"0")==L"1");Automation::AutomationProperties::SetAutomationId(mountReadOnly,hstring(L"MountReadOnly"));body.Children().Append(mountReadOnly);
+        auto actions=Grid();actions.ColumnSpacing(8);col_def(actions,GridUnitType::Star);col_def(actions,GridUnitType::Star);
+        mountButton=button(L"Mount cloud drive");Automation::AutomationProperties::SetAutomationId(mountButton,hstring(L"MountDrive"));mountButton.Background(brush(23,110,199));mountButton.Foreground(brush(255,255,255));mountButton.HorizontalAlignment(HorizontalAlignment::Stretch);
+        unmountButton=button(L"Unmount drive");Automation::AutomationProperties::SetAutomationId(unmountButton,hstring(L"UnmountDrive"));unmountButton.HorizontalAlignment(HorizontalAlignment::Stretch);Grid::SetColumn(unmountButton,1);
+        mountButton.Click([this](auto&&,auto&&){mount_drive();});unmountButton.Click([this](auto&&,auto&&){unmount_drive();});
+        actions.Children().Append(mountButton);actions.Children().Append(unmountButton);body.Children().Append(actions);
+        body.Children().Append(subdued(L"Cloud drives use WinFsp. Mounting does not change your synchronization settings. Unmount targets the drive in the box above when it is mounted; otherwise it unmounts the first mounted CloudSync drive.",12));
+        mountCard=setting_card(L"Cloud drive",L"Mount CloudSync storage as a virtual drive in File Explorer. Network drive is the default; cache settings follow the backend automatically unless you override them.",body);
+        update_mount_controls();
+        return mountCard;
     }
     struct WpsFormData{
         std::wstring cookie;
@@ -2149,6 +2749,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         nativeCloudPreference=load_setting(L"NativeCloud",load_setting(L"Mode",L"0")==L"0"?load_setting(L"Cloud",L"1"):L"1")==L"1";
         auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",nativeCloudPreference);cloud.Toggled([this](auto&&,auto&&){if(mode()==0)nativeCloudPreference=cloud.IsOn();});onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
         onDemandCard=setting_card(L"Files On-Demand",L"Save space by keeping remote files online until you need them.",onDemand);syncPage.Children().Append(onDemandCard);
+        syncPage.Children().Append(make_mount_card());
         auto editExclusions=button(L"Edit synchronization exclusions");
         editExclusions.Click([this](auto&&,auto&&){safe([this]{
             fs::path dir=child?activeState:fs::path(std::wstring(state.Text()));
@@ -2169,6 +2770,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         advancedCard=setting_card(L"Advanced settings",L"All notification methods use the same HTTP synchronization protocol.",advanced);syncPage.Children().Append(advancedCard);
         pages.push_back(syncPage);
         trace("settings: account page");auto accountPage=page(L"Account",L"Manage your CloudSync connection and local workspace.");
+        auto capacityContent=make_capacity_view(capacitySettings,false);apply_capacity();
+        accountPage.Children().Append(setting_card(L"Storage",L"See how much storage is available for this workspace. Used and free space come from the storage provider or local volume.",capacityContent));
         auto profiles=StackPanel();profiles.Spacing(10);auto names=ComboBox();names.Header(box_value(ui::htr(L"Workspace profile")));names.HorizontalAlignment(HorizontalAlignment::Stretch);
         auto ids=profile_ids();int current=0;for(auto const& id:ids){if(id==profileId)current=static_cast<int>(names.Items().Size());names.Items().Append(box_value(hstring(id)));}names.SelectedIndex(current);profiles.Children().Append(names);
         auto switchProfile=button(L"Open selected workspace");switchProfile.Click([this,names](auto&&,auto&&){safe([&]{auto value=names.SelectedItem();if(value)open_profile(std::wstring(unbox_value<hstring>(value)));});});profiles.Children().Append(switchProfile);
@@ -2232,7 +2835,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);
             repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
             auto wpsCloud=m==3&&wps_config_cloud_files();
-            cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference)||wpsCloud);update_mode_cards();refresh_wps_card();
+            cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference)||wpsCloud);update_mode_cards();refresh_wps_card();update_mount_controls();
             if(storageTestNote)storageTestNote.Text(ui::htr(m==2?L"Tests storage access by listing the destination and writing, reading and removing one temporary object. It does not verify the Restic repository password.":L"Tests storage access by listing the destination and writing, reading and removing one temporary object."));
         };
         storageMode.SelectionChanged([visibility](auto&&,auto&&){visibility();});visibility();
@@ -2308,6 +2911,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto settingsRoot=settings.Content().as<FrameworkElement>();
         auto panelRoot=panel.Content().as<FrameworkElement>();
         SetupWindowGuard setup;
+        if(auto visualCap=parse_capacity(R"({"version":1,"state":"ok","backend":"local","source":"local-volume","total_bytes":100000000000,"used_bytes":12500000000,"free_bytes":87500000000,"percent_used":12.5,"workspace_bytes":null,"detail":"","error":null,"collected_at":1700000000})");visualCap.valid){capacity=visualCap;apply_capacity();}
+        if(auto visualMounts=parse_mount_status(R"({"version":1,"mounts":[{"mountpoint":"R:","remote":"local:C:\\CloudSync","backend":"local","state":"mounted","pid":4242,"network_mode":true,"drive_type":4,"volname":"CloudSync","read_only":false,"cache_mode":"auto","cache_dir":"","cache_max_size":"10Gi","read_ahead":"16Mi","dir_cache_time":"1m","started_at":1700000000,"error":null}],"stale":[]})");visualMounts.available){mountList=visualMounts.mounts;mountStatusAvailable=true;mountStatusError.clear();update_mount_controls();}
         const wchar_t* names[]={L"sync",L"account",L"notifications",L"about"};
         server.Text(L"https://sync.example.com");root.Text(L"C:\\Users\\Example\\Documents\\CloudSync");
         state.Text(L"C:\\Users\\Example\\AppData\\Local\\CloudSync\\Workspace");
@@ -2547,6 +3152,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         events.clear();recentDirty=false;render_recent();
         settingsRoot.RequestedTheme(ElementTheme::Default);panelRoot.RequestedTheme(ElementTheme::Default);
+        capacity=CapacityInfo{};capacity.state=L"unknown";capacity.detail=ui::tr(L"Refresh to check the available storage.");apply_capacity();
+        mountList.clear();staleMountList.clear();mountStatusAvailable=true;mountStatusError.clear();update_mount_controls();
         show_settings(0);fit_settings(settings,940,740);
     }
     winrt::fire_and_forget smoke_test(){
@@ -2748,6 +3355,95 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(!languageApplied(false,L"Settings"))throw std::runtime_error("Switching back to English did not rebuild the UI");
             }
             }
+            // OneDrive-style storage capacity + Cloud drive (WinFsp mount) state.
+            {
+                auto okCap=parse_capacity(R"({"version":1,"state":"ok","backend":"local","source":"local-volume","total_bytes":100000000000,"used_bytes":12500000000,"free_bytes":87500000000,"percent_used":12.5,"workspace_bytes":null,"detail":"","error":null,"collected_at":1700000000})");
+                if(!okCap.valid||okCap.state!=L"ok"||!okCap.hasTotal||okCap.total!=100000000000ULL||okCap.used!=12500000000ULL||okCap.free!=87500000000ULL||!okCap.hasPercent||std::abs(okCap.percent-12.5)>0.001)
+                    throw std::runtime_error("storage capacity ok response was not parsed");
+                capacity=okCap;capacityBusy=false;apply_capacity();
+                auto settingsSummary=std::wstring(capacitySettings.summary.Text()),panelSummary=std::wstring(capacityPanel.summary.Text());
+                if(settingsSummary!=panelSummary||settingsSummary.find(size_text(okCap.used))==std::wstring::npos||settingsSummary.find(size_text(okCap.total))==std::wstring::npos)
+                    throw std::runtime_error("storage capacity summary is not shown consistently in Settings and the sync panel");
+                if(capacitySettings.bar.Visibility()!=Visibility::Visible||capacityPanel.bar.Visibility()!=Visibility::Visible||std::abs(capacitySettings.bar.Value()-12.5)>0.01||std::abs(capacityPanel.bar.Value()-12.5)>0.01)
+                    throw std::runtime_error("storage capacity usage bar is missing or has the wrong value");
+                if(std::wstring(capacitySettings.detail.Text()).find(L"12.5%")==std::wstring::npos||std::wstring(capacityPanel.detail.Text()).find(L"12.5%")==std::wstring::npos||
+                    std::wstring(capacitySettings.detail.Text()).find(size_text(okCap.free))==std::wstring::npos)
+                    throw std::runtime_error("storage capacity free space or percentage is missing");
+                if(std::wstring(Automation::AutomationProperties::GetName(capacitySettings.bar))!=ui::tr(L"Storage used")||
+                    std::wstring(Automation::AutomationProperties::GetAutomationId(capacitySettings.bar))!=L"CapacityBarSettings"||
+                    std::wstring(Automation::AutomationProperties::GetAutomationId(capacityPanel.bar))!=L"CapacityBarPanel")
+                    throw std::runtime_error("storage capacity accessibility metadata is missing");
+                auto unknownCap=parse_capacity(R"({"version":1,"state":"unknown","backend":"s3","source":"none","total_bytes":null,"used_bytes":null,"free_bytes":null,"percent_used":null,"workspace_bytes":null,"detail":"provider quota unavailable","error":null,"collected_at":1700000000})");
+                if(!unknownCap.valid||unknownCap.state!=L"unknown"||unknownCap.hasTotal||unknownCap.hasUsed||unknownCap.hasFree)
+                    throw std::runtime_error("unknown storage capacity response was not parsed");
+                capacity=unknownCap;apply_capacity();
+                if(capacitySettings.bar.Visibility()!=Visibility::Collapsed||capacityPanel.bar.Visibility()!=Visibility::Collapsed||
+                    std::wstring(capacitySettings.summary.Text())!=ui::tr(L"Storage usage unavailable")||std::wstring(capacityPanel.summary.Text())!=ui::tr(L"Storage usage unavailable")||
+                    std::wstring(capacitySettings.detail.Text()).find(L"provider quota unavailable")==std::wstring::npos||
+                    std::wstring(capacitySettings.source.Text()).find(ui::tr(L"S3-compatible object storage"))==std::wstring::npos)
+                    throw std::runtime_error("unknown storage capacity is not shown gracefully without a fake bar");
+                auto errorCap=parse_capacity(R"({"version":1,"state":"error","backend":"wps","source":"provider-quota","total_bytes":null,"used_bytes":null,"free_bytes":null,"percent_used":null,"workspace_bytes":null,"detail":"","error":"quota request timed out","collected_at":1700000000})");
+                if(!errorCap.valid||errorCap.state!=L"error"||errorCap.error!=L"quota request timed out")throw std::runtime_error("storage capacity error response was not parsed");
+                capacity=errorCap;apply_capacity();
+                if(capacitySettings.bar.Visibility()!=Visibility::Collapsed||std::wstring(capacitySettings.summary.Text())!=ui::tr(L"Couldn't load storage usage")||
+                    std::wstring(capacitySettings.detail.Text()).find(L"quota request timed out")==std::wstring::npos||capacityPanel.bar.Visibility()!=Visibility::Collapsed)
+                    throw std::runtime_error("storage capacity failure state is not shown gracefully");
+                capacityBusy=true;apply_capacity();
+                if(capacitySettings.progress.Visibility()!=Visibility::Visible||capacitySettings.refresh.IsEnabled()||capacityPanel.progress.Visibility()!=Visibility::Visible)
+                    throw std::runtime_error("storage capacity loading state is not shown");
+                capacityBusy=false;
+                capacity=CapacityInfo{};capacity.state=L"unknown";capacity.detail=ui::tr(L"Refresh to check the available storage.");apply_capacity();
+
+                auto snapshot=parse_mount_status(R"({"version":1,"mounts":[{"mountpoint":"R:","remote":"local:C:\\CloudSync","backend":"local","state":"mounted","pid":4242,"network_mode":true,"drive_type":4,"volname":"CloudSync","read_only":false,"cache_mode":"auto","cache_dir":"","cache_max_size":"10Gi","read_ahead":"16Mi","dir_cache_time":"1m","started_at":1700000000,"error":null}],"stale":[]})");
+                if(!snapshot.available||snapshot.mounts.size()!=1||snapshot.mounts[0].mountpoint!=L"R:"||!snapshot.mounts[0].networkMode||snapshot.mounts[0].driveType!=4||snapshot.mounts[0].cacheMode!=L"auto")
+                    throw std::runtime_error("mount status mounted response was not parsed");
+                if(!path_within_point(L"R:\\",L"R:")||!path_within_point(L"r:\\folder\\file.txt",L"R:")||path_within_point(L"R2:\\x",L"R:")||
+                    path_within_point(L"C:\\Data",L"C:\\Data\\Cloud")||!path_within_point(L"C:\\Data\\Cloud",L"C:\\Data\\Cloud")||path_within_point(L"C:\\Data\\Cloud2",L"C:\\Data\\Cloud"))
+                    throw std::runtime_error("mount point containment matching is incorrect");
+                if(next_free_drive_letter().empty()||normalize_mount_point(L" r:\\ ").size()!=2)
+                    throw std::runtime_error("drive letter helpers are incorrect");
+                mountList=snapshot.mounts;staleMountList=snapshot.stale;mountStatusAvailable=true;mountStatusError.clear();update_mount_controls();
+                auto mountedText=std::wstring(mountStatusText.Text());
+                if(mountedText.find(L"R:")==std::wstring::npos||mountedText.find(ui::tr(L"Network drive"))==std::wstring::npos||
+                    std::wstring(mountStatusDetail.Text()).find(ui::tr(L"cache ")+L"auto")==std::wstring::npos||!unmountButton.IsEnabled()||mountStatusDetail.Visibility()!=Visibility::Visible)
+                    throw std::runtime_error("mounted network-drive status and unmount action are not shown correctly");
+                MountSource localSource;localSource.ok=true;localSource.local=true;localSource.root=L"C:\\Sync Data";
+                auto oldPoint=std::wstring(mountPoint.Text()),oldCacheSize=std::wstring(mountCacheSize.Text()),oldCacheDir=std::wstring(mountCacheDir.Text());
+                auto oldCacheMode=mountCacheMode.SelectedIndex();auto oldNetwork=mountNetwork.IsOn();auto oldReadOnly=mountReadOnly.IsOn();
+                mountPoint.Text(L"R:");mountCacheMode.SelectedIndex(0);mountNetwork.IsOn(true);mountReadOnly.IsOn(false);mountCacheSize.Text(L"20G");mountCacheDir.Text(L"");
+                auto mountArgs=build_mount_arguments(L"R:",localSource,L"20G",L"");
+                if(mountArgs.find(L"mount --background --json")!=0||mountArgs.find(L"local:C:\\Sync Data")==std::wstring::npos||
+                    mountArgs.find(L"--network-mode=true")==std::wstring::npos||mountArgs.find(L"--vfs-cache-mode auto")==std::wstring::npos||
+                    mountArgs.find(L"--vfs-cache-max-size \"20G\"")==std::wstring::npos||mountArgs.find(L"--volname CloudSync")==std::wstring::npos||
+                    mountArgs.find(L"--read-only")!=std::wstring::npos)
+                    throw std::runtime_error("default network-drive mount arguments are incorrect");
+                mountCacheMode.SelectedIndex(4);mountNetwork.IsOn(false);mountReadOnly.IsOn(true);
+                auto customArgs=build_mount_arguments(L"C:\\Mount",localSource,L"auto",L"C:\\Cache");
+                if(customArgs.find(L"--network-mode=false")==std::wstring::npos||customArgs.find(L"--vfs-cache-mode full")==std::wstring::npos||
+                    customArgs.find(L"--read-only")==std::wstring::npos||customArgs.find(L"--vfs-cache-max-size")!=std::wstring::npos||
+                    customArgs.find(L"--vfs-cache-dir \"C:\\Cache\"")==std::wstring::npos)
+                    throw std::runtime_error("manual cache, read-only and local-disk mount overrides are incorrect");
+                MountSource directSource;directSource.ok=true;directSource.storage=L"C:\\storage.json";directSource.root=L"C:\\Work";directSource.state=L"C:\\State";directSource.label=L"Direct storage";
+                auto directArgs=build_mount_arguments(L"R:",directSource,L"",L"");
+                if(directArgs.find(L"--storage \"C:\\storage.json\"")==std::wstring::npos||directArgs.find(L"--root \"C:\\Work\"")==std::wstring::npos||
+                    directArgs.find(L"--state \"C:\\State\"")==std::wstring::npos||directArgs.find(L"--remote-path")!=std::wstring::npos)
+                    throw std::runtime_error("storage-backed mount arguments are incorrect");
+                if(!valid_cache_size(L"10G")||!valid_cache_size(L"10Gi")||!valid_cache_size(L"Auto")||valid_cache_size(L"ten")||valid_cache_size(L"10XB"))
+                    throw std::runtime_error("cache size validation is incorrect");
+                auto ownerValue=[&](){wchar_t buf[128]{};DWORD bytes=sizeof(buf);if(RegGetValueW(HKEY_CURRENT_USER,L"Software\\CloudSync\\Desktop\\MountOwners",L"SmokeTest:",RRF_RT_REG_SZ,nullptr,buf,&bytes)!=ERROR_SUCCESS)return std::wstring{};return std::wstring(buf);};
+                save_mount_owner(L"SmokeTest:",L"smoke-owner");if(ownerValue()!=L"smoke-owner")throw std::runtime_error("mount owner profile was not recorded for Shell Open CloudSync");
+                clear_mount_owner(L"SmokeTest:");if(!ownerValue().empty())throw std::runtime_error("mount owner profile was not cleared after unmount");
+                mountPoint.Text(hstring(oldPoint));mountCacheMode.SelectedIndex(oldCacheMode);mountNetwork.IsOn(oldNetwork);mountReadOnly.IsOn(oldReadOnly);mountCacheSize.Text(hstring(oldCacheSize));mountCacheDir.Text(hstring(oldCacheDir));
+                mountList.clear();staleMountList.clear();mountStatusAvailable=true;mountStatusError.clear();update_mount_controls();
+                if(std::wstring(mountStatusText.Text())!=ui::tr(L"Not mounted")||unmountButton.IsEnabled()||mountStatusText.Visibility()!=Visibility::Visible)
+                    throw std::runtime_error("unmounted Cloud drive state is not shown correctly");
+                mountStatusAvailable=false;mountStatusError=L"mount-status is not supported";update_mount_controls();
+                if(std::wstring(mountStatusText.Text())!=ui::tr(L"Cloud drive status unavailable"))
+                    throw std::runtime_error("unavailable mount status is not shown correctly");
+                mountStatusAvailable=true;mountStatusError.clear();mountList.clear();update_mount_controls();
+                if(ui::chinese()&&(ui::tr(L"Storage usage")==L"Storage usage"||ui::tr(L"Cloud drive")==L"Cloud drive"||ui::tr(L"Mount cloud drive")==L"Mount cloud drive"||ui::tr(L"Network drive")==L"Network drive"))
+                    throw std::runtime_error("storage capacity or Cloud drive Chinese localization is missing");
+            }
             for(int iconIndex=0;iconIndex<state_icon_count;++iconIndex){
                 for(int dim:{16,20,24,32}){
                     auto tray=make_state_icon(iconIndex,dim,false);if(!tray)throw std::runtime_error("state icon generation failed");
@@ -2773,6 +3469,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         build_panel();trace("panel built");build_settings();trace("settings built");create_tray();trace("tray ready");update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
         timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));timer.Tick([this](auto&&,auto&&){poll();});timer.Start();nextUpdateCheck=unix_time()+10;
         if(smoke){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
+        if(!shellMountPath.empty()){
+            auto point=next_free_drive_letter();if(!point.empty())mountPoint.Text(hstring(point));
+            show_settings(0);trace("shell: mount requested");safe([this]{mount_drive();});return;
+        }
+        if(shellOpenRequested){show_settings(0);trace("shell: settings requested");return;}
         bool wpsAuto=false;
         if(mode()==3){std::error_code ec;wpsAuto=fs::is_regular_file(fs::path(std::wstring(storageConfig.Text())),ec)&&!ec;}
         if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||(mode()==3&&wpsAuto)))safe([this]{launch();});
@@ -2793,6 +3494,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         std::vector<std::wstring> args;for(int i=1;i<argc;++i)args.emplace_back(argv[i]);LocalFree(argv);
         auto has=[&](std::wstring const& v){return std::find(args.begin(),args.end(),v)!=args.end();};
         auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};
+        shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellOpenRequested=has(L"--shell-open");
+        auto shellUnmountPoint=value(L"--shell-unmount");
         if(has(L"--shutdown")){EnumWindows([](HWND h,LPARAM)->BOOL{wchar_t cls[128]{};if(GetClassNameW(h,cls,128)&&wcscmp(cls,L"CloudSync.NotificationHost")==0)PostMessageW(h,WM_APP+44,0,0);return TRUE;},0);return 0;}
         if(has(L"--cleanup-storage-secrets")){
             auto registryValue=[&](wchar_t const* name){
@@ -2846,6 +3549,15 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         wchar_t forcedLanguage[32]{};auto forcedLength=GetEnvironmentVariableW(L"CLOUDSYNC_UI_LANGUAGE",forcedLanguage,32);
         if(forcedLength&&forcedLength<32&&forcedLanguage[0])language=forcedLanguage;
         ui::set_language(language.empty()?ui::system_language_code():language);
+        if(!shellUnmountPoint.empty()){
+            try{run_agent(L"unmount "+quote(shellUnmountPoint)+L" --json");return 0;}
+            catch(std::exception const& e){auto message=ui::tr(L"Could not unmount the Cloud drive: ")+widen_text(e.what());MessageBoxW(nullptr,message.c_str(),L"CloudSync",MB_ICONERROR);return 1;}
+        }
+        if(!shellPinPath.empty()){
+            SHELLEXECUTEINFOW info{sizeof(info)};info.fMask=SEE_MASK_INVOKEIDLIST|SEE_MASK_FLAG_NO_UI;info.lpVerb=L"pintohome";info.lpFile=shellPinPath.c_str();info.nShow=SW_SHOWNORMAL;
+            if(!ShellExecuteExW(&info)){MessageBoxW(nullptr,ui::tr(L"Windows could not pin this folder to Quick Access. Try again from File Explorer.").c_str(),L"CloudSync",MB_ICONERROR);return 1;}
+            return 0;
+        }
         for(auto const& action:{L"--shell-exclude",L"--shell-include",L"--shell-history"}){
             auto path=value(action);if(path.empty())continue;
             if(wcscmp(action,L"--shell-history")==0){auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(run_agent(L"shell-lookup --path "+quote(path))));auto workspace=result.GetNamedObject(L"workspace");if(workspace.GetNamedString(L"mode")!=L"restic")throw std::runtime_error("File history is available for repository workspaces");choose_profile(std::wstring(workspace.GetNamedString(L"profile")));historySelection=path;}
@@ -2859,6 +3571,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     if(GetLastError()==ERROR_ALREADY_EXISTS){
         if(auto h=FindWindowW(L"CloudSync.NotificationHost",profile_title().c_str())){
             if(!historySelection.empty()){COPYDATASTRUCT data{0x43534831,static_cast<DWORD>((historySelection.size()+1)*sizeof(wchar_t)),historySelection.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
+            else if(!shellMountPath.empty()){COPYDATASTRUCT data{0x43534832,static_cast<DWORD>((shellMountPath.size()+1)*sizeof(wchar_t)),shellMountPath.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
+            else if(shellOpenRequested){COPYDATASTRUCT data{0x43534834,0,nullptr};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
             else PostMessageW(h,WM_APP+43,0,0);
         }CloseHandle(instance);if(presence)CloseHandle(presence);return smoke?1:0;
     }

@@ -32,5 +32,6 @@ pub mod restic_workspace;
 
 pub mod backup_changes;
 pub mod document_indexer;
+pub mod vfs_mount;
 mod indexer_pipe;
 mod indexer_shared_memory;

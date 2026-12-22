@@ -8,7 +8,11 @@ $registry=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHi
 $verbs=@(
     @{Name='Exclude';Id='c41ee697-c171-4b53-bc66-d48830897a41';Types=@('*','Directory')},
     @{Name='Include';Id='c41ee697-c171-4b53-bc66-d48830897a42';Types=@('*','Directory')},
-    @{Name='History';Id='c41ee697-c171-4b53-bc66-d48830897a43';Types=@('*')}
+    @{Name='History';Id='c41ee697-c171-4b53-bc66-d48830897a43';Types=@('*')},
+    @{Name='Mount';Id='c41ee697-c171-4b53-bc66-d48830897a44';Types=@('*','Directory')},
+    @{Name='Unmount';Id='c41ee697-c171-4b53-bc66-d48830897a45';Types=@('Drive','Directory')},
+    @{Name='Open';Id='c41ee697-c171-4b53-bc66-d48830897a46';Types=@('*','Directory','Drive')},
+    @{Name='Pin';Id='c41ee697-c171-4b53-bc66-d48830897a47';Types=@('Directory','Drive')}
 )
 function Invoke-Registration([switch]$Remove) {
     $arguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$script,'-InstallDirectory',$directory)

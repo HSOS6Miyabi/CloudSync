@@ -8,6 +8,9 @@ Native file synchronization for ordinary filesystem directories.
 - Incremental filesystem observation, periodic verification, and directory-aware conflict preservation.
 - Windows Cloud Filter integration for on-demand files.
 - Bidirectional WPS 365 drive synchronization (whole drive or selected team folders) with native Cookie rotation and conflict copies.
+- WinFsp virtual-disk mounts (`cloudsync mount` / `unmount`) with rclone-style cache tuning, network-drive default and GUI integration.
+- OneDrive-style Cloud drive UI, Explorer shell mount/unmount integration and storage-capacity reporting.
+- Pure-HTTP NWAFU login with TOTP and a distributable automatic slider-captcha solver.
 
 ## Build and run
 
@@ -267,6 +270,12 @@ See [docs/wps-sync.md](docs/wps-sync.md) for setup, configuration, security, lim
 
 - **Rust SDK** (`sdk/rust`, crate `wps365-sdk`): the CloudSync WPS client/cookie/cloudpush/ops modules extracted into a reusable crate, plus a standalone two-way `Syncer`, pure-HTTP NWAFU SSO+TOTP login and automatic re-login. CloudSync now calls this SDK for all WPS protocol operations. See [sdk/rust/README.md](sdk/rust/README.md).
 - **Java SDK** (`sdk/java`): standalone JDK17 library with a direct `Wps365Client` API and a `wps365://` `java.nio.file.FileSystemProvider`, folder sync (`WpsFolderSync`), history/upload/download and NWAFU direct login/auto re-login. See [sdk/java/README.md](sdk/java/README.md).
+
+### WinFsp virtual disks and cloud-drive UI
+
+`cloudsync mount <remote:path> <mountpoint>` and `cloudsync unmount <mountpoint>` expose a CloudSync workspace or storage configuration as a native WinFsp virtual disk on Windows. The default is a network drive (`--network-mode=true`, DriveType 4); `--network-mode=false` creates a local disk drive. rclone-style flags cover `--vfs-cache-mode`, cache size/age/dir, read-ahead, read chunk size/limit, buffer size, directory/attribute TTLs, read-only and volume name; per-backend auto-tuning supplies defaults and every explicit flag overrides it. `mount-status --json` and `storage-usage --json` provide state and OneDrive-style capacity data for the GUI. See [docs/winfsp-mount.md](docs/winfsp-mount.md) and [docs/windows-shell-capacity.md](docs/windows-shell-capacity.md).
+
+NWAFU CAS slider captchas are solved automatically by the Rust SDK during login. The standalone `nwafu-captcha` helper can also be invoked by Go/Java/other consumers (`--open-json` or `--big/--small`); see [sdk/captcha/README.md](sdk/captcha/README.md).
 
 ## DocumentIndexer integration
 

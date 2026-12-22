@@ -1,0 +1,453 @@
+# WinFsp virtual disk mounts (`cloudsync mount`)
+
+CloudSync can expose a local workspace or a CloudSync storage configuration as
+a native Windows virtual disk through [WinFsp](https://winfsp.dev). The mount is
+served by a bundled helper executable (`cloudsync-mount-helper.exe`) that uses
+`github.com/winfsp/go-winfsp` directly — no rclone, WebDAV loopback, Dokan or
+third-party filesystem driver is involved.
+
+The mount core (VFS, bounded range cache, rclone-style option resolution and
+auto-tuning, gofs adapter) is adapted from OpenList's proven native WinFsp
+implementation; CloudSync adds its own local-storage and direct-storage
+backends, CLI, state registry, background supervision, unmount control and
+capacity reporting.
+
+> **Windows only.** The Rust CLI and the option/capacity logic build on other
+> platforms (status/unmount/storage-usage work), but creating a mount requires
+> Windows and WinFsp 2.x. The default mount is a **network drive**
+> (`Win32_LogicalDisk.DriveType = 4`, shown as `\\CloudSync\<label>-<letter>`);
+> pass `--network-mode=false` for a local disk drive (`DriveType = 3`).
+
+## Quick start
+
+```powershell
+# Mount a local CloudSync workspace / synced folder as a network drive (default).
+cloudsync mount local:D:\Documents R: --background --json
+
+# Same folder as a local disk drive instead of a network drive.
+cloudsync mount local:D:\Documents R: --network-mode=false --background --json
+
+# Mount a CloudSync direct-storage config. With backend "local" the virtual
+# disk exposes <options.root>\files (the logical tree written by `cloudsync direct`).
+cloudsync mount --storage C:\Users\me\storage.json T: --background --json
+
+# Mount a WPS 365 synced workspace (the local synced folder for that config).
+cloudsync mount --storage C:\Users\me\wps.json --root D:\WPSDrive W: --background --json
+
+# Preview the resolution and auto-tuned effective options without mounting.
+cloudsync mount local:D:\Documents R: --dry-run --json
+
+# List / unmount. Both work from any terminal.
+cloudsync mount-status --json
+cloudsync unmount R: --json
+```
+
+`Ctrl+C` in a foreground mount (without `--background`) unmounts cleanly. The
+foreground process blocks like `rclone mount`; `--background` (`--daemon`)
+detaches and returns after the drive is ready (or with an error).
+
+### Requirements
+
+* Windows 10/11, WinFsp 2.x installed (`C:\Program Files (x86)\WinFsp\bin`) and
+  the `WinFsp.Launcher` service running.
+* The drive letter must be free. For directory mount points: network mode only
+  works with a drive letter; `--network-mode=false` with a directory creates a
+  temporary WinFsp junction at a path that **must not exist yet**.
+* `cloudsync-mount-helper.exe` must be shipped **beside `cloudsync.exe`**, in
+  `mount-helper/` next to the executable, on `PATH`, or named by
+  `CLOUDSYNC_MOUNT_HELPER`. In a source checkout it is found at
+  `CloudSync/mount-helper/cloudsync-mount-helper.exe`.
+
+## Remote syntax (`<remote:path>`)
+
+`<remote:path>` follows rclone's shape; CloudSync-specific schemes select what
+is mounted:
+
+| Remote | Meaning |
+| --- | --- |
+| `local:<dir>` (also `workspace:<dir>`, `dir:<dir>`) | Mount an existing local folder: a CloudSync workspace/synced folder (native, direct or WPS local sync), or any directory. Read/write unless `--read-only`. |
+| `storage:<config.json>[:<subpath>]` | Mount a CloudSync storage config. `local` backend → `<options.root>\files[\<subpath>]`. `s3`/`webdav`/`ftp`/`ftps`/`sftp` → the remote logical tree `files/[\<subpath>]` through a loopback bridge. `wps` → requires `--root <local synced folder>` (see below). |
+| `wps:<config.json>[:<subpath>]` | Same as `storage:` for a WPS config (still requires `--root`). |
+| `<name>:<path>` | rclone-style registry remote resolved from `--config <remotes.json>` or `%APPDATA%\CloudSync\remotes.json`: `{"nas":{"storage":"C:\\nas.json","path":"docs"}}` or `{"work":{"local":"D:\\Work"}}`; optional `root`, `read_only`. |
+| bare existing directory | Same as `local:<dir>`. |
+| bare existing `*.json` | Same as `storage:<config.json>`. |
+| `--storage <config.json> [--remote-path <subpath>] <mountpoint>` | GUI-friendly form of the above; the only positional is the mount point. |
+
+`--root <dir>` is required for a WPS config: it selects the local synced WPS
+workspace to expose. Direct mounting of the remote WPS tree is not implemented
+yet (see Limitations); `cloudsync wps` / the desktop agent keeps that folder in
+sync, and the mounted drive shows its real files. `--state <dir>` is accepted
+for parity/identity and recorded/worked around; it does not change mount
+semantics.
+
+Restic repositories are snapshots, not file trees, and are not mountable with
+this command (the existing `cloudsync restic ... mount` command continues to
+project repository snapshots unchanged). Mount a local synced folder with
+`local:<dir>` instead.
+
+### Backends and what is exposed
+
+| Storage config backend | Mounted root | How | Auto profile |
+| --- | --- | --- | --- |
+| `local` via `--storage` | `<options.root>/files[/subpath]` | in-helper local backend | `local` |
+| `local:<dir>` workspace | that directory | in-helper local backend | `local` |
+| `wps` via `--storage` + `--root` | `<root>[/subpath]` local synced workspace | in-helper local backend | `local` |
+| `s3`, `webdav`, `ftp`, `ftps`, `sftp` via `--storage` | `files/[/subpath]` in the store | loopback HTTP bridge → `remote_store::Store` | `cloud` |
+
+`files/` is the logical file tree used by CloudSync direct storage
+(`cloudsync direct` uploads files under `files/`). Mounting with `--storage`
+never exposes `.cloudsync-direct/` indexes. For a local direct-storage config
+the `<root>/files` directory is created when missing on a writable mount; a
+read-only mount requires it to exist.
+
+## Options (rclone-style)
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--vfs-cache-mode MODE` | `auto` | `auto`, `off`, `minimal`, `writes` or `full`. `auto` chooses from the backend profile. `off` is rejected for non-range backends. |
+| `--vfs-cache-max-size SIZE` | auto (`local`: unlimited; `cloud`: 10Gi) | Maximum disk cache size; `0`/`off` = unlimited. Bounded LRU eviction. |
+| `--vfs-cache-max-age DURATION` | auto (`cloud`: 24h) | Cache retention; `0`/`off` = never expire. |
+| `--vfs-cache-dir DIR` (alias `--cache-dir`) | `%LOCALAPPDATA%\CloudSync\mount-cache\<id>` | Disk cache and staged-upload directory. |
+| `--vfs-read-ahead SIZE` | auto (`cloud`: 16Mi) | Extra prefetch per request; `0` disables. |
+| `--vfs-read-chunk-size SIZE` | auto (`cloud`: 4Mi) | Initial/read block size; must be > 0 if set explicitly. |
+| `--vfs-read-chunk-size-limit SIZE` | auto (`cloud`: 64Mi) | Upper bound for chunk growth; `0` = unlimited. Must be 0 or ≥ chunk size. |
+| `--buffer-size SIZE` | auto (`cloud`: 1Mi) | Per-stream in-memory buffer; `0` disables. |
+| `--dir-cache-time DURATION` | auto (`cloud`: 1m) | Directory listing TTL; `0` disables. |
+| `--attr-timeout DURATION` | auto (`cloud`: 1s) | File attribute TTL; `0` disables. |
+| `--volname NAME` | `CloudSync` | Volume label / filesystem name (31 UTF-16 units kept). |
+| `--read-only` | off | Force read-only mount (backend may also force it). |
+| `--network-mode[=BOOL]` | `true` | `true` = Windows network drive (`DriveType=4`); `false` = local disk (`DriveType=3`). `--network-mode`, `--network-mode=true` and `--network-mode=false` are all accepted. |
+| `--dry-run` | off | Resolve everything and print effective tuning; mounts nothing. |
+| `--background` (alias `--daemon`) | off | Detach and return after ready; one JSON result. |
+| `--json` | off | Machine-readable output. |
+| `--debug` | off | WinFsp debug logging in the helper log. |
+
+Sizes accept `B`, `K`/`Ki`/`KB`/`KiB`, `M`/`Mi`, `G`/`Gi`, `T`/`Ti`, `P`/`Pi`
+(single-letter and IEC suffixes are 1024-based like rclone), decimals, and
+`off`/`0`. Durations accept Go-style `ms`, `s`, `m`, `h` plus `d` and `w`,
+compound forms such as `1h30m`, and `off`/`0`.
+
+### Auto-tuning
+
+Automatic values are identical to OpenList's proven profiles:
+
+| Profile | Selected when | Cache mode | Cache max / age | Chunk / limit | Read-ahead / buffer | Dir TTL / attr TTL |
+| --- | --- | --- | --- | --- | --- | --- |
+| `local` | local folder/local direct/WPS local workspace | `off` | unlimited / never | 256Ki / unlimited | 0 / 256Ki | 1s / 1s |
+| `cloud` | direct remote with range reads (S3, WebDAV, SFTP, FTP/FTPS) | `full` | 10Gi / 24h | 4Mi / 64Mi | 16Mi / 1Mi | 1m / 1s |
+| `streaming` | backend without range reads (future / non-local) | `full` | 20Gi / 24h | 8Mi / 256Mi | 32Mi / 1Mi | 5m / 1s |
+| `generic` | range backend flagged proxy/no-cache (future) | `full` | 20Gi / 24h | 8Mi / 256Mi | 32Mi / 1Mi | 5m / 1s |
+
+Every automatic value can be overridden explicitly. An explicit flag always
+wins, including explicit zero (`--vfs-read-ahead 0`, `--dir-cache-time 0`,
+`--vfs-cache-max-size 0`, `--attr-timeout 0`). A concrete `--vfs-cache-mode`
+wins over the profile. `--dry-run --json` reports `profile` and the full
+`effective` values so the GUI can preview them. Invalid combinations (negative
+or unparsable values, explicit chunk size 0, limit < chunk size, empty cache
+dir with caching enabled, `off` on a non-range backend) are rejected before any
+mount is attempted.
+
+`--read-only` and the backend's read-only state set `read_only`; the VFS
+enforces it (writes return permission denied) and WinFsp marks files read-only.
+
+## Cache and read/write semantics
+
+The value passed to WinFsp is a resolved `Effective` option set; the helper
+runs the same portable VFS as OpenList:
+
+* `auto`/`off`: no disk range cache. Local backends read directly in small
+  chunks. Writes are staged in memory or the cache directory, uploaded on close,
+  and atomically published so a failed write does not truncate the old file.
+* `minimal`: only files opened for writing are staged/cached.
+* `writes`: files opened for writing are cached; read-only files bypass cache.
+* `full`: reads use a sparse, bounded block cache under `--vfs-cache-dir`: blocks
+  are fetched with singleflight, validated before use, atomically written,
+  pinned while read, evicted by LRU/size and expired by age; read-ahead is
+  bounded; failures/short reads are never cached. Writes are staged in the
+  cache directory and published on close.
+* Writes through Windows are staged, so write-heavy workloads need free space
+  in the cache directory (`--vfs-cache-max-size` bounds the range cache; staging
+  files for currently open writers are tracked separately).
+* Staging lives in `<cache-dir>/cloudsync-vfs-writes/<sha256>.tmp`. A failed
+  upload **never deletes the only copy**: the staging file and write session are
+  retained, the close reports an error naming the staging path and
+  `recovery.json`, and a retry happens when the file is reopened or at unmount
+  (`VFS.Close` retries every retained session). `recovery.json` in that
+  directory lists each retained `rel`, `staging` path, `error` and `updated_at`.
+  Staging and its manifest entry are removed only after an upload succeeds.
+  Reopening a retained path continues from the retained bytes. If unmount is
+  the last retry and still fails, the unmount error includes the recovery path
+  and the staging data stays on disk for manual recovery (for example copy the
+  `.tmp` file to its destination, or mount again and copy it back).
+* Renaming a file/directory with an open write session remaps the session (and
+  recovery record) to the new path, so closing the handle uploads to the new
+  name instead of resurrecting the old one.
+* One mount is one writer; do not run two CloudSync mounts or a sync agent
+  writing the same local folder concurrently unless that is intended (local
+  folder mounts reflect direct filesystem changes immediately).
+* On unmount the helper commits pending write sessions where possible, closes
+  the VFS (which shuts down the range cache and removes its cache subdirectory)
+  and releases the mount point.
+
+Remote direct backends (S3/WebDAV/SFTP/FTP/FTPS) are exposed through a
+loopback-only bridge to `remote_store::Store`. The bridge validates the token on
+every request and maps rel paths under `files/`. **All store calls run on
+Tokio's blocking pool** (`spawn_blocking`), because S3/WebDAV/FTP/FTPS stores
+own a Tokio runtime and call `runtime.block_on()` internally; no store mutex is
+held across an `.await`. Reads larger than `Store`'s 128 MiB per-call limit are
+served in 64 MiB pieces. Writes stream the HTTP body to a temp file and use
+`Store::publish` (staging + atomic publication where the backend supports it).
+Rename streams source files in 8 MiB pieces into a local temp file and publishes
+only after a complete read: an existing destination file is preserved until
+that publish succeeds. Replacing an existing directory first stages the whole
+source tree into a sibling `.cloudsync-rename-<uuid>` directory (target remains
+intact during the read), then swaps and cleans up; the staged directory is kept
+and named in the error if the swap fails. Directory moves remain copy+delete
+(not atomic) and case-only renames are best-effort. Remote mtimes are parsed
+from storage metadata when available.
+
+## JSON contracts
+
+All JSON is one line on stdout; diagnostics/logs go to stderr or the per-mount
+helper log. Exit codes: `0` success; `1` failure (JSON error object still
+printed on stdout when `--json` is used); `2` clap usage error.
+
+### `mount --dry-run --json`
+
+```json
+{"version":1,"dry_run":true,"ok":true,"mount_point":"R:","remote":"local:D:\\Docs",
+ "backend":"local","profile":"local","network_mode":true,"drive_type":4,
+ "effective":{"profile":"local","cache_mode":"off","cache_dir":"","cache_max_size":0,
+   "cache_max_age_ms":0,"read_ahead":0,"read_chunk_size":262144,
+   "read_chunk_size_limit":0,"buffer_size":262144,"dir_cache_time_ms":1000,
+   "attr_timeout_ms":1000,"read_only":false,"network_mode":true,"volname":"CloudSync"},
+ "capabilities":{"driver":"local","label":"CloudSync local workspace","local":true,"range_reads":true,"read_only":false}}
+```
+
+### `mount --background --json`
+
+```json
+{"version":1,"ok":true,"mount":{"mountpoint":"R:","remote":"local:D:\\Docs",
+  "backend":"local","driver":"local","state":"mounted","pid":16596,
+  "network_mode":true,"drive_type":4,"volname":"CloudSync","read_only":false,
+  "profile":"local","cache_mode":"off","cache_dir":"","cache_max_size":"unlimited",
+  "cache_max_age":"never","read_ahead":"disabled","read_chunk_size":"256Ki",
+  "dir_cache_time":"1s","attr_timeout":"1s","started_at":1797911656,
+  "error":null,"control_port":63849,"control_token":"…","daemon_pid":24320,
+  "effective":{…},"root":"D:\\Docs"}}
+```
+
+On failure: `{"version":1,"ok":false,"mountpoint":"R:","error":"…"}` (exit 1).
+The parent returns as soon as the drive is mounted. With `--json` in
+foreground mode the command prints the ready object on start and
+`{"version":1,"ok":true,"event":"unmounted","mountpoint":"R:"}` after a clean
+unmount (a JSON-lines stream; use `--background` for a single JSON document).
+
+### `mount-status --json`
+
+Always exit 0 when the query itself succeeds, even with no mounts. It reflects
+live system state: process alive + authenticated helper health + mount point
+reachable ⇒ `state:"mounted"`; alive but not reachable ⇒ `state:"starting"`;
+dead/missing helper records go to `stale` (not `mounts`).
+
+```json
+{"version":1,"mounts":[{"mountpoint":"R:","remote":"local:D:\\Docs","backend":"local","driver":"local","state":"mounted","pid":16596,"network_mode":true,"drive_type":4,"volname":"CloudSync","read_only":false,"profile":"local","cache_mode":"off","cache_dir":"","cache_max_size":"unlimited","cache_max_age":"never","read_ahead":"disabled","read_chunk_size":"256Ki","dir_cache_time":"1s","attr_timeout":"1s","started_at":1797911656,"error":null,"control_port":63849,"control_token":"…","daemon_pid":24320,"effective":{…},"root":"D:\\Docs"}],"stale":[],"updated_at":1797911657}
+```
+
+`mountpoint` is normalized: drive letters are upper-case `X:`; directory mount
+points are absolute. `drive_type` is the live Win32 value (4 network, 3 fixed
+local) when available. `mountpoint` + `pid` identify a mount; `control_token` is
+a random per-mount loopback token, not a storage credential.
+
+### `unmount <mountpoint> --json`
+
+`{"version":1,"ok":true,"mounted":false,"mountpoint":"R:","event":"unmounted","via":"helper"}`
+(`via` may be `helper`, `already-gone`, or `already-unmounted`). Unmounting
+something that is not recorded and not present is an idempotent success with
+`"mounted":false`. Errors print `{"version":1,"ok":false,"mountpoint":"R:","error":"…"}`
+and exit 1. A dead helper whose drive mapping is still present gets a `net use
+X: /delete /y` recovery attempt; if the mount point remains, the error names
+the pid and what to do.
+
+### `storage-usage --json` (alias: `capacity`)
+
+Accepts `--storage <config.json>` and/or `--root <dir>` (`--root` alone is
+valid and returns local volume quota + workspace size; `--state` is accepted but
+not required). Exit 0 for `ok`, `unknown` and `unsupported`; exit 1 for
+`state:"error"` (bad/missing configuration; JSON is still printed).
+
+```json
+{"version":1,"state":"ok","backend":"local","source":"local-volume",
+ "total_bytes":274861109248,"used_bytes":165836124160,"free_bytes":109024985088,
+ "percent_used":60.33,"workspace_bytes":136,
+ "detail":"Local volume containing D:\\Docs","error":null,"collected_at":1797911676}
+```
+
+* Local volume (`--root` alone, or `--storage` with backend `local` /
+  `--root` workspace sizing): real `GetDiskFreeSpaceEx`-equivalent totals from
+  `fs2`; `used = total - free`; `percent_used` rounded to 2 decimals;
+  `workspace_bytes` is a bounded walk (≤200k entries / 4 s, symlinks not
+  followed) or `null` if too expensive/unavailable.
+* WPS (`backend:"wps"`): provider quota via the authenticated WPS session
+  (`https://plussvr.wps.cn/spaces/v2/user/spaces/usage/companies/{companyid}`,
+  fallback `/spaces/v1/companies/{id}/space`), parsed as `quota`/`usage` or
+  `total`/`usage`. `source:"provider-quota"`, `state:"ok"` when available;
+  otherwise `state:"unknown"` with nulls and a detailed `detail` (never
+  synthesized).
+* S3/WebDAV/SFTP/FTP/FTPS: no standard quota → `state:"unknown"`,
+  `source:"none"`, `total_bytes/used_bytes/free_bytes/percent_used:null` (no
+  fake bar); `workspace_bytes` from `--root` if given.
+
+## State files
+
+`%LOCALAPPDATA%\CloudSync\mounts` (override with `CLOUDSYNC_MOUNT_STATE_DIR`):
+
+* `<mount-id>.json` — per-mount record (`mount-id` = first 16 hex chars of
+  SHA-256 of the lower-cased normalized mount point).
+* `state.json` — same shape as `mount-status --json`: `{"version":1,"mounts":[…],"stale":[…],"updated_at":<unix>}`.
+  Written on mount ready/error, unmount and refreshed by `mount-status`.
+  Shell extensions can read this file directly for menu enablement.
+* `<mount-id>.ready` (transient background handshake), `<mount-id>.helper-ready`,
+  `<mount-id>.log`, `<mount-id>.daemon.log` (diagnostics; never contain storage
+  credentials).
+
+Default cache base: `%LOCALAPPDATA%\CloudSync\mount-cache\<mount-id>` (if the
+state dir is overridden, `<state-dir>/cache/<mount-id>`). The cache subdirectory
+is removed when the mount closes.
+
+## Architecture & source layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/vfs_mount/` | Rust: CLI args, option parsing/auto-tune (`options.rs`), state/status/unmount (`status.rs`), helper spawn/supervision (`helper.rs`), storage-usage/WPS quota (`capacity.rs`), loopback direct-storage bridge (`bridge.rs`), orchestration (`mod.rs`). |
+| `mount-helper/` | Go module: WinFsp host. `contract.go`, `options.go`, `cache.go`, `vfs.go`, `service.go`, `winfs_windows.go`, `winfs_other.go` adapted from OpenList (`internal/mount`); `local_backend.go`, `bridge_backend.go`, `main.go`, `cmd/cloudsync-mount-helper/`, `singleflight/`. |
+| `mount-helper/cloudsync-mount-helper.exe` | Prebuilt Windows x64 helper (Go, pure Go WinFsp FFI, `CGO_ENABLED=0`-compatible). Rebuild: `cd mount-helper && go build -o cloudsync-mount-helper.exe ./cmd/cloudsync-mount-helper`. |
+| `docs/winfsp-mount.md` | This contract. |
+
+Linux/macOS: the Go helper still builds (`winfs_other.go`); `cloudsync mount`
+returns "WinFsp mounts are only supported on Windows"; status/unmount/capacity
+still operate on the registry.
+
+The Rust `main` runs on a dedicated 32 MiB-stack thread because clap's generated
+command tree for the full CloudSync CLI can exceed the 1 MiB Windows main-thread
+stack in debug builds (this was observed as a stack overflow on `--version`
+after adding the mount flags; the old release binary was unaffected).
+
+### Packaging note
+
+`cloudsync-mount-helper.exe` is currently not copied by the installer script
+(`windows/installer/build.ps1` is outside this module's ownership). It must be
+placed beside `cloudsync.exe` in the installed directory (and next to
+`target/release/cloudsync.exe` for release testing), or the CLI will not find
+it. Source binary: `mount-helper/cloudsync-mount-helper.exe`. The CLI searches
+`CLOUDSYNC_MOUNT_HELPER`, the executable directory, sibling `mount-helper/`
+directories, and `PATH`.
+
+## Testing & verification
+
+* Go: `cd mount-helper && go test ./...` — adapted OpenList tests for option
+  resolution, range cache and VFS pass alongside the new local backend; helper
+  builds with Go 1.27.5 (`go-winfsp v1.0.6`).
+* Rust: `cargo test --lib vfs_mount` — size/duration parsing, cache-mode
+  validation, cloud/local/streaming auto profiles, explicit overrides (including
+  zero), network-mode default, remote-path validation, status normalization,
+  liveness/stale reconciliation, local/WPS-quota JSON parsing, bridge mtime
+  parsing, embedded-subpath/registry traversal rejection, i64-edge clamping,
+  clap flag forms, streaming rename >128 MiB, directory rename staging.
+  Latest run: **22 passed, 0 failed**.
+* Go: new tests cover failed-upload staging retention + close/unmount retry +
+  recovery manifest + reopen continuation, write-session remap across rename,
+  multi-mount `state.json` preservation and stale classification (hex mount
+  IDs), and `msDuration` int64 clamping. `go test ./...` passes.
+* Real WinFsp E2E (Windows, WinFsp 2.x installed; `target/debug/cloudsync.exe`,
+  helper beside it):
+  * `mount local:<temp dir> R: --background --json` → `ok:true`, `DriveType=4`,
+    `ProviderName=\\CloudSync\CloudSync-R`, `VolumeName=CloudSync`.
+  * Directory list/read, file write through the drive (visible in the backing
+    directory), mkdir, rename, delete all succeeded.
+  * `mount-status --json` reported the mount as `mounted`; `state.json` matched.
+  * `unmount R: --json` → `ok:true`, `via:"helper"`; status empty; `R:\` gone;
+    helper/daemon exited; `state.json` cleaned.
+  * `--network-mode=false` on `S:` → `DriveType=3`, local disk; content
+    readable; unmounted cleanly.
+  * `--storage <local direct config>` on `T:` → `backend:"direct"`, mounted
+    `<root>/files` as a network drive (4), content read; unmounted cleanly.
+  * `storage-usage --root <dir> --json` → `state:"ok"`, real volume
+    total/used/free; `--storage <s3 config> --root <dir> --json` → `unknown`
+    with null quota and `workspace_bytes`.
+  * Foreground helper mount/unmount smoke also passed (network drive on `R:`,
+    control-endpoint unmount, state cleanup).
+  * Multi-mount: `R:` and `S:` mounted together; after `unmount R:` the helper's
+    rewritten `state.json` still listed `S:` as mounted and `S:\s.txt` remained
+    readable; after `unmount S:` both state entries were gone and both drives
+    were released.
+  * Extreme flags: `--vfs-cache-max-size 999999999999999999999999P
+    --vfs-cache-max-age 999999999999999999w --dry-run --json` resolves to
+    `cache_max_size=9223372036854775807`, `cache_max_age_ms=9223372036854`
+    (inside Go int64 / `time.Duration` range).
+
+### Review hardening (post-review fixes)
+
+1. Bridge handlers no longer call `Store` on Tokio worker threads: stat/list/
+   read/write existence/publish/mkdir/delete/rename all go through
+   `spawn_blocking` with the store mutex held only inside the blocking closure.
+2. Failed uploads retain staging + session; manifest + errors name the recovery
+   path; only successful uploads delete staging; close is retryable by reopen
+   and unmount retries all retained sessions and reports remaining failures.
+3. Go `rebuildStateFile` now matches mount record IDs with
+   `^[0-9a-f]{16}\.json$` (no hyphen), classifies dead PIDs as `stale`, and
+   preserves other live mounts; covered by a multi-record unit test and a
+   two-mount WinFsp E2E.
+4. Bridge rename/copy streams in chunks (no `read_all` 128 MiB ceiling), stages
+   before replacing an existing directory, and does not delete an existing file
+   destination before the new object is published. Bridge reads loop in 64 MiB
+   chunks for requests above the store's single-read limit.
+5. Embedded `storage:<cfg>:<sub>` / registry `path` segments are validated
+   (`..`, empty, `:`, NUL rejected) and local/WPS/registry targets are
+   canonicalized and checked to stay under the mount root.
+6. Sizes clamp to `i64::MAX`; durations clamp to `floor(i64::MAX/1e6)` ms so the
+   Go helper's `int64` and `time.Duration` arithmetic cannot overflow; the
+   helper clamps again in `msDuration` as defense in depth.
+7. Rename with an open write session remaps the session/recovery path to the
+   new name.
+
+## Known limitations
+
+* **WPS remote tree mount**: mounting a WPS 365 config currently mounts the
+  local synced workspace (`--root`); a direct remote WPS filesystem tree is not
+  implemented yet. WPS provider quota is read live for `storage-usage`; when the
+  cookie is unavailable it reports `state:"unknown"` with details.
+  A live quota request with a saved test session returned `userNotLogin (HTTP 403)`
+  (the saved cookie had expired); `storage-usage` correctly returned
+  `state:"unknown"` with explicit nulls. Quota parsing itself is unit-tested
+  against the two endpoint response shapes (`{quota,usage}`, `{total,usage}`).
+* **Remote direct-storage mounts** (S3, WebDAV, SFTP, FTP/FTPS via `--storage`)
+  are implemented through the loopback bridge but have not been exercised
+  end-to-end against a live remote during this change; local/direct-local and
+  local workspace paths were tested for real. Bridge rename is streamed
+  copy+delete (staged for directory replacement, not atomic) and object mtimes
+  come from backend metadata. The nested-runtime blocking fix is validated by
+  code inspection/compilation and the local-store bridge tests, not by a live S3
+  run.
+* **Restic configs** cannot be auto-distinguished from direct configs by the
+  storage JSON alone; `--storage` treats a `local` config as direct storage
+  (`<root>/files`). Restic repositories are not file trees — mount the local
+  workspace with `local:<dir>`, or use the existing `cloudsync restic ...
+  mount` snapshot projector.
+* **Network mode** requires a drive-letter mount point. Directory mount points
+  require `--network-mode=false` and must not exist before mounting (WinFsp
+  creates and removes a temporary junction).
+* **Case-only renames** over the remote bridge are best-effort; local mode
+  delegates to NTFS semantics.
+* **Multiple mounts of the same local folder** are allowed by WinFsp but are
+  independent writers; keep one writer for predictable results.
+* `--background` relies on `CLOUDSYNC_MOUNT_DAEMON_CHILD=1` and clears
+  inheritable std handles so callers capturing output do not block until
+  unmount; the daemon and helper are detached from the parent's console. Use
+  `cloudsync unmount` to stop background mounts.
+* If a helper is force-killed, WinFsp may leave the drive mapping until the
+  next `unmount` (which tries `net use X: /delete /y` and reports if the mount
+  point is still present); `mount-status` lists such records under `stale`.
+* A retained staging file from a failed upload is deliberately kept under
+  `<cache-dir>/cloudsync-vfs-writes/` (see `recovery.json`); it is not
+  auto-deleted on the next mount. Copy/recover it as needed, then remove it.
