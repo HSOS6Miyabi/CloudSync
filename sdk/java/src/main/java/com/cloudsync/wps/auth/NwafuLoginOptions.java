@@ -29,14 +29,18 @@ public final class NwafuLoginOptions {
     }
 
     /**
-     * Slider-captcha switches, normally read from the process environment:
+     * Captcha switches, normally read from the process environment:
      * {@code NWAFU_CAPTCHA_SLIDER=off|0|false|no|disabled} disables automatic
-     * solving, {@code NWAFU_CAPTCHA_FORCE=1|true|yes|on} solves a slider even
-     * when {@code checkNeedCaptcha} says false (self-test / forced live check),
-     * and {@code NWAFU_CAPTCHA_TRACE=1} prints target/verify diagnostics
-     * (never credentials) to stderr.
+     * slider solving, {@code NWAFU_CAPTCHA_IMAGE=off|0|false|no|disabled}
+     * disables automatic image-captcha solving, {@code NWAFU_CAPTCHA_FORCE=1}
+     * solves a captcha even when {@code checkNeedCaptcha} says false
+     * (self-test / forced live check), and {@code NWAFU_CAPTCHA_TRACE=1} prints
+     * captcha diagnostics (never credentials) to stderr. {@code NWAFU_CAPTCHA_YOLO_CMD}
+     * and {@code NWAFU_CAPTCHA_YOLO_PROVIDER} configure the image-captcha helper.
      */
-    public record CaptchaEnvironment(boolean solveSliderCaptcha, boolean forceCaptcha, boolean captchaTrace) {}
+    public record CaptchaEnvironment(boolean solveSliderCaptcha, boolean forceCaptcha, boolean captchaTrace,
+                                     boolean solveImageCaptcha, String imageCaptchaYoloCmd,
+                                     String imageCaptchaYoloProvider) {}
 
     /** Parse the captcha switches from a system-like environment map; unknown/empty values keep defaults. */
     public static CaptchaEnvironment captchaFromEnv(Map<String, ?> env) {
@@ -44,11 +48,22 @@ public final class NwafuLoginOptions {
         boolean off = false;
         Object slider = env.get("NWAFU_CAPTCHA_SLIDER");
         if (slider != null) {
-            String v = String.valueOf(slider).trim().toLowerCase(Locale.ROOT);
-            off = v.equals("off") || v.equals("0") || v.equals("false") || v.equals("no") || v.equals("disabled");
+            off = offSwitch(slider);
         }
+        boolean imageOff = env.get("NWAFU_CAPTCHA_IMAGE") != null && offSwitch(env.get("NWAFU_CAPTCHA_IMAGE"));
+        Object cmd = env.get("NWAFU_CAPTCHA_YOLO_CMD");
+        String yoloCmd = cmd == null ? null : String.valueOf(cmd).trim();
+        if (yoloCmd != null && yoloCmd.isEmpty()) yoloCmd = null;
+        Object provider = env.get("NWAFU_CAPTCHA_YOLO_PROVIDER");
+        String yoloProvider = provider == null || String.valueOf(provider).trim().isEmpty()
+                ? "auto" : String.valueOf(provider).trim().toLowerCase(Locale.ROOT);
         return new CaptchaEnvironment(!off, envFlag(env.get("NWAFU_CAPTCHA_FORCE")),
-                envFlag(env.get("NWAFU_CAPTCHA_TRACE")));
+                envFlag(env.get("NWAFU_CAPTCHA_TRACE")), !imageOff, yoloCmd, yoloProvider);
+    }
+
+    private static boolean offSwitch(Object value) {
+        String v = String.valueOf(value).trim().toLowerCase(Locale.ROOT);
+        return v.equals("off") || v.equals("0") || v.equals("false") || v.equals("no") || v.equals("disabled");
     }
 
     private static boolean envFlag(Object value) {
@@ -72,6 +87,9 @@ public final class NwafuLoginOptions {
     private final int sliderMaxAttempts;
     private final boolean forceCaptcha;
     private final boolean captchaTrace;
+    private final boolean solveImageCaptcha;
+    private final String nwafuCaptchaYoloCmd;
+    private final String nwafuCaptchaYoloProvider;
 
     private NwafuLoginOptions(Builder b) {
         this.accountBase = stripSlash(b.accountBase);
@@ -96,6 +114,11 @@ public final class NwafuLoginOptions {
         this.sliderMaxAttempts = b.sliderMaxAttempts;
         this.forceCaptcha = b.forceCaptcha;
         this.captchaTrace = b.captchaTrace;
+        this.solveImageCaptcha = b.solveImageCaptcha;
+        String cmd = b.nwafuCaptchaYoloCmd == null ? null : b.nwafuCaptchaYoloCmd.trim();
+        this.nwafuCaptchaYoloCmd = cmd == null || cmd.isEmpty() ? null : cmd;
+        String provider = b.nwafuCaptchaYoloProvider == null ? "" : b.nwafuCaptchaYoloProvider.trim().toLowerCase(Locale.ROOT);
+        this.nwafuCaptchaYoloProvider = provider.isEmpty() ? "auto" : provider;
         validateBase("accountBase", accountBase);
         validateBase("authBase", authBase);
         if (userAgent == null || userAgent.isBlank()) throw new IllegalArgumentException("userAgent must not be blank");
@@ -147,12 +170,18 @@ public final class NwafuLoginOptions {
     public MillisSleeper millisSleeper() { return millisSleeper; }
     /** Whether the NWAFU CAS jigsaw slider may be solved automatically (default true; env off switch honored). */
     public boolean solveSliderCaptcha() { return solveSliderCaptcha; }
-    /** Maximum fresh slider challenges solved per password attempt (default 3). */
+    /** Maximum fresh slider challenges per solve; also the fresh-image/password attempt budget for captchaSwitch=1 (default 3). */
     public int sliderMaxAttempts() { return sliderMaxAttempts; }
     /** Force a slider solve even when {@code checkNeedCaptcha} says false (default env {@code NWAFU_CAPTCHA_FORCE}). */
     public boolean forceCaptcha() { return forceCaptcha; }
     /** Print slider diagnostics to stderr ({@code NWAFU_CAPTCHA_TRACE=1}); no credentials are logged. */
     public boolean captchaTrace() { return captchaTrace; }
+    /** Whether the legacy image captcha (captchaSwitch=1) may be solved by the native helper (default true; env off switch honored). */
+    public boolean solveImageCaptcha() { return solveImageCaptcha; }
+    /** Explicit YOLO helper path ({@code NWAFU_CAPTCHA_YOLO_CMD}); {@code null} means auto-discover the bundled helper. */
+    public String nwafuCaptchaYoloCmd() { return nwafuCaptchaYoloCmd; }
+    /** ONNX Runtime provider for the YOLO helper ({@code NWAFU_CAPTCHA_YOLO_PROVIDER}, default {@code auto}). */
+    public String nwafuCaptchaYoloProvider() { return nwafuCaptchaYoloProvider; }
 
     public Builder toBuilder() {
         Builder b = new Builder();
@@ -172,6 +201,9 @@ public final class NwafuLoginOptions {
         b.sliderMaxAttempts = sliderMaxAttempts;
         b.forceCaptcha = forceCaptcha;
         b.captchaTrace = captchaTrace;
+        b.solveImageCaptcha = solveImageCaptcha;
+        b.nwafuCaptchaYoloCmd = nwafuCaptchaYoloCmd;
+        b.nwafuCaptchaYoloProvider = nwafuCaptchaYoloProvider;
         return b;
     }
 
@@ -194,6 +226,9 @@ public final class NwafuLoginOptions {
         private int sliderMaxAttempts = 3;
         private boolean forceCaptcha = captchaEnv.forceCaptcha();
         private boolean captchaTrace = captchaEnv.captchaTrace();
+        private boolean solveImageCaptcha = captchaEnv.solveImageCaptcha();
+        private String nwafuCaptchaYoloCmd = captchaEnv.imageCaptchaYoloCmd();
+        private String nwafuCaptchaYoloProvider = captchaEnv.imageCaptchaYoloProvider();
 
         private Builder() {}
 
@@ -212,6 +247,12 @@ public final class NwafuLoginOptions {
         public Builder sliderMaxAttempts(int v) { this.sliderMaxAttempts = v; return this; }
         public Builder forceCaptcha(boolean v) { this.forceCaptcha = v; return this; }
         public Builder captchaTrace(boolean v) { this.captchaTrace = v; return this; }
+        /** Enable/disable automatic image-captcha solving (captchaSwitch=1); default on / env NWAFU_CAPTCHA_IMAGE. */
+        public Builder solveImageCaptcha(boolean v) { this.solveImageCaptcha = v; return this; }
+        /** Explicit native YOLO helper path (exe/cmd/bat or optional .py); {@code null}/blank auto-discovers the bundled helper. */
+        public Builder nwafuCaptchaYoloCmd(String v) { this.nwafuCaptchaYoloCmd = v; return this; }
+        /** ONNX Runtime provider auto|cpu|dml|cuda|winml (default auto / env NWAFU_CAPTCHA_YOLO_PROVIDER). */
+        public Builder nwafuCaptchaYoloProvider(String v) { this.nwafuCaptchaYoloProvider = v; return this; }
 
         public NwafuLoginOptions build() {
             return new NwafuLoginOptions(this);

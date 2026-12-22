@@ -52,6 +52,9 @@ public final class Wps365Config {
     private final Boolean nwafuCaptchaForce;
     private final Boolean nwafuCaptchaTrace;
     private final Integer nwafuCaptchaSliderMaxAttempts;
+    private final Boolean nwafuCaptchaSolveImage;
+    private final String nwafuCaptchaYoloCmd;
+    private final String nwafuCaptchaYoloProvider;
     private final WpsEmailCredentials wpsEmailCredentials;
     private final Path wpsEmailHelper;
     private final boolean wpsEmailHeadless;
@@ -81,6 +84,11 @@ public final class Wps365Config {
         this.nwafuCaptchaForce = b.nwafuCaptchaForce;
         this.nwafuCaptchaTrace = b.nwafuCaptchaTrace;
         this.nwafuCaptchaSliderMaxAttempts = b.nwafuCaptchaSliderMaxAttempts;
+        this.nwafuCaptchaSolveImage = b.nwafuCaptchaSolveImage;
+        this.nwafuCaptchaYoloCmd = b.nwafuCaptchaYoloCmd == null || b.nwafuCaptchaYoloCmd.isBlank()
+                ? null : b.nwafuCaptchaYoloCmd.trim();
+        this.nwafuCaptchaYoloProvider = b.nwafuCaptchaYoloProvider == null || b.nwafuCaptchaYoloProvider.isBlank()
+                ? null : b.nwafuCaptchaYoloProvider.trim().toLowerCase(java.util.Locale.ROOT);
         String email = b.wpsEmail;
         String emailPassword = b.wpsPassword;
         if (b.wpsEmailEnv != null) {
@@ -205,7 +213,9 @@ public final class Wps365Config {
         for (String name : new String[]{"WPS365_COOKIE", "WPS365_COOKIE_FILE", "WPS365_SESSION_FILE",
                 "WPS365_DRIVE_BASE", "WPS365_ACCOUNT_BASE", "WPS365_PLUS_BASE", "WPS365_GROUP_ID",
                 "WPS365_ROOT_FOLDER_ID", "WPS365_BLOCK_THRESHOLD_BYTES", "WPS365_BLOCK_PART_SIZE",
-                "NWAFU_CAPTCHA_SLIDER", "NWAFU_CAPTCHA_FORCE", "NWAFU_CAPTCHA_TRACE"}) {
+                "NWAFU_CAPTCHA_SLIDER", "NWAFU_CAPTCHA_IMAGE", "NWAFU_CAPTCHA_YOLO_CMD",
+                "NWAFU_CAPTCHA_YOLO_PROVIDER", "NWAFU_CAPTCHA_FORCE", "NWAFU_CAPTCHA_TRACE",
+                "NWAFU_CAPTCHA_MAX_ATTEMPTS"}) {
             String value = System.getenv(name);
             if (value != null && !value.isBlank()) env.put(name, value);
         }
@@ -291,14 +301,20 @@ public final class Wps365Config {
         // applying them here makes Wps365Config.fromEnvironment(map) honor a
         // system-like map the same way as the OS environment).
         boolean sliderKey = env.containsKey("NWAFU_CAPTCHA_SLIDER");
+        boolean imageKey = env.containsKey("NWAFU_CAPTCHA_IMAGE");
         boolean forceKey = env.containsKey("NWAFU_CAPTCHA_FORCE");
         boolean traceKey = env.containsKey("NWAFU_CAPTCHA_TRACE");
-        if (sliderKey || forceKey || traceKey) {
+        if (sliderKey || imageKey || forceKey || traceKey) {
             NwafuLoginOptions.CaptchaEnvironment captcha = NwafuLoginOptions.captchaFromEnv(env);
             if (sliderKey) b.solveSliderCaptcha(captcha.solveSliderCaptcha());
+            if (imageKey) b.solveImageCaptcha(captcha.solveImageCaptcha());
             if (forceKey) b.forceCaptcha(captcha.forceCaptcha());
             if (traceKey) b.captchaTrace(captcha.captchaTrace());
         }
+        String yoloCmd = value(env, "nwafuCaptchaYoloCmd", "NWAFU_CAPTCHA_YOLO_CMD");
+        if (yoloCmd != null) b.nwafuCaptchaYoloCmd(yoloCmd);
+        String yoloProvider = value(env, "nwafuCaptchaYoloProvider", "NWAFU_CAPTCHA_YOLO_PROVIDER");
+        if (yoloProvider != null) b.nwafuCaptchaYoloProvider(yoloProvider);
         Object maxAttempts = env.get("NWAFU_CAPTCHA_MAX_ATTEMPTS");
         if (maxAttempts != null && !String.valueOf(maxAttempts).trim().isEmpty()) {
             b.sliderMaxAttempts(Integer.parseInt(String.valueOf(maxAttempts).trim()));
@@ -393,6 +409,9 @@ public final class Wps365Config {
         if (nwafuCaptchaForce != null) env.put("NWAFU_CAPTCHA_FORCE", nwafuCaptchaForce ? "1" : "0");
         if (nwafuCaptchaTrace != null) env.put("NWAFU_CAPTCHA_TRACE", nwafuCaptchaTrace ? "1" : "0");
         if (nwafuCaptchaSliderMaxAttempts != null) env.put("NWAFU_CAPTCHA_MAX_ATTEMPTS", nwafuCaptchaSliderMaxAttempts);
+        if (nwafuCaptchaSolveImage != null) env.put("NWAFU_CAPTCHA_IMAGE", nwafuCaptchaSolveImage ? "on" : "off");
+        if (nwafuCaptchaYoloCmd != null) env.put("NWAFU_CAPTCHA_YOLO_CMD", nwafuCaptchaYoloCmd);
+        if (nwafuCaptchaYoloProvider != null) env.put("NWAFU_CAPTCHA_YOLO_PROVIDER", nwafuCaptchaYoloProvider);
         if (wpsEmailCredentials != null) {
             env.put("wps_email", wpsEmailCredentials.email());
             env.put("wps_password", wpsEmailCredentials.password());
@@ -421,6 +440,10 @@ public final class Wps365Config {
     /** NWAFU credentials when configured, otherwise {@code null}. */
     public NwafuCredentials nwafuCredentials() { return nwafuCredentials; }
     public boolean autoRelogin() { return autoRelogin; }
+    /** Explicit native YOLO helper path for captchaSwitch=1, or {@code null} for auto-discovery. */
+    public String nwafuCaptchaYoloCmd() { return nwafuCaptchaYoloCmd; }
+    /** ONNX Runtime provider override for captchaSwitch=1, or {@code null} for env/default {@code auto}. */
+    public String nwafuCaptchaYoloProvider() { return nwafuCaptchaYoloProvider; }
     public WpsEmailCredentials wpsEmailCredentials() { return wpsEmailCredentials; }
     public Path wpsEmailHelper() { return wpsEmailHelper; }
     public boolean wpsEmailHeadless() { return wpsEmailHeadless; }
@@ -437,10 +460,11 @@ public final class Wps365Config {
      * Effective options for the NWAFU login client: an explicitly supplied
      * {@code nwafuLoginOptions} (used by tests for injectable clock/sleeper; its
      * captcha switches win as-is), or defaults derived from this config's
-     * account base, user agent, timeouts and slider-captcha switches
-     * ({@code solveSliderCaptcha}/{@code forceCaptcha}/{@code captchaTrace}/
-     * {@code sliderMaxAttempts}). {@code null} when no NWAFU credentials are
-     * configured.
+     * account base, user agent, timeouts and captcha switches
+     * ({@code solveSliderCaptcha}/{@code solveImageCaptcha}/{@code forceCaptcha}/
+     * {@code captchaTrace}/{@code sliderMaxAttempts}/{@code nwafuCaptchaYoloCmd}/
+     * {@code nwafuCaptchaYoloProvider}). {@code null} when no NWAFU credentials
+     * are configured.
      */
     public NwafuLoginOptions effectiveNwafuLoginOptions() {
         if (nwafuCredentials == null) return null;
@@ -457,6 +481,9 @@ public final class Wps365Config {
         if (nwafuCaptchaForce != null) login.forceCaptcha(nwafuCaptchaForce);
         if (nwafuCaptchaTrace != null) login.captchaTrace(nwafuCaptchaTrace);
         if (nwafuCaptchaSliderMaxAttempts != null) login.sliderMaxAttempts(nwafuCaptchaSliderMaxAttempts);
+        if (nwafuCaptchaSolveImage != null) login.solveImageCaptcha(nwafuCaptchaSolveImage);
+        if (nwafuCaptchaYoloCmd != null) login.nwafuCaptchaYoloCmd(nwafuCaptchaYoloCmd);
+        if (nwafuCaptchaYoloProvider != null) login.nwafuCaptchaYoloProvider(nwafuCaptchaYoloProvider);
         return login.build();
     }
 
@@ -485,6 +512,9 @@ public final class Wps365Config {
         b.nwafuCaptchaForce = nwafuCaptchaForce;
         b.nwafuCaptchaTrace = nwafuCaptchaTrace;
         b.nwafuCaptchaSliderMaxAttempts = nwafuCaptchaSliderMaxAttempts;
+        b.nwafuCaptchaSolveImage = nwafuCaptchaSolveImage;
+        b.nwafuCaptchaYoloCmd = nwafuCaptchaYoloCmd;
+        b.nwafuCaptchaYoloProvider = nwafuCaptchaYoloProvider;
         b.wpsEmail = wpsEmailCredentials == null ? null : wpsEmailCredentials.email();
         b.wpsPassword = wpsEmailCredentials == null ? null : wpsEmailCredentials.password();
         b.wpsEmailHelper = wpsEmailHelper;
@@ -518,6 +548,9 @@ public final class Wps365Config {
         private Boolean nwafuCaptchaForce;
         private Boolean nwafuCaptchaTrace;
         private Integer nwafuCaptchaSliderMaxAttempts;
+        private Boolean nwafuCaptchaSolveImage;
+        private String nwafuCaptchaYoloCmd;
+        private String nwafuCaptchaYoloProvider;
         private String wpsEmail;
         private String wpsPassword;
         private Path wpsEmailHelper;
@@ -563,8 +596,14 @@ public final class Wps365Config {
         public Builder forceCaptcha(boolean v) { this.nwafuCaptchaForce = v; return this; }
         /** Print NWAFU slider diagnostics to stderr (never credentials). */
         public Builder captchaTrace(boolean v) { this.nwafuCaptchaTrace = v; return this; }
-        /** Fresh slider challenges per solve, 1..5 (default 3). */
+        /** Fresh slider challenges per solve / image-captcha password attempts, 1..5 (default 3). */
         public Builder sliderMaxAttempts(int v) { this.nwafuCaptchaSliderMaxAttempts = v; return this; }
+        /** Override image-captcha solving for captchaSwitch=1 (default: env NWAFU_CAPTCHA_IMAGE/on). */
+        public Builder solveImageCaptcha(boolean v) { this.nwafuCaptchaSolveImage = v; return this; }
+        /** Native YOLO helper path for captchaSwitch=1 (default: NWAFU_CAPTCHA_YOLO_CMD, then bundled helper). */
+        public Builder nwafuCaptchaYoloCmd(String v) { this.nwafuCaptchaYoloCmd = v; return this; }
+        /** ONNX Runtime provider for the YOLO helper: auto|cpu|dml|cuda|winml (default: env or auto). */
+        public Builder nwafuCaptchaYoloProvider(String v) { this.nwafuCaptchaYoloProvider = v; return this; }
         /** Native WPS email/password login credentials (preferred over NWAFU when both are configured). */
         public Builder wpsEmail(String v) { this.wpsEmail = v; return this; }
         public Builder wpsPassword(String v) { this.wpsPassword = v; return this; }

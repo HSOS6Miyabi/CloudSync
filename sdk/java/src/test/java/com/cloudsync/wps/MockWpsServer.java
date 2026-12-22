@@ -69,6 +69,7 @@ final class MockWpsServer implements AutoCloseable {
     static final String NWAFU_PASSWORD = "mock-campus-password";
     static final String NWAFU_TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
     static final String NWAFU_SALT = "1234567890abcdef";
+    static final String NWAFU_IMAGE_ANSWER = "Ab3d";
     private static final String NWAFU_SERVICE_PATH = "/permit/ssoafterlogin.html?app_id=GJ20241210MNITVZ&oauth_state=mock-oauth&state=bW9jaw==";
     private boolean nwafuPasswordOk;
     private boolean nwafuMfaSeen;
@@ -88,6 +89,14 @@ final class MockWpsServer implements AutoCloseable {
     private String nwafuExecution = "e1s1";
     private String nwafuSalt = NWAFU_SALT;
     private String nwafuLastAcceptedExecution = "";
+    // captchaSwitch=1 (legacy 80x30 image captcha) mock state. The configured
+    // switch/expected answer persist across logins; counters accumulate so
+    // re-login can also be asserted.
+    private int nwafuCaptchaSwitch = 2;
+    private String nwafuImageExpectedAnswer = NWAFU_IMAGE_ANSWER;
+    private final AtomicInteger nwafuImageFetches = new AtomicInteger();
+    private final List<String> nwafuCaptchaFields = Collections.synchronizedList(new ArrayList<>());
+    private volatile boolean nwafuImageAuthCookieSeen;
     private final Set<String> usedOtpCodes = new HashSet<>();
     private final AtomicInteger nwafuLogins = new AtomicInteger();
     private final AtomicInteger nwafuPasswordPosts = new AtomicInteger();
@@ -179,6 +188,41 @@ final class MockWpsServer implements AutoCloseable {
 
     synchronized void rejectNextNwafuSlider() {
         nwafuRejectNextSlider = 1;
+    }
+
+    /** Switch CAS to the legacy image captcha and require it on the password POST. */
+    synchronized void requireNwafuImageCaptcha() {
+        nwafuCaptchaSwitch = 1;
+        nwafuCaptchaHint = true;
+        nwafuCaptchaPostChallenge = true;
+    }
+
+    /** Switch to captchaSwitch=1 but let the first password POST reveal it via a captcha-worded 401. */
+    synchronized void challengeNwafuImageCaptchaOnPasswordPost() {
+        nwafuCaptchaSwitch = 1;
+        nwafuCaptchaHint = false;
+        nwafuCaptchaPostChallenge = true;
+    }
+
+    /** Switch to captchaSwitch=1 with a failing precheck (HTTP 503) so the 401 must drive the retry. */
+    synchronized void failNwafuImageCaptchaPrecheck() {
+        nwafuCaptchaSwitch = 1;
+        nwafuCaptchaHint = false;
+        nwafuCaptchaPostChallenge = true;
+        nwafuCaptchaPrecheckFails = true;
+    }
+
+    synchronized void setNwafuImageExpectedAnswer(String answer) {
+        nwafuImageExpectedAnswer = answer;
+    }
+
+    int nwafuImageFetches() { return nwafuImageFetches.get(); }
+    boolean nwafuImageAuthCookieSeen() { return nwafuImageAuthCookieSeen; }
+
+    List<String> nwafuCaptchaFields() {
+        synchronized (nwafuCaptchaFields) {
+            return new ArrayList<>(nwafuCaptchaFields);
+        }
     }
 
     int nwafuSliderOpens() { return nwafuSliderOpens.get(); }
@@ -623,6 +667,22 @@ final class MockWpsServer implements AutoCloseable {
             sendJson(ex, 200, Json.obj("isNeed", nwafuCaptchaHint));
             return;
         }
+        if (path.equals("/authserver/getCaptcha.htl") && method.equals("GET")) {
+            boolean switchOne;
+            synchronized (this) {
+                switchOne = nwafuCaptchaSwitch == 1;
+            }
+            if (!switchOne) {
+                sendHtml(ex, 404, "<html><body>image captcha is not enabled on this CAS mock</body></html>");
+                return;
+            }
+            if (cookieHeader != null && cookieHeader.contains("JSESSIONID=nwafu-cas-session")) {
+                nwafuImageAuthCookieSeen = true;
+            }
+            int index = nwafuImageFetches.getAndIncrement();
+            sendBytes(ex, 200, "image/jpeg", nwafuImageFixture(index));
+            return;
+        }
         if (path.equals("/authserver/common/toSliderCaptcha.htl") && method.equals("GET")) {
             nwafuToSliderCalls.incrementAndGet();
             synchronized (this) {
@@ -691,7 +751,7 @@ final class MockWpsServer implements AutoCloseable {
             if ("login".equals(query.get("stage"))) {
                 resetNwafuLoginState();
                 ex.getResponseHeaders().add("Set-Cookie", "JSESSIONID=nwafu-cas-session; Path=/; HttpOnly");
-                sendHtml(ex, 200, "<html><body>" + nwafuPasswordFormHtml() + "</body></html>");
+                sendHtml(ex, 200, "<html><body>" + nwafuPasswordPageHtml() + "</body></html>");
                 return;
             }
             String service = query.get("service");
@@ -721,11 +781,17 @@ final class MockWpsServer implements AutoCloseable {
             String salt;
             String expectedExecution;
             boolean captchaChallenge;
+            int captchaSwitch;
+            String expectedImageAnswer;
             synchronized (this) {
                 salt = nwafuSalt;
                 expectedExecution = nwafuExecution;
                 captchaChallenge = nwafuCaptchaPostChallenge;
+                captchaSwitch = nwafuCaptchaSwitch;
+                expectedImageAnswer = nwafuImageExpectedAnswer;
             }
+            String captchaField = form.getOrDefault("captcha", "");
+            nwafuCaptchaFields.add(captchaField);
             String decrypted = null;
             try {
                 decrypted = decryptMockCasPassword(passwordField, salt);
@@ -753,7 +819,11 @@ final class MockWpsServer implements AutoCloseable {
             }
             boolean captchaOk;
             synchronized (this) {
-                captchaOk = !captchaChallenge || nwafuSliderVerified;
+                if (captchaSwitch == 1) {
+                    captchaOk = !captchaChallenge || expectedImageAnswer.equals(captchaField);
+                } else {
+                    captchaOk = !captchaChallenge || nwafuSliderVerified;
+                }
                 if (captchaOk) {
                     nwafuPasswordOk = true;
                     nwafuLastAcceptedExecution = execution;
@@ -763,7 +833,8 @@ final class MockWpsServer implements AutoCloseable {
                 }
             }
             if (!captchaOk) {
-                sendHtml(ex, 401, "<html><body>" + nwafuErrorHtml("验证码错误，请拖动滑块") + "</body></html>");
+                String message = captchaSwitch == 1 ? "验证码错误，请重新输入" : "验证码错误，请拖动滑块";
+                sendHtml(ex, 401, "<html><body>" + nwafuErrorHtml(message) + "</body></html>");
                 return;
             }
             ex.getResponseHeaders().add("Set-Cookie", "CASTGC=mock-tgt; Path=/; HttpOnly");
@@ -928,8 +999,12 @@ final class MockWpsServer implements AutoCloseable {
                 + "<input name=\"password\" type=\"hidden\"/></form>";
     }
 
-    private String nwafuErrorHtml(String message) {
-        return "<span id=\"showErrorTip\"><span>" + message + "</span></span>" + nwafuPasswordFormHtml();
+    private synchronized String nwafuPasswordPageHtml() {
+        return "<script>var captchaSwitch = \"" + nwafuCaptchaSwitch + "\";</script>" + nwafuPasswordFormHtml();
+    }
+
+    private synchronized String nwafuErrorHtml(String message) {
+        return "<span id=\"showErrorTip\"><span>" + message + "</span></span>" + nwafuPasswordPageHtml();
     }
 
     /**
@@ -1025,6 +1100,35 @@ final class MockWpsServer implements AutoCloseable {
         }
     }
 
+    /**
+     * Two distinct real 80x30 image-captcha samples from the bundled YOLO
+     * dataset; alternate them per fetch so tests can prove a fresh image is
+     * downloaded for each retry. Falls back to the slider JPEG fixtures.
+     */
+    static byte[] nwafuImageFixture(int index) {
+        List<Path> starts = new ArrayList<>();
+        String prop = System.getProperty("cloudsync.java.root");
+        if (prop != null && !prop.isBlank()) starts.add(Path.of(prop).toAbsolutePath().normalize());
+        starts.add(Path.of(System.getProperty("user.dir", ".")).toAbsolutePath().normalize());
+        for (Path start : starts) {
+            Path dir = start;
+            for (int up = 0; up < 4 && dir != null; up++, dir = dir.getParent()) {
+                for (Path candidate : new Path[]{
+                        dir.resolve("captcha-yolo/data/live"), dir.resolve("sdk/captcha-yolo/data/live")}) {
+                    Path f = candidate.resolve(String.format("live_%02d.jpg", Math.floorMod(index, 2)));
+                    if (Files.isRegularFile(f)) {
+                        try {
+                            return Files.readAllBytes(f);
+                        } catch (IOException e) {
+                            throw new IllegalStateException("cannot read NWAFU image captcha sample " + f, e);
+                        }
+                    }
+                }
+            }
+        }
+        return nwafuFixture((Math.floorMod(index, 3)) + 1, "bigImage.jpg");
+    }
+
     private static Map<String, String> parseForm(byte[] body) {
         return parseQuery(new String(body, StandardCharsets.UTF_8));
     }
@@ -1046,6 +1150,13 @@ final class MockWpsServer implements AutoCloseable {
     private static void sendHtml(HttpExchange ex, int status, String html) throws IOException {
         byte[] bytes = html.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
+        ex.getResponseHeaders().set("Content-Length", Integer.toString(bytes.length));
+        ex.sendResponseHeaders(status, bytes.length);
+        ex.getResponseBody().write(bytes);
+    }
+
+    private static void sendBytes(HttpExchange ex, int status, String contentType, byte[] bytes) throws IOException {
+        ex.getResponseHeaders().set("Content-Type", contentType);
         ex.getResponseHeaders().set("Content-Length", Integer.toString(bytes.length));
         ex.sendResponseHeaders(status, bytes.length);
         ex.getResponseBody().write(bytes);

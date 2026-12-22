@@ -23,10 +23,13 @@ The library has five public surfaces:
    campus SSO flow (AES-encrypted CAS password, RFC 6238 TOTP MFA, CSRF,
    service ticket, `verify_active`, WPS session issuance), **including built-in
    slider-captcha auto-recognition** (`captchaSwitch=2`) with no browser,
-   external CLI, OCR model or native dependency. Credentials in
+   external CLI, OCR model or native dependency, **and the legacy 4-character
+   image captcha** (`captchaSwitch=1`) through the bundled one-shot native
+   ONNX Runtime YOLO helper (`sdk/captcha-yolo/bin/nwafu-captcha-yolo.exe`,
+   no Python required). Credentials in
    `Wps365Config` make `Wps365Client` and `WpsFolderSync` log in lazily when no
    cookie is configured and re-login automatically when the WPS session expires
-   or `grant_token` renewal fails; a slider required on that re-login is solved
+   or `grant_token` renewal fails; a captcha required on that re-login is solved
    the same way.
 5. **WPS native email/password login / auto re-login** — `WpsEmailLoginClient`
    invokes the Node/Playwright Geetest helper (repository
@@ -53,7 +56,7 @@ no-dependency mock HTTP test suite.
 
 ```powershell
 cd D:\Users\azusa\Documents\CloudSync\sdk\java
-.\build.ps1 -Task test       # clean compile + 27 mock/fixture-backed tests
+.\build.ps1 -Task test       # clean compile + 30 mock/fixture-backed tests
 .\build.ps1 -Task examples   # compile the five API examples
 .\build.ps1 -Task compile    # library classes only
 .\build.ps1 -Task clean
@@ -80,9 +83,24 @@ java -cp "build/classes;build/example-classes" examples.DirectApiExample
 - Toolchain: `java 25.0.1`, `javac 25.0.1`; all sources compiled with
   `--release 17`. `mvn` and `gradle` were not found on PATH.
 - `.\build.ps1 -Task test` → exit 0:
-  `Compiled 40 main sources`, `Compiled 3 test sources`,
-  **`Tests run: 27, passed: 27, failed: 0`** (23 pre-existing tests preserved).
+  `Compiled 41 main sources`, `Compiled 4 test sources`,
+  **`Tests run: 30, passed: 30, failed: 0`** (27 pre-existing tests preserved).
+  `javac --release 17 -Xlint:all` on all main and test sources → 0 warnings.
 - `.\build.ps1 -Task examples` → exit 0: `Compiled 5 examples`.
+- **Native image-captcha hook verified through Java** against the real bundled
+  `sdk/captcha-yolo/bin/nwafu-captcha-yolo.exe` (provider `cpu`, no Python):
+  `NwafuImageCaptcha.solve(...)` on `sdk/captcha-yolo/data/live/live_00.jpg`
+  returned `gCHD` (confidence 0.962), matching a direct helper invocation. The
+  explicit `.cmd` wrapper and a copied `bin`+`models` bundle under a path with
+  spaces were also exercised (answers `Bitm`, `MYxu`); auto-discovery from
+  `sdk/java` resolved the `.exe`. An ad-hoc `MockWpsServer` **switch=1
+  login + re-login with the real native helper** also passed: first login
+  `gCHD` (1 POST/1 fetch) → WPS session expiry → re-login fetched a different
+  sample, helper recognized `Bitm`, the mock answered `验证码错误，请重新输入`
+  → rotated switch/execution/salt + fresh image → `gCHD` → accepted
+  (`logins=2 posts=3 fetches=3 captchaFields=[gCHD, Bitm, gCHD]`, slider
+  opens=0). The default suite keeps the fake-helper path; production CAS
+  currently serves `captchaSwitch=2` (see limitations).
 - **WPS email/password helper flow** is covered by four mock/fake-helper test
   groups: config/env-reference/session-key parsing, helper auto-login and
   cookie > email > NWAFU precedence, session-file reuse plus sync re-login
@@ -406,19 +424,70 @@ distributable inside the ordinary SDK jar.
   password POSTs per login and at most 3 fresh slider challenges per solve
   (`sliderMaxAttempts`, configurable 1–5). TOTP codes remain single-use.
 
+**Legacy image captcha (`captchaSwitch=1`, native ONNX Runtime YOLO hook):**
+the login and every refreshed 401 form are parsed for
+`captchaSwitch = "1"|"2"` (missing/malformed defaults to 2). When a captcha is
+needed and the current page says `1`:
+
+- The client calls `GET /authserver/getCaptcha.htl` on the same CAS session
+  (`JSESSIONID` cookies reused, `Referer` = login page, XHR headers). The
+  response must be HTTP 200 with a non-trivial JPEG (more than 100 bytes,
+  starts `FF D8`); HTML error/login pages are rejected before any file is
+  written.
+- The JPEG is written to a private `nwafu-captcha-image-*.jpg` temp file and a
+  **single short-lived helper process** is started with
+  `<helper> <image> --json --provider <provider>`. The process exits after
+  inference, so the ONNX Runtime session and model weights are unloaded with
+  it; the temp JPEG is deleted in a `finally` block.
+- The helper's stdout JSON is parsed for `text` (confidence and
+  `provider_used` are diagnostics only): exactly four ASCII alphanumeric
+  characters, case preserved. The recognized answer is submitted as the
+  password form's `captcha` field (the slider path keeps submitting `""`).
+- The bundled helper is `sdk/captcha-yolo/bin/nwafu-captcha-yolo.exe` (the
+  `nwafu-captcha-yolo.cmd` wrapper is the fallback); **no Python is required**.
+  Resolution order: `nwafuCaptchaYoloCmd` / `NWAFU_CAPTCHA_YOLO_CMD` (a
+  file, `.exe`/`.cmd`/`.bat`, or a directory containing the helper), then the
+  bundled `sdk/captcha-yolo/bin` directory under the working directory, the
+  code location or up to six parent directories. An explicit `.py` helper is
+  supported through `NWAFU_CAPTCHA_YOLO_PYTHON`/`python` as an optional
+  non-default path.
+- Provider: `auto|cpu|dml|cuda|winml`, default `auto`, from
+  `NWAFU_CAPTCHA_YOLO_PROVIDER` / `nwafuCaptchaYoloProvider`; it is passed as
+  `--provider <provider>` and also set for the child process environment.
+  Invalid values fail with an explicit error before fetching an image.
+- A captcha-worded 401 (or an ambiguous 401 after a failed precheck) with a
+  refreshed `pwdFromId` re-parses `captchaSwitch`, `execution` and
+  `pwdEncryptSalt` from the 401 body, fetches a **new** image and retries.
+  Retries are bounded by the existing `sliderMaxAttempts` budget (default 3;
+  one password POST per image attempt). A clear wrong-username/password error
+  is still never retried, and switch=2 slider login/retry behavior is
+  unchanged.
+- `NWAFU_CAPTCHA_IMAGE=off` (or `solveImageCaptcha(false)`) disables automatic
+  image solving; when CAS requires switch=1 the login fails with a clear
+  "automatic solving is disabled" error naming `NWAFU_CAPTCHA_IMAGE`, without
+  posting the password. A missing helper, non-zero helper exit, timeout, bad
+  JSON or invalid answer is likewise reported explicitly and is not retried
+  (helper failures are automation failures, not captcha-worded rejections).
+  Never are credentials, TOTP secrets or cookies passed to the helper or put
+  in its argv.
+
 Configuration is available programmatically on `NwafuLoginOptions` (also
 mirrored on `Wps365Config.Builder` as `solveSliderCaptcha` / `forceCaptcha` /
-`captchaTrace` / `sliderMaxAttempts`, which feed the effective login options)
-and through environment variables read when the options are built (explicit
-builder calls win; `Wps365Config.fromEnvironment(Map)` honors the same
-`NWAFU_CAPTCHA_*` keys):
+`captchaTrace` / `sliderMaxAttempts` / `solveImageCaptcha` /
+`nwafuCaptchaYoloCmd` / `nwafuCaptchaYoloProvider`, which feed the effective
+login options) and through environment variables read when the options are
+built (explicit builder calls win; `Wps365Config.fromEnvironment(Map)` honors
+the same `NWAFU_CAPTCHA_*` keys):
 
 | Environment | Builder | Default | Meaning |
 |---|---|---|---|
 | `NWAFU_CAPTCHA_SLIDER=off\|0\|false\|no\|disabled` | `.solveSliderCaptcha(false)` | on | disable automatic solving; when CAS then requires a slider the login fails with an explicit error instead of silently skipping it |
-| `NWAFU_CAPTCHA_FORCE=1\|true\|yes\|on` | `.forceCaptcha(true)` | off | solve one slider even when `checkNeedCaptcha=false` (self-test / forced live check; the rest of the login is unchanged) |
-| `NWAFU_CAPTCHA_TRACE=1` | `.captchaTrace(true)` | off | print `[nwafu-captcha] hole x=… score=… moveLength=… waitMs=…` and verify `errorCode/errorMsg` to stderr (never credentials) |
-| — | `.sliderMaxAttempts(1..5)` | 3 | fresh challenges per solve |
+| `NWAFU_CAPTCHA_IMAGE=off\|0\|false\|no\|disabled` | `.solveImageCaptcha(false)` | on | disable automatic legacy image-captcha solving; when CAS requires switch=1 the login fails with an explicit error naming `NWAFU_CAPTCHA_IMAGE` |
+| `NWAFU_CAPTCHA_YOLO_CMD=<path>` | `.nwafuCaptchaYoloCmd("<path>")` | bundled `sdk/captcha-yolo/bin/nwafu-captcha-yolo.exe` / `.cmd` auto-discovery | one-shot native helper (file or directory) for switch=1 |
+| `NWAFU_CAPTCHA_YOLO_PROVIDER=auto\|cpu\|dml\|cuda\|winml` | `.nwafuCaptchaYoloProvider("...")` | `auto` | ONNX Runtime execution provider passed to the helper as `--provider` |
+| `NWAFU_CAPTCHA_FORCE=1\|true\|yes\|on` | `.forceCaptcha(true)` | off | solve a captcha (slider or image, according to `captchaSwitch`) even when `checkNeedCaptcha=false` (self-test / forced live check; the rest of the login is unchanged) |
+| `NWAFU_CAPTCHA_TRACE=1` | `.captchaTrace(true)` | off | print `[nwafu-captcha] image captcha recognized: <text> (confidence …)`, or slider `hole x=… score=… moveLength=… waitMs=…` and verify `errorCode/errorMsg`, to stderr (never credentials) |
+| — | `.sliderMaxAttempts(1..5)` | 3 | fresh slider challenges per solve; also the fresh-image/password attempt budget for switch=1 |
 
 `NwafuLoginOptions.captchaFromEnv(Map)` exposes the same pure parser for
 system-like maps. `NwafuSliderCaptcha` can also be used standalone
@@ -844,9 +913,9 @@ upload) were validated against the mock HTTP suite only.
 
 ## Tests
 
-`src/test/java/com/cloudsync/wps/AllTests.java` runs 27 test groups against the
-in-process `MockWpsServer`/`FakeEmailHelper` and the real captcha fixtures (no
-network, no external credentials):
+`src/test/java/com/cloudsync/wps/AllTests.java` runs 30 test groups against the
+in-process `MockWpsServer`/`FakeEmailHelper`/`FakeYoloHelper` and the real
+captcha fixtures (no network, no external credentials):
 
 1. auth: `islogin`, spaces, cookie rotation, unrelated-cookie preservation and
    invalid-session errors
@@ -904,22 +973,45 @@ network, no external credentials):
     `sliderMaxAttempts(1)` bounds retries without posting the password;
     wrong password with a required captcha is posted exactly once (solved
     first) and never retried, including after a failed precheck
-24. email: `wps_email`/`wps_password`/`wps_email_helper`/headless/timeout config
+24. nwafu image: `captchaSwitch` regex parsing (`1`/`2`, quoted/unquoted,
+    malformed/missing → 2, refreshed page), 4-char ASCII alphanumeric answer
+    validation, provider normalization/rejection, `NWAFU_CAPTCHA_IMAGE` off
+    tokens, helper/provider env parsing, programmatic options and
+    `Wps365Config` builder/env/`toEnvironment` round-trips for
+    `nwafuCaptchaYoloCmd`, plus auto-discovery of the bundled native helper
+25. nwafu image: full mock login + automatic re-login with `captchaSwitch=1`
+    and a fake `.cmd` helper → same-session `getCaptcha.htl` (real 80×30 JPEG
+    samples), one-shot helper argv `image --json --provider cpu`, a fresh temp
+    JPEG that is deleted after helper exit, recognized answer in the `captcha`
+    form field, no slider calls, re-login fetching/solving a new image. A wrong
+    answer → captcha-worded 401 → refreshed `captchaSwitch`/`execution`/salt →
+    **new image bytes** and second helper call → success; `sliderMaxAttempts(2)`
+    bounds retries at attempt `2/2`; `checkNeedCaptcha=false` and HTTP 503
+    precheck failure both reparse switch=1 from the 401 and recover; a clear
+    wrong password is posted exactly once and never retried
+26. nwafu image: disabled switch (programmatic and via
+    `NWAFU_CAPTCHA_IMAGE=off` env-map + real `Wps365Client`) fails explicitly
+    before any image/POST/helper call; missing explicit helper; helper exit 3
+    with stderr, bad JSON, invalid answer and missing text are clear
+    non-retryable errors with no password POST; invalid provider fails before
+    fetch; switch=2 still runs the slider path and never calls
+    `getCaptcha`/the image helper (submitting an empty `captcha` field)
+27. email: `wps_email`/`wps_password`/`wps_email_helper`/headless/timeout config
     keys, env-reference keys (reference wins over inline; missing reference
     names the variable), partial-credential errors, timeout bounds, password
     whitespace preservation, redacted `toString`, and the stable
     `wps-email-login-v1:<lowercased email>:<accountBase>` session key
-25. email: fake Node helper auto-login through `Wps365Client`; email and
+28. email: fake Node helper auto-login through `Wps365Client`; email and
     password appear only in helper env (not argv), `--cookie-out` and
     `WPS_HEADLESS=1` are passed, helper cookie is installed, cookie-only client
     does not call the helper, and precedence is verified as cookie > email >
     NWAFU (valid cookie invokes neither; both email+NWAFU configured invokes
     only email)
-26. email: `WpsFolderSync` auto-login, session-file reuse by a new client
+29. email: `WpsFolderSync` auto-login, session-file reuse by a new client
     without another helper call, WPS session expiry → grant failure → one
     automatic email-helper re-login → original sync request retried and
     uploaded
-27. email: helper non-zero exit, `result!=ok`, invalid JSON, missing cookie
+30. email: helper non-zero exit, `result!=ok`, invalid JSON, missing cookie
     file, and a hanging helper with a 5 s timeout (killed; bounded elapsed and
     clear message); no password/cookie leak in any error; helper directory
     path resolution, `tools/wps-email-login` discovery, and missing-explicit-
@@ -934,7 +1026,15 @@ the slider flow (toSlider/open with real fixture images, server-side `sign`
 decryption and payload/target validation, rejected-challenge retry and
 execution/salt rotation on 401). `FakeEmailHelper` is a generated Node script
 that emulates the helper contract (env-only creds, `--cookie-out`, JSON
-summary) and records argv/env-presence for secrecy assertions. It
+summary) and records argv/env-presence for secrecy assertions. `FakeYoloHelper`
+is a generated Node script behind a `.cmd`/`.sh` wrapper that emulates the
+native YOLO helper's `image --json --provider <p>` contract, records argv,
+provider env and the SHA-256/size of the JPEG it read (proving a distinct
+image per retry and that the temp file existed), and can fail or return
+malformed output. The mock serves two distinct real 80×30 captcha
+JPEGs and models switch=1/switch=2, `captchaSwitch` in login/401 HTML,
+same-session `getCaptcha.htl`, `captcha` form-field checking and
+execution/salt rotation. It
 asserts storage requests carry no Cookie, rapid hits skip object storage,
 block merge runs, and downloaded/uploaded bytes match.
 
@@ -951,7 +1051,7 @@ sdk/java/
     WpsAuthException, WpsIntegrityException, NwafuLoginException,
     WpsEmailLoginException
     auth/                        NwafuLoginClient, NwafuCredentials, NwafuSession,
-                                 NwafuLoginOptions, NwafuSliderCaptcha,
+                                 NwafuLoginOptions, NwafuSliderCaptcha, NwafuImageCaptcha,
                                  WpsEmailLoginClient, WpsEmailCredentials,
                                  WpsEmailLoginOptions, WpsEmailSession
     model/                       WpsFile, WpsSpace, WpsHistory, WpsLoginInfo, WpsRapidUpload
@@ -964,7 +1064,7 @@ sdk/java/
     cli/Wps365LiveSmoke.java
   src/main/resources/META-INF/services/java.nio.file.spi.FileSystemProvider
   src/test/java/com/cloudsync/wps/
-    MockWpsServer.java, FakeEmailHelper.java, AllTests.java
+    MockWpsServer.java, FakeEmailHelper.java, FakeYoloHelper.java, AllTests.java
 ```
 
 ## Known limitations
@@ -1001,12 +1101,26 @@ sdk/java/
 - The built-in slider solver handles the current jigsaw captcha
   (`captchaSwitch=2`, `toSliderCaptcha`/`openSliderCaptcha`/`verifySliderCaptcha`).
   The legacy 4-character image captcha (`captchaSwitch=1`,
-  `/authserver/getCaptcha.htl`) is not OCR-solved, and an unrelated risk page
-  or account-freeze page is surfaced in the error message. The detector uses
-  the white-stroke/alpha-outline heuristic verified on the three supplied
-  fixtures and one live challenge; a future CAS visual/track-validation change may
-  need recalibration (`NWAFU_CAPTCHA_TRACE` reports target x/score/moveLength
-  and the verify result without credentials).
+  `/authserver/getCaptcha.htl`) is not solved in pure Java: it runs the bundled
+  native ONNX Runtime YOLO helper (`sdk/captcha-yolo/bin/nwafu-captcha-yolo.exe`
+  or `.cmd`, model under `sdk/captcha-yolo/models`, no Python). Its
+  `captchaSwitch=1` login/re-login/retry/error matrix is mock verified (with
+  both the fake helper and, for one ad-hoc login + wrong-answer re-login flow,
+  the real native helper); the production CAS currently serves
+  `captchaSwitch=2` (the slider path is live-verified), so a real switch=1 CAS
+  response was not triggered live. The native helper itself was exercised from
+  Java on real bundled captcha samples (`.exe`, `.cmd`, and a spaced path, CPU
+  provider); DML/CUDA
+  acceleration was not available on this host and `auto` may fall back to CPU.
+  Each image attempt starts a fresh helper process (model reload; measured
+  ~0.4 s load / ~27 ms inference in the helper's own JSON on this CPU host).
+  Non-Windows hosts need an executable helper wrapper via `nwafuCaptchaYoloCmd`.
+  An unrelated risk page or account-freeze page is surfaced in the error
+  message. The slider detector uses the white-stroke/alpha-outline heuristic
+  verified on the three supplied fixtures and one live challenge; a future CAS
+  visual/track-validation change may need recalibration
+  (`NWAFU_CAPTCHA_TRACE` reports target x/score/moveLength and the verify
+  result without credentials).
 - In-memory file buffering for downloads, ordinary uploads and NIO channels;
   no persistent block-upload resume cache; no watch service / cloudpush.
 - Hidden names (leading `.`) are rejected for uploads/NIO creation and skipped

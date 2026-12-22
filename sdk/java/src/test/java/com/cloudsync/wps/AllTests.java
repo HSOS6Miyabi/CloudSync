@@ -2,6 +2,7 @@ package com.cloudsync.wps;
 
 import com.cloudsync.wps.internal.Checksums;
 import com.cloudsync.wps.auth.NwafuCredentials;
+import com.cloudsync.wps.auth.NwafuImageCaptcha;
 import com.cloudsync.wps.auth.NwafuLoginClient;
 import com.cloudsync.wps.auth.NwafuLoginOptions;
 import com.cloudsync.wps.auth.NwafuSliderCaptcha;
@@ -149,6 +150,9 @@ public final class AllTests {
         test("nwafu: slider captcha auto-login and automatic re-login", AllTests::nwafuCaptchaLoginAndRelogin);
         test("nwafu: captcha 401 fallback after false/transient checkNeedCaptcha", AllTests::nwafuCaptchaDeferredAndPrecheckFailure);
         test("nwafu: forced captcha, disabled off switch, slider retry and wrong-password safety", AllTests::nwafuCaptchaForceDisableRetryWrongPassword);
+        test("nwafu: image captcha helper contract, switch parsing and config/env switches", AllTests::nwafuImageCaptchaContractAndConfig);
+        test("nwafu: image captcha auto-login, fresh-image retry, bounded attempts and wrong-password safety", AllTests::nwafuImageCaptchaLoginRetryFallback);
+        test("nwafu: image captcha disabled/missing/failing helper and switch2 regression", AllTests::nwafuImageCaptchaDisabledFailuresSwitch2);
         test("email: config keys, env references, helper options and stable session key", AllTests::emailConfigAndSessionKey);
         test("email: helper auto-login, env-only credentials and cookie > email > NWAFU precedence", AllTests::emailAutoLoginAndPrecedence);
         test("email: session-file reuse and automatic re-login through WpsFolderSync", AllTests::emailSessionReuseAndSyncRelogin);
@@ -783,8 +787,9 @@ public final class AllTests {
                 .clockSeconds(clock::get)
                 .sleeper(seconds -> clock.addAndGet(seconds))
                 // Keep mock tests deterministic even when run under
-                // NWAFU_CAPTCHA_FORCE/TRACE/SLIDER from a live-check shell.
-                .solveSliderCaptcha(true).forceCaptcha(false).captchaTrace(false);
+                // NWAFU_CAPTCHA_* from a live-check shell.
+                .solveSliderCaptcha(true).forceCaptcha(false).captchaTrace(false)
+                .solveImageCaptcha(true).nwafuCaptchaYoloProvider("auto").nwafuCaptchaYoloCmd(null);
     }
 
     private static Wps365Config nwafuConfig(MockWpsServer srv, AtomicLong clock, String password) {
@@ -1347,6 +1352,439 @@ public final class AllTests {
             eq(0, srv.nwafuSliderOpens(), "no slider wasted on a clear wrong-password error");
             eq(0, srv.nwafuSliderVerifies(), "no slider verification on a clear wrong-password error");
             eq(0, srv.nwafuLogins(), "no WPS login for wrong password after precheck failure");
+        }
+    }
+
+    private static NwafuLoginOptions imageOptions(MockWpsServer srv, AtomicLong clock, FakeYoloHelper helper,
+                                                  String provider) {
+        return nwafuBaseOptions(srv, clock)
+                .solveImageCaptcha(true)
+                .nwafuCaptchaYoloCmd(helper.path().toString())
+                .nwafuCaptchaYoloProvider(provider)
+                .build();
+    }
+
+    private static void nwafuImageCaptchaContractAndConfig() throws Exception {
+        eq(2, NwafuImageCaptcha.parseSwitch("var captchaSwitch = \"2\";"), "captchaSwitch quoted 2");
+        eq(1, NwafuImageCaptcha.parseSwitch("var captchaSwitch = '1';"), "captchaSwitch single-quoted 1");
+        eq(1, NwafuImageCaptcha.parseSwitch("captchaSwitch=1"), "captchaSwitch unquoted 1");
+        eq(2, NwafuImageCaptcha.parseSwitch("captchaSwitch = 2"), "captchaSwitch plain 2");
+        eq(2, NwafuImageCaptcha.parseSwitch("captchaSwitch = \"abc\""), "malformed switch defaults to slider");
+        eq(2, NwafuImageCaptcha.parseSwitch(null), "missing switch defaults to slider");
+        eq(1, NwafuImageCaptcha.parseSwitch("<script>var captchaSwitch = \"1\";</script><form id=\"pwdFromId\"></form>"),
+                "switch parsed from a refreshed form page");
+
+        eq("Ab3d", NwafuImageCaptcha.normalizeAnswer(" Ab3d "), "valid 4-char answer keeps case and trims");
+        for (String bad : new String[]{"abc", "abcde", "ab-1", "a b c", "", null}) {
+            eq(null, NwafuImageCaptcha.normalizeAnswer(bad), "invalid answer rejected: " + bad);
+        }
+        eq("auto", NwafuImageCaptcha.normalizeProvider(null), "null provider defaults to auto");
+        eq("auto", NwafuImageCaptcha.normalizeProvider("  "), "blank provider defaults to auto");
+        eq("cpu", NwafuImageCaptcha.normalizeProvider(" CPU "), "provider trimmed/lowercased");
+        for (String p : new String[]{"auto", "cpu", "dml", "cuda", "winml"}) {
+            eq(p, NwafuImageCaptcha.normalizeProvider(p), "provider accepted: " + p);
+        }
+        try {
+            NwafuImageCaptcha.normalizeProvider("rocm");
+            throw new AssertionError("invalid provider should fail");
+        } catch (NwafuLoginException e) {
+            check(e.getMessage().contains("invalid NWAFU_CAPTCHA_YOLO_PROVIDER"),
+                    "invalid provider names the env variable: " + e.getMessage());
+        }
+
+        NwafuLoginOptions.CaptchaEnvironment imageOff =
+                NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_IMAGE", "off"));
+        check(!imageOff.solveImageCaptcha() && imageOff.solveSliderCaptcha(),
+                "NWAFU_CAPTCHA_IMAGE=off disables image captcha only");
+        for (String value : new String[]{"0", "false", "no", "disabled", "OFF"}) {
+            check(!NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_IMAGE", value)).solveImageCaptcha(),
+                    "NWAFU_CAPTCHA_IMAGE=" + value + " disables image solving");
+        }
+        check(NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_IMAGE", "on")).solveImageCaptcha(),
+                "NWAFU_CAPTCHA_IMAGE=on keeps image solving enabled");
+        NwafuLoginOptions.CaptchaEnvironment imageEnv = NwafuLoginOptions.captchaFromEnv(Map.of(
+                "NWAFU_CAPTCHA_YOLO_CMD", " C:/helper/nwafu-captcha-yolo.exe ",
+                "NWAFU_CAPTCHA_YOLO_PROVIDER", " CPU "));
+        eq("C:/helper/nwafu-captcha-yolo.exe", imageEnv.imageCaptchaYoloCmd(), "helper env trimmed");
+        eq("cpu", imageEnv.imageCaptchaYoloProvider(), "provider env normalized");
+        check(imageEnv.solveImageCaptcha() && imageEnv.solveSliderCaptcha(), "image and slider default on");
+        NwafuLoginOptions.CaptchaEnvironment sliderOffOnly =
+                NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_SLIDER", "off"));
+        check(!sliderOffOnly.solveSliderCaptcha() && sliderOffOnly.solveImageCaptcha(),
+                "NWAFU_CAPTCHA_SLIDER=off leaves image solving enabled");
+
+        NwafuLoginOptions imageTuned = NwafuLoginOptions.builder()
+                .solveImageCaptcha(false).nwafuCaptchaYoloCmd("C:/helper/nwafu-captcha-yolo.cmd")
+                .nwafuCaptchaYoloProvider("cuda").build();
+        check(!imageTuned.solveImageCaptcha() && "cuda".equals(imageTuned.nwafuCaptchaYoloProvider())
+                        && "C:/helper/nwafu-captcha-yolo.cmd".equals(imageTuned.nwafuCaptchaYoloCmd()),
+                "programmatic image-captcha settings win");
+        check("cuda".equals(imageTuned.toBuilder().build().nwafuCaptchaYoloProvider()),
+                "NwafuLoginOptions.toBuilder preserves image settings");
+
+        Map<String, Object> env = new java.util.LinkedHashMap<>();
+        env.put("nwafuUsername", "20260001");
+        env.put("nwafuPassword", "mock-campus-password");
+        env.put("nwafuTotpSecret", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        env.put("NWAFU_CAPTCHA_IMAGE", "off");
+        env.put("NWAFU_CAPTCHA_YOLO_CMD", "C:/helper/nwafu-captcha-yolo.exe");
+        env.put("NWAFU_CAPTCHA_YOLO_PROVIDER", "cpu");
+        Wps365Config envCfg = Wps365Config.fromEnvironment(env);
+        NwafuLoginOptions envOpts = envCfg.effectiveNwafuLoginOptions();
+        check(!envOpts.solveImageCaptcha(), "fromEnvironment(Map) NWAFU_CAPTCHA_IMAGE=off reaches login options");
+        eq("C:/helper/nwafu-captcha-yolo.exe", envOpts.nwafuCaptchaYoloCmd(), "fromEnvironment(Map) helper path");
+        eq("cpu", envOpts.nwafuCaptchaYoloProvider(), "fromEnvironment(Map) provider");
+
+        Wps365Config config = Wps365Config.builder()
+                .nwafuCredentials("20260001", "mock-campus-password", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+                .solveImageCaptcha(false).nwafuCaptchaYoloCmd("C:/helper/nwafu-captcha-yolo.exe")
+                .nwafuCaptchaYoloProvider("dml").build();
+        eq("C:/helper/nwafu-captcha-yolo.exe", config.nwafuCaptchaYoloCmd(), "config exposes helper path");
+        NwafuLoginOptions configOpts = config.effectiveNwafuLoginOptions();
+        check(!configOpts.solveImageCaptcha() && "dml".equals(configOpts.nwafuCaptchaYoloProvider())
+                        && "C:/helper/nwafu-captcha-yolo.exe".equals(configOpts.nwafuCaptchaYoloCmd()),
+                "Wps365Config builder image-captcha switches reach effective login options");
+        NwafuLoginOptions roundOpts = Wps365Config.fromEnvironment(config.toEnvironment()).effectiveNwafuLoginOptions();
+        check(!roundOpts.solveImageCaptcha() && "dml".equals(roundOpts.nwafuCaptchaYoloProvider())
+                        && "C:/helper/nwafu-captcha-yolo.exe".equals(roundOpts.nwafuCaptchaYoloCmd()),
+                "Wps365Config.toEnvironment/fromEnvironment round-trips image-captcha settings");
+
+        String discovered = NwafuImageCaptcha.resolveHelper(null);
+        check(Files.isRegularFile(Path.of(discovered)), "bundled native helper auto-discovered: " + discovered);
+        check(discovered.endsWith("nwafu-captcha-yolo.exe") || discovered.endsWith("nwafu-captcha-yolo.cmd"),
+                "auto-discovery prefers the bundled exe/cmd: " + discovered);
+    }
+
+    private static void nwafuImageCaptchaLoginRetryFallback() throws Exception {
+        // captchaSwitch=1 + checkNeedCaptcha=true: fetch the image, invoke the
+        // one-shot helper once with the documented argv, submit the recognized
+        // answer in the password form's captcha field, and re-solve on re-login.
+        try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper("success")) {
+            srv.requireNwafuImageCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD,
+                    imageOptions(srv, clock, helper, "cpu")));
+            WpsLoginInfo info = client.authenticate();
+            eq(MockWpsServer.USER_ID, info.userId(), "image-captcha login identity");
+            eq(1, srv.nwafuLogins(), "one WPS login after image captcha");
+            eq(1, srv.nwafuPasswordPosts(), "one password POST carrying the image answer");
+            eq(List.of(MockWpsServer.NWAFU_IMAGE_ANSWER), srv.nwafuCaptchaFields(),
+                    "captcha form field contains the helper's 4-character answer");
+            eq(1, srv.nwafuImageFetches(), "one getCaptcha request");
+            eq(1, helper.count(), "one one-shot native helper invocation");
+            eq(0, srv.nwafuSliderOpens(), "switch=1 did not touch the slider challenge");
+            eq(0, srv.nwafuToSliderCalls(), "switch=1 did not open toSliderCaptcha");
+            check(srv.nwafuImageAuthCookieSeen(), "getCaptcha shared the CAS JSESSIONID session");
+            Map<String, Object> call = helper.lastCall();
+            List<Object> args = Json.list(call, "args");
+            eq(4, args.size(), "helper argv is image --json --provider <provider>");
+            String imageArg = String.valueOf(args.get(0));
+            check(imageArg.endsWith(".jpg") && imageArg.contains("nwafu-captcha-image-"),
+                    "helper image argument was the private temp JPEG: " + imageArg);
+            check(String.valueOf(call.get("imageSha256")).length() == 64,
+                    "helper read the temp JPEG while it existed (sha256 recorded)");
+            eq("--json", args.get(1), "helper --json flag");
+            eq("--provider", args.get(2), "helper --provider flag");
+            eq("cpu", args.get(3), "configured provider passed to helper");
+            eq("cpu", call.get("provider"), "fake helper saw --provider cpu");
+            eq("cpu", call.get("envProvider"), "helper env NWAFU_CAPTCHA_YOLO_PROVIDER matches provider");
+            long imageSize = Json.longValue(call, "imageSize");
+            check(imageSize > 100, "helper received a non-trivial JPEG (" + imageSize + " bytes)");
+            check(!Files.exists(Path.of(imageArg)), "captcha temp image was removed after the one-shot helper exited");
+            check(!args.toString().contains(MockWpsServer.NWAFU_PASSWORD), "password not in helper argv");
+            eq(1, srv.nwafuOtpSubmits(), "TOTP submitted once after image captcha");
+            check(client.cookieHeader().contains("wps_sid=nwafu-sid-1"), "issued WPS session installed");
+
+            srv.expireWpsSession();
+            eq(2, client.listSpaces().size(), "listing works after automatic image-captcha re-login");
+            eq(2, srv.nwafuLogins(), "exactly one automatic re-login");
+            eq(2, srv.nwafuPasswordPosts(), "re-login posted the password once");
+            eq(2, srv.nwafuImageFetches(), "re-login fetched a fresh image captcha");
+            eq(2, helper.count(), "re-login invoked the helper once more");
+            eq(List.of(MockWpsServer.NWAFU_IMAGE_ANSWER, MockWpsServer.NWAFU_IMAGE_ANSWER), srv.nwafuCaptchaFields(),
+                    "both password POSTs carried the recognized answer");
+            eq(0, srv.nwafuSliderOpens(), "re-login did not touch the slider");
+            eq(2, srv.nwafuOtpSubmits(), "fresh TOTP for re-login");
+            check(client.cookieHeader().contains("wps_sid=nwafu-sid-2"), "re-login replaced the WPS cookie");
+        }
+
+        // A captcha-worded 401 with a refreshed pwdFromId re-parses the rotated
+        // switch/execution/salt, downloads a new image (distinct bytes), and
+        // succeeds on the second answer within the sliderMaxAttempts budget.
+        try (MockWpsServer srv = new MockWpsServer();
+             FakeYoloHelper helper = new FakeYoloHelper("success", "wR0n", MockWpsServer.NWAFU_IMAGE_ANSWER)) {
+            srv.requireNwafuImageCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD,
+                    imageOptions(srv, clock, helper, "auto")));
+            client.authenticate();
+            eq(1, srv.nwafuLogins(), "login succeeds after a wrong image answer is retried");
+            eq(2, srv.nwafuPasswordPosts(), "wrong-answer POST rejected, second POST accepted");
+            eq(2, srv.nwafuImageFetches(), "a fresh image captcha was fetched for the retry");
+            eq(2, helper.count(), "helper invoked once per fresh image");
+            eq(List.of("wR0n", MockWpsServer.NWAFU_IMAGE_ANSWER), srv.nwafuCaptchaFields(),
+                    "retry submitted the newly recognized answer");
+            List<Map<String, Object>> calls = helper.calls();
+            String firstHash = String.valueOf(calls.get(0).get("imageSha256"));
+            String secondHash = String.valueOf(calls.get(1).get("imageSha256"));
+            check(!firstHash.equals(secondHash), "retry helper received different image bytes");
+            eq("auto", calls.get(1).get("provider"), "auto provider passed through");
+            eq("e1s2", srv.nwafuLastAcceptedExecution(), "retry used the refreshed execution token");
+            eq("fedcba0987654321", srv.nwafuCurrentSalt(), "retry encrypted with the refreshed salt");
+            eq(0, srv.nwafuSliderOpens(), "image retry never touched the slider");
+            eq(1, srv.nwafuOtpSubmits(), "TOTP submitted once after image retry");
+        }
+
+        // The image-captcha retry budget is the existing sliderMaxAttempts:
+        // sliderMaxAttempts(2) allows two image/password attempts, then stops.
+        try (MockWpsServer srv = new MockWpsServer();
+             FakeYoloHelper helper = new FakeYoloHelper("success", "wR0n")) {
+            srv.requireNwafuImageCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            NwafuLoginOptions opts = nwafuBaseOptions(srv, clock).sliderMaxAttempts(2)
+                    .nwafuCaptchaYoloCmd(helper.path().toString()).nwafuCaptchaYoloProvider("cpu").build();
+            try {
+                new NwafuLoginClient(opts).login(MockWpsServer.NWAFU_USERNAME,
+                        MockWpsServer.NWAFU_PASSWORD, MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("image captcha budget exhaustion should fail");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("attempt 2/2"), "bounded error names image attempts: " + e.getMessage());
+                check(e.getMessage().contains("验证码错误"), "bounded error preserves server captcha message: " + e.getMessage());
+                check(!e.getMessage().contains(MockWpsServer.NWAFU_PASSWORD), "image error does not leak password");
+            }
+            eq(0, srv.nwafuLogins(), "no WPS login when image attempts are exhausted");
+            eq(2, srv.nwafuPasswordPosts(), "one password POST per image attempt");
+            eq(2, srv.nwafuImageFetches(), "one fresh image per attempt");
+            eq(2, helper.count(), "one helper invocation per attempt");
+            eq(0, srv.nwafuSliderOpens(), "slider unused");
+            eq(0, srv.nwafuOtpSubmits(), "no TOTP submitted when image attempts exhausted");
+        }
+
+        // checkNeedCaptcha=false but the first password POST rejects with a
+        // captcha-worded 401 whose refreshed form declares captchaSwitch=1:
+        // the retry reparses switch/execution/salt from the 401, then fetches
+        // and solves the image on the new form.
+        try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper("success")) {
+            srv.challengeNwafuImageCaptchaOnPasswordPost();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD,
+                    imageOptions(srv, clock, helper, "cpu")));
+            client.authenticate();
+            eq(1, srv.nwafuLogins(), "login succeeds after refreshed switch=1 captcha retry");
+            eq(2, srv.nwafuPasswordPosts(), "first captcha-less POST rejected, second accepted");
+            eq(1, srv.nwafuImageFetches(), "image fetched only after the 401 exposed switch=1");
+            eq(1, helper.count(), "helper invoked once on the refreshed switch=1 form");
+            eq(List.of("", MockWpsServer.NWAFU_IMAGE_ANSWER), srv.nwafuCaptchaFields(),
+                    "first POST had an empty captcha field; retry submitted the recognized answer");
+            eq("e1s2", srv.nwafuLastAcceptedExecution(), "retry used the rotated execution from the 401 HTML");
+            eq("fedcba0987654321", srv.nwafuCurrentSalt(), "retry used the rotated salt from the 401 HTML");
+            eq(0, srv.nwafuSliderOpens(), "refreshed switch=1 chose image, not slider");
+            eq(1, srv.nwafuOtpSubmits(), "TOTP submitted once");
+            eq(2, client.listSpaces().size(), "issued session works");
+        }
+
+        // checkNeedCaptcha transient failure (HTTP 503) with switch=1: the
+        // password POST's captcha 401 must still drive a fresh image retry.
+        try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper("success")) {
+            srv.failNwafuImageCaptchaPrecheck();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD,
+                    imageOptions(srv, clock, helper, "cpu")));
+            WpsLoginInfo info = client.authenticate();
+            eq(MockWpsServer.USER_ID, info.userId(), "login survives failed precheck with switch=1");
+            eq(2, srv.nwafuPasswordPosts(), "captcha-worded 401 after failed precheck retried once");
+            eq(1, srv.nwafuImageFetches(), "one image fetched after failed precheck");
+            eq(1, helper.count(), "helper invoked once after failed precheck");
+            eq(List.of("", MockWpsServer.NWAFU_IMAGE_ANSWER), srv.nwafuCaptchaFields(),
+                    "precheck-failure retry submitted the recognized answer");
+            eq("e1s2", srv.nwafuLastAcceptedExecution(), "precheck-failure retry used the refreshed execution");
+        }
+
+        // Wrong password with a required image captcha: solve it, POST once,
+        // never retry a clear wrong-credential error.
+        try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper("success")) {
+            srv.requireNwafuImageCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            try {
+                new NwafuLoginClient(imageOptions(srv, clock, helper, "cpu")).login(MockWpsServer.NWAFU_USERNAME,
+                        "wrong-campus-password", MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("wrong password should fail");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("账号或密码错误"), "wrong-password error preserved: " + e.getMessage());
+                check(!e.getMessage().contains("wrong-campus-password"), "wrong-password error does not leak password");
+            }
+            eq(1, srv.nwafuPasswordPosts(), "clear wrong password retried zero times with image captcha");
+            eq(1, srv.nwafuImageFetches(), "image solved before the single wrong-password POST");
+            eq(1, helper.count(), "helper invoked once before the single wrong-password POST");
+            eq(0, srv.nwafuLogins(), "no WPS login for a wrong password");
+            eq(0, srv.nwafuOtpSubmits(), "no TOTP submitted for a wrong password");
+        }
+        // Wrong password while checkNeedCaptcha fails and switch=1: no image is
+        // wasted and the wrong-credential error is still not retried.
+        try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper("success")) {
+            srv.failNwafuImageCaptchaPrecheck();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            try {
+                new NwafuLoginClient(imageOptions(srv, clock, helper, "cpu")).login(MockWpsServer.NWAFU_USERNAME,
+                        "wrong-campus-password", MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("wrong password with failed precheck should fail");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("账号或密码错误"), "wrong-password error preserved after failed precheck");
+            }
+            eq(1, srv.nwafuPasswordPosts(), "wrong credential retried zero times even after failed precheck");
+            eq(0, srv.nwafuImageFetches(), "no image wasted on a clear wrong-password error");
+            eq(0, helper.count(), "no helper invocation on a clear wrong-password error");
+            eq(0, srv.nwafuLogins(), "no WPS login for wrong password after failed precheck");
+        }
+    }
+
+    private static void nwafuImageCaptchaDisabledFailuresSwitch2() throws Exception {
+        // Programmatic off switch: explicit error, no getCaptcha, helper or POST.
+        try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper("success")) {
+            srv.requireNwafuImageCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            NwafuLoginOptions disabled = nwafuBaseOptions(srv, clock).solveImageCaptcha(false)
+                    .nwafuCaptchaYoloCmd(helper.path().toString()).build();
+            try {
+                new NwafuLoginClient(disabled).login(MockWpsServer.NWAFU_USERNAME,
+                        MockWpsServer.NWAFU_PASSWORD, MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("image captcha disabled should fail when switch=1 requires it");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("image captcha"), "disabled error names image captcha: " + e.getMessage());
+                check(e.getMessage().contains("automatic solving is disabled"), "disabled error is explicit: " + e.getMessage());
+                check(e.getMessage().contains("NWAFU_CAPTCHA_IMAGE"), "disabled error names the env switch: " + e.getMessage());
+                check(!e.getMessage().contains(MockWpsServer.NWAFU_PASSWORD), "disabled error does not leak password");
+            }
+            eq(0, srv.nwafuPasswordPosts(), "password not posted when image solving is disabled");
+            eq(0, srv.nwafuImageFetches(), "no image fetched when solving is disabled");
+            eq(0, helper.count(), "helper not invoked when solving is disabled");
+            eq(0, srv.nwafuSliderOpens(), "no slider opened when image solving is disabled");
+            eq(0, srv.nwafuLogins(), "no WPS login when solving is disabled");
+        }
+
+        // NWAFU_CAPTCHA_IMAGE=off through the system-like environment map and
+        // a real Wps365Client flow: same clear disabled error.
+        try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper("success")) {
+            srv.requireNwafuImageCaptcha();
+            Map<String, Object> env = new java.util.LinkedHashMap<>();
+            env.put("WPS365_ACCOUNT_BASE", srv.baseUrl());
+            env.put("WPS365_DRIVE_BASE", srv.baseUrl());
+            env.put("WPS365_PLUS_BASE", srv.baseUrl());
+            env.put("nwafuUsername", MockWpsServer.NWAFU_USERNAME);
+            env.put("nwafuPassword", MockWpsServer.NWAFU_PASSWORD);
+            env.put("nwafuTotpSecret", MockWpsServer.NWAFU_TOTP_SECRET);
+            env.put("nwafuAuthBase", srv.baseUrl());
+            env.put("NWAFU_CAPTCHA_IMAGE", "off");
+            env.put("NWAFU_CAPTCHA_YOLO_CMD", helper.path().toString());
+            Wps365Config cfg = Wps365Config.fromEnvironment(env);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            try {
+                new Wps365Client(cfg).authenticate();
+                throw new AssertionError("NWAFU_CAPTCHA_IMAGE=off should fail when switch=1 requires it");
+            } catch (WpsAuthException e) {
+                check(e.getMessage().contains("NWAFU_CAPTCHA_IMAGE") && e.getMessage().contains("disabled"),
+                        "env off error is clear: " + e.getMessage());
+            }
+            eq(0, srv.nwafuPasswordPosts(), "env-off: password not posted");
+            eq(0, srv.nwafuImageFetches(), "env-off: no getCaptcha request");
+            eq(0, helper.count(), "env-off: helper not invoked");
+        }
+
+        // Missing explicit helper path: clear error, no image fetch, no POST.
+        try (MockWpsServer srv = new MockWpsServer()) {
+            srv.requireNwafuImageCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            String missing = Path.of(System.getProperty("java.io.tmpdir", "."), "no-such-nwafu-yolo-helper.exe").toString();
+            NwafuLoginOptions opts = nwafuBaseOptions(srv, clock).solveImageCaptcha(true)
+                    .nwafuCaptchaYoloCmd(missing).nwafuCaptchaYoloProvider("cpu").build();
+            try {
+                new NwafuLoginClient(opts).login(MockWpsServer.NWAFU_USERNAME,
+                        MockWpsServer.NWAFU_PASSWORD, MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("missing helper should fail");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("was not found"), "missing helper error is explicit: " + e.getMessage());
+                check(e.getMessage().contains("nwafuCaptchaYoloCmd") || e.getMessage().contains("NWAFU_CAPTCHA_YOLO_CMD"),
+                        "missing helper error names the configuration: " + e.getMessage());
+            }
+            eq(0, srv.nwafuPasswordPosts(), "password not posted when helper is missing");
+            eq(0, srv.nwafuImageFetches(), "no image fetched when helper is missing");
+            eq(0, srv.nwafuLogins(), "no WPS login when helper is missing");
+        }
+
+        // Helper non-zero exit, malformed JSON, invalid answer, missing text:
+        // each is a clear non-retryable error with no password POST.
+        for (String mode : new String[]{"fail", "badjson", "invalid", "missing_text"}) {
+            try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper(mode)) {
+                srv.requireNwafuImageCaptcha();
+                AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+                NwafuLoginClient.resetTotpReplayCacheForTests();
+                try {
+                    new NwafuLoginClient(imageOptions(srv, clock, helper, "cpu")).login(MockWpsServer.NWAFU_USERNAME,
+                            MockWpsServer.NWAFU_PASSWORD, MockWpsServer.NWAFU_TOTP_SECRET);
+                    throw new AssertionError("helper mode " + mode + " should fail");
+                } catch (NwafuLoginException e) {
+                    String msg = e.getMessage();
+                    if (mode.equals("fail")) {
+                        check(msg.contains("helper failed (exit 3)") && msg.contains("mock inference error"),
+                                "helper exit failure reports exit and stderr: " + msg);
+                    } else if (mode.equals("badjson")) {
+                        check(msg.contains("decode NWAFU image-captcha helper JSON"), "bad JSON error is clear: " + msg);
+                    } else if (mode.equals("invalid")) {
+                        check(msg.contains("invalid answer") && msg.contains("ab-1"), "invalid answer error is clear: " + msg);
+                    } else {
+                        check(msg.contains("missing text"), "missing text error is clear: " + msg);
+                    }
+                    check(!msg.contains(MockWpsServer.NWAFU_PASSWORD), "helper failure error does not leak password");
+                }
+                eq(0, srv.nwafuPasswordPosts(), "password not posted after helper mode " + mode);
+                eq(1, srv.nwafuImageFetches(), "one image fetched for helper mode " + mode);
+                eq(1, helper.count(), "helper invoked once for mode " + mode);
+                eq(0, srv.nwafuLogins(), "no WPS login after helper mode " + mode);
+            }
+        }
+
+        // Invalid provider is rejected before fetching an image or running the helper.
+        try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper("success")) {
+            srv.requireNwafuImageCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            NwafuLoginOptions opts = nwafuBaseOptions(srv, clock).solveImageCaptcha(true)
+                    .nwafuCaptchaYoloCmd(helper.path().toString()).nwafuCaptchaYoloProvider("rocm").build();
+            try {
+                new NwafuLoginClient(opts).login(MockWpsServer.NWAFU_USERNAME,
+                        MockWpsServer.NWAFU_PASSWORD, MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("invalid provider should fail");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("invalid NWAFU_CAPTCHA_YOLO_PROVIDER"),
+                        "invalid provider reported before solving: " + e.getMessage());
+            }
+            eq(0, srv.nwafuImageFetches(), "no image fetched for invalid provider");
+            eq(0, helper.count(), "helper not invoked for invalid provider");
+            eq(0, srv.nwafuPasswordPosts(), "password not posted for invalid provider");
+        }
+
+        // switch2 regression: the slider remains the path for captchaSwitch=2;
+        // an unconsumed/broken image helper is never touched.
+        try (MockWpsServer srv = new MockWpsServer(); FakeYoloHelper helper = new FakeYoloHelper("fail")) {
+            srv.requireNwafuCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD,
+                    imageOptions(srv, clock, helper, "cpu")));
+            client.authenticate();
+            eq(1, srv.nwafuLogins(), "switch=2 slider login still succeeds");
+            eq(1, srv.nwafuSliderOpens(), "switch=2 opened one slider challenge");
+            eq(1, srv.nwafuSliderVerifies(), "switch=2 verified one slider signature");
+            eq(1, srv.nwafuToSliderCalls(), "switch=2 initialised the slider page");
+            eq(0, srv.nwafuSliderRejects(), "switch=2 slider accepted first try");
+            eq(0, srv.nwafuImageFetches(), "switch=2 never called getCaptcha");
+            eq(0, helper.count(), "switch=2 never invoked the image helper");
+            eq(List.of(""), srv.nwafuCaptchaFields(), "switch=2 submits an empty captcha field");
+            eq(1, srv.nwafuOtpSubmits(), "switch=2 TOTP submitted once");
         }
     }
 

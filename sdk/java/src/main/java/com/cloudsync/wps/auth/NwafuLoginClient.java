@@ -42,7 +42,11 @@ import java.util.regex.Pattern;
  * {@code passport/secure/api/login} → {@code islogin} verification.
  *
  * <p>No browser, JavaScript engine, Geetest or ECDSA device signature is
- * required. The password/TOTP secret/cookie values are never logged or included
+ * required. The jigsaw slider ({@code captchaSwitch=2}) is solved in-process;
+ * the legacy 4-character image captcha ({@code captchaSwitch=1}) is passed to
+ * the bundled one-shot native ONNX Runtime YOLO helper via
+ * {@link NwafuImageCaptcha} (no Python required for the native executable).
+ * The password/TOTP secret/cookie values are never logged or included
  * in exception messages. Each 30-second TOTP code is treated as single-use:
  * before a code is submitted the client waits for a safe window, and before a
  * later login/re-login it waits for a counter newer than the last accepted one
@@ -149,8 +153,9 @@ public final class NwafuLoginClient {
         // token, pwdEncryptSalt and slider-captcha state all belong to this
         // session. After any failed POST CAS rotates execution/salt and
         // returns the refreshed form in its 401 body, so retries re-parse it.
-        // The jigsaw slider (captchaSwitch=2) is solved automatically; the
-        // bounded loop mirrors the Rust SDK and never retries a plain
+        // The jigsaw slider (captchaSwitch=2) and the legacy image captcha
+        // (captchaSwitch=1, via the native YOLO hook) are solved automatically;
+        // the bounded loop mirrors the Rust SDK and never retries a plain
         // wrong-username/password error (to conserve the bad-credential budget).
         HttpResult loginPage = browser.getFollow(Role.AUTH, loginUrl, Map.of(), MAX_REDIRECTS);
         requirePageOk(loginPage, "CAS login page");
@@ -163,7 +168,12 @@ public final class NwafuLoginClient {
         boolean forceCaptcha = options.forceCaptcha();
         boolean passwordAccepted = false;
         String location = "";
-        for (int attempt = 1; attempt <= MAX_PASSWORD_ATTEMPTS; attempt++) {
+        // Slider login keeps the fixed 3-attempt password budget. The image
+        // flow has no server-side verification endpoint (the password POST is
+        // what checks the answer), so its fresh-image retries are bounded by
+        // the existing configurable captcha budget, sliderMaxAttempts.
+        int maxPasswordAttempts = MAX_PASSWORD_ATTEMPTS;
+        for (int attempt = 1; attempt <= maxPasswordAttempts; attempt++) {
             Matcher formMatcher = PASSWORD_FORM.matcher(currentHtml);
             if (!formMatcher.find()) {
                 throw fail("CAS password form pwdFromId not found; page changed or a risk challenge was shown"
@@ -187,12 +197,19 @@ public final class NwafuLoginClient {
             Boolean precheck = checkNeedCaptcha(browser, credentials.username(), loginPageUrl);
             boolean precheckFailed = precheck == null;
             boolean needsCaptcha = forceCaptcha || Boolean.TRUE.equals(precheck);
+            int captchaSwitch = NwafuImageCaptcha.parseSwitch(currentHtml);
+            String captchaAnswer = "";
             if (needsCaptcha) {
-                if (!options.solveSliderCaptcha()) {
-                    throw fail("NWAFU CAS requires a slider captcha but automatic solving is disabled "
-                            + "(NwafuLoginOptions.solveSliderCaptcha=false or NWAFU_CAPTCHA_SLIDER=off)");
+                if (captchaSwitch == 1) {
+                    maxPasswordAttempts = Math.max(attempt, options.sliderMaxAttempts());
+                    captchaAnswer = solveImageCaptcha(browser, loginPageUrl);
+                } else {
+                    if (!options.solveSliderCaptcha()) {
+                        throw fail("NWAFU CAS requires a slider captcha but automatic solving is disabled "
+                                + "(NwafuLoginOptions.solveSliderCaptcha=false or NWAFU_CAPTCHA_SLIDER=off)");
+                    }
+                    solveSliderCaptcha(browser, loginPageUrl);
                 }
-                solveSliderCaptcha(browser, loginPageUrl);
             }
 
             // 3. Submit the encrypted password; expect a 302 to the MFA page.
@@ -200,7 +217,7 @@ public final class NwafuLoginClient {
             passwordForm.put("_eventId", "submit");
             passwordForm.put("username", credentials.username().trim());
             passwordForm.put("password", encryptedPassword);
-            passwordForm.put("captcha", "");
+            passwordForm.put("captcha", captchaAnswer);
             passwordForm.put("cllt", "userNameLogin");
             passwordForm.put("dllt", "generalLogin");
             passwordForm.put("lt", lt);
@@ -217,10 +234,10 @@ public final class NwafuLoginClient {
             String casError = extractCasError(body);
             if (casError.isEmpty()) casError = "HTTP " + posted.status();
             boolean refreshedForm = body.contains("pwdFromId");
-            if (shouldRetryWithCaptcha(attempt, MAX_PASSWORD_ATTEMPTS, refreshedForm, precheckFailed, casError)) {
+            if (shouldRetryWithCaptcha(attempt, maxPasswordAttempts, refreshedForm, precheckFailed, casError)) {
                 if (options.captchaTrace()) {
                     System.err.println("[nwafu-captcha] password POST rejected (" + casError
-                            + "); retrying with forced slider solve");
+                            + "); retrying with forced " + (captchaSwitch == 1 ? "image" : "slider") + " solve");
                 }
                 currentHtml = body;
                 forceCaptcha = true;
@@ -232,10 +249,10 @@ public final class NwafuLoginClient {
                 if (!page.isEmpty()) hint = " " + abbreviate(page, 300);
             }
             throw fail("CAS password login failed (HTTP " + posted.status() + ", attempt " + attempt + "/"
-                    + MAX_PASSWORD_ATTEMPTS + "): " + casError + hint);
+                    + maxPasswordAttempts + "): " + casError + hint);
         }
         if (!passwordAccepted) {
-            throw fail("CAS password login failed after " + MAX_PASSWORD_ATTEMPTS + " attempts");
+            throw fail("CAS password login failed after " + maxPasswordAttempts + " attempts");
         }
         String reauthUrl = resolve(options.authBase() + "/authserver/login", location);
 
@@ -575,7 +592,29 @@ public final class NwafuLoginClient {
         return sb.toString();
     }
 
-    // ----------------------------------------------------- slider captcha
+    // ----------------------------------------------------- captcha solving
+
+    /**
+     * Fetch one fresh 80x30 image captcha on the shared CAS session and solve
+     * it through the out-of-process native YOLO helper
+     * ({@link NwafuImageCaptcha}). Must only be called when the page's
+     * {@code captchaSwitch} is 1.
+     */
+    private String solveImageCaptcha(Browser browser, String referer) {
+        return NwafuImageCaptcha.solve(options, () -> fetchImageCaptcha(browser, referer));
+    }
+
+    /** GET {@code getCaptcha.htl} with the current CAS cookies; the caller validates the JPEG bytes. */
+    private byte[] fetchImageCaptcha(Browser browser, String referer) {
+        HttpResult r = browser.get(Role.AUTH, options.authBase() + "/authserver/getCaptcha.htl",
+                orderedMap("Referer", referer, "X-Requested-With", "XMLHttpRequest", "Accept", "image/*"), 0);
+        if (r.status() != 200) {
+            String snippet = abbreviate(visibleText(r.text()), 120);
+            throw fail("NWAFU CAS getCaptcha failed (HTTP " + r.status() + ")"
+                    + (snippet.isEmpty() ? "" : ": " + snippet));
+        }
+        return r.body();
+    }
 
     /**
      * Best-effort {@code checkNeedCaptcha.htl} probe. Returns {@code true}/
