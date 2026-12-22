@@ -180,10 +180,14 @@ impl Direct{
     pub fn run(&mut self,interval:Duration)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");
         let mut last=std::time::Instant::now();
+        let pause=self.w.state.join("pause.request");
+        let mut paused=false;
         loop{
             let stop=self.w.state.join("stop.request");
             if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
-            if !crate::client::pause_active(&self.w.state.join("pause.request"))?{
+            let active_pause=crate::client::pause_active(&pause)?;
+            if active_pause!=paused{println!("{}",if active_pause{"SYNC PAUSED"}else{"SYNC RESUMED"});paused=active_pause;}
+            if !paused{
                 let force=last.elapsed()>=Duration::from_secs(900);
                 match self.sync(force){
                     Ok(())=>{if force{last=std::time::Instant::now();}println!("SYNC OK");}
@@ -192,6 +196,7 @@ impl Direct{
             }
             let deadline=std::time::Instant::now()+interval.min(Duration::from_secs(3600));
             while std::time::Instant::now()<deadline&&!self.w.state.join("stop.request").exists()&&!self.w.state.join("sync.request").exists(){
+                if crate::client::pause_active(&pause)?!=paused{break;}
                 std::thread::sleep(Duration::from_millis(250));
             }
             let _=fs::remove_file(self.w.state.join("sync.request"));

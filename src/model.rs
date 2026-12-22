@@ -8,7 +8,101 @@ pub use wps365_sdk::model::{digest, valid_hash, valid_path, Entry, WORK};
 pub const MAX_CHUNK: usize = 1024 * 1024;
 pub type Entries = BTreeMap<String, Entry>;
 #[derive(Clone)]
-pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, _locks: Option<std::sync::Arc<(File,File)>> }
+pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, internal_state_identity: Option<String>, _locks: Option<std::sync::Arc<(File,File)>> }
+
+pub const INTERNAL_INDEX: &str="index";
+const INTERNAL_MARKER: &str=".cloudsync-index-v1";
+const INTERNAL_MARKER_CONTENT:&[u8]=b"CloudSync internal index v1\n";
+
+fn ordinary_directory(p:&Path)->Result<fs::Metadata>{
+    let m=fs::symlink_metadata(p)?;
+    ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid local metadata directory");
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        ensure!(m.file_attributes()&0x400==0,"local metadata directory must not be a reparse point");
+    }
+    Ok(m)
+}
+fn make_directory(p:&Path)->Result<()>{
+    match fs::create_dir(p){
+        Ok(())=>Ok(()),
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>Ok(()),
+        Err(e)=>Err(e.into()),
+    }
+}
+fn proposed_path(p:&Path)->Result<PathBuf>{
+    let absolute=std::path::absolute(p)?;
+    let mut ancestor=absolute.as_path();
+    let mut suffix=Vec::new();
+    loop{
+        match fs::symlink_metadata(ancestor){
+            Ok(_)=>break,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                suffix.push(ancestor.file_name().context("invalid local metadata path")?.to_owned());
+                ancestor=ancestor.parent().context("invalid local metadata parent")?;
+            },
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    let mut result=ancestor.canonicalize()?;
+    for component in suffix.into_iter().rev(){result.push(component);}
+    Ok(result)
+}
+fn internal_marker(state:&Path,allow_create:bool)->Result<()>{
+    let marker=state.join(INTERNAL_MARKER);
+    match fs::symlink_metadata(&marker){
+        Ok(m)=>{
+            ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()==INTERNAL_MARKER_CONTENT.len() as u64,"invalid internal index owner marker");
+            #[cfg(windows)]{
+                use std::os::windows::fs::MetadataExt;
+                ensure!(m.file_attributes()&0x400==0,"invalid internal index owner marker reparse point");
+            }
+            ensure!(fs::read(&marker)?==INTERNAL_MARKER_CONTENT,"invalid internal index owner marker");
+        },
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+            ensure!(allow_create&&fs::read_dir(state)?.next().is_none(),"refusing to claim an existing unowned internal index directory");
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&marker)?;
+            f.write_all(INTERNAL_MARKER_CONTENT)?;
+            f.sync_all()?;
+            sync_dir(state)?;
+        },
+        Err(e)=>return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// The only supported overlapping index path is the already-reserved
+/// root/.cloudsync-work/index. Verify intent, canonical location and ownership
+/// before opening state, and keep all existing external indexes untouched.
+pub(crate) fn prepare_state_directory(root:&Path,state:&Path,allow_create:bool)->Result<(PathBuf,bool)>{
+    let state=std::path::absolute(state)?;
+    let work=root.join(WORK);
+    let expected=work.join(INTERNAL_INDEX);
+    let intended_internal=state.file_name().is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(INTERNAL_INDEX))
+        &&state.parent().and_then(Path::file_name).is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(WORK))
+        &&state.parent().and_then(Path::parent).and_then(|p|p.canonicalize().ok()).is_some_and(|p|p==root);
+    if intended_internal{
+        if allow_create{make_directory(&work)?;}
+        ordinary_directory(&work)?;
+        ensure!(work.canonicalize()?==work,"internal work path is not canonical");
+        if allow_create{make_directory(&expected)?;}
+        ordinary_directory(&expected)?;
+        ensure!(expected.canonicalize()?==expected,"internal index path is not canonical");
+        internal_marker(&expected,allow_create)?;
+        #[cfg(windows)]{
+            crate::cloud::hide_local_directory(&work)?;
+            crate::cloud::hide_local_directory(&expected)?;
+        }
+        return Ok((expected,true));
+    }
+    // Reject other overlapping paths before creating anything in the workspace.
+    let proposed=proposed_path(&state)?;
+    ensure!(!proposed.starts_with(root),"state must be outside workspace or its reserved .cloudsync-work/index");
+    fs::create_dir_all(&state)?;
+    let state=state.canonicalize()?;
+    ensure!(!state.starts_with(root),"state must be outside workspace or its reserved .cloudsync-work/index");
+    Ok((state,false))
+}
 impl Workspace {
     pub fn open(root: &Path, state: &Path) -> Result<Self> {
         Self::open_mode(root, state, false)
@@ -27,13 +121,16 @@ impl Workspace {
     fn open_mode(root: &Path, state: &Path, shared: bool) -> Result<Self> {
         let root=root.canonicalize().context("open workspace")?;
         ensure!(root.is_dir(),"workspace must be a directory");
-        fs::create_dir_all(state)?;
-        let state=state.canonicalize()?;
-        ensure!(!state.starts_with(&root),"state must be outside workspace");
+        let (state,internal)=prepare_state_directory(&root,state,!shared)?;
         let work=root.join(WORK);
-        if !work.exists(){match fs::create_dir(&work){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())};}
-        let m=fs::symlink_metadata(&work)?;
-        ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid work directory");
+        make_directory(&work)?;
+        let m=ordinary_directory(&work)?;
+        let internal_state_identity=if internal{
+            let m=ordinary_directory(&state)?;
+            let id=file_key(&state,&m);
+            ensure!(!id.is_empty(),"cannot determine internal index identity");
+            Some(id)
+        }else{None};
         let identity=file_key(&root,&fs::metadata(&root)?);
         let work_identity=file_key(&work,&m);
         #[cfg(any(unix,windows))]
@@ -45,13 +142,17 @@ impl Workspace {
             Ok(f)
         }
         let locks=if shared{None}else{Some(std::sync::Arc::new((lock(&work.join("instance.lock"))?,lock(&state.join("instance.lock"))?)))};
-        Ok(Self{root,state,work,identity,work_identity,_locks:locks})
+        Ok(Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks})
     }
     pub fn verify(&self)->Result<()> {
         let m=fs::metadata(&self.root)?;
         ensure!(m.is_dir() && file_key(&self.root,&m)==self.identity,"workspace unavailable or replaced");
-        let work=fs::symlink_metadata(&self.work)?;
-        ensure!(work.is_dir()&&!work.file_type().is_symlink()&&file_key(&self.work,&work)==self.work_identity,"workspace staging directory replaced");
+        let work=ordinary_directory(&self.work)?;
+        ensure!(file_key(&self.work,&work)==self.work_identity,"workspace staging directory replaced");
+        if let Some(identity)=&self.internal_state_identity{
+            let state=ordinary_directory(&self.state)?;
+            ensure!(file_key(&self.state,&state)==*identity,"internal index directory replaced");
+        }
         Ok(())
     }
     pub fn path(&self, name: &str) -> Result<PathBuf> {

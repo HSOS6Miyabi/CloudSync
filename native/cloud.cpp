@@ -3,8 +3,10 @@
 #include <windows.h>
 #include <winternl.h>
 #include <cfapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 #include <winioctl.h>
+#pragma comment(lib,"shell32.lib")
 #include <cstddef>
 #include <algorithm>
 #include <cstdint>
@@ -112,6 +114,73 @@ HRESULT transfer(const CF_CALLBACK_INFO* ci,int64_t off,int64_t n,const void* da
     p.TransferData.Offset.QuadPart=off;p.TransferData.Length.QuadPart=n;
     return CfExecute(&op,&p);
 }
+// Notify after closing provider handles, otherwise an already-visible view
+// may try to re-read a placeholder while it is still exclusively open.
+std::wstring shell_notification_path(const wchar_t* path){
+    std::wstring shellPath(path);
+    if(shellPath.rfind(L"\\\\?\\UNC\\",0)==0)shellPath=L"\\\\"+shellPath.substr(8);
+    else if(shellPath.rfind(L"\\\\?\\",0)==0)shellPath=shellPath.substr(4);
+    return shellPath;
+}
+void notify_shell(const wchar_t* path,bool removed=false){
+    if(!path||!*path)return;
+    const auto shellPath=shell_notification_path(path);
+    if(removed){
+        SHChangeNotify(SHCNE_DELETE,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
+    }else{
+        SHChangeNotify(SHCNE_ATTRIBUTES,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
+        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
+    }
+    // Explorer can be displaying the parent in its parent's view, as well as
+    // the changed item itself. Invalidate both without refreshing all folders.
+    const auto slash=shellPath.find_last_of(L"\\/");
+    if(slash!=std::wstring::npos&&slash>2){
+        const auto parent=shellPath.substr(0,slash);
+        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,parent.c_str(),nullptr);
+        SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,parent.c_str(),nullptr);
+    }
+}
+struct ShellRefresh{
+    const wchar_t* path;
+    bool changed=false;
+    bool removed=false;
+    explicit ShellRefresh(const wchar_t* p):path(p){}
+    ~ShellRefresh() noexcept{if(changed)try{notify_shell(path,removed);}catch(...){}}
+};
+void notify_created(const wchar_t* dir,const wchar_t* name){
+    try{
+        std::wstring path(dir);
+        if(!path.empty()&&path.back()!=L'\\'&&path.back()!=L'/')path+=L'\\';
+        path+=name;
+        const auto display=shell_notification_path(path.c_str());
+        SHChangeNotify(SHCNE_CREATE,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        notify_shell(path.c_str());
+    }catch(...){}
+}
+HRESULT acknowledge_dehydrate(const CF_CALLBACK_INFO* ci,NTSTATUS status){
+    CF_OPERATION_INFO op{};
+    op.StructSize=sizeof(op);op.Type=CF_OPERATION_TYPE_ACK_DEHYDRATE;
+    op.ConnectionKey=ci->ConnectionKey;op.TransferKey=ci->TransferKey;
+    op.CorrelationVector=ci->CorrelationVector;op.RequestKey=ci->RequestKey;
+    CF_OPERATION_PARAMETERS p{};
+    p.ParamSize=static_cast<ULONG>(offsetof(CF_OPERATION_PARAMETERS,AckDehydrate)+sizeof(p.AckDehydrate));
+    p.AckDehydrate.Flags=CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE;
+    p.AckDehydrate.CompletionStatus=status;
+    p.AckDehydrate.FileIdentity=ci->FileIdentity;
+    p.AckDehydrate.FileIdentityLength=ci->FileIdentityLength;
+    return CfExecute(&op,&p);
+}
+// The platform (or a CfDehydratePlaceholder call) blocks until the provider
+// acknowledges the dehydration. Do not open the file here: the caller may hold
+// an exclusive handle while it dehydrates. The decision to dehydrate is made
+// by the provider's pin/state reconciliation; the platform has already checked
+// that the placeholder is eligible, so acknowledge success.
+void CALLBACK notify_dehydrate(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS*) noexcept{
+    if(!ci)return;
+    acknowledge_dehydrate(ci,static_cast<NTSTATUS>(0)); // STATUS_SUCCESS
+}
+// Informational only: dehydration is already complete, no response is expected.
+void CALLBACK notify_dehydrate_completion(const CF_CALLBACK_INFO*,const CF_CALLBACK_PARAMETERS*) noexcept{}
 void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) noexcept{
     auto* ctx=static_cast<Context*>(ci->CallbackContext);
     const int64_t start=p->FetchData.RequiredFileOffset.QuadPart;
@@ -124,7 +193,7 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
     const int64_t end=std::min(size,(start+length+4095)&~int64_t(4095));
     try{
         while(off<end){
-            LARGE_INTEGER total{},completed{};total.QuadPart=end-start;completed.QuadPart=std::max<int64_t>(0,off-start);
+            LARGE_INTEGER total{},completed{};total.QuadPart=length;completed.QuadPart=std::clamp<int64_t>(off-start,0,length);
             CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
             const auto n=static_cast<uint32_t>(std::min<int64_t>(end-off,4*1024*1024));
             std::vector<uint8_t> data(n);
@@ -133,6 +202,8 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
             }
             if(FAILED(transfer(ci,off,n,data.data(),0)))return;
             off+=n;
+            completed.QuadPart=std::clamp<int64_t>(off-start,0,length);
+            CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
         }
     }catch(...){if(off<end)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
 }
@@ -273,7 +344,33 @@ int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,i
     *pinned=static_cast<int32_t>(i->PinState);
     memcpy(bytes,i->FileIdentity,*len);return S_OK;
 }
+int32_t cs_local_data_available(const wchar_t* path){
+    auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
+    if(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)return S_FALSE;
+    constexpr DWORD recall=FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    if(!(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return (tag.FileAttributes&recall)?S_FALSE:S_OK;
+    const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
+    if(state==CF_PLACEHOLDER_STATE_INVALID||!(state&CF_PLACEHOLDER_STATE_PLACEHOLDER)||
+        (state&CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK))return S_FALSE;
+    if(!(state&CF_PLACEHOLDER_STATE_PARTIAL)&&!(tag.FileAttributes&recall))return S_OK;
+    // Progressive hydration can keep PARTIAL/RECALL attributes even after
+    // every byte is resident. Never trust those attrs alone; require the
+    // Cloud Filter metadata to attest a complete, synchronized resident file.
+    LARGE_INTEGER length{};
+    if(!GetFileSizeEx(h,&length)||length.QuadPart<=0)return S_FALSE;
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* info=nullptr;
+    if(FAILED(standard_info(h,buf,info))||!info)return S_FALSE;
+    if(info->OnDiskDataSize.QuadPart!=length.QuadPart)return S_FALSE;
+    if(info->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC &&
+       (info->ValidatedDataSize.QuadPart<0||info->ModifiedDataSize.QuadPart<0||
+        info->ValidatedDataSize.QuadPart>length.QuadPart||
+        info->ModifiedDataSize.QuadPart!=length.QuadPart-info->ValidatedDataSize.QuadPart))return S_FALSE;
+    return S_OK;
+}
 int32_t cs_keep_local(const wchar_t* path){
+    ShellRefresh refresh(path);
     auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     if(!placeholder(h))return S_FALSE;
     std::vector<uint8_t> buffer;CF_PLACEHOLDER_STANDARD_INFO* details=nullptr;
@@ -281,6 +378,7 @@ int32_t cs_keep_local(const wchar_t* path){
     if(details->PinState!=CF_PIN_STATE_PINNED){
         hr=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
         if(FAILED(hr))return hr;
+        refresh.changed=true;
     }
     FILE_ATTRIBUTE_TAG_INFO tag{};
     if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
@@ -288,10 +386,13 @@ int32_t cs_keep_local(const wchar_t* path){
     if(state==CF_PLACEHOLDER_STATE_INVALID)return E_INVALIDARG;
     if(!(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)))return S_OK;
     LARGE_INTEGER offset{},length{};length.QuadPart=-1;
-    return CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
+    hr=CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
+    if(SUCCEEDED(hr))refresh.changed=true;
+    return hr;
 }
 // Operate on the identity observed by the agent. Never remove locally modified data.
 int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len,int action){
+    ShellRefresh refresh(path);
     const bool exclude=action==1;
     constexpr char marker[]="CloudSync.Excluded";
     const auto matches=[&](CF_PLACEHOLDER_STANDARD_INFO* i){
@@ -323,6 +424,7 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
                 LARGE_INTEGER offset{},length{};length.QuadPart=-1;
                 hr=CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
                 if(FAILED(hr))return hr;
+                refresh.changed=true;
                 if(!exclude)return S_OK;
             }
             if(!exclude&&!marked&&(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||
@@ -339,6 +441,7 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
         if(!exclude||(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return HRESULT_FROM_WIN32(ERROR_RETRY);
         auto hr=CfConvertToPlaceholder(h,marker,sizeof(marker)-1,directory?CF_CONVERT_FLAG_NONE:CF_CONVERT_FLAG_ALWAYS_FULL,nullptr,nullptr);
         if(FAILED(hr))return hr;
+        refresh.changed=true;
         return CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
     }
     std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;
@@ -349,9 +452,14 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
     if(exclude||marked){
         if(!directory&&(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)))
             return HRESULT_FROM_WIN32(ERROR_FILE_OFFLINE);
-        if(exclude)return CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
+        if(exclude){
+            hr=CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
+            if(SUCCEEDED(hr))refresh.changed=true;
+            return hr;
+        }
         hr=CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
         if(FAILED(hr))return hr;
+        refresh.changed=true;
         return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
     }
     if(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
@@ -359,7 +467,48 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
     LARGE_INTEGER offset{},length{};length.QuadPart=-1;
     hr=CfDehydratePlaceholder(h,offset,length,CF_DEHYDRATE_FLAG_NONE,nullptr);
     if(FAILED(hr))return hr;
+    refresh.changed=true;
     return CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
+}
+// WPS rules may exclude an existing remote placeholder without downloading it.
+// Preserve its validated identity and hydrated ranges. Unlike a marker created
+// for an ordinary local file, inclusion need not revert the placeholder.
+int32_t cs_exclusion_pin(const wchar_t* path,const uint8_t* expected,uint32_t len,int32_t exclude){
+    ShellRefresh refresh(path);
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    if(!placeholder(h))return HRESULT_FROM_WIN32(ERROR_RETRY);
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;
+    auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
+    if(!len||i->FileIdentityLength!=len||memcmp(i->FileIdentity,expected,len)!=0)return HRESULT_FROM_WIN32(ERROR_RETRY);
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
+    if(CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag)&CF_PLACEHOLDER_STATE_SYNC_ROOT)
+        return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+    const auto pin=exclude?CF_PIN_STATE_EXCLUDED:CF_PIN_STATE_UNSPECIFIED;
+    if(exclude?i->PinState==pin:i->PinState!=CF_PIN_STATE_EXCLUDED)return S_OK;
+    hr=CfSetPinState(h,pin,CF_SET_PIN_FLAG_NONE,nullptr);
+    if(SUCCEEDED(hr))refresh.changed=true;
+    return hr;
+}
+int32_t cs_notify_sync_result(const wchar_t* path){
+    if(!path||!*path)return E_INVALIDARG;
+    try{
+        if(GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES){
+            notify_shell(path);
+        }else{
+            // The filesystem already reported the delete/rename; invalidate
+            // its parent view after the sync action has been verified.
+            std::wstring parent(path);
+            const auto slash=parent.find_last_of(L"\\/");
+            if(slash!=std::wstring::npos&&slash>2){
+                parent.resize(slash);
+                notify_shell(parent.c_str());
+                const auto display=shell_notification_path(parent.c_str());
+                SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+            }
+        }
+        return S_OK;
+    }catch(...){return E_FAIL;}
 }
 int32_t cs_provider_status(void* ptr,int32_t status){
     if(!ptr)return E_INVALIDARG;
@@ -367,6 +516,7 @@ int32_t cs_provider_status(void* ptr,int32_t status){
     return CfUpdateSyncProviderStatus(static_cast<Context*>(ptr)->key,value);
 }
 int32_t cs_reidentify(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const uint8_t* identity,uint32_t len,uint64_t size){
+    ShellRefresh refresh(path);
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     if(!placeholder(h))return S_FALSE;
     std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
@@ -378,7 +528,19 @@ int32_t cs_reidentify(const wchar_t* path,const uint8_t* old,uint32_t oldlen,con
     auto flags=CF_UPDATE_FLAG_MARK_IN_SYNC;
     if(i->InSyncState==CF_IN_SYNC_STATE_IN_SYNC)
         flags=static_cast<CF_UPDATE_FLAGS>(flags|CF_UPDATE_FLAG_VERIFY_IN_SYNC);
-    return CfUpdatePlaceholder(h,nullptr,identity,len,nullptr,0,flags,nullptr,nullptr);
+    hr=CfUpdatePlaceholder(h,nullptr,identity,len,nullptr,0,flags,nullptr,nullptr);
+    if(SUCCEEDED(hr))refresh.changed=true;
+    return hr;
+}
+int32_t cs_hide_local_directory(const wchar_t* path){
+    auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE);
+    if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    FILE_BASIC_INFO info{};
+    if(!GetFileInformationByHandleEx(h,FileBasicInfo,&info,sizeof(info)))return HRESULT_FROM_WIN32(GetLastError());
+    if(!(info.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(info.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return E_INVALIDARG;
+    if(info.FileAttributes&FILE_ATTRIBUTE_HIDDEN)return S_OK;
+    info.FileAttributes|=FILE_ATTRIBUTE_HIDDEN;
+    return SetFileInformationByHandle(h,FileBasicInfo,&info,sizeof(info))?S_OK:HRESULT_FROM_WIN32(GetLastError());
 }
 int32_t cs_cloud_volume(const wchar_t* root){
     auto directory=open(root,FILE_READ_ATTRIBUTES,sharing);
@@ -397,6 +559,9 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
     reg.SyncRootIdentity=rootIdentity;reg.SyncRootIdentityLength=sizeof(rootIdentity);
     CF_SYNC_POLICIES pol{};pol.StructSize=sizeof(pol);
     pol.Hydration.Primary=CF_HYDRATION_POLICY_PROGRESSIVE;
+    // Let the platform reclaim clean, unpinned full files when Windows needs
+    // space; pinned files are never auto-dehydrated.
+    pol.Hydration.Modifier=CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED;
     pol.Population.Primary=CF_POPULATION_POLICY_ALWAYS_FULL;
     pol.InSync=CF_INSYNC_POLICY_TRACK_FILE_ALL;
     auto own=cs_root_owned(root);
@@ -421,7 +586,11 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
         shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity));
     }
     if(FAILED(shell))std::fprintf(stderr,"CloudSync: Explorer registration unavailable (0x%08lx); using Cloud Filter registration.\n",static_cast<unsigned long>(shell));
-    static const CF_CALLBACK_REGISTRATION callbacks[]={{CF_CALLBACK_TYPE_FETCH_DATA,fetch},CF_CALLBACK_REGISTRATION_END};
+    static const CF_CALLBACK_REGISTRATION callbacks[]={
+        {CF_CALLBACK_TYPE_FETCH_DATA,fetch},
+        {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,notify_dehydrate},
+        {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,notify_dehydrate_completion},
+        CF_CALLBACK_REGISTRATION_END};
     hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_NONE,&context->key);
     if(FAILED(hr))return hr;
     *out=context.release();return S_OK;
@@ -458,6 +627,7 @@ int32_t cs_root_owned(const wchar_t* root){
     return S_OK;
 }
 int32_t cs_revert(const wchar_t* path,int allow_hydration){
+    ShellRefresh refresh(path);
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     FILE_ATTRIBUTE_TAG_INFO tag{};
     if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
@@ -467,7 +637,9 @@ int32_t cs_revert(const wchar_t* path,int allow_hydration){
     if(state&CF_PLACEHOLDER_STATE_SYNC_ROOT)return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
     if(!allow_hydration&&(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)))
         return HRESULT_FROM_WIN32(ERROR_FILE_OFFLINE);
-    return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
+    auto hr=CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
+    if(SUCCEEDED(hr))refresh.changed=true;
+    return hr;
 }
 int32_t cs_unregister(const wchar_t* root){
     auto own=cs_root_owned(root);if(FAILED(own))return own;if(own!=S_OK)return E_ACCESSDENIED;
@@ -490,25 +662,35 @@ int32_t cs_create_version(const wchar_t* dir,const wchar_t* name,int64_t size,ui
     }
     p.FileIdentity=id;p.FileIdentityLength=len;p.Flags=CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
     DWORD processed=0;auto hr=CfCreatePlaceholders(dir,&p,1,CF_CREATE_FLAG_NONE,&processed);
-    if(FAILED(hr))return hr;if(processed!=1)return E_FAIL;return p.Result;
+    if(FAILED(hr))return hr;if(processed!=1)return E_FAIL;
+    if(SUCCEEDED(p.Result))notify_created(dir,name);
+    return p.Result;
 }
 int32_t cs_create(const wchar_t* dir,const wchar_t* name,int64_t size,const uint8_t* id,uint32_t len){
     CF_PLACEHOLDER_CREATE_INFO p{};p.RelativeFileName=name;p.FsMetadata=metadata(size);
     p.FileIdentity=id;p.FileIdentityLength=len;p.Flags=CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
     DWORD processed=0;auto hr=CfCreatePlaceholders(dir,&p,1,CF_CREATE_FLAG_NONE,&processed);
-    if(FAILED(hr))return hr;if(processed!=1)return E_FAIL;return p.Result;
+    if(FAILED(hr))return hr;if(processed!=1)return E_FAIL;
+    if(SUCCEEDED(p.Result))notify_created(dir,name);
+    return p.Result;
 }
 int32_t cs_replace(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const uint8_t* id,uint32_t len,int64_t size,int remove){
+    ShellRefresh refresh(path);
     auto h=open(path,GENERIC_READ|GENERIC_WRITE|DELETE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     if(!placeholder(h))return S_FALSE;
     std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* i=nullptr;auto hr=info(h,buf,i);if(FAILED(hr))return hr;
     if(i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC)return S_FALSE;
     if(i->FileIdentityLength!=oldlen||memcmp(i->FileIdentity,old,oldlen)!=0)return HRESULT_FROM_WIN32(ERROR_RETRY);
-    if(remove){FILE_DISPOSITION_INFO d{TRUE};return SetFileInformationByHandle(h,FileDispositionInfo,&d,sizeof d)?S_OK:HRESULT_FROM_WIN32(GetLastError());}
+    if(remove){
+        FILE_DISPOSITION_INFO d{TRUE};
+        if(!SetFileInformationByHandle(h,FileDispositionInfo,&d,sizeof d))return HRESULT_FROM_WIN32(GetLastError());
+        refresh.changed=true;refresh.removed=true;return S_OK;
+    }
     const bool pinned=i->PinState==CF_PIN_STATE_PINNED;
-    if(pinned){hr=CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);if(FAILED(hr))return hr;}
+    if(pinned){hr=CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);if(FAILED(hr))return hr;refresh.changed=true;}
     auto m=metadata(size);
     hr=CfUpdatePlaceholder(h,&m,id,len,nullptr,0,static_cast<CF_UPDATE_FLAGS>(CF_UPDATE_FLAG_VERIFY_IN_SYNC|CF_UPDATE_FLAG_MARK_IN_SYNC|CF_UPDATE_FLAG_DEHYDRATE),nullptr,nullptr);
+    if(SUCCEEDED(hr))refresh.changed=true;
     if(pinned){
         auto pin=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
         if(SUCCEEDED(hr)&&FAILED(pin))hr=pin;
@@ -517,15 +699,18 @@ int32_t cs_replace(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const 
     return hr;
 }
 int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size,uint64_t modified,uint64_t volume,uint64_t file_id){
+    ShellRefresh refresh(path);
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     BY_HANDLE_FILE_INFORMATION i{};if(!GetFileInformationByHandle(h,&i))return HRESULT_FROM_WIN32(GetLastError());
     uint64_t currentSize=(uint64_t(i.nFileSizeHigh)<<32)|i.nFileSizeLow;
     uint64_t ft=(uint64_t(i.ftLastWriteTime.dwHighDateTime)<<32)|i.ftLastWriteTime.dwLowDateTime;
     uint64_t ns=ft>=116444736000000000ULL?(ft-116444736000000000ULL)*100:0;
     if(currentSize!=size||ns!=modified||i.dwVolumeSerialNumber!=volume||((uint64_t(i.nFileIndexHigh)<<32)|i.nFileIndexLow)!=file_id)return HRESULT_FROM_WIN32(ERROR_RETRY);
-    auto hr=placeholder(h)?CfUpdatePlaceholder(h,nullptr,id,len,nullptr,0,CF_UPDATE_FLAG_MARK_IN_SYNC,nullptr,nullptr):
+    const bool was_cloud=placeholder(h);
+    auto hr=was_cloud?CfUpdatePlaceholder(h,nullptr,id,len,nullptr,0,CF_UPDATE_FLAG_MARK_IN_SYNC,nullptr,nullptr):
         CfConvertToPlaceholder(h,id,len,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
     if(FAILED(hr))return hr;
+    refresh.changed=true;
     std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
     hr=info(h,buf,state);if(FAILED(hr))return hr;
     if(state->PinState==CF_PIN_STATE_EXCLUDED)return CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);

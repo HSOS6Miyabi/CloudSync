@@ -23,9 +23,53 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+fn publish_history_copy(output: &Path, data: &[u8]) -> Result<()> {
+    let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut staged=tempfile::NamedTempFile::new_in(parent).context("create historical copy staging file")?;
+    staged.write_all(data)?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(output).map_err(|e|e.error).context("save a new historical copy without replacing an existing file")?;
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn historical_copy_never_replaces_a_concurrent_file() {
+    let temp=tempfile::tempdir().unwrap();
+    let target=temp.path().join("history.txt");
+    publish_history_copy(&target,b"old-version").unwrap();
+    assert!(publish_history_copy(&target,b"new-version").is_err());
+    assert_eq!(fs::read(&target).unwrap(),b"old-version");
+}
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Best-effort local transfer display callback. Totals refer to stored object
+/// bytes, not plaintext when transforms are enabled. Read progress is transport
+/// input, not a successful remote commit; callers settle the final state only
+/// after the usual verified operation completes.
+pub type TransferProgress=Arc<dyn Fn(u64,u64)+Send+Sync>;
+struct ProgressReader{
+    file:File,total:u64,completed:u64,callback:Option<TransferProgress>,last:Instant,
+}
+impl ProgressReader{
+    fn new(file:File,total:u64,callback:Option<&TransferProgress>)->Self{
+        Self{file,total,completed:0,callback:callback.cloned(),last:Instant::now()}
+    }
+}
+impl Read for ProgressReader{
+    fn read(&mut self,buffer:&mut[u8])->std::io::Result<usize>{
+        let n=self.file.read(buffer)?;
+        self.completed=self.completed.saturating_add(n as u64);
+        if n>0&&(self.completed>=self.total||self.last.elapsed()>=Duration::from_millis(250)){
+            if let Some(cb)=&self.callback{cb(self.completed.min(self.total),self.total);}
+            self.last=Instant::now();
+        }
+        Ok(n)
+    }
+}
 
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const DEFAULT_DRIVE: &str = "https://drive.wps.cn";
@@ -172,6 +216,84 @@ impl WpsFile {
     pub fn is_folder(&self) -> bool {
         self.ftype.eq_ignore_ascii_case("folder")
     }
+}
+
+// The metadata endpoint uses several field spellings also supported by
+// our Java SDK. Normalize only known spellings; contradictory identity
+// or type evidence must never be used to select a synchronization root.
+fn decode_wps_metadata(value: Value, requested_id: i64) -> Result<(WpsFile, bool)> {
+    let body = value.get("fileinfo").or_else(|| value.get("data")).unwrap_or(&value);
+    let body = body.get("fileinfo").unwrap_or(body);
+    let mut fields = body.as_object().context("invalid WPS metadata object")?.clone();
+    for (canonical, aliases) in [
+        ("id", &["Id", "fileid", "fileId", "FileId", "file_id"][..]),
+        ("groupid", &["groupId", "GroupId", "group_id"][..]),
+        ("parentid", &["parentId", "ParentId", "parent_id"][..]),
+        ("fsize", &["size", "Size"][..]),
+        ("ctime", &["CTime", "created_at"][..]),
+        ("mtime", &["MTime", "modified_at"][..]),
+        ("fver", &["version", "Version"][..]),
+    ] {
+        let mut observed = None;
+        for key in std::iter::once(canonical).chain(aliases.iter().copied()) {
+            if let Some(value) = fields.remove(key).filter(|v| !v.is_null()) {
+                let n = json_i64(&value).context("invalid WPS metadata number")?;
+                ensure!(observed.is_none_or(|old| old == n), "conflicting WPS metadata numbers");
+                observed = Some(n);
+            }
+        }
+        if let Some(n) = observed {
+            fields.insert(canonical.into(), json!(n));
+        }
+    }
+    for (canonical, aliases) in [
+        ("ftype", &["filetype", "type", "Type"][..]),
+        ("fname", &["name", "Name", "file_name"][..]),
+        ("fsha", &["sha1", "hex_sha1", "HexSha1", "file_sha1"][..]),
+    ] {
+        let mut observed: Option<String> = None;
+        for key in std::iter::once(canonical).chain(aliases.iter().copied()) {
+            if let Some(value) = fields.remove(key).filter(|v| !v.is_null()) {
+                let s = value.as_str().context("invalid WPS metadata text")?;
+                let s = if canonical == "ftype" { s.trim().to_ascii_lowercase() } else { s.to_owned() };
+                if s.is_empty() { continue; }
+                ensure!(observed.as_ref().is_none_or(|old| old == &s), "conflicting WPS metadata text");
+                observed = Some(s);
+            }
+        }
+        if let Some(s) = observed {
+            fields.insert(canonical.into(), json!(s));
+        }
+    }
+    if let Some(deleted) = fields.remove("Deleted") {
+        ensure!(fields.get("deleted").is_none_or(|old| old == &deleted), "conflicting WPS metadata deletion status");
+        fields.insert("deleted".into(), deleted);
+    }
+    let parent_known = fields.contains_key("parentid");
+    let parsed: WpsFile = serde_json::from_value(Value::Object(fields)).context("decode WPS file metadata")?;
+    ensure!(requested_id > 0 && parsed.id == requested_id, "WPS metadata returned a different file id");
+    Ok((parsed, parent_known))
+}
+
+fn folder_metadata_group(file: &WpsFile, group_id: i64, file_id: i64) -> Result<i64> {
+    ensure!(file_id > 0 && file.id == file_id && !file.deleted, "WPS selected folder metadata is invalid");
+    let actual_group = if file.groupid != 0 { file.groupid } else { group_id };
+    ensure!(actual_group > 0 && (group_id == 0 || actual_group == group_id), "WPS folder {file_id} belongs to a different group");
+    ensure!(file.ftype.is_empty() || file.is_folder(), "WPS selection {file_id} is not a folder");
+    Ok(actual_group)
+}
+
+fn folder_from_metadata(file: WpsFile, group_id: i64, file_id: i64, listed: Option<WpsFile>) -> Result<WpsSpace> {
+    let actual_group = folder_metadata_group(&file, group_id, file_id)?;
+    let name = if file.is_folder() {
+        file.fname
+    } else {
+        let listed = listed.context("WPS metadata omitted the type and no matching folder was established")?;
+        ensure!(listed.id == file_id && listed.groupid == actual_group && listed.parentid == file.parentid && !listed.deleted && listed.is_folder(),
+            "WPS selected folder could not be confirmed by its parent listing");
+        listed.fname
+    };
+    Ok(WpsSpace { kind: "folder".into(), group_id: actual_group, company_id: 0, name, root_folder_id: file_id })
 }
 
 #[derive(Debug)]
@@ -919,12 +1041,13 @@ impl WpsClient {
         Ok(out)
     }
 
-    pub fn metadata(&self, file_id: i64) -> Result<WpsFile> {
+    fn metadata_with_parent_evidence(&self, file_id: i64) -> Result<(WpsFile, bool)> {
         let value = self.request_json(Method::GET, &self.drive(&format!("/api/v5/files/{file_id}/metadata")), &[("include".into(), "group".into())], None)?;
-        let file = value.get("fileinfo").cloned().unwrap_or(value);
-        let parsed: WpsFile = serde_json::from_value(file).context("decode WPS file metadata")?;
-        ensure!(parsed.id != 0, "WPS metadata response has no file id");
-        Ok(parsed)
+        decode_wps_metadata(value, file_id)
+    }
+
+    pub fn metadata(&self, file_id: i64) -> Result<WpsFile> {
+        Ok(self.metadata_with_parent_evidence(file_id)?.0)
     }
 
     /// Query WPS's native change-status cursor: the newest event id per group.
@@ -953,11 +1076,17 @@ impl WpsClient {
     /// Resolve selected folder ids to displayable roots, including the group
     /// name returned by metadata.
     pub fn resolve_folder(&self, group_id: i64, file_id: i64) -> Result<WpsSpace> {
-        let file = self.metadata(file_id)?;
-        let actual_group = if file.groupid != 0 { file.groupid } else { group_id };
-        ensure!(group_id == 0 || actual_group == group_id, "WPS folder {file_id} belongs to a different group");
-        ensure!(file.is_folder(), "WPS selection {file_id} is not a folder");
-        Ok(WpsSpace { kind: "folder".into(), group_id: actual_group, company_id: 0, name: file.fname, root_folder_id: file_id })
+        let (file, parent_known) = self.metadata_with_parent_evidence(file_id)?;
+        let actual_group = folder_metadata_group(&file, group_id, file_id)?;
+        let listed = if file.ftype.is_empty() {
+            // Missing type is not evidence of a folder. Only consult the
+            // explicitly identified parent in the same group, never recurse.
+            ensure!(parent_known && file.parentid >= 0, "WPS metadata omitted folder type and parent");
+            self.list_children(actual_group, file.parentid)?.into_iter().find(|f| f.id == file_id)
+        } else {
+            None
+        };
+        folder_from_metadata(file, group_id, file_id, listed)
     }
 
     fn get_download_url(&self, group_id: i64, file_id: i64) -> Result<String> {
@@ -976,7 +1105,10 @@ impl WpsClient {
     /// the WPS listing values (ciphertext) for remote-version verification,
     /// while `size`/`hash`/`sha1` describe the plaintext written to `file`.
     pub fn download_to(&self, group_id: i64, file_id: i64, work: &Path) -> Result<Download> {
-        let stored = self.download_stored(group_id, file_id, work)?;
+        self.download_to_with_progress(group_id,file_id,work,None)
+    }
+    pub fn download_to_with_progress(&self, group_id:i64,file_id:i64,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
+        let stored = self.download_stored(group_id, file_id, work, progress)?;
         let Some(transform) = &self.transform else { return Ok(stored) };
         let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
         {
@@ -992,7 +1124,7 @@ impl WpsClient {
     }
 
     /// Download the raw stored object (ciphertext when transforms are on).
-    fn download_stored(&self, group_id: i64, file_id: i64, work: &Path) -> Result<Download> {
+    fn download_stored(&self, group_id: i64, file_id: i64, work: &Path, progress:Option<&TransferProgress>) -> Result<Download> {
         self.ensure_fresh()?;
         let url = self.get_download_url(group_id, file_id)?;
         let mut last_error = None;
@@ -1030,6 +1162,8 @@ impl WpsClient {
             let mut sha1 = sha1::Sha1::new();
             let mut size = 0u64;
             let mut buffer = vec![0u8; 1024 * 1024];
+            let mut last=Instant::now();
+            if let (Some(cb),Some(total))=(progress,expected_len){cb(0,total);}
             let transfer: Result<()> = (|| {
                 loop {
                     let count = response.read(&mut buffer)?;
@@ -1040,6 +1174,11 @@ impl WpsClient {
                     sha1.update(&buffer[..count]);
                     tmp.write_all(&buffer[..count])?;
                     size += count as u64;
+                    if let (Some(cb),Some(total))=(progress,expected_len){
+                        if size>=total||last.elapsed()>=Duration::from_millis(250){
+                            cb(size.min(total),total);last=Instant::now();
+                        }
+                    }
                 }
                 Ok(())
             })();
@@ -1226,7 +1365,11 @@ impl WpsClient {
     /// Download a historical revision to a new local path, verifying its size
     /// and SHA-1 against the signed ticket/history metadata.
     pub fn download_history_to(&self, group_id: i64, file_id: i64, history_id: i64, output: &Path) -> Result<WpsHistoryEntry> {
-        ensure!(!output.exists(), "history output path already exists: {}", output.display());
+        match fs::symlink_metadata(output) {
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+            Ok(_)=>bail!("history output path already exists: {}", output.display()),
+        }
         let histories = self.list_histories(group_id, file_id, 0, 50)?;
         let entry = histories.iter().find(|h| h.id == history_id).context("WPS historical revision was not found in the first 50 history entries")?.clone();
         let info = self.history_download_info(group_id, file_id, history_id)?;
@@ -1243,9 +1386,9 @@ impl WpsClient {
             // current revision. Verify stored size/SHA-1 above, then expose the
             // historical version as plaintext just like a normal download.
             let decoded = transform.decode_bytes(&bytes).context("decode WPS historical revision through transparent transform")?;
-            fs::write(output, decoded)?;
+            publish_history_copy(output,&decoded)?;
         } else {
-            fs::write(output, &bytes)?;
+            publish_history_copy(output,&bytes)?;
         }
         Ok(entry)
     }
@@ -1408,7 +1551,8 @@ impl WpsClient {
         Ok(Some(file))
     }
 
-    fn upload_data(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, expected_size: u64, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
+    fn upload_data(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, expected_size: u64, existing: Option<&WpsFile>,progress:Option<&TransferProgress>) -> Result<Option<WpsFile>> {
+        if let Some(cb)=progress{cb(0,expected_size);}
         let (sha1_hex, sha256_hex, md5_hex) = hash_file(source)?;
         if let Some(existing) = existing {
             let current = self.metadata(existing.id)?;
@@ -1432,7 +1576,7 @@ impl WpsClient {
                 bail!("WPS rapid upload committed without a fileinfo result for {name}");
             }
             if expected_size >= 20 * 1024 * 1024 {
-                return self.upload_block_new(group_id, parent_id, name, source, expected_size, &sha1_hex);
+                return self.upload_block_new(group_id, parent_id, name, source, expected_size, &sha1_hex,progress);
             }
         }
         let rapid_context = if existing.is_none() { Some(md5_hex.as_str()) } else { None };
@@ -1455,11 +1599,12 @@ impl WpsClient {
             for (key, value) in &ticket.request.form_data {
                 form = form.text(key.clone(), value.clone());
             }
-            let part = reqwest::blocking::multipart::Part::reader_with_length(File::open(source)?, expected_size).file_name(name.to_owned());
+            let reader=ProgressReader::new(File::open(source)?,expected_size,progress);
+            let part = reqwest::blocking::multipart::Part::reader_with_length(reader, expected_size).file_name(name.to_owned());
             form = form.part("file", part);
             request.multipart(form).send().context("upload WPS multipart object")?
         } else {
-            let file = File::open(source)?;
+            let file = ProgressReader::new(File::open(source)?,expected_size,progress);
             let body = reqwest::blocking::Body::sized(file, expected_size);
             request.header(CONTENT_TYPE, "application/octet-stream").body(body).send().context("upload WPS object body")?
         };
@@ -1560,7 +1705,7 @@ impl WpsClient {
     /// ETags in <state>/wps-block-cache.json so a restarted sync can skip
     /// already-uploaded parts. On failure the cache is removed so the next
     /// reconciliation starts a clean server session.
-    fn upload_block_new(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, size: u64, sha1: &str) -> Result<Option<WpsFile>> {
+    fn upload_block_new(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, size: u64, sha1: &str,progress:Option<&TransferProgress>) -> Result<Option<WpsFile>> {
         let cache_path = self.state_path.as_ref().and_then(|p| p.parent()).map(|d| d.join("wps-block-cache.json"));
         let cached = cache_path.as_ref().and_then(|p| fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|c| {
             c.get("group_id").and_then(json_i64) == Some(group_id)
@@ -1637,6 +1782,7 @@ impl WpsClient {
                     etag
                 };
                 part_infos.push(json!({"part_number": part, "etag": etag, "md5": md5}));
+                if let Some(cb)=progress{cb(offset+len,size);}
             }
             let merge = self.request_json(Method::POST, &self.drive("/api/v5/files/upload/block/merge"), &[], Some(&json!({
                 "group_id": group_id.to_string(), "parent_id": parent_id.to_string(), "upload_id": upload_id,
@@ -1717,17 +1863,20 @@ impl WpsClient {
     /// Sync engines must verify remote listings against these stored values,
     /// not against the plaintext size/hash of the local file.
     pub fn upload_file_with_stats(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<UploadOutcome> {
+        self.upload_file_with_stats_progress(group_id,parent_id,name,source,existing,None)
+    }
+    pub fn upload_file_with_stats_progress(&self, group_id:i64,parent_id:i64,name:&str,source:&Path,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<UploadOutcome>{
         ensure!(!name.starts_with('.') && !name.is_empty(), "WPS cannot store names beginning with a dot");
         let metadata = fs::metadata(source)?;
         ensure!(metadata.is_file(), "WPS upload source is not a regular file");
         let Some(transform) = &self.transform else {
-            let file = self.upload_data(group_id, parent_id, name, source, metadata.len(), existing)?;
+            let file = self.upload_data(group_id, parent_id, name, source, metadata.len(), existing,progress)?;
             return Ok(UploadOutcome { file, stored_size: metadata.len(), stored_sha1: String::new() });
         };
         let work = self.state_path.as_ref().and_then(|path| path.parent().map(Path::to_path_buf)).unwrap_or_else(std::env::temp_dir);
         let (staged, stored_size) = transform.encode_to_temp(source, &work).with_context(|| format!("stage transparent transforms for WPS upload {name}"))?;
         let (stored_sha1, _, _) = hash_file(staged.path()).context("hash transformed WPS upload")?;
-        let file = self.upload_data(group_id, parent_id, name, staged.path(), stored_size, existing)?;
+        let file = self.upload_data(group_id, parent_id, name, staged.path(), stored_size, existing,progress)?;
         Ok(UploadOutcome { file, stored_size, stored_sha1 })
     }
 
@@ -1739,12 +1888,12 @@ impl WpsClient {
             let mut staged = tempfile::NamedTempFile::new()?;
             staged.write_all(&stored)?;
             staged.flush()?;
-            return self.upload_data(group_id, parent_id, name, staged.path(), stored.len() as u64, None).map(|_| ());
+            return self.upload_data(group_id, parent_id, name, staged.path(), stored.len() as u64, None,None).map(|_| ());
         }
         let mut input = tempfile::NamedTempFile::new()?;
         input.write_all(bytes)?;
         input.flush()?;
-        self.upload_data(group_id, parent_id, name, input.path(), bytes.len() as u64, None).map(|_| ())
+        self.upload_data(group_id, parent_id, name, input.path(), bytes.len() as u64, None,None).map(|_| ())
     }
 }
 
@@ -1997,6 +2146,54 @@ pub fn parse_folders(value: &str) -> Result<Vec<(i64, i64)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_aliases_preserve_exact_folder_identity() {
+        let old: WpsFile = serde_json::from_value(json!({"fileid":42,"filetype":"folder"})).unwrap();
+        assert!(!old.is_folder());
+        for type_key in ["ftype", "filetype", "type", "Type"] {
+            let mut record = json!({"FileId":"42","GroupId":7,"ParentId":9,"Name":"Synthetic folder"});
+            record[type_key] = json!("Folder");
+            for payload in [record.clone(), json!({"fileinfo":record.clone()}), json!({"data":{"fileinfo":record.clone()}})] {
+                let (file, parent_known) = decode_wps_metadata(payload, 42).unwrap();
+                assert!(parent_known && file.is_folder());
+                let space = folder_from_metadata(file, 7, 42, None).unwrap();
+                assert_eq!((space.group_id, space.root_folder_id, space.name.as_str()), (7,42,"Synthetic folder"));
+            }
+        }
+        for payload in [
+            json!({"id":43,"ftype":"folder"}),
+            json!({"id":42,"FileId":43,"ftype":"folder"}),
+            json!({"id":42,"groupid":7,"GroupId":8,"ftype":"folder"}),
+            json!({"id":42,"ftype":"file","Type":"folder"}),
+        ] {
+            assert!(decode_wps_metadata(payload, 42).is_err());
+        }
+    }
+
+    #[test]
+    fn metadata_missing_type_requires_matching_parent_folder() {
+        let (file, parent_known) = decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9}), 42).unwrap();
+        assert!(parent_known && file.ftype.is_empty());
+        let matching = WpsFile { id:42, groupid:7, parentid:9, ftype:"folder".into(), ..Default::default() };
+        assert!(folder_from_metadata(file.clone(), 7, 42, Some(matching.clone())).is_ok());
+        assert!(folder_from_metadata(file.clone(), 8, 42, Some(matching.clone())).is_err());
+        assert!(folder_from_metadata(file.clone(), 7, 42, None).is_err());
+        for candidate in [
+            WpsFile { id:43, ..matching.clone() },
+            WpsFile { groupid:8, ..matching.clone() },
+            WpsFile { parentid:0, ..matching.clone() },
+            WpsFile { ftype:"file".into(), ..matching.clone() },
+            WpsFile { deleted:true, ..matching.clone() },
+        ] {
+            assert!(folder_from_metadata(file.clone(), 7, 42, Some(candidate)).is_err());
+        }
+        let explicit = WpsFile { ftype:"file".into(), ..file.clone() };
+        assert!(folder_from_metadata(explicit, 7, 42, Some(matching.clone())).is_err());
+        let deleted = WpsFile { deleted:true, ..file };
+        assert!(folder_from_metadata(deleted, 7, 42, Some(matching)).is_err());
+        assert!(!decode_wps_metadata(json!({"id":42,"groupid":7}), 42).unwrap().1);
+    }
 
     #[test]
     fn wps_placeholder_hash_is_deterministic_and_revision_bound() {

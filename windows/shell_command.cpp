@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <shobjidl.h>
+#include <winrt/Windows.UI.ViewManagement.h>
 #include <atomic>
 #include <cstring>
 #include <cwctype>
@@ -26,11 +27,24 @@ const wchar_t* titles[]={
     L"Exclude from synchronization",L"Include in synchronization",L"File version history",
     L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access"
 };
+const wchar_t* titles_zh[]={L"排除同步",L"包含在同步中",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问"};
 const wchar_t* args[]={
     L"--shell-exclude",L"--shell-include",L"--shell-history",
     L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin"
 };
 constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6;
+// Use the documented Windows theme foreground; high contrast follows the system menu text.
+bool light_menu_foreground() noexcept {
+    auto isLight=[](unsigned r,unsigned g,unsigned b){return 2*r+5*g+b>8*128;};
+    HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+    if(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0)&&
+       (contrast.dwFlags&HCF_HIGHCONTRASTON)){auto c=GetSysColor(COLOR_MENUTEXT);return isLight(GetRValue(c),GetGValue(c),GetBValue(c));}
+    try {
+        using namespace winrt::Windows::UI::ViewManagement;
+        auto c=UISettings().GetColorValue(UIColorType::Foreground);
+        return isLight(c.R,c.G,c.B);
+    } catch (...) {auto c=GetSysColor(COLOR_MENUTEXT);return isLight(GetRValue(c),GetGValue(c),GetBValue(c));}
+}
 HRESULT duplicate(std::wstring const& s,LPWSTR* out){
     if(!out)return E_POINTER;*out=nullptr;
     auto n=(s.size()+1)*sizeof(wchar_t);auto p=static_cast<LPWSTR>(CoTaskMemAlloc(n));if(!p)return E_OUTOFMEMORY;
@@ -64,9 +78,9 @@ bool under_root(std::wstring const& p,std::wstring const& root){
     if(CompareStringOrdinal(p.data(),static_cast<int>(root.size()),root.data(),static_cast<int>(root.size()),TRUE)!=CSTR_EQUAL)return false;
     return root.back()==L'\\'||p[root.size()]==L'\\';
 }
-bool within(std::wstring const& p,std::wstring const& key,bool history){
+bool history_mode(std::wstring const& key){auto mode=read(key,L"Mode");return mode==L"2"||mode==L"3";} bool within(std::wstring const& p,std::wstring const& key,bool history){
     auto root=normal(read(key,L"ShellRoot"));if(root.empty())root=normal(read(key,L"RegisteredRoot"));
-    if(root.empty()||(history&&read(key,L"Mode")!=L"2"))return false;
+    if(root.empty()||(history&&!history_mode(key)))return false;
     if(p.size()<=root.size()||CompareStringOrdinal(p.data(),static_cast<int>(root.size()),root.data(),static_cast<int>(root.size()),TRUE)!=CSTR_EQUAL)return false;
     return root.back()==L'\\'||p[root.size()]==L'\\';
 }
@@ -74,7 +88,7 @@ bool workspace(std::wstring const& path,bool history,std::wstring* profile=nullp
     auto p=normal(path);std::wstring base=L"Software\\CloudSync\\Desktop";
     auto check=[&](std::wstring const& key)->bool{
         auto root=normal(read(key,L"ShellRoot"));if(root.empty())root=normal(read(key,L"RegisteredRoot"));
-        if(root.empty()||(history&&read(key,L"Mode")!=L"2"))return false;
+        if(root.empty()||(history&&!history_mode(key)))return false;
         if(includeRoot&&same_ci(p,root))return true;
         if(p.size()<=root.size())return false;
         if(CompareStringOrdinal(p.data(),static_cast<int>(root.size()),root.data(),static_cast<int>(root.size()),TRUE)!=CSTR_EQUAL)return false;
@@ -262,8 +276,8 @@ public:
     }
     ULONG STDMETHODCALLTYPE AddRef() override{return ++refs;}
     ULONG STDMETHODCALLTYPE Release() override{auto n=--refs;if(!n)delete this;return n;}
-    HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray*,LPWSTR* out) override{try{return duplicate(titles[action],out);}catch(...){return E_OUTOFMEMORY;}}
-    HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*,LPWSTR* out) override{try{return duplicate(desktop().wstring()+L",0",out);}catch(...){return E_FAIL;}}
+    HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray*,LPWSTR* out) override{try{return duplicate((PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?titles_zh:titles)[action],out);}catch(...){return E_OUTOFMEMORY;}}
+    HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*,LPWSTR* out) override{try{return duplicate(desktop().wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);}catch(...){return E_FAIL;}}
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*,LPWSTR* out) override{if(out)*out=nullptr;return E_NOTIMPL;}
     HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{if(!out)return E_POINTER;*out=ids[action];return S_OK;}
     HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL,EXPCMDSTATE* out) override{

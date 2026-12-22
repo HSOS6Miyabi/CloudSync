@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include <filesystem>
@@ -64,6 +65,7 @@ int wmain(int argc,wchar_t** argv){
             L"Exclude from synchronization",L"Include in synchronization",L"File version history",
             L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access"
         };
+        const wchar_t* expectedTitlesZh[]={L"排除同步",L"包含在同步中",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问"};
         auto file=items(canonicalRoot/L"file.txt"),folder=items(canonicalRoot/L"folder"),rootFolder=items(canonicalRoot),outside=items(fs::canonical(root/L"outside.txt"));
         ComPtr<IShellItem> selected;check(file->GetItemAt(0,&selected));
         PWSTR selectedPath=nullptr;check(selected->GetDisplayName(SIGDN_FILESYSPATH,&selectedPath));
@@ -73,7 +75,8 @@ int wmain(int argc,wchar_t** argv){
             ComPtr<IClassFactory> f;check(factory(ids[i],IID_PPV_ARGS(&f)));
             check(f->CreateInstance(nullptr,IID_PPV_ARGS(&commands[i])));
             PWSTR title=nullptr;check(commands[i]->GetTitle(file.Get(),&title));
-            require(title&&std::wstring(title)==expectedTitles[i],"incorrect command title");CoTaskMemFree(title);
+            require(title&&std::wstring(title)==(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?expectedTitlesZh:expectedTitles)[i],"incorrect command title");CoTaskMemFree(title);
+            PWSTR icon=nullptr;check(commands[i]->GetIcon(file.Get(),&icon));require(icon!=nullptr,"missing command icon");std::wstring location(icon);CoTaskMemFree(icon);auto comma=location.rfind(L',');require(comma!=std::wstring::npos&&(location.substr(comma)==L",-"+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(211+i)),"wrong themed command icon resource ID");for(int base:{201,211}){HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-static_cast<int>(base+i),&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"themed command icon resource cannot be loaded");}
         }
         auto expectState=[](ComPtr<IExplorerCommand>& cmd,IShellItemArray* target,EXPCMDSTATE expected,const char* message){
             EXPCMDSTATE state{};check(cmd->GetState(target,TRUE,&state));
@@ -85,7 +88,7 @@ int wmain(int argc,wchar_t** argv){
             expectState(commands[i],folder.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect folder command visibility");
             expectState(commands[i],outside.Get(),ECS_HIDDEN,"command visible outside workspace");
             set(registry,L"Mode",L"0");
-            expectState(commands[i],file.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect non-Restic command visibility");
+            expectState(commands[i],file.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect native command visibility");set(registry,L"Mode",L"3");expectState(commands[i],file.Get(),ECS_ENABLED,"WPS workspace command was not enabled");expectState(commands[i],folder.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect WPS folder command visibility");expectState(commands[i],outside.Get(),ECS_HIDDEN,"WPS command visible outside workspace");
             set(registry,L"Mode",L"2");
         }
         // No mount state: Mount, Open and Pin (folder only) are available in the workspace; Unmount is hidden.

@@ -41,7 +41,7 @@ WPS 的 Files On-Demand 使用 Windows Cloud Filter，在支持它的 NTFS 卷�
 - `scope:"drive"` 忽略 `folders`，使用账号当前可访问的全部根。根集合在首次同步时绑定进状态库；以后账号新增团队不会悄悄进入旧工作区，应新建工作区或明确重绑。
 - `scope:"folders"` 的 `folders` 是逗号分隔 `group_id:file_id`；`file_id=0` 表示整个团队根，非零表示选中的文件夹。只允许数字 ID，不使用显示名称作为身份。
 - `delete_remote` / `delete_local` 分别控制本地删除是否传播到 WPS 回收站、WPS 删除是否传播到本地。默认均为 `true`，对应原生同步盘的删除传播行为；若希望保守保留，可在 JSON 或向导关闭。禁用的方向会把缺失项重新拉回/重传，而不是忽略基线造成循环。
-- `cloud_files`（Files On-Demand）：配置缺失时默认 `false`；Windows 向导在支持 Cloud Filter 时默认写入 `true`。开启后，远端新文件（除服务端导出可能改变长度的 `.pof`）创建为离线占位符，不立即下载；打开时由 Cloud Filter range 回调按需请求 WPS 签名 URL 的 HTTP Range（实测 206）。远端更新/删除/重命名会原地更新身份或移除占位符；本地编辑过的占位符在水合后走正常上传，上传成功后按新版本身份恢复为 in-sync 占位符。
+- `cloud_files`（Files On-Demand）：配置缺失时默认 `false`；Windows 向导在支持 Cloud Filter 时默认写入 `true`。开启后，远端新文件（除服务端导出可能改变长度的 `.pof`）创建为离线占位符，不立即下载；打开时由 Cloud Filter range 回调按需请求 WPS 签名 URL 的 HTTP Range（实测 206）。远端更新/删除/重命名会原地更新身份或移除占位符；本地编辑过的占位符在水合后走正常上传。**普通本地新建/上传文件在 FOD 模式下上传成功后也转换为 in-sync 占位符（绿色对勾），不再停留在“普通文件/灰色同步中”状态；升级前已同步的普通文件会在下一轮同步自动补做占位符转换（retrofit，不重传、不下载）；转换失败保留普通文件与原内容哈希基线，下一轮安全重试。** 详见下文「同步图标、保留在本机与释放空间」。
 - `conflict_policy`：
   - `copy`（默认）：两边同时修改同一普通文件且内容不同时，保留 WPS 原路径版本，并把本地编辑重命名为 `name (conflict copy <unix>).ext` 保留；下一轮上传副本，不丢任何一边。
   - `latest`：关闭冲突副本，按修改时间较新的一方胜出；时间相同本地胜出。本地胜出时上传覆盖远端，远端胜出时下载覆盖本地。
@@ -57,6 +57,8 @@ CLI：
 
 ```text
 cloudsync.exe wps-inspect --storage temp.json --max-depth 8 --max-nodes 2000
+cloudsync.exe wps-inspect --storage temp.json --max-depth 1 --max-nodes 2000
+cloudsync.exe wps-inspect --storage temp.json --parent-group 2438391622 --parent-id 0 --parent-path "Design team" --max-depth 1 --max-nodes 2000
 cloudsync.exe storage-test --storage config.json [--write]
 cloudsync.exe wps --root D:\Sync\WPS --state D:\Sync\State --storage config.json --interval 60
 cloudsync.exe wps ... --once
@@ -66,6 +68,10 @@ cloudsync.exe wps-history ... restore --group ... --file ... --version <history_
 ```
 
 `wps-inspect` 只读输出账号和可选文件夹树（供向导使用），不会主动调用 `grant_token` 轮换 Cookie。`storage-test --write` 只创建/删除唯一命名的临时对象。`wps --once` 执行单次同步并输出与 Direct 相同格式的 `SYNC START`、`ACTIVITY`、`SYNC SUMMARY`、`SYNC OK/ERROR` 行，桌面活动中心可直接显示。
+
+**向导懒加载（2026-12-23）**：`wps-inspect` 不带父级参数时保持原有 `--max-depth`/`--max-nodes` 整树语义（CLI 兼容）；桌面向导首次验证改为 `--max-depth 1`，只列出空间与第一层文件夹，因此不再在显示任何行之前同步遍历 8 层/2000 节点。传入 `--parent-group <group>` 时切换为**限定父级**模式：`--parent-id`（0 表示空间根）与可选的 `--parent-path` 指定父级，`--max-depth 1` 只调用一次 `WpsClient::list_children(parent)` 返回直接子文件夹，`depth` 相对父级（直接子级为 1）、`path` 以 `parent_path` 为前缀并沿用 `safe_label` 规则；返回 JSON 仍为 `version/account/spaces/folders/truncated`（`folders` 只含该父级的后代），Desktop 共用同一解析器。`--max-depth > 1` 时只在指定父级下按相对深度逐层列出，不遍历其他空间/祖先；`--max-nodes` 为每次响应的文件夹上限并设置 `truncated`。`--parent-id`/`--parent-path` 缺少 `--parent-group` 会报错。SDK 对应 `wps365_sdk::ops::inspect`（兼容保留）与 `ops::inspect_children(config, group_id, parent_id, parent_path, max_depth, max_nodes)`。
+
+Desktop 的 WPS 向导对每个空间/文件夹行提供展开按钮（`WpsFolderExpand-<group>:<file>`，可访问名 "Expand/Collapse subfolders of <path>"；中文“展开/折叠子文件夹”），首次验证只加载空间+第一层；展开未加载文件夹时在后台运行 `wps-inspect --storage <同验证配置> --parent-group ... --parent-id ... --parent-path ... --max-depth 1 --max-nodes 2000`（沿用已保存/候选 Cookie 配置），期间显示行内 `ProgressRing` + “正在加载文件夹…”，失败时在该行下方内联错误与“重试”按钮；成功后子行插入父行及其已有子树之后并按父级缩进。已加载子级缓存（折叠再展开不重新请求）；同一时间只允许一个展开请求；`selectedKeys`、父级覆盖后代、`missingSaved`（只按已加载节点计算，展开后自动减少）和保存前的验证状态保持；`Refresh`/重新验证会清空展开与缓存。整棵已加载树仍受 2000 节点总上限约束（超出时 `truncated=true` 并提示选择父级），第 8 层文件夹的展开按钮禁用并提示已达到最大深度。相关 UI 冒烟覆盖懒根（5 行 fixture 初始只显示 4 行）、缓存展开、注入限定子级响应、重复响应幂等、父级覆盖、missingSaved、节点上限与最大深度。
 
 `wps-history` 调用 WPS 原生文件历史接口：`list` 返回新到旧版本（当前版本 `id=0`，旧版本为不透明 `history_id`，不能用 `fver` 代替）；`download` 获取签名 URL、无 Cookie 下载并按历史 `fsize/fsha` 校验 SHA-1，写入不存在的新路径；`restore` 请求 WPS 将旧版本恢复（通常生成新 fver，当前内容未变时不递增）。实测三版文件的列表、旧版 fver2 下载字节与 SHA-1、恢复及 CLI 全部通过。历史回滚后再运行 `wps` 会把新版本作为正常远端更新同步。目前是 CLI/库层集成，桌面 GUI 尚未加专门历史浏览器。接口实测与边界见 OpenList `drivers/wps/docs/09-file-history-protocol.md`。
 
@@ -176,9 +182,18 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 
 - WPS 模式在 `cloud_files=true`（向导在支持的 Windows 上默认开启）注册 Cloud Filter sync root；占位符 identity 是 `CloudSync.Wps`，包含稳定 `group_id/file_id/fver/size/fsha`，用确定性合成哈希区分“仍与远端版本一致的未水合占位符”和“用户已本地修改的脏占位符”。本地修改/写回以真实 BLAKE3 识别并正常上传。
 - Cloud Filter range 回调重新申请 WPS 签名下载 URL（不向对象存储发送 Cookie），只带必要 UA/Referer 请求 Range；验证 206 `Content-Range` 并兼容忽略 Range 的 200 回退。真实 WPS 私有空间文件的 Range 206 已 live 验证（736,228 字节文件），重叠范围结果逐字节匹配。
-- 远端新文件创建离线占位符；远端新版本更新身份不水合；远端删除通过 Cloud Filter 删除占位符；远端重命名保留 identity 并重新识别；本地编辑上传后按新版本身份恢复 in-sync 占位符。Cloud Filter 不可用/非 NTFS/单次创建失败时自动回退普通下载，绝不把普通文件误记为合成哈希基线。
+- 远端新文件创建离线占位符；远端新版本更新身份不水合；远端删除通过 Cloud Filter 删除占位符；远端重命名保留 identity 并重新识别；本地编辑上传后按新版本身份恢复 in-sync 占位符。普通本地新建/上传的普通文件在上传成功后同样转换为 in-sync 占位符（含新上传的 JPG 等），成功 `CfConvertToPlaceholder(CF_CONVERT_FLAG_MARK_IN_SYNC)` 后基线写入合成身份，随后的同步不会重传；`CfUpdatePlaceholder`/`CfConvertToPlaceholder` 成功与重新识别后会 `SHChangeNotify(SHCNE_ATTRIBUTES|SHCNE_UPDATEITEM)` 请求 Shell 刷新图标。Cloud Filter 不可用/非 NTFS/单次创建或转换失败时保留普通文件与原内容哈希基线，下一轮安全重试，绝不把普通文件误记为合成哈希基线。
 - 断开连接保留注册与离线占位符（下次 WPS agent 启动重新连接可水合）；**Keep files locally / Detach** 会水合所有占位符、解除注册并清理；断开状态 UI 调用 `cloudsync wps-detach --root … --state … --storage …`，卸载器尽力清理。`--once` 退出后没有 provider，未水合占位符不能读取，直到常驻 WPS agent 再次启动。
 - 本机 `cldflt` / `CldFlt` 已运行，D: 为 NTFS，无需额外 Windows 可选功能；release 原生 Cloud Filter 也用 `attrib O`、reparse tag `0x9000401a`、未分配簇 `LCN:-1` 和运行时水合验证。
+
+### 同步图标、保留在本机与释放空间
+
+- **上传后图标**：旧实现只对上传前已是 WPS 占位符的文件重新标记；普通本地文件上传后仍是普通文件，Explorer 对其一直显示灰色同步箭头。现在每次成功上传（`UploadNew`/`UpdateFile`）在 FOD 模式下都尝试用新版本 `WpsIdentity` 标记 in-sync；不再用 `uploaded.fsize`（存储字节）与本地明文长度做相等门槛（transform 模式下 FOD 自动关闭；identity/本地校验使用本地实际长度）。失败时恢复普通文件（原本是占位符的用 `revert_local`），基线保留真实内容哈希。
+- **已有已上传文件 retrofit**：每轮 `sync_pass` 在动作完成后，对基线中“本地真实哈希仍与基线一致 + 远端版本仍与基线一致 + FOD 可用”的普通文件，从当前远端元数据派生 `WpsIdentity`，调用 `provider.mark` 转为 in-sync 占位符；不重传、不下载、不产生冲突副本。已修改（dirty）文件走正常上传后标记；excluded/hidden 不进入基线；`.pof` 等不能由 WPS identity 表示的文件保持普通文件。
+- **Explorer 的 “始终保留在此设备上” / “释放空间”**：Cloud Files 只设置占位符的 `CF_PIN_STATE_PINNED` / `CF_PIN_STATE_UNPINNED`，SDK 没有 pin 回调，必须由 provider 轮询后自行水合/脱水。WPS 常驻 agent 在每轮同步后及等待循环中**每秒**（含 `pause.request` 暂停期间）执行 `cloud::reconcile_pin_states`：pinned 且 `onDiskDataSize < size` 调 `cs_keep_local`（置 PINNED 并 `CfHydratePlaceholder`）；unpinned、`InSyncState==IN_SYNC`、`ModifiedDataSize==0`、`onDiskDataSize>0` 调 `cs_cache_policy(action=2)`（`CfDehydratePlaceholder` 后清 pin 为 UNSPECIFIED）。dirty（state 0）文件绝不脱水；state 2（仅清除 in-sync、无本地修改）只允许水合，脱水等下一轮重新标记；excluded 占位符跳过（计入 `skipped_excluded`）；单文件错误计数并限流记录，不阻塞其余文件。目录的 pinned 属性（或显式 pinned 的占位符目录）由未指定 pin 的子项继承；未 pin 目录只作用于显式 `CF_PIN_STATE_INHERIT` 子项，避免刚读取过的文件被立即再次脱水。读取 unpinned 文件后保持本地可用，直到再次选择“释放空间”。
+- **脱水回调与系统自动脱水**：`native/cloud.cpp` 注册 `CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE` / `NOTIFY_DEHYDRATE_COMPLETION`，在 dehydrate 通知中不打开文件（避免与调用方独占句柄互锁），通过 `CfExecute(CF_OPERATION_TYPE_ACK_DEHYDRATE, CompletionStatus=STATUS_SUCCESS, FileIdentity=回调身份)` 确认，否则 `CfDehydratePlaceholder` 会阻塞/超时。同步根 hydration modifier 增加 `CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED`，允许 Windows 在空间不足时回收干净、未 pinned 的完整文件。
+- **Restic**：`src/restic_workspace.rs` 运行循环每 2 秒也调用现有 `policy(Scan::Full(false))`（含暂停期间），复用 `ResticCloud::policy` 的 pinned 水合、unpinned 脱水及“先验证快照/引用可恢复再释放”的保护。
+- **目录状态**：WPS 目录仍是普通本地目录（仅文件是 `CloudSync.Wps` 占位符）；文件上传/补标后目录内条目显示为 in-sync。目录本身没有独立占位符 identity，Explorer 的目录级“释放空间”是否启用由 Windows 对子项的聚合决定（见已知边界）。原生 CloudSync Server 的目录占位符 exclusions 逻辑保持不变。
 
 ## 已知边界
 
@@ -190,7 +205,7 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 - 普通上传走 v5 的 create_update 票据路径；新文件命中服务器已有内容时使用 rapid 秒传；新文件 ≥20 MiB 走 multipart block 上传并保存可复用分片缓存（均实现并 live 验证）；缓存旧会话失效会清缓存并在下一次重试重新上传；暂不含保证零重传的原生 `.cache` 续传、fcsync 差异上传、WPS 在线编辑回调或原文恢复历史。单文件失败则本轮报错下一轮重试。
 - 单目录列表超过 500 页（每页 200 项）会按“不完整快照”报错并留待下一轮，不会删除本地文件；删除/重命名在更新基线前会在有限次列表/元数据轮询内确认结果，确认不了则下轮重试。上传后校验提交返回的 fileinfo 与后续列表的 fver/size/SHA-1，下载要求完整 HTTP 200 并核对大小/SHA-1（`.pof` 等服务端转换文件除外），减少并发写入或截断响应造成的错误基线。
 - 占位符在离线期间若远端版本改了长度且 agent 尚未同步到新身份，此时直接写该占位符可能水合失败；等待下一轮（或事件唤醒）更新占位符 identity 后即可正常读写。同长度远端更新不受影响。
-- WPS Files On-Demand 只把远端普通文件做成占位符；本地新建/上传的普通文件保留为普通文件（原本是 WPS 占位符的，上传成功后恢复占位符）。`.pof` 等服务端导出可能改变长度/格式的文件总是完整下载。Cloud Filter 仅支持 NTFS，其他卷或不可用环境自动回退普通文件。
+- WPS Files On-Demand 的常规文件占位符只覆盖普通文件；本地新建/上传的普通文件上传成功后、以及升级前已同步的普通文件在 retrofit 后都转为 in-sync 占位符（失败安全回退普通文件，下轮重试）。`.pof` 等服务端导出可能改变长度/格式的文件总是完整下载并保持普通文件；新上传的 `.pof` 若上传校验通过也按上传流程尝试标记，但远端更新后按普通下载恢复。WPS 目录本身不是占位符；文件夹级“释放空间”的 Explorer 启用规则受 Windows 对子项 pin/cached 状态的聚合限制（平台已知行为，逐文件“释放空间”始终可用）。Cloud Filter 仅支持 NTFS，其他卷或不可用环境自动回退普通文件。
 - 初始无基线的同路径两边都有文件时不会静默覆盖已有 WPS 内容：下载校验后若内容哈希相同仅采纳基线；不同则保留冲突副本。
 
 ### 明确跳过/未纳入实现的项（不阻塞当前同步）

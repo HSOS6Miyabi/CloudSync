@@ -6,6 +6,8 @@
 // are removed even when the command fails.
 #pragma once
 #include <climits>
+#include <map>
+#include <set>
 
 namespace wps_ui {
 constexpr wchar_t sign_in_url[]=L"https://www.kdocs.cn/latest";
@@ -208,8 +210,11 @@ inline void remove_candidate(TemporaryFile& target){
 struct WpsSetup;
 struct WpsFolderRow{
     CheckBox check{nullptr};
+    Button expand{nullptr};
     InspectFolder folder;
     int parent=-1;
+    int depth=0;
+    bool expanded=false,loaded=false,loading=false;
 };
 struct WpsSetup{
     ContentDialog dialog{nullptr};
@@ -219,7 +224,7 @@ struct WpsSetup{
     TextBlock accountStatus{nullptr},folderHint{nullptr},status{nullptr},reviewHint{nullptr};
     ProgressRing progress{nullptr};
     PasswordBox cookie{nullptr};
-    Button openSignIn{nullptr},paste{nullptr},verify{nullptr},test{nullptr};
+    Button openSignIn{nullptr},paste{nullptr},verify{nullptr},test{nullptr},defaultIndex{nullptr};
     Button webSignIn{nullptr};
     RadioButton scopeDrive{nullptr},scopeFolders{nullptr};
     TextBox root{nullptr},state{nullptr},interval{nullptr};
@@ -230,6 +235,20 @@ struct WpsSetup{
     std::vector<WpsFolderRow> rows;
     std::vector<std::wstring> selectedKeys;
     InspectResult inspect;
+    // Lazy folder tree: `nodes` holds every loaded folder/space, `childKeys`
+    // its loaded direct children in display order and `rootKeys` the spaces.
+    // `loadedKeys` records parents whose children were fully listed (a space is
+    // loaded once its first-level folders arrived), `expandedKeys` the rows
+    // currently showing their subtree and `expandingKey` the single in-flight
+    // child fetch. Folders already present in a full inspect response are
+    // cached here too, so expanding them never refetches.
+    std::map<std::wstring,InspectFolder> nodes;
+    std::map<std::wstring,std::vector<std::wstring>> childKeys;
+    std::vector<std::wstring> rootKeys;
+    std::set<std::wstring> expandedKeys,loadedKeys;
+    std::map<std::wstring,std::wstring> loadErrors;
+    std::wstring expandingKey;
+    int treeGeneration=0;
     std::wstring existingConfigPath,savedCookie,existingManagedCookie,verifiedCookie;
     bool treeLoaded=false,verifying=false,testing=false,saving=false,closed=false,saved=false,autoVerified=false;
     int missingSaved=0,statusKind=0;

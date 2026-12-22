@@ -11,7 +11,7 @@
 //! (create_update ticket -> PUT object bytes with ETag -> commit).
 
 use cloudsync::remote_store::Config;
-use cloudsync::wps::{WpsClient, WpsSync};
+use cloudsync::wps::{ops, WpsClient, WpsSync};
 use serde_json::{json, Value};
 use sha1::Digest as _;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1302,6 +1302,66 @@ impl Harness {
     }
 }
 
+/// Developer opt-in: exercise the actual Windows desktop first-use wizard and
+/// taskbar on a wholly synthetic, single-root loopback WPS profile.
+#[cfg(windows)]
+#[test]
+fn desktop_first_use_wps_loopback_uploads_real_bytes() {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    let Some(exe) = std::env::var_os("CLOUDSYNC_DESKTOP_TEST_EXE") else { return; };
+    let exe = PathBuf::from(exe);
+    assert!(exe.is_absolute() && exe.is_file());
+    let h = Harness::empty();
+    let profile = format!("dot-first-use-test-wps-{}", h.temp.path().file_name().unwrap().to_string_lossy().trim_start_matches('.').to_ascii_lowercase());
+    assert!(profile.len() <= 64 && profile.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    let appdata = h.temp.path().join("appdata");
+    let storage = appdata.join("CloudSync").join("Storage").join(&profile);
+    fs::create_dir_all(&storage).unwrap();
+    let config_path = storage.join("wps-fixture.json");
+    let mut config = h.config.clone();
+    for name in ["delete_remote", "delete_local", "cloud_files"] { config.options.insert(name.into(), "false".into()); }
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let bytes: Vec<u8> = (0..8*1024*1024).map(|i| ((i*31usize+i/251)%256) as u8).collect();
+    h.write_local("Root/first-wps-upload.bin", &bytes);
+    let index = h.root.join(".cloudsync-work/index");
+    assert!(!index.exists());
+    let pending = json!({"config":config_path,"root":h.root,"state":index,"polling":"60"}).to_string();
+    let key = format!(r"HKCU\Software\CloudSync\Desktop\Profiles\{profile}");
+    let status = Command::new("reg.exe").args(["query", &key]).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+    assert!(!status.success(), "unique desktop test profile already exists");
+    let status = Command::new("reg.exe").args(["add", &key, "/v", "SetupWizardPendingWps", "/t", "REG_SZ", "/d", &pending, "/f"]).stdout(Stdio::null()).status().unwrap();
+    assert!(status.success(), "cannot create isolated desktop test profile");
+    let result = h.temp.path().join("desktop-result.txt");
+    let trace = h.temp.path().join("desktop-trace.txt");
+    let mut child = Command::new(&exe)
+        .args(["--profile", &profile, "--first-use-wps-loopback-test"])
+        .env("LOCALAPPDATA", &appdata)
+        .env("CLOUDSYNC_UI_TEST_RESULT", &result)
+        .env("CLOUDSYNC_UI_TEST_TRACE", &trace)
+        .spawn().expect("start isolated real desktop test");
+    let deadline = Instant::now()+Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() { break status; }
+        if Instant::now() >= deadline {
+            eprintln!("isolated desktop profile timed out; retaining fixture at {}", h.temp.path().display());
+            std::mem::forget(h);
+            panic!("desktop test failed to stop itself");
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let report = fs::read_to_string(&result).unwrap_or_else(|_| "no GUI result".into());
+    let trace = fs::read_to_string(&trace).unwrap_or_default();
+    let cleanup = Command::new("reg.exe").args(["delete", &key, "/f"]).stdout(Stdio::null()).status().unwrap();
+    assert!(cleanup.success(), "cannot remove the exact isolated desktop profile");
+    assert!(status.success() && report.starts_with("PASS:"), "{report}
+{trace}");
+    eprintln!("{report}");
+    assert_eq!(h.server.child(ROOT_ID,"first-wps-upload.bin").unwrap().content, bytes);
+    assert_eq!(h.read_local("Root/first-wps-upload.bin"), bytes);
+    assert!(h.server.protocol_errors().is_empty());
+    assert!(index.is_dir());
+}
 fn sync_ok(harness: &Harness, sync: &mut WpsSync) {
     let result = sync.sync(false);
     let errors = harness.server.protocol_errors();
@@ -2016,4 +2076,210 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     assert!(message.contains("authentication failed") || message.contains("bad magic"), "unexpected error: {message}");
     assert!(!root3.join("Root/secret.txt").exists(), "a failed decode must not publish plaintext or ciphertext");
     assert!(h.server.protocol_errors().is_empty(), "mock protocol errors: {:?}", h.server.protocol_errors());
+}
+
+// ---------------------------------------------------------------------------
+// Lazy WPS folder inspection (setup wizard root + scoped child listing)
+// ---------------------------------------------------------------------------
+
+fn add_mock_folder(state: &Arc<Mutex<MockState>>, id: i64, parent_id: i64, name: &str) {
+    let mut st = state_lock(state);
+    st.nodes.insert(
+        id,
+        Node {
+            id,
+            group_id: GROUP_ID,
+            parent_id,
+            name: name.to_owned(),
+            is_folder: true,
+            content: Vec::new(),
+            fver: 1,
+            ctime: 1_700_000_000,
+            mtime: 1_700_000_000,
+        },
+    );
+}
+
+/// `parentid` values of every `/files` listing call seen so far.
+fn listed_parents(harness: &Harness) -> Vec<String> {
+    state_lock(&harness.server.state)
+        .requests
+        .iter()
+        .filter(|request| request.method == "GET" && request.path.ends_with("/files"))
+        .map(|request| {
+            request
+                .query
+                .iter()
+                .find(|(key, _)| key == "parentid")
+                .map(|(_, value)| value.clone())
+                .expect("list call without parentid")
+        })
+        .collect()
+}
+
+fn folder_names(value: &Value) -> Vec<String> {
+    value["folders"]
+        .as_array()
+        .expect("folders array")
+        .iter()
+        .map(|folder| folder["name"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+fn reset_requests(harness: &Harness) {
+    state_lock(&harness.server.state).requests.clear();
+}
+
+/// Seed a deeper tree so lazy listing can be checked against eager traversal:
+/// Mock Team / Root / docs / deep / deeper, plus Root's own direct folders.
+fn seeded_lazy_tree() -> Harness {
+    let harness = Harness::new();
+    add_mock_folder(&harness.server.state, 204, 202, "deep");
+    add_mock_folder(&harness.server.state, 205, 204, "deeper");
+    add_mock_folder(&harness.server.state, 206, 200, "A/B:C*?");
+    add_mock_folder(&harness.server.state, 207, 200, "Beta");
+    add_mock_folder(&harness.server.state, 208, 200, "alpha");
+    harness
+}
+
+#[test]
+fn wps_inspect_shallow_root_lists_only_spaces_and_first_level_folders() {
+    let harness = seeded_lazy_tree();
+    reset_requests(&harness);
+    let root = ops::inspect(&harness.config, 1, 2000).expect("shallow root inspection");
+    assert_eq!(root["version"], 1);
+    assert_eq!(root["account"]["userid"], USER_ID);
+    assert_eq!(root["spaces"].as_array().unwrap().len(), 1);
+    assert_eq!(root["spaces"][0]["name"], "Mock Team");
+    assert_eq!(root["truncated"], false);
+    // Only the space and its direct children are returned; no depth>=2 rows.
+    assert_eq!(folder_names(&root), vec!["Mock Team", "Other", "Root"]);
+    for folder in root["folders"].as_array().unwrap() {
+        assert!(folder["depth"].as_i64().unwrap() <= 1, "{folder}");
+    }
+    // Shallow root only lists the group root (parentid=0), never nested parents.
+    assert_eq!(listed_parents(&harness), vec!["0"]);
+    // The existing eager contract still walks the whole bounded tree.
+    let full = ops::inspect(&harness.config, 8, 2000).expect("eager inspection");
+    let names = folder_names(&full);
+    for expected in ["Root", "docs", "deep", "deeper", "A/B:C*?"] {
+        assert!(names.iter().any(|name| name == expected), "eager inspection omitted {expected}: {names:?}");
+    }
+    assert!(harness.server.protocol_errors().is_empty(), "mock protocol errors: {:?}", harness.server.protocol_errors());
+}
+
+#[test]
+fn wps_inspect_children_lists_only_the_requested_parent() {
+    let harness = seeded_lazy_tree();
+    reset_requests(&harness);
+    let children = ops::inspect_children(&harness.config, GROUP_ID, 200, "Mock Team/Root", 1, 2000).expect("scoped child listing");
+    assert_eq!(children["version"], 1);
+    assert_eq!(children["account"]["userid"], USER_ID);
+    assert_eq!(children["account"]["companyid"], COMPANY_ID);
+    assert_eq!(children["spaces"][0]["group_id"], GROUP_ID);
+    assert_eq!(children["truncated"], false);
+    // Sorted case-insensitively; label syntax is sanitized in paths only.
+    assert_eq!(folder_names(&children), vec!["A/B:C*?", "alpha", "Beta", "docs"]);
+    for folder in children["folders"].as_array().unwrap() {
+        assert_eq!(folder["kind"], "folder");
+        assert_eq!(folder["root_kind"], "team");
+        assert_eq!(folder["group_id"], GROUP_ID);
+        assert_eq!(folder["parent_id"], 200);
+        assert_eq!(folder["depth"], 1);
+        assert!(folder["path"].as_str().unwrap().starts_with("Mock Team/Root/"), "{folder}");
+    }
+    let label_row = children["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|folder| folder["name"] == "A/B:C*?")
+        .expect("sanitized-label child");
+    assert_eq!(label_row["path"], "Mock Team/Root/A_B_C__");
+    // Exactly one list_children call, against the requested parent only.
+    assert_eq!(listed_parents(&harness), vec!["200"]);
+
+    // A parent with no subfolders is a clean empty result, still one listing.
+    reset_requests(&harness);
+    let empty = ops::inspect_children(&harness.config, GROUP_ID, 210, "Mock Team/Other", 1, 2000).expect("leaf listing");
+    assert_eq!(empty["folders"].as_array().unwrap().len(), 0);
+    assert_eq!(empty["truncated"], false);
+    assert_eq!(listed_parents(&harness), vec!["210"]);
+    assert!(harness.server.protocol_errors().is_empty(), "mock protocol errors: {:?}", harness.server.protocol_errors());
+}
+
+#[test]
+fn wps_inspect_children_honours_depth_node_caps_and_validation() {
+    let harness = seeded_lazy_tree();
+    reset_requests(&harness);
+    let two_levels = ops::inspect_children(&harness.config, GROUP_ID, 200, "Mock Team/Root", 2, 2000).expect("two-level scoped listing");
+    assert_eq!(folder_names(&two_levels), vec!["A/B:C*?", "alpha", "Beta", "docs", "deep"]);
+    let deep = two_levels["folders"].as_array().unwrap().last().unwrap();
+    assert_eq!(deep["parent_id"], 202);
+    assert_eq!(deep["depth"], 2);
+    assert_eq!(deep["path"], "Mock Team/Root/docs/deep");
+    // Only parents 200 and 202 were listed; 204 (depth 3) was never touched.
+    let parents = listed_parents(&harness);
+    assert!(parents.contains(&"200".to_owned()) && parents.contains(&"202".to_owned()), "unexpected listings: {parents:?}");
+    assert!(!parents.contains(&"204".to_owned()), "two-level listing descended into depth 3: {parents:?}");
+    assert!(!parents.contains(&"0".to_owned()), "scoped listing walked the group root: {parents:?}");
+
+    // Node cap: one folder per call, and the partial result is marked truncated.
+    let capped = ops::inspect_children(&harness.config, GROUP_ID, 200, "Mock Team/Root", 2, 1).expect("node-capped listing");
+    assert_eq!(folder_names(&capped), vec!["A/B:C*?"]);
+    assert_eq!(capped["truncated"], true);
+
+    // A cap reached exactly at a parent with children must also set truncated.
+    let boundary = ops::inspect_children(&harness.config, GROUP_ID, 200, "Mock Team/Root", 2, 4).expect("boundary-capped listing");
+    assert_eq!(folder_names(&boundary), vec!["A/B:C*?", "alpha", "Beta", "docs"]);
+    assert_eq!(boundary["truncated"], true);
+
+    // Validation fails closed with clear errors.
+    assert!(ops::inspect_children(&harness.config, GROUP_ID, 200, "Mock Team/Root", 0, 10).is_err());
+    assert!(ops::inspect_children(&harness.config, GROUP_ID, 200, "Mock Team/Root", 1, 0).is_err());
+    assert!(ops::inspect_children(&harness.config, 0, 200, "Mock Team/Root", 1, 10).is_err());
+    assert!(ops::inspect_children(&harness.config, 999, 200, "Mock Team/Root", 1, 10).is_err());
+
+    // Empty parent path falls back to the sanitized space name for a space root.
+    let root = ops::inspect_children(&harness.config, GROUP_ID, 0, "", 1, 2000).expect("space-root listing without path");
+    let root_folder = root["folders"].as_array().unwrap().iter().find(|folder| folder["name"] == "Root").expect("Root row");
+    assert_eq!(root_folder["path"], "Mock Team/Root");
+}
+
+#[test]
+fn wps_inspect_cli_exposes_shallow_and_scoped_listing_flags() {
+    let harness = seeded_lazy_tree();
+    let config_path = harness.temp.path().join("wps-lazy-cli.json");
+    fs::write(&config_path, serde_json::to_vec(&harness.config).unwrap()).unwrap();
+    let run = |extra: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+            .arg("wps-inspect")
+            .arg("--storage")
+            .arg(&config_path)
+            .args(extra)
+            .output()
+            .expect("run cloudsync wps-inspect");
+        assert!(output.status.success(), "wps-inspect failed: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice::<Value>(&output.stdout).expect("wps-inspect JSON output")
+    };
+
+    // Initial wizard verify: shallow root.
+    let shallow = run(&["--max-depth", "1", "--max-nodes", "2000"]);
+    assert_eq!(folder_names(&shallow), vec!["Mock Team", "Other", "Root"]);
+    // Expand a folder: only that parent's direct children are listed.
+    reset_requests(&harness);
+    let children = run(&["--parent-group", &GROUP_ID.to_string(), "--parent-id", "200", "--parent-path", "Mock Team/Root", "--max-depth", "1", "--max-nodes", "2000"]);
+    assert_eq!(folder_names(&children), vec!["A/B:C*?", "alpha", "Beta", "docs"]);
+    assert_eq!(listed_parents(&harness), vec!["200"]);
+    assert_eq!(children["account"]["userid"], USER_ID);
+
+    // Parent flags without a group are rejected rather than silently eager.
+    let failed = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .args(["wps-inspect", "--storage"])
+        .arg(&config_path)
+        .args(["--parent-id", "200"])
+        .output()
+        .expect("run invalid wps-inspect");
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("--parent-group"));
+    assert!(harness.server.protocol_errors().is_empty(), "mock protocol errors: {:?}", harness.server.protocol_errors());
 }

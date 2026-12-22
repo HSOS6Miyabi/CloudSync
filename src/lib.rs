@@ -17,6 +17,7 @@ pub mod update;
 pub mod clientdb;
 pub mod exclusions;
 pub mod workspaces;
+pub mod desktop_ipc;
 
 pub mod range_tree;
 

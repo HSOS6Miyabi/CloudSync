@@ -2,6 +2,13 @@
 #define NOMINMAX
 #include <windows.h>
 #include <combaseapi.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#include <propkey.h>
+#include <propvarutil.h>
+#pragma comment(lib,"shell32.lib")
+#pragma comment(lib,"propsys.lib")
+#pragma comment(lib,"ole32.lib")
 #include <sddl.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -46,11 +53,31 @@ struct Apartment {
     Apartment(const Apartment&)=delete;
     Apartment& operator=(const Apartment&)=delete;
 };
+// The Explorer status-column progress contract follows Microsoft's CloudMirror
+// sample: two UINT64s (transferred,total), plus System.SyncTransferStatus in
+// the volatile property store. It does not change any file contents or ADS.
+constexpr PROPERTYKEY transfer_progress_key={{0xE77E90DF,0x6271,0x4F5B,{0x83,0x4F,0x2D,0xD1,0xF2,0x45,0xDD,0xA4}},4};
+struct PropertyApartment{
+    HRESULT status=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    PropertyApartment(){if(FAILED(status)&&status!=RPC_E_CHANGED_MODE)throw_hresult(status);}
+    ~PropertyApartment(){if(SUCCEEDED(status))CoUninitialize();}
+};
+struct PropertyValue{
+    PROPVARIANT value{};
+    ~PropertyValue(){PropVariantClear(&value);}
+};
 std::wstring shell_path(const wchar_t* root){
     std::wstring p(root);
     if(p.rfind(L"\\\\?\\UNC\\",0)==0)return L"\\\\"+p.substr(8);
     if(p.rfind(L"\\\\?\\",0)==0)return p.substr(4);
     return p;
+}
+winrt::com_ptr<IPropertyStore> volatile_properties(const wchar_t* path){
+    winrt::com_ptr<IShellItem2> item;
+    check_hresult(SHCreateItemFromParsingName(shell_path(path).c_str(),nullptr,__uuidof(IShellItem2),item.put_void()));
+    winrt::com_ptr<IPropertyStore> store;
+    check_hresult(item->GetPropertyStore(static_cast<GETPROPERTYSTOREFLAGS>(GPS_READWRITE|GPS_VOLATILEPROPERTIESONLY),__uuidof(IPropertyStore),store.put_void()));
+    return store;
 }
 BY_HANDLE_FILE_INFORMATION folder_id(const wchar_t* root){
     Handle f{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
@@ -116,6 +143,62 @@ std::wstring icon(){
     }
     return L"%SystemRoot%\\System32\\shell32.dll,3";
 }
+}
+extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t completed,uint64_t total,int active){
+    try{
+        if(!path||!*path||completed>total)return E_INVALIDARG;
+        PropertyApartment apartment;
+        auto store=volatile_properties(path);
+        PropertyValue progress,status;
+        UINT64 values[]{active?completed:0,active?total:0};
+        check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
+        check_hresult(InitPropVariantFromUInt32(active?STS_TRANSFERRING:STS_NONE,&status.value));
+        check_hresult(store->SetValue(transfer_progress_key,progress.value));
+        check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
+        check_hresult(store->Commit());
+        auto display=shell_path(path);
+        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
+// Standard Explorer state flags. Only call following verified provider
+// events; display failures must not change synchronization decisions.
+extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
+    try{
+        if(!path||!*path)return E_INVALIDARG;
+        UINT32 value=0;
+        switch(state){
+            case 0:value=STS_NONE;break;
+            case 1:value=STS_EXCLUDED;break;
+            case 2:value=STS_HASERROR;break;
+            case 3:value=STS_HASWARNING;break;
+            default:return E_INVALIDARG;
+        }
+        PropertyApartment apartment;
+        auto store=volatile_properties(path);
+        PropertyValue status;
+        check_hresult(InitPropVariantFromUInt32(value,&status.value));
+        check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
+        check_hresult(store->Commit());
+        auto display=shell_path(path);
+        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t* completed,uint64_t* total,int* active){
+    try{
+        if(!path||!completed||!total||!active)return E_INVALIDARG;
+        *completed=0;*total=0;*active=0;
+        PropertyApartment apartment;
+        auto store=volatile_properties(path);
+        PropertyValue progress,status;
+        check_hresult(store->GetValue(PKEY_SyncTransferStatus,&status.value));
+        if(status.value.vt!=VT_UI4||!(status.value.ulVal&STS_TRANSFERRING))return S_FALSE;
+        check_hresult(store->GetValue(transfer_progress_key,&progress.value));
+        if(progress.value.vt!=(VT_VECTOR|VT_UI8)||progress.value.cauh.cElems!=2)return E_INVALIDARG;
+        *completed=progress.value.cauh.pElems[0].QuadPart;*total=progress.value.cauh.pElems[1].QuadPart;*active=1;
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
 }
 extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len){
     const char* operation="initialize";

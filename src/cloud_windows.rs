@@ -8,14 +8,21 @@ type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
 extern "C"{
     fn cs_expose_placeholders()->i32;
     fn cs_cloud_volume(root:*const u16)->i32;
+    fn cs_hide_local_directory(p:*const u16)->i32;
     fn cs_desktop_root(out:*mut u16,cap:u32)->i32;
     fn cs_check_agent_idle()->i32;
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
     fn cs_is_cloud(p:*const u16)->i32;
     fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,size:*mut u64,on_disk:*mut u64,pinned:*mut i32)->i32;
     fn cs_keep_local(p:*const u16)->i32;
+    fn cs_local_data_available(p:*const u16)->i32;
     fn cs_cache_policy(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
+    fn cs_exclusion_pin(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
     fn cs_provider_status(p:*mut c_void,status:i32)->i32;
+    fn cs_notify_sync_result(p:*const u16)->i32;
+    fn cs_shell_transfer_progress(p:*const u16,completed:u64,total:u64,active:i32)->i32;
+    fn cs_shell_sync_status(p:*const u16,state:i32)->i32;
+    fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
     fn cs_shell_registered(p:*const u16)->i32;
     fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
     fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
@@ -33,6 +40,9 @@ struct Identity{provider:String,path:String,entry:Entry}
 fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
 fn hr(v:i32)->Result<i32>{ensure!(v>=0,"Cloud Filter HRESULT 0x{:08X}",v as u32);Ok(v)}
 pub fn expose_placeholders()->Result<()>{hr(unsafe{cs_expose_placeholders()})?;Ok(())}
+pub(crate) fn hide_local_directory(p:&Path)->Result<()>{
+    hr(unsafe{cs_hide_local_directory(wide(p).as_ptr())})?;Ok(())
+}
 fn validate_cloud_volume(root:&Path)->Result<()>{
     ensure!(hr(unsafe{cs_cloud_volume(wide(root).as_ptr())})?==0,"Files On-Demand requires an NTFS volume; choose an NTFS folder or disable Files On-Demand");
     Ok(())
@@ -56,9 +66,166 @@ fn query(p:&Path)->Result<Option<(Vec<u8>,bool)>>{
     Ok(details(p)?.map(|d|(d.identity,d.state==1&&d.pin!=3)))
 }
 pub fn placeholder_on_disk_bytes(p:&Path)->Result<Option<u64>>{Ok(details(p)?.map(|d|d.on_disk))}
+/// Local thumbnail generation is allowed only when opening data cannot fetch
+/// cloud content. Metadata and Cloud Filter info are read without hydration.
+pub fn local_thumbnail_available(p:&Path)->Result<bool>{
+    Ok(hr(unsafe{cs_local_data_available(wide(p).as_ptr())})?==0)
+}
 pub fn placeholder_is_pinned(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==1))}
 pub fn explorer_registered(p:&Path)->Result<bool>{Ok(hr(unsafe{cs_shell_registered(wide(p).as_ptr())})?==0)}
 pub fn placeholder_is_excluded(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==3))}
+/// Volatile Explorer row status: no persistent file or remote state is written.
+pub fn notify_sync_result(p:&Path){
+    let _=unsafe{cs_notify_sync_result(wide(p).as_ptr())};
+}
+pub fn shell_transfer_progress(p:&Path,completed:u64,total:u64,active:bool)->Result<()>{
+    hr(unsafe{cs_shell_transfer_progress(wide(p).as_ptr(),completed,total,i32::from(active))})?;Ok(())
+}
+pub fn shell_sync_status(p:&Path,state:crate::cloud::ShellSyncState){
+    let _=unsafe{cs_shell_sync_status(wide(p).as_ptr(),state as i32)};
+}
+/// Read the same native Shell property store consumed by Explorer.
+pub fn shell_read_transfer_progress(p:&Path)->Result<Option<(u64,u64)>>{
+    let (mut completed,mut total,mut active)=(0,0,0);
+    hr(unsafe{cs_shell_read_transfer_progress(wide(p).as_ptr(),&mut completed,&mut total,&mut active)})?;
+    Ok((active!=0).then_some((completed,total)))
+}
+
+/// Result of one Files-On-Demand pin/availability reconciliation pass.
+#[derive(Clone,Debug,Default)]
+pub struct PinReconcileStats{
+    pub examined:u32,pub hydrated:u32,pub dehydrated:u32,
+    pub skipped_dirty:u32,pub skipped_not_synced:u32,pub skipped_excluded:u32,
+    pub errors:u32,pub messages:Vec<String>,
+}
+impl PinReconcileStats{
+    pub fn changed(&self)->bool{self.hydrated>0||self.dehydrated>0}
+    fn note_error(&mut self,message:String){
+        self.errors=self.errors.saturating_add(1);
+        if self.messages.len()<8{self.messages.push(message);}
+    }
+}
+const PIN_UNSPECIFIED:i32=0;
+const PIN_PINNED:i32=1;
+const PIN_UNPINNED:i32=2;
+const PIN_EXCLUDED:i32=3;
+const PIN_INHERIT:i32=4;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PinAction{None,Hydrate,Dehydrate,SkipDirty,SkipNotSynced,SkipExcluded}
+/// Decide the availability action from a placeholder's pin and in-sync state.
+///
+/// Explorer only sets the pinned/unpinned intent; it does not hydrate or
+/// dehydrate anything for the provider. A pinned placeholder missing data must
+/// be hydrated; an unpinned, clean, fully-dehydrated-candidate file may be
+/// dehydrated. Dirty (state 0) files are never dehydrated because their local
+/// edits exist only on this disk. State 2 means the platform cleared the
+/// in-sync bit without modifying data (typically after a rename): hydration is
+/// safe, but dehydration must wait until the sync engine has re-identified and
+/// re-marked the placeholder. Explicit pinned/unpinned/excluded states win over
+/// inherited directory intent; an unpinned directory only applies to children
+/// whose pin state is explicitly CF_PIN_STATE_INHERIT, so opening a file in a
+/// freed folder does not immediately re-dehydrate it after hydration.
+fn pin_action(explicit:i32,state:i32,size:u64,on_disk:u64,inherited:Option<i32>)->PinAction{
+    let pin=match explicit{
+        PIN_PINNED|PIN_UNPINNED|PIN_EXCLUDED=>explicit,
+        PIN_INHERIT=>inherited.unwrap_or(PIN_UNSPECIFIED),
+        _=>match inherited{Some(PIN_EXCLUDED)=>PIN_EXCLUDED,Some(PIN_PINNED)=>PIN_PINNED,_=>PIN_UNSPECIFIED},
+    };
+    match pin{
+        PIN_EXCLUDED=>PinAction::SkipExcluded,
+        PIN_PINNED=>if on_disk<size{PinAction::Hydrate}else{PinAction::None},
+        PIN_UNPINNED=>match state{
+            0=>PinAction::SkipDirty,
+            1=>if on_disk>0&&size>0{PinAction::Dehydrate}else{PinAction::None},
+            2=>PinAction::SkipNotSynced,
+            _=>PinAction::None,
+        },
+        _=>PinAction::None,
+    }
+}
+/// Reconcile the Explorer "Always keep on this device" / "Free up space"
+/// intents for every Cloud Filter placeholder below `root`.
+///
+/// Cloud Filter has no pin/unpin callback: the Shell only changes the pin state
+/// and the provider must poll. This walk is deliberately read-mostly (one
+/// placeholder query per entry) so agents can call it every second alongside
+/// their normal synchronization loop and while paused. One bad file never
+/// stops the rest of the tree; errors are counted and the first few messages
+/// are returned for rate-limited logging by the caller. Excluded placeholders
+/// are left untouched. Directories are not dehydrated directly: their pinned
+/// attribute (or an explicitly pinned placeholder directory) is inherited by
+/// children as described in `pin_action`.
+pub fn reconcile_pin_states(root:&Path)->Result<PinReconcileStats>{
+    use std::os::windows::fs::MetadataExt;
+    let mut stats=PinReconcileStats::default();
+    fn dir_intent(attrs:u32,incoming:Option<i32>)->Option<i32>{
+        if attrs&0x80000!=0{Some(PIN_PINNED)}
+        else if attrs&0x100000!=0{Some(PIN_UNPINNED)}
+        else{incoming}
+    }
+    fn walk(dir:&Path,incoming:Option<i32>,stats:&mut PinReconcileStats){
+        let entries=match std::fs::read_dir(dir){
+            Ok(entries)=>entries,
+            Err(error)=>{stats.note_error(format!("list {}: {error}",dir.display()));return;}
+        };
+        for entry in entries{
+            let entry=match entry{Ok(entry)=>entry,Err(error)=>{stats.note_error(format!("list {}: {error}",dir.display()));continue;}};
+            let p=entry.path();
+            let name=entry.file_name();
+            if name.to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){continue;}
+            let m=match std::fs::symlink_metadata(&p){Ok(m)=>m,Err(error)=>{stats.note_error(format!("stat {}: {error}",p.display()));continue;}};
+            if m.file_type().is_symlink(){continue;}
+            if m.is_dir(){
+                let inherited=dir_intent(m.file_attributes(),incoming);
+                let next=if is_placeholder(&p){
+                    match details(&p){
+                        Ok(Some(d))=>match d.pin{
+                            PIN_PINNED=>Some(PIN_PINNED),
+                            PIN_UNPINNED|PIN_EXCLUDED=>Some(d.pin),
+                            _=>inherited,
+                        },
+                        Ok(None)=>inherited,
+                        Err(error)=>{stats.note_error(format!("query directory {}: {error:#}",p.display()));inherited}
+                    }
+                }else{inherited};
+                walk(&p,next,stats);
+                continue;
+            }
+            if !is_placeholder(&p){continue;}
+            let d=match details(&p){
+                Ok(Some(d))=>d,
+                Ok(None)=>continue,
+                Err(error)=>{stats.note_error(format!("query {}: {error:#}",p.display()));continue;}
+            };
+            stats.examined=stats.examined.saturating_add(1);
+            if d.identity==EXCLUDED_ID||d.pin==PIN_EXCLUDED{stats.skipped_excluded=stats.skipped_excluded.saturating_add(1);continue;}
+            match pin_action(d.pin,d.state,d.size,d.on_disk,incoming){
+                PinAction::None=>{}
+                PinAction::SkipDirty=>stats.skipped_dirty=stats.skipped_dirty.saturating_add(1),
+                PinAction::SkipNotSynced=>stats.skipped_not_synced=stats.skipped_not_synced.saturating_add(1),
+                PinAction::SkipExcluded=>stats.skipped_excluded=stats.skipped_excluded.saturating_add(1),
+                PinAction::Hydrate=>{
+                    if let Err(error)=validate_identity(&d.identity).and_then(|_|keep_local(&p)){
+                        stats.note_error(format!("hydrate pinned {}: {error:#}",p.display()));
+                    }else{stats.hydrated=stats.hydrated.saturating_add(1);}
+                }
+                PinAction::Dehydrate=>{
+                    let result=validate_identity(&d.identity).and_then(|_|{
+                        let status=hr(unsafe{cs_cache_policy(wide(&p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,2)});
+                        status.map(|_|())
+                    });
+                    if let Err(error)=result{stats.note_error(format!("dehydrate unpinned {}: {error:#}",p.display()));}
+                    else{stats.dehydrated=stats.dehydrated.saturating_add(1);}
+                }
+            }
+        }
+    }
+    let root_meta=std::fs::symlink_metadata(root)?;
+    if !root_meta.is_dir(){anyhow::bail!("Cloud Filter sync root is not a directory: {}",root.display());}
+    let inherited=dir_intent(root_meta.file_attributes(),None);
+    walk(root,inherited,&mut stats);
+    Ok(stats)
+}
 /// Pin a CloudSync file and make its complete data available locally.
 pub fn keep_local(p:&Path)->Result<()>{
     let d=details(p)?.ok_or_else(||anyhow::anyhow!("not a Cloud Filter file"))?;
@@ -550,6 +717,59 @@ impl WpsCloud{
         Ok(Self{ptr,_context:Some(context)})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    /// Apply WPS rule presentation without fetching the contents of excluded
+    /// placeholders. Ordinary excluded items use the existing local marker;
+    /// provider placeholders retain their remote identity and available ranges.
+    /// Foreign reparse points and the workspace's internal directory are skipped.
+    pub fn reconcile_exclusions(&self,w:&crate::model::Workspace,prefixes:&[String],rules:&crate::exclusions::Rules)->Result<()>{
+        use std::os::windows::fs::MetadataExt;
+        w.verify()?;
+        for prefix in prefixes{
+            let root=w.path(prefix)?;
+            let mut entries=walkdir::WalkDir::new(&root).into_iter();
+            while let Some(entry)=entries.next(){
+                let entry=entry?;
+                let path=entry.path();
+                let name=path.strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\u{005c}',"/");
+                if !valid_path(&name)||entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){
+                    if entry.file_type().is_dir(){entries.skip_current_dir();}
+                    continue;
+                }
+                let meta=std::fs::symlink_metadata(path)?;
+                let marked=is_placeholder(path);
+                if meta.file_type().is_symlink()||(!marked&&meta.file_attributes()&0x400!=0){
+                    if entry.file_type().is_dir(){entries.skip_current_dir();}
+                    continue;
+                }
+                let exclude=rules.excludes(&name);
+                let result=if marked{
+                    let Some(d)=details(path)? else{continue;};
+                    if d.identity==EXCLUDED_ID{
+                        if exclude&&d.pin==PIN_EXCLUDED{continue;}
+                        hr(unsafe{cs_cache_policy(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
+                    }else if parse_wps(&d.identity).is_ok(){
+                        if (d.pin==PIN_EXCLUDED)==exclude{continue;}
+                        hr(unsafe{cs_exclusion_pin(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
+                    }else{
+                        if entry.file_type().is_dir(){entries.skip_current_dir();}
+                        continue;
+                    }
+                }else{
+                    if !exclude||meta.file_attributes()&SPECIAL_ATTRS!=0{continue;}
+                    hr(unsafe{cs_cache_policy(wide(path).as_ptr(),std::ptr::null(),0,1)})
+                };
+                if let Err(error)=result{
+                    // The inclusion must not be scanned until a local marker
+                    // has actually been removed; otherwise it may be reuploaded.
+                    if !exclude{return Err(error).context("clear WPS exclusion state");}
+                    eprintln!("WPS exclusion icon unavailable for {name}: {error:#}");
+                }else{
+                    shell_sync_status(path,if exclude{crate::cloud::ShellSyncState::Excluded}else{crate::cloud::ShellSyncState::Clear});
+                }
+            }
+        }
+        Ok(())
+    }
     /// Create a new offline placeholder with the remote size and timestamp.
     pub fn create(&self,p:&Path,id:&WpsIdentity)->Result<()>{
         let b=wps_identity(id)?;
@@ -674,4 +894,43 @@ extern "C" fn wps_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:
         Ok(())
     });
     match result{Ok(Ok(()))=>0,_=>1}
+}
+
+#[cfg(test)]
+mod pin_reconcile_tests{
+    use super::*;
+
+    #[test]
+    fn pin_reconcile_hydrates_pinned_and_releases_only_clean_unpinned_files(){
+        // Explorer pin or attributed pinned state on a partial placeholder.
+        assert_eq!(pin_action(PIN_PINNED,1,100,0,None),PinAction::Hydrate);
+        assert_eq!(pin_action(PIN_PINNED,1,100,64,None),PinAction::Hydrate);
+        assert_eq!(pin_action(PIN_PINNED,2,100,0,None),PinAction::Hydrate,"state 2 has no modified data; hydration is safe");
+        assert_eq!(pin_action(PIN_PINNED,0,100,0,None),PinAction::Hydrate,"pinned dirty files are hydrated without dehydrating edits");
+        assert_eq!(pin_action(PIN_PINNED,1,100,100,None),PinAction::None);
+        assert_eq!(pin_action(PIN_PINNED,1,0,0,None),PinAction::None,"empty pinned file is already complete");
+
+        // Free up space / unpin.
+        assert_eq!(pin_action(PIN_UNPINNED,1,100,100,None),PinAction::Dehydrate);
+        assert_eq!(pin_action(PIN_UNPINNED,1,100,64,None),PinAction::Dehydrate);
+        assert_eq!(pin_action(PIN_UNPINNED,1,100,0,None),PinAction::None,"already online-only");
+        assert_eq!(pin_action(PIN_UNPINNED,0,100,100,None),PinAction::SkipDirty,"never dehydrate local edits");
+        assert_eq!(pin_action(PIN_UNPINNED,2,100,100,None),PinAction::SkipNotSynced,"wait for the sync engine to re-mark state 2");
+        assert_eq!(pin_action(PIN_UNPINNED,1,0,0,None),PinAction::None);
+
+        // Excluded and unspecified placeholders are left alone.
+        assert_eq!(pin_action(PIN_EXCLUDED,1,100,100,None),PinAction::SkipExcluded);
+        assert_eq!(pin_action(PIN_UNSPECIFIED,1,100,100,None),PinAction::None);
+        assert_eq!(pin_action(PIN_UNSPECIFIED,1,100,0,None),PinAction::None);
+
+        // Directory inheritance: a pinned folder hydrates unspecified children;
+        // an unpinned folder only releases children explicitly marked INHERIT.
+        assert_eq!(pin_action(PIN_UNSPECIFIED,1,100,0,Some(PIN_PINNED)),PinAction::Hydrate);
+        assert_eq!(pin_action(PIN_INHERIT,1,100,0,Some(PIN_PINNED)),PinAction::Hydrate);
+        assert_eq!(pin_action(PIN_INHERIT,1,100,100,Some(PIN_UNPINNED)),PinAction::Dehydrate);
+        assert_eq!(pin_action(PIN_UNSPECIFIED,1,100,100,Some(PIN_UNPINNED)),PinAction::None,"freshly read file is not immediately re-dehydrated");
+        assert_eq!(pin_action(PIN_PINNED,1,100,100,Some(PIN_UNPINNED)),PinAction::None,"explicit pin wins over an unpinned parent");
+        assert_eq!(pin_action(PIN_UNPINNED,1,100,0,Some(PIN_PINNED)),PinAction::None,"explicit unpin wins over a pinned parent");
+        assert_eq!(pin_action(PIN_UNSPECIFIED,1,100,100,Some(PIN_EXCLUDED)),PinAction::SkipExcluded);
+    }
 }

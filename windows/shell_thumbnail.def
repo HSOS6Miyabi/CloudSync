@@ -1,0 +1,4 @@
+LIBRARY CloudSyncThumbnail
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

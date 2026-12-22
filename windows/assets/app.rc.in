@@ -1,5 +1,27 @@
 #include <windows.h>
 101 ICON "@CLOUDSYNC_ICON@"
+201 ICON "@ASSET_DIR@/verb-exclude-light.ico"
+211 ICON "@ASSET_DIR@/verb-exclude-dark.ico"
+202 ICON "@ASSET_DIR@/verb-include-light.ico"
+212 ICON "@ASSET_DIR@/verb-include-dark.ico"
+203 ICON "@ASSET_DIR@/verb-history-light.ico"
+213 ICON "@ASSET_DIR@/verb-history-dark.ico"
+204 ICON "@ASSET_DIR@/verb-mount-light.ico"
+214 ICON "@ASSET_DIR@/verb-mount-dark.ico"
+205 ICON "@ASSET_DIR@/verb-unmount-light.ico"
+215 ICON "@ASSET_DIR@/verb-unmount-dark.ico"
+206 ICON "@ASSET_DIR@/verb-open-light.ico"
+216 ICON "@ASSET_DIR@/verb-open-dark.ico"
+207 ICON "@ASSET_DIR@/verb-pin-light.ico"
+217 ICON "@ASSET_DIR@/verb-pin-dark.ico"
+221 ICON "@ASSET_DIR@/state-excluded.ico"
+222 ICON "@ASSET_DIR@/state-permanent-error.ico"
+223 ICON "@ASSET_DIR@/state-conflict.ico"
+224 ICON "@ASSET_DIR@/state-retry.ico"
+225 ICON "@ASSET_DIR@/state-syncing.ico"
+226 ICON "@ASSET_DIR@/state-paused.ico"
+227 ICON "@ASSET_DIR@/state-synced.ico"
+228 ICON "@ASSET_DIR@/state-offline.ico"
 1 VERSIONINFO
  FILEVERSION @CLOUDSYNC_VERSION_COMMAS@
  PRODUCTVERSION @CLOUDSYNC_VERSION_COMMAS@

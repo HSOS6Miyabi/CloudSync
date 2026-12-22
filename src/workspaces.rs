@@ -11,6 +11,11 @@ pub struct Registration{
 #[derive(Debug,Serialize)]
 pub struct Selection{pub workspace:Registration,pub relative:String,pub excluded:bool,pub repository_path:String}
 pub struct Registry{directory:PathBuf}
+impl Registration{
+    /// Stable directory identity used by the desktop binary IPC contract.
+    pub fn root_id(&self)->&str{&self.root_id}
+    pub fn state_id(&self)->&str{&self.state_id}
+}
 fn valid_profile(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')}
 fn identity(p:&Path)->Result<String>{
     let m=fs::symlink_metadata(p)?;
@@ -59,8 +64,9 @@ impl Registry{
     pub fn register(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<()>{
         ensure!(valid_profile(profile)&&matches!(mode,"native"|"direct"|"restic"|"wps"),"invalid desktop profile");
         let _lock=self.lock()?;
-        let root=root.canonicalize()?;fs::create_dir_all(state)?;let state=state.canonicalize()?;
-        ensure!(!overlap(&root,&state),"workspace and index must be disjoint");
+        let root=root.canonicalize()?;
+        let (state,internal)=crate::model::prepare_state_directory(&root,state,true)?;
+        ensure!(internal||!overlap(&root,&state),"workspace and index must be disjoint except reserved .cloudsync-work/index");
         let root_id=identity(&root)?;let state_id=identity(&state)?;
         for old in self.list_unlocked()?{
             if old.profile==profile{
@@ -137,6 +143,21 @@ impl Registry{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn exact_internal_index_is_only_overlap_exception(){
+        let t=tempfile::tempdir().unwrap();
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("one");let other=t.path().join("two");
+        fs::create_dir(&root).unwrap();fs::create_dir(&other).unwrap();
+        let state=root.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
+        reg.register("one",&root,&state,"wps",false).unwrap();
+        assert!(reg.register("one",&root,&root.join("bad-index"),"wps",false).is_err());
+        assert!(!root.join("bad-index").exists());
+        assert!(reg.register("two",&other,&state,"direct",false).is_err());
+        fs::write(state.join("wps-sync.db"),b"test-only").unwrap();
+        assert!(reg.select(&state.join("wps-sync.db")).is_err());
+        assert_eq!(reg.list().unwrap().len(),1);
+    }
     #[test]
     fn isolated_profiles_and_manual_rules(){
         let t=tempfile::tempdir().unwrap();

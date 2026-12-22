@@ -1,6 +1,11 @@
 use anyhow::Result;
 use std::path::Path;
 use crate::model::Entry;
+#[derive(Clone,Copy)]
+#[repr(i32)]
+pub enum ShellSyncState { Clear=0, Excluded=1, PermanentError=2, Conflict=3 }
+#[cfg(not(windows))]
+pub fn shell_sync_status(_:&Path,_:ShellSyncState){}
 #[derive(Clone,Debug)]
 pub struct ResticInfo{
     pub reference:crate::restic::Reference,pub clean:bool,pub pinned:i32,pub on_disk:u64,
@@ -9,6 +14,15 @@ pub struct ResticInfo{
 pub fn restic_placeholder(_:&Path)->Result<Option<ResticInfo>>{Ok(None)}
 #[cfg(not(windows))]
 pub fn excluded_placeholder(_:&Path)->Result<bool>{Ok(false)}
+#[cfg(not(windows))]
+pub fn shell_transfer_progress(_:&Path,_:u64,_:u64,_:bool)->Result<()>{Ok(())}
+#[cfg(not(windows))]
+pub fn notify_sync_result(_:&Path){}
+#[cfg(not(windows))]
+pub fn local_thumbnail_available(p:&Path)->Result<bool>{
+    let m=std::fs::symlink_metadata(p)?;
+    Ok(m.is_file()&&!m.file_type().is_symlink())
+}
 #[cfg(windows)]
 #[path="cloud_windows.rs"]
 mod windows;
@@ -30,6 +44,7 @@ pub struct WpsCloud;
 impl WpsCloud{
     pub fn start(_: &Path,_:std::sync::Arc<crate::wps::WpsClient>)->Result<Self>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn status(&self,_:i32){}
+    pub fn reconcile_exclusions(&self,_:&crate::model::Workspace,_:&[String],_:&crate::exclusions::Rules)->Result<()>{Ok(())}
     pub fn create(&self,_:&Path,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn reidentify(&self,_:&Path,_:&crate::wps::WpsIdentity,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn update(&self,_:&Path,_:&crate::wps::WpsIdentity,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
@@ -71,3 +86,18 @@ pub fn prepare_uninstall()->Result<()>{anyhow::bail!("Windows installer maintena
 
 #[cfg(not(windows))]
 pub fn expose_placeholders()->Result<()>{Ok(())}
+
+/// Non-Windows stub for the Windows pin reconciliation report.
+#[cfg(not(windows))]
+#[derive(Clone,Debug,Default)]
+pub struct PinReconcileStats{
+    pub examined:u32,pub hydrated:u32,pub dehydrated:u32,
+    pub skipped_dirty:u32,pub skipped_not_synced:u32,pub skipped_excluded:u32,
+    pub errors:u32,pub messages:Vec<String>,
+}
+#[cfg(not(windows))]
+impl PinReconcileStats{
+    pub fn changed(&self)->bool{self.hydrated>0||self.dehydrated>0}
+}
+#[cfg(not(windows))]
+pub fn reconcile_pin_states(_:&Path)->Result<PinReconcileStats>{Ok(PinReconcileStats::default())}

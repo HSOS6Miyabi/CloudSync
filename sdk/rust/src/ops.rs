@@ -36,6 +36,11 @@ fn client_for<C: WpsConfig + ?Sized>(config: &C) -> Result<WpsClient> {
 
 /// Return account identity and a bounded folder tree for the setup wizard.
 /// `folders` is flat and pre-order; every entry is a selectable folder.
+///
+/// `max_depth` is relative to the spaces: `1` lists only spaces and their
+/// direct children (the shallow root used by the lazy setup wizard), while `8`
+/// eagerly walks the whole bounded tree. The setup wizard now calls this with
+/// `max_depth = 1` and expands folders with [`inspect_children`] on demand.
 pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: usize) -> Result<Value> {
     ensure!(config.backend() == "wps", "wps-inspect requires backend 'wps'");
     ensure!((1..=32).contains(&max_depth), "max-depth must be between 1 and 32");
@@ -117,6 +122,129 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
             "loginmode": info.loginmode,
         },
         "spaces": space_rows,
+        "folders": folders,
+        "truncated": truncated,
+    }))
+}
+
+fn account_json(info: &crate::client::LoginInfo) -> Value {
+    json!({
+        "userid": info.userid,
+        "companyid": info.companyid,
+        "is_company_account": info.is_company_account,
+        "is_plus": info.is_plus,
+        "loginmode": info.loginmode,
+    })
+}
+
+fn space_rows(spaces: &[crate::client::WpsSpace]) -> Vec<Value> {
+    spaces
+        .iter()
+        .map(|space| {
+            json!({
+                "kind": space.kind,
+                "group_id": space.group_id,
+                "company_id": space.company_id,
+                "name": space.name,
+            })
+        })
+        .collect()
+}
+
+/// Return only the child folders below one WPS parent, for lazy expansion in
+/// the setup wizard. This never walks unrelated spaces or ancestors: each
+/// visited parent is listed with `WpsClient::list_children`, starting at
+/// `parent_id` under `group_id`.
+///
+/// The JSON keeps the same shape as [`inspect`] (`version`, `account`,
+/// `spaces`, `folders`, `truncated`) so the UI can share one parser. `folders`
+/// holds only the requested parent's descendants; `depth` is relative to the
+/// parent (direct children are depth 1) and `path` is prefixed with
+/// `parent_path`. Labels use the same [`safe_label`] rules as [`inspect`].
+///
+/// `max_depth = 1` performs a single `list_children` call and returns the
+/// direct children only; larger values walk the parent's subtree breadth-
+/// first up to `max_depth` levels and stop once `max_nodes` folders were
+/// collected (`truncated = true`). `parent_id == 0` denotes the space root;
+/// `parent_path` may be empty for that root, in which case the sanitized space
+/// name is used.
+pub fn inspect_children<C: WpsConfig + ?Sized>(
+    config: &C,
+    group_id: i64,
+    parent_id: i64,
+    parent_path: &str,
+    max_depth: usize,
+    max_nodes: usize,
+) -> Result<Value> {
+    ensure!(config.backend() == "wps", "wps-inspect requires backend 'wps'");
+    ensure!((1..=32).contains(&max_depth), "max-depth must be between 1 and 32");
+    ensure!((1..=10_000).contains(&max_nodes), "max-nodes must be between 1 and 10000");
+    ensure!(group_id > 0, "parent-group must be a positive WPS group id");
+    ensure!(parent_id >= 0, "parent-id must be zero or a positive WPS file id");
+    let client = client_for(config)?;
+    let info = client.login_info().context("verify WPS sign-in")?;
+    let spaces = client.list_spaces().context("list WPS spaces")?;
+    let space = spaces
+        .iter()
+        .find(|space| space.group_id == group_id)
+        .with_context(|| format!("WPS group {group_id} is not accessible with this sign-in"))?;
+    // Re-sanitize the display path segment by segment so a caller can never
+    // inject separators or control characters through --parent-path. Empty
+    // segments are dropped; a missing path falls back to the space name for
+    // the root or a stable placeholder for a nested parent.
+    let mut base = parent_path
+        .split('/')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| safe_label(part, group_id))
+        .collect::<Vec<_>>()
+        .join("/");
+    if base.is_empty() {
+        base = if parent_id == 0 { safe_label(&space.name, space.group_id) } else { format!("WPS item {parent_id}") };
+    }
+    let mut folders: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<(i64, String, usize)> = vec![(parent_id, base, 0)];
+    while let Some((current_parent, current_path, depth)) = stack.pop() {
+        if depth >= max_depth {
+            continue;
+        }
+        let mut children = client
+            .list_children(group_id, current_parent)
+            .with_context(|| format!("list WPS child folders of {group_id}/{current_parent}"))?;
+        children.sort_by(|a, b| a.fname.to_lowercase().cmp(&b.fname.to_lowercase()).then(a.id.cmp(&b.id)));
+        let mut next: Vec<(i64, String, usize)> = Vec::new();
+        for child in children.into_iter().filter(|file| file.is_folder()) {
+            if folders.len() >= max_nodes {
+                truncated = true;
+                break;
+            }
+            let label = safe_label(&child.fname, child.id);
+            let path = format!("{current_path}/{label}");
+            next.push((child.id, path.clone(), depth + 1));
+            folders.push(json!({
+                "kind": "folder",
+                "root_kind": space.kind,
+                "group_id": group_id,
+                "file_id": child.id,
+                "parent_id": current_parent,
+                "depth": depth + 1,
+                "name": child.fname,
+                "path": path,
+            }));
+        }
+        if truncated {
+            break;
+        }
+        // Reverse push so the pre-order walk keeps the sorted child order.
+        for item in next.into_iter().rev() {
+            stack.push(item);
+        }
+    }
+    Ok(json!({
+        "version": 1,
+        "account": account_json(&info),
+        "spaces": space_rows(&spaces),
         "folders": folders,
         "truncated": truncated,
     }))

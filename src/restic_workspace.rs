@@ -394,7 +394,7 @@ impl Mounted{
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         let observer=Observer::start(&self.w.root,move||{let _=tx.try_send(());}).ok();
         let mut pending=Pending::new(policy)?;
-        let mut last_verify=Instant::now();let mut last_remote=Instant::now();let mut last_compact=Instant::now();
+        let mut last_verify=Instant::now();let mut last_remote=Instant::now();let mut last_compact=Instant::now();let mut last_pins=Instant::now();
         let mut rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
         pending.changed(Instant::now());
         if let Some(o)=&observer{let _=o.take(false);}
@@ -412,6 +412,17 @@ impl Mounted{
             if last_compact.elapsed()>=Duration::from_secs(3600){
                 if let Err(e)=self.compact_protection(){eprintln!("Reference maintenance deferred: {e:#}");}
                 last_compact=now;
+            }
+            // Cloud Filter only records the Explorer pinned/unpinned intent; it
+            // does not ask the provider to hydrate or dehydrate. Re-apply pin
+            // policy cheaply every two seconds (including while synchronized
+            // writes are paused) so "Always keep on this device" and "Free up
+            // space" take effect instead of waiting for the 15-minute verify
+            // scan. Unpinned files are validated against the repository before
+            // release, so an unavailable snapshot never loses the local copy.
+            if last_pins.elapsed()>=Duration::from_secs(2){
+                last_pins=now;
+                if let Err(e)=self.policy(Scan::Full(false)){eprintln!("SYNC ERROR: repository availability reconciliation: {e:#}");}
             }
             let requested=observer.as_ref().map(|o|o.take(false)).unwrap_or(Scan::Unchanged);
             let mode=match crate::backup_changes::observe(&self.w,&self.db,requested,true){

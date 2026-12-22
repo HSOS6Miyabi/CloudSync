@@ -250,6 +250,11 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
     for source in sources {
         match source {
             ThumbnailSource::Local => {
+                // An offline/partially hydrated placeholder must not be opened
+                // by the local indexer, even as a fallback after cloud failure.
+                if !server.w.path(&version.path).ok().is_some_and(|p|crate::cloud::local_thumbnail_available(&p).unwrap_or(false)){
+                    continue;
+                }
                 let response = local_thumbnail(&server, &version, &before).await;
                 if response.status().is_success() {
                     return with_source(response, "local");

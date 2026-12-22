@@ -53,6 +53,10 @@ cloudsync storage-usage --root <dir> [--state <dir>] --json          # 无 stora
 `CloudSyncShell.dll`（`IExplorerCommand`，CLSID 前缀 `c41ee697-c171-4b53-bc66-d48830897a4*`）在现有
 排除/包含/版本历史之外新增：
 
+> Explorer 默认云端缩略图（WPS FOD 云独占 JPG/PDF/Office 等无需下载即显示 WPS 云缩略图）由
+> `CloudSyncThumbnail.dll`（`IThumbnailProvider`）提供，注册与回退细节见
+> [windows-cloud-thumbnails.md](windows-cloud-thumbnails.md)。
+
 | Verb | CLSID 尾号 | 显示条件 | 动作 |
 | --- | --- | --- | --- |
 | Mount as CloudSync drive | `...44` | 选中项位于 CloudSync 工作区根/其下，且不在已挂载云盘内 | `CloudSyncDesktop.exe --profile <p> --shell-mount <path>`，桌面端打开设置 → 同步页并挂载到下一空闲盘符 |

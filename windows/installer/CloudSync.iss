@@ -81,7 +81,9 @@ Source: "{#StageDir}\tools\captcha-yolo\*"; DestDir: "{app}\tools\captcha-yolo";
 #endif
 Source: "{#StageDir}\CloudSyncShell.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\CloudSyncShellHost.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\CloudSyncThumbnail.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\register-shell.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\register-thumbnail-class.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\unmount-drives.ps1"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef ShellPackage
 Source: "{#StageDir}\CloudSync.Shell.msix"; DestDir: "{app}"; Flags: ignoreversion

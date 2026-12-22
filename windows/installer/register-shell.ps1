@@ -16,9 +16,159 @@ $verbs = @(
     @{ Name='Open'; Id='c41ee697-c171-4b53-bc66-d48830897a46'; Types=@('*','Directory','Drive') },
     @{ Name='Pin'; Id='c41ee697-c171-4b53-bc66-d48830897a47'; Types=@('Directory','Drive') }
 )
+# Cloud thumbnail handler (IThumbnailProvider). It is registered per user for
+# the common WPS cloud-preview types and preserves whatever handler was
+# effective before, so non-CloudSync files keep their Explorer thumbnails.
+$thumbClsid = '{c41ee697-c171-4b53-bc66-d48830897a50}'
+$thumbInterface = '{e357fccd-a995-4576-b01f-234630154e96}'
+$extractInterface = '{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}'
+$thumbExts = @('.jpg','.jpeg','.jpe','.jfif','.png','.webp','.bmp','.gif','.tif','.tiff','.pdf','.pptx','.docx','.xlsx','.ppt','.doc','.xls')
+$imageExts = @('.jpg','.jpeg','.jpe','.jfif','.png','.webp','.bmp','.gif','.tif','.tiff')
+$thumbSettings = 'Software\CloudSync\Thumbnail'
 $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
     [Microsoft.Win32.RegistryHive]::CurrentUser,
     [Microsoft.Win32.RegistryView]::Registry64)
+$hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+    [Microsoft.Win32.RegistryHive]::LocalMachine,
+    [Microsoft.Win32.RegistryView]::Registry64)
+$hkcr = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+    [Microsoft.Win32.RegistryHive]::ClassesRoot,
+    [Microsoft.Win32.RegistryView]::Registry64)
+function Get-DefaultValue([Microsoft.Win32.RegistryKey]$Root,[string]$SubKey) {
+    $key = $Root.OpenSubKey($SubKey, $false)
+    if (-not $key) { return $null }
+    try { $value = $key.GetValue(''); if ($null -eq $value) { return $null }; return [string]$value }
+    finally { $key.Dispose() }
+}
+function Get-RegValue([Microsoft.Win32.RegistryKey]$Root,[string]$SubKey,[string]$Name) {
+    $key = $Root.OpenSubKey($SubKey, $false)
+    if (-not $key) { return $null }
+    try { $value = $key.GetValue($Name); if ($null -eq $value) { return $null }; return [string]$value }
+    finally { $key.Dispose() }
+}
+function Set-RegValue([Microsoft.Win32.RegistryKey]$Root,[string]$SubKey,[string]$Name,[string]$Value) {
+    $key = $Root.CreateSubKey($SubKey, $true)
+    try { $key.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::String) } finally { $key.Dispose() }
+}
+function Remove-KeyIfEmpty([Microsoft.Win32.RegistryKey]$Root,[string]$SubKey) {
+    $key = $Root.OpenSubKey($SubKey, $false)
+    if (-not $key) { return }
+    try { $empty = $key.SubKeyCount -eq 0 -and $key.ValueCount -eq 0 } finally { $key.Dispose() }
+    if ($empty) { $Root.DeleteSubKeyTree($SubKey, $false) }
+}
+function Get-SystemThumbnailFallback([string]$Extension) {
+    foreach ($candidate in @(
+        "Software\Classes\$Extension\ShellEx\$thumbInterface",
+        "Software\Classes\SystemFileAssociations\$Extension\ShellEx\$thumbInterface"
+    )) {
+        $value = Get-DefaultValue $hklm $candidate
+        if ($value) { return $value }
+    }
+    if ($imageExts -contains $Extension) {
+        $value = Get-DefaultValue $hklm "Software\Classes\SystemFileAssociations\image\ShellEx\$thumbInterface"
+        if (-not $value) { $value = Get-DefaultValue $hkcr "SystemFileAssociations\image\ShellEx\$thumbInterface" }
+        if ($value) { return $value }
+    }
+    $value = Get-DefaultValue $hkcr "SystemFileAssociations\$Extension\ShellEx\$thumbInterface"
+    if ($value) { return $value }
+    return $null
+}
+function Register-ThumbnailProvider {
+    $dll = Join-Path $InstallDirectory 'CloudSyncThumbnail.dll'
+    if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Cloud thumbnail provider DLL missing: $dll" }
+    $key = $registry.CreateSubKey("$classes\CLSID\$thumbClsid", $true)
+    try {
+        $key.SetValue('', 'CloudSync Cloud Thumbnail Provider', [Microsoft.Win32.RegistryValueKind]::String)
+        $key.SetValue('DisableProcessIsolation', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+    } finally { $key.Dispose() }
+    $key = $registry.CreateSubKey("$classes\CLSID\$thumbClsid\InprocServer32", $true)
+    try {
+        $key.SetValue('', $dll, [Microsoft.Win32.RegistryValueKind]::String)
+        $key.SetValue('ThreadingModel', 'Apartment', [Microsoft.Win32.RegistryValueKind]::String)
+    } finally { $key.Dispose() }
+    # The Shell resolves IThumbnailProvider CLSIDs from the machine class store
+    # (an HKCU-only class yields REGDB_E_CLASSNOTREG). Writing there needs
+    # elevation; the per-user installer therefore falls back to an elevated
+    # helper (UAC) and reports a warning instead of breaking the rest of the
+    # Shell registration when elevation is unavailable.
+    $hklmClass = "HKLM:\Software\Classes\CLSID\$thumbClsid"
+    $hklmInproc = "$hklmClass\InprocServer32"
+    $machineClassOk = $false
+    try {
+        New-Item -Path $hklmInproc -Force | Out-Null
+        Set-ItemProperty -Path $hklmClass -Name '(default)' -Value 'CloudSync Cloud Thumbnail Provider'
+        Set-ItemProperty -Path $hklmInproc -Name '(default)' -Value $dll
+        Set-ItemProperty -Path $hklmInproc -Name 'ThreadingModel' -Value 'Apartment'
+        New-ItemProperty -Path $hklmClass -Name 'DisableProcessIsolation' -PropertyType DWord -Value 1 -Force | Out-Null
+        $machineClassOk = $true
+    } catch {
+        $helper = Join-Path $PSScriptRoot 'register-thumbnail-class.ps1'
+        $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        try {
+            if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw "Thumbnail class helper missing: $helper" }
+            $proc = Start-Process -FilePath $ps -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$helper,'-InstallDirectory',$InstallDirectory)
+            if ($proc.ExitCode -ne 0) { throw "elevated helper exited $($proc.ExitCode)" }
+            $machineClassOk = $true
+        } catch {
+            Write-Warning "Cloud thumbnail provider class could not be registered in HKLM ($($_.Exception.Message)). Approve elevation or re-run register-shell.ps1 as administrator to enable Explorer cloud thumbnails."
+        }
+    }
+    foreach ($ext in $thumbExts) {
+        $iface = "$classes\$ext\ShellEx\$thumbInterface"
+        $current = Get-DefaultValue $registry $iface
+        if ($current -and $current -ne $thumbClsid) {
+            Set-RegValue $registry "$thumbSettings\Original" $ext $current
+        }
+        $fallback = Get-SystemThumbnailFallback $ext
+        if ($fallback -and $fallback -ne $thumbClsid -and $fallback -ne $current) {
+            Set-RegValue $registry "$thumbSettings\Fallback" $ext $fallback
+        }
+        $extractor = Get-DefaultValue $hkcr "$ext\ShellEx\$extractInterface"
+        if ($extractor -and $extractor -ne $thumbClsid) {
+            Set-RegValue $registry "$thumbSettings\ExtractImage" $ext $extractor
+        }
+        Set-RegValue $registry $iface '' $thumbClsid
+    }
+}
+function Unregister-ThumbnailProvider {
+    foreach ($ext in $thumbExts) {
+        $iface = "$classes\$ext\ShellEx\$thumbInterface"
+        $current = Get-DefaultValue $registry $iface
+        if ($current -ne $thumbClsid) { continue }
+        $original = Get-RegValue $registry "$thumbSettings\Original" $ext
+        if ($original) {
+            Set-RegValue $registry $iface '' $original
+        } else {
+            $key = $registry.OpenSubKey($iface, $true)
+            if ($key) { try { $key.DeleteValue('', $false) } finally { $key.Dispose() } }
+            Remove-KeyIfEmpty $registry $iface
+            Remove-KeyIfEmpty $registry "$classes\$ext\ShellEx"
+        }
+    }
+    $registry.DeleteSubKeyTree("$classes\CLSID\$thumbClsid", $false)
+    $registry.DeleteSubKeyTree($thumbSettings, $false)
+    $dll = Join-Path $InstallDirectory 'CloudSyncThumbnail.dll'
+    $hklmClass = "HKLM:\Software\Classes\CLSID\$thumbClsid"
+    try {
+        $currentDll = (Get-ItemProperty -Path "$hklmClass\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
+        if ($currentDll) {
+            if ([string]::Equals([string]$currentDll, $dll, [StringComparison]::OrdinalIgnoreCase)) {
+                Remove-Item -Path $hklmClass -Recurse -Force
+            }
+        }
+    } catch {
+        $helper = Join-Path $PSScriptRoot 'register-thumbnail-class.ps1'
+        $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        try {
+            if (Test-Path -LiteralPath $helper -PathType Leaf) {
+                $proc = Start-Process -FilePath $ps -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$helper,'-InstallDirectory',$InstallDirectory,'-Remove')
+                if ($proc.ExitCode -ne 0) { throw "elevated helper exited $($proc.ExitCode)" }
+            }
+        } catch {
+            Write-Warning "Cloud thumbnail provider machine class could not be removed ($($_.Exception.Message))."
+        }
+    }
+}
 try {
     foreach ($verb in $verbs) {
         $registry.DeleteSubKeyTree("$classes\CLSID\{$($verb.Id)}",$false)
@@ -48,13 +198,49 @@ try {
                 }
             }
         }
+        Register-ThumbnailProvider
+    } else {
+        Unregister-ThumbnailProvider
     }
-} finally { $registry.Dispose() }
+} finally {
+    $registry.Dispose(); $hklm.Dispose(); $hkcr.Dispose()
+}
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class CloudSyncShellChange {
   [DllImport("shell32.dll")] public static extern void SHChangeNotify(int e,uint flags,IntPtr a,IntPtr b);
+  [DllImport("shell32.dll", CharSet=CharSet.Unicode, EntryPoint="SHChangeNotify")] public static extern void SHChangeNotifyPath(int e,uint flags,string a,string b);
 }
 '@
+# Association change refreshes Shell handler resolution. Updating the
+# registered WPS roots asks Explorer to discard cached thumbnails for those
+# folders so the new cloud provider is consulted.
 [CloudSyncShellChange]::SHChangeNotify(0x08000000,0,[IntPtr]::Zero,[IntPtr]::Zero)
+$roots = @{}
+$base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser,[Microsoft.Win32.RegistryView]::Registry64)
+try {
+    $names = New-Object System.Collections.Generic.List[string]
+    $names.Add('Software\CloudSync\Desktop')
+    $profiles = $base.OpenSubKey('Software\CloudSync\Desktop\Profiles',$false)
+    if ($profiles) {
+        try { foreach ($child in $profiles.GetSubKeyNames()) { $names.Add('Software\CloudSync\Desktop\Profiles\' + $child) } }
+        finally { $profiles.Dispose() }
+    }
+    foreach ($name in $names) {
+        $key = $base.OpenSubKey($name, $false)
+        if (-not $key) { continue }
+        try {
+            foreach ($valueName in @('Root','ShellRoot','RegisteredRoot')) {
+                $value = $key.GetValue($valueName)
+                if ($value) { $roots[[string]$value] = $true }
+            }
+        } finally { $key.Dispose() }
+    }
+} finally { $base.Dispose() }
+foreach ($root in $roots.Keys) {
+    if (Test-Path -LiteralPath $root -PathType Container) {
+        [CloudSyncShellChange]::SHChangeNotifyPath(0x00002000,0x0005,$root,$null)
+        [CloudSyncShellChange]::SHChangeNotifyPath(0x00001000,0x0005,$root,$null)
+    }
+}

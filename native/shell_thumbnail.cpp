@@ -1,0 +1,1014 @@
+// CloudSync Explorer cloud thumbnail provider.
+//
+// IThumbnailProvider for the WPS 365 Files On-Demand workspace. For files
+// inside a registered WPS sync root it asks the Desktop's authenticated
+// loopback cloud-media server for the WPS native cloud thumbnail
+// (`/v1/snapshot` -> `/v1/thumbnail?max_edge=256`), which fetches the preview
+// from WPS without downloading the file content. Already-local files prefer
+// their actual local thumbnail (built-in image decoder / existing provider);
+// only unavailable local thumbnail generation may fall back to WPS.
+//
+// Security notes:
+//  * only files under a root recorded in HKCU\Software\CloudSync\Desktop
+//    (or a profile below it) are sent to the local server;
+//  * the access token is read from DPAPI-protected CloudMediaToken in the
+//    profile's registry key, never from the endpoint file; the loopback
+//    endpoint file contains only port, pid, profile and root;
+//  * the endpoint pid must be alive; only 127.0.0.1 is contacted;
+//  * cloud-only placeholders are not opened for local fallback (which could
+//    trigger hydration/download) when the cloud request fails.
+//
+// The provider is registered per extension by windows/installer/register-shell.ps1.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shlwapi.h>
+#include <thumbcache.h>
+#include <winternl.h>
+#include <cfapi.h>
+#include <wincodec.h>
+#include <winhttp.h>
+#include <wincrypt.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <cwctype>
+#include <new>
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+constexpr CLSID kThumbnailClsid{0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x50}};
+constexpr wchar_t kBaseSettings[] = L"Software\\CloudSync\\Desktop";
+constexpr wchar_t kThumbSettings[] = L"Software\\CloudSync\\Thumbnail";
+constexpr wchar_t kEndpointFile[] = L"cloud-media.endpoint.json";
+constexpr wchar_t kTokenValue[] = L"CloudMediaToken";
+constexpr wchar_t kTraceVariable[] = L"CLOUDSYNC_THUMBNAIL_TRACE";
+constexpr DWORD kMaxSnapshotBytes = 64u * 1024u * 1024u;
+constexpr DWORD kMaxThumbnailBytes = 8u * 1024u * 1024u;
+constexpr DWORD kMaxEndpointBytes = 8192u;
+
+HINSTANCE g_module = nullptr;
+std::atomic<long> g_objects{0};
+
+void trace(const wchar_t* message) {
+    wchar_t file[32768]{};
+    auto n = GetEnvironmentVariableW(kTraceVariable, file, 32768);
+    if (!n || n >= 32768) return;
+    HANDLE handle = CreateFileW(file, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return;
+    std::wstring line = message;
+    line += L"\r\n";
+    DWORD written = 0;
+    WriteFile(handle, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(handle);
+}
+
+bool read_reg_dword(HKEY root, const std::wstring& key, const wchar_t* name, DWORD& out);
+
+// Optional diagnostics for live Explorer/thumcache debugging. Enable with
+// HKCU\Software\CloudSync\Thumbnail\Diag = 1; messages never include tokens.
+void diag(const std::wstring& message) {
+    DWORD enabled = 0;
+    bool verbose = read_reg_dword(HKEY_CURRENT_USER, kThumbSettings, L"Diag", enabled) && enabled;
+    wchar_t flag[8]{};
+    if (GetEnvironmentVariableW(L"CLOUDSYNC_THUMBNAIL_DIAG", flag, 8) > 0) verbose = true;
+    if (!verbose) return;
+    // Written beside the provider DLL so it is visible from every host
+    // process context; failure to write is ignored.
+    wchar_t module_path[32768]{};
+    auto module_length = GetModuleFileNameW(g_module, module_path, 32768);
+    std::wstring file;
+    if (module_length && module_length < 32768) {
+        file = module_path;
+        auto slash = file.rfind(L'\\');
+        if (slash != std::wstring::npos) file.resize(slash + 1);
+        file += L"cloudsync-thumbnail-diag.log";
+    } else {
+        wchar_t temp[32768]{};
+        auto n = GetTempPathW(32768, temp);
+        if (!n || n >= 32768) return;
+        file = std::wstring(temp, n) + L"cloudsync-thumbnail-diag.log";
+    }
+    HANDLE handle = CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return;
+    std::wstring line = message + L"\r\n";
+    DWORD written = 0;
+    WriteFile(handle, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(handle);
+}
+
+std::wstring lower_copy(std::wstring value) {
+    for (auto& c : value) c = static_cast<wchar_t>(towlower(c));
+    return value;
+}
+
+bool same_ci(const std::wstring& a, const std::wstring& b) {
+    return a.size() == b.size() && CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+
+std::wstring normalize_path(std::wstring p) {
+    if (p.starts_with(L"\\\\?\\UNC\\")) p = L"\\\\" + p.substr(8);
+    else if (p.starts_with(L"\\\\?\\")) p = p.substr(4);
+    for (auto& c : p) if (c == L'/') c = L'\\';
+    if (p.size() >= 3 && p[1] == L':' && p.find(L'~') != std::wstring::npos) {
+        DWORD size = GetLongPathNameW(p.c_str(), nullptr, 0);
+        if (size > 0 && size <= 32768) {
+            std::vector<wchar_t> b(size);
+            DWORD got = GetLongPathNameW(p.c_str(), b.data(), size);
+            if (got > 0 && got < size) p.assign(b.data(), got);
+        }
+    }
+    while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+    return p;
+}
+
+bool under_root(const std::wstring& p, const std::wstring& raw_root) {
+    auto root = normalize_path(raw_root);
+    if (root.empty() || p.empty()) return false;
+    if (same_ci(p, root)) return true;
+    if (p.size() <= root.size()) return false;
+    if (CompareStringOrdinal(p.data(), static_cast<int>(root.size()), root.data(), static_cast<int>(root.size()), TRUE) != CSTR_EQUAL) return false;
+    return root.back() == L'\\' || p[root.size()] == L'\\';
+}
+
+std::wstring relative_to_root(const std::wstring& p, const std::wstring& raw_root) {
+    auto root = normalize_path(raw_root);
+    if (!under_root(p, root) || p.size() <= root.size()) return {};
+    size_t start = root.size();
+    if (start < p.size() && p[start] == L'\\') ++start;
+    auto rel = p.substr(start);
+    for (auto& c : rel) if (c == L'\\') c = L'/';
+    return rel;
+}
+
+std::wstring narrow_to_wide(const std::string& value) {
+    if (value.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), n);
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring& value) {
+    if (value.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::string url_encode(const std::string& bytes) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(bytes.size() * 3);
+    for (unsigned char c : bytes) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') out.push_back(static_cast<char>(c));
+        else { out.push_back('%'); out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]); }
+    }
+    return out;
+}
+
+std::string json_escape(const std::string& value) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (unsigned char c : value) {
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) { out += "\\u00"; out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]); }
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+bool json_unescape(const std::string& in, std::string& out) {
+    out.clear();
+    for (size_t i = 0; i < in.size(); ++i) {
+        char c = in[i];
+        if (c != '\\') { out.push_back(c); continue; }
+        if (++i >= in.size()) return false;
+        char e = in[i];
+        switch (e) {
+            case '"': case '\\': case '/': out.push_back(e); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case 'u': {
+                if (i + 4 >= in.size()) return false;
+                unsigned code = 0;
+                for (int k = 1; k <= 4; ++k) {
+                    char h = in[i + k];
+                    code <<= 4;
+                    if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
+                    else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(h - 'A' + 10);
+                    else return false;
+                }
+                i += 4;
+                // BMP only: enough for endpoint metadata and snapshot paths.
+                wchar_t w = static_cast<wchar_t>(code);
+                out += wide_to_utf8(std::wstring(1, w));
+                break;
+            }
+            default: return false;
+        }
+    }
+    return true;
+}
+
+// Minimal JSON scanners for the small endpoint document and one snapshot
+// entry. They operate on bounded response bytes only.
+bool json_string_field(const std::string& text, const char* key, std::wstring& out) {
+    auto marker = std::string("\"") + key + "\"";
+    auto pos = text.find(marker);
+    if (pos == std::string::npos) return false;
+    pos = text.find(':', pos + marker.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) ++pos;
+    if (pos >= text.size() || text[pos] != '"') return false;
+    ++pos;
+    auto start = pos;
+    while (pos < text.size() && text[pos] != '"') {
+        if (text[pos] == '\\') { ++pos; if (pos >= text.size()) return false; }
+        ++pos;
+    }
+    if (pos >= text.size()) return false;
+    std::string raw, decoded;
+    if (!json_unescape(text.substr(start, pos - start), decoded)) return false;
+    out = narrow_to_wide(decoded);
+    return true;
+}
+
+bool json_unsigned_field(const std::string& text, const char* key, uint64_t& out) {
+    auto marker = std::string("\"") + key + "\"";
+    auto pos = text.find(marker);
+    if (pos == std::string::npos) return false;
+    pos = text.find(':', pos + marker.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) ++pos;
+    auto start = pos;
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') ++pos;
+    if (pos == start || pos - start > 20) return false;
+    uint64_t value = 0;
+    for (auto i = start; i < pos; ++i) {
+        auto digit = static_cast<uint64_t>(text[i] - '0');
+        if (value > (UINT64_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    out = value;
+    return true;
+}
+
+// Find the JSON object for one snapshot entry. Exact key first, then a
+// case-insensitive key match (the shell may report a different casing than
+// the index for case-insensitive volumes).
+bool find_snapshot_entry(const std::string& body, const std::wstring& relative, std::string& object) {
+    auto name = wide_to_utf8(relative);
+    auto entries = body.find("\"entries\"");
+    if (entries == std::string::npos) return false;
+    auto open = body.find('{', entries + 9);
+    if (open == std::string::npos) return false;
+    size_t pos = open + 1;
+    auto skip_ws = [&](size_t& at) { while (at < body.size() && (body[at] == ' ' || body[at] == '\t' || body[at] == '\r' || body[at] == '\n')) ++at; };
+    auto skip_string = [&](size_t& at) -> bool {
+        if (at >= body.size() || body[at] != '"') return false;
+        ++at;
+        while (at < body.size()) {
+            if (body[at] == '\\') { at += 2; continue; }
+            if (body[at] == '"') { ++at; return true; }
+            ++at;
+        }
+        return false;
+    };
+    auto skip_value = [&](size_t& at) -> bool {
+        skip_ws(at);
+        if (at >= body.size()) return false;
+        if (body[at] == '"') return skip_string(at);
+        if (body[at] == '{' || body[at] == '[') {
+            char close = body[at] == '{' ? '}' : ']';
+            int depth = 0;
+            while (at < body.size()) {
+                char c = body[at];
+                if (c == '"') { if (!skip_string(at)) return false; continue; }
+                if (c == '{' || c == '[') ++depth;
+                else if (c == '}' || c == ']') { --depth; if (depth == 0) { ++at; return c == close; } }
+                ++at;
+            }
+            return false;
+        }
+        while (at < body.size() && body[at] != ',' && body[at] != '}' && body[at] != ']' && body[at] != ' ' && body[at] != '\r' && body[at] != '\n' && body[at] != '\t') ++at;
+        return true;
+    };
+    while (pos < body.size()) {
+        skip_ws(pos);
+        if (pos >= body.size() || body[pos] == '}') return false;
+        if (body[pos] != '"') return false;
+        auto key_start = pos + 1;
+        if (!skip_string(pos)) return false;
+        std::string key_raw = body.substr(key_start, pos - key_start - 1), key;
+        if (!json_unescape(key_raw, key)) return false;
+        skip_ws(pos);
+        if (pos >= body.size() || body[pos] != ':') return false;
+        ++pos;
+        skip_ws(pos);
+        auto value_start = pos;
+        if (!skip_value(pos)) return false;
+        auto value_end = pos;
+        if (key == name || _stricmp(key.c_str(), name.c_str()) == 0) {
+            if (body[value_start] != '{') return false;
+            object = body.substr(value_start, value_end - value_start);
+            return true;
+        }
+        skip_ws(pos);
+        if (pos < body.size() && body[pos] == ',') { ++pos; continue; }
+        if (pos < body.size() && body[pos] == '}') return false;
+    }
+    return false;
+}
+
+bool json_raw_member(const std::string& object, const char* key, std::string& value) {
+    auto needle = std::string("\"") + key + "\":";
+    auto pos = object.find(needle);
+    if (pos == std::string::npos) return false;
+    pos += needle.size();
+    while (pos < object.size() && (object[pos] == ' ' || object[pos] == '\t' || object[pos] == '\r' || object[pos] == '\n')) ++pos;
+    if (pos >= object.size()) return false;
+    if (object[pos] == '"') {
+        auto start = pos + 1;
+        ++pos;
+        while (pos < object.size() && object[pos] != '"') { if (object[pos] == '\\') ++pos; ++pos; }
+        if (pos >= object.size()) return false;
+        return json_unescape(object.substr(start, pos - start), value);
+    }
+    auto start = pos;
+    while (pos < object.size() && object[pos] != ',' && object[pos] != '}' && object[pos] != ' ' && object[pos] != '\r' && object[pos] != '\n' && object[pos] != '\t') ++pos;
+    if (pos == start) return false;
+    value = object.substr(start, pos - start);
+    return true;
+}
+
+std::wstring read_reg_string(HKEY root, const std::wstring& key, const wchar_t* name) {
+    DWORD bytes = 0;
+    if (RegGetValueW(root, key.c_str(), name, RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS || bytes > 65536 || bytes < sizeof(wchar_t)) return {};
+    std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 1);
+    if (RegGetValueW(root, key.c_str(), name, RRF_RT_REG_SZ, nullptr, buffer.data(), &bytes) != ERROR_SUCCESS) return {};
+    return std::wstring(buffer.data());
+}
+
+bool read_reg_dword(HKEY root, const std::wstring& key, const wchar_t* name, DWORD& out) {
+    DWORD bytes = sizeof(out);
+    if (RegGetValueW(root, key.c_str(), name, RRF_RT_REG_DWORD, nullptr, &out, &bytes) != ERROR_SUCCESS) return false;
+    return true;
+}
+
+bool read_file_bytes(const std::wstring& path, DWORD cap, std::string& out) {
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = false;
+    if (GetFileSizeEx(handle, &size) && size.QuadPart >= 0 && static_cast<uint64_t>(size.QuadPart) <= cap) {
+        out.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0, total = 0;
+        ok = true;
+        while (total < out.size()) {
+            if (!ReadFile(handle, out.data() + total, static_cast<DWORD>(out.size() - total), &read, nullptr) || !read) { ok = false; break; }
+            total += read;
+        }
+    }
+    CloseHandle(handle);
+    return ok;
+}
+
+std::wstring profile_key(const std::wstring& profile) {
+    if (profile.empty() || profile == L"default") return kBaseSettings;
+    bool valid = profile.size() <= 64;
+    for (auto c : profile) if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-')) valid = false;
+    if (!valid) return {};
+    return std::wstring(kBaseSettings) + L"\\Profiles\\" + profile;
+}
+
+struct ProfileInfo {
+    std::wstring key;
+    std::wstring profile;
+    std::wstring root;
+    std::wstring state;
+    bool wps = false;
+};
+
+std::vector<ProfileInfo> profiles() {
+    std::vector<ProfileInfo> result;
+    auto load = [&](const std::wstring& key, const std::wstring& profile) {
+        auto root = normalize_path(read_reg_string(HKEY_CURRENT_USER, key, L"Root"));
+        if (root.empty()) root = normalize_path(read_reg_string(HKEY_CURRENT_USER, key, L"ShellRoot"));
+        if (root.empty()) root = normalize_path(read_reg_string(HKEY_CURRENT_USER, key, L"RegisteredRoot"));
+        auto state = normalize_path(read_reg_string(HKEY_CURRENT_USER, key, L"State"));
+        if (state.empty()) state = normalize_path(read_reg_string(HKEY_CURRENT_USER, key, L"RegisteredState"));
+        auto mode = read_reg_string(HKEY_CURRENT_USER, key, L"Mode");
+        if (root.empty() && state.empty()) return;
+        result.push_back(ProfileInfo{key, profile, root, state, mode == L"3"});
+    };
+    load(kBaseSettings, L"default");
+    HKEY profiles_key{};
+    auto profiles_path = std::wstring(kBaseSettings) + L"\\Profiles";
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, profiles_path.c_str(), 0, KEY_READ, &profiles_key) == ERROR_SUCCESS) {
+        for (DWORD i = 0; i < 1024; ++i) {
+            wchar_t name[256]{};
+            DWORD length = 256;
+            if (RegEnumKeyExW(profiles_key, i, name, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            std::wstring profile(name, length);
+            if (profile.empty() || profile.size() > 64) continue;
+            auto key = profile_key(profile);
+            if (!key.empty()) load(key, profile);
+        }
+        RegCloseKey(profiles_key);
+    }
+    return result;
+}
+
+bool registered_root_match(const std::wstring& path, ProfileInfo* matched = nullptr) {
+    for (auto& p : profiles()) {
+        if (!p.root.empty() && under_root(path, p.root)) {
+            if (matched) *matched = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool process_alive(DWORD pid) {
+    if (pid == 0) return true;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!process) return false;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(process, &code) && code == STILL_ACTIVE;
+    CloseHandle(process);
+    return alive;
+}
+
+bool decrypt_cloud_token(const std::wstring& profile, std::wstring& token) {
+    auto key = profile_key(profile);
+    if (key.empty()) return false;
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), kTokenValue, RRF_RT_REG_BINARY, nullptr, nullptr, &bytes) != ERROR_SUCCESS || bytes == 0 || bytes > 131072) return false;
+    std::vector<BYTE> encrypted(bytes);
+    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), kTokenValue, RRF_RT_REG_BINARY, nullptr, encrypted.data(), &bytes) != ERROR_SUCCESS) return false;
+    DATA_BLOB input{static_cast<DWORD>(encrypted.size()), encrypted.data()}, plain{};
+    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &plain)) return false;
+    std::wstring out(reinterpret_cast<const wchar_t*>(plain.pbData), plain.cbData / sizeof(wchar_t));
+    if (plain.pbData) SecureZeroMemory(plain.pbData, plain.cbData);
+    LocalFree(plain.pbData);
+    bool valid = out.size() >= 16 && out.size() <= 4096;
+    for (auto c : out) if (c < 0x21 || c > 0x7e) valid = false;
+    if (!valid) { if (!out.empty()) SecureZeroMemory(out.data(), out.size() * sizeof(wchar_t)); return false; }
+    token = std::move(out);
+    return true;
+}
+
+struct CloudEndpoint {
+    unsigned short port = 0;
+    DWORD pid = 0;
+    std::wstring root;
+    std::wstring profile;
+    std::wstring token;
+};
+
+bool parse_endpoint(const std::string& body, CloudEndpoint& endpoint) {
+    uint64_t port = 0, pid = 0;
+    if (!json_unsigned_field(body, "port", port) || port < 1 || port > 65535) return false;
+    if (!json_string_field(body, "root", endpoint.root)) return false;
+    endpoint.root = normalize_path(endpoint.root);
+    if (endpoint.root.empty()) return false;
+    if (!json_string_field(body, "profile", endpoint.profile)) endpoint.profile = L"default";
+    if (endpoint.profile.empty()) endpoint.profile = L"default";
+    if (profile_key(endpoint.profile).empty()) return false;
+    if (json_unsigned_field(body, "pid", pid)) endpoint.pid = static_cast<DWORD>(pid);
+    endpoint.port = static_cast<unsigned short>(port);
+    return true;
+}
+
+// Find the live cloud-media endpoint whose root contains `path`. If multiple
+// profiles are registered, the most specific root wins.
+bool find_endpoint(const std::wstring& path, CloudEndpoint& out) {
+    bool found = false;
+    size_t best = 0;
+    for (auto& p : profiles()) {
+        if (p.state.empty()) continue;
+        auto file = p.state + L"\\" + kEndpointFile;
+        std::string body;
+        if (!read_file_bytes(file, kMaxEndpointBytes, body)) continue;
+        CloudEndpoint candidate;
+        if (!parse_endpoint(body, candidate)) continue;
+        if (candidate.root.empty() && !p.root.empty()) candidate.root = p.root;
+        if (candidate.root.empty() || !under_root(path, candidate.root)) continue;
+        // The endpoint must belong to the profile under whose state directory
+        // it was published (guards against a moved/copied state folder).
+        if (!p.profile.empty() && candidate.profile != p.profile) continue;
+        if (!process_alive(candidate.pid)) continue;
+        if (!decrypt_cloud_token(candidate.profile, candidate.token)) continue;
+        if (!found || candidate.root.size() > best) { out = std::move(candidate); best = out.root.size(); found = true; }
+    }
+    return found;
+}
+
+std::wstring ext_key(const std::wstring& path) {
+    auto dot = path.rfind(L'.');
+    if (dot == std::wstring::npos) return {};
+    auto slash = path.rfind(L'\\');
+    if (slash != std::wstring::npos && dot < slash) return {};
+    return lower_copy(path.substr(dot));
+}
+
+bool is_image_ext(const std::wstring& ext) {
+    static const wchar_t* const exts[] = {L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".webp", L".bmp", L".gif", L".tif", L".tiff", L".heic", L".heif"};
+    for (auto e : exts) if (ext == e) return true;
+    return false;
+}
+
+struct HttpResponse {
+    DWORD status = 0;
+    std::string body;
+    std::wstring contentType;
+    std::wstring source;
+    std::wstring error;
+};
+
+HttpResponse http_get(unsigned short port, const std::wstring& path_and_query, const std::wstring& token, size_t max_bytes) {
+    HttpResponse out;
+    HINTERNET session = WinHttpOpen(L"CloudSyncThumbnail/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) { out.error = L"winhttp open"; return out; }
+    WinHttpSetTimeouts(session, 1200, 1200, 3000, 4000);
+    HINTERNET connection = nullptr, request = nullptr;
+    auto close = [&]() {
+        if (request) WinHttpCloseHandle(request);
+        if (connection) WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+    };
+    connection = WinHttpConnect(session, L"127.0.0.1", port, 0);
+    if (!connection) { out.error = L"connect"; close(); return out; }
+    request = WinHttpOpenRequest(connection, L"GET", path_and_query.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    if (!request) { out.error = L"request"; close(); return out; }
+    std::wstring headers = L"Authorization: Bearer " + token + L"\r\nAccept: application/json, image/*\r\nCache-Control: no-store\r\n";
+    if (!WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request, nullptr)) {
+        out.error = L"send"; close(); return out;
+    }
+    DWORD status = 0, status_size = sizeof(status);
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX)) {
+        out.error = L"status"; close(); return out;
+    }
+    out.status = status;
+    auto read_header = [&](const wchar_t* name, std::wstring& target) {
+        DWORD size = 0;
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, nullptr, &size, WINHTTP_NO_HEADER_INDEX);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !size) return;
+        std::wstring value(size / sizeof(wchar_t) + 1, L'\0');
+        if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, value.data(), &size, WINHTTP_NO_HEADER_INDEX)) {
+            while (!value.empty() && value.back() == L'\0') value.pop_back();
+            target = value;
+        }
+    };
+    read_header(L"Content-Type", out.contentType);
+    read_header(L"x-cloudsync-thumbnail-source", out.source);
+    for (;;) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request, &available)) { out.error = L"read"; close(); return out; }
+        if (!available) break;
+        if (out.body.size() + available > max_bytes) { out.error = L"too large"; close(); return out; }
+        std::string chunk(available, '\0');
+        DWORD read = 0;
+        if (!WinHttpReadData(request, chunk.data(), available, &read)) { out.error = L"read-data"; close(); return out; }
+        if (!read) break;
+        out.body.append(chunk.data(), read);
+    }
+    close();
+    return out;
+}
+
+// ---- WIC decoding ---------------------------------------------------------
+HRESULT source_to_hbitmap(IWICImagingFactory* factory, IWICBitmapSource* source, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
+    if (!factory || !source || !out_bitmap || !out_alpha) return E_POINTER;
+    UINT width = 0, height = 0;
+    HRESULT hr = source->GetSize(&width, &height);
+    if (FAILED(hr) || !width || !height || width > 16384 || height > 16384) return FAILED(hr) ? hr : E_FAIL;
+    double scale = std::min(1.0, static_cast<double>(cx) / static_cast<double>(std::max(width, height)));
+    UINT target_w = std::max(1u, static_cast<UINT>(std::lround(width * scale)));
+    UINT target_h = std::max(1u, static_cast<UINT>(std::lround(height * scale)));
+
+    ComPtr<IWICBitmapSource> scaled;
+    if (target_w != width || target_h != height) {
+        ComPtr<IWICBitmapScaler> scaler;
+        hr = factory->CreateBitmapScaler(&scaler);
+        if (FAILED(hr)) return hr;
+        hr = scaler->Initialize(source, target_w, target_h, WICBitmapInterpolationModeHighQualityCubic);
+        if (FAILED(hr)) return hr;
+        scaled = scaler;
+    } else {
+        scaled = source;
+    }
+    ComPtr<IWICFormatConverter> converter;
+    hr = factory->CreateFormatConverter(&converter);
+    if (FAILED(hr)) return hr;
+    hr = converter->Initialize(scaled.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) return hr;
+    auto stride = target_w * 4;
+    if (static_cast<uint64_t>(stride) * target_h > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
+    std::vector<BYTE> pixels(static_cast<size_t>(stride) * target_h);
+    hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data());
+    if (FAILED(hr)) return hr;
+
+    bool has_alpha = false;
+    for (size_t i = 3; i < pixels.size(); i += 4) if (pixels[i] != 255) { has_alpha = true; break; }
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = static_cast<LONG>(target_w);
+    info.bmiHeader.biHeight = -static_cast<LONG>(target_h);
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) return E_OUTOFMEMORY;
+    memcpy(bits, pixels.data(), pixels.size());
+    *out_bitmap = bitmap;
+    *out_alpha = has_alpha ? WTSAT_ARGB : WTSAT_RGB;
+    return S_OK;
+}
+
+HRESULT decode_memory_to_hbitmap(const std::string& bytes, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICStream> stream;
+    hr = factory->CreateStream(&stream);
+    if (FAILED(hr)) return hr;
+    hr = stream->InitializeFromMemory(reinterpret_cast<BYTE*>(const_cast<char*>(bytes.data())), static_cast<DWORD>(bytes.size()));
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder);
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr)) return hr;
+    return source_to_hbitmap(factory.Get(), frame.Get(), cx, out_bitmap, out_alpha);
+}
+
+HRESULT decode_file_to_hbitmap(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder);
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr)) return hr;
+    return source_to_hbitmap(factory.Get(), frame.Get(), cx, out_bitmap, out_alpha);
+}
+
+// ---- fallback handlers ----------------------------------------------------
+bool is_our_clsid(const std::wstring& text) {
+    return _wcsicmp(text.c_str(), L"{c41ee697-c171-4b53-bc66-d48830897a50}") == 0;
+}
+
+bool clsid_from_string(const std::wstring& text, CLSID& out) {
+    return !text.empty() && SUCCEEDED(CLSIDFromString(text.c_str(), &out));
+}
+
+// Run one previously registered IThumbnailProvider. The shell was using this
+// handler before CloudSync was installed, so non-cloud files keep their normal
+// thumbnails.
+bool try_previous_provider(const CLSID& clsid, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
+    if (IsEqualCLSID(clsid, kThumbnailClsid)) return false;
+    ComPtr<IThumbnailProvider> provider;
+    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider)))) return false;
+    auto get = [&]() -> bool {
+        HBITMAP bitmap = nullptr;
+        WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+        if (SUCCEEDED(provider->GetThumbnail(cx, &bitmap, &alpha)) && bitmap) {
+            *out_bitmap = bitmap;
+            *out_alpha = alpha;
+            return true;
+        }
+        if (bitmap) DeleteObject(bitmap);
+        return false;
+    };
+    ComPtr<IInitializeWithItem> with_item;
+    if (SUCCEEDED(provider.As(&with_item))) {
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) && SUCCEEDED(with_item->Initialize(item.Get(), STGM_READ))) {
+            if (get()) return true;
+        }
+    }
+    ComPtr<IInitializeWithStream> with_stream;
+    if (SUCCEEDED(provider.As(&with_stream))) {
+        ComPtr<IStream> stream;
+        if (SUCCEEDED(SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream)) && SUCCEEDED(with_stream->Initialize(stream.Get(), STGM_READ))) {
+            if (get()) return true;
+        }
+    }
+    ComPtr<IInitializeWithFile> with_file;
+    if (SUCCEEDED(provider.As(&with_file))) {
+        if (SUCCEEDED(with_file->Initialize(path.c_str(), STGM_READ)) && get()) return true;
+    }
+    return false;
+}
+
+// Office installs IExtractImage handlers (registered under BB2E617C...) rather
+// than IThumbnailProvider handlers. Try them for local Office documents so the
+// previous Explorer thumbnails keep working outside the WPS workspace.
+bool try_extract_image(const std::wstring& clsid_text, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
+    (void)path;
+    CLSID clsid{};
+    if (!clsid_from_string(clsid_text, clsid) || IsEqualCLSID(clsid, kThumbnailClsid)) return false;
+    ComPtr<IExtractImage> extractor;
+    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&extractor)))) return false;
+    SIZE size{static_cast<LONG>(cx), static_cast<LONG>(cx)};
+    DWORD priority = 0;
+    DWORD flags = IEIFLAG_ASPECT | IEIFLAG_QUALITY;
+    wchar_t location[32768]{};
+    HRESULT hr = extractor->GetLocation(location, 32768, &priority, &size, 32, &flags);
+    if (FAILED(hr)) return false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        HBITMAP bitmap = nullptr;
+        hr = extractor->Extract(&bitmap);
+        if (hr == E_PENDING) { Sleep(60); continue; }
+        if (SUCCEEDED(hr) && bitmap) {
+            *out_bitmap = bitmap;
+            *out_alpha = WTSAT_RGB;
+            return true;
+        }
+        break;
+    }
+    return false;
+}
+
+// Metadata-only query: never open data access on an unavailable placeholder.
+bool needs_recall(const std::wstring& path,DWORD attributes){
+    constexpr DWORD recall=FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS|FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_OFFLINE;
+    // Metadata handle only; process compatibility can hide reparse/recall
+    // attributes. Never invoke a decoder on an unknown or partial cloud file.
+    HANDLE h=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+        OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);
+    if(h==INVALID_HANDLE_VALUE)return true;
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    bool resident=false;
+    if(GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag))!=FALSE&&
+       !(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)){
+        if(!(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)){
+            resident=((attributes|tag.FileAttributes)&recall)==0;
+        }else{
+            const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
+            if(state!=CF_PLACEHOLDER_STATE_INVALID&&(state&CF_PLACEHOLDER_STATE_PLACEHOLDER)&&
+               !(state&CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)){
+                resident=!(state&CF_PLACEHOLDER_STATE_PARTIAL)&&!((attributes|tag.FileAttributes)&recall);
+                if(!resident){
+                    LARGE_INTEGER length{};
+                    std::vector<uint8_t> buf(sizeof(CF_PLACEHOLDER_STANDARD_INFO)+4096);
+                    DWORD returned=0;
+                    auto* info=reinterpret_cast<CF_PLACEHOLDER_STANDARD_INFO*>(buf.data());
+                    if(GetFileSizeEx(h,&length)&&length.QuadPart>0&&
+                       SUCCEEDED(CfGetPlaceholderInfo(h,CF_PLACEHOLDER_INFO_STANDARD,buf.data(),static_cast<DWORD>(buf.size()),&returned))&&
+                       info->OnDiskDataSize.QuadPart==length.QuadPart){
+                        resident=info->InSyncState==CF_IN_SYNC_STATE_IN_SYNC||
+                            (info->ValidatedDataSize.QuadPart>=0&&info->ModifiedDataSize.QuadPart>=0&&
+                             info->ValidatedDataSize.QuadPart<=length.QuadPart&&
+                             info->ModifiedDataSize.QuadPart==length.QuadPart-info->ValidatedDataSize.QuadPart);
+                    }
+                }
+            }
+        }
+    }
+    CloseHandle(h);
+    return !resident;
+}
+bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
+    auto ext = ext_key(path);
+    auto read_clsid = [&](const wchar_t* name) {
+        return read_reg_string(HKEY_CURRENT_USER, std::wstring(kThumbSettings) + L"\\" + name, ext.c_str());
+    };
+    // Built-in WIC decoding avoids readback of a stale cloud thumbnail for
+    // common local image formats. Keep the prior provider for other formats.
+    if (is_image_ext(ext)) {
+        if (SUCCEEDED(decode_file_to_hbitmap(path, cx, out_bitmap, out_alpha)) && *out_bitmap) return true;
+    }
+    auto original = read_clsid(L"Original");
+    auto fallback = read_clsid(L"Fallback");
+    auto extractor = read_clsid(L"ExtractImage");
+    CLSID clsid{};
+    if (clsid_from_string(original, clsid) && !IsEqualCLSID(clsid, kThumbnailClsid)) {
+        if (try_previous_provider(clsid, path, cx, out_bitmap, out_alpha)) return true;
+    } else if (clsid_from_string(fallback, clsid) && !IsEqualCLSID(clsid, kThumbnailClsid)) {
+        if (try_previous_provider(clsid, path, cx, out_bitmap, out_alpha)) return true;
+    }
+    if (!extractor.empty() && try_extract_image(extractor, path, cx, out_bitmap, out_alpha)) return true;
+    return false;
+}
+
+// ---- cloud thumbnail path -------------------------------------------------
+bool fetch_cloud_thumbnail(CloudEndpoint& endpoint, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
+    auto relative = relative_to_root(path, endpoint.root);
+    if (relative.empty()) return false;
+    auto snapshot = http_get(endpoint.port, L"/v1/snapshot", endpoint.token, kMaxSnapshotBytes);
+    if (snapshot.status != 200 || snapshot.body.empty()) {
+        trace(L"cloud: snapshot unavailable");
+        return false;
+    }
+    std::string entry;
+    if (!find_snapshot_entry(snapshot.body, relative, entry)) {
+        trace(L"cloud: file not in synced index");
+        return false;
+    }
+    std::string kind, hash, modified, size;
+    if (!json_raw_member(entry, "kind", kind) || kind != "file") return false;
+    if (!json_raw_member(entry, "hash", hash) || hash.size() != 64) return false;
+    for (char c : hash) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    if (!json_raw_member(entry, "modified", modified) || modified.empty() || modified.size() > 24) return false;
+    if (!json_raw_member(entry, "size", size) || size.empty() || size.size() > 24) return false;
+    for (char c : modified) if (c < '0' || c > '9') return false;
+    for (char c : size) if (c < '0' || c > '9') return false;
+
+    std::wstring query = L"/v1/thumbnail?path=" + narrow_to_wide(url_encode(wide_to_utf8(relative))) + L"&modified=" + narrow_to_wide(modified) +
+        L"&size=" + narrow_to_wide(size) + L"&hash=" + narrow_to_wide(hash) + L"&max_edge=" + std::to_wstring(std::min<UINT>(cx, 1024));
+    auto response = http_get(endpoint.port, query, endpoint.token, kMaxThumbnailBytes);
+    if (response.status != 200 || response.body.empty()) {
+        trace(L"cloud: thumbnail unavailable");
+        return false;
+    }
+    auto content_type = lower_copy(response.contentType);
+    if (content_type.rfind(L"image/", 0) != 0) {
+        trace(L"cloud: response was not an image");
+        return false;
+    }
+    if (FAILED(decode_memory_to_hbitmap(response.body, cx, out_bitmap, out_alpha)) || !*out_bitmap) {
+        trace(L"cloud: thumbnail decode failed");
+        return false;
+    }
+    trace(response.source == L"cloud" ? L"cloud: WPS thumbnail returned" : L"cloud: thumbnail returned by local server");
+    return true;
+}
+
+// ---- COM object -----------------------------------------------------------
+class ThumbnailProvider final : public IThumbnailProvider, public IInitializeWithItem, public IInitializeWithFile {
+    std::atomic<ULONG> refs{1};
+    std::wstring path;
+
+public:
+    ThumbnailProvider() { ++g_objects; }
+    ~ThumbnailProvider() { --g_objects; }
+    ThumbnailProvider(const ThumbnailProvider&) = delete;
+    ThumbnailProvider& operator=(const ThumbnailProvider&) = delete;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == IID_IUnknown || iid == __uuidof(IThumbnailProvider)) *out = static_cast<IThumbnailProvider*>(this);
+        else if (iid == __uuidof(IInitializeWithItem)) *out = static_cast<IInitializeWithItem*>(this);
+        else if (iid == __uuidof(IInitializeWithFile)) *out = static_cast<IInitializeWithFile*>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto remaining = --refs;
+        if (!remaining) delete this;
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE Initialize(IShellItem* item, DWORD) override {
+        if (!item) return E_INVALIDARG;
+        PWSTR value = nullptr;
+        HRESULT hr = item->GetDisplayName(SIGDN_FILESYSPATH, &value);
+        if (FAILED(hr) || !value) return FAILED(hr) ? hr : E_FAIL;
+        path = value;
+        diag(std::wstring(L"Initialize(item) path=") + path);
+        CoTaskMemFree(value);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Initialize(LPCWSTR file_path, DWORD) override {
+        if (!file_path || !*file_path) return E_INVALIDARG;
+        path = file_path;
+        diag(std::wstring(L"Initialize(file) path=") + path);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetThumbnail(UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) override {
+        if (!out_bitmap || !out_alpha) return E_POINTER;
+        *out_bitmap = nullptr;
+        *out_alpha = WTSAT_UNKNOWN;
+        diag(std::wstring(L"GetThumbnail cx=") + std::to_wstring(cx) + L" path=" + path);
+        if (path.empty()) return E_UNEXPECTED;
+        if (cx < 16) cx = 16;
+        if (cx > 1024) cx = 1024;
+        try {
+            auto file = normalize_path(path);
+            DWORD attributes = GetFileAttributesW(file.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return E_NOTIMPL;
+            const bool recall=needs_recall(file,attributes);
+            // No endpoint lookup (including its protected token) is needed
+            // when the actual on-disk image/document already has a thumbnail.
+            if(!recall&&try_local_fallback(file,cx,out_bitmap,out_alpha))return S_OK;
+
+            CloudEndpoint endpoint;
+            bool cloud_scoped = false;
+            try {
+                cloud_scoped = find_endpoint(file, endpoint);
+            } catch (...) { cloud_scoped = false; }
+            if (cloud_scoped) {
+                diag(L"cloud_scoped endpoint port=" + std::to_wstring(endpoint.port));
+                bool ok = false;
+                try { ok = fetch_cloud_thumbnail(endpoint, file, cx, out_bitmap, out_alpha); } catch (...) { ok = false; }
+                if (!endpoint.token.empty()) SecureZeroMemory(endpoint.token.data(), endpoint.token.size() * sizeof(wchar_t));
+                if (ok) return S_OK;
+                diag(L"cloud fetch failed");
+                // A cloud-only placeholder must stay offline-only: opening it
+                // for a local fallback would hydrate (download) the file.
+                if (recall) { trace(L"cloud: failed for offline placeholder; no local fallback"); return E_FAIL; }
+            } else if (recall && registered_root_match(file)) {
+                // A registered CloudSync FOD root without a running cloud-media
+                // server: avoid hydrating placeholders from Explorer.
+                trace(L"cloud: no live cloud-media endpoint for registered root");
+                return E_FAIL;
+            }
+            // Local inputs already tried above. Unavailable files belonging
+            // to other providers retain the existing delegation behavior.
+            if(recall&&!cloud_scoped&&try_local_fallback(file,cx,out_bitmap,out_alpha))return S_OK;
+            diag(L"thumbnail unavailable");
+            return E_FAIL;
+        } catch (...) {
+            if (*out_bitmap) { DeleteObject(*out_bitmap); *out_bitmap = nullptr; }
+            *out_alpha = WTSAT_UNKNOWN;
+            return E_FAIL;
+        }
+    }
+};
+
+class Factory final : public IClassFactory {
+    std::atomic<ULONG> refs{1};
+public:
+    Factory() { ++g_objects; }
+    ~Factory() { --g_objects; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IClassFactory) return E_NOINTERFACE;
+        *out = static_cast<IClassFactory*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { auto n = --refs; if (!n) delete this; return n; }
+    HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* outer, REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        auto* provider = new (std::nothrow) ThumbnailProvider();
+        if (!provider) return E_OUTOFMEMORY;
+        auto hr = provider->QueryInterface(iid, out);
+        provider->Release();
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) override { if (lock) ++g_objects; else --g_objects; return S_OK; }
+};
+}  // namespace
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) { g_module = instance; DisableThreadLibraryCalls(instance); }
+    return TRUE;
+}
+
+STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!IsEqualCLSID(clsid, kThumbnailClsid)) return CLASS_E_CLASSNOTAVAILABLE;
+    auto* factory = new (std::nothrow) Factory();
+    if (!factory) return E_OUTOFMEMORY;
+    auto hr = factory->QueryInterface(iid, out);
+    factory->Release();
+    return hr;
+}
+
+STDAPI DllCanUnloadNow() { return g_objects.load() == 0 ? S_OK : S_FALSE; }

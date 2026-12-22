@@ -124,6 +124,8 @@ struct State {
     blob_truncate: bool,
     blob_corrupt: bool,
     blob_response_delay_ms: u64,
+    upload_response_delay_ms: u64,
+    upload_read_delay_ms: u64,
     commit_bad_fsha: bool,
     protocol_errors: Vec<String>,
 }
@@ -158,6 +160,8 @@ impl State {
             blob_truncate: false,
             blob_corrupt: false,
             blob_response_delay_ms: 0,
+            upload_response_delay_ms: 0,
+            upload_read_delay_ms: 0,
             commit_bad_fsha: false,
             protocol_errors: Vec::new(),
         }
@@ -322,6 +326,12 @@ impl MockWps {
     fn set_blob_response_delay(&self, delay_ms: u64) {
         lock(&self.state).blob_response_delay_ms = delay_ms;
     }
+    fn set_upload_response_delay(&self, delay_ms:u64){
+        lock(&self.state).upload_response_delay_ms=delay_ms;
+    }
+    fn set_upload_read_delay(&self,delay_ms:u64){
+        lock(&self.state).upload_read_delay_ms=delay_ms;
+    }
     fn set_commit_bad_fsha(&self, value: bool) {
         lock(&self.state).commit_bad_fsha = value;
     }
@@ -421,7 +431,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
+fn read_request(stream: &mut TcpStream,upload_delay_ms:u64) -> std::io::Result<Option<HttpRequest>> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -467,6 +477,9 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> 
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "request body ended early"));
         }
         body.extend_from_slice(&chunk[..read]);
+        if upload_delay_ms>0&&path.starts_with("/upload/"){
+            thread::sleep(Duration::from_millis(upload_delay_ms));
+        }
     }
     body.truncate(content_length);
     Ok(Some(HttpRequest { method, path, query, headers, body }))
@@ -490,13 +503,17 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
 }
 
 fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
-    let Some(request) = read_request(&mut stream)? else { return Ok(()) };
+    let upload_delay=lock(state).upload_read_delay_ms;
+    let Some(request) = read_request(&mut stream,upload_delay)? else { return Ok(()) };
     let response = handle(state, &request);
     if request.path.starts_with("/blob/") {
         let delay = lock(state).blob_response_delay_ms;
         if delay > 0 {
             thread::sleep(Duration::from_millis(delay));
         }
+    }else if request.path.starts_with("/upload/"){
+        let delay=lock(state).upload_response_delay_ms;
+        if delay>0{thread::sleep(Duration::from_millis(delay));}
     }
     write_response(&mut stream, response)
 }
@@ -1668,6 +1685,376 @@ mod windows_cloud {
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
         assert!(!cloudsync::cloud::is_placeholder(&online));
         assert_eq!(fs::read(&online).unwrap(), content);
+        assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+    }
+
+    fn set_attrib(path: &Path, flags: &[&str]) {
+        let status = std::process::Command::new("attrib.exe").args(flags).arg(path).status().unwrap();
+        assert!(status.success(), "attrib {:?} failed for {}", flags, path.display());
+    }
+
+    #[test]
+    fn wps_fod_uploaded_ordinary_files_become_in_sync_placeholders_and_pins_reconcile() {
+        if !live() {
+            return;
+        }
+        let mock = MockWps::start();
+        let existing = data(40, 1_200);
+        let remote_id = mock.add_file(0, "remote.txt", &existing);
+        let temp = tempfile::tempdir().unwrap();
+        let (root, state) = new_root(&temp, "wps-fod-upload");
+        let _cleanup = Cleanup { root: root.clone() };
+        let cfg = config(&mock, true);
+        let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+        sync.sync(true).unwrap();
+        let team = root.join("Team");
+        let remote_path = team.join("remote.txt");
+        assert!(cloudsync::cloud::is_placeholder(&remote_path));
+        assert!(!cloudsync::cloud::local_thumbnail_available(&remote_path).unwrap(),"offline thumbnail must not open file data");
+        // Ordinary local files (a JPG plus a new nested folder/file) are uploaded
+        // after the agent starts. Both must become in-sync placeholders (the
+        // green-check state) instead of remaining ordinary "pending" files.
+        let photo = data(41, 7_300);
+        let document = data(42, 2_100);
+        let photo_path = team.join("photo.jpg");
+        let folder = team.join("album");
+        let document_path = folder.join("note.txt");
+        fs::write(&photo_path, &photo).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(&document_path, &document).unwrap();
+        let before_commits = mock.commits().len();
+        sync.sync(true).unwrap();
+        assert_eq!(mock.commits().len(), before_commits + 2, "ordinary files are uploaded once");
+        for (path, name, content) in [(&photo_path, "photo.jpg", photo.as_slice()), (&document_path, "note.txt", document.as_slice())] {
+            assert!(cloudsync::cloud::is_placeholder(path), "{name} should be converted to a placeholder after upload");
+            assert!(placeholder_clean(path, &format!("Team/{name}")), "{name} must be in-sync (green check state)");
+            assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(path).unwrap(), Some(content.len() as u64), "{name} keeps its uploaded bytes locally");
+            assert_eq!(fs::read(path).unwrap(), content);
+        }
+        // A following unchanged pass neither uploads nor downloads anything.
+        let commits = mock.commits().len();
+        let blobs = mock.blob_requests().len();
+        sync.sync(true).unwrap();
+        assert_eq!(mock.commits().len(), commits, "in-sync placeholders must not be re-uploaded");
+        assert_eq!(mock.blob_requests().len(), blobs, "an unchanged pass must not hydrate");
+        // Explorer "Free up space" only sets the Unpinned attribute. The next
+        // reconcile must dehydrate the clean in-sync placeholder.
+        set_attrib(&photo_path, &["-P", "+U"]);
+        sync.sync(true).unwrap();
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(0), "unpinned uploaded placeholder is dehydrated");
+        assert!(!cloudsync::cloud::local_thumbnail_available(&photo_path).unwrap());
+        assert!(cloudsync::cloud::is_placeholder(&photo_path));
+        assert!(placeholder_clean(&photo_path, "Team/photo.jpg"));
+        assert_eq!(fs::read(&photo_path).unwrap(), photo, "online-only placeholder hydrates on read");
+        assert!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap().unwrap() > 0);
+        assert!(cloudsync::cloud::local_thumbnail_available(&photo_path).unwrap(),"hydrated file should prefer local thumbnail");
+        // Reading an unpinned file must leave it locally available; the periodic
+        // reconciler must not immediately send it back online-only.
+        let stats = cloudsync::cloud::reconcile_pin_states(&root).unwrap();
+        assert_eq!(stats.dehydrated, 0, "freshly hydrated file stays locally available");
+        // Unpin it again and dehydrate through the reconcile entry point.
+        set_attrib(&photo_path, &["-P", "+U"]);
+        let stats = cloudsync::cloud::reconcile_pin_states(&root).unwrap();
+        assert_eq!((stats.dehydrated, stats.errors), (1, 0), "{stats:?}");
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(0));
+        // Explorer "Always keep on this device" sets Pinned on the still-offline
+        // placeholder; reconciliation must hydrate it and keep the pin.
+        set_attrib(&photo_path, &["+P", "-U"]);
+        assert_eq!(cloudsync::cloud::placeholder_is_pinned(&photo_path).unwrap(), Some(true));
+        let stats = cloudsync::cloud::reconcile_pin_states(&root).unwrap();
+        assert_eq!((stats.hydrated, stats.errors), (1, 0), "{stats:?}");
+        assert_eq!(cloudsync::cloud::placeholder_is_pinned(&photo_path).unwrap(), Some(true));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(photo.len() as u64));
+        assert_eq!(fs::read(&photo_path).unwrap(), photo);
+        // Already full+pinned is a no-op.
+        let stats = cloudsync::cloud::reconcile_pin_states(&root).unwrap();
+        assert_eq!((stats.hydrated, stats.dehydrated), (0, 0));
+        // The other uploaded file is independent: unpinning it releases only it.
+        set_attrib(&document_path, &["-P", "+U"]);
+        let stats = cloudsync::cloud::reconcile_pin_states(&root).unwrap();
+        assert_eq!((stats.dehydrated, stats.errors), (1, 0), "{stats:?}");
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&document_path).unwrap(), Some(0));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(photo.len() as u64));
+        // Detach restores both files as ordinary local bytes.
+        sync.detach().unwrap();
+        assert!(!cloudsync::cloud::is_placeholder(&photo_path));
+        assert!(!cloudsync::cloud::is_placeholder(&document_path));
+        assert_eq!(fs::read(&photo_path).unwrap(), photo);
+        assert_eq!(fs::read(&document_path).unwrap(), document);
+        assert_eq!(mock.content(remote_id), existing);
+        assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+    }
+
+    #[test]
+    fn wps_fod_exclusion_and_folder_operations_preserve_real_files() {
+        if !live() { return; }
+        let mock=MockWps::start();
+        let remote_bytes=data(60,8192);
+        let remote_id=mock.add_file(0,"excluded-remote.bin",&remote_bytes);
+        let temp=tempfile::tempdir().unwrap();
+        let (root,state)=new_root(&temp,"wps-fod-explorer-status");
+        let _cleanup=Cleanup{root:root.clone()};
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        let mut sync=WpsSync::open(&root,&state,&config(&mock,true)).unwrap();
+        sync.sync(true).unwrap();
+        let team=root.join("Team");
+        let remote=team.join("excluded-remote.bin");
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&remote).unwrap(),Some(0));
+        let blobs=mock.blob_requests().len();
+        let commits=mock.commits().len();
+        let first=team.join("first");
+        fs::create_dir(&first).unwrap();
+        let local=first.join("excluded-local.txt");
+        let bytes=data(61,2345);
+        fs::write(&local,&bytes).unwrap();
+        fs::write(state.join("exclusions.txt"),"path:Team/excluded-remote.bin\npath:Team/first/excluded-local.txt\n").unwrap();
+        sync.sync(true).unwrap();
+        assert_eq!(cloudsync::cloud::placeholder_is_excluded(&remote).unwrap(),Some(true));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&remote).unwrap(),Some(0),"excluding online-only must not fetch");
+        assert_eq!(cloudsync::cloud::placeholder_is_excluded(&local).unwrap(),Some(true));
+        assert_eq!(fs::read(&local).unwrap(),bytes);
+        assert_eq!(mock.blob_requests().len(),blobs);
+        assert_eq!(mock.commits().len(),commits,"excluded local file must not upload");
+        let normal=first.join("copy.txt");
+        fs::copy(&local,&normal).unwrap();
+        let other=first.join("second.txt");
+        let other_bytes=data(62,8*1024*1024);
+        fs::write(&other,&other_bytes).unwrap();
+        // Actual loopback object writes, held briefly at the response boundary
+        // so the native file/directory status store can be observed mid-sync.
+        mock.set_upload_response_delay(750);
+        mock.set_upload_read_delay(2);
+        let observed_file=other.clone();
+        let observed_folder=first.clone();
+        let file_total=other_bytes.len() as u64;
+        let folder_total=file_total+bytes.len() as u64;
+        for p in [&other,&first] {
+            let set=cloudsync::cloud::shell_transfer_progress(p,1,4,true);
+            let got=cloudsync::cloud::shell_read_transfer_progress(p);
+            let clear=cloudsync::cloud::shell_transfer_progress(p,0,0,false);
+            eprintln!("Shell explicit property roundtrip: set={set:?} read={got:?} clear={clear:?}");
+        }
+        let observer=thread::spawn(move||{
+            let until=Instant::now()+Duration::from_secs(45);
+            let mut last=String::new();
+            while Instant::now()<until{
+                let file=cloudsync::cloud::shell_read_transfer_progress(&observed_file);
+                let folder=cloudsync::cloud::shell_read_transfer_progress(&observed_folder);
+                let status=format!("file={file:?} folder={folder:?}"); if status!=last{eprintln!("Shell property observer: {status}");last=status;}
+                if matches!(file,Ok(Some((done,total))) if done>0&&done<total&&total==file_total)
+                    &&matches!(folder,Ok(Some((done,total))) if done>0&&done<total&&total==folder_total){
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        });
+        sync.sync(true).unwrap();
+        let progress_observed=observer.join().unwrap();
+        mock.set_upload_response_delay(0);
+        mock.set_upload_read_delay(0);
+        assert_eq!(fs::read(&other).unwrap(),other_bytes);
+        assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&other).unwrap(),None);
+        assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&normal).unwrap(),None);
+        assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&first).unwrap(),None);
+        assert!(placeholder_clean(&normal,"Team/first/copy.txt"));
+        assert_eq!(fs::read(&normal).unwrap(),bytes);
+        let second=team.join("second");
+        fs::create_dir(&second).unwrap();
+        sync.sync(true).unwrap();
+        let moved=second.join("copy.txt");
+        fs::rename(&normal,&moved).unwrap();
+        sync.sync(true).unwrap();
+        assert!(!normal.exists());
+        assert!(placeholder_clean(&moved,"Team/second/copy.txt"));
+        let renamed=second.join("renamed.txt");
+        fs::rename(&moved,&renamed).unwrap();
+        sync.sync(true).unwrap();
+        assert!(!moved.exists());
+        assert!(placeholder_clean(&renamed,"Team/second/renamed.txt"));
+        fs::remove_file(&renamed).unwrap();
+        fs::remove_dir(&second).unwrap();
+        sync.sync(true).unwrap();
+        assert!(!second.exists());
+        assert!(!baseline_paths(&state).iter().any(|p|p.starts_with("Team/second")));
+        assert_eq!(fs::read(&local).unwrap(),bytes,"unrelated excluded file remains unchanged");
+        // Inclusion restores the ordinary file's upload eligibility while the
+        // online WPS placeholder keeps its original remote identity and data.
+        fs::write(state.join("exclusions.txt"),"").unwrap();
+        sync.sync(true).unwrap();
+        assert_eq!(cloudsync::cloud::placeholder_is_excluded(&remote).unwrap(),Some(false));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&remote).unwrap(),Some(0));
+        assert_eq!(cloudsync::cloud::placeholder_is_excluded(&local).unwrap(),Some(false));
+        assert!(placeholder_clean(&local,"Team/first/excluded-local.txt"));
+        assert_eq!(mock.content(remote_id),remote_bytes);
+        sync.detach().unwrap();
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert!(!cloudsync::cloud::is_placeholder(&local));
+        assert_eq!(fs::read(&local).unwrap(),bytes);
+        assert_eq!(fs::read(&remote).unwrap(),remote_bytes);
+        assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+        assert!(progress_observed,"expected actual transfer progress in native file/folder Shell property store");
+    }
+
+    #[test]
+    fn wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png(){
+        if !live(){return;}
+        let mock=MockWps::start();
+        let png=include_bytes!("fixtures/cloud_thumbnail_test.png");
+        let id=mock.add_file(0,"synthetic.png",png);
+        let temp=tempfile::tempdir().unwrap();
+        let (root,state)=new_root(&temp,"wps-fod-thumbnail-metadata");
+        let _cleanup=Cleanup{root:root.clone()};
+        let mut sync=WpsSync::open(&root,&state,&config(&mock,true)).unwrap();
+        sync.sync(true).unwrap();
+        let photo=root.join("Team").join("synthetic.png");
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo).unwrap(),Some(0));
+        let before=mock.blob_requests().len();
+        assert!(!cloudsync::cloud::local_thumbnail_available(&photo).unwrap());
+        assert_eq!(mock.blob_requests().len(),before,"metadata-only thumbnail availability must not download");
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo).unwrap(),Some(0));
+        // Deliberately read the synthetic file as an explicit user-like
+        // hydration, then the thumbnail should use the resident data.
+        assert_eq!(fs::read(&photo).unwrap(),png);
+        let after=mock.blob_requests().len();
+        assert!(after>before);
+        assert!(cloudsync::cloud::local_thumbnail_available(&photo).unwrap());
+        assert_eq!(mock.blob_requests().len(),after);
+        sync.detach().unwrap();
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert_eq!(mock.content(id),png);
+        assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+    }
+
+    #[test]
+    fn wps_fod_internal_index_is_hidden_and_never_synchronized(){
+        if !live(){return;}
+        use std::os::windows::fs::MetadataExt;
+        let mock=MockWps::start();
+        let preserved=mock.add_folder(0,".cloudsync-work");
+        let preserved_contents=data(70,1024);
+        let preserved_file=mock.add_file(preserved,"remote-user-data.bin",&preserved_contents);
+        let temp=tempfile::tempdir().unwrap();
+        let (root,_)=new_root(&temp,"wps-fod-internal-index");
+        let work=root.join(cloudsync::model::WORK);
+        let state=work.join(cloudsync::model::INTERNAL_INDEX);
+        let _cleanup=Cleanup{root:root.clone()};
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        let mut sync=WpsSync::open(&root,&state,&config(&mock,true)).unwrap();
+        sync.sync(true).unwrap();
+        assert_eq!(fs::metadata(&work).unwrap().file_attributes()&2,2);
+        assert_eq!(fs::metadata(&state).unwrap().file_attributes()&2,2);
+        assert!(!cloudsync::cloud::is_placeholder(&state));
+        assert!(!root.join("Team").join(".cloudsync-work").exists());
+        assert!(baseline_paths(&state).iter().all(|p|!p.contains(".cloudsync-work")));
+        let sentinel=state.join("local-only-test.bin");
+        let local=data(71,2345);
+        fs::write(&sentinel,&local).unwrap();
+        let commits=mock.commits().len();
+        let blobs=mock.blob_requests().len();
+        sync.sync(true).unwrap();
+        assert_eq!(mock.commits().len(),commits);
+        assert_eq!(mock.blob_requests().len(),blobs);
+        assert_eq!(mock.node_name(preserved),Some(".cloudsync-work".into()));
+        assert_eq!(mock.content(preserved_file),preserved_contents);
+        assert_eq!(fs::read(&sentinel).unwrap(),local);
+        assert!(!cloudsync::cloud::is_placeholder(&sentinel));
+        assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&state).ok().flatten(),None);
+        sync.detach().unwrap();
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert_eq!(fs::read(&sentinel).unwrap(),local);
+        assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+    }
+
+    #[test]
+    fn wps_fod_retrofits_existing_synced_ordinary_files_without_reupload() {
+        if !live() {
+            return;
+        }
+        let mock = MockWps::start();
+        let temp = tempfile::tempdir().unwrap();
+        let (root, state) = new_root(&temp, "wps-fod-retrofit");
+        let _cleanup = Cleanup { root: root.clone() };
+        let team = root.join("Team");
+        fs::create_dir_all(&team).unwrap();
+        let photo = data(51, 5_600);
+        let notes = data(52, 1_200);
+        let pof = data(53, 800);
+        let dirty_old = data(54, 900);
+        let dirty_new = data(55, 901);
+        let excluded = b"private local bytes";
+        fs::create_dir_all(&state).unwrap();
+        fs::write(team.join("photo.jpg"), &photo).unwrap();
+        fs::write(team.join("notes.txt"), &notes).unwrap();
+        fs::write(team.join("export.pof"), &pof).unwrap();
+        fs::write(team.join("dirty.txt"), &dirty_old).unwrap();
+        fs::write(team.join("excluded.txt"), excluded).unwrap();
+        fs::write(state.join("exclusions.txt"), "Team/excluded.txt\n").unwrap();
+        // Build the pre-fix workspace with FOD off: local files are uploaded and
+        // remain ordinary, with real-content-hash baselines.
+        {
+            let old_cfg = config(&mock, false);
+            let mut old = WpsSync::open(&root, &state, &old_cfg).unwrap();
+            old.sync(true).unwrap();
+        }
+        let commits = mock.commits().len();
+        let blobs = mock.blob_requests().len();
+        assert_eq!(commits, 4, "photo, notes, export.pof and dirty were uploaded once");
+        for path in [&team.join("photo.jpg"), &team.join("notes.txt"), &team.join("export.pof"), &team.join("dirty.txt")] {
+            assert!(!cloudsync::cloud::is_placeholder(path), "pre-fix upload stayed an ordinary file");
+        }
+        // Now a local edit happens before the upgrade: it is dirty and must be
+        // uploaded normally, not marked against stale baseline bytes.
+        fs::write(team.join("dirty.txt"), &dirty_new).unwrap();
+        // Upgrade the same workspace to FOD. The first pass retrofits already
+        // synced clean ordinary files from the current remote revision without
+        // re-uploading or downloading; dirty files go through the normal upload.
+        {
+            let cfg = config(&mock, true);
+            let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+            sync.sync(true).unwrap();
+            assert_eq!(mock.commits().len(), commits + 1, "only the dirty file is uploaded; clean files are retrofitted");
+            assert_eq!(mock.blob_requests().len(), blobs, "retrofit and the dirty upload must not download file content");
+            for (path, name, content) in [(&team.join("photo.jpg"), "photo.jpg", photo.as_slice()), (&team.join("notes.txt"), "notes.txt", notes.as_slice())] {
+                assert!(cloudsync::cloud::is_placeholder(path), "existing uploaded {name} becomes a placeholder");
+                assert!(placeholder_clean(path, &format!("Team/{name}")), "retrofitted {name} must be in-sync");
+                assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(path).unwrap(), Some(content.len() as u64));
+                assert_eq!(fs::read(path).unwrap(), content);
+            }
+            let dirty_path = team.join("dirty.txt");
+            assert!(cloudsync::cloud::is_placeholder(&dirty_path), "edited uploaded file becomes an in-sync placeholder after its upload");
+            assert!(placeholder_clean(&dirty_path, "Team/dirty.txt"));
+            assert_eq!(fs::read(&dirty_path).unwrap(), dirty_new);
+            let dirty_id = lock(&mock.state).nodes.values().find(|n| n.name == "dirty.txt").unwrap().id;
+            assert_eq!(mock.content(dirty_id), dirty_new, "dirty local edit was uploaded to WPS");
+            // Converted .pof stays ordinary. Excluded local files get the
+            // existing WPS exclusion marker placeholder (pin EXCLUDED), are not
+            // uploaded, and keep their local-only bytes.
+            assert!(!cloudsync::cloud::is_placeholder(&team.join("export.pof")), ".pof keeps ordinary conversion semantics");
+            assert_eq!(fs::read(team.join("export.pof")).unwrap(), pof);
+            assert!(cloudsync::cloud::excluded_placeholder(&team.join("excluded.txt")).unwrap(), "excluded local file gets the exclusion marker");
+            assert_eq!(cloudsync::cloud::placeholder_is_excluded(&team.join("excluded.txt")).unwrap(), Some(true));
+            assert_eq!(fs::read(team.join("excluded.txt")).unwrap(), excluded);
+            assert!(lock(&mock.state).nodes.values().all(|n| n.name != "excluded.txt"), "excluded local file stays local");
+            // The retrofitted baseline is synthetic; another pass is a stable no-op.
+            let commits = mock.commits().len();
+            let blobs = mock.blob_requests().len();
+            sync.sync(true).unwrap();
+            assert_eq!(mock.commits().len(), commits, "retrofit pass must be idempotent");
+            assert_eq!(mock.blob_requests().len(), blobs);
+            assert!(conflict_copies(&team).is_empty(), "retrofit must not create conflict copies");
+            // Existing uploaded files now also respond to the Explorer actions.
+            set_attrib(&team.join("notes.txt"), &["-P", "+U"]);
+            sync.sync(true).unwrap();
+            assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&team.join("notes.txt")).unwrap(), Some(0));
+            set_attrib(&team.join("notes.txt"), &["+P", "-U"]);
+            sync.sync(true).unwrap();
+            assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&team.join("notes.txt")).unwrap(), Some(notes.len() as u64));
+            assert_eq!(fs::read(team.join("notes.txt")).unwrap(), notes);
+            sync.detach().unwrap();
+        }
+        let photo_id = lock(&mock.state).nodes.values().find(|n| n.name == "photo.jpg").unwrap().id;
+        assert_eq!(mock.content(photo_id), photo);
         assert!(mock.errors().is_empty(), "{:?}", mock.errors());
     }
 }

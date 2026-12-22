@@ -140,6 +140,10 @@ jobs:
         run: |
           & windows/build/Release/CloudSyncShellTest.exe (Resolve-Path windows/build/Release/CloudSyncShell.dll).Path
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & windows/build/Release/CloudSyncThumbnailTest.exe (Resolve-Path windows/build/Release/CloudSyncThumbnail.dll).Path (Resolve-Path tests/fixtures/cloud_thumbnail_test.png).Path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
+          if (-not $?) { exit 1 }
       - name: Launch WinUI 3 and validate the settings and activity center
         shell: pwsh
         run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots
@@ -175,6 +179,7 @@ jobs:
           Copy-Item windows/build/installer-stage/CloudSyncShell.dll windows/build/Release/ -Force
           Copy-Item windows/build/installer-stage/CloudSyncShellHost.exe windows/build/Release/ -Force
           Copy-Item windows/build/installer-stage/register-shell.ps1 windows/build/Release/ -Force
+          Copy-Item windows/build/installer-stage/register-thumbnail-class.ps1 windows/build/Release/ -Force
           if (Test-Path windows/build/installer-stage/CloudSync.Shell.msix) {
             Copy-Item windows/build/installer-stage/CloudSync.Shell.msix windows/build/Release/ -Force
           }
@@ -187,6 +192,7 @@ jobs:
             windows/build/Release/cloudsync.exe
             windows/build/Release/CloudSyncShellHost.exe
             windows/build/Release/register-shell.ps1
+            windows/build/Release/register-thumbnail-class.ps1
             windows/build/Release/CloudSync.Shell.msix
             windows/build/Release/*.dll
           if-no-files-found: error

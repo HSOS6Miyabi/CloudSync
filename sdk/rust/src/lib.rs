@@ -23,8 +23,10 @@
 //! * **Two-way file sync** — [`Syncer`] with a SQLite baseline, configurable
 //!   [`ConflictPolicy`] (`copy`, `latest`, `local`, `remote`), independent
 //!   delete flags and glob exclusions. See the [`sync`] module.
-//! * **Inspection helpers** — [`ops::inspect`] and [`ops::connection_test`]
-//!   back setup wizards without rotating a freshly entered session.
+//! * **Inspection helpers** — [`ops::inspect`], [`ops::inspect_children`]
+//!   (scoped, direct-child listing for lazy setup trees) and
+//!   [`ops::connection_test`] back setup wizards without rotating a freshly
+//!   entered session.
 //! * **Transparent transforms** — opt-in `compress` then `encrypt` stages on
 //!   the upload/download path using rclone/OpenList `crypt` content format
 //!   and gzip (`sgzip`) framing. See [`transform`], [`TransformConfig`] and

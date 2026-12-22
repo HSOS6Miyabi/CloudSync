@@ -13,6 +13,7 @@
 pub use wps365_sdk::{client, cloudpush, cookie, ops};
 pub use wps365_sdk::client::{parse_folders, ApiError, Download, LoginInfo, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsSpace};
 
+mod explorer_progress;
 pub mod sync;
 pub mod media;
 

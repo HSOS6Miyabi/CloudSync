@@ -228,6 +228,27 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
     assert_eq!(source, None);
     assert_eq!(counters.thumbnail.load(Ordering::SeqCst), before, "local policy must make no WPS call");
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW,SetFileAttributesW,FILE_ATTRIBUTE_OFFLINE};
+        let (app,dir,photo,cloud_only,local_calls)=fixture_with_entries("local_first",LocalMode::Png,&wps_base).await;
+        for name in ["photo.jpg","cloud-only.jpg"]{
+            let path=dir.path().join("files").join(name);
+            let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let attrs=unsafe{GetFileAttributesW(wide.as_ptr())};
+            assert_ne!(attrs,u32::MAX);
+            assert_ne!(unsafe{SetFileAttributesW(wide.as_ptr(),attrs|FILE_ATTRIBUTE_OFFLINE)},0);
+        }
+        let (status,source,body)=fetch(&app,&format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64",photo.modified,photo.size,photo.hash)).await;
+        assert_eq!(status,StatusCode::OK);
+        assert_eq!(source.as_deref(),Some("cloud"));
+        assert_eq!(body,wps_thumb);
+        let (status,_,_)=fetch(&app,&format!("/v1/thumbnail?path=cloud-only.jpg&modified={}&size={}&hash={}&max_edge=64",cloud_only.modified,cloud_only.size,cloud_only.hash)).await;
+        assert_eq!(status,StatusCode::NOT_FOUND);
+        assert_eq!(local_calls.load(Ordering::SeqCst),0,"offline thumbnails must never call the local content reader, including cloud failure");
+    }
+
     // ---- invalid max_edge is rejected before any source is tried.
     let (app, _dir, photo, _cloud_only, _local_calls) = fixture_with_entries("cloud_first", LocalMode::Png, &wps_base).await;
     let (status, _, _) = fetch(&app, &format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=8", photo.modified, photo.size, photo.hash)).await;

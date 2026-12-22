@@ -21,7 +21,7 @@ try {
     $stage = Join-Path $build 'installer-stage'
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Path $stage,(Join-Path $stage 'crt') -Force | Out-Null
-    foreach ($file in 'CloudSyncDesktop.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe') {
+    foreach ($file in 'CloudSyncDesktop.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll') {
         Copy-Item (Join-Path $build "Release/$file") $stage
     }
     Copy-Item $agent (Join-Path $stage 'cloudsync.exe')
@@ -104,6 +104,7 @@ try {
         $yoloAvailable = $true
     }
     Copy-Item "$PSScriptRoot/register-shell.ps1" $stage
+    Copy-Item "$PSScriptRoot/register-thumbnail-class.ps1" $stage
     Copy-Item "$PSScriptRoot/unmount-drives.ps1" $stage
     & "$root/windows/assets/make-assets.ps1" -OutputDirectory $stage
 
@@ -175,7 +176,7 @@ try {
             throw "Incorrect PE architecture (0x$('{0:x4}' -f $machine)) in $File; expected 0x$('{0:x4}' -f $expected)"
         }
     }
-    $architectureBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','cloudsync-mount-helper.exe')
+    $architectureBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','cloudsync-mount-helper.exe')
     if ($captchaAvailable) { $architectureBinaries += 'nwafu-captcha.exe' }
     foreach ($binary in $architectureBinaries) {
         if ($binary -eq 'cloudsync-mount-helper.exe') { Assert-PEArchitecture (Join-Path $stage $binary) -AllowX64Emulation }
@@ -214,7 +215,7 @@ try {
             # Sign the x64 mount helper on every architecture (including ARM64,
             # where it runs under x64 emulation) so all shipped executables are
             # covered by the same publisher signature.
-            $signingBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','CloudSyncShell.dll','CloudSyncShellHost.exe','cloudsync-mount-helper.exe')
+            $signingBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','cloudsync-mount-helper.exe')
             if ($captchaAvailable) { $signingBinaries += 'nwafu-captcha.exe' }
             foreach ($binary in $signingBinaries) {
                 $f = Join-Path $stage $binary

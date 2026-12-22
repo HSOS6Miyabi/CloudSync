@@ -1,0 +1,159 @@
+//! File and directory Explorer progress is presentation only; the transfer
+//! planner and commit checks remain the authoritative synchronization state.
+use crate::cloud;
+use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},sync::{Arc,Mutex}};
+use wps365_sdk::client::TransferProgress;
+
+#[derive(Clone,Copy,Default)]
+struct Folder{done:u64,total:u64}
+type Current=Arc<Mutex<(u64,Option<u64>)>>;
+
+pub(super) struct ExplorerPlan{
+    root:PathBuf,
+    shell:bool,
+    files:BTreeMap<PathBuf,Option<u64>>,
+    folders:BTreeMap<PathBuf,Folder>,
+    started:BTreeMap<PathBuf,Current>,
+    touched:BTreeSet<PathBuf>,
+}
+fn parents(path:&Path,root:&Path)->Vec<PathBuf>{
+    let mut result=Vec::new();
+    let mut parent=path.parent();
+    while let Some(dir)=parent{
+        if !dir.starts_with(root){break;}
+        result.push(dir.to_path_buf());
+        if dir==root{break;}
+        parent=dir.parent();
+    }
+    result
+}
+fn display(path:&Path,done:u64,total:u64,active:bool){
+    // Explorer availability depends on Windows and shell registration. A
+    // presentation failure must never prevent the actual sync operation.
+    if let Err(err)=cloud::shell_transfer_progress(path,done,total,active){
+        if std::env::var_os("CLOUDSYNC_CFAPI_TEST").is_some(){eprintln!("shell transfer update failed: {err:#}");}
+    }
+}
+fn event(path:&str,phase:&str,completed:u64,total:Option<u64>){
+    // Stable, single-line agent protocol. Only a successful verified action
+    // emits complete, even if the transport already consumed all bytes.
+    println!("TRANSFER {}",serde_json::json!({
+        "path":path,"phase":phase,"completed_bytes":completed,"total_bytes":total
+    }));
+}
+// Classify only typed, explicit permission denials. Authentication renewal,
+// network/temporary failures and unknown errors keep the retry state.
+pub(super) fn failure_state(error:&anyhow::Error)->&'static str{
+    if error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied){
+        return "permanent-error";
+    }
+    if let Some(e)=error.downcast_ref::<wps365_sdk::client::ApiError>(){
+        if e.status==403&&matches!(e.result.as_str(), "Forbidden"|"PermissionDenied"|"AccessDenied"|"NoPermission"){
+            return "permanent-error";
+        }
+    }
+    "retry"
+}
+#[cfg(test)]
+mod failure_tests{
+    use super::failure_state;
+    use wps365_sdk::client::ApiError;
+    #[test]fn only_explicit_permission_denial_is_permanent(){
+        for (status,result,expected) in [
+            (403,"Forbidden","permanent-error"),(403,"TokenExpired","retry"),(403,"HTTP 403","retry"),
+            (401,"InvalidGrant","retry"),(429,"TooManyRequests","retry"),
+            (503,"Unavailable","retry"),(500,"PermissionDenied","retry")
+        ]{
+            assert_eq!(failure_state(&ApiError{status,result:result.into(),message:String::new()}.into()),expected);
+        }
+        assert_eq!(failure_state(&std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),"permanent-error");
+        assert_eq!(failure_state(&anyhow::anyhow!("unknown failure")),"retry");
+    }
+}
+fn relative(path:&Path,root:&Path)->String{
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\',"/")
+}
+impl ExplorerPlan{
+    pub(super) fn new(root:&Path,files:impl IntoIterator<Item=(PathBuf,Option<u64>)>,shell:bool)->Self{
+        let files:BTreeMap<_,_>=files.into_iter().filter(|(p,_)|p!=root&&p.starts_with(root)).collect();
+        let mut folders:BTreeMap<PathBuf,Folder>=BTreeMap::new();
+        if shell{
+            for (path,size) in &files{
+                let Some(size)=*size else{continue;};
+                if size==0{continue;}
+                for folder in parents(path,root){
+                    let state=folders.entry(folder).or_default();
+                    state.total=state.total.saturating_add(size);
+                }
+            }
+        }
+        Self{root:root.to_path_buf(),shell,files,folders,started:BTreeMap::new(),touched:BTreeSet::new()}
+    }
+    pub(super) fn begin(&mut self,path:&Path)->Option<TransferProgress>{
+        let &expected=self.files.get(path)?;
+        if self.started.contains_key(path){return None;}
+        let current=Arc::new(Mutex::new((0,expected)));
+        self.started.insert(path.to_path_buf(),current.clone());
+        let name=relative(path,&self.root);
+        event(&name,"start",0,expected);
+        let file=path.to_path_buf();
+        let shell=self.shell&&expected.is_some_and(|n|n>0);
+        let folders:Vec<_>=if shell{
+            self.touched.insert(path.to_path_buf());
+            parents(path,&self.root).into_iter().filter_map(|p|{
+                let state=*self.folders.get(&p)?;
+                self.touched.insert(p.clone());
+                Some((p,state))
+            }).collect()
+        }else{Vec::new()};
+        if shell{
+            let size=expected.unwrap();
+            display(&file,0,size,true);
+            for (parent,state) in &folders{display(parent,state.done,state.total,true);}
+        }
+        let cb:TransferProgress=Arc::new(move|completed,total|{
+            let done=completed.min(total);
+            if let Ok(mut c)=current.lock(){*c=(done,Some(total));}
+            event(&name,"progress",done,Some(total));
+            // Only compatible totals contribute to the original planned
+            // directory bytes. Do not invent transformed/plaintext figures.
+            if shell&&expected==Some(total){
+                display(&file,done,total,true);
+                for (parent,state) in &folders{
+                    display(parent,state.done.saturating_add(done).min(state.total),state.total,true);
+                }
+            }
+        });
+        Some(cb)
+    }
+    pub(super) fn finish(&mut self,path:&Path,success:bool){
+        let Some(current)=self.started.remove(path) else{return;};
+        let (done,total)=current.lock().map(|c|*c).unwrap_or((0,None));
+        event(&relative(path,&self.root),if success{"complete"}else{"error"},done,total);
+        if !self.shell{return;}
+        if self.touched.remove(path){display(path,0,0,false);}
+        let size=self.files.get(path).copied().flatten().unwrap_or_default();
+        if !success||size==0{return;}
+        // Only the verified operation can settle folder bytes. Source read
+        // callbacks alone do not imply that the remote commit succeeded.
+        for folder in parents(path,&self.root){
+            let Some(state)=self.folders.get_mut(&folder) else{continue;};
+            state.done=state.done.saturating_add(size).min(state.total);
+            if state.done==state.total{
+                display(&folder,0,0,false);self.touched.remove(&folder);
+            }else{
+                display(&folder,state.done,state.total,true);
+            }
+        }
+    }
+}
+impl Drop for ExplorerPlan{
+    fn drop(&mut self){
+        for (path,current) in &self.started{
+            let (done,total)=current.lock().map(|c|*c).unwrap_or((0,None));
+            event(&relative(path,&self.root),"error",done,total);
+        }
+        for path in &self.touched{display(path,0,0,false);}
+    }
+}
+
