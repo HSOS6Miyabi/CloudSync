@@ -489,6 +489,93 @@ directories, and `PATH`.
     `cache_max_size=9223372036854775807`, `cache_max_age_ms=9223372036854`
     (inside Go int64 / `time.Duration` range).
 
+### Live direct-storage mount tests (WebDAV / FTP / SFTP / S3; FTPS partial)
+
+Opt-in harness: `tests/remote_bridge_live.py` (requires
+`CLOUDSYNC_LIVE_REMOTE_MOUNT=1`). It starts real loopback servers with fresh
+temporary roots and random ports, writes disposable configs outside the repo,
+mounts through WinFsp, exercises the drive, and always tears servers, mounts
+and temporary directories down. Requirements: Python with `wsgidav`, `cheroot`,
+`pyftpdlib`, `paramiko`, `moto[server]`, `boto3`; `rclone` (SFTP server);
+`ssh-keygen`; a free drive letter and WinFsp. (`G:`/`H:` can be CD-ROM drives
+on this host, which WinFsp refuses to shadow — pass `--drive R:` and another
+free letter for parallel runs.)
+
+```
+set CLOUDSYNC_LIVE_REMOTE_MOUNT=1
+python tests\remote_bridge_live.py --exe target\debug\cloudsync.exe ^
+    --backends webdav,ftp,sftp,s3 --drive R: --json-out live.json
+```
+
+The harness writes each config and reads the server directly to confirm what
+was actually stored. Every backend runs two layers:
+
+* **Bridge HTTP protocol** — the CLI writes the ephemeral bridge endpoint and
+  token to the file named by `CLOUDSYNC_MOUNT_BRIDGE_INFO` (opt-in diagnostics
+  hook; never logged, absent from normal runs). The harness then checks
+  missing-token 401, root stat/list, 300 KiB binary write, stat size, range
+  read (middle and past-EOF), full read, conflict 409 without `overwrite`,
+  overwrite, mkdir + stat of an empty directory, read-of-directory 400,
+  nested write, root/dir listings, file rename, directory rename, recursive
+  directory remove, file remove, `..` traversal 400, close, and empty root at
+  the end.
+* **WinFsp drive** — real drive-letter operations through the Go helper:
+  empty root, mkdir, write, stat, read-back, overwrite, a 4,206,649-byte write
+  + whole-file SHA-256 + mid/tail seek reads, VFS `full` cache population
+  (3 files / 4,206,725 bytes) and invalidation after overwrite, root write,
+  nested mkdir, file rename, cross-directory move, directory rename, directory
+  move, file delete, empty-dir delete, tree delete, final server-side tree
+  check, `mount-status`, `unmount --json`, drive disappearance and empty
+  status.
+
+Results with `target/debug/cloudsync.exe` built from the fixes below
+(2026-12-22; each run's full check list is in its `--json-out`):
+
+| Backend | Local real server | Result |
+| --- | --- | --- |
+| WebDAV | `wsgidav` + `cheroot`, temp root, basic auth | PASS — 26.0s, 23 bridge + 27 mount/drive checks |
+| FTP | `pyftpdlib` 1.5.10, temp root, passive ports 50000–50999 | PASS — 4.3s, 23 bridge + 27 mount/drive checks |
+| SFTP | `rclone serve sftp` 1.72.1 with generated RSA host key + `known_hosts` | PASS — 3.7s, 23 bridge + 27 mount/drive checks |
+| S3 | `moto_server` 5.2.7 (`enable_virtual_host_style=false`, bucket + `/s3-root` prefix, multipart 5 MiB) | PASS — 16.5s, 23 bridge + 27 mount/drive checks |
+| FTPS | `pyftpdlib` 1.5.10 TLS, temp CA trusted in the machine Root store for the run | **partial** — see below |
+
+FTPS: with the temporary CA trusted (the harness imports `ca.cer` into the
+Windows Root store when elevated and removes it afterwards), the mount succeeds
+and the first 307,217-byte upload plus range/full reads work. The first
+overwrite then timed out: the FTPS server log stops after OpenDAL/suppaftp
+reused its TLS control connection (`MKD …files` → 550 twice, no `APPE`), so
+the request never reached `Ftp::rename`. This was reproducible in the single
+attempt and is not yet diagnosed as a bridge or TLS-library/session-reuse
+issue; FTPS is therefore excluded from the default backend list. The FTPS
+attempt ran with a self-signed CA; `certutil -user -addstore Root` blocks on a
+Windows confirmation dialog, so the harness uses the machine store when
+elevated. Cleanup verified: no `CloudSync Live FTPS` CA is left in either Root
+store.
+
+Live-run bug fixes:
+
+1. **FTP overwrite on Windows-hosted FTP servers.** `pyftpdlib` implements
+   `RNTO` with `os.rename`, which refuses an existing destination with
+   `550 File exists.`; `Store::publish` stages an object and renames it over the
+   destination, so every overwrite failed (and the bridge retained staging).
+   `Ftp::rename` now verifies this is a destination-exists error (not a missing
+   source), renames the destination to a sibling `.cloudsync-old-<id>` backup,
+   then retries the rename. On failure it restores the backup; if restoration
+   itself fails the error names the backup path. Only on success is the backup
+   removed. Staging is retained when publish fails, so both versions survive a
+   failed overwrite. This is still non-atomic (two renames), but no longer
+   deletes the old destination before proving the replacement can land.
+2. **S3 virtual directories were unmountable.** S3 has no directory inodes and
+   OpenDAL's S3 `create_dir` is `Unsupported`, so `Store::stat("files")` and
+   `stat("files/<dir>")` returned 404 for common prefixes. The mounted root
+   never became accessible and directory entries were skipped/404. Fixes:
+   `Store::mkdir` writes an empty `dir/` marker object on S3; new
+   `Store::stat_dir_or_file` recognizes a marker, non-empty prefix, or a
+   directory common-prefix in the parent listing; the bridge stat/list/read/
+   mkdir/remove/rename paths use it; `list_typed` ignores the directory's own
+   marker. The bridge protocol checks above cover empty-dir stat, directory
+   listing, directory rename and recursive delete on S3.
+
 ### Review hardening (post-review fixes)
 
 1. Bridge handlers no longer call `Store` on Tokio worker threads: stat/list/
@@ -558,13 +645,21 @@ directories, and `PATH`.
     the WPS session directory only for direct WPS mounts; existing local
     workspace mounts ignore it.
 * **Remote direct-storage mounts** (S3, WebDAV, SFTP, FTP/FTPS via `--storage`)
-  are implemented through the loopback bridge but have not been exercised
-  end-to-end against a live remote during this change; local/direct-local and
-  local workspace paths were tested for real. Bridge rename is streamed
-  copy+delete (staged for directory replacement, not atomic) and object mtimes
-  come from backend metadata. The nested-runtime blocking fix is validated by
-  code inspection/compilation and the local-store bridge tests, not by a live S3
-  run.
+  are implemented through the loopback bridge. WebDAV, FTP, SFTP and S3 were
+  exercised end-to-end against real loopback servers with both direct bridge
+  HTTP checks and WinFsp drive operations (see the live-test section above).
+  Remaining limits: FTPS is only partially live-tested (mount and first
+  write/read pass; overwrite timed out in the FTP-over-TLS upload path and is
+  not yet diagnosed); the live runs used loopback servers and disposable
+  credentials, not public cloud endpoints. Bridge rename is streamed copy+delete
+  (staged for directory replacement, not atomic); an FTP overwrite that hits a
+  server refusing `RNTO` over an existing file uses a backup name and restores
+  it if the replacement rename fails (still non-atomic but both versions are
+  preserved on failure). S3 directories are represented
+  by zero-byte `dir/` marker objects created by `Store::mkdir`; other S3 clients
+  can see those keys (listed as `dir/`), and removing the marker of an otherwise
+  empty directory makes that empty directory disappear. Object mtimes come
+  from backend metadata (0 when the backend reports none).
 * **Restic configs** cannot be auto-distinguished from direct configs by the
   storage JSON alone; `--storage` treats a `local` config as direct storage
   (`<root>/files`). Restic repositories are not file trees — mount the local

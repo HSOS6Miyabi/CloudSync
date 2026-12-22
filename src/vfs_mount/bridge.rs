@@ -239,7 +239,7 @@ async fn stat_handler(State(core): State<AppState>, headers: HeaderMap, Json(req
         let rel = validate_rel(&req.path)?;
         let full = core.full(&rel)?;
         let store = core.lock()?;
-        match store.stat(&full).map_err(ApiError::internal)? {
+        match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
             Some(stat) => Ok(entry_json(&rel, &stat)),
             None => Err(ApiError::new(StatusCode::NOT_FOUND, format!("not found: {}", req.path))),
         }
@@ -262,7 +262,7 @@ async fn list_handler(State(core): State<AppState>, headers: HeaderMap, Json(req
             if name.is_empty() || name == "." || name == ".." {
                 continue;
             }
-            let Ok(Some(stat)) = store.stat(&child) else { continue };
+            let Ok(Some(stat)) = store.stat_dir_or_file(&child) else { continue };
             let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
             entries.push(entry_json(&child_rel, &stat));
         }
@@ -285,7 +285,7 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
         let offset: u64 = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
         let requested: Option<u64> = q.get("length").and_then(|v| v.parse().ok());
         let store = core.lock()?;
-        let stat = store.stat(&full).map_err(ApiError::internal)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("not found: {raw}")))?;
+        let stat = store.stat_dir_or_file(&full).map_err(ApiError::internal)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("not found: {raw}")))?;
         if !stat.file {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{raw} is a directory")));
         }
@@ -334,8 +334,16 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
         move |core| {
             let full = core.full(&raw)?;
             let store = core.lock()?;
-            if store.stat(&full).map_err(ApiError::internal)?.is_some() && !overwrite {
-                return Err(ApiError::new(StatusCode::CONFLICT, format!("already exists: {raw}")));
+            if let Some(existing)=store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
+                if !existing.file {
+                    // S3 directories may only exist as a `dir/` marker or a
+                    // common prefix; writing an object at that path would
+                    // shadow the directory and hide its children.
+                    return Err(ApiError::new(StatusCode::CONFLICT, format!("a directory exists at {raw}")));
+                }
+                if !overwrite {
+                    return Err(ApiError::new(StatusCode::CONFLICT, format!("already exists: {raw}")));
+                }
             }
             Ok(())
         }
@@ -395,7 +403,7 @@ async fn mkdir_handler(State(core): State<AppState>, headers: HeaderMap, Json(re
             return Ok(());
         }
         let store = core.lock()?;
-        match store.stat(&full).map_err(ApiError::internal)? {
+        match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
             Some(s) if !s.file => Ok(()),
             Some(_) => Err(ApiError::new(StatusCode::CONFLICT, format!("a file exists at {}", req.path))),
             None => store.mkdir(&full).map_err(ApiError::internal),
@@ -414,7 +422,7 @@ async fn remove_handler(State(core): State<AppState>, headers: HeaderMap, Json(r
             return Err(ApiError::new(StatusCode::FORBIDDEN, "cannot remove the mounted root"));
         }
         let store = core.lock()?;
-        match store.stat(&full).map_err(ApiError::internal)? {
+        match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
             None => Err(ApiError::new(StatusCode::NOT_FOUND, format!("not found: {}", req.path))),
             Some(s) if s.file => {
                 store.delete_file(&full).map_err(ApiError::internal)?;
@@ -477,7 +485,7 @@ fn remove_old_after_case_rename(store: &Store, old: &str, new: &str) -> Result<(
     let old_present = listed.iter().any(|p| p.trim_end_matches('/') == old);
     let new_present = listed.iter().any(|p| p.trim_end_matches('/') == new);
     if old_present && new_present {
-        match store.stat(old)? {
+        match store.stat_dir_or_file(old)? {
             Some(s) if s.file => store.delete_file(old)?,
             Some(_) => store.delete_dir(old)?,
             None => {}
@@ -490,7 +498,7 @@ fn copy_tree(store: &Store, from: &str, to: &str, depth: usize) -> Result<()> {
     if depth > 64 {
         bail!("directory nesting exceeds 64 levels");
     }
-    let stat = store.stat(from)?.with_context(|| format!("source vanished: {from}"))?;
+    let stat = store.stat_dir_or_file(from)?.with_context(|| format!("source vanished: {from}"))?;
     if stat.file {
         return copy_file_stream(store, from, to);
     }
@@ -511,9 +519,9 @@ fn copy_tree(store: &Store, from: &str, to: &str, depth: usize) -> Result<()> {
 /// the source tree is first staged into a sibling temp directory, so the old
 /// destination remains intact until the staged copy is complete.
 fn rename_store(store: &Store, old_full: &str, new_full: &str) -> Result<()> {
-    let old_stat = store.stat(old_full)?.with_context(|| format!("source not found: {old_full}"))?;
+    let old_stat = store.stat_dir_or_file(old_full)?.with_context(|| format!("source not found: {old_full}"))?;
     let case_only = old_full.eq_ignore_ascii_case(new_full);
-    let new_stat = store.stat(new_full)?;
+    let new_stat = store.stat_dir_or_file(new_full)?;
     if old_stat.file {
         if let Some(ns) = &new_stat {
             if !ns.file {
@@ -624,7 +632,7 @@ pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bo
     let store = config.open().context("open storage backend for bridge")?;
     let rel = validate_rel(remote_path).map_err(|e| anyhow!(e.message))?;
     let prefix = if rel.is_empty() { "files".to_string() } else { format!("files/{rel}") };
-    match store.stat(&prefix).with_context(|| format!("stat remote path {prefix}"))? {
+    match store.stat_dir_or_file(&prefix).with_context(|| format!("stat remote path {prefix}"))? {
         Some(s) if s.file => bail!("remote path {} is a file, not a directory", prefix),
         Some(_) => {}
         None => {
@@ -660,7 +668,16 @@ pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bo
             });
         })
         .context("start storage bridge thread")?;
-    Ok(BridgeHandle { endpoint: format!("http://127.0.0.1:{port}"), token, shutdown_tx: Some(tx), join: Some(join) })
+    let handle = BridgeHandle { endpoint: format!("http://127.0.0.1:{port}"), token, shutdown_tx: Some(tx), join: Some(join) };
+    // Opt-in diagnostics/live-test hook: when set, write the ephemeral loopback
+    // endpoint and per-mount token to this path so a test can probe the bridge
+    // protocol directly. Nothing is written unless the variable is explicitly set.
+    if let Ok(path) = std::env::var("CLOUDSYNC_MOUNT_BRIDGE_INFO") {
+        if !path.trim().is_empty() {
+            let _ = std::fs::write(&path, json!({"endpoint": &handle.endpoint, "token": &handle.token}).to_string());
+        }
+    }
+    Ok(handle)
 }
 
 #[cfg(test)]

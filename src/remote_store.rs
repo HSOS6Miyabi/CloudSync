@@ -279,9 +279,42 @@ impl Ftp{
     fn rename(&self,from:&str,to:&str)->Result<()>{
         let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
         if guard.is_none(){*guard=Some(self.connect()?);}
-        let result=guard.as_mut().unwrap().rename(from,to);
+        let result=(||->Result<()>{
+            let c=guard.as_mut().unwrap();
+            match c.rename(from,to){
+                Ok(())=>Ok(()),
+                // Windows-hosted FTP servers (pyftpdlib's RNTO uses os.rename)
+                // refuse to overwrite an existing destination with "550 File
+                // exists". Remove the destination and retry once; this is not
+                // atomic, but the staging object is complete before we get here.
+                Err(first) if {
+                    let lower=first.to_string().to_ascii_lowercase();
+                    let source_missing=lower.contains("no such")||lower.contains("not exist")||lower.contains("not found");
+                    let dest_exists=lower.contains("file exists")||lower.contains("already exists")||lower.contains("destination exists");
+                    dest_exists&&!source_missing&&c.size(from).is_ok()&&c.size(to).is_ok()
+                }=>{
+                    // Preserve the old destination under a sibling backup name
+                    // instead of deleting it outright. If the retry still fails,
+                    // restore it; if restoration fails, the error names where the
+                    // old contents remain. Staging (`from`) is also never removed
+                    // here, so both versions survive a failed overwrite.
+                    let backup=format!("{to}.cloudsync-old-{}",crate::model::new_id());
+                    c.rename(to,&backup).map_err(|e|anyhow::anyhow!("FTP rename {from} -> {to}: destination exists but could not be staged at {backup}: {e}"))?;
+                    match c.rename(from,to){
+                        Ok(())=>{let _=c.rm(&backup);Ok(())}
+                        Err(e2)=>{
+                            match c.rename(&backup,&to.to_owned()){
+                                Ok(())=>Err(anyhow::anyhow!("FTP rename {from} -> {to} failed after staging destination; old destination restored: {e2}")),
+                                Err(e3)=>Err(anyhow::anyhow!("FTP rename {from} -> {to} failed; old destination retained at {backup}, restore failed: {e3}")),
+                            }
+                        }
+                    }
+                }
+                Err(e)=>Err(anyhow::anyhow!("FTP rename {from} -> {to}: {e}")),
+            }
+        })();
         if result.is_err(){*guard=None;}
-        result?;Ok(())
+        result
     }
 }
 impl Store{
@@ -310,6 +343,40 @@ impl Store{
             }
         }
     }
+    /// Stat a path, also recognizing object-store "directories".
+    ///
+    /// S3 has no directory inodes: a common prefix is a directory only while
+    /// it has children (or an explicit `dir/` marker object). `stat` alone
+    /// therefore reports `None` for directories such as the mount root
+    /// `files`; the mount bridge needs a real directory answer so that WinFsp
+    /// can expose them. Other backends delegate to `stat`.
+    pub fn stat_dir_or_file(&self,p:&str)->Result<Option<Stat>>{
+        if let Some(stat)=self.stat(p)?{return Ok(Some(stat));}
+        if !matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3"){return Ok(None);}
+        if let Self::Remote{op,runtime,..}=self{
+            match runtime.block_on(op.stat(&format!("{p}/"))){
+                Ok(m) if m.is_dir()=>return Ok(Some(Stat{file:false,size:0,modified:m.last_modified().map(|v|v.to_string())})),
+                Ok(_)=>{},
+                Err(e) if e.kind()==ErrorKind::NotFound=>{},
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        if !self.list(p)?.is_empty(){return Ok(Some(Stat{file:false,size:0,modified:None}));}
+        // An empty S3 directory is only a `dir/` marker, and a lister may
+        // skip the marker itself. The parent listing still reports it as a
+        // common prefix (e.g. `files/bridge-dir/`), so look there before
+        // declaring the directory absent.
+        if let Self::Remote{op,runtime,..}=self{
+            let (parent,_)=p.rsplit_once('/').unwrap_or(("",p));
+            let prefix=if parent.is_empty(){String::new()}else{format!("{parent}/")};
+            if let Ok(entries)=runtime.block_on(op.list(&prefix)){
+                if entries.into_iter().any(|e|e.path().trim_end_matches('/')==p&&e.metadata().is_dir()){
+                    return Ok(Some(Stat{file:false,size:0,modified:None}));
+                }
+            }
+        }
+        Ok(None)
+    }
     pub fn mkdir(&self,p:&str)->Result<()>{
         if p.is_empty(){return Ok(())}checked_relative(p)?;
         match self{
@@ -336,6 +403,19 @@ impl Store{
                         }
                     }
                     unreachable!()
+                }
+                if op.info().scheme()=="s3"{
+                    // S3 cannot create real directories. Persist an empty
+                    // `dir/` marker so empty directories survive remounts and
+                    // `stat_dir_or_file` can find them.
+                    let marker=format!("{p}/");
+                    match runtime.block_on(op.stat(&marker)){
+                        Ok(m) if m.is_dir()=>return Ok(()),
+                        Ok(_)=>{},
+                        Err(e) if e.kind()==ErrorKind::NotFound=>{},
+                        Err(e)=>return Err(e.into()),
+                    }
+                    runtime.block_on(op.write(&marker,Vec::<u8>::new()))?;
                 }
                 Ok(())
             }
@@ -472,6 +552,8 @@ impl Store{
                 let mut out=Vec::new();
                 for entry in entries{
                     let name=entry.path().trim_end_matches('/');
+                    // S3 directory markers (`dir/` objects) list as the directory
+                    // itself when listing `dir/`; they are not a child entry.
                     if name.is_empty()||name==p{continue;}
                     ensure!(p.is_empty()||name.starts_with(&format!("{p}/")),"unexpected storage listing entry");
                     out.push((name.to_owned(),entry.metadata().is_dir()));
@@ -536,7 +618,9 @@ impl Store{
                     else if cap.rename{runtime.block_on(op.rename(&name,p))?;Ok(())}
                     else{Ok(())}
                 });
-                if dest==name{let _=runtime.block_on(op.delete(&name));}
+                // Only remove the staging object once publish succeeded. On a
+                // failed rename it is the only surviving copy of the new data.
+                if dest==name&&result.is_ok(){let _=runtime.block_on(op.delete(&name));}
                 result
             }
         }
