@@ -1,0 +1,26 @@
+[package]
+name = "nwafu-captcha-yolo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Native ONNX Runtime inference for the NWAFU CAS image captcha (YOLO11n, 80x30, 4 chars); CPU / DirectML / CUDA"
+license = "MIT"
+
+[[bin]]
+name = "nwafu-captcha-yolo"
+path = "src/main.rs"
+
+[lib]
+name = "nwafu_captcha_yolo"
+path = "src/lib.rs"
+
+[dependencies]
+# ONNX Runtime 1.31 prebuilt bundle (CPU + DirectML + CUDA 13 + TensorRT + NVRTC).
+# `download-binaries` + `lax-feature-matching` selects the official
+# x86_64-pc-windows-msvc +cuda13,tensorrt,nvrtx,directml bundle at build time.
+ort = { version = "=2.0.0-rc.15", features = ["download-binaries", "directml", "cuda", "lax-feature-matching"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde_json = "1"
+anyhow = "1"
+
+[workspace]

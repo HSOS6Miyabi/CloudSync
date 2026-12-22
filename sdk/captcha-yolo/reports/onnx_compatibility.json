@@ -1,0 +1,80 @@
+{
+  "file": "nwafu-captcha-yolo.onnx",
+  "bytes": 10523880,
+  "sha256": "458aad5b1408f59d033ea655c4a2be0de0ac581d569b8d92a9ba57262c49257e",
+  "onnx_checker": "PASS (onnx.checker.check_model full_check=True)",
+  "onnx_version": "1.24.0",
+  "ir_version": 7,
+  "opset_imports": [
+    [
+      "ai.onnx",
+      12
+    ]
+  ],
+  "producer": [
+    "pytorch",
+    "2.16.0"
+  ],
+  "inputs": [
+    {
+      "name": "images",
+      "shape": [
+        1,
+        3,
+        192,
+        192
+      ],
+      "elem_type": 1
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output0",
+      "shape": [
+        1,
+        59,
+        756
+      ],
+      "elem_type": 1
+    }
+  ],
+  "op_types": [
+    "Add",
+    "Concat",
+    "Constant",
+    "Conv",
+    "Div",
+    "Gather",
+    "MatMul",
+    "MaxPool",
+    "Mul",
+    "Reshape",
+    "Resize",
+    "Shape",
+    "Sigmoid",
+    "Slice",
+    "Softmax",
+    "Split",
+    "Sub",
+    "Transpose"
+  ],
+  "node_count": 353,
+  "metadata": {
+    "description": "Ultralytics YOLO11n model trained on D:\\Users\\azusa\\Documents\\CloudSync\\sdk\\captcha-yolo\\data\\yolo\\dataset.yaml",
+    "author": "Ultralytics",
+    "date": "2026-12-22T15:00:25.628100+08:00",
+    "version": "8.4.253",
+    "license": "AGPL-3.0 License (https://ultralytics.com/license)",
+    "docs": "https://docs.ultralytics.com",
+    "stride": "32",
+    "task": "detect",
+    "head": "Detect",
+    "batch": "1",
+    "imgsz": "[192, 192]",
+    "names": "{0: '2', 1: '3', 2: '4', 3: '5', 4: '6', 5: '7', 6: '8', 7: '9', 8: 'a', 9: 'b', 10: 'c', 11: 'd', 12: 'e', 13: 'f', 14: 'g', 15: 'h', 16: 'i', 17: 'j', 18: 'k', 19: 'm', 20: 'n', 21: 'p', 22: 'q', 23: 'r', 24: 's', 25: 't', 26: 'u', 27: 'v', 28: 'w', 29: 'x', 30: 'y', 31: 'A', 32: 'B', 33: 'C', 34: 'D', 35: 'E', 36: 'F', 37: 'G', 38: 'H', 39: 'I', 40: 'J', 41: 'K', 42: 'L', 43: 'M', 44: 'N', 45: 'P', 46: 'Q', 47: 'R', 48: 'S', 49: 'T', 50: 'U', 51: 'V', 52: 'W', 53: 'X', 54: 'Y'}",
+    "args": "{'data': None, 'batch': 1, 'fraction': 1.0, 'quantize': None, 'nms': False, 'embed': None, 'dynamic': False, 'simplify': False, 'opset': 12}",
+    "channels": "3",
+    "end2end": "False"
+  },
+  "external_data": []
+}

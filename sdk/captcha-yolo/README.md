@@ -3,7 +3,8 @@
 > 生产环境当前是 `captchaSwitch = "2"` 滑块，已由 `sdk/rust/src/captcha.rs`（纯 Rust，另在
 > OpenList Go / Java SDK 原生实现）解决；本目录补齐 **`captchaSwitch = "1"` 的 80×30 四字符
 > 图形验证码**：260 张线上真实样本、人工转写标注、真实 Ultralytics YOLO11n 检测器训练、
-> ONNX 导出、离线 CPU 推理 CLI，以及 Rust 登录流程的可选接线。
+> ONNX 导出、**原生 ONNX Runtime 推理 helper（无 Python，支持 CPU / DirectML / CUDA 选择）**、
+> 兼容的 Python 回退 CLI，以及 Rust 登录流程的可选接线。
 >
 > **不依赖**开发者视觉、云 OCR/打码 API、浏览器或账号；运行期只访问 NWAFU CAS 的
 > `getCaptcha.htl`（由登录流程在同一会话取图）。数据集与模型均在仓库内。
@@ -20,11 +21,13 @@
 | 留出测试（30 张 / 120 字符） | 字符准确率 **98.3%**（118/120），整串 4 字符全对 **93.3%**（28/30） |
 | 验证集（30 张） | 字符 **95.0%**，整串 **86.7%**；YOLO mAP@0.5 **0.987**，mAP@0.5:0.95 **0.975** |
 | 教师基线（同留出集） | ddddocr 默认：字符 85.8% (103/120) / 整串 56.7% (17/30)；ddddocr beta：字符 91.7% (110/120) / 整串 80.0% (24/30)（大小写不敏感字符均 ≈98%，差异主要是大小写与个别粘连字形） |
-| 推理 | ONNX Runtime CPU（单线程）：均值 **12.9 ms**、P95 **13.7 ms**/张（80×30 JPEG） |
+| 推理 | **原生 `bin/nwafu-captcha-yolo.exe`（无 Python）**：CPU 留出集逐字符 **98.3%**、整串 **93.3%**（与 Python 完全一致）；冷进程内推理均值 **16.5 ms**、预热 `--repeat 100` **12.7 ms**/张；Python 回退均值 12.9 ms |
+| 加速 | ONNX Runtime 1.31 预编译包内置 CPU + **DirectML + CUDA 13** EP；`--provider auto` 按 CUDA→DirectML→CPU 尝试并显式报告 `fallback_reason`。本 VM 无 DX12/NVIDIA 设备：DML 报 "No devices detected"、CUDA 报缺 `cublasLt64_13.dll`，实际仅 CPU 跑通（**DML/CUDA 加速未在本机实测**，详见 [native/README.md](./native/README.md)）；**WinML `LearningModel.LoadFromFilePath` 加载验证 PASS**（`scripts/winml_probe.ps1`） |
+| 内存卸载 | `CaptchaRecognizer.release()/close()` 丢弃 ORT session + Windows `EmptyWorkingSet`/`SetProcessWorkingSetSize(-1,-1)`；实测工作集 **47.07 → 0.14 MiB**；one-shot CLI 释放后进程退出，`tasklist` 无残留；释放后 `recognize` 明确报 closed |
 | 接线 | `sdk/rust/src/auth/nwafu.rs`：登录页 `captchaSwitch=="1"` 时同一会话取图 → helper → 密码 POST 的 `captcha` 字段；`"2"` 仍走原纯 Rust 滑块，零改动 |
 | 许可 | 脚本/数据集标注 MIT；模型权重与 Ultralytics 训练栈 **AGPL-3.0**（详见 §10 与 [NOTICE.md](./NOTICE.md)） |
 
-> 一句话：**28/30 整串全对，118/120 字符正确，模型 10.52 MB，CPU 单张约 12.9 ms，离线零云 API。**
+> 一句话：**28/30 整串全对，118/120 字符正确，模型 10.52 MB，原生 helper 无 Python、预热 CPU 约 12.7 ms/张，释放后工作集 47 → 0.14 MiB，离线零云 API；DML/CUDA/WinML 兼容路径与实测边界见 §5。**
 
 ---
 
@@ -117,10 +120,57 @@ Ultralytics 验证 mAP@0.5 **0.987**、mAP@0.5:0.95 **0.975**（相对槽位模�
 - 与教师相比：内容层面两者接近（大小写不敏感字符均 ≈98%），但 YOLO 在大小写上明显更准；且只需
   onnxruntime + numpy + pillow（~几十 MB 依赖），无需 ddddocr 的模型与 opencv。
 
-## 5. 离线推理
+## 5. 原生离线推理（推荐，无 Python）与 Python 回退
+
+**原生 helper（主路径）**：`bin/nwafu-captcha-yolo.exe`（Rust + ONNX Runtime 1.31
+静态链接 ORT 核心，无 Python 依赖；模型哈希不变 `458aad5b…257e`）。详见
+[native/README.md](./native/README.md)、`reports/native_evidence.json`。
 
 ```powershell
-# 仅首次：Python >= 3.10
+# 直接使用；默认模型 = exe 同目录 ../models/nwafu-captcha-yolo.onnx
+sdk\captcha-yolo\bin\nwafu-captcha-yolo.exe captcha.jpg --provider cpu   # 或 auto|dml|cuda|winml
+sdk\captcha-yolo\bin\nwafu-captcha-yolo.exe captcha.jpg --provider auto  # cuda > dml > cpu，失败原因写入 fallback_reason
+sdk\captcha-yolo\bin\nwafu-captcha-yolo.exe captcha.jpg --text
+Get-Content captcha.jpg -AsByteStream | sdk\captcha-yolo\bin\nwafu-captcha-yolo.exe --stdin
+sdk\captcha-yolo\bin\nwafu-captcha-yolo.exe captcha.jpg --repeat 100    # 预热基准；结束仍会释放
+$env:NWAFU_CAPTCHA_YOLO_PROVIDER = "cpu"   # 环境变量等价于 --provider；CLI 优先
+```
+
+- `--provider auto|cpu|dml|cuda|winml` / `NWAFU_CAPTCHA_YOLO_PROVIDER`：
+  `auto` 顺序 **CUDA → DirectML → CPU**（只尝试已编译的 EP）；显式 `dml`/`cuda`
+  为严格模式（注册失败 exit 3 且 `provider_used:null`，不会把 CPU 冒充 GPU）。
+  JSON 中有 `provider_requested/provider_used/execution_providers/providers_available/provider_attempts/fallback_reason`。
+  `winml` 不是 ORT 的 EP（WinML 是独立 `Windows.AI.MachineLearning` API）：返回明确错误并指向
+  `scripts/winml_probe.ps1` 与 `--provider dml`（WinML 底层的加速器）。
+- **兼容性证据**：ONNX checker PASS（IR 7 / opset 12 / 输入 `[1,3,192,192]` / 输出 `[1,59,756]` / 353 节点，
+  `scripts/onnx_check.py` → `reports/onnx_compatibility.json`）；WinML `LearningModel.LoadFromFilePath`
+  PASS（模型名 `main_graph`，`images:Tensor` / `output0:Tensor`，仅验证加载，未跑 WinML 推理）；
+  DirectML EP 编译并随包（`bin/DirectML.dll`），CUDA EP 编译并随包（`bin/onnxruntime_providers_cuda.dll`）。
+  **本构建 VM 是虚拟显卡、无 NVIDIA GPU**：DML 注册报 `No devices detected that match the filter criteria`
+  （仅 VirtIO 虚拟显示适配器，ORT DML 不走 WARP）；CUDA 注册在加载 provider DLL 时因缺 `cublasLt64_13.dll`
+  失败（未装 CUDA 13 运行时，`nvidia-smi` 不存在）。`auto` 因此以 `provider_used:"cpu"` 运行并在
+  `fallback_reason` 记录两条原因；**DML/CUDA 加速在本机未实测**，需在带 DX12 GPU / NVIDIA GPU +
+  CUDA 13/cuDNN 9 的机器上验证（部署见 native/README.md）。
+- **显式 RAM 卸载**：`CaptchaRecognizer.release()/close()` 丢弃 session（ORT `ReleaseSession`）后调用
+  `EmptyWorkingSet` + `SetProcessWorkingSetSize(-1,-1)`，幂等、可重复调用；`Drop` 兜底；释放后
+  `recognize*` 明确失败（closed）。CLI 所有路径（含 `--repeat`、`--stdin`、错误路径）在返回前释放，
+  one-shot 进程随后退出。实测工作集：开始 8.34 → 加载后 41.81 → 推理后 47.07 → **释放后 0.14 MiB**
+  （`unload.working_set_freed_mb≈46.7`，`trimmed:true`，`session_closed:true`）；`--repeat 20/100`
+  释放后 0.141/0.145 MiB；运行后 `tasklist` 无 `nwafu-captcha-yolo.exe` 残留。
+- `bin/nwafu-captcha-yolo.cmd` 已改为**优先调用原生 exe**，仅当 exe 不存在才回退 Python；
+  Rust hook 使用的 `.cmd` 或 exe 都会继承 `NWAFU_CAPTCHA_YOLO_PROVIDER`，每次验证码调用仍是一次性进程。
+- 构建：`cd native; cargo build --release`（`ort 2.0.0-rc.15`，构建期联网下载 ORT 1.31 预编译包）；
+  `cargo test --release` = 4 unit + 5 integration passed；本机仅 CPU EP 可运行。
+
+**Python 回退（兼容旧调用 / 可直接 import）**：依赖 `requirements.txt`。同样支持
+`--provider auto|cpu|dml|cuda|winml` / `NWAFU_CAPTCHA_YOLO_PROVIDER` 与
+`CaptchaRecognizer.release()/close()/with`（`gc.collect()` + ctypes 工作集 trim），
+`winml` 同样明确报错；加速需另装 `onnxruntime-directml` 或 `onnxruntime-gpu`（见
+`requirements-accel.txt`，二选一替换 CPU wheel；本机 venv 仅装 CPU wheel，未装 DML/CUDA Python 包）。
+`python -m unittest discover -s tests` = **9 passed**（新增 provider 选择/closed 状态/卸载/CLI 契约测试）。
+
+```powershell
+# Python 回退：仅首次：Python >= 3.10
 python -m pip install -r sdk/captcha-yolo/requirements.txt
 # 单张 → 单行 JSON
 python sdk/captcha-yolo/scripts/predict.py captcha.jpg
@@ -141,8 +191,11 @@ sdk\captcha-yolo\bin\nwafu-captcha-yolo.cmd captcha.jpg
 
 - 解码：模型只学 4 个固定槽位；每槽取最高分检测的类别 → 恰好 4 字符（大小写保留）。
   `--mode nms` 为通用 YOLO NMS 解码（用 `--threshold`；返回所有检测，按 x 排序），供调试/复用。
-- 依赖只有 `onnxruntime`、`numpy`、`pillow`；**不联网、不调用任何云 API**。
+- Python 回退依赖只有 `onnxruntime`、`numpy`、`pillow`；原生 helper 仅需 exe（+ 可选加速 DLL），
+  两者都**不联网、不调用任何云 API**。
 - Python API：`from predict import CaptchaRecognizer; CaptchaRecognizer().recognize(path_or_bytes)`。
+  生命周期：`with CaptchaRecognizer() as rec: ...`，或显式 `rec.release()`；释放后调用 `recognize` 抛
+  `RuntimeError(... closed ...)`，再次 `release()` 返回 `already_closed:true` 不重复释放。
 - 实测 live 新样本：`python sdk/captcha-yolo/scripts/fetch_and_solve.py --count 10`（每次全新会话
   实时拉取→识别→打印 JSON；不保存 Cookie）。
 
@@ -161,7 +214,9 @@ sdk\captcha-yolo\bin\nwafu-captcha-yolo.cmd captcha.jpg
 - 配置（环境变量，不写进仓库/日志）：
   - `NWAFU_CAPTCHA_YOLO_CMD`：`sdk\captcha-yolo\bin\nwafu-captcha-yolo.cmd`（Windows 包装）
     或 `sdk/captcha-yolo/scripts/predict.py`（会用 `NWAFU_CAPTCHA_YOLO_PYTHON` / `python` 运行），
-    或任意原生可执行文件（接收图片路径，stdout 输出上述 JSON）；
+    或原生 exe `sdk\captcha-yolo\bin\nwafu-captcha-yolo.exe`（接收图片路径，stdout 输出上述 JSON；
+    `.cmd` 已优先转发到该 exe）。子进程继承环境变量，可设 `NWAFU_CAPTCHA_YOLO_PROVIDER=cpu|auto|dml|cuda`；
+    每次验证码调用都是独立 one-shot 进程，输出解析后进程退出 → 模型内存随进程回收；
   - `NWAFU_CAPTCHA_IMAGE=off|0|false|no|disabled`：关闭图形验证码自动识别（默认开启）；
   - `NWAFU_CAPTCHA_TRACE=1`：仅打印识别文本/置信度与重试原因；
   - `NWAFU_CAPTCHA_SLIDER` / `NWAFU_CAPTCHA_FORCE` 语义不变。
@@ -195,8 +250,13 @@ $py = "python"   # 或虚拟环境 python
 ```
 sdk/captcha-yolo/
 ├── README.md / NOTICE.md / LICENSE-MIT.txt / LICENSE-AGPL-3.0.txt
-├── requirements.txt / requirements-train.txt / .gitignore
-├── bin/nwafu-captcha-yolo.cmd       # 独立 CLI 包装（Windows）
+├── requirements.txt / requirements-train.txt / requirements-accel.txt / .gitignore
+├── bin/
+│   ├── nwafu-captcha-yolo.exe       # 原生 helper（Rust + ONNX Runtime，无 Python；24.2 MB）
+│   ├── DirectML.dll                 # DirectML EP 运行时（17.7 MB）
+│   ├── onnxruntime_providers_cuda.dll / onnxruntime_providers_shared.dll  # CUDA EP（89.5 MB）
+│   └── nwafu-captcha-yolo.cmd       # 包装：优先原生 exe，缺失时回退 Python
+├── native/                          # 原生 helper 源码（Rust）：lib.rs / main.rs / tests/cli.rs / README.md
 ├── data/
 │   ├── raw/img_0000..0259.jpg       # 260 张真实样本（约 0.45 MB）
 │   ├── raw/manifest.jsonl           # bytes/sha256/采集时间，无 Cookie
@@ -204,18 +264,24 @@ sdk/captcha-yolo/
 │   ├── labels.csv / split.csv       # 最终标注与 200/30/30 划分
 │   └── yolo/ , runs/ , sheets/      # 构建产物/训练/拼图（gitignore，可重建）
 ├── models/
-│   ├── nwafu-captcha-yolo.onnx      # 10.52 MB，CPU 推理
+│   ├── nwafu-captcha-yolo.onnx      # 10.52 MB，ONNX opset12 静态 192（哈希未变）
 │   ├── nwafu-captcha-yolo.pt        # 5.52 MB，Ultralytics 权重（无优化器态）
 │   └── metadata.json                # sha256 / 参数量 / 版本 / 配置 / 指标位置
 ├── reports/
 │   ├── evaluation.json              # val/test 指标、逐类准确率、混淆、错误明细
-│   └── training_results.csv         # 120 epoch 训练曲线
+│   ├── training_results.csv         # 120 epoch 训练曲线
+│   ├── onnx_compatibility.json      # ONNX checker / 输入输出 / opset 证据
+│   ├── winml_probe.json             # LearningModel.LoadFromFilePath 加载证据
+│   └── native_evidence.json         # 原生 CPU 准确率/延迟/provider 探测/工作集卸载实测
 ├── scripts/
 │   ├── collect.py                   # 匿名采集
 │   ├── contact_sheet.py             # 标注拼图
 │   ├── build_dataset.py             # 槽位模板 YOLO 数据集
 │   ├── train.py / export_onnx.py    # 训练 / 导出
 │   ├── predict.py                   # 离线推理 CLI / Python API（ONNX Runtime）
+│   ├── winml_probe.ps1              # WinML 模型加载验证
+│   ├── onnx_check.py                # ONNX checker / 模型元数据
+│   ├── native_evidence.py           # 重测原生 helper 证据
 │   ├── evaluate.py                  # 指标 + ddddocr 教师对比
 │   └── fetch_and_solve.py           # 实时取图 + 识别 smoke
 └── tests/test_recognizer.py         # 纯离线回归（契约/确定性/留出准确率/CLI）
@@ -227,8 +293,13 @@ sdk/captcha-yolo/
   验证码登录；Rust hook 的 switch=1 分支按登录页字段与 `getCaptcha.htl` 实测行为实现，并做了
   单元级契约测试。若学校切换配置，建议先 `NWAFU_CAPTCHA_TRACE=1` 观察识别文本/重试信息。
 - **依赖外部 Python**：Rust 二进制内嵌的是滑块 solver；switch=1 helper 需要安装 Python +
-  `requirements.txt` 并配置 `NWAFU_CAPTCHA_YOLO_CMD`。不是单文件零依赖；若需单二进制可后续用
-  `ort`/`tract` 在 Rust 内嵌 ONNX（需另加依赖与时间）。
+  `requirements.txt` 并配置 `NWAFU_CAPTCHA_YOLO_CMD`。**现在默认走原生 exe（`bin/nwafu-captcha-yolo.exe`），
+  无需 Python**；Python 仅作回退。原生 exe 约 24 MB，CUDA provider DLL 约 89.5 MB（如只需 CPU/DML 可不分发）。
+- **加速设备未在本机实测**：本 VM 无 DirectX 12 GPU/NVIDIA GPU；DML/CUDA EP 的编译、注册失败/回退路径已实测，
+  但加速度数值未测。`--provider winml` 不是 ORT EP，WinML 只验证了 `LearningModel.LoadFromFilePath` 加载；
+  CUDA 还需目标机安装 CUDA 13 + cuDNN 9 运行时（与 ORT 1.31 GPU 包匹配）。本机仅 CPU 结果（98.3%/93.3%）。
+- **卸载语义**：`release()` 后工作集被 trim（实测 ~47→0.14 MiB），但“工作集”不是私有提交内存的全部；
+  one-shot 进程退出由 OS 回收全部内存。释放后同一对象不可再用（需新建 recognizer）；`--repeat` 只在结束时释放一次。
 - **固定版式**：只适用于当前 80×30、4 字符、四槽位（槽起点 x≈3/23/43/63）的 NWAFU 图形验证码；
   CAS 改版（字体/尺寸/字符集/长度/槽位）需重新采集+标注+训练。`charset` 中 `I` 仅 1 个样本，
   且落在测试集（训练时未知）；`0,1,l,o,z,O,Z` 在 260 张中从未出现，故不建模（若线上出现会读成最近类）。

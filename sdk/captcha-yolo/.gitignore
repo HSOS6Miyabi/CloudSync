@@ -10,3 +10,8 @@ data/teacher_ddddocr.json
 data/eval.json
 yolo11n.pt
 *.onnx.data
+
+native/target/
+reports/native_build.log
+reports/winml_probe.stderr.log
+

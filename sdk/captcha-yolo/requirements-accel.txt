@@ -1,0 +1,20 @@
+# OPTIONAL acceleration backends for the Python fallback (scripts/predict.py).
+# The default requirements.txt installs CPU-only `onnxruntime`; the native
+# helper (bin/nwafu-captcha-yolo.exe) already bundles CPU + DirectML + CUDA 13
+# execution providers and needs no Python package at all.
+#
+# Pick ONE of the following, replacing the CPU `onnxruntime` wheel:
+#
+# Windows DirectML (works with any DirectX 12 GPU/NPU; tested only on the CPU
+# fallback of the build VM because the VM exposes no DirectML device):
+#   python -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
+#   python -m pip install onnxruntime-directml
+#
+# NVIDIA CUDA (requires an NVIDIA GPU + a CUDA/cuDNN runtime matching the wheel;
+# NOT verified here: no NVIDIA GPU / no nvidia-smi on the build VM):
+#   python -m pip uninstall -y onnxruntime onnxruntime-directml onnxruntime-gpu
+#   python -m pip install onnxruntime-gpu
+#
+# Then select with `--provider auto|cpu|dml|cuda` or NWAFU_CAPTCHA_YOLO_PROVIDER.
+# `winml` is not an ONNX Runtime EP: use `--provider dml` for the accelerator
+# behind WinML, or the native helper / scripts/winml_probe.ps1 for WinML load.

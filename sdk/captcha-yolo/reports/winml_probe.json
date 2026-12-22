@@ -1,0 +1,15 @@
+{
+    "ok":  true,
+    "api":  "Windows.AI.MachineLearning.LearningModel.LoadFromFilePath",
+    "model_path":  "D:\\Users\\azusa\\Documents\\CloudSync\\sdk\\captcha-yolo\\models\\nwafu-captcha-yolo.onnx",
+    "model_name":  "main_graph",
+    "model_domain":  "",
+    "model_version":  0,
+    "input_features":  [
+                           "images:Tensor"
+                       ],
+    "output_features":  [
+                            "output0:Tensor"
+                        ],
+    "note":  "WinML LoadFromFilePath succeeded. WinML is a separate API, not an ONNX Runtime EP; --provider dml selects the DirectML EP in ORT."
+}
