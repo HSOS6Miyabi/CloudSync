@@ -72,10 +72,13 @@ java -cp "build/classes;build/example-classes" examples.DirectApiExample
   `Compiled 34 main sources`, `Compiled 2 test sources`,
   **`Tests run: 19, passed: 19, failed: 0`**.
 - `.\build.ps1 -Task examples` → exit 0: `Compiled 4 examples`.
-- NWAFU live-CAS login was **not** attempted during this run because the campus
-  CAS was reported frozen from repeated logins until ~04:42 Asia/Singapore;
-  the full login flow + re-login + TOTP retry/replay behavior are covered by
-  the in-process mock. Read-only live smoke with the **verified NWAFU-issued
+- NWAFU live-CAS login was initially blocked by a temporary campus CAS freeze
+  from repeated concurrent logins; after cooldown it was verified live on
+  2026-12-22 10:51 Asia/Singapore: `java -cp "build/classes;build/example-classes"
+  examples.NwafuLoginExample` printed `Signed in: userId=1662033382,
+  companyId=619603640, companyAccount=true`, `Spaces: 4`, `Automatic re-login
+  enabled: true` (exit 0). The full login flow + re-login + TOTP retry/replay
+  behavior are also covered by the in-process mock. Read-only live smoke with the **verified NWAFU-issued
   cookie** (`%TEMP%\nwafu-login-spec\artifacts\verified_session_cookie.txt`)
   passed (login/spaces/list/metadata/history/list/download), including normal
   `grant_token` rotation on that session.
