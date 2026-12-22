@@ -6,6 +6,12 @@
 # on the NVIDIA RTXA5000-4Q GPU.  This script records the current state without
 # touching the native binary.  CUDA still fails (missing cublasLt64_13.dll).
 #
+# NOTE (2026-12-23 00:50): CUDA is now live-verified in reports/cuda_evidence.json
+# once the optional userland CUDA 13 / cuDNN 9 runtime (scripts/install_cuda_runtime.ps1)
+# is on PATH.  This script does not add that runtime to PATH, so re-running it
+# reproduces the earlier CUDA-missing -> DML fallback state only in an environment
+# where those DLLs are not visible.
+#
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dml_evidence.ps1
 
 param([string]$OutFile = '', [int]$Repeat = 50)

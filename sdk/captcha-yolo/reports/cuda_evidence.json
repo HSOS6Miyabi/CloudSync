@@ -1,0 +1,1371 @@
+﻿{
+    "schema":  "cloudsync.captcha-yolo.cuda_evidence.v1",
+    "generated_at":  "2026-12-23T00:44:39+08:00",
+    "purpose":  "Live verification that the native ONNX Runtime 1.31 helper runs on the CUDA EP with NVIDIA userland CUDA 13/cuDNN 9 runtime DLLs installed outside the repo; supersedes the \"CUDA untested / missing cublasLt64_13.dll\" state in reports/dml_evidence.json.",
+    "git_head":  "005c38ab783ce8bbc855fcda6883c21c5c7650e9",
+    "helper":  {
+                   "path":  "bin/nwafu-captcha-yolo.exe",
+                   "bytes":  25394688,
+                   "sha256":  "0ec6faf191865e2664790a6d7b8e1eaff87050604d3ef9abac291ce59dee77d4",
+                   "ort_version":  "1.31.0 (ort 2.0.0-rc.15 prebuilt bundle, x86_64-pc-windows-msvc +cuda13,tensorrt,nvrtx,directml)",
+                   "binary_modified":  false
+               },
+    "model":  {
+                  "path":  "models/nwafu-captcha-yolo.onnx",
+                  "bytes":  10523880,
+                  "sha256":  "458aad5b1408f59d033ea655c4a2be0de0ac581d569b8d92a9ba57262c49257e"
+              },
+    "holdout":  [
+                    {
+                        "image":  "img_0058.jpg",
+                        "label":  "Fiew"
+                    },
+                    {
+                        "image":  "img_0025.jpg",
+                        "label":  "eAQH"
+                    },
+                    {
+                        "image":  "img_0205.jpg",
+                        "label":  "cX3n"
+                    },
+                    {
+                        "image":  "img_0198.jpg",
+                        "label":  "ePHP"
+                    },
+                    {
+                        "image":  "img_0244.jpg",
+                        "label":  "8ji6"
+                    }
+                ],
+    "host":  {
+                 "os":  "Microsoft Windows Server 2025 Datacenter",
+                 "version":  "10.0.26100",
+                 "powershell":  "5.1.26100.33648",
+                 "gpu_before":  {
+                                    "name":  "NVIDIA RTXA5000-4Q",
+                                    "driver_version":  "597.30",
+                                    "memory_total_mib":  4096,
+                                    "memory_used_mib":  1908,
+                                    "memory_free_mib":  1720,
+                                    "utilization_pct":  2
+                                },
+                 "note":  "GPU-PV virtualized NVIDIA RTXA5000-4Q; no GPU driver was installed by this test (existing driver 597.30). GPU memory delta is approximate because the GPU is shared with the desktop/other processes."
+             },
+    "cuda_runtime":  {
+                         "install_dir":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime",
+                         "in_repo":  false,
+                         "installed_by":  "scripts/install_cuda_runtime.ps1 (pip install --no-deps --target \u003ctemp dir\u003e; userland only, no driver)",
+                         "gpu_driver":  "NVIDIA RTXA5000-4Q, driver 597.30, nvidia-smi CUDA Version 13.2",
+                         "packages":  [
+                                          {
+                                              "name":  "nvidia-cublas",
+                                              "version":  "13.2.2.2"
+                                          },
+                                          {
+                                              "name":  "nvidia-cuda-nvrtc",
+                                              "version":  "13.1.115"
+                                          },
+                                          {
+                                              "name":  "nvidia-cuda-runtime",
+                                              "version":  "13.2.86"
+                                          },
+                                          {
+                                              "name":  "nvidia-cudnn-cu13",
+                                              "version":  "9.17.1.4"
+                                          }
+                                      ],
+                         "pip_specs":  [
+                                           "nvidia-cublas==13.2.2.2",
+                                           "nvidia-cuda-runtime==13.2.86",
+                                           "nvidia-cudnn-cu13==9.17.1.4",
+                                           "nvidia-cuda-nvrtc==13.1.115"
+                                       ],
+                         "path_entries_added":  [
+                                                    "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cu13\\bin\\x86_64",
+                                                    "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin"
+                                                ],
+                         "dll_count":  14,
+                         "dll_total_bytes":  1027870240,
+                         "install_dir_total_bytes":  1040432531,
+                         "dlls":  [
+                                      {
+                                          "name":  "cublas64_13.dll",
+                                          "relative_path":  "nvidia\\cu13\\bin\\x86_64\\cublas64_13.dll",
+                                          "bytes":  51572336,
+                                          "sha256":  "ccd2f7d307ac25ba475df2236ff7ab714ad93d8af0b46ac9c1337d43993ebefa"
+                                      },
+                                      {
+                                          "name":  "cublasLt64_13.dll",
+                                          "relative_path":  "nvidia\\cu13\\bin\\x86_64\\cublasLt64_13.dll",
+                                          "bytes":  449240688,
+                                          "sha256":  "8d89bcdbae43635da0068a36f098f9470f9300cd64a98d40a16f091b94a0fed9"
+                                      },
+                                      {
+                                          "name":  "cudart64_13.dll",
+                                          "relative_path":  "nvidia\\cu13\\bin\\x86_64\\cudart64_13.dll",
+                                          "bytes":  555120,
+                                          "sha256":  "47c6fc219d98fb4bd4e569ce56fb08795e28d89ec0ce1b44753ca0c072a6345c"
+                                      },
+                                      {
+                                          "name":  "nvblas64_13.dll",
+                                          "relative_path":  "nvidia\\cu13\\bin\\x86_64\\nvblas64_13.dll",
+                                          "bytes":  220784,
+                                          "sha256":  "4cd0e324665fae6693b0322b77feeb52ed421325b65784f028e7a0873e17c08b"
+                                      },
+                                      {
+                                          "name":  "nvrtc64_130_0.dll",
+                                          "relative_path":  "nvidia\\cu13\\bin\\x86_64\\nvrtc64_130_0.dll",
+                                          "bytes":  95446640,
+                                          "sha256":  "3e2371db636d41af6ae4bfe73cd315b8415190b6129ce6d3416909e22802b4e7"
+                                      },
+                                      {
+                                          "name":  "nvrtc-builtins64_131.dll",
+                                          "relative_path":  "nvidia\\cu13\\bin\\x86_64\\nvrtc-builtins64_131.dll",
+                                          "bytes":  4475504,
+                                          "sha256":  "7869f703c1b22c41b21d9865105ea973b7d2c144c0c79364d3eb2ec051d4d8bc"
+                                      },
+                                      {
+                                          "name":  "cudnn_adv64_9.dll",
+                                          "relative_path":  "nvidia\\cudnn\\bin\\cudnn_adv64_9.dll",
+                                          "bytes":  106852976,
+                                          "sha256":  "8cc2d849760bbef701f8375ec5fe7d8e33c54bd630948a4f6248eede87ce538a"
+                                      },
+                                      {
+                                          "name":  "cudnn_cnn64_9.dll",
+                                          "relative_path":  "nvidia\\cudnn\\bin\\cudnn_cnn64_9.dll",
+                                          "bytes":  1532016,
+                                          "sha256":  "70f19a224bee1819a15ef7ff2d27fb37071149cd7eb912ec81d5e4b75663cc50"
+                                      },
+                                      {
+                                          "name":  "cudnn_engines_precompiled64_9.dll",
+                                          "relative_path":  "nvidia\\cudnn\\bin\\cudnn_engines_precompiled64_9.dll",
+                                          "bytes":  199498864,
+                                          "sha256":  "29fbfa21dc10a04173e2f71498b648b07a64771787acb1fbf27d21e1863f1cc9"
+                                      },
+                                      {
+                                          "name":  "cudnn_engines_runtime_compiled64_9.dll",
+                                          "relative_path":  "nvidia\\cudnn\\bin\\cudnn_engines_runtime_compiled64_9.dll",
+                                          "bytes":  24582768,
+                                          "sha256":  "91bb943b93cf281bd0e8f082a2eeb4038cff64a61456999354aeacd046e7222e"
+                                      },
+                                      {
+                                          "name":  "cudnn_graph64_9.dll",
+                                          "relative_path":  "nvidia\\cudnn\\bin\\cudnn_graph64_9.dll",
+                                          "bytes":  2323568,
+                                          "sha256":  "6ee2c7487d39b0801ccb938639852ecd9d2c09a9b2f572f76b50bff3afc3e38d"
+                                      },
+                                      {
+                                          "name":  "cudnn_heuristic64_9.dll",
+                                          "relative_path":  "nvidia\\cudnn\\bin\\cudnn_heuristic64_9.dll",
+                                          "bytes":  54165104,
+                                          "sha256":  "aedd4cbe70c48cc3b5de5b999475a63a18cb3784533a36ae2dcab7020df88b6b"
+                                      },
+                                      {
+                                          "name":  "cudnn_ops64_9.dll",
+                                          "relative_path":  "nvidia\\cudnn\\bin\\cudnn_ops64_9.dll",
+                                          "bytes":  37130864,
+                                          "sha256":  "2c71767fc614be3c43e29581682160e7200c5bf0e2a034b88236c4f6a5fac848"
+                                      },
+                                      {
+                                          "name":  "cudnn64_9.dll",
+                                          "relative_path":  "nvidia\\cudnn\\bin\\cudnn64_9.dll",
+                                          "bytes":  273008,
+                                          "sha256":  "de3e5571b3034cc1afa5ba69ca409f10232325af7aa261054208ede39788ca5a"
+                                      }
+                                  ]
+                     },
+    "runs":  {
+                 "cpu":  [
+                             {
+                                 "image":  "img_0058.jpg",
+                                 "label":  "Fiew",
+                                 "exit":  0,
+                                 "ok":  true,
+                                 "text":  "Fiew",
+                                 "confidence":  0.93689,
+                                 "ms":  15.33,
+                                 "load_ms":  161.71,
+                                 "provider_requested":  "cpu",
+                                 "provider_used":  "cpu",
+                                 "execution_providers":  "CPUExecutionProvider",
+                                 "fallback_reason":  null,
+                                 "provider_attempts":  {
+                                                           "error":  null,
+                                                           "ok":  true,
+                                                           "provider":  "cpu",
+                                                           "skipped":  false
+                                                       },
+                                 "memory":  {
+                                                "session_closed":  true,
+                                                "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                "working_set_mb_after_inference":  47.309,
+                                                "working_set_mb_after_load":  42.383,
+                                                "working_set_mb_after_release":  0.141,
+                                                "working_set_mb_at_start":  8.293
+                                            },
+                                 "unload":  {
+                                                "already_closed":  false,
+                                                "released":  true,
+                                                "session_dropped":  true,
+                                                "trim_requested":  true,
+                                                "trimmed":  true,
+                                                "working_set_after_mb":  0.117,
+                                                "working_set_before_mb":  47.313,
+                                                "working_set_freed_mb":  47.196
+                                            },
+                                 "wall_ms":  1068.99,
+                                 "stderr":  null,
+                                 "error":  null,
+                                 "raw_stdout":  null
+                             },
+                             {
+                                 "image":  "img_0025.jpg",
+                                 "label":  "eAQH",
+                                 "exit":  0,
+                                 "ok":  true,
+                                 "text":  "eAQH",
+                                 "confidence":  0.95403,
+                                 "ms":  15.62,
+                                 "load_ms":  165.04,
+                                 "provider_requested":  "cpu",
+                                 "provider_used":  "cpu",
+                                 "execution_providers":  "CPUExecutionProvider",
+                                 "fallback_reason":  null,
+                                 "provider_attempts":  {
+                                                           "error":  null,
+                                                           "ok":  true,
+                                                           "provider":  "cpu",
+                                                           "skipped":  false
+                                                       },
+                                 "memory":  {
+                                                "session_closed":  true,
+                                                "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                "working_set_mb_after_inference":  46.824,
+                                                "working_set_mb_after_load":  41.684,
+                                                "working_set_mb_after_release":  0.141,
+                                                "working_set_mb_at_start":  8.316
+                                            },
+                                 "unload":  {
+                                                "already_closed":  false,
+                                                "released":  true,
+                                                "session_dropped":  true,
+                                                "trim_requested":  true,
+                                                "trimmed":  true,
+                                                "working_set_after_mb":  0.117,
+                                                "working_set_before_mb":  46.828,
+                                                "working_set_freed_mb":  46.711
+                                            },
+                                 "wall_ms":  1026.24,
+                                 "stderr":  null,
+                                 "error":  null,
+                                 "raw_stdout":  null
+                             },
+                             {
+                                 "image":  "img_0205.jpg",
+                                 "label":  "cX3n",
+                                 "exit":  0,
+                                 "ok":  true,
+                                 "text":  "cX3n",
+                                 "confidence":  0.9699,
+                                 "ms":  15.3,
+                                 "load_ms":  159.07,
+                                 "provider_requested":  "cpu",
+                                 "provider_used":  "cpu",
+                                 "execution_providers":  "CPUExecutionProvider",
+                                 "fallback_reason":  null,
+                                 "provider_attempts":  {
+                                                           "error":  null,
+                                                           "ok":  true,
+                                                           "provider":  "cpu",
+                                                           "skipped":  false
+                                                       },
+                                 "memory":  {
+                                                "session_closed":  true,
+                                                "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                "working_set_mb_after_inference":  47.105,
+                                                "working_set_mb_after_load":  41.891,
+                                                "working_set_mb_after_release":  0.145,
+                                                "working_set_mb_at_start":  8.297
+                                            },
+                                 "unload":  {
+                                                "already_closed":  false,
+                                                "released":  true,
+                                                "session_dropped":  true,
+                                                "trim_requested":  true,
+                                                "trimmed":  true,
+                                                "working_set_after_mb":  0.117,
+                                                "working_set_before_mb":  47.109,
+                                                "working_set_freed_mb":  46.992
+                                            },
+                                 "wall_ms":  1026.11,
+                                 "stderr":  null,
+                                 "error":  null,
+                                 "raw_stdout":  null
+                             },
+                             {
+                                 "image":  "img_0198.jpg",
+                                 "label":  "ePHP",
+                                 "exit":  0,
+                                 "ok":  true,
+                                 "text":  "epHP",
+                                 "confidence":  0.91361,
+                                 "ms":  15.77,
+                                 "load_ms":  166.33,
+                                 "provider_requested":  "cpu",
+                                 "provider_used":  "cpu",
+                                 "execution_providers":  "CPUExecutionProvider",
+                                 "fallback_reason":  null,
+                                 "provider_attempts":  {
+                                                           "error":  null,
+                                                           "ok":  true,
+                                                           "provider":  "cpu",
+                                                           "skipped":  false
+                                                       },
+                                 "memory":  {
+                                                "session_closed":  true,
+                                                "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                "working_set_mb_after_inference":  47.578,
+                                                "working_set_mb_after_load":  42.508,
+                                                "working_set_mb_after_release":  0.145,
+                                                "working_set_mb_at_start":  8.309
+                                            },
+                                 "unload":  {
+                                                "already_closed":  false,
+                                                "released":  true,
+                                                "session_dropped":  true,
+                                                "trim_requested":  true,
+                                                "trimmed":  true,
+                                                "working_set_after_mb":  0.117,
+                                                "working_set_before_mb":  47.582,
+                                                "working_set_freed_mb":  47.465
+                                            },
+                                 "wall_ms":  1043.01,
+                                 "stderr":  null,
+                                 "error":  null,
+                                 "raw_stdout":  null
+                             },
+                             {
+                                 "image":  "img_0244.jpg",
+                                 "label":  "8ji6",
+                                 "exit":  0,
+                                 "ok":  true,
+                                 "text":  "8jj6",
+                                 "confidence":  0.87025,
+                                 "ms":  15.1,
+                                 "load_ms":  157.08,
+                                 "provider_requested":  "cpu",
+                                 "provider_used":  "cpu",
+                                 "execution_providers":  "CPUExecutionProvider",
+                                 "fallback_reason":  null,
+                                 "provider_attempts":  {
+                                                           "error":  null,
+                                                           "ok":  true,
+                                                           "provider":  "cpu",
+                                                           "skipped":  false
+                                                       },
+                                 "memory":  {
+                                                "session_closed":  true,
+                                                "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                "working_set_mb_after_inference":  47.086,
+                                                "working_set_mb_after_load":  42.363,
+                                                "working_set_mb_after_release":  0.145,
+                                                "working_set_mb_at_start":  8.305
+                                            },
+                                 "unload":  {
+                                                "already_closed":  false,
+                                                "released":  true,
+                                                "session_dropped":  true,
+                                                "trim_requested":  true,
+                                                "trimmed":  true,
+                                                "working_set_after_mb":  0.117,
+                                                "working_set_before_mb":  47.09,
+                                                "working_set_freed_mb":  46.973
+                                            },
+                                 "wall_ms":  1033.8,
+                                 "stderr":  null,
+                                 "error":  null,
+                                 "raw_stdout":  null
+                             }
+                         ],
+                 "cuda":  [
+                              {
+                                  "image":  "img_0058.jpg",
+                                  "label":  "Fiew",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "Fiew",
+                                  "confidence":  0.93687,
+                                  "ms":  2192.22,
+                                  "load_ms":  640.91,
+                                  "provider_requested":  "cuda",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  843.602,
+                                                 "working_set_mb_after_load":  285.504,
+                                                 "working_set_mb_after_release":  0.141,
+                                                 "working_set_mb_at_start":  8.293
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.117,
+                                                 "working_set_before_mb":  843.605,
+                                                 "working_set_freed_mb":  843.488
+                                             },
+                                  "wall_ms":  4028.24,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              },
+                              {
+                                  "image":  "img_0025.jpg",
+                                  "label":  "eAQH",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "eAQH",
+                                  "confidence":  0.95399,
+                                  "ms":  2215.97,
+                                  "load_ms":  625.05,
+                                  "provider_requested":  "cuda",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  842.902,
+                                                 "working_set_mb_after_load":  285.453,
+                                                 "working_set_mb_after_release":  0.168,
+                                                 "working_set_mb_at_start":  8.316
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.141,
+                                                 "working_set_before_mb":  842.906,
+                                                 "working_set_freed_mb":  842.765
+                                             },
+                                  "wall_ms":  4046.44,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              },
+                              {
+                                  "image":  "img_0205.jpg",
+                                  "label":  "cX3n",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "cX3n",
+                                  "confidence":  0.96988,
+                                  "ms":  2279.44,
+                                  "load_ms":  699.4,
+                                  "provider_requested":  "cuda",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  842.504,
+                                                 "working_set_mb_after_load":  285.324,
+                                                 "working_set_mb_after_release":  0.145,
+                                                 "working_set_mb_at_start":  8.297
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.117,
+                                                 "working_set_before_mb":  842.508,
+                                                 "working_set_freed_mb":  842.391
+                                             },
+                                  "wall_ms":  5047.39,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              },
+                              {
+                                  "image":  "img_0198.jpg",
+                                  "label":  "ePHP",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "epHP",
+                                  "confidence":  0.91351,
+                                  "ms":  2195.84,
+                                  "load_ms":  649.25,
+                                  "provider_requested":  "cuda",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  843.66,
+                                                 "working_set_mb_after_load":  285.539,
+                                                 "working_set_mb_after_release":  0.168,
+                                                 "working_set_mb_at_start":  8.32
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.141,
+                                                 "working_set_before_mb":  843.664,
+                                                 "working_set_freed_mb":  843.523
+                                             },
+                                  "wall_ms":  4045.15,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              },
+                              {
+                                  "image":  "img_0244.jpg",
+                                  "label":  "8ji6",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "8jj6",
+                                  "confidence":  0.86984,
+                                  "ms":  2207.3,
+                                  "load_ms":  643.43,
+                                  "provider_requested":  "cuda",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  843.535,
+                                                 "working_set_mb_after_load":  285.215,
+                                                 "working_set_mb_after_release":  0.145,
+                                                 "working_set_mb_at_start":  8.297
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.117,
+                                                 "working_set_before_mb":  843.539,
+                                                 "working_set_freed_mb":  843.422
+                                             },
+                                  "wall_ms":  4028.47,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              }
+                          ],
+                 "auto":  [
+                              {
+                                  "image":  "img_0058.jpg",
+                                  "label":  "Fiew",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "Fiew",
+                                  "confidence":  0.93687,
+                                  "ms":  2187.15,
+                                  "load_ms":  619.41,
+                                  "provider_requested":  "auto",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  843.813,
+                                                 "working_set_mb_after_load":  285.504,
+                                                 "working_set_mb_after_release":  0.141,
+                                                 "working_set_mb_at_start":  8.309
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.117,
+                                                 "working_set_before_mb":  843.816,
+                                                 "working_set_freed_mb":  843.699
+                                             },
+                                  "wall_ms":  4029.01,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              },
+                              {
+                                  "image":  "img_0025.jpg",
+                                  "label":  "eAQH",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "eAQH",
+                                  "confidence":  0.95399,
+                                  "ms":  2195.29,
+                                  "load_ms":  666.25,
+                                  "provider_requested":  "auto",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  842.992,
+                                                 "working_set_mb_after_load":  285.254,
+                                                 "working_set_mb_after_release":  0.141,
+                                                 "working_set_mb_at_start":  8.297
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.117,
+                                                 "working_set_before_mb":  842.996,
+                                                 "working_set_freed_mb":  842.879
+                                             },
+                                  "wall_ms":  4035.36,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              },
+                              {
+                                  "image":  "img_0205.jpg",
+                                  "label":  "cX3n",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "cX3n",
+                                  "confidence":  0.96988,
+                                  "ms":  2200.03,
+                                  "load_ms":  591.9,
+                                  "provider_requested":  "auto",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  842.793,
+                                                 "working_set_mb_after_load":  285.484,
+                                                 "working_set_mb_after_release":  0.141,
+                                                 "working_set_mb_at_start":  8.297
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.117,
+                                                 "working_set_before_mb":  842.797,
+                                                 "working_set_freed_mb":  842.68
+                                             },
+                                  "wall_ms":  4030.34,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              },
+                              {
+                                  "image":  "img_0198.jpg",
+                                  "label":  "ePHP",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "epHP",
+                                  "confidence":  0.91351,
+                                  "ms":  2180.17,
+                                  "load_ms":  583.32,
+                                  "provider_requested":  "auto",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  843.48,
+                                                 "working_set_mb_after_load":  285.457,
+                                                 "working_set_mb_after_release":  0.168,
+                                                 "working_set_mb_at_start":  8.297
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.141,
+                                                 "working_set_before_mb":  843.484,
+                                                 "working_set_freed_mb":  843.343
+                                             },
+                                  "wall_ms":  4037.42,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              },
+                              {
+                                  "image":  "img_0244.jpg",
+                                  "label":  "8ji6",
+                                  "exit":  0,
+                                  "ok":  true,
+                                  "text":  "8jj6",
+                                  "confidence":  0.86984,
+                                  "ms":  2326.91,
+                                  "load_ms":  692.46,
+                                  "provider_requested":  "auto",
+                                  "provider_used":  "cuda",
+                                  "execution_providers":  [
+                                                              "CUDAExecutionProvider",
+                                                              "CPUExecutionProvider"
+                                                          ],
+                                  "fallback_reason":  null,
+                                  "provider_attempts":  {
+                                                            "error":  null,
+                                                            "ok":  true,
+                                                            "provider":  "cuda",
+                                                            "skipped":  false
+                                                        },
+                                  "memory":  {
+                                                 "session_closed":  true,
+                                                 "trim_mechanism":  "EmptyWorkingSet + SetProcessWorkingSetSize(-1,-1)",
+                                                 "working_set_mb_after_inference":  842.508,
+                                                 "working_set_mb_after_load":  285.398,
+                                                 "working_set_mb_after_release":  0.141,
+                                                 "working_set_mb_at_start":  8.309
+                                             },
+                                  "unload":  {
+                                                 "already_closed":  false,
+                                                 "released":  true,
+                                                 "session_dropped":  true,
+                                                 "trim_requested":  true,
+                                                 "trimmed":  true,
+                                                 "working_set_after_mb":  0.117,
+                                                 "working_set_before_mb":  842.512,
+                                                 "working_set_freed_mb":  842.395
+                                             },
+                                  "wall_ms":  5044.22,
+                                  "stderr":  null,
+                                  "error":  null,
+                                  "raw_stdout":  null
+                              }
+                          ]
+             },
+    "summary":  {
+                    "cpu":  {
+                                "ok":  5,
+                                "n":  5,
+                                "provider_used":  [
+                                                      "cpu"
+                                                  ],
+                                "avg_ms":  15.424,
+                                "min_ms":  15.1,
+                                "max_ms":  15.77,
+                                "avg_load_ms":  161.846,
+                                "avg_working_set_after_inference_mb":  47.18,
+                                "avg_working_set_after_release_mb":  0.143,
+                                "avg_wall_ms":  1039.63
+                            },
+                    "cuda":  {
+                                 "ok":  5,
+                                 "n":  5,
+                                 "provider_used":  [
+                                                       "cuda"
+                                                   ],
+                                 "avg_ms":  2218.154,
+                                 "min_ms":  2192.22,
+                                 "max_ms":  2279.44,
+                                 "avg_load_ms":  651.608,
+                                 "avg_working_set_after_inference_mb":  843.241,
+                                 "avg_working_set_after_release_mb":  0.153,
+                                 "avg_wall_ms":  4239.138
+                             },
+                    "auto":  {
+                                 "ok":  5,
+                                 "n":  5,
+                                 "provider_used":  [
+                                                       "cuda"
+                                                   ],
+                                 "avg_ms":  2217.91,
+                                 "min_ms":  2180.17,
+                                 "max_ms":  2326.91,
+                                 "avg_load_ms":  630.668,
+                                 "avg_working_set_after_inference_mb":  843.117,
+                                 "avg_working_set_after_release_mb":  0.146,
+                                 "avg_wall_ms":  4235.27
+                             }
+                },
+    "warm_repeat_benchmark":  {
+                                  "short":  {
+                                                "cpu":  {
+                                                            "command":  "bin/nwafu-captcha-yolo.exe \u003cimg_0058.jpg\u003e --provider cpu --json --repeat 50",
+                                                            "exit":  0,
+                                                            "ok":  true,
+                                                            "repeat":  50,
+                                                            "mean_ms":  12.43,
+                                                            "total_ms":  640.2,
+                                                            "load_ms":  162.04,
+                                                            "provider_used":  "cpu",
+                                                            "text":  "Fiew",
+                                                            "working_set_after_inference_mb":  49.586,
+                                                            "working_set_after_release_mb":  0.145,
+                                                            "unload":  {
+                                                                           "already_closed":  false,
+                                                                           "released":  true,
+                                                                           "session_dropped":  true,
+                                                                           "trim_requested":  true,
+                                                                           "trimmed":  true,
+                                                                           "working_set_after_mb":  0.121,
+                                                                           "working_set_before_mb":  49.59,
+                                                                           "working_set_freed_mb":  49.469
+                                                                       },
+                                                            "wall_ms":  1028.14,
+                                                            "stderr":  null,
+                                                            "error":  null
+                                                        },
+                                                "cuda":  {
+                                                             "command":  "bin/nwafu-captcha-yolo.exe \u003cimg_0058.jpg\u003e --provider cuda --json --repeat 50",
+                                                             "exit":  0,
+                                                             "ok":  true,
+                                                             "repeat":  50,
+                                                             "mean_ms":  53.95,
+                                                             "total_ms":  2714.3,
+                                                             "load_ms":  648.76,
+                                                             "provider_used":  "cuda",
+                                                             "text":  "Fiew",
+                                                             "working_set_after_inference_mb":  844.094,
+                                                             "working_set_after_release_mb":  0.145,
+                                                             "unload":  {
+                                                                            "already_closed":  false,
+                                                                            "released":  true,
+                                                                            "session_dropped":  true,
+                                                                            "trim_requested":  true,
+                                                                            "trimmed":  true,
+                                                                            "working_set_after_mb":  0.117,
+                                                                            "working_set_before_mb":  844.098,
+                                                                            "working_set_freed_mb":  843.981
+                                                                        },
+                                                             "wall_ms":  5035.67,
+                                                             "stderr":  null,
+                                                             "error":  null
+                                                         }
+                                            },
+                                  "long":  {
+                                               "cpu":  {
+                                                           "command":  "bin/nwafu-captcha-yolo.exe \u003cimg_0058.jpg\u003e --provider cpu --json --repeat 1000",
+                                                           "exit":  0,
+                                                           "ok":  true,
+                                                           "repeat":  1000,
+                                                           "mean_ms":  11.71,
+                                                           "total_ms":  12060.2,
+                                                           "load_ms":  159.09,
+                                                           "provider_used":  "cpu",
+                                                           "text":  "Fiew",
+                                                           "working_set_after_inference_mb":  49.539,
+                                                           "working_set_after_release_mb":  0.137,
+                                                           "unload":  {
+                                                                          "already_closed":  false,
+                                                                          "released":  true,
+                                                                          "session_dropped":  true,
+                                                                          "trim_requested":  true,
+                                                                          "trimmed":  true,
+                                                                          "working_set_after_mb":  0.113,
+                                                                          "working_set_before_mb":  49.543,
+                                                                          "working_set_freed_mb":  49.43
+                                                                      },
+                                                           "wall_ms":  13052.91,
+                                                           "stderr":  null,
+                                                           "error":  null
+                                                       },
+                                               "cuda":  {
+                                                            "command":  "bin/nwafu-captcha-yolo.exe \u003cimg_0058.jpg\u003e --provider cuda --json --repeat 1000",
+                                                            "exit":  0,
+                                                            "ok":  true,
+                                                            "repeat":  1000,
+                                                            "mean_ms":  10.44,
+                                                            "total_ms":  10696.0,
+                                                            "load_ms":  663.93,
+                                                            "provider_used":  "cuda",
+                                                            "text":  "Fiew",
+                                                            "working_set_after_inference_mb":  843.887,
+                                                            "working_set_after_release_mb":  0.145,
+                                                            "unload":  {
+                                                                           "already_closed":  false,
+                                                                           "released":  true,
+                                                                           "session_dropped":  true,
+                                                                           "trim_requested":  true,
+                                                                           "trimmed":  true,
+                                                                           "working_set_after_mb":  0.117,
+                                                                           "working_set_before_mb":  843.891,
+                                                                           "working_set_freed_mb":  843.774
+                                                                       },
+                                                            "wall_ms":  13045.36,
+                                                            "stderr":  null,
+                                                            "error":  null
+                                                        }
+                                           },
+                                  "cpu":  {
+                                              "repeat_short":  50,
+                                              "repeat_long":  1000,
+                                              "total_ms_short":  640.2,
+                                              "total_ms_long":  12060.2,
+                                              "mean_ms_including_cold_short":  12.43,
+                                              "mean_ms_including_cold_long":  11.71,
+                                              "marginal_warm_ms_per_eval":  12.021,
+                                              "fixed_overhead_load_plus_first_call_ms_est":  39.1
+                                          },
+                                  "cuda":  {
+                                               "repeat_short":  50,
+                                               "repeat_long":  1000,
+                                               "total_ms_short":  2714.3,
+                                               "total_ms_long":  10696.0,
+                                               "mean_ms_including_cold_short":  53.95,
+                                               "mean_ms_including_cold_long":  10.44,
+                                               "marginal_warm_ms_per_eval":  8.402,
+                                               "fixed_overhead_load_plus_first_call_ms_est":  2294.2
+                                           }
+                              },
+    "loaded_module_probe":  {
+                                "exit":  null,
+                                "ok":  false,
+                                "repeat":  1000,
+                                "provider_used":  "cuda",
+                                "text":  "Fiew",
+                                "total_ms":  11037.1,
+                                "mean_ms":  10.78,
+                                "load_ms":  667.09,
+                                "max_working_set_mb":  843.047,
+                                "gpu_max_memory_used_mib":  2154,
+                                "gpu_max_utilization_pct":  38,
+                                "gpu_poll_count":  78,
+                                "loaded_modules":  [
+                                                       {
+                                                           "name":  "cublas64_13.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cu13\\bin\\x86_64\\cublas64_13.dll"
+                                                       },
+                                                       {
+                                                           "name":  "cublasLt64_13.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cu13\\bin\\x86_64\\cublasLt64_13.dll"
+                                                       },
+                                                       {
+                                                           "name":  "cudnn_engines_precompiled64_9.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_engines_precompiled64_9.dll"
+                                                       },
+                                                       {
+                                                           "name":  "cudnn_engines_runtime_compiled64_9.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_engines_runtime_compiled64_9.dll"
+                                                       },
+                                                       {
+                                                           "name":  "cudnn_graph64_9.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_graph64_9.dll"
+                                                       },
+                                                       {
+                                                           "name":  "cudnn_heuristic64_9.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_heuristic64_9.dll"
+                                                       },
+                                                       {
+                                                           "name":  "cudnn_ops64_9.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_ops64_9.dll"
+                                                       },
+                                                       {
+                                                           "name":  "cudnn64_9.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn64_9.dll"
+                                                       },
+                                                       {
+                                                           "name":  "DirectML.dll",
+                                                           "path":  "D:\\Users\\azusa\\Documents\\CloudSync\\sdk\\captcha-yolo\\bin\\DirectML.dll"
+                                                       },
+                                                       {
+                                                           "name":  "nvcuda.dll",
+                                                           "path":  "C:\\WINDOWS\\SYSTEM32\\nvcuda.dll"
+                                                       },
+                                                       {
+                                                           "name":  "nvcuda64.dll",
+                                                           "path":  "C:\\WINDOWS\\system32\\DriverStore\\FileRepository\\nvgridsw.inf_amd64_cdfc0cca22a839c8\\nvcuda64.dll"
+                                                       },
+                                                       {
+                                                           "name":  "nvcudart_hybrid64.dll",
+                                                           "path":  "C:\\WINDOWS\\System32\\DriverStore\\FileRepository\\nvgridsw.inf_amd64_cdfc0cca22a839c8\\nvcudart_hybrid64.dll"
+                                                       },
+                                                       {
+                                                           "name":  "nvrtc64_130_0.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cu13\\bin\\x86_64\\nvrtc64_130_0.dll"
+                                                       },
+                                                       {
+                                                           "name":  "nvrtc-builtins64_131.dll",
+                                                           "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cu13\\bin\\x86_64\\nvrtc-builtins64_131.dll"
+                                                       },
+                                                       {
+                                                           "name":  "onnxruntime_providers_cuda.dll",
+                                                           "path":  "D:\\Users\\azusa\\Documents\\CloudSync\\sdk\\captcha-yolo\\bin\\onnxruntime_providers_cuda.dll"
+                                                       },
+                                                       {
+                                                           "name":  "onnxruntime_providers_shared.dll",
+                                                           "path":  "D:\\Users\\azusa\\Documents\\CloudSync\\sdk\\captcha-yolo\\bin\\onnxruntime_providers_shared.dll"
+                                                       }
+                                                   ],
+                                "loaded_userland_runtime_dlls":  [
+                                                                     {
+                                                                         "name":  "cublas64_13.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cu13\\bin\\x86_64\\cublas64_13.dll"
+                                                                     },
+                                                                     {
+                                                                         "name":  "cublasLt64_13.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cu13\\bin\\x86_64\\cublasLt64_13.dll"
+                                                                     },
+                                                                     {
+                                                                         "name":  "cudnn_engines_precompiled64_9.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_engines_precompiled64_9.dll"
+                                                                     },
+                                                                     {
+                                                                         "name":  "cudnn_engines_runtime_compiled64_9.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_engines_runtime_compiled64_9.dll"
+                                                                     },
+                                                                     {
+                                                                         "name":  "cudnn_graph64_9.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_graph64_9.dll"
+                                                                     },
+                                                                     {
+                                                                         "name":  "cudnn_heuristic64_9.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_heuristic64_9.dll"
+                                                                     },
+                                                                     {
+                                                                         "name":  "cudnn_ops64_9.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn_ops64_9.dll"
+                                                                     },
+                                                                     {
+                                                                         "name":  "cudnn64_9.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cudnn\\bin\\cudnn64_9.dll"
+                                                                     },
+                                                                     {
+                                                                         "name":  "nvrtc64_130_0.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cu13\\bin\\x86_64\\nvrtc64_130_0.dll"
+                                                                     },
+                                                                     {
+                                                                         "name":  "nvrtc-builtins64_131.dll",
+                                                                         "path":  "D:\\Users\\azusa\\AppData\\Local\\Temp\\nwafu-cuda13-runtime\\nvidia\\cu13\\bin\\x86_64\\nvrtc-builtins64_131.dll"
+                                                                     }
+                                                                 ],
+                                "stderr":  null
+                            },
+    "required_dlls":  {
+                          "note":  "Userland CUDA/cuDNN DLLs actually loaded into the helper process during CUDA inference (module probe), plus driver/userland classification. cudart64_13.dll, nvblas64_13.dll, cudnn_adv64_9.dll and cudnn_cnn64_9.dll were installed but not loaded during this run; the minimal-set tests below establish what is strictly required.",
+                          "loaded_userland_runtime_dlls":  [
+                                                               "cublas64_13.dll",
+                                                               "cublasLt64_13.dll",
+                                                               "cudnn_engines_precompiled64_9.dll",
+                                                               "cudnn_engines_runtime_compiled64_9.dll",
+                                                               "cudnn_graph64_9.dll",
+                                                               "cudnn_heuristic64_9.dll",
+                                                               "cudnn_ops64_9.dll",
+                                                               "cudnn64_9.dll",
+                                                               "nvrtc64_130_0.dll",
+                                                               "nvrtc-builtins64_131.dll"
+                                                           ],
+                          "loaded_userland_runtime_bytes":  918709344,
+                          "loaded_provider_dlls_from_bin":  [
+                                                                "DirectML.dll",
+                                                                "onnxruntime_providers_cuda.dll",
+                                                                "onnxruntime_providers_shared.dll"
+                                                            ],
+                          "driver_provided":  [
+                                                  {
+                                                      "name":  "nvcuda.dll",
+                                                      "path":  "C:\\WINDOWS\\SYSTEM32\\nvcuda.dll"
+                                                  },
+                                                  {
+                                                      "name":  "nvcuda64.dll",
+                                                      "path":  "C:\\WINDOWS\\system32\\DriverStore\\FileRepository\\nvgridsw.inf_amd64_cdfc0cca22a839c8\\nvcuda64.dll"
+                                                  },
+                                                  {
+                                                      "name":  "nvcudart_hybrid64.dll",
+                                                      "path":  "C:\\WINDOWS\\System32\\DriverStore\\FileRepository\\nvgridsw.inf_amd64_cdfc0cca22a839c8\\nvcudart_hybrid64.dll"
+                                                  }
+                                              ],
+                          "installed_but_not_loaded":  [
+                                                           "cudart64_13.dll",
+                                                           "nvblas64_13.dll",
+                                                           "cudnn_adv64_9.dll",
+                                                           "cudnn_cnn64_9.dll"
+                                                       ]
+                      },
+    "minimal_set_tests":  {
+                              "note":  "Fresh temp dir with nwafu-captcha-yolo.exe + shipped ORT provider DLLs + model + ONLY the listed runtime DLLs; PATH reduced to system dirs (runtime dirs removed). Both tests must print provider_used=cuda and the same text as CPU. Without NVRTC, ORT logs a \"Could not locate nvrtc64_130_0.dll\" warning but inference still succeeds on this model.",
+                              "with_nvrtc":  {
+                                                 "include_nvrtc":  true,
+                                                 "dlls_copied":  [
+                                                                     "cublas64_13.dll",
+                                                                     "cublasLt64_13.dll",
+                                                                     "cudnn_engines_precompiled64_9.dll",
+                                                                     "cudnn_engines_runtime_compiled64_9.dll",
+                                                                     "cudnn_graph64_9.dll",
+                                                                     "cudnn_heuristic64_9.dll",
+                                                                     "cudnn_ops64_9.dll",
+                                                                     "cudnn64_9.dll",
+                                                                     "nvrtc64_130_0.dll",
+                                                                     "nvrtc-builtins64_131.dll"
+                                                                 ],
+                                                 "exit":  0,
+                                                 "ok":  true,
+                                                 "provider_used":  "cuda",
+                                                 "text":  "Fiew",
+                                                 "stderr":  null,
+                                                 "error":  null
+                                             },
+                              "without_nvrtc":  {
+                                                    "include_nvrtc":  false,
+                                                    "dlls_copied":  [
+                                                                        "cublas64_13.dll",
+                                                                        "cublasLt64_13.dll",
+                                                                        "cudnn_engines_precompiled64_9.dll",
+                                                                        "cudnn_engines_runtime_compiled64_9.dll",
+                                                                        "cudnn_graph64_9.dll",
+                                                                        "cudnn_heuristic64_9.dll",
+                                                                        "cudnn_ops64_9.dll",
+                                                                        "cudnn64_9.dll"
+                                                                    ],
+                                                    "exit":  0,
+                                                    "ok":  true,
+                                                    "provider_used":  "cuda",
+                                                    "text":  "Fiew",
+                                                    "stderr":  "Could not locate nvrtc64_130_0.dll. Please make sure it is in your library path! | Could not locate nvrtc64_130_0.dll. Please make sure it is in your library path! | Could not locate nvrtc64_130_0.dll. Please make sure it is in your library path!",
+                                                    "error":  null
+                                                }
+                          },
+    "comparisons":  [
+                        {
+                            "image":  "img_0058.jpg",
+                            "label":  "Fiew",
+                            "cpu_text":  "Fiew",
+                            "cuda_text":  "Fiew",
+                            "auto_text":  "Fiew",
+                            "auto_provider":  "cuda",
+                            "text_match_cpu_cuda":  true,
+                            "text_match_cpu_auto":  true,
+                            "text_match_label_cpu":  true,
+                            "text_match_label_cuda":  true,
+                            "abs_conf_delta_cpu_cuda":  2E-05,
+                            "cuda_ms":  2192.22,
+                            "cuda_load_ms":  640.91
+                        },
+                        {
+                            "image":  "img_0025.jpg",
+                            "label":  "eAQH",
+                            "cpu_text":  "eAQH",
+                            "cuda_text":  "eAQH",
+                            "auto_text":  "eAQH",
+                            "auto_provider":  "cuda",
+                            "text_match_cpu_cuda":  true,
+                            "text_match_cpu_auto":  true,
+                            "text_match_label_cpu":  true,
+                            "text_match_label_cuda":  true,
+                            "abs_conf_delta_cpu_cuda":  4E-05,
+                            "cuda_ms":  2215.97,
+                            "cuda_load_ms":  625.05
+                        },
+                        {
+                            "image":  "img_0205.jpg",
+                            "label":  "cX3n",
+                            "cpu_text":  "cX3n",
+                            "cuda_text":  "cX3n",
+                            "auto_text":  "cX3n",
+                            "auto_provider":  "cuda",
+                            "text_match_cpu_cuda":  true,
+                            "text_match_cpu_auto":  true,
+                            "text_match_label_cpu":  true,
+                            "text_match_label_cuda":  true,
+                            "abs_conf_delta_cpu_cuda":  2E-05,
+                            "cuda_ms":  2279.44,
+                            "cuda_load_ms":  699.4
+                        },
+                        {
+                            "image":  "img_0198.jpg",
+                            "label":  "ePHP",
+                            "cpu_text":  "epHP",
+                            "cuda_text":  "epHP",
+                            "auto_text":  "epHP",
+                            "auto_provider":  "cuda",
+                            "text_match_cpu_cuda":  true,
+                            "text_match_cpu_auto":  true,
+                            "text_match_label_cpu":  false,
+                            "text_match_label_cuda":  false,
+                            "abs_conf_delta_cpu_cuda":  0.0001,
+                            "cuda_ms":  2195.84,
+                            "cuda_load_ms":  649.25
+                        },
+                        {
+                            "image":  "img_0244.jpg",
+                            "label":  "8ji6",
+                            "cpu_text":  "8jj6",
+                            "cuda_text":  "8jj6",
+                            "auto_text":  "8jj6",
+                            "auto_provider":  "cuda",
+                            "text_match_cpu_cuda":  true,
+                            "text_match_cpu_auto":  true,
+                            "text_match_label_cpu":  false,
+                            "text_match_label_cuda":  false,
+                            "abs_conf_delta_cpu_cuda":  0.00041,
+                            "cuda_ms":  2207.3,
+                            "cuda_load_ms":  643.43
+                        }
+                    ],
+    "after_release":  {
+                          "helper_processes_before":  [
+
+                                                      ],
+                          "helper_processes_after":  [
+
+                                                     ],
+                          "residual_helper_processes":  [
+
+                                                        ],
+                          "cuda_unload_released_count":  5,
+                          "cuda_working_set_after_release_mb":  [
+                                                                    0.141,
+                                                                    0.168,
+                                                                    0.145,
+                                                                    0.168,
+                                                                    0.145
+                                                                ],
+                          "cuda_working_set_after_release_max_mb":  0.168,
+                          "gpu_before":  {
+                                             "name":  "NVIDIA RTXA5000-4Q",
+                                             "driver_version":  "597.30",
+                                             "memory_total_mib":  4096,
+                                             "memory_used_mib":  1908,
+                                             "memory_free_mib":  1720,
+                                             "utilization_pct":  2
+                                         },
+                          "gpu_after":  {
+                                            "name":  "NVIDIA RTXA5000-4Q",
+                                            "driver_version":  "597.30",
+                                            "memory_total_mib":  4096,
+                                            "memory_used_mib":  1899,
+                                            "memory_free_mib":  1729,
+                                            "utilization_pct":  0
+                                        },
+                          "gpu_memory_used_before_mib":  1908,
+                          "gpu_memory_used_after_mib":  1899,
+                          "gpu_memory_peak_during_cuda_mib":  2154,
+                          "gpu_memory_delta_peak_mib":  246,
+                          "gpu_utilization_peak_pct":  38,
+                          "note":  "The helper is one-shot: every CLI path releases the ORT session + trims its working set before exiting. Residual PIDs = PIDs present after the run that were not present before it. GPU memory is the whole-GPU nvidia-smi value (shared with desktop/other processes), so the delta is approximate."
+                      },
+    "verdict":  {
+                    "native_cpu":  "PASS: provider_used=cpu on 5/5 images",
+                    "native_cuda":  "PASS: provider_used=cuda (CUDAExecutionProvider) on 5/5 images, text identical to CPU 5/5",
+                    "native_auto":  "PASS: auto selected cuda on 5/5 images, text identical to CPU 5/5 (CUDA is now first and succeeds; DML not reached)",
+                    "cuda_text_matches_cpu":  "5/5",
+                    "auto_text_matches_cpu":  "5/5",
+                    "warm_marginal_ms_per_eval":  {
+                                                      "cuda":  8.402,
+                                                      "cpu":  12.021,
+                                                      "ratio_cpu_over_cuda":  1.43
+                                                  },
+                    "minimal_set_with_nvrtc":  "PASS: only the observed loaded runtime DLLs beside a temp exe copy are sufficient",
+                    "minimal_set_without_nvrtc":  "PASS with warning: inference works without NVRTC; ORT prints Could not locate nvrtc64_130_0.dll",
+                    "unload":  "PASS: 5/5 CUDA runs released the session and trimmed working set to ~0.15 MiB; no residual helper process",
+                    "gpu_memory":  "PASS: GPU memory returned to baseline after helper exit (approx, shared GPU)"
+                },
+    "notes":  [
+                  "CUDA EP now works on this host with userland runtime DLLs kept outside the repo in a private temp directory (~1.03 GB of DLLs; ~740 MB of wheels downloaded). Nothing in bin/ or the model was changed.",
+                  "Tested GPU: NVIDIA RTXA5000-4Q (4 GiB, GPU-PV virtualized), driver 597.30, nvidia-smi CUDA Version 13.2. Installed userland: nvidia-cublas 13.2.2.2, nvidia-cuda-runtime 13.2.86, nvidia-cudnn-cu13 9.17.1.4, nvidia-cuda-nvrtc 13.1.115 (matches ORT 1.31 bundle built with CUDA 13.1, which loads nvrtc64_130_0.dll).",
+                  "One-shot CUDA is expensive: each fresh process loads ~600-700 ms and pays ~2.1-2.4 s of first-call cuDNN/cuBLAS engine setup, vs CPU ~0.16 s load + ~15 ms. Warm marginal cost (derived from --repeat 1000 vs --repeat 50 runs of the same image, removing the fixed first-call setup term) was 8.402 ms/eval for CUDA vs 12.021 ms/eval for CPU in this run; earlier repeat 300 vs 1000 samples gave ~9.5 ms for CUDA vs ~12.0 ms CPU. The GPU is shared so warm CUDA latency varies; DML (~3.05 ms warm, re-test in reports/dml_evidence.json) is faster on this tiny 192x192 model. CUDA is functional and numerically agrees with CPU on all 5 held-out images (max confidence delta recorded in comparisons).",
+                  "Working set during CUDA inference is ~843.2 MB (cuBLAS/cuDNN/NVRTC mappings + CUDA context) vs ~47.2 MB CPU; after session drop + EmptyWorkingSet/SetProcessWorkingSetSize it falls to 0.141-0.168 MiB, and the one-shot process exits.",
+                  "GPU memory (whole-GPU nvidia-smi, shared): 1908 MiB before, peak 2154 MiB during the CUDA helper run (delta 246 MiB), 1899 MiB after helper exit. Other GPU clients were active on this shared host, so only the in-run delta is meaningfully attributable; the helper process itself was gone after the run (0 residual PIDs). A single-tenant GPU measurement is needed for exact per-process attribution.",
+                  "Only 5 held-out images (the same ones used by reports/dml_evidence.json and reports/winml_inference.json), single shared VM, one sample per configuration; warm numbers derive from separate --repeat 1000 and --repeat 50 runs of the same image. CUDA warm latency varied across manual samples with shared-GPU load (marginal ~9.5 to ~14.4 ms/eval); not a controlled benchmark.",
+                  "No NVIDIA GPU driver was installed. cudart64_13.dll, nvblas64_13.dll, cudnn_adv64_9.dll and cudnn_cnn64_9.dll were installed in the runtime dir but not loaded in the module probe; the with/without-NVRTC minimal-copy tests show what is strictly sufficient (behaviour with other input shapes/cuDNN kernels is not established).",
+                  "Reproduce: scripts\\install_cuda_runtime.ps1 (one Python with pip) then scripts\\cuda_evidence.ps1. A clean checkout without the runtime keeps working on CPU/DML; --provider cuda exits 3 until the runtime is on PATH or beside the exe."
+              ]
+}
