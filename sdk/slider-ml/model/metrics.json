@@ -1,0 +1,106 @@
+{
+ "within_1px": 0.9643,
+ "within_3px": 0.9643,
+ "within_5px": 0.9643,
+ "mae_dx_px": 3.57,
+ "n_test": 28,
+ "n_train": 133,
+ "teacher_top1_within_3px": 1.0,
+ "baseline_within_3px": 0.6071428571428571,
+ "baseline_within_5px": 0.6071428571428571,
+ "model": {
+  "file": "slotnet.onnx",
+  "input": "[N,9,80,80] float32 (bg RGB, bg gray, slice RGB, slice alpha, darkness map)",
+  "params": 326081,
+  "epochs": 28,
+  "train_patches": 3277,
+  "test_candidates": 168,
+  "onnx_sha256": "56f82fecfc6e5e1b81363d829a9a9596479a3a1582aa734f4113453018006a2a",
+  "onnx_bytes": 1322117,
+  "architecture": "Conv9-24-48-64-96 s2 + FC96 + FC1",
+  "opset": 18
+ },
+ "history": [
+  {
+   "epoch": 4,
+   "loss": 0.0798,
+   "elapsed_s": 9.5
+  },
+  {
+   "epoch": 8,
+   "loss": 0.0288,
+   "elapsed_s": 18.3
+  },
+  {
+   "epoch": 12,
+   "loss": 0.0282,
+   "elapsed_s": 27.3
+  },
+  {
+   "epoch": 16,
+   "loss": 0.02,
+   "elapsed_s": 36.3
+  },
+  {
+   "epoch": 20,
+   "loss": 0.017,
+   "elapsed_s": 49.7
+  },
+  {
+   "epoch": 24,
+   "loss": 0.015,
+   "elapsed_s": 62.7
+  },
+  {
+   "epoch": 28,
+   "loss": 0.0144,
+   "elapsed_s": 77.7
+  }
+ ],
+ "onnx_sha256": "56f82fecfc6e5e1b81363d829a9a9596479a3a1582aa734f4113453018006a2a",
+ "onnx_bytes": 1322117,
+ "dataset": {
+  "unique_samples": 161,
+  "raw_loads": 280,
+  "label_confidence": {
+   "high": 141,
+   "medium": 13,
+   "low": 7
+  },
+  "split": {
+   "train": 133,
+   "test": 28
+  },
+  "label_method": "silhouette matched filter (darkness map x slice alpha) top-1 in dy=ypos+-3; pseudo-labels"
+ },
+ "eval_js": {
+  "n": 28,
+  "within_1px": 27,
+  "within_3px": 27,
+  "acc_3px": 0.9643,
+  "baseline_within_3px": 17,
+  "baseline_acc_3px": 0.6071,
+  "mae_dx_px": 3.57,
+  "latency_ms_median": 45.5,
+  "latency_ms_mean": 67.6,
+  "latency_ms_max": 516.3,
+  "source": "model/eval_js.json"
+ },
+ "live": {
+  "date": "2026-12-22 15:50-16:01 +08",
+  "full_email_logins_via_ml": 3,
+  "solver_counts": {
+   "ml": 1,
+   "ml+corr_refine": 2
+  },
+  "drag_attempts": 11,
+  "drag_pass": 3,
+  "drag_fail": 8,
+  "headless_pass": 0,
+  "headless_attempts": 5,
+  "headed_pass": 3,
+  "headed_attempts": 6,
+  "pre_ml_heuristic_live": "0/2 (both 15:26 captures failed)",
+  "note": "all full logins via headed browser; GeeTest dx tolerance tight; see README; model hash changed after final retrain -> metrics.onnx_sha256 is final artifact"
+ }
+}

@@ -1,0 +1,296 @@
+{
+ "n": 28,
+ "ml_within_1px": 27,
+ "ml_within_3px": 27,
+ "ml_acc_3px": 0.9643,
+ "baseline_within_3px": 17,
+ "baseline_acc_3px": 0.6071,
+ "mae_dx_px": 3.57,
+ "latency_ms": {
+  "mean": 67.6,
+  "median": 45.5,
+  "max": 516.3
+ },
+ "details": [
+  {
+   "id": "a845fa676665",
+   "label": 178,
+   "ml": 178,
+   "err": 0,
+   "t1": 178,
+   "t1score": 18.38,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "e571b67f3c13",
+   "label": 121,
+   "ml": 121,
+   "err": 0,
+   "t1": 121,
+   "t1score": 20.29,
+   "prob": 0.001,
+   "conf": "high"
+  },
+  {
+   "id": "b70cdd84a841",
+   "label": 212,
+   "ml": 212,
+   "err": 0,
+   "t1": 212,
+   "t1score": 28.7,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "d7a04fcfd894",
+   "label": 185,
+   "ml": 185,
+   "err": 0,
+   "t1": 185,
+   "t1score": 37.91,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "5e69f5509086",
+   "label": 179,
+   "ml": 179,
+   "err": 0,
+   "t1": 179,
+   "t1score": 26.69,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "59dbe2e076b3",
+   "label": 120,
+   "ml": 120,
+   "err": 0,
+   "t1": 120,
+   "t1score": 31.21,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "60725b9c8c73",
+   "label": 196,
+   "ml": 196,
+   "err": 0,
+   "t1": 196,
+   "t1score": 28.87,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "1c199ad74960",
+   "label": 125,
+   "ml": 125,
+   "err": 0,
+   "t1": 125,
+   "t1score": 17.01,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "7522f296d950",
+   "label": 216,
+   "ml": 216,
+   "err": 0,
+   "t1": 216,
+   "t1score": 19.89,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "8ee253e624f3",
+   "label": 192,
+   "ml": 192,
+   "err": 0,
+   "t1": 192,
+   "t1score": 30.96,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "d17babbc2a2a",
+   "label": 205,
+   "ml": 205,
+   "err": 0,
+   "t1": 205,
+   "t1score": 37.12,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "2dcc97ebb832",
+   "label": 178,
+   "ml": 178,
+   "err": 0,
+   "t1": 178,
+   "t1score": 35.66,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "a41430079f8d",
+   "label": 194,
+   "ml": 194,
+   "err": 0,
+   "t1": 194,
+   "t1score": 30.41,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "82ccc710b92d",
+   "label": 218,
+   "ml": 218,
+   "err": 0,
+   "t1": 218,
+   "t1score": 26.59,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "3e07764f1e3b",
+   "label": 132,
+   "ml": 132,
+   "err": 0,
+   "t1": 132,
+   "t1score": 20.21,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "60fcf3af3d34",
+   "label": 100,
+   "ml": 100,
+   "err": 0,
+   "t1": 100,
+   "t1score": 27.53,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "a73936b294fe",
+   "label": 110,
+   "ml": 110,
+   "err": 0,
+   "t1": 110,
+   "t1score": 24.95,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "8790f8b96370",
+   "label": 194,
+   "ml": 194,
+   "err": 0,
+   "t1": 194,
+   "t1score": 18.28,
+   "prob": 0.41,
+   "conf": "high"
+  },
+  {
+   "id": "b20ffa20c931",
+   "label": 121,
+   "ml": 121,
+   "err": 0,
+   "t1": 121,
+   "t1score": 17.16,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "b0af85bce509",
+   "label": 130,
+   "ml": 130,
+   "err": 0,
+   "t1": 130,
+   "t1score": 11.24,
+   "prob": 0.943,
+   "conf": "medium"
+  },
+  {
+   "id": "5e4b1a51b3de",
+   "label": 94,
+   "ml": 194,
+   "err": 100,
+   "t1": 94,
+   "t1score": 10.08,
+   "prob": 0.926,
+   "conf": "low"
+  },
+  {
+   "id": "68274149ac8d",
+   "label": 127,
+   "ml": 127,
+   "err": 0,
+   "t1": 127,
+   "t1score": 26.16,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "367e5033dcb9",
+   "label": 192,
+   "ml": 192,
+   "err": 0,
+   "t1": 192,
+   "t1score": 27.43,
+   "prob": 0.987,
+   "conf": "high"
+  },
+  {
+   "id": "33ba97fb2afb",
+   "label": 115,
+   "ml": 115,
+   "err": 0,
+   "t1": 115,
+   "t1score": 30.63,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "c6b594d0d939",
+   "label": 104,
+   "ml": 104,
+   "err": 0,
+   "t1": 104,
+   "t1score": 29.47,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "001baacab44e",
+   "label": 115,
+   "ml": 115,
+   "err": 0,
+   "t1": 115,
+   "t1score": 33.91,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "c0dbcdca3990",
+   "label": 180,
+   "ml": 180,
+   "err": 0,
+   "t1": 180,
+   "t1score": 23.47,
+   "prob": 1,
+   "conf": "high"
+  },
+  {
+   "id": "1778437be651",
+   "label": 211,
+   "ml": 211,
+   "err": 0,
+   "t1": 211,
+   "t1score": 22.75,
+   "prob": 0.994,
+   "conf": "high"
+  }
+ ]
+}

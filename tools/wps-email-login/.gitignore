@@ -1,3 +1,8 @@
 # Runtime debug artifacts written beside the helper (screenshots, captcha images).
 captures/
 artifacts/
+
+# npm-installed native runtime (onnxruntime-node ~293MB); vendor playwright-core only.
+node_modules/*
+!node_modules/playwright-core/
+

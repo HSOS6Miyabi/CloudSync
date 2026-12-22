@@ -14,16 +14,22 @@
  *   WPS_EMAIL, WPS_PASSWORD   required
  *   WPS_BROWSER_PATH          optional Chrome/Edge executable
  *   WPS_DRAG_DX               override computed drag dx in CSS px (debug only)
+ *   WPS_USE_ML=0              disable SlotNet ML gap localizer (legacy CV only)
+ *   WPS_SLOTNET_MODEL         override path to slotnet.onnx
  *
- * Pure JS CV: no Python / Pillow / numpy dependency. Images are decoded by the
- * browser canvas and analysed with Node typed arrays (port of geetest_offset.py).
- * Prints one JSON object: {result,email,userid,loginmode,cookie_bytes}
+ * Gap localizer: SlotNet ML (ONNX Runtime; see slotnet.mjs + model/slotnet.onnx)
+ * scores silhouette-matched candidates and is the primary path. Legacy pure-JS
+ * shape/correlation CV remains as automatic fallback (also when onnxruntime-node
+ * or the model file is unavailable, or WPS_USE_ML=0 / --no-ml).
+ * Images are decoded by the browser canvas and analysed with Node typed arrays.
+ * Prints one JSON object: {result,email,userid,loginmode,cookie_bytes,solver}
  * (Never prints password or cookie values; --cookie-out is the only cookie sink.)
  */
 import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { predictSlotNet } from './slotnet.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -35,6 +41,8 @@ const cookieOut = opt('--cookie-out');
 const headed = flag('--headed') || process.env.WPS_HEADLESS === '0';
 const keepBrowser = flag('--keep-browser');
 const timeoutMs = Number(opt('--timeout-ms', '45000'));
+const useML = !flag('--no-ml') && process.env.WPS_USE_ML !== '0';
+let lastSolver = null;
 
 function browserPath() {
   if (process.env.WPS_BROWSER_PATH && fs.existsSync(process.env.WPS_BROWSER_PATH)) return process.env.WPS_BROWSER_PATH;
@@ -196,12 +204,34 @@ async function computeOffset(page, bgUrl, sliceUrl, ypos, bgDisplayWidth) {
   const shapes = shapeCandidates(bgGray, W, H, sliceAlpha, SW, SH, ypos);
   const corrs = correlationCandidates(bgGray, W, H, sliceGray, sliceAlpha, SW, SH);
   let chosen = null, source = null;
-  if (shapes.length && shapes[0].iou >= 0.90 && Math.abs(shapes[0].dy - ypos) <= 5) { chosen = shapes[0].dx; source = 'shape'; }
-  else if (corrs.length && corrs[0].corr >= 0.85) { chosen = corrs[0].dx; source = 'correlation'; }
+  // Primary: SlotNet ML (matched-filter candidates + CNN verifier via ONNX Runtime).
+  let ml = null;
+  if (useML) {
+    try {
+      ml = await predictSlotNet(imgs, ypos);
+      chosen = ml.dx; source = 'ml';
+      // Local ±1-3 px refinement: GeeTest accepts only a very tight dx window.
+      // When slice content correlates strongly with the darkened gap content at
+      // a neighbouring offset, that offset is the precise alignment (e.g. the
+      // matched filter may peak 1 px off because its ring is asymmetric).
+      const rc = corrs.find(c => c.corr >= 0.86 && Math.abs(c.dx - ml.dx) <= 4 && Math.abs(c.dy - ml.dy) <= 4);
+      if (rc) { chosen = rc.dx; source = 'ml+corr_refine'; ml.refine = { from_dx: ml.dx, dx: rc.dx, dy: rc.dy, corr: rc.corr }; }
+      fs.writeFileSync(path.join(capDir, 'ml.json'), JSON.stringify(ml, null, 2));
+      console.error(JSON.stringify({ ml: { dx_natural: ml.dx, prob: ml.prob, ms: ml.ms, candidates: ml.candidates } }));
+    } catch (e) {
+      console.error(JSON.stringify({ ml_error: e.message, fallback: 'legacy_cv' }));
+      ml = null;
+    }
+  }
+  // Fallback: legacy heuristic shape IoU -> content correlation.
+  if (chosen == null && shapes.length && shapes[0].iou >= 0.90 && Math.abs(shapes[0].dy - ypos) <= 5) { chosen = shapes[0].dx; source = 'shape'; }
+  else if (chosen == null && corrs.length && corrs[0].corr >= 0.85) { chosen = corrs[0].dx; source = 'correlation'; }
   const j = { shape: shapes, correlation: corrs, recommended_source: source, recommended_dx_natural: chosen, recommended_drag_dx_css: chosen == null ? null : Math.round(chosen * bgDisplayWidth / 300 * 10) / 10 };
+  if (ml) j.ml = { dx_natural: ml.dx, prob: ml.prob, ms: ml.ms, candidates: ml.candidates };
   if (chosen == null) j.warning = 'no confident match; inspect images/candidates manually';
   fs.writeFileSync(path.join(capDir, 'offset.json'), JSON.stringify(j, null, 2));
   console.error(JSON.stringify({ cv: { recommended_source: j.recommended_source, recommended_dx_natural: j.recommended_dx_natural, recommended_drag_dx_css: j.recommended_drag_dx_css, shape_top: j.shape?.[0], correlation_top: j.correlation?.[0], capture_dir: capDir } }));
+  lastSolver = source;
   if (j.recommended_drag_dx_css == null) throw new Error('CV could not confidently locate the gap; inspect ' + capDir);
   return Number(j.recommended_drag_dx_css);
 }
@@ -263,8 +293,12 @@ async function runOnce(headlessMode) {
           return { bgUrl: url(bg), sliceUrl: url(sb), bgBox: r(bg), sliceBox: r(sl), btnBox: r(btn), text: document.body.innerText.slice(-300) };
         });
         if (!st.bgUrl || !st.sliceUrl || !st.bgBox || !st.sliceBox) throw new Error('Geetest DOM present but bg/slice not resolvable');
-        const ypos = Math.round(st.sliceBox.y - st.bgBox.y);
-        console.error(JSON.stringify({ captcha: { bgBox: st.bgBox, sliceBox: st.sliceBox, ypos } }));
+        // DOM boxes are CSS px while the captcha images are 300x200 natural px
+        // (widget may be CSS-scaled, e.g. 286.7px wide → 0.9557). Convert ypos to
+        // natural px so the ML candidate band and template search are aligned.
+        const yposCss = st.sliceBox.y - st.bgBox.y;
+        const ypos = Math.round(yposCss * 300 / st.bgBox.width);
+        console.error(JSON.stringify({ captcha: { bgBox: st.bgBox, sliceBox: st.sliceBox, yposCss: Math.round(yposCss * 100) / 100, yposNatural: ypos } }));
         let dx = process.env.WPS_DRAG_DX ? Number(process.env.WPS_DRAG_DX) : null;
         if (dx == null || !Number.isFinite(dx)) dx = await computeOffset(page, st.bgUrl, st.sliceUrl, ypos, st.bgBox.width);
         await dragSlider(page, btn, dx);
@@ -333,7 +367,7 @@ try {
     const abs = path.resolve(cookieOut); fs.mkdirSync(path.dirname(abs), { recursive: true });
     const tmp = abs + '.tmp-' + process.pid; fs.writeFileSync(tmp, raw, 'utf8'); fs.renameSync(tmp, abs);
   }
-  console.log(JSON.stringify({ result: ij.result, email: email, userid: ij.userid, loginmode: ij.loginmode, cookie_bytes: Buffer.byteLength(raw) }));
+  console.log(JSON.stringify({ result: ij.result, email: email, userid: ij.userid, loginmode: ij.loginmode, cookie_bytes: Buffer.byteLength(raw), solver: lastSolver || 'cloudflare-none' }));
 } catch (e) {
   console.error('[helper] cookie extraction/verification failed:', e.message);
   process.exit(1);

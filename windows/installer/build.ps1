@@ -51,6 +51,54 @@ try {
     if (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf)) { throw "nwafu-captcha.exe is missing: $captchaHelper" }
     $captchaAvailable = $true
     Copy-Item $captchaHelper (Join-Path $stage 'nwafu-captcha.exe')
+    # WPS native email/password login uses a Node Playwright helper (Geetest v4
+    # needs the browser-generated token). Ship the helper and its vendored
+    # playwright-core; Node 20+ and installed Chrome/Edge are runtime prerequisites.
+    $emailHelper = Join-Path $root 'tools/wps-email-login'
+    $emailHelperAvailable = $false
+    if (Test-Path -LiteralPath $emailHelper -PathType Container) {
+        $emailStage = Join-Path $stage 'tools/wps-email-login'
+        New-Item -ItemType Directory -Path $emailStage -Force | Out-Null
+        foreach ($item in 'wps-email-login.mjs','package.json','package-lock.json','README.md','.gitignore') {
+            $src = Join-Path $emailHelper $item
+            if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item $src $emailStage }
+        }
+        $modules = Join-Path $emailHelper 'node_modules'
+        if (Test-Path -LiteralPath $modules -PathType Container) {
+            Copy-Item $modules (Join-Path $emailStage 'node_modules') -Recurse -Force
+            # onnxruntime-node bundles native runtimes for every OS/arch; keep
+            # only the target Windows architecture to avoid a ~300 MB stage.
+            $ortBin = Join-Path $emailStage 'node_modules/onnxruntime-node/bin/napi-v6'
+            if (Test-Path -LiteralPath $ortBin) {
+                foreach ($other in 'darwin','linux') {
+                    $drop = Join-Path $ortBin $other
+                    if (Test-Path -LiteralPath $drop) { Remove-Item $drop -Recurse -Force }
+                }
+                $keepWin = if ($Architecture -eq 'arm64') { 'arm64' } else { 'x64' }
+                $dropWin = if ($keepWin -eq 'arm64') { 'x64' } else { 'arm64' }
+                $drop = Join-Path $ortBin "win32/$dropWin"
+                if (Test-Path -LiteralPath $drop) { Remove-Item $drop -Recurse -Force }
+            }
+        }
+        $emailHelperAvailable = $true
+    }
+    # Optional ML image-captcha (captchaSwitch=1) assets: Python scripts + ONNX.
+    # Runtime needs Python 3 with requirements.txt (onnxruntime/numpy/pillow).
+    $yoloHelper = Join-Path $root 'sdk/captcha-yolo'
+    $yoloAvailable = $false
+    if (Test-Path -LiteralPath $yoloHelper -PathType Container) {
+        $yoloStage = Join-Path $stage 'tools/captcha-yolo'
+        New-Item -ItemType Directory -Path $yoloStage -Force | Out-Null
+        foreach ($item in 'models','scripts','bin','tests') {
+            $src = Join-Path $yoloHelper $item
+            if (Test-Path -LiteralPath $src) { Copy-Item $src (Join-Path $yoloStage $item) -Recurse -Force }
+        }
+        foreach ($item in 'README.md','NOTICE.md','LICENSE-MIT.txt','LICENSE-AGPL-3.0.txt','requirements.txt') {
+            $src = Join-Path $yoloHelper $item
+            if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item $src $yoloStage }
+        }
+        $yoloAvailable = $true
+    }
     Copy-Item "$PSScriptRoot/register-shell.ps1" $stage
     Copy-Item "$PSScriptRoot/unmount-drives.ps1" $stage
     & "$root/windows/assets/make-assets.ps1" -OutputDirectory $stage
@@ -131,6 +179,8 @@ try {
     }
     $args = @("/DAppVersion=$version","/DStageDir=$stage","/DOutputDir=$out","/DAppArch=$Architecture")
     if ($captchaAvailable) { $args += '/DCaptchaAvailable=1' }
+    if ($emailHelperAvailable) { $args += '/DEmailHelperAvailable=1' }
+    if ($yoloAvailable) { $args += '/DYoloAvailable=1' }
     if ($TestSigning -and $RequireSigning) { throw 'Test signing is not valid for production releases' }
     $cert = $null
     $pfx = $null

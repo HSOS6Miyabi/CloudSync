@@ -213,3 +213,37 @@ avoided to stay clear of WPS risk controls.
 - No credential, cookie, or CAPTCHA capture from a live account is stored in
   this directory; `WPS_EMAIL`/`WPS_PASSWORD` must come from the caller's
   environment or private config.
+
+## ML gap localizer (SlotNet + ONNX, optional onnxruntime-node)
+
+The slider offset is now located by a small ML model instead of the old
+shape/correlation heuristic (which failed both 15:26 live puzzles):
+
+- Model: `model/slotnet.onnx` (1.32 MB, 326k params; SHA-256
+  `56f82fecfc6e5e1b81363d829a9a9596479a3a1582aa734f4113453018006a6a2`).
+  Code: `slotnet.mjs` (pure-JS darkness map + silhouette matched filter ->
+  top-6 candidates -> CNN re-score via `onnxruntime-node`).
+- Pipeline: matched filter (darkness × slice alpha) proposes candidates; SlotNet
+  re-scores them; when slice content correlates strongly (>=0.86) within ±4 px,
+  that sharper dx is used (`ml+corr_refine`). Any ML/ORT error falls back to the
+  legacy shape/correlation CV; `--no-ml` or `WPS_USE_ML=0` forces legacy.
+- `ypos` is converted from CSS to natural px (`(sliceBox.y-bgBox.y)*300/bgBox.width`)
+  before candidate search: the widget renders ~286.7 px wide in a 1366×900
+  viewport, so raw CSS ypos shifted the band by up to 5 px.
+- Dataset/held-out: 161 unique WPS/GeeTest v4 bg+slice pairs
+  (`sdk/slider-ml/data`); 28-sample held-out ML 27/28 within ±3 px (96.4%) vs
+  legacy heuristic 17/28 (60.7%); JS+ONNX reproduces it; median inference 45.5 ms
+  (eval_js.mjs). Labels are matched-filter pseudo-labels (±1-2 px noise), not
+  human ground truth.
+- Live (2026-12-22): **3 full WPS email logins through the ML path**, all via the
+  headed browser (1× `solver:"ml"` dx=105, 2× `"ml+corr_refine"` dx=106,129). 3
+  pass / 8 drag failures overall; 0/5 straight-headless, 3/6 headed. GeeTest's dx
+  tolerance is tight (a 1-2 px error fails) and page-flow puzzles differ from
+  direct-load ones; see `sdk/slider-ml/README.md` for the attempt table and limits.
+- Dependency: `onnxruntime-node` is an `optionalDependencies` entry (~293 MB
+  native, installed by `npm install`, not committed). Without it the helper
+  still works via legacy CV. Install: `cd tools/wps-email-login && npm install`.
+- stdout JSON gained `"solver"`; per-run `captures/run-*/ml.json` records the
+  candidates/probabilities. No credentials/cookies are stored in captures.
+- Dataset/model/scripts are MIT; onnxruntime-node is MIT; see
+  `sdk/slider-ml/README.md` for licenses and full metrics.
