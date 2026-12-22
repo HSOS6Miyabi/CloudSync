@@ -1,0 +1,9 @@
+# Training / evaluation / teacher cross-check ONLY (not needed to run the model).
+# CPU wheels: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+-r requirements.txt
+ultralytics>=8.4
+torch>=2.2
+torchvision>=0.17
+onnx>=1.16
+# Optional teacher used for label cross-checking only:
+ddddocr>=1.5

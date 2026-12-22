@@ -1,0 +1,11 @@
+[val] images=30 char_acc=0.9500 (114/120) full_acc=0.8667 (26/30) latency_mean=13.94ms
+  confusions: q->gx2, J->jx1, V->Wx1, W->Vx1, i->jx1
+  wrong: nJqi->nJgi@[2], JmVW->jmWV@[0, 2, 3], mCi6->mCj6@[2], Dqxi->Dgxi@[1]
+[test] images=30 char_acc=0.9833 (118/120) full_acc=0.9333 (28/30) latency_mean=12.89ms
+  confusions: P->px1, i->jx1
+  wrong: ePHP->epHP@[1], 8ji6->8jj6@[2]
+[teacher ddddocr beta=False val] char_acc=0.8500 full_acc=0.5667
+[teacher ddddocr beta=True val] char_acc=0.9250 full_acc=0.8333
+[teacher ddddocr beta=False test] char_acc=0.8583 full_acc=0.5667
+[teacher ddddocr beta=True test] char_acc=0.9167 full_acc=0.8000
+wrote reports\evaluation.json

@@ -210,3 +210,24 @@ cookie 1106 字节）。另一次不带 `FORCE` 的普通登录同样成功（`r
   如需再分发本模块，请保留上述署名与上游 MIT 许可声明（版权行以
   <https://crates.io/crates/nju-unified-auth> 当前声明为准）。完整说明见同目录
   [NOTICE.md](./NOTICE.md)。
+
+---
+
+## 8. 图形验证码（`captchaSwitch=1`）YOLO 扩展
+
+当前生产 `captchaSwitch = "2"`（滑块）；若 NWAFU 切回 `captchaSwitch = "1"`（`getCaptcha.htl` 的
+80×30 四字符图形验证码），**图形验证码识别由独立的 `sdk/captcha-yolo/` 提供**（YOLO11n + ONNX
+Runtime，离线 CPU，不依赖云打码 API），不混入本目录的纯 Rust 滑块算法：
+
+- 数据/模型：260 张线上真实 `getCaptcha.htl` 样本，人工转写 + ddddocr 交叉核对，200/30/30 划分；
+  YOLO11n 2.62 M 参数，ONNX 10.52 MB；留出测试 30 张：字符准确率 98.3%、
+  整串全对 28/30（93.3%）；CPU 单张约 12.9 ms。详见 `sdk/captcha-yolo/README.md`。
+- 独立调用：`python sdk/captcha-yolo/scripts/predict.py captcha.jpg` → `{"text":"A89N","confidence":...}`；
+  或 `sdk\captcha-yolo\bin\nwafu-captcha-yolo.cmd captcha.jpg`。
+- Rust 接入：`auth/nwafu.rs` 解析登录页 `captchaSwitch`；为 `1` 且需要验证码时，同一会话
+  `GET /authserver/getCaptcha.htl` → 临时 JPEG → 调用 `NWAFU_CAPTCHA_YOLO_CMD` → 将 4 字符填入
+  密码 POST 的 `captcha` 字段（401 验证码错误时下一轮重新取图识别，仍最多 3 次）。`2` 走原滑块路径不变。
+  环境变量：`NWAFU_CAPTCHA_YOLO_CMD`（必填，指向 `bin\nwafu-captcha-yolo.cmd` 或 `scripts/predict.py`）、
+  `NWAFU_CAPTCHA_YOLO_PYTHON`（可选，运行 `.py` 的解释器）、`NWAFU_CAPTCHA_IMAGE=off`（关闭图形识别）。
+- 限制：当前服务端是 switch=2，switch=1 的真实登录未端到端触发；实时取图+YOLO 识别已在新样本上验证；
+  需要系统安装 Python + `sdk/captcha-yolo/requirements.txt`；模型许可 AGPL-3.0（见 `sdk/captcha-yolo/NOTICE.md`）。

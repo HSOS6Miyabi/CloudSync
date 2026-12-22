@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+data/yolo/
+data/runs/
+data/sheets/
+data/live/
+data/train_*.log
+data/teacher_ddddocr.json
+data/eval.json
+yolo11n.pt
+*.onnx.data

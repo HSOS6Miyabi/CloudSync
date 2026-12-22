@@ -1,0 +1,22 @@
+{
+  "name": "nwafu-captcha-yolo",
+  "task": "detect",
+  "base_model": "Ultralytics YOLO11n (yolo11n.pt COCO pretrained, fine-tuned)",
+  "parameters": 2618005,
+  "input_size": 192,
+  "input_layout": "NCHW RGB, letterbox to 192x192, pad=114, /255",
+  "output_layout": "raw YOLO11 detection head [1, 4+55, N] (xywh in letterboxed pixels, class scores)",
+  "classes": 55,
+  "charset": "23456789abcdefghijkmnpqrstuvwxyABCDEFGHIJKLMNPQRSTUVWXY",
+  "onnx_bytes": 10523880,
+  "onnx_sha256": "458aad5b1408f59d033ea655c4a2be0de0ac581d569b8d92a9ba57262c49257e",
+  "pt_bytes": 5518640,
+  "pt_sha256": "d7a3035d4449b697ffe70f6e394bc3a1f00101e89afe47d73815c74d155dd459",
+  "export_seconds": 3.0,
+  "trained_on": "260 live NWAFU getCaptcha.htl samples; 200 train / 30 val / 30 test",
+  "ultralytics_version": "8.4.253",
+  "torch_version": "2.16.0+cpu",
+  "onnxruntime_version": "1.32.0",
+  "exported_at": "2026-12-22T15:00:28+0800",
+  "license": "model weights: AGPL-3.0 (Ultralytics YOLO11n fine-tune); see NOTICE.md"
+}

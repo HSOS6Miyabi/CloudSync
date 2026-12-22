@@ -1,0 +1,775 @@
+{
+  "model": "D:\\Users\\azusa\\Documents\\CloudSync\\sdk\\captcha-yolo\\models\\nwafu-captcha-yolo.onnx",
+  "model_bytes": 10523880,
+  "splits": {
+    "val": {
+      "n_images": 30,
+      "n_chars": 120,
+      "char_correct": 114,
+      "char_accuracy": 0.95,
+      "full_correct": 26,
+      "full_accuracy": 0.8667,
+      "per_class": {
+        "2": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "3": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "4": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "5": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "6": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "7": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "8": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "9": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "A": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "C": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "D": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "E": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "F": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "J": {
+          "correct": 1,
+          "support": 2,
+          "acc": 0.5
+        },
+        "K": {
+          "correct": 5,
+          "support": 5,
+          "acc": 1.0
+        },
+        "L": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "M": {
+          "correct": 6,
+          "support": 6,
+          "acc": 1.0
+        },
+        "N": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "Q": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "R": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "S": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "T": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "U": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "V": {
+          "correct": 6,
+          "support": 7,
+          "acc": 0.857
+        },
+        "W": {
+          "correct": 2,
+          "support": 3,
+          "acc": 0.667
+        },
+        "X": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "Y": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "a": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "b": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "c": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "e": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "f": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "g": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "h": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "i": {
+          "correct": 5,
+          "support": 6,
+          "acc": 0.833
+        },
+        "k": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "m": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "n": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "p": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "q": {
+          "correct": 2,
+          "support": 4,
+          "acc": 0.5
+        },
+        "r": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "t": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "u": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "w": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "x": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "y": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        }
+      },
+      "confusions_top": [
+        {
+          "pair": "q->g",
+          "count": 2
+        },
+        {
+          "pair": "J->j",
+          "count": 1
+        },
+        {
+          "pair": "V->W",
+          "count": 1
+        },
+        {
+          "pair": "W->V",
+          "count": 1
+        },
+        {
+          "pair": "i->j",
+          "count": 1
+        }
+      ],
+      "wrong": [
+        {
+          "truth": "nJqi",
+          "pred": "nJgi",
+          "pos": [
+            2
+          ]
+        },
+        {
+          "truth": "JmVW",
+          "pred": "jmWV",
+          "pos": [
+            0,
+            2,
+            3
+          ]
+        },
+        {
+          "truth": "mCi6",
+          "pred": "mCj6",
+          "pos": [
+            2
+          ]
+        },
+        {
+          "truth": "Dqxi",
+          "pred": "Dgxi",
+          "pos": [
+            1
+          ]
+        }
+      ],
+      "latency_ms": {
+        "mean": 13.94,
+        "median": 13.13,
+        "p95": 14.45
+      },
+      "confidence_mean": 0.9495,
+      "wrong_detail": [
+        {
+          "file": "img_0068.jpg",
+          "truth": "nJqi",
+          "pred": "nJgi",
+          "confidence": 0.94952,
+          "chars": [
+            {
+              "char": "n",
+              "confidence": 0.94035
+            },
+            {
+              "char": "J",
+              "confidence": 0.94876
+            },
+            {
+              "char": "g",
+              "confidence": 0.96062
+            },
+            {
+              "char": "i",
+              "confidence": 0.94834
+            }
+          ]
+        },
+        {
+          "file": "img_0167.jpg",
+          "truth": "JmVW",
+          "pred": "jmWV",
+          "confidence": 0.8967,
+          "chars": [
+            {
+              "char": "j",
+              "confidence": 0.96132
+            },
+            {
+              "char": "m",
+              "confidence": 0.96525
+            },
+            {
+              "char": "W",
+              "confidence": 0.96257
+            },
+            {
+              "char": "V",
+              "confidence": 0.69764
+            }
+          ]
+        },
+        {
+          "file": "img_0040.jpg",
+          "truth": "mCi6",
+          "pred": "mCj6",
+          "confidence": 0.82225,
+          "chars": [
+            {
+              "char": "m",
+              "confidence": 0.97575
+            },
+            {
+              "char": "C",
+              "confidence": 0.97958
+            },
+            {
+              "char": "j",
+              "confidence": 0.36022
+            },
+            {
+              "char": "6",
+              "confidence": 0.97344
+            }
+          ]
+        },
+        {
+          "file": "img_0030.jpg",
+          "truth": "Dqxi",
+          "pred": "Dgxi",
+          "confidence": 0.96744,
+          "chars": [
+            {
+              "char": "D",
+              "confidence": 0.94935
+            },
+            {
+              "char": "g",
+              "confidence": 0.97544
+            },
+            {
+              "char": "x",
+              "confidence": 0.97395
+            },
+            {
+              "char": "i",
+              "confidence": 0.97104
+            }
+          ]
+        }
+      ]
+    },
+    "test": {
+      "n_images": 30,
+      "n_chars": 120,
+      "char_correct": 118,
+      "char_accuracy": 0.9833,
+      "full_correct": 28,
+      "full_accuracy": 0.9333,
+      "per_class": {
+        "2": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "3": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "4": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "5": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "6": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "8": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "9": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "A": {
+          "correct": 5,
+          "support": 5,
+          "acc": 1.0
+        },
+        "B": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "C": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "D": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "E": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "F": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "G": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "H": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "J": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "L": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "M": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "P": {
+          "correct": 2,
+          "support": 3,
+          "acc": 0.667
+        },
+        "Q": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "R": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "S": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "T": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "U": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "V": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "X": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "Y": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "b": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "c": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "d": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "e": {
+          "correct": 5,
+          "support": 5,
+          "acc": 1.0
+        },
+        "f": {
+          "correct": 5,
+          "support": 5,
+          "acc": 1.0
+        },
+        "g": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "h": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "i": {
+          "correct": 2,
+          "support": 3,
+          "acc": 0.667
+        },
+        "j": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "k": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "m": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "n": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "p": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "q": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "r": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        },
+        "s": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "t": {
+          "correct": 5,
+          "support": 5,
+          "acc": 1.0
+        },
+        "u": {
+          "correct": 1,
+          "support": 1,
+          "acc": 1.0
+        },
+        "v": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "w": {
+          "correct": 4,
+          "support": 4,
+          "acc": 1.0
+        },
+        "x": {
+          "correct": 2,
+          "support": 2,
+          "acc": 1.0
+        },
+        "y": {
+          "correct": 3,
+          "support": 3,
+          "acc": 1.0
+        }
+      },
+      "confusions_top": [
+        {
+          "pair": "P->p",
+          "count": 1
+        },
+        {
+          "pair": "i->j",
+          "count": 1
+        }
+      ],
+      "wrong": [
+        {
+          "truth": "ePHP",
+          "pred": "epHP",
+          "pos": [
+            1
+          ]
+        },
+        {
+          "truth": "8ji6",
+          "pred": "8jj6",
+          "pos": [
+            2
+          ]
+        }
+      ],
+      "latency_ms": {
+        "mean": 12.89,
+        "median": 12.62,
+        "p95": 13.72
+      },
+      "confidence_mean": 0.9471,
+      "wrong_detail": [
+        {
+          "file": "img_0198.jpg",
+          "truth": "ePHP",
+          "pred": "epHP",
+          "confidence": 0.91454,
+          "chars": [
+            {
+              "char": "e",
+              "confidence": 0.95317
+            },
+            {
+              "char": "p",
+              "confidence": 0.84419
+            },
+            {
+              "char": "H",
+              "confidence": 0.90701
+            },
+            {
+              "char": "P",
+              "confidence": 0.9538
+            }
+          ]
+        },
+        {
+          "file": "img_0244.jpg",
+          "truth": "8ji6",
+          "pred": "8jj6",
+          "confidence": 0.87061,
+          "chars": [
+            {
+              "char": "8",
+              "confidence": 0.96738
+            },
+            {
+              "char": "j",
+              "confidence": 0.96856
+            },
+            {
+              "char": "j",
+              "confidence": 0.58184
+            },
+            {
+              "char": "6",
+              "confidence": 0.96464
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "teacher_ddddocr": {
+    "beta=False": {
+      "val": {
+        "char_accuracy": 0.85,
+        "full_accuracy": 0.5667,
+        "char_correct": 102,
+        "full_correct": 17,
+        "n_images": 30
+      },
+      "test": {
+        "char_accuracy": 0.8583,
+        "full_accuracy": 0.5667,
+        "char_correct": 103,
+        "full_correct": 17,
+        "n_images": 30
+      }
+    },
+    "beta=True": {
+      "val": {
+        "char_accuracy": 0.925,
+        "full_accuracy": 0.8333,
+        "char_correct": 111,
+        "full_correct": 25,
+        "n_images": 30
+      },
+      "test": {
+        "char_accuracy": 0.9167,
+        "full_accuracy": 0.8,
+        "char_correct": 110,
+        "full_correct": 24,
+        "n_images": 30
+      }
+    }
+  }
+}

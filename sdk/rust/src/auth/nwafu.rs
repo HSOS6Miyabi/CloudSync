@@ -10,7 +10,11 @@
 //! No browser, Geetest or JavaScript engine is required. If CAS asks for its
 //! jigsaw slider captcha (`captchaSwitch=2`), [`crate::captcha`] solves it
 //! automatically on the same session and the password POST is retried; the
-//! behavior is controlled by [`NwafuCaptchaConfig`]. Credentials are only
+//! behavior is controlled by [`NwafuCaptchaConfig`]. If CAS is switched to the
+//! legacy 4-character image captcha (`captchaSwitch=1`), an out-of-process
+//! offline YOLO helper (`sdk/captcha-yolo`, configured via
+//! `NWAFU_CAPTCHA_YOLO_CMD`) is invoked on the JPEG from `getCaptcha.htl`
+//! and its answer is submitted in the `captcha` form field. Credentials are only
 //! held in the request/session structures and are never logged; debug output
 //! redacts cookies and passwords.
 //!
@@ -49,6 +53,13 @@ pub struct NwafuCaptchaConfig {
     /// Maximum number of fresh slider challenges to try per login.
     #[serde(default = "default_slider_max_attempts")]
     pub slider_max_attempts: u32,
+    /// Automatically fetch and recognize the legacy image captcha
+    /// (`captchaSwitch=1`) through the offline YOLO helper. Requires
+    /// `NWAFU_CAPTCHA_YOLO_CMD` to point at `sdk/captcha-yolo/bin/nwafu-captcha-yolo.cmd`
+    /// or `sdk/captcha-yolo/scripts/predict.py`; the slider path stays fully
+    /// in-process and is unaffected. Set `NWAFU_CAPTCHA_IMAGE=off` to disable.
+    #[serde(default = "default_true")]
+    pub solve_image: bool,
 }
 
 fn default_true() -> bool { true }
@@ -56,12 +67,13 @@ fn default_slider_max_attempts() -> u32 { 3 }
 
 impl Default for NwafuCaptchaConfig {
     fn default() -> Self {
-        Self { solve_slider: true, slider_max_attempts: 3 }
+        Self { solve_slider: true, slider_max_attempts: 3, solve_image: true }
     }
 }
 
 impl NwafuCaptchaConfig {
-    /// Defaults with `NWAFU_CAPTCHA_SLIDER=off|0|false|no|disabled` honored.
+    /// Defaults with `NWAFU_CAPTCHA_SLIDER=off|0|false|no|disabled` and
+    /// `NWAFU_CAPTCHA_IMAGE=off|0|false|no|disabled` honored.
     pub fn from_env() -> Self {
         let mut config = Self::default();
         if let Ok(value) = std::env::var("NWAFU_CAPTCHA_SLIDER") {
@@ -69,12 +81,17 @@ impl NwafuCaptchaConfig {
                 config.solve_slider = false;
             }
         }
+        if let Ok(value) = std::env::var("NWAFU_CAPTCHA_IMAGE") {
+            if matches!(value.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no" | "disabled") {
+                config.solve_image = false;
+            }
+        }
         config
     }
 
     /// Automatic solving disabled.
     pub fn disabled() -> Self {
-        Self { solve_slider: false, ..Self::default() }
+        Self { solve_slider: false, solve_image: false, ..Self::default() }
     }
 }
 
@@ -477,6 +494,96 @@ fn solve_slider_captcha(session: &mut BrowserSession, config: &NwafuCaptchaConfi
     Err(last_error.unwrap_or_else(|| anyhow!("NWAFU CAS slider captcha failed")))
 }
 
+/// Read the CAS login page's `var captchaSwitch = "1"|"2"` setting.
+fn parse_captcha_switch(html: &str) -> Option<u32> {
+    let re = Regex::new(r#"captchaSwitch\s*=\s*["']?(\d+)"#).ok()?;
+    re.captures(html)?.get(1)?.as_str().parse().ok()
+}
+
+/// Parse the JSON contract printed by `sdk/captcha-yolo/scripts/predict.py`.
+fn parse_image_helper_output(stdout: &[u8]) -> Result<String> {
+    let value: Value = serde_json::from_slice(stdout).context("decode NWAFU image-captcha helper JSON")?;
+    // The YOLO charset is case-sensitive; preserve the helper's case and only
+    // reject obviously malformed output.
+    let raw = value.get("text").and_then(Value::as_str).unwrap_or_default().trim();
+    ensure!(
+        raw.chars().count() == 4 && raw.chars().all(|c| c.is_ascii_alphanumeric()),
+        "NWAFU image-captcha helper returned an invalid answer: {:?}",
+        raw
+    );
+    if env_flag("NWAFU_CAPTCHA_TRACE") {
+        let confidence = value.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
+        eprintln!("[nwafu-captcha] image captcha recognized: {raw} (confidence {confidence:.3})");
+    }
+    Ok(raw.to_owned())
+}
+
+/// Solve the legacy 4-character image captcha (`captchaSwitch=1`).
+///
+/// Fetches `GET /authserver/getCaptcha.htl` on the same CAS session, writes the
+/// 80x30 JPEG to a temporary file and runs the offline YOLO helper named by
+/// `NWAFU_CAPTCHA_YOLO_CMD` (`.cmd`/`.bat` wrapper, `.py` script run with
+/// `NWAFU_CAPTCHA_YOLO_PYTHON` or `python`, or a native executable). The
+/// helper prints `{"text":"abcd","confidence":...}`; its answer is returned
+/// for the `captcha` form field of the following password POST. The temporary
+/// image contains no credentials and is removed before returning.
+fn solve_image_captcha(session: &mut BrowserSession, referer: &str) -> Result<String> {
+    let response = session.send(
+        Method::GET,
+        &format!("{AUTH}/authserver/getCaptcha.htl"),
+        None,
+        None,
+        &[("Referer", referer), ("X-Requested-With", "XMLHttpRequest"), ("Accept", "image/*")],
+    )?;
+    let status = response.status().as_u16();
+    ensure!(status == 200, "NWAFU image captcha endpoint failed (HTTP {status})");
+    let bytes = response.bytes().unwrap_or_default();
+    ensure!(
+        bytes.len() > 100 && bytes.starts_with(&[0xFF, 0xD8]),
+        "NWAFU getCaptcha did not return a JPEG ({} bytes)",
+        bytes.len()
+    );
+    let cmd = std::env::var("NWAFU_CAPTCHA_YOLO_CMD")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .context(
+            "CAS asks for the legacy image captcha (captchaSwitch=1) but NWAFU_CAPTCHA_YOLO_CMD is not set; \
+             point it at sdk/captcha-yolo/bin/nwafu-captcha-yolo.cmd or sdk/captcha-yolo/scripts/predict.py",
+        )?;
+    ensure!(
+        std::path::Path::new(&cmd).is_file(),
+        "NWAFU_CAPTCHA_YOLO_CMD points to a missing file: {cmd}"
+    );
+    let tmp = std::env::temp_dir().join(format!("nwafu-captcha-image-{}-{}.jpg", std::process::id(), now_millis()));
+    std::fs::write(&tmp, &bytes).with_context(|| format!("write captcha temp file {}", tmp.display()))?;
+    let output = (|| -> Result<std::process::Output> {
+        let path = tmp.to_string_lossy().to_string();
+        let lower = cmd.to_ascii_lowercase();
+        let result = if lower.ends_with(".py") {
+            let python = std::env::var("NWAFU_CAPTCHA_YOLO_PYTHON")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "python".to_owned());
+            std::process::Command::new(python).arg(&cmd).arg(&path).output()
+        } else if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            std::process::Command::new("cmd").args(["/C", &cmd, &path]).output()
+        } else {
+            std::process::Command::new(&cmd).arg(&path).output()
+        };
+        result.with_context(|| format!("run NWAFU image-captcha helper {cmd}"))
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    let output = output?;
+    ensure!(
+        output.status.success(),
+        "NWAFU image-captcha helper failed (exit {:?}): {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    parse_image_helper_output(&output.stdout)
+}
+
 fn verify_slider_once(session: &mut BrowserSession, referer: &str) -> Result<()> {
     let xhr = [("X-Requested-With", "XMLHttpRequest"), ("Accept", "application/json, text/javascript, */*; q=0.01")];
     let to_slider = format!("{AUTH}/authserver/common/toSliderCaptcha.htl");
@@ -565,6 +672,7 @@ pub fn login(request: &NwafuLoginRequest) -> Result<WpsSession> {
     let mut location = String::new();
     let mut password_accepted = false;
     const MAX_PASSWORD_ATTEMPTS: u32 = 3;
+    let captcha_switch_re = Regex::new(r#"captchaSwitch\s*=\s*["']?(\d+)"#).context("compile captchaSwitch regex")?;
     for attempt in 1..=MAX_PASSWORD_ATTEMPTS {
         // Prefer the password form itself: the CAS page contains other login
         // forms (QR/mobile) with their own hidden execution/salt fields.
@@ -583,16 +691,29 @@ pub fn login(request: &NwafuLoginRequest) -> Result<WpsSession> {
         // trigger a forced solve/retry when needed.
         let precheck = check_need_captcha(&mut session, &request.username, &login_page_url);
         let (needs_captcha, precheck_failed) = captcha_needed(force_captcha, precheck);
+        let captcha_switch = captcha_switch_re
+            .captures(&current_html)
+            .and_then(|caps| caps.get(1))
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .unwrap_or(2);
+        let mut captcha_answer = String::new();
         if needs_captcha {
-            if !request.captcha.solve_slider {
-                bail!("NWAFU CAS requires a slider captcha but automatic solving is disabled (NwafuCaptchaConfig::solve_slider=false or NWAFU_CAPTCHA_SLIDER=off)");
+            if captcha_switch == 1 {
+                if !request.captcha.solve_image {
+                    bail!("NWAFU CAS requires the legacy image captcha (captchaSwitch=1) but automatic solving is disabled (NwafuCaptchaConfig::solve_image=false or NWAFU_CAPTCHA_IMAGE=off)");
+                }
+                captcha_answer = solve_image_captcha(&mut session, &login_page_url)?;
+            } else {
+                if !request.captcha.solve_slider {
+                    bail!("NWAFU CAS requires a slider captcha but automatic solving is disabled (NwafuCaptchaConfig::solve_slider=false or NWAFU_CAPTCHA_SLIDER=off)");
+                }
+                solve_slider_captcha(&mut session, &request.captcha, &login_page_url)?;
             }
-            solve_slider_captcha(&mut session, &request.captcha, &login_page_url)?;
         }
 
         let form = vec![
             ("_eventId".into(), "submit".into()), ("username".into(), request.username.trim().into()),
-            ("password".into(), encrypted_password), ("captcha".into(), "".into()), ("cllt".into(), "userNameLogin".into()),
+            ("password".into(), encrypted_password), ("captcha".into(), captcha_answer), ("cllt".into(), "userNameLogin".into()),
             ("dllt".into(), "generalLogin".into()), ("lt".into(), lt), ("execution".into(), execution),
         ];
         let posted = session.send(Method::POST, &format!("{AUTH}/authserver/login"), Some(&form),
@@ -610,9 +731,10 @@ pub fn login(request: &NwafuLoginRequest) -> Result<WpsSession> {
         if should_retry_with_captcha(attempt, MAX_PASSWORD_ATTEMPTS, refreshed_form, precheck_failed, &cas_error) {
             // Captcha was missing/rejected, or the precheck was unavailable
             // and the rejection is not a clear credential error: retry on the
-            // refreshed form and force a slider solve.
+            // refreshed form and force a fresh captcha solve (image or slider
+            // according to the page's captchaSwitch).
             if env_flag("NWAFU_CAPTCHA_TRACE") {
-                eprintln!("[nwafu-captcha] password POST rejected ({cas_error}); retrying with forced slider solve");
+                eprintln!("[nwafu-captcha] password POST rejected ({cas_error}); retrying with forced captcha solve");
             }
             current_html = body;
             force_captcha = true;
@@ -780,11 +902,14 @@ mod tests {
     fn slider_captcha_config_is_enabled_by_default_and_can_be_disabled() {
         let config = NwafuCaptchaConfig::default();
         assert!(config.solve_slider);
+        assert!(config.solve_image);
         assert_eq!(config.slider_max_attempts, 3);
         let request = NwafuLoginRequest::new("20260001", "test-only-password", "TESTSECRET");
         assert!(request.captcha.solve_slider);
+        assert!(request.captcha.solve_image);
         let disabled = NwafuLoginRequest::new("20260001", "test-only-password", "TESTSECRET").without_captcha();
         assert!(!disabled.captcha.solve_slider);
+        assert!(!disabled.captcha.solve_image);
         // Old serialized requests without a `captcha` field keep working and
         // get automatic solving enabled by serde default.
         let parsed: NwafuLoginRequest = serde_json::from_str(
@@ -792,10 +917,32 @@ mod tests {
         )
         .unwrap();
         assert!(parsed.captcha.solve_slider);
+        assert!(parsed.captcha.solve_image);
+        // Older serialized captcha configs without `solve_image` also default on.
+        let old: NwafuCaptchaConfig = serde_json::from_str(r#"{"solve_slider":true,"slider_max_attempts":2}"#).unwrap();
+        assert!(old.solve_image);
         assert!(parsed.captcha.slider_max_attempts >= 1);
         let mut overridden = NwafuLoginRequest::new("20260001", "test-only-password", "TESTSECRET");
         overridden.captcha.slider_max_attempts = 1;
         assert_eq!(overridden.captcha.slider_max_attempts, 1);
+    }
+
+    #[test]
+    fn image_captcha_switch_and_yolo_helper_contract() {
+        assert_eq!(parse_captcha_switch(r#"var captchaSwitch = "2";"#), Some(2));
+        assert_eq!(parse_captcha_switch(r#"var captchaSwitch = '1';"#), Some(1));
+        assert_eq!(parse_captcha_switch(r#"captchaSwitch=1"#), Some(1));
+        assert_eq!(parse_captcha_switch("<html>no switch here</html>"), None);
+        // `scripts/predict.py` JSON contract: 4 ASCII chars, case preserved.
+        assert_eq!(
+            parse_image_helper_output(br#"{"text":"aB3x","confidence":0.97,"chars":[]}"#).unwrap(),
+            "aB3x"
+        );
+        assert!(parse_image_helper_output(br#"{"text":"ab3"}"#).is_err());
+        assert!(parse_image_helper_output(br#"{"text":"ab3?"}"#).is_err());
+        assert!(parse_image_helper_output(br#"{"text":"ab3\u4e2d"}"#).is_err());
+        assert!(parse_image_helper_output(br#"{"confidence":0.9}"#).is_err());
+        assert!(parse_image_helper_output(b"not json").is_err());
     }
 
     #[test]
