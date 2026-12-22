@@ -39,7 +39,7 @@ Copy-Item target/release/cloudsync.exe windows/build/Release/
 
 基线 C++ Release 构建成功：`CloudSyncDesktop.exe`、`CloudSyncShell.dll`、`CloudSyncShellHost.exe`、`CloudSyncShellTest.exe`；`CloudSyncShellTest.exe CloudSyncShell.dll` 退出 0（Explorer 命令工厂、workspace/folder 过滤、Restic history 可见性通过）。
 
-桌面端需让 `cloudsync.exe` 与 `CloudSyncDesktop.exe` 位于同一目录（含 `Microsoft.Web.WebView2.Core.dll` 与 `WebView2Loader.dll`；构建自动复制）。Inno Setup 6.7.4 已从官方发布页下载并校验 Pyrsys B.V. 的 Authenticode 签名后安装到 `D:\Users\azusa\AppData\Local\Programs\Inno Setup 6\ISCC.exe`。运行 `windows/installer/build.ps1 -InnoCompiler ...` 成功生成最终 `dist/installer/CloudSync-Setup-0.1.0-x64.exe`（246,247,484 字节，SHA-256 `C2B7E034A07B6FFEA088D18A07FDDAAFC39DB902C7486AB6F42E407AC0DA2CCFC`），内含离线 Windows App Runtime、CRT、WebView2 Core/Loader、shell（7 个 Explorer 命令）、release agent、WinFsp helper、`nwafu-captcha.exe`、内嵌登录/本地化/新图标/最新协议实现的桌面程序与卸载后清理/卸载前解除挂载逻辑；安装包在构建阶段确认组件并做 PE 架构检查，未配置签名证书，因此安装包/二进制未 Authenticode 签名。
+桌面端需让 `cloudsync.exe` 与 `CloudSyncDesktop.exe` 位于同一目录（含 `Microsoft.Web.WebView2.Core.dll` 与 `WebView2Loader.dll`；构建自动复制）。Inno Setup 6.7.4 已从官方发布页下载并校验 Pyrsys B.V. 的 Authenticode 签名后安装到 `D:\Users\azusa\AppData\Local\Programs\Inno Setup 6\ISCC.exe`。运行 `windows/installer/build.ps1 -InnoCompiler ...` 成功生成最终 `dist/installer/CloudSync-Setup-0.1.0-x64.exe`（246,247,484 字节，SHA-256 `C2B7E034A07B6FFEA088D18A07FDDAFC39DB902C7486AB6F42E407AC0DA2CCFC`），内含离线 Windows App Runtime、CRT、WebView2 Core/Loader、shell（7 个 Explorer 命令）、release agent、WinFsp helper、`nwafu-captcha.exe`、内嵌登录/本地化/新图标/最新协议实现的桌面程序与卸载后清理/卸载前解除挂载逻辑；安装包在构建阶段确认组件并做 PE 架构检查，未配置签名证书，因此安装包/二进制未 Authenticode 签名。
 
 最终桌面 Release 构建成功（含应用内 WPS WebView2 登录、简体中文、Fluent 新图标和任务栏同步状态）：`windows/build/Release/CloudSyncDesktop.exe` 1,357,824 字节，SHA-256 `06A279E63650AC7DEF992743B0D512E39CE7711DD01745B5E75C7D57C0761462`。最终 `CLOUDSYNC_UI_LANGUAGE=zh-CN` 与 `en-US` 的 `--smoke-test` 均 PASS；官方 `tests/windows-desktop.ps1`（zh-CN）也 PASS，包含 WPS 365 面板、向导布局、Cookie 清理、范围保护、Files-On-Demand、FOD 注册保护、冲突策略、taskbar overlay。`CLOUDSYNC_UI_TEST_WEBVIEW=1` 初始化测试 PASS：打开内嵌 WebView2 登录窗口、CoreWebView2 成功初始化并正常关闭；未自动完成真实 WPS 密码/Geetest 登录。默认中文会话日志已由静态审计确认所有静态 UI 字面量都映射（无冲突重复/繁体残留）；`ui_language.h` 支持英文/简体中文切换并在 About 页持久化 `UiLanguage`。WPS 向导包含 4 步引导、应用内官方登录或浏览器/粘贴兜底、账号验证、整盘/文件夹树选择、规则/删除/冲突说明、只读或写测试；Cookie 仅以 DPAPI 管理的环境引用保存，未写入日志。旧 DPAPI 存储凭据在配置成功发布后清理；`--cleanup-storage-secrets` 清理默认及所有 profile 的托管密钥并接入卸载器。BMP 像素截图在本 RDP 会话无法 BitBlt，未作为已人工目视确认项（测试脚本已要求 WPS 截图产物并强制 zh-CN smoke）；切换语言会重建窗口并从注册表加载，未保存的表单改动/滚动位置会重置。新应用/文件夹图标为蓝渐变圆角方形+白云+绿色对勾（已查看 256px 渲染预览）；托盘/任务栏 overlay 状态图标生成与 `ITaskbarList3` 设置通过 smoke，但像素截图未人工目视确认。WebView2 登录配置目录 `%LOCALAPPDATA%\CloudSync\WpsLogin` 持久化浏览器配置，卸载时暂未清理。安装器文字仍为英文，未签名。
 
@@ -60,5 +60,6 @@ Rust Release 最终构建成功（包含 SDK 抽取、NWAFU 直登+自动滑块�
 实盘使用临时授权账号 Cookie，全部存活于系统临时目录、未进入仓库。成功与负向结果见 [wps-sync.md](wps-sync.md)。WPS 会话随后由账户侧重置过，所以重启实盘前需重新登录/粘贴 Cookie；这一事实也验证了失效会话的正确报错路径。
 
 最终测试数量、UI 截图/冒烟及 release 构建结果在交付时补记于本节末尾。
+
 
 
