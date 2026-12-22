@@ -22,12 +22,12 @@
 | 验证集（30 张） | 字符 **95.0%**，整串 **86.7%**；YOLO mAP@0.5 **0.987**，mAP@0.5:0.95 **0.975** |
 | 教师基线（同留出集） | ddddocr 默认：字符 85.8% (103/120) / 整串 56.7% (17/30)；ddddocr beta：字符 91.7% (110/120) / 整串 80.0% (24/30)（大小写不敏感字符均 ≈98%，差异主要是大小写与个别粘连字形） |
 | 推理 | **原生 `bin/nwafu-captcha-yolo.exe`（无 Python）**：CPU 留出集逐字符 **98.3%**、整串 **93.3%**（与 Python 完全一致）；冷进程内推理均值 **16.5 ms**、预热 `--repeat 100` **12.7 ms**/张；Python 回退均值 12.9 ms |
-| 加速 | ONNX Runtime 1.31 预编译包内置 CPU + **DirectML + CUDA 13** EP；`--provider auto` 按 CUDA→DirectML→CPU 尝试并显式报告 `fallback_reason`。本 VM 无 DX12/NVIDIA 设备：DML 报 "No devices detected"、CUDA 报缺 `cublasLt64_13.dll`，实际仅 CPU 跑通（**DML/CUDA 加速未在本机实测**，详见 [native/README.md](./native/README.md)）；**WinML `LearningModel.LoadFromFilePath` 加载验证 PASS**（`scripts/winml_probe.ps1`） |
+| 加速 | ONNX Runtime 1.31 预编译包内置 CPU + **DirectML + CUDA 13** EP；`--provider auto` 按 CUDA→DirectML→CPU 尝试并显式报告 `fallback_reason`。**复测（2026-12-23 00:15）本机 NVIDIA RTXA5000-4Q 可用**：原生 `--provider dml` / `auto` 均 `provider_used:"dml"`（`DmlExecutionProvider`），留出 5 张文本与 CPU 完全一致、冷单张 10.0–11.3 ms vs CPU 14.7–15.9 ms、预热 `--repeat 50` **3.05 ms/张** vs CPU 12.5 ms，但 session 加载 1.36 s/250 MB 工作集 vs 0.16 s/48 MB（`reports/dml_evidence.json`）。CUDA 仍缺 `cublasLt64_13.dll`。**WinML 实际推理 PASS**（`LearningModelSession.Evaluate`，非仅加载）：cpu/default/directx/directx-high/directx-min 五种设备全部跑通，directx* 走 DirectML 并在 RTXA5000-4Q 上预热约 1.9 ms/张，文本与 native CPU 5/5 一致（`scripts/winml_infer.ps1` → `reports/winml_inference.json`）。早期 16:37 记录中 DML 报 "No devices detected" 已不可复现 |
 | 内存卸载 | `CaptchaRecognizer.release()/close()` 丢弃 ORT session + Windows `EmptyWorkingSet`/`SetProcessWorkingSetSize(-1,-1)`；实测工作集 **47.07 → 0.14 MiB**；one-shot CLI 释放后进程退出，`tasklist` 无残留；释放后 `recognize` 明确报 closed |
 | 接线 | `sdk/rust/src/auth/nwafu.rs`：登录页 `captchaSwitch=="1"` 时同一会话取图 → helper → 密码 POST 的 `captcha` 字段；`"2"` 仍走原纯 Rust 滑块，零改动 |
 | 许可 | 脚本/数据集标注 MIT；模型权重与 Ultralytics 训练栈 **AGPL-3.0**（详见 §10 与 [NOTICE.md](./NOTICE.md)） |
 
-> 一句话：**28/30 整串全对，118/120 字符正确，模型 10.52 MB，原生 helper 无 Python、预热 CPU 约 12.7 ms/张，释放后工作集 47 → 0.14 MiB，离线零云 API；DML/CUDA/WinML 兼容路径与实测边界见 §5。**
+> 一句话：**28/30 整串全对，118/120 字符正确，模型 10.52 MB，原生 helper 无 Python、CPU 预热约 12.5 ms/张、DML 3.05 ms/张、WinML DirectX 约 1.9 ms/张（本机 RTXA5000-4Q），释放后工作集 47 → 0.14 MiB，离线零云 API；DML/WinML/CUDA 实测边界见 §5。**
 
 ---
 
@@ -141,16 +141,32 @@ $env:NWAFU_CAPTCHA_YOLO_PROVIDER = "cpu"   # 环境变量等价于 --provider；
   为严格模式（注册失败 exit 3 且 `provider_used:null`，不会把 CPU 冒充 GPU）。
   JSON 中有 `provider_requested/provider_used/execution_providers/providers_available/provider_attempts/fallback_reason`。
   `winml` 不是 ORT 的 EP（WinML 是独立 `Windows.AI.MachineLearning` API）：返回明确错误并指向
-  `scripts/winml_probe.ps1` 与 `--provider dml`（WinML 底层的加速器）。
+  `scripts/winml_infer.ps1`（实际 WinML 推理）与 `--provider dml`（WinML 底层的加速器）。
+- **WinML 实际推理（2026-12-23 00:15，`reports/winml_inference.json`）**：`scripts/winml_infer.ps1`
+  用 .NET Framework `csc.exe` 直接引用 Windows SDK `Windows.winmd` 编译 `scripts/winml_infer.cs`
+  （无需 NuGet/Python），创建 `LearningModelSession`、绑定 `TensorFloat [1,3,192,192]`
+  （与 `predict.py` 相同 letterbox：PIL 风格双线性缩放 → pad=114 → RGB/255 → NCHW）、调用
+  `Evaluate`，按与 Python/native 相同的 4 槽位解码读取 `[1,59,756]` 输出；原始首 16 值/统计/哈希
+  也写入报告。5 张留出集（`img_0058/0025/0205` 正确 + `img_0198/0244` 两个模型错误例）结果：
+  **cpu/default/directx/directx-high/directx-min 全部 PASS**，所有设备文本与 native CPU **5/5 一致**
+  （含两个错误例 `epHP`/`8jj6`）；`default` 在本机选 CPU；`directx*` 由 `AdapterId`/DXGI
+  LUID 映射到 **NVIDIA RTXA5000-4Q**（LUID 0:74399 / 0:39276，D3D11 设备存在）——是真实 GPU
+  DirectML 路径，非 WARP。预热均值：CPU 12.6 ms、DirectXHighPerformance **1.95 ms**/张；session
+  创建 0.43 s（CPU）/1.2 s（DirectX）；峰值工作集 85/310 MB。WinML 与 native 的置信度差 ≤0.0007
+  （不同 ORT 运行时/预处理），CPU 与 DirectX 置信度到 5 位小数一致但 raw 哈希略有差异（DirectML
+  浮点累加顺序）；不是逐比特等同。
+- **native DML 复测（`reports/dml_evidence.json`）**：同一时段 `--provider dml` 与 `--provider auto`
+  均 `provider_used:"dml"`（`execution_providers:["DmlExecutionProvider","CPUExecutionProvider"]`），
+  5/5 文本与 CPU 一致；冷单张 10.03–11.32 ms（CPU 14.72–15.90）、`--repeat 50` 3.05 ms/张
+  （CPU 12.5）；加载 1.36 s/250 MB 工作集（CPU 0.16 s/48 MB）。**早期 16:37 的 `native_evidence.json`
+  记录 DML 注册失败（`No devices detected that match the filter criteria`）已不可复现**，两份证据都保留；
+  `auto` 现在先尝试 CUDA（缺 `cublasLt64_13.dll` 失败）后落到 DML。CUDA 仍未在本机跑通，需 CUDA 13 +
+  cuDNN 9 运行时与 NVIDIA 驱动。部署见 native/README.md。
 - **兼容性证据**：ONNX checker PASS（IR 7 / opset 12 / 输入 `[1,3,192,192]` / 输出 `[1,59,756]` / 353 节点，
   `scripts/onnx_check.py` → `reports/onnx_compatibility.json`）；WinML `LearningModel.LoadFromFilePath`
-  PASS（模型名 `main_graph`，`images:Tensor` / `output0:Tensor`，仅验证加载，未跑 WinML 推理）；
-  DirectML EP 编译并随包（`bin/DirectML.dll`），CUDA EP 编译并随包（`bin/onnxruntime_providers_cuda.dll`）。
-  **本构建 VM 是虚拟显卡、无 NVIDIA GPU**：DML 注册报 `No devices detected that match the filter criteria`
-  （仅 VirtIO 虚拟显示适配器，ORT DML 不走 WARP）；CUDA 注册在加载 provider DLL 时因缺 `cublasLt64_13.dll`
-  失败（未装 CUDA 13 运行时，`nvidia-smi` 不存在）。`auto` 因此以 `provider_used:"cpu"` 运行并在
-  `fallback_reason` 记录两条原因；**DML/CUDA 加速在本机未实测**，需在带 DX12 GPU / NVIDIA GPU +
-  CUDA 13/cuDNN 9 的机器上验证（部署见 native/README.md）。
+  PASS（模型名 `main_graph`，`images:Tensor` / `output0:Tensor`，`reports/winml_probe.json`）且
+  `Evaluate` 实际推理 PASS（见上）；DirectML EP 编译并随包（`bin/DirectML.dll`），CUDA EP 编译并随包
+  （`bin/onnxruntime_providers_cuda.dll`）。
 - **显式 RAM 卸载**：`CaptchaRecognizer.release()/close()` 丢弃 session（ORT `ReleaseSession`）后调用
   `EmptyWorkingSet` + `SetProcessWorkingSetSize(-1,-1)`，幂等、可重复调用；`Drop` 兜底；释放后
   `recognize*` 明确失败（closed）。CLI 所有路径（含 `--repeat`、`--stdin`、错误路径）在返回前释放，
@@ -160,7 +176,7 @@ $env:NWAFU_CAPTCHA_YOLO_PROVIDER = "cpu"   # 环境变量等价于 --provider；
 - `bin/nwafu-captcha-yolo.cmd` 已改为**优先调用原生 exe**，仅当 exe 不存在才回退 Python；
   Rust hook 使用的 `.cmd` 或 exe 都会继承 `NWAFU_CAPTCHA_YOLO_PROVIDER`，每次验证码调用仍是一次性进程。
 - 构建：`cd native; cargo build --release`（`ort 2.0.0-rc.15`，构建期联网下载 ORT 1.31 预编译包）；
-  `cargo test --release` = 4 unit + 5 integration passed；本机仅 CPU EP 可运行。
+  `cargo test --release` = 4 unit + 5 integration passed；本机 CPU 与 DirectML EP 可运行（CUDA 仍不可用）。
 
 **Python 回退（兼容旧调用 / 可直接 import）**：依赖 `requirements.txt`。同样支持
 `--provider auto|cpu|dml|cuda|winml` / `NWAFU_CAPTCHA_YOLO_PROVIDER` 与
@@ -271,15 +287,20 @@ sdk/captcha-yolo/
 │   ├── evaluation.json              # val/test 指标、逐类准确率、混淆、错误明细
 │   ├── training_results.csv         # 120 epoch 训练曲线
 │   ├── onnx_compatibility.json      # ONNX checker / 输入输出 / opset 证据
-│   ├── winml_probe.json             # LearningModel.LoadFromFilePath 加载证据
-│   └── native_evidence.json         # 原生 CPU 准确率/延迟/provider 探测/工作集卸载实测
+│   ├── winml_probe.json             # LearningModel.LoadFromFilePath 加载证据（旧，仅加载）
+│   ├── winml_inference.json         # WinML 实际 Evaluate：5 设备 × 5 留出集、raw 输出与 native 对比
+│   ├── dml_evidence.json            # native ORT DML/CPU/auto 复测：文本/延迟/工作集/CUDA 错误
+│   └── native_evidence.json         # 早期原生 CPU 准确率/延迟/工作集卸载实测（DML 当时不可用）
 ├── scripts/
 │   ├── collect.py                   # 匿名采集
 │   ├── contact_sheet.py             # 标注拼图
 │   ├── build_dataset.py             # 槽位模板 YOLO 数据集
 │   ├── train.py / export_onnx.py    # 训练 / 导出
 │   ├── predict.py                   # 离线推理 CLI / Python API（ONNX Runtime）
-│   ├── winml_probe.ps1              # WinML 模型加载验证
+│   ├── winml_probe.ps1              # WinML 模型加载验证（旧，仅加载）
+│   ├── winml_infer.cs / winml_infer.ps1  # WinML 实际推理 probe（csc 编译，无 NuGet/Python；含 DXGI LUID 映射）
+│   ├── winml_evidence.ps1           # 生成 reports/winml_inference.json（5 设备 + native 对比）
+│   ├── dml_evidence.ps1             # 生成 reports/dml_evidence.json（native CPU/DML/auto 复测）
 │   ├── onnx_check.py                # ONNX checker / 模型元数据
 │   ├── native_evidence.py           # 重测原生 helper 证据
 │   ├── evaluate.py                  # 指标 + ddddocr 教师对比
@@ -295,9 +316,14 @@ sdk/captcha-yolo/
 - **依赖外部 Python**：Rust 二进制内嵌的是滑块 solver；switch=1 helper 需要安装 Python +
   `requirements.txt` 并配置 `NWAFU_CAPTCHA_YOLO_CMD`。**现在默认走原生 exe（`bin/nwafu-captcha-yolo.exe`），
   无需 Python**；Python 仅作回退。原生 exe 约 24 MB，CUDA provider DLL 约 89.5 MB（如只需 CPU/DML 可不分发）。
-- **加速设备未在本机实测**：本 VM 无 DirectX 12 GPU/NVIDIA GPU；DML/CUDA EP 的编译、注册失败/回退路径已实测，
-  但加速度数值未测。`--provider winml` 不是 ORT EP，WinML 只验证了 `LearningModel.LoadFromFilePath` 加载；
-  CUDA 还需目标机安装 CUDA 13 + cuDNN 9 运行时（与 ORT 1.31 GPU 包匹配）。本机仅 CPU 结果（98.3%/93.3%）。
+- **加速实测边界**：本机有 NVIDIA RTXA5000-4Q（GPU-PV 虚拟化）；DML（native `--provider dml` 与 WinML
+  `directx*`）已实测并可加速，数值见 §5 与 `reports/dml_evidence.json` / `reports/winml_inference.json`。
+  仅 5 张留出集、共享 VM 单次测量，不是受控基准；WinML session 创建约 1.2 s（GPU）/0.43 s（CPU），
+  预热后 1.9 ms/张，one-shot 场景仍以 CPU 的 0.16 s 加载 + 12.5 ms 为低总延迟。CUDA 还需目标机安装
+  CUDA 13 + cuDNN 9 运行时（本机缺 `cublasLt64_13.dll`，未实测），与 ORT 1.31 GPU 包匹配。
+  `--provider winml` 不是 ORT EP；WinML 请用 `scripts/winml_infer.ps1`，实际推理已验证（非仅加载）；
+  无 WinML 运行时的机器 probe 会返回 `ok:false` + HRESULT。早期 `native_evidence.json` 的 DML 失败记录
+  已被 `dml_evidence.json` 复测取代（同一环境的不同时刻，两份均保留）。
 - **卸载语义**：`release()` 后工作集被 trim（实测 ~47→0.14 MiB），但“工作集”不是私有提交内存的全部；
   one-shot 进程退出由 OS 回收全部内存。释放后同一对象不可再用（需新建 recognizer）；`--repeat` 只在结束时释放一次。
 - **固定版式**：只适用于当前 80×30、4 字符、四槽位（槽起点 x≈3/23/43/63）的 NWAFU 图形验证码；

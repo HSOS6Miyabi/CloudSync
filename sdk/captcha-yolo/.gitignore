@@ -14,4 +14,4 @@ yolo11n.pt
 native/target/
 reports/native_build.log
 reports/winml_probe.stderr.log
-
+scripts/.winml-build/
