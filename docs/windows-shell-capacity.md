@@ -134,3 +134,4 @@ cloudsync storage-usage --root <dir> [--state <dir>] --json          # 无 stora
 - Quick Access 固定依赖 Explorer `pintohome` 动词，个别策略环境下可能不可用，会弹出失败提示。
 - MSIX 菜单条目与本地化标题仅做了静态/清单级验证，未在干净 Windows 11 交互桌面上逐项点选截图。
 - 容量轮询为可见时 30s；后端未提供配额时只能显示未知/工作区用量。
+- WPS 模式的 **WPS cloud preview**（云端缩略图/云端属性）由 WPS 同步代理旁的仅回环认证服务提供，位于设置→账户；它不依赖 WinFsp 挂载。其接线、安全边界、测试与限制见 [wps-sync.md](wps-sync.md) 的「桌面 GUI 集成（WPS 模式）」。

@@ -33,6 +33,8 @@ enum Command{
     /// Begin a new history after restoring server files; stop the server first.
     RecoverHistory{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
     Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64,
+        /// Serve beside an exclusive workspace owner (desktop WPS cloud-media mode).
+        #[arg(long)]shared_workspace:bool,
         #[arg(long,default_value_t=30)]history_days:u64,#[arg(long,default_value_t=10*1024*1024*1024u64)]history_bytes:u64,
         #[arg(long,default_value_t=7)]staging_days:u64,#[arg(long,default_value_t=0)]staging_bytes:u64,#[arg(long,default_value_t=0)]workspace_bytes:u64},
     /// Access a Restic repository using the native Rust engine.
@@ -160,7 +162,7 @@ fn run()->Result<()>{
             let epoch=index.start_recovery_history(&workspace)?;
             println!("RECOVERY HISTORY {epoch}");Ok(())
         },
-        Command::Server{root,state,listen,unix_socket,socket_mode,interval,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy)?.with_document_indexer_from_env()?.with_wps_cloud_media_from_env()?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
+        Command::Server{root,state,listen,unix_socket,socket_mode,interval,shared_workspace,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy_mode(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy,shared_workspace)?.with_document_indexer_from_env()?.with_wps_cloud_media_from_env()?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
         Command::Restic{storage,command}=>{
             use cloudsync::restic as r;
             let config=cloudsync::remote_store::Config::read(&storage)?;

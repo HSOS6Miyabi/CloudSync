@@ -12,6 +12,9 @@ use dav_server::{DavHandler,davpath::DavPath,ls::DavLockSystem,memls::MemLs};
 #[derive(Clone)]
 pub struct Server{
     pub w:Workspace,
+    /// Opened next to an exclusive workspace owner (desktop WPS cloud-media
+    /// server). Stop through `cloud-media.stop.request` or process shutdown.
+    shared_workspace:bool,
     pub(crate) document_indexer:Option<Arc<crate::document_indexer::DocumentIndexer>>,
     /// Optional WPS native cloud thumbnail / cloud properties service. Absent
     /// means `/v1/thumbnail` stays local-only and `/v1/wps/properties` is 503.
@@ -57,10 +60,16 @@ struct PutChunk{id:String,index:usize}
 impl Server{
     pub fn open(root:&Path,state:&Path,token:String)->Result<Self>{Self::open_with_policy(root,state,token,crate::storage::Policy::default())}
     pub fn open_with_policy(root:&Path,state:&Path,token:String,storage:crate::storage::Policy)->Result<Self>{
+        Self::open_with_policy_mode(root,state,token,storage,false)
+    }
+    /// Open the server without taking the workspace `instance.lock`s so it can
+    /// run alongside the WPS sync agent (which keeps the locks). The desktop
+    /// uses this only for its loopback, token-authenticated cloud-media reads.
+    pub fn open_with_policy_mode(root:&Path,state:&Path,token:String,storage:crate::storage::Policy,shared_workspace:bool)->Result<Self>{
         storage.validate()?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let startup=std::time::Instant::now();
-        let w=Workspace::open(root,state)?;
+        let w=if shared_workspace{Workspace::open_shared(root,state)?}else{Workspace::open(root,state)?};
         let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
         db.recover(&w)?;
         // Subscribe before the initial observation so that changes made during
@@ -74,12 +83,12 @@ impl Server{
         let (mode,cursor)=crate::journal::plan_server(&w,&db,crate::observer::Scan::Full(true),true)?;
         Self::observe_mode(&w,&mut db,mode)?;
         crate::journal::save(&db,cursor.as_ref())?;
-        crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
+        if !shared_workspace{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;}
         eprintln!("INDEX STARTUP ready_ms={}",startup.elapsed().as_millis());
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,document_indexer:None,wps_media:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
+        Ok(Self{w,shared_workspace,document_indexer:None,wps_media:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
@@ -125,6 +134,7 @@ impl Server{
         .route("/v1/events",get(events)).route("/v1/ws",get(ws))
         .route("/dav",any(dav)).route("/dav/",any(dav)).route("/dav/{*path}",any(dav))
         .layer(DefaultBodyLimit::max(64*1024*1024))
+        .layer(middleware::from_fn_with_state(self.clone(),shared_read_only))
         .layer(middleware::from_fn_with_state(self.clone(),authorize))
         .with_state(self.clone())
     }
@@ -180,9 +190,19 @@ impl Server{
             if let Some(indexer)=&self.document_indexer{indexer.wait_parent_closed().await;}
             else{std::future::pending::<()>().await;}
         };
+        let shared_workspace=self.shared_workspace;
+        let shared_stop_path=self.w.state.join("cloud-media.stop.request");
+        let shared_stop=async move{
+            if !shared_workspace{std::future::pending::<()>().await;}
+            loop{
+                if shared_stop_path.is_file(){let _=std::fs::remove_file(&shared_stop_path);break;}
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
         let result=tokio::select!{
             _=crate::listener::shutdown_signal()=>Ok(()),
             _=parent_closed=>Ok(()),
+            _=shared_stop=>Ok(()),
             result=tasks.join_next()=>match result{Some(Ok(v))=>v.map_err(anyhow::Error::from),Some(Err(e))=>Err(e.into()),None=>Ok(())},
         };
         watcher.abort();
@@ -357,6 +377,24 @@ async fn authorize(State(s):State<Server>,req:Request<Body>,next:Next)->Response
             ensure!(db.epoch()?==epoch&&db.history_checkpoint(seq)?.as_deref()==Some(hash.as_str()),"remote history changed");
             Ok(())
         }).await{return error.into_response();}
+    }
+    next.run(req).await
+}
+
+/// In `--shared-workspace` mode the sync agent owns the exclusive workspace
+/// locks. Keep the companion HTTP server read-only so token holders cannot
+/// race the agent's writes or DAV mutations; only read endpoints and the
+/// explicitly read-side POST queries are allowed. Stop still uses the
+/// filesystem marker handled by `run`.
+async fn shared_read_only(State(s):State<Server>,req:Request<Body>,next:Next)->Response{
+    if s.shared_workspace{
+        let method=req.method().as_str();
+        let path=req.uri().path();
+        let read_post=matches!(path,"/v1/tree/branches"|"/v1/tree/leaves"|"/v1/sketch/lookup"|"/v1/index/search");
+        let read_dav=path.starts_with("/dav")&&matches!(method,"PROPFIND"|"REPORT");
+        if !(matches!(method,"GET"|"HEAD"|"OPTIONS")||read_post||read_dav){
+            return (StatusCode::FORBIDDEN,"shared workspace server is read-only").into_response();
+        }
     }
     next.run(req).await
 }

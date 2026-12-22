@@ -274,12 +274,37 @@ cloudsync.exe server --root <WPS同步根> --state <WPS同步的state目录> --l
 
 ### 兼容性与已知边界
 
-- 桌面 GUI 的 WPS 模式目前只启动 `wps` 同步代理，不启动 HTTP `server`；本轮提供的是 HTTP API/SDK 能力与后台服务接线，尚未在桌面 UI 新增缩略图/云属性展示面板，也未把 `CLOUDSYNC_WPS_STORAGE` 自动注入 GUI 启动的进程。
+- 桌面 GUI 的 WPS 模式现已自动管理本地云端媒体 HTTP 服务并提供预览面板，见下节「桌面 GUI 集成（WPS 模式）」；GUI 启动的伴随 server 注入 `CLOUDSYNC_WPS_THUMBNAIL_POLICY=cloud_first`，因此未显式配置时预览优先云端、失败自动回退本地。手动启动的 `cloudsync server` 仍保持 `thumbnail_policy` 默认 `local`，要使用云端缩略图请设置存储 `options.thumbnail_policy=cloud_first`/`cloud` 或该环境变量。
 - 云属性仅在本地基线与条目一致时可用；本地未同步修改后、或 WPS 新版本尚未同步完成时，返回 404（属性）或走本地（缩略图），不猜测旧云对象。已下载文件的 cloud-first 使用 `wps_base` 中同一个 `remote_id`（不会因本地修改上传新 `fver` 而改变）。
 - 未发现 EXIF/原图分辨率/相机参数的原生 HTTP 接口；云属性面板只能展示 metadata 字段；缩略图尺寸是缩略图本身的尺寸，不等同原图尺寸。原生 `KFileThumbnailStorage` 的缓存宽高/状态只在客户端本地 SQLite，未接入。
 - v3 group thumbnail 与 v1 thumbnail 实测对图片也不可用（403 thumbnailNotSupported / 405），保留为研究结论；`/api/v5/files/pic/thumbnail` 的 `failed.<id>.result`（如 `thumbnailNotSupported`）是唯一的“不支持”信号。签名 URL 为短时地址，SDK 每次按需获取，不持久化、不返回给 HTTP 客户端、不写日志。
 - 云端缩略图/属性调用不触碰 `/download`、range 或对象存储原文件；SDK mock 测试断言 metadata 路径不是下载路径。服务端对云请求的响应体严格限长，对签名 URL 主机做白名单，防止上游返回值造成 SSRF/超大图。
 - 当前 `wps` 同步结束后不会主动预热云端缩略图；`/v1/wps/properties` 的 ACL 字段中 `file_acl` 实测只含 `modify`，完整权限以 `user_acl` 为准（不同账号/文件可能不同）。
+
+### 桌面 GUI 集成（WPS 模式，2026-12-22）
+
+**接线**（`windows/main.cpp`）：WPS 模式连接时 GUI 同时启动 `wps` 同步代理与一个**仅回环、需认证**的云端媒体 `cloudsync server`；断开、切换模式、代理退出或退出应用时两者一起停止。
+
+```text
+cloudsync.exe server --root <WPS 同步根> --state <同一 state 目录> --listen 127.0.0.1:0 --shared-workspace
+env: CLOUDSYNC_TOKEN=<随机 64 位十六进制 token>
+     CLOUDSYNC_WPS_STORAGE=<WPS 存储 JSON 路径>   # 不是 Cookie 值；Cookie 仍走现有 DPAPI 托管/环境引用
+```
+
+- **为什么需要 `--shared-workspace`**：`wps` 代理与 `server` 都通过 `Workspace::open` 独占 `root\.cloudsync-work\instance.lock` 与 `state\instance.lock`；两个普通 `server`/代理无法同时打开同一 root+state（实测报 `workspace or index already in use`）。`Server::open_with_policy_mode(..., shared_workspace=true)` 改用 `Workspace::open_shared` 跳过这两把锁，供桌面伴随服务以只读模式运行。shared 模式下 HTTP/DAV 写操作会被 403 拒绝（仅 GET/HEAD/OPTIONS、只读 POST 查询与 DAV PROPFIND/REPORT 允许），并跳过启动期 `catalog::prune`/`prune_history`，避免与锁持有者竞争或删除其历史文件。`Workspace` 创建工作目录时容忍并发 `AlreadyExists`，其余独占调用行为不变。
+- **生命周期**：GUI 通过 stdout/stderr 合并管道读取 `CloudSync listening on 127.0.0.1:<port>` 获取实际临时端口（`:0` 绑定，避免固定端口冲突）；子进程加入现有 Job Object（GUI 崩溃时一并终止）。停止时先写 `state\cloud-media.stop.request`，`server` 的 shared 模式在 `run()` 中轮询该文件并优雅退出（退出码 0，删除停止文件）；超时则 `TerminateProcess` 兜底。`launch()`/`finish_quit()`/代理退出分支均同步清理，不复用旧句柄。
+- **Token**：首次需要时用 `BCryptGenRandom` 生成 32 字节（64 hex）随机 token，经 DPAPI 保存为当前 profile 的 `CloudMediaToken`（`load_secret`/`save_secret`），仅通过 `CLOUDSYNC_TOKEN` 环境变量传给子进程；不写入命令行、注册表明文、日志或界面。token 不合法/缺失时重新生成；子进程环境构造时移除继承的旧 `CLOUDSYNC_TOKEN`/`CLOUDSYNC_WPS_STORAGE`。
+- **面板**：**设置 → 账户 → WPS cloud preview**（仅 WPS 模式显示；en-US / zh-CN）。可输入相对路径、用 `Choose file…` 选择同步根内文件、或 `Use latest recent file` 取最近活动（非 `removed`）。预览需要文件已进入 WPS 同步索引：GUI 先带 Bearer token 调用 `/v1/snapshot`，按路径（大小写不敏感回退）取得**精确的** `modified`（纳秒十进制直接解析 raw JSON，避免 double 丢精度）、`size`、`hash`，再请求 `/v1/thumbnail?...&max_edge=256` 与 `/v1/wps/properties?...`，只读这两个端点，不调用下载接口。
+- **来源/回退显示**：读取 `x-cloudsync-thumbnail-source`：`cloud` 显示「来源：云端缩略图」；`local` 显示「来源：本地回退」并注明云端不可用/策略优先本地；策略为 `local` 时提示设 `options.thumbnail_policy=cloud_first`；无缩略图（404，如 `thumbnailNotSupported` 或未索引）明确显示「无可用缩略图」，不伪造图片。属性区显示 name/kind·size/version/modified/owner/space/storage zone/link/permissions/attribute 数量；403/404/409/502/503 分别给出可操作提示；本地路径校验拒绝 `..`、越界绝对路径和非法字符，全部查询值 UTF-8 URL 编码；响应体上限 snapshot 64 MiB、缩略图 8 MiB、属性 4 MiB。重连/新请求使旧请求失效时会清理 busy 状态，避免永久 Loading。
+- **错误与资源**：HTTP 客户端为 WinHTTP，仅连接 `127.0.0.1:<解析端口>` 并显式禁用代理；请求在后台线程执行，UI 只显示状态/属性/图片（最大 240×160 缩略图槽）；预览失败不会断开同步。`cloudsync.exe` 缺失、WPS 配置失效或 server 启动失败时，同步代理继续工作，面板显示 `Cloud media server unavailable: …`，`Load preview` 可重试启动。
+- **限制**：本地回退缩略图依赖本机 DocumentIndexer 服务（`/v1/thumbnail` 的 local 源）；桌面端尚未启动/配置 DocumentIndexer，因此在只有 GUI 的机器上本地回退或云失败且无本地索引时可能没有图片，但云属性仍可显示；GUI 已默认注入 `cloud_first`，正常应显示云端缩略图。预览仅对已同步且本地条目与 WPS 基线一致的索引条目生效（本地修改未同步 → 属性 404/缩略图回退）；不包含 EXIF/原图分辨率；transform（加密/压缩）对象的云缩略图行为仍是未 live 验证边界。`--shared-workspace` 强制只读 HTTP/DAV，跳过启动期 prune；仍假设独占锁持有者（`wps` 代理）是唯一工作区写者。两进程各自持有 WPS SDK 客户端，手工刷新会话时可能重复续期（均使用同一 Cookie/state，未做跨进程锁）。本次未用真实 WPS 账号做桌面点击级 live 验证，真实网络下 GUI 的缩略图/属性显示需用有效 Cookie 再走一遍。
+
+**本轮验证**（2026-12-22 本机 x64）：
+
+- `cargo check --bin cloudsync` 通过；`cargo build --release --bin cloudsync` 成功（生成 34,063,360 字节 `target/release/cloudsync.exe` 并复制到 `windows/build/Release/`）。
+- WinUI Release 构建成功（`windows/build/Release/CloudSyncDesktop.exe`，新增 `winhttp` 链接）。`tests/windows-desktop.ps1`（zh-CN）与 `CLOUDSYNC_UI_LANGUAGE=en-US` `--smoke-test` 均 PASS；新增断言覆盖：token 长度/唯一性、URL 编码、仅 `127.0.0.1:<1..65535>` 监听行解析、路径遍历/越界拒绝、快照纳秒 `modified` 精度与字段提取、属性格式化、云端来源/本地回退/错误三态 UI、zh-CN 文案、`CLOUDSYNC_TOKEN` + `CLOUDSYNC_WPS_STORAGE` 子进程环境注入。
+- `windows/wps_cloud_media_test.ps1`（真实进程 E2E）PASS：primary `server` 持有 root/state 锁时，`server --shared-workspace` 仍成功在另一临时回环端口监听且 `CLOUDSYNC_WPS_STORAGE` 生效；无 token/错 token → 401；合法 token snapshot → 200；未映射文件 `/v1/wps/properties` → 404（非 503，说明 WPS media 已启用）；写 `cloud-media.stop.request` 后 shared server 以 0 退出且停止文件被清理，primary 继续服务。
+- 未验证：真实 WPS 凭据下 GUI 从 `Wps 365` 连接自动拉起 server → 点击缩略图的完整 live 链路（需要有效会话）；`thumbnail_policy=local` 下依赖外部 DocumentIndexer 的本地回退；`--shared-workspace` 与 HTTP 写/DAV/并发客户端混用的安全性（当前仅桌面预览 GET 使用）。
 
 ### 测试与验证（本轮实跑）
 

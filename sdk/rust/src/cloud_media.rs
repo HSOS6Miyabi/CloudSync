@@ -124,7 +124,10 @@ impl ThumbnailPolicy {
                     "false" | "0" | "no" | "off" => Ok(Self::Local),
                     _ => bail!("WPS option cloud_thumbnail_preferred must be true or false"),
                 },
-                None => Ok(Self::Local),
+                None => match std::env::var("CLOUDSYNC_WPS_THUMBNAIL_POLICY") {
+                    Ok(value) if !value.trim().is_empty() => Self::parse(value.trim()),
+                    _ => Ok(Self::Local),
+                },
             },
         }
     }

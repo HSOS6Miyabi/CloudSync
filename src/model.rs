@@ -8,16 +8,30 @@ pub use wps365_sdk::model::{digest, valid_hash, valid_path, Entry, WORK};
 pub const MAX_CHUNK: usize = 1024 * 1024;
 pub type Entries = BTreeMap<String, Entry>;
 #[derive(Clone)]
-pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, _locks: std::sync::Arc<(File,File)> }
+pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, _locks: Option<std::sync::Arc<(File,File)>> }
 impl Workspace {
     pub fn open(root: &Path, state: &Path) -> Result<Self> {
+        Self::open_mode(root, state, false)
+    }
+    /// Open a second, read-mostly view over a workspace whose exclusive locks
+    /// are owned by another process.
+    ///
+    /// The Windows desktop WPS mode runs a loopback-only cloud-media HTTP
+    /// server next to the `wps` sync agent. The agent owns `instance.lock`;
+    /// the server only reads the index, the WPS baseline and serves
+    /// authenticated GET endpoints. It must not perform workspace-owned
+    /// destructive transitions (detach, recovery, local edits) in this mode.
+    pub fn open_shared(root: &Path, state: &Path) -> Result<Self> {
+        Self::open_mode(root, state, true)
+    }
+    fn open_mode(root: &Path, state: &Path, shared: bool) -> Result<Self> {
         let root=root.canonicalize().context("open workspace")?;
         ensure!(root.is_dir(),"workspace must be a directory");
         fs::create_dir_all(state)?;
         let state=state.canonicalize()?;
         ensure!(!state.starts_with(&root),"state must be outside workspace");
         let work=root.join(WORK);
-        if !work.exists(){fs::create_dir(&work)?;}
+        if !work.exists(){match fs::create_dir(&work){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())};}
         let m=fs::symlink_metadata(&work)?;
         ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid work directory");
         let identity=file_key(&root,&fs::metadata(&root)?);
@@ -30,7 +44,7 @@ impl Workspace {
             fs2::FileExt::try_lock_exclusive(&f).with_context(||format!("workspace or index already in use: {}",p.display()))?;
             Ok(f)
         }
-        let locks=std::sync::Arc::new((lock(&work.join("instance.lock"))?,lock(&state.join("instance.lock"))?));
+        let locks=if shared{None}else{Some(std::sync::Arc::new((lock(&work.join("instance.lock"))?,lock(&state.join("instance.lock"))?)))};
         Ok(Self{root,state,work,identity,work_identity,_locks:locks})
     }
     pub fn verify(&self)->Result<()> {

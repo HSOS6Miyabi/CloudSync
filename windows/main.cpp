@@ -21,6 +21,8 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <wincrypt.h>
+#include <bcrypt.h>
+#include <winhttp.h>
 #include <filesystem>
 #include <functional>
 #include <stdexcept>
@@ -32,6 +34,7 @@
 #include <algorithm>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
@@ -41,6 +44,7 @@
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
@@ -144,11 +148,11 @@ std::wstring load_secret(const wchar_t* name=L"Token"){
     SecureZeroMemory(plain.pbData,plain.cbData);LocalFree(plain.pbData);return out;
 }
 std::vector<std::pair<std::wstring,std::wstring>> storage_environment(std::wstring const& path);
-std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring const& password={},std::wstring const& storage={}){
+std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring const& password={},std::wstring const& storage={},std::wstring const& wpsStorage={}){
     auto credentials=storage_environment(storage);
     LPWCH block=GetEnvironmentStringsW();if(!block)throw std::runtime_error("cannot read environment");
     std::vector<std::wstring> entries;
-    for(auto p=block;*p;p+=wcslen(p)+1){std::wstring s(p);if(!s.starts_with(L"=")&&(_wcsnicmp(s.c_str(),L"CLOUDSYNC_TOKEN=",16)==0||_wcsnicmp(s.c_str(),L"RESTIC_PASSWORD=",16)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_DESKTOP_PROFILE=",26)==0))continue;entries.push_back(std::move(s));}
+    for(auto p=block;*p;p+=wcslen(p)+1){std::wstring s(p);if(!s.starts_with(L"=")&&(_wcsnicmp(s.c_str(),L"CLOUDSYNC_TOKEN=",16)==0||_wcsnicmp(s.c_str(),L"RESTIC_PASSWORD=",16)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_DESKTOP_PROFILE=",26)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_WPS_STORAGE=",23)==0))continue;entries.push_back(std::move(s));}
     FreeEnvironmentStringsW(block);
     for(auto& [name,value]:credentials){
         auto prefix=name+L"=";
@@ -156,6 +160,7 @@ std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring co
         entries.push_back(prefix+value);SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));
     }
     entries.push_back(L"CLOUDSYNC_TOKEN="+token);entries.push_back(L"RESTIC_PASSWORD="+password);entries.push_back(L"CLOUDSYNC_DESKTOP_PROFILE="+profileId);
+    if(!wpsStorage.empty()){entries.push_back(L"CLOUDSYNC_WPS_STORAGE="+wpsStorage);entries.push_back(L"CLOUDSYNC_WPS_THUMBNAIL_POLICY=cloud_first");}
     std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> out;for(auto const& s:entries){out.insert(out.end(),s.begin(),s.end());out.push_back(0);}out.push_back(0);
     for(auto& entry:entries)SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));
@@ -666,6 +671,224 @@ CapacityInfo parse_capacity(std::string const& raw){
     catch(hresult_error const& e){info.valid=false;info.state=L"error";info.error=std::wstring(e.message());}
     return info;
 }
+// ---- WPS cloud media preview helpers (loopback HTTP, no file content) -----
+struct CloudHttpResponse{DWORD status=0;std::string body;std::wstring contentType,thumbnailSource,error;};
+std::string utf8_bytes(std::wstring const& value){
+    if(value.empty())return {};
+    int n=WideCharToMultiByte(CP_UTF8,0,value.data(),static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
+    if(n<=0)throw std::runtime_error("Cannot encode text as UTF-8");
+    std::string out(static_cast<size_t>(n),'\0');
+    WideCharToMultiByte(CP_UTF8,0,value.data(),static_cast<int>(value.size()),out.data(),n,nullptr,nullptr);
+    return out;
+}
+std::string url_encode(std::wstring const& value){
+    auto bytes=utf8_bytes(value);std::string out;out.reserve(bytes.size()*3);
+    static constexpr char hex[]="0123456789ABCDEF";
+    for(unsigned char c:bytes){
+        if((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'||c=='~')out.push_back(static_cast<char>(c));
+        else{out.push_back('%');out.push_back(hex[c>>4]);out.push_back(hex[c&15]);}
+    }
+    return out;
+}
+std::string json_escape_utf8(std::wstring const& value){
+    auto bytes=utf8_bytes(value);std::string out;out.reserve(bytes.size()+8);
+    static constexpr char hex[]="0123456789abcdef";
+    for(unsigned char c:bytes){
+        if(c=='"'||c=='\\'){out.push_back('\\');out.push_back(static_cast<char>(c));}
+        else if(c=='\b')out+="\\b";else if(c=='\f')out+="\\f";else if(c=='\n')out+="\\n";else if(c=='\r')out+="\\r";else if(c=='\t')out+="\\t";
+        else if(c<0x20){out+="\\u00";out.push_back(hex[c>>4]);out.push_back(hex[c&15]);}
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+bool json_raw_field(std::string const& object,std::string const& key,std::string& value){
+    auto needle="\""+key+"\":";
+    auto pos=object.find(needle);if(pos==std::string::npos)return false;
+    pos+=needle.size();while(pos<object.size()&&(object[pos]==' '||object[pos]=='\t'||object[pos]=='\r'||object[pos]=='\n'))++pos;
+    if(pos>=object.size())return false;
+    if(object[pos]=='"'){
+        ++pos;std::string out;
+        while(pos<object.size()&&object[pos]!='"'){
+            if(object[pos]=='\\'&&pos+1<object.size()){
+                char c=object[pos+1];
+                if(c=='"'||c=='\\'||c=='/'){out.push_back(c);pos+=2;continue;}
+                if(c=='n'){out.push_back('\n');pos+=2;continue;}
+                if(c=='t'){out.push_back('\t');pos+=2;continue;}
+                if(c=='r'){out.push_back('\r');pos+=2;continue;}
+                if(c=='u'&&pos+5<object.size()){unsigned code=0;try{code=std::stoul(object.substr(pos+2,4),nullptr,16);}catch(...){return false;}if(code<0x80)out.push_back(static_cast<char>(code));pos+=6;continue;}
+            }
+            out.push_back(object[pos++]);
+        }
+        if(pos>=object.size()||object[pos]!='"')return false;value=std::move(out);return true;
+    }
+    auto start=pos;
+    while(pos<object.size()&&(std::isdigit(static_cast<unsigned char>(object[pos]))||object[pos]=='-'||object[pos]=='.'||object[pos]=='e'||object[pos]=='E'||object[pos]=='+'))++pos;
+    if(pos==start)return false;value=object.substr(start,pos-start);return true;
+}
+bool json_find_snapshot_entry(std::string const& body,std::wstring const& path,std::string& object){
+    try{
+        std::string key="\""+json_escape_utf8(path)+"\":";
+        auto entries=body.find("\"entries\":");if(entries==std::string::npos)return false;
+        auto pos=body.find(key,entries+10);if(pos==std::string::npos)return false;
+        pos+=key.size();while(pos<body.size()&&(body[pos]==' '||body[pos]=='\t'||body[pos]=='\r'||body[pos]=='\n'))++pos;
+        if(pos>=body.size()||body[pos]!='{')return false;
+        size_t start=pos,depth=0;bool inString=false;
+        for(;pos<body.size();++pos){
+            char c=body[pos];
+            if(inString){if(c=='\\'){++pos;continue;}if(c=='"')inString=false;continue;}
+            if(c=='"'){inString=true;continue;}
+            if(c=='{')++depth;
+            else if(c=='}'){--depth;if(!depth){if(pos-start>4*1024*1024)return false;object=body.substr(start,pos-start+1);return true;}}
+        }
+    }catch(...){}
+    return false;
+}
+bool snapshot_entry_name_ci(std::string const& body,std::wstring const& wanted,std::wstring& actual){
+    try{
+        auto root=Windows::Data::Json::JsonObject::Parse(to_hstring(body));
+        if(!root.HasKey(L"entries"))return false;
+        for(auto const& item:root.GetNamedObject(L"entries")){
+            auto key=std::wstring(item.Key());
+            if(same_text_ci(key,wanted)){actual=key;return true;}
+        }
+    }catch(...){}
+    return false;
+}
+std::wstring normalize_cloud_file_path(std::wstring raw,fs::path const& root){
+    raw=trim_copy(raw);if(raw.empty())return {};
+    std::replace(raw.begin(),raw.end(),L'\\',L'/');
+    bool absolute=(raw.size()>=2&&iswalpha(raw[0])&&raw[1]==L':')||raw.starts_with(L"//")||raw.starts_with(L"/");
+    if(absolute){
+        std::error_code ec;auto file=fs::canonical(fs::path(raw),ec);
+        if(ec||!fs::is_regular_file(file,ec)||ec)throw std::runtime_error("Choose an existing file inside the WPS 365 synchronized folder.");
+        auto base=fs::canonical(root,ec);if(ec)throw std::runtime_error("The WPS 365 synchronized folder is unavailable.");
+        auto rel=fs::relative(file,base,ec);if(ec||rel.empty())throw std::runtime_error("Choose a file inside the WPS 365 synchronized folder.");
+        auto text=rel.generic_wstring();
+        if(text==L".."||text.starts_with(L"../"))throw std::runtime_error("Choose a file inside the WPS 365 synchronized folder.");
+        return text;
+    }
+    std::wstring out;size_t start=0;
+    while(start<=raw.size()){
+        auto slash=raw.find(L'/',start);auto part=raw.substr(start,slash==std::wstring::npos?std::wstring::npos:slash-start);
+        if(part==L"."){}
+        else if(part.empty()||part==L"..")throw std::runtime_error("Use a relative file path inside the WPS 365 synchronized folder.");
+        else{
+            for(wchar_t c:part)if(c<0x20||c==L':'||c==L'*'||c==L'?'||c==L'"'||c==L'<'||c==L'>'||c==L'|')throw std::runtime_error("The WPS 365 file path contains an unsupported character.");
+            if(!out.empty())out.push_back(L'/');out+=part;
+        }
+        if(slash==std::wstring::npos)break;start=slash+1;
+    }
+    return out;
+}
+std::wstring wps_thumbnail_policy(std::wstring const& config){
+    try{
+        auto json=read_storage_json(fs::path(config));auto options=storage_map(json,L"options");
+        std::wstring policy=lower_copy(options.contains(L"thumbnail_policy")?options.at(L"thumbnail_policy"):L"");
+        if(policy.empty())policy=(options.contains(L"cloud_thumbnail_preferred")&&options.at(L"cloud_thumbnail_preferred")==L"true")?L"cloud_first":L"local";
+        if(policy==L"cloud")policy=L"cloud_first";
+        return policy;
+    }catch(...){return L"local";}
+}
+std::wstring generate_cloud_media_token(){
+    unsigned char bytes[32]{};
+    if(BCryptGenRandom(nullptr,bytes,sizeof bytes,BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0)throw std::runtime_error("Cannot generate a secure cloud media access token");
+    static constexpr wchar_t hex[]=L"0123456789abcdef";std::wstring token;token.reserve(sizeof(bytes)*2);
+    for(auto b:bytes){token.push_back(hex[b>>4]);token.push_back(hex[b&15]);}
+    SecureZeroMemory(bytes,sizeof bytes);return token;
+}
+std::wstring load_or_create_cloud_media_token(){
+    auto saved=load_secret(L"CloudMediaToken");
+    bool strong=saved.size()>=64;
+    if(strong)for(wchar_t c:saved)if(!iswxdigit(c)){strong=false;break;}
+    if(strong)return saved;
+    SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
+    auto token=generate_cloud_media_token();save_secret(token,L"CloudMediaToken");return token;
+}
+bool parse_cloud_listening_endpoint(std::string const& raw,std::wstring& endpoint,unsigned short& port){
+    const std::string marker="CloudSync listening on 127.0.0.1:";
+    auto pos=raw.find(marker);if(pos==std::string::npos)return false;
+    pos+=marker.size();size_t end=pos;while(end<raw.size()&&std::isdigit(static_cast<unsigned char>(raw[end])))++end;
+    if(end==pos||end-pos>5)return false;
+    auto value=std::stoul(raw.substr(pos,end-pos));if(value<1||value>65535)return false;
+    port=static_cast<unsigned short>(value);endpoint=L"http://127.0.0.1:"+std::to_wstring(value);return true;
+}
+CloudHttpResponse cloud_http_get(std::wstring const& pathAndQuery,unsigned short port,std::wstring const& token,size_t maxBytes){
+    CloudHttpResponse out;
+    HINTERNET session=WinHttpOpen(L"CloudSyncDesktop/1.0",WINHTTP_ACCESS_TYPE_NO_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
+    if(!session){out.error=L"cannot initialize the local HTTP client";return out;}
+    WinHttpSetTimeouts(session,5000,5000,20000,20000);
+    HINTERNET connection=nullptr,request=nullptr;
+    auto close=[&](){if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);};
+    connection=WinHttpConnect(session,L"127.0.0.1",port,0);
+    if(!connection){out.error=L"cannot connect to the local cloud media server";close();return out;}
+    request=WinHttpOpenRequest(connection,L"GET",pathAndQuery.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,0);
+    if(!request){out.error=L"cannot create the local cloud media request";close();return out;}
+    std::wstring headers=L"Authorization: Bearer "+token+L"\r\nAccept: application/json, image/*\r\nCache-Control: no-store\r\n";
+    if(!WinHttpSendRequest(request,headers.c_str(),static_cast<DWORD>(headers.size()),WINHTTP_NO_REQUEST_DATA,0,0,0)||!WinHttpReceiveResponse(request,nullptr)){
+        out.error=L"the local cloud media server did not respond";close();return out;
+    }
+    DWORD status=0,statusSize=sizeof(status);
+    if(!WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&status,&statusSize,WINHTTP_NO_HEADER_INDEX)){
+        out.error=L"the local cloud media server returned an invalid response";close();return out;
+    }
+    out.status=status;
+    auto read_header=[&](wchar_t const* name,std::wstring& target){
+        DWORD size=0;WinHttpQueryHeaders(request,WINHTTP_QUERY_CUSTOM,name,nullptr,&size,WINHTTP_NO_HEADER_INDEX);
+        if(GetLastError()!=ERROR_INSUFFICIENT_BUFFER||!size)return;
+        std::wstring value(size/sizeof(wchar_t)+1,L'\0');
+        if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CUSTOM,name,value.data(),&size,WINHTTP_NO_HEADER_INDEX)){
+            while(!value.empty()&&value.back()==L'\0')value.pop_back();target=value;
+        }
+    };
+    read_header(L"Content-Type",out.contentType);read_header(L"x-cloudsync-thumbnail-source",out.thumbnailSource);
+    for(;;){
+        DWORD available=0;
+        if(!WinHttpQueryDataAvailable(request,&available)){out.error=L"the local cloud media response was interrupted";close();return out;}
+        if(!available)break;
+        if(out.body.size()+available>maxBytes){out.error=L"the response is too large to display";close();return out;}
+        std::string chunk(available,'\0');DWORD read=0;
+        if(!WinHttpReadData(request,chunk.data(),available,&read)){out.error=L"the local cloud media response was interrupted";close();return out;}
+        if(!read)break;out.body.append(chunk.data(),read);
+    }
+    close();return out;
+}
+std::vector<std::pair<std::wstring,std::wstring>> format_cloud_properties(Windows::Data::Json::JsonObject const& root){
+    std::vector<std::pair<std::wstring,std::wstring>> rows;
+    auto add=[&](std::wstring label,std::wstring value){if(!value.empty())rows.emplace_back(std::move(label),std::move(value));};
+    add(ui::tr(L"Name"),json_string(root,L"name"));
+    auto kind=json_string(root,L"kind");uint64_t size=0,version=0,modified=0;
+    if(json_uint(root,L"size",size)){
+        std::wstring text;
+        if(kind==L"file")text=ui::tr(L"File");else if(kind==L"dir")text=ui::tr(L"Folder");else if(!kind.empty())text=kind;
+        if(!text.empty())text+=L" · ";text+=size_text(size);add(ui::tr(L"Size"),text);
+    }
+    if(json_uint(root,L"version",version))add(ui::tr(L"Version"),std::to_wstring(version));
+    if(json_uint(root,L"modified_at",modified)&&modified>0)add(ui::tr(L"Modified"),time_text(modified));
+    add(ui::tr(L"Owner"),capped_text(json_string(root,L"owner"),200));
+    if(root.HasKey(L"group")){try{add(ui::tr(L"Space"),capped_text(json_string(root.GetNamedObject(L"group"),L"name"),200));}catch(...){}}
+    if(root.HasKey(L"storage")){
+        try{
+            auto zone=root.GetNamedObject(L"storage");auto vendor=json_string(zone,L"vendor"),region=json_string(zone,L"region"),bucket=json_string(zone,L"bucket");
+            std::wstring text=vendor;if(!region.empty())text+=(text.empty()?L"":L" · ")+region;if(!bucket.empty())text+=(text.empty()?L"":L" · ")+bucket;
+            add(ui::tr(L"Cloud storage"),text);
+        }catch(...){}
+    }
+    add(ui::tr(L"Link"),capped_text(json_string(root,L"link_url"),300));
+    if(root.HasKey(L"user_acl")){
+        try{
+            std::wstring flags;
+            for(auto const& item:root.GetNamedObject(L"user_acl")){
+                if(item.Value().ValueType()!=Windows::Data::Json::JsonValueType::Boolean||!item.Value().GetBoolean())continue;
+                auto key=std::wstring(item.Key());std::wstring label=key;
+                if(key==L"read")label=ui::tr(L"Read");else if(key==L"download")label=ui::tr(L"Download");else if(key==L"print")label=ui::tr(L"Print");else if(key==L"modify")label=ui::tr(L"Modify");else if(key==L"rename")label=ui::tr(L"Rename");else if(key==L"delete")label=ui::tr(L"Delete");
+                if(!flags.empty())flags+=L", ";flags+=label;
+            }
+            add(ui::tr(L"Permissions"),flags);
+        }catch(...){}
+    }
+    if(root.HasKey(L"attributes")){try{auto attrs=root.GetNamedObject(L"attributes");add(ui::tr(L"Cloud attributes"),std::to_wstring(attrs.Size())+ui::tr(L" metadata fields"));}catch(...){}}
+    return rows;
+}
 std::wstring mounted_drive_type_label(MountInfo const& m){
     if(m.networkMode||m.driveType==DRIVE_REMOTE)return ui::tr(L"Network drive");
     return ui::tr(L"Local disk");
@@ -783,6 +1006,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     uint64_t nextMountPoll=0,nextCapacityPoll=0;
     std::wstring mountStatusError;
     CapacityInfo capacity;
+    // WPS cloud preview: authenticated loopback cloud-media server + panel.
+    struct CloudPreviewView{
+        UIElement card{nullptr};TextBox path{nullptr};TextBlock server{nullptr},status{nullptr},source{nullptr},note{nullptr},propertiesTitle{nullptr},details{nullptr};
+        Image image{nullptr};Border imageFrame{nullptr};ProgressRing progress{nullptr};Button browseFile{nullptr},useRecent{nullptr},load{nullptr};
+    };
+    CloudPreviewView cloudPreview;
+    struct CloudPreviewResult{
+        std::wstring path,error,thumbnailSource,thumbnailNote,propertiesError;
+        bool thumbnailOk=false,propertiesOk=false;
+        std::string thumbnail;
+        std::vector<std::pair<std::wstring,std::wstring>> properties;
+    };
+    CloudPreviewResult cloudPreviewResult;
+    std::wstring cloudPreviewPath;
+    int cloudPreviewRequest=0,cloudPreviewBusyRequest=0;
+    bool cloudPreviewBusy=false,cloudPreviewAuto=false;
+    HANDLE cloudServer=nullptr,cloudServerPipe=nullptr;
+    std::string cloudServerPending;
+    std::wstring cloudServerEndpoint,cloudServerError,cloudMediaToken,activeConfig;
+    unsigned short cloudServerPort=0;
+    bool cloudServerReady=false,cloudServerStopping=false;
+    uint64_t cloudServerStartedAt=0,cloudServerStopAt=0;
     int settingsStatusKind=0;
     bool storageEditorOpen=false,storageTestBusy=false;
     ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
@@ -1076,6 +1321,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else if(selectedMode==2){cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(remote_check());}
         else{cmd+=L" wps"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
         spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config);
+        activeConfig=selectedMode==3?config:std::wstring{};
+        cloudPreviewRequest++;cloudPreviewBusy=false;cloudPreviewBusyRequest=0;cloudPreviewAuto=false;cloudPreviewResult=CloudPreviewResult{};cloudPreviewPath.clear();
+        if(selectedMode==3){
+            try{start_cloud_media_server();}
+            catch(hresult_error const& e){cloudServerError=std::wstring(e.message());add_log(L"WPS cloud media server could not start: "+cloudServerError);}
+            catch(std::exception const& e){cloudServerError=widen_text(e.what());add_log(L"WPS cloud media server could not start: "+cloudServerError);}
+            update_cloud_preview_controls();apply_cloud_preview_result();
+        }else stop_cloud_media_server_now();
         save_setting(L"ShellRoot",activeRoot.wstring());
         detachButton.IsEnabled(activeCloud);update_mode_cards();refresh_wps_card();
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
@@ -1126,14 +1379,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void stop_agent(bool reconnect){
         if(detaching)throw std::runtime_error("Wait for local file restoration to finish.");
         if(!child){if(reconnect)launch();return;}
-        restart=reconnect;request(L"stop.request");disconnect.IsEnabled(false);apply.IsEnabled(false);update_status(L"Disconnecting",L"Finishing the current synchronization pass.",true,1);
+        restart=reconnect;request_cloud_media_stop();request(L"stop.request");disconnect.IsEnabled(false);apply.IsEnabled(false);update_status(L"Disconnecting",L"Finishing the current synchronization pass.",true,1);
     }
     void quit(){
         quitting=true;restart=false;hide_panel();settings.AppWindow().Hide();settingsVisible=false;
+        cloudPreviewRequest++;
+        if(cloudServer)request_cloud_media_stop();
         if(child){if(!detaching)request(L"stop.request");return;}
         finish_quit();
     }
     void finish_quit(){
+        if(cloudServer)stop_cloud_media_server_now();
         if(timer)timer.Stop();
         if(wpsLoginOpen||wpsLoginWindow||wpsLoginView)close_wps_login();
         release_taskbar_state();
@@ -1167,6 +1423,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto stamp=raw_subdued(hstring(time_text(a.time)),10);stamp.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(stamp);Grid::SetColumn(right,2);row.Children().Append(right);
             ToolTipService::SetToolTip(row,box_value(hstring(a.path)));recent.Children().Append(row);recent.Children().Append(separator());
         }
+        update_cloud_preview_controls();
     }
     void handle_line(std::string const& line){
         using Windows::Data::Json::JsonObject;
@@ -1276,6 +1533,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         catch(std::exception const& e){updateStatus.Text(ui::htr(std::wstring(to_hstring(e.what()))));}
     }
     void poll(){
+        poll_cloud_server();
         if(!smoke&&!quitting){
             // Keep the cached mount list fresh even when only the tray is
             // visible, so opening the tray menu never runs the CLI on the UI
@@ -1300,6 +1558,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(recentDirty){recentDirty=false;render_recent();}
         if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){
             DWORD code=0;GetExitCodeProcess(child,&code);CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;
+            if(cloudServer){request_cloud_media_stop();stop_cloud_media_server_now();}
+            update_cloud_preview_controls();apply_cloud_preview_result();
             bool completedDetach=detachSucceeded||(!code&&detachOnly);
             if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
             detaching=false;detachOnly=false;detachSucceeded=false;activeCloud=false;
@@ -1555,6 +1815,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             else if(registered)wpsConnectionHint.Text(ui::htr(L"Files-On-Demand placeholders are registered. Reconnect to resume syncing, or use Keep files locally and disconnect to detach them. Changing the local folder, index, scope or turning off Files On-Demand requires detaching first."));
         }
         update_mount_controls();
+        update_cloud_preview_controls();
     }
     void set_storage_test_busy(bool busy){
         storageTestBusy=busy;
@@ -1564,6 +1825,345 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(wpsTestStorage)wpsTestStorage.IsEnabled(!busy&&!wpsSetup);
         if(wpsConfigure)wpsConfigure.IsEnabled(!busy&&!child&&!wpsSetup);
         if(storageProgress){storageProgress.IsActive(busy);storageProgress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);}
+    }
+
+    // ---- WPS cloud preview: loopback cloud media server and panel ----------
+    std::wstring cloud_preview_root() const{
+        if(child&&!activeRoot.empty())return activeRoot.wstring();
+        try{auto value=root?trim_copy(std::wstring(root.Text())):std::wstring{};return value.empty()?std::wstring{}:fs::path(value).wstring();}catch(...){return {};}
+    }
+    std::wstring cloud_preview_config() const{
+        if(!activeConfig.empty())return activeConfig;
+        try{return storageConfig?trim_copy(std::wstring(storageConfig.Text())):std::wstring{};}catch(...){return {};}
+    }
+    std::wstring cloud_preview_policy() const{
+        auto policy=wps_thumbnail_policy(cloud_preview_config());
+        if(policy==L"cloud_first"||policy==L"local_first")return policy;
+        return L"local";
+    }
+    int latest_cloud_activity_index() const{
+        for(size_t i=0;i<events.size();++i)if(events[i].action!=L"removed"&&!events[i].path.empty())return static_cast<int>(i);
+        return -1;
+    }
+    void update_cloud_preview_controls(){
+        if(!cloudPreview.card)return;
+        auto m=mode();
+        cloudPreview.card.Visibility(m==3?Visibility::Visible:Visibility::Collapsed);
+        if(!cloudPreview.server)return;
+        std::wstring serverState;bool serverError=false;
+        if(cloudServerReady&&!cloudServerEndpoint.empty())serverState=ui::tr(L"Cloud media server ready on loopback (authenticated).");
+        else if(cloudServer&&!cloudServerStopping)serverState=ui::tr(L"Starting the local cloud media server…");
+        else if(!cloudServerError.empty()){serverState=ui::tr(L"Cloud media server unavailable: ")+capped_text(cloudServerError,240);serverError=true;}
+        else if(m!=3||!child)serverState=ui::tr(L"Connect WPS 365 to start the local cloud media server.");
+        else serverState=ui::tr(L"The local cloud media server is not running. Choose Load preview to retry.");
+        cloudPreview.server.Text(hstring(serverState));
+        if(serverError)cloudPreview.server.Foreground(critical_brush(settings_theme()));else cloudPreview.server.ClearValue(TextBlock::ForegroundProperty());
+        Automation::AutomationProperties::SetLiveSetting(cloudPreview.server,Automation::Peers::AutomationLiveSetting::Polite);
+        bool active=m==3&&!cloudPreviewBusy&&!quitting;
+        if(cloudPreview.load)cloudPreview.load.IsEnabled(active&&(child||cloudServer));
+        if(cloudPreview.browseFile)cloudPreview.browseFile.IsEnabled(active);
+        if(cloudPreview.useRecent)cloudPreview.useRecent.IsEnabled(active&&latest_cloud_activity_index()>=0);
+        if(cloudPreview.path)cloudPreview.path.IsEnabled(active);
+        bool spinning=cloudPreviewBusy||(m==3&&cloudServer&&!cloudServerReady&&!cloudServerStopping);
+        if(cloudPreview.progress){cloudPreview.progress.IsActive(spinning);cloudPreview.progress.Visibility(spinning?Visibility::Visible:Visibility::Collapsed);}
+    }
+    void apply_cloud_preview_result(){
+        if(!cloudPreview.status)return;
+        auto clear_img=[this]{
+            if(cloudPreview.imageFrame)cloudPreview.imageFrame.Visibility(Visibility::Collapsed);
+            if(cloudPreview.image){cloudPreview.image.Source(nullptr);cloudPreview.image.Visibility(Visibility::Collapsed);}
+        };
+        auto clear_source=[this]{
+            if(cloudPreview.source){cloudPreview.source.Text(L"");cloudPreview.source.Visibility(Visibility::Collapsed);cloudPreview.source.ClearValue(TextBlock::ForegroundProperty());}
+            if(cloudPreview.note){cloudPreview.note.Text(L"");cloudPreview.note.Visibility(Visibility::Collapsed);}
+            if(cloudPreview.propertiesTitle)cloudPreview.propertiesTitle.Visibility(Visibility::Collapsed);
+            if(cloudPreview.details){cloudPreview.details.Text(L"");cloudPreview.details.Visibility(Visibility::Collapsed);cloudPreview.details.ClearValue(TextBlock::ForegroundProperty());}
+        };
+        auto policy=cloud_preview_policy();
+        if(cloudPreviewBusy){
+            cloudPreview.status.Text(ui::htr(L"Loading cloud preview…"));cloudPreview.status.ClearValue(TextBlock::ForegroundProperty());
+            clear_source();clear_img();return;
+        }
+        if(!cloudPreviewResult.error.empty()){
+            cloudPreview.status.Text(ui::htr(L"Cloud preview unavailable"));cloudPreview.status.Foreground(critical_brush(settings_theme()));
+            clear_source();clear_img();
+            cloudPreview.note.Text(hstring(cloudPreviewResult.error));cloudPreview.note.Visibility(Visibility::Visible);
+            return;
+        }
+        if(cloudPreviewResult.path.empty()){
+            cloudPreview.status.Text(ui::htr(L"Cloud preview"));cloudPreview.status.ClearValue(TextBlock::ForegroundProperty());
+            clear_source();clear_img();
+            cloudPreview.note.Text(hstring(ui::tr(L"Choose a file in your WPS 365 workspace, or use the latest recent file, to view its cloud thumbnail and cloud properties.")+L" "+ui::tr(L"Thumbnail policy: ")+policy+L"."));
+            cloudPreview.note.Visibility(Visibility::Visible);return;
+        }
+        auto shown=fs::path(cloudPreviewResult.path).filename().wstring();
+        cloudPreview.status.Text(hstring(shown.empty()?cloudPreviewResult.path:shown));cloudPreview.status.ClearValue(TextBlock::ForegroundProperty());
+        if(cloudPreviewResult.thumbnailOk){
+            if(cloudPreviewResult.thumbnailSource==L"cloud"){
+                cloudPreview.source.Text(ui::htr(L"Source: Cloud thumbnail"));cloudPreview.source.Foreground(success_brush(settings_theme()));
+            }else{
+                cloudPreview.source.Text(ui::htr(L"Source: Local fallback"));cloudPreview.source.Foreground(warning_brush(settings_theme()));
+            }
+            cloudPreview.source.Visibility(Visibility::Visible);
+            cloudPreview.note.Text(hstring(cloudPreviewResult.thumbnailNote));cloudPreview.note.Visibility(cloudPreviewResult.thumbnailNote.empty()?Visibility::Collapsed:Visibility::Visible);
+            if(cloudPreview.imageFrame)cloudPreview.imageFrame.Visibility(Visibility::Visible);
+        }else{
+            clear_img();
+            cloudPreview.source.Text(ui::htr(L"Source: No thumbnail available"));cloudPreview.source.ClearValue(TextBlock::ForegroundProperty());cloudPreview.source.Visibility(Visibility::Visible);
+            cloudPreview.note.Text(hstring(cloudPreviewResult.thumbnailNote));cloudPreview.note.Visibility(cloudPreviewResult.thumbnailNote.empty()?Visibility::Collapsed:Visibility::Visible);
+        }
+        if(cloudPreview.propertiesTitle)cloudPreview.propertiesTitle.Visibility(Visibility::Visible);
+        if(cloudPreviewResult.propertiesOk){
+            std::wstring text;
+            for(auto const& row:cloudPreviewResult.properties){if(!text.empty())text+=L"\n";text+=row.first+L": "+row.second;}
+            cloudPreview.details.Text(hstring(text));cloudPreview.details.Visibility(text.empty()?Visibility::Collapsed:Visibility::Visible);cloudPreview.details.ClearValue(TextBlock::ForegroundProperty());
+        }else{
+            cloudPreview.details.Text(hstring(cloudPreviewResult.propertiesError.empty()?ui::tr(L"Cloud properties are unavailable for this file."):cloudPreviewResult.propertiesError));
+            cloudPreview.details.Visibility(Visibility::Visible);cloudPreview.details.Foreground(critical_brush(settings_theme()));
+        }
+    }
+    UIElement make_cloud_preview_card(){
+        auto content=StackPanel();content.Spacing(10);
+        cloudPreview.server=subdued(L"Connect WPS 365 to start the local cloud media server.");cloudPreview.server.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(cloudPreview.server,hstring(L"WpsCloudPreviewServer"));content.Children().Append(cloudPreview.server);
+        cloudPreview.path=TextBox();cloudPreview.path.Header(box_value(ui::htr(L"File in the WPS 365 workspace")));cloudPreview.path.PlaceholderText(ui::htr(L"Relative path, for example Documents/report.docx"));cloudPreview.path.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(cloudPreview.path,hstring(L"WpsCloudPreviewPath"));content.Children().Append(cloudPreview.path);
+        auto actions=StackPanel();actions.Orientation(Orientation::Horizontal);actions.Spacing(8);
+        cloudPreview.load=button(L"Load preview");Automation::AutomationProperties::SetAutomationId(cloudPreview.load,hstring(L"WpsCloudPreviewLoad"));
+        cloudPreview.load.Click([this](auto&&,auto&&){safe([this]{load_wps_cloud_preview();});});actions.Children().Append(cloudPreview.load);
+        cloudPreview.browseFile=button(L"Choose file…");Automation::AutomationProperties::SetAutomationId(cloudPreview.browseFile,hstring(L"WpsCloudPreviewBrowse"));
+        cloudPreview.browseFile.Click([this](auto&&,auto&&){safe([this]{TextBox selected;browse(selected,false);if(!selected.Text().empty()){cloudPreview.path.Text(selected.Text());load_wps_cloud_preview();}});});actions.Children().Append(cloudPreview.browseFile);
+        cloudPreview.useRecent=button(L"Use latest recent file");Automation::AutomationProperties::SetAutomationId(cloudPreview.useRecent,hstring(L"WpsCloudPreviewUseRecent"));
+        cloudPreview.useRecent.Click([this](auto&&,auto&&){safe([this]{auto index=latest_cloud_activity_index();if(index<0)throw std::runtime_error("No recent file is available yet.");cloudPreview.path.Text(hstring(events[static_cast<size_t>(index)].path));load_wps_cloud_preview();});});actions.Children().Append(cloudPreview.useRecent);
+        content.Children().Append(actions);
+        cloudPreview.progress=ProgressRing();cloudPreview.progress.Width(18);cloudPreview.progress.Height(18);cloudPreview.progress.IsActive(false);cloudPreview.progress.Visibility(Visibility::Collapsed);content.Children().Append(cloudPreview.progress);
+        cloudPreview.status=text(L"Cloud preview",16,true);Automation::AutomationProperties::SetAutomationId(cloudPreview.status,hstring(L"WpsCloudPreviewStatus"));content.Children().Append(cloudPreview.status);
+        cloudPreview.imageFrame=Border();cloudPreview.imageFrame.CornerRadius({8,8,8,8});cloudPreview.imageFrame.Padding({6,6,6,6});cloudPreview.imageFrame.Background(brush(128,128,128,18));cloudPreview.imageFrame.HorizontalAlignment(HorizontalAlignment::Left);cloudPreview.imageFrame.Visibility(Visibility::Collapsed);
+        cloudPreview.image=Image();cloudPreview.image.Width(240);cloudPreview.image.Height(160);cloudPreview.image.Stretch(Stretch::Uniform);Automation::AutomationProperties::SetAutomationId(cloudPreview.image,hstring(L"WpsCloudPreviewImage"));cloudPreview.imageFrame.Child(cloudPreview.image);content.Children().Append(cloudPreview.imageFrame);
+        cloudPreview.source=subdued(L"");cloudPreview.source.TextWrapping(TextWrapping::Wrap);cloudPreview.source.Visibility(Visibility::Collapsed);cloudPreview.source.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());Automation::AutomationProperties::SetAutomationId(cloudPreview.source,hstring(L"WpsCloudPreviewSource"));content.Children().Append(cloudPreview.source);
+        cloudPreview.note=subdued(L"");cloudPreview.note.TextWrapping(TextWrapping::Wrap);cloudPreview.note.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(cloudPreview.note,hstring(L"WpsCloudPreviewNote"));content.Children().Append(cloudPreview.note);
+        cloudPreview.propertiesTitle=text(L"Cloud properties",14,true);cloudPreview.propertiesTitle.Visibility(Visibility::Collapsed);content.Children().Append(cloudPreview.propertiesTitle);
+        cloudPreview.details=subdued(L"");cloudPreview.details.TextWrapping(TextWrapping::Wrap);cloudPreview.details.IsTextSelectionEnabled(true);cloudPreview.details.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(cloudPreview.details,hstring(L"WpsCloudPreviewProperties"));content.Children().Append(cloudPreview.details);
+        cloudPreview.card=setting_card(L"WPS cloud preview",L"View a synced file's WPS cloud thumbnail and cloud properties without downloading its content. The preview uses an authenticated loopback-only local server managed with WPS 365.",content);
+        Automation::AutomationProperties::SetAutomationId(cloudPreview.card,hstring(L"WpsCloudPreviewCard"));
+        update_cloud_preview_controls();apply_cloud_preview_result();return cloudPreview.card;
+    }
+    void start_cloud_media_server(){
+        if(mode()!=3||!child||activeRoot.empty()||activeState.empty())throw std::runtime_error("Connect WPS 365 before starting the cloud media server.");
+        auto config=cloud_preview_config();std::error_code ec;
+        if(config.empty()||!fs::is_regular_file(fs::path(config),ec)||ec)throw std::runtime_error("The WPS 365 storage configuration is unavailable.");
+        stop_cloud_media_server_now();
+        auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe,ec)||ec)throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
+        if(cloudMediaToken.empty())cloudMediaToken=load_or_create_cloud_media_token();
+        fs::remove(activeState/L"cloud-media.stop.request",ec);
+        auto cmd=quote(exe.wstring())+L" server --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --listen 127.0.0.1:0 --shared-workspace";
+        auto env=child_environment(cloudMediaToken,L"",config,config);
+        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
+        if(!CreatePipe(&cloudServerPipe,&writer,&sa,0))throw std::runtime_error("Cannot create the cloud media server pipe.");
+        SetHandleInformation(cloudServerPipe,HANDLE_FLAG_INHERIT,0);
+        STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;si.hStdInput=nullptr;
+        PROCESS_INFORMATION pi{};
+        BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
+        SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));CloseHandle(writer);
+        if(!ok){CloseHandle(cloudServerPipe);cloudServerPipe=nullptr;throw std::runtime_error("Cannot start the local cloud media server.");}
+        cloudServer=pi.hProcess;CloseHandle(pi.hThread);if(job)AssignProcessToJobObject(job,cloudServer);
+        cloudServerPending.clear();cloudServerEndpoint.clear();cloudServerPort=0;cloudServerError.clear();cloudServerReady=false;cloudServerStopping=false;cloudServerStartedAt=unix_time();cloudServerStopAt=0;
+        add_log(L"Starting the local WPS cloud media server.");
+        update_cloud_preview_controls();
+    }
+    void request_cloud_media_stop(){
+        if(!cloudServer){cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPort=0;return;}
+        cloudServerStopping=true;cloudServerStopAt=unix_time();cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPort=0;
+        try{std::ofstream out(activeState/L"cloud-media.stop.request",std::ios::trunc);out<<"stop\n";}catch(...){}
+        update_cloud_preview_controls();
+    }
+    void stop_cloud_media_server_now(){
+        if(cloudServer){
+            cloudServerStopping=true;
+            DWORD wait=WaitForSingleObject(cloudServer,1200);
+            if(wait!=WAIT_OBJECT_0){TerminateProcess(cloudServer,0);WaitForSingleObject(cloudServer,2000);}
+            CloseHandle(cloudServer);cloudServer=nullptr;
+            if(cloudServerPipe){CloseHandle(cloudServerPipe);cloudServerPipe=nullptr;}
+        }
+        cloudServerReady=false;cloudServerStopping=false;cloudServerEndpoint.clear();cloudServerPort=0;cloudServerPending.clear();cloudServerStopAt=0;
+        if(!activeState.empty()){std::error_code ec;fs::remove(activeState/L"cloud-media.stop.request",ec);}
+        update_cloud_preview_controls();
+    }
+    void poll_cloud_server(){
+        if(!cloudServer)return;
+        DWORD avail=0;size_t total=0;
+        while(total<262144&&PeekNamedPipe(cloudServerPipe,nullptr,0,nullptr,&avail,nullptr)&&avail){
+            char data[4096];DWORD n=0;if(!ReadFile(cloudServerPipe,data,std::min<DWORD>(avail,sizeof data),&n,nullptr)||!n)break;
+            cloudServerPending.append(data,n);total+=n;
+            size_t nl;
+            while((nl=cloudServerPending.find('\n'))!=std::string::npos){
+                auto line=cloudServerPending.substr(0,nl);cloudServerPending.erase(0,nl+1);if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty())continue;
+                if(!cloudServerReady){
+                    std::wstring endpoint;unsigned short port=0;
+                    if(parse_cloud_listening_endpoint(line,endpoint,port)){
+                        cloudServerEndpoint=endpoint;cloudServerPort=port;cloudServerReady=true;cloudServerError.clear();
+                        add_log(L"WPS cloud media server ready on 127.0.0.1:"+std::to_wstring(port));
+                        update_cloud_preview_controls();
+                        if(cloudPreviewAuto&&!cloudPreviewPath.empty()&&!cloudPreviewBusy){cloudPreviewAuto=false;load_wps_cloud_preview();}
+                    }else if(line.starts_with("Error:")){cloudServerError=capped_text(widen_text(line),300);}
+                    else if(cloudServerError.empty()&&!line.starts_with("INDEX ")&&!line.starts_with("USN JOURNAL")&&!line.starts_with("WPS cloud media enabled"))cloudServerError=capped_text(widen_text(line),300);
+                }else if(line.starts_with("WPS cloud")){add_log(capped_text(widen_text(line),400));}
+            }
+            if(cloudServerPending.size()>1048576)cloudServerPending.clear();
+        }
+        if(!cloudServer)return;
+        if(cloudServerStopping&&cloudServerStopAt&&unix_time()>=cloudServerStopAt+3){TerminateProcess(cloudServer,0);WaitForSingleObject(cloudServer,1000);}
+        if(WaitForSingleObject(cloudServer,0)==WAIT_OBJECT_0){
+            DWORD code=0;GetExitCodeProcess(cloudServer,&code);
+            CloseHandle(cloudServer);CloseHandle(cloudServerPipe);cloudServer=nullptr;cloudServerPipe=nullptr;
+            cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPort=0;
+            bool expected=cloudServerStopping;cloudServerStopping=false;cloudServerStopAt=0;
+            auto detail=cloudServerError;cloudServerError.clear();cloudServerPending.clear();
+            if(!expected&&!quitting){
+                if(detail.empty())detail=ui::tr(L"the local cloud media server stopped unexpectedly");
+                cloudServerError=detail;add_log(L"WPS cloud media server exited: "+detail);
+            }
+            update_cloud_preview_controls();apply_cloud_preview_result();
+        }
+    }
+    CloudPreviewResult fetch_cloud_preview(unsigned short port,std::wstring const& token,std::wstring const& relative,std::wstring const& policy) const{
+        CloudPreviewResult result;result.path=relative;
+        auto fail=[&](std::wstring message){result.error=std::move(message);return result;};
+        auto snap=cloud_http_get(L"/v1/snapshot",port,token,64*1024*1024);
+        if(snap.status==0)return fail(ui::tr(L"The local cloud media server did not respond."));
+        if(snap.status==401)return fail(ui::tr(L"The local cloud media server rejected its access token. Reconnect WPS 365."));
+        if(snap.status!=200)return fail(ui::tr(L"Could not read the WPS synchronized index.")+L" (HTTP "+std::to_wstring(snap.status)+L")");
+        std::string entry;std::wstring actual=relative;
+        if(!json_find_snapshot_entry(snap.body,relative,entry)){
+            if(!snapshot_entry_name_ci(snap.body,relative,actual)||!json_find_snapshot_entry(snap.body,actual,entry))
+                return fail(ui::tr(L"The file is not in the WPS synchronized index yet. Wait for synchronization to finish, or choose another file."));
+        }
+        result.path=actual;
+        std::string kind,hash,sizeText,modifiedText;
+        if(!json_raw_field(entry,"kind",kind)||kind!="file")return fail(ui::tr(L"Choose a file, not a folder."));
+        if(!json_raw_field(entry,"hash",hash)||hash.size()!=64)return fail(ui::tr(L"The synchronized index entry is incomplete. Wait for synchronization to finish."));
+        for(char c:hash)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return fail(ui::tr(L"The synchronized index entry is invalid."));
+        if(!json_raw_field(entry,"modified",modifiedText)||modifiedText.empty())return fail(ui::tr(L"The synchronized index entry has no modification time."));
+        for(char c:modifiedText)if(c<'0'||c>'9')return fail(ui::tr(L"The synchronized index entry has an invalid modification time."));
+        if(!json_raw_field(entry,"size",sizeText)||sizeText.empty())return fail(ui::tr(L"The synchronized index entry has no size."));
+        for(char c:sizeText)if(c<'0'||c>'9')return fail(ui::tr(L"The synchronized index entry has an invalid size."));
+        auto query=L"path="+widen_text(url_encode(actual))+L"&modified="+widen_text(modifiedText)+L"&size="+widen_text(sizeText)+L"&hash="+widen_text(hash);
+        auto thumb=cloud_http_get(L"/v1/thumbnail?"+query+L"&max_edge=256",port,token,8*1024*1024);
+        if(thumb.status==200&&!thumb.body.empty()){
+            result.thumbnailOk=true;result.thumbnail=std::move(thumb.body);
+            auto source=lower_copy(trim_copy(thumb.thumbnailSource));
+            if(source==L"cloud"){
+                result.thumbnailSource=L"cloud";
+                result.thumbnailNote=ui::tr(L"Cloud thumbnail from WPS. The file content was not downloaded.");
+            }else{
+                result.thumbnailSource=L"local";
+                if(policy==L"local")result.thumbnailNote=ui::tr(L"Local thumbnail only: the thumbnail policy is 'local'. Set options.thumbnail_policy to 'cloud_first' to try WPS cloud thumbnails.");
+                else result.thumbnailNote=ui::tr(L"Local fallback: the cloud thumbnail was unavailable or the current policy prefers local.");
+            }
+        }else if(thumb.status==401){
+            result.thumbnailNote=ui::tr(L"The local cloud media server rejected its access token. Reconnect WPS 365.");
+        }else if(thumb.status==409){
+            result.thumbnailNote=ui::tr(L"The file changed while loading the preview. Load the preview again.");
+        }else if(thumb.status==0){
+            result.thumbnailNote=ui::tr(L"The local cloud media server did not respond.");
+        }else if(thumb.status==404){
+            result.thumbnailNote=policy==L"local"?ui::tr(L"No thumbnail available: the thumbnail policy is 'local' and no local index thumbnail was found."):ui::tr(L"No local or cloud thumbnail is available for this file. WPS may not support a thumbnail for this file type, or the file may not be fully synchronized.");
+        }else{
+            result.thumbnailNote=ui::tr(L"Thumbnail request failed.")+L" (HTTP "+std::to_wstring(thumb.status)+L") "+ui::tr(L"Thumbnail policy: ")+policy+L".";
+        }
+        auto props=cloud_http_get(L"/v1/wps/properties?"+query,port,token,4*1024*1024);
+        if(props.status==200&&!props.body.empty()){
+            try{
+                auto root=Windows::Data::Json::JsonObject::Parse(to_hstring(props.body));
+                result.properties=format_cloud_properties(root);result.propertiesOk=!result.properties.empty();
+                if(!result.propertiesOk)result.propertiesError=ui::tr(L"Cloud properties were empty.");
+            }catch(...){result.propertiesError=ui::tr(L"Cloud properties could not be parsed.");}
+        }else if(props.status==401){
+            result.propertiesError=ui::tr(L"The local cloud media server rejected its access token. Reconnect WPS 365.");
+        }else if(props.status==503){
+            result.propertiesError=ui::tr(L"Cloud properties are not configured on the local server. Reconnect WPS 365.");
+        }else if(props.status==404){
+            result.propertiesError=ui::tr(L"Cloud properties are unavailable: this file has no synced WPS cloud mapping yet. Wait for synchronization or choose a synced file.");
+        }else if(props.status==409){
+            result.propertiesError=ui::tr(L"The file changed while loading the preview. Load the preview again.");
+        }else if(props.status==502){
+            result.propertiesError=ui::tr(L"WPS cloud properties request failed. Check WPS sign-in and network access.");
+        }else if(props.status==0){
+            result.propertiesError=ui::tr(L"The local cloud media server did not respond.");
+        }else{
+            result.propertiesError=ui::tr(L"Cloud properties request failed.")+L" (HTTP "+std::to_wstring(props.status)+L")";
+        }
+        return result;
+    }
+    winrt::fire_and_forget load_wps_cloud_preview(){
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        try{
+            if(quitting||cloudPreviewBusy)co_return;
+            auto raw=cloudPreview.path?trim_copy(std::wstring(cloudPreview.path.Text())):std::wstring{};
+            std::wstring relative;
+            try{relative=normalize_cloud_file_path(raw,fs::path(cloud_preview_root()));}
+            catch(std::exception const& e){
+                cloudPreviewRequest++;cloudPreviewPath.clear();cloudPreviewAuto=false;cloudPreviewResult=CloudPreviewResult{};cloudPreviewResult.error=ui::tr(widen_text(e.what()));
+                apply_cloud_preview_result();update_cloud_preview_controls();co_return;
+            }
+            if(relative.empty()){
+                cloudPreviewRequest++;cloudPreviewPath.clear();cloudPreviewAuto=false;cloudPreviewResult=CloudPreviewResult{};
+                apply_cloud_preview_result();update_cloud_preview_controls();co_return;
+            }
+            cloudPreviewPath=relative;cloudPreviewAuto=false;
+            if(!cloudServerReady||cloudServerEndpoint.empty()||cloudServerPort==0||cloudMediaToken.empty()){
+                if(child&&mode()==3&&!cloudServer){
+                    try{start_cloud_media_server();}catch(std::exception const& e){cloudServerError=widen_text(e.what());add_log(L"WPS cloud media server could not start: "+cloudServerError);}
+                }
+                cloudPreviewAuto=cloudServer&&!cloudServerStopping;
+                if(!cloudPreviewAuto&&!cloudServer){
+                    cloudPreviewRequest++;cloudPreviewPath.clear();cloudPreviewResult=CloudPreviewResult{};
+                    cloudPreviewResult.error=mode()==3&&!child?ui::tr(L"Connect WPS 365 before loading a cloud preview."):ui::tr(L"The local cloud media server is not running. Reconnect WPS 365 and try again.");
+                    apply_cloud_preview_result();
+                }
+                update_cloud_preview_controls();co_return;
+            }
+            auto request=++cloudPreviewRequest;cloudPreviewBusy=true;cloudPreviewBusyRequest=request;
+            auto configured=cloud_preview_policy();auto port=cloudServerPort;auto token=cloudMediaToken;
+            cloudPreviewResult=CloudPreviewResult{};
+            apply_cloud_preview_result();update_cloud_preview_controls();
+            CloudPreviewResult result;
+            co_await winrt::resume_background();
+            result=fetch_cloud_preview(port,token,relative,configured);
+            co_await ui;
+            if(request!=cloudPreviewRequest||quitting){
+                // A reconnect/quit invalidated this request. Clear the busy
+                // state only if no newer request has already taken ownership.
+                if(!quitting&&cloudPreviewBusy&&cloudPreviewBusyRequest==request){cloudPreviewBusy=false;update_cloud_preview_controls();}
+                co_return;
+            }
+            cloudPreviewBusy=false;cloudPreviewResult=std::move(result);
+            apply_cloud_preview_result();update_cloud_preview_controls();
+            if(cloudPreviewResult.thumbnailOk&&!cloudPreviewResult.thumbnail.empty()){
+                auto bytes=cloudPreviewResult.thumbnail;
+                try{
+                    auto stream=Windows::Storage::Streams::InMemoryRandomAccessStream();
+                    Windows::Storage::Streams::DataWriter writer(stream);
+                    writer.WriteBytes(array_view<const uint8_t>(reinterpret_cast<const uint8_t*>(bytes.data()),reinterpret_cast<const uint8_t*>(bytes.data()+bytes.size())));
+                    co_await writer.StoreAsync();co_await writer.FlushAsync();writer.DetachStream();
+                    stream.Seek(0);
+                    Microsoft::UI::Xaml::Media::Imaging::BitmapImage bitmap;
+                    co_await bitmap.SetSourceAsync(stream);
+                    if(request!=cloudPreviewRequest||quitting)co_return;
+                    if(cloudPreview.image){cloudPreview.image.Source(bitmap);cloudPreview.image.Visibility(Visibility::Visible);}
+                    if(cloudPreview.imageFrame)cloudPreview.imageFrame.Visibility(Visibility::Visible);
+                }catch(...){
+                    if(request==cloudPreviewRequest&&!quitting){
+                        if(cloudPreview.imageFrame)cloudPreview.imageFrame.Visibility(Visibility::Collapsed);
+                        if(cloudPreview.note){cloudPreview.note.Text(ui::htr(L"The thumbnail image could not be decoded."));cloudPreview.note.Visibility(Visibility::Visible);}
+                    }
+                }
+            }
+        }catch(hresult_error const& e){
+            cloudPreviewBusy=false;cloudPreviewResult=CloudPreviewResult{};cloudPreviewResult.error=std::wstring(e.message());
+            if(!quitting){apply_cloud_preview_result();update_cloud_preview_controls();}
+        }catch(std::exception const& e){
+            cloudPreviewBusy=false;cloudPreviewResult=CloudPreviewResult{};cloudPreviewResult.error=widen_text(e.what());
+            if(!quitting){apply_cloud_preview_result();update_cloud_preview_controls();}
+        }
     }
 
     // ---- OneDrive-style storage capacity (Settings + sync panel) ----------
@@ -2702,6 +3302,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(rebuilding||quitting)return;
         rebuilding=true;
         auto oldAccount=accountLabel?std::wstring(accountLabel.Text()):L"";
+        auto pendingCloudPath=cloudPreviewPath;
+        cloudPreviewRequest++;cloudPreviewAuto=false;cloudPreviewBusy=false;cloudPreviewResult=CloudPreviewResult{};cloudPreviewPath.clear();
         if(timer){timer.Stop();timer=nullptr;}
         auto oldSettings=settings;auto oldPanel=panel;
         settings=nullptr;panel=nullptr;panelVisible=false;settingsVisible=false;
@@ -2722,6 +3324,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
         }
         show_settings(pageIndex);
+        update_cloud_preview_controls();apply_cloud_preview_result();
+        if(!pendingCloudPath.empty()&&mode()==3){if(cloudPreview.path)cloudPreview.path.Text(hstring(pendingCloudPath));load_wps_cloud_preview();}
     }
     void build_settings(){
         trace("settings: create window");settings=Window();settings.Title(hstring(profile_title()+ui::tr(L" Settings")));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
@@ -2828,19 +3432,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         wps.Children().Append(subdued(L"WPS 365 polls on an interval instead of using realtime events and skips dot-prefixed or hidden local files. Files On-Demand requires an NTFS local folder and Windows Cloud Filter; online-only files may hydrate when opened, while files you create or edit locally remain ordinary files. File renames and moves are optimized; folder renames are applied as remove and recreate."));
         wpsConnectionHint=subdued(L"WPS 365 is connected. Disconnect before changing WPS 365 settings.");wpsConnectionHint.TextWrapping(TextWrapping::Wrap);wpsConnectionHint.Visibility(Visibility::Collapsed);wps.Children().Append(wpsConnectionHint);
         wpsCard=setting_card(L"WPS 365",L"Choose a scope, local folder and polling interval. WPS 365 is polled, not realtime; optional Files-On-Demand placeholders need an NTFS folder and Windows Cloud Filter.",wps);
+        cloudPreview.card=make_cloud_preview_card();
         auto visibility=[this,initRepo,historyButton,directRememberNote]{
             auto m=mode();auto native=m==0?Visibility::Visible:Visibility::Collapsed;auto direct=m==1?Visibility::Visible:Visibility::Collapsed;auto restic=m==2?Visibility::Visible:Visibility::Collapsed;auto wpsVisible=m==3?Visibility::Visible:Visibility::Collapsed;
-            server.Visibility(native);token.Visibility(native);storageCard.Visibility((m==1||m==2)?Visibility::Visible:Visibility::Collapsed);wpsCard.Visibility(wpsVisible);remember.Visibility((m==1||m==3)?Visibility::Collapsed:Visibility::Visible);
+            server.Visibility(native);token.Visibility(native);storageCard.Visibility((m==1||m==2)?Visibility::Visible:Visibility::Collapsed);wpsCard.Visibility(wpsVisible);if(cloudPreview.card)cloudPreview.card.Visibility(wpsVisible);remember.Visibility((m==1||m==3)?Visibility::Collapsed:Visibility::Visible);
             interval.Visibility(m==3?Visibility::Collapsed:Visibility::Visible);directRememberNote.Visibility(direct);
             initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);
             repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
             auto wpsCloud=m==3&&wps_config_cloud_files();
-            cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference)||wpsCloud);update_mode_cards();refresh_wps_card();update_mount_controls();
+            cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference)||wpsCloud);update_mode_cards();refresh_wps_card();update_mount_controls();update_cloud_preview_controls();
             if(storageTestNote)storageTestNote.Text(ui::htr(m==2?L"Tests storage access by listing the destination and writing, reading and removing one temporary object. It does not verify the Restic repository password.":L"Tests storage access by listing the destination and writing, reading and removing one temporary object."));
         };
         storageMode.SelectionChanged([visibility](auto&&,auto&&){visibility();});visibility();
         accountPage.Children().Append(storageCard);
         accountPage.Children().Append(wpsCard);
+        if(cloudPreview.card)accountPage.Children().Append(cloudPreview.card);
         auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(ui::htr(L"CloudSync folder")));root.Text(hstring(load_setting(L"Root")));folders.Children().Append(folder_field(root));
         state=TextBox();state.Header(box_value(ui::htr(L"Index directory")));state.Text(hstring(load_setting(L"State",local_app_data()+L"\\CloudSync\\Workspace"+(profileId==L"default"?L"":L"-"+profileId))));folders.Children().Append(folder_field(state));
         accountPage.Children().Append(setting_card(L"Your folders",L"Choose any existing directory. The SQLite index is stored separately.",folders));
@@ -3194,6 +3800,37 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!rejected)throw std::runtime_error("WPS cookie with a control character was accepted");
             rejected=false;try{wps_ui::normalize_cookie(std::wstring(65537,L'a'));}catch(std::exception const&){rejected=true;}
             if(!rejected)throw std::runtime_error("Oversized WPS cookie was accepted");
+            // WPS cloud preview helpers: strong token, loopback listener, URL/snapshot parsing, path safety.
+            {
+                auto tokenA=generate_cloud_media_token(),tokenB=generate_cloud_media_token();
+                auto strong=[](std::wstring const& v){if(v.size()!=64)return false;for(wchar_t c:v)if(!iswxdigit(c))return false;return true;};
+                if(!strong(tokenA)||!strong(tokenB)||tokenA==tokenB)throw std::runtime_error("WPS cloud media token generation is not strong or unique");
+                if(widen_text(url_encode(L"Docs/图 片?.jpg"))!=L"Docs%2F%E5%9B%BE%20%E7%89%87%3F.jpg")throw std::runtime_error("WPS cloud media URL encoding is incorrect");
+                std::wstring endpoint;unsigned short port=0;
+                if(!parse_cloud_listening_endpoint("CloudSync listening on 127.0.0.1:54321",endpoint,port)||endpoint!=L"http://127.0.0.1:54321"||port!=54321||
+                    parse_cloud_listening_endpoint("CloudSync listening on 0.0.0.0:54321",endpoint,port)||parse_cloud_listening_endpoint("CloudSync listening on 127.0.0.1:0",endpoint,port))
+                    throw std::runtime_error("WPS cloud media loopback listener parsing is incorrect");
+                if(normalize_cloud_file_path(L" Projects\\photo.jpg ",{})!=L"Projects/photo.jpg"||normalize_cloud_file_path(L"Projects/./a.jpg",{})!=L"Projects/a.jpg")
+                    throw std::runtime_error("WPS cloud file path normalization is incorrect");
+                bool unsafe=false;try{normalize_cloud_file_path(L"../outside.jpg",{});}catch(std::exception const&){unsafe=true;}
+                if(!unsafe)throw std::runtime_error("WPS cloud file traversal path was accepted");
+                auto tempRoot=fs::temp_directory_path()/L"cloudsync-wps-preview-smoke-root";
+                fs::create_directories(tempRoot);auto tempFile=tempRoot/L"inside.jpg";{std::ofstream out(tempFile,std::ios::binary|std::ios::trunc);out<<"x";}
+                if(normalize_cloud_file_path(tempFile.wstring(),tempRoot)!=L"inside.jpg")throw std::runtime_error("WPS cloud absolute file path was not mapped into the workspace");
+                bool outside=false;try{normalize_cloud_file_path((fs::temp_directory_path()/L"cloudsync-outside-smoke.jpg").wstring(),tempRoot);}catch(std::exception const&){outside=true;}
+                if(!outside)throw std::runtime_error("WPS cloud file outside the workspace was accepted");
+                std::error_code tempEc;fs::remove(tempFile,tempEc);fs::remove(tempRoot,tempEc);
+                auto hash=std::string(64,'a');
+                auto snapshot="{\"epoch\":\"e\",\"seq\":1,\"entries\":{\"docs/图 片.jpg\":{\"kind\":\"file\",\"hash\":\""+hash+"\",\"size\":2048,\"revision\":1,\"modified\":1700000000123456789}}}";
+                std::string entry;if(!json_find_snapshot_entry(snapshot,L"docs/图 片.jpg",entry))throw std::runtime_error("WPS cloud snapshot entry lookup failed");
+                std::string field;if(!json_raw_field(entry,"modified",field)||field!="1700000000123456789"||!json_raw_field(entry,"size",field)||field!="2048"||!json_raw_field(entry,"hash",field)||field!=hash)
+                    throw std::runtime_error("WPS cloud snapshot exact version parsing failed");
+                std::wstring actual;if(!snapshot_entry_name_ci(snapshot,L"DOCS/图 片.JPG",actual)||actual!=L"docs/图 片.jpg")throw std::runtime_error("WPS cloud snapshot case-insensitive lookup failed");
+                auto propsJson=Windows::Data::Json::JsonObject::Parse(to_hstring(R"({"name":"photo.jpg","kind":"file","size":2048,"version":3,"modified_at":1700000000,"owner":"Test Owner","link_url":"https://example.test/link","group":{"name":"Test Space"},"storage":{"vendor":"obscn","region":"beijing","bucket":"wps-file"},"user_acl":{"download":true,"print":false},"attributes":{"fileinfo.name":"photo.jpg"}})"));
+                auto rows=format_cloud_properties(propsJson);std::wstring formatted;for(auto const& row:rows)formatted+=row.first+L"="+row.second+L"\n";
+                if(formatted.find(ui::tr(L"Owner"))==std::wstring::npos||formatted.find(L"Test Owner")==std::wstring::npos||formatted.find(L"obscn")==std::wstring::npos||formatted.find(L"Test Space")==std::wstring::npos||formatted.find(L"2.0 KB")==std::wstring::npos)
+                    throw std::runtime_error("WPS cloud properties formatting is incomplete");
+            }
             auto managedName=std::wstring(L"CLOUDSYNC_UI_STORAGE_")+std::wstring(32,L'a');
             auto savedWps=wps_ui::make_config(normalized,false,L"",true,false,managedName,true);
             auto savedOptions=storage_map(savedWps,L"options");
@@ -3205,6 +3842,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(candidateWps.HasKey(L"credentials")||candidateOptions.at(L"cookie")!=normalized||
                 candidateOptions.at(L"cloud_files")!=L"false"||candidateOptions.at(L"conflict_policy")!=L"copy")
                 throw std::runtime_error("Temporary WPS candidate configuration is incorrect");
+            {
+                auto envPath=fs::temp_directory_path()/L"cloudsync-wps-env-smoke.json";
+                {std::ofstream out(envPath,std::ios::binary|std::ios::trunc);auto data=to_string(candidateWps.Stringify());out.write(data.data(),static_cast<std::streamsize>(data.size()));}
+                auto block=child_environment(L"smoke-cloud-media-token",L"",envPath.wstring(),envPath.wstring());
+                bool hasToken=false,hasStorage=false;std::wstring wantStorage=L"CLOUDSYNC_WPS_STORAGE="+envPath.wstring();
+                for(auto p=block.data();*p;p+=wcslen(p)+1){std::wstring s(p);if(s==L"CLOUDSYNC_TOKEN=smoke-cloud-media-token")hasToken=true;if(s==wantStorage)hasStorage=true;}
+                std::error_code envEc;fs::remove(envPath,envEc);
+                if(!hasToken||!hasStorage)throw std::runtime_error("WPS cloud media child environment is missing the token or storage path");
+            }
             auto latestWps=wps_ui::make_config(normalized,false,L"",true,false,managedName,true,L"latest");
             if(storage_map(latestWps,L"options").at(L"conflict_policy")!=L"latest"||
                 friendly_storage_summary(latestWps).find(ui::tr(L"Conflicts: latest"))==std::wstring::npos||
@@ -3236,6 +3882,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 checkMtime.Visibility()!=Visibility::Collapsed||deleteRemote.Visibility()!=Visibility::Collapsed||!wpsConfigure.IsEnabled()||
                 std::wstring(wpsSummary.Text()).find(L"WPS 365")==std::wstring::npos)
                 throw std::runtime_error("WPS 365 mode did not show the dedicated setup panel");
+            if(!cloudPreview.card||cloudPreview.card.Visibility()!=Visibility::Visible||!cloudPreview.path||!cloudPreview.load||!cloudPreview.server||
+                std::wstring(Automation::AutomationProperties::GetAutomationId(cloudPreview.path))!=L"WpsCloudPreviewPath")
+                throw std::runtime_error("WPS cloud preview panel is missing in WPS 365 mode");
+            {
+                auto savedPath=cloudPreviewPath;auto savedResult=cloudPreviewResult;auto savedBusy=cloudPreviewBusy;
+                cloudPreviewBusy=false;cloudPreviewPath=L"Projects/photo.jpg";cloudPreviewResult=CloudPreviewResult{};cloudPreviewResult.path=cloudPreviewPath;
+                cloudPreviewResult.thumbnailOk=true;cloudPreviewResult.thumbnailSource=L"cloud";cloudPreviewResult.thumbnailNote=ui::tr(L"Cloud thumbnail from WPS. The file content was not downloaded.");
+                cloudPreviewResult.properties={{ui::tr(L"Name"),L"photo.jpg"},{ui::tr(L"Owner"),L"Test Owner"}};cloudPreviewResult.propertiesOk=true;apply_cloud_preview_result();
+                if(std::wstring(cloudPreview.status.Text())!=L"photo.jpg"||std::wstring(cloudPreview.source.Text())!=ui::tr(L"Source: Cloud thumbnail")||
+                    std::wstring(cloudPreview.details.Text()).find(L"Test Owner")==std::wstring::npos||cloudPreview.source.Visibility()!=Visibility::Visible)
+                    throw std::runtime_error("WPS cloud thumbnail source or cloud properties were not displayed");
+                cloudPreviewResult.thumbnailSource=L"local";cloudPreviewResult.thumbnailNote=ui::tr(L"Local fallback: the cloud thumbnail was unavailable or the current policy prefers local.");apply_cloud_preview_result();
+                if(std::wstring(cloudPreview.source.Text())!=ui::tr(L"Source: Local fallback")||std::wstring(cloudPreview.note.Text())!=ui::tr(L"Local fallback: the cloud thumbnail was unavailable or the current policy prefers local."))
+                    throw std::runtime_error("WPS local thumbnail fallback was not labelled clearly");
+                cloudPreviewResult=CloudPreviewResult{};cloudPreviewResult.error=ui::tr(L"The file is not in the WPS synchronized index yet. Wait for synchronization to finish, or choose another file.");cloudPreviewPath.clear();apply_cloud_preview_result();
+                if(std::wstring(cloudPreview.status.Text())!=ui::tr(L"Cloud preview unavailable")||cloudPreview.source.Visibility()!=Visibility::Collapsed)
+                    throw std::runtime_error("WPS cloud preview error state is not displayed");
+                cloudPreviewPath=savedPath;cloudPreviewResult=savedResult;cloudPreviewBusy=savedBusy;apply_cloud_preview_result();
+            }
+            if(ui::chinese()&&(ui::tr(L"WPS cloud preview")==L"WPS cloud preview"||ui::tr(L"Source: Local fallback")==L"Source: Local fallback"||ui::tr(L"Cloud properties")==L"Cloud properties"||ui::tr(L"Thumbnail policy: ")==L"Thumbnail policy: "))
+                throw std::runtime_error("WPS cloud preview Chinese localization is missing");
             auto setup=make_wps_setup();wpsSetup=setup;
             auto operation=setup->dialog.ShowAsync();
             for(int attempt=0;attempt<40&&(setup->dialog.ActualWidth()<=0||setup->scroll.ViewportHeight()<=0||setup->cookie.ActualWidth()<=0||setup->verify.ActualWidth()<=0||setup->test.ActualWidth()<=0);++attempt){
