@@ -59,9 +59,13 @@ try {
     if (Test-Path -LiteralPath $emailHelper -PathType Container) {
         $emailStage = Join-Path $stage 'tools/wps-email-login'
         New-Item -ItemType Directory -Path $emailStage -Force | Out-Null
-        foreach ($item in 'wps-email-login.mjs','package.json','package-lock.json','README.md','.gitignore') {
+        foreach ($item in 'wps-email-login.mjs','slotnet.mjs','package.json','package-lock.json','README.md','.gitignore') {
             $src = Join-Path $emailHelper $item
             if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item $src $emailStage }
+        }
+        $emailModel = Join-Path $emailHelper 'model'
+        if (Test-Path -LiteralPath $emailModel -PathType Container) {
+            Copy-Item $emailModel (Join-Path $emailStage 'model') -Recurse -Force
         }
         $modules = Join-Path $emailHelper 'node_modules'
         if (Test-Path -LiteralPath $modules -PathType Container) {
