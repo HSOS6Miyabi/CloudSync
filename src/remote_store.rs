@@ -223,7 +223,19 @@ impl Ftp{
         tcp.set_read_timeout(Some(Duration::from_secs(120)))?;
         tcp.set_write_timeout(Some(Duration::from_secs(120)))?;
         let mut c=NativeTlsFtpStream::connect_with_stream(tcp)?;
-        if self.tls{c=c.into_secure(NativeTlsConnector::from(TlsConnector::new()?),&self.host)?;}
+        if self.tls{
+            // FTPS uploads against OpenSSL-based servers (pyftpdlib/OpenSSL)
+            // stall or reset mid-transfer under TLS 1.3: the server writes
+            // post-handshake session tickets on the upload data channel,
+            // where the client is not expected to read any server data
+            // (proftpd#959 / pyftpdlib#602). Our suppaftp session does both
+            // STOR uploads and reads/renames, so negotiate TLS 1.2 for it;
+            // TLS 1.2 uploads and downloads are stable. (OpenDAL's separate
+            // rustls connection is only used for control/LIST/stat/delete.)
+            let mut builder=TlsConnector::builder();
+            builder.max_protocol_version(Some(suppaftp::native_tls::Protocol::Tlsv12));
+            c=c.into_secure(NativeTlsConnector::from(builder.build()?),&self.host)?;
+        }
         c.login(&self.user,&self.password)?;c.cwd(&self.root)?;
         c.transfer_type(suppaftp::types::FileType::Binary)?;
         c.set_passive_nat_workaround(true);
@@ -315,6 +327,43 @@ impl Ftp{
         })();
         if result.is_err(){*guard=None;}
         result
+    }
+    /// Upload a local file to a staging path on the serialized suppaftp
+    /// session used for reads and renames.
+    ///
+    /// OpenDAL's FTP writer issues APPE on a temporary root-level object and
+    /// opens a fresh rustls data channel on its pooled control connection.
+    /// Against pyftpdlib/OpenSSL a reused FTPS data channel can be torn down
+    /// right after its TLS handshake (server sees WSAECONNABORTED with zero
+    /// bytes, then spins in TLS shutdown), so overwrite uploads hang before
+    /// any APPE payload reaches the server. A native-tls STOR on our own
+    /// connection avoids that path for FTP and FTPS (the FTPS session is
+    /// additionally pinned to TLS 1.2 in `connect`, because TLS 1.3 upload
+    /// data channels also reset against pyftpdlib/OpenSSL); a failed attempt
+    /// drops the possibly desynchronized control connection and retries once
+    /// with a fresh session (STOR truncates the staging object, so a retry
+    /// is safe before it is renamed into place).
+    fn upload(&self,path:&str,source:&Path)->Result<()>{
+        let size=fs::metadata(source)?.len();
+        let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
+        for attempt in 0..2{
+            let result=(||->Result<()>{
+                if guard.is_none(){*guard=Some(self.connect()?);}
+                let c=guard.as_mut().unwrap();
+                let mut file=File::open(source)?;
+                let sent=c.put_file(path,&mut file)?;
+                ensure!(sent==size,"FTP upload {path} wrote {sent} of {size} bytes");
+                Ok(())
+            })();
+            match result{
+                Ok(())=>return Ok(()),
+                Err(e)=>{
+                    *guard=None;
+                    if attempt==1{return Err(e).with_context(||format!("upload FTP object {path}"));}
+                }
+            }
+        }
+        unreachable!()
     }
 }
 impl Store{
@@ -588,6 +637,15 @@ impl Store{
                 result
             }
             Self::Remote{op,runtime,ftp,multipart}=>{
+                if let Some(ftp)=ftp{
+                    // FTP/FTPS: upload on our own suppaftp session, then
+                    // publish with the backup-preserving rename above. OpenDAL's
+                    // FTP writer is not used (see Ftp::upload): it uses APPE and
+                    // a reused rustls data channel which pyftpdlib tears down
+                    // mid-upload on overwrites.
+                    ftp.upload(&name,source)?;
+                    return ftp.rename(&name,p);
+                }
                 let cap=op.info().capability();
                 // S3 object replacement is atomic on completion of PUT/multipart.
                 // WebDAV and FTP use a staging object followed by a server rename.

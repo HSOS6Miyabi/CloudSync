@@ -489,7 +489,7 @@ directories, and `PATH`.
     `cache_max_size=9223372036854775807`, `cache_max_age_ms=9223372036854`
     (inside Go int64 / `time.Duration` range).
 
-### Live direct-storage mount tests (WebDAV / FTP / SFTP / S3; FTPS partial)
+### Live direct-storage mount tests (WebDAV / FTP / SFTP / S3 / FTPS)
 
 Opt-in harness: `tests/remote_bridge_live.py` (requires
 `CLOUDSYNC_LIVE_REMOTE_MOUNT=1`). It starts real loopback servers with fresh
@@ -504,8 +504,12 @@ free letter for parallel runs.)
 ```
 set CLOUDSYNC_LIVE_REMOTE_MOUNT=1
 python tests\remote_bridge_live.py --exe target\debug\cloudsync.exe ^
-    --backends webdav,ftp,sftp,s3 --drive R: --json-out live.json
+    --drive R: --json-out live.json
 ```
+
+The default backend list is `webdav,ftp,sftp,s3,ftps` (pass `--backends` for
+a subset). Set `CLOUDSYNC_LIVE_DEBUG_FTP=1` to capture pyftpdlib's DEBUG
+server log (commands, TLS handshakes and DTP events) when investigating FTPS.
 
 The harness writes each config and reads the server directly to confirm what
 was actually stored. Every backend runs two layers:
@@ -529,28 +533,59 @@ was actually stored. Every backend runs two layers:
   status.
 
 Results with `target/debug/cloudsync.exe` built from the fixes below
-(2026-12-22; each run's full check list is in its `--json-out`):
+(2026-12-23, default backend list, 50 checks per backend; each run's full
+check list is in its `--json-out`):
 
 | Backend | Local real server | Result |
 | --- | --- | --- |
 | WebDAV | `wsgidav` + `cheroot`, temp root, basic auth | PASS — 26.0s, 23 bridge + 27 mount/drive checks |
-| FTP | `pyftpdlib` 1.5.10, temp root, passive ports 50000–50999 | PASS — 4.3s, 23 bridge + 27 mount/drive checks |
-| SFTP | `rclone serve sftp` 1.72.1 with generated RSA host key + `known_hosts` | PASS — 3.7s, 23 bridge + 27 mount/drive checks |
-| S3 | `moto_server` 5.2.7 (`enable_virtual_host_style=false`, bucket + `/s3-root` prefix, multipart 5 MiB) | PASS — 16.5s, 23 bridge + 27 mount/drive checks |
-| FTPS | `pyftpdlib` 1.5.10 TLS, temp CA trusted in the machine Root store for the run | **partial** — see below |
+| FTP | `pyftpdlib` 1.5.10, temp root, passive ports 50000–50999 | PASS — 5.1s, 23 bridge + 27 mount/drive checks |
+| SFTP | `rclone serve sftp` 1.72.1 with generated RSA host key + `known_hosts` | PASS — 4.2s, 23 bridge + 27 mount/drive checks |
+| S3 | `moto_server` 5.2.7 (`enable_virtual_host_style=false`, bucket + `/s3-root` prefix, multipart 5 MiB) | PASS — 16.7s, 23 bridge + 27 mount/drive checks |
+| FTPS | `pyftpdlib` 1.5.10 TLS, temp CA trusted in the machine Root store for the run | PASS — 6.7s, 23 bridge + 27 mount/drive checks |
 
-FTPS: with the temporary CA trusted (the harness imports `ca.cer` into the
-Windows Root store when elevated and removes it afterwards), the mount succeeds
-and the first 307,217-byte upload plus range/full reads work. The first
-overwrite then timed out: the FTPS server log stops after OpenDAL/suppaftp
-reused its TLS control connection (`MKD …files` → 550 twice, no `APPE`), so
-the request never reached `Ftp::rename`. This was reproducible in the single
-attempt and is not yet diagnosed as a bridge or TLS-library/session-reuse
-issue; FTPS is therefore excluded from the default backend list. The FTPS
-attempt ran with a self-signed CA; `certutil -user -addstore Root` blocks on a
-Windows confirmation dialog, so the harness uses the machine store when
-elevated. Cleanup verified: no `CloudSync Live FTPS` CA is left in either Root
-store.
+FTPS: the harness builds a throwaway CA + loopback certificate with
+`cryptography` (no OpenSSL binary needed), imports the CA into the Windows
+machine Root store when elevated (removed again by a cleanup hook) and runs
+`TLS_FTPHandler` with `tls_control_required`/`tls_data_required`. It passes the
+same direct bridge protocol and WinFsp drive checks as the other backends,
+including overwrite, 4.2 MiB whole-file SHA-256, mid/tail range reads, rename,
+directory move and tree delete. FTPS passed three consecutive runs — 9.9s,
+7.6s and 6.7s (the last via the default backend list shown above; an earlier
+explicit `--backends webdav,ftp,sftp,s3,ftps` run also passed 5/5). Cleanup
+verified: no `CloudSync Live FTPS` CA is left in either Root store.
+
+FTPS overwrite timeout — diagnosis and fix:
+
+* **Symptom.** The first upload/read succeeded, but the first overwrite hung
+  for the harness's 40s HTTP timeout. With pyftpdlib INFO logs the last lines
+  were two `MKD …files` → `550 File exists.`; no `APPE`, `RNFR`/`RNTO` at the
+  destination or bridge error was recorded.
+* **Diagnosis.** Enabling `CLOUDSYNC_LIVE_DEBUG_FTP=1` showed the upload data
+  channel (`APPE` via OpenDAL's FTP writer, rustls TLS 1.3) completing its TLS
+  handshake and then immediately aborting with zero payload bytes
+  (`WSAECONNABORTED`, `recv()`), after which pyftpdlib's single-threaded async
+  loop spun forever in `_do_ssl_shutdown()` (`err: Error([])`), starving the
+  control connection. A first attempt at routing uploads through our own
+  suppaftp/native-tls `STOR` session hit the same wall with TLS 1.3
+  (`WSAECONNRESET` after 90,112 of 307,217 bytes). This matches the known
+  OpenSSL/pyftpdlib TLS 1.3 *upload* problem (proftpd#959, pyftpdlib#602):
+  the server writes post-handshake session tickets on the upload data
+  channel, where the client is only supposed to send, and the transfer
+  collapses; TLS 1.2 uploads are unaffected.
+* **Fix.** (1) `Store::publish` for FTP/FTPS no longer uses OpenDAL's writer
+  (which issues `APPE` on a root-level temporary object and opens a fresh
+  rustls data channel); it uploads with a native-tls `STOR` on the same
+  serialized suppaftp session that already handles reads and the
+  backup-preserving rename. A failed attempt drops the possibly desynchronized
+  control connection and retries once with a fresh session (safe because
+  `STOR` truncates the unique staging object, which is not renamed into place
+  until the upload succeeds). (2) For `ftps://` only, that suppaftp session
+  negotiates **TLS 1.2 maximum** (`max_protocol_version(Tlsv12)`), avoiding
+  the TLS 1.3 upload reset. OpenDAL's separate rustls connection is still
+  used for control operations (`stat`, `list`, `mkdir`, `delete`) and may
+  negotiate TLS 1.3; only the upload/read/rename session is pinned to TLS
+  1.2.
 
 Live-run bug fixes:
 
@@ -575,6 +610,11 @@ Live-run bug fixes:
    mkdir/remove/rename paths use it; `list_typed` ignores the directory's own
    marker. The bridge protocol checks above cover empty-dir stat, directory
    listing, directory rename and recursive delete on S3.
+3. **FTPS overwrite timeout.** See "FTPS overwrite timeout — diagnosis and
+   fix" above: FTP/FTPS uploads now use suppaftp `STOR` on our serialized
+   session and the FTPS session is pinned to TLS 1.2 to avoid the
+   OpenSSL/pyftpdlib TLS 1.3 upload-channel reset. FTPS is included in the
+   default live-backend list.
 
 ### Review hardening (post-review fixes)
 
@@ -645,13 +685,19 @@ Live-run bug fixes:
     the WPS session directory only for direct WPS mounts; existing local
     workspace mounts ignore it.
 * **Remote direct-storage mounts** (S3, WebDAV, SFTP, FTP/FTPS via `--storage`)
-  are implemented through the loopback bridge. WebDAV, FTP, SFTP and S3 were
-  exercised end-to-end against real loopback servers with both direct bridge
-  HTTP checks and WinFsp drive operations (see the live-test section above).
-  Remaining limits: FTPS is only partially live-tested (mount and first
-  write/read pass; overwrite timed out in the FTP-over-TLS upload path and is
-  not yet diagnosed); the live runs used loopback servers and disposable
-  credentials, not public cloud endpoints. Bridge rename is streamed copy+delete
+  are implemented through the loopback bridge. WebDAV, FTP, SFTP, S3 and FTPS
+  were exercised end-to-end against real loopback servers with both direct
+  bridge HTTP checks and WinFsp drive operations (see the live-test section
+  above). Remaining limits: FTPS is live-tested only against loopback
+  `pyftpdlib` (the upload/read/rename session negotiates TLS 1.2, which avoids
+  the OpenSSL/pyftpdlib TLS 1.3 upload-channel reset; an FTPS server that only
+  allows TLS 1.3 would fail for those operations, while the OpenDAL control
+  connection may still use TLS 1.3); the live runs used loopback servers and
+  disposable credentials, not public cloud endpoints. FTP/FTPS uploads use
+  `STOR` on the serialized suppaftp session rather than OpenDAL's `APPE`
+  writer; a failed upload leaves its partial `.cloudsync-upload-<id>` staging
+  object in the destination folder (the old destination is untouched).
+  Bridge rename is streamed copy+delete
   (staged for directory replacement, not atomic); an FTP overwrite that hits a
   server refusing `RNTO` over an existing file uses a backup name and restores
   it if the replacement rename fails (still non-atomic but both versions are

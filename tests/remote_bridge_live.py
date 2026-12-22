@@ -16,8 +16,11 @@ Requirements (on Windows):
 
 Usage:
   set CLOUDSYNC_LIVE_REMOTE_MOUNT=1
-  python tests\\remote_bridge_live.py --exe target\\release\\cloudsync.exe ^
-      --backends webdav,ftp,sftp,s3,ftps
+  python tests\\remote_bridge_live.py --exe target\\release\\cloudsync.exe
+
+The default backend list is ``webdav,ftp,sftp,s3,ftps``; use ``--backends``
+to run a subset. Set ``CLOUDSYNC_LIVE_DEBUG_FTP=1`` to capture pyftpdlib's
+DEBUG log (every command + TLS/data-channel transition) for FTPS diagnosis.
 
 Every server uses a temporary directory and random port. Configs contain only
 disposable test credentials; nothing is written to the repository. Servers,
@@ -109,10 +112,17 @@ def serve_webdav(root: str, port: int) -> None:
 
 
 def serve_ftp(root: str, port: int, cert: str | None, key: str | None) -> None:
+    import logging
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import FTPHandler
     from pyftpdlib.servers import FTPServer
 
+    # pyftpdlib's INFO log only records a subset of commands (MKD/RNFR/RNTO/
+    # DELE/...), so a stalled upload shows no APPE or PASV at all.  Enable its
+    # DEBUG log when diagnosing protocol/TLS stalls (opt-in, noisy).
+    if os.environ.get("CLOUDSYNC_LIVE_DEBUG_FTP") == "1":
+        logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s %(message)s",
+                            stream=sys.stdout, force=True)
     auth = DummyAuthorizer()
     auth.add_user(USER, PASSWORD, root, perm="elradfmwMT")
     if cert:
@@ -797,7 +807,7 @@ def main(argv: list[str]) -> int:
         return run_server_child([argv[0][len("--serve-"):], *argv[1:]])
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--exe", default=str(Path(__file__).resolve().parents[1] / "target" / "release" / "cloudsync.exe"))
-    parser.add_argument("--backends", default="webdav,ftp,sftp,s3")
+    parser.add_argument("--backends", default="webdav,ftp,sftp,s3,ftps")
     parser.add_argument("--drive", default="G:")
     parser.add_argument("--json-out")
     parser.add_argument("--force", action="store_true", help="run without CLOUDSYNC_LIVE_REMOTE_MOUNT=1")
