@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -372,6 +372,11 @@ pub struct WpsClient {
     /// True when `ensure_fresh` already attempted a renewal (and, in NWAFU /
     /// email mode, a full re-login) before the current request.
     last_refresh_failed: AtomicBool,
+    /// Completion counter for renewal/login attempts. Concurrent callers
+    /// capture it before waiting on `refresh_lock`; a changed value after
+    /// acquiring the lock means another thread already attempted the refresh,
+    /// so no duplicate `grant_token` / helper login is performed.
+    refresh_serial: AtomicU64,
 }
 
 impl WpsClient {
@@ -383,13 +388,7 @@ impl WpsClient {
     /// memory only.
     pub fn from_config<C: WpsConfig + ?Sized>(config: &C, state_dir: Option<&Path>) -> Result<Self> {
         ensure!(config.backend() == "wps", "WPS client requires backend 'wps'");
-        let nwafu = resolve_nwafu(config)?;
-        let wps_email = wps_email::resolve(config)?;
-        let configured_cookie = match resolve_cookie(config) {
-            Ok(cookie) => Some(cookie),
-            Err(_) if nwafu.is_some() || wps_email.is_some() => None,
-            Err(cookie_error) => return Err(cookie_error),
-        };
+        let AuthSources { configured_cookie, wps_email, nwafu } = resolve_auth_sources(config)?;
         let drive_base = config.option("drive_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_DRIVE.into());
         let account_base = config.option("account_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_ACCOUNT.into());
         let plus_base = config.option("plus_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_PLUS.into());
@@ -465,6 +464,7 @@ impl WpsClient {
             transform,
             just_logged_in: AtomicBool::new(fresh_login),
             last_refresh_failed: AtomicBool::new(false),
+            refresh_serial: AtomicU64::new(0),
         };
         if fresh_login {
             client.save_session(&client.cookie_header())?;
@@ -521,11 +521,16 @@ impl WpsClient {
     }
 
     pub(crate) fn ensure_fresh(&self) -> Result<()> {
+        // Capture the attempt generation before checking the deadline: if
+        // another thread completes a refresh between these two reads, either
+        // the deadline is now in the future (skip) or the generation differs
+        // inside refresh_session_observed (skip).
+        let observed = self.refresh_serial.load(Ordering::Acquire);
         let due = self.next_refresh.lock().map(|t| *t <= SystemTime::now()).unwrap_or(false);
         if !due {
             return Ok(());
         }
-        match self.refresh_session() {
+        match self.refresh_session_observed(observed) {
             Ok(()) => Ok(()),
             Err(error) => {
                 let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
@@ -549,10 +554,32 @@ impl WpsClient {
     /// Renew the cookie jar with the native `refresh_token` grant. Applies
     /// cookies only after HTTP success and JSON `result == "ok"`.
     pub fn refresh_session(&self) -> Result<()> {
+        let observed = self.refresh_serial.load(Ordering::Acquire);
+        self.refresh_session_observed(observed)
+    }
+
+    /// Perform one refresh attempt unless another thread already completed
+    /// one since `observed` was captured. `ensure_fresh` passes the generation
+    /// observed before its due check, so N threads that observed an expired
+    /// session at the same time produce one grant/helper login, not N.
+    fn refresh_session_observed(&self, observed: u64) -> Result<()> {
         // Cloud Filter callbacks and the synchronization thread share one
         // client. Serialize renewals so a rotated refresh token/cookie jar is
-        // never applied concurrently.
+        // never applied concurrently and so stale waiters can skip after the
+        // winner updates the cookie generation.
         let _refresh = self.refresh_lock.lock().map_err(|_| anyhow!("WPS refresh lock is poisoned"))?;
+        if self.refresh_serial.load(Ordering::Acquire) != observed {
+            return Ok(());
+        }
+        let result = self.refresh_session_locked();
+        // Count completed attempts (success or failure): concurrent callers
+        // that started before this attempt skip; a later caller starts a new
+        // attempt. This also avoids N sequential helper logins after a failure.
+        self.refresh_serial.fetch_add(1, Ordering::AcqRel);
+        result
+    }
+
+    fn refresh_session_locked(&self) -> Result<()> {
         match self.refresh_session_grant_locked() {
             Ok(()) => {
                 self.just_logged_in.store(false, Ordering::Relaxed);
@@ -1792,6 +1819,65 @@ fn resolve_cookie<C: WpsConfig + ?Sized>(config: &C) -> Result<String> {
     bail!("WPS storage requires credentials.cookie (environment variable name) or options.cookie")
 }
 
+/// Whether an explicit cookie source is configured, even if its referenced
+/// environment variable is missing/empty. Explicit cookie errors must not be
+/// silently masked by lower-precedence credential modes.
+fn cookie_configured<C: WpsConfig + ?Sized>(config: &C) -> bool {
+    config.credential("cookie").is_some()
+        || config.option("cookie").is_some_and(|value| !value.trim().is_empty())
+        || std::env::var("CLOUDSYNC_WPS_COOKIE").map(|value| !value.trim().is_empty()).unwrap_or(false)
+}
+
+#[derive(Debug)]
+struct AuthSources {
+    configured_cookie: Option<String>,
+    wps_email: Option<WpsEmailLoginRequest>,
+    nwafu: Option<NwafuLoginRequest>,
+}
+
+/// Resolve authentication sources in precedence order without letting a
+/// partial lower-precedence credential set mask a selected/complete higher
+/// mode: explicit cookie → complete `wps_email`/`wps_password` → complete
+/// NWAFU.
+///
+/// A configured cookie whose environment variable is missing or empty is an
+/// error, not a fall-through. With a cookie selected, lower modes are
+/// best-effort fallback only. Without a cookie, an incomplete email credential
+/// set is ignored when a complete NWAFU set exists; otherwise the
+/// partial-credential error is returned.
+fn resolve_auth_sources<C: WpsConfig + ?Sized>(config: &C) -> Result<AuthSources> {
+    let cookie_configured = cookie_configured(config);
+    let configured_cookie = match resolve_cookie(config) {
+        Ok(cookie) => Some(cookie),
+        Err(error) if cookie_configured => return Err(error),
+        Err(_) => None,
+    };
+    let email_result = wps_email::resolve(config);
+    let nwafu_result = resolve_nwafu(config);
+    let (wps_email, nwafu) = if configured_cookie.is_some() {
+        // Fallback-only credentials: a leftover or partial NWAFU/email
+        // setting must not break cookie mode.
+        (email_result.ok().flatten(), nwafu_result.ok().flatten())
+    } else {
+        match email_result {
+            Ok(Some(request)) => (Some(request), nwafu_result.ok().flatten()),
+            other_email => match nwafu_result {
+                Ok(Some(request)) => (None, Some(request)),
+                other_nwafu => {
+                    if let Err(error) = other_email {
+                        return Err(error);
+                    }
+                    if let Err(error) = other_nwafu {
+                        return Err(error);
+                    }
+                    (None, None)
+                }
+            },
+        }
+    };
+    Ok(AuthSources { configured_cookie, wps_email, nwafu })
+}
+
 /// Resolve the optional transparent transform pipeline from WPS options.
 /// Both stages default to off; an enabled encrypt stage without a password is
 /// rejected instead of silently storing plaintext.
@@ -2028,5 +2114,53 @@ mod tests {
             .with_option("wps_email_helper", dir.path().join("missing-helper.mjs").to_string_lossy().as_ref());
         let client = WpsClient::from_config(&config, None).unwrap();
         assert_eq!(client.cookie_header(), "wps_sid=explicit-cookie; kso_sid=explicit-kso");
+    }
+
+    #[test]
+    fn auth_source_resolution_ignores_partial_lower_modes_and_keeps_explicit_cookie_errors() {
+        // A selected cookie ignores partial email and partial NWAFU leftovers.
+        let cookie_with_partials = crate::Config::wps()
+            .with_option("cookie", "wps_sid=explicit-cookie; kso_sid=explicit-kso")
+            .with_option("wps_email", "user@example.test")
+            .with_option("nwafu_username", "student");
+        let sources = resolve_auth_sources(&cookie_with_partials).unwrap();
+        assert_eq!(sources.configured_cookie.as_deref(), Some("wps_sid=explicit-cookie; kso_sid=explicit-kso"));
+        assert!(sources.wps_email.is_none() && sources.nwafu.is_none());
+
+        // Complete email ignores a partial NWAFU leftover.
+        let email_with_partial_nwafu = crate::Config::wps()
+            .with_option("wps_email", "user@example.test")
+            .with_option("wps_password", "pw")
+            .with_option("nwafu_username", "student");
+        let sources = resolve_auth_sources(&email_with_partial_nwafu).unwrap();
+        assert!(sources.configured_cookie.is_none());
+        assert_eq!(sources.wps_email.as_ref().map(|request| request.email.as_str()), Some("user@example.test"));
+        assert!(sources.nwafu.is_none());
+
+        // Partial email does not mask a complete NWAFU mode (Go-compatible).
+        let nwafu_with_partial_email = crate::Config::wps()
+            .with_option("wps_email", "user@example.test")
+            .with_option("nwafu_username", "student")
+            .with_option("nwafu_password", "pw")
+            .with_option("nwafu_totp_secret", "BASE32SECRET");
+        let sources = resolve_auth_sources(&nwafu_with_partial_email).unwrap();
+        assert!(sources.wps_email.is_none());
+        assert_eq!(sources.nwafu.as_ref().map(|request| request.username.as_str()), Some("student"));
+
+        // A missing explicit cookie env var errors instead of falling through.
+        let missing_cookie_env = crate::Config::wps()
+            .with_option("wps_email", "user@example.test")
+            .with_option("wps_password", "pw")
+            .with_cookie_env("CLOUDSYNC_TEST_MISSING_COOKIE_ENV_7f3a");
+        std::env::remove_var("CLOUDSYNC_TEST_MISSING_COOKIE_ENV_7f3a");
+        let error = resolve_auth_sources(&missing_cookie_env).err().expect("missing explicit cookie env must error");
+        let message = format!("{error:#}");
+        assert!(message.contains("missing WPS credential environment variable CLOUDSYNC_TEST_MISSING_COOKIE_ENV_7f3a"), "{message}");
+
+        // No cookie and no complete credential set: report the partial error.
+        let partial_email = crate::Config::wps().with_option("wps_email", "user@example.test");
+        assert!(resolve_auth_sources(&partial_email).unwrap_err().to_string().contains("wps_password"));
+        let partial_nwafu = crate::Config::wps().with_option("nwafu_username", "student");
+        assert!(resolve_auth_sources(&partial_nwafu).unwrap_err().to_string().contains("nwafu_password"));
     }
 }

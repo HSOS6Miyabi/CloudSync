@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -111,7 +111,12 @@ fn start_mock() -> (String, Arc<Seen>) {
                         respond(stream, "200 OK", r#"{"result":"TokenInvalid","msg":"mock cookie rejected"}"#);
                     }
                 }
-                "/passport/secure/api/grant_token" => respond(stream, "200 OK", r#"{"result":"InvalidGrant","msg":"mock renewal rejected"}"#),
+                "/passport/secure/api/grant_token" => {
+                    // Keep the first refresh attempt in flight long enough for
+                    // concurrent callers to observe the same generation.
+                    thread::sleep(Duration::from_millis(300));
+                    respond(stream, "200 OK", r#"{"result":"InvalidGrant","msg":"mock renewal rejected"}"#);
+                }
                 _ => respond(stream, "404 Not Found", r#"{"result":"notFound","msg":"mock route"}"#),
             }
         }
@@ -178,10 +183,10 @@ fn write_simple_helper(dir: &Path, name: &str, mode: MockMode) -> PathBuf {
     {
         let script = dir.join(format!("{name}.cmd"));
         let body = match mode {
-            MockMode::Fail => "@echo off\r\necho MOCK_AUTH_FAILURE: mock says the password was rejected 1>&2\r\nexit /b 3\r\n".to_owned(),
+            MockMode::Fail => "@echo off\r\necho MOCK_AUTH_FAILURE: email=user@example.test password=pw-UNIQUE-9f3c;not-in-argv wps_sid=leaked-cookie-token; kso_sid=leaked-kso; rtk=leak-rtk; token=leaked-token 1>&2\r\nexit /b 3\r\n".to_owned(),
             MockMode::MultiLineCookie => "@echo off\r\nsetlocal enabledelayedexpansion\r\nset \"out=\"\r\n:parse\r\nif \"%~1\"==\"\" goto run\r\nif \"%~1\"==\"--cookie-out\" (\r\n  set \"out=%~2\"\r\n  shift\r\n  shift\r\n  goto parse\r\n)\r\nshift\r\ngoto parse\r\n:run\r\n> \"%out%\" echo wps_sid=multi-line-cookie\r\n>> \"%out%\" echo kso_sid=injected-second-line\r\necho {\"result\":\"ok\",\"email\":\"user@example.test\",\"userid\":1,\"loginmode\":\"email:test\"}\r\nexit /b 0\r\n".to_owned(),
             MockMode::NoCookie => "@echo off\r\necho {\"result\":\"ok\",\"email\":\"user@example.test\",\"userid\":1,\"loginmode\":\"email:test\"}\r\nexit /b 0\r\n".to_owned(),
-            MockMode::BadJson => "@echo off\r\nsetlocal enabledelayedexpansion\r\nset \"out=\"\r\n:parse\r\nif \"%~1\"==\"\" goto run\r\nif \"%~1\"==\"--cookie-out\" (\r\n  set \"out=%~2\"\r\n  shift\r\n  shift\r\n  goto parse\r\n)\r\nshift\r\ngoto parse\r\n:run\r\n> \"%out%\" echo wps_sid=bad-json-cookie\r\necho definitely-not-json\r\nexit /b 0\r\n".to_owned(),
+            MockMode::BadJson => "@echo off\r\nsetlocal enabledelayedexpansion\r\nset \"out=\"\r\n:parse\r\nif \"%~1\"==\"\" goto run\r\nif \"%~1\"==\"--cookie-out\" (\r\n  set \"out=%~2\"\r\n  shift\r\n  shift\r\n  goto parse\r\n)\r\nshift\r\ngoto parse\r\n:run\r\n> \"%out%\" echo wps_sid=bad-json-cookie\r\necho definitely-not-json email=user@example.test password=pw-UNIQUE-9f3c;not-in-argv token=leaked-token\r\nexit /b 0\r\n".to_owned(),
             MockMode::Sleep => "@echo off\r\nping -n 7 127.0.0.1 >nul\r\nexit /b 0\r\n".to_owned(),
         };
         write_file(&script, &body);
@@ -192,10 +197,10 @@ fn write_simple_helper(dir: &Path, name: &str, mode: MockMode) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join(format!("{name}.sh"));
         let body = match mode {
-            MockMode::Fail => "#!/bin/sh\necho 'MOCK_AUTH_FAILURE: mock says the password was rejected' >&2\nexit 3\n".to_owned(),
+            MockMode::Fail => "#!/bin/sh\necho 'MOCK_AUTH_FAILURE: email=user@example.test password=pw-UNIQUE-9f3c;not-in-argv wps_sid=leaked-cookie-token; kso_sid=leaked-kso; rtk=leak-rtk; token=leaked-token' >&2\nexit 3\n".to_owned(),
             MockMode::MultiLineCookie => "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do case \"$1\" in --cookie-out) out=\"$2\"; shift 2;; *) shift;; esac; done\nprintf 'wps_sid=multi-line-cookie\\nkso_sid=injected-second-line' > \"$out\"\nprintf '%s\\n' '{\"result\":\"ok\",\"email\":\"user@example.test\",\"userid\":1,\"loginmode\":\"email:test\"}'\n".to_owned(),
             MockMode::NoCookie => "#!/bin/sh\nprintf '%s\\n' '{\"result\":\"ok\",\"email\":\"user@example.test\",\"userid\":1,\"loginmode\":\"email:test\"}'\n".to_owned(),
-            MockMode::BadJson => "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do case \"$1\" in --cookie-out) out=\"$2\"; shift 2;; *) shift;; esac; done\nprintf 'wps_sid=bad-json-cookie' > \"$out\"\nprintf 'definitely-not-json\\n'\n".to_owned(),
+            MockMode::BadJson => "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do case \"$1\" in --cookie-out) out=\"$2\"; shift 2;; *) shift;; esac; done\nprintf 'wps_sid=bad-json-cookie' > \"$out\"\nprintf 'definitely-not-json email=user@example.test password=pw-UNIQUE-9f3c;not-in-argv token=leaked-token\\n'\n".to_owned(),
             MockMode::Sleep => "#!/bin/sh\nsleep 5\n".to_owned(),
         };
         write_file(&script, &body);
@@ -312,6 +317,76 @@ fn native_email_credentials_take_precedence_over_nwafu_and_cookie_wins_over_both
 }
 
 #[test]
+fn partial_lower_precedence_credentials_do_not_mask_a_selected_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let helper = write_stateful_helper(dir.path());
+    let helper_text = helper.to_string_lossy().into_owned();
+
+    // Complete email + partial NWAFU leftover -> email helper is selected.
+    let email_with_partial_nwafu = Config::wps()
+        .with_option("wps_email", EMAIL)
+        .with_option("wps_password", PASSWORD)
+        .with_option("wps_email_helper", &helper_text)
+        .with_option("nwafu_username", "student-without-password");
+    let client = WpsClient::from_config(&email_with_partial_nwafu, None).expect("partial NWAFU must not mask complete email");
+    assert_eq!(client.cookie_header(), INITIAL_COOKIE);
+    assert_eq!(helper_calls(dir.path()), 1);
+
+    // Explicit cookie + partial email + partial NWAFU -> cookie mode, no helper.
+    let cookie_with_partials = Config::wps()
+        .with_option("cookie", "wps_sid=cookie-wins; kso_sid=kso-wins")
+        .with_option("wps_email", EMAIL)
+        .with_option("wps_email_helper", &helper_text)
+        .with_option("nwafu_username", "student-without-password");
+    let client = WpsClient::from_config(&cookie_with_partials, None).expect("partial lower credentials must not mask cookie");
+    assert_eq!(client.cookie_header(), "wps_sid=cookie-wins; kso_sid=kso-wins");
+    assert_eq!(helper_calls(dir.path()), 1);
+
+    // Missing explicit cookie env var -> error, no fallthrough to email/helper.
+    let missing_cookie_env = "CLOUDSYNC_TEST_MISSING_COOKIE_ENV_INTEGRATION_4bec";
+    std::env::remove_var(missing_cookie_env);
+    let missing_cookie = Config::wps()
+        .with_option("wps_email", EMAIL)
+        .with_option("wps_password", PASSWORD)
+        .with_option("wps_email_helper", &helper_text)
+        .with_cookie_env(missing_cookie_env);
+    let error = WpsClient::from_config(&missing_cookie, None).err().expect("missing explicit cookie env must error");
+    let message = format!("{error:#}");
+    assert!(message.contains("missing WPS credential environment variable") && message.contains(missing_cookie_env), "{message}");
+    assert_eq!(helper_calls(dir.path()), 1, "cookie error must be reported before running the email helper");
+}
+
+#[test]
+fn concurrent_refresh_attempts_share_one_grant_and_one_helper_login() {
+    let (base, seen) = start_mock();
+    let dir = tempfile::tempdir().unwrap();
+    let helper = write_stateful_helper(dir.path());
+    let state_dir = dir.path().join("state");
+    let config = config_for(&base, &helper);
+    let client = Arc::new(WpsClient::from_config(&config, Some(&state_dir)).expect("initial helper login"));
+    assert_eq!(helper_calls(dir.path()), 1);
+
+    let workers = 6;
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let client = client.clone();
+        let barrier = barrier.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            client.refresh_session()
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("refresh thread").expect("concurrent refresh should succeed");
+    }
+
+    assert_eq!(helper_calls(dir.path()), 2, "concurrent expiry must trigger exactly one helper re-login");
+    assert_eq!(seen.count("/passport/secure/api/grant_token"), 1, "concurrent expiry must trigger exactly one grant_token");
+    assert_eq!(client.cookie_header(), RELOGIN_COOKIE);
+}
+
+#[test]
 fn email_credentials_accept_env_references_and_partial_sets_are_errors() {
     let dir = tempfile::tempdir().unwrap();
     let helper = write_stateful_helper(dir.path());
@@ -346,7 +421,14 @@ fn helper_failures_are_reported_without_leaking_the_password() {
     assert!(message.contains("exit 3"), "{message}");
     assert!(message.contains("failed"), "{message}");
     assert!(!message.contains(PASSWORD), "password leaked into error: {message}");
-    assert!(!message.contains("wps_sid="), "cookie leaked into error: {message}");
+    assert!(!message.contains(EMAIL), "email leaked into error: {message}");
+    for secret in ["leaked-cookie-token", "leaked-kso", "leak-rtk", "leaked-token"] {
+        assert!(!message.contains(secret), "{secret} leaked into error: {message}");
+    }
+    assert!(message.contains("password=***"), "password pattern must be redacted: {message}");
+    assert!(message.contains("email=***"), "email pattern must be redacted: {message}");
+    assert!(message.contains("wps_sid=***"), "cookie pattern must be redacted: {message}");
+    assert!(message.contains("kso_sid=***"), "cookie pattern must be redacted: {message}");
 
     // Contract violations are rejected instead of storing a bad cookie.
     let multiline = write_simple_helper(dir.path(), "multiline-helper", MockMode::MultiLineCookie);
@@ -362,6 +444,8 @@ fn helper_failures_are_reported_without_leaking_the_password() {
     let error = format!("{:#}", login(&WpsEmailLoginRequest::new(EMAIL, PASSWORD).with_helper(&bad_json)).expect_err("bad JSON must fail"));
     assert!(error.contains("invalid JSON"), "{error}");
     assert!(!error.contains("bad-json-cookie"), "cookie leaked into error: {error}");
+    assert!(!error.contains(PASSWORD) && !error.contains(EMAIL) && !error.contains("leaked-token"), "stdout preview leaked secrets: {error}");
+    assert!(error.contains("password=***") && error.contains("email=***") && error.contains("token=***"), "stdout preview must be redacted: {error}");
 
     let missing = dir.path().join("does-not-exist.mjs");
     let error = format!("{:#}", login(&WpsEmailLoginRequest::new(EMAIL, PASSWORD).with_helper(&missing)).expect_err("missing helper must fail"));

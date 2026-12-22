@@ -115,22 +115,35 @@ the SDK when invoking the `.mjs`).
 
 Without `wps_email_helper`, the SDK searches for
 `wps-email-login.exe` / `wps-email-login.mjs` beside the current executable,
-in `tools/wps-email-login` relative to the executable/current directory and
-their ancestors, and in the repository's `tools/wps-email-login`. It prefers
-`.exe` when present, then `.mjs`. `.exe` is spawned directly; `.mjs`/`.js`
-through `node`; `.cmd`/`.bat` through `cmd.exe`.
+in `tools/wps-email-login` relative to the executable directory and nearby
+ancestors, and in the repository's `tools/wps-email-login`. The **current
+working directory is not auto-searched**: the helper receives the plaintext
+`WPS_PASSWORD` via environment, so a helper in an untrusted working directory
+must be selected explicitly via `wps_email_helper` /
+`CLOUDSYNC_WPS_EMAIL_HELPER`. It prefers `.exe` when present, then `.mjs`.
+`.exe` is spawned directly; `.mjs`/`.js` through `node`; `.cmd`/`.bat` through
+`cmd.exe`.
 
 The SDK spawns the helper with credentials in its environment only, passes
 `--cookie-out <private tempfile>`, captures bounded stdout/stderr with a
 bounded wait (`wps_email_timeout_secs`), validates the JSON result and raw
 cookie, deletes the temporary cookie file, and never logs the password or
-cookie value. A successful cookie is stored in `wps-session.json` keyed by
+cookie value. The cookie must be a raw, parseable `Cookie` header with a
+non-empty `wps_sid`; a `Cookie:` prefix, malformed pairs, control characters
+and whitespace in values are rejected. Helper stderr/stdout diagnostics
+embedded in errors are truncated and redacted (password, email, and
+cookie/token-like `key=value` patterns). A successful cookie is stored in
+`wps-session.json` keyed by
 `wps-email-login-v1:{lowercased email}:{account_base}` and reused on later
 starts. A failed `grant_token` renewal or auth error triggers **one** helper
 re-login and a request retry. There is no tight retry loop around failed
 helper logins (WPS risk-controls repeated logins); the next request may try
 again. Cookie-seeded and NWAFU login modes are preserved; precedence is
-explicit cookie → WPS email/password → NWAFU.
+explicit cookie → WPS email/password → NWAFU. Partial lower-precedence
+credentials are ignored when a higher mode is selected or another complete
+credential mode exists; a missing/empty env var named by `credentials.cookie`
+errors instead of falling through. Concurrent refresh callers that observed
+the same expired session share one `grant_token`/helper attempt.
 
 Rust API (bypassing `Config`, e.g. for diagnostics):
 
@@ -157,7 +170,7 @@ let session = login(&WpsEmailLoginRequest::new(email, password))?;
   the initial `islogin` and post-login `islogin` returned `ok`. A second client
   on the same state directory reused `wps-session.json` in **0.10 s** without
   invoking the helper (session file mtime unchanged, same cookie).
-- Mock tests: `cargo test -p wps365-sdk --test wps_email` — 8 tests pass
+- Mock tests: `cargo test -p wps365-sdk --test wps_email` — 10 tests pass
   (stateful mock helper + mock WPS server: session reuse; auth-error re-login
   and retry; `grant_token` failure re-login; email-over-NWAFU and
   cookie-over-email precedence; env references/partial credentials; failure

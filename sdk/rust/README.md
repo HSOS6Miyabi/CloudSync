@@ -312,11 +312,17 @@ references (recommended; no password in the config file):
 ```
 
 `WPS_EMAIL` / `WPS_PASSWORD` are fallback environment variables when no
-`wps_email` / `wps_password` option or credential reference is set. A partial
-credential set is an error. Precedence: explicit cookie (`credentials.cookie`,
-`options.cookie`, `CLOUDSYNC_WPS_COOKIE`) → `wps_email` / `wps_password` →
-NWAFU credentials. When both email and NWAFU credentials are configured, the
-native email flow is used.
+`wps_email` / `wps_password` option or credential reference is set. Precedence:
+explicit cookie (`credentials.cookie`, `options.cookie`, `CLOUDSYNC_WPS_COOKIE`)
+→ complete `wps_email` / `wps_password` → complete NWAFU credentials. A
+partial lower-precedence credential set is ignored when a higher-precedence
+mode is selected or another complete credential mode exists (so a stray
+`NWAFU_USERNAME` does not break a complete email configuration, and partial
+email settings do not break cookie mode or a complete NWAFU configuration).
+Partial credentials remain an error when no complete mode is available. A
+configured `credentials.cookie` whose environment variable is missing or empty
+is an error and does **not** fall through to email/NWAFU. When both email and
+NWAFU credentials are complete, the native email flow is used.
 
 **Session reuse and re-login.** With a state directory, the cookie is persisted
 to `state_dir/wps-session.json` under a stable key derived from
@@ -328,33 +334,47 @@ or an authenticated request returns an auth error (`TokenInvalid`,
 extra retry loop around a failed helper login (WPS risk-controls repeated
 logins); a later call may try again. Cookie-seeded and NWAFU modes are
 unchanged; email can also serve as the re-login fallback when an explicit
-cookie is configured.
+cookie is configured. Renewals are serialized and guarded by a completion
+generation: concurrent callers that observed the same expired session share
+one `grant_token`/helper attempt instead of performing N sequential browser
+logins.
 
 **Helper contract.** The helper receives `WPS_EMAIL` / `WPS_PASSWORD` only via
 its environment (never argv), writes the raw `Cookie` header to an isolated
 temporary `--cookie-out` file, and prints one JSON summary line on stdout
 (`{"result":"ok",...}`). The SDK reads the cookie, removes the temporary file,
-and never logs the password or cookie value. Its process timeout defaults to
-240 s (`wps_email_timeout_secs`); the helper itself waits up to 45 s per
-browser attempt and tries a headed fallback once after a headless failure.
+and never logs the password or cookie value. The cookie must be a raw,
+parseable `Cookie` header with a non-empty `wps_sid`; a `Cookie:` prefix,
+malformed pairs, control characters and whitespace in values are rejected.
+Helper stderr/stdout diagnostics embedded in errors are truncated and redacted
+(password/email strings plus cookie/token-like `key=value` patterns). Its
+process timeout defaults to 240 s (`wps_email_timeout_secs`); the helper itself
+waits up to 45 s per browser attempt and tries a headed fallback once after a
+headless failure.
 
 **Locating the helper.** `wps_email_helper` / `CLOUDSYNC_WPS_EMAIL_HELPER` is
 an explicit path (a directory containing `wps-email-login.*` is accepted).
-Otherwise the SDK searches beside the current executable, `tools/wps-email-login`
-relative to the executable/current directory and their ancestors, and the
-repository `tools/wps-email-login`. `.exe` runs directly; `.mjs`/`.js`/`.cjs`
-run with `node` (Node.js 20+, system Chrome or Edge required; `CLOUDSYNC_NODE`
-can select a specific node binary); `.cmd`/`.bat` run through `cmd.exe`.
+Otherwise the SDK searches beside the current executable and in
+`tools/wps-email-login` relative to the executable directory / nearby
+ancestors, then in the repository `tools/wps-email-login`. **The current
+working directory is not auto-searched**: the helper receives the plaintext
+`WPS_PASSWORD` via environment, so a helper in an untrusted working directory
+must be selected explicitly with `wps_email_helper` /
+`CLOUDSYNC_WPS_EMAIL_HELPER`. `.exe` runs directly; `.mjs`/`.js`/`.cjs` run
+with `node` (Node.js 20+, system Chrome or Edge required; `CLOUDSYNC_NODE` can
+select a specific node binary); `.cmd`/`.bat` run through `cmd.exe`.
 The current helper copy ships the Node `.mjs` entry point only (no packaged
 `.exe`), so Node.js 20+ is required at deployment time; the `.exe` and `.cmd`
 dispatch paths are implemented and mock-tested for packaged helpers.
 
 **Testing.** `cargo test -p wps365-sdk --test wps_email` covers config/session
-reuse, email-over-NWAFU and cookie-over-email precedence, auth-error and
-`grant_token` re-login, partial credentials, env-only helper invocation,
-cookie validation and a bounded helper timeout using mock helper scripts and a
-mock WPS server. The opt-in live test performs at most one real helper login
-and then verifies session reuse:
+reuse, email-over-NWAFU and cookie-over-email precedence, partial
+lower-precedence credentials and explicit-cookie errors, auth-error and
+`grant_token` re-login, concurrent expiry deduplication,
+env-only helper invocation, diagnostic redaction, strict cookie validation
+and a bounded helper timeout using mock helper scripts and a mock WPS server.
+The opt-in live test performs at most one real helper login and then verifies
+session reuse:
 
 ```powershell
 $env:WPS_EMAIL = '<account email>'

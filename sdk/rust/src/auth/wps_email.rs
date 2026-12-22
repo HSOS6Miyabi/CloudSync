@@ -32,9 +32,13 @@
 //!
 //! When the helper is not configured explicitly it is looked up as
 //! `wps-email-login.exe` / `wps-email-login.mjs` beside the current executable,
-//! in `tools/wps-email-login` relative to the executable/current directory and
-//! their ancestors, and finally in the repository's `tools/wps-email-login`
-//! directory. `CLOUDSYNC_NODE` may point at a specific `node` executable.
+//! in `tools/wps-email-login` relative to the executable directory and nearby
+//! ancestors, and finally in the repository's `tools/wps-email-login`
+//! directory. The current working directory is deliberately **not** searched:
+//! the helper receives the plaintext `WPS_PASSWORD`, so a helper dropped into
+//! an untrusted working directory must be selected explicitly via
+//! `wps_email_helper` / `CLOUDSYNC_WPS_EMAIL_HELPER`. `CLOUDSYNC_NODE` may
+//! point at a specific `node` executable.
 //!
 //! The helper needs Node.js 20+ and an installed Chrome or Edge for the `.mjs`
 //! entry point; a packaged `.exe` is self-contained. It has no Python
@@ -43,10 +47,13 @@
 //! helper's own wait is 45 s per browser attempt and it tries a headed fallback
 //! once after a headless failure. WPS may still challenge unusual accounts/IPs
 //! or serve another captcha type — those failures are reported, never retried
-//! in a loop by this module.
+//! in a loop by this module. Helper stderr/stdout diagnostics embedded in
+//! errors are redacted (password, email and cookie/token-like `key=value`
+//! patterns) and truncated.
 
 use crate::config::WpsConfig;
 use anyhow::{bail, ensure, Context, Result};
+use regex::Regex;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
@@ -175,9 +182,9 @@ pub fn login(request: &WpsEmailLoginRequest) -> Result<WpsEmailSession> {
     let cookie_path = temp.path().join("wps-email-cookie.txt");
     let mut command = helper_command(&helper, &cookie_path, request)?;
     let started = Instant::now();
-    let output = run_helper(&mut command, &helper, request.timeout)?;
+    let output = run_helper(&mut command, &helper, request)?;
     let elapsed = started.elapsed();
-    let stderr_tail = tail_text(&output.stderr, 2000);
+    let stderr_tail = redact_diagnostics(&tail_text(&output.stderr, 2000), &request.email, &request.password);
     if !output.status.success() {
         let code = output.status.code().map(|code| code.to_string()).unwrap_or_else(|| "terminated".to_owned());
         bail!(
@@ -187,7 +194,7 @@ pub fn login(request: &WpsEmailLoginRequest) -> Result<WpsEmailSession> {
         );
     }
     let stdout_text = String::from_utf8_lossy(&output.stdout);
-    let summary = parse_helper_summary(&stdout_text)?;
+    let summary = parse_helper_summary(&stdout_text, &request.email, &request.password)?;
     let result = summary.get("result").and_then(Value::as_str).unwrap_or_default();
     if result != "ok" {
         bail!(
@@ -231,8 +238,10 @@ pub(crate) fn session_source(email: &str, account_base: &str) -> String {
 /// Each value accepts (in order) a credential environment-variable reference
 /// (`credentials.<key>`), an inline option (`options.<key>`), then the
 /// documented environment fallback. Email credentials take precedence over
-/// NWAFU credentials when both are configured; a partial email credential set
-/// is an error rather than a silent fallback to another mode.
+/// NWAFU credentials when both are complete. A partial email credential set
+/// errors when email is the selected mode; [`crate::WpsClient`] ignores it
+/// when a higher-precedence cookie or a complete NWAFU configuration is
+/// selected.
 pub(crate) fn resolve<C: WpsConfig + ?Sized>(config: &C) -> Result<Option<WpsEmailLoginRequest>> {
     fn field<C: WpsConfig + ?Sized>(config: &C, key: &str, env_fallback: &str) -> Result<Option<String>> {
         if let Some(name) = config.credential(key) {
@@ -295,10 +304,12 @@ fn parse_bool(value: &str, key: &str) -> Result<bool> {
 ///
 /// Explicit `wps_email_helper` (or `CLOUDSYNC_WPS_EMAIL_HELPER`) wins and is an
 /// error when missing. Otherwise the helper is searched beside the current
-/// executable, in `tools/wps-email-login` (and `wps-email-login`) relative to
-/// the executable/current directory and their ancestors, and finally in the
-/// repository `tools/wps-email-login` directory. A directory may be supplied
-/// instead of a file; the first `wps-email-login.*` entry inside is used.
+/// executable, in `tools/wps-email-login` relative to the executable directory
+/// and nearby ancestors, then in the repository `tools/wps-email-login`
+/// directory. The current working directory (and its ancestors) is
+/// intentionally not searched: auto-running a helper from an untrusted working
+/// directory would expose `WPS_PASSWORD`. A directory may be supplied instead
+/// of a file; the first `wps-email-login.*` entry inside is used.
 pub fn resolve_helper(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return resolve_explicit_helper(path, "wps_email_helper");
@@ -306,28 +317,9 @@ pub fn resolve_helper(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(raw) = std::env::var_os(HELPER_ENV).filter(|value| !value.is_empty()) {
         return resolve_explicit_helper(Path::new(&raw), HELPER_ENV);
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut push_ancestors = |start: &Path| {
-        let mut current = Some(start);
-        for _ in 0..6 {
-            let Some(dir) = current else { break };
-            dirs.push(dir.to_path_buf());
-            dirs.push(dir.join("tools").join("wps-email-login"));
-            dirs.push(dir.join("wps-email-login"));
-            current = dir.parent();
-        }
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            push_ancestors(parent);
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        push_ancestors(&cwd);
-    }
+    let exe = std::env::current_exe().ok();
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    dirs.push(manifest_dir.join("../../tools/wps-email-login"));
-    dirs.push(manifest_dir.join("tools/wps-email-login"));
+    let dirs = helper_search_dirs(exe.as_deref(), manifest_dir);
     let mut seen = Vec::new();
     for dir in dirs {
         if seen.contains(&dir) {
@@ -340,8 +332,29 @@ pub fn resolve_helper(explicit: Option<&Path>) -> Result<PathBuf> {
     }
     bail!(
         "WPS email login helper not found: set options.wps_email_helper (or {HELPER_ENV}) to wps-email-login.exe/.mjs, \
-         or place the helper in tools/wps-email-login beside the executable or current directory"
+         or place the helper in tools/wps-email-login beside the executable (the current directory is not auto-searched)"
     )
+}
+
+/// Auto-discovery directories, in trust order: executable-adjacent first, then
+/// the compile-time repository helper. The current working directory is not
+/// included (a helper there receives the plaintext password via environment).
+fn helper_search_dirs(exe: Option<&Path>, manifest_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = exe.and_then(Path::parent) {
+        dirs.push(parent.to_path_buf());
+        dirs.push(parent.join("tools").join("wps-email-login"));
+        dirs.push(parent.join("wps-email-login"));
+        // Installed layouts such as `bin/cloudsync.exe` + `tools/...` beside
+        // the install/bin directory; keep this close to the executable rather
+        // than walking up arbitrary ancestors.
+        for ancestor in parent.ancestors().skip(1).take(3) {
+            dirs.push(ancestor.join("tools").join("wps-email-login"));
+        }
+    }
+    dirs.push(manifest_dir.join("../../tools/wps-email-login"));
+    dirs.push(manifest_dir.join("tools/wps-email-login"));
+    dirs
 }
 
 fn resolve_explicit_helper(path: &Path, source: &str) -> Result<PathBuf> {
@@ -415,7 +428,8 @@ struct HelperOutput {
     stderr: Vec<u8>,
 }
 
-fn run_helper(command: &mut Command, helper: &Path, timeout: Duration) -> Result<HelperOutput> {
+fn run_helper(command: &mut Command, helper: &Path, request: &WpsEmailLoginRequest) -> Result<HelperOutput> {
+    let timeout = request.timeout;
     let mut child = command.spawn().with_context(|| {
         format!(
             "spawn WPS email login helper {} (Node.js 20+ is required for .mjs/.js helpers; or use a packaged wps-email-login.exe)",
@@ -450,7 +464,7 @@ fn run_helper(command: &mut Command, helper: &Path, timeout: Duration) -> Result
     let stdout = stdout_capture.snapshot();
     let stderr = stderr_capture.snapshot();
     let Some(status) = status else {
-        let tail = tail_text(&stderr, 1200);
+        let tail = redact_diagnostics(&tail_text(&stderr, 1200), &request.email, &request.password);
         bail!(
             "WPS email login helper timed out after {:.1}s{}",
             timeout.as_secs_f64(),
@@ -513,7 +527,7 @@ fn tail_text(bytes: &[u8], max_chars: usize) -> String {
     }
 }
 
-fn parse_helper_summary(stdout: &str) -> Result<Value> {
+fn parse_helper_summary(stdout: &str, email: &str, password: &str) -> Result<Value> {
     let trimmed = stdout.trim();
     ensure!(!trimmed.is_empty(), "WPS email login helper produced no JSON output");
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
@@ -526,10 +540,29 @@ fn parse_helper_summary(stdout: &str) -> Result<Value> {
     match serde_json::from_str::<Value>(last) {
         Ok(value) if value.is_object() => Ok(value),
         _ => {
-            let preview: String = trimmed.chars().take(300).collect();
+            let preview: String = redact_diagnostics(&trimmed.chars().take(300).collect::<String>(), email, password);
             bail!("WPS email login helper returned invalid JSON output: {preview}")
         }
     }
+}
+
+/// Mask secrets in helper diagnostics before they are embedded in an error or
+/// log line. Mirrors the Go SDK: replace the known password/email strings, then
+/// mask cookie/token-like `key=value` pairs and `password=...`/`email=...`/
+/// `cookie: ...` patterns that may come from helper logs or page text.
+fn redact_diagnostics(text: &str, email: &str, password: &str) -> String {
+    let mut text = text.trim().to_owned();
+    if !password.is_empty() {
+        text = text.replace(password, "***");
+    }
+    if !email.is_empty() {
+        text = text.replace(email, "<email>");
+    }
+    let cookie_re = Regex::new(r#"(?i)\b(wps_sid|kso_sid|rtk_p|rtk|itk|csrf|_ku|cv|uid|sid|token|ticket|authorization)=([^;\s"'&]+)"#).expect("valid cookie redaction regex");
+    text = cookie_re.replace_all(&text, "$1=***").into_owned();
+    let keyed_re = Regex::new(r#"(?i)\b(password|passwd|pwd|email|e-mail|cookie|set-cookie|token|ticket|authorization)\s*[:=]\s*[^\s,;'"]+"#)
+        .expect("valid keyed redaction regex");
+    keyed_re.replace_all(&text, "$1=***").into_owned()
 }
 
 fn read_cookie_file(path: &Path) -> Result<String> {
@@ -547,8 +580,40 @@ fn read_cookie_file(path: &Path) -> Result<String> {
         !cookie.chars().any(|character| character == '\r' || character == '\n' || character == '\0' || character.is_control()),
         "WPS email login cookie output contains control characters (expected one raw Cookie header)"
     );
-    ensure!(cookie.contains('='), "WPS email login cookie output is not a raw Cookie header");
     ensure!(cookie.len() <= COOKIE_MAX_BYTES, "WPS email login cookie is too large");
+    ensure!(
+        !cookie.to_ascii_lowercase().starts_with("cookie:"),
+        "WPS email login cookie output must be the raw Cookie header value without a 'Cookie:' prefix"
+    );
+    let mut has_wps_sid = false;
+    let mut pairs = 0usize;
+    for segment in cookie.split(';') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let (name, value) = segment
+            .split_once('=')
+            .context("WPS email login cookie output contains a malformed cookie pair without '='")?;
+        let name = name.trim();
+        let value = value.trim();
+        ensure!(!name.is_empty(), "WPS email login cookie output contains an empty cookie name");
+        ensure!(
+            name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')),
+            "WPS email login cookie output contains an invalid cookie name"
+        );
+        ensure!(
+            !value.chars().any(|character| character.is_whitespace() || character.is_control()),
+            "WPS email login cookie value contains whitespace or control characters"
+        );
+        pairs += 1;
+        if name == "wps_sid" {
+            ensure!(!value.is_empty(), "WPS email login cookie output has an empty wps_sid cookie");
+            has_wps_sid = true;
+        }
+    }
+    ensure!(pairs > 0, "WPS email login cookie output does not contain any cookie pairs");
+    ensure!(has_wps_sid, "WPS email login cookie output is missing a non-empty wps_sid cookie");
     Ok(cookie.to_owned())
 }
 
@@ -692,5 +757,58 @@ mod tests {
             let explicit_dir = resolve_helper(Some(dir.path())).unwrap();
             assert_eq!(explicit_dir, fs::canonicalize(&helper).unwrap());
         });
+    }
+
+    #[test]
+    fn helper_diagnostics_are_redacted_before_embedding() {
+        let email = "user@example.test";
+        let password = "pw-UNIQUE-9f3c;not-in-argv";
+        let raw = "login failed email=user@example.test password=pw-UNIQUE-9f3c;not-in-argv wps_sid=leaked-cookie-token; kso_sid=leaked-kso; rtk=leak-rtk; token=leaked-token Cookie: wps_sid=another-cookie";
+        let redacted = redact_diagnostics(raw, email, password);
+        assert!(!redacted.contains(password), "{redacted}");
+        assert!(!redacted.contains(email), "{redacted}");
+        for secret in ["leaked-cookie-token", "leaked-kso", "leak-rtk", "leaked-token", "another-cookie"] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(redacted.contains("password=***"), "{redacted}");
+        assert!(redacted.contains("email=***"), "{redacted}");
+        assert!(redacted.contains("wps_sid=***"), "{redacted}");
+        assert!(redacted.contains("kso_sid=***"), "{redacted}");
+        assert!(redacted.contains("token=***"), "{redacted}");
+        assert!(redacted.contains("login failed"), "harmless context should survive: {redacted}");
+    }
+
+    #[test]
+    fn cookie_output_must_be_raw_parseable_cookie_header_with_nonempty_wps_sid() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |name: &str, raw: &str| -> Result<String> {
+            let path = dir.path().join(name);
+            fs::write(&path, raw).unwrap();
+            read_cookie_file(&path)
+        };
+        assert_eq!(check("valid", " wps_sid=abc; kso_sid=kso; exp=64800 \n").unwrap(), "wps_sid=abc; kso_sid=kso; exp=64800");
+        assert!(check("empty", "").unwrap_err().to_string().contains("empty"));
+        assert!(check("missing-sid", "foo=bar; kso_sid=x").unwrap_err().to_string().contains("wps_sid"));
+        assert!(check("empty-sid", "wps_sid=; kso_sid=x").unwrap_err().to_string().contains("wps_sid"));
+        assert!(check("prefix", "Cookie: wps_sid=abc; kso_sid=x").unwrap_err().to_string().contains("Cookie:"));
+        assert!(check("malformed", "wps_sid=abc; broken").unwrap_err().to_string().contains("without '='"));
+        assert!(check("empty-name", "=abc; wps_sid=abc").unwrap_err().to_string().contains("empty cookie name"));
+        assert!(check("bad-name", "wps sid=abc; wps_sid=abc").unwrap_err().to_string().contains("invalid cookie name"));
+        assert!(check("newline", "wps_sid=abc\nkso_sid=x").unwrap_err().to_string().contains("control characters"));
+        assert!(check("space-value", "wps_sid=abc; kso_sid=two words").unwrap_err().to_string().contains("whitespace"));
+    }
+
+    #[test]
+    fn helper_auto_discovery_is_executable_and_repository_only() {
+        let dirs = helper_search_dirs(Some(Path::new("/opt/cloudsync/bin/cloudsync")), Path::new("/repo/sdk/rust"));
+        assert!(dirs.contains(&PathBuf::from("/opt/cloudsync/bin")));
+        assert!(dirs.contains(&PathBuf::from("/opt/cloudsync/bin/tools/wps-email-login")));
+        assert!(dirs.contains(&PathBuf::from("/opt/cloudsync/tools/wps-email-login")));
+        assert!(dirs.iter().any(|dir| dir == Path::new("/repo/tools/wps-email-login") || dir == Path::new("/repo/sdk/rust/../../tools/wps-email-login")));
+        let cwd = std::env::current_dir().unwrap();
+        let unrelated_cwd = if cwd == Path::new("/repo/sdk/rust") { None } else { Some(cwd) };
+        if let Some(cwd) = unrelated_cwd {
+            assert!(!dirs.iter().any(|dir| dir.starts_with(&cwd)), "working directory must not be auto-searched: {dirs:?}");
+        }
     }
 }

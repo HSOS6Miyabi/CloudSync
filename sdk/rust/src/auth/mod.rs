@@ -12,8 +12,11 @@
 //! * [`nwafu`] — pure-HTTP campus-network (NWAFU) SSO password + TOTP login.
 //!   Its public items are re-exported here; it never contains real credentials.
 //!
-//! When both credential sets are configured, native email/password login takes
+//! When both credential sets are complete, native email/password login takes
 //! precedence over NWAFU. An explicit cookie always takes precedence over both.
+//! Partial lower-precedence credentials are ignored when a higher mode is
+//! selected or another complete credential mode exists; a missing/empty env
+//! var named by `credentials.cookie` is an error and does not fall through.
 
 /// NWAFU (Northwest A&F University) campus-network WPS sign-in.
 ///
