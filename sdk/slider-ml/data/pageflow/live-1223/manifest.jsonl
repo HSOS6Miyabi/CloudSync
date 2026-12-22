@@ -1,0 +1,2 @@
+{"id":"livefail-001","bg_path":"livefail-bg.png","slice_path":"livefail-slice.png","yposNatural":97,"outcome":"fail","pred_natural":184,"drag_css":175.9,"src":"run-1797955542411"}
+{"id":"livepass-001","bg_path":"livepass-bg.png","slice_path":"livepass-slice.png","yposNatural":103,"outcome":"pass","pred_natural":101,"drag_css":96.5,"src":"run-1797955570366"}

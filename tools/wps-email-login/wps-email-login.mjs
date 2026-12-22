@@ -29,7 +29,7 @@ import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { predictSlotNet } from './slotnet.mjs';
+import { predictSlotNet, refineBySilhouette } from './slotnet.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -210,14 +210,28 @@ async function computeOffset(page, bgUrl, sliceUrl, ypos, bgDisplayWidth) {
     try {
       ml = await predictSlotNet(imgs, ypos);
       chosen = ml.dx; source = 'ml';
-      // Local ±1-3 px refinement: GeeTest accepts only a very tight dx window.
-      // When slice content correlates strongly with the darkened gap content at
-      // a neighbouring offset, that offset is the precise alignment (e.g. the
-      // matched filter may peak 1 px off because its ring is asymmetric).
-      const rc = corrs.find(c => c.corr >= 0.86 && Math.abs(c.dx - ml.dx) <= 4 && Math.abs(c.dy - ml.dy) <= 4);
-      if (rc) { chosen = rc.dx; source = 'ml+corr_refine'; ml.refine = { from_dx: ml.dx, dx: rc.dx, dy: rc.dy, corr: rc.corr }; }
+      // (a) Content-correlation override ONLY when SlotNet is not confident
+      // (per-patch sigmoid prob < 0.5). Live evidence: a confident ML 185
+      // (p=1.0) was moved 1 px to 184 by a 0.956 content-correlation peak and
+      // failed; a low-confidence ML 121 (p=0.001) needed the content peak
+      // (e571: content 122 / silhouette 123, live drag at 121 failed).
+      if (ml.prob < 0.5) {
+        const rc = corrs.find(c => c.corr >= 0.86 && Math.abs(c.dx - ml.dx) <= 4 && Math.abs(c.dy - ml.dy) <= 4);
+        if (rc) { chosen = rc.dx; source = 'ml+corr_refine'; ml.content_refine = { from_dx: ml.dx, dx: rc.dx, dy: rc.dy, corr: rc.corr }; }
+      }
+      // (b) Second-pass silhouette alignment ("SilhouetteSnap"): the live check
+      // wants the exact integer gap boundary (a 1 px miss fails). SlotNet picks
+      // the gap; this snaps dx/dy to the local alpha-vs-darkness IoU peak within
+      // ±3 px, only when the fit is reasonable (IoU>=0.50) and strictly better
+      // (gain>=0.002). Otherwise the chosen dx is kept unchanged.
+      try {
+        const snap = refineBySilhouette(imgs, chosen, ml.dy, { radX: 3, radY: 3, minIou: 0.5, minGain: 0.002 });
+        ml.snap = snap;
+        if (snap.changed) { chosen = snap.dx; source = source === 'ml' ? 'ml+silhouette' : source + '+silhouette'; }
+      } catch (e) { ml.snap_error = e.message; }
+      ml.final_dx = chosen;
       fs.writeFileSync(path.join(capDir, 'ml.json'), JSON.stringify(ml, null, 2));
-      console.error(JSON.stringify({ ml: { dx_natural: ml.dx, prob: ml.prob, ms: ml.ms, candidates: ml.candidates } }));
+      console.error(JSON.stringify({ ml: { dx_natural: ml.dx, final_dx: chosen, prob: ml.prob, soft: ml.soft, ms: ml.ms, snap: ml.snap, candidates: ml.candidates } }));
     } catch (e) {
       console.error(JSON.stringify({ ml_error: e.message, fallback: 'legacy_cv' }));
       ml = null;
@@ -227,7 +241,7 @@ async function computeOffset(page, bgUrl, sliceUrl, ypos, bgDisplayWidth) {
   if (chosen == null && shapes.length && shapes[0].iou >= 0.90 && Math.abs(shapes[0].dy - ypos) <= 5) { chosen = shapes[0].dx; source = 'shape'; }
   else if (chosen == null && corrs.length && corrs[0].corr >= 0.85) { chosen = corrs[0].dx; source = 'correlation'; }
   const j = { shape: shapes, correlation: corrs, recommended_source: source, recommended_dx_natural: chosen, recommended_drag_dx_css: chosen == null ? null : Math.round(chosen * bgDisplayWidth / 300 * 10) / 10 };
-  if (ml) j.ml = { dx_natural: ml.dx, prob: ml.prob, ms: ml.ms, candidates: ml.candidates };
+  if (ml) j.ml = { dx_natural: ml.dx, final_dx: ml.final_dx, prob: ml.prob, soft: ml.soft, ms: ml.ms, snap: ml.snap, candidates: ml.candidates };
   if (chosen == null) j.warning = 'no confident match; inspect images/candidates manually';
   fs.writeFileSync(path.join(capDir, 'offset.json'), JSON.stringify(j, null, 2));
   console.error(JSON.stringify({ cv: { recommended_source: j.recommended_source, recommended_dx_natural: j.recommended_dx_natural, recommended_drag_dx_css: j.recommended_drag_dx_css, shape_top: j.shape?.[0], correlation_top: j.correlation?.[0], capture_dir: capDir } }));

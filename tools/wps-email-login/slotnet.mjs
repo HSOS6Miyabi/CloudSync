@@ -65,6 +65,16 @@ function blurGray(src, w, h, sigma = 12) {
 
 export function silenceLogits(logits) { return 1 / (1 + Math.exp(-logits)); }
 
+/** Softmax over candidate logits (relative confidence; unlike per-patch sigmoid). */
+export function softmaxLogits(logits) {
+  let mx = -Infinity;
+  for (let i = 0; i < logits.length; i++) if (logits[i] > mx) mx = logits[i];
+  const ex = new Float64Array(logits.length); let sum = 0;
+  for (let i = 0; i < logits.length; i++) { ex[i] = Math.exp(logits[i] - mx); sum += ex[i]; }
+  for (let i = 0; i < logits.length; i++) ex[i] /= sum;
+  return ex;
+}
+
 /**
  * Prepare matched-filter candidates + CNN input patches from decoded RGBA images.
  * @param {{bg:{w:number,h:number,data:number[]|Uint8Array}, slice:{w:number,h:number,data:number[]|Uint8Array}}} imgs
@@ -173,6 +183,68 @@ async function getSession(modelPath) {
 }
 
 /**
+ * Second-pass silhouette alignment ("SilhouetteSnap").
+ *
+ * SlotNet picks *which* gap; the answer GeeTest checks is the exact integer dx of
+ * the darkened silhouette drawn on the bg. The matched-filter/teacher label and
+ * the slice content are both 1-3 px noisy wrt that boundary (confirmed live: ML
+ * 185 / shape 188-style drift; dragging one pixel off fails). This searches the
+ * local +-rad neighbourhood of the selected candidate and maximises binary IoU
+ * between the slice alpha silhouette (alpha>=200) and the darkness map D at
+ * thresholds 10..40, i.e. it snaps dx/dy to the dark gap's own boundary.
+ *
+ * Only applied when the fit is reasonable (IoU >= minIou) and strictly improves
+ * on the ML alignment (gain >= minGain); otherwise the ML result is kept.
+ */
+export function refineBySilhouette(imgs, dx0, dy0, opts = {}) {
+  const radX = opts.radX ?? 3, radY = opts.radY ?? 3;
+  const minIou = opts.minIou ?? 0.50, minGain = opts.minGain ?? 0.002;
+  const bg = imgs.bg.data, sl = imgs.slice.data;
+  const gray = grayFromRGBA(bg, W * H), blurred = blurGray(gray, W, H, 12);
+  const D = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) { const v = blurred[i] - gray[i]; D[i] = v > 0 ? v : 0; }
+  const alpha = new Uint8Array(SW * SH);
+  for (let i = 0; i < SW * SH; i++) alpha[i] = sl[i * 4 + 3];
+  const idx = [];
+  for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) if (alpha[y * SW + x] >= 200) idx.push(y * W + x);
+  const A = idx.length;
+  if (!A) return { dx: dx0, dy: dy0, iou: 0, before_iou: 0, gain: 0, changed: false };
+  const thresholds = [10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40];
+  // Saturation counts per threshold; compute IoU for every (dx,dy) in the local window.
+  const xs = [], ys = [];
+  const cx0 = Math.max(0, dx0 - radX), cx1 = Math.min(W - SW, dx0 + radX);
+  const cy0 = Math.max(0, dy0 - radY), cy1 = Math.min(H - SH, dy0 + radY);
+  for (let dy = cy0; dy <= cy1; dy++) for (let dx = cx0; dx <= cx1; dx++) { xs.push(dx); ys.push(dy); }
+  const iouGrid = new Float64Array(xs.length);
+  for (const t of thresholds) {
+    const m = new Uint8Array(W * H);
+    for (let i = 0; i < W * H; i++) m[i] = D[i] > t ? 1 : 0;
+    const integ = new Int32Array((W + 1) * (H + 1));
+    for (let y = 0; y < H; y++) {
+      let row = 0;
+      for (let x = 0; x < W; x++) { row += m[y * W + x]; integ[(y + 1) * (W + 1) + x + 1] = integ[y * (W + 1) + x + 1] + row; }
+    }
+    for (let k = 0; k < xs.length; k++) {
+      const dx = xs[k], dy = ys[k];
+      let inter = 0;
+      for (let q = 0; q < A; q++) { const p = idx[q]; if (m[p + dy * W + dx]) inter++; }
+      const wsum = integ[(dy + SH) * (W + 1) + dx + SW] - integ[dy * (W + 1) + dx + SW] - integ[(dy + SH) * (W + 1) + dx] + integ[dy * (W + 1) + dx];
+      const iou = inter / (A + wsum - inter);
+      if (iou > iouGrid[k]) iouGrid[k] = iou;
+    }
+  }
+  let best = -1, bi = 0;
+  for (let k = 0; k < xs.length; k++) if (iouGrid[k] > best) { best = iouGrid[k]; bi = k; }
+  // IoU of the ML alignment itself (best over the same dy range, fixed dx0).
+  let before = 0;
+  for (let k = 0; k < xs.length; k++) if (xs[k] === dx0 && iouGrid[k] > before) before = iouGrid[k];
+  const gain = best - before;
+  const use = best >= minIou && gain >= minGain;
+  return { dx: use ? xs[bi] : dx0, dy: use ? ys[bi] : dy0, iou: Math.round(best * 1000) / 1000,
+           before_iou: Math.round(before * 1000) / 1000, gain: Math.round(gain * 1000) / 1000, changed: use && xs[bi] !== dx0 };
+}
+
+/**
  * Predict correct gap translation (natural px). Returns {dx, dy, prob, source, candidates}.
  * Throws if ONNX runtime/model unavailable; caller can use `matchedFilterTop` fallback.
  */
@@ -188,11 +260,14 @@ export async function predictSlotNet(imgs, ypos, opts = {}) {
   const logits = out.logits.data;
   const probs = [];
   for (let i = 0; i < K; i++) probs.push(silenceLogits(Number(logits[i])));
+  const logitArr = Array.from(logits, Number);
+  const soft = softmaxLogits(logitArr);
   let best = 0;
   for (let i = 1; i < K; i++) if (probs[i] > probs[best]) best = i;
-  const outCands = candidates.map((c, i) => ({ ...c, prob: Math.round(probs[i] * 1000) / 1000 }));
+  const outCands = candidates.map((c, i) => ({ ...c, prob: Math.round(probs[i] * 1000) / 1000, soft: Math.round(soft[i] * 1000) / 1000, logit: Math.round(logitArr[i] * 100) / 100 }));
   return {
     dx: candidates[best].dx, dy: candidates[best].dy, prob: outCands[best].prob,
+    soft: outCands[best].soft, logit: outCands[best].logit,
     source: 'ml', candidates: outCands, ms: Date.now() - t0,
   };
 }

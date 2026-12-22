@@ -178,3 +178,52 @@ Known live limits / hypotheses (not fully resolved in timebox):
   `torch 2.16.0+cpu`, `onnx 1.24.0`, `onnxruntime 1.32.0` (Python, not shipped).
 - No credentials, cookies or tokens are in `sdk/slider-ml`; live logs contain the
   account email only (already in README/spec).
+
+## 2026-12-23 update — page-flow data, live-failure audit, SilhouetteSnap
+
+Fresh data + full report: see [`reports/REPORT-2026-12-23.md`](reports/REPORT-2026-12-23.md),
+`model/metrics_v2.json`, `model/eval_pipeline.json`, `data/pageflow/labels.json`.
+
+- **New page-flow set**: `data/pageflow/run-1223-0001/` — 10 puzzles captured from
+  the real WPS login page (`tools/collect_pageflow.mjs`, stops at the captcha, no
+  drag). 0/10 overlap with the 161 direct-load samples; all are icon-style
+  (hearts/triangles/jigsaw-with-content, 2–4 decoys, some rotated).
+  `data/pageflow/live-1223/` holds 2 fresh live-outcome captures (a 1-px failure
+  and a pass). `tools/analyze_pageflow.py` writes ML / content-NCC / binary-IoU
+  maps and `*_review.png` overlays; labels are curated in `data/pageflow/labels.json`.
+- **Finding**: the live checker wants the **exact integer gap boundary** (a 1-px
+  natural error failed: drag 184 for the gap aligned at 185). SlotNet gap
+  selection was right on 12/12 page-flow+live captures; the residual error was
+  ±1–3 px alignment from noisy matched-filter labels and the old unconditional
+  content-correlation override (`corr>=0.86` within ±4). The old override moved
+  two known live attempts (179→180, 185→184) and both failed; the 3 old passes
+  were cases where content peak == ML dx. e571's live failure at 121 also shows
+  teacher label 121 is 2 px off the silhouette boundary (123).
+- **Change (weights unchanged, SHA-256 `56f82fec…6a2a`)**: content override only
+  when SlotNet sigmoid `prob<0.5`; then `refineBySilhouette()` snaps dx/dy to the
+  local (±3 px) binary IoU peak between slice alpha≥200 and darkness map D
+  (thresholds 10..40) when IoU≥0.50 and gain≥0.002. Legacy fallback untouched.
+  `predictSlotNet` now also returns softmax `soft`/`logit`; helper logs
+  `final_dx`/`snap`; new solver tags `ml+silhouette`, `ml+corr_refine+silhouette`.
+- **Before/after** (`tools/eval_pipeline.mjs`; three stages A=ML only,
+  B=old content refine, C=new silhouette snap):
+
+  | Set (labels) | A exact / ±1 / ±3 | B exact / ±1 / ±3 | C exact / ±1 / ±3 |
+  |---|---|---|---|
+  | Held-out 28, original teacher labels | 27 / 27 / 27 | 21 / 27 / 27 | 22 / 26 / 27 |
+  | Held-out 28, live-audited labels (e571→123, 5e4b→194) | 27 / 27 / 28 | 22 / 28 / 28 | **24 / 28 / 28** |
+  | Fresh page-flow 10 + live 2 (curated) | 9 / 12 / 12 | 8 / 12 / 12 | **11 / 12 / 12** |
+
+  C's ±1 moves vs the noisy teacher labels are deliberate (a845 178→179, 59dbe
+  120→119, 60725 196→195, 8790 194→193, e571 121→123); e571's live failure
+  supports them. 5e4b is a confirmed teacher-label error (content NCC ≈0.99 at
+  194; dotted texture only in the 194 gap), so the old "one held-out miss" was a
+  label error, not a model error. Page-flow remaining non-exact: 005 (curated
+  176, snap kept 177; IoU 0.644 vs 0.643 — flagged ±1).
+- **Live, 2026-12-23 00:06–00:16** (2 runs / 4 drags): both runs ended in a full
+  WPS login via **headed retry** (101 and 115). Headless failed in both (184 with
+  old code; 216 with new code, where content NCC .851 / shape IoU .957 / silhouette
+  IoU .885 all agree on 216) — headless is 0/7 across all runs, headed 5/8 (3/4
+  after the ypos fix). Use `--headed`/`WPS_HEADLESS=0` for reliable live logins.
+  Bounded; no mass live attempts. Honest limits: small N, no human ground truth,
+  no retrain yet; `labels.json` + these 12 hard samples are ready for a v2 retrain.

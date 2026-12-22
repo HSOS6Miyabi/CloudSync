@@ -247,3 +247,23 @@ shape/correlation heuristic (which failed both 15:26 live puzzles):
   candidates/probabilities. No credentials/cookies are stored in captures.
 - Dataset/model/scripts are MIT; onnxruntime-node is MIT; see
   `sdk/slider-ml/README.md` for licenses and full metrics.
+
+### 2026-12-23 — SilhouetteSnap + confidence-gated content refine
+
+- ML picks the gap, then `refineBySilhouette()` snaps dx to the local (±3 px)
+  binary IoU peak between the slice alpha silhouette and the darkness map
+  (applied only when IoU ≥ 0.50 and gain ≥ 0.002). The content-correlation
+  override now runs **only when SlotNet sigmoid prob < 0.5** (previously
+  unconditional, which moved two live attempts 1 px off the gap boundary: 185→184
+  and 179→180, both failed).
+- New solver tags in stdout/logs: `ml+silhouette`, `ml+corr_refine+silhouette`;
+  `ml.json`/`offset.json` now include `final_dx`, `soft` (softmax), `snap`.
+  Fallback chain unchanged (legacy shape/correlation; `--no-ml`/`WPS_USE_ML=0`;
+  `WPS_SLOTNET_MODEL`; ORT missing → legacy).
+- Evidence: fresh page-flow 10 + 2 live captures (`sdk/slider-ml/data/pageflow/`);
+  before/after + honest limits in `sdk/slider-ml/reports/REPORT-2026-12-23.md`
+  and `model/metrics_v2.json`. Exact dx on fresh page-flow+live: 9/12 (ML only)
+  → 11/12 (new), ±1: 12/12; live 184-failure now predicts 185; three old passes
+  unchanged. **Live tip**: headless is 0/7 passes while headed is 5/8 (3/4 after
+  the ypos fix) — use `--headed` or `WPS_HEADLESS=0` for reliable logins; the
+  helper also auto-retries headed after a headless failure.

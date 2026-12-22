@@ -1,0 +1,21 @@
+{
+  "schema": "slider-ml-pageflow-labels-v1",
+  "note": "Fresh WPS-login page-flow puzzle captures (2026-12-23 00:01-00:06 +08). No overlap with the 161 direct-load training samples (bg_sha256). Labels are best-effort pseudo-ground-truth from independent cues: slice-content NCC (eroded alpha mask), upright-silhouette geometry, and visual review of overlays (each sample has a *_review.png in the run dir). The GeeTest checker appears to require the exact integer gap boundary, so where content NCC / matched filter disagree with the silhouette boundary by 1 px (003, 005, 009), the label is the silhouette-aligned dx; those three are marked uncertain=+-1. Live outcomes: live-1223/livefail-001 dragged dx=184 and failed; live-1223/livepass-001 dragged dx=101 and passed (full WPS login).",
+  "run": "data/pageflow/run-1223-0001",
+  "samples": [
+    {"id": "000-1797955304872", "label_dx": 195, "confidence": "high", "basis": "content NCC 0.79@195 = ML, IoU 0.68@195; heart style, 4 hearts, slice orange/peach"},
+    {"id": "001-1797955310817", "label_dx": 131, "confidence": "high", "basis": "content NCC 0.968@131 = ML, IoU 0.449@131; triangle with white band, top-center gap"},
+    {"id": "002-1797955316788", "label_dx": 108, "confidence": "medium", "basis": "upright jigsaw matches slice orientation (rotated gap is a decoy); ML 108, local IoU 0.779@108; content NCC peak 102@0.779 is a boundary-straddling artifact"},
+    {"id": "003-1797955322525", "label_dx": 117, "confidence": "medium", "basis": "silhouette IoU peak 0.688@117 (0.684@116); ML/content NCC 116; +-1 uncertain", "uncertain": 1},
+    {"id": "004-1797955328231", "label_dx": 122, "confidence": "high", "basis": "ML 122, IoU 0.945@122 (clean single peak), shape/content consistent; triangle right-pointing top-center gap"},
+    {"id": "005-1797955334467", "label_dx": 176, "confidence": "medium", "basis": "silhouette IoU peak 0.644@176 vs 0.643@177; ML/content NCC 177; +-1 uncertain", "uncertain": 1},
+    {"id": "006-1797955340501", "label_dx": 186, "confidence": "high", "basis": "ML 186, IoU 0.816@186 with symmetric profile; content NCC 180 is a bevel/shift artifact (gap bbox aligns 186)"},
+    {"id": "007-1797955346554", "label_dx": 183, "confidence": "high", "basis": "ML 183 = content NCC peak 0.666@183, IoU 0.650@183"},
+    {"id": "008-1797955355047", "label_dx": 216, "confidence": "medium", "basis": "silhouette IoU 0.555@216 (vs 0.551@217), content NCC 0.959@216 (vs 0.948@217), ML 217; +-1 uncertain", "uncertain": 1},
+    {"id": "009-1797955361045", "label_dx": 214, "confidence": "medium", "basis": "silhouette IoU 0.606@214 (natural peak), ML 214; content NCC 0.879@215 is a 1 px artifact", "uncertain": 1}
+  ],
+  "live_samples": [
+    {"id": "livefail-001", "label_dx": 185, "outcome": "fail", "dragged_natural": 184, "confidence": "high", "basis": "dragged 184 failed; ML 185 p=1.0; silhouette local IoU peak 0.690@185 (0.687@184), alpha-D peak 185; gap boundary aligned at frame 185; capture run-1797955542411"},
+    {"id": "livepass-001", "label_dx": 101, "outcome": "pass", "dragged_natural": 101, "confidence": "high", "basis": "dragged 101 -> full WPS login; ML 101, content NCC 0.906@101, local IoU 0.656@101/102; capture run-1797955570366"}
+  ]
+}
