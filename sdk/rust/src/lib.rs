@@ -11,7 +11,9 @@
 //!   retry/backoff and automatic re-authentication on auth errors. The
 //!   [`auth`] module provides pure-HTTP NWAFU campus SSO + TOTP login; a client
 //!   with NWAFU credentials automatically falls back to a fresh campus login
-//!   when renewal fails.
+//!   when renewal fails. WPS native email/password login
+//!   ([`auth::wps_email`]) uses the bundled browser helper (Geetest v4 is
+//!   solved there) and takes precedence over NWAFU when both are configured.
 //! * **File operations** — space/account discovery, paginated listing, metadata,
 //!   folder creation, rename, move, delete, streaming download, random-access
 //!   range reads, upload (rapid upload, direct tickets, and block/multipart
@@ -110,6 +112,9 @@
 //! | `account_base` | Account API base (default `https://account.wps.cn`) |
 //! | `plus_base` | Plus/KDocs base (default `https://365.kdocs.cn`) |
 //! | `cookie` | Inline Cookie header; prefer `credentials.cookie` (env var name) |
+//! | `wps_email`, `wps_password` | WPS native email/password login; prefer `credentials.wps_email` / `credentials.wps_password` (env var names), fallback `WPS_EMAIL` / `WPS_PASSWORD` |
+//! | `wps_email_helper` | Optional `wps-email-login.exe`/`.mjs` path; fallback `CLOUDSYNC_WPS_EMAIL_HELPER`, then auto-discovery in `tools/wps-email-login` |
+//! | `wps_email_headless`, `wps_email_timeout_secs` | Helper browser mode (default headless) and process timeout (default 240 s) |
 //! | `scope`, `folders` | Used by inspection/connection-test helpers |
 //! | `transform_compress` | `off` (default) or `gzip`; runs before encryption |
 //! | `transform_encrypt`, `transform_crypt_password`, `transform_crypt_password2` | rclone/OpenList-compatible crypt stage (off by default); passwords may instead be referenced via `credentials.transform_crypt_password[_2]` |
@@ -132,6 +137,12 @@
 //!   `nwafu_password`, `nwafu_totp_secret`) or as env-variable references;
 //!   passwords and TOTP secrets are never logged. The pure-HTTP login performs
 //!   the official campus SSO + TOTP flow and captures fresh WPS session cookies.
+//! * WPS email/password credentials can be supplied inline or via environment
+//!   variables and are passed to the bundled helper through its environment,
+//!   never argv. The helper writes the cookie to a temporary `--cookie-out`
+//!   file; neither the password nor the cookie value is logged. Credential-only
+//!   email sessions reuse `wps-session.json` keyed by the email address and
+//!   trigger exactly one helper re-login after a failed renewal/auth check.
 
 #![forbid(unsafe_code)]
 

@@ -1,0 +1,3 @@
+# Runtime debug artifacts written beside the helper (screenshots, captcha images).
+captures/
+artifacts/

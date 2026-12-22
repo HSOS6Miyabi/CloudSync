@@ -13,6 +13,7 @@ It is the WPS protocol implementation extracted from [CloudSync](../../README.md
 - **Inspection** — `ops::inspect` and `ops::connection_test` back setup wizards without rotating a freshly entered session.
 - **Transparent compression and encryption** — opt-in, rclone/OpenList-compatible `compress` then `encrypt` pre-write stages on the upload/download path, with streaming 64 KiB crypt blocks, per-block authentication, gzip framing and rclone oracle tests. See [`src/transform.rs`](src/transform.rs) and the section below.
 - **NWAFU direct login** — `auth::nwafu::login` performs the official pure-HTTP NWAFU campus SSO flow (CAS password AES encryption, RFC 6238 TOTP, WPS SSO ticket exchange) and returns WPS cookies; `WpsClient` can also use configured NWAFU credentials to log in on demand and automatically fall back to a full re-login when session renewal fails.
+- **WPS native email/password login** — `auth::wps_email::login` runs the bundled browser helper (Geetest v4 solved by the helper) and returns WPS cookies without NWAFU SSO; `WpsClient` reuses `wps-session.json` keyed by email and invokes the helper once for the initial login and once after a failed `grant_token` renewal/auth error. See [Native WPS email/password login](#native-wps-emailpassword-login-and-automatic-re-login).
 
 ## Installation
 
@@ -43,6 +44,10 @@ let config = Config::wps()
 | `account_base` | `https://account.wps.cn` | Account/renewal API base URL |
 | `plus_base` | `https://365.kdocs.cn` | Plus/KDocs API base URL |
 | `cookie` | — | Inline Cookie header (prefer `credentials.cookie`) |
+| `wps_email`, `wps_password` | — | WPS native email/password login; may instead reference env vars via `credentials.wps_email` / `credentials.wps_password` (env fallback `WPS_EMAIL` / `WPS_PASSWORD`) |
+| `wps_email_helper` | auto-discovered | Optional path to `wps-email-login.exe` / `.mjs` (or its directory); env fallback `CLOUDSYNC_WPS_EMAIL_HELPER` |
+| `wps_email_headless` | `true` | `false` passes `--headed` to the helper; env fallback `CLOUDSYNC_WPS_EMAIL_HEADLESS` |
+| `wps_email_timeout_secs` | `240` | Helper process timeout, 5–900 s; env fallback `CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS` |
 | `scope`, `folders` | `drive`, empty | Used by inspection/connection-test helpers |
 
 `credentials.cookie` names an environment variable; the SDK reads it when constructing the client, so secrets need not be stored in configuration files. The `CLOUDSYNC_WPS_COOKIE` environment variable is also accepted as a fallback.
@@ -276,6 +281,91 @@ self-test even when CAS currently reports `isNeed:false`. Protocol, live
 evidence and limitations (image-code `captchaSwitch=1` OCR is not covered) are
 in [`sdk/captcha/README.md`](../captcha/README.md).
 
+### Native WPS email/password login and automatic re-login
+
+WPS native email/password login (`https://account.wps.cn`) is protected by a
+Geetest v4 slider whose `w` token requires browser JavaScript. The SDK ships a
+tested helper in [`tools/wps-email-login`](../../tools/wps-email-login/README.md)
+and treats it as a credential source; it does **not** need NWAFU SSO/TOTP:
+
+```rust
+use wps365_sdk::{Config, WpsClient};
+
+// Inline credentials; for config files prefer with_wps_email_from_env().
+let config = Config::wps().with_wps_email("account@example.com", "password");
+let client = WpsClient::from_config(&config, Some(std::path::Path::new("./state")))?;
+let account = client.login_info()?;
+```
+
+The same configuration can be expressed as options or environment-variable
+references (recommended; no password in the config file):
+
+```json
+{
+  "backend": "wps",
+  "options": { "wps_email_helper": "tools/wps-email-login/wps-email-login.mjs" },
+  "credentials": {
+    "wps_email": "MY_WPS_EMAIL",
+    "wps_password": "MY_WPS_PASSWORD"
+  }
+}
+```
+
+`WPS_EMAIL` / `WPS_PASSWORD` are fallback environment variables when no
+`wps_email` / `wps_password` option or credential reference is set. A partial
+credential set is an error. Precedence: explicit cookie (`credentials.cookie`,
+`options.cookie`, `CLOUDSYNC_WPS_COOKIE`) → `wps_email` / `wps_password` →
+NWAFU credentials. When both email and NWAFU credentials are configured, the
+native email flow is used.
+
+**Session reuse and re-login.** With a state directory, the cookie is persisted
+to `state_dir/wps-session.json` under a stable key derived from
+`wps-email-login-v1:{lowercased email}:{account_base}`. A subsequent client
+reuses that cookie without running the helper. If `grant_token` renewal fails
+or an authenticated request returns an auth error (`TokenInvalid`,
+`InvalidWpssid`, `userNotLogin`, HTTP 401, ...), the client invokes the helper
+**once** and retries the request; the new cookie is persisted. There is no
+extra retry loop around a failed helper login (WPS risk-controls repeated
+logins); a later call may try again. Cookie-seeded and NWAFU modes are
+unchanged; email can also serve as the re-login fallback when an explicit
+cookie is configured.
+
+**Helper contract.** The helper receives `WPS_EMAIL` / `WPS_PASSWORD` only via
+its environment (never argv), writes the raw `Cookie` header to an isolated
+temporary `--cookie-out` file, and prints one JSON summary line on stdout
+(`{"result":"ok",...}`). The SDK reads the cookie, removes the temporary file,
+and never logs the password or cookie value. Its process timeout defaults to
+240 s (`wps_email_timeout_secs`); the helper itself waits up to 45 s per
+browser attempt and tries a headed fallback once after a headless failure.
+
+**Locating the helper.** `wps_email_helper` / `CLOUDSYNC_WPS_EMAIL_HELPER` is
+an explicit path (a directory containing `wps-email-login.*` is accepted).
+Otherwise the SDK searches beside the current executable, `tools/wps-email-login`
+relative to the executable/current directory and their ancestors, and the
+repository `tools/wps-email-login`. `.exe` runs directly; `.mjs`/`.js`/`.cjs`
+run with `node` (Node.js 20+, system Chrome or Edge required; `CLOUDSYNC_NODE`
+can select a specific node binary); `.cmd`/`.bat` run through `cmd.exe`.
+The current helper copy ships the Node `.mjs` entry point only (no packaged
+`.exe`), so Node.js 20+ is required at deployment time; the `.exe` and `.cmd`
+dispatch paths are implemented and mock-tested for packaged helpers.
+
+**Testing.** `cargo test -p wps365-sdk --test wps_email` covers config/session
+reuse, email-over-NWAFU and cookie-over-email precedence, auth-error and
+`grant_token` re-login, partial credentials, env-only helper invocation,
+cookie validation and a bounded helper timeout using mock helper scripts and a
+mock WPS server. The opt-in live test performs at most one real helper login
+and then verifies session reuse:
+
+```powershell
+$env:WPS_EMAIL = '<account email>'
+$env:WPS_PASSWORD = '<account password>'
+cargo test -p wps365-sdk --test wps_email_live -- --ignored --nocapture
+```
+
+See [`tools/wps-email-login/README.md`](../../tools/wps-email-login/README.md)
+for helper dependencies, packaging and limitations (GeeTest slide only,
+risk-control throttling, no cross-process login lock).
+
 ### Cloudpush probe
 
 ```rust
@@ -299,6 +389,8 @@ cargo test
 
 Unit tests cover cookie rotation, cloudpush frame layout, placeholder identity hashing, range parsing, config/NWAFU redaction, TOTP RFC6238 vector, CAS password encryption and sync planning (conflict policies, deletion flags, directory handling, path validation).
 
+`tests/wps_email.rs` covers native WPS email/password config resolution, helper invocation/validation/timeout and automatic re-login with mock helpers and a mock WPS server; `tests/wps_email_live.rs` is the opt-in single-login live test (see above).
+
 CloudSync's existing WPS mock suites exercise the full SDK client through `cloudsync::wps`:
 
 ```sh
@@ -317,6 +409,7 @@ cargo test --test wps_mock
 | `src/model.rs` | `Entry`, BLAKE3/path helpers shared with the client |
 | `src/sync.rs` | Standalone baseline-backed two-way `Syncer` |
 | `src/auth/nwafu.rs` | pure-HTTP NWAFU SSO + TOTP login and redacted session result |
+| `src/auth/wps_email.rs` | WPS native email/password login via the bundled helper, helper discovery, bounded execution and redacted session result |
 
 ## License
 

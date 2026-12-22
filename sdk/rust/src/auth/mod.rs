@@ -4,9 +4,16 @@
 //! cookie captured from a signed-in WPS session (see [`crate::Config`]) or use
 //! the native WPS session renewal in [`crate::WpsClient`].
 //!
-//! The [`nwafu`] submodule implements the pure-HTTP campus-network (NWAFU)
-//! SSO password + TOTP login flow that obtains a WPS cookie automatically.
-//! Its public items are re-exported here; it never contains real credentials.
+//! Two automatic login flows are available:
+//!
+//! * [`wps_email`] — WPS native email/password login through the bundled
+//!   browser helper (Geetest v4 is solved by the helper). Configure
+//!   `wps_email` / `wps_password`; see [`crate::Config`].
+//! * [`nwafu`] — pure-HTTP campus-network (NWAFU) SSO password + TOTP login.
+//!   Its public items are re-exported here; it never contains real credentials.
+//!
+//! When both credential sets are configured, native email/password login takes
+//! precedence over NWAFU. An explicit cookie always takes precedence over both.
 
 /// NWAFU (Northwest A&F University) campus-network WPS sign-in.
 ///
@@ -17,3 +24,13 @@
 pub mod nwafu;
 
 pub use nwafu::*;
+
+/// WPS native email/password login through the bundled browser helper.
+///
+/// [`wps_email::login`] runs the helper with credentials in its environment
+/// and returns a fresh WPS session cookie. [`crate::WpsClient::from_config`]
+/// invokes it when no reusable `wps-session.json` cookie exists and again once
+/// when `grant_token` renewal or an authenticated request fails.
+pub mod wps_email;
+
+pub use wps_email::{WpsEmailLoginRequest, WpsEmailSession};

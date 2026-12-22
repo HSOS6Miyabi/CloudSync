@@ -8,6 +8,7 @@
 
 use super::cookie::{self, advertised_ttl_secs};
 use crate::auth::nwafu::{self, NwafuLoginRequest};
+use crate::auth::wps_email::{self, WpsEmailLoginRequest};
 use crate::config::WpsConfig;
 use crate::model::{valid_path, Entry};
 use crate::transform::{Transform, TransformConfig};
@@ -360,12 +361,16 @@ pub struct WpsClient {
     refresh_lock: Mutex<()>,
     failures: AtomicU32,
     nwafu: Option<NwafuLoginRequest>,
+    /// Native WPS email/password login (browser helper). Preferred over NWAFU
+    /// credentials when both are configured; an explicit cookie still wins.
+    wps_email: Option<WpsEmailLoginRequest>,
     transform: Option<Transform>,
-    /// True when a fresh NWAFU login was just performed, so callers do not
-    /// immediately spend another TOTP window on a proactive grant refresh.
+    /// True when a fresh credential login (NWAFU or email/password) was just
+    /// performed, so callers do not immediately spend another login on a
+    /// proactive grant refresh.
     just_logged_in: AtomicBool,
-    /// True when `ensure_fresh` already attempted a renewal (and, in NWAFU
-    /// mode, a full re-login) before the current request.
+    /// True when `ensure_fresh` already attempted a renewal (and, in NWAFU /
+    /// email mode, a full re-login) before the current request.
     last_refresh_failed: AtomicBool,
 }
 
@@ -379,9 +384,10 @@ impl WpsClient {
     pub fn from_config<C: WpsConfig + ?Sized>(config: &C, state_dir: Option<&Path>) -> Result<Self> {
         ensure!(config.backend() == "wps", "WPS client requires backend 'wps'");
         let nwafu = resolve_nwafu(config)?;
+        let wps_email = wps_email::resolve(config)?;
         let configured_cookie = match resolve_cookie(config) {
             Ok(cookie) => Some(cookie),
-            Err(_) if nwafu.is_some() => None,
+            Err(_) if nwafu.is_some() || wps_email.is_some() => None,
             Err(cookie_error) => return Err(cookie_error),
         };
         let drive_base = config.option("drive_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_DRIVE.into());
@@ -393,14 +399,21 @@ impl WpsClient {
         }
         let state_path = state_dir.map(|dir| dir.join("wps-session.json"));
         // Cookie mode keys the rotated session by the configured cookie.
-        // Credential-only mode has no stable seed cookie (every NWAFU login
-        // mints a new one), so key it by the campus username + account base.
-        // This lets subsequent processes reuse wps-session.json instead of
-        // performing another password+TOTP login (which can also trip the
-        // campus account-freeze limit).
+        // Credential-only mode has no stable seed cookie (every login mints a
+        // new one), so key it by the email address (or NWAFU username) + the
+        // account base. This lets subsequent processes reuse wps-session.json
+        // instead of performing another password login (which can also trip
+        // WPS risk controls or the campus account-freeze limit).
         let source_material = match &configured_cookie {
             Some(cookie) => cookie.clone(),
-            None => format!("nwafu-login-v1:{}:{}", nwafu.as_ref().context("WPS cookie or NWAFU credentials are required")?.username, account_base.trim_end_matches('/')),
+            None => match &wps_email {
+                Some(request) => wps_email::session_source(&request.email, &account_base),
+                None => format!(
+                    "nwafu-login-v1:{}:{}",
+                    nwafu.as_ref().context("WPS cookie, wps_email, or NWAFU credentials are required")?.username,
+                    account_base.trim_end_matches('/')
+                ),
+            },
         };
         let source_hash = blake3::hash(source_material.as_bytes()).to_hex().to_string();
         let mut active_cookie = configured_cookie.clone().unwrap_or_default();
@@ -415,9 +428,16 @@ impl WpsClient {
             }
         }
         if active_cookie.trim().is_empty() {
-            let request = nwafu.as_ref().context("WPS storage requires credentials.cookie (environment variable name) or options.cookie")?;
-            active_cookie = nwafu::login(request).context("initial NWAFU direct login failed")?.cookie;
-            fresh_login = true;
+            if let Some(request) = &wps_email {
+                active_cookie = wps_email::login(request).context("initial WPS native email/password login failed")?.cookie;
+                fresh_login = true;
+            } else {
+                let request = nwafu.as_ref().context(
+                    "WPS storage requires credentials.cookie (environment variable name), options.cookie, wps_email/wps_password, or NWAFU credentials",
+                )?;
+                active_cookie = nwafu::login(request).context("initial NWAFU direct login failed")?.cookie;
+                fresh_login = true;
+            }
         }
         let next_refresh = SystemTime::now() + ttl_or_default(&active_cookie);
         let http = Client::builder()
@@ -441,6 +461,7 @@ impl WpsClient {
             refresh_lock: Mutex::new(()),
             failures: AtomicU32::new(0),
             nwafu,
+            wps_email,
             transform,
             just_logged_in: AtomicBool::new(fresh_login),
             last_refresh_failed: AtomicBool::new(false),
@@ -516,7 +537,7 @@ impl WpsClient {
                 if let Ok(mut guard) = self.next_refresh.lock() {
                     *guard = SystemTime::now() + delay;
                 }
-                if self.nwafu.is_some() {
+                if self.nwafu.is_some() || self.wps_email.is_some() {
                     self.last_refresh_failed.store(true, Ordering::Relaxed);
                 }
                 eprintln!("WPS session renewal failed (attempt {failures}); keeping existing cookie and retrying later: {error:#}");
@@ -539,11 +560,21 @@ impl WpsClient {
                 Ok(())
             }
             Err(grant_error) => {
-                let Some(request) = &self.nwafu else { return Err(grant_error) };
-                let session = nwafu::login(request).context("NWAFU automatic re-login after WPS renewal failure")?;
-                let ttl = ttl_or_default(&session.cookie);
-                self.set_cookie(session.cookie.clone());
-                self.save_session(&session.cookie)?;
+                // Native email/password login is preferred when configured;
+                // otherwise fall back to the pure-HTTP NWAFU flow. One failed
+                // renewal triggers exactly one full login attempt.
+                let cookie = if let Some(request) = &self.wps_email {
+                    wps_email::login(request)
+                        .with_context(|| format!("WPS automatic email/password re-login after WPS renewal failure ({grant_error:#})"))?
+                        .cookie
+                } else if let Some(request) = &self.nwafu {
+                    nwafu::login(request).context("NWAFU automatic re-login after WPS renewal failure")?.cookie
+                } else {
+                    return Err(grant_error);
+                };
+                let ttl = ttl_or_default(&cookie);
+                self.set_cookie(cookie.clone());
+                self.save_session(&cookie)?;
                 if let Ok(mut guard) = self.next_refresh.lock() { *guard = SystemTime::now() + ttl; }
                 if let Ok(mut guard) = self.retry_delay.lock() { *guard = DEFAULT_RETRY; }
                 self.failures.store(0, Ordering::Relaxed);
@@ -674,9 +705,10 @@ impl WpsClient {
             };
             if !auth_retried && is_auth_error(&anyhow::Error::new(ApiError { ..error.clone() })) {
                 auth_retried = true;
-                // If ensure_fresh already failed a full NWAFU renewal just before
-                // this request, do not immediately start another TOTP login.
-                let skip = self.nwafu.is_some() && self.last_refresh_failed.swap(false, Ordering::Relaxed);
+                // If ensure_fresh already failed a full credential re-login
+                // just before this request, do not immediately start another
+                // TOTP/helper login.
+                let skip = (self.wps_email.is_some() || self.nwafu.is_some()) && self.last_refresh_failed.swap(false, Ordering::Relaxed);
                 if !skip {
                     let refreshed = self.refresh_session();
                     if refreshed.is_ok() {
@@ -1950,5 +1982,51 @@ mod tests {
         }).to_string()).unwrap();
         let client = WpsClient::from_config(&config, Some(dir.path())).unwrap();
         assert_eq!(client.cookie_header(), "wps_sid=persisted-cookie; kso_sid=persisted-kso");
+    }
+
+    #[test]
+    fn wps_email_credential_mode_reuses_persisted_session_without_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_helper = dir.path().join("missing-helper.mjs");
+        let config = crate::Config::wps()
+            .with_option("wps_email", "User@Example.Test")
+            .with_option("wps_password", "pw")
+            .with_option("wps_email_helper", missing_helper.to_string_lossy().as_ref());
+        let source = format!("wps-email-login-v1:user@example.test:{DEFAULT_ACCOUNT}");
+        let source_hash = blake3::hash(source.as_bytes()).to_hex().to_string();
+        fs::write(
+            dir.path().join("wps-session.json"),
+            serde_json::json!({
+                "source_hash": source_hash,
+                "cookie": "wps_sid=persisted-email-cookie; kso_sid=persisted-email-kso",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let client = WpsClient::from_config(&config, Some(dir.path())).unwrap();
+        assert_eq!(client.cookie_header(), "wps_sid=persisted-email-cookie; kso_sid=persisted-email-kso");
+
+        // A session persisted for another email is not reused: the helper is
+        // invoked (and here fails because the explicit path is missing).
+        let other = crate::Config::wps()
+            .with_option("wps_email", "other@example.test")
+            .with_option("wps_password", "pw-UNIQUE")
+            .with_option("wps_email_helper", missing_helper.to_string_lossy().as_ref());
+        let error = WpsClient::from_config(&other, Some(dir.path())).err().expect("different email must not reuse the session");
+        let message = format!("{error:#}");
+        assert!(message.contains("initial WPS native email/password login failed"), "{message}");
+        assert!(!message.contains("pw-UNIQUE"), "{message}");
+    }
+
+    #[test]
+    fn explicit_cookie_wins_over_wps_email_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::Config::wps()
+            .with_option("cookie", "wps_sid=explicit-cookie; kso_sid=explicit-kso")
+            .with_option("wps_email", "user@example.test")
+            .with_option("wps_password", "pw")
+            .with_option("wps_email_helper", dir.path().join("missing-helper.mjs").to_string_lossy().as_ref());
+        let client = WpsClient::from_config(&config, None).unwrap();
+        assert_eq!(client.cookie_header(), "wps_sid=explicit-cookie; kso_sid=explicit-kso");
     }
 }

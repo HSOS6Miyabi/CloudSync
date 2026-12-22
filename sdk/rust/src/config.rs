@@ -68,6 +68,34 @@ impl Config {
         self
     }
 
+    /// Enable WPS native email/password login with inline credentials
+    /// (`wps_email`, `wps_password`). Prefer
+    /// [`Self::with_wps_email_from_env`] for configuration files so the
+    /// password is not persisted. When both email and NWAFU credentials are
+    /// configured, native email/password login takes precedence.
+    pub fn with_wps_email(mut self, email: &str, password: &str) -> Self {
+        self.options.insert("wps_email".into(), email.into());
+        self.options.insert("wps_password".into(), password.into());
+        self
+    }
+
+    /// Reference WPS email/password through environment variables
+    /// (`credentials.wps_email` / `credentials.wps_password`). Without these,
+    /// the `WPS_EMAIL` / `WPS_PASSWORD` environment variables are a fallback.
+    pub fn with_wps_email_from_env(mut self, email_env: &str, password_env: &str) -> Self {
+        self.credentials.insert("wps_email".into(), email_env.into());
+        self.credentials.insert("wps_password".into(), password_env.into());
+        self
+    }
+
+    /// Set the optional WPS email-login helper path (`.exe` or `.mjs`; a
+    /// directory containing `wps-email-login.*` is also accepted). Without it,
+    /// `CLOUDSYNC_WPS_EMAIL_HELPER` and auto-discovery are used.
+    pub fn with_wps_email_helper(mut self, helper: impl AsRef<Path>) -> Self {
+        self.options.insert("wps_email_helper".into(), helper.as_ref().to_string_lossy().into_owned());
+        self
+    }
+
     /// Enable the transparent compress-then-encrypt pipeline using the values
     /// in `transform` (writes `transform_*` options).
     ///

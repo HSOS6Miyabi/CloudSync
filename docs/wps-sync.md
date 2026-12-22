@@ -51,6 +51,7 @@ WPS 的 Files On-Demand 使用 Windows Cloud Filter，在支持它的 NTFS 卷�
 - `check_seconds` 可作为向导元数据，同步进程实际轮询周期由命令行 `--interval`（桌面自动取所选值并限制 ≥10 秒）决定。
 - 命令行/手工配置可使用 `credentials.cookie` 指向环境变量（`CLOUDSYNC_WPS_COOKIE`），或在仅本地临时文件里用 `options.cookie`。**不要把真实 Cookie 提交到版本库。**
 - **NWAFU 直接登录配置**：`options.nwafu_username`、`options.nwafu_password`、`options.nwafu_totp_secret`（也支持在 `credentials` 里写环境变量名，或 `NWAFU_USERNAME`/`NWAFU_PASSWORD`/`NWAFU_TOTP_SECRET`）。仅填部分字段会报错；密码/TOTP 密钥建议存于用户私有配置或环境变量，日志/错误信息不输出它们。`cargo run -p wps365-sdk --example nwafu_login` 可独立验证登录并写入 `WPS_COOKIE_OUT`。
+- **WPS 原生邮箱密码登录（非 NWAFU SSO）**：`options.wps_email`、`options.wps_password`（或 `credentials.wps_email`/`credentials.wps_password` 指向环境变量，兜底 `WPS_EMAIL`/`WPS_PASSWORD`）；可选 `options.wps_email_helper`（默认自动查找 `tools/wps-email-login`，也可用 `CLOUDSYNC_WPS_EMAIL_HELPER`）与 `options.wps_email_headless=false`（有头浏览器回退）。首次无 Cookie 时调用随仓库分发、带 Geetest v4 求解的浏览器助手；Cookie 按邮箱稳定保存在 `wps-session.json` 并复用；`grant_token` 续期/鉴权失败时自动调用助手重登一次并重试。优先级：显式 Cookie → WPS 邮箱密码 → NWAFU。仅填其中一个会报错；密码只经子进程环境传递、Cookie 只经临时文件返回，不写日志。详见 `sdk/rust/README.md` 与 `tools/wps-email-login/README.md`。
 
 CLI：
 
