@@ -46,7 +46,7 @@ case "$TASK" in
     rm -rf "$CLASSES" "$TEST_CLASSES"
     compile_main
     compile_tests
-    java -Dfile.encoding=UTF-8 -cp "$CLASSES:$TEST_CLASSES" com.cloudsync.wps.AllTests
+    java -Dfile.encoding=UTF-8 -Dcloudsync.java.root="$ROOT" -cp "$CLASSES:$TEST_CLASSES" com.cloudsync.wps.AllTests
     ;;
   live-smoke)
     compile_main

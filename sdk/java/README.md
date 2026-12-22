@@ -21,10 +21,13 @@ The library has four public surfaces:
    `KEEP_BOTH`).
 4. **NWAFU pure-HTTP login / auto re-login** — `NwafuLoginClient` implements the
    campus SSO flow (AES-encrypted CAS password, RFC 6238 TOTP MFA, CSRF,
-   service ticket, `verify_active`, WPS session issuance). Credentials in
+   service ticket, `verify_active`, WPS session issuance), **including built-in
+   slider-captcha auto-recognition** (`captchaSwitch=2`) with no browser,
+   external CLI, OCR model or native dependency. Credentials in
    `Wps365Config` make `Wps365Client` and `WpsFolderSync` log in lazily when no
    cookie is configured and re-login automatically when the WPS session expires
-   or `grant_token` renewal fails.
+   or `grant_token` renewal fails; a slider required on that re-login is solved
+   the same way.
 
 It also includes `Wps365LiveSmoke`, a read-only live smoke CLI, plus a
 no-dependency mock HTTP test suite.
@@ -42,7 +45,7 @@ no-dependency mock HTTP test suite.
 
 ```powershell
 cd D:\Users\azusa\Documents\CloudSync\sdk\java
-.\build.ps1 -Task test       # clean compile + 19 mock-backed tests
+.\build.ps1 -Task test       # clean compile + 23 mock/fixture-backed tests
 .\build.ps1 -Task examples   # compile the four API examples
 .\build.ps1 -Task compile    # library classes only
 .\build.ps1 -Task clean
@@ -69,9 +72,20 @@ java -cp "build/classes;build/example-classes" examples.DirectApiExample
 - Toolchain: `java 25.0.1`, `javac 25.0.1`; all sources compiled with
   `--release 17`. `mvn` and `gradle` were not found on PATH.
 - `.\build.ps1 -Task test` → exit 0:
-  `Compiled 34 main sources`, `Compiled 2 test sources`,
-  **`Tests run: 19, passed: 19, failed: 0`**.
+  `Compiled 35 main sources`, `Compiled 2 test sources`,
+  **`Tests run: 23, passed: 23, failed: 0`** (19 pre-existing tests preserved).
 - `.\build.ps1 -Task examples` → exit 0: `Compiled 4 examples`.
+- **Live built-in slider captcha verified** on 2026-12-22 13:05–13:06
+  Asia/Singapore with a single serialized `NWAFU_CAPTCHA_FORCE=1
+  NWAFU_CAPTCHA_TRACE=1` run of `examples.NwafuLoginExample` (credentials via
+  environment only; fresh temp session file outside the repo). Trace:
+  `[nwafu-captcha] hole x=341 y=23 score=68.4 big=590x360 piece=90x90
+  moveLength=161.831 waitMs=1508`, then `verify errorCode=1 errorMsg=success`;
+  the same login continued through TOTP + WPS: `Signed in: userId=1662033382,
+  companyId=619603640, companyAccount=true`, `Spaces: 4`, exit 0. This
+  exercises one real live challenge through the full capture→detect→track→
+  AES sign→wait→verify→password→TOTP→WPS path; the mock suite covers
+  rejection retry, precheck failure, relogin and wrong-password safety.
 - NWAFU live-CAS login was initially blocked by a temporary campus CAS freeze
   from repeated concurrent logins; after cooldown it was verified live on
   2026-12-22 10:51 Asia/Singapore: `java -cp "build/classes;build/example-classes"
@@ -214,6 +228,64 @@ NwafuLoginClient login = new NwafuLoginClient(); // live defaults
 NwafuSession session = login.login("campus-account", "campus-password", "BASE32TOTPSECRET");
 Wps365Client client = new Wps365Client(Wps365Config.fromCookie(session.cookie()));
 ```
+
+**Built-in slider captcha (`captchaSwitch=2`, auto-recognition on by default):**
+when the CAS password step asks for a jigsaw slider, the Java SDK solves it
+in-process with `NwafuSliderCaptcha` — pure JDK only (`ImageIO` for the
+JPEG/PNG images, `javax.crypto` AES, `SecureRandom`), no browser, JavaScript
+engine, OCR model, external process or native library, so the solver is
+distributable inside the ordinary SDK jar.
+
+- The challenge from `openSliderCaptcha.htl` is decoded; the hole `x` is
+  located by correlating the `smallImage` alpha outline (4-neighbour boundary)
+  against the white stroke in `bigImage`, subtracting the mean brightness of a
+  ring 2–4 px outside the piece. `y` is the piece's alpha top. The horizontal
+  search covers the whole image, so 590×360 and 500×332 challenges (and
+  93/85 px-wide pieces) work without hard-coded coordinates.
+  `moveLength = hole_x * 280 / bigImageWidth` (the CSS canvas is 280 px wide).
+- A 19–22 sample drag trajectory is generated (smoothstep easing ±0.4% jitter,
+  monotonic integer `a` for intermediate samples, float final `a` equal to
+  `moveLength`, `b ∈ {-1,0,1}` with final `b=0`, `c` intervals 28–700 ms with
+  a 400–700 ms final pause). The client waits `sum(tracks[].c)` ms before
+  posting `sign`.
+- `safeSecure` is the UTF-8 encoding of the last 16 characters of
+  `atob(smallImage)` (observed tails are ASCII, i.e. the last 16 raw PNG
+  bytes); non-ASCII bytes widen to their 2-byte UTF-8 form. `sign` is
+  `encryptPassword(JSON.stringify({canvasLength:280,moveLength,tracks}), safeSecure)`:
+  `random64 + payload`, random 16-char IV, AES-128-CBC/PKCS#7, standard
+  Base64, posted as form field `sign` to `verifySliderCaptcha.htl`.
+- Login/re-login orchestration on the same CAS session:
+  `checkNeedCaptcha` → `toSliderCaptcha` → `openSliderCaptcha` → solve →
+  wait → `verifySliderCaptcha` → password POST. `checkNeedCaptcha` is only a
+  best-effort hint: a transient HTTP/JSON failure degrades to "not known to
+  need a captcha" and the password POST decides. A captcha-worded 401 (or an
+  ambiguous 401 after a failed precheck) re-parses the refreshed
+  `execution`/`pwdEncryptSalt` and retries with a forced slider solve. A clear
+  wrong-username/password error is **never** retried. Budgets: at most 3
+  password POSTs per login and at most 3 fresh slider challenges per solve
+  (`sliderMaxAttempts`, configurable 1–5). TOTP codes remain single-use.
+
+Configuration is available programmatically on `NwafuLoginOptions` (also
+mirrored on `Wps365Config.Builder` as `solveSliderCaptcha` / `forceCaptcha` /
+`captchaTrace` / `sliderMaxAttempts`, which feed the effective login options)
+and through environment variables read when the options are built (explicit
+builder calls win; `Wps365Config.fromEnvironment(Map)` honors the same
+`NWAFU_CAPTCHA_*` keys):
+
+| Environment | Builder | Default | Meaning |
+|---|---|---|---|
+| `NWAFU_CAPTCHA_SLIDER=off\|0\|false\|no\|disabled` | `.solveSliderCaptcha(false)` | on | disable automatic solving; when CAS then requires a slider the login fails with an explicit error instead of silently skipping it |
+| `NWAFU_CAPTCHA_FORCE=1\|true\|yes\|on` | `.forceCaptcha(true)` | off | solve one slider even when `checkNeedCaptcha=false` (self-test / forced live check; the rest of the login is unchanged) |
+| `NWAFU_CAPTCHA_TRACE=1` | `.captchaTrace(true)` | off | print `[nwafu-captcha] hole x=… score=… moveLength=… waitMs=…` and verify `errorCode/errorMsg` to stderr (never credentials) |
+| — | `.sliderMaxAttempts(1..5)` | 3 | fresh challenges per solve |
+
+`NwafuLoginOptions.captchaFromEnv(Map)` exposes the same pure parser for
+system-like maps. `NwafuSliderCaptcha` can also be used standalone
+(`Challenge.fromJson(openJson)` → `solve(...)` → `sign`/`waitMillis`), or only
+for target detection (`detectTarget(bigJpeg, smallPng)`) / track generation /
+`encryptSliderSign`. The offline regression uses the three real challenge
+fixtures in `../rust/tests/fixtures/nwafu_captcha` (no account data). The
+solver requires the `java.desktop` module (`ImageIO`) at run time.
 
 **TOTP single-use handling:** a code is generated immediately before
 `reAuthSubmit.do`; if fewer than 10 seconds remain in the 30-second window the
@@ -598,16 +670,19 @@ second run. A further read-only smoke using the **verified NWAFU-issued Cookie**
 from `%TEMP%\nwafu-login-spec\artifacts\verified_session_cookie.txt` also
 passed with the same PASS lines (including `grant_token` rotation on that
 session), confirming API compatibility with cookies produced by the campus
-login flow. The Java NWAFU login itself was only exercised against the mock
-during the reported CAS freeze window (no live campus login was attempted).
+login flow. Since the CAS freeze lifted, the plain Java NWAFU login was verified
+live at 10:51 Asia/Singapore and the forced-slider variant at 13:05–13:06
+Asia/Singapore (see verification evidence above); TOTP retry, rejected-slider
+retry, precheck-failure and relogin paths are additionally mock-verified.
 The repo contains no live cookie/password; the live file operations
 that mutate state (mkdir/upload/rename/move/copy/delete/recover and block
 upload) were validated against the mock HTTP suite only.
 
 ## Tests
 
-`src/test/java/com/cloudsync/wps/AllTests.java` runs 19 test groups against the
-in-process `MockWpsServer` (no network, no external credentials):
+`src/test/java/com/cloudsync/wps/AllTests.java` runs 23 test groups against the
+in-process `MockWpsServer` and the real captcha fixtures (no network, no
+external credentials):
 
 1. auth: `islogin`, spaces, cookie rotation, unrelated-cookie preservation and
    invalid-session errors
@@ -644,12 +719,36 @@ in-process `MockWpsServer` (no network, no external credentials):
     expiry
 19. nwafu: wrong campus password → `WpsAuthException` with no secret/password
     in the message, single password POST, no OTP/WPS login attempted
+20. nwafu slider: three real challenge fixtures → hole `x=234/215/221`,
+    `y=152/115/106`, piece `90/90/82`, 590×360 / 590×360 / 500×332,
+    `moveLength=x*280/bigWidth`; `safeSecure` equals the last 16 ASCII bytes
+    (plus UTF-8 widening for a non-ASCII tail); track invariants and
+    `a/b/c` ranges; payload field order with a float final `a`; `sign`
+    decrypts to the exact payload after skipping the 64-char blind; random
+    signatures differ; all env/off/force/trace switches parsed; bad inputs
+    rejected
+21. nwafu slider: full mock login **and** automatic re-login after WPS session
+    expiry when the server requires a captcha both times → fresh
+    `toSlider`/`open`/`verify` on each attempt, same CAS session cookie,
+    password accepted only after verify, fresh TOTP, re-login cookie rotation
+22. nwafu slider: `checkNeedCaptcha=false` (or HTTP 503) → password POST
+    rejected with a captcha-worded 401 and rotated `execution`/salt → forced
+    slider solve on the refreshed form → second password POST succeeds
+23. nwafu slider: `forceCaptcha(true)` solves even when the server would not
+    require it; `solveSliderCaptcha(false)` fails fast without posting the
+    password; a rejected slider is retried on a fresh challenge;
+    `sliderMaxAttempts(1)` bounds retries without posting the password;
+    wrong password with a required captcha is posted exactly once (solved
+    first) and never retried, including after a failed precheck
 
 The mock models protocol behavior (not WPS's real backend): cookie rotation,
 `next_offset` pagination, auth errors, ticket selection, raw PUT vs multipart
 POST ticket consumption, rapid hits, block part/merge ETags, commit versions
 and history revisions, plus the NWAFU flow (CAS HTML/reAuthParams, password
-ciphertext, single-use TOTP, CSRF, ticket/ssid and WPS session issuance). It
+ciphertext, single-use TOTP, CSRF, ticket/ssid and WPS session issuance) and
+the slider flow (toSlider/open with real fixture images, server-side `sign`
+decryption and payload/target validation, rejected-challenge retry and
+execution/salt rotation on 401). It
 asserts storage requests carry no Cookie, rapid hits skip object storage,
 block merge runs, and downloaded/uploaded bytes match.
 
@@ -665,7 +764,7 @@ sdk/java/
     Wps365Client, Wps365Config, Wps365Exception, WpsApiException,
     WpsAuthException, WpsIntegrityException, NwafuLoginException
     auth/                        NwafuLoginClient, NwafuCredentials, NwafuSession,
-                                 NwafuLoginOptions
+                                 NwafuLoginOptions, NwafuSliderCaptcha
     model/                       WpsFile, WpsSpace, WpsHistory, WpsLoginInfo, WpsRapidUpload
     internal/                    Json, Checksums, CookieJar
     nio/                         Wps365FileSystemProvider, Wps365FileSystem, Wps365Path,
@@ -684,18 +783,26 @@ sdk/java/
 - No live write tests were run against the real account; write protocol shapes
   are verified with the mock and derived from the CloudSync/OpenList protocol
   references. The read-only live smoke passed.
-- The Java NWAFU live login was not run during the reported CAS freeze window
-  (~until 04:42 Asia/Singapore); its full flow, TOTP retry/single-use and
-  re-login paths are mock-verified, and read-only live API calls with the
-  verified NWAFU-issued cookie passed. Run `.\build.ps1 -Task live-smoke` with
-  campus env credentials after unfreeze for the first live check.
+- The Java NWAFU login was verified live at 10:51 Asia/Singapore and again with
+  the built-in slider forced at 13:05–13:06 Asia/Singapore (one challenge,
+  `verify errorCode=1`, then user 1662033382 and 4 spaces). TOTP retry/single-
+  use, slider rejection retry, precheck-failure fallback, automatic re-login
+  and wrong-password safety are mock-verified; the live re-login path was not
+  separately triggered. Write operations remain mock-only.
 - NWAFU TOTP retries tolerate at most the configured attempts (default 2) and
   wait for a fresh 30 s window after a rejection; genuine CAS clock skew may
   require `totpOffset ±1`. The in-process TOTP replay cache is per JVM; a
   separate process or a new login after a consumed code relies on the
-  wait-next-window retry. A CAS image-captcha/risk challenge is not solved by
-  the pure-HTTP flow (the prototype did not encounter one); CAS freeze text is
-  surfaced in the error message.
+  wait-next-window retry.
+- The built-in slider solver handles the current jigsaw captcha
+  (`captchaSwitch=2`, `toSliderCaptcha`/`openSliderCaptcha`/`verifySliderCaptcha`).
+  The legacy 4-character image captcha (`captchaSwitch=1`,
+  `/authserver/getCaptcha.htl`) is not OCR-solved, and an unrelated risk page
+  or account-freeze page is surfaced in the error message. The detector uses
+  the white-stroke/alpha-outline heuristic verified on the three supplied
+  fixtures and one live challenge; a future CAS visual/track-validation change may
+  need recalibration (`NWAFU_CAPTCHA_TRACE` reports target x/score/moveLength
+  and the verify result without credentials).
 - In-memory file buffering for downloads, ordinary uploads and NIO channels;
   no persistent block-upload resume cache; no watch service / cloudpush.
 - Hidden names (leading `.`) are rejected for uploads/NIO creation and skipped

@@ -1,6 +1,8 @@
 package com.cloudsync.wps.auth;
 
 import java.time.Duration;
+import java.util.Locale;
+import java.util.Map;
 import java.util.function.LongSupplier;
 
 /**
@@ -20,6 +22,41 @@ public final class NwafuLoginOptions {
         void sleepSeconds(long seconds) throws InterruptedException;
     }
 
+    /** Millisecond sleep used for the slider drag delay; injectable for fast mock tests. */
+    @FunctionalInterface
+    public interface MillisSleeper {
+        void sleepMillis(long millis) throws InterruptedException;
+    }
+
+    /**
+     * Slider-captcha switches, normally read from the process environment:
+     * {@code NWAFU_CAPTCHA_SLIDER=off|0|false|no|disabled} disables automatic
+     * solving, {@code NWAFU_CAPTCHA_FORCE=1|true|yes|on} solves a slider even
+     * when {@code checkNeedCaptcha} says false (self-test / forced live check),
+     * and {@code NWAFU_CAPTCHA_TRACE=1} prints target/verify diagnostics
+     * (never credentials) to stderr.
+     */
+    public record CaptchaEnvironment(boolean solveSliderCaptcha, boolean forceCaptcha, boolean captchaTrace) {}
+
+    /** Parse the captcha switches from a system-like environment map; unknown/empty values keep defaults. */
+    public static CaptchaEnvironment captchaFromEnv(Map<String, ?> env) {
+        if (env == null) env = Map.of();
+        boolean off = false;
+        Object slider = env.get("NWAFU_CAPTCHA_SLIDER");
+        if (slider != null) {
+            String v = String.valueOf(slider).trim().toLowerCase(Locale.ROOT);
+            off = v.equals("off") || v.equals("0") || v.equals("false") || v.equals("no") || v.equals("disabled");
+        }
+        return new CaptchaEnvironment(!off, envFlag(env.get("NWAFU_CAPTCHA_FORCE")),
+                envFlag(env.get("NWAFU_CAPTCHA_TRACE")));
+    }
+
+    private static boolean envFlag(Object value) {
+        if (value == null) return false;
+        String v = String.valueOf(value).trim().toLowerCase(Locale.ROOT);
+        return v.equals("1") || v.equals("true") || v.equals("yes") || v.equals("on");
+    }
+
     private final String accountBase;
     private final String authBase;
     private final String userAgent;
@@ -30,6 +67,11 @@ public final class NwafuLoginOptions {
     private final int totpOffset;
     private final LongSupplier clockSeconds;
     private final Sleeper sleeper;
+    private final MillisSleeper millisSleeper;
+    private final boolean solveSliderCaptcha;
+    private final int sliderMaxAttempts;
+    private final boolean forceCaptcha;
+    private final boolean captchaTrace;
 
     private NwafuLoginOptions(Builder b) {
         this.accountBase = stripSlash(b.accountBase);
@@ -42,6 +84,18 @@ public final class NwafuLoginOptions {
         this.totpOffset = b.totpOffset;
         this.clockSeconds = b.clockSeconds;
         this.sleeper = b.sleeper;
+        if (b.millisSleeper != null) {
+            this.millisSleeper = b.millisSleeper;
+        } else if (b.sleeperOverridden) {
+            Sleeper fallback = b.sleeper;
+            this.millisSleeper = millis -> fallback.sleepSeconds(Math.max(1L, (millis + 999L) / 1000L));
+        } else {
+            this.millisSleeper = millis -> Thread.sleep(millis);
+        }
+        this.solveSliderCaptcha = b.solveSliderCaptcha;
+        this.sliderMaxAttempts = b.sliderMaxAttempts;
+        this.forceCaptcha = b.forceCaptcha;
+        this.captchaTrace = b.captchaTrace;
         validateBase("accountBase", accountBase);
         validateBase("authBase", authBase);
         if (userAgent == null || userAgent.isBlank()) throw new IllegalArgumentException("userAgent must not be blank");
@@ -52,7 +106,10 @@ public final class NwafuLoginOptions {
         }
         if (maxOtpAttempts < 1 || maxOtpAttempts > 5) throw new IllegalArgumentException("maxOtpAttempts must be 1..5");
         if (totpOffset < -2 || totpOffset > 2) throw new IllegalArgumentException("totpOffset must be -2..2");
-        if (clockSeconds == null || sleeper == null) throw new IllegalArgumentException("clock/sleeper are required");
+        if (sliderMaxAttempts < 1 || sliderMaxAttempts > 5) throw new IllegalArgumentException("sliderMaxAttempts must be 1..5");
+        if (clockSeconds == null || sleeper == null || millisSleeper == null) {
+            throw new IllegalArgumentException("clock/sleeper are required");
+        }
     }
 
     private static String stripSlash(String s) {
@@ -86,6 +143,16 @@ public final class NwafuLoginOptions {
     public int totpOffset() { return totpOffset; }
     public LongSupplier clockSeconds() { return clockSeconds; }
     public Sleeper sleeper() { return sleeper; }
+    /** Millisecond sleep used before posting the slider signature (defaults to a real sleep, or ceil seconds via a custom sleeper). */
+    public MillisSleeper millisSleeper() { return millisSleeper; }
+    /** Whether the NWAFU CAS jigsaw slider may be solved automatically (default true; env off switch honored). */
+    public boolean solveSliderCaptcha() { return solveSliderCaptcha; }
+    /** Maximum fresh slider challenges solved per password attempt (default 3). */
+    public int sliderMaxAttempts() { return sliderMaxAttempts; }
+    /** Force a slider solve even when {@code checkNeedCaptcha} says false (default env {@code NWAFU_CAPTCHA_FORCE}). */
+    public boolean forceCaptcha() { return forceCaptcha; }
+    /** Print slider diagnostics to stderr ({@code NWAFU_CAPTCHA_TRACE=1}); no credentials are logged. */
+    public boolean captchaTrace() { return captchaTrace; }
 
     public Builder toBuilder() {
         Builder b = new Builder();
@@ -99,6 +166,12 @@ public final class NwafuLoginOptions {
         b.totpOffset = totpOffset;
         b.clockSeconds = clockSeconds;
         b.sleeper = sleeper;
+        b.sleeperOverridden = true;
+        b.millisSleeper = millisSleeper;
+        b.solveSliderCaptcha = solveSliderCaptcha;
+        b.sliderMaxAttempts = sliderMaxAttempts;
+        b.forceCaptcha = forceCaptcha;
+        b.captchaTrace = captchaTrace;
         return b;
     }
 
@@ -114,6 +187,13 @@ public final class NwafuLoginOptions {
         private int totpOffset = 0;
         private LongSupplier clockSeconds = () -> System.currentTimeMillis() / 1000L;
         private Sleeper sleeper = seconds -> Thread.sleep(seconds * 1000L);
+        private boolean sleeperOverridden;
+        private MillisSleeper millisSleeper;
+        private CaptchaEnvironment captchaEnv = captchaFromEnv(System.getenv());
+        private boolean solveSliderCaptcha = captchaEnv.solveSliderCaptcha();
+        private int sliderMaxAttempts = 3;
+        private boolean forceCaptcha = captchaEnv.forceCaptcha();
+        private boolean captchaTrace = captchaEnv.captchaTrace();
 
         private Builder() {}
 
@@ -126,7 +206,12 @@ public final class NwafuLoginOptions {
         public Builder maxOtpAttempts(int v) { this.maxOtpAttempts = v; return this; }
         public Builder totpOffset(int v) { this.totpOffset = v; return this; }
         public Builder clockSeconds(LongSupplier v) { this.clockSeconds = v; return this; }
-        public Builder sleeper(Sleeper v) { this.sleeper = v; return this; }
+        public Builder sleeper(Sleeper v) { this.sleeper = v; this.sleeperOverridden = true; return this; }
+        public Builder millisSleeper(MillisSleeper v) { this.millisSleeper = v; return this; }
+        public Builder solveSliderCaptcha(boolean v) { this.solveSliderCaptcha = v; return this; }
+        public Builder sliderMaxAttempts(int v) { this.sliderMaxAttempts = v; return this; }
+        public Builder forceCaptcha(boolean v) { this.forceCaptcha = v; return this; }
+        public Builder captchaTrace(boolean v) { this.captchaTrace = v; return this; }
 
         public NwafuLoginOptions build() {
             return new NwafuLoginOptions(this);

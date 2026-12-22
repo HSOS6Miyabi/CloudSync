@@ -7,7 +7,9 @@
 - 仅使用 Rust 依赖（`image` 的 jpeg/png 解码、`aes`、`getrandom`、`base64`、`serde_json`），
   纯 Rust、跨平台、无原生库；
 - 自动登录默认开启；可用配置或环境变量关闭；
-- 同一套求解器可通过独立 CLI `nwafu-captcha` 供 Go / Java / 其他集成调用。
+- 同一套算法已分别用纯 Rust、纯 Go、纯 Java 原生实现：CloudSync Rust SDK、OpenList WPS
+  （Go 驱动）和 CloudSync Java SDK 均内置并自动接线；独立 CLI `nwafu-captcha` 仍可供其他
+  语言/外部脚本调用，无需任何外部服务。
 
 实现位置：
 
@@ -103,7 +105,18 @@ let session = login(&request)?; // 如 CAS 要求滑块，同一会话内自动�
   `NWAFU_CAPTCHA_FORCE=1` 即使 `checkNeedCaptcha=false` 也执行一次滑块自检（用于账号无验证码
   状态时验证整条链路，见下）。
 
-### 独立 CLI（Go/Java 可复用）
+### 多语言原生实现
+
+- **Rust / CloudSync**：`sdk/rust/src/captcha.rs` + `auth/nwafu.rs`，见上；`nwafu-captcha.exe`
+  随 CloudSync 安装包分发。
+- **Go / OpenList**：`OpenList/drivers/wps/nwafu_captcha.go` + `nwafu_captcha_login.go` 纯 Go
+  标准库实现（无 CGO、无外部 CLI），已接入 `nwafu_login.go` 直登与自动重登；三组真实图片夹具、
+  完整 mock 验证码登录/401 轮换重试/自动重登与强制滑块 live 登录通过。
+- **Java / CloudSync Java SDK**：`com.cloudsync.wps.auth.NwafuSliderCaptcha` 纯 JDK17 实现
+  （`ImageIO` + `javax.crypto`），已接入 `NwafuLoginClient` 登录/自动重登；夹具/mock/强制 live
+  登录通过，`build.ps1 -Task test` 23 tests。
+
+### 独立 CLI（其他语言可复用）
 
 ```powershell
 cargo build --release -p wps365-sdk --bin nwafu-captcha

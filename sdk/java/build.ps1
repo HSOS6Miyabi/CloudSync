@@ -67,7 +67,7 @@ switch ($Task) {
         Build-Main
         Build-Tests
         $cp = $classes + [System.IO.Path]::PathSeparator + $testClasses
-        & java '-Dfile.encoding=UTF-8' -cp $cp com.cloudsync.wps.AllTests
+        & java '-Dfile.encoding=UTF-8' "-Dcloudsync.java.root=$root" -cp $cp com.cloudsync.wps.AllTests
         $code = $LASTEXITCODE
         if ($code -ne 0) { throw "Test suite failed with exit code $code" }
         Write-Host 'Test suite passed.'

@@ -57,6 +57,7 @@ public final class NwafuLoginClient {
     private static final String AES_CHARS = "ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678";
     private static final int TOTP_STEP_SECONDS = 30;
     private static final int MAX_REDIRECTS = 8;
+    private static final int MAX_PASSWORD_ATTEMPTS = 3;
     private static final Pattern INPUT_TAG = Pattern.compile("(?is)<input\\b[^>]*>");
     private static final Pattern ATTRIBUTE = Pattern.compile(
             "(?is)([a-zA-Z_:][-a-zA-Z0-9_:.]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')");
@@ -64,6 +65,10 @@ public final class NwafuLoginClient {
             "(?is)<form\\b[^>]*\\bid\\s*=\\s*[\"']pwdFromId[\"'][^>]*>(.*?)</form>");
     private static final Pattern SCRIPT_START = Pattern.compile("(?is)<script\\b[^>]*>");
     private static final Pattern SCRIPT_END = Pattern.compile("(?is)</script>");
+    private static final Pattern ERROR_TIP = Pattern.compile(
+            "(?is)<span\\b[^>]*\\bid\\s*=\\s*[\"']showErrorTip[\"'][^>]*>(.*?)</span>\\s*(?:</span>|</div>)");
+    private static final Pattern ERROR_TIP_ANY = Pattern.compile(
+            "(?is)<(span|div|p)\\b[^>]*(?:id|class)\\s*=\\s*[\"'][^\"']*showErrorTip[^\"']*[\"'][^>]*>(.*?)</\\1>");
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final NwafuLoginOptions options;
@@ -140,48 +145,97 @@ public final class NwafuLoginClient {
         String loginUrl = Json.string(oauthJson, "url");
         if (loginUrl.isEmpty()) throw fail("WPS oauth/url did not return a login URL");
 
-        // 2. Fetch the campus CAS password page and parse its session fields.
+        // 2. Fetch the campus CAS password page. The password form, execution
+        // token, pwdEncryptSalt and slider-captcha state all belong to this
+        // session. After any failed POST CAS rotates execution/salt and
+        // returns the refreshed form in its 401 body, so retries re-parse it.
+        // The jigsaw slider (captchaSwitch=2) is solved automatically; the
+        // bounded loop mirrors the Rust SDK and never retries a plain
+        // wrong-username/password error (to conserve the bad-credential budget).
         HttpResult loginPage = browser.getFollow(Role.AUTH, loginUrl, Map.of(), MAX_REDIRECTS);
         requirePageOk(loginPage, "CAS login page");
-        Matcher formMatcher = PASSWORD_FORM.matcher(loginPage.text());
-        if (!formMatcher.find()) {
-            throw fail("CAS password form pwdFromId not found; page changed or a risk challenge was shown"
-                    + freezeHint(loginPage.text()));
-        }
-        String formHtml = formMatcher.group(1);
-        Map<String, String> executionInput = findInput(formHtml, "name", "execution");
-        Map<String, String> saltInput = findInput(formHtml, "id", "pwdEncryptSalt");
-        if (saltInput == null) saltInput = findInput(loginPage.text(), "id", "pwdEncryptSalt");
-        if (executionInput == null) throw fail("CAS password form is missing execution");
-        if (saltInput == null) throw fail("CAS password form is missing pwdEncryptSalt");
-        String execution = executionInput.getOrDefault("value", "");
-        Map<String, String> ltInput = findInput(formHtml, "name", "lt");
-        String lt = ltInput == null ? "" : ltInput.getOrDefault("value", "");
-        String salt = saltInput.getOrDefault("value", "");
-        String encryptedPassword = encryptCasPassword(credentials.password(), salt);
-
-        // 3. Submit the encrypted password; expect a 302 to the MFA page.
-        Map<String, String> passwordForm = new LinkedHashMap<>();
-        passwordForm.put("_eventId", "submit");
-        passwordForm.put("username", credentials.username().trim());
-        passwordForm.put("password", encryptedPassword);
-        passwordForm.put("captcha", "");
-        passwordForm.put("cllt", "userNameLogin");
-        passwordForm.put("dllt", "generalLogin");
-        passwordForm.put("lt", lt);
-        passwordForm.put("execution", execution);
-        HttpResult posted = browser.postForm(Role.AUTH, options.authBase() + "/authserver/login", passwordForm,
-                Map.of("Referer", loginPage.url(), "Origin", options.authBase()));
-        String location = posted.headers().firstValue("Location").orElse("");
-        if (posted.status() != 302 || !location.contains("reAuthLoginView")) {
-            String hint = freezeHint(posted.text());
-            if (hint.isEmpty()) {
-                String page = visibleText(posted.text());
-                if (posted.status() == 401 || page.contains("showErrorTip") || !page.isEmpty()) {
-                    hint = " " + abbreviate(page, 300);
-                }
+        String loginPageUrl = loginPage.url();
+        String currentHtml = loginPage.text();
+        // NWAFU_CAPTCHA_FORCE=1 (or forceCaptcha(true)) solves a slider even
+        // when checkNeedCaptcha says false; useful for self-tests and when a
+        // proxy/cache hides the state. A captcha-rejected password POST also
+        // sets this for the retry on the refreshed form.
+        boolean forceCaptcha = options.forceCaptcha();
+        boolean passwordAccepted = false;
+        String location = "";
+        for (int attempt = 1; attempt <= MAX_PASSWORD_ATTEMPTS; attempt++) {
+            Matcher formMatcher = PASSWORD_FORM.matcher(currentHtml);
+            if (!formMatcher.find()) {
+                throw fail("CAS password form pwdFromId not found; page changed or a risk challenge was shown"
+                        + freezeHint(currentHtml));
             }
-            throw fail("CAS password POST failed (HTTP " + posted.status() + ")" + hint);
+            String formHtml = formMatcher.group(1);
+            Map<String, String> executionInput = findInput(formHtml, "name", "execution");
+            Map<String, String> saltInput = findInput(formHtml, "id", "pwdEncryptSalt");
+            if (saltInput == null) saltInput = findInput(currentHtml, "id", "pwdEncryptSalt");
+            if (executionInput == null) throw fail("CAS password form is missing execution");
+            if (saltInput == null) throw fail("CAS password form is missing pwdEncryptSalt");
+            String execution = executionInput.getOrDefault("value", "");
+            Map<String, String> ltInput = findInput(formHtml, "name", "lt");
+            String lt = ltInput == null ? "" : ltInput.getOrDefault("value", "");
+            String salt = saltInput.getOrDefault("value", "");
+            String encryptedPassword = encryptCasPassword(credentials.password(), salt);
+
+            // checkNeedCaptcha is only a best-effort hint: a transient HTTP/JSON
+            // failure degrades to "no captcha known" and the password POST's
+            // response decides. A clear wrong-credential error is never retried.
+            Boolean precheck = checkNeedCaptcha(browser, credentials.username(), loginPageUrl);
+            boolean precheckFailed = precheck == null;
+            boolean needsCaptcha = forceCaptcha || Boolean.TRUE.equals(precheck);
+            if (needsCaptcha) {
+                if (!options.solveSliderCaptcha()) {
+                    throw fail("NWAFU CAS requires a slider captcha but automatic solving is disabled "
+                            + "(NwafuLoginOptions.solveSliderCaptcha=false or NWAFU_CAPTCHA_SLIDER=off)");
+                }
+                solveSliderCaptcha(browser, loginPageUrl);
+            }
+
+            // 3. Submit the encrypted password; expect a 302 to the MFA page.
+            Map<String, String> passwordForm = new LinkedHashMap<>();
+            passwordForm.put("_eventId", "submit");
+            passwordForm.put("username", credentials.username().trim());
+            passwordForm.put("password", encryptedPassword);
+            passwordForm.put("captcha", "");
+            passwordForm.put("cllt", "userNameLogin");
+            passwordForm.put("dllt", "generalLogin");
+            passwordForm.put("lt", lt);
+            passwordForm.put("execution", execution);
+            HttpResult posted = browser.postForm(Role.AUTH, options.authBase() + "/authserver/login", passwordForm,
+                    Map.of("Referer", loginPageUrl, "Origin", options.authBase()));
+            String redirect = posted.headers().firstValue("Location").orElse("");
+            if (posted.status() == 302 && redirect.contains("reAuthLoginView")) {
+                location = redirect;
+                passwordAccepted = true;
+                break;
+            }
+            String body = posted.text();
+            String casError = extractCasError(body);
+            if (casError.isEmpty()) casError = "HTTP " + posted.status();
+            boolean refreshedForm = body.contains("pwdFromId");
+            if (shouldRetryWithCaptcha(attempt, MAX_PASSWORD_ATTEMPTS, refreshedForm, precheckFailed, casError)) {
+                if (options.captchaTrace()) {
+                    System.err.println("[nwafu-captcha] password POST rejected (" + casError
+                            + "); retrying with forced slider solve");
+                }
+                currentHtml = body;
+                forceCaptcha = true;
+                continue;
+            }
+            String hint = freezeHint(body);
+            if (hint.isEmpty() && casError.startsWith("HTTP ")) {
+                String page = visibleText(body);
+                if (!page.isEmpty()) hint = " " + abbreviate(page, 300);
+            }
+            throw fail("CAS password login failed (HTTP " + posted.status() + ", attempt " + attempt + "/"
+                    + MAX_PASSWORD_ATTEMPTS + "): " + casError + hint);
+        }
+        if (!passwordAccepted) {
+            throw fail("CAS password login failed after " + MAX_PASSWORD_ATTEMPTS + " attempts");
         }
         String reauthUrl = resolve(options.authBase() + "/authserver/login", location);
 
@@ -519,6 +573,167 @@ public final class NwafuLoginClient {
         StringBuilder sb = new StringBuilder(count);
         for (int i = 0; i < count; i++) sb.append(AES_CHARS.charAt(RANDOM.nextInt(AES_CHARS.length())));
         return sb.toString();
+    }
+
+    // ----------------------------------------------------- slider captcha
+
+    /**
+     * Best-effort {@code checkNeedCaptcha.htl} probe. Returns {@code true}/
+     * {@code false} on a valid JSON response and {@code null} when the probe
+     * failed transiently; callers must treat {@code null} as "not known to
+     * need a captcha" and let the password POST decide (bounded forced retry).
+     */
+    private Boolean checkNeedCaptcha(Browser browser, String username, String referer) {
+        String url = options.authBase() + "/authserver/checkNeedCaptcha.htl?username="
+                + formEncode(username.trim()) + "&_=" + System.currentTimeMillis();
+        Map<String, String> headers = orderedMap("Referer", referer,
+                "X-Requested-With", "XMLHttpRequest",
+                "Accept", "application/json, text/javascript, */*; q=0.01");
+        try {
+            HttpResult r = browser.get(Role.AUTH, url, headers, 0);
+            if (r.status() / 100 != 2) {
+                throw new NwafuLoginException("NWAFU checkNeedCaptcha failed (HTTP " + r.status() + ")");
+            }
+            Map<String, Object> json = tryParseObject(r.text());
+            if (json == null) {
+                throw new NwafuLoginException("decode NWAFU checkNeedCaptcha response (HTTP " + r.status() + ")");
+            }
+            return Json.bool(json, "isNeed", "isNeeded");
+        } catch (RuntimeException e) {
+            if (options.captchaTrace()) {
+                System.err.println("[nwafu-captcha] checkNeedCaptcha unavailable; deferring to login response: "
+                        + e.getMessage());
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Whether a rejected password POST should be retried after a forced slider
+     * solve on the refreshed form.
+     *
+     * <p>A captcha-worded error always retries; when {@code checkNeedCaptcha}
+     * itself failed, ambiguous non-credential errors also retry. A clear
+     * wrong-username/password error never retries, so the account's
+     * bad-credential budget is not consumed by captcha automation.
+     */
+    private static boolean shouldRetryWithCaptcha(int attempt, int maxAttempts, boolean refreshedForm,
+                                                  boolean precheckFailed, String error) {
+        if (!refreshedForm || attempt >= maxAttempts) return false;
+        String text = error == null ? "" : error;
+        String lower = text.toLowerCase(Locale.ROOT);
+        boolean captchaProblem = text.contains("验证码") || text.contains("动态码")
+                || text.contains("滑块") || lower.contains("captcha");
+        boolean wrongCredentials = text.contains("用户名或者密码有误")
+                || text.contains("用户名或密码有误")
+                || text.contains("用户名或密码错误")
+                || text.contains("账号或密码错误")
+                || text.contains("账号或密码有误")
+                || text.contains("密码有误")
+                || text.contains("密码错误");
+        return captchaProblem || (precheckFailed && !wrongCredentials);
+    }
+
+    /** Extract the human-readable CAS error from {@code <span id="showErrorTip">…</span>}. */
+    private static String extractCasError(String html) {
+        if (html == null || html.isEmpty()) return "";
+        Matcher m = ERROR_TIP.matcher(html);
+        if (m.find()) return visibleText(m.group(1));
+        // Tolerate older/alternate markup such as <div class="showErrorTip">…</div>.
+        Matcher any = ERROR_TIP_ANY.matcher(html);
+        return any.find() ? visibleText(any.group(2)) : "";
+    }
+
+    /** Fetch fresh slider challenges until one is verified or the attempt budget is exhausted. */
+    private void solveSliderCaptcha(Browser browser, String referer) {
+        int attempts = Math.max(1, options.sliderMaxAttempts());
+        NwafuLoginException lastError = null;
+        for (int attempt = 1; attempt <= attempts; attempt++) {
+            try {
+                verifySliderOnce(browser, referer);
+                return;
+            } catch (NwafuLoginException e) {
+                lastError = new NwafuLoginException("NWAFU CAS slider captcha attempt "
+                        + attempt + "/" + attempts + ": " + e.getMessage(), e);
+                if (options.captchaTrace()) System.err.println("[nwafu-captcha] " + lastError.getMessage());
+            }
+        }
+        throw lastError != null ? lastError : fail("NWAFU CAS slider captcha failed");
+    }
+
+    /**
+     * One complete slider round on the shared CAS session:
+     * {@code toSliderCaptcha} → {@code openSliderCaptcha} → solve → wait
+     * {@code sum(c)} ms → {@code verifySliderCaptcha}. Uses the same cookies
+     * and XHR headers as the browser page.
+     */
+    private void verifySliderOnce(Browser browser, String referer) {
+        String xhrAccept = "application/json, text/javascript, */*; q=0.01";
+        String toSlider = options.authBase() + "/authserver/common/toSliderCaptcha.htl";
+        HttpResult init = browser.get(Role.AUTH, toSlider,
+                orderedMap("Referer", referer, "X-Requested-With", "XMLHttpRequest", "Accept", xhrAccept), 0);
+        if (init.status() / 100 != 2 || !init.text().contains("sliderDiv")) {
+            throw fail("NWAFU CAS slider page was unavailable (HTTP " + init.status() + ")");
+        }
+
+        HttpResult open = browser.get(Role.AUTH, options.authBase() + "/authserver/common/openSliderCaptcha.htl",
+                orderedMap("Referer", toSlider, "X-Requested-With", "XMLHttpRequest", "Accept", xhrAccept), 0);
+        if (open.status() / 100 != 2) {
+            throw fail("NWAFU CAS openSliderCaptcha failed (HTTP " + open.status() + ")");
+        }
+        NwafuSliderCaptcha.Challenge challenge;
+        try {
+            challenge = NwafuSliderCaptcha.Challenge.fromJson(open.text());
+        } catch (NwafuLoginException e) {
+            throw fail("decode NWAFU CAS slider challenge: " + e.getMessage());
+        }
+        NwafuSliderCaptcha.Solution solution;
+        try {
+            solution = NwafuSliderCaptcha.solve(challenge);
+        } catch (NwafuLoginException e) {
+            throw fail("solve NWAFU CAS slider captcha: " + e.getMessage());
+        }
+        if (options.captchaTrace()) {
+            NwafuSliderCaptcha.Target t = solution.target();
+            System.err.printf(Locale.ROOT,
+                    "[nwafu-captcha] hole x=%d y=%d score=%.1f big=%dx%d piece=%dx%d moveLength=%.3f waitMs=%d%n",
+                    t.x(), t.y(), t.score(), t.bigWidth(), t.bigHeight(), t.pieceWidth(), t.pieceHeight(),
+                    t.moveLength(), solution.waitMillis());
+        }
+        // The server expects the drag to have taken about sum(tracks[].c) ms.
+        sleepMillis(solution.waitMillis());
+
+        Map<String, String> form = new LinkedHashMap<>();
+        form.put("sign", solution.sign());
+        HttpResult verify = browser.postForm(Role.AUTH,
+                options.authBase() + "/authserver/common/verifySliderCaptcha.htl", form,
+                orderedMap("Referer", toSlider, "Origin", options.authBase(),
+                        "X-Requested-With", "XMLHttpRequest", "Accept", xhrAccept));
+        Map<String, Object> json = tryParseObject(verify.text());
+        if (json == null) {
+            throw fail("decode NWAFU CAS slider verification (HTTP " + verify.status() + "): non-JSON body");
+        }
+        long errorCode = Json.longValue(json, "errorCode");
+        String errorMsg = Json.string(json, "errorMsg");
+        boolean accepted = errorCode == 1 || "success".equals(errorMsg);
+        if (options.captchaTrace()) {
+            System.err.println("[nwafu-captcha] verify errorCode=" + errorCode + " errorMsg="
+                    + (errorMsg.isEmpty() ? "?" : errorMsg));
+        }
+        if (!accepted) {
+            throw fail("NWAFU CAS slider captcha was rejected (errorCode=" + errorCode + ", errorMsg="
+                    + (errorMsg.isEmpty() ? "?" : errorMsg) + ")");
+        }
+    }
+
+    private void sleepMillis(long millis) {
+        if (millis <= 0) return;
+        try {
+            options.millisSleeper().sleepMillis(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw fail("Interrupted while waiting for the NWAFU slider captcha delay");
+        }
     }
 
     // ------------------------------------------------------------- helpers

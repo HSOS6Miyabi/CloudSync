@@ -275,7 +275,7 @@ See [docs/wps-sync.md](docs/wps-sync.md) for setup, configuration, security, lim
 
 `cloudsync mount <remote:path> <mountpoint>` and `cloudsync unmount <mountpoint>` expose a CloudSync workspace or storage configuration as a native WinFsp virtual disk on Windows. The default is a network drive (`--network-mode=true`, DriveType 4); `--network-mode=false` creates a local disk drive. rclone-style flags cover `--vfs-cache-mode`, cache size/age/dir, read-ahead, read chunk size/limit, buffer size, directory/attribute TTLs, read-only and volume name; per-backend auto-tuning supplies defaults and every explicit flag overrides it. `mount-status --json` and `storage-usage --json` provide state and OneDrive-style capacity data for the GUI. See [docs/winfsp-mount.md](docs/winfsp-mount.md) and [docs/windows-shell-capacity.md](docs/windows-shell-capacity.md).
 
-NWAFU CAS slider captchas are solved automatically by the Rust SDK during login. The standalone `nwafu-captcha` helper can also be invoked by Go/Java/other consumers (`--open-json` or `--big/--small`); see [sdk/captcha/README.md](sdk/captcha/README.md).
+NWAFU CAS slider captchas are solved automatically during login by native implementations in the Rust SDK/CloudSync, the OpenList WPS Go driver and the Java SDK (pure language code, no browser/model/cloud API). The standalone `nwafu-captcha` helper (`--open-json` or `--big/--small`) is also distributed for other consumers; see [sdk/captcha/README.md](sdk/captcha/README.md).
 
 ## DocumentIndexer integration
 

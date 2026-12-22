@@ -46,6 +46,10 @@ public final class Wps365Config {
     private final NwafuLoginOptions nwafuLoginOptions;
     private final String nwafuAuthBase;
     private final boolean autoRelogin;
+    private final Boolean nwafuCaptchaSolve;
+    private final Boolean nwafuCaptchaForce;
+    private final Boolean nwafuCaptchaTrace;
+    private final Integer nwafuCaptchaSliderMaxAttempts;
 
     private Wps365Config(Builder b) {
         this.cookie = b.cookie == null ? "" : b.cookie.trim();
@@ -67,6 +71,10 @@ public final class Wps365Config {
         this.nwafuLoginOptions = b.nwafuLoginOptions;
         this.nwafuAuthBase = stripSlash(b.nwafuAuthBase);
         this.autoRelogin = b.autoRelogin;
+        this.nwafuCaptchaSolve = b.nwafuCaptchaSolve;
+        this.nwafuCaptchaForce = b.nwafuCaptchaForce;
+        this.nwafuCaptchaTrace = b.nwafuCaptchaTrace;
+        this.nwafuCaptchaSliderMaxAttempts = b.nwafuCaptchaSliderMaxAttempts;
         if (cookie.isEmpty() && nwafuCredentials == null) {
             throw new IllegalArgumentException("WPS cookie or NWAFU credentials required (set cookie/cookieFile, "
                     + "CAMPUS_USERNAME/CAMPUS_PASSWORD/TOTP_SECRET, or nwafuCredentials(...))");
@@ -123,7 +131,8 @@ public final class Wps365Config {
         Map<String, String> env = new LinkedHashMap<>();
         for (String name : new String[]{"WPS365_COOKIE", "WPS365_COOKIE_FILE", "WPS365_SESSION_FILE",
                 "WPS365_DRIVE_BASE", "WPS365_ACCOUNT_BASE", "WPS365_PLUS_BASE", "WPS365_GROUP_ID",
-                "WPS365_ROOT_FOLDER_ID", "WPS365_BLOCK_THRESHOLD_BYTES", "WPS365_BLOCK_PART_SIZE"}) {
+                "WPS365_ROOT_FOLDER_ID", "WPS365_BLOCK_THRESHOLD_BYTES", "WPS365_BLOCK_PART_SIZE",
+                "NWAFU_CAPTCHA_SLIDER", "NWAFU_CAPTCHA_FORCE", "NWAFU_CAPTCHA_TRACE"}) {
             String value = System.getenv(name);
             if (value != null && !value.isBlank()) env.put(name, value);
         }
@@ -197,6 +206,18 @@ public final class Wps365Config {
         if (nwafuAuth != null) b.nwafuAuthBase(nwafuAuth);
         String autoRelogin = value(env, "autoRelogin", "WPS365_AUTO_RELOGIN");
         if (autoRelogin != null) b.autoRelogin(Boolean.parseBoolean(autoRelogin));
+        // Slider-captcha env switches (also readable directly by NwafuLoginOptions;
+        // applying them here makes Wps365Config.fromEnvironment(map) honor a
+        // system-like map the same way as the OS environment).
+        boolean sliderKey = env.containsKey("NWAFU_CAPTCHA_SLIDER");
+        boolean forceKey = env.containsKey("NWAFU_CAPTCHA_FORCE");
+        boolean traceKey = env.containsKey("NWAFU_CAPTCHA_TRACE");
+        if (sliderKey || forceKey || traceKey) {
+            NwafuLoginOptions.CaptchaEnvironment captcha = NwafuLoginOptions.captchaFromEnv(env);
+            if (sliderKey) b.solveSliderCaptcha(captcha.solveSliderCaptcha());
+            if (forceKey) b.forceCaptcha(captcha.forceCaptcha());
+            if (traceKey) b.captchaTrace(captcha.captchaTrace());
+        }
         return b.build();
     }
 
@@ -227,6 +248,9 @@ public final class Wps365Config {
             env.put("nwafuTotpSecret", nwafuCredentials.totpSecret());
             env.put("autoRelogin", autoRelogin);
         }
+        if (nwafuCaptchaSolve != null) env.put("NWAFU_CAPTCHA_SLIDER", nwafuCaptchaSolve ? "on" : "off");
+        if (nwafuCaptchaForce != null) env.put("NWAFU_CAPTCHA_FORCE", nwafuCaptchaForce ? "1" : "0");
+        if (nwafuCaptchaTrace != null) env.put("NWAFU_CAPTCHA_TRACE", nwafuCaptchaTrace ? "1" : "0");
         return env;
     }
 
@@ -251,22 +275,29 @@ public final class Wps365Config {
 
     /**
      * Effective options for the NWAFU login client: an explicitly supplied
-     * {@code nwafuLoginOptions} (used by tests for injectable clock/sleeper) or
-     * defaults derived from this config's account base, user agent and timeouts.
-     * {@code null} when no NWAFU credentials are configured.
+     * {@code nwafuLoginOptions} (used by tests for injectable clock/sleeper; its
+     * captcha switches win as-is), or defaults derived from this config's
+     * account base, user agent, timeouts and slider-captcha switches
+     * ({@code solveSliderCaptcha}/{@code forceCaptcha}/{@code captchaTrace}/
+     * {@code sliderMaxAttempts}). {@code null} when no NWAFU credentials are
+     * configured.
      */
     public NwafuLoginOptions effectiveNwafuLoginOptions() {
         if (nwafuCredentials == null) return null;
         if (nwafuLoginOptions != null) return nwafuLoginOptions;
         Duration loginRequestTimeout = requestTimeout.compareTo(Duration.ofSeconds(30)) < 0
                 ? requestTimeout : Duration.ofSeconds(30);
-        return NwafuLoginOptions.builder()
+        NwafuLoginOptions.Builder login = NwafuLoginOptions.builder()
                 .accountBase(accountBase)
                 .authBase(nwafuAuthBase)
                 .userAgent(userAgent)
                 .connectTimeout(connectTimeout)
-                .requestTimeout(loginRequestTimeout)
-                .build();
+                .requestTimeout(loginRequestTimeout);
+        if (nwafuCaptchaSolve != null) login.solveSliderCaptcha(nwafuCaptchaSolve);
+        if (nwafuCaptchaForce != null) login.forceCaptcha(nwafuCaptchaForce);
+        if (nwafuCaptchaTrace != null) login.captchaTrace(nwafuCaptchaTrace);
+        if (nwafuCaptchaSliderMaxAttempts != null) login.sliderMaxAttempts(nwafuCaptchaSliderMaxAttempts);
+        return login.build();
     }
 
     public Builder toBuilder() {
@@ -290,6 +321,10 @@ public final class Wps365Config {
         b.nwafuLoginOptions = nwafuLoginOptions;
         b.nwafuAuthBase = nwafuAuthBase;
         b.autoRelogin = autoRelogin;
+        b.nwafuCaptchaSolve = nwafuCaptchaSolve;
+        b.nwafuCaptchaForce = nwafuCaptchaForce;
+        b.nwafuCaptchaTrace = nwafuCaptchaTrace;
+        b.nwafuCaptchaSliderMaxAttempts = nwafuCaptchaSliderMaxAttempts;
         return b;
     }
 
@@ -314,6 +349,10 @@ public final class Wps365Config {
         private NwafuLoginOptions nwafuLoginOptions;
         private String nwafuAuthBase = NwafuLoginOptions.DEFAULT_AUTH_BASE;
         private boolean autoRelogin = true;
+        private Boolean nwafuCaptchaSolve;
+        private Boolean nwafuCaptchaForce;
+        private Boolean nwafuCaptchaTrace;
+        private Integer nwafuCaptchaSliderMaxAttempts;
 
         private Builder() {}
 
@@ -343,6 +382,14 @@ public final class Wps365Config {
         public Builder nwafuAuthBase(String v) { this.nwafuAuthBase = v; return this; }
         /** Automatic fallback to NWAFU login after grant-token failure; default true. */
         public Builder autoRelogin(boolean v) { this.autoRelogin = v; return this; }
+        /** Override the NWAFU slider-captcha auto-solve switch (default: env/on). */
+        public Builder solveSliderCaptcha(boolean v) { this.nwafuCaptchaSolve = v; return this; }
+        /** Force a NWAFU slider solve even when checkNeedCaptcha says false (self-test). */
+        public Builder forceCaptcha(boolean v) { this.nwafuCaptchaForce = v; return this; }
+        /** Print NWAFU slider diagnostics to stderr (never credentials). */
+        public Builder captchaTrace(boolean v) { this.nwafuCaptchaTrace = v; return this; }
+        /** Fresh slider challenges per solve, 1..5 (default 3). */
+        public Builder sliderMaxAttempts(int v) { this.nwafuCaptchaSliderMaxAttempts = v; return this; }
 
         public Wps365Config build() {
             return new Wps365Config(this);

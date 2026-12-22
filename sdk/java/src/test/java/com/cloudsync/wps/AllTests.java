@@ -4,6 +4,8 @@ import com.cloudsync.wps.internal.Checksums;
 import com.cloudsync.wps.auth.NwafuCredentials;
 import com.cloudsync.wps.auth.NwafuLoginClient;
 import com.cloudsync.wps.auth.NwafuLoginOptions;
+import com.cloudsync.wps.auth.NwafuSliderCaptcha;
+import com.cloudsync.wps.internal.Json;
 import com.cloudsync.wps.model.WpsFile;
 import com.cloudsync.wps.model.WpsHistory;
 import com.cloudsync.wps.model.WpsLoginInfo;
@@ -36,11 +38,17 @@ import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Dependency-free test runner (no JUnit download needed). Run with:
@@ -133,6 +141,10 @@ public final class AllTests {
         test("nwafu: automatic re-login after WPS session expiry", AllTests::nwafuAutoRelogin);
         test("nwafu: WpsFolderSync auto-login, session-file reuse and re-login", AllTests::nwafuSyncIntegration);
         test("nwafu: wrong campus password fails without leaking secrets", AllTests::nwafuBadPassword);
+        test("nwafu: slider captcha fixtures (detect, key, track, AES sign) and env switches", AllTests::nwafuSliderCaptchaOffline);
+        test("nwafu: slider captcha auto-login and automatic re-login", AllTests::nwafuCaptchaLoginAndRelogin);
+        test("nwafu: captcha 401 fallback after false/transient checkNeedCaptcha", AllTests::nwafuCaptchaDeferredAndPrecheckFailure);
+        test("nwafu: forced captcha, disabled off switch, slider retry and wrong-password safety", AllTests::nwafuCaptchaForceDisableRetryWrongPassword);
         System.out.println();
         System.out.println("Tests run: " + (passed + failed) + ", passed: " + passed + ", failed: " + failed);
         if (failed > 0) System.exit(1);
@@ -756,14 +768,23 @@ public final class AllTests {
 
     // ----------------------------------------------------------- NWAFU login
 
-    private static Wps365Config nwafuConfig(MockWpsServer srv, AtomicLong clock, String password) {
-        NwafuLoginClient.resetTotpReplayCacheForTests();
-        NwafuLoginOptions options = NwafuLoginOptions.builder()
+    private static NwafuLoginOptions.Builder nwafuBaseOptions(MockWpsServer srv, AtomicLong clock) {
+        return NwafuLoginOptions.builder()
                 .accountBase(srv.baseUrl()).authBase(srv.baseUrl())
                 .minWindowRemainingSeconds(10).maxOtpAttempts(2)
                 .clockSeconds(clock::get)
                 .sleeper(seconds -> clock.addAndGet(seconds))
-                .build();
+                // Keep mock tests deterministic even when run under
+                // NWAFU_CAPTCHA_FORCE/TRACE/SLIDER from a live-check shell.
+                .solveSliderCaptcha(true).forceCaptcha(false).captchaTrace(false);
+    }
+
+    private static Wps365Config nwafuConfig(MockWpsServer srv, AtomicLong clock, String password) {
+        NwafuLoginClient.resetTotpReplayCacheForTests();
+        return nwafuConfig(srv, clock, password, nwafuBaseOptions(srv, clock).build());
+    }
+
+    private static Wps365Config nwafuConfig(MockWpsServer srv, AtomicLong clock, String password, NwafuLoginOptions options) {
         return srv.config().toBuilder()
                 .cookie("")
                 .nwafuCredentials("20260001", password, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
@@ -932,6 +953,392 @@ public final class AllTests {
             eq(0, srv.nwafuLogins(), "no WPS login issued");
             eq(0, srv.nwafuOtpSubmits(), "no OTP submitted after password failure");
             check(!srv.nwafuPasswordWasPlaintext(), "bad password still AES-encrypted");
+        }
+    }
+
+    // ---------------------------------------------------- NWAFU slider captcha
+
+    private static String decryptSliderSignForTest(String sign, byte[] key) throws Exception {
+        byte[] raw = Base64.getDecoder().decode(sign);
+        check(raw.length >= 80 && raw.length % 16 == 0, "slider sign is valid AES-CBC ciphertext");
+        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        // The random 64-char blind hides the real IV; start decrypting at block 4
+        // with the preceding ciphertext block (C3) as CBC's IV, exactly like the
+        // CAS server's decryptPassword does.
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(raw, 48, 16));
+        return new String(cipher.doFinal(raw, 64, raw.length - 64), StandardCharsets.UTF_8);
+    }
+
+    private static void nwafuSliderCaptchaOffline() throws Exception {
+        int[] expectedX = {234, 215, 221};
+        int[] expectedY = {152, 115, 106};
+        int[] expectedBigWidth = {590, 590, 500};
+        int[] expectedPiece = {90, 90, 82};
+        String[] expectedKeys = {"ORsqNMxap38NF8Xc", "WaBWyk8aOKIJAf5l", "PIVLlIoYrTPQ7nzq"};
+        for (int i = 0; i < 3; i++) {
+            int caseNo = i + 1;
+            byte[] big = MockWpsServer.nwafuFixture(caseNo, "bigImage.jpg");
+            byte[] small = MockWpsServer.nwafuFixture(caseNo, "smallImage.png");
+            NwafuSliderCaptcha.Target target = NwafuSliderCaptcha.detectTarget(big, small);
+            String tag = "fixture case" + caseNo + ": ";
+            eq(expectedX[i], target.x(), tag + "hole x");
+            eq(expectedY[i], target.y(), tag + "hole/alpha y");
+            eq(expectedBigWidth[i], target.bigWidth(), tag + "big width");
+            eq(expectedPiece[i], target.pieceWidth(), tag + "piece width");
+            check(target.score() > 100.0, tag + "outline/ring score is a sharp peak: " + target.score());
+            double expectedMove = expectedX[i] * 280.0 / expectedBigWidth[i];
+            check(Math.abs(target.moveLength() - expectedMove) < 1e-9,
+                    tag + "moveLength scales 280/bigWidth not a fixed 590: " + target.moveLength());
+
+            byte[] key = NwafuSliderCaptcha.safeSecureKey(small);
+            eq(expectedKeys[i], new String(key, StandardCharsets.US_ASCII), tag + "safeSecure key");
+            check(Arrays.equals(key, Arrays.copyOfRange(small, small.length - 16, small.length)),
+                    tag + "ASCII tail equals the last 16 raw PNG bytes");
+
+            NwafuSliderCaptcha.Challenge challenge = new NwafuSliderCaptcha.Challenge(
+                    Base64.getEncoder().encodeToString(big), Base64.getEncoder().encodeToString(small), 93, 0);
+            NwafuSliderCaptcha.Solution sol = NwafuSliderCaptcha.solve(challenge);
+            eq(expectedX[i], sol.target().x(), tag + "solved x");
+            NwafuSliderCaptcha.Challenge reparsed = NwafuSliderCaptcha.Challenge.fromJson(Json.stringify(Json.obj(
+                    "bigImage", challenge.bigImage(), "smallImage", challenge.smallImage(),
+                    "tagWidth", 93, "yHeight", 0)));
+            eq(challenge.bigImage(), reparsed.bigImage(), tag + "challenge JSON bigImage");
+            eq(93, reparsed.tagWidth(), tag + "challenge JSON tagWidth");
+            eq(0, reparsed.yHeight(), tag + "challenge JSON yHeight");
+            String payload = sol.payloadJson();
+            List<NwafuSliderCaptcha.TrackPoint> pts = sol.track().points();
+            check(pts.size() >= 19 && pts.size() <= 22, tag + "19-22 track points: " + pts.size());
+            double previous = -1;
+            long total = 0;
+            for (int j = 0; j < pts.size(); j++) {
+                NwafuSliderCaptcha.TrackPoint p = pts.get(j);
+                boolean last = j == pts.size() - 1;
+                int index = j + 1;
+                check(p.a() >= previous - 1e-9, tag + "a is monotonic");
+                check(p.a() >= 0 && p.a() <= target.moveLength() + 1e-9, tag + "a stays in 0..moveLength");
+                check(p.b() >= -1 && p.b() <= 1, tag + "b in -1..1");
+                if (last) {
+                    check(!p.integral(), tag + "final a is serialized as a float");
+                    eq(target.moveLength(), p.a(), tag + "final a equals moveLength");
+                    eq(0, p.b(), tag + "final b is 0");
+                    check(p.c() >= 400 && p.c() <= 700, tag + "final pause 400-700ms: " + p.c());
+                } else {
+                    check(p.integral(), tag + "intermediate a is integral");
+                    check(p.a() == Math.rint(p.a()), tag + "intermediate a has no fraction");
+                    if (index <= 2) check(p.c() >= 45 && p.c() <= 85, tag + "first two c 45-85: " + p.c());
+                    else if (index >= pts.size() - 2) check(p.c() >= 70 && p.c() <= 160, tag + "last two c 70-160: " + p.c());
+                    else check(p.c() >= 28 && p.c() <= 38, tag + "middle c 28-38: " + p.c());
+                }
+                previous = p.a();
+                total += p.c();
+            }
+            eq(total, sol.waitMillis(), tag + "waitMs is sum(c)");
+            check(total >= 650 && total <= 1800, tag + "total drag time plausible: " + total);
+            check(sol.track().canvasLength() == 280, tag + "canvasLength 280");
+
+            Map<String, Object> parsed = Json.parseObject(payload);
+            eq(280L, Json.longValue(parsed, "canvasLength"), tag + "payload canvasLength");
+            check(parsed.get("moveLength") instanceof Double, tag + "moveLength is a JSON float");
+            eq(target.moveLength(), ((Number) parsed.get("moveLength")).doubleValue(), tag + "payload moveLength");
+            List<Object> tracks = Json.list(parsed, "tracks");
+            eq(pts.size(), tracks.size(), tag + "payload track count");
+            Map<String, Object> lastTrack = Json.map(tracks.get(tracks.size() - 1));
+            check(lastTrack.get("a") instanceof Double, tag + "final a parsed as float");
+            for (int j = 0; j < tracks.size() - 1; j++) {
+                check(Json.map(tracks.get(j)).get("a") instanceof Long, tag + "intermediate a parsed as integer");
+            }
+            String prefix = "{\"canvasLength\":280,\"moveLength\":" + Double.toString(target.moveLength()) + ",\"tracks\":[";
+            check(payload.startsWith(prefix), tag + "payload field order/format: " + payload.substring(0, Math.min(90, payload.length())));
+            check(payload.contains("{\"a\":" + Double.toString(target.moveLength()) + ",\"b\":0,\"c\":"
+                    + pts.get(pts.size() - 1).c() + "}"), tag + "final JSON point has float a and b=0");
+
+            String recovered = decryptSliderSignForTest(sol.sign(), key);
+            eq(payload, recovered, tag + "sign decrypts to the exact payload after the 64-char blind");
+            byte[] raw = Base64.getDecoder().decode(sol.sign());
+            check(raw.length > 80 && raw.length % 16 == 0, tag + "ciphertext is block-aligned and longer than the blind");
+            check(!sol.sign().equals(NwafuSliderCaptcha.encryptSliderSign(payload, key)),
+                    tag + "random IV/prefix makes two signatures differ");
+        }
+
+        // safeSecure UTF-8 widening for non-ASCII tail bytes, and short inputs.
+        byte[] ascii16 = new byte[16];
+        for (int i = 0; i < 16; i++) ascii16[i] = (byte) i;
+        check(Arrays.equals(ascii16, NwafuSliderCaptcha.safeSecureKey(ascii16)), "16 ASCII bytes are used unchanged");
+        byte[] widenedInput = new byte[16];
+        System.arraycopy("0123456789abcde".getBytes(StandardCharsets.US_ASCII), 0, widenedInput, 0, 15);
+        widenedInput[15] = (byte) 0xff;
+        byte[] widenedExpected = "0123456789abcde".getBytes(StandardCharsets.US_ASCII);
+        byte[] expectedWide = Arrays.copyOf(widenedExpected, 17);
+        expectedWide[15] = (byte) 0xc3;
+        expectedWide[16] = (byte) 0xbf;
+        check(Arrays.equals(expectedWide, NwafuSliderCaptcha.safeSecureKey(widenedInput)),
+                "non-ASCII tail byte widens to its 2-byte UTF-8 encoding");
+        try {
+            NwafuSliderCaptcha.safeSecureKey(new byte[15]);
+            throw new AssertionError("short safeSecure input should fail");
+        } catch (NwafuLoginException expected) {
+            // expected
+        }
+        try {
+            NwafuSliderCaptcha.generateTrack(-1.0);
+            throw new AssertionError("negative moveLength should fail");
+        } catch (NwafuLoginException expected) {
+            // expected
+        }
+        try {
+            NwafuSliderCaptcha.Challenge.fromJson("{not json");
+            throw new AssertionError("malformed challenge JSON should fail");
+        } catch (NwafuLoginException expected) {
+            // expected
+        }
+
+        // Deterministic track shape / serialization.
+        NwafuSliderCaptcha.Track track = NwafuSliderCaptcha.generateTrack(123.75, new Random(42));
+        eq(280, track.canvasLength(), "deterministic canvasLength");
+        eq(123.75, track.moveLength(), "deterministic moveLength");
+        check(track.points().size() >= 19 && track.points().size() <= 22, "deterministic 19-22 samples");
+        String trackJson = NwafuSliderCaptcha.payloadJson(track);
+        check(trackJson.startsWith("{\"canvasLength\":280,\"moveLength\":123.75,\"tracks\":["),
+                "deterministic JSON prefix: " + trackJson.substring(0, Math.min(90, trackJson.length())));
+        long lastC = track.points().get(track.points().size() - 1).c();
+        check(trackJson.contains("{\"a\":123.75,\"b\":0,\"c\":" + lastC + "}"),
+                "deterministic final JSON point");
+        check(track.waitMillis() >= 650 && track.waitMillis() <= 1800, "deterministic drag time plausible");
+
+        // Environment switches + programmatic overrides.
+        NwafuLoginOptions.CaptchaEnvironment off = NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_SLIDER", "off"));
+        check(!off.solveSliderCaptcha() && !off.forceCaptcha() && !off.captchaTrace(), "NWAFU_CAPTCHA_SLIDER=off disables solving");
+        for (String value : new String[]{"0", "false", "no", "disabled", "OFF"}) {
+            check(!NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_SLIDER", value)).solveSliderCaptcha(),
+                    "NWAFU_CAPTCHA_SLIDER=" + value + " disables solving");
+        }
+        check(NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_SLIDER", "on")).solveSliderCaptcha(), "on keeps solving");
+        for (String value : new String[]{"1", "true", "yes", "on", "TRUE"}) {
+            check(NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_FORCE", value)).forceCaptcha(),
+                    "NWAFU_CAPTCHA_FORCE=" + value + " forces the solver");
+        }
+        check(!NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_FORCE", "0")).forceCaptcha(), "force=0 is off");
+        check(NwafuLoginOptions.captchaFromEnv(Map.of("NWAFU_CAPTCHA_TRACE", "1")).captchaTrace(), "trace flag parsed");
+        NwafuLoginOptions tuned = NwafuLoginOptions.builder()
+                .solveSliderCaptcha(false).forceCaptcha(true).sliderMaxAttempts(2).captchaTrace(true).build();
+        check(!tuned.solveSliderCaptcha() && tuned.forceCaptcha() && tuned.sliderMaxAttempts() == 2 && tuned.captchaTrace(),
+                "programmatic captcha switches override environment defaults");
+        NwafuLoginOptions defaults = NwafuLoginOptions.defaults();
+        check(defaults.sliderMaxAttempts() == 3, "default slider attempts is 3");
+        check(NwafuLoginOptions.builder().forceCaptcha(false).build().forceCaptcha() == false, "explicit forceCaptcha(false) honored");
+        // The system-like env map path (Wps365Config.fromEnvironment(Map)) carries
+        // the same captcha switches into the effective NWAFU login options.
+        Wps365Config envCfg = Wps365Config.fromEnvironment(Map.of(
+                "nwafuUsername", "20260001", "nwafuPassword", "mock-campus-password",
+                "nwafuTotpSecret", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                "NWAFU_CAPTCHA_FORCE", "1", "NWAFU_CAPTCHA_TRACE", "on", "NWAFU_CAPTCHA_SLIDER", "on"));
+        check(envCfg.effectiveNwafuLoginOptions().forceCaptcha(), "fromEnvironment(Map) forceCaptcha=1");
+        check(envCfg.effectiveNwafuLoginOptions().captchaTrace(), "fromEnvironment(Map) captchaTrace=on");
+        check(envCfg.effectiveNwafuLoginOptions().solveSliderCaptcha(), "fromEnvironment(Map) captcha stays enabled");
+        Wps365Config envOffCfg = Wps365Config.fromEnvironment(Map.of(
+                "nwafuUsername", "20260001", "nwafuPassword", "mock-campus-password",
+                "nwafuTotpSecret", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                "NWAFU_CAPTCHA_SLIDER", "off"));
+        check(!envOffCfg.effectiveNwafuLoginOptions().solveSliderCaptcha(), "fromEnvironment(Map) NWAFU_CAPTCHA_SLIDER=off");
+        Wps365Config configSwitch = Wps365Config.builder()
+                .nwafuCredentials("20260001", "mock-campus-password", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+                .solveSliderCaptcha(false).forceCaptcha(true).captchaTrace(true).sliderMaxAttempts(2).build();
+        NwafuLoginOptions configSwitchOptions = configSwitch.effectiveNwafuLoginOptions();
+        check(!configSwitchOptions.solveSliderCaptcha() && configSwitchOptions.forceCaptcha()
+                && configSwitchOptions.captchaTrace() && configSwitchOptions.sliderMaxAttempts() == 2,
+                "Wps365Config builder captcha switches reach effective login options");
+        check(configSwitch.toBuilder().build().effectiveNwafuLoginOptions().forceCaptcha(),
+                "Wps365Config.toBuilder preserves captcha switches");
+        try {
+            NwafuLoginOptions.builder().sliderMaxAttempts(0).build();
+            throw new AssertionError("sliderMaxAttempts=0 should fail");
+        } catch (IllegalArgumentException expected) {
+            // expected
+        }
+    }
+
+    private static void nwafuCaptchaLoginAndRelogin() throws Exception {
+        try (MockWpsServer srv = new MockWpsServer()) {
+            srv.requireNwafuCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD));
+            WpsLoginInfo info = client.authenticate();
+            eq(MockWpsServer.USER_ID, info.userId(), "captcha login identity");
+            eq(1, srv.nwafuLogins(), "one WPS login after captcha");
+            eq(1, srv.nwafuPasswordPosts(), "one encrypted password POST");
+            eq(1, srv.nwafuSliderOpens(), "one challenge opened");
+            eq(1, srv.nwafuSliderVerifies(), "one slider signature verified");
+            eq(1, srv.nwafuToSliderCalls(), "toSliderCaptcha fetched before open");
+            eq(0, srv.nwafuSliderRejects(), "slider accepted on first try");
+            eq(1, srv.nwafuOtpSubmits(), "TOTP submitted once");
+            eq(0, srv.nwafuOtpRejections(), "no TOTP rejection");
+            eq("e1s1", srv.nwafuLastAcceptedExecution(), "password used the initial execution token");
+            check(srv.nwafuAuthCookieSeen(), "same CAS JSESSIONID shared by slider and login");
+
+            srv.expireWpsSession();
+            List<WpsSpace> spaces = client.listSpaces();
+            eq(2, spaces.size(), "listing works after automatic re-login");
+            eq(2, srv.nwafuLogins(), "exactly one automatic re-login");
+            eq(2, srv.nwafuPasswordPosts(), "re-login posted the password once");
+            eq(2, srv.nwafuSliderOpens(), "re-login fetched a fresh challenge");
+            eq(2, srv.nwafuSliderVerifies(), "re-login solved and verified a fresh slider");
+            eq(2, srv.nwafuToSliderCalls(), "re-login initialised the slider page first");
+            eq(0, srv.nwafuSliderRejects(), "no slider rejection on re-login");
+            eq(2, srv.nwafuOtpSubmits(), "fresh TOTP for re-login");
+            eq(0, srv.nwafuOtpRejections(), "re-login TOTP was fresh");
+            eq("e1s1", srv.nwafuLastAcceptedExecution(), "re-login re-parsed a fresh execution token");
+            check(client.cookieHeader().contains("wps_sid=nwafu-sid-2"), "re-login replaced the WPS cookie");
+        }
+    }
+
+    private static void nwafuCaptchaDeferredAndPrecheckFailure() throws Exception {
+        // checkNeedCaptcha=false but the password POST rejects with a captcha 401
+        // and a refreshed form: the client must solve on the refreshed execution
+        // and rotated salt, and succeed on the second password POST.
+        try (MockWpsServer srv = new MockWpsServer()) {
+            srv.challengeNwafuCaptchaOnPasswordPost();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD));
+            client.authenticate();
+            eq(1, srv.nwafuLogins(), "login succeeds after forced captcha retry");
+            eq(2, srv.nwafuPasswordPosts(), "first password POST rejected, second accepted");
+            eq(1, srv.nwafuSliderOpens(), "exactly one slider challenge for the retry");
+            eq(1, srv.nwafuSliderVerifies(), "slider verified once");
+            eq(0, srv.nwafuSliderRejects(), "slider accepted");
+            eq("e1s2", srv.nwafuLastAcceptedExecution(), "retry used the rotated execution from the 401 page");
+            eq("fedcba0987654321", srv.nwafuCurrentSalt(), "retry encrypted with the rotated pwdEncryptSalt");
+            eq(1, srv.nwafuOtpSubmits(), "TOTP still submitted once (single-use preserved)");
+            eq(2, client.listSpaces().size(), "issued session works");
+        }
+        // checkNeedCaptcha fails transiently (HTTP 503): the password POST must
+        // still drive a captcha retry and never abort the login pre-emptively.
+        try (MockWpsServer srv = new MockWpsServer()) {
+            srv.failNwafuCaptchaPrecheck();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD));
+            WpsLoginInfo info = client.authenticate();
+            eq(MockWpsServer.USER_ID, info.userId(), "login survives failed captcha precheck");
+            eq(1, srv.nwafuLogins(), "one WPS login after precheck failure");
+            eq(2, srv.nwafuPasswordPosts(), "401 captcha error retried once on refreshed form");
+            eq(1, srv.nwafuSliderVerifies(), "forced slider solved after precheck failure");
+            eq(1, srv.nwafuSliderOpens(), "one challenge opened after precheck failure");
+            eq("e1s2", srv.nwafuLastAcceptedExecution(), "rotated execution used after precheck failure");
+            eq("fedcba0987654321", srv.nwafuCurrentSalt(), "rotated salt used after precheck failure");
+            eq(1, srv.nwafuOtpSubmits(), "TOTP submitted once after precheck failure");
+        }
+    }
+
+    private static void nwafuCaptchaForceDisableRetryWrongPassword() throws Exception {
+        // NWAFU_CAPTCHA_FORCE / forceCaptcha(true): solve a slider even though the
+        // server would not have required it, then complete the normal login.
+        try (MockWpsServer srv = new MockWpsServer()) {
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            NwafuLoginOptions forced = nwafuBaseOptions(srv, clock).forceCaptcha(true).build();
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD, forced));
+            WpsLoginInfo info = client.authenticate();
+            eq(MockWpsServer.USER_ID, info.userId(), "forced-captcha login identity");
+            eq(1, srv.nwafuLogins(), "forced-captcha login completed");
+            eq(1, srv.nwafuPasswordPosts(), "one password POST after forced slider");
+            eq(1, srv.nwafuSliderOpens(), "forced mode opened a challenge");
+            eq(1, srv.nwafuSliderVerifies(), "forced mode solved and verified a slider");
+            eq(0, srv.nwafuSliderRejects(), "forced slider accepted");
+            eq(1, srv.nwafuOtpSubmits(), "TOTP submitted once in forced mode");
+            eq("e1s1", srv.nwafuLastAcceptedExecution(), "forced mode used the initial execution token");
+        }
+        // NWAFU_CAPTCHA_SLIDER=off / solveSliderCaptcha(false): fail fast with a
+        // clear error when the server asks for a slider, without posting the
+        // password or trying a challenge.
+        try (MockWpsServer srv = new MockWpsServer()) {
+            srv.requireNwafuCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            NwafuLoginOptions disabled = nwafuBaseOptions(srv, clock).solveSliderCaptcha(false).build();
+            try {
+                new NwafuLoginClient(disabled).login(MockWpsServer.NWAFU_USERNAME,
+                        MockWpsServer.NWAFU_PASSWORD, MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("captcha disabled should fail when server requires it");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("automatic solving is disabled"), "off switch error is explicit: " + e.getMessage());
+                check(!e.getMessage().contains(MockWpsServer.NWAFU_PASSWORD), "off switch error does not leak password");
+                check(!e.getMessage().contains("GEZDGNBVGY3TQOJQ"), "off switch error does not leak TOTP secret");
+            }
+            eq(0, srv.nwafuPasswordPosts(), "password not posted when solving is disabled and captcha required");
+            eq(0, srv.nwafuSliderOpens(), "no slider challenge opened when solving is disabled");
+            eq(0, srv.nwafuSliderVerifies(), "no slider verification when solving is disabled");
+            eq(0, srv.nwafuLogins(), "no WPS login when solving is disabled");
+        }
+        // A rejected slider is retried on a brand-new challenge within the budget.
+        try (MockWpsServer srv = new MockWpsServer()) {
+            srv.requireNwafuCaptcha();
+            srv.rejectNextNwafuSlider();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            Wps365Client client = new Wps365Client(nwafuConfig(srv, clock, MockWpsServer.NWAFU_PASSWORD));
+            client.authenticate();
+            eq(1, srv.nwafuLogins(), "login succeeds after one slider rejection");
+            eq(1, srv.nwafuPasswordPosts(), "password posted only after the accepted slider");
+            eq(2, srv.nwafuSliderOpens(), "second fresh challenge opened after rejection");
+            eq(2, srv.nwafuSliderVerifies(), "two slider verifications attempted");
+            eq(2, srv.nwafuToSliderCalls(), "slider page re-initialised for the retry");
+            eq(1, srv.nwafuSliderRejects(), "first slider rejected, second accepted");
+            eq(1, srv.nwafuOtpSubmits(), "TOTP submitted once after slider retry");
+        }
+        // sliderMaxAttempts=1 bounds the retries; the password is not posted.
+        try (MockWpsServer srv = new MockWpsServer()) {
+            srv.requireNwafuCaptcha();
+            srv.rejectNextNwafuSlider();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            NwafuLoginOptions oneAttempt = nwafuBaseOptions(srv, clock).sliderMaxAttempts(1).build();
+            try {
+                new NwafuLoginClient(oneAttempt).login(MockWpsServer.NWAFU_USERNAME,
+                        MockWpsServer.NWAFU_PASSWORD, MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("slider budget exhaustion should fail");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("slider captcha attempt 1/1"), "bounded error names attempts: " + e.getMessage());
+                check(e.getMessage().contains("rejected"), "bounded error explains rejection: " + e.getMessage());
+            }
+            eq(0, srv.nwafuPasswordPosts(), "password not posted when slider attempts are exhausted");
+            eq(1, srv.nwafuSliderOpens(), "only one challenge within sliderMaxAttempts=1");
+            eq(1, srv.nwafuSliderVerifies(), "only one verification within sliderMaxAttempts=1");
+            eq(1, srv.nwafuSliderRejects(), "one slider rejected");
+        }
+        // Wrong password with a required captcha: solve it, post once, do not retry.
+        try (MockWpsServer srv = new MockWpsServer()) {
+            srv.requireNwafuCaptcha();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            try {
+                new NwafuLoginClient(nwafuBaseOptions(srv, clock).build()).login(MockWpsServer.NWAFU_USERNAME,
+                        "wrong-campus-password", MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("wrong password should fail");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("账号或密码错误"), "wrong-password error preserved: " + e.getMessage());
+                check(!e.getMessage().contains("wrong-campus-password"), "wrong-password error does not leak password");
+                check(!e.getMessage().contains("GEZDGNBVGY3TQOJQ"), "wrong-password error does not leak TOTP secret");
+            }
+            eq(1, srv.nwafuPasswordPosts(), "clear wrong password retried zero times");
+            eq(1, srv.nwafuSliderVerifies(), "slider was solved before the single wrong-password POST");
+            eq(0, srv.nwafuLogins(), "no WPS login for a wrong password");
+            eq(0, srv.nwafuOtpSubmits(), "no TOTP submitted for a wrong password");
+        }
+        // Wrong password while checkNeedCaptcha is failing: precheck_failed=true
+        // must still recognize the explicit wrong-credential error and not retry.
+        try (MockWpsServer srv = new MockWpsServer()) {
+            srv.failNwafuCaptchaPrecheck();
+            AtomicLong clock = new AtomicLong(System.currentTimeMillis() / 1000L);
+            NwafuLoginClient.resetTotpReplayCacheForTests();
+            try {
+                new NwafuLoginClient(nwafuBaseOptions(srv, clock).build()).login(MockWpsServer.NWAFU_USERNAME,
+                        "wrong-campus-password", MockWpsServer.NWAFU_TOTP_SECRET);
+                throw new AssertionError("wrong password with failed precheck should fail");
+            } catch (NwafuLoginException e) {
+                check(e.getMessage().contains("账号或密码错误"), "ambiguous precheck still reports wrong credentials: " + e.getMessage());
+            }
+            eq(1, srv.nwafuPasswordPosts(), "wrong credential retried zero times even after precheck failure");
+            eq(0, srv.nwafuSliderOpens(), "no slider wasted on a clear wrong-password error");
+            eq(0, srv.nwafuSliderVerifies(), "no slider verification on a clear wrong-password error");
+            eq(0, srv.nwafuLogins(), "no WPS login for wrong password after precheck failure");
         }
     }
 }

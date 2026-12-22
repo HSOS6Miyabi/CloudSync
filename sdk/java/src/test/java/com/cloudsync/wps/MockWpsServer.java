@@ -1,6 +1,7 @@
 package com.cloudsync.wps;
 
 import com.cloudsync.wps.auth.NwafuLoginClient;
+import com.cloudsync.wps.auth.NwafuSliderCaptcha;
 import com.cloudsync.wps.internal.Checksums;
 import com.cloudsync.wps.internal.Json;
 import com.sun.net.httpserver.Headers;
@@ -11,6 +12,8 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -73,12 +76,27 @@ final class MockWpsServer implements AutoCloseable {
     private boolean nwafuRejectFirstOtp;
     private boolean nwafuRejectNextOtp;
     private String nwafuSsid;
+    private boolean nwafuCaptchaHint;
+    private boolean nwafuCaptchaPostChallenge;
+    private boolean nwafuCaptchaPrecheckFails;
+    private boolean nwafuSliderVerified;
+    private boolean nwafuToSliderSeen;
+    private int nwafuSliderCase;
+    private int nwafuRejectNextSlider;
+    private int nwafuExecutionSeq = 1;
+    private String nwafuExecution = "e1s1";
+    private String nwafuSalt = NWAFU_SALT;
+    private String nwafuLastAcceptedExecution = "";
     private final Set<String> usedOtpCodes = new HashSet<>();
     private final AtomicInteger nwafuLogins = new AtomicInteger();
     private final AtomicInteger nwafuPasswordPosts = new AtomicInteger();
     private final AtomicInteger nwafuOtpSubmits = new AtomicInteger();
     private final AtomicInteger nwafuOtpRejections = new AtomicInteger();
     private final AtomicInteger nwafuCsrfChecks = new AtomicInteger();
+    private final AtomicInteger nwafuSliderOpens = new AtomicInteger();
+    private final AtomicInteger nwafuSliderVerifies = new AtomicInteger();
+    private final AtomicInteger nwafuSliderRejects = new AtomicInteger();
+    private final AtomicInteger nwafuToSliderCalls = new AtomicInteger();
     private volatile boolean nwafuAuthCookieSeen;
     private volatile boolean nwafuPasswordWasPlaintext;
     private volatile boolean nwafuCsrfValid;
@@ -127,6 +145,36 @@ final class MockWpsServer implements AutoCloseable {
     synchronized void rejectNextOtpOnce() {
         nwafuRejectNextOtp = true;
     }
+
+    /** The mock's alert: {@code checkNeedCaptcha} says true and password POST requires a verified slider. */
+    synchronized void requireNwafuCaptcha() {
+        nwafuCaptchaHint = true;
+        nwafuCaptchaPostChallenge = true;
+    }
+
+    /** {@code checkNeedCaptcha} says false, but the first password POST rejects with a captcha-worded 401. */
+    synchronized void challengeNwafuCaptchaOnPasswordPost() {
+        nwafuCaptchaHint = false;
+        nwafuCaptchaPostChallenge = true;
+    }
+
+    /** {@code checkNeedCaptcha} returns HTTP 503; the password POST's captcha 401 must drive the retry. */
+    synchronized void failNwafuCaptchaPrecheck() {
+        nwafuCaptchaHint = false;
+        nwafuCaptchaPostChallenge = true;
+        nwafuCaptchaPrecheckFails = true;
+    }
+
+    synchronized void rejectNextNwafuSlider() {
+        nwafuRejectNextSlider = 1;
+    }
+
+    int nwafuSliderOpens() { return nwafuSliderOpens.get(); }
+    int nwafuSliderVerifies() { return nwafuSliderVerifies.get(); }
+    int nwafuSliderRejects() { return nwafuSliderRejects.get(); }
+    int nwafuToSliderCalls() { return nwafuToSliderCalls.get(); }
+    synchronized String nwafuLastAcceptedExecution() { return nwafuLastAcceptedExecution; }
+    synchronized String nwafuCurrentSalt() { return nwafuSalt; }
 
     int nwafuLogins() { return nwafuLogins.get(); }
     int nwafuPasswordPosts() { return nwafuPasswordPosts.get(); }
@@ -551,32 +599,87 @@ final class MockWpsServer implements AutoCloseable {
             return;
         }
         if (path.equals("/p/oauth/url") && method.equals("GET")) {
-            synchronized (this) {
-                nwafuPasswordOk = false;
-                nwafuMfaSeen = false;
-                nwafuOtpVerified = false;
-                nwafuTicketIssued = false;
-                nwafuSsid = null;
-            }
+            resetNwafuLoginState();
             sendJson(ex, 200, Json.obj("result", "ok", "url", base + "/authserver/login?stage=login"));
+            return;
+        }
+        if (path.equals("/authserver/checkNeedCaptcha.htl") && method.equals("GET")) {
+            if (nwafuCaptchaPrecheckFails) {
+                sendHtml(ex, 503, "<html><body>mock captcha precheck gateway unavailable</body></html>");
+                return;
+            }
+            sendJson(ex, 200, Json.obj("isNeed", nwafuCaptchaHint));
+            return;
+        }
+        if (path.equals("/authserver/common/toSliderCaptcha.htl") && method.equals("GET")) {
+            nwafuToSliderCalls.incrementAndGet();
+            synchronized (this) {
+                nwafuToSliderSeen = true;
+            }
+            sendHtml(ex, 200, "<html><body><div id=\"sliderDiv\" style=\"width:280px;height:155px\"></div>"
+                    + "<script src=\"longbow.slidercaptcha.js\"></script></body></html>");
+            return;
+        }
+        if (path.equals("/authserver/common/openSliderCaptcha.htl") && method.equals("GET")) {
+            synchronized (this) {
+                if (!nwafuToSliderSeen) {
+                    sendHtml(ex, 400, "<html><body>slider page not initialised</body></html>");
+                    return;
+                }
+            }
+            int caseNo = (Math.floorMod(nwafuSliderOpens.getAndIncrement(), 3)) + 1;
+            byte[] big = nwafuFixture(caseNo, "bigImage.jpg");
+            byte[] small = nwafuFixture(caseNo, "smallImage.png");
+            synchronized (this) {
+                nwafuSliderCase = caseNo;
+                nwafuSliderVerified = false;
+            }
+            sendJson(ex, 200, Json.obj(
+                    "bigImage", Base64.getEncoder().encodeToString(big),
+                    "smallImage", Base64.getEncoder().encodeToString(small),
+                    "tagWidth", 93, "yHeight", 0));
+            return;
+        }
+        if (path.equals("/authserver/common/verifySliderCaptcha.htl") && method.equals("POST")) {
+            nwafuSliderVerifies.incrementAndGet();
+            Map<String, String> form = parseForm(body);
+            boolean payloadOk = false;
+            int caseNo;
+            synchronized (this) {
+                caseNo = nwafuSliderCase;
+            }
+            try {
+                String sign = form.getOrDefault("sign", "");
+                byte[] small = nwafuFixture(caseNo, "smallImage.png");
+                byte[] key = NwafuSliderCaptcha.safeSecureKey(small);
+                String payload = decryptMockSliderSign(sign, key);
+                payloadOk = validateMockSliderPayload(payload, caseNo);
+            } catch (RuntimeException ignored) {
+                // malformed signature/JSON -> captcha rejection below
+            }
+            boolean rejectOnce;
+            synchronized (this) {
+                rejectOnce = nwafuRejectNextSlider > 0;
+                if (rejectOnce) nwafuRejectNextSlider--;
+                if (payloadOk && !rejectOnce) {
+                    nwafuSliderVerified = true;
+                } else {
+                    nwafuSliderVerified = false;
+                }
+            }
+            if (payloadOk && !rejectOnce) {
+                sendJson(ex, 200, Json.obj("errorCode", 1, "errorMsg", "success"));
+            } else {
+                nwafuSliderRejects.incrementAndGet();
+                sendJson(ex, 200, Json.obj("errorCode", 0, "errorMsg", "error"));
+            }
             return;
         }
         if (path.equals("/authserver/login") && method.equals("GET")) {
             if ("login".equals(query.get("stage"))) {
-                synchronized (this) {
-                    nwafuPasswordOk = false;
-                    nwafuMfaSeen = false;
-                    nwafuOtpVerified = false;
-                    nwafuTicketIssued = false;
-                    nwafuSsid = null;
-                }
+                resetNwafuLoginState();
                 ex.getResponseHeaders().add("Set-Cookie", "JSESSIONID=nwafu-cas-session; Path=/; HttpOnly");
-                sendHtml(ex, 200, "<html><body><form id=\"pwdFromId\" action=\"/authserver/login\" method=\"post\">"
-                        + "<input name=\"execution\" value=\"e1s1\"/>"
-                        + "<input name=\"lt\" value=\"\"/>"
-                        + "<input id=\"pwdEncryptSalt\" value=\"" + NWAFU_SALT + "\"/>"
-                        + "<input name=\"passwordText\" type=\"password\"/>"
-                        + "<input name=\"password\" type=\"hidden\"/></form></body></html>");
+                sendHtml(ex, 200, "<html><body>" + nwafuPasswordFormHtml() + "</body></html>");
                 return;
             }
             String service = query.get("service");
@@ -602,21 +705,54 @@ final class MockWpsServer implements AutoCloseable {
             if (cookieHeader != null && cookieHeader.contains("JSESSIONID=")) nwafuAuthCookieSeen = true;
             String passwordField = form.getOrDefault("password", "");
             nwafuPasswordWasPlaintext = passwordField.equals(NWAFU_PASSWORD);
+            String execution = form.getOrDefault("execution", "");
+            String salt;
+            String expectedExecution;
+            boolean captchaChallenge;
+            synchronized (this) {
+                salt = nwafuSalt;
+                expectedExecution = nwafuExecution;
+                captchaChallenge = nwafuCaptchaPostChallenge;
+            }
             String decrypted = null;
             try {
-                decrypted = decryptMockCasPassword(passwordField, NWAFU_SALT);
+                decrypted = decryptMockCasPassword(passwordField, salt);
             } catch (RuntimeException ignored) {
                 // invalid ciphertext -> password failure below
             }
             boolean passwordOk = NWAFU_USERNAME.equals(form.getOrDefault("username", ""))
                     && decrypted != null && decrypted.endsWith(NWAFU_PASSWORD)
                     && !nwafuPasswordWasPlaintext;
-            if (!passwordOk) {
-                sendHtml(ex, 401, "<html><body><div class=\"showErrorTip\">账号或密码错误</div></body></html>");
+            if (!expectedExecution.equals(execution)) {
+                synchronized (this) {
+                    rotateNwafuForm();
+                }
+                sendHtml(ex, 401, "<html><body>" + nwafuErrorHtml("页面已过期，请重新提交") + "</body></html>");
                 return;
             }
+            if (!passwordOk) {
+                synchronized (this) {
+                    rotateNwafuForm();
+                }
+                // Alternate markup (div + class) exercises the error-extraction fallback.
+                sendHtml(ex, 401, "<html><body><div class=\"showErrorTip\">账号或密码错误</div>"
+                        + nwafuPasswordFormHtml() + "</body></html>");
+                return;
+            }
+            boolean captchaOk;
             synchronized (this) {
-                nwafuPasswordOk = true;
+                captchaOk = !captchaChallenge || nwafuSliderVerified;
+                if (captchaOk) {
+                    nwafuPasswordOk = true;
+                    nwafuLastAcceptedExecution = execution;
+                } else {
+                    nwafuSliderVerified = false;
+                    rotateNwafuForm();
+                }
+            }
+            if (!captchaOk) {
+                sendHtml(ex, 401, "<html><body>" + nwafuErrorHtml("验证码错误，请拖动滑块") + "</body></html>");
+                return;
             }
             ex.getResponseHeaders().add("Set-Cookie", "CASTGC=mock-tgt; Path=/; HttpOnly");
             ex.getResponseHeaders().set("Location", "/authserver/reAuthCheck/reAuthLoginView.do?isMultifactor=true");
@@ -747,6 +883,134 @@ final class MockWpsServer implements AutoCloseable {
             return;
         }
         throw new MockHttpError(404, "notFound", "NWAFU mock route not implemented: " + method + " " + path);
+    }
+
+    private synchronized void resetNwafuLoginState() {
+        nwafuPasswordOk = false;
+        nwafuMfaSeen = false;
+        nwafuOtpVerified = false;
+        nwafuTicketIssued = false;
+        nwafuSsid = null;
+        nwafuSliderVerified = false;
+        nwafuToSliderSeen = false;
+        nwafuSliderCase = 0;
+        nwafuExecutionSeq = 1;
+        nwafuExecution = "e1s1";
+        nwafuSalt = NWAFU_SALT;
+        nwafuLastAcceptedExecution = "";
+    }
+
+    /** Rotate execution and pwdEncryptSalt on every 401, like the real CAS. */
+    private void rotateNwafuForm() {
+        nwafuExecutionSeq++;
+        nwafuExecution = "e1s" + nwafuExecutionSeq;
+        nwafuSalt = (nwafuExecutionSeq % 2 == 0) ? "fedcba0987654321" : NWAFU_SALT;
+    }
+
+    private synchronized String nwafuPasswordFormHtml() {
+        return "<form id=\"pwdFromId\" action=\"/authserver/login\" method=\"post\">"
+                + "<input name=\"execution\" value=\"" + nwafuExecution + "\"/>"
+                + "<input name=\"lt\" value=\"\"/>"
+                + "<input id=\"pwdEncryptSalt\" value=\"" + nwafuSalt + "\"/>"
+                + "<input name=\"passwordText\" type=\"password\"/>"
+                + "<input name=\"password\" type=\"hidden\"/></form>";
+    }
+
+    private String nwafuErrorHtml(String message) {
+        return "<span id=\"showErrorTip\"><span>" + message + "</span></span>" + nwafuPasswordFormHtml();
+    }
+
+    /**
+     * Reproduce the server-side slider check: the random 64-char blind hides
+     * the real IV, so decrypt from block 4 using the previous ciphertext block
+     * as CBC's IV, then verify the payload shape and detected target.
+     */
+    private static String decryptMockSliderSign(String sign, byte[] key) {
+        try {
+            byte[] raw = Base64.getDecoder().decode(sign);
+            if (raw.length < 80 || raw.length % 16 != 0) throw new IllegalArgumentException("bad slider signature length");
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE,
+                    new javax.crypto.spec.SecretKeySpec(key, "AES"),
+                    new javax.crypto.spec.IvParameterSpec(raw, 48, 16));
+            return new String(cipher.doFinal(raw, 64, raw.length - 64), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("cannot decrypt mock slider signature", e);
+        }
+    }
+
+    private static boolean validateMockSliderPayload(String payload, int caseNo) {
+        Map<String, Object> obj = Json.parseObject(payload);
+        if (Json.longValue(obj, "canvasLength") != 280) return false;
+        Object mv = obj.get("moveLength");
+        if (!(mv instanceof Number)) return false;
+        double moveLength = ((Number) mv).doubleValue();
+        byte[] big = nwafuFixture(caseNo, "bigImage.jpg");
+        byte[] small = nwafuFixture(caseNo, "smallImage.png");
+        NwafuSliderCaptcha.Target target = NwafuSliderCaptcha.detectTarget(big, small);
+        if (Math.abs(moveLength - target.moveLength()) > 1e-6) return false;
+        List<Object> tracks = Json.list(obj, "tracks");
+        int n = tracks.size();
+        if (n < 19 || n > 22) return false;
+        double previous = -1;
+        long total = 0;
+        for (int i = 0; i < n; i++) {
+            Map<String, Object> t = Json.map(tracks.get(i));
+            if (t == null) return false;
+            Object av = t.get("a");
+            if (!(av instanceof Number)) return false;
+            double a = ((Number) av).doubleValue();
+            int b = (int) Json.longValue(t, "b");
+            long c = Json.longValue(t, "c");
+            boolean last = i == n - 1;
+            if (last) {
+                if (a != moveLength || b != 0 || c < 400 || c > 700) return false;
+            } else {
+                if (a != Math.rint(a) || a < 0 || a < previous || a > Math.floor(moveLength)) return false;
+                if (b < -1 || b > 1) return false;
+                int index = i + 1;
+                if (index <= 2) {
+                    if (c < 45 || c > 85) return false;
+                } else if (index >= n - 2) {
+                    if (c < 70 || c > 160) return false;
+                } else if (c < 28 || c > 38) return false;
+            }
+            if (a < previous) return false;
+            previous = a;
+            total += c;
+        }
+        return total >= 650 && total <= 1800;
+    }
+
+    /** Locate the shared Rust SDK captcha fixtures; set -Dcloudsync.java.root or run from sdk/java. */
+    static Path nwafuFixtureDir(int caseNo) {
+        List<Path> starts = new ArrayList<>();
+        String prop = System.getProperty("cloudsync.java.root");
+        if (prop != null && !prop.isBlank()) starts.add(Path.of(prop).toAbsolutePath().normalize());
+        starts.add(Path.of(System.getProperty("user.dir", ".")).toAbsolutePath().normalize());
+        for (Path start : starts) {
+            Path dir = start;
+            for (int up = 0; up < 4 && dir != null; up++, dir = dir.getParent()) {
+                for (Path candidate : new Path[]{
+                        dir.resolve("rust/tests/fixtures/nwafu_captcha"),
+                        dir.resolve("sdk/rust/tests/fixtures/nwafu_captcha")}) {
+                    Path c = candidate.resolve("case" + caseNo);
+                    if (Files.isRegularFile(c.resolve("bigImage.jpg")) && Files.isRegularFile(c.resolve("smallImage.png"))) {
+                        return c;
+                    }
+                }
+            }
+        }
+        throw new IllegalStateException("NWAFU captcha fixtures not found; run sdk/java/build.ps1 -Task test "
+                + "or pass -Dcloudsync.java.root=<CloudSync/sdk/java>");
+    }
+
+    static byte[] nwafuFixture(int caseNo, String name) {
+        try {
+            return Files.readAllBytes(nwafuFixtureDir(caseNo).resolve(name));
+        } catch (IOException e) {
+            throw new IllegalStateException("cannot read NWAFU captcha fixture case" + caseNo + "/" + name, e);
+        }
     }
 
     private static Map<String, String> parseForm(byte[] body) {
