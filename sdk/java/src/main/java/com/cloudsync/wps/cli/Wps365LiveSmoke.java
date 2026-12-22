@@ -5,6 +5,7 @@ import com.cloudsync.wps.Wps365Config;
 import com.cloudsync.wps.Wps365Exception;
 import com.cloudsync.wps.WpsApiException;
 import com.cloudsync.wps.auth.NwafuCredentials;
+import com.cloudsync.wps.auth.WpsEmailCredentials;
 import com.cloudsync.wps.internal.Checksums;
 import com.cloudsync.wps.model.WpsFile;
 import com.cloudsync.wps.model.WpsHistory;
@@ -85,8 +86,34 @@ public final class Wps365LiveSmoke {
             return 2;
         }
         if (campus != null) cfg.nwafuCredentials(campus);
-        if (cookie == null && cookieFile == null && campus == null) {
-            System.out.println("FAIL: provide --cookie-file/--cookie or CAMPUS_USERNAME/CAMPUS_PASSWORD/TOTP_SECRET");
+        WpsEmailCredentials email = null;
+        try {
+            email = WpsEmailCredentials.fromEnvironment();
+        } catch (IllegalArgumentException e) {
+            System.out.println("FAIL: " + e.getMessage());
+            return 2;
+        }
+        if (email != null) {
+            cfg.wpsEmail(email.email()).wpsPassword(email.password());
+        }
+        String emailHelper = System.getenv("CLOUDSYNC_WPS_EMAIL_HELPER");
+        if (emailHelper != null && !emailHelper.isBlank()) cfg.wpsEmailHelper(emailHelper);
+        String emailHeadless = System.getenv("CLOUDSYNC_WPS_EMAIL_HEADLESS");
+        if (emailHeadless != null && !emailHeadless.isBlank()) {
+            String h = emailHeadless.trim().toLowerCase(java.util.Locale.ROOT);
+            cfg.wpsEmailHeadless(!(h.equals("0") || h.equals("false") || h.equals("no") || h.equals("off")));
+        }
+        String emailTimeout = System.getenv("CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS");
+        if (emailTimeout != null && !emailTimeout.isBlank()) {
+            try {
+                cfg.wpsEmailTimeout(java.time.Duration.ofSeconds(Long.parseLong(emailTimeout.trim())));
+            } catch (NumberFormatException e) {
+                System.out.println("FAIL: CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS must be an integer number of seconds");
+                return 2;
+            }
+        }
+        if (cookie == null && cookieFile == null && campus == null && email == null) {
+            System.out.println("FAIL: provide --cookie-file/--cookie, WPS_EMAIL/WPS_PASSWORD, or CAMPUS_USERNAME/CAMPUS_PASSWORD/TOTP_SECRET");
             printUsage();
             return 2;
         }
@@ -250,8 +277,12 @@ public final class Wps365LiveSmoke {
                   --account-base <url>   override https://account.wps.cn
                 Environment: WPS365_COOKIE_FILE, WPS365_COOKIE, WPS365_SESSION_FILE,
                              CAMPUS_USERNAME, CAMPUS_PASSWORD, TOTP_SECRET (aliases: NWAFU_USERNAME/NWAFU_PASSWORD/NWAFU_TOTP_SECRET)
-                With no cookie, a pure-HTTP NWAFU campus login is performed; an expired cookie is re-logged in automatically.
+                             WPS_EMAIL, WPS_PASSWORD, CLOUDSYNC_WPS_EMAIL_HELPER, CLOUDSYNC_WPS_EMAIL_HEADLESS,
+                             CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS, CLOUDSYNC_NODE
+                With no cookie, login precedence is native WPS email/password (via the Node/Playwright Geetest helper),
+                then pure-HTTP NWAFU campus SSO; an expired cookie is re-logged in automatically with the same precedence.
                 Only read operations are performed on files; the account login and grant_token cookie rotation are POSTs.
+                Use WPS_EMAIL/WPS_PASSWORD only through env; never commit credentials or cookies.
                 """);
     }
 }

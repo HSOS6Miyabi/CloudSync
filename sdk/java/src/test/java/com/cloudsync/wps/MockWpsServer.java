@@ -61,6 +61,7 @@ final class MockWpsServer implements AutoCloseable {
     private long nextUploadId = 1;
     private final AtomicInteger tokenSeq = new AtomicInteger();
     private String validSid = "seed-sid";
+    private final Set<String> allowedSids = new HashSet<>();
     private int rotations;
 
     // NWAFU pure-HTTP login mock state (dummy test-only credentials; never real ones).
@@ -140,6 +141,17 @@ final class MockWpsServer implements AutoCloseable {
 
     synchronized void expireWpsSession() {
         validSid = "expired-sid-" + expiredSessions.incrementAndGet();
+    }
+
+    /** Test hook for email-helper-issued sids: accept exactly these in addition to validSid. */
+    synchronized void allowOnlySid(String sid) {
+        allowedSids.clear();
+        if (sid != null) allowedSids.add(sid);
+    }
+
+    synchronized void setValidSidForTests(String sid) {
+        validSid = sid;
+        allowedSids.clear();
     }
 
     synchronized void rejectNextOtpOnce() {
@@ -574,7 +586,7 @@ final class MockWpsServer implements AutoCloseable {
         String cookie = ex.getRequestHeaders().getFirst("Cookie");
         String sid = cookieValue(cookie, "wps_sid");
         synchronized (this) {
-            if (sid == null || !sid.equals(validSid)) {
+            if (sid == null || (!sid.equals(validSid) && !allowedSids.contains(sid))) {
                 throw new MockHttpError(401, "TokenInvalid", "mock session is invalid");
             }
         }

@@ -3,6 +3,9 @@ package com.cloudsync.wps;
 import com.cloudsync.wps.auth.NwafuCredentials;
 import com.cloudsync.wps.auth.NwafuLoginClient;
 import com.cloudsync.wps.auth.NwafuSession;
+import com.cloudsync.wps.auth.WpsEmailCredentials;
+import com.cloudsync.wps.auth.WpsEmailLoginClient;
+import com.cloudsync.wps.auth.WpsEmailSession;
 import com.cloudsync.wps.internal.Checksums;
 import com.cloudsync.wps.internal.CookieJar;
 import com.cloudsync.wps.internal.Json;
@@ -74,8 +77,10 @@ public final class Wps365Client {
     private final AtomicLong nextRefreshMillis = new AtomicLong();
     private final NwafuCredentials nwafuCredentials;
     private final NwafuLoginClient nwafuLoginClient;
+    private final WpsEmailCredentials wpsEmailCredentials;
+    private final WpsEmailLoginClient wpsEmailLoginClient;
     private final boolean autoRelogin;
-    private volatile long lastNwafuLoginMillis;
+    private volatile long lastCredentialLoginMillis;
 
     private record StorageResponse(int status, HttpHeaders headers, byte[] body) {}
 
@@ -83,7 +88,23 @@ public final class Wps365Client {
     public Wps365Client(Wps365Config config) {
         if (config == null) throw new IllegalArgumentException("config is required");
         this.config = config;
-        this.sourceCookieHash = sha256Hex(config.cookie());
+        // Stable session key: cookie mode keys by the configured cookie;
+        // credential-only modes key by the account identity + account base
+        // (email preferred over NWAFU, matching login precedence). Rotated or
+        // credential-issued cookies are persisted under this same key so a new
+        // client/process can reuse them without another login.
+        String sourceMaterial;
+        if (!config.cookie().isEmpty()) {
+            sourceMaterial = config.cookie();
+        } else if (config.wpsEmailCredentials() != null) {
+            sourceMaterial = WpsEmailLoginClient.sessionSource(config.wpsEmailCredentials().email(), config.accountBase());
+        } else if (config.nwafuCredentials() != null) {
+            sourceMaterial = "nwafu-login-v1:" + config.nwafuCredentials().username() + ":"
+                    + config.accountBase().replaceAll("/+$", "");
+        } else {
+            sourceMaterial = "";
+        }
+        this.sourceCookieHash = sha256Hex(sourceMaterial);
         String activeCookie = config.cookie();
         Path sessionFile = config.sessionFile();
         if (sessionFile != null && Files.isRegularFile(sessionFile)) {
@@ -99,6 +120,9 @@ public final class Wps365Client {
         this.cookies = CookieJar.parse(activeCookie);
         this.nwafuCredentials = config.nwafuCredentials();
         this.nwafuLoginClient = nwafuCredentials == null ? null : new NwafuLoginClient(config.effectiveNwafuLoginOptions());
+        this.wpsEmailCredentials = config.wpsEmailCredentials();
+        this.wpsEmailLoginClient = wpsEmailCredentials == null ? null
+                : new WpsEmailLoginClient(config.effectiveWpsEmailLoginOptions());
         this.autoRelogin = config.autoRelogin();
         this.http = HttpClient.newBuilder()
                 .connectTimeout(config.connectTimeout())
@@ -180,9 +204,9 @@ public final class Wps365Client {
             refreshSession();
             info = loginInfo();
         }
-        // A just-completed NWAFU login already issued fresh cookies. Avoid an
-        // immediate grant_token call (and possible second campus login) after it.
-        if (System.currentTimeMillis() - lastNwafuLoginMillis >= 120_000L) {
+        // A just-completed credential login already issued fresh cookies. Avoid
+        // an immediate grant_token call (and possible second login) after it.
+        if (System.currentTimeMillis() - lastCredentialLoginMillis >= 120_000L) {
             try {
                 refreshSession();
             } catch (Wps365Exception e) {
@@ -216,16 +240,16 @@ public final class Wps365Client {
     public void refreshSession() {
         refreshLock.lock();
         try {
-            if (cookies.header().isEmpty() && nwafuLoginClient != null) {
-                reloginWithNwafuLocked();
+            if (cookies.header().isEmpty() && credentialLoginConfigured()) {
+                reloginWithCredentialsLocked();
                 return;
             }
             try {
                 refreshGrantLocked();
             } catch (Wps365Exception grantError) {
                 if ((grantError instanceof WpsApiException || grantError instanceof WpsAuthException)
-                        && nwafuLoginClient != null && autoRelogin) {
-                    reloginWithNwafuLocked();
+                        && credentialLoginConfigured() && autoRelogin) {
+                    reloginWithCredentialsLocked();
                 } else {
                     throw grantError;
                 }
@@ -270,31 +294,58 @@ public final class Wps365Client {
     }
 
     /**
-     * Perform a full NWAFU campus login and replace the Cookie jar with the
-     * newly issued WPS session. Caller must hold {@code refreshLock}. The
-     * current cookie is only replaced after the login flow's own islogin
-     * verification succeeds. Fresh cookies are persisted to sessionFile when
-     * configured; the login client itself enforces single-use TOTP windows.
+     * Perform a full credential login and replace the Cookie jar with the newly
+     * issued WPS session. Caller must hold {@code refreshLock}. Precedence is
+     * email/password over NWAFU when both are configured (an explicit cookie is
+     * handled earlier and always wins). The current cookie is replaced only
+     * after the credential flow succeeds; fresh cookies are persisted to
+     * sessionFile when configured.
      */
-    private void reloginWithNwafuLocked() {
-        if (nwafuLoginClient == null || nwafuCredentials == null) {
-            throw new WpsAuthException("NWAFU credentials are not configured for automatic login");
+    private void reloginWithCredentialsLocked() {
+        String cookie;
+        if (wpsEmailLoginClient != null && wpsEmailCredentials != null) {
+            WpsEmailSession session;
+            try {
+                session = wpsEmailLoginClient.login(wpsEmailCredentials);
+            } catch (Wps365Exception e) {
+                throw new WpsAuthException("WPS native email/password automatic login/re-login failed: "
+                        + e.getMessage(), e);
+            }
+            cookie = session.cookie();
+        } else if (nwafuLoginClient != null && nwafuCredentials != null) {
+            NwafuSession session;
+            try {
+                session = nwafuLoginClient.login(nwafuCredentials);
+            } catch (Wps365Exception e) {
+                throw new WpsAuthException("NWAFU automatic login/re-login failed: " + e.getMessage(), e);
+            }
+            cookie = session.cookie();
+        } else {
+            throw new WpsAuthException("No WPS email/password or NWAFU credentials are configured for automatic login");
         }
-        NwafuSession session;
-        try {
-            session = nwafuLoginClient.login(nwafuCredentials);
-        } catch (Wps365Exception e) {
-            throw new WpsAuthException("NWAFU automatic login/re-login failed: " + e.getMessage(), e);
-        }
-        this.cookies = CookieJar.parse(session.cookie());
-        this.lastNwafuLoginMillis = System.currentTimeMillis();
+        this.cookies = CookieJar.parse(cookie);
+        this.lastCredentialLoginMillis = System.currentTimeMillis();
         nextRefreshMillis.set(System.currentTimeMillis() + ttlOrWaitMillis(cookies.ttlSeconds()));
-        saveSessionFile(session.cookie());
+        saveSessionFile(cookie);
     }
 
     /** True when NWAFU credentials are configured for automatic login and re-login. */
     public boolean nwafuAutoLoginEnabled() {
         return nwafuLoginClient != null && autoRelogin;
+    }
+
+    /** True when native WPS email/password credentials are configured for automatic login and re-login. */
+    public boolean wpsEmailAutoLoginEnabled() {
+        return wpsEmailLoginClient != null && autoRelogin;
+    }
+
+    /** True when automatic initial login / re-login has configured credentials (email preferred over NWAFU). */
+    public boolean credentialAutoLoginEnabled() {
+        return credentialLoginConfigured() && autoRelogin;
+    }
+
+    private boolean credentialLoginConfigured() {
+        return wpsEmailLoginClient != null || nwafuLoginClient != null;
     }
 
     private void saveSessionFile(String cookie) {
@@ -318,7 +369,7 @@ public final class Wps365Client {
     }
 
     private void ensureFresh() {
-        if (cookies.header().isEmpty() && nwafuLoginClient != null) {
+        if (cookies.header().isEmpty() && credentialLoginConfigured()) {
             // Initial auto-login: propagate failures instead of firing an
             // unauthenticated request that would attempt login a second time.
             refreshSession();

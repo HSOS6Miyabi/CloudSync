@@ -51,8 +51,8 @@ case "$TASK" in
   live-smoke)
     compile_main
     if [[ -z "${WPS365_COOKIE_FILE:-}" && -z "${WPS365_COOKIE:-}" \
-          && -z "${CAMPUS_USERNAME:-}" && -z "${NWAFU_USERNAME:-}" ]]; then
-      echo "Set WPS365_COOKIE_FILE/WPS365_COOKIE or CAMPUS_USERNAME/CAMPUS_PASSWORD/TOTP_SECRET; never commit secrets." >&2
+          && -z "${WPS_EMAIL:-}" && -z "${CAMPUS_USERNAME:-}" && -z "${NWAFU_USERNAME:-}" ]]; then
+      echo "Set WPS365_COOKIE_FILE/WPS365_COOKIE, WPS_EMAIL/WPS_PASSWORD, or CAMPUS_USERNAME/CAMPUS_PASSWORD/TOTP_SECRET; never commit secrets." >&2
       exit 2
     fi
     java -Dfile.encoding=UTF-8 -cp "$CLASSES" com.cloudsync.wps.cli.Wps365LiveSmoke "$@"

@@ -2,6 +2,8 @@ package com.cloudsync.wps;
 
 import com.cloudsync.wps.auth.NwafuCredentials;
 import com.cloudsync.wps.auth.NwafuLoginOptions;
+import com.cloudsync.wps.auth.WpsEmailCredentials;
+import com.cloudsync.wps.auth.WpsEmailLoginOptions;
 
 import java.io.IOException;
 import java.net.URI;
@@ -50,6 +52,10 @@ public final class Wps365Config {
     private final Boolean nwafuCaptchaForce;
     private final Boolean nwafuCaptchaTrace;
     private final Integer nwafuCaptchaSliderMaxAttempts;
+    private final WpsEmailCredentials wpsEmailCredentials;
+    private final Path wpsEmailHelper;
+    private final boolean wpsEmailHeadless;
+    private final Duration wpsEmailTimeout;
 
     private Wps365Config(Builder b) {
         this.cookie = b.cookie == null ? "" : b.cookie.trim();
@@ -75,9 +81,48 @@ public final class Wps365Config {
         this.nwafuCaptchaForce = b.nwafuCaptchaForce;
         this.nwafuCaptchaTrace = b.nwafuCaptchaTrace;
         this.nwafuCaptchaSliderMaxAttempts = b.nwafuCaptchaSliderMaxAttempts;
-        if (cookie.isEmpty() && nwafuCredentials == null) {
-            throw new IllegalArgumentException("WPS cookie or NWAFU credentials required (set cookie/cookieFile, "
-                    + "CAMPUS_USERNAME/CAMPUS_PASSWORD/TOTP_SECRET, or nwafuCredentials(...))");
+        String email = b.wpsEmail;
+        String emailPassword = b.wpsPassword;
+        if (b.wpsEmailEnv != null) {
+            String v = envRef(b.wpsEmailEnv, "wps_email");
+            if (v != null) email = v;
+        }
+        if (b.wpsPasswordEnv != null) {
+            String v = envRef(b.wpsPasswordEnv, "wps_password");
+            if (v != null) emailPassword = v;
+        }
+        email = email == null || email.isBlank() ? null : email.trim();
+        emailPassword = emailPassword == null || emailPassword.isBlank() ? null : emailPassword;
+        if ((email == null) != (emailPassword == null)) {
+            throw new IllegalArgumentException("WPS email login requires both wps_email and wps_password");
+        }
+        this.wpsEmailCredentials = email == null ? null : new WpsEmailCredentials(email, emailPassword);
+        String helperText = b.wpsEmailHelper == null ? null : b.wpsEmailHelper.toString();
+        if (b.wpsEmailHelperEnv != null) {
+            String v = envRef(b.wpsEmailHelperEnv, "wps_email_helper");
+            if (v != null) helperText = v;
+        }
+        this.wpsEmailHelper = helperText == null || helperText.isBlank() ? null : Path.of(helperText.trim());
+        boolean emailHeadless = b.wpsEmailHeadless;
+        if (b.wpsEmailHeadlessEnv != null) {
+            String v = envRef(b.wpsEmailHeadlessEnv, "wps_email_headless");
+            if (v != null) emailHeadless = parseSwitch(v, "wps_email_headless");
+        }
+        this.wpsEmailHeadless = emailHeadless;
+        Duration emailTimeout = b.wpsEmailTimeout;
+        if (b.wpsEmailTimeoutEnv != null) {
+            String v = envRef(b.wpsEmailTimeoutEnv, "wps_email_timeout_secs");
+            if (v != null) emailTimeout = parseEmailTimeout(v);
+        }
+        this.wpsEmailTimeout = emailTimeout;
+        if (emailTimeout == null || emailTimeout.compareTo(WpsEmailLoginOptions.MIN_TIMEOUT) < 0
+                || emailTimeout.compareTo(WpsEmailLoginOptions.MAX_TIMEOUT) > 0) {
+            throw new IllegalArgumentException("wps_email_timeout_secs must be between 5 and 900 seconds");
+        }
+        if (cookie.isEmpty() && wpsEmailCredentials == null && nwafuCredentials == null) {
+            throw new IllegalArgumentException("WPS cookie, wps_email/wps_password, or NWAFU credentials required "
+                    + "(set cookie/cookieFile, WPS_EMAIL/WPS_PASSWORD, CAMPUS_USERNAME/CAMPUS_PASSWORD/TOTP_SECRET, "
+                    + "or the corresponding builder methods)");
         }
         if (cookie.indexOf('\r') >= 0 || cookie.indexOf('\n') >= 0) throw new IllegalArgumentException("WPS cookie must be a single header value");
         validateBase("driveBase", driveBase);
@@ -112,6 +157,34 @@ public final class Wps365Config {
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException(name + " is not a valid URL: " + value, e);
         }
+    }
+
+    private static String envRef(String variable, String key) {
+        String value = System.getenv(variable);
+        if (value == null) {
+            throw new IllegalArgumentException("Missing WPS email credential environment variable " + variable + " for " + key);
+        }
+        return value.isBlank() ? null : value;
+    }
+
+    private static boolean parseSwitch(String value, String key) {
+        String v = value.trim().toLowerCase(java.util.Locale.ROOT);
+        if (v.equals("1") || v.equals("true") || v.equals("yes") || v.equals("on")) return true;
+        if (v.equals("0") || v.equals("false") || v.equals("no") || v.equals("off")) return false;
+        throw new IllegalArgumentException("WPS option " + key + " must be true or false (got " + value + ")");
+    }
+
+    private static Duration parseEmailTimeout(String value) {
+        long secs;
+        try {
+            secs = Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("wps_email_timeout_secs must be an integer number of seconds (got " + value + ")");
+        }
+        if (secs < 5 || secs > 900) {
+            throw new IllegalArgumentException("wps_email_timeout_secs must be between 5 and 900 seconds");
+        }
+        return Duration.ofSeconds(secs);
     }
 
     public static Builder builder() {
@@ -150,6 +223,14 @@ public final class Wps365Config {
         if (nwafuAuth != null && !nwafuAuth.isBlank()) env.put("nwafuAuthBase", nwafuAuth);
         String autoReloginEnv = System.getenv("WPS365_AUTO_RELOGIN");
         if (autoReloginEnv != null && !autoReloginEnv.isBlank()) env.put("autoRelogin", autoReloginEnv);
+        String[] emailEnvKeys = {"WPS_EMAIL", "WPS_PASSWORD", "CLOUDSYNC_WPS_EMAIL_HELPER",
+                "CLOUDSYNC_WPS_EMAIL_HEADLESS", "CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS"};
+        String[] emailConfigKeys = {"wps_email", "wps_password", "wps_email_helper",
+                "wps_email_headless", "wps_email_timeout_secs"};
+        for (int i = 0; i < emailEnvKeys.length; i++) {
+            String value = System.getenv(emailEnvKeys[i]);
+            if (value != null && !value.isBlank()) env.put(emailConfigKeys[i], value);
+        }
         for (String key : new String[]{"sessionFile", "driveBase", "accountBase", "plusBase", "groupId", "rootFolderId",
                 "blockThresholdBytes", "blockPartSize"}) {
             String value = System.getenv("WPS365_" + key.replaceAll("([a-z])([A-Z])", "$1_$2").toUpperCase(java.util.Locale.ROOT));
@@ -222,7 +303,63 @@ public final class Wps365Config {
         if (maxAttempts != null && !String.valueOf(maxAttempts).trim().isEmpty()) {
             b.sliderMaxAttempts(Integer.parseInt(String.valueOf(maxAttempts).trim()));
         }
+        // WPS native email/password login: env references, inline values, then
+        // WPS_EMAIL/WPS_PASSWORD/CLOUDSYNC_WPS_EMAIL_* environment fallbacks.
+        String emailRef = value(env, "wps_email_env", "WPS_EMAIL_ENV");
+        if (emailRef != null) {
+            String v = mapOrSystemEnv(env, emailRef, "wps_email");
+            if (v != null) b.wpsEmail(v);
+        }
+        String passwordRef = value(env, "wps_password_env", "WPS_PASSWORD_ENV");
+        if (passwordRef != null) {
+            String v = mapOrSystemEnv(env, passwordRef, "wps_password");
+            if (v != null) b.wpsPassword(v);
+        }
+        String helperRef = value(env, "wps_email_helper_env", "CLOUDSYNC_WPS_EMAIL_HELPER_ENV");
+        if (helperRef != null) {
+            String v = mapOrSystemEnv(env, helperRef, "wps_email_helper");
+            if (v != null) b.wpsEmailHelper(v);
+        }
+        String emailInline = value(env, "wps_email", "WPS_EMAIL");
+        if (emailInline != null && b.wpsEmail == null) b.wpsEmail(emailInline);
+        String passwordInline = rawValue(env, "wps_password", "WPS_PASSWORD");
+        if (passwordInline != null && b.wpsPassword == null) b.wpsPassword(passwordInline);
+        String helperInline = value(env, "wps_email_helper", "CLOUDSYNC_WPS_EMAIL_HELPER");
+        if (helperInline != null && b.wpsEmailHelper == null) b.wpsEmailHelper(helperInline);
+        String headlessRef = value(env, "wps_email_headless_env", "CLOUDSYNC_WPS_EMAIL_HEADLESS_ENV");
+        if (headlessRef != null) {
+            String v = mapOrSystemEnv(env, headlessRef, "wps_email_headless");
+            if (v != null) b.wpsEmailHeadless(parseSwitch(v, "wps_email_headless"));
+        }
+        String headlessInline = value(env, "wps_email_headless", "CLOUDSYNC_WPS_EMAIL_HEADLESS");
+        if (headlessInline != null) b.wpsEmailHeadless(parseSwitch(headlessInline, "wps_email_headless"));
+        String timeoutRef = value(env, "wps_email_timeout_env", "CLOUDSYNC_WPS_EMAIL_TIMEOUT_ENV");
+        if (timeoutRef != null) {
+            String v = mapOrSystemEnv(env, timeoutRef, "wps_email_timeout_secs");
+            if (v != null) b.wpsEmailTimeout(parseEmailTimeout(v));
+        }
+        String timeoutInline = value(env, "wps_email_timeout_secs", "CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS");
+        if (timeoutInline != null) b.wpsEmailTimeout(parseEmailTimeout(timeoutInline));
         return b.build();
+    }
+
+    private static String mapOrSystemEnv(Map<String, ?> env, String variable, String key) {
+        Object v = env.get(variable);
+        if (v == null) v = System.getenv(variable);
+        if (v == null) {
+            throw new IllegalArgumentException("Missing WPS email credential environment variable " + variable + " for " + key);
+        }
+        String s = String.valueOf(v);
+        return s.isBlank() ? null : s;
+    }
+
+    /** Like {@link #value} but preserves leading/trailing whitespace (passwords are not trimmed). */
+    private static String rawValue(Map<String, ?> env, String key, String alt) {
+        Object v = env.get(key);
+        if (v == null) v = env.get(alt);
+        if (v == null) return null;
+        String s = String.valueOf(v);
+        return s.isBlank() ? null : s;
     }
 
     private static String value(Map<String, ?> env, String key, String alt) {
@@ -256,6 +393,13 @@ public final class Wps365Config {
         if (nwafuCaptchaForce != null) env.put("NWAFU_CAPTCHA_FORCE", nwafuCaptchaForce ? "1" : "0");
         if (nwafuCaptchaTrace != null) env.put("NWAFU_CAPTCHA_TRACE", nwafuCaptchaTrace ? "1" : "0");
         if (nwafuCaptchaSliderMaxAttempts != null) env.put("NWAFU_CAPTCHA_MAX_ATTEMPTS", nwafuCaptchaSliderMaxAttempts);
+        if (wpsEmailCredentials != null) {
+            env.put("wps_email", wpsEmailCredentials.email());
+            env.put("wps_password", wpsEmailCredentials.password());
+            env.put("wps_email_headless", wpsEmailHeadless);
+            env.put("wps_email_timeout_secs", wpsEmailTimeout.toSeconds());
+        }
+        if (wpsEmailHelper != null) env.put("wps_email_helper", wpsEmailHelper.toString());
         return env;
     }
 
@@ -277,6 +421,17 @@ public final class Wps365Config {
     /** NWAFU credentials when configured, otherwise {@code null}. */
     public NwafuCredentials nwafuCredentials() { return nwafuCredentials; }
     public boolean autoRelogin() { return autoRelogin; }
+    public WpsEmailCredentials wpsEmailCredentials() { return wpsEmailCredentials; }
+    public Path wpsEmailHelper() { return wpsEmailHelper; }
+    public boolean wpsEmailHeadless() { return wpsEmailHeadless; }
+    public Duration wpsEmailTimeout() { return wpsEmailTimeout; }
+
+    /** Effective options for the native email/password helper; {@code null} when no email credentials are configured. */
+    public WpsEmailLoginOptions effectiveWpsEmailLoginOptions() {
+        if (wpsEmailCredentials == null) return null;
+        return WpsEmailLoginOptions.builder().helper(wpsEmailHelper)
+                .headless(wpsEmailHeadless).timeout(wpsEmailTimeout).build();
+    }
 
     /**
      * Effective options for the NWAFU login client: an explicitly supplied
@@ -330,6 +485,11 @@ public final class Wps365Config {
         b.nwafuCaptchaForce = nwafuCaptchaForce;
         b.nwafuCaptchaTrace = nwafuCaptchaTrace;
         b.nwafuCaptchaSliderMaxAttempts = nwafuCaptchaSliderMaxAttempts;
+        b.wpsEmail = wpsEmailCredentials == null ? null : wpsEmailCredentials.email();
+        b.wpsPassword = wpsEmailCredentials == null ? null : wpsEmailCredentials.password();
+        b.wpsEmailHelper = wpsEmailHelper;
+        b.wpsEmailHeadless = wpsEmailHeadless;
+        b.wpsEmailTimeout = wpsEmailTimeout;
         return b;
     }
 
@@ -358,6 +518,16 @@ public final class Wps365Config {
         private Boolean nwafuCaptchaForce;
         private Boolean nwafuCaptchaTrace;
         private Integer nwafuCaptchaSliderMaxAttempts;
+        private String wpsEmail;
+        private String wpsPassword;
+        private Path wpsEmailHelper;
+        private boolean wpsEmailHeadless = true;
+        private Duration wpsEmailTimeout = WpsEmailLoginOptions.DEFAULT_TIMEOUT;
+        private String wpsEmailEnv;
+        private String wpsPasswordEnv;
+        private String wpsEmailHelperEnv;
+        private String wpsEmailHeadlessEnv;
+        private String wpsEmailTimeoutEnv;
 
         private Builder() {}
 
@@ -395,6 +565,20 @@ public final class Wps365Config {
         public Builder captchaTrace(boolean v) { this.nwafuCaptchaTrace = v; return this; }
         /** Fresh slider challenges per solve, 1..5 (default 3). */
         public Builder sliderMaxAttempts(int v) { this.nwafuCaptchaSliderMaxAttempts = v; return this; }
+        /** Native WPS email/password login credentials (preferred over NWAFU when both are configured). */
+        public Builder wpsEmail(String v) { this.wpsEmail = v; return this; }
+        public Builder wpsPassword(String v) { this.wpsPassword = v; return this; }
+        /** Helper .exe/.mjs/.js file or directory; null = auto-discover tools/wps-email-login or helper env. */
+        public Builder wpsEmailHelper(Path v) { this.wpsEmailHelper = v; return this; }
+        public Builder wpsEmailHelper(String v) { this.wpsEmailHelper = v == null || v.isBlank() ? null : Path.of(v); return this; }
+        public Builder wpsEmailHeadless(boolean v) { this.wpsEmailHeadless = v; return this; }
+        public Builder wpsEmailTimeout(Duration v) { this.wpsEmailTimeout = v; return this; }
+        /** Environment-variable reference for wps_email (like Rust's credentials.wps_email). */
+        public Builder wpsEmailEnv(String variable) { this.wpsEmailEnv = variable; return this; }
+        public Builder wpsPasswordEnv(String variable) { this.wpsPasswordEnv = variable; return this; }
+        public Builder wpsEmailHelperEnv(String variable) { this.wpsEmailHelperEnv = variable; return this; }
+        public Builder wpsEmailHeadlessEnv(String variable) { this.wpsEmailHeadlessEnv = variable; return this; }
+        public Builder wpsEmailTimeoutEnv(String variable) { this.wpsEmailTimeoutEnv = variable; return this; }
 
         public Wps365Config build() {
             return new Wps365Config(this);

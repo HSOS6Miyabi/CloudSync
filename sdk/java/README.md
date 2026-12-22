@@ -4,7 +4,7 @@ Standalone, dependency-free Java 17+ library for WPS 365 file operations and
 folder synchronization, alongside CloudSync's Rust implementation. It lives
 entirely under `CloudSync/sdk/java`; no Rust/Go/OpenList files are touched.
 
-The library has four public surfaces:
+The library has five public surfaces:
 
 1. **`Wps365Client`** — direct-call file operations: Cookie session and
    `grant_token` refresh, spaces, paginated listing, metadata, download,
@@ -28,6 +28,14 @@ The library has four public surfaces:
    cookie is configured and re-login automatically when the WPS session expires
    or `grant_token` renewal fails; a slider required on that re-login is solved
    the same way.
+5. **WPS native email/password login / auto re-login** — `WpsEmailLoginClient`
+   invokes the Node/Playwright Geetest helper (repository
+   `tools/wps-email-login/wps-email-login.mjs`) with credentials supplied only
+   through the helper process environment. `Wps365Config` supports
+   `wps_email`/`wps_password`/`wps_email_helper` (plus env references and
+   `WPS_EMAIL`/`WPS_PASSWORD`/`CLOUDSYNC_WPS_EMAIL_*` fallbacks); login
+   precedence is **cookie > email > NWAFU**, with stable session-file keys and
+   automatic re-login.
 
 It also includes `Wps365LiveSmoke`, a read-only live smoke CLI, plus a
 no-dependency mock HTTP test suite.
@@ -45,8 +53,8 @@ no-dependency mock HTTP test suite.
 
 ```powershell
 cd D:\Users\azusa\Documents\CloudSync\sdk\java
-.\build.ps1 -Task test       # clean compile + 23 mock/fixture-backed tests
-.\build.ps1 -Task examples   # compile the four API examples
+.\build.ps1 -Task test       # clean compile + 27 mock/fixture-backed tests
+.\build.ps1 -Task examples   # compile the five API examples
 .\build.ps1 -Task compile    # library classes only
 .\build.ps1 -Task clean
 ```
@@ -72,9 +80,19 @@ java -cp "build/classes;build/example-classes" examples.DirectApiExample
 - Toolchain: `java 25.0.1`, `javac 25.0.1`; all sources compiled with
   `--release 17`. `mvn` and `gradle` were not found on PATH.
 - `.\build.ps1 -Task test` → exit 0:
-  `Compiled 35 main sources`, `Compiled 2 test sources`,
-  **`Tests run: 23, passed: 23, failed: 0`** (19 pre-existing tests preserved).
-- `.\build.ps1 -Task examples` → exit 0: `Compiled 4 examples`.
+  `Compiled 40 main sources`, `Compiled 3 test sources`,
+  **`Tests run: 27, passed: 27, failed: 0`** (23 pre-existing tests preserved).
+- `.\build.ps1 -Task examples` → exit 0: `Compiled 5 examples`.
+- **WPS email/password helper flow** is covered by four mock/fake-helper test
+  groups: config/env-reference/session-key parsing, helper auto-login and
+  cookie > email > NWAFU precedence, session-file reuse plus sync re-login
+  after expiry, and helper failure/timeout/argv-secrecy/discovery. A gated live
+  email/password helper run was also attempted on 2026-12-22: the real Node
+  helper ran headless then headed and returned exit 1 after Geetest reported
+  `验证失败 请重新尝试` ("Captcha drag completed but WPS login did not finish").
+  Java surfaced the bounded helper stderr tail and exited 1 without leaking
+  credentials; no live email-issued session was obtained, so the email flow
+  remains mock-verified while the live gated command below is ready to retry.
 - **Live built-in slider captcha verified** on 2026-12-22 13:05–13:06
   Asia/Singapore with a single serialized `NWAFU_CAPTCHA_FORCE=1
   NWAFU_CAPTCHA_TRACE=1` run of `examples.NwafuLoginExample` (credentials via
@@ -149,10 +167,33 @@ first and NWAFU login is the automatic fallback after a `grant_token` failure.
 credential sets fail fast. `NwafuCredentials.toString()` and
 `NwafuSession.toString()` redact the password/TOTP secret/cookie.
 
+With WPS native email/password credentials, set `WPS_EMAIL` and `WPS_PASSWORD`
+(or use the builder):
+
+```java
+Wps365Config config = Wps365Config.builder()
+        .wpsEmail("account@example.test")              // or .wpsEmailEnv("WPS_EMAIL")
+        .wpsPassword("account-password")                // or .wpsPasswordEnv("WPS_PASSWORD")
+        // .wpsEmailHelper(Path.of(".../tools/wps-email-login/wps-email-login.mjs"))
+        .sessionFile(Path.of("D:/secrets/wps-session.json"))
+        .build();
+Wps365Client client = new Wps365Client(config);       // no browser until first API call/authenticate()
+WpsLoginInfo me = client.authenticate();              // runs the helper lazily when no session exists
+```
+
+`Wps365Config.fromEnvironment()` reads `WPS_EMAIL`, `WPS_PASSWORD`,
+`CLOUDSYNC_WPS_EMAIL_HELPER`, `CLOUDSYNC_WPS_EMAIL_HEADLESS`,
+`CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS` and `NWAFU_*`/`CAMPUS_*`. Map config keys
+are `wps_email`, `wps_password`, `wps_email_helper`, `wps_email_headless`,
+`wps_email_timeout_secs`; env-reference keys are `wps_email_env`,
+`wps_password_env`, `wps_email_helper_env` (plus headless/timeout variants).
+
 Other factories: `Wps365Config.fromCookie(...)`, `fromCookieFile(...)`,
 `fromEnvironment()` (reads `WPS365_COOKIE` or `WPS365_COOKIE_FILE`,
 `WPS365_SESSION_FILE`, `WPS365_DRIVE_BASE`, `WPS365_ACCOUNT_BASE`,
 `WPS365_PLUS_BASE`, `WPS365_GROUP_ID`, `WPS365_ROOT_FOLDER_ID`, and
+`WPS_EMAIL`/`WPS_PASSWORD`/`CLOUDSYNC_WPS_EMAIL_HELPER`/
+`CLOUDSYNC_WPS_EMAIL_HEADLESS`/`CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS`,
 `CAMPUS_USERNAME`/`CAMPUS_PASSWORD`/`TOTP_SECRET` or
 `NWAFU_USERNAME`/`NWAFU_PASSWORD`/`NWAFU_TOTP_SECRET`; optional
 `WPS365_NWAFU_AUTH_BASE`, `WPS365_AUTO_RELOGIN`).
@@ -193,6 +234,106 @@ the same name and updates it through the versioned create/update path; pass an
 explicit `WpsFile existing` overload when you want stale-write protection
 against the snapshot you observed. Uploading a new file whose content already
 exists in WPS object storage can use the rapid-upload lookup/commit path.
+
+### WPS native email/password login (browser helper)
+
+WPS protects native email/password sign-in with a Geetest v4 slider whose `w`
+token is produced by browser JavaScript. `com.cloudsync.wps.auth.WpsEmailLoginClient`
+therefore invokes the same helper as the Rust SDK and OpenList:
+`tools/wps-email-login/wps-email-login.mjs` (Node.js 20+ and installed
+Chrome/Edge; `playwright-core` is vendored there). The Java SDK does not
+duplicate that 13.5 MB helper tree; it discovers the repository helper by
+walking the current/class location and ancestors, and can be pointed at any
+copy explicitly.
+
+**Helper contract used:**
+
+```
+node wps-email-login.mjs --cookie-out <private-temp-file> [--headed]
+  env: WPS_EMAIL=<email>  WPS_PASSWORD=<password>  WPS_HEADLESS=1|0
+```
+
+- Credentials are passed **only** through the child environment: never argv,
+  never a helper-side file, never a log line. `WPS_HEADLESS=0`/`--headed` is
+  used when `.wpsEmailHeadless(false)`.
+- stdout must be one JSON object with `"result":"ok"`, e.g.
+  `{"result":"ok","email":"...","userid":...,"loginmode":"email:n***o@..."}`;
+  stderr is captured (bounded tail) for failure diagnostics.
+- `--cookie-out` must contain one raw Cookie header value (`.wps.cn` cookies,
+  including `wps_sid`, `kso_sid`, `exp`/`nexp`, `rtk`, `itk`, `csrf`). The
+  helper reads/writes the cookie through a private temporary directory that
+  Java removes after reading; the value is never logged.
+- The helper process is bounded by `wps_email_timeout_secs` (5–900, default
+  240). On timeout the process is forcibly killed, pipes are drained on
+  daemon threads with bounded retention, and the error reports the timeout
+  plus a bounded stderr tail. Output is capped at 256 KiB; cookie file at
+  64 KiB. A non-zero exit, non-ok result, invalid JSON, missing/empty/
+  multi-line cookie are all explicit errors (`WpsEmailLoginException`,
+  wrapped as `WpsAuthException` from `Wps365Client`). The helper is never
+  retried in a tight loop: one API request triggers at most one credential
+  login/re-login.
+
+**Configuration and precedence:**
+
+| Config key / builder | Env fallback | Env reference |
+|---|---|---|
+| `wps_email` / `.wpsEmail(...)` | `WPS_EMAIL` | `.wpsEmailEnv("VAR")` / `wps_email_env` |
+| `wps_password` / `.wpsPassword(...)` | `WPS_PASSWORD` | `.wpsPasswordEnv("VAR")` / `wps_password_env` |
+| `wps_email_helper` / `.wpsEmailHelper(path)` | `CLOUDSYNC_WPS_EMAIL_HELPER` | `.wpsEmailHelperEnv("VAR")` / `wps_email_helper_env` |
+| `wps_email_headless` / `.wpsEmailHeadless(bool)` | `CLOUDSYNC_WPS_EMAIL_HEADLESS` | `.wpsEmailHeadlessEnv("VAR")` |
+| `wps_email_timeout_secs` / `.wpsEmailTimeout(Duration)` | `CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS` | `.wpsEmailTimeoutEnv("VAR")` |
+
+`CLOUDSYNC_NODE` selects the `node` executable for `.mjs`/`.js` helpers.
+Helper path may be its `.mjs` file or a directory containing
+`wps-email-login.exe/.mjs/.js/.cjs/.cmd/.bat`. An explicit missing path is an
+error; auto-discovery checks `CLOUDSYNC_WPS_EMAIL_HELPER`, then
+`tools/wps-email-login` (and `wps-email-login`) relative to the current
+directory/class location and their ancestors, including the repository's
+`tools/wps-email-login`.
+
+**Login precedence and session reuse (matching Rust):**
+
+1. A configured/loaded Cookie wins; email/NWAFU helpers are not invoked while
+   it works.
+2. With no cookie, `wps_email` + `wps_password` are preferred over NWAFU
+   credentials when both are configured. A partial email pair is an error, not
+   a silent NWAFU fallback.
+3. With no email credentials, NWAFU SSO is used as before.
+
+Session keys are stable and match the Rust namespace: cookie mode keys by the
+configured cookie; credential-only email mode keys by
+`wps-email-login-v1:<lowercased trimmed email>:<accountBase without trailing '/'>`
+(`WpsEmailLoginClient.sessionSource(...)`); NWAFU keys by
+`nwafu-login-v1:<username>:<accountBase>`. `sessionFile` load/save uses
+`SHA-256(sourceMaterial)` as `sourceCookieHash`, so a new process reuses the
+helper-issued cookie without a second browser login; a helper-issued cookie
+is also saved under the cookie-derived key when an explicit cookie plus email
+credentials are both configured.
+
+**Automatic login/re-login:** with no cookie and configured email credentials,
+the first API call/`authenticate()`/`refreshSession()` lazily invokes the
+helper. An API auth error triggers one `refreshSession()`: `grant_token`
+first, then one email helper login if grant fails (or no cookie existed), then
+one retry of the failed request. A just-completed credential login skips the
+immediate proactive `grant_token` call for 120 s. `WpsFolderSync` uses the
+same `Wps365Client`, so sync auto-login/re-login is automatic and tested
+across session expiry. `Wps365Client.wpsEmailAutoLoginEnabled()` and
+`credentialAutoLoginEnabled()` report the configured modes.
+
+**Live gated smoke** (helper/browser needed; credentials only in env):
+
+```powershell
+$env:WPS_EMAIL = '<wps account email>'
+$env:WPS_PASSWORD = '<wps account password>'
+.\build.ps1 -Task live-smoke -SessionFile "$env:TEMP\cloudsync-wps-java-email-session.json" -WithDownload
+```
+
+The helper's Geetest solver may try headless + headed fallbacks (its own wait
+is ~45 s per attempt, Java bound default 240 s). Unusual accounts/IPs can
+still receive a different challenge; the helper's stderr tail is reported
+without credentials/cookies. Repeated email logins can trigger WPS risk
+controls, so reuse the session file and avoid parallel logins. No live email
+run is attempted by the default unit suite.
 
 ### NWAFU campus login and automatic re-login
 
@@ -603,9 +744,10 @@ conflict), `CONFLICT_RESOLVED`, `SKIPPED`. Convenience counts:
 ## Live smoke (read-only)
 
 `Wps365LiveSmoke` reads a Cookie from `--cookie-file`, `--cookie`,
-`WPS365_COOKIE_FILE` or `WPS365_COOKIE`, or logs in via NWAFU when
-`CAMPUS_USERNAME`/`CAMPUS_PASSWORD`/`TOTP_SECRET` (aliases `NWAFU_*`) are set,
-and performs:
+`WPS365_COOKIE_FILE` or `WPS365_COOKIE`, or logs in via WPS native
+email/password when `WPS_EMAIL`/`WPS_PASSWORD` are set, or via NWAFU when
+`CAMPUS_USERNAME`/`CAMPUS_PASSWORD`/`TOTP_SECRET` (aliases `NWAFU_*`) are set
+(precedence cookie > email > NWAFU), and performs:
 
 1. `authenticate()` (`islogin` + `grant_token` refresh; no file modification),
 2. `listSpaces()`,
@@ -638,6 +780,28 @@ $env:CAMPUS_PASSWORD = '<campus password>'
 $env:TOTP_SECRET     = '<base32 TOTP secret>'
 .\build.ps1 -Task live-smoke -SessionFile "$env:TEMP\cloudsync-wps-java-nwafu-session.json" -WithDownload
 ```
+
+For the native email/password helper (requires Node.js 20+ and Chrome/Edge;
+uses `tools/wps-email-login` auto-discovery unless `wps_email_helper` is set):
+
+```powershell
+$env:WPS_EMAIL = '<wps account email>'
+$env:WPS_PASSWORD = '<wps account password>'
+.\build.ps1 -Task live-smoke -SessionFile "$env:TEMP\cloudsync-wps-java-email-session.json" -WithDownload
+```
+
+The live email/password helper is **gated** (not part of the default mock
+suite). It can take tens of seconds for the Geetest solve and may fail on a
+different challenge or WPS risk controls; failures are reported from the
+helper, never with credentials/cookie values. Reuse the session file to avoid
+repeated browser logins. **Attempted live result (2026-12-22, ~15:40
+Asia/Singapore):** helper invoked via Node; headless and headed attempts both
+ended with Geetest `验证失败 请重新尝试` / helper exit 1
+(`Captcha drag completed but WPS login did not finish`), so the integration
+path and failure reporting are live-exercised but a live email cookie was not
+obtained in this attempt. The helper's debug captures remain under
+`tools/wps-email-login/captures/` (git-ignored); no credentials/cookies were
+printed by Java or written to the repo.
 
 Observed on 2026-12-22 (exit 0; the temp session was valid):
 
@@ -680,9 +844,9 @@ upload) were validated against the mock HTTP suite only.
 
 ## Tests
 
-`src/test/java/com/cloudsync/wps/AllTests.java` runs 23 test groups against the
-in-process `MockWpsServer` and the real captcha fixtures (no network, no
-external credentials):
+`src/test/java/com/cloudsync/wps/AllTests.java` runs 27 test groups against the
+in-process `MockWpsServer`/`FakeEmailHelper` and the real captcha fixtures (no
+network, no external credentials):
 
 1. auth: `islogin`, spaces, cookie rotation, unrelated-cookie preservation and
    invalid-session errors
@@ -740,6 +904,26 @@ external credentials):
     `sliderMaxAttempts(1)` bounds retries without posting the password;
     wrong password with a required captcha is posted exactly once (solved
     first) and never retried, including after a failed precheck
+24. email: `wps_email`/`wps_password`/`wps_email_helper`/headless/timeout config
+    keys, env-reference keys (reference wins over inline; missing reference
+    names the variable), partial-credential errors, timeout bounds, password
+    whitespace preservation, redacted `toString`, and the stable
+    `wps-email-login-v1:<lowercased email>:<accountBase>` session key
+25. email: fake Node helper auto-login through `Wps365Client`; email and
+    password appear only in helper env (not argv), `--cookie-out` and
+    `WPS_HEADLESS=1` are passed, helper cookie is installed, cookie-only client
+    does not call the helper, and precedence is verified as cookie > email >
+    NWAFU (valid cookie invokes neither; both email+NWAFU configured invokes
+    only email)
+26. email: `WpsFolderSync` auto-login, session-file reuse by a new client
+    without another helper call, WPS session expiry → grant failure → one
+    automatic email-helper re-login → original sync request retried and
+    uploaded
+27. email: helper non-zero exit, `result!=ok`, invalid JSON, missing cookie
+    file, and a hanging helper with a 5 s timeout (killed; bounded elapsed and
+    clear message); no password/cookie leak in any error; helper directory
+    path resolution, `tools/wps-email-login` discovery, and missing-explicit-
+    helper error naming `wps_email_helper`
 
 The mock models protocol behavior (not WPS's real backend): cookie rotation,
 `next_offset` pagination, auth errors, ticket selection, raw PUT vs multipart
@@ -748,7 +932,9 @@ and history revisions, plus the NWAFU flow (CAS HTML/reAuthParams, password
 ciphertext, single-use TOTP, CSRF, ticket/ssid and WPS session issuance) and
 the slider flow (toSlider/open with real fixture images, server-side `sign`
 decryption and payload/target validation, rejected-challenge retry and
-execution/salt rotation on 401). It
+execution/salt rotation on 401). `FakeEmailHelper` is a generated Node script
+that emulates the helper contract (env-only creds, `--cookie-out`, JSON
+summary) and records argv/env-presence for secrecy assertions. It
 asserts storage requests carry no Cookie, rapid hits skip object storage,
 block merge runs, and downloaded/uploaded bytes match.
 
@@ -759,12 +945,15 @@ sdk/java/
   build.ps1, build.sh, .gitignore
   README.md
   examples/                      DirectApiExample, NioFileSystemExample, FolderSyncExample,
-                                 NwafuLoginExample
+                                 NwafuLoginExample, WpsEmailLoginExample
   src/main/java/com/cloudsync/wps/
     Wps365Client, Wps365Config, Wps365Exception, WpsApiException,
-    WpsAuthException, WpsIntegrityException, NwafuLoginException
+    WpsAuthException, WpsIntegrityException, NwafuLoginException,
+    WpsEmailLoginException
     auth/                        NwafuLoginClient, NwafuCredentials, NwafuSession,
-                                 NwafuLoginOptions, NwafuSliderCaptcha
+                                 NwafuLoginOptions, NwafuSliderCaptcha,
+                                 WpsEmailLoginClient, WpsEmailCredentials,
+                                 WpsEmailLoginOptions, WpsEmailSession
     model/                       WpsFile, WpsSpace, WpsHistory, WpsLoginInfo, WpsRapidUpload
     internal/                    Json, Checksums, CookieJar
     nio/                         Wps365FileSystemProvider, Wps365FileSystem, Wps365Path,
@@ -775,7 +964,7 @@ sdk/java/
     cli/Wps365LiveSmoke.java
   src/main/resources/META-INF/services/java.nio.file.spi.FileSystemProvider
   src/test/java/com/cloudsync/wps/
-    MockWpsServer.java, AllTests.java
+    MockWpsServer.java, FakeEmailHelper.java, AllTests.java
 ```
 
 ## Known limitations
@@ -783,6 +972,21 @@ sdk/java/
 - No live write tests were run against the real account; write protocol shapes
   are verified with the mock and derived from the CloudSync/OpenList protocol
   references. The read-only live smoke passed.
+- WPS native email/password login is implemented as a gated helper invocation:
+  Node.js 20+ and installed Chrome/Edge are required (helper is the repository
+  `tools/wps-email-login` tree; no helper/node_modules copy is shipped inside
+  `sdk/java`). The default test suite uses a fake Node helper + mock WPS and
+  does not open a browser. A live helper run depends on WPS's Geetest
+  challenge/risk controls; use the session file to avoid repeated browser
+  logins. Java maps `wps_email`/`wps_password`/`wps_email_helper` with env refs
+  and `WPS_EMAIL`/`WPS_PASSWORD`/`CLOUDSYNC_WPS_EMAIL_*` fallbacks; the
+  credentials are passed only in the helper process environment, and errors
+  include only bounded stderr/stdout diagnostics (bounded timeout, forced kill
+  on timeout, private temp dir removed). A different captcha type or an
+  account/IP risk block is reported rather than solved by Java itself. The
+  live helper attempt on 2026-12-22 failed at Geetest verification
+  (`验证失败 请重新尝试`); retry the gated command after the challenge/risk
+  state changes. Email login/session reuse/re-login are mock-verified.
 - The Java NWAFU login was verified live at 10:51 Asia/Singapore and again with
   the built-in slider forced at 13:05–13:06 Asia/Singapore (one challenge,
   `verify errorCode=1`, then user 1662033382 and 4 spaces). TOTP retry/single-

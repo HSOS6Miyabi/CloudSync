@@ -81,8 +81,9 @@ switch ($Task) {
         }
         $campusSet = (($env:CAMPUS_USERNAME -and $env:CAMPUS_PASSWORD -and $env:TOTP_SECRET) -or
                       ($env:NWAFU_USERNAME -and $env:NWAFU_PASSWORD -and $env:NWAFU_TOTP_SECRET))
-        if (-not $cookie -and -not $env:WPS365_COOKIE -and -not $campusSet) {
-            throw 'Set WPS365_COOKIE_FILE/-CookieFile or WPS365_COOKIE, or set CAMPUS_USERNAME/CAMPUS_PASSWORD/TOTP_SECRET. Do not commit cookies.'
+        $emailSet = ($env:WPS_EMAIL -and $env:WPS_PASSWORD)
+        if (-not $cookie -and -not $env:WPS365_COOKIE -and -not $campusSet -and -not $emailSet) {
+            throw 'Set WPS365_COOKIE_FILE/-CookieFile or WPS365_COOKIE, or WPS_EMAIL/WPS_PASSWORD, or CAMPUS_USERNAME/CAMPUS_PASSWORD/TOTP_SECRET. Do not commit secrets.'
         }
         $cliArgs = @()
         if ($cookie) { $cliArgs += @('--cookie-file', $cookie) }

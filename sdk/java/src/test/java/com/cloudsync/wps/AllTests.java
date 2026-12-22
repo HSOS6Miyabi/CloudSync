@@ -5,6 +5,9 @@ import com.cloudsync.wps.auth.NwafuCredentials;
 import com.cloudsync.wps.auth.NwafuLoginClient;
 import com.cloudsync.wps.auth.NwafuLoginOptions;
 import com.cloudsync.wps.auth.NwafuSliderCaptcha;
+import com.cloudsync.wps.auth.WpsEmailCredentials;
+import com.cloudsync.wps.auth.WpsEmailLoginClient;
+import com.cloudsync.wps.auth.WpsEmailLoginOptions;
 import com.cloudsync.wps.internal.Json;
 import com.cloudsync.wps.model.WpsFile;
 import com.cloudsync.wps.model.WpsHistory;
@@ -37,6 +40,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -145,6 +149,10 @@ public final class AllTests {
         test("nwafu: slider captcha auto-login and automatic re-login", AllTests::nwafuCaptchaLoginAndRelogin);
         test("nwafu: captcha 401 fallback after false/transient checkNeedCaptcha", AllTests::nwafuCaptchaDeferredAndPrecheckFailure);
         test("nwafu: forced captcha, disabled off switch, slider retry and wrong-password safety", AllTests::nwafuCaptchaForceDisableRetryWrongPassword);
+        test("email: config keys, env references, helper options and stable session key", AllTests::emailConfigAndSessionKey);
+        test("email: helper auto-login, env-only credentials and cookie > email > NWAFU precedence", AllTests::emailAutoLoginAndPrecedence);
+        test("email: session-file reuse and automatic re-login through WpsFolderSync", AllTests::emailSessionReuseAndSyncRelogin);
+        test("email: helper failure/timeout diagnostics, auth-safe args and helper discovery", AllTests::emailHelperFailuresAndDiscovery);
         System.out.println();
         System.out.println("Tests run: " + (passed + failed) + ", passed: " + passed + ", failed: " + failed);
         if (failed > 0) System.exit(1);
@@ -1340,5 +1348,252 @@ public final class AllTests {
             eq(0, srv.nwafuSliderVerifies(), "no slider verification on a clear wrong-password error");
             eq(0, srv.nwafuLogins(), "no WPS login for wrong password after precheck failure");
         }
+    }
+
+    // ----------------------------------------------------- email/password login
+
+    private static Wps365Config emailConfig(MockWpsServer srv, FakeEmailHelper helper, Path sessionFile) {
+        Wps365Config.Builder b = srv.config().toBuilder().cookie("")
+                .wpsEmail(FakeEmailHelper.EMAIL).wpsPassword(FakeEmailHelper.PASSWORD)
+                .wpsEmailHelper(helper.path());
+        if (sessionFile != null) b.sessionFile(sessionFile);
+        return b.build();
+    }
+
+    private static void emailConfigAndSessionKey() throws Exception {
+        String email = " User@Example.Test ";
+        eq("wps-email-login-v1:user@example.test:https://account.example.test",
+                WpsEmailLoginClient.sessionSource(email, "https://account.example.test///"),
+                "stable email session key: lowercase trimmed email + account base");
+        WpsEmailCredentials creds = new WpsEmailCredentials(email, "p@ss word;not-trimmed ");
+        eq("User@Example.Test", creds.email(), "email trimmed");
+        eq("p@ss word;not-trimmed ", creds.password(), "password preserved (not trimmed)");
+        check(!creds.toString().contains("p@ss word"), "credentials toString redacts password");
+        check(!new com.cloudsync.wps.auth.WpsEmailSession("wps_sid=secret-cookie", email, 1, "email:x").toString()
+                .contains("secret-cookie"), "session toString redacts cookie");
+
+        try {
+            Wps365Config.builder().wpsEmail("user@example.test").build();
+            throw new AssertionError("email without password should fail");
+        } catch (IllegalArgumentException e) {
+            check(e.getMessage().contains("wps_password"), "partial email config mentions wps_password: " + e.getMessage());
+        }
+        try {
+            Wps365Config.builder().wpsPassword("secret").build();
+            throw new AssertionError("password without email should fail");
+        } catch (IllegalArgumentException e) {
+            check(e.getMessage().contains("wps_email"), "partial email config mentions wps_email: " + e.getMessage());
+        }
+        Wps365Config cfg = Wps365Config.fromEnvironment(Map.of(
+                "wps_email", " user@example.test ", "wps_password", "p@ss word ",
+                "wps_email_helper", "C:/tools/wps-email-login/wps-email-login.mjs",
+                "wps_email_headless", "false", "wps_email_timeout_secs", "30"));
+        check(cfg.cookie().isEmpty(), "cookie optional with email credentials");
+        eq("user@example.test", cfg.wpsEmailCredentials().email(), "wps_email config key");
+        eq("p@ss word ", cfg.wpsEmailCredentials().password(), "wps_password config key");
+        eq(Path.of("C:/tools/wps-email-login/wps-email-login.mjs"), cfg.wpsEmailHelper(), "wps_email_helper config key");
+        eq(false, cfg.wpsEmailHeadless(), "wps_email_headless config key");
+        eq(Duration.ofSeconds(30), cfg.wpsEmailTimeout(), "wps_email_timeout_secs config key");
+        check(cfg.effectiveWpsEmailLoginOptions() != null, "effective helper options built");
+        check(!cfg.wpsEmailCredentials().toString().contains("p@ss word"), "config credentials redact password");
+
+        // Environment-variable references (credentials.<key> style): reference wins over inline values.
+        Wps365Config referenced = Wps365Config.fromEnvironment(Map.of(
+                "wps_email_env", "MY_WPS_EMAIL", "MY_WPS_EMAIL", "ref@example.test",
+                "wps_password_env", "MY_WPS_PASSWORD", "MY_WPS_PASSWORD", "ref-secret-value",
+                "wps_email_helper_env", "MY_WPS_HELPER", "MY_WPS_HELPER", "C:/helpers/wps-email-login.mjs",
+                "wps_email", "inline-should-lose@example.test"));
+        eq("ref@example.test", referenced.wpsEmailCredentials().email(), "email env-ref wins over inline");
+        eq("ref-secret-value", referenced.wpsEmailCredentials().password(), "password env-ref");
+        eq(Path.of("C:/helpers/wps-email-login.mjs"), referenced.wpsEmailHelper(), "helper env-ref");
+        try {
+            Wps365Config.fromEnvironment(Map.of("wps_email_env", "WPS365_MISSING_EMAIL_REF_FOR_TEST",
+                    "wps_email", "fallback@example.test"));
+            throw new AssertionError("missing referenced env var should fail");
+        } catch (IllegalArgumentException e) {
+            check(e.getMessage().contains("WPS365_MISSING_EMAIL_REF_FOR_TEST"), "missing env-ref names variable: " + e.getMessage());
+        }
+        try {
+            Wps365Config.fromEnvironment(Map.of("wps_email", "x@example.test", "wps_password", "x",
+                    "wps_email_timeout_secs", "4"));
+            throw new AssertionError("timeout below 5s should fail");
+        } catch (IllegalArgumentException e) {
+            check(e.getMessage().contains("5 and 900"), "timeout bounds checked: " + e.getMessage());
+        }
+        // Builder env-ref API reads the real process environment; use a guaranteed-present variable.
+        String pathValue = System.getenv("PATH");
+        if (pathValue != null && !pathValue.isBlank()) {
+            Wps365Config envBuilder = Wps365Config.builder().wpsEmailEnv("PATH").wpsPassword("pw").build();
+            eq(pathValue, envBuilder.wpsEmailCredentials().email(), "builder wpsEmailEnv read process env");
+        }
+    }
+
+    private static void emailAutoLoginAndPrecedence() throws Exception {
+        String cookie1 = "wps_sid=email-sid-1; kso_sid=kso-email-1; exp=3600; nexp=3600; csrf=mock";
+        String cookie2 = "wps_sid=email-sid-2; kso_sid=kso-email-2; exp=3600; nexp=3600; csrf=mock";
+        try (MockWpsServer srv = new MockWpsServer(); FakeEmailHelper helper = new FakeEmailHelper("ok", cookie1, cookie2)) {
+            srv.setValidSidForTests("email-sid-1");
+            Wps365Config cfg = emailConfig(srv, helper, null);
+            Wps365Client client = new Wps365Client(cfg);
+            check(client.wpsEmailAutoLoginEnabled(), "email auto login enabled");
+            check(client.credentialAutoLoginEnabled(), "credential auto login enabled");
+            eq("", client.cookieHeader(), "no cookie before email helper login");
+            WpsLoginInfo info = client.authenticate();
+            eq(MockWpsServer.USER_ID, info.userId(), "identity after email helper auto-login");
+            eq(1, helper.count(), "helper invoked once for initial login");
+            eq(0, srv.nwafuLogins(), "NWAFU not used when email login succeeds");
+            check(client.cookieHeader().contains("wps_sid=email-sid-1"), "helper cookie installed");
+            check(client.cookieHeader().contains("kso_sid=kso-email-1"), "helper kso_sid installed");
+            List<Object> args = Json.list(helper.lastCall(), "args");
+            check(args.contains("--cookie-out"), "helper got --cookie-out");
+            check(!args.contains("--headed"), "default headless helper run omits --headed");
+            check(!args.contains(FakeEmailHelper.EMAIL), "email not passed in argv");
+            check(!args.contains(FakeEmailHelper.PASSWORD), "password not passed in argv");
+            eq(FakeEmailHelper.EMAIL, Json.string(helper.lastCall(), "emailEnv"), "email passed via WPS_EMAIL env");
+            check(Json.bool(helper.lastCall(), "passwordMatches"), "password passed via WPS_PASSWORD env");
+            eq("1", Json.string(helper.lastCall(), "headless"), "WPS_HEADLESS=1");
+            eq(2, client.listSpaces().size(), "API works with helper-issued cookie");
+            eq(1, helper.count(), "no second helper call for normal API requests");
+
+            // Precedence: explicit cookie wins over email and NWAFU.
+            srv.setValidSidForTests("seed-sid");
+            Wps365Config cookieWins = srv.config().toBuilder()
+                    .wpsEmail(FakeEmailHelper.EMAIL).wpsPassword(FakeEmailHelper.PASSWORD).wpsEmailHelper(helper.path())
+                    .nwafuCredentials("20260001", "mock-campus-password", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+                    .build();
+            new Wps365Client(cookieWins).listSpaces();
+            eq(1, helper.count(), "valid cookie suppresses email helper login");
+            eq(0, srv.nwafuLogins(), "valid cookie suppresses NWAFU login");
+
+            // No cookie, both email and NWAFU configured: email wins.
+            srv.setValidSidForTests("email-sid-2");
+            Wps365Config emailWins = emailConfig(srv, helper, null).toBuilder()
+                    .nwafuCredentials("20260001", "mock-campus-password", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+                    .build();
+            Wps365Client emailClient = new Wps365Client(emailWins);
+            eq(2, emailClient.listSpaces().size(), "email login succeeds when both credentials configured");
+            eq(2, helper.count(), "email helper invoked once for email>NWAFU precedence");
+            eq(0, srv.nwafuLogins(), "NWAFU not invoked when email credentials are configured");
+            check(emailClient.cookieHeader().contains("wps_sid=email-sid-2"), "second helper cookie installed");
+        }
+    }
+
+    private static void emailSessionReuseAndSyncRelogin() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-email-sync-");
+        Path sessionDir = Files.createTempDirectory("wps365-sdk-email-session-");
+        Path sessionFile = sessionDir.resolve("session.json");
+        String cookie1 = "wps_sid=email-sid-1; kso_sid=kso-email-1; exp=3600; nexp=3600";
+        String cookie2 = "wps_sid=email-sid-2; kso_sid=kso-email-2; exp=3600; nexp=3600";
+        try (MockWpsServer srv = new MockWpsServer(); FakeEmailHelper helper = new FakeEmailHelper("ok", cookie1, cookie2)) {
+            long g = MockWpsServer.TEAM_GROUP;
+            srv.setValidSidForTests("email-sid-1");
+            Files.writeString(local.resolve("doc.txt"), "email-v1");
+            Wps365Config cfg = emailConfig(srv, helper, sessionFile);
+            Wps365Client first = new Wps365Client(cfg);
+            SyncOptions opts = SyncOptions.builder().mode(SyncMode.UPLOAD_MIRROR)
+                    .conflictPolicy(ConflictPolicy.PREFER_LOCAL).propagateDeletes(false).build();
+            SyncReport r1 = new WpsFolderSync(first, g, 0, local).sync(opts);
+            eq(1L, r1.uploaded(), "first sync auto-logged in via email helper and uploaded");
+            eq(1, helper.count(), "one helper invocation for sync auto-login");
+            eq("email-v1", text(srv.content(srv.fileId(g, 0, "doc.txt"))), "email-helper session upload content");
+            check(Files.isRegularFile(sessionFile), "email-helper session persisted under stable key");
+
+            // New client loads the saved email session: no helper invocation.
+            Wps365Client second = new Wps365Client(cfg);
+            eq(2, second.listSpaces().size(), "saved email session reused");
+            eq(1, helper.count(), "session-file reuse avoids a new helper login");
+
+            // Expire WPS cookie; email helper issues sid-2 on its second call; sync re-logs in and retries.
+            srv.allowOnlySid("email-sid-2");
+            srv.expireWpsSession();
+            Files.writeString(local.resolve("doc.txt"), "email-v2");
+            SyncReport r2 = new WpsFolderSync(second, g, 0, local).sync(opts);
+            eq(1L, r2.uploaded(), "sync after expiry re-logged in and uploaded");
+            eq(2, helper.count(), "exactly one automatic email re-login");
+            check(second.cookieHeader().contains("wps_sid=email-sid-2"), "re-login replaced cookie with helper-issued session");
+            eq("email-v2", text(srv.content(srv.fileId(g, 0, "doc.txt"))), "re-logged-in upload content");
+        } finally {
+            deleteTree(local);
+            deleteTree(sessionDir);
+        }
+    }
+
+    private static void emailHelperFailuresAndDiscovery() throws Exception {
+        WpsEmailLoginOptions baseOptions = WpsEmailLoginOptions.builder()
+                .helper(null).headless(true).timeout(Duration.ofSeconds(5)).build();
+        // Non-zero helper exit: bounded diagnostics, no password/cookie in message, one call only.
+        try (FakeEmailHelper helper = new FakeEmailHelper("fail")) {
+            WpsEmailLoginClient client = new WpsEmailLoginClient(WpsEmailLoginOptions.builder()
+                    .helper(helper.path()).timeout(Duration.ofSeconds(10)).build());
+            try {
+                client.login(FakeEmailHelper.EMAIL, FakeEmailHelper.PASSWORD);
+                throw new AssertionError("failing helper should throw");
+            } catch (WpsEmailLoginException e) {
+                check(e.getMessage().contains("exit 3"), "non-zero exit reported: " + e.getMessage());
+                check(e.getMessage().contains("Geetest rejected"), "stderr tail included: " + e.getMessage());
+                check(!e.getMessage().contains(FakeEmailHelper.PASSWORD), "error does not leak password");
+            }
+            eq(1, helper.count(), "failing helper not retried in a loop");
+            check(!Json.list(helper.lastCall(), "args").contains(FakeEmailHelper.PASSWORD), "password not in failing argv");
+        }
+        // result != ok, invalid JSON, missing cookie output.
+        for (String mode : new String[]{"notok", "badjson", "nocookie"}) {
+            try (FakeEmailHelper helper = new FakeEmailHelper(mode)) {
+                WpsEmailLoginClient client = new WpsEmailLoginClient(WpsEmailLoginOptions.builder()
+                        .helper(helper.path()).timeout(Duration.ofSeconds(10)).build());
+                try {
+                    client.login(FakeEmailHelper.EMAIL, FakeEmailHelper.PASSWORD);
+                    throw new AssertionError(mode + " should fail");
+                } catch (WpsEmailLoginException e) {
+                    check(!e.getMessage().contains(FakeEmailHelper.PASSWORD), mode + " error does not leak password");
+                    check(!e.getMessage().contains("wps_sid="), mode + " error does not leak cookie");
+                }
+                eq(1, helper.count(), mode + " invoked once");
+            }
+        }
+        // Bounded timeout: helper hangs, Java kills it after the configured timeout.
+        try (FakeEmailHelper helper = new FakeEmailHelper("timeout")) {
+            WpsEmailLoginClient client = new WpsEmailLoginClient(WpsEmailLoginOptions.builder()
+                    .helper(helper.path()).timeout(Duration.ofSeconds(5)).build());
+            long start = System.nanoTime();
+            try {
+                client.login(FakeEmailHelper.EMAIL, FakeEmailHelper.PASSWORD);
+                throw new AssertionError("hanging helper should time out");
+            } catch (WpsEmailLoginException e) {
+                long secs = Duration.ofNanos(System.nanoTime() - start).toSeconds();
+                check(e.getMessage().contains("timed out after 5s"), "timeout message: " + e.getMessage());
+                check(secs >= 4, "waited for timeout: " + secs + "s");
+                check(secs <= 20, "timeout bounded: " + secs + "s");
+                check(!e.getMessage().contains(FakeEmailHelper.PASSWORD), "timeout error does not leak password");
+            }
+        }
+        // Directory helper path resolves to the entry file.
+        try (FakeEmailHelper helper = new FakeEmailHelper("ok")) {
+            Path resolved = WpsEmailLoginClient.resolveHelper(helper.path().getParent());
+            eq(helper.path().toRealPath(), resolved, "directory helper resolves wps-email-login.mjs");
+        }
+        // Auto-discovery via cwd ancestors: <cwd>/tools/wps-email-login/wps-email-login.mjs
+        Path fakeRoot = Files.createTempDirectory("wps365-helper-discovery-");
+        try {
+            Path tools = fakeRoot.resolve("tools").resolve("wps-email-login");
+            Files.createDirectories(tools);
+            Path fake = tools.resolve("wps-email-login.mjs");
+            Files.writeString(fake, "// discovery sentinel");
+            eq(fake.toAbsolutePath(), WpsEmailLoginClient.resolveHelper(null, fakeRoot),
+                    "auto-discovery finds tools/wps-email-login under a cwd ancestor");
+            Path defaultResolved = WpsEmailLoginClient.resolveHelper(null);
+            check(Files.isRegularFile(defaultResolved), "default auto-discovery resolves the repository helper");
+        } finally {
+            deleteTree(fakeRoot);
+        }
+        // Missing explicit helper produces a clear error naming the source.
+        try {
+            Path missing = Files.createTempDirectory("wps365-missing-helper-").resolve("does-not-exist.mjs");
+            WpsEmailLoginClient.resolveHelper(missing);
+            throw new AssertionError("missing explicit helper should fail");
+        } catch (WpsEmailLoginException e) {
+            check(e.getMessage().contains("wps_email_helper"), "missing helper error names config key");
+        }
+        check(baseOptions.timeout().toSeconds() == 5, "email options builder");
     }
 }
