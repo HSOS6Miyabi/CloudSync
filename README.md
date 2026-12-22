@@ -10,7 +10,7 @@ Native file synchronization for ordinary filesystem directories.
 - Bidirectional WPS 365 drive synchronization (whole drive or selected team folders) with native Cookie rotation and conflict copies.
 - WinFsp virtual-disk mounts (`cloudsync mount` / `unmount`) with rclone-style cache tuning, network-drive default and GUI integration.
 - OneDrive-style Cloud drive UI, Explorer shell mount/unmount integration and storage-capacity reporting.
-- NWAFU login with TOTP, distributable pure-Rust/Go/Java slider solvers and an offline YOLO11n image-captcha (captchaSwitch=1) recognizer.
+- NWAFU login with TOTP, distributable pure-Rust/Go/Java slider solvers and an offline YOLO11n image-captcha (captchaSwitch=1) recognizer with native ONNX Runtime (CPU/DirectML/CUDA, session unloaded after each one-shot inference).
 - WPS native account email/password login (plus auto re-login) through the bundled Node/Playwright helper; WPS's GeeTest v4 slider uses a trained SlotNet candidate verifier with CV fallback.
 
 ## Build and run
@@ -322,3 +322,4 @@ return 503; the synchronization protocol is unaffected.
 DocumentIndexer can launch the existing `cloudsync client` agent for a desktop
 workspace. The integration sets `CLOUDSYNC_DOCUMENT_INDEXER_CLIENT=1` to keep
 DocumentIndexer's private temporary files out of synchronization.
+
