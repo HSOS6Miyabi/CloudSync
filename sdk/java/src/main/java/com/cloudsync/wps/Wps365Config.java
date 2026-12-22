@@ -218,6 +218,10 @@ public final class Wps365Config {
             if (forceKey) b.forceCaptcha(captcha.forceCaptcha());
             if (traceKey) b.captchaTrace(captcha.captchaTrace());
         }
+        Object maxAttempts = env.get("NWAFU_CAPTCHA_MAX_ATTEMPTS");
+        if (maxAttempts != null && !String.valueOf(maxAttempts).trim().isEmpty()) {
+            b.sliderMaxAttempts(Integer.parseInt(String.valueOf(maxAttempts).trim()));
+        }
         return b.build();
     }
 
@@ -251,6 +255,7 @@ public final class Wps365Config {
         if (nwafuCaptchaSolve != null) env.put("NWAFU_CAPTCHA_SLIDER", nwafuCaptchaSolve ? "on" : "off");
         if (nwafuCaptchaForce != null) env.put("NWAFU_CAPTCHA_FORCE", nwafuCaptchaForce ? "1" : "0");
         if (nwafuCaptchaTrace != null) env.put("NWAFU_CAPTCHA_TRACE", nwafuCaptchaTrace ? "1" : "0");
+        if (nwafuCaptchaSliderMaxAttempts != null) env.put("NWAFU_CAPTCHA_MAX_ATTEMPTS", nwafuCaptchaSliderMaxAttempts);
         return env;
     }
 

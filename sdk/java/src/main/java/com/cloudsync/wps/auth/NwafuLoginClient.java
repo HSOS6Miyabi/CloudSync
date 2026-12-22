@@ -627,8 +627,11 @@ public final class NwafuLoginClient {
         boolean wrongCredentials = text.contains("用户名或者密码有误")
                 || text.contains("用户名或密码有误")
                 || text.contains("用户名或密码错误")
+                || text.contains("用户名或密码不正确")
+                || text.contains("用户名不存在")
                 || text.contains("账号或密码错误")
                 || text.contains("账号或密码有误")
+                || text.contains("密码不正确")
                 || text.contains("密码有误")
                 || text.contains("密码错误");
         return captchaProblem || (precheckFailed && !wrongCredentials);
@@ -653,6 +656,7 @@ public final class NwafuLoginClient {
                 verifySliderOnce(browser, referer);
                 return;
             } catch (NwafuLoginException e) {
+                if (Thread.currentThread().isInterrupted()) throw e;
                 lastError = new NwafuLoginException("NWAFU CAS slider captcha attempt "
                         + attempt + "/" + attempts + ": " + e.getMessage(), e);
                 if (options.captchaTrace()) System.err.println("[nwafu-captcha] " + lastError.getMessage());
