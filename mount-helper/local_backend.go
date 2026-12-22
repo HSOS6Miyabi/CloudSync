@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	stdpath "path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -406,6 +406,8 @@ func mapBackendError(err error) error {
 		return os.ErrNotExist
 	case strings.Contains(msg, "already exists"):
 		return os.ErrExist
+	case strings.Contains(msg, "directory is not empty") || strings.Contains(msg, "directory not empty"):
+		return directoryNotEmptyError()
 	case strings.Contains(msg, "access is denied") || strings.Contains(msg, "permission denied") ||
 		strings.Contains(msg, "read-only file system") || strings.Contains(msg, "readonly"):
 		return fmt.Errorf("%w: %v", os.ErrPermission, err)

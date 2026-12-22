@@ -18,6 +18,7 @@ pub mod capacity;
 pub mod helper;
 pub mod options;
 pub mod status;
+pub mod wps_bridge;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
@@ -144,6 +145,9 @@ pub struct StorageUsageArgs {
 enum MountSource {
     Local { root: PathBuf },
     Bridge { config_path: PathBuf, remote_path: String, driver: String },
+    /// Direct remote WPS 365 tree served by `wps_bridge` over the loopback
+    /// bridge protocol (no local synced workspace required).
+    WpsBridge { config_path: PathBuf, remote_path: String },
 }
 
 #[derive(Debug)]
@@ -211,7 +215,7 @@ fn default_cache_dir(id: &str) -> String {
 }
 
 fn source_notes() -> &'static str {
-    "local:<dir> mounts a local CloudSync workspace/synced folder; --storage <config.json> mounts a direct-storage config (remote tree under files/) or, with --root <local synced folder>, a WPS 365 workspace; restic repositories are not file trees."
+    "local:<dir> mounts a local CloudSync workspace/synced folder; --storage <config.json> mounts a direct-storage config (remote tree under files/), a direct remote WPS 365 tree (no --root), or, with --root <local synced folder>, a WPS local workspace; restic repositories are not file trees."
 }
 
 /// Verify that `candidate` (which may not exist yet) stays below `base`.
@@ -249,16 +253,23 @@ fn resolved_from_storage(config_path: &Path, sub: &str, root: Option<&Path>, rea
     let sub = validate_rel(sub)?;
     match config.backend.as_str() {
         "wps" => {
-            let base_raw = root.map(Path::to_path_buf).context(
-                "WPS storage mount uses the local synced WPS workspace: pass --root <local synced folder> together with --storage <wps.json> (or mount a folder with local:<dir>); direct remote WPS tree mounting is not available yet",
-            )?;
-            let base = fs::canonicalize(&base_raw).with_context(|| format!("resolve WPS workspace root {}", base_raw.display()))?;
-            let mount_root = if sub.is_empty() { base.clone() } else { base.join(sub.replace('/', std::path::MAIN_SEPARATOR_STR)) };
-            ensure_within(&base, &mount_root)?;
-            let info = fs::metadata(&mount_root).with_context(|| format!("inspect WPS workspace root {}", mount_root.display()))?;
-            ensure!(info.is_dir(), "WPS workspace root {} is not a directory", mount_root.display());
             let remote = if sub.is_empty() { format!("wps:{}", config_path.display()) } else { format!("wps:{}:{sub}", config_path.display()) };
-            Ok(ResolvedRemote { remote, backend: "wps".into(), caps: options::Caps::local("wps-local", "WPS 365 local workspace", read_only), source: MountSource::Local { root: mount_root } })
+            if let Some(base_raw) = root {
+                // Backwards-compatible local-workspace mode: `--root <local
+                // synced folder>` exposes that folder (no WPS network needed).
+                let base = fs::canonicalize(base_raw).with_context(|| format!("resolve WPS workspace root {}", base_raw.display()))?;
+                let mount_root = if sub.is_empty() { base.clone() } else { base.join(sub.replace('/', std::path::MAIN_SEPARATOR_STR)) };
+                ensure_within(&base, &mount_root)?;
+                let info = fs::metadata(&mount_root).with_context(|| format!("inspect WPS workspace root {}", mount_root.display()))?;
+                ensure!(info.is_dir(), "WPS workspace root {} is not a directory", mount_root.display());
+                return Ok(ResolvedRemote { remote, backend: "wps".into(), caps: options::Caps::local("wps-local", "WPS 365 local workspace", read_only), source: MountSource::Local { root: mount_root } });
+            }
+            // No `--root`: mount the remote WPS tree directly through the
+            // authenticated WPS bridge (spaces / selected folders / subpath).
+            ensure!(config.options.get("scope").map(|s| s.trim().eq_ignore_ascii_case("drive") || s.trim().eq_ignore_ascii_case("folders")).unwrap_or(true),
+                "WPS option scope must be 'drive' or 'folders'");
+            let caps = options::Caps::remote("wps-remote", "WPS 365 remote", read_only);
+            Ok(ResolvedRemote { remote, backend: "wps".into(), caps, source: MountSource::WpsBridge { config_path: config_path.to_path_buf(), remote_path: sub.to_string() } })
         }
         "local" => {
             let base_raw = config.options.get("root").filter(|v| !v.trim().is_empty()).context("local storage config is missing options.root")?;
@@ -618,6 +629,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
     // (foreground) or the detached daemon (background) for the helper's
     // lifetime.
     let mut bridge_handle: Option<bridge::BridgeHandle> = None;
+    let mut wps_bridge_handle: Option<wps_bridge::WpsBridgeHandle> = None;
     let (endpoint, bridge_token) = match &resolved.source {
         MountSource::Bridge { config_path, remote_path, driver } => {
             let handle = bridge::start(config_path, remote_path, &resolved.caps.driver, effective.read_only)
@@ -625,6 +637,32 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
             let endpoint = handle.endpoint.clone();
             let token = handle.token.clone();
             bridge_handle = Some(handle);
+            (endpoint, token)
+        }
+        MountSource::WpsBridge { config_path, remote_path } => {
+            // Session rotation/login state: `--state <dir>` (for example the
+            // WPS sync agent's state directory) when given, otherwise a stable
+            // per-user directory under the mount state root so NWAFU logins
+            // survive across mounts without sharing cookies between accounts
+            // (the client keys its session file by account/config fingerprint).
+            let state = match &args.state {
+                Some(dir) => dir.clone(),
+                None => {
+                    // One session file per storage config: two WPS configs for
+                    // different accounts must not overwrite each other's
+                    // rotated cookie / NWAFU session.
+                    let config_key = blake3::hash(config_path.to_string_lossy().as_bytes()).to_hex().to_string();
+                    status::state_dir().join("wps-state").join(&config_key[..16])
+                }
+            };
+            if let Err(e) = fs::create_dir_all(&state) {
+                bail!("create WPS mount state directory {}: {e}", state.display());
+            }
+            let handle = wps_bridge::start(config_path, remote_path, Some(&state), effective.read_only)
+                .with_context(|| format!("start CloudSync direct WPS mount bridge for {}", config_path.display()))?;
+            let endpoint = handle.endpoint.clone();
+            let token = handle.token.clone();
+            wps_bridge_handle = Some(handle);
             (endpoint, token)
         }
         MountSource::Local { root } => {
@@ -642,6 +680,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
             serde_json::to_value(&effective)?,
         ),
         MountSource::Bridge { remote_path, .. } => ("bridge", String::new(), remote_path.clone(), serde_json::to_value(&effective)?),
+        MountSource::WpsBridge { .. } => ("bridge", String::new(), String::new(), serde_json::to_value(&effective)?),
     };
     let _ = remote_path_field;
     let config = helper::HelperConfig {
@@ -667,6 +706,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
         Ok(c) => c,
         Err(e) => {
             if let Some(b) = bridge_handle.take() { b.shutdown(); }
+            if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
             return Err(e);
         }
     };
@@ -674,6 +714,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
         Ok(v) => v,
         Err(e) => {
             if let Some(b) = bridge_handle.take() { b.shutdown(); }
+            if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
             let tail = tail_file(&helper_log, 2000);
             let msg = if tail.is_empty() { format!("{e:#}") } else { format!("{e:#}: {tail}") };
             return Err(anyhow::anyhow!(msg));
@@ -684,6 +725,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
         let message = ready.get("error").and_then(Value::as_str).unwrap_or("WinFsp helper failed to mount").to_string();
         let _ = child.wait();
         if let Some(b) = bridge_handle.take() { b.shutdown(); }
+        if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
         let _ = fs::remove_file(&helper_ready);
         bail!("{message}");
     }
@@ -727,6 +769,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
         }
         let _ = child.wait();
         if let Some(b) = bridge_handle.take() { b.shutdown(); }
+        if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
         return Err(e);
     }
     let _ = status::live_status(state_dir);
@@ -736,6 +779,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
             let _ = helper::control_post(control_port.unwrap_or(0), control_token.as_deref().unwrap_or(""), "/unmount", Duration::from_secs(10));
             let _ = child.wait();
             if let Some(b) = bridge_handle.take() { b.shutdown(); }
+            if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
             status::remove_record(state_dir, &id);
             return Err(e);
         }
@@ -760,6 +804,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
     };
     let _ = fs::remove_file(&helper_ready);
     if let Some(b) = bridge_handle.take() { b.shutdown(); }
+    if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
     // The helper removes its own record on graceful exit; make sure stale
     // state does not survive a forced/crashed helper either.
     status::remove_record(state_dir, &id);
@@ -1026,6 +1071,67 @@ mod tests {
         let (resolved, _) = resolve_remote(&args, false).unwrap();
         match resolved.source { MountSource::Local { root: r } => assert!(r.ends_with("sub")), _ => panic!("expected local") }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wps_storage_without_root_mounts_direct_remote_tree_and_with_root_stays_local() {
+        let dir = std::env::temp_dir().join(format!("cs-vfs-wps-resolve-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("wps.json");
+        fs::write(&cfg, serde_json::json!({"backend":"wps","options":{}}).to_string()).unwrap();
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        // No --root: direct remote WPS tree, cloud profile, WpsBridge source.
+        let args = MountArgs { paths: vec!["R:".into()], storage: Some(cfg.clone()), ..parse_default_mount_args() };
+        let (resolved, mp) = resolve_remote(&args, false).unwrap();
+        assert_eq!(mp, "R:");
+        assert_eq!(resolved.backend, "wps");
+        assert!(!resolved.caps.local);
+        assert_eq!(resolved.caps.driver, "wps-remote");
+        assert!(resolved.caps.range_reads);
+        assert!(!resolved.caps.read_only);
+        match &resolved.source {
+            MountSource::WpsBridge { config_path, remote_path } => {
+                assert_eq!(config_path, &cfg);
+                assert_eq!(remote_path, "");
+            }
+            _ => panic!("expected direct WPS bridge source"),
+        }
+
+        // Embedded subpath (`wps:<config>:<subpath>`) and --remote-path.
+        let args = MountArgs { paths: vec![format!("wps:{}:Team/Docs", cfg.display()), "R:".into()], ..parse_default_mount_args() };
+        let (resolved, _) = resolve_remote(&args, true).unwrap();
+        assert!(resolved.caps.read_only);
+        assert!(!resolved.caps.local);
+        match &resolved.source {
+            MountSource::WpsBridge { remote_path, .. } => assert_eq!(remote_path, "Team/Docs"),
+            _ => panic!("expected direct WPS bridge source"),
+        }
+        let args = MountArgs { paths: vec![format!("wps:{}", cfg.display()), "R:".into()], remote_path: Some("Team".into()), ..parse_default_mount_args() };
+        match &resolve_remote(&args, false).unwrap().0.source {
+            MountSource::WpsBridge { remote_path, .. } => assert_eq!(remote_path, "Team"),
+            _ => panic!("expected direct WPS bridge source"),
+        }
+        // Traversal in the subpath is still rejected before any WPS call.
+        let args = MountArgs { paths: vec![format!("wps:{}:../escape", cfg.display()), "R:".into()], ..parse_default_mount_args() };
+        assert!(resolve_remote(&args, false).is_err());
+
+        // --root keeps the existing local synced-workspace behaviour.
+        let args = MountArgs { paths: vec!["R:".into()], storage: Some(cfg.clone()), root: Some(workspace.clone()), ..parse_default_mount_args() };
+        let (resolved, _) = resolve_remote(&args, false).unwrap();
+        assert!(resolved.caps.local);
+        assert_eq!(resolved.caps.driver, "wps-local");
+        match resolved.source {
+            MountSource::Local { root } => assert_eq!(root, fs::canonicalize(&workspace).unwrap()),
+            _ => panic!("expected local WPS workspace source"),
+        }
+
+        // Unsupported scope is rejected in the resolver.
+        fs::write(&cfg, serde_json::json!({"backend":"wps","options":{"scope":"bogus"}}).to_string()).unwrap();
+        let args = MountArgs { paths: vec!["R:".into()], storage: Some(cfg.clone()), ..parse_default_mount_args() };
+        assert!(resolve_remote(&args, false).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn parse_default_mount_args() -> MountArgs {

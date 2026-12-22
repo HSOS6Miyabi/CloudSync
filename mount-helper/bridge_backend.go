@@ -107,6 +107,10 @@ func bridgeError(status int, body []byte) error {
 	if msg == "" {
 		msg = http.StatusText(status)
 	}
+	if lower := strings.ToLower(msg); strings.Contains(lower, "directory is not empty") ||
+		strings.Contains(lower, "directory not empty") || strings.Contains(lower, "is not empty") {
+		return directoryNotEmptyError()
+	}
 	switch status {
 	case http.StatusNotFound:
 		return fmt.Errorf("%w: %s", os.ErrNotExist, msg)

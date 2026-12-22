@@ -95,7 +95,9 @@ fn check_auth(headers: &HeaderMap, core: &BridgeCore) -> Result<(), ApiError> {
 
 fn validate_rel(raw: &str) -> Result<String, ApiError> {
     let rel = raw.trim().trim_matches('/').replace('\\', "/");
-    if rel.is_empty() {
+    // The Go helper's bridge backend addresses the mounted root as "."; accept
+    // it as the root for the shared bridge protocol as well.
+    if rel.is_empty() || rel == "." {
         return Ok(String::new());
     }
     for part in rel.split('/') {

@@ -34,6 +34,11 @@ cloudsync mount --storage C:\Users\me\storage.json T: --background --json
 # Mount a WPS 365 synced workspace (the local synced folder for that config).
 cloudsync mount --storage C:\Users\me\wps.json --root D:\WPSDrive W: --background --json
 
+# Mount a WPS 365 config directly against the remote WPS tree (no local sync
+# folder needed; read-only shown). `--root` is omitted on purpose.
+cloudsync mount --storage C:\Users\me\wps.json R: --read-only --background --json
+cloudsync mount "wps:C:\Users\me\wps.json:MoeTeam/Docs" R: --background --json
+
 # Preview the resolution and auto-tuned effective options without mounting.
 cloudsync mount local:D:\Documents R: --dry-run --json
 
@@ -66,19 +71,67 @@ is mounted:
 | Remote | Meaning |
 | --- | --- |
 | `local:<dir>` (also `workspace:<dir>`, `dir:<dir>`) | Mount an existing local folder: a CloudSync workspace/synced folder (native, direct or WPS local sync), or any directory. Read/write unless `--read-only`. |
-| `storage:<config.json>[:<subpath>]` | Mount a CloudSync storage config. `local` backend → `<options.root>\files[\<subpath>]`. `s3`/`webdav`/`ftp`/`ftps`/`sftp` → the remote logical tree `files/[\<subpath>]` through a loopback bridge. `wps` → requires `--root <local synced folder>` (see below). |
-| `wps:<config.json>[:<subpath>]` | Same as `storage:` for a WPS config (still requires `--root`). |
+| `storage:<config.json>[:<subpath>]` | Mount a CloudSync storage config. `local` backend → `<options.root>\files[\<subpath>]`. `s3`/`webdav`/`ftp`/`ftps`/`sftp` → the remote logical tree `files/[\<subpath>]` through a loopback bridge. `wps` → the **direct remote WPS tree** through the WPS bridge; with `--root <local synced folder>` it instead exposes that local workspace. |
+| `wps:<config.json>[:<subpath>]` | Same as `storage:` for a WPS config. The optional embedded/path subpath selects a folder in the remote tree (for example a space label followed by folders); with `--root` it is a subfolder of the local workspace. |
 | `<name>:<path>` | rclone-style registry remote resolved from `--config <remotes.json>` or `%APPDATA%\CloudSync\remotes.json`: `{"nas":{"storage":"C:\\nas.json","path":"docs"}}` or `{"work":{"local":"D:\\Work"}}`; optional `root`, `read_only`. |
 | bare existing directory | Same as `local:<dir>`. |
 | bare existing `*.json` | Same as `storage:<config.json>`. |
 | `--storage <config.json> [--remote-path <subpath>] <mountpoint>` | GUI-friendly form of the above; the only positional is the mount point. |
 
-`--root <dir>` is required for a WPS config: it selects the local synced WPS
-workspace to expose. Direct mounting of the remote WPS tree is not implemented
-yet (see Limitations); `cloudsync wps` / the desktop agent keeps that folder in
-sync, and the mounted drive shows its real files. `--state <dir>` is accepted
-for parity/identity and recorded/worked around; it does not change mount
-semantics.
+`--root <dir>` is now **optional** for a WPS config. Without it, the direct
+remote WPS tree is mounted through an authenticated loopback WPS bridge (no
+local sync root, `cloudsync wps` agent or on-disk copy required). With
+`--root <dir>` the previous local synced-workspace behaviour is unchanged
+(`wps-local` / local profile, no WPS network access).
+
+### Direct remote WPS mounts
+
+The remote root follows the WPS config's `options.scope` / `options.folders`
+(the same selection used by `cloudsync wps`):
+
+| Config | Mounted root |
+| --- | --- |
+| `scope` absent/`drive` (default) | A **virtual root directory** listing all accessible WPS spaces. Each space is a real folder root: browse and read/write inside it. The virtual root itself is read-only (it has no WPS file id). |
+| `scope=folders` with **one** selection in `options.folders` | That selected folder (or a space root `group:0`) mounted directly as a read/write root. |
+| `scope=folders` with **several** selections | A virtual root directory of the selected folder/space roots. |
+| `wps:<config>:<subpath>` / `--remote-path <subpath>` | Resolves below the root above and mounts that real folder directly (read/write). The first component can be a space/selection label (or raw name); remaining components are folder names, case-insensitive. Missing trailing folders are created on a writable mount; a read-only mount requires the whole subpath to exist. An unknown top-level space, or a subpath that names a file, is an error. |
+
+Examples: `wps:cfg.json:MoeTeam/Docs` mounts the `Docs` folder of the `MoeTeam`
+space (creating missing trailing folders unless `--read-only`);
+`wps:cfg.json:MoeTeam` mounts the whole space read/write. Duplicate space labels
+are made unique (`Team`, `Team (2)`); invalid Windows name characters in a
+space label are displayed as `_`.
+
+Authentication is the same as `cloudsync wps`: `options.cookie`, a cookie
+environment reference in `credentials.cookie`, or NWAFU username/password/TOTP
+credentials. `--state <dir>` (when given) is the session state directory: the
+bridge uses `<dir>/wps-session.json` exactly like the sync agent, so pointing
+`--state` at an existing WPS sync state directory reuses a rotated session and
+avoids extra password/TOTP logins. Without `--state`,
+`<mount-state-dir>/wps-state/<first16-blake3-of-config-path>` is used so
+different WPS accounts/configs cannot overwrite one another's rotated session.
+Credentials and the state file are never
+written to the mount record or logs.
+
+Remote reads use the WPS signed-URL range API (`read_range_with_size`) in
+<= 4 MiB pieces; ordinary files are never downloaded whole for a range request.
+Writes are streamed to a local temp file by the bridge and then uploaded with
+`WpsClient::upload_file` (new object, or an update carrying the current
+`fver`/`fsize`/`fsha`; the SDK re-checks for a version conflict before commit).
+`mkdir`, rename, move (including across spaces), overwrite and delete are
+supported; `--read-only` rejects every mutation. The bridge keeps a short-lived
+(2 s) per-directory `path -> WpsFile` cache. A stale read/upload/rename (404,
+conflict, expected-size mismatch) clears the cache, re-lists and retries once;
+mutations always re-list the affected folder fresh before deciding.
+
+Directory deletion is recursive but **confirmed**: each child is deleted
+explicitly, then fresh listings must show the folder empty before the folder
+itself is deleted. Because WPS folder deletes are asynchronous in practice, the
+bridge re-lists and retries a few times; a folder that keeps containing items
+is refused rather than removed with unconfirmed children. Rename over an
+existing remote file removes the destination first and then moves the source
+(not atomic; an error names the removed destination); a directory can replace
+only an empty directory, and moving a folder into itself is refused.
 
 Restic repositories are snapshots, not file trees, and are not mountable with
 this command (the existing `cloudsync restic ... mount` command continues to
@@ -92,6 +145,7 @@ project repository snapshots unchanged). Mount a local synced folder with
 | `local` via `--storage` | `<options.root>/files[/subpath]` | in-helper local backend | `local` |
 | `local:<dir>` workspace | that directory | in-helper local backend | `local` |
 | `wps` via `--storage` + `--root` | `<root>[/subpath]` local synced workspace | in-helper local backend | `local` |
+| `wps` via `--storage` (no `--root`) | accessible spaces (virtual root) / selected folder(s) / subpath | loopback WPS bridge → `WpsClient` | `cloud` |
 | `s3`, `webdav`, `ftp`, `ftps`, `sftp` via `--storage` | `files/[/subpath]` in the store | loopback HTTP bridge → `remote_store::Store` | `cloud` |
 
 `files/` is the logical file tree used by CloudSync direct storage
@@ -206,6 +260,20 @@ and named in the error if the swap fails. Directory moves remain copy+delete
 (not atomic) and case-only renames are best-effort. Remote mtimes are parsed
 from storage metadata when available.
 
+Direct WPS mounts use a second loopback bridge (`wps_bridge.rs`) serving the
+same `/vfs/*` protocol with a random per-mount token; the Go helper runs its
+ordinary `bridge` backend unchanged. Every `WpsClient` call (synchronous,
+blocking HTTP) executes on Tokio's blocking pool via `spawn_blocking`; no
+`WpsClient` call runs on an async worker thread. The helper addresses the root
+as `.`; both bridges accept `.` as the root path (this also fixes root listing
+for the pre-existing direct-storage bridge, which previously rejected `.`).
+Reads above 4 MiB are looped in 4 MiB `read_range_with_size` calls; upload
+bodies are streamed to a private temp file and removed after the upload
+attempt. Transparent compression/encryption configured on the WPS config is
+honoured by the SDK: listings expose the logical (plaintext) size (the bridge
+decodes an object's size when needed, cached per `id`/`fver`/`size`) and range
+reads decode the whole object, as `WpsClient` does for transformed files.
+
 ## JSON contracts
 
 All JSON is one line on stdout; diagnostics/logs go to stderr or the per-mount
@@ -319,7 +387,7 @@ is removed when the mount closes.
 
 | Path | Purpose |
 | --- | --- |
-| `src/vfs_mount/` | Rust: CLI args, option parsing/auto-tune (`options.rs`), state/status/unmount (`status.rs`), helper spawn/supervision (`helper.rs`), storage-usage/WPS quota (`capacity.rs`), loopback direct-storage bridge (`bridge.rs`), orchestration (`mod.rs`). |
+| `src/vfs_mount/` | Rust: CLI args, option parsing/auto-tune (`options.rs`), state/status/unmount (`status.rs`), helper spawn/supervision (`helper.rs`), storage-usage/WPS quota (`capacity.rs`), loopback direct-storage bridge (`bridge.rs`), loopback direct-WPS bridge (`wps_bridge.rs` + `wps_bridge_tests.rs`), orchestration (`mod.rs`). |
 | `mount-helper/` | Go module: WinFsp host. `contract.go`, `options.go`, `cache.go`, `vfs.go`, `service.go`, `winfs_windows.go`, `winfs_other.go` adapted from OpenList (`internal/mount`); `local_backend.go`, `bridge_backend.go`, `main.go`, `cmd/cloudsync-mount-helper/`, `singleflight/`. |
 | `mount-helper/cloudsync-mount-helper.exe` | Prebuilt Windows x64 helper (Go, pure Go WinFsp FFI, `CGO_ENABLED=0`-compatible). Rebuild: `cd mount-helper && go build -o cloudsync-mount-helper.exe ./cmd/cloudsync-mount-helper`. |
 | `docs/winfsp-mount.md` | This contract. |
@@ -353,8 +421,43 @@ directories, and `PATH`.
   zero), network-mode default, remote-path validation, status normalization,
   liveness/stale reconciliation, local/WPS-quota JSON parsing, bridge mtime
   parsing, embedded-subpath/registry traversal rejection, i64-edge clamping,
-  clap flag forms, streaming rename >128 MiB, directory rename staging.
-  Latest run: **22 passed, 0 failed**.
+  clap flag forms, streaming rename >128 MiB, directory rename staging, direct
+  WPS resolution (`--root` local vs no-`--root` remote/subpath/scope/read-only),
+  and 15 WPS bridge tests (root models, case-insensitive paths, bounded range
+  loops, cache refresh on stale read/upload/rename, write/overwrite conflict,
+  mkdir, confirmed recursive delete, rename/move/collision/cross-space,
+  read-only enforcement, token auth, HTTP protocol contract).
+  Latest run: **38 passed, 0 failed** (`vfs_mount`).
+* Opt-in live WPS checks (`tests/wps_remote_live.rs`, `WPS365_LIVE_COOKIE_FILE`):
+  `cargo test --test wps_remote_live -- --nocapture`; the bridge HTTP RW probe
+  runs only with `WPS365_LIVE_BRIDGE_RW=1` and uses a uniquely named scratch
+  folder in `MoeTeam`.
+* Live direct WPS mount (saved cookie in an env-referenced config, isolated
+  `CLOUDSYNC_MOUNT_STATE_DIR`/`--state`, `target/debug/cloudsync.exe`):
+  * `mount --storage wps.json R: --read-only --background --json` → `ok:true`,
+    `backend:"wps"`, `driver:"wps-remote"`, `profile:"cloud"`,
+    `cache_mode:"full"`, `network_mode:true`, `read_only:true`; `R:\` was a
+    network volume listing 4 real spaces (`数据集`, `我的企业文档`, `自动备份`,
+    `MoeTeam`) and their real files/sizes.
+  * A 4,510,618-byte PDF under `MoeTeam` was read through `R:` byte-exact in
+    ~1 s (multi-range >4 MiB; `%PDF-1.7`, SHA-256
+    `15D6CC4CDB90C3FA06663A65B9EAE0BAD5ACA3D0DB102E31371C93FD85828504`);
+    `Set-Content` on the read-only mount was denied.
+  * `unmount R: --json` → `ok:true`, `via:"helper"`; `R:\` gone; `mount-status`
+    empty; no `cloudsync`/helper processes left.
+  * Live write smoke on a writable `scope=folders` mount of `MoeTeam`:
+    mkdir, create file, read back, overwrite with 558-byte content, rename,
+    move into a subfolder and read back all succeeded (the scratch folder was
+    then deleted directly through the SDK; mounted folder deletion is covered
+    by the limitation below).
+  * Bridge-level live HTTP probe (`WPS365_LIVE_BRIDGE_RW=1`): mkdir → write →
+    range read → rename → remove file → remove folder → stat 404 all passed.
+    Direct SDK live range check (`WPS365_LIVE_RANGE_NAME=<4.5MB pdf>`) passed;
+    a `.ckt` file is not downloadable (`ErrNotSupportCkt`, HTTP 403) and a
+    `.pof` file's download body differed from its listed size (see limitations).
+  * `mount --storage wps.json R: --dry-run --json` reports `backend:"wps"`,
+    `profile:"cloud"`, `driver:"wps-remote"`, network mode and full effective
+    options without contacting WPS.
 * Go: new tests cover failed-upload staging retention + close/unmount retry +
   recovery manifest + reopen continuation, write-session remap across rename,
   multi-mount `state.json` preservation and stale classification (hex mount
@@ -413,14 +516,47 @@ directories, and `PATH`.
 
 ## Known limitations
 
-* **WPS remote tree mount**: mounting a WPS 365 config currently mounts the
-  local synced workspace (`--root`); a direct remote WPS filesystem tree is not
-  implemented yet. WPS provider quota is read live for `storage-usage`; when the
-  cookie is unavailable it reports `state:"unknown"` with details.
-  A live quota request with a saved test session returned `userNotLogin (HTTP 403)`
-  (the saved cookie had expired); `storage-usage` correctly returned
-  `state:"unknown"` with explicit nulls. Quota parsing itself is unit-tested
-  against the two endpoint response shapes (`{quota,usage}`, `{total,usage}`).
+* **WPS remote tree mount**: implemented for Windows drives through the
+  loopback WPS bridge (see "Direct remote WPS mounts"). Known provider/scope
+  limits:
+  * In the default `scope=drive` layout the root is a virtual list of spaces;
+    items directly in that root cannot be created/renamed/deleted (and nothing
+    can be moved into it). Mount a space/folder subpath or use `scope=folders`
+    for a real read/write root.
+  * WPS batch folder deletion is asynchronous. The bridge retries/confirms
+    emptiness and only then deletes the folder, but a just-deleted folder may
+    remain visible in listings for a short time. After mapping Windows
+    `ERROR_DIR_NOT_EMPTY` correctly in the helper, `cmd.exe` deletion works:
+    `rd /s /q <drive>:\dir` recursively removes files and folders, and a
+    non-recursive `rmdir <drive>:\nonempty` now returns the proper
+    "directory is not empty" (exit 145) so shells can enumerate and retry.
+    PowerShell `Remove-Item <file>` still reports **Access denied** through
+    local and WPS WinFsp mounts (even though `del`/`rd` work); use `cmd /c del`
+    or `cmd /c rd /s /q`, or Explorer, for removal. The bridge's own `remove`
+    (including recursive directory delete) also passes the live HTTP probe.
+  * WPS does not make every file type downloadable with range reads:
+    unsupported types (for example `.ckt` → `ErrNotSupportCkt`, HTTP 403) map
+    to Access denied, and some types (for example `.pof`) return a 200
+    converted body whose length differs from the listed metadata size; the SDK
+    refuses that size mismatch (the live `.pof` probe failed this way while a
+    4.5 MB `.pdf` ranged correctly). Files from a different provider-side
+    conversion may therefore be readable only through WPS itself.
+  * WPS allows duplicate names in one folder; the mount exposes the first
+    deterministic entry (case-insensitive name order, then id). Directory
+    names invalid for Windows are shown with `_` for virtual space labels.
+  * Transparent compression/encryption (`transform_*`) works through the SDK
+    but has no seekable range: listing an object may download/decode it to
+    learn its logical size, and each range read decodes the whole object.
+  * Rename over an existing remote file deletes the destination before moving
+    the source (not atomic); a directory replaces only an empty directory;
+    moving a folder into itself is refused. If a rename target was replaced
+    and the move then fails, the error says the destination was removed.
+  * WPS provider quota is read live for `storage-usage`; when the cookie is
+    unavailable it reports `state:"unknown"` with details (quota parsing is
+    unit-tested against `{quota,usage}` and `{total,usage}`).
+  * `--root` WPS mounts remain local-only (no network); `--state` is used as
+    the WPS session directory only for direct WPS mounts; existing local
+    workspace mounts ignore it.
 * **Remote direct-storage mounts** (S3, WebDAV, SFTP, FTP/FTPS via `--storage`)
   are implemented through the loopback bridge but have not been exercised
   end-to-end against a live remote during this change; local/direct-local and
