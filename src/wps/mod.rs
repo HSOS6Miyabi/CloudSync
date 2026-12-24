@@ -15,6 +15,7 @@ pub use wps365_sdk::client::{parse_folders, ApiError, Download, LoginInfo, WpsCl
 
 mod explorer_progress;
 pub mod sync;
+pub mod startup;
 pub mod media;
 
 pub use sync::{detach, Options as WpsSyncOptions, WpsSync};

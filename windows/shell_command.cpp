@@ -24,10 +24,10 @@ constexpr CLSID ids[]={
     {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}}
 };
 const wchar_t* titles[]={
-    L"Exclude from synchronization",L"Include in synchronization",L"File version history",
+    L"Exclude from synchronization",L"Remove manual sync exclusion",L"File version history",
     L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access"
 };
-const wchar_t* titles_zh[]={L"排除同步",L"包含在同步中",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问"};
+const wchar_t* titles_zh[]={L"排除同步",L"移除手工同步排除",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问"};
 const wchar_t* args[]={
     L"--shell-exclude",L"--shell-include",L"--shell-history",
     L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin"
@@ -278,14 +278,14 @@ public:
     ULONG STDMETHODCALLTYPE Release() override{auto n=--refs;if(!n)delete this;return n;}
     HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray*,LPWSTR* out) override{try{return duplicate((PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?titles_zh:titles)[action],out);}catch(...){return E_OUTOFMEMORY;}}
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*,LPWSTR* out) override{try{return duplicate(desktop().wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);}catch(...){return E_FAIL;}}
-    HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*,LPWSTR* out) override{if(out)*out=nullptr;return E_NOTIMPL;}
+    HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*,LPWSTR* out) override{if(action!=historyAction){if(out)*out=nullptr;return E_NOTIMPL;}if(!out)return E_POINTER;*out=nullptr;try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy",out);}catch(...){return E_OUTOFMEMORY;}}
     HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{if(!out)return E_POINTER;*out=ids[action];return S_OK;}
     HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL,EXPCMDSTATE* out) override{
         if(!out)return E_POINTER;*out=ECS_HIDDEN;
         try{
             std::wstring p;if(FAILED(selection(items,p)))return S_OK;
-            std::wstring profile;bool inWorkspace=workspace(p,action==historyAction,&profile,true);
-            bool mounted=mounted_root(p);
+            // Mount detection can query a volume. Only evaluate it for verbs
+            // whose state actually depends on a mounted drive.
             switch(action){
                 case excludeAction:case includeAction:
                     if(!workspace(p,false))return S_OK;
@@ -295,16 +295,26 @@ public:
                     {auto attr=GetFileAttributesW(p.c_str());if(attr==INVALID_FILE_ATTRIBUTES||(attr&FILE_ATTRIBUTE_DIRECTORY))return S_OK;}
                     *out=ECS_ENABLED;break;
                 case mountAction:
-                    if(inWorkspace&&!mounted)*out=ECS_ENABLED;
+                    if(workspace(p,false,nullptr,true)&&!mounted_root(p))*out=ECS_ENABLED;
                     break;
-                case unmountAction:
+                case unmountAction:{
+                    // Invoke performs this workspace lookup even though the
+                    // unmount predicate itself only uses the active mount.
+                    std::wstring profile;(void)workspace(p,false,&profile,true);
+                    bool mounted=mounted_root(p);
                     if(mounted)*out=ECS_ENABLED;
                     break;
-                case openAction:
+                }
+                case openAction:{
+                    // Invoke uses mount metadata to resolve the owning profile
+                    // even when the selected item already belongs to a workspace.
+                    std::wstring profile;bool inWorkspace=workspace(p,false,&profile,true);
+                    bool mounted=mounted_root(p);
                     if(inWorkspace||mounted)*out=ECS_ENABLED;
                     break;
+                }
                 case pinAction:
-                    if((inWorkspace||mounted)&&is_directory(p))*out=ECS_ENABLED;
+                    if((workspace(p,false,nullptr,true)||mounted_root(p))&&is_directory(p))*out=ECS_ENABLED;
                     break;
             }
         }catch(...){}return S_OK;

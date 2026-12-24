@@ -30,7 +30,13 @@ impl StorageLock {
         }
         Ok(())
     }
-    pub fn release(mut self) -> Result<()> { self.release_inner() }
+    pub fn release(mut self) -> Result<()> {
+        // An explicit release has a single outcome. Do not silently retry an
+        // uncertain ownership check or failed provider deletion from Drop.
+        let result = self.release_inner();
+        self.active = false;
+        result
+    }
     fn release_inner(&mut self) -> Result<()> {
         if !self.active { return Ok(()); }
         self.verify()?;
@@ -101,7 +107,7 @@ impl Store {
     }
     pub fn lock(&self, path: &str) -> Result<StorageLock> {
         checked_relative(path)?;
-        if let Some((parent,_)) = path.rsplit_once('/') { self.mkdir(parent)?; }
+        if let Some((parent,_)) = path.rsplit_once('/') { self.mkdir_lock_parent(parent)?; }
         let id = crate::model::new_id();
         let owner = serde_json::to_vec(&serde_json::json!({"version":1,"owner":id,"pid":std::process::id()}))?;
         let (record,local) = match self {
@@ -145,5 +151,23 @@ mod tests {
         assert!(store.claim_ticket("tickets",&other,b"two").is_err());assert_eq!(store.list("tickets").unwrap(),vec![record.clone()]);
         store.delete_file(&record).unwrap();assert!(store.claim_ticket("tickets",&other,b"two").is_ok());
         assert!(!choosing("choosing-../escape"));assert!(ticket("ticket-00000000000000000001-invalid").is_none());
+    }
+}
+
+#[cfg(test)]
+mod explicit_release_tests {
+    use super::*;
+    #[test]
+    fn normal_local_release_allows_next_owner() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::Local(root.path().to_path_buf());
+        let guard = store.lock("fixture.lock")?;
+        guard.verify()?;
+        ensure!(store.lock("fixture.lock").is_err(), "another owner entered");
+        guard.release()?;
+        let next = store.lock("fixture.lock")?;
+        next.verify()?;
+        next.release()?;
+        Ok(())
     }
 }

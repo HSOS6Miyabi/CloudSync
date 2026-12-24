@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -124,6 +124,7 @@ struct RecordedRequest {
 
 #[derive(Clone, Debug)]
 struct PendingUpload {
+    requester_kso:Option<String>,
     token: String,
     group_id: i64,
     parent_id: i64,
@@ -156,7 +157,40 @@ struct CreateTicket {
     existing_id: Option<i64>,
 }
 
+// A deliberate no-CAS fixture for two independently running normal
+// clients. It never adds a conditional commit primitive that the actual
+// protocol lacks. Both final metadata reads see the old version; the
+// second unconditional commit is delayed until the first client exits.
+struct CommitRace {
+    file_id:i64,
+    late_sha1:String,
+    state:Mutex<(usize,bool)>,
+    changed:Condvar,
+}
+impl CommitRace {
+    fn new(file_id:i64,late_sha1:String)->Self{Self{file_id,late_sha1,state:Mutex::new((0,false)),changed:Condvar::new()}}
+    fn precheck(&self)->bool{
+        let mut state=self.state.lock().unwrap();
+        if state.0>=2{return true;}
+        state.0+=1;self.changed.notify_all();
+        let (state,_)=self.changed.wait_timeout_while(state,Duration::from_secs(12),|s|s.0<2).unwrap();
+        state.0>=2
+    }
+    fn late_commit(&self)->bool{
+        let state=self.state.lock().unwrap();
+        let (state,_)=self.changed.wait_timeout_while(state,Duration::from_secs(20),|s|!s.1).unwrap();
+        state.1
+    }
+    fn release_late(&self){let mut state=self.state.lock().unwrap();state.1=true;self.changed.notify_all();}
+    fn prechecks(&self)->usize{self.state.lock().unwrap().0}
+}
 struct MockState {
+    upload_read_delay_ms:u64,
+    omit_listing_sha:bool, verification_blob_unavailable:bool, receipt_interrupted_fault:bool, receipt_failed_blobs:Vec<i64>,
+    alias_folder_metadata:bool,
+    multiple_sessions:bool,
+    issued_kso:BTreeSet<String>,
+    race:Option<Arc<CommitRace>>,
     addr: SocketAddr,
     nodes: BTreeMap<i64, Node>,
     next_id: i64,
@@ -217,6 +251,12 @@ impl MockState {
         add(211, GROUP_ID, OTHER_ROOT_ID, "outside.txt", false, b"outside the selected root\n", 1, 1_700_000_500);
         Self {
             addr,
+            upload_read_delay_ms:0,
+            omit_listing_sha:false, verification_blob_unavailable:false, receipt_interrupted_fault:false, receipt_failed_blobs:Vec::new(),
+            alias_folder_metadata:false,
+            multiple_sessions:false,
+            issued_kso:BTreeSet::new(),
+            race:None,
             nodes,
             next_id: 1000,
             clock: 1_700_001_000,
@@ -263,17 +303,21 @@ impl MockWps {
         Self::start_with(true)
     }
 
-    fn start_with(empty: bool) -> Self {
+    fn start_with(empty: bool) -> Self {Self::start_mode(empty,false)}
+    fn start_concurrent() -> Self {Self::start_mode(false,true)}
+    fn start_mode(empty:bool, parallel:bool)->Self{
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock WPS listener on an ephemeral loopback port");
         listener.set_nonblocking(true).expect("nonblocking mock WPS listener");
         let addr = listener.local_addr().expect("mock WPS local address");
         let state = Arc::new(Mutex::new(if empty { MockState::empty(addr) } else { MockState::new(addr) }));
+        if parallel{state_lock(&state).multiple_sessions=true;}
         let stop = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
         let thread_stop = Arc::clone(&stop);
         let join = thread::Builder::new()
             .name("mock-wps-server".into())
             .spawn(move || {
+                let mut workers=Vec::new();
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
@@ -283,6 +327,7 @@ impl MockWps {
                             // is never mistaken for a closed connection.
                             let _ = stream.set_nonblocking(false);
                             let connection_state = Arc::clone(&thread_state);
+                            let handle=move||{
                             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 serve_connection(stream, Arc::clone(&connection_state))
                             }));
@@ -295,6 +340,8 @@ impl MockWps {
                                     state_lock(&connection_state).protocol_errors.push("mock connection handler panicked".into());
                                 }
                             }
+                            };
+                            if parallel{workers.push(thread::spawn(handle));}else{handle();}
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -304,6 +351,7 @@ impl MockWps {
                         }
                     }
                 }
+                for worker in workers{let _=worker.join();}
             })
             .expect("spawn mock WPS server thread");
         Self { addr, state, stop, join: Some(join) }
@@ -551,7 +599,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
+fn read_request(stream: &mut TcpStream,upload_read_delay_ms:u64) -> std::io::Result<Option<HttpRequest>> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -605,6 +653,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> 
         .unwrap_or(0);
     let mut body = buffer[header_end..].to_vec();
     while body.len() < content_length {
+        if method=="PUT"&&upload_read_delay_ms>0{thread::sleep(Duration::from_millis(upload_read_delay_ms));}
         let read = stream.read(&mut chunk)?;
         if read == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "request body ended early"));
@@ -637,7 +686,8 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
 }
 
 fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std::io::Result<()> {
-    let request = match read_request(&mut stream)? {
+    let delay=state_lock(&state).upload_read_delay_ms;
+    let request = match read_request(&mut stream,delay)? {
         Some(request) => request,
         None => return Ok(()),
     };
@@ -651,7 +701,25 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std:
         });
         (st.addr, ())
     };
+    let race=state_lock(&state).race.clone();
+    if let Some(gate)=&race{
+        if request.method=="POST"&&request.path=="/api/v5/files/file"&&
+           serde_json::from_slice::<Value>(&request.body).ok().and_then(|v|v.get("sha1").and_then(Value::as_str).map(str::to_owned)).as_deref()==Some(gate.late_sha1.as_str()){
+            if !gate.late_commit(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"synthetic late commit gate timed out"));}
+        }
+    }
     let response = handle_request(&state, addr, &request);
+    if let Some(gate)=&race{
+        let target=format!("/api/v5/files/{}/metadata",gate.file_id);
+        let requester=cookie_value(request.cookie().unwrap_or(""),"kso_sid");
+        let completed_ticket={
+            let st=state_lock(&state);
+            requester.is_some()&&st.pending.values().any(|p|p.existing_id==Some(gate.file_id)&&p.uploaded.is_some()&&p.requester_kso.as_deref()==requester)
+        };
+        if request.method=="GET"&&request.path==target&&response.status==200&&completed_ticket{
+            if !gate.precheck(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"synthetic paired metadata gate timed out"));}
+        }
+    }
     write_response(&mut stream, response)
 }
 
@@ -688,7 +756,7 @@ fn check_auth(st: &mut MockState, req: &HttpRequest, kind: AuthKind) -> Option<H
         AuthKind::Drive => {
             let cookie = req.cookie().unwrap_or("");
             let valid = cookie_value(cookie, "wps_sid") == Some("test")
-                && st.current_kso.as_deref().is_some_and(|want| cookie_value(cookie, "kso_sid") == Some(want));
+                && if st.multiple_sessions{cookie_value(cookie,"kso_sid").is_some_and(|want|st.issued_kso.contains(want))}else{st.current_kso.as_deref().is_some_and(|want|cookie_value(cookie,"kso_sid")==Some(want))};
             if valid {
                 None
             } else {
@@ -717,6 +785,13 @@ fn handle_request(state: &Arc<Mutex<MockState>>, _addr: SocketAddr, req: &HttpRe
     let parts: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
     let outcome: Result<HttpResponse, String> = match (req.method.as_str(), parts.as_slice()) {
         ("GET", ["api", "v3", "islogin"]) => handle_islogin(&mut st),
+        ("GET", ["api", "v3", "events", "status_info"]) => {
+            // The real agent seeds its event cursor on first successful
+            // upload. The normal Drive auth gate above still applies.
+            if req.query.is_empty(){
+                Ok(HttpResponse::json(200,json!({"result":"ok","groups":[{"id":GROUP_ID,"last_event":st.clock}]})))
+            }else{Err("unexpected query on event status".into())}
+        }
         ("POST", ["passport", "secure", "api", "grant_token"]) => handle_grant_token(&mut st),
         ("GET", ["3rd", "plus", "groups", "v1", "companies", company, "users", "self", "groups", "private"]) => {
             parse_id(company).and_then(|company| handle_private_groups(&mut st, company))
@@ -814,6 +889,7 @@ fn handle_grant_token(st: &mut MockState) -> Result<HttpResponse, String> {
     let rot = st.rot;
     let kso = format!("rot{rot}");
     st.current_kso = Some(kso.clone());
+    if st.multiple_sessions{st.issued_kso.insert(kso.clone());}
     let exp = 60 + 60 * rot;
     let nexp = 120 + 60 * rot;
     Ok(HttpResponse::json(200, json!({"result": "ok"}))
@@ -864,6 +940,15 @@ fn handle_metadata(st: &mut MockState, req: &HttpRequest, file_id: i64) -> Resul
     }
     let node = st.nodes.get(&file_id).ok_or_else(|| format!("metadata for unknown file {file_id}"))?;
     let mut info = node.metadata_json();
+    if st.alias_folder_metadata&&node.is_folder{
+        let object=info.as_object_mut().unwrap();
+        for (old,new) in [("fileid","FileId"),("groupid","GroupId"),("parentid","ParentId"),("fname","Name")]{
+            let value=object.remove(old).unwrap();
+            object.insert(new.into(),value);
+        }
+        object.remove("ftype");
+        object.insert("filetype".into(),json!("Folder"));
+    }
     info["groupname"] = json!("Mock Team");
     Ok(HttpResponse::json(200, json!({"result": "ok", "fileinfo": info})))
 }
@@ -875,7 +960,7 @@ fn handle_list_files(st: &mut MockState, req: &HttpRequest, group: i64) -> Resul
     let parent = req.query("parentid").map(parse_id).transpose()?.ok_or("list files request is missing parentid")?;
     let offset = req.query("offset").map(parse_id).transpose()?.unwrap_or(0);
     let files: Vec<Value> = if offset == 0 {
-        st.nodes.values().filter(|n| n.group_id == group && n.parent_id == parent).map(Node::listing_json).collect()
+        st.nodes.values().filter(|n| n.group_id == group && n.parent_id == parent).map(|node|{let mut v=node.listing_json();if !node.is_folder&&(st.omit_listing_sha||(st.receipt_interrupted_fault&&node.parent_id==ROOT_ID&&node.name=="receipt-interrupted.txt")){v["fsha"]=json!("")}v}).collect()
     } else {
         Vec::new()
     };
@@ -898,10 +983,12 @@ fn handle_download_url(st: &mut MockState, req: &HttpRequest, group: i64, file_i
 }
 
 fn handle_blob(st: &mut MockState, file_id: i64) -> Result<HttpResponse, String> {
+    if st.verification_blob_unavailable{return Ok(HttpResponse::json(503,json!({"result":"temporarily unavailable"})))}
     let node = st.nodes.get(&file_id).ok_or_else(|| format!("blob for unknown file {file_id}"))?;
     if node.is_folder {
         return Err(format!("blob requested for folder {file_id}"));
     }
+    if st.receipt_interrupted_fault&&node.parent_id==ROOT_ID&&node.name=="receipt-interrupted.txt"{st.receipt_failed_blobs.push(file_id);return Ok(HttpResponse::json(503,json!({"result":"temporarily unavailable"})))}
     st.blob_downloads.push(file_id);
     Ok(HttpResponse {
         status: 200,
@@ -970,6 +1057,7 @@ fn handle_create_update(st: &mut MockState, req: &HttpRequest) -> Result<HttpRes
     st.pending.insert(
         token.clone(),
         PendingUpload {
+            requester_kso:cookie_value(req.cookie().unwrap_or(""),"kso_sid").map(str::to_owned),
             token: token.clone(),
             group_id: ticket.group_id,
             parent_id: ticket.parent_id,
@@ -1313,6 +1401,7 @@ fn desktop_first_use_wps_loopback_uploads_real_bytes() {
     let exe = PathBuf::from(exe);
     assert!(exe.is_absolute() && exe.is_file());
     let h = Harness::empty();
+    {let mut state=state_lock(&h.server.state);state.upload_read_delay_ms=4;state.alias_folder_metadata=true;} // only this synthetic real GUI fixture
     let profile = format!("dot-first-use-test-wps-{}", h.temp.path().file_name().unwrap().to_string_lossy().trim_start_matches('.').to_ascii_lowercase());
     assert!(profile.len() <= 64 && profile.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
     let appdata = h.temp.path().join("appdata");
@@ -1359,8 +1448,164 @@ fn desktop_first_use_wps_loopback_uploads_real_bytes() {
     eprintln!("{report}");
     assert_eq!(h.server.child(ROOT_ID,"first-wps-upload.bin").unwrap().content, bytes);
     assert_eq!(h.read_local("Root/first-wps-upload.bin"), bytes);
-    assert!(h.server.protocol_errors().is_empty());
+    let errors=h.server.protocol_errors();assert!(errors.is_empty(),"synthetic protocol errors: {errors:#?}");
     assert!(index.is_dir());
+}
+// The startup error envelope must report only fixed safe diagnostics and
+// preserve the exact folder/group authorization checks. Real CLI, synthetic
+// loopback account and existing ordinary file metadata, no user profile.
+#[test]
+fn wps_startup_rejects_file_and_wrong_group_with_safe_typed_stage(){
+    use std::process::Command;
+    for (folders,expected) in [
+        ("100:201","selection-not-folder"),
+        ("101:200","selection-group-mismatch")
+    ] {
+        let h=Harness::new();
+        let cfg=h.config_with_folders(folders);
+        let storage=h.temp.path().join("startup-negative.json");
+        fs::write(&storage,serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let output=Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+            .arg("wps").arg("--root").arg(&h.root).arg("--state").arg(&h.state)
+            .arg("--storage").arg(&storage).arg("--once").output().unwrap();
+        let stdout=String::from_utf8_lossy(&output.stdout);
+        let stderr=String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(),"invalid selection connected");
+        let typed=stdout.lines().chain(stderr.lines()).find_map(|line|{
+            line.strip_prefix("STARTUP ERROR ").and_then(|raw|serde_json::from_str::<Value>(raw).ok())
+        }).expect("fixed STARTUP ERROR envelope");
+        assert_eq!(typed.get("backend").and_then(Value::as_str),Some("wps"),"wrong backend");
+        assert_eq!(typed.get("stage").and_then(Value::as_str),Some("scope"),"wrong stage");
+        assert_eq!(typed.get("code").and_then(Value::as_str),Some(expected),"wrong safe code");
+        assert!(!stdout.contains(INITIAL_COOKIE)&&!stderr.contains(INITIAL_COOKIE),"synthetic session value leaked in startup diagnostics");
+        assert!(h.server.commits().is_empty(),"invalid scope must never upload");
+        assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
+    }
+}
+// Explicit serious no-CAS just-before-commit race. Run this regression
+// independently until ordinary provider coordination is implemented; never
+// count an ignored or failing run as a passing regular WPS suite.
+#[test]
+fn wps_no_cas_two_clients_preserve_conflicting_versions(){
+    use std::process::{Command,Stdio};
+    let exe=std::env::var_os("CLOUDSYNC_CONCURRENCY_CLI")
+        .map(PathBuf::from).unwrap_or_else(||PathBuf::from(env!("CARGO_BIN_EXE_cloudsync")));
+    if let Some(expected)=std::env::var_os("CLOUDSYNC_CONCURRENCY_CLI_SHA256"){
+        assert_eq!(sha256_hex(&fs::read(&exe).unwrap()),expected.to_string_lossy().to_ascii_lowercase());
+    }
+    let h=Harness::with_server(MockWps::start_concurrent());
+    let b_root=h.temp.path().join("workspace-b");let b_state=h.temp.path().join("state-b");
+    fs::create_dir(&b_root).unwrap();fs::create_dir(&b_state).unwrap();
+    let config=h.temp.path().join("concurrent-storage.json");
+    let mut cfg=h.config.clone();cfg.options.insert("delete_remote".into(),"false".into());cfg.options.insert("delete_local".into(),"false".into());
+    fs::write(&config,serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let command=|root:&Path,state:&Path|{
+        let mut cmd=Command::new(&exe);
+        cmd.arg("wps").arg("--root").arg(root).arg("--state").arg(state).arg("--storage").arg(&config).arg("--once")
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd
+    };
+    let a1=command(&h.root,&h.state).output().unwrap();
+    assert!(a1.status.success(),"initial A: {}",String::from_utf8_lossy(&a1.stderr));
+    let b1=command(&b_root,&b_state).output().unwrap();
+    assert!(b1.status.success(),"initial B: {}",String::from_utf8_lossy(&b1.stderr));
+    assert_eq!(h.read_local("Root/hello.txt"),b"hello from remote\n");
+    assert_eq!(fs::read(b_root.join("Root/hello.txt")).unwrap(),b"hello from remote\n");
+    // Both clients are stopped after their normal --once cycle. Editing
+    // actual local files while stopped is independent of the mock timing.
+    let a_data=b"synthetic client A changed while stopped";
+    let b_data=b"synthetic client B changed while stopped, independent revision";
+    h.write_local("Root/hello.txt",a_data);
+    fs::write(b_root.join("Root/hello.txt"),b_data).unwrap();
+    let race=Arc::new(CommitRace::new(201,sha1_hex(b_data)));
+    state_lock(&h.server.state).race=Some(race.clone());
+    let prior=h.server.commits().len();
+    let a=command(&h.root,&h.state).spawn().unwrap();
+    let b=command(&b_root,&b_state).spawn().unwrap();
+    let a_result=a.wait_with_output().unwrap();
+    race.release_late(); // Always release second request before any assertion.
+    let b_result=b.wait_with_output().unwrap();
+    state_lock(&h.server.state).race=None;
+    assert_eq!(race.prechecks(),2,"paired final version checks did not both reach the simulated no-CAS provider");
+    assert!(a_result.status.success(),"A commit failed before race was reproduced: {}",String::from_utf8_lossy(&a_result.stderr));
+    assert!(b_result.status.success(),"B commit failed before race was reproduced: {}",String::from_utf8_lossy(&b_result.stderr));
+    assert_eq!(h.server.commits().len(),prior+2,"expected exactly two distinct commits");
+    assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get("Root/hello.txt").map(Vec::as_slice),Some(b_data.as_slice()),"late canonical commit must be the last one on this no-CAS provider");
+    assert_eq!(h.read_local("Root/hello.txt"),a_data);
+    assert_eq!(fs::read(b_root.join("Root/hello.txt")).unwrap(),b_data);
+    // The exact acknowledged bytes must be independently durable before the
+    // next reconciliation, not merely still present in the mutable local file.
+    let receipt_a=baseline_rows(&h.state)["Root/hello.txt"]["upload_revision"].clone();
+    let receipt_b=baseline_rows(&b_state)["Root/hello.txt"]["upload_revision"].clone();
+    let read_archive=|state:&Path,receipt:&Value|{let id=receipt["id"].as_str().expect("durable upload id");fs::read(state.join("wps-upload-history-v1").join(format!("{id}.revision"))).unwrap()};
+    assert_eq!(read_archive(&h.state,&receipt_a),a_data);assert_eq!(read_archive(&b_state,&receipt_b),b_data);
+    // Ordinary reconciling clients must not silently erase the previously
+    // acknowledged A revision when they observe B's later canonical update.
+    let after_a=command(&h.root,&h.state).output().unwrap();
+    let after_b=command(&b_root,&b_state).output().unwrap();
+    assert!(after_a.status.success()&&after_b.status.success(),"post-conflict reconciliation failed");
+    assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
+    let remote=h.server.remote_tree(ROOT_ID,"Root");
+    let local_a=local_files(&h.root);let local_b=local_files(&b_root);
+    let a_preserved=remote.values().chain(local_a.values()).chain(local_b.values()).any(|bytes|bytes.as_slice()==a_data);
+    let b_preserved=remote.values().chain(local_a.values()).chain(local_b.values()).any(|bytes|bytes.as_slice()==b_data);
+    eprintln!("no-CAS actual two clients: paired checks={}, commits={}, A revision preserved={a_preserved}, B revision preserved={b_preserved}",race.prechecks(),h.server.commits().len()-prior);
+    assert!(a_preserved&&b_preserved,"acknowledged concurrent revision lost; ordinary provider needs cooperative coordination or durable conflict preservation");
+    assert_eq!(h.read_local("Root/hello.txt"),b_data,"canonical must follow latest confirmed provider version");
+    let copies:Vec<_>=local_a.iter().filter(|(p,data)|p.contains("conflict copy upload")&&data.as_slice()==a_data).collect();assert_eq!(copies.len(),1,"retain exactly one earlier acknowledged revision");
+    assert_eq!(read_archive(&h.state,&receipt_a),a_data,"visible copy is not a mutable alias for archive");
+    for _ in 0..2{assert!(command(&h.root,&h.state).output().unwrap().status.success());assert!(command(&b_root,&b_state).output().unwrap().status.success());}
+    let final_remote=h.server.remote_tree(ROOT_ID,"Root");assert_eq!(final_remote.get("Root/hello.txt").map(Vec::as_slice),Some(b_data.as_slice()));assert_eq!(h.server.commits().len(),prior+2,"retained historical copy is local-only, never an echo upload");assert_eq!(local_files(&h.root).values().filter(|data|data.as_slice()==a_data).count(),1,"exactly one visible retained revision after convergence");
+    let quiet=h.server.commits().len();assert!(command(&h.root,&h.state).output().unwrap().status.success());assert!(command(&b_root,&b_state).output().unwrap().status.success());assert_eq!(h.server.commits().len(),quiet,"stable reconciliation must not repeat uploads");
+}
+#[cfg(windows)]
+#[test]
+fn desktop_wps_diagnostic_preserves_invalid_pending_scope_and_local_bytes(){
+    use std::process::{Command,Stdio};
+    use std::time::Instant;
+    let Some(exe)=std::env::var_os("CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE")else{return;};
+    let exe=PathBuf::from(exe);assert!(exe.is_absolute()&&exe.is_file());
+    for (folders,expected) in [("100:201","selection-not-folder"),("101:200","selection-group-mismatch")]{
+        let h=Harness::new();
+        let profile=format!("dot-first-use-test-wps-{}",h.temp.path().file_name().unwrap().to_string_lossy().trim_start_matches('.').to_ascii_lowercase());
+        assert!(profile.len()<=64&&profile.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'));
+        let appdata=h.temp.path().join("appdata");
+        let storage=appdata.join("CloudSync").join("Storage").join(&profile);
+        fs::create_dir_all(&storage).unwrap();
+        let config_path=storage.join("wps-diagnostic-fixture.json");
+        let mut config=h.config_with_folders(folders);
+        for name in ["delete_remote","delete_local","cloud_files"]{config.options.insert(name.into(),"false".into());}
+        fs::write(&config_path,serde_json::to_vec(&config).unwrap()).unwrap();
+        let bytes=vec![0x4b;1024*1024+17];
+        h.write_local("Root/first-wps-upload.bin",&bytes);
+        let index=h.root.join(".cloudsync-work/index");assert!(!index.exists());
+        let pending=json!({"config":config_path,"root":h.root,"state":index,"polling":"60"}).to_string();
+        let key=format!(r"HKCU\Software\CloudSync\Desktop\Profiles\{profile}");
+        let exists=Command::new("reg.exe").args(["query",&key]).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        assert!(!exists.success(),"unique test profile already exists");
+        let created=Command::new("reg.exe").args(["add",&key,"/v","SetupWizardPendingWps","/t","REG_SZ","/d",&pending,"/f"]).stdout(Stdio::null()).status().unwrap();
+        assert!(created.success(),"cannot create isolated synthetic diagnostic profile");
+        let result=h.temp.path().join("desktop-result.txt");let trace=h.temp.path().join("desktop-trace.txt");
+        let mut child=Command::new(&exe).args(["--profile",&profile,"--first-use-wps-diagnostic-test"])
+            .env("LOCALAPPDATA",&appdata).env("CLOUDSYNC_UI_TEST_RESULT",&result).env("CLOUDSYNC_UI_TEST_TRACE",&trace)
+            .env("CLOUDSYNC_WPS_DIAGNOSTIC_EXPECT",expected).spawn().unwrap();
+        let deadline=Instant::now()+Duration::from_secs(120);
+        let status=loop{
+            if let Some(status)=child.try_wait().unwrap(){break status;}
+            if Instant::now()>=deadline{std::mem::forget(h);panic!("diagnostic desktop did not stop itself; keeping isolated fixture");}
+            thread::sleep(Duration::from_millis(100));
+        };
+        let report=fs::read_to_string(&result).unwrap_or_else(|_|"no GUI result".into());
+        let trace=fs::read_to_string(&trace).unwrap_or_default();
+        let cleanup=Command::new("reg.exe").args(["delete",&key,"/f"]).stdout(Stdio::null()).status().unwrap();
+        assert!(cleanup.success(),"cannot remove exact synthetic test profile");
+        assert!(status.success()&&report.starts_with("PASS:"),"{expected}: {report}\n{trace}");
+        eprintln!("{expected}: {report}");
+        assert_eq!(h.read_local("Root/first-wps-upload.bin"),bytes);
+        assert!(!index.join("wps-sync.db").exists(),"invalid scope must not create sync database");
+        assert!(h.server.commits().is_empty(),"invalid scope must not upload");
+        assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
+    }
 }
 fn sync_ok(harness: &Harness, sync: &mut WpsSync) {
     let result = sync.sync(false);
@@ -2043,6 +2288,7 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     let mutations = h.server.mutations();
     sync_ok(&h, &mut up);
     assert_eq!(h.server.mutations(), mutations, "remote-update convergence must not echo an upload");
+    assert!(local_files(&h.root).iter().any(|(p,b)|p.starts_with(".cloudsync-retained/")&&b==&plain),"earlier acknowledged encrypted upload remains recoverable locally without echo upload");
 
     // Local edit: the upload path compresses then encrypts the replacement.
     let plain3 = b"local edit after remote change; ".repeat(700);
@@ -2140,6 +2386,29 @@ fn seeded_lazy_tree() -> Harness {
     add_mock_folder(&harness.server.state, 207, 200, "Beta");
     add_mock_folder(&harness.server.state, 208, 200, "alpha");
     harness
+}
+
+#[test]
+fn wps_inspect_preserves_high_folder_identity_in_decimal_companion() {
+    let harness=seeded_lazy_tree();
+    let folder_id=9_007_199_254_740_993i64;
+    add_mock_folder(&harness.server.state,folder_id,200,"Synthetic high ID");
+    reset_requests(&harness);
+    let children=ops::inspect_children(&harness.config,GROUP_ID,200,"Mock Team/Root",1,2000).expect("ordinary scoped listing");
+    assert_eq!(children["version"],1);
+    for row in children["folders"].as_array().unwrap() {
+        for key in ["group_id","file_id","parent_id"] {
+            let decimal=format!("{key}_decimal");
+            assert_eq!(row[decimal.as_str()].as_str().unwrap().parse::<i64>().unwrap(),row[key].as_i64().unwrap());
+        }
+    }
+    let row=children["folders"].as_array().unwrap().iter().find(|f|f["name"]=="Synthetic high ID").unwrap();
+    assert_eq!(row["file_id"].as_i64(),Some(folder_id));
+    assert_eq!(row["file_id_decimal"].as_str(),Some("9007199254740993"));
+    assert_eq!(row["parent_id_decimal"].as_str(),Some("200"));
+    assert_eq!(row["group_id_decimal"].as_str().unwrap().parse::<i64>().unwrap(),GROUP_ID);
+    assert_eq!(listed_parents(&harness),vec!["200"]);
+    assert!(harness.server.protocol_errors().is_empty());
 }
 
 #[test]
@@ -2282,4 +2551,94 @@ fn wps_inspect_cli_exposes_shallow_and_scoped_listing_flags() {
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("--parent-group"));
     assert!(harness.server.protocol_errors().is_empty(), "mock protocol errors: {:?}", harness.server.protocol_errors());
+}
+
+#[test]
+fn wps_missing_checksum_verifies_bytes_and_restart_keeps_receipt(){
+    let h=Harness::new();let mut sync=h.open();sync_ok(&h,&mut sync);
+    let path="Root/receipt-fixture.txt";let data=b"synthetic receipt content";
+    let before=h.server.blob_downloads().len();
+    state_lock(&h.server.state).omit_listing_sha=true;
+    h.write_local(path,data);
+    sync_ok(&h,&mut sync);
+    assert!(h.server.blob_downloads().len()>before,"listing without checksum needs full read-back");
+    let receipt=baseline_rows(&h.state)[path]["upload_revision"].clone();
+    let id=receipt["id"].as_str().expect("confirmed receipt");
+    assert_eq!(fs::read(h.state.join("wps-upload-history-v1").join(format!("{id}.revision"))).unwrap(),data);
+    let commits=h.server.commits().len();drop(sync);
+    state_lock(&h.server.state).omit_listing_sha=false;
+    let mut restarted=h.open();sync_ok(&h,&mut restarted);
+    assert_eq!(h.server.commits().len(),commits);assert_eq!(h.read_local(path),data);
+}
+
+#[test]
+fn wps_unavailable_receipt_readback_preserves_pending_and_recovers_without_echo(){
+    let h=Harness::new();let mut sync=h.open();sync_ok(&h,&mut sync);
+    let path="Root/receipt-interrupted.txt";let data=b"synthetic pending receipt bytes";
+    state_lock(&h.server.state).receipt_interrupted_fault=true;
+    let before=h.server.commits().len();h.write_local(path,data);
+    assert!(sync.sync(false).is_err(),"confirmation failure must surface");
+    let commits=h.server.commits();assert_eq!(commits.len(),before+1);let confirmed=&commits[before];assert_eq!(confirmed.name,"receipt-interrupted.txt");assert_eq!(confirmed.parent_id,ROOT_ID);let failed=state_lock(&h.server.state).receipt_failed_blobs.clone();assert!(!failed.is_empty(),"target verification fault must trigger");assert!(failed.iter().all(|id|*id==confirmed.id),"fault must match committed target");assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get(path).map(Vec::as_slice),Some(data.as_slice()));assert_eq!(h.read_local(path),data);
+    assert!(baseline_rows(&h.state).get(path).is_none(),"unconfirmed bytes cannot advance baseline");
+    let archive=h.state.join("wps-upload-history-v1");
+    let files:Vec<_>=fs::read_dir(&archive).unwrap().map(|e|fs::read(e.unwrap().path()).unwrap()).collect();
+    assert_eq!(files.iter().filter(|v|v.as_slice()==data).count(),1,"pending archived original retained");
+    drop(sync);
+    state_lock(&h.server.state).receipt_interrupted_fault=false;
+    let mut restarted=h.open();sync_ok(&h,&mut restarted);
+    assert_eq!(h.server.commits().len(),before+1,"do not repeat an uncertain committed upload");
+    assert_eq!(h.read_local(path),data);
+    assert!(baseline_rows(&h.state)[path]["upload_revision"]["id"].is_string());
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+/// Real fixed CLI subprocess + existing loopback WPS fixture; no desktop,
+/// global registration, live cloud, or external account is involved.
+#[test]
+fn wps_transfer_direction_matches_real_file_actions() {
+    use std::process::{Command, Stdio};
+    let exe=std::env::var_os("CLOUDSYNC_CONCURRENCY_CLI")
+        .map(PathBuf::from).unwrap_or_else(||PathBuf::from(env!("CARGO_BIN_EXE_cloudsync")));
+    if let Some(expected)=std::env::var_os("CLOUDSYNC_CONCURRENCY_CLI_SHA256") {
+        assert_eq!(sha256_hex(&fs::read(&exe).unwrap()),expected.to_string_lossy().to_ascii_lowercase());
+    }
+    let h=Harness::new();
+    let up:Vec<u8>=(0..(2*1024*1024+31)).map(|i|((i*17+i/251)%256) as u8).collect();
+    let down:Vec<u8>=(0..(2*1024*1024+17)).map(|i|((i*23+i/239)%256) as u8).collect();
+    let config=h.temp.path().join("direction-storage.json");
+    let mut cfg=h.config.clone();
+    for name in ["delete_remote","delete_local","cloud_files"] {cfg.options.insert(name.into(),"false".into());}
+    fs::write(&config,serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let step=|| {
+        let result=Command::new(&exe).arg("wps").arg("--root").arg(&h.root)
+            .arg("--state").arg(&h.state).arg("--storage").arg(&config).arg("--once")
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap();
+        assert!(result.status.success(),"fixture CLI did not complete");
+        String::from_utf8(result.stdout).unwrap().lines().filter_map(|line|line.strip_prefix("TRANSFER "))
+            .map(|line|serde_json::from_str::<Value>(line).expect("typed transfer event")).collect::<Vec<_>>()
+    };
+    let first=step(); assert!(first.iter().any(|e|e["direction"]=="download"));
+    h.server.fixture_update(201,&down);
+    h.write_local("Root/direction-upload.bin",&up);
+    let events=step();
+    for (path,direction,bytes) in [("Root/direction-upload.bin","upload",up.len()),("Root/hello.txt","download",down.len())] {
+        let own:Vec<_>=events.iter().filter(|e|e["path"].as_str().is_some_and(|s|s.replace('\\',"/")==path)).collect();
+        assert!(!own.is_empty(),"missing real transfer event for {path}");
+        assert_eq!(own[0]["phase"],"start"); assert_eq!(own[0]["completed_bytes"],0);
+        assert_eq!(own.last().unwrap()["phase"],"complete");
+        assert!(own.iter().all(|e| e["direction"]==direction),"direction drift for {path}");
+        let mut previous=0; let mut positive=false;
+        for e in own.iter().filter(|e|e["phase"]=="progress") {
+            let done=e["completed_bytes"].as_u64().expect("real byte count");
+            let total=e["total_bytes"].as_u64().expect("real total");
+            assert!(done>=previous&&done<=total);positive|=done>0;previous=done;
+        }
+        assert!(positive,"missing positive observed bytes for {path}");
+        assert_eq!(own.last().unwrap()["completed_bytes"].as_u64(),Some(bytes as u64));
+        assert_eq!(own.last().unwrap()["total_bytes"].as_u64(),Some(bytes as u64));
+    }
+    assert_eq!(h.server.child(ROOT_ID,"direction-upload.bin").unwrap().content,up);
+    assert_eq!(h.read_local("Root/hello.txt"),down);
+    assert!(h.server.auth_rejections().is_empty());
+    assert!(step().is_empty(),"unchanged third pass must not invent transfer events");
 }

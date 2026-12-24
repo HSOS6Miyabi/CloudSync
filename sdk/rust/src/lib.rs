@@ -27,10 +27,10 @@
 //!   (scoped, direct-child listing for lazy setup trees) and
 //!   [`ops::connection_test`] back setup wizards without rotating a freshly
 //!   entered session.
-//! * **Transparent transforms** — opt-in `compress` then `encrypt` stages on
-//!   the upload/download path using rclone/OpenList `crypt` content format
-//!   and gzip (`sgzip`) framing. See [`transform`], [`TransformConfig`] and
-//!   [`WpsClient::upload_file_with_stats`].
+//! * **Transparent transforms** — opt-in gzip (`sgzip` framing) or Zstd
+//!   compression, followed by rclone/OpenList-compatible `crypt` content
+//!   encryption when enabled. Downloads reverse that order. See [`transform`],
+//!   [`TransformConfig`] and [`WpsClient::upload_file_with_stats`].
 //!
 //! ## Quick start
 //!
@@ -118,9 +118,17 @@
 //! | `wps_email_helper` | Optional `wps-email-login.exe`/`.mjs` path; fallback `CLOUDSYNC_WPS_EMAIL_HELPER`, then auto-discovery in `tools/wps-email-login` |
 //! | `wps_email_headless`, `wps_email_timeout_secs` | Helper browser mode (default headless) and process timeout (default 240 s) |
 //! | `scope`, `folders` | Used by inspection/connection-test helpers |
-//! | `transform_compress` | `off` (default) or `gzip`; runs before encryption |
+//! | `transform_compress` | `off` (default), `gzip` or `zstd`; runs before encryption |
 //! | `transform_encrypt`, `transform_crypt_password`, `transform_crypt_password2` | rclone/OpenList-compatible crypt stage (off by default); passwords may instead be referenced via `credentials.transform_crypt_password[_2]` |
-//! | `transform_compress_level` | gzip level 1–9, default `6` |
+//! | `transform_compress_level` | level 1–9 for gzip (default `6`) or Zstd (default `3`); `-1` selects that mode's default |
+//!
+//! Content-format compatibility does not imply remote-layout interoperability.
+//! The WPS upload path stores one transformed object under the original name;
+//! it does not publish rclone Compress's data-plus-metadata sidecar pair or
+//! implement rclone/OpenList filename encryption. The separate `transform`
+//! helpers support rclone Compress pair formats for gzip and seekable Zstd;
+//! that is not a claim that WPS objects, other backends or existing repositories
+//! can be opened directly by those tools without a verified layout conversion.
 //!
 //! With transforms enabled, `WpsClient::download_to` returns plaintext in
 //! `Download::{file,size,hash,sha1}` and the stored object identity in

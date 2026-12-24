@@ -1812,6 +1812,11 @@ mod windows_cloud {
         assert_eq!(cloudsync::cloud::placeholder_is_excluded(&remote).unwrap(),Some(true));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&remote).unwrap(),Some(0),"excluding online-only must not fetch");
         assert_eq!(cloudsync::cloud::placeholder_is_excluded(&local).unwrap(),Some(true));
+        let excluded_remote_flags=cloudsync::cloud::shell_read_sync_flags(&remote);
+        let excluded_local_flags=cloudsync::cloud::shell_read_sync_flags(&local);
+        eprintln!("Shell excluded remote={excluded_remote_flags:?} local={excluded_local_flags:?}");
+        let shell_exclusion_observed=matches!(excluded_remote_flags,Ok(Some(flags)) if flags&0x100!=0)
+            &&matches!(excluded_local_flags,Ok(Some(flags)) if flags&0x100!=0);
         assert_eq!(fs::read(&local).unwrap(),bytes);
         assert_eq!(mock.blob_requests().len(),blobs);
         assert_eq!(mock.commits().len(),commits,"excluded local file must not upload");
@@ -1823,7 +1828,7 @@ mod windows_cloud {
         // Actual loopback object writes, held briefly at the response boundary
         // so the native file/directory status store can be observed mid-sync.
         mock.set_upload_response_delay(750);
-        mock.set_upload_read_delay(2);
+        mock.set_upload_read_delay(8); // real loopback socket backpressure leaves time to observe Explorer
         let observed_file=other.clone();
         let observed_folder=first.clone();
         let file_total=other_bytes.len() as u64;
@@ -1893,9 +1898,61 @@ mod windows_cloud {
         assert_eq!(fs::read(&local).unwrap(),bytes);
         assert_eq!(fs::read(&remote).unwrap(),remote_bytes);
         assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+        eprintln!("verified full-operation result: native exclusion={shell_exclusion_observed} progress={progress_observed}");
+        assert!(shell_exclusion_observed,"expected STS_EXCLUDED on both actual excluded placeholders in native Shell property store");
         assert!(progress_observed,"expected actual transfer progress in native file/folder Shell property store");
     }
 
+    #[test]
+    fn wps_fod_folder_rename_move_and_remove_preserve_nested_bytes(){
+        if !live(){return;}
+        let mock=MockWps::start();
+        let temp=tempfile::tempdir().unwrap();
+        let (root,state)=new_root(&temp,"wps-folder-operations");
+        let _cleanup=Cleanup{root:root.clone()};
+        let mut cfg=config(&mock,true);
+        // This mock is a wholly synthetic loopback drive; only our test
+        // creates or deletes these objects. Never apply these flags to live.
+        cfg.options.insert("delete_remote".into(),"true".into());
+        cfg.options.insert("delete_local".into(),"true".into());
+        let mut sync=WpsSync::open(&root,&state,&cfg).unwrap();
+        sync.sync(true).unwrap();
+        let team=root.join("Team");
+        let a=team.join("a");let b=team.join("b");
+        let old=a.join("nested");
+        fs::create_dir_all(&old).unwrap();fs::create_dir(&b).unwrap();
+        let bytes=data(67,7777);
+        fs::write(old.join("content.txt"),&bytes).unwrap();
+        sync.sync(true).unwrap();
+        assert!(placeholder_clean(&old.join("content.txt"),"Team/a/nested/content.txt"));
+        let renamed=a.join("renamed-folder");
+        fs::rename(&old,&renamed).unwrap();
+        sync.sync(true).unwrap();
+        let current=renamed.join("content.txt");let path="Team/a/renamed-folder/content.txt";
+        assert!(!old.exists());
+        assert!(placeholder_clean(&current,path));
+        assert_eq!(fs::read(&current).unwrap(),bytes);
+        assert!(baseline_paths(&state).iter().all(|p|!p.starts_with("Team/a/nested")));
+        let moved=b.join("moved-folder");
+        fs::rename(&renamed,&moved).unwrap();
+        sync.sync(true).unwrap();
+        let current=moved.join("content.txt");let path="Team/b/moved-folder/content.txt";
+        assert!(!renamed.exists());
+        assert!(placeholder_clean(&current,path));
+        assert_eq!(fs::read(&current).unwrap(),bytes);
+        let identity=cloudsync::cloud::wps_identity_at(&current).unwrap().unwrap();
+        assert_eq!(identity.path,path);let id=identity.file_id;
+        assert_eq!(mock.content(id),bytes);
+        assert!(baseline_paths(&state).iter().all(|p|!p.starts_with("Team/a/renamed-folder")));
+        fs::remove_file(&current).unwrap();fs::remove_dir(&moved).unwrap();
+        sync.sync(true).unwrap();
+        assert!(!moved.exists());
+        assert!(baseline_paths(&state).iter().all(|p|!p.starts_with("Team/b/moved-folder")));
+        assert!(mock.node_name(id).is_none());
+        sync.detach().unwrap();
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+    }
     #[test]
     fn wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png(){
         if !live(){return;}

@@ -124,16 +124,16 @@ impl WpsMediaService {
         let options = CloudMediaOptions::from_config(&config).context("resolve WPS cloud thumbnail media options")?;
         let client = wps365_sdk::WpsClient::from_config(&config, Some(state))
             .context("initialize WPS client for cloud thumbnails and properties")?;
-        if client.transform_active() {
-            eprintln!(
-                "WPS transparent transforms are enabled; cloud thumbnails may be unavailable for transformed cloud objects ({}).",
-                if policy == ThumbnailPolicy::Local {
-                    "local-only policy is configured; local thumbnails depend on the DocumentIndexer reading the local plaintext"
-                } else {
-                    "cloud failures automatically fall back to the local thumbnail when the policy allows it"
-                }
-            );
-        }
+        // Provider thumbnails cannot represent the locally decoded source when
+        // a transparent transform is active. Until authenticated self-hosted
+        // preview routing exists, permit only the resident-local path; the
+        // handler already excludes unavailable/partial data before decoding.
+        let policy = if client.transform_active() {
+            eprintln!("WPS transparent transforms are enabled; provider thumbnails disabled. Only resident local previews are available.");
+            ThumbnailPolicy::Local
+        } else {
+            policy
+        };
         Ok(Self { client, options, policy, baseline_db: state.join("wps-sync.db") })
     }
 
@@ -255,7 +255,7 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
                 if !server.w.path(&version.path).ok().is_some_and(|p|crate::cloud::local_thumbnail_available(&p).unwrap_or(false)){
                     continue;
                 }
-                let response = local_thumbnail(&server, &version, &before).await;
+                let response = local_thumbnail(&server, &version, &before, max_edge).await;
                 if response.status().is_success() {
                     return with_source(response, "local");
                 }

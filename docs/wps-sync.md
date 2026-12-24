@@ -1,5 +1,9 @@
 # WPS 365 双向同步
 
+> 当前产品候选的本机合成协议及文件操作已验证部分行为，不代表真实用户 WPS 工作区已完成首次同步。文中的实盘与 live 结果属于各段所注明的历史测试版本，不能代替当前版本验收。
+
+现有桌面传输进度为 WPS 规划中的实际文件数据传输聚合，仅在报告总量时显示百分比；尚未正式发布分别计量上传/下载的候选。Direct/Restic 不应据此宣传相同的字节反馈。普通退出不会为保留文件主动下载仅在线占位文件，明确选择保留本地文件并断开连接时才执行该独立操作。
+
 CloudSync 的第四种连接方式是 **WPS 365**。它不是把 WPS 当作普通网盘做单向镜像，而是使用 WPS 原生客户端的文件标识、版本与 Cookie 续期语义，完成本地目录与 WPS 云盘之间的双向同步。
 
 ## 用户流程
@@ -18,6 +22,14 @@ Windows 设置 → Account → Synchronization mode → **WPS 365** → **Set up
 4. **Review & connect**：审查账号、范围、本地目录和删除设置；**Test access** 会真实校验登录/列目录，并上传、回读、删除一个名称唯一的临时文件（默认在首个团队根，优先选择普通团队而不是自动备份空间；若清理失败会如实报告临时文件名）。保存后 Cookie 通过 Windows DPAPI 加密，启动时由桌面注入子进程环境。
 
 WPS 的 Files On-Demand 使用 Windows Cloud Filter，在支持它的 NTFS 卷默认启用；非 NTFS、无 `cldflt`/`cldapi` 的系统会明确提示并自动回退普通本地文件同步。离线时无法读取尚未水合的占位符，需要常驻 CloudSync WPS agent（仅 `--once` 结束后进程退出，无法水合，直到下次启动）。
+
+## 无条件写入供应商的版本保留
+
+WPS 的普通上传接口不能证明服务器提供 compare-and-swap（CAS）或强文件锁。CloudSync 不把一次版本检查或成功回执描述为跨客户端独占写入。成功提交之前，先在已绑定的本地私有索引中保存准确上传快照及持久记录；若后续发现已确认上传被另一远端版本代替，且不能证明内容仍相同，先保留旧版再更新 canonical 文件。
+
+保留版本在同步根的 `.cloudsync-retained/` 下按原相对目录展示，文件名带 `conflict copy upload` 和唯一版本 ID。这是本地-only 的恢复目录，不参与同步，不随原选中目录删除或远端编辑回写，也不会因正常远端更新额外创建云端文件。若确认要把旧版作为独立云文件共享，可复制到正常同步目录。其独立原始归档在私有索引 `wps-upload-history-v1` 中，不能通过修改展示副本来改变历史。软件目前不自动清理这些上传归档；需确保本地空间充足。私有存储无法验证或保存失败时停止本次上传，避免在未保存版本时进行不可恢复的供应商写入。
+
+当本地与远端自同一 baseline 同时出现可见修改时，仍使用原有明确冲突策略；上述历史保留仅解决供应商不能证明 CAS 的已确认上传后继覆盖情形。当前并非跨设备强锁或第三方服务器版本保证。
 
 ## 配置
 
@@ -253,7 +265,7 @@ cargo test -p wps365-sdk --test transform
 | `GET /api/v3/groups/2522670793/files/512339766031/thumbnail[?redirect=false&w=256&h=256]` | 对 JPEG、PPTX、PDF、POF 都返回 HTTP 403 `thumbnailNotSupported`；`/api/v1/thumbnail/{id}` 返回 405。两者不作为实现来源。 |
 | `GET /api/v5/files/512339766031/metadata?include=group&review=true&with_link=true` | HTTP 200；`fileinfo` 含 `IMG_6283.JPG`、fsize 2315841、fsha、fver=1、user_nickname、link_id/link_url；`groupinfo` 为「我的企业文档」；`file_zone={bucket:"wps-file",region:"beijing",vendor:"obscn"}`；`user_acl` 全量 ACL；`file_acl` 仅 `modify:"1"`。 |
 
-`file_acl`/`user_acl` 的取值可能是数字 `0/1` 或字符串 `"0"/"1"`（实测两种都出现）；实现统一归一化为布尔值，同时在 `attributes` 中保留原始字符串。PPTX/PDF/POF 的 `thumbnailNotSupported` 是正常“不支持”而非异常；`cloud_first` 下会自动回退本地缩略图，`local_first` 下不会请求云端。
+`file_acl`/`user_acl` 的取值可能是数字 `0/1` 或字符串 `"0"/"1"`（实测两种都出现）；实现统一归一化为布尔值，同时在 `attributes` 中保留原始字符串。PPTX/PDF/POF 的 `thumbnailNotSupported` 是正常“不支持”而非异常；`cloud_first` 下云端不支持时尝试本地缩略图；`local_first` 先尝试本地，缺失或不可用才尝试云端；只有 `local` 策略始终不请求云端。
 
 ### SDK API（`sdk/rust/src/cloud_media.rs`）
 
@@ -298,7 +310,7 @@ cloudsync.exe server --root <WPS同步根> --state <WPS同步的state目录> --l
 
 ### 桌面 GUI 集成（WPS 模式，2026-12-22）
 
-**接线**（`windows/main.cpp`）：WPS 模式连接时 GUI 同时启动 `wps` 同步代理与一个**仅回环、需认证**的云端媒体 `cloudsync server`；断开、切换模式、代理退出或退出应用时两者一起停止。
+**接线**（`windows/main.cpp`）：WPS 模式连接时 GUI 先启动 `wps` 同步代理；首次收到该代理真实 `SYNC OK` 后，才启动一个**仅回环、需认证**的云端媒体 `cloudsync server`。首次同步尚未成功时预览显示等待说明，不主动启动媒体服务；成功后可正常自动启动或在失败时通过预览重试。断开、切换模式、代理退出或退出应用时停止媒体服务。
 
 ```text
 cloudsync.exe server --root <WPS 同步根> --state <同一 state 目录> --listen 127.0.0.1:0 --shared-workspace

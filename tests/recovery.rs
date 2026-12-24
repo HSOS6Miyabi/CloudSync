@@ -260,3 +260,289 @@ fn file_only_restore_starts_new_history_and_recovers_client_data(){
     }
     running.finish();
 }
+
+
+// The fixture deliberately discards the observed successful commit response
+// before closing the router. This is a logical lost receipt test, NOT a real
+// network interruption, process crash or power-loss simulation.
+#[tokio::test]
+async fn complete_replacement_stage_and_discarded_receipt_survive_normal_reopen(){
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("server");
+    let state=t.path().join("server-index");
+    let fresh=t.path().join("fresh-client");
+    let fresh_state=t.path().join("fresh-index");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&fresh).unwrap();
+    let old=b"independent synthetic old logical version".to_vec();
+    let neighbor=b"independent adjacent sentinel".to_vec();
+    let new=data(2*MAX_CHUNK+113);
+    fs::write(root.join("target.bin"),&old).unwrap();
+    fs::write(root.join("neighbor.bin"),&neighbor).unwrap();
+    let neighbor_mtime=fs::metadata(root.join("neighbor.bin")).unwrap().modified().unwrap();
+
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let app=s.router();
+    let (epoch,before,old_entry,neighbor_entry)={
+        let db=s.db.lock().unwrap();
+        (db.epoch().unwrap(),db.seq().unwrap(),db.entry("target.bin").unwrap(),db.entry("neighbor.bin").unwrap())
+    };
+    assert!(old_entry.same(&manifest(&old[..]).unwrap().entry()));
+    let new_manifest=manifest(&new[..]).unwrap();
+    assert!(new_manifest.chunks.len()>1);
+    let mutation=Mutation{id:digest(b"synthetic-replacement-receipt"),
+        path:"target.bin".into(),epoch:epoch.clone(),basis:old_entry.revision,entry:new_manifest.entry()};
+    let upload=Upload{mutation:mutation.clone(),manifest:new_manifest.clone()};
+    let missing=prepare(&app,&upload).await;
+    assert!(missing.committed.is_none()&&!missing.missing.is_empty());
+    for i in missing.missing{
+        let c=&new_manifest.chunks[i];
+        let bytes=new[c.offset as usize..c.offset as usize+c.len as usize].to_vec();
+        assert_eq!(request(&app,Method::PUT,&format!("/v1/upload/chunk?id={}&index={i}",mutation.id),bytes).await.0,StatusCode::NO_CONTENT);
+    }
+    // Re-prepare proves every chunk present and synchronizes the complete
+    // staged payload via the ordinary API; it must not publish anything.
+    let ready=prepare(&app,&upload).await;
+    assert!(ready.missing.is_empty()&&ready.committed.is_none());
+    assert_eq!(fs::read(root.join("target.bin")).unwrap(),old);
+    {
+        let db=s.db.lock().unwrap();
+        assert_eq!(db.seq().unwrap(),before);
+        assert!(db.pending().unwrap().is_none()&&db.receipt(&mutation).unwrap().is_none());
+        assert!(cloudsync::storage::list(&db,Some("target.bin"),None,100).unwrap().is_empty());
+    }
+    drop(app);drop(s);
+
+    // Ordinary clean server reopening must not publish uncommitted staging.
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let app=s.router();
+    assert_eq!(fs::read(root.join("target.bin")).unwrap(),old);
+    let (status,body)=request(&app,Method::GET,"/v1/snapshot",vec![]).await;
+    assert_eq!(status,StatusCode::OK);
+    let snapshot:cloudsync::index::Snapshot=serde_json::from_slice(&body).unwrap();
+    assert_eq!(snapshot.epoch,epoch);assert_eq!(snapshot.seq,before);
+    assert!(snapshot.entries["target.bin"].same(&old_entry));
+    assert_eq!(snapshot.entries["target.bin"].revision,old_entry.revision);
+    assert!(snapshot.entries["neighbor.bin"].same(&neighbor_entry));
+    let ready=prepare(&app,&upload).await;
+    assert!(ready.missing.is_empty()&&ready.committed.is_none());
+
+    // Successful server-side response exists, but the fixture never uses
+    // its body as the client's receipt. The authoritative server receipt
+    // and later retry must independently establish what actually committed.
+    let discarded=commit(&app,&mutation).await;
+    assert_eq!(discarded.0,StatusCode::OK);
+    drop(discarded);
+    assert_eq!(fs::read(root.join("target.bin")).unwrap(),new);
+    let (committed,after,old_version_id)={
+        let db=s.db.lock().unwrap();
+        let row=db.receipt(&mutation).unwrap().expect("persisted operation receipt");
+        assert!(row.same(&new_manifest.entry()));
+        assert!(db.pending().unwrap().is_none());
+        let count:i64=db.db.query_row("SELECT COUNT(*) FROM receipts WHERE id=?1",[&mutation.id],|r|r.get(0)).unwrap();
+        assert_eq!(count,1);
+        let after=db.seq().unwrap();
+        assert_eq!(after,before+1,"one logical commit only");
+        let versions=cloudsync::storage::list(&db,Some("target.bin"),None,100).unwrap();
+        assert_eq!(versions.len(),1);assert!(versions[0].entry.same(&old_entry));
+        (row,after,versions[0].id.clone())
+    };
+    assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),neighbor);
+    assert_eq!(fs::metadata(root.join("neighbor.bin")).unwrap().modified().unwrap(),neighbor_mtime);
+    drop(app);drop(s);
+
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let app=s.router();
+    // Exact same ordinary mutation: no second publication or duplicate row.
+    let retry=prepare(&app,&upload).await;
+    assert!(retry.missing.is_empty());assert_eq!(retry.committed,Some(committed.clone()));
+    let (status,body)=commit(&app,&mutation).await;
+    assert_eq!(status,StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Entry>(&body).unwrap(),committed);
+    let (status,body)=request(&app,Method::GET,&format!("/v1/history/file?id={old_version_id}"),vec![]).await;
+    assert_eq!(status,StatusCode::OK);
+    assert_eq!(body,old,"historical version exact through normal read API");
+    {
+        let db=s.db.lock().unwrap();
+        assert_eq!(db.epoch().unwrap(),epoch);assert_eq!(db.seq().unwrap(),after);
+        assert!(db.pending().unwrap().is_none());
+        let count:i64=db.db.query_row("SELECT COUNT(*) FROM receipts WHERE id=?1",[&mutation.id],|r|r.get(0)).unwrap();
+        assert_eq!(count,1);
+        let versions=cloudsync::storage::list(&db,Some("target.bin"),None,100).unwrap();
+        assert_eq!(versions.len(),1);assert_eq!(versions[0].id,old_version_id);
+        assert!(db.entry("neighbor.bin").unwrap().same(&neighbor_entry));
+    }
+    drop(app);
+    // The existing loopback test helper starts an ordinary server; no CFAPI,
+    // system registration, external endpoint or actual account is involved.
+    let server=s.clone();
+    let local=fresh.clone();let local_state=fresh_state.clone();
+    let expect=new.clone();let adjacent=neighbor.clone();
+    tokio::task::spawn_blocking(move||{
+        let running=serve(server,"127.0.0.1:0".into());
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            let mut client=Client::open(&local,&local_state,running.url.clone(),TOKEN.into(),false).unwrap();
+            client.sync_once(true).unwrap();
+            assert_eq!(fs::read(local.join("target.bin")).unwrap(),expect);
+            assert_eq!(fs::read(local.join("neighbor.bin")).unwrap(),adjacent);
+            client.sync_once(true).unwrap();
+            assert_eq!(fs::read(local.join("target.bin")).unwrap(),expect);
+        }));
+        running.finish();
+        if let Err(err)=result{std::panic::resume_unwind(err);}
+    }).await.unwrap();
+    assert_eq!(s.db.lock().unwrap().seq().unwrap(),after,"fresh reads must not republish");
+    assert_eq!(fs::read(root.join("target.bin")).unwrap(),new);
+    assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),neighbor);
+    assert_eq!(fs::metadata(root.join("neighbor.bin")).unwrap().modified().unwrap(),neighbor_mtime);
+}
+
+#[tokio::test]
+async fn partial_upload_reservation_survives_reopen_and_releases_for_waiting_upload(){
+    use cloudsync::storage::{Policy,Usage};
+
+    async fn usage(app:&Router)->Usage{
+        let (status,raw)=request(app,Method::GET,"/v1/usage",vec![]).await;
+        assert_eq!(status,StatusCode::OK);
+        serde_json::from_slice(&raw).unwrap()
+    }
+    fn counters(u:&Usage)->(u64,u64,u64,u64){
+        (u.live_bytes,u.history_bytes,u.staging_bytes,u.unmanaged_bytes)
+    }
+    async fn send_missing(app:&Router,u:&Upload,bytes:&[u8],indices:&[usize]){
+        for &i in indices{
+            let c=&u.manifest.chunks[i];
+            let lo=c.offset as usize;
+            let hi=lo+c.len as usize;
+            let url=format!("/v1/upload/chunk?id={}&index={i}",u.mutation.id);
+            assert_eq!(request(app,Method::PUT,&url,bytes[lo..hi].to_vec()).await.0,StatusCode::NO_CONTENT);
+        }
+    }
+    async fn assert_waiting_upload_is_preserved(
+        s:&Server,app:&Router,a:&Upload,b:&Upload,
+        expected:(u64,u64,u64,u64),seq:u64,neighbor:&Entry,
+        stage_bytes:&[u8],info_bytes:&[u8],neighbor_mtime:std::time::SystemTime
+    ){
+        let (status,error)=request(app,Method::POST,"/v1/upload",serde_json::to_vec(b).unwrap()).await;
+        assert_eq!(status,StatusCode::CONFLICT);
+        assert!(String::from_utf8(error).unwrap().contains("staging storage quota exceeded"));
+        assert_eq!(counters(&usage(app).await),expected);
+        let db=s.db.lock().unwrap();
+        assert_eq!(db.seq().unwrap(),seq);
+        assert_eq!(db.epoch().unwrap(),a.mutation.epoch);
+        assert_eq!(db.entry("neighbor.bin").unwrap(),*neighbor);
+        assert!(!db.entry(&a.mutation.path).unwrap().exists());
+        assert!(!db.entry(&b.mutation.path).unwrap().exists());
+        assert!(db.pending().unwrap().is_none());
+        assert!(db.receipt(&a.mutation).unwrap().is_none());
+        assert!(db.receipt(&b.mutation).unwrap().is_none());
+        drop(db);
+        let stage=s.w.work.join(format!("upload-{}",a.mutation.id));
+        let info=s.w.work.join(format!("upload-{}.json",a.mutation.id));
+        assert_eq!(fs::read(&stage).unwrap(),stage_bytes);
+        assert_eq!(fs::read(&info).unwrap(),info_bytes);
+        assert!(!s.w.work.join(format!("upload-{}",b.mutation.id)).exists());
+        assert!(!s.w.work.join(format!("upload-{}.json",b.mutation.id)).exists());
+        assert!(!s.w.root.join(&a.mutation.path).exists());
+        assert!(!s.w.root.join(&b.mutation.path).exists());
+        assert_eq!(fs::read(s.w.root.join("neighbor.bin")).unwrap(),b"ordinary unchanged neighbor");
+        assert_eq!(fs::metadata(s.w.root.join("neighbor.bin")).unwrap().modified().unwrap(),neighbor_mtime);
+    }
+
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("files");let state=t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let neighbor_path=root.join("neighbor.bin");
+    fs::write(&neighbor_path,b"ordinary unchanged neighbor").unwrap();
+    let neighbor_mtime=fs::metadata(&neighbor_path).unwrap().modified().unwrap();
+    let bytes_a=data(2*MAX_CHUNK+37);
+    let bytes_b=b"ordinary waiting second upload".to_vec();
+    let mf_a=manifest(&bytes_a[..]).unwrap();
+    let mf_b=manifest(&bytes_b[..]).unwrap();
+    assert!(mf_a.chunks.len()>1);
+    assert!(mf_a.size>mf_b.size);
+    let policy=Policy{staging_bytes:mf_a.size,..Policy::default()};
+    let s=Server::open_with_policy(&root,&state,TOKEN.into(),policy.clone()).unwrap();
+    let app=s.router();
+    let (epoch,seq,neighbor)={
+        let db=s.db.lock().unwrap();
+        (db.epoch().unwrap(),db.seq().unwrap(),db.entry("neighbor.bin").unwrap())
+    };
+    let a=Upload{mutation:Mutation{id:digest(b"ordinary partial reserved upload"),path:"a.bin".into(),
+        epoch:epoch.clone(),basis:0,entry:mf_a.entry()},manifest:mf_a.clone()};
+    let b=Upload{mutation:Mutation{id:digest(b"ordinary waiting second upload"),path:"b.bin".into(),
+        epoch:epoch.clone(),basis:0,entry:mf_b.entry()},manifest:mf_b.clone()};
+    let initial=usage(&app).await;
+    assert_eq!(initial.staging_bytes,0);
+    assert_eq!(initial.live_bytes,b"ordinary unchanged neighbor".len() as u64);
+    let reserved=(initial.live_bytes,initial.history_bytes,mf_a.size,initial.unmanaged_bytes);
+
+    let first=prepare(&app,&a).await;
+    assert!(first.committed.is_none());
+    assert_eq!(first.missing.len(),mf_a.chunks.len());
+    assert_eq!(counters(&usage(&app).await),reserved);
+    let first_chunk=first.missing[0];
+    send_missing(&app,&a,&bytes_a,&[first_chunk]).await;
+    let stage=s.w.work.join(format!("upload-{}",a.mutation.id));
+    let info=s.w.work.join(format!("upload-{}.json",a.mutation.id));
+    let stage_bytes=fs::read(&stage).unwrap();
+    let info_bytes=fs::read(&info).unwrap();
+    assert_eq!(stage_bytes.len() as u64,mf_a.size);
+    let c=&mf_a.chunks[first_chunk];let lo=c.offset as usize;let hi=lo+c.len as usize;
+    assert_eq!(&stage_bytes[lo..hi],&bytes_a[lo..hi]);
+    let expected_missing:Vec<_>=first.missing.into_iter().filter(|i|*i!=first_chunk).collect();
+    assert!(!expected_missing.is_empty());
+
+    assert_waiting_upload_is_preserved(&s,&app,&a,&b,reserved,seq,&neighbor,&stage_bytes,&info_bytes,neighbor_mtime).await;
+    let resumed=prepare(&app,&a).await;
+    assert!(resumed.committed.is_none());
+    assert_eq!(resumed.missing,expected_missing);
+    assert_waiting_upload_is_preserved(&s,&app,&a,&b,reserved,seq,&neighbor,&stage_bytes,&info_bytes,neighbor_mtime).await;
+    drop(app);drop(s);
+
+    // A normal reopen must keep the entire reservation, even though only one
+    // ordinary chunk has been uploaded. The same request must not reserve twice.
+    let s=Server::open_with_policy(&root,&state,TOKEN.into(),policy).unwrap();let app=s.router();
+    assert_waiting_upload_is_preserved(&s,&app,&a,&b,reserved,seq,&neighbor,&stage_bytes,&info_bytes,neighbor_mtime).await;
+    let resumed=prepare(&app,&a).await;
+    assert!(resumed.committed.is_none());
+    assert_eq!(resumed.missing,expected_missing);
+    assert_waiting_upload_is_preserved(&s,&app,&a,&b,reserved,seq,&neighbor,&stage_bytes,&info_bytes,neighbor_mtime).await;
+    send_missing(&app,&a,&bytes_a,&resumed.missing).await;
+    assert_eq!(counters(&usage(&app).await),reserved);
+    assert_eq!(fs::read(&stage).unwrap(),bytes_a);
+    let (status,raw)=commit(&app,&a.mutation).await;
+    assert_eq!(status,StatusCode::OK);
+    let ack_a:Entry=serde_json::from_slice(&raw).unwrap();
+    assert_eq!(ack_a.hash,mf_a.hash);assert_eq!(ack_a.size,mf_a.size);
+    assert_eq!(fs::read(root.join(&a.mutation.path)).unwrap(),bytes_a);
+    assert!(!stage.exists());assert!(!info.exists());
+    assert_eq!(counters(&usage(&app).await),(initial.live_bytes+mf_a.size,initial.history_bytes,0,initial.unmanaged_bytes));
+    assert_eq!(s.db.lock().unwrap().seq().unwrap(),seq+1);
+
+    // Release capacity by completing the legitimate first operation, not
+    // deleting its staging artifacts from outside the implementation.
+    let waiting=prepare(&app,&b).await;
+    assert!(waiting.committed.is_none());
+    assert_eq!(waiting.missing.len(),mf_b.chunks.len());
+    assert_eq!(counters(&usage(&app).await),(initial.live_bytes+mf_a.size,initial.history_bytes,mf_b.size,initial.unmanaged_bytes));
+    send_missing(&app,&b,&bytes_b,&waiting.missing).await;
+    let (status,raw)=commit(&app,&b.mutation).await;
+    assert_eq!(status,StatusCode::OK);
+    let ack_b:Entry=serde_json::from_slice(&raw).unwrap();
+    assert_eq!(ack_b.hash,mf_b.hash);assert_eq!(ack_b.size,mf_b.size);
+    assert!(!s.w.work.join(format!("upload-{}",b.mutation.id)).exists());
+    assert!(!s.w.work.join(format!("upload-{}.json",b.mutation.id)).exists());
+    assert_eq!(counters(&usage(&app).await),(initial.live_bytes+mf_a.size+mf_b.size,initial.history_bytes,0,initial.unmanaged_bytes));
+    assert_eq!(fs::read(root.join(&a.mutation.path)).unwrap(),bytes_a);
+    assert_eq!(fs::read(root.join(&b.mutation.path)).unwrap(),bytes_b);
+    assert_eq!(fs::read(&neighbor_path).unwrap(),b"ordinary unchanged neighbor");
+    assert_eq!(fs::metadata(&neighbor_path).unwrap().modified().unwrap(),neighbor_mtime);
+    let db=s.db.lock().unwrap();
+    assert_eq!(db.seq().unwrap(),seq+2);
+    assert_eq!(db.epoch().unwrap(),epoch);
+    assert_eq!(db.entry("neighbor.bin").unwrap(),neighbor);
+    assert!(db.pending().unwrap().is_none());
+    assert_eq!(db.receipt(&a.mutation).unwrap(),Some(ack_a));
+    assert_eq!(db.receipt(&b.mutation).unwrap(),Some(ack_b));
+}

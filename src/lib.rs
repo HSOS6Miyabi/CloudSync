@@ -2,6 +2,7 @@ pub mod model;
 pub mod index;
 pub mod server;
 pub mod client;
+pub mod pause_hydration;
 pub mod cloud;
 pub mod listener;
 pub mod observer;
@@ -16,6 +17,27 @@ pub mod storage;
 pub mod update;
 pub mod clientdb;
 pub mod exclusions;
+pub mod allow_roots;
+pub mod selection_tree;
+#[cfg(windows)]
+pub mod direct_selection;
+pub mod processor_policy;
+pub mod logical_object;
+pub mod streaming_object;
+pub mod local_managed_repository;
+#[cfg(windows)]
+mod managed_local_security;
+mod local_apply_contract;
+#[cfg(windows)]
+mod local_apply_executor;
+#[cfg(windows)]
+mod local_apply_journal;
+#[cfg(windows)]
+pub mod managed_local_profile;
+pub mod storage_capability;
+pub mod immutable_pack;
+pub mod repository_key_codec;
+pub mod sync_coordinator;
 pub mod workspaces;
 pub mod desktop_ipc;
 
@@ -33,6 +55,22 @@ pub mod restic_workspace;
 
 pub mod backup_changes;
 pub mod document_indexer;
+pub mod desktop_preview;
+pub mod preview_pack;
 pub mod vfs_mount;
 mod indexer_pipe;
 mod indexer_shared_memory;
+pub mod ordinary_file;
+pub mod ordinary_reconcile;
+pub(crate) mod ordinary_local_pair;
+pub use ordinary_local_pair::{run_ordinary_local,OrdinaryLocalOptions};
+pub(crate) mod ordinary_visible;
+pub(crate) mod managed_store;
+pub(crate) mod managed_tree_plan;
+pub(crate) mod managed_tree_executor;
+#[cfg(test)] mod managed_authority_http;
+#[cfg(test)] mod history_metadata_codec;
+
+#[cfg(windows)]
+pub(crate) mod sftp_native;
+pub(crate) mod trust_binding;

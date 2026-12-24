@@ -571,6 +571,12 @@ HttpResponse http_get(unsigned short port, const std::wstring& path_and_query, c
     if (!connection) { out.error = L"connect"; close(); return out; }
     request = WinHttpOpenRequest(connection, L"GET", path_and_query.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
     if (!request) { out.error = L"request"; close(); return out; }
+    // The endpoint is a profile-bound local authenticated service. Never
+    // follow a redirect to another path/origin with its authorization header.
+    DWORD redirect_policy=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if(!WinHttpSetOption(request,WINHTTP_OPTION_REDIRECT_POLICY,&redirect_policy,sizeof(redirect_policy))){
+        out.error=L"redirect policy";close();return out;
+    }
     std::wstring headers = L"Authorization: Bearer " + token + L"\r\nAccept: application/json, image/*\r\nCache-Control: no-store\r\n";
     if (!WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request, nullptr)) {
         out.error = L"send"; close(); return out;
@@ -781,9 +787,8 @@ bool needs_recall(const std::wstring& path,DWORD attributes){
             resident=((attributes|tag.FileAttributes)&recall)==0;
         }else{
             const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
-            if(state!=CF_PLACEHOLDER_STATE_INVALID&&(state&CF_PLACEHOLDER_STATE_PLACEHOLDER)&&
-               !(state&CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)){
-                resident=!(state&CF_PLACEHOLDER_STATE_PARTIAL)&&!((attributes|tag.FileAttributes)&recall);
+            if(state!=CF_PLACEHOLDER_STATE_INVALID&&(state&CF_PLACEHOLDER_STATE_PLACEHOLDER)){
+                resident=!(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK))&&!((attributes|tag.FileAttributes)&recall);
                 if(!resident){
                     LARGE_INTEGER length{};
                     std::vector<uint8_t> buf(sizeof(CF_PLACEHOLDER_STANDARD_INFO)+4096);
@@ -796,6 +801,25 @@ bool needs_recall(const std::wstring& path,DWORD attributes){
                             (info->ValidatedDataSize.QuadPart>=0&&info->ModifiedDataSize.QuadPart>=0&&
                              info->ValidatedDataSize.QuadPart<=length.QuadPart&&
                              info->ModifiedDataSize.QuadPart==length.QuadPart-info->ValidatedDataSize.QuadPart);
+                        if(resident&&(state&CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)){
+                            resident=false;
+                            if(info->InSyncState==CF_IN_SYNC_STATE_IN_SYNC&&info->ValidatedDataSize.QuadPart==length.QuadPart&&
+                               info->ModifiedDataSize.QuadPart==0){
+                                BY_HANDLE_FILE_INFORMATION a{},b{};FILE_ATTRIBUTE_TAG_INFO fresh{};LARGE_INTEGER new_length{};
+                                HANDLE h2=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+                                    OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);
+                                if(h2!=INVALID_HANDLE_VALUE){
+                                    if(GetFileInformationByHandle(h,&a)&&GetFileInformationByHandle(h2,&b)&&
+                                       a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow&&
+                                       GetFileSizeEx(h2,&new_length)&&new_length.QuadPart==length.QuadPart&&
+                                       GetFileInformationByHandleEx(h2,FileAttributeTagInfo,&fresh,sizeof(fresh))){
+                                        const auto now=CfGetPlaceholderStateFromAttributeTag(fresh.FileAttributes,fresh.ReparseTag);
+                                        resident=now!=CF_PLACEHOLDER_STATE_INVALID&&(now&CF_PLACEHOLDER_STATE_PLACEHOLDER)&&!(now&CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK);
+                                    }
+                                    CloseHandle(h2);
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -28,28 +28,36 @@ async fn document_routes_require_authentication_and_current_version() {
             let hit = hit.clone(); let wrong = wrong.clone();
             async move { Json(json!({"hits":[hit, wrong]})) }
         }))
-        .route("/api/cloud-export/thumbnail", get(|| async {
-            ([("content-type", "image/png")], b"\x89PNG\r\n\x1a\n".as_slice())
+        .route("/api/cloud-export/thumbnail", get(|axum::extract::Query(q):axum::extract::Query<std::collections::HashMap<String,String>>| async move {
+            if q.get("max_edge").map(String::as_str) != Some("128") { return axum::response::IntoResponse::into_response(StatusCode::BAD_REQUEST); }
+            let img=image::RgbImage::from_fn(256,144,|x,y|image::Rgb([x as u8,y as u8,80]));
+            let mut bytes=Vec::new();
+            image::ImageEncoder::write_image(image::codecs::png::PngEncoder::new(&mut bytes),img.as_raw(),256,144,image::ExtendedColorType::Rgb8).unwrap();
+            axum::response::IntoResponse::into_response(([("content-type","image/png")],bytes))
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, sidecar).await.unwrap() });
     let app = server.with_document_indexer(&url, "a".repeat(24)).unwrap().router();
     let request = |modified: &str, authorized: bool| {
-        let mut b = Request::builder().uri(format!("/v1/thumbnail?path=report.txt&modified={modified}&size={}",e.size));
+        let mut b = Request::builder().uri(format!("/v1/thumbnail?path=report.txt&modified={modified}&size={}&max_edge=128",e.size));
         if authorized { b = b.header("authorization", format!("Bearer {token}")); }
         b.body(Body::empty()).unwrap()
     };
     assert_eq!(app.clone().oneshot(request(&modified, false)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     assert_eq!(app.clone().oneshot(request("0", true)).await.unwrap().status(), StatusCode::CONFLICT);
-    assert_eq!(app.clone().oneshot(request(&modified, true)).await.unwrap().status(), StatusCode::OK);
+    let response=app.clone().oneshot(request(&modified,true)).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    let body=axum::body::to_bytes(response.into_body(),1024*1024).await.unwrap();
+    let decoded=image::load_from_memory(&body).unwrap();
+    assert_eq!((decoded.width(),decoded.height()),(128,72));
     let response = app.clone().oneshot(Request::builder().uri(format!("/v1/index/document?path=report.txt&modified={modified}&size={}&offset=0&limit=20",e.size))
         .header("authorization",format!("Bearer {token}")).body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(),StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(),1024*1024).await.unwrap();
     let page:serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(page["content"],"report");
-    let response = app.clone().oneshot(Request::builder().uri(format!("/v1/thumbnail?path=report.txt&modified=0&size={}&hash={}",e.size,e.hash))
+    let response = app.clone().oneshot(Request::builder().uri(format!("/v1/thumbnail?path=report.txt&modified=0&size={}&hash={}&max_edge=128",e.size,e.hash))
         .header("authorization",format!("Bearer {token}")).body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(),StatusCode::OK);
     let response = app.oneshot(Request::builder().method("POST").uri("/v1/index/search")

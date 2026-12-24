@@ -67,11 +67,6 @@ $manifest = @"
        <desktop5:Verb Id="CloudSyncOpenFolder" Clsid="c41ee697-c171-4b53-bc66-d48830897a46"/>
        <desktop5:Verb Id="CloudSyncPinFolder" Clsid="c41ee697-c171-4b53-bc66-d48830897a47"/>
       </desktop5:ItemType>
-      <desktop5:ItemType Type="Drive">
-       <desktop5:Verb Id="CloudSyncUnmountDrive" Clsid="c41ee697-c171-4b53-bc66-d48830897a45"/>
-       <desktop5:Verb Id="CloudSyncOpenDrive" Clsid="c41ee697-c171-4b53-bc66-d48830897a46"/>
-       <desktop5:Verb Id="CloudSyncPinDrive" Clsid="c41ee697-c171-4b53-bc66-d48830897a47"/>
-      </desktop5:ItemType>
      </desktop4:FileExplorerContextMenus>
     </desktop4:Extension>
    </Extensions>

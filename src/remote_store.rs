@@ -4,6 +4,10 @@ use anyhow::{bail,ensure,Context,Result};
 use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,HashMap},fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf},sync::{Arc,Mutex},time::Duration};
 use opendal::{Operator,ErrorKind};
+#[path="webdav_transport.rs"]
+mod webdav_transport;
+#[path="sftp_path_mapping.rs"]
+mod sftp_path_mapping;
 
 pub fn initialize_tls(){
     static TLS:std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -28,6 +32,12 @@ impl Config{
         for key in ["multipart_part_mib","multipart_concurrency"]{
             if identity.backend=="s3"{identity.options.remove(key);}
         }
+        if identity.backend=="webdav"{
+            for key in webdav_transport::OPTION_KEYS{
+                identity.options.remove(key);
+                identity.credentials.remove(key);
+            }
+        }
         Ok(crate::model::digest(&serde_json::to_vec(&identity)?))
     }
     /// Identify the destination independently of credentials and transfer tuning.
@@ -40,7 +50,18 @@ impl Config{
         }
         Ok(crate::model::digest(&serde_json::to_vec(&(&self.backend,options,credentials))?))
     }
-    pub fn open(&self)->Result<Store>{
+    pub fn open(&self)->Result<Store>{self.open_for(false)}
+    pub(crate) fn open_direct(&self)->Result<Store>{self.open_for(true)}
+    fn open_for(&self,direct:bool)->Result<Store>{self.open_for_report(direct,true,None)}
+    pub(crate) fn reopen_sftp_direct(&self,previous:&Store)->Result<Store>{
+        ensure!(self.backend=="sftp","only SFTP supports this reconnect path");
+        let Store::Sftp(previous)=previous else{bail!("SFTP reconnect requires an established SFTP binding")};
+        self.open_for_report(true,false,Some(previous.as_ref()))
+    }
+    fn open_for_report(&self,direct:bool,report:bool,previous:Option<&Sftp>)->Result<Store>{
+        // Strict lexical mapping validation precedes credential resolution and
+        // connection. The mapping is saved only; ordinary SFTP stays in use.
+        let mapping=sftp_path_mapping::LexicalMapping::from_options(&self.backend,&self.options,&self.credentials)?;
         initialize_tls();
         let mut options:HashMap<String,String>=self.options.clone().into_iter().collect();
         for (k,v) in &self.credentials{
@@ -67,28 +88,31 @@ impl Config{
             return Ok(Store::Local(root.canonicalize()?))
         }
         if self.backend=="sftp"{
-            return Ok(Store::Sftp(Arc::new(Sftp::connect(&options)?)));
+            return Ok(Store::Sftp(Arc::new(Sftp::connect(&options,direct,report,previous,mapping)?)));
         }
+        if matches!(self.backend.as_str(),"ftp"|"ftps"){return Ok(Store::Ftp(Arc::new(Ftp::new(&options,&self.backend)?)));}
         // OpenDAL shares its HTTP transport across operators. Keep its executor
         // alive when one of several simultaneous storage sessions is closed.
         static STORAGE_RUNTIME:std::sync::OnceLock<Result<Arc<tokio::runtime::Runtime>,String>>=std::sync::OnceLock::new();
         let runtime=STORAGE_RUNTIME.get_or_init(||tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().map(Arc::new).map_err(|e|e.to_string())).as_ref().map_err(|e|anyhow::anyhow!("initialize storage runtime: {e}"))?.clone();
         let guard=runtime.enter();
-        let ftp=if matches!(self.backend.as_str(),"ftp"|"ftps"){
-            Some(Arc::new(Ftp::new(&options,&self.backend)?))
-        }else{None};
-        if self.backend=="webdav"{
+        if self.backend!="webdav"{ensure!(!options.contains_key("tls_ca_file"),"tls_ca_file is a WebDAV or FTPS certificate option");}
+        let webdav_plan=if self.backend=="webdav"{
             let url=reqwest::Url::parse(options.get("endpoint").context("WebDAV endpoint required")?)?;
             ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid WebDAV endpoint");
-        }
+                        let ca_file=options.remove("tls_ca_file");
+            Some(webdav_transport::ProtocolPlan::new_with_ca(webdav_transport::Prefs::take(&mut options)?,url.as_str(),ca_file.as_deref())?)
+        }else{None};
+        let webdav_trust=webdav_plan.as_ref().and_then(|p|p.https_trust_binding());
+        let webdav_empty=webdav_plan.clone().map(|p|webdav_empty::EmptyCollection::new_with_plan(&options,p)).transpose()?.flatten().map(Arc::new);
         let op=match self.backend.as_str(){
             "s3"=>Operator::from_iter::<opendal::services::S3>(options)?,
             "webdav"=>Operator::from_iter::<opendal::services::Webdav>(options)?,
-            "ftp"|"ftps"=>Operator::from_iter::<opendal::services::Ftp>(options)?,
+
             _=>bail!("unsupported storage backend"),
         };
-        drop(guard);
-        Ok(Store::Remote{op,runtime,ftp,multipart})
+        let op=webdav_transport::attach(op,webdav_plan)?;
+        Ok(Store::Remote{op,runtime,multipart,webdav_empty,webdav_trust})
     }
 }
 
@@ -101,6 +125,9 @@ impl wps365_sdk::WpsConfig for Config {
 pub struct Stat{pub file:bool,pub size:u64,pub modified:Option<String>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Multipart{part:usize,concurrency:usize}
+fn s3_multipart_abort_notice(s3:bool,abort_confirmed:bool)->Option<&'static str>{
+    (s3&&!abort_confirmed).then_some("S3 multipart upload failed; cleanup of temporary upload state could not be confirmed.")
+}
 impl Multipart{
     fn from_options(options:&mut HashMap<String,String>)->Result<Self>{
         let part=options.remove("multipart_part_mib").map(|v|v.parse::<usize>()).transpose().context("S3 multipart part size must be an integer in MiB")?.unwrap_or(16);
@@ -121,8 +148,9 @@ impl Multipart{
 #[derive(Clone)]
 pub enum Store{
     Local(PathBuf),
-    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,ftp:Option<Arc<Ftp>>,multipart:Option<Multipart>},
+    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,multipart:Option<Multipart>,webdav_empty:Option<Arc<webdav_empty::EmptyCollection>>,webdav_trust:Option<(String,bool)>},
     Sftp(Arc<Sftp>),
+    Ftp(Arc<Ftp>),
 }
 fn checked_relative(p:&str)->Result<()>{
     ensure!(!p.is_empty()&&!p.starts_with('/')&&!p.ends_with('/')&&!p.contains(['\\',':','\0'])&&!p.chars().any(char::is_control)&&p.split('/').all(|s|!s.is_empty()&&s!="."&&s!=".."),"invalid storage path");
@@ -136,7 +164,13 @@ fn local_path(root:&Path,p:&str)->Result<PathBuf>{
     for component in p.split('/'){
         dest.push(component);
         match fs::symlink_metadata(&dest){
-            Ok(m)=>ensure!(!m.file_type().is_symlink(),"storage path contains a symbolic link"),
+            Ok(m)=>{
+                ensure!(!m.file_type().is_symlink(),"storage path contains a symbolic link");
+                #[cfg(windows)]{
+                    use std::os::windows::fs::MetadataExt;
+                    ensure!(m.file_attributes()&0x400==0,"storage path contains a reparse point");
+                }
+            },
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
             Err(e)=>return Err(e.into()),
         }
@@ -146,9 +180,32 @@ fn local_path(root:&Path,p:&str)->Result<PathBuf>{
 fn required<'a>(opts:&'a HashMap<String,String>,key:&str)->Result<&'a str>{
     Ok(opts.get(key).filter(|s|!s.is_empty()).with_context(||format!("missing storage option {key}"))?)
 }
-pub struct Sftp{session:ssh2::Sftp,root:String}
+#[derive(Debug)]
+pub(crate) struct SftpLockParentDisconnected;
+impl std::fmt::Display for SftpLockParentDisconnected{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("SFTP transport disconnected before lock parent mutation")}
+}
+impl std::error::Error for SftpLockParentDisconnected{}
+#[derive(Debug,Clone,Copy)]
+pub(crate) enum SftpHostIdentityError{Unverified,Changed}
+impl std::fmt::Display for SftpHostIdentityError{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str(match self{
+            Self::Unverified=>"SSH host key verification failed",
+            Self::Changed=>"SFTP reconnect host identity changed; explicit revalidation is required",
+        })
+    }
+}
+impl std::error::Error for SftpHostIdentityError{}
+pub struct Sftp{session:ssh2::Sftp,root:String,canonical_root:PathBuf,host_binding:String,mapping:Option<sftp_path_mapping::LexicalMapping>,#[cfg(windows)] native:Option<Mutex<crate::sftp_native::NativeSftp>>,#[cfg(windows)] native_binding:Option<(String,crate::sftp_native::Caps)>}
 impl Sftp{
-    fn connect(opts:&HashMap<String,String>)->Result<Self>{
+    fn require_reconnect_host_key(key:&[u8],expected:Option<&str>)->Result<()>{
+        if let Some(expected)=expected{
+            if crate::model::digest(key)!=expected{return Err(SftpHostIdentityError::Changed.into());}
+        }
+        Ok(())
+    }
+    fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>)->Result<(ssh2::Session,std::net::TcpStream)>{
         let endpoint=reqwest::Url::parse(required(opts,"endpoint")?)?;
         ensure!(endpoint.scheme()=="sftp"&&endpoint.username().is_empty()&&endpoint.password().is_none()&&endpoint.query().is_none()&&endpoint.fragment().is_none()&&matches!(endpoint.path(),""|"/"),"invalid SFTP endpoint");
         let host=endpoint.host_str().context("SFTP host required")?;
@@ -156,23 +213,54 @@ impl Sftp{
         use std::net::ToSocketAddrs;
         let address=(host,port).to_socket_addrs()?.next().context("SFTP host not found")?;
         let tcp=std::net::TcpStream::connect_timeout(&address,Duration::from_secs(15))?;
-        let mut session=ssh2::Session::new()?;
+        let control=tcp.try_clone()?;let mut session=ssh2::Session::new()?;
         session.set_tcp_stream(tcp);session.set_timeout(120000);session.handshake()?;
         let mut known=session.known_hosts()?;
         known.read_file(Path::new(required(opts,"known_hosts")?),ssh2::KnownHostFileKind::OpenSSH)?;
         let (key,_)=session.host_key().context("missing SSH host key")?;
-        ensure!(matches!(known.check_port(host,port,key),ssh2::CheckResult::Match),"SSH host key verification failed");
+        if !matches!(known.check_port(host,port,key),ssh2::CheckResult::Match){return Err(SftpHostIdentityError::Unverified.into());}
+        // Initial connect uses the ordinary configured known_hosts gate.
+        // Automatic reconnect must also match the previously authenticated
+        // host key before any password or public-key user authentication.
+        Self::require_reconnect_host_key(key,expected_host)?;
         let user=required(opts,"user")?;
         if let Some(key)=opts.get("private_key"){
             session.userauth_pubkey_file(user,None,Path::new(key),opts.get("passphrase").map(String::as_str))?;
         }else{session.userauth_password(user,required(opts,"password")?)?;}
         ensure!(session.authenticated(),"SFTP authentication failed");
+        drop(known);Ok((session,control))
+    }
+    fn connect(opts:&HashMap<String,String>,direct:bool,report:bool,previous:Option<&Self>,mapping:Option<sftp_path_mapping::LexicalMapping>)->Result<Self>{
+        let (session,_control)=Self::connect_verified_session(opts,previous.map(|old|old.host_binding.as_str()))?;
+        let host_binding=crate::model::digest(session.host_key().context("missing verified SSH host key")?.0);
         let sftp=session.sftp()?;
         let root=required(opts,"root")?.to_owned();
         ensure!(root.starts_with('/')&&!root.contains('\\')&&!root.chars().any(char::is_control),"SFTP root must be absolute");
         let root=if root.is_empty(){"/".to_owned()}else{root};
         ensure!(sftp.stat(Path::new(&root))?.is_dir(),"SFTP root must exist");
-        Ok(Self{session:sftp,root})
+        let canonical_root=sftp.realpath(Path::new(&root))?;
+        ensure!(canonical_root.to_str().is_some_and(|p|p.starts_with('/')&&!p.chars().any(char::is_control)),"invalid canonical SFTP root");
+        #[cfg(windows)]
+        let (native,native_binding)=if direct&&previous.is_none_or(|old|old.native_binding.is_some()){
+            // No new native session is automatically opened for a prior
+            // non-native connection. If already present, use its own old pin.
+            let expected_native=previous.and_then(|old|old.native_binding.as_ref().map(|(binding,_)|binding.as_str()));
+            match Self::connect_verified_session(opts,expected_native).and_then(|(session,control)|{
+                let binding=crate::model::digest(session.host_key().context("missing verified native SSH host key")?.0);
+                let client=crate::sftp_native::NativeSftp::open(session,control,&root)?;
+                Ok((client,binding))
+            }){
+                Ok((client,binding))=>{
+                    let caps=client.caps;
+                    if report{println!("SYNC SFTP CAPABILITIES {}",serde_json::json!({"native_session":true,"copy_data":caps.copy_data,"fsync":caps.fsync,"statvfs":caps.statvfs,"posix_rename":caps.posix_rename}));}
+                    (Some(Mutex::new(client)),Some((binding,caps)))
+                },
+                Err(error) if previous.is_some()=>return Err(error.context("native SFTP reconnect failed")),
+                Err(_)=>{if report{println!("SYNC SFTP CAPABILITIES {}",serde_json::json!({"native_session":false,"copy_data":false,"fsync":false,"statvfs":false,"posix_rename":false}));eprintln!("SYNC SFTP NATIVE UNAVAILABLE; existing-file replacements require verified native support");}(None,None)}
+            }
+        }else{(None,None)};
+        #[cfg(not(windows))]if direct&&report{println!("SYNC SFTP CAPABILITIES {}",serde_json::json!({"native_session":false,"copy_data":false,"fsync":false,"statvfs":false,"posix_rename":false}));}
+        Ok(Self{session:sftp,root,canonical_root,host_binding,mapping,#[cfg(windows)]native,#[cfg(windows)]native_binding})
     }
     fn path(&self,p:&str)->PathBuf{
         // Construct the remote path without applying Windows path separators.
@@ -185,11 +273,19 @@ impl Sftp{
             Err(e)=>Err(e.into()),
         }
     }
-    fn mkdir(&self,p:&str)->Result<()>{
+    fn mkdir(&self,p:&str)->Result<()>{self.mkdir_impl(p,false)}
+    fn mkdir_impl(&self,p:&str,lock_parent:bool)->Result<()>{
         let mut path=String::new();
-        for part in p.split('/'){
+        for (index,part) in p.split('/').enumerate(){
             if !path.is_empty(){path.push('/');}path.push_str(part);
-            match self.stat(&path)?{
+            // Existing first STAT is read-only; mark only this lock-parent call,
+            // before a potential mkdir or lock-ticket mutation.
+            let observed=self.stat(&path).map_err(|e|{
+                if lock_parent&&index==0&&e.chain().any(|e|e.downcast_ref::<ssh2::Error>().is_some_and(|e|e.code()==ssh2::ErrorCode::Session(-7))){
+                    e.context(SftpLockParentDisconnected)
+                }else{e}
+            })?;
+            match observed{
                 Some(s)=>ensure!(!s.file,"SFTP parent is not a directory"),
                 None=>{
                     if let Err(error)=self.session.mkdir(&self.path(&path),0o700){
@@ -204,7 +300,7 @@ impl Sftp{
         Ok(())
     }
 }
-pub struct Ftp{endpoint:String,host:String,root:String,user:String,password:String,tls:bool,connection:Mutex<Option<suppaftp::NativeTlsFtpStream>>}
+pub struct Ftp{endpoint:String,host:String,root:String,user:String,password:String,tls:bool,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:Mutex<Option<suppaftp::NativeTlsFtpStream>>}
 impl Ftp{
     fn new(opts:&HashMap<String,String>,scheme:&str)->Result<Self>{
         let u=reqwest::Url::parse(required(opts,"endpoint")?)?;
@@ -213,7 +309,21 @@ impl Ftp{
         let endpoint=format!("{}:{}",if host.contains(':'){format!("[{host}]")}else{host.clone()},u.port().unwrap_or(21));
         let root=opts.get("root").cloned().unwrap_or_else(||"/".into());
         ensure!(root.starts_with('/')&&!root.chars().any(char::is_control),"FTP root must be absolute");
-        Ok(Self{endpoint,host,root,user:required(opts,"user")?.into(),password:required(opts,"password")?.into(),tls:scheme=="ftps",connection:Mutex::new(None)})
+        let trust=if scheme=="ftps"{
+            let snapshot=crate::trust_binding::TrustSnapshot::load(opts.get("tls_ca_file").map(String::as_str))?;
+            if snapshot.has_explicit_roots(){
+                if let Some(environment)=std::env::var_os("SSL_CERT_FILE"){
+                    let environment=environment.to_str().context("invalid FTPS subprocess trust reference")?;
+                    let reference=crate::trust_binding::TrustSnapshot::load(Some(environment))?;
+                    ensure!(reference.identity()==snapshot.identity(),"FTPS custom CA does not match the subprocess trust file");
+                }
+                ensure!(std::env::var_os("SSL_CERT_DIR").is_none_or(|v|v.is_empty()),"FTPS custom CA cannot use an unrelated SSL_CERT_DIR");
+            }
+            Some(snapshot)
+        }else{ensure!(!opts.contains_key("tls_ca_file"),"tls_ca_file is only valid for FTPS");None};
+        let ca=trust.as_ref().map(|t|t.certificates().iter().map(|der|suppaftp::native_tls::Certificate::from_der(der).context("invalid FTPS CA DER")).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
+        let trust=trust.map(|t|(t.identity(),t.has_explicit_roots()));
+        Ok(Self{endpoint,host,root,user:required(opts,"user")?.into(),password:required(opts,"password")?.into(),tls:scheme=="ftps",ca,trust,connection:Mutex::new(None)})
     }
     fn connect(&self)->Result<suppaftp::NativeTlsFtpStream>{
         use suppaftp::{NativeTlsFtpStream,NativeTlsConnector,native_tls::TlsConnector};
@@ -233,6 +343,7 @@ impl Ftp{
             // TLS 1.2 uploads and downloads are stable. (OpenDAL's separate
             // rustls connection is only used for control/LIST/stat/delete.)
             let mut builder=TlsConnector::builder();
+            for ca in &self.ca{builder.add_root_certificate(ca.clone());}
             builder.max_protocol_version(Some(suppaftp::native_tls::Protocol::Tlsv12));
             c=c.into_secure(NativeTlsConnector::from(builder.build()?),&self.host)?;
         }
@@ -313,7 +424,7 @@ impl Ftp{
                     let backup=format!("{to}.cloudsync-old-{}",crate::model::new_id());
                     c.rename(to,&backup).map_err(|e|anyhow::anyhow!("FTP rename {from} -> {to}: destination exists but could not be staged at {backup}: {e}"))?;
                     match c.rename(from,to){
-                        Ok(())=>{let _=c.rm(&backup);Ok(())}
+                        Ok(())=>{if c.rm(&backup).is_err(){let _=writeln!(std::io::stderr().lock(),"FTP/FTPS replacement was acknowledged; cleanup of the previous destination copy could not be confirmed.");}Ok(())}
                         Err(e2)=>{
                             match c.rename(&backup,&to.to_owned()){
                                 Ok(())=>Err(anyhow::anyhow!("FTP rename {from} -> {to} failed after staging destination; old destination restored: {e2}")),
@@ -367,9 +478,29 @@ impl Ftp{
     }
 }
 impl Store{
+    pub(crate) fn mkdir_lock_parent(&self,p:&str)->Result<()>{
+        if let Self::Sftp(s)=self{
+            if p.is_empty(){return Ok(())}
+            checked_relative(p)?;
+            s.mkdir_impl(p,true)
+        }else{self.mkdir(p)}
+    }
+    pub(crate) fn same_sftp_binding(&self,next:&Self)->bool{
+        let (Self::Sftp(old),Self::Sftp(new))=(self,next) else{return false};
+        if old.root!=new.root||old.canonical_root!=new.canonical_root||old.host_binding!=new.host_binding||old.mapping!=new.mapping{return false}
+        #[cfg(windows)]if old.native_binding!=new.native_binding{return false}
+        true
+    }
+    /// HTTPS WebDAV trust marker for the exact immutable certificate snapshot in this Store.
+    pub(crate) fn webdav_trust_binding(&self)->Option<(&str,bool)>{
+        match self{Self::Remote{webdav_trust:Some((marker,explicit)),..}=>Some((marker,*explicit)),_=>None}
+    }
+    pub(crate) fn tls_trust_binding(&self)->Option<(&str,bool)>{
+        match self{Self::Ftp(ftp)=>ftp.trust.as_ref().map(|(id,explicit)|(id.as_str(),*explicit)),_=>self.webdav_trust_binding()}
+    }
     pub fn check_disjoint(&self,root:&Path,state:&Path)->Result<()>{
         if let Self::Local(p)=self{
-            for d in [root,state]{ensure!(!p.starts_with(d)&&!d.starts_with(p),"storage, source and state must not overlap");}
+            for d in [root,state]{ensure!(!p.starts_with(d)&&!d.starts_with(p),crate::direct::StartupIssue::DestinationOverlap);}
         }
         Ok(())
     }
@@ -383,6 +514,7 @@ impl Store{
                 Ok(Some(Stat{file:m.is_file(),size:m.len(),modified}))
             }
             Self::Sftp(s)=>s.stat(p),
+            Self::Ftp(ftp)=>ftp.stat_native(p),
             Self::Remote{op,runtime,..}=>{
                 match runtime.block_on(op.stat(p)){
                     Ok(m)=>Ok(Some(Stat{file:m.is_file(),size:m.content_length(),modified:m.last_modified().map(|v|v.to_string())})),
@@ -431,6 +563,7 @@ impl Store{
         match self{
             Self::Local(root)=>{fs::create_dir_all(local_path(root,p)?)?;Ok(())}
             Self::Sftp(s)=>s.mkdir(p),
+            Self::Ftp(ftp)=>ftp.mkdir_native(p),
             Self::Remote{op,runtime,..}=>{
                 if op.info().capability().create_dir {
                     let path=format!("{p}/");
@@ -487,6 +620,7 @@ impl Store{
                     Ok(if p.is_empty(){name.into()}else{format!("{p}/{name}")})
                 }).collect()
             }
+            Self::Ftp(ftp)=>Ok(ftp.list_native(p)?.into_iter().map(|(path,_)|path).collect()),
             Self::Remote{op,runtime,..}=>{
                 let path=if p.is_empty(){String::new()}else{format!("{p}/")};
                 match runtime.block_on(op.list(&path)){
@@ -513,7 +647,7 @@ impl Store{
                 f.seek(SeekFrom::Start(offset))?;
                 let mut b=vec![0;len as usize];f.read_exact(&mut b)?;b
             }
-            Self::Remote{ftp:Some(ftp),..}=>ftp.read(p,offset,len)?,
+            Self::Ftp(ftp)=>ftp.read(p,offset,len)?,
             Self::Remote{op,runtime,..}=>runtime.block_on(async{op.read_with(p).range(offset..end).await})?.to_vec(),
         };
         ensure!(v.len() as u64==len,"short storage read");
@@ -529,6 +663,14 @@ impl Store{
         match self{
             Self::Local(root)=>match fs::remove_file(local_path(root,p)?){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())},
             Self::Sftp(s)=>match s.session.unlink(&s.path(p)){Ok(())=>Ok(()),Err(e) if e.code()==ssh2::ErrorCode::SFTP(2)=>Ok(()),Err(e)=>Err(e.into())},
+            Self::Ftp(ftp)=>{
+                if let Some(stat)=self.stat(p)?{
+                    ensure!(stat.file,"FTP target is not a regular file");
+                    ftp.remove_file_checked(p)?;
+                    ensure!(self.stat(p)?.is_none(),"FTP file still exists after deletion");
+                }
+                Ok(())
+            },
             Self::Remote{op,runtime,..}=>{runtime.block_on(op.delete(p))?;Ok(())}
         }
     }
@@ -556,10 +698,37 @@ impl Store{
         }
         self.delete_empty_dir(p)
     }
+    /// Direct selection-aware deletion must never recursively remove a
+    /// directory. Only expose backends with a known non-recursive primitive;
+    /// other remote schemes keep data rather than risk deleting descendants.
+    pub(crate) fn direct_nonrecursive_remove_supported(&self)->bool{
+        match self{
+            Self::Local(_)|Self::Sftp(_)|Self::Ftp(_)=>true,
+            Self::Remote{op,runtime,webdav_empty,..}=>{let scheme=op.info().scheme();scheme=="s3"||webdav_empty.as_ref().is_some_and(|v|v.supported(runtime))}
+        }
+    }
+    pub(crate) fn direct_list_children(&self,p:&str)->Result<Vec<(String,bool)>>{
+        checked_relative(p)?;
+        let prefix=format!("{p}/");let mut seen=std::collections::BTreeSet::new();
+        let entries=self.list_typed(p)?;
+        for(child,_)in &entries{
+            let relative=child.strip_prefix(&prefix).context("unexpected storage child")?;
+            ensure!(!relative.is_empty()&&!relative.contains('/')&&seen.insert(child),"ambiguous or non-direct storage child");
+        }
+        Ok(entries)
+    }
+    pub(crate) fn direct_remove_empty_dir(&self,p:&str)->Result<()>{
+        checked_relative(p)?;
+        ensure!(self.direct_nonrecursive_remove_supported(),"non-recursive directory deletion is not supported by this storage backend");
+        ensure!(self.direct_list_children(p)?.is_empty(),"remote directory is not empty; refusing recursive removal: {p}");
+        if let Self::Remote{runtime,webdav_empty:Some(control),..}=self{return control.remove_empty(runtime,p);}
+        self.delete_empty_dir(p)
+    }
     fn delete_empty_dir(&self,p:&str)->Result<()>{
         match self{
             Self::Local(root)=>match fs::remove_dir(local_path(root,p)?){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())},
             Self::Sftp(s)=>match s.session.rmdir(&s.path(p)){Ok(())=>Ok(()),Err(e) if e.code()==ssh2::ErrorCode::SFTP(2)=>Ok(()),Err(e)=>Err(e.into())},
+            Self::Ftp(ftp)=>ftp.remove_empty_native(p),
             Self::Remote{op,runtime,..}=>{
                 // FTP needs the trailing slash to choose RMD rather than DELE.
                 // WebDAV accepts it for collections, and object stores treat
@@ -595,6 +764,7 @@ impl Store{
                     Ok((if p.is_empty(){name.into()}else{format!("{p}/{name}")},m.is_dir()))
                 }).collect()
             }
+            Self::Ftp(ftp)=>ftp.list_native(p),
             Self::Remote{op,runtime,..}=>{
                 let path=if p.is_empty(){String::new()}else{format!("{p}/")};
                 let entries=match runtime.block_on(op.list(&path)){Ok(v)=>v,Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
@@ -636,20 +806,15 @@ impl Store{
                 if result.is_err(){let _=s.session.unlink(&s.path(&name));}
                 result
             }
-            Self::Remote{op,runtime,ftp,multipart}=>{
-                if let Some(ftp)=ftp{
-                    // FTP/FTPS: upload on our own suppaftp session, then
-                    // publish with the backup-preserving rename above. OpenDAL's
-                    // FTP writer is not used (see Ftp::upload): it uses APPE and
-                    // a reused rustls data channel which pyftpdlib tears down
-                    // mid-upload on overwrites.
-                    ftp.upload(&name,source)?;
-                    return ftp.rename(&name,p);
-                }
+            Self::Ftp(ftp)=>{
+                ftp.upload(&name,source)?;
+                ftp.rename(&name,p)
+            }
+            Self::Remote{op,runtime,multipart,..}=>{
                 let cap=op.info().capability();
                 // S3 object replacement is atomic on completion of PUT/multipart.
                 // WebDAV and FTP use a staging object followed by a server rename.
-                let dest=if ftp.is_none()&&!cap.rename{ensure!(cap.copy,"storage cannot publish safely");p}else{&name};
+                let dest=if !cap.rename{ensure!(cap.copy,"storage cannot publish safely");p}else{&name};
                 let result=runtime.block_on(async{
                     let mut f=tokio::fs::File::open(source).await?;
                     let size=f.metadata().await?.len();
@@ -668,12 +833,17 @@ impl Store{
                             w.close().await?;
                             Ok::<(),anyhow::Error>(())
                         }.await;
-                        if let Err(error)=transfer{let _=w.abort().await;return Err(error);}
+                        if let Err(error)=transfer{
+                            let abort_confirmed=w.abort().await.is_ok();
+                            if let Some(notice)=s3_multipart_abort_notice(upload.is_some(),abort_confirmed){
+                                let _=writeln!(std::io::stderr().lock(),"{notice}");
+                            }
+                            return Err(error);
+                        }
                     }
                     Ok::<(),anyhow::Error>(())
                 }).and_then(|_|{
-                    if let Some(ftp)=ftp{ftp.rename(&name,p)}
-                    else if cap.rename{runtime.block_on(op.rename(&name,p))?;Ok(())}
+                    if cap.rename{runtime.block_on(op.rename(&name,p))?;Ok(())}
                     else{Ok(())}
                 });
                 // Only remove the staging object once publish succeeded. On a
@@ -696,7 +866,59 @@ pub use storage_lock::StorageLock;
 
 #[cfg(test)]
 mod multipart_tests{
+    #[test]
+    fn sftp_reconnect_requires_previously_authenticated_host_key(){
+        let main=b"synthetic prior primary public key";
+        let native=b"synthetic prior native public key";
+        let main_binding=crate::model::digest(main);
+        let native_binding=crate::model::digest(native);
+        assert!(super::Sftp::require_reconnect_host_key(main,None).is_ok());
+        assert!(super::Sftp::require_reconnect_host_key(main,Some(&main_binding)).is_ok());
+        assert!(super::Sftp::require_reconnect_host_key(native,Some(&native_binding)).is_ok());
+        assert!(matches!(super::Sftp::require_reconnect_host_key(native,Some(&main_binding)).unwrap_err().downcast_ref::<super::SftpHostIdentityError>(),Some(super::SftpHostIdentityError::Changed)));
+        assert!(super::Sftp::require_reconnect_host_key(main,Some(&native_binding)).is_err());
+    }
+    #[test]
+    fn s3_multipart_abort_notice_only_reports_unconfirmed_s3_cleanup(){
+        use super::s3_multipart_abort_notice;
+        assert_eq!(s3_multipart_abort_notice(true,true),None);
+        assert_eq!(s3_multipart_abort_notice(false,true),None);
+        assert_eq!(s3_multipart_abort_notice(false,false),None);
+        assert_eq!(s3_multipart_abort_notice(true,false),Some("S3 multipart upload failed; cleanup of temporary upload state could not be confirmed."));
+    }
     use super::*;
+    #[test]
+    fn ordinary_local_empty_and_absent_listing_are_not_remote_deletion_proof(){
+        use crate::ordinary_file::Identity;
+        use crate::ordinary_reconcile::{plan,DeletePolicy,Plan,Seen};
+        let t=tempfile::tempdir().unwrap();
+        let remote=t.path().join("remote");let local=t.path().join("local");
+        fs::create_dir(&remote).unwrap();fs::create_dir(&local).unwrap();
+        let store=Store::Local(remote.clone());
+        store.mkdir("empty").unwrap();store.mkdir("neighbor").unwrap();
+        store.put_bytes("neighbor/retained.bin",b"independent remote bytes").unwrap();
+        let retained=b"earlier synchronized local bytes";
+        fs::write(local.join("retained.bin"),retained).unwrap();
+        // Existing empty directory and never-created directory share the
+        // current provider list result. A stat is only a separate observation.
+        let empty=store.list("empty").unwrap();let absent=store.list("not-created").unwrap();
+        assert!(empty.is_empty());assert_eq!(empty,absent);
+        let present=store.stat("empty").unwrap().expect("actual empty directory");
+        assert!(!present.file);assert!(store.stat("not-created").unwrap().is_none());
+        assert!(store.list("neighbor").unwrap().iter().any(|p|p=="neighbor/retained.bin"));
+        let base=Identity{digest:crate::model::digest(retained),size:retained.len() as u64};
+        // No complete remote generation/version was exposed by either listing.
+        // Even with deletion opted in, the existing ordinary planner must
+        // preserve an unknown remote observation, not manufacture Missing.
+        let deletes=DeletePolicy{local:true,remote:true};
+        for listing in [&empty,&absent]{
+            assert!(listing.is_empty());
+            assert_eq!(plan(Some(&base),&Seen::File(base.clone()),&Seen::Unknown,&deletes),Plan::Deferred);
+        }
+        assert_eq!(fs::read(local.join("retained.bin")).unwrap(),retained);
+        assert_eq!(store.read_all("neighbor/retained.bin").unwrap(),b"independent remote bytes");
+        assert!(store.stat("empty").unwrap().is_some());assert!(store.stat("not-created").unwrap().is_none());
+    }
     #[test]
     fn local_delete_dir_is_recursive_idempotent_and_prefix_safe(){
         let t=tempfile::tempdir().unwrap();
@@ -743,5 +965,409 @@ mod multipart_tests{
         assert_eq!(identity,config.fingerprint().unwrap());
         config.options.insert("bucket".into(),"other".into());
         assert_ne!(identity,config.fingerprint().unwrap());
+    }
+}
+
+#[path="webdav_empty.rs"]
+mod webdav_empty;
+
+
+// Complete ordinary object reads must not restart FTP RETR for each hash
+// buffer. Finalize exactly one data transfer on the native authenticated
+// control session; any failure returns error, never replays a partial output.
+impl Ftp{
+ fn copy_full_checked(&self,path:&str,size:u64,out:&mut impl Write)->Result<crate::ordinary_file::Identity>{
+    let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
+    let mut connection=match guard.take(){Some(c)=>c,None=>self.connect()?};
+    let result=(||->Result<crate::ordinary_file::Identity>{
+       ensure!(connection.size(path)? as u64==size,"FTP object length changed before full read");
+       let mut stream=connection.retr_as_stream(path)?;
+       let identity=crate::ordinary_file::copy_checked(&mut stream,out,size)?;
+       ensure!(identity.size==size,"short FTP complete read");
+       connection.finalize_retr_stream(stream)?;
+       ensure!(connection.size(path)? as u64==size,"FTP object length changed during full read");
+       Ok(identity)
+    })();
+    if result.is_ok(){*guard=Some(connection);}
+    result
+ }
+ fn remove_file_checked(&self,path:&str)->Result<()>{
+    let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
+    let mut connection=match guard.take(){Some(c)=>c,None=>self.connect()?};
+    // FTP 550 is ambiguous (not found or permission denied). Do not classify
+    // all such failures as successful deletion, or silently retry mutation.
+    let result=connection.rm(path).map_err(|e|anyhow::anyhow!("FTP file removal failed: {e}"));
+    if result.is_ok(){*guard=Some(connection);}
+    result
+ }
+}
+impl Store{
+ /// Stream/hash one exact ordinary object without materializing it in memory.
+ /// This is content verification, not a server-native conditional read.
+ pub(crate) fn copy_full_checked(&self,p:&str,size:u64,out:&mut impl Write)->Result<crate::ordinary_file::Identity>{
+    checked_relative(p)?;
+    let before=self.stat(p)?.context("storage file missing")?;
+    ensure!(before.file&&before.size==size,"storage file length changed");
+    let identity=match self{
+      Self::Local(root)=>{
+         let mut f=File::open(local_path(root,p)?)?;
+         crate::ordinary_file::copy_checked(&mut f,out,size)?
+      },
+      Self::Sftp(s)=>{
+         let mut f=s.session.open(&s.path(p))?;
+         crate::ordinary_file::copy_checked(&mut f,out,size)?
+      },
+      Self::Ftp(ftp)=>ftp.copy_full_checked(p,size,out)?,
+      Self::Remote{..}=>{
+         let mut offset=0u64;let mut hash=blake3::Hasher::new();
+         while offset<size{
+            let len=(size-offset).min(1024*1024);let bytes=self.read(p,offset,len)?;
+            ensure!(bytes.len() as u64==len,"short storage object read");
+            hash.update(&bytes);out.write_all(&bytes)?;offset+=len;
+         }
+         crate::ordinary_file::Identity{size:offset,digest:hash.finalize().to_hex().to_string()}
+      }
+    };
+    ensure!(identity.size==size&&self.stat(p)?.as_ref()==Some(&before),"storage changed during complete read");
+    Ok(identity)
+ }
+}
+
+
+// Direct-only strict legacy SFTP fallback. No replacement is ever performed
+// through legacy rename: only standard v3 no-overwrite creation + readback.
+impl Sftp {
+    fn direct_path(&self,p:&str,allow_missing:bool)->Result<Option<PathBuf>>{
+        checked_relative(p)?;
+        ensure!(self.session.realpath(Path::new(&self.root))?==self.canonical_root,"configured SFTP root changed");
+        let canonical=self.canonical_root.to_str().context("non-UTF8 canonical SFTP root")?.trim_end_matches('/');
+        let parts:Vec<_>=p.split('/').collect();let mut rel=String::new();
+        for (i,part) in parts.iter().enumerate(){
+            if !rel.is_empty(){rel.push('/');}rel.push_str(part);
+            let current=self.path(&rel);
+            let stat=match self.session.lstat(&current){
+                Ok(stat)=>stat,
+                Err(e) if allow_missing&&e.code()==ssh2::ErrorCode::SFTP(2)=>return Ok(None),
+                Err(e)=>return Err(e.into())
+            };
+            ensure!(if i+1==parts.len(){stat.is_file()||stat.is_dir()}else{stat.is_dir()},"SFTP path has nonregular component");
+            let expected=PathBuf::from(format!("{canonical}/{rel}"));
+            ensure!(self.session.realpath(&current)?==expected,"SFTP path leaves or aliases configured root");
+        }
+        Ok(Some(self.path(p)))
+    }
+    fn direct_observe_legacy(&self,p:&str,limit:u64)->Result<Option<crate::ordinary_file::Identity>>{
+        let Some(path)=self.direct_path(p,true)? else{return Ok(None)};
+        let stat=self.session.lstat(&path)?;
+        let size=stat.size.context("SFTP file length unavailable")?;
+        ensure!(stat.is_file()&&size<=limit,"SFTP existing object not regular or exceeds bound");
+        let mut file=self.session.open(&path)?;
+        let identity=crate::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),limit)?;
+        let after=self.session.lstat(&path)?;
+        ensure!(identity.size==size&&after.is_file()&&after.size==stat.size&&after.mtime==stat.mtime&&self.direct_path(p,false)?.is_some(),"SFTP object changed during verified read");
+        Ok(Some(identity))
+    }
+    fn direct_stage_legacy(&self,p:&str,work:&Path,source:&Path,expected:&crate::ordinary_file::Identity)->Result<()>{
+        let canonical_work=work.canonicalize()?;
+        let source_parent=source.parent().context("missing stage source parent")?.canonicalize()?;
+        let metadata=fs::symlink_metadata(source)?;
+        ensure!(source_parent==canonical_work&&metadata.is_file()&&!metadata.file_type().is_symlink(),"private SFTP stage source outside work area");
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(metadata.file_attributes()&0x400==0,"reparse SFTP stage source");}
+        if let Some(found)=self.direct_observe_legacy(p,expected.size)?{ensure!(&found==expected,"pre-existing candidate differs");return Ok(())}
+        let (parent,_)=p.rsplit_once('/').context("owned staged path requires parent")?;
+        ensure!(self.direct_path(parent,false)?.is_some(),"SFTP stage parent missing");
+        let stage=self.path(p);
+        let mut reader=File::open(source)?;
+        let mut remote=self.session.open_mode(&stage,ssh2::OpenFlags::CREATE|ssh2::OpenFlags::EXCLUSIVE|ssh2::OpenFlags::WRITE,0o600,ssh2::OpenType::File)?;
+        let actual=crate::ordinary_file::copy_checked(&mut reader,&mut remote,expected.size)?;
+        remote.flush()?;remote.close()?;
+        ensure!(&actual==expected&&self.direct_observe_legacy(p,expected.size)?.as_ref()==Some(expected),"incomplete owned candidate retained");
+        Ok(())
+    }
+    fn direct_create_legacy(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
+        ensure!(self.direct_observe_legacy(stage,expected.size)?.as_ref()==Some(expected),"unverified staged candidate");
+        if let Some(found)=self.direct_observe_legacy(target,expected.size)?{ensure!(&found==expected,"new SFTP target already occupied");return Ok(())}
+        ensure!(self.direct_path(target.rsplit_once('/').context("owned target parent")?.0,false)?.is_some(),"SFTP target parent missing");
+        let staged=self.path(stage);let dest=self.path(target);
+        let result=self.session.rename(&staged,&dest,Some(ssh2::RenameFlags::empty()));
+        if self.direct_observe_legacy(target,expected.size)?.as_ref()==Some(expected){return Ok(())}
+        result?;anyhow::bail!("standard no-overwrite SFTP creation not confirmed")
+    }
+}
+
+impl Store{
+    pub(crate) fn is_sftp(&self)->bool{matches!(self,Self::Sftp(_))}
+    pub(crate) fn sftp_owned_observe(&self,p:&str,limit:u64)->Result<Option<crate::ordinary_file::Identity>>{
+        let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
+        // A missing ancestor is an explicit legacy lstat NoSuchFile, not a
+        // failed native scope check defaulting to missing.
+        let Some(known_path)=s.direct_path(p,true)? else{return Ok(None)};let meta=s.session.lstat(&known_path)?;ensure!(meta.is_file()&&meta.size.is_some_and(|v|v<=limit),"SFTP existing object differs from the expected regular file or size; preserve both versions");
+        #[cfg(windows)]if let Some(native)=&s.native{
+            let native=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+            return Ok(native.observe_exact(p,limit)?.map(|v|crate::ordinary_file::Identity{size:v.size,digest:v.blake3}));
+        }
+        s.direct_observe_legacy(p,limit)
+    }
+    pub(crate) fn sftp_owned_stage(&self,p:&str,work:&Path,source:&Path,expected:&crate::ordinary_file::Identity)->Result<()>{
+        let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
+        #[cfg(windows)]if let Some(native)=&s.native{
+            use crate::sftp_native::{Exact,StageCopy};
+            let native=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+            return match native.stage_from_local_fresh(p,work,source,&Exact{size:expected.size,blake3:expected.digest.clone()})?{
+                StageCopy::Verified{..}=>Ok(()),
+                _=>Err(anyhow::anyhow!("native SFTP candidate unconfirmed; preserve stage"))
+            }
+        }
+        s.direct_stage_legacy(p,work,source,expected)
+    }
+    pub(crate) fn sftp_owned_create(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
+        let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
+        s.direct_create_legacy(stage,target,expected)
+    }
+    pub(crate) fn sftp_owned_replace(&self,stage:&str,target:&str,history:&str,new:&crate::ordinary_file::Identity,old:&crate::ordinary_file::Identity)->Result<()>{
+        let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
+        #[cfg(windows)]if let Some(native)=&s.native{
+            use crate::sftp_native::{Exact,Publish};
+            let native=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+            let exact=|v:&crate::ordinary_file::Identity|Exact{size:v.size,blake3:v.digest.clone()};
+            return match native.publish_with_history(stage,target,history,&exact(new),&exact(old))?{
+                Publish::Confirmed{durability_verified}=>{
+                    if !durability_verified{eprintln!("SYNC SFTP DURABILITY UNKNOWN");}Ok(())
+                },
+                _=>Err(anyhow::anyhow!("native SFTP replacement pending or unsupported; preserve both complete versions"))
+            }
+        }
+        let _=(s,stage,target,history,new,old);
+        bail!("SFTP provider replacement requires verified native extension; old target and stage preserved")
+    }
+}
+
+// Native FTP metadata uses the same authenticated per-profile control session
+// as STOR/RETR/DELE. MLSD establishes typed, complete entries; a 550 response
+// is never proof of absence without a successfully verified parent listing.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct FtpMetaEntry{name:String,file:bool,size:u64}
+fn ftp_machine_entry(line:&str)->Result<Option<FtpMetaEntry>>{
+    let (facts,name)=line.split_once(' ').context("invalid FTP MLSD record")?;
+    ensure!(facts.ends_with(';')&&!name.is_empty()&&!name.contains('/')&&!name.contains('\\'),"invalid FTP MLSD name");
+    let mut fields=BTreeMap::new();
+    for fact in facts.trim_end_matches(';').split(';'){
+       let (key,value)=fact.split_once('=').context("malformed FTP MLSD fact")?;
+       ensure!(!key.is_empty()&&fields.insert(key.to_ascii_lowercase(),value).is_none(),"ambiguous FTP MLSD fact");
+    }
+    let kind=fields.get("type").context("FTP MLSD type missing")?.to_ascii_lowercase();
+    if matches!(kind.as_str(),"cdir"|"pdir"){ensure!(matches!(name,"."|".."),"unexpected FTP directory marker");return Ok(None)}
+    ensure!(crate::model::valid_path(name)&&matches!(kind.as_str(),"file"|"dir"),"unsupported FTP MLSD object");
+    let file=kind=="file";
+    let size=if file{fields.get("size").context("FTP file length missing")?.parse::<u64>()?}else{0};
+    Ok(Some(FtpMetaEntry{name:name.into(),file,size}))
+}
+type NativeControl=suppaftp::NativeTlsFtpStream;
+fn ftp_exact_child<'a>(entries:&'a [FtpMetaEntry],name:&str)->Result<Option<&'a FtpMetaEntry>>{
+    let exact=entries.iter().find(|v|v.name==name);
+    ensure!(!entries.iter().any(|v|v.name!=name&&v.name.eq_ignore_ascii_case(name)),"ambiguous FTP filename case");
+    Ok(exact)
+}
+fn ftp_machine_listing(c:&mut NativeControl,path:&str,depth:usize)->Result<Option<Vec<FtpMetaEntry>>>{
+    ensure!(depth<=128,"FTP metadata path depth limit");
+    // Do not issue MLSD to a missing directory. Some standard FTP peers
+    // reject that request but leave the library's passive data state open.
+    // Fresh parent lists establish type/absence before touching the child.
+    if !path.is_empty(){
+       let(parent,name)=path.rsplit_once('/').unwrap_or(("",path));
+       let Some(items)=ftp_machine_listing(c,parent,depth+1)? else{return Ok(None)};
+       let Some(entry)=ftp_exact_child(&items,name)? else{return Ok(None)};
+       ensure!(!entry.file,"FTP listing target is not a directory");
+    }
+    let lines=c.mlsd(if path.is_empty(){None}else{Some(path)})?;
+    let mut out=Vec::new();let mut names=std::collections::BTreeSet::new();
+    for line in lines{
+       if let Some(entry)=ftp_machine_entry(&line)?{
+          ensure!(names.insert(entry.name.to_ascii_lowercase()),"duplicate or aliased FTP directory entry");
+          out.push(entry);
+       }
+    }
+    Ok(Some(out))
+}
+fn ftp_entry(c:&mut NativeControl,path:&str)->Result<Option<FtpMetaEntry>>{
+    let (parent,name)=path.rsplit_once('/').unwrap_or(("",path));
+    let Some(entries)=ftp_machine_listing(c,parent,0)? else{return Ok(None)};
+    Ok(ftp_exact_child(&entries,name)?.cloned())
+}
+impl Ftp{
+ fn with_metadata<T>(&self,f:impl FnOnce(&mut NativeControl)->Result<T>)->Result<T>{
+    let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
+    let mut control=match guard.take(){Some(c)=>c,None=>self.connect()?};
+    let result=f(&mut control);
+    if result.is_ok(){*guard=Some(control);}
+    result
+ }
+ fn with_read_metadata<T>(&self,mut read:impl FnMut(&mut NativeControl)->Result<T>)->Result<T>{
+    let first=self.with_metadata(|c|read(c));
+    match first{
+       Err(ref e) if e.chain().any(|v|{
+          matches!(v.downcast_ref::<suppaftp::FtpError>(),Some(suppaftp::FtpError::DataConnectionAlreadyOpen))
+          ||matches!(v.downcast_ref::<suppaftp::FtpError>(),Some(suppaftp::FtpError::UnexpectedResponse(r)) if r.status==suppaftp::Status::AlreadyOpen)
+       })=>self.with_metadata(|c|read(c)),
+       other=>other
+    }
+ }
+ fn stat_native(&self,path:&str)->Result<Option<Stat>>{
+    checked_relative(path)?;
+    self.with_read_metadata(|c|{
+      let Some(entry)=ftp_entry(c,path)? else{return Ok(None)};
+      if !entry.file{return Ok(Some(Stat{file:false,size:0,modified:None}))}
+      // Preserve the previous LIST-based timestamp representation for old
+      // Direct baseline stamps. MLSD establishes type/exact length first.
+      let(parent,name)=path.rsplit_once('/').unwrap_or(("",path));
+      let lines=c.list(if parent.is_empty(){None}else{Some(parent)})?;
+      let mut matched=None;
+      for line in lines{
+        if line.strip_prefix("total ").is_some_and(|v|v.bytes().all(|b|b.is_ascii_digit())){continue}
+        let f: suppaftp::list::File=line.parse().map_err(|_|anyhow::anyhow!("ambiguous FTP LIST metadata"))?;
+        if f.name()==name{
+          ensure!(matched.is_none()&&f.is_file()&&f.size() as u64==entry.size,"FTP LIST/MLSD identity mismatch");
+          matched=Some(opendal::raw::Timestamp::try_from(f.modified())?.to_string());
+        }
+      }
+      let modified=matched.context("FTP LIST entry missing despite MLSD")?;
+      Ok(Some(Stat{file:true,size:entry.size,modified:Some(modified)}))
+    })
+ }
+ fn list_native(&self,path:&str)->Result<Vec<(String,bool)>>{
+    if !path.is_empty(){checked_relative(path)?;}
+    self.with_read_metadata(|c|{
+       Ok(ftp_machine_listing(c,path,0)?.unwrap_or_default().into_iter().map(|e|{
+          let name=if path.is_empty(){e.name}else{format!("{path}/{}",e.name)};
+          (name,!e.file)
+       }).collect())
+    })
+ }
+ fn mkdir_native(&self,path:&str)->Result<()>{
+    if path.is_empty(){return Ok(())}
+    checked_relative(path)?;
+    self.with_metadata(|c|{
+       let mut current=String::new();
+       for part in path.split('/'){
+          if !current.is_empty(){current.push('/');}current.push_str(part);
+          if let Some(entry)=ftp_entry(c,&current)?{ensure!(!entry.file,"FTP parent is not a directory");continue}
+          let created=c.mkdir(&current);
+          match ftp_entry(c,&current)?{
+             Some(v)=>ensure!(!v.file,"FTP created directory type changed"),
+             None=>{created?;anyhow::bail!("FTP directory creation unconfirmed")}
+          }
+       }
+       Ok(())
+    })
+ }
+ fn remove_empty_native(&self,path:&str)->Result<()>{
+    checked_relative(path)?;
+    self.with_metadata(|c|{
+      let Some(entry)=ftp_entry(c,path)? else{return Ok(())};
+      ensure!(!entry.file,"FTP empty directory target is not a directory");
+      let entries=ftp_machine_listing(c,path,0)?.context("FTP directory changed before removal")?;
+      ensure!(entries.is_empty(),"FTP directory not empty; no recursive removal");
+      c.rmdir(path)?;
+      ensure!(ftp_entry(c,path)?.is_none(),"FTP directory removal unconfirmed");
+      Ok(())
+    })
+ }
+}
+#[cfg(test)]mod ftp_machine_tests{
+ use super::*;
+ #[test]fn strict_mlsd_facts_and_names(){
+   let entry=ftp_machine_entry("modify=20261223010203;size=5;type=file; name ; with=punctuation").unwrap().unwrap();
+   assert_eq!(entry.name,"name ; with=punctuation");assert_eq!(entry.size,5);assert!(entry.file);
+   assert_eq!(ftp_machine_entry("type=cdir; .").unwrap(),None);
+   assert!(ftp_machine_entry("type=pdir; unknown").is_err());
+   assert!(ftp_machine_entry("size=5; file").is_err());
+   assert!(ftp_machine_entry("type=file;type=dir; x").is_err());
+   assert!(ftp_machine_entry("type=link; link").is_err());
+   assert!(ftp_machine_entry("type=file; ../../outside").is_err());
+   assert!(ftp_machine_entry("type=file; x").is_err());
+   assert!(ftp_machine_entry("type=dir; nested/name").is_err());
+ }
+}
+
+
+// Multipart sizing arithmetic only. These are not service object-size claims;
+// no buffers proportional to the object, credentials, file, or S3 request.
+#[cfg(test)]
+mod multipart_boundary_contract {
+    use super::*;
+
+    #[test]
+    fn configured_part_and_concurrency_exact_resource_boundaries() {
+        const MIB: usize = 1024 * 1024;
+        let defaults = Multipart::from_options(&mut HashMap::new()).unwrap();
+        assert_eq!((defaults.part, defaults.concurrency), (16 * MIB, 4));
+        for (part, concurrency) in [(5,1), (512,2), (64,16)] {
+            let mut options = HashMap::from([
+                ("multipart_part_mib".into(), part.to_string()),
+                ("multipart_concurrency".into(), concurrency.to_string()),
+            ]);
+            let parsed = Multipart::from_options(&mut options).unwrap();
+            assert_eq!((parsed.part, parsed.concurrency), (part * MIB, concurrency));
+            assert!(options.is_empty());
+        }
+        for (part, concurrency) in [(512,3), (65,16), (5,17)] {
+            let mut options = HashMap::from([
+                ("multipart_part_mib".into(), part.to_string()),
+                ("multipart_concurrency".into(), concurrency.to_string()),
+            ]);
+            assert!(Multipart::from_options(&mut options).is_err());
+        }
+    }
+
+    #[test]
+    fn part_count_rounding_and_buffer_reduction_are_bounded() {
+        const MIB: usize = 1024 * 1024;
+        let cfg = Multipart { part: 64 * MIB, concurrency: 16 };
+        let exact = 64u64 * MIB as u64 * 10_000;
+        let at = cfg.for_size(exact).unwrap();
+        assert_eq!((at.part, at.concurrency), (64 * MIB, 16));
+        let above = cfg.for_size(exact + 1).unwrap();
+        assert_eq!((above.part, above.concurrency), (65 * MIB, 15));
+        assert!(above.part as u64 * 10_000 >= exact + 1);
+        assert!(above.part * above.concurrency <= 1024 * MIB);
+        let policy_limit = 1024u64 * MIB as u64 * 10_000;
+        let limit = cfg.for_size(policy_limit).unwrap();
+        assert_eq!((limit.part, limit.concurrency), (1024 * MIB, 1));
+        assert!(cfg.for_size(policy_limit + 1).is_err());
+        assert!(cfg.for_size(u64::MAX).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod direct_inventory_observation_tests {
+    use super::Store;
+    use std::fs;
+
+    // The old API intentionally maps NotFound to an empty list. This fixture
+    // establishes only the observations in an independent, unchanged local
+    // directory, not authoritative remote absence or a complete generation.
+    #[test]
+    fn local_empty_and_absent_listing_are_indistinguishable_without_stat() {
+        let t=tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("empty")).unwrap();
+        fs::create_dir_all(t.path().join("present/nested")).unwrap();
+        fs::write(t.path().join("present/file.txt"),b"ordinary fixture").unwrap();
+        let store=Store::Local(t.path().canonicalize().unwrap());
+
+        assert_eq!(store.list("empty").unwrap(),store.list("missing").unwrap());
+        assert!(store.list("empty").unwrap().is_empty());
+        assert_eq!(store.list_typed("empty").unwrap(),store.list_typed("missing").unwrap());
+        assert!(store.list_typed("empty").unwrap().is_empty());
+        let before=store.stat("empty").unwrap().unwrap();
+        assert!(!before.file);
+        assert!(store.stat("missing").unwrap().is_none());
+        assert!(store.stat("present/file.txt").unwrap().unwrap().file);
+        let mut children=store.list_typed("present").unwrap();
+        children.sort();
+        assert_eq!(children,vec![("present/file.txt".to_owned(),false),("present/nested".to_owned(),true)]);
+        assert_eq!(store.stat("empty").unwrap(),Some(before));
+        assert!(store.stat("missing").unwrap().is_none());
+        assert_eq!(fs::read(t.path().join("present/file.txt")).unwrap(),b"ordinary fixture");
     }
 }

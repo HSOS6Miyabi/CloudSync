@@ -76,3 +76,126 @@ fn physical_file_tree(){
     assert_eq!(after.hash,digest(b"updated"));
     assert_eq!(db.db.query_row("SELECT COUNT(*) FROM content_paths",[],|r|r.get::<_,u64>(0)).unwrap(),n);
 }
+
+#[test]
+fn interrupted_streaming_catalog_batch_rolls_back_before_publish(){
+    type CatalogRows = (Vec<(String,String,i64)>,Vec<(String,String,i64,i64)>,Vec<(String,String)>);
+    fn catalog_rows(db:&rusqlite::Connection)->CatalogRows{
+        let manifests={
+            let mut q=db.prepare("SELECT hash,manifest,created FROM content_manifests ORDER BY hash").unwrap();
+            let rows=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let chunks={
+            let mut q=db.prepare("SELECT hash,file_hash,offset,len FROM content_chunks ORDER BY hash,file_hash,offset").unwrap();
+            let rows=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let paths={
+            let mut q=db.prepare("SELECT path,file_hash FROM content_paths ORDER BY path").unwrap();
+            let rows=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        (manifests,chunks,paths)
+    }
+
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("root");fs::create_dir(&root).unwrap();
+    let w=Workspace::open(&root,&t.path().join("state")).unwrap();
+    let index=w.state.join("index.db");
+    fs::write(root.join("original"),b"ordinary original bytes").unwrap();
+    fs::write(root.join("neighbor"),b"ordinary unrelated bytes").unwrap();
+    let mut db=Index::open(&index,&w.root).unwrap();
+    db.observe_filesystem(&w,true).unwrap();
+    let old=db.local_entries().unwrap();
+    let seq=db.seq().unwrap();
+    let epoch=db.epoch().unwrap();
+    let checkpoint=db.history_checkpoint(seq).unwrap();
+    let groups=db.ranges().unwrap().groups;
+    let baseline=catalog_rows(&db.db);
+    assert_eq!(old.len(),2);
+    assert_eq!(baseline.0.len(),2);
+    assert_eq!(baseline.2.len(),2);
+
+    let mut fresh=Vec::new();
+    let mut hashes=std::collections::BTreeSet::new();
+    for i in 0..128{
+        let name=format!("ordinary-{i:03}.txt");
+        let bytes=format!("independent ordinary file {i:03}").into_bytes();
+        let mf=manifest(&bytes[..]).unwrap();
+        assert!(mf.valid());
+        assert!(hashes.insert(mf.hash.clone()));
+        assert!(!baseline.0.iter().any(|r|r.0==mf.hash));
+        fs::write(root.join(&name),&bytes).unwrap();
+        fresh.push((name,bytes,mf));
+    }
+    let chunk_count:usize=fresh.iter().map(|(_,_,mf)|mf.chunks.len()).sum();
+
+    // The 128th ordinary content manifest must flush a real catalog batch
+    // inside the current scan transaction, before namespace publication.
+    // Interrupt ordinary enumeration only after directly observing that batch.
+    let interrupted=db.observe_stream(|tx,visit|{
+        for (name,_,expected) in &fresh{
+            let (entry,mf)=w.inspect_content(name,None,true,true,true)?;
+            assert_eq!(mf.as_ref(),Some(expected));
+            visit(name.clone(),entry,mf)?;
+        }
+        let staged=catalog_rows(tx);
+        assert_eq!(staged.0.len(),baseline.0.len()+fresh.len());
+        assert_eq!(staged.1.len(),baseline.1.len()+chunk_count);
+        assert_eq!(staged.2,baseline.2);
+        for (_,_,mf) in &fresh{
+            assert_eq!(cloudsync::catalog::manifest_for(tx,&mf.hash)?,Some(mf.clone()));
+        }
+        anyhow::bail!("ordinary interrupted enumeration after catalog batch")
+    });
+    assert_eq!(interrupted.unwrap_err().to_string(),"ordinary interrupted enumeration after catalog batch");
+    assert_eq!(db.epoch().unwrap(),epoch);
+    assert_eq!(db.seq().unwrap(),seq);
+    assert_eq!(db.history_checkpoint(seq).unwrap(),checkpoint);
+    assert_eq!(db.local_entries().unwrap(),old);
+    assert_eq!(db.ranges().unwrap().groups,groups);
+    assert_eq!(catalog_rows(&db.db),baseline);
+    assert_eq!(fs::read(root.join("original")).unwrap(),b"ordinary original bytes");
+    assert_eq!(fs::read(root.join("neighbor")).unwrap(),b"ordinary unrelated bytes");
+    for (name,bytes,_) in &fresh{assert_eq!(&fs::read(root.join(name)).unwrap(),bytes);}
+
+    drop(db);
+    let mut db=Index::open(&index,&w.root).unwrap();
+    assert_eq!(db.epoch().unwrap(),epoch);
+    assert_eq!(db.seq().unwrap(),seq);
+    assert_eq!(db.history_checkpoint(seq).unwrap(),checkpoint);
+    assert_eq!(db.local_entries().unwrap(),old);
+    assert_eq!(db.ranges().unwrap().groups,groups);
+    assert_eq!(catalog_rows(&db.db),baseline);
+
+    // A subsequent complete ordinary filesystem scan may publish the files.
+    assert!(db.observe_filesystem(&w,true).unwrap());
+    assert_eq!(db.epoch().unwrap(),epoch);
+    assert_eq!(db.seq().unwrap(),seq+fresh.len() as u64);
+    assert_eq!(db.history_checkpoint(seq).unwrap(),checkpoint);
+    let after=db.local_entries().unwrap();
+    assert_eq!(after.len(),old.len()+fresh.len());
+    for (name,entry) in &old{assert_eq!(after.get(name),Some(entry));}
+    let published=catalog_rows(&db.db);
+    assert_eq!(published.0.len(),baseline.0.len()+fresh.len());
+    assert_eq!(published.1.len(),baseline.1.len()+chunk_count);
+    assert_eq!(published.2.len(),baseline.2.len()+fresh.len());
+    assert!(baseline.0.iter().all(|r|published.0.contains(r)));
+    assert!(baseline.1.iter().all(|r|published.1.contains(r)));
+    assert!(baseline.2.iter().all(|r|published.2.contains(r)));
+    for (name,bytes,mf) in &fresh{
+        let entry=after.get(name).unwrap();
+        assert_eq!(entry.hash,mf.hash);
+        assert_eq!(entry.size,mf.size);
+        assert_eq!(cloudsync::catalog::manifest_for(&db.db,&mf.hash).unwrap(),Some(mf.clone()));
+        assert!(published.2.contains(&(name.clone(),mf.hash.clone())));
+        for chunk in &mf.chunks{
+            assert!(published.1.contains(&(chunk.hash.clone(),mf.hash.clone(),chunk.offset as i64,chunk.len as i64)));
+        }
+        assert_eq!(&fs::read(root.join(name)).unwrap(),bytes);
+    }
+    assert_eq!(fs::read(root.join("original")).unwrap(),b"ordinary original bytes");
+    assert_eq!(fs::read(root.join("neighbor")).unwrap(),b"ordinary unrelated bytes");
+    assert_eq!(db.ranges().unwrap().groups,summaries(&db.snapshot().unwrap().entries));
+}

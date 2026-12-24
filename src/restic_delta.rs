@@ -106,7 +106,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
         selected.insert(path.clone(),(full,metadata.map(|value|value.is_dir())));
     }
     if selected.is_empty(){return Ok(None)}
-    let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
+    let store=checked_session_store(config,&session)?;store.check_disjoint(&w.root,&w.state)?;
     let _access=operation_lock(&store,false)?;
     let writer_lock=store.lock("cloudsync/writer.lock")?;
     let (authentication,repository_id)={let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;(CachedCredentials::new(session.repo.key()),session.repository_id())};

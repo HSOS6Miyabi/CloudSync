@@ -101,6 +101,8 @@ struct MockCloudMedia {
     std::atomic<int> snapshot_hits{0};
     std::atomic<int> thumbnail_hits{0};
     std::atomic<int> auth_failures{0};
+    std::atomic<bool> redirect_broken{false};
+    std::atomic<int> redirect_target_hits{0};
     std::mutex mutex;
     std::string last_query;
 
@@ -173,6 +175,7 @@ struct MockCloudMedia {
         auto last_space = first.rfind(' ');
         if (first_space == std::string::npos || last_space == std::string::npos || last_space <= first_space) return;
         auto path = first.substr(first_space + 1, last_space - first_space - 1);
+        if(path=="/redirect-target"){++redirect_target_hits;respond(client,200,"OK","image/png",std::string(reinterpret_cast<const char*>(png.data()),png.size()),"cloud");return;}
         auto authorized = request.find("Authorization: Bearer " + utf8(kToken)) != std::string::npos;
         if (!authorized) {
             ++auth_failures;
@@ -189,6 +192,13 @@ struct MockCloudMedia {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 last_query = path;
+            }
+            if(redirect_broken.load()&&path.find("path=broken.jpg")!=std::string::npos){
+                // Same synthetic loopback origin only; no real external
+                // endpoint or actual credential is involved in this test.
+                const std::string redirect="HTTP/1.1 302 Found\r\nLocation: /redirect-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send_all(client,redirect.data(),redirect.size());
+                return;
             }
             if (path.find("path=photo.jpg") != std::string::npos) {
                 respond(client, 200, "OK", "image/png", std::string(reinterpret_cast<const char*>(png.data()), png.size()), "cloud");
@@ -282,8 +292,11 @@ int wmain(int argc, wchar_t** argv) {
     auto state = base / L"state";
     auto profile = L"thumb-test-" + std::to_wstring(GetCurrentProcessId());
     auto profile_key = std::wstring(L"Software\\CloudSync\\Desktop\\Profiles\\") + profile;
-    MockCloudMedia mock;
+    MockCloudMedia mock;bool baseCreated=false,profileCreated=false;fs::path ownCanonical;
     try {
+        baseCreated=fs::create_directory(base,ec)&&!ec;require(baseCreated,"isolated thumbnail fixture root already exists");ownCanonical=fs::canonical(base);
+        HKEY reserved{};DWORD disposition=0;auto reserve=RegCreateKeyExW(HKEY_CURRENT_USER,profile_key.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&reserved,&disposition);
+        if(reserved)RegCloseKey(reserved);require(reserve==ERROR_SUCCESS,"cannot reserve isolated thumbnail profile");profileCreated=disposition==REG_CREATED_NEW_KEY;require(profileCreated,"isolated thumbnail test profile already exists");
         require(fs::create_directories(root / L"sub", ec) && !ec, "cannot create test root");
         require(fs::create_directories(state, ec) && !ec, "cannot create test state dir");
         std::ofstream(root / L"photo.jpg", std::ios::binary).put('\0');
@@ -361,6 +374,22 @@ int wmain(int argc, wchar_t** argv) {
             require(mock.auth_failures.load() == 0, "broken file request auth failed");
         }
 
+        // Reject even a same-origin loopback redirect without following it
+        // or opening the offline local placeholder as a fallback.
+        {
+            mock.redirect_broken.store(true);
+            auto provider = make_provider(get_class);
+            ComPtr<IShellItem> item;
+            check(SHCreateItemFromParsingName(broken.c_str(), nullptr, IID_PPV_ARGS(&item)));
+            check(provider.initialize(item.Get()));
+            HBITMAP bitmap = nullptr;
+            WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+            auto before=mock.thumbnail_hits.load();
+            auto hr=provider.provider->GetThumbnail(256,&bitmap,&alpha);
+            require(FAILED(hr)&&bitmap==nullptr,"redirect followed or unsafe offline fallback");
+            require(mock.thumbnail_hits.load()==before+1&&mock.redirect_target_hits.load()==0,"redirect target was contacted");
+            mock.redirect_broken.store(false);
+        }
         // 3. Non-cloud local image -> previous/default local thumbnail path
         // (no cloud request; WIC fallback when no previous handler is saved).
         {
@@ -453,8 +482,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (module) FreeLibrary(module);
     mock.shutdown();
-    delete_reg_tree(profile_key);
-    fs::remove_all(base, ec);
+    if(profileCreated)delete_reg_tree(profile_key);
+    auto attrs=GetFileAttributesW(base.c_str());
+    if(baseCreated&&attrs!=INVALID_FILE_ATTRIBUTES&&(attrs&FILE_ATTRIBUTE_REPARSE_POINT)==0&&fs::canonical(base,ec)==ownCanonical&&!ec)fs::remove_all(base,ec);
     CoUninitialize();
     return result;
 }

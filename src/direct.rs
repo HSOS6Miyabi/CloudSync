@@ -4,52 +4,230 @@ use anyhow::{ensure,Context,Result};
 use rusqlite::{params,Connection,OptionalExtension};
 use std::{fs::{self,File},io::{Read,Write},path::Path,time::Duration};
 
+#[path="direct_history.rs"] mod direct_history;
+#[path="direct_index_preflight.rs"] mod direct_index_preflight;
+pub use direct_index_preflight::DirectIndexPreflight;
 const OWNER:&str=".cloudsync-direct/owner.json";
 const PAGE:i64=256;
 
-pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,check_remote:bool,delete_remote:bool}
+// Fixed, non-secret diagnostic for the desktop child. Persisted state and
+// normal CLI error text/exit status are unchanged.
+#[derive(Debug,Clone,Copy)]
+pub enum StartupIssue{
+    RootUnavailable,IndexRequired,IndexUnverified,ConfigUnreadable,DestinationOverlap,
+    DestinationUninitialized,DestinationNotEmpty,DestinationOwnedElsewhere,
+    DestinationUnverified,SftpHostIdentityRejected,RegistrationRejected,
+}
+impl StartupIssue{
+    pub fn event(self)->(&'static str,&'static str){match self{
+        Self::RootUnavailable=>("root","ROOT_UNAVAILABLE"),
+        Self::IndexRequired=>("index","INDEX_REQUIRED"),
+        Self::IndexUnverified=>("index","INDEX_UNVERIFIED"),
+        Self::ConfigUnreadable=>("configuration","CONFIG_UNREADABLE"),
+        Self::DestinationOverlap=>("destination","DESTINATION_OVERLAP"),
+        Self::DestinationUninitialized=>("destination","DESTINATION_UNINITIALIZED"),
+        Self::DestinationNotEmpty=>("destination","DESTINATION_NOT_EMPTY"),
+        Self::DestinationOwnedElsewhere=>("destination","DESTINATION_OWNED_ELSEWHERE"),
+        Self::DestinationUnverified=>("destination","DESTINATION_UNVERIFIED"), Self::SftpHostIdentityRejected=>("destination","SFTP_HOST_IDENTITY_REJECTED"),
+        Self::RegistrationRejected=>("registration","REGISTRATION_REJECTED"),
+    }}
+    pub fn report<T>(result:Result<T>,fallback:Self,desktop:bool)->Result<T>{
+        if desktop{
+            if let Err(error)=&result{
+                let issue=if error.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){Self::SftpHostIdentityRejected}else{error.downcast_ref::<Self>().copied().unwrap_or(fallback)};let (stage,code)=issue.event();
+                eprintln!("DIRECT-STARTUP 1 {stage} {code}");
+            }
+        }
+        result
+    }
+}
+impl std::fmt::Display for StartupIssue{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(match self{
+        Self::RootUnavailable=>"open workspace",
+        Self::IndexRequired=>"Direct index missing; explicit fresh initialization required",
+        Self::DestinationOverlap=>"storage, source and state must not overlap",
+        Self::DestinationUninitialized=>"destination is not initialized; use --initialize for an empty storage root",
+        Self::DestinationNotEmpty=>"initialization requires an empty storage root",
+        Self::DestinationOwnedElsewhere=>"storage is owned by another synchronization instance",
+        Self::IndexUnverified=>"Direct preflight could not verify the index",
+        Self::ConfigUnreadable=>"Direct storage configuration could not be read",
+        Self::DestinationUnverified=>"Direct destination could not be opened", Self::SftpHostIdentityRejected=>"SFTP host identity rejected",
+        Self::RegistrationRejected=>"Direct workspace registration did not complete",
+    })}
+}
+impl std::error::Error for StartupIssue{}
+
+
+// Additional phase-level measurement is off by default and only used for Local Direct.
+// Do not route fixed diagnostic lines through the protocol/progress stdout.
+pub fn direct_gap_timing_requested()->bool{
+    std::env::var_os("CLOUDSYNC_DIRECT_PHASE_TIMING").as_deref()==Some(std::ffi::OsStr::new("1"))
+}
+fn gap_lap(at:&mut Option<std::time::Instant>)->u128{
+    at.as_mut().map_or(0,|previous|{
+        let now=std::time::Instant::now();
+        let elapsed=now.duration_since(*previous).as_micros();
+        *previous=now;
+        elapsed
+    })
+}
+fn gap_line(args:std::fmt::Arguments<'_>){
+    let _=writeln!(std::io::stderr().lock(),"DIRECT PHASE TIMING {args}");
+}
+#[derive(Default)]
+struct ApplyGap{
+    verified_files:u64,
+    verify_us:u128,
+    publish_us:u128,
+    stat_us:u128,
+    commit_calls:u64,
+    commit_us:u128,
+}
+
+// Derived, process-only summary. Cache hit is limited to unchanged same-
+// connection prefix and a whole pass with no direct_files apply call.
+// Never introduces a database write or changes the on-disk schema.
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct SummaryReadStamp{other_writes:i64,total_changes:i64}
+fn summary_read_stamp(db:&Connection)->Option<SummaryReadStamp>{
+    let stamp=SummaryReadStamp{
+        other_writes:db.query_row("PRAGMA data_version",[],|r|r.get(0)).ok()?,
+        total_changes:db.query_row("SELECT total_changes()",[],|r|r.get(0)).ok()?,
+    };
+    (stamp.other_writes>=0&&stamp.total_changes>=0).then_some(stamp)
+}
+#[derive(Clone,Copy)]
+struct SummaryReadCache{stamp:SummaryReadStamp,files:u64,bytes:u64}
+fn summary_cache_hit(prior:Option<SummaryReadCache>,start:Option<SummaryReadStamp>,end:Option<SummaryReadStamp>,may_have_applied:bool)->Option<(u64,u64)>{
+    let c=prior?;let a=start?;let b=end?;
+    (!may_have_applied&&c.stamp==a&&a.other_writes==b.other_writes).then_some((c.files,c.bytes))
+}
+fn small_direct_shard_layout(db:&Connection,shard:i64)->bool{
+    // Bounded indexed probe. Unknown/oversize retain the exact old layout.
+    db.query_row("SELECT COUNT(*),COALESCE(SUM(length(CAST(path AS BLOB))+length(CAST(entry AS BLOB))+length(CAST(stamp AS BLOB))),0) FROM (SELECT path,entry,stamp FROM direct_files WHERE shard=?1 ORDER BY path LIMIT 5)",[shard],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).ok().is_some_and(|(rows,bytes)|(0..=4).contains(&rows)&&(0..=1024).contains(&bytes))
+}
+// A retained baseline entry is not proof of current remote existence. Count only
+// still-unobserved, currently selected protected entries; no new file scan/stat.
+fn selected_protected_missing_count(db:&Connection)->Option<u64>{
+    db.query_row("SELECT COUNT(*) FROM direct_protected_missing p WHERE NOT cloudsync_excluded(p.path) AND EXISTS(SELECT 1 FROM direct_files f WHERE f.path=p.path) AND NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=p.path)",[],|r|r.get(0)).ok()
+}
+pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool}
 impl Direct{
+    pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
+    pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
+        if !state.join("direct.db").try_exists()?{crate::workspaces::Registry::user()?.check_direct_fresh(profile,root,state)?;}
+        DirectIndexPreflight::inspect(root,state,initialize,true)
+    }
     pub fn open(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool)->Result<Self>{
+        let preflight=Self::preflight_index(root,state,initialize)?;
+        Self::open_preflight(root,state,config,initialize,check_remote,delete_remote,preflight)
+    }
+    pub fn open_preflight(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight)->Result<Self>{
+        let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
         let w=Workspace::open(root,state)?;
-        let store=config.open()?;
+        preflight.verify_locked(&w)?;
+        let workspace_preflight_us=gap_lap(&mut at);
+        let store=config.open_direct()?;
         store.check_disjoint(&w.root,&w.state)?;
+        let store_overlap_us=gap_lap(&mut at);
         let db=Index::open(&w.state.join("direct.db"),&w.root)?;
         db.db.execute_batch("
             CREATE TABLE IF NOT EXISTS direct_files(path TEXT PRIMARY KEY,shard INTEGER NOT NULL,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS direct_shard ON direct_files(shard,path);
             CREATE TABLE IF NOT EXISTS direct_dirty(shard INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS direct_protected_missing(path TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS direct_retained_remote_dirs(path TEXT PRIMARY KEY,reason TEXT NOT NULL) WITHOUT ROWID;
         ")?;
         let fingerprint=config.fingerprint()?;
         let existing:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0)).optional()?;
         let destination=config.destination_fingerprint()?;
+        // The trust marker must be the exact DER snapshot used by this HTTPS Store.
+        // No remote lock, owner read or write occurs before the local trust gate.
+        let previous_trust:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_ca_trust'",[],|r|r.get(0)).optional()?;
+        let trust=store.tls_trust_binding();
+        if let Some((marker,explicit))=trust{
+            match previous_trust.as_deref(){
+                Some(prior)=>ensure!(prior==marker,"storage certificate trust has changed; explicit revalidation is required"),
+                None if existing.is_some()=>{
+                    // A legacy default-trust profile can only keep its existing
+                    // known configuration; explicit CA identity was never recorded.
+                    ensure!(!explicit&&!config.credentials.contains_key("tls_ca_file")&&existing.as_deref()==Some(fingerprint.as_str()),"legacy storage certificate trust requires explicit revalidation");
+                }
+                None=>{}
+            }
+        }else{
+            ensure!(previous_trust.is_none(),"storage certificate trust is no longer established");
+        }
+        // Stable local-workspace and destination identity, independent of
+        // credentials and transfer tuning. A changed binding fails closed.
+        let root_identity=model::digest(format!("{}\0{destination}",w.root.display()).as_bytes());
+        let selection_binding=crate::allow_roots::Binding::new("direct",&db.epoch()?,&root_identity)
+            .map_err(|e|anyhow::anyhow!("invalid Direct selection binding: {e:?}"))?;
         let bound:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0)).optional()?;
         ensure!(bound.as_deref().is_none_or(|x|x==destination),"state belongs to different storage");
         // A legacy index can adopt new credentials only after the remote owner
         // record below matches its existing workspace ID. It cannot initialize
         // another destination using an existing index.
         let owner=serde_json::to_vec(&serde_json::json!({"version":1,"workspace":db.epoch()?}))?;
-        let _writer=store.lock(".cloudsync-direct/write.lock")?;
+        let db_config_binding_us=gap_lap(&mut at);
+        let writer=store.lock(".cloudsync-direct/write.lock")?;
+        let writer_lock_us=gap_lap(&mut at);
         if store.stat(OWNER)?.is_none(){
-            ensure!(initialize&&existing.is_none(),"destination is not initialized; use --initialize for an empty storage root");
-            ensure!(store.list("")?.iter().all(|p|p==".cloudsync-direct")&&store.list(".cloudsync-direct")?.iter().all(|p|p==".cloudsync-direct/write.lock"),"initialization requires an empty storage root");
+            ensure!(initialize&&existing.is_none(),StartupIssue::DestinationUninitialized);
+            ensure!(store.list("")?.iter().all(|p|p==".cloudsync-direct")&&store.list(".cloudsync-direct")?.iter().all(|p|p==".cloudsync-direct/write.lock"),StartupIssue::DestinationNotEmpty);
             store.put_bytes(OWNER,&owner)?;
         }
-        ensure!(store.read_all(OWNER)?==owner,"storage is owned by another synchronization instance");
+        ensure!(store.read_all(OWNER)?==owner,StartupIssue::DestinationOwnedElsewhere);
+        let owner_us=gap_lap(&mut at);
         let binding=db.db.unchecked_transaction()?;
         binding.execute("INSERT INTO meta VALUES('direct_storage',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[fingerprint])?;
         binding.execute("INSERT OR IGNORE INTO meta VALUES('direct_destination',?1)",[destination])?;
+        if let Some((marker,_))=trust{
+            binding.execute("INSERT OR IGNORE INTO meta VALUES('direct_ca_trust',?1)",[marker])?;
+        }
         binding.commit()?;
-        Ok(Self{w,db,store,owner,check_remote,delete_remote})
+        let binding_commit_us=gap_lap(&mut at);
+        writer.release().context("Direct initialization committed; writer release not confirmed")?;
+        let writer_release_us=gap_lap(&mut at);
+        if at.is_some(){gap_line(format_args!("phase=open workspace_preflight_us={workspace_preflight_us} store_overlap_us={store_overlap_us} db_config_binding_us={db_config_binding_us} writer_lock_us={writer_lock_us} owner_us={owner_us} binding_commit_us={binding_commit_us} writer_release_us={writer_release_us}"));}
+        Ok(Self{w,db,store,owner,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false})
+    }
+    pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
+    pub fn selection_binding(&self)->&crate::allow_roots::Binding{&self.selection_binding}
+    fn read_rules(&self)->Result<Rules>{
+        let store=crate::allow_roots::LocalPolicyStore::open(self.w.state.clone(),self.selection_binding.clone())
+            .map_err(|e|anyhow::anyhow!("Direct selection state: {e:?}"))?;
+        let policy=store.load().map_err(|e|anyhow::anyhow!("Direct selection policy: {e:?}"))?;
+        Ok(Rules::read(&self.w.state)?.with_selection_policy(&policy))
     }
     fn remote_path(p:&str)->String{format!("files/{p}")}
-    fn publish_indexes(&self)->Result<()>{
+    fn direct_publish_timing(phase:&str,done:usize,planned:usize,started:std::time::Instant,build:u128,publish:u128,ack:u128){
+        // Opt-in bounded diagnostics; diagnostic I/O failure does not change publication or acknowledgement.
+        use std::io::Write;
+        let _=writeln!(std::io::stderr().lock(),"DIRECT TIMING phase={phase} done={done} planned={planned} wall_us={} build_us={build} publish_us={publish} ack_us={ack}",started.elapsed().as_micros());
+    }
+    fn publish_indexes(&self,phase:&str,timing:bool)->Result<()>{
+        let start=timing.then(std::time::Instant::now);
         let shards:Vec<i64>=self.db.db.prepare("SELECT shard FROM direct_dirty ORDER BY shard")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        for shard in shards{
+        let planned=shards.len();
+        let (mut build,mut publish,mut ack)=(0u128,0u128,0u128);
+        if let Some(t)=start{Self::direct_publish_timing(phase,0,planned,t,build,publish,ack);}
+        for (i,shard) in shards.into_iter().enumerate(){
+            let begin=timing.then(std::time::Instant::now);
             let tmp=tempfile::NamedTempFile::new_in(&self.w.work)?;
             {
                 let mut db=Connection::open(tmp.path())?;
-                db.execute_batch("PRAGMA journal_mode=DELETE;PRAGMA synchronous=FULL;CREATE TABLE files(path TEXT PRIMARY KEY,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID;CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
+                // Compact a freshly built, small non-SFTP shard only. Preserve
+                // the existing bucket name/schema/owner and dirty protocol.
+                // Do not change backend history or any pending SFTP
+                // byte-identity evidence. Existing clean shards stay untouched.
+                if !self.store.is_sftp()&&small_direct_shard_layout(&self.db.db,shard){
+                    db.execute_batch("PRAGMA page_size=2048;")?;
+                    ensure!(db.query_row("PRAGMA page_size",[],|r|r.get::<_,i64>(0))?==2048,"small shard page size was not applied");
+                }
+                db.execute_batch("PRAGMA journal_mode=DELETE;PRAGMA synchronous=FULL;")?;
                 let t=db.transaction()?;
+                t.execute_batch("CREATE TABLE files(path TEXT PRIMARY KEY,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID;CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
                 t.execute("INSERT INTO metadata VALUES('owner',?1)",[std::str::from_utf8(&self.owner)?])?;
                 {
                     let mut src=self.db.db.prepare_cached("SELECT path,entry,stamp FROM direct_files WHERE shard=?1 ORDER BY path")?;
@@ -59,13 +237,21 @@ impl Direct{
                 }
                 t.commit()?;
             }
-            self.store.publish(&format!(".cloudsync-direct/index/{shard:02x}.sqlite"),tmp.path())?;
+            if let Some(t)=begin{build+=t.elapsed().as_micros();}
+            let begin=timing.then(std::time::Instant::now);
+            self.publish_owned_index(&format!(".cloudsync-direct/index/{shard:02x}.sqlite"),tmp.path())?;
+            if let Some(t)=begin{publish+=t.elapsed().as_micros();}
+            let begin=timing.then(std::time::Instant::now);
             self.db.db.execute("DELETE FROM direct_dirty WHERE shard=?1",[shard])?;
+            if let Some(t)=begin{ack+=t.elapsed().as_micros();}
+            if let Some(t)=start{
+                if (i+1)%8==0||i+1==planned {Self::direct_publish_timing(phase,i+1,planned,t,build,publish,ack);}
+            }
         }
         Ok(())
     }
     fn verify_remote(&self)->Result<()>{
-        let mut q=self.db.db.prepare("SELECT path,stamp FROM direct_files WHERE json_extract(entry,'$.kind')='file' ORDER BY path")?;
+        let mut q=self.db.db.prepare("SELECT path,stamp FROM direct_files WHERE json_extract(entry,'$.kind')='file' AND NOT cloudsync_excluded(path) ORDER BY path")?;
         let mut rows=q.query([])?;
         while let Some(r)=rows.next()?{
             let p:String=r.get(0)?;let old:Stat=serde_json::from_str(&r.get::<_,String>(1)?)?;
@@ -83,7 +269,72 @@ impl Direct{
         ensure!(size==e.size&&h.finalize().to_hex().as_str()==e.hash,"local file changed during copy: {p}");
         tmp.flush()?;Ok(tmp)
     }
-    fn apply(&self,p:&str,e:&Entry,old:&Entry)->Result<()>{
+
+    fn protected_missing(&self,path:&str)->Result<bool>{
+        Ok(self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM direct_protected_missing WHERE path=?1)",[path],|r|r.get(0))?)
+    }
+    /// Plan only known, selected objects; reject a protected or unknown
+    /// descendant before mutating a directory. The actual deletion then
+    /// walks the verified baseline deepest-first, never recursive delete.
+    fn remove_selected_directory(&self,p:&str,old:&Entry,rules:&Rules)->Result<bool>{
+        use std::collections::{BTreeMap,BTreeSet};
+        let lo=format!("{p}/");let hi=format!("{p}0");
+        let mut known=BTreeMap::from([(p.to_owned(),old.clone())]);
+        {
+            let mut q=self.db.db.prepare_cached("SELECT path,entry FROM direct_files WHERE path>=?1 AND path<?2 ORDER BY path")?;
+            let mut rows=q.query(params![lo,hi])?;
+            while let Some(row)=rows.next()?{
+                let child:String=row.get(0)?;
+                if rules.excludes(&child)||self.protected_missing(&child)?{return Ok(false)}
+                ensure!(known.len()<100_000,"remote directory deletion plan exceeds safe limit: {p}");
+                let entry:Entry=serde_json::from_str(&row.get::<_,String>(1)?)?;
+                ensure!(model::valid_path(&child)&&matches!(entry.kind.as_str(),"file"|"dir"),"invalid direct directory baseline");
+                known.insert(child,entry);
+            }
+        }
+        // Refuse a namespace operation where the provider cannot guarantee
+        // that removal of an empty directory is not recursive.
+        if !self.store.direct_nonrecursive_remove_supported(){
+            self.db.db.execute("INSERT INTO direct_retained_remote_dirs(path,reason) VALUES(?1,'atomic-empty-collection-unavailable') ON CONFLICT(path) DO UPDATE SET reason=excluded.reason",[p])?;
+            println!("SYNC RETAINED {{\"reason\":\"atomic-empty-collection-unavailable\"}}");return Ok(false)
+        }
+        let mut todo=vec![p.to_owned()];let mut seen=BTreeSet::new();
+        while let Some(dir)=todo.pop(){
+            ensure!(seen.insert(dir.clone())&&seen.len()<100_000,"invalid or excessive remote directory listing");
+            let dest=Self::remote_path(&dir);
+            if self.store.stat(&dest)?.is_some_and(|s|s.file){return Ok(false)}
+            for (child,is_dir) in self.store.direct_list_children(&dest)?{
+                let logical=child.strip_prefix("files/").context("remote directory listing outside direct namespace")?;
+                let Some(entry)=known.get(logical)else{return Ok(false)}; // unowned external object
+                if rules.excludes(logical)||self.protected_missing(logical)?||is_dir!=(entry.kind=="dir"){return Ok(false)}
+                if is_dir{todo.push(logical.to_owned());}
+            }
+        }
+        let mut ordered=known.into_iter().collect::<Vec<_>>();
+        ordered.sort_by(|(a,_),(b,_)|b.matches('/').count().cmp(&a.matches('/').count()).then_with(||b.cmp(a)));
+        for (path,entry) in ordered{
+            let dest=Self::remote_path(&path);
+            match entry.kind.as_str(){
+                "file"=>{
+                    if let Some(stat)=self.store.stat(&dest)?{
+                        ensure!(stat.file,"remote file changed type before deletion: {path}");
+                        self.delete_owned_file(&dest,&entry)?;
+                    }
+                }
+                "dir"=>self.store.direct_remove_empty_dir(&dest)?,
+                _=>anyhow::bail!("invalid direct directory baseline"),
+            }
+        }
+        Ok(true)
+    }
+    fn retain_missing_directory(&self,p:&str)->Result<()>{
+        self.db.db.execute("INSERT OR IGNORE INTO direct_protected_missing VALUES(?1)",[p])?;
+        self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[p])?;
+        Ok(())
+    }
+    #[cfg(test)]
+    fn apply(&self,p:&str,e:&Entry,old:&Entry,rules:&Rules)->Result<()>{self.apply_measured(p,e,old,rules,None)}
+    fn apply_measured(&self,p:&str,e:&Entry,old:&Entry,rules:&Rules,mut gap:Option<&mut ApplyGap>)->Result<()>{
         let dest=Self::remote_path(p);
         let type_changed=old.exists()&&e.exists()&&old.kind!=e.kind;
         // A type replacement removes the old remote entry only when deletion
@@ -91,17 +342,27 @@ impl Direct{
         // resolve the existing remote path first.
         if type_changed{ensure!(self.delete_remote,"remote path type changed: {p}");}
         let stamp=if e.kind=="file"{
-            if type_changed&&old.kind=="file"{self.store.delete_file(&dest)?;}
-            if type_changed&&old.kind=="dir"{self.store.delete_dir(&dest)?;}
+            if type_changed&&old.kind=="file"{self.delete_owned_file(&dest,old)?;}
             if !old.same(e){
+                let mut at=gap.is_some().then(std::time::Instant::now);
                 let src=self.verified_source(p,e)?;
-                self.store.publish(&dest,src.path())?;
+                if let Some(gap)=gap.as_deref_mut(){gap.verify_us+=gap_lap(&mut at);}
+                // Keep the verified staged bytes alive before removing the old
+                // remote directory. Failed source verification must not mutate it.
+                if type_changed&&old.kind=="dir"{
+                    ensure!(self.remove_selected_directory(p,old,rules)?,"remote directory contains retained or unverified data; resolve type change explicitly: {p}");
+                    at=gap.is_some().then(std::time::Instant::now);
+                }
+                self.publish_owned_file(&dest,src.path(),old,e)?;
+                if let Some(gap)=gap.as_deref_mut(){gap.publish_us+=gap_lap(&mut at);gap.verified_files+=1;}
             }
+            let mut at=gap.is_some().then(std::time::Instant::now);
             let s=self.store.stat(&dest)?.context("uploaded file missing")?;
+            if let Some(gap)=gap.as_deref_mut(){gap.stat_us+=gap_lap(&mut at);}
             ensure!(s.file&&s.size==e.size,"uploaded file length mismatch");
             s
         }else if e.kind=="dir"{
-            if type_changed&&old.kind=="file"{self.store.delete_file(&dest)?;}
+            if type_changed&&old.kind=="file"{self.delete_owned_file(&dest,old)?;}
             self.store.mkdir(&dest)?;
             Stat{file:false,size:0,modified:None}
         }else{
@@ -111,8 +372,8 @@ impl Direct{
                     return Ok(())
                 }
                 match old.kind.as_str(){
-                    "file"=>self.store.delete_file(&dest)?,
-                    "dir"=>self.store.delete_dir(&dest)?,
+                    "file"=>self.delete_owned_file(&dest,old)?,
+                    "dir"=>{if !self.remove_selected_directory(p,old,rules)?{self.retain_missing_directory(p)?;return Ok(())}},
                     _=>anyhow::bail!("invalid direct baseline entry kind: {p}"),
                 }
             }
@@ -122,6 +383,7 @@ impl Direct{
         // Removing or replacing a baseline directory removes every baseline row
         // below it too; their remote objects were just removed recursively.
         let clear_subtree=self.delete_remote&&old.kind=="dir"&&old.kind!=e.kind;
+        let mut at=gap.is_some().then(std::time::Instant::now);
         let t=self.db.db.unchecked_transaction()?;
         if clear_subtree{
             let lo=format!("{p}/");let hi=format!("{p}0");
@@ -135,33 +397,67 @@ impl Direct{
         t.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)",[shard])?;
         t.execute("DELETE FROM client_pending WHERE path=?1",[p])?;
         t.commit()?;
+        if let Some(gap)=gap.as_deref_mut(){gap.commit_us+=gap_lap(&mut at);gap.commit_calls+=1;}
         Ok(())
     }
-    pub fn sync(&mut self,force:bool)->Result<()>{
+    pub fn sync(&mut self,force:bool)->Result<()>{self.sync_with_journal_boundary(force,false)}
+    fn sync_with_journal_boundary(&mut self,force:bool,verify_boundary:bool)->Result<()>{
+        // Take the prior cache now: any early error invalidates it.
+        let prior_summary=self.summary_cache.take();
+        #[cfg(test)] {self.last_summary_reused=false;}
+        let summary_start=summary_read_stamp(&self.db.db);
+        let mut summary_may_have_applied=false;
         println!("SYNC START");
+        let phase_gap=matches!(&self.store,Store::Local(_))&&direct_gap_timing_requested();
+        let mut at=phase_gap.then(std::time::Instant::now);
         self.w.verify()?;
-        let _writer=self.store.lock(".cloudsync-direct/write.lock")?;
+        let verify_workspace_us=gap_lap(&mut at);
+        let writer=self.store.lock(".cloudsync-direct/write.lock")?;
+        let writer_lock_us=gap_lap(&mut at);
         ensure!(self.store.read_all(OWNER)?==self.owner,"remote destination changed");
-        self.publish_indexes()?;
-        if self.check_remote{self.verify_remote()?;}
-        let rules=Rules::read(&self.w.state)?;
+        let owner_read_us=gap_lap(&mut at);
+        let timing=matches!(&self.store,Store::Local(_))
+            &&std::env::var_os("CLOUDSYNC_DIRECT_TIMING").and_then(|x|x.into_string().ok()).as_deref()==Some("1");
+        self.publish_indexes("pre-shards",timing)?;
+        let pre_shards_us=gap_lap(&mut at); // Inclusive boundary only, not another shard profiler.
+        let rules=self.read_rules()?;
         let changed=clientdb::configure_rules(&self.db,&rules)?;
+        if self.check_remote{self.verify_remote()?;}
+        // Excluded rows are deliberately not observed. Remember their
+        // missing-state protection before changing or clearing observations.
+        self.db.db.execute("INSERT OR IGNORE INTO direct_protected_missing SELECT path FROM direct_files WHERE cloudsync_excluded(path)",[])?;
         let (mode,cursor)=journal::plan_client(&self.w,&self.db,Scan::Full(force||changed),!force&&!changed)?;
+        // At start or resume, an unproven journal cannot establish that a
+        // same-size/same-mtime file retained its bytes. A readable checkpoint
+        // keeps the normal journal path; otherwise verify the scoped tree once.
+        let mode=if verify_boundary&&cursor.is_none(){Scan::Full(true)}else{mode};
+        let observation_setup_us=gap_lap(&mut at);
         clientdb::observe_filtered(&self.w,&self.db,mode,&rules)?;
+        let observe_us=gap_lap(&mut at);
         journal::save(&self.db,cursor.as_ref())?;
-        if changed{clientdb::finish_rules_scan(&self.db)?;}
+        if changed{
+            // A rule/scope edit alone must never turn an absent observation
+            // into a propagated deletion. Preserve until actually re-seen.
+            self.db.db.execute("INSERT OR IGNORE INTO direct_protected_missing SELECT path FROM direct_files f WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=f.path)",[])?;
+            clientdb::finish_rules_scan(&self.db)?;
+        }
+        self.db.db.execute("DELETE FROM direct_protected_missing WHERE NOT cloudsync_excluded(path) AND EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=direct_protected_missing.path)",[])?;
+        self.db.db.execute("DELETE FROM direct_retained_remote_dirs WHERE NOT EXISTS(SELECT 1 FROM direct_files f WHERE f.path=direct_retained_remote_dirs.path) OR (NOT cloudsync_excluded(path) AND EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=direct_retained_remote_dirs.path))",[])?;
         if self.delete_remote{
             // Excluded paths retain their remote and baseline versions, so do
             // not requeue them on every pass just to clear them again.
-            self.db.db.execute("INSERT OR IGNORE INTO client_pending SELECT path FROM direct_files WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=direct_files.path) AND NOT cloudsync_excluded(direct_files.path)",[])?;
+            self.db.db.execute("INSERT OR IGNORE INTO client_pending SELECT path FROM direct_files WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=direct_files.path) AND NOT cloudsync_excluded(direct_files.path) AND NOT EXISTS(SELECT 1 FROM direct_protected_missing p WHERE p.path=direct_files.path)",[])?;
         }
+        let queue_setup_us=gap_lap(&mut at);
+        let mut apply_gap=phase_gap.then(ApplyGap::default);
+        let mut apply_calls=0u64;
         loop{
             let mut q=self.db.db.prepare_cached("SELECT p.path,l.entry,r.entry FROM client_pending p LEFT JOIN client_entries l ON l.scope=2 AND l.path=p.path LEFT JOIN direct_files r ON r.path=p.path ORDER BY p.path LIMIT ?1")?;
             let rows=q.query_map([PAGE],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             drop(q);
             if rows.is_empty(){break;}
             for(p,l,r)in rows{
-                if rules.excludes(&p){
+                if rules.excludes(&p)||self.protected_missing(&p)?{
                     self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&p])?;continue;
                 }
                 let l:Entry=l.map(|v|serde_json::from_str(&v)).transpose()?.unwrap_or_default();
@@ -169,29 +465,134 @@ impl Direct{
                 if l.same(&r){
                     self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&p])?;continue;
                 }
-                self.apply(&p,&l,&r)?;
+                summary_may_have_applied=true;
+                self.apply_measured(&p,&l,&r,&rules,apply_gap.as_mut())?;
+                if phase_gap{apply_calls+=1;}
             }
         }
-        self.publish_indexes()?;
-        let (files,bytes):(u64,u64)=self.db.db.query_row("SELECT COUNT(*),COALESCE(SUM(CAST(json_extract(entry,'$.size') AS INTEGER)),0) FROM direct_files WHERE json_extract(entry,'$.kind')='file'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes}));
+        let pending_loop_us=gap_lap(&mut at);
+        self.publish_indexes("post-shards",timing)?;
+        let post_shards_us=gap_lap(&mut at); // Inclusive boundary only.
+        let summary_before_read=summary_read_stamp(&self.db.db);
+        let cached=summary_cache_hit(prior_summary,summary_start,summary_before_read,summary_may_have_applied)
+            .filter(|_|summary_before_read==summary_read_stamp(&self.db.db));
+        let full_summary=||->rusqlite::Result<(u64,u64,bool)>{
+            self.db.db.query_row("SELECT COUNT(*),COALESCE(SUM(CAST(json_extract(entry,'$.size') AS INTEGER)),0),COALESCE(SUM(CASE WHEN typeof(json_extract(entry,'$.size'))!='integer' OR json_extract(entry,'$.size')<0 THEN 1 ELSE 0 END),0) FROM direct_files WHERE json_extract(entry,'$.kind')='file'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get::<_,u64>(2)?==0)))
+        };
+        let retained_count=||->rusqlite::Result<u64>{
+            self.db.db.query_row("SELECT COUNT(*) FROM direct_retained_remote_dirs r WHERE r.reason='atomic-empty-collection-unavailable' AND EXISTS(SELECT 1 FROM direct_files f WHERE f.path=r.path)",[],|r|r.get(0))
+        };
+        let (mut files,mut bytes,known_sizes)=match cached{
+            Some((files,bytes))=>(files,bytes,true),
+            None=>full_summary()?,
+        };
+        let mut retained=retained_count()?;
+        let mut protected_selected_missing=selected_protected_missing_count(&self.db.db);
+        let mut summary_query_us=gap_lap(&mut at);
+        writer.release().context("Direct pass committed; writer release not confirmed")?;
+        let writer_release_us=gap_lap(&mut at);
+        let final_stamp=summary_read_stamp(&self.db.db);
+        // If the cached observation cannot be confirmed at the last check,
+        // obtain a real query snapshot once. Never emit the old cached result
+        // on a known change or failed stamp read; full-query errors propagate.
+        if cached.is_some()&&(final_stamp.is_none()||final_stamp!=summary_before_read){
+            (files,bytes,_)=full_summary()?;
+            retained=retained_count()?;
+            protected_selected_missing=selected_protected_missing_count(&self.db.db);
+            summary_query_us+=gap_lap(&mut at);
+            // Do not cache this fallback: its stamp was unavailable or changed.
+        }else if known_sizes {
+            if let (Some(before),Some(after))=(summary_before_read,final_stamp){
+                if before==after{self.summary_cache=Some(SummaryReadCache{stamp:after,files,bytes});}
+            }
+        }
+        #[cfg(test)] {self.last_summary_reused=cached.is_some()&&final_stamp.is_some()&&final_stamp==summary_before_read;}
+        println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes,"retained_remote_directories":retained,"protected_missing_selected_entries":protected_selected_missing,"counts_basis":"direct_index","remote_verification":if self.check_remote{"selected_baseline_stat_before_pass"}else{"not_checked"}}));
+        let summary_output_us=gap_lap(&mut at);
+        if let Some(apply)=apply_gap{
+            gap_line(format_args!("phase=through-pending verify_workspace_us={verify_workspace_us} writer_lock_us={writer_lock_us} owner_read_us={owner_read_us} pre_shards_us={pre_shards_us} observation_setup_us={observation_setup_us} observe_us={observe_us} queue_setup_us={queue_setup_us} pending_loop_us={pending_loop_us} apply_calls={apply_calls} verified_files={} file_verify_us={} file_publish_us={} published_stat_us={} local_commit_calls={} local_commit_us={}",apply.verified_files,apply.verify_us,apply.publish_us,apply.stat_us,apply.commit_calls,apply.commit_us));
+        }
+        if at.is_some(){gap_line(format_args!("phase=finish post_shards_us={post_shards_us} summary_query_us={summary_query_us} writer_release_us={writer_release_us} summary_output_us={summary_output_us}"));}
         Ok(())
     }
-    pub fn run(&mut self,interval:Duration)->Result<()>{
+    fn reconnect_sftp_at_pass_boundary(&mut self,config:&Config)->Result<()>{
+        self.w.verify()?;
+        let original:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0))?;
+        let destination:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0))?;
+        ensure!(original==config.fingerprint()?&&destination==config.destination_fingerprint()?,"SFTP reconnect configuration binding changed");
+        let candidate=config.reopen_sftp_direct(&self.store)?;
+        ensure!(self.store.same_sftp_binding(&candidate),"SFTP reconnect identity or capabilities changed; reconnect explicitly");
+        ensure!(candidate.read_all(OWNER)?==self.owner,"remote destination changed");
+        self.store=candidate;
+        Ok(())
+    }
+    // Only the actual observed typed libssh2 socket-send failure is treated as
+    // a lost established transport. No matching error strings or SFTP status.
+    fn sftp_disconnected(error:&anyhow::Error)->bool{
+        error.chain().any(|e|e.downcast_ref::<ssh2::Error>().is_some_and(|e|e.code()==ssh2::ErrorCode::Session(-7)))
+    }
+    fn sftp_reconnect_transport(error:&anyhow::Error)->bool{
+        Self::sftp_disconnected(error)||error.chain().any(|e|e.downcast_ref::<std::io::Error>().is_some_and(|e|matches!(e.kind(),std::io::ErrorKind::ConnectionRefused|std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::TimedOut|std::io::ErrorKind::NotConnected|std::io::ErrorKind::BrokenPipe)))
+    }
+    fn sftp_identity_rejection(error:&anyhow::Error)->Option<&crate::remote_store::SftpHostIdentityError>{error.downcast_ref::<crate::remote_store::SftpHostIdentityError>()}
+    pub fn run(&mut self,interval:Duration)->Result<()>{self.run_internal(interval,None)}
+    pub fn run_with_config(&mut self,interval:Duration,config:&Config)->Result<()>{
+        ensure!(matches!(&self.store,Store::Sftp(_))==(config.backend=="sftp"),"Direct reconnect configuration backend changed");
+        self.run_internal(interval,(config.backend=="sftp").then_some(config))
+    }
+    fn run_internal(&mut self,interval:Duration,sftp_config:Option<&Config>)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");
+        let mut sftp_reconnect_pending=false;let mut sftp_identity_hold=false;
+        let mut sftp_reconnect_safe=true;
         let mut last=std::time::Instant::now();
         let pause=self.w.state.join("pause.request");
         let mut paused=false;
+        let mut verify_boundary=true;
         loop{
             let stop=self.w.state.join("stop.request");
             if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
+            // Only the typed host identity rejection below enters this in-process HOLD.
+            // Do not poll, reconnect, touch index/remote data, or consume sync requests.
+            // The ordinary stop marker above still lets the user disconnect.
+            if sftp_identity_hold{std::thread::sleep(Duration::from_millis(250));continue;}
             let active_pause=crate::client::pause_active(&pause)?;
-            if active_pause!=paused{println!("{}",if active_pause{"SYNC PAUSED"}else{"SYNC RESUMED"});paused=active_pause;}
+            if active_pause!=paused{if !active_pause{verify_boundary=true;}println!("{}",if active_pause{"SYNC PAUSED"}else{"SYNC RESUMED"});paused=active_pause;}
             if !paused{
                 let force=last.elapsed()>=Duration::from_secs(900);
-                match self.sync(force){
-                    Ok(())=>{if force{last=std::time::Instant::now();}println!("SYNC OK");}
-                    Err(e)=>eprintln!("SYNC ERROR: {e:#}"),
+                // Existing lock-parent STAT follows w.verify() before mkdir
+                // or lock claims; no extra healthy round trip. A prior possibly
+                // mutating failure must not trigger this automatic reconnect.
+                let result=if let Some(config)=sftp_config{
+                    if sftp_reconnect_pending{
+                        match self.reconnect_sftp_at_pass_boundary(config){
+                            Ok(())=>{
+                                sftp_reconnect_pending=false;
+                                verify_boundary=true;
+                                let result=self.sync_with_journal_boundary(true,verify_boundary);
+                                sftp_reconnect_safe=result.is_ok();
+                                if result.is_ok(){last=std::time::Instant::now();}
+                                result
+                            }
+                            Err(e)=>{
+                                if !Self::sftp_reconnect_transport(&e){sftp_reconnect_pending=false;sftp_reconnect_safe=false;}
+                                Err(e)
+                            }
+                        }
+                    }else{
+                        let result=self.sync_with_journal_boundary(force,verify_boundary);
+                        match &result{
+                            Ok(())=>sftp_reconnect_safe=true,
+                            Err(e) if sftp_reconnect_safe&&e.downcast_ref::<crate::remote_store::SftpLockParentDisconnected>().is_some()=>{
+                                sftp_reconnect_pending=true;
+                            }
+                            Err(_)=>sftp_reconnect_safe=false,
+                        }
+                        result
+                    }
+                }else{self.sync_with_journal_boundary(force,verify_boundary)};
+                match result{
+                    Ok(())=>{verify_boundary=false;if force{last=std::time::Instant::now();}println!("SYNC OK");}
+                    Err(e)=>{if let Some(identity)=Self::sftp_identity_rejection(&e).filter(|_|sftp_config.is_some()){eprintln!("SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: {identity}");sftp_identity_hold=true;continue;}else{eprintln!("SYNC ERROR: {e:#}");}}
                 }
             }
             let deadline=std::time::Instant::now()+interval.min(Duration::from_secs(3600));
@@ -206,6 +607,70 @@ impl Direct{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn sftp_reconnect_requires_typed_initial_lock_parent_failure(){
+        assert!(Direct::sftp_identity_rejection(&anyhow::anyhow!("SSH host key verification failed")).is_none());
+        let rejected=anyhow::Error::new(crate::remote_store::SftpHostIdentityError::Changed);
+        assert!(matches!(Direct::sftp_identity_rejection(&rejected),Some(crate::remote_store::SftpHostIdentityError::Changed)));
+        let same_text=anyhow::anyhow!("SFTP transport disconnected before lock parent mutation");
+        assert!(same_text.downcast_ref::<crate::remote_store::SftpLockParentDisconnected>().is_none());
+        let marked=anyhow::anyhow!("synthetic transport error").context(crate::remote_store::SftpLockParentDisconnected);
+        assert!(marked.downcast_ref::<crate::remote_store::SftpLockParentDisconnected>().is_some());
+        assert!(!Direct::sftp_reconnect_transport(&anyhow::anyhow!("authentication failed")));
+        assert!(Direct::sftp_reconnect_transport(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()));
+    }
+    #[test]
+    fn direct_small_local_shard_compacts_new_publication_preserves_owner_and_clean_bytes(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        for p in [&root,&remote]{fs::create_dir(p).unwrap();}
+        fs::write(root.join("tiny.bin"),b"first compact synthetic bytes").unwrap();
+        let cfg=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&cfg,true,false,true).unwrap();d.sync(true).unwrap();
+        let shard=model::prefix("tiny.bin") as i64;
+        assert!(small_direct_shard_layout(&d.db.db,shard));
+        let p=remote.join(format!(".cloudsync-direct/index/{shard:02x}.sqlite"));
+        let owner=fs::read(remote.join(OWNER)).unwrap();let first=fs::read(&p).unwrap();
+        {
+            let c=Connection::open_with_flags(&p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(c.query_row("PRAGMA page_size",[],|r|r.get::<_,u64>(0)).unwrap(),2048);
+            assert_eq!(c.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
+            assert_eq!(c.query_row("SELECT value FROM metadata WHERE key='owner'",[],|r|r.get::<_,String>(0)).unwrap().as_bytes(),owner.as_slice());
+            let rows:Vec<(String,String,String)>=c.prepare("SELECT path,entry,stamp FROM files ORDER BY path").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            let expected:Vec<(String,String,String)>=d.db.db.prepare("SELECT path,entry,stamp FROM direct_files WHERE shard=?1 ORDER BY path").unwrap().query_map([shard],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(rows,expected);
+        }
+        drop(d);let mut d=Direct::open(&root,&state,&cfg,false,false,true).unwrap();d.sync(true).unwrap();
+        assert_eq!(fs::read(&p).unwrap(),first);assert_eq!(pending_count(&d),0);
+        assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+        assert_eq!(fs::read(remote.join("files/tiny.bin")).unwrap(),b"first compact synthetic bytes");
+        // Same public reader accepts legacy page size; no migration needed.
+        let legacy=t.path().join("legacy-layout.sqlite");
+        let c=Connection::open(&legacy).unwrap();
+        c.execute_batch("PRAGMA page_size=4096;CREATE TABLE files(path TEXT PRIMARY KEY,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID;CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);INSERT INTO metadata VALUES('owner','legacy-owner');INSERT INTO files VALUES('legacy','legacy-entry','legacy-stamp');").unwrap();drop(c);
+        let c=Connection::open_with_flags(&legacy,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(c.query_row("PRAGMA page_size",[],|r|r.get::<_,u64>(0)).unwrap(),4096);
+        assert_eq!(c.query_row("SELECT value FROM metadata WHERE key='owner'",[],|r|r.get::<_,String>(0)).unwrap(),"legacy-owner");
+        assert_eq!(c.query_row("SELECT entry FROM files WHERE path='legacy'",[],|r|r.get::<_,String>(0)).unwrap(),"legacy-entry");drop(c);
+        // Removing the only synthetic source must publish an owned empty
+        // catalog, never omit the bucket or infer its deletion remotely.
+        fs::remove_file(root.join("tiny.bin")).unwrap();d.sync(true).unwrap();
+        assert!(!remote.join("files/tiny.bin").exists());assert!(p.is_file());
+        let c=Connection::open_with_flags(&p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(c.query_row("PRAGMA page_size",[],|r|r.get::<_,u64>(0)).unwrap(),2048);
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM files",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        assert_eq!(c.query_row("SELECT value FROM metadata WHERE key='owner'",[],|r|r.get::<_,String>(0)).unwrap().as_bytes(),owner.as_slice());drop(c);
+        assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        let memory=Connection::open_in_memory().unwrap();
+        assert!(!small_direct_shard_layout(&memory,0)); // unknown schema
+        memory.execute_batch("CREATE TABLE direct_files(path TEXT,shard INTEGER,entry TEXT,stamp TEXT); INSERT INTO direct_files VALUES('a',0,'x','y')").unwrap();
+        assert!(small_direct_shard_layout(&memory,0));
+        memory.execute("UPDATE direct_files SET entry=?1",["x".repeat(1025)]).unwrap();
+        assert!(!small_direct_shard_layout(&memory,0)); // oversized serialized row
+        memory.execute_batch("DELETE FROM direct_files;INSERT INTO direct_files VALUES('a',0,'x','y'),('b',0,'x','y'),('c',0,'x','y'),('d',0,'x','y'),('e',0,'x','y');").unwrap();
+        assert!(!small_direct_shard_layout(&memory,0)); // dense bucket
+    }
     fn local_config(remote:&Path)->Config{
         Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()}
     }
@@ -233,6 +698,516 @@ mod tests{
         fs::write(root.join("dir2/sibling.txt"),b"sibling").unwrap();
         fs::write(root.join("keep/kept.txt"),b"kept").unwrap();
     }
+
+    /// Actual Direct API fixture; no backend/account outside its new TempDir.
+    #[test]
+    fn direct_summary_cache_real_noop_mutation_and_error_invalidation(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let remote=t.path().join("remote");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();fs::write(root.join("a"),b"old").unwrap();fs::write(root.join("neighbor"),b"sentinel").unwrap();
+        let cfg=local_config(&remote);let mut d=Direct::open(&root,&state,&cfg,true,false,false).unwrap();
+        d.sync(true).unwrap();assert!(!d.last_summary_reused);let c=d.summary_cache.unwrap();assert_eq!((c.files,c.bytes),(2,11));
+        let owner=fs::read(remote.join(OWNER)).unwrap();let shard=remote.join(format!(".cloudsync-direct/index/{:02x}.sqlite",model::prefix("a")));
+        let shard_bytes=fs::read(&shard).unwrap();assert_eq!(pending_count(&d),0);
+        d.sync(true).unwrap();assert!(d.last_summary_reused);let c=d.summary_cache.unwrap();assert_eq!((c.files,c.bytes),(2,11));assert_eq!(fs::read(&shard).unwrap(),shard_bytes);
+        // Ordinary actual file edit must use a fresh full query.
+        fs::write(root.join("a"),b"longer revised fixture").unwrap();d.sync(true).unwrap();assert!(!d.last_summary_reused);assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"longer revised fixture");
+        let expected=(2,fs::metadata(root.join("a")).unwrap().len()+8);let c=d.summary_cache.unwrap();assert_eq!((c.files,c.bytes),expected);d.sync(true).unwrap();assert!(d.last_summary_reused);
+        // Separate ordinary SQLite connection commits to this exact synthetic
+        // index only; a cache trained on the earlier stamp must not be reused.
+        let ext=Connection::open(state.join("direct.db")).unwrap();ext.execute_batch("CREATE TABLE summary_external_fixture(n INTEGER); INSERT INTO summary_external_fixture VALUES(1);").unwrap();drop(ext);
+        d.sync(true).unwrap();assert!(!d.last_summary_reused);assert_eq!((d.summary_cache.unwrap().files,d.summary_cache.unwrap().bytes),expected);
+        d.sync(true).unwrap();assert!(d.last_summary_reused);
+        // Intentional owned fixture fault, exactly the same raw-JSON style
+        // used by the existing shard corruption tests. No trigger obstructs it.
+        let old:String=d.db.db.query_row("SELECT entry FROM direct_files WHERE path='a'",[],|r|r.get(0)).unwrap();
+        d.db.db.execute("UPDATE direct_files SET entry=?1 WHERE path='a'",[vec![255u8]]).unwrap();
+        assert!(d.sync(true).is_err());assert!(d.summary_cache.is_none());assert!(!d.last_summary_reused);assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"longer revised fixture");
+        d.db.db.execute("UPDATE direct_files SET entry=?1 WHERE path='a'",[old]).unwrap();d.sync(true).unwrap();assert!(!d.last_summary_reused);
+        let c=d.summary_cache.unwrap();assert_eq!((c.files,c.bytes),expected);d.sync(true).unwrap();assert!(d.last_summary_reused);
+        // An owner mismatch remains an early error and invalidates cache;
+        // only restore our synthetic original marker afterwards.
+        fs::write(remote.join(OWNER),b"fixture owner mismatch").unwrap();
+        assert!(d.sync(true).is_err());assert!(d.summary_cache.is_none());assert!(!d.last_summary_reused);assert_eq!(fs::read(remote.join(OWNER)).unwrap(),b"fixture owner mismatch");
+        fs::write(remote.join(OWNER),&owner).unwrap();drop(d);
+        let mut reopened=Direct::open(&root,&state,&cfg,false,false,false).unwrap();assert!(reopened.summary_cache.is_none());reopened.sync(true).unwrap();assert!(!reopened.last_summary_reused);
+        assert_eq!(pending_count(&reopened),0);assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);assert_eq!(fs::read(remote.join("files/neighbor")).unwrap(),b"sentinel");let c=reopened.summary_cache.unwrap();assert_eq!((c.files,c.bytes),expected);
+    }
+    /// Negative readiness gate, not bidirectional acceptance. Same profile,
+    /// same index, delete OFF; a true two-way backend must pass equality
+    /// rather than the current intentionally asserted divergence.
+    #[test]
+    fn direct_same_profile_offline_both_sides_is_not_bidirectional(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");fs::create_dir(&root).unwrap();
+        fs::write(root.join("left-edit"),b"left baseline").unwrap();fs::write(root.join("right-edit"),b"right baseline").unwrap();
+        let cfg=local_config(&remote);let hash=|p:&Path|blake3::hash(&fs::read(p).unwrap());
+        let mut d=Direct::open(&root,&state,&cfg,true,false,false).unwrap();d.sync(true).unwrap();let owner=fs::read(remote.join(OWNER)).unwrap();
+        for f in ["left-edit","right-edit"]{assert_eq!(hash(&root.join(f)),hash(&remote.join("files").join(f)));}drop(d);
+        fs::write(root.join("left-edit"),b"local edited during outage").unwrap();fs::write(root.join("local-new"),b"local created during outage").unwrap();
+        fs::write(remote.join("files/right-edit"),b"remote edited during outage").unwrap();fs::write(remote.join("files/remote-new"),b"remote created during outage").unwrap();
+        let remote_edit=hash(&remote.join("files/right-edit"));let remote_new=hash(&remote.join("files/remote-new"));
+        let mut d=Direct::open(&root,&state,&cfg,false,false,false).unwrap();d.sync(true).unwrap();
+        for f in ["left-edit","local-new"]{assert_eq!(hash(&root.join(f)),hash(&remote.join("files").join(f)));}
+        assert_ne!(hash(&root.join("right-edit")),remote_edit,"negative readiness: current Direct cannot download remote edit");
+        assert!(!root.join("remote-new").exists(),"negative readiness: current Direct cannot discover remote create");
+        assert_eq!(hash(&remote.join("files/right-edit")),remote_edit);assert_eq!(hash(&remote.join("files/remote-new")),remote_new);
+        let owner_after=fs::read(remote.join(OWNER)).unwrap();assert_eq!(owner_after,owner);assert_eq!(pending_count(&d),0);
+        let left_before=hash(&remote.join("files/left-edit"));let mtime=fs::metadata(remote.join("files/left-edit")).unwrap().modified().unwrap();assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|q|q.get::<_,u64>(0)).unwrap(),0);d.sync(true).unwrap();assert!(d.last_summary_reused);assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|q|q.get::<_,u64>(0)).unwrap(),0);assert_eq!(pending_count(&d),0);assert_eq!(hash(&remote.join("files/left-edit")),left_before);
+        assert_eq!(fs::metadata(remote.join("files/left-edit")).unwrap().modified().unwrap(),mtime);assert_eq!(hash(&remote.join("files/right-edit")),remote_edit);assert_eq!(hash(&remote.join("files/remote-new")),remote_new);assert!(!root.join("remote-new").exists());
+    }
+    #[test]
+    fn direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes(){
+        // This dedicated fixture requests the ordinary full-scan fallback,
+        // never changes global process env and never opens a real volume USN.
+        #[cfg(windows)]
+        assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"),"run this fixture with isolated child CLOUDSYNC_USN_ACCESS=off");
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir(&root).unwrap();let path=root.join("a");fs::write(&path,b"aaa").unwrap();
+        let cfg=local_config(&remote);let mut d=Direct::open(&root,&state,&cfg,true,false,false).unwrap();d.sync(true).unwrap();
+        let initial=fs::metadata(&path).unwrap();let stamp=initial.modified().unwrap();let identity=model::file_key(&path,&initial);
+        let rewrite=|bytes:&[u8]|{
+            fs::write(&path,bytes).unwrap();
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+            let m=fs::metadata(&path).unwrap();assert_eq!(m.modified().unwrap(),stamp);assert_eq!(m.len(),initial.len());assert_eq!(model::file_key(&path,&m),identity);
+        };
+        assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"aaa");drop(d);
+        // Reopen exact profile and state. No journal is available, and
+        // size/mtime/identity alone cannot reveal the changed contents.
+        rewrite(b"bbb");let mut d=Direct::open(&root,&state,&cfg,false,false,false).unwrap();
+        assert!(d.db.db.query_row("SELECT value FROM meta WHERE key='ntfs_usn_cursor'",[],|r|r.get::<_,String>(0)).optional().unwrap().is_none());
+        d.sync_with_journal_boundary(false,true).unwrap();
+        assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"bbb");
+        // A non-boundary pass still uses the ordinary soft scan. The first
+        // resume-equivalent call must perform verified hashing once.
+        rewrite(b"ccc");d.sync_with_journal_boundary(false,false).unwrap();assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"bbb");
+        d.sync_with_journal_boundary(false,true).unwrap();assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"ccc");
+        d.sync_with_journal_boundary(false,false).unwrap();assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"ccc");assert_eq!(pending_count(&d),0);
+    }
+    // Ordinary Local regression: verified source must precede destructive type replacement.
+    #[test]
+    fn direct_directory_to_file_unavailable_source_keeps_prior_remote_tree(){
+        #[cfg(windows)]
+        assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");
+        let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir_all(root.join("item/sub")).unwrap();
+        fs::write(root.join("item/sub/old.bin"),b"ordinary prior tree bytes").unwrap();
+        fs::write(root.join("neighbor"),b"ordinary neighbor").unwrap();
+        let cfg=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&cfg,true,false,true).unwrap();
+        d.sync(true).unwrap();
+        let baseline=baseline_paths(&d);
+        let baseremote=remote_index_paths(&remote);
+        let rows=|d:&Direct|->Vec<(String,i64,String,String)>{
+            let mut q=d.db.db.prepare("SELECT path,shard,entry,stamp FROM direct_files ORDER BY path").unwrap();
+            let v=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();v
+        };
+        let shard_bytes=||->Vec<(std::ffi::OsString,Vec<u8>)>{
+            let mut v=Vec::new();
+            for item in fs::read_dir(remote.join(".cloudsync-direct/index")).unwrap(){
+                let item=item.unwrap();let p=item.path();
+                if p.extension().and_then(|x|x.to_str())==Some("sqlite"){
+                    assert!(item.file_type().unwrap().is_file());v.push((item.file_name(),fs::read(p).unwrap()));
+                }
+            }
+            v.sort_by(|a,b|a.0.cmp(&b.0));v
+        };
+        let baseline_rows=rows(&d);let baseline_shards=shard_bytes();assert!(!baseline_shards.is_empty());
+        let baseline_pending=pending_count(&d);assert_eq!(baseline_pending,0);
+        let old:Entry=serde_json::from_str(&d.db.db.query_row("SELECT entry FROM direct_files WHERE path='item'",[],|r|r.get::<_,String>(0)).unwrap()).unwrap();
+        assert_eq!(old.kind,"dir");
+        // Preserve the fixture's original local directory as a sibling of root.
+        // Model observation followed by ordinary unavailability; no concurrent task.
+        fs::rename(root.join("item"),t.path().join("prior-tree")).unwrap();
+        fs::write(root.join("item"),b"ordinary new file").unwrap();
+        let observed=d.w.inspect("item",None,true).unwrap();assert_eq!(observed.kind,"file");
+        fs::rename(root.join("item"),t.path().join("new-file-retained")).unwrap();
+        let rules=d.read_rules().unwrap();
+        // The product normally holds this same cooperative writer lock around apply.
+        let writer=d.store.lock(".cloudsync-direct/write.lock").unwrap();
+        assert!(d.apply("item",&observed,&old,&rules).is_err());
+        drop(writer);
+        // Required invariant: no destructive replacement until new source is verified.
+        assert_eq!(fs::read(remote.join("files/item/sub/old.bin")).unwrap(),b"ordinary prior tree bytes");
+        assert_eq!(fs::read(remote.join("files/neighbor")).unwrap(),b"ordinary neighbor");
+        assert_eq!(baseline_paths(&d),baseline);assert_eq!(remote_index_paths(&remote),baseremote);
+        assert_eq!(rows(&d),baseline_rows);assert_eq!(shard_bytes(),baseline_shards);assert_eq!(pending_count(&d),baseline_pending);
+        assert_eq!(fs::read(t.path().join("prior-tree/sub/old.bin")).unwrap(),b"ordinary prior tree bytes");
+        assert_eq!(fs::read(t.path().join("new-file-retained")).unwrap(),b"ordinary new file");
+        // Ordinary retry with the exact observed source available again.
+        fs::rename(t.path().join("new-file-retained"),root.join("item")).unwrap();
+        d.sync(true).unwrap();assert_eq!(fs::read(remote.join("files/item")).unwrap(),b"ordinary new file");
+        assert_eq!(fs::read(remote.join("files/neighbor")).unwrap(),b"ordinary neighbor");
+        assert_eq!(pending_count(&d),0);
+    }
+    #[test]
+    fn direct_selected_scope_protects_excluded_descendants_and_type_changes(){
+        use crate::allow_roots::{LocalPolicyStore,Proposal,Selection,Outcome};
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        for p in ["dir/private","dir/manual","dir/active"]{fs::create_dir_all(root.join(p)).unwrap();}
+        fs::write(root.join("dir/private/p.txt"),b"private retained").unwrap();
+        fs::write(root.join("dir/manual/m.txt"),b"manual retained").unwrap();
+        fs::write(root.join("dir/active/a.txt"),b"active remove").unwrap();
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();d.sync(true).unwrap();
+        let selection=d.selection_binding().clone();let store=LocalPolicyStore::open(state.clone(),selection.clone()).unwrap();
+        let scope=Selection::Overrides{default_include:true,prefix:vec![("dir/private".into(),false)]};
+        assert_eq!(store.apply(0,&selection,Proposal::Replace(scope)).unwrap(),Outcome::Committed(1));
+        fs::write(state.join("exclusions.manual.txt"),b"path:dir/manual\n").unwrap();d.sync(true).unwrap();
+        let owned=root.join("dir").canonicalize().unwrap();assert!(owned.starts_with(root.canonicalize().unwrap()));fs::remove_dir_all(&owned).unwrap();
+        d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/dir/private/p.txt")).unwrap(),b"private retained");
+        assert_eq!(fs::read(remote.join("files/dir/manual/m.txt")).unwrap(),b"manual retained");
+        assert!(!remote.join("files/dir/active/a.txt").exists());assert!(remote.join("files/dir").is_dir());
+        let before=baseline_paths(&d);
+        fs::write(root.join("dir"),b"replacement file").unwrap();
+        assert!(d.sync(true).is_err());
+        assert_eq!(fs::read(remote.join("files/dir/private/p.txt")).unwrap(),b"private retained");
+        assert_eq!(fs::read(remote.join("files/dir/manual/m.txt")).unwrap(),b"manual retained");
+        assert_eq!(baseline_paths(&d),before);
+        assert!(remote.join("files/dir").is_dir());
+    }
+    #[test]
+    fn direct_reinclude_missing_remote_requires_real_observation_before_delete(){
+        use crate::allow_roots::{LocalPolicyStore,Proposal,Selection,Outcome};
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir_all(root.join("skip")).unwrap();fs::write(root.join("skip/file.txt"),b"old").unwrap();
+        fs::write(root.join("ordinary.txt"),b"ordinary").unwrap();
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();d.sync(true).unwrap();
+        assert_eq!(selected_protected_missing_count(&d.db.db),Some(0));
+        let binding=d.selection_binding().clone();let store=LocalPolicyStore::open(state.clone(),binding.clone()).unwrap();
+        let excluded=Selection::Overrides{default_include:true,prefix:vec![("skip".into(),false)]};
+        assert_eq!(store.apply(0,&binding,Proposal::Replace(excluded)).unwrap(),Outcome::Committed(1));
+        fs::remove_file(root.join("ordinary.txt")).unwrap();d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/ordinary.txt")).unwrap(),b"ordinary"); // scope edit did not propagate concurrent absence
+        assert_eq!(selected_protected_missing_count(&d.db.db),Some(1)); // excluded rows are not counted
+        let owned=root.join("skip").canonicalize().unwrap();assert!(owned.starts_with(root.canonicalize().unwrap()));fs::remove_dir_all(&owned).unwrap();
+        d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/skip/file.txt")).unwrap(),b"old");
+        assert_eq!(store.apply(1,&binding,Proposal::Replace(Selection::All)).unwrap(),Outcome::Committed(2));
+        d.sync(true).unwrap();
+        assert_eq!(selected_protected_missing_count(&d.db.db),Some(3)); // entries: ordinary file, skip directory and file
+        assert_eq!(fs::read(remote.join("files/skip/file.txt")).unwrap(),b"old");drop(d);
+        let mut d=Direct::open(&root,&state,&config,false,false,true).unwrap();
+        assert_eq!(d.selection_binding(),&binding);d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/skip/file.txt")).unwrap(),b"old");
+        fs::create_dir_all(root.join("skip")).unwrap();fs::write(root.join("skip/file.txt"),b"observed again").unwrap();d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/skip/file.txt")).unwrap(),b"observed again");
+        assert_eq!(selected_protected_missing_count(&d.db.db),Some(1));
+        fs::remove_file(root.join("skip/file.txt")).unwrap();d.sync(true).unwrap();
+        assert!(!remote.join("files/skip/file.txt").exists());
+        assert_eq!(fs::read(remote.join("files/ordinary.txt")).unwrap(),b"ordinary");
+        assert_eq!(selected_protected_missing_count(&d.db.db),Some(1));
+        assert_eq!(selected_protected_missing_count(&Connection::open_in_memory().unwrap()),None); // unavailable, not zero
+    }
+    // Characterize path-based moves across selection boundaries. Selected
+    // source disappearance is a deletion only under an already observed
+    // stable scope and explicit delete enablement; this is not a remote rename.
+    #[test]
+    fn direct_selection_boundary_moves_keep_excluded_paths_and_scope_transition(){
+        use crate::allow_roots::{LocalPolicyStore,Proposal,Selection,Outcome};
+        for delete_remote in [false,true]{
+            for stable_scope in [false,true]{
+                let t=tempfile::tempdir().unwrap();
+                let root=t.path().join("root");let remote=t.path().join("remote");let state=t.path().join("state");
+                for p in ["same","active","private"]{fs::create_dir_all(root.join(p)).unwrap();}
+                let moves=[
+                    ("same/old-selected.txt","same/new-excluded.txt",b"same-out".as_slice(),false),
+                    ("same/old-excluded.txt","same/new-selected.txt",b"same-in".as_slice(),true),
+                    ("active/old-selected.txt","private/new-excluded.txt",b"cross-out".as_slice(),false),
+                    ("private/old-excluded.txt","active/new-selected.txt",b"cross-in".as_slice(),true),
+                ];
+                for (from,_,data,_) in moves{fs::write(root.join(from),data).unwrap();}
+                fs::write(root.join("neighbor.txt"),b"unrelated own bytes").unwrap();
+                let cfg=local_config(&remote);
+                let mut d=Direct::open(&root,&state,&cfg,true,true,delete_remote).unwrap();d.sync(true).unwrap();
+                let owner=fs::read(remote.join(OWNER)).unwrap();
+                let binding=d.selection_binding().clone();let store=LocalPolicyStore::open(state.clone(),binding.clone()).unwrap();
+                let scope=Selection::Overrides{default_include:true,prefix:vec![
+                    ("same/new-excluded.txt".into(),false),("same/old-excluded.txt".into(),false),("private".into(),false),
+                ]};
+                assert_eq!(store.apply(0,&binding,Proposal::Replace(scope)).unwrap(),Outcome::Committed(1));
+                if stable_scope{d.sync(true).unwrap();}
+                // All moves are non-overwriting, inside the new fixture only.
+                for (from,to,_,_) in moves{
+                    assert!(!root.join(to).exists());fs::rename(root.join(from),root.join(to)).unwrap();
+                }
+                for _ in 0..2{
+                    d.sync(true).unwrap();
+                    for (from,to,data,into_selected) in moves{
+                        assert_eq!(fs::read(root.join(to)).unwrap(),data);
+                        assert!(!root.join(from).exists());
+                        let from_remote=remote.join("files").join(from);let to_remote=remote.join("files").join(to);
+                        if into_selected{
+                            // Excluded source remains unchanged, selected target uploads.
+                            assert_eq!(fs::read(&from_remote).unwrap(),data);
+                            assert_eq!(fs::read(&to_remote).unwrap(),data);
+                        }else{
+                            // Excluded target must not upload; only explicit stable
+                            // selected-source deletion can remove the old remote path.
+                            assert!(!to_remote.exists());
+                            if stable_scope&&delete_remote{assert!(!from_remote.exists());}
+                            else{assert_eq!(fs::read(&from_remote).unwrap(),data);}
+                            if !stable_scope{assert!(d.protected_missing(from).unwrap());}
+                        }
+                    }
+                    assert_eq!(fs::read(remote.join("files/neighbor.txt")).unwrap(),b"unrelated own bytes");
+                    assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+                    assert_eq!(pending_count(&d),0);
+                    assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+                }
+            }
+        }
+    }
+    #[test]
+    fn direct_traversal_only_ancestor_does_not_upload_replacement_file(){
+        use crate::allow_roots::{LocalPolicyStore,Proposal,Selection};
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir_all(root.join("dir/selected")).unwrap();fs::create_dir_all(root.join("dir/unselected")).unwrap();
+        fs::write(root.join("dir/selected/a.txt"),b"selected").unwrap();fs::write(root.join("dir/unselected/b.txt"),b"not selected").unwrap();
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();
+        let binding=d.selection_binding().clone();let store=LocalPolicyStore::open(state.clone(),binding.clone()).unwrap();
+        store.apply(0,&binding,Proposal::Replace(Selection::Only(vec!["dir/selected".into()]))).unwrap();
+        d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/dir/selected/a.txt")).unwrap(),b"selected");assert!(!remote.join("files/dir/unselected").exists());
+        let owned=root.join("dir").canonicalize().unwrap();assert!(owned.starts_with(root.canonicalize().unwrap()));fs::remove_dir_all(&owned).unwrap();
+        fs::write(root.join("dir"),b"unselected replacement").unwrap();d.sync(true).unwrap();
+        assert!(!remote.join("files/dir").is_file());
+        let observed:Option<String>=d.db.db.query_row("SELECT entry FROM client_entries WHERE scope=2 AND path='dir'",[],|r|r.get(0)).optional().unwrap();
+        assert!(observed.is_none(),"traversal-only replacement was observed as a regular object");
+        assert!(!remote.join("files/dir/selected/a.txt").exists());
+    }
+    #[test]
+    fn direct_unindexed_remote_descendant_never_removed_by_directory_operation(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir_all(root.join("dir")).unwrap();fs::write(root.join("dir/known.txt"),b"known").unwrap();
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();d.sync(true).unwrap();
+        fs::write(remote.join("files/dir/unknown.txt"),b"unindexed external fixture").unwrap();
+        let owned=root.join("dir").canonicalize().unwrap();assert!(owned.starts_with(root.canonicalize().unwrap()));fs::remove_dir_all(&owned).unwrap();
+        d.sync(true).unwrap();
+        assert!(!remote.join("files/dir/known.txt").exists());
+        assert_eq!(fs::read(remote.join("files/dir/unknown.txt")).unwrap(),b"unindexed external fixture");
+        fs::write(root.join("dir"),b"replacement").unwrap();
+        assert!(d.sync(true).is_err());assert_eq!(fs::read(remote.join("files/dir/unknown.txt")).unwrap(),b"unindexed external fixture");
+    }
+    #[test]
+    fn direct_shard_schema_and_rows_commit_together_before_publication(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir(&root).unwrap();let first="a";let shard=model::prefix(first);let second=(0..10000).map(|i|format!("z{i:04}")).find(|p|model::prefix(p)==shard).expect("same-shard synthetic name");assert!(first<second.as_str());
+        fs::write(root.join(first),b"synthetic old a").unwrap();fs::write(root.join(&second),b"synthetic old z").unwrap();let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();d.sync(true).unwrap();
+        let published=remote.join(format!(".cloudsync-direct/index/{shard:02x}.sqlite"));let old_bytes=fs::read(&published).unwrap();let owner=fs::read(remote.join(OWNER)).unwrap();
+        let before:Vec<(String,String,String)>=d.db.db.prepare("SELECT path,entry,stamp FROM direct_files WHERE shard=?1 ORDER BY path").unwrap().query_map([shard],|q|Ok((q.get(0)?,q.get(1)?,q.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();assert_eq!(before.len(),2);assert_eq!(before[0].0,first);assert_eq!(before[1].0,second);
+        // Real conversion error after the first valid row is inserted into
+        // the private staging transaction; this is only the disposable test index.
+        assert_eq!(d.db.db.execute("UPDATE direct_files SET entry=?1 WHERE path=?2",params![vec![255u8],&second]).unwrap(),1);
+        d.db.db.execute("INSERT INTO direct_dirty(shard) VALUES(?1)",[shard]).unwrap();
+        let writer=d.store.lock(".cloudsync-direct/write.lock").unwrap();assert_eq!(d.store.read_all(OWNER).unwrap(),d.owner);let err=d.publish_indexes("post-shards",false).unwrap_err();assert!(matches!(err.downcast_ref::<rusqlite::Error>(),Some(rusqlite::Error::InvalidColumnType(1,_,rusqlite::types::Type::Blob))),"must reach real second-column BLOB conversion error");writer.release().unwrap();
+        assert_eq!(fs::read(&published).unwrap(),old_bytes);assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|q|q.get::<_,u64>(0)).unwrap(),1);assert_eq!(pending_count(&d),0);
+        assert_eq!(fs::read(remote.join("files").join(first)).unwrap(),b"synthetic old a");assert_eq!(fs::read(remote.join("files").join(&second)).unwrap(),b"synthetic old z");
+        // Repair only the intentional synthetic row, not the shard or dirty marker.
+        assert_eq!(d.db.db.execute("UPDATE direct_files SET entry=?1 WHERE path=?2",params![&before[1].1,&second]).unwrap(),1);drop(d);
+        let mut d=Direct::open(&root,&state,&config,false,false,true).unwrap();d.sync(true).unwrap();assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|q|q.get::<_,u64>(0)).unwrap(),0);assert_eq!(pending_count(&d),0);
+        let copy=t.path().join("verified-shard.sqlite");fs::copy(&published,&copy).unwrap();let c=Connection::open_with_flags(&copy,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();let actual:Vec<(String,String,String)>=c.prepare("SELECT path,entry,stamp FROM files ORDER BY path").unwrap().query_map([],|q|Ok((q.get(0)?,q.get(1)?,q.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();assert_eq!(actual,before);let remote_owner:String=c.query_row("SELECT value FROM metadata WHERE key='owner'",[],|q|q.get(0)).unwrap();assert_eq!(remote_owner.as_bytes(),owner.as_slice());drop(c);assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);assert_eq!(fs::read(remote.join("files").join(first)).unwrap(),b"synthetic old a");assert_eq!(fs::read(remote.join("files").join(&second)).unwrap(),b"synthetic old z");
+    }
+    #[test]
+    fn direct_post_index_publish_io_failure_retains_dirty_and_committed_file(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir(&root).unwrap();
+        let first="a";let first_shard=model::prefix(first);
+        let second=(0..10000).map(|i|format!("post{i:04}")).find(|p|model::prefix(p)!=first_shard).expect("different-shard synthetic name");
+        let shard=model::prefix(&second);
+        let original=b"synthetic first file";let added=b"synthetic second file";
+        fs::write(root.join(first),original).unwrap();
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,false).unwrap();d.sync(true).unwrap();
+        assert_eq!(pending_count(&d),0);
+        assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|q|q.get::<_,u64>(0)).unwrap(),0);
+        let first_index=remote.join(format!(".cloudsync-direct/index/{first_shard:02x}.sqlite"));
+        let first_bytes=fs::read(&first_index).unwrap();
+        let owner=fs::read(remote.join(OWNER)).unwrap();
+        let target=remote.join(format!(".cloudsync-direct/index/{shard:02x}.sqlite"));
+        assert!(!target.exists());fs::create_dir(&target).unwrap();
+        fs::write(root.join(&second),added).unwrap();
+        let err=d.sync(true).unwrap_err();
+        assert!(err.chain().any(|e|e.downcast_ref::<std::io::Error>().is_some()),"expected actual local publish I/O failure: {err:#}");
+        assert_eq!(fs::read(remote.join("files").join(&second)).unwrap(),added);
+        let committed:Vec<(String,String,String)>=d.db.db.prepare("SELECT path,entry,stamp FROM direct_files WHERE shard=?1 ORDER BY path").unwrap().query_map([shard],|q|Ok((q.get(0)?,q.get(1)?,q.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(committed.len(),1);assert_eq!(committed[0].0,second);
+        assert_eq!(pending_count(&d),0);
+        let dirty:Vec<i64>=d.db.db.prepare("SELECT shard FROM direct_dirty ORDER BY shard").unwrap().query_map([],|q|q.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(dirty,vec![i64::from(shard)]);
+        assert_eq!(fs::read(&first_index).unwrap(),first_bytes);
+        assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+        assert_eq!(fs::read(remote.join("files").join(first)).unwrap(),original);
+        assert!(target.is_dir());assert!(fs::read_dir(&target).unwrap().next().is_none());
+        // Only remove the empty collision that this isolated fixture created.
+        fs::remove_dir(&target).unwrap();drop(d);
+        let mut d=Direct::open(&root,&state,&config,false,false,false).unwrap();d.sync(true).unwrap();
+        assert_eq!(pending_count(&d),0);
+        assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|q|q.get::<_,u64>(0)).unwrap(),0);
+        let c=Connection::open_with_flags(&target,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let actual:Vec<(String,String,String)>=c.prepare("SELECT path,entry,stamp FROM files ORDER BY path").unwrap().query_map([],|q|Ok((q.get(0)?,q.get(1)?,q.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(actual,committed);
+        let remote_owner:String=c.query_row("SELECT value FROM metadata WHERE key='owner'",[],|q|q.get(0)).unwrap();
+        assert_eq!(remote_owner.as_bytes(),owner.as_slice());drop(c);
+        assert_eq!(fs::read(&first_index).unwrap(),first_bytes);
+        assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+        assert_eq!(fs::read(remote.join("files").join(first)).unwrap(),original);
+        assert_eq!(fs::read(remote.join("files").join(&second)).unwrap(),added);
+        assert_eq!(fs::read(root.join(first)).unwrap(),original);assert_eq!(fs::read(root.join(&second)).unwrap(),added);
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires explicit empty ordinary synthetic D: parent to retain changed-shard evidence"]
+    fn direct_dirty_shard_reopens_and_physically_publishes_changed_index_version(){
+        use std::os::windows::fs::MetadataExt;
+        fn ordinary(path:&Path)->fs::Metadata {
+            let m=fs::symlink_metadata(path).unwrap();
+            assert_eq!(m.file_attributes()&0x400,0,"owned fixture must not use a reparse point");
+            m
+        }
+        fn file_id(path:&Path)->String{
+            assert!(ordinary(path).is_file());
+            let id=crate::cloud::file_id(path).unwrap();
+            assert!(!id.is_empty());
+            id
+        }
+        fn catalog_rows(db:&Connection,shard:i64)->Vec<(String,String,String)>{
+            db.prepare("SELECT path,entry,stamp FROM direct_files WHERE shard=?1 ORDER BY path").unwrap()
+                .query_map([shard],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap()
+                .collect::<rusqlite::Result<_>>().unwrap()
+        }
+        fn remote_rows(shard:&Path)->(String,Vec<(String,String,String)>){
+            let db=Connection::open_with_flags(shard,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let owner=db.query_row("SELECT value FROM metadata WHERE key='owner'",[],|r|r.get(0)).unwrap();
+            let rows=db.prepare("SELECT path,entry,stamp FROM files ORDER BY path").unwrap()
+                .query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap()
+                .collect::<rusqlite::Result<_>>().unwrap();
+            (owner,rows)
+        }
+        fn dirty_shards(db:&Connection)->Vec<i64>{
+            db.prepare("SELECT shard FROM direct_dirty ORDER BY shard").unwrap()
+                .query_map([],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        }
+        let parent=std::path::PathBuf::from(std::env::var_os("CLOUDSYNC_DIRECT_SHARD_REPUBLISH_PARENT")
+            .expect("explicit empty local D: synthetic parent"));
+        assert!(parent.is_absolute());
+        assert!(parent.components().next().unwrap().as_os_str().to_string_lossy().eq_ignore_ascii_case("D:"));
+        for p in parent.ancestors(){assert!(ordinary(p).is_dir());}
+        let canonical=parent.canonicalize().unwrap();
+        let canonical=canonical.to_str().unwrap();
+        assert!(canonical.strip_prefix(r"\\?\").unwrap_or(canonical).eq_ignore_ascii_case(parent.to_str().unwrap()));
+        assert!(parent.read_dir().unwrap().next().is_none());
+        let lab=parent.join(format!("direct-shard-republish-{}",model::new_id()));
+        fs::create_dir(&lab).unwrap();
+        eprintln!("DIRECT_SHARD_REPUBLISH_FIXTURE {}",lab.display());
+        let root=lab.join("root");let state=lab.join("state");let remote=lab.join("remote");
+        fs::create_dir(&root).unwrap();
+        let first="a";
+        let shard=model::prefix(first);
+        let second=(0..10000).map(|i|format!("z{i:04}")).find(|p|model::prefix(p)==shard).expect("same-shard synthetic second path");
+        assert!(first<second.as_str());
+        let old=b"first-v1";
+        let new=b"ordinary same-type replacement version two";
+        let sentinel=b"second ordinary file, untouched";
+        fs::write(root.join(first),old).unwrap();
+        fs::write(root.join(&second),sentinel).unwrap();
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();
+        d.sync(true).unwrap();
+        assert!(dirty_shards(&d.db.db).is_empty());
+        let published=remote.join(format!(".cloudsync-direct/index/{shard:02x}.sqlite"));
+        let owner=fs::read(remote.join(OWNER)).unwrap();
+        let old_shard_id=file_id(&published);
+        let old_bytes=fs::read(&published).unwrap();
+        let old_rows=catalog_rows(&d.db.db,i64::from(shard));
+        assert_eq!(old_rows.len(),2);assert_eq!(old_rows[0].0,first);assert_eq!(old_rows[1].0,second);
+        let original=remote_rows(&published);
+        assert_eq!(original.0.as_bytes(),owner.as_slice());assert_eq!(original.1,old_rows);
+        let neighbor=remote.join("files").join(&second);
+        let neighbor_id=file_id(&neighbor);
+        let neighbor_mtime=ordinary(&neighbor).modified().unwrap();
+        let mut saved=fs::OpenOptions::new().write(true).create_new(true)
+            .open(lab.join("published-v1.sqlite")).unwrap();
+        saved.write_all(&old_bytes).unwrap();saved.sync_all().unwrap();drop(saved);
+
+        // Execute the actual same-type ordinary Direct file apply while holding
+        // the exact writer lock used by sync. It makes the *changed* catalog row
+        // and dirty marker durably in its own existing transaction.
+        fs::write(root.join(first),new).unwrap();
+        let writer=d.store.lock(".cloudsync-direct/write.lock").unwrap();
+        assert_eq!(d.store.read_all(OWNER).unwrap(),d.owner);
+        let rules=d.read_rules().unwrap();
+        assert!(!rules.excludes(first));
+        let observed=d.w.inspect(first,None,true).unwrap();
+        let prior:Entry=serde_json::from_str(&old_rows[0].1).unwrap();
+        assert_eq!(prior.hash,model::digest(old));assert_eq!(observed.hash,model::digest(new));
+        assert_eq!(prior.kind,"file");assert_eq!(observed.kind,"file");
+        d.apply(first,&observed,&prior,&rules).unwrap();
+        let pending=catalog_rows(&d.db.db,i64::from(shard));
+        assert_ne!(pending,old_rows);assert_eq!(pending[1],old_rows[1]);
+        let changed:Entry=serde_json::from_str(&pending[0].1).unwrap();
+        assert_eq!(changed.hash,model::digest(new));assert_eq!(changed.size,new.len() as u64);
+        assert_eq!(dirty_shards(&d.db.db),vec![i64::from(shard)]);
+        assert_eq!(pending_count(&d),0); // file apply completed, only shard publish remains
+        let applied_remote=remote.join("files").join(first);
+        assert_eq!(fs::read(&applied_remote).unwrap(),new);
+        let applied_id=file_id(&applied_remote);
+        assert_eq!(file_id(&published),old_shard_id);
+        assert_eq!(fs::read(&published).unwrap(),old_bytes);
+
+        // Fault only the second owned fixture row. The new first data/version
+        // is never backed out and the genuine marker is never set manually.
+        assert_eq!(d.db.db.execute("UPDATE direct_files SET entry=?1 WHERE path=?2",params![vec![255u8],&second]).unwrap(),1);
+        let e=d.publish_indexes("post-shards",false).unwrap_err();
+        assert!(matches!(e.downcast_ref::<rusqlite::Error>(),Some(rusqlite::Error::InvalidColumnType(1,_,rusqlite::types::Type::Blob))));
+        assert_eq!(dirty_shards(&d.db.db), vec![i64::from(shard)]);
+        assert_eq!(file_id(&published),old_shard_id);
+        assert_eq!(fs::read(&published).unwrap(),old_bytes);
+        assert_eq!(fs::read(&applied_remote).unwrap(),new);
+        assert_eq!(file_id(&applied_remote),applied_id);
+        assert_eq!(fs::read(&neighbor).unwrap(),sentinel);
+        assert_eq!(file_id(&neighbor),neighbor_id);
+        assert_eq!(ordinary(&neighbor).modified().unwrap(),neighbor_mtime);
+        assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+
+        // Only restore the deliberately injected fault, not any changed row,
+        // dirty item, remote object, shard, or index database.
+        assert_eq!(d.db.db.execute("UPDATE direct_files SET entry=?1 WHERE path=?2",params![&pending[1].1,&second]).unwrap(),1);
+        assert_eq!(catalog_rows(&d.db.db,i64::from(shard)),pending);
+        assert_eq!(dirty_shards(&d.db.db),vec![i64::from(shard)]);
+        writer.release().unwrap();drop(d);
+        let mut reopened=Direct::open(&root,&state,&config,false,false,true).unwrap();
+        assert_eq!(dirty_shards(&reopened.db.db),vec![i64::from(shard)]);
+        reopened.sync(true).unwrap();
+        let new_shard_id=file_id(&published);
+        assert_ne!(new_shard_id,old_shard_id,"clear-only is not successful shard publication");
+        let new_bytes=fs::read(&published).unwrap();
+        assert_ne!(new_bytes,old_bytes);
+        let (embedded_owner,actual)=remote_rows(&published);
+        assert_eq!(embedded_owner.as_bytes(),owner.as_slice());assert_eq!(actual,pending);
+        assert!(dirty_shards(&reopened.db.db).is_empty());assert_eq!(pending_count(&reopened),0);
+        assert_eq!(fs::read(root.join(first)).unwrap(),new);
+        assert_eq!(fs::read(root.join(&second)).unwrap(),sentinel);
+        assert_eq!(fs::read(&applied_remote).unwrap(),new);
+        assert_eq!(file_id(&applied_remote),applied_id,"normal reopen must not re-upload the file");
+        assert_eq!(fs::read(&neighbor).unwrap(),sentinel);
+        assert_eq!(file_id(&neighbor),neighbor_id);assert_eq!(ordinary(&neighbor).modified().unwrap(),neighbor_mtime);
+        assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+        assert_eq!(fs::read(lab.join("published-v1.sqlite")).unwrap(),old_bytes);
+        let mut evidence=fs::OpenOptions::new().write(true).create_new(true).open(lab.join("verified-republish.json")).unwrap();
+        serde_json::to_writer_pretty(&mut evidence,&serde_json::json!({
+            "shard":shard,"old_shard_id":old_shard_id,"new_shard_id":new_shard_id,
+            "old_shard_hash":model::digest(&old_bytes),"new_shard_hash":model::digest(&new_bytes),
+            "file_id_preserved":applied_id,"neighbor_id_preserved":neighbor_id,
+            "actual_changed_catalog_rows":actual.len(),"dirty":0,
+        })).unwrap();
+        evidence.sync_all().unwrap();
+    }
     #[test]
     fn direct_local_copy_index_resume_and_exclusions(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
@@ -252,6 +1227,41 @@ mod tests{
         let mut d=Direct::open(&root,&state,&config,false,true,false).unwrap();
         fs::write(remote.join("files/b"),b"external edit").unwrap();
         assert!(d.sync(true).is_err());assert_eq!(fs::read(remote.join("files/b")).unwrap(),b"external edit");
+    }
+    #[test]
+    fn direct_remote_verification_preserves_both_edits_across_reopen(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a"),b"baseline").unwrap();
+        fs::write(root.join("neighbor"),b"neighbor baseline").unwrap();
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,true,false).unwrap();
+        d.sync(true).unwrap();d.sync(true).unwrap();
+        let baseline=|d:&Direct|d.db.db.query_row("SELECT entry,stamp FROM direct_files WHERE path='a'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
+        let saved=baseline(&d);
+        let owner=fs::read(remote.join(OWNER)).unwrap();
+        let shard=remote.join(format!(".cloudsync-direct/index/{:02x}.sqlite",model::prefix("a")));
+        let index_bytes=fs::read(&shard).unwrap();
+        let pending=pending_count(&d);
+        assert_eq!(pending,0);
+        assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"baseline");
+        // Two ordinary divergent edits in this fixture, before a new pass.
+        // Different lengths make the existing stat mismatch deterministic.
+        fs::write(root.join("a"),b"local user's new document").unwrap();
+        fs::write(remote.join("files/a"),b"independent destination edit").unwrap();
+        for attempt in 0..2{
+            let error=d.sync(true).unwrap_err();
+            assert!(format!("{error:#}").contains("remote file changed externally: a"));
+            assert_eq!(fs::read(root.join("a")).unwrap(),b"local user's new document");
+            assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"independent destination edit");
+            assert_eq!(fs::read(root.join("neighbor")).unwrap(),b"neighbor baseline");
+            assert_eq!(fs::read(remote.join("files/neighbor")).unwrap(),b"neighbor baseline");
+            assert_eq!(baseline(&d),saved);
+            assert_eq!(pending_count(&d),pending); // verify precedes local observation
+            assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+            assert_eq!(fs::read(&shard).unwrap(),index_bytes);
+            if attempt==0{drop(d);d=Direct::open(&root,&state,&config,false,true,false).unwrap();}
+        }
     }
     #[test]
     fn direct_destination_binding_survives_configuration_changes(){
@@ -355,4 +1365,146 @@ mod tests{
         assert!(!remote2.join("files/dir").is_file());
     }
 
+}
+
+
+// Direct's owned SFTP publication is separate from generic/Restic Store.
+struct SftpDirectTransfer<'a>{store:&'a Store,work:&'a Path}
+impl direct_history::OwnedTransfer for SftpDirectTransfer<'_>{
+ fn observe(&self,p:&str,limit:u64)->Result<direct_history::Observed>{
+    Ok(match self.store.sftp_owned_observe(p,limit)?{Some(v)=>direct_history::Observed::File(v),None=>direct_history::Observed::Missing})
+ }
+ fn stage_fresh(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity)->Result<()>{
+    if let Some((parent,_))=p.rsplit_once('/'){self.store.mkdir(parent)?;}
+    self.store.sftp_owned_stage(p,self.work,source,expected)
+ }
+ fn publish_new(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
+    self.store.sftp_owned_create(stage,target,expected)
+ }
+ fn archive_replace(&self,job:&direct_history::HistoryJob,stage:&str)->Result<()>{
+    self.store.mkdir(".cloudsync-direct/history")?;
+    self.store.sftp_owned_replace(stage,&job.target,&job.archive,&job.new,&job.old)
+ }
+}
+impl Direct{
+ fn publish_owned_file(&self,target:&str,source:&Path,old:&Entry,new:&Entry)->Result<()>{
+   if !self.store.is_sftp(){return self.store.publish(target,source)}
+   let new=crate::ordinary_file::Identity{size:new.size,digest:new.hash.clone()};
+   let prior=if old.kind=="file"{Some(crate::ordinary_file::Identity{size:old.size,digest:old.hash.clone()})}else{None};
+   direct_history::reconcile_owned(&self.db.db,&SftpDirectTransfer{store:&self.store,work:&self.w.work},target,source,prior.as_ref(),&new)
+ }
+ fn publish_owned_index(&self,target:&str,source:&Path)->Result<()>{
+   if !self.store.is_sftp(){return self.store.publish(target,source)}
+   let mut file=File::open(source)?;let limit=file.metadata()?.len();let new=crate::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),limit)?;
+   self.db.db.execute_batch("CREATE TABLE IF NOT EXISTS direct_remote_index_identity(path TEXT PRIMARY KEY,digest TEXT NOT NULL,size INTEGER NOT NULL)")?;
+   let recorded:Option<(String,i64)>=self.db.db.query_row("SELECT digest,size FROM direct_remote_index_identity WHERE path=?1",[target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+   let prior=if let Some(p)=direct_history::pending_for(&self.db.db,target)?{Some(p.old)}
+      else if let Some((digest,size))=recorded{Some(crate::ordinary_file::Identity{size:u64::try_from(size)?,digest})}
+      else {
+         // Initial adoption of an existing legacy index requires matching its
+         // actual embedded workspace owner. Never overwrite an unknown object.
+         let remote=self.store.sftp_owned_observe(target,128*1024*1024)?;
+         if let Some(old)=&remote{
+           if old!=&new{
+             let mut tmp=tempfile::NamedTempFile::new_in(&self.w.work)?;
+             let mut offset=0u64;let mut hash=blake3::Hasher::new();
+             while offset<old.size{let n=(old.size-offset).min(1024*1024);let bytes=self.store.read(target,offset,n)?;tmp.write_all(&bytes)?;hash.update(&bytes);offset+=n;}
+             tmp.flush()?;
+             ensure!(offset==old.size&&hash.finalize().to_hex().as_str()==old.digest&&self.store.sftp_owned_observe(target,old.size)?.as_ref()==Some(old),"legacy index changed while reading");
+             let db=Connection::open_with_flags(tmp.path(),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+             db.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA query_only=ON")?;
+             let embedded:String=db.query_row("SELECT value FROM metadata WHERE key='owner'",[],|r|r.get(0))?;
+             ensure!(embedded.as_bytes()==self.owner.as_slice(),"legacy index owner mismatch");
+           }
+         }
+         remote
+      };
+   direct_history::reconcile_owned(&self.db.db,&SftpDirectTransfer{store:&self.store,work:&self.w.work},target,source,prior.as_ref(),&new)?;
+   self.db.db.execute("INSERT INTO direct_remote_index_identity VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET digest=excluded.digest,size=excluded.size",params![target,new.digest,i64::try_from(new.size)?])?;
+   Ok(())
+ }
+ fn delete_owned_file(&self,target:&str,old:&Entry)->Result<()>{
+   if self.store.is_sftp(){
+      ensure!(old.kind=="file","expected ordinary SFTP baseline");
+      let expected=crate::ordinary_file::Identity{size:old.size,digest:old.hash.clone()};
+      if let Some(actual)=self.store.sftp_owned_observe(target,old.size)?{ensure!(actual==expected,"external SFTP divergence; preserve file");}
+      else{return Ok(())}
+      // Legacy v3 does not supply conditional remove. This is the existing
+      // explicitly enabled one-way Direct ownership lock, not visible CAS.
+   }
+   self.store.delete_file(target)
+ }
+}
+
+
+#[cfg(test)]
+mod direct_two_way_observation_contract_tests {
+    // A test-only proposed decision contract for future Direct reconciliation.
+    // The existing one-way behavior is not modified. Missing means confirmed
+    // absent only when the selected inventory completed successfully.
+    use super::direct_history::Observed;
+    use crate::ordinary_file::Identity;
+
+    #[derive(Debug,PartialEq,Eq)]
+    enum Decision {
+        HoldScope, HoldUncertain, AdoptEqual,
+        ProposeStageLocal, ProposeStageRemote,
+        HoldDeletion, PreserveConflict,
+    }
+    fn propose(selected:bool,complete:bool,base:&Observed,local:&Observed,remote:&Observed)->Decision {
+        use Decision::*;
+        use Observed::*;
+        if !selected {return HoldScope}
+        if !complete || [base,local,remote].into_iter().any(|v|matches!(v,Unknown)) {return HoldUncertain}
+        match (base,local,remote) {
+            (_,File(l),File(r)) if l==r=>AdoptEqual,
+            (_,Missing,Missing)=>HoldDeletion,
+            (Missing,File(_),Missing)=>ProposeStageRemote,
+            (Missing,Missing,File(_))=>ProposeStageLocal,
+            (File(b),File(l),File(r)) if b==l=>ProposeStageLocal,
+            (File(b),File(l),File(r)) if b==r=>ProposeStageRemote,
+            (File(b),Missing,File(r)) if b==r=>HoldDeletion,
+            (File(b),File(l),Missing) if b==l=>HoldDeletion,
+            _=>PreserveConflict,
+        }
+    }
+    fn observed(bytes:&[u8])->Observed {
+        Observed::File(Identity{size:bytes.len() as u64,digest:blake3::hash(bytes).to_hex().to_string()})
+    }
+
+    #[test]
+    fn complete_selected_three_way_proposals_hold_unknown_and_preserve_conflicts() {
+        use Decision::*;
+        use Observed::*;
+        let old=observed(b"baseline");
+        let local=observed(b"local changed");
+        let remote=observed(b"remote changed");
+        let before=(old.clone(),local.clone(),remote.clone());
+        assert_eq!(propose(false,true,&old,&local,&remote),HoldScope);
+        assert_eq!(propose(true,false,&old,&local,&remote),HoldUncertain);
+        for (b,l,r) in [(&Unknown,&local,&remote),(&old,&Unknown,&remote),(&old,&local,&Unknown)] {
+            assert_eq!(propose(true,true,b,l,r),HoldUncertain);
+        }
+        assert_eq!(propose(true,true,&old,&old,&old),AdoptEqual);
+        assert_eq!(propose(true,true,&old,&local,&local),AdoptEqual);
+        assert_eq!(propose(true,true,&Missing,&local,&local),AdoptEqual);
+        assert_eq!(propose(true,true,&old,&old,&remote),ProposeStageLocal);
+        assert_eq!(propose(true,true,&old,&local,&old),ProposeStageRemote);
+        assert_eq!(propose(true,true,&Missing,&Missing,&remote),ProposeStageLocal);
+        assert_eq!(propose(true,true,&Missing,&local,&Missing),ProposeStageRemote);
+        assert_eq!(propose(true,true,&old,&local,&remote),PreserveConflict);
+        assert_eq!(propose(true,true,&Missing,&local,&remote),PreserveConflict);
+        assert_eq!(propose(true,true,&old,&Missing,&old),HoldDeletion);
+        assert_eq!(propose(true,true,&old,&old,&Missing),HoldDeletion);
+        assert_eq!(propose(true,true,&old,&Missing,&remote),PreserveConflict);
+        assert_eq!(propose(true,true,&old,&local,&Missing),PreserveConflict);
+        assert_eq!(propose(true,true,&old,&Missing,&Missing),HoldDeletion);
+        assert_eq!(propose(true,true,&Missing,&Missing,&Missing),HoldDeletion);
+        // Identical bytes at a different path are not authority to infer a
+        // move. These independent observations never propose a rename/delete.
+        let old_path=propose(true,true,&old,&Missing,&old);
+        let new_path=propose(true,true,&Missing,&old,&Missing);
+        assert_eq!((old_path,new_path),(HoldDeletion,ProposeStageRemote));
+        assert_eq!((old,local,remote),before);
+    }
 }

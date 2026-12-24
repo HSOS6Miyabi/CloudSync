@@ -13,7 +13,7 @@
 //!   a destructive operation. Root containers are never renamed or deleted.
 
 use wps365_sdk::client::{TransferProgress, WpsClient, WpsFile, WpsIdentity, WpsSpace};
-use super::explorer_progress::ExplorerPlan;
+use super::explorer_progress::{Direction,ExplorerPlan};
 use crate::cloud::{self, wps_placeholder_at, WpsCloud};
 use crate::exclusions::Rules;
 use crate::model::{self, Entry, Entries, Workspace};
@@ -29,6 +29,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_REMOTE_NODES: usize = 500_000;
 const MAX_DEPTH: usize = 96;
+
+// A missing workspace fingerprint cannot establish the transform provenance
+// of an existing upload journal, whether pending or previously confirmed.
+fn missing_transform_fingerprint_has_history(db:&Connection)->Result<bool>{
+    let kind:Option<String>=db.query_row("SELECT type FROM sqlite_master WHERE name='wps_upload_revision' COLLATE NOCASE",[],|r|r.get(0)).optional()?;
+    Ok(match kind.as_deref(){
+        None=>false,
+        Some("table")=>db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision)",[],|r|r.get::<_,i64>(0))?!=0,
+        Some(_)=>true,
+    })
+}
+
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Options {
@@ -79,6 +91,9 @@ fn default_thumbnail_policy() -> String {
 
 impl Options {
     pub fn from_config(config: &Config) -> Result<Self> {
+        // Versioned deletion modes are unsupported by this CLI. The parser must
+        // not ignore them and fall back to the legacy (enabled) deletion defaults.
+        ensure!(!config.options.contains_key("delete_remote_mode") && !config.options.contains_key("delete_local_mode"), "WPS deletion policy is unsupported by this version; refusing to sync");
         let scope = config.options.get("scope").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_else(|| "drive".into());
         ensure!(matches!(scope.as_str(), "drive" | "folders"), "WPS option scope must be 'drive' or 'folders'");
         let folders = config.options.get("folders").cloned().unwrap_or_default();
@@ -121,7 +136,11 @@ impl Options {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct UploadRevision { id:String, hash:String, size:u64 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Baseline {
+    #[serde(default)]
+    upload_revision: Option<UploadRevision>,
     kind: String,
     hash: String,
     size: u64,
@@ -150,6 +169,7 @@ impl Baseline {
     }
     fn from_parts(local: &Entry, remote: &WpsFile, parent_id: i64) -> Self {
         Self {
+            upload_revision: None,
             kind: if remote.is_folder() { "dir".into() } else { "file".into() },
             hash: local.hash.clone(),
             size: local.size,
@@ -167,6 +187,7 @@ impl Baseline {
     }
     fn dir(group_id: i64, remote_id: i64, parent_id: i64, remote_name: &str, remote_mtime: i64, fver: i64) -> Self {
         Self {
+            upload_revision: None,
             kind: "dir".into(),
             hash: String::new(),
             size: 0,
@@ -300,6 +321,7 @@ pub struct WpsSync {
     baseline: BTreeMap<String, Baseline>,
     provider: Option<WpsCloud>,
     pin_errors_active: bool,
+    pause_hydration: crate::pause_hydration::Policy,
 }
 
 fn scope_binding(info: &wps365_sdk::client::LoginInfo, options: &Options, roots: &[Root]) -> Result<String> {
@@ -312,22 +334,46 @@ fn scope_binding(info: &wps365_sdk::client::LoginInfo, options: &Options, roots:
 
 impl WpsSync {
     pub fn open(root: &Path, state: &Path, config: &Config) -> Result<Self> {
+        Self::open_staged(root,state,config,false,crate::pause_hydration::Policy::Allow)
+    }
+    /// Normal desktop CLI startup: publish fixed phases, never provider text.
+    pub fn open_reported(root:&Path,state:&Path,config:&Config)->Result<Self>{
+        Self::open_staged(root,state,config,true,crate::pause_hydration::Policy::Allow)
+    }
+    pub fn open_reported_with_pause_hydration(root:&Path,state:&Path,config:&Config,policy:crate::pause_hydration::Policy)->Result<Self>{
+        Self::open_staged(root,state,config,true,policy)
+    }
+    fn open_staged(root:&Path,state:&Path,config:&Config,reporting:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        use super::startup::{self,Stage,Code};
+        let mut phase=Stage::Options;
+        let mut enter=|next:Stage|{phase=next;if reporting{startup::stage(next)}};
+        let result=(||->Result<Self>{
+        enter(Stage::Options);
         ensure!(config.backend == "wps", "WPS sync requires backend 'wps'");
         let options = Options::from_config(config)?;
         #[cfg(not(windows))]
         ensure!(!options.cloud_files, "WPS option cloud_files (Files On-Demand) requires Windows");
+        enter(Stage::Workspace);
         let w = Workspace::open(root, state)?;
+        enter(Stage::SessionConfiguration);
         let client = Arc::new(WpsClient::from_config(config, Some(&w.state))?);
         let transforms_active = client.transform_active();
+        enter(Stage::SignIn);
         let info = client.authenticate().context("sign in to WPS")?;
+        enter(Stage::Spaces);
         let spaces = client.list_spaces().context("list WPS spaces")?;
+        enter(Stage::Scope);
         let mut roots = resolve_roots(config, &options, &spaces, &client)?;
+        if reporting&&roots.is_empty(){return Err(startup::explicit(Stage::Scope,Code::ScopeUnavailable))}
         ensure!(!roots.is_empty(), "no WPS spaces or folders are available for this account");
+        if reporting&&roots.iter().any(|r|r.display.eq_ignore_ascii_case(model::WORK)){return Err(startup::explicit(Stage::Scope,Code::ReservedRoot))}
         ensure!(roots.iter().all(|r|!r.display.eq_ignore_ascii_case(model::WORK)),
             "a selected WPS root uses the reserved local metadata name .cloudsync-work; remote object has not been changed");
         // Stable identity binding: account + numeric selected roots. Display
         // names and cookies are deliberately excluded.
+        enter(Stage::Binding);
         let binding = scope_binding(&info, &options, &roots)?;
+        enter(Stage::Index);
         let db = Connection::open(w.state.join("wps-sync.db")).context("open WPS sync state")?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -337,6 +383,7 @@ impl WpsSync {
         )?;
         let previous: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous {
+            if reporting&&previous!=binding{return Err(startup::explicit(Stage::Binding,Code::StateBindingMismatch))}
             ensure!(previous == binding, "WPS sync state belongs to a different account or folder selection; use a new index directory or the original selection");
         } else {
             db.execute("INSERT INTO wps_meta VALUES('binding',?1)", [&binding])?;
@@ -344,21 +391,29 @@ impl WpsSync {
         // Transparent compression/encryption changes the bytes stored in WPS.
         // Bind the workspace to the non-secret transform fingerprint so a
         // changed key/mode cannot silently mix plaintext and ciphertext objects.
+        enter(Stage::Transforms);
         let transform_fingerprint = client.transform_fingerprint().unwrap_or_else(|| "off".to_owned());
         let previous_transform: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous_transform {
+            if reporting&&previous!=transform_fingerprint{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
             ensure!(
                 previous == transform_fingerprint,
                 "WPS transparent transform configuration changed for this workspace; restore the original transform settings or use a new index directory"
             );
         } else {
+            let history_present=missing_transform_fingerprint_has_history(&db)?;
+            if reporting&&history_present{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
+            ensure!(!history_present,"WPS transform provenance is missing for existing upload history; retain the original index");
             let baseline_count: i64 = db.query_row("SELECT COUNT(*) FROM wps_base", [], |r| r.get(0))?;
+            if reporting&&baseline_count!=0&&transform_fingerprint!="off"{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
             ensure!(
                 baseline_count == 0 || transform_fingerprint == "off",
                 "enabling transparent transform on an existing plaintext WPS workspace requires a new index directory or a fresh full upload"
             );
             db.execute("INSERT INTO wps_meta VALUES('transform_fingerprint',?1)", [&transform_fingerprint])?;
         }
+        enter(Stage::Index);
+        db.execute_batch("CREATE TABLE IF NOT EXISTS wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>=0),confirmed_id INTEGER,confirmed_ver INTEGER); CREATE INDEX IF NOT EXISTS wps_upload_revision_pending ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) WHERE confirmed_id IS NULL; CREATE INDEX IF NOT EXISTS wps_upload_revision_adopt ON wps_upload_revision(path,group_id,parent_id,remote_name,hash,size,confirmed_ver DESC,id);")?;
         let mut baseline = BTreeMap::new();
         {
             let mut query = db.prepare("SELECT path,data FROM wps_base ORDER BY path")?;
@@ -380,12 +435,15 @@ impl WpsSync {
                 suffix = suffix.wrapping_add(1);
             }
         }
+        enter(Stage::CloudProvider);
         let mut provider = None;
         if options.cloud_files && transforms_active {
+            if reporting{startup::warning(Stage::CloudProvider,Code::CloudProviderUnavailable)}
             eprintln!("WPS transparent transforms are enabled; Files On-Demand is disabled and files are downloaded as ordinary local files");
         }
         if options.cloud_files && !transforms_active {
-            match WpsCloud::start(&w.root, client.clone()) {
+            let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
+            match WpsCloud::start_with_pause_hydration(&w.root,client.clone(),initial) {
                 Ok(connected) => provider = Some(connected),
                 Err(error) => {
                     if cloud::owned_root(&w.root)? {
@@ -394,36 +452,41 @@ impl WpsSync {
                     // The configuration may be shared with a machine that has
                     // no Cloud Filter. Match the UI promise: keep synchronizing
                     // normally and download files unless placeholders are live.
-                    eprintln!("WPS Files On-Demand unavailable ({error:#}); downloading files normally");
+                    if reporting{startup::warning(Stage::CloudProvider,Code::CloudProviderUnavailable)}
+                    eprintln!("WPS Files On-Demand unavailable; downloading files normally");
                 }
             }
         } else if cloud::owned_root(&w.root)? {
             // A previous WPS Files-On-Demand (or other CloudSync cloud) run
             // left this root registered. With the option off, restore ordinary
             // local files so later reads do not depend on a provider callback.
-            let mut connected = WpsCloud::start(&w.root, client.clone()).context("connect WPS Files On-Demand to restore existing online-only files")?;
+            let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
+            let mut connected = WpsCloud::start_with_pause_hydration(&w.root,client.clone(),initial).context("connect WPS Files On-Demand to restore existing online-only files")?;
             let hydrated = cloud::hydrate_tree(&w.root);
             let disconnected = connected.disconnect();
             drop(connected);
-            hydrated.context("download online-only files before disabling WPS Files On-Demand")?;
+            if initial{hydrated.context("Could not download files while pause hydration is rejected; resume syncing before disabling WPS Files On-Demand")?;}else{hydrated.context("download online-only files before disabling WPS Files On-Demand")?;}
             disconnected.context("disconnect WPS Cloud Filter provider")?;
             cloud::revert_tree(&w.root, false)?;
             cloud::ensure_plain_tree(&w.root)?;
             cloud::unregister(&w.root)?;
         }
-        Ok(Self { w, db, client, options, roots, baseline, provider, pin_errors_active: false })
+        Ok(Self { w, db, client, options, roots, baseline, provider, pin_errors_active: false, pause_hydration })
+        })();
+        drop(enter);
+        if reporting{result.map_err(|error|startup::tag(phase,error))}else{result}
     }
 
     fn save_baseline(&self, path: &str, value: &Baseline) -> Result<()> {
-        self.db.execute(
+        let data=serde_json::to_string(value)?;
+        self.db.prepare_cached(
             "INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",
-            params![path, serde_json::to_string(value)?],
-        )?;
+        )?.execute(params![path, data])?;
         Ok(())
     }
 
     fn remove_baseline(&self, path: &str) -> Result<()> {
-        self.db.execute("DELETE FROM wps_base WHERE path=?1", [path])?;
+        self.db.prepare_cached("DELETE FROM wps_base WHERE path=?1")?.execute([path])?;
         Ok(())
     }
 
@@ -1180,6 +1243,77 @@ impl WpsSync {
         Ok((temp, hash, sha1, size))
     }
 
+    // Exact local candidate retained before mutation in the bound private index.
+    fn upload_archive_dir(&self)->Result<PathBuf>{
+        self.w.verify()?;let state=self.w.state.canonicalize()?;ensure!(state==self.w.state,"upload history state replaced");let dir=state.join("wps-upload-history-v1");
+        if !dir.exists(){
+            #[cfg(windows)] crate::managed_local_security::create_private(&dir)?;
+            #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&dir)?;}
+            #[cfg(not(any(windows,unix)))] bail!("upload history requires private local storage");
+        }
+        let md=fs::symlink_metadata(&dir)?;ensure!(md.is_dir()&&!md.file_type().is_symlink()&&dir.canonicalize()?==dir,"unsafe upload history directory");
+        #[cfg(windows)] crate::managed_local_security::private_dir(&dir)?;
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;ensure!(md.permissions().mode()&0o077==0,"upload history directory not private");}Ok(dir)
+    }
+    fn upload_archive_path(&self,r:&UploadRevision)->Result<PathBuf>{ensure!(r.id.len()==32&&r.id.bytes().all(|b|b.is_ascii_hexdigit())&&crate::ordinary_file::valid_digest(&r.hash),"invalid upload revision");Ok(self.upload_archive_dir()?.join(format!("{}.revision",r.id)))}
+    fn read_upload_revision(&self,r:&UploadRevision,out:&mut impl std::io::Write)->Result<()>{let p=self.upload_archive_path(r)?;
+        #[cfg(windows)] let mut f=crate::managed_local_security::private_archive_locked(&p)?;
+        #[cfg(not(windows))] let mut f={let md=fs::symlink_metadata(&p)?;ensure!(md.is_file()&&!md.file_type().is_symlink(),"unsafe upload archive");fs::File::open(&p)?};
+        let got=crate::ordinary_file::copy_checked(&mut f,out,r.size)?;ensure!(got.digest==r.hash&&got.size==r.size,"upload archive changed");Ok(())}
+    fn stage_upload_revision(&self,path:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,source:&Path,hash:&str,size:u64)->Result<UploadRevision>{
+        ensure!(model::valid_path(path)&&crate::ordinary_file::valid_digest(hash)&&size<=i64::MAX as u64,"invalid upload revision");let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
+        let prior:Option<String>=self.db.query_row("SELECT id FROM wps_upload_revision WHERE path=?1 AND group_id=?2 AND parent_id=?3 AND remote_name=?4 AND expected_id=?5 AND expected_ver=?6 AND hash=?7 AND size=?8 AND confirmed_id IS NULL ORDER BY id LIMIT 1",params![path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size],|r|r.get(0)).optional()?;
+        if let Some(id)=prior{let r=UploadRevision{id,hash:hash.into(),size};self.read_upload_revision(&r,&mut std::io::sink())?;bail!("A previous upload remains unconfirmed. Reconcile its stored revision before any retry; local history is preserved.")}
+        let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:hash.into(),size};let p=self.upload_archive_path(&r)?;let mut t=tempfile::NamedTempFile::new_in(p.parent().context("archive parent")?)?;let mut input=fs::File::open(source)?;
+        let got=crate::ordinary_file::copy_checked(&mut input,&mut t,size)?;ensure!(got.digest==hash&&got.size==size,"upload source changed before archiving");t.as_file().sync_all()?;
+        #[cfg(windows)] crate::managed_local_security::private_file(t.path())?;
+        t.persist_noclobber(&p).map_err(|e|anyhow!("publish private upload history: {}",e.error))?;self.read_upload_revision(&r,&mut std::io::sink())?;
+        self.db.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![r.id,path,group_id,parent_id,remote_name,expected_id,expected_ver,r.hash,r.size])?;Ok(r)
+    }
+    fn confirm_upload_revision(&self,r:&UploadRevision,group_id:i64,file_id:i64,version:i64)->Result<()>{ensure!(file_id>0&&version>0,"invalid confirmed upload revision");let n=self.db.execute("UPDATE wps_upload_revision SET confirmed_id=?1,confirmed_ver=?2 WHERE id=?3 AND group_id=?4 AND hash=?5 AND size=?6 AND confirmed_id IS NULL",params![file_id,version,r.id,group_id,r.hash,r.size])?;ensure!(n==1,"upload revision confirmation lost");Ok(())}
+    // If a process stopped after provider confirmation but before baseline save,
+    // a fully verified matching remote and local plaintext can recover our receipt.
+    fn adopt_observed_upload_revision(&self,path:&str,local:&Entry,remote:&RemoteNode)->Result<Option<UploadRevision>>{
+        let row:Option<(String,Option<i64>)>=self.db.query_row("SELECT id,confirmed_id FROM wps_upload_revision WHERE path=?1 AND group_id=?2 AND parent_id=?3 AND remote_name=?4 AND hash=?5 AND size=?6 AND ((confirmed_id=?7 AND confirmed_ver<=?8) OR (confirmed_id IS NULL AND (expected_id=0 OR expected_id=?7) AND expected_ver<?8)) ORDER BY confirmed_ver DESC,id LIMIT 1",params![path,remote.group_id,remote.parent_id,remote.remote_name,local.hash,local.size,remote.id,remote.fver],|v|Ok((v.get(0)?,v.get(1)?))).optional()?;
+        let Some((id,confirmed))=row else{return Ok(None)};let r=UploadRevision{id,hash:local.hash.clone(),size:local.size};self.read_upload_revision(&r,&mut std::io::sink())?;
+        if confirmed.is_none(){self.confirm_upload_revision(&r,remote.group_id,remote.id,remote.fver)?;}Ok(Some(r))
+    }
+    // Local-only retained copies are outside selected remote roots and any normal
+    // directory tree deletion. Existing unknown non-empty directories are never
+    // taken over; the index records the actual directory identity.
+    fn retained_upload_root(&self)->Result<PathBuf>{
+        ensure!(!self.roots.iter().any(|root|root.display.eq_ignore_ascii_case(".cloudsync-retained")),"selected remote root collides with local retained upload directory");
+        let dir=self.w.path(".cloudsync-retained")?;
+        let prior:Option<String>=self.db.query_row("SELECT value FROM wps_meta WHERE key='upload_retained_identity'",[],|v|v.get(0)).optional()?;
+        if !dir.exists(){ensure!(prior.is_none(),"retained upload directory missing; archive preserved");
+            #[cfg(windows)] crate::managed_local_security::create_private(&dir)?;
+            #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&dir)?;}
+            #[cfg(not(any(windows,unix)))] bail!("retained upload requires private local storage");
+        }
+        let md=fs::symlink_metadata(&dir)?;ensure!(md.is_dir()&&!md.file_type().is_symlink(),"retained upload directory unsafe");
+        #[cfg(windows)] crate::managed_local_security::private_dir(&dir)?;
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;ensure!(md.permissions().mode()&0o077==0,"retained upload directory not private");}
+        let identity=model::file_key(&dir,&md);ensure!(!identity.is_empty(),"retained upload directory identity unavailable");
+        if let Some(prior)=prior{ensure!(prior==identity,"retained upload directory replaced")}
+        else{ensure!(fs::read_dir(&dir)?.next().is_none(),"unknown retained upload directory is not empty");self.db.execute("INSERT INTO wps_meta VALUES('upload_retained_identity',?1)",[&identity])?;}
+        Ok(dir)
+    }
+    // A later remote revision cannot disprove concurrent last-writer-wins.
+    // Publish the earlier acknowledged bytes as a deterministic no-clobber copy.
+    fn preserve_upload_revision(&self,path:&str,base:&Baseline,remote:&BTreeMap<String,RemoteNode>,incoming_hash:Option<&str>)->Result<()>{
+        let Some(r)=base.upload_revision.as_ref()else{return Ok(())};if incoming_hash==Some(r.hash.as_str()){return Ok(())}
+        let Some(next)=remote.get(path)else{return Ok(())};if matches_base_remote(base,next){return Ok(())}
+        if incoming_hash.is_none()&&!base.fsha.is_empty()&&!next.fsha.is_empty()&&base.remote_size==next.size&&base.fsha.eq_ignore_ascii_case(&next.fsha){return Ok(())}
+        let confirmed:Option<(i64,i64,i64,String,u64)>=self.db.query_row("SELECT group_id,confirmed_id,confirmed_ver,hash,size FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NOT NULL",[&r.id],|v|Ok((v.get(0)?,v.get(1)?,v.get(2)?,v.get(3)?,v.get(4)?))).optional()?;
+        ensure!(confirmed.as_ref().is_some_and(|(g,id,v,h,n)|*g==base.group_id&&*id==base.remote_id&&*v<=base.fver&&h==&r.hash&&*n==r.size),"upload revision identity changed");
+        let (parent,name)=split_parent(path);let (stem,suffix)=split_extension(name);let segment=format!("{stem} (conflict copy upload {}){suffix}",r.id);let segment=if segment.encode_utf16().count()>240{format!("conflict copy upload {}.revision",r.id)}else{segment};let copy=if parent.is_empty(){format!(".cloudsync-retained/{segment}")}else{format!(".cloudsync-retained/{parent}/{segment}")};ensure!(model::valid_path(&copy),"cannot name retained upload revision");
+        self.retained_upload_root()?;let dest=self.w.path(&copy)?;let dir=dest.parent().context("retained upload parent")?;fs::create_dir_all(dir)?;let dest=self.w.path(&copy)?;
+        if dest.exists(){let current=self.w.inspect(&copy,None,true)?;ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())}
+        ensure!(!remote.contains_key(&copy),"upload conflict destination exists remotely; retain history");let mut t=tempfile::NamedTempFile::new_in(dest.parent().context("retained upload parent")?)?;self.read_upload_revision(r,&mut t)?;t.as_file().sync_all()?;
+        #[cfg(windows)] crate::managed_local_security::private_file(t.path())?;
+        t.persist_noclobber(&dest).map_err(|e|anyhow!("publish retained upload conflict: {}",e.error))?;let after=self.w.inspect(&copy,None,true)?;ensure!(after.kind=="file"&&after.hash==r.hash&&after.size==r.size,"retained upload verification failed");Self::activity(&copy,"conflict",r.size);if self.provider.is_some(){cloud::shell_sync_status(&dest,cloud::ShellSyncState::Conflict);}Ok(())
+    }
+
     fn find_uploaded(&self, group_id: i64, parent_id: i64, name: &str, existing: Option<&RemoteNode>, committed: Option<&WpsFile>, expected_size: u64, expected_sha1: &str) -> Result<WpsFile> {
         let sha_matches = |a: &str, b: &str| -> bool { a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b) };
         if let Some(committed) = committed {
@@ -1225,6 +1359,31 @@ impl WpsSync {
         }
         let summary: Vec<String> = last.iter().filter(|f| f.fname == name).map(|f| format!("id={} fver={} mtime={} size={}", f.id, f.fver, f.mtime, f.fsize)).collect();
         bail!("WPS upload was committed but no listing entry confirmed size {expected_size} and sha1 {expected_sha1} for {name} (matches: {summary:?})");
+    }
+
+    /// A missing provider checksum is not a successful receipt. Fetch through
+    /// the authorized ordinary SDK download into private staging, compare full
+    /// logical bytes, and reobserve the exact same remote file/version before
+    /// the local journal can confirm. This is evidence of observed content,
+    /// NOT proof of CAS/ownership; external writers remain uncoordinated.
+    fn verify_ambiguous_upload(&self,group:i64,parent:i64,name:&str,file:&WpsFile,logical_hash:&str,logical_size:u64,stored_size:u64,stored_sha1:&str)->Result<()>{
+        let sha_valid=|s:&str|s.len()==40&&s.bytes().all(|b|b.is_ascii_hexdigit());
+        ensure!(file.id>0&&file.fver>0&&file.fsize>=0&&(file.fsize as u64)==stored_size,"invalid observed upload revision");
+        if sha_valid(&file.fsha)&&sha_valid(stored_sha1){
+            ensure!(file.fsha.eq_ignore_ascii_case(stored_sha1),"observed upload checksum mismatch");
+            return Ok(())
+        }
+        // Full verification is needed only without the normal provider
+        // checksum; avoid doubling every ordinary upload's network transfer.
+        let downloaded=self.client.download_to(group,file.id,&self.w.work)?;
+        ensure!(downloaded.hash==logical_hash&&downloaded.size==logical_size&&downloaded.stored_size==stored_size,"unconfirmed upload content differs");
+        if sha_valid(stored_sha1){ensure!(downloaded.stored_sha1.eq_ignore_ascii_case(stored_sha1),"unconfirmed stored upload checksum differs");}
+        let candidates=self.client.list_children(group,parent)?;
+        let mut exact=candidates.iter().filter(|f|f.id==file.id&&f.fver==file.fver&&f.fname==name&&f.groupid==group&&f.parentid==parent&&f.fsize==file.fsize);
+        let current=exact.next().context("upload observation changed during verification")?;
+        ensure!(exact.next().is_none(),"ambiguous uploaded revision");
+        if !current.fsha.is_empty(){ensure!(sha_valid(&current.fsha)&&current.fsha.eq_ignore_ascii_case(&downloaded.stored_sha1),"upload observation checksum changed");}
+        Ok(())
     }
 
     /// Re-inspect a path at action time and require it to still match the
@@ -1325,6 +1484,8 @@ impl WpsSync {
         if dest.is_dir() {
             bail!("cannot replace local directory with downloaded file: {path}");
         }
+        if let Some(base)=self.baseline.get(path){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}
+        self.ensure_local_unchanged(path, expected_local)?;
         let expected_hash = download.hash.clone();
         let downloaded_size = download.size;
         // MoveFileEx cannot reliably replace a Cloud Filter placeholder with an
@@ -1336,7 +1497,9 @@ impl WpsSync {
         download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
         let local = self.w.inspect(path, None, true)?;
         ensure!(local.kind == "file" && local.hash == expected_hash && local.size == downloaded_size, "downloaded file failed local verification: {path}");
-        let base = Baseline::from_parts(&local, &node.as_file(), node.parent_id);
+        let mut base = Baseline::from_parts(&local, &node.as_file(), node.parent_id);
+        if let Some(old)=self.baseline.get(path){if old.remote_id==node.id&&old.group_id==node.group_id&&old.upload_revision.as_ref().is_some_and(|r|r.hash==local.hash&&r.size==local.size){base.upload_revision=old.upload_revision.clone();}}
+        if base.upload_revision.is_none(){base.upload_revision=self.adopt_observed_upload_revision(path,&local,&node)?;}
         self.remove_baseline_tree(path)?;
         self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
         self.save_baseline(path, &base)?;
@@ -1392,11 +1555,13 @@ impl WpsSync {
         if le.kind != "file" || le.hash != current.hash() || le.size != current.size || current.group_id != base.group_id || current.file_id != base.remote_id {
             return self.apply_download(path, remote, Some(&le));
         }
+        self.preserve_upload_revision(path,&base,remote,None)?;
         match provider.update(&dest, &current, &next) {
             Ok(()) => {
                 let synthetic = next.entry();
                 let mut updated = Baseline::from_parts(&synthetic, &node.as_file(), node.parent_id);
                 updated.local_file_key = le.file_key.clone();
+                if !base.fsha.is_empty()&&!node.fsha.is_empty()&&base.remote_size==node.size&&base.fsha.eq_ignore_ascii_case(&node.fsha){updated.upload_revision=base.upload_revision.clone();}
                 self.remove_baseline_tree(path)?;
                 self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
                 self.save_baseline(path, &updated)?;
@@ -1447,11 +1612,14 @@ impl WpsSync {
             // Preserve edits made while the remote version was downloading.
             self.ensure_local_unchanged(path, Some(&le))?;
             if download.size == le.size && download.hash == le.hash {
-                let base = Baseline::from_parts(&le, &re.as_file(), re.parent_id);
+                let mut base = Baseline::from_parts(&le, &re.as_file(), re.parent_id);
+                base.upload_revision=self.adopt_observed_upload_revision(path,&le,&re)?;
                 self.save_baseline(path, &base)?;
                 self.baseline.insert(path.to_owned(), base);
                 return Ok(());
             }
+            if let Some(base)=self.baseline.get(path){if base.upload_revision.as_ref().is_some_and(|r|r.hash!=le.hash||r.size!=le.size){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}}
+            self.ensure_local_unchanged(path,Some(&le))?;
             let conflict = self.unique_conflict_path(path, local, remote)?;
             let original = self.w.path(path)?;
             let target = self.w.path(&conflict)?;
@@ -1490,7 +1658,7 @@ impl WpsSync {
         Ok(())
     }
 
-    fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,progress:Option<&TransferProgress>) -> Result<()> {
+    fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,progress:Option<&TransferProgress>,representation_pending:&mut bool) -> Result<()> {
         let action_path = action.path().to_owned();
         let is_update = matches!(&action, Action::UpdateFile { .. });
         match action {
@@ -1593,14 +1761,16 @@ impl WpsSync {
                     }
                 };
                 let (temp, actual_hash, actual_sha1, actual_size) = self.snapshot_local(&path, &le)?;
+                let upload_revision=self.stage_upload_revision(&path,group_id,parent_id,&remote_name,existing.as_ref(),temp.path(),&actual_hash,actual_size)?;
                 let outcome = self.client.upload_file_with_stats_progress(group_id, parent_id, &remote_name, temp.path(), existing.as_ref().map(|n| n.as_file()).as_ref(),progress)
                     .with_context(|| format!("upload {path} to WPS"))?;
                 // WPS listings and the baseline describe the stored bytes
                 // (compressed/encrypted when transforms are on). The local
                 // entry stays plaintext: hash/size below are of the local file.
                 let stored_size = outcome.stored_size;
-                let stored_sha1 = if outcome.stored_sha1.is_empty() { actual_sha1.clone() } else { outcome.stored_sha1.clone() };
+                let stored_sha1 = if outcome.stored_sha1.is_empty() && !self.client.transform_active() { actual_sha1.clone() } else { outcome.stored_sha1.clone() };
                 let uploaded = self.find_uploaded(group_id, parent_id, &remote_name, existing.as_ref(), outcome.file.as_ref(), stored_size, &stored_sha1)?;
+                self.verify_ambiguous_upload(group_id,parent_id,&remote_name,&uploaded,&actual_hash,actual_size,stored_size,&stored_sha1)?;
                 let actual = Entry {
                     kind: "file".into(),
                     hash: actual_hash,
@@ -1609,7 +1779,9 @@ impl WpsSync {
                     file_key: le.file_key.clone(),
                     ..Entry::default()
                 };
+                self.confirm_upload_revision(&upload_revision,group_id,uploaded.id,uploaded.fver)?;
                 let mut base = Baseline::from_parts(&actual, &uploaded, parent_id);
+                base.upload_revision=Some(upload_revision);
                 base.group_id = group_id;
                 if let Some(provider) = self.provider.as_ref() {
                     // The identity describes the local file (plaintext length)
@@ -1628,6 +1800,9 @@ impl WpsSync {
                     let marked = match mark {
                         Some(Ok(())) => true,
                         Some(Err(error)) => {
+                            // Remote commit has already been verified; keep a distinct
+                            // presentation warning instead of replaying the upload.
+                            *representation_pending=true;
                             eprintln!("WPS placeholder mark after upload failed for {path}: {error:#}");
                             false
                         }
@@ -1642,6 +1817,7 @@ impl WpsSync {
                         // Leave an ordinary local file rather than a placeholder
                         // with a stale identity and an ordinary (real-hash) baseline.
                         if let Err(error) = provider.revert_local(&source_path) {
+                            *representation_pending=true;
                             eprintln!("WPS placeholder could not be restored to an ordinary file after upload for {path}: {error:#}");
                         }
                     }
@@ -1841,26 +2017,32 @@ impl WpsSync {
         let transformed=self.client.transform_active();
         let mut explorer=ExplorerPlan::new(&self.w.root,actions.iter().filter_map(|action|{
             let path=action.path();
-            let size=match action{
-                Action::UploadNew{..}|Action::UpdateFile{..}=>if transformed{None}else{Some(local.get(path)?.size)},
-                Action::DownloadFile{..}=>if transformed||!Self::placeholder_eligible(path){None}else{Some(remote.get(path)?.size)},
+            let (size,direction)=match action{
+                Action::UploadNew{..}|Action::UpdateFile{..}=>(if transformed{None}else{Some(local.get(path)?.size)},Direction::Upload),
+                Action::DownloadFile{..}=>(if transformed||!Self::placeholder_eligible(path){None}else{Some(remote.get(path)?.size)},Direction::Download),
                 _=>return None,
             };
-            Some((self.w.path(path).ok()?,size))
+            Some((self.w.path(path).ok()?,(size,direction)))
         }),self.provider.is_some());
         let mut failed: Option<anyhow::Error> = None;
         for action in actions {
             let label = format!("{:?}", action);
             let target=self.w.path(action.path())?;
             let callback=explorer.begin(&target);
-            let result=self.apply_action(action, &local, &remote, callback.as_ref());
+            let mut representation_pending=false;
+            let result=self.apply_action(action, &local, &remote, callback.as_ref(),&mut representation_pending);
             explorer.finish(&target,result.is_ok());
             // Namespace-only folder changes do not necessarily invoke a
             // Cloud Filter file callback. Refresh the affected view only after
             // the existing action and its baseline have settled.
-            if result.is_ok()&&self.provider.is_some(){
-                cloud::shell_sync_status(&target,cloud::ShellSyncState::Clear);
-                cloud::notify_sync_result(&target);
+            if self.provider.is_some(){
+                if let Some(state)=cloud::ShellSyncState::after_verified_action(result.is_ok(),representation_pending){
+                    if representation_pending{
+                        eprintln!("WPS upload committed; Explorer representation pending.");
+                    }
+                    cloud::shell_sync_status(&target,state);
+                    cloud::notify_sync_result(&target);
+                }
             }
             match result {
                 Ok(()) => {}
@@ -1889,15 +2071,23 @@ impl WpsSync {
     /// files and edits are preserved. When the root is no longer registered
     /// this is a no-op; it never guesses a foreign sync root.
     pub fn detach(&mut self) -> Result<()> {
+        let reject=crate::pause_hydration::Controller::initial(self.pause_hydration,&self.w.state)?;
+        self.detach_with_pause_hydration(reject)
+    }
+    fn detach_with_pause_hydration(&mut self,reject:bool)->Result<()> {
         let root = self.w.root.clone();
         if self.provider.is_none() && !cloud::owned_root(&root)? {
             bail!("Cloud Filter is not connected");
         }
         if self.provider.is_none() {
-            self.provider = Some(WpsCloud::start(&root, self.client.clone()).context("connect WPS Files On-Demand provider for detach")?);
+            self.provider = Some(WpsCloud::start_with_pause_hydration(&root,self.client.clone(),reject).context("connect WPS Files On-Demand provider for detach")?);
         }
-        let mut provider = self.provider.take().expect("provider connected");
+        self.provider.as_ref().expect("provider connected").set_pause_hydration_reject(reject)?;
         let hydrated = cloud::hydrate_tree(&root);
+        // Never disconnect a provider on an expected rejected download; keep
+        // placeholders and the active paused connection usable.
+        let hydrated=if reject{hydrated.context("Could not download files while pause hydration is rejected; resume syncing before detaching")?;Ok(())}else{hydrated};
+        let mut provider = self.provider.take().expect("provider connected");
         let disconnected = provider.disconnect();
         drop(provider);
         hydrated.context("download online-only WPS files before detaching")?;
@@ -1911,7 +2101,9 @@ impl WpsSync {
     pub fn run(&mut self, interval: Duration) -> Result<()> {
         ensure!(!interval.is_zero(), "invalid interval");
         let mut consecutive_errors = 0u32;
+        let mut startup_succeeded=false;
         let mut paused = false;
+        let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
         let detach = self.w.state.join("detach.request");
         let pause = self.w.state.join("pause.request");
         let selected_groups: BTreeSet<i64> = self.roots.iter().map(|r| r.group_id).collect();
@@ -1926,38 +2118,40 @@ impl WpsSync {
                 fs::remove_file(&stop)?;
                 return Ok(());
             }
+            let observation=hydration.refresh(&self.w.state,self.provider.is_some(),|reject|match &self.provider{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
+            crate::pause_hydration::announce(observation,&mut paused);
             if detach.exists() {
                 let _ = fs::remove_file(&detach);
                 println!("DETACH START");
-                match self.detach() {
+                match self.detach_with_pause_hydration(observation.reject_new_fetch) {
                     Ok(()) => {
                         println!("DETACH OK");
                         return Ok(());
                     }
                     Err(error) => {
                         eprintln!("DETACH ERROR: {error:#}");
-                        return Err(error);
+                        if !observation.reject_new_fetch||self.provider.is_none(){return Err(error);}
                     }
                 }
             }
             let mut synced = false;
-            let active_pause = crate::client::pause_active(&pause)?;
-            if active_pause != paused {
-                println!("{}", if active_pause { "SYNC PAUSED" } else { "SYNC RESUMED" });
-                paused = active_pause;
-            }
             if !paused {
                 match self.sync(false) {
                     Ok(()) => {
                         consecutive_errors = 0;
                         synced = true;
+                        startup_succeeded=true;
                         println!("SYNC OK");
                     }
                     Err(error) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         event_cursor = None;
-                        println!("SYNC STATUS {}",serde_json::json!({"state":super::explorer_progress::failure_state(&error)}));
-                        println!("SYNC ERROR {error:#}");
+                        if !startup_succeeded{
+                            let fault=super::startup::retry_failure(&error);
+                            println!("SYNC STATUS {}\nSYNC ERROR {fault}",serde_json::json!({"state":super::explorer_progress::failure_state(&error)}));
+                        }else{
+                            println!("SYNC STATUS {}\nSYNC ERROR {error:#}",serde_json::json!({"state":super::explorer_progress::failure_state(&error)}));
+                        }
                     }
                 }
             }
@@ -1991,15 +2185,16 @@ impl WpsSync {
                 && !detach.exists()
             {
                 // Explorer "Always keep on this device" / "Free up space" only
-                // changes pin state; reconcile every second even while sync is
-                // paused so both commands take effect promptly.
+                // changes pin state; reconcile while sync is paused only when
+                // new hydration is allowed. Durable pin intent remains pending.
                 if Instant::now() >= next_pin_reconcile {
                     next_pin_reconcile = Instant::now() + Duration::from_secs(1);
-                    self.reconcile_pin_states();
-                    if crate::client::pause_active(&pause)? != paused { break; }
+                    let pin_observation=hydration.refresh(&self.w.state,self.provider.is_some(),|reject|match &self.provider{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
+                    if pin_observation.paused != paused { break; }
+                    if !pin_observation.reject_new_fetch { self.reconcile_pin_states(); }
                 }
                 if let Some(cursor) = event_cursor.as_mut() {
-                    if !pause.exists() && Instant::now() >= next_event_poll {
+                    if Instant::now() >= next_event_poll && matches!(crate::client::pause_active(&pause), Ok(false)) {
                         next_event_poll = Instant::now() + event_poll;
                         match self.client.latest_group_events() {
                             Ok(latest) => {
@@ -2214,7 +2409,7 @@ fn resolve_roots(config: &Config, options: &Options, spaces: &[WpsSpace], client
     } else {
         for (group_id, folder_id) in super::parse_folders(&options.folders)? {
             if folder_id == 0 {
-                let space = spaces.iter().find(|s| s.group_id == group_id).with_context(|| format!("WPS group {group_id} is not accessible"))?;
+                let space = spaces.iter().find(|s| s.group_id == group_id).ok_or_else(||super::startup::explicit(super::startup::Stage::Scope,super::startup::Code::ScopeUnavailable))?;
                 roots.push(Root { display: safe_segment(&space.name, group_id), group_id, folder_id });
             } else {
                 let folder = client.resolve_folder(group_id, folder_id)?;
@@ -2302,6 +2497,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn absent_transform_fingerprint_does_not_relabel_existing_upload_history(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL);").unwrap();
+        assert!(!missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("INSERT INTO wps_base VALUES('ordinary','synthetic')",[]).unwrap();
+        assert!(!missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("DELETE FROM wps_base",[]).unwrap();
+        db.execute_batch("CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,confirmed_id INTEGER,confirmed_ver INTEGER);").unwrap();
+        assert!(!missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("INSERT INTO wps_upload_revision VALUES('pending',NULL,NULL)",[]).unwrap();
+        assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("UPDATE wps_upload_revision SET confirmed_id=1,confirmed_ver=2",[]).unwrap();
+        assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_upload_revision",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        db.execute_batch("DROP TABLE wps_upload_revision; CREATE TABLE WPS_Upload_Revision(id TEXT PRIMARY KEY);").unwrap();
+        assert!(!missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("INSERT INTO WPS_Upload_Revision VALUES('synthetic-case-variant')",[]).unwrap();
+        assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute_batch("DROP TABLE wps_upload_revision; CREATE VIEW wps_upload_revision AS SELECT 1 AS id;").unwrap();
+        assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+    }
+
+    #[test]
     fn segments_are_safe_and_stable() {
         assert_eq!(safe_segment("normal.txt", 1), "normal.txt");
         assert_eq!(safe_segment("a/b:c?.txt", 2), "a_b_c_.txt");
@@ -2326,6 +2544,34 @@ mod tests {
         assert!(parsed.delete_remote && parsed.delete_local);
         options.insert("check_seconds".into(), "2".into());
         assert!(Options::from_config(&Config { backend: "wps".into(), options, credentials: BTreeMap::new() }).is_err());
+    }
+
+    #[test]
+    fn option_rejects_unimplemented_deletion_modes_before_legacy_default() {
+        for mode_key in ["delete_remote_mode", "delete_local_mode"] {
+            for mode in ["recycle", "off", "permanent", "unknown", ""] {
+                for legacy in [None, Some("false"), Some("true")] {
+                    let mut options = BTreeMap::new();
+                    options.insert(mode_key.into(), mode.into());
+                    if let Some(value) = legacy {
+                        options.insert("delete_remote".into(), value.into());
+                        options.insert("delete_local".into(), value.into());
+                    }
+                    let config = Config { backend: "wps".into(), options, credentials: BTreeMap::new() };
+                    let err = Options::from_config(&config).err().expect("unimplemented mode must be rejected");
+                    assert!(err.to_string().contains("WPS deletion policy is unsupported by this version"));
+                }
+            }
+        }
+        for (remote, local, expected_remote, expected_local) in [("false", "true", false, true), ("true", "false", true, false)] {
+            let mut options = BTreeMap::new();
+            options.insert("delete_remote".into(), remote.into());
+            options.insert("delete_local".into(), local.into());
+            let parsed = Options::from_config(&Config { backend: "wps".into(), options, credentials: BTreeMap::new() }).unwrap();
+            assert_eq!((parsed.delete_remote, parsed.delete_local), (expected_remote, expected_local));
+        }
+        let parsed = Options::from_config(&Config { backend: "wps".into(), options: BTreeMap::new(), credentials: BTreeMap::new() }).unwrap();
+        assert!(parsed.delete_remote && parsed.delete_local);
     }
 
     #[test]

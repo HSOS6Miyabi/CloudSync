@@ -131,21 +131,27 @@ inline std::wstring server_executable(){
 inline std::vector<wchar_t> sanitized_environment(){
     std::vector<std::wstring> entries;
     LPWCH block=GetEnvironmentStringsW();
-    if(!block)return {};
+    // Never return an empty vector: CreateProcess would inherit the entire
+    // parent environment. An explicit double-NUL block fails closed instead.
+    if(!block)return {L'\0',L'\0'};
     for(const wchar_t* p=block;*p;p+=wcslen(p)+1){
         std::wstring entry(p);auto eq=entry.find(L'=');
         if(eq!=std::wstring::npos){
             auto name=entry.substr(0,eq);
             if(_wcsicmp(name.c_str(),L"CLOUDSYNC_TOKEN")==0||_wcsicmp(name.c_str(),L"RESTIC_PASSWORD")==0||
-               _wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_STORAGE")==0||_wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_THUMBNAIL_POLICY")==0)continue;
+               _wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_STORAGE")==0||_wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_THUMBNAIL_POLICY")==0||
+               _wcsicmp(name.c_str(),L"CLOUDSYNC_MANAGED_MASTER")==0||
+               _wcsnicmp(name.c_str(),L"CLOUDSYNC_UI_STORAGE_",wcslen(L"CLOUDSYNC_UI_STORAGE_"))==0){
+                SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));continue;
+            }
         }
         entries.push_back(std::move(entry));
     }
     FreeEnvironmentStringsW(block);
     std::sort(entries.begin(),entries.end(),[](std::wstring const& a,std::wstring const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> out;
-    for(auto const& entry:entries){out.insert(out.end(),entry.begin(),entry.end());out.push_back(0);}
-    out.push_back(0);
+    for(auto& entry:entries){out.insert(out.end(),entry.begin(),entry.end());out.push_back(0);if(!entry.empty())SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));}
+    if(out.empty())out.push_back(0);out.push_back(0);
     return out;
 }
 inline bool write_all_locked(const uint8_t* data,size_t len,DWORD timeout_ms){

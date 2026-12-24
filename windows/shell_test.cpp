@@ -39,12 +39,14 @@ int wmain(int argc,wchar_t** argv){
     auto root=fs::temp_directory_path()/(L"cloudsync-shell-test-"+std::to_wstring(GetCurrentProcessId()));
     auto stateDir=root/L"mount-state";
     auto key=L"Software\\CloudSync\\Desktop\\Profiles\\shell-test-"+std::to_wstring(GetCurrentProcessId());
-    HKEY registry=nullptr;HMODULE dll=nullptr;int result=0;
+    HKEY registry=nullptr;HMODULE dll=nullptr;int result=0;bool rootCreated=false,keyCreated=false;fs::path ownCanonical;
     try{
+        rootCreated=fs::create_directory(root);require(rootCreated,"isolated shell fixture root already exists");ownCanonical=fs::canonical(root);
         fs::create_directories(root/L"workspace"/L"folder");
         std::ofstream(root/L"workspace"/L"file.txt")<<"payload";
         std::ofstream(root/L"outside.txt")<<"outside";
-        require(RegCreateKeyExW(HKEY_CURRENT_USER,key.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&registry,nullptr)==ERROR_SUCCESS,"profile registry creation failed");
+        DWORD disposition=0;require(RegCreateKeyExW(HKEY_CURRENT_USER,key.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&registry,&disposition)==ERROR_SUCCESS,"profile registry creation failed");
+        keyCreated=disposition==REG_CREATED_NEW_KEY;require(keyCreated,"isolated shell test profile already exists");
         const auto canonicalRoot=fs::canonical(root/L"workspace");
         set(registry,L"ShellRoot",canonicalRoot.wstring());set(registry,L"Mode",L"2");
         SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",stateDir.c_str());
@@ -119,7 +121,9 @@ int wmain(int argc,wchar_t** argv){
     }catch(std::exception const& e){std::cerr<<e.what()<<"\n";result=1;}
     SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",nullptr);
     if(registry)RegCloseKey(registry);
-    RegDeleteTreeW(HKEY_CURRENT_USER,key.c_str());
+    if(keyCreated)RegDeleteTreeW(HKEY_CURRENT_USER,key.c_str());
     if(dll)FreeLibrary(dll);
-    std::error_code ec;fs::remove_all(root,ec);CoUninitialize();return result;
+    std::error_code ec;auto attrs=GetFileAttributesW(root.c_str());
+    if(rootCreated&&attrs!=INVALID_FILE_ATTRIBUTES&&(attrs&FILE_ATTRIBUTE_REPARSE_POINT)==0&&fs::canonical(root,ec)==ownCanonical&&!ec)fs::remove_all(root,ec);
+    CoUninitialize();return result;
 }

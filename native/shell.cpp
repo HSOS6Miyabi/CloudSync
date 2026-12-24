@@ -66,6 +66,35 @@ struct PropertyValue{
     PROPVARIANT value{};
     ~PropertyValue(){PropVariantClear(&value);}
 };
+constexpr UINT32 progress_flags(UINT32 prior,bool active){
+    const UINT32 transfer=static_cast<UINT32>(STS_TRANSFERRING);
+    return active?(prior|transfer):(prior&~transfer);
+}
+constexpr UINT32 feedback_flags(UINT32 prior,int state){
+    switch(state){
+        case 0:return progress_flags(prior,false); // no ownership proof for older diagnostics
+        case 1:return prior|STS_EXCLUDED;
+        case 2:return prior|STS_HASERROR;
+        case 3:case 4:return prior|STS_HASWARNING;
+        case 5:return prior&~static_cast<UINT32>(STS_EXCLUDED); // verified reinclusion only
+        default:return prior;
+    }
+}
+static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,true)
+              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING));
+static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING,false)
+              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING,0)
+              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_HASERROR|STS_EXCLUDED,4)==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,5)==(STS_HASERROR|STS_HASWARNING));
+UINT32 existing_sync_flags(IPropertyStore* store){
+    PropertyValue prior;
+    check_hresult(store->GetValue(PKEY_SyncTransferStatus,&prior.value));
+    if(prior.value.vt==VT_EMPTY||prior.value.vt==VT_NULL)return 0;
+    if(prior.value.vt!=VT_UI4)throw_hresult(E_UNEXPECTED);
+    return prior.value.ulVal;
+}
 std::wstring shell_path(const wchar_t* root){
     std::wstring p(root);
     if(p.rfind(L"\\\\?\\UNC\\",0)==0)return L"\\\\"+p.substr(8);
@@ -144,6 +173,7 @@ std::wstring icon(){
     return L"%SystemRoot%\\System32\\shell32.dll,3";
 }
 }
+#include "shell_selection_scope.inc"
 extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t completed,uint64_t total,int active){
     try{
         if(!path||!*path||completed>total)return E_INVALIDARG;
@@ -151,8 +181,21 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         auto store=volatile_properties(path);
         PropertyValue progress,status;
         UINT64 values[]{active?completed:0,active?total:0};
+        // Observed Windows volatile store normalizes to two UINT32s and
+        // rejects either value above UINT32_MAX. It consumes the ratio;
+        // preserve real byte progress as a ppm fraction only for larger
+        // totals. The SDK/taskbar protocol retains full 64-bit actual bytes.
+        if(active&&total>UINT32_MAX){
+            constexpr UINT64 precision=1000000;
+            if(completed==total){values[0]=precision;}
+            else{
+                const auto scaled=static_cast<UINT64>((static_cast<long double>(completed)/static_cast<long double>(total))*precision);
+                values[0]=scaled<precision?scaled:precision-1;
+            }
+            values[1]=precision;
+        }
         check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
-        check_hresult(InitPropVariantFromUInt32(active?STS_TRANSFERRING:STS_NONE,&status.value));
+        check_hresult(InitPropVariantFromUInt32(progress_flags(existing_sync_flags(store.get()),active!=0),&status.value));
         check_hresult(store->SetValue(transfer_progress_key,progress.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
@@ -166,22 +209,29 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
 extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
     try{
         if(!path||!*path)return E_INVALIDARG;
-        UINT32 value=0;
-        switch(state){
-            case 0:value=STS_NONE;break;
-            case 1:value=STS_EXCLUDED;break;
-            case 2:value=STS_HASERROR;break;
-            case 3:value=STS_HASWARNING;break;
-            default:return E_INVALIDARG;
-        }
+        if(state<0||state>5)return E_INVALIDARG;
         PropertyApartment apartment;
         auto store=volatile_properties(path);
+        const UINT32 value=feedback_flags(existing_sync_flags(store.get()),state);
         PropertyValue status;
         check_hresult(InitPropVariantFromUInt32(value,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
         auto display=shell_path(path);
         SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_shell_read_sync_flags(const wchar_t* path,uint32_t* value){
+    try{
+        if(!path||!*path||!value)return E_INVALIDARG;
+        *value=0;
+        PropertyApartment apartment;
+        auto store=volatile_properties(path);
+        PropertyValue status;
+        check_hresult(store->GetValue(PKEY_SyncTransferStatus,&status.value));
+        if(status.value.vt!=VT_UI4)return S_FALSE;
+        *value=status.value.ulVal;
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
@@ -195,18 +245,35 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         check_hresult(store->GetValue(PKEY_SyncTransferStatus,&status.value));
         if(status.value.vt!=VT_UI4||!(status.value.ulVal&STS_TRANSFERRING))return S_FALSE;
         check_hresult(store->GetValue(transfer_progress_key,&progress.value));
-        if(progress.value.vt!=(VT_VECTOR|VT_UI8)||progress.value.cauh.cElems!=2)return E_INVALIDARG;
-        *completed=progress.value.cauh.pElems[0].QuadPart;*total=progress.value.cauh.pElems[1].QuadPart;*active=1;
+        if(progress.value.vt==(VT_VECTOR|VT_UI8)&&progress.value.cauh.cElems==2){
+            *completed=progress.value.cauh.pElems[0].QuadPart;*total=progress.value.cauh.pElems[1].QuadPart;
+        }else if(progress.value.vt==(VT_VECTOR|VT_UI4)&&progress.value.caul.cElems==2){
+            *completed=progress.value.caul.pElems[0];*total=progress.value.caul.pElems[1];
+        }else{return E_INVALIDARG;}
+        if(*total==0||*completed>*total)return E_INVALIDARG;
+        *active=1;
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
-extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len){
+extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration){
     const char* operation="initialize";
     try{
         Apartment apartment;
         auto id=root_id(root);
         operation="read existing registration";
         const bool existing=registry_root(id,root);
+        ScopeIcons scope_icons;
+        const bool qualified_icons=new_scope_registration==1&&installed_scope_icons(scope_icons);
+        if(existing){
+            // The established root is never migrated or re-registered by this
+            // new path. If supported identity readback is unavailable, preserve
+            // the prior registration and leave custom feedback unqualified.
+            try{
+                auto current=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+                if(same_owned_registration(current,root))return S_OK;
+                return E_ACCESSDENIED;
+            }catch(...){return winrt::to_hresult();}
+        }
         operation="open storage folder";
         auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
         operation="configure registration";
@@ -225,6 +292,11 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
         info.HardlinkPolicy(StorageProviderHardlinkPolicy::None);
         info.ShowSiblingsAsGroup(false);
         info.Context(CryptographicBuffer::CreateFromByteArray(array_view<const uint8_t>(identity,identity+len)));
+        if(!existing&&qualified_icons){
+            StorageProviderItemPropertyDefinition scope;
+            scope.Id(scope_property_id);scope.DisplayNameResource(scope_property_name);
+            info.StorageProviderItemPropertyDefinitions().Append(scope);
+        }
         operation="register sync root";
         for(int attempt=0;attempt<3;++attempt){
             try{

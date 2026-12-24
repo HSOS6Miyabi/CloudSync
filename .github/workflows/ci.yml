@@ -65,7 +65,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
-      - run: cargo build --release
+      - run: cargo build --release --locked --features webdav-http3
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+      - shell: bash
+        run: |
+          caps="$(./target/release/cloudsync transport-capabilities)"
+          python -c "import json,sys; caps=json.load(sys.stdin); assert all(caps.get(k) is True for k in ('webdav_http2','webdav_http3','webdav_tls_ca'))" <<< "$caps"
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-core-ubuntu-latest
@@ -84,7 +90,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
-      - run: cargo build --release
+      - run: cargo build --release --locked --features webdav-http3
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+      - shell: bash
+        run: |
+          caps="$(./target/release/cloudsync transport-capabilities)"
+          python -c "import json,sys; caps=json.load(sys.stdin); assert all(caps.get(k) is True for k in ('webdav_http2','webdav_http3','webdav_tls_ca'))" <<< "$caps"
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-core-macos-latest
@@ -154,7 +166,17 @@ jobs:
           name: cloudsync-ui-screenshots-${{ matrix.arch }}
           path: dist/ui-screenshots/*.png
           if-no-files-found: error
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} --features webdav-http3
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+      - shell: pwsh
+        run: |
+          $raw = & target/${{ matrix.target }}/release/cloudsync.exe transport-capabilities
+          if ($LASTEXITCODE -ne 0) { throw "Release binary capability query failed" }
+          $caps = $raw | ConvertFrom-Json -ErrorAction Stop
+          foreach ($capability in 'webdav_http2','webdav_http3','webdav_tls_ca') {
+            if ($caps.$capability -isnot [bool] -or $caps.$capability -ne $true) { throw "Release binary lacks required capability: $capability" }
+          }
       - if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
@@ -177,11 +199,48 @@ jobs:
           Copy-Item windows/build/installer-stage/CloudSyncDesktop.exe windows/build/Release/ -Force
           Copy-Item windows/build/installer-stage/cloudsync.exe windows/build/Release/ -Force
           Copy-Item windows/build/installer-stage/CloudSyncShell.dll windows/build/Release/ -Force
+          $thumbnailStage = 'windows/build/installer-stage/CloudSyncThumbnail.dll'
+          $thumbnailRelease = 'windows/build/Release/CloudSyncThumbnail.dll'
+          Copy-Item -LiteralPath $thumbnailStage -Destination $thumbnailRelease -Force -ErrorAction Stop
+          if ((Get-FileHash -LiteralPath $thumbnailStage -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $thumbnailRelease -Algorithm SHA256).Hash) {
+            throw 'Portable thumbnail DLL differs from the installer stage'
+          }
+          if ('${{ inputs.sign_release }}' -eq 'true') {
+            $thumbnailSignature = Get-AuthenticodeSignature -LiteralPath $thumbnailRelease
+            $shellSignature = Get-AuthenticodeSignature -LiteralPath 'windows/build/Release/CloudSyncShell.dll'
+            if ($thumbnailSignature.Status -ne 'Valid' -or !$thumbnailSignature.TimeStamperCertificate -or
+                $shellSignature.Status -ne 'Valid' -or $thumbnailSignature.SignerCertificate.Thumbprint -ne $shellSignature.SignerCertificate.Thumbprint) {
+              throw 'Portable thumbnail DLL is not the signed installer publisher binary'
+            }
+          }
           Copy-Item windows/build/installer-stage/CloudSyncShellHost.exe windows/build/Release/ -Force
+          $mountStage = 'windows/build/installer-stage/cloudsync-mount-helper.exe'
+          $mountRelease = 'windows/build/Release/cloudsync-mount-helper.exe'
+          Copy-Item -LiteralPath $mountStage -Destination $mountRelease -Force -ErrorAction Stop
+          if ((Get-FileHash -LiteralPath $mountStage -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $mountRelease -Algorithm SHA256).Hash) {
+            throw 'Portable WinFsp mount helper differs from the installer stage'
+          }
+          if ('${{ inputs.sign_release }}' -eq 'true') {
+            $mountSignature = Get-AuthenticodeSignature -LiteralPath $mountRelease
+            $shellSignature = Get-AuthenticodeSignature -LiteralPath 'windows/build/Release/CloudSyncShell.dll'
+            if ($mountSignature.Status -ne 'Valid' -or !$mountSignature.TimeStamperCertificate -or
+                $shellSignature.Status -ne 'Valid' -or $mountSignature.SignerCertificate.Thumbprint -ne $shellSignature.SignerCertificate.Thumbprint) {
+              throw 'Portable WinFsp mount helper is not the signed installer publisher binary'
+            }
+          }
           Copy-Item windows/build/installer-stage/register-shell.ps1 windows/build/Release/ -Force
           Copy-Item windows/build/installer-stage/register-thumbnail-class.ps1 windows/build/Release/ -Force
-          if (Test-Path windows/build/installer-stage/CloudSync.Shell.msix) {
-            Copy-Item windows/build/installer-stage/CloudSync.Shell.msix windows/build/Release/ -Force
+          $shellPackageStage = 'windows/build/installer-stage/CloudSync.Shell.msix'
+          $shellPackageRelease = 'windows/build/Release/CloudSync.Shell.msix'
+          if (Test-Path -LiteralPath $shellPackageStage -PathType Leaf) {
+            Copy-Item -LiteralPath $shellPackageStage -Destination $shellPackageRelease -Force -ErrorAction Stop
+            if ((Get-FileHash -LiteralPath $shellPackageStage -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $shellPackageRelease -Algorithm SHA256).Hash) {
+              throw 'Portable sparse shell package differs from the installer stage'
+            }
+          } elseif ('${{ inputs.sign_release }}' -eq 'true') {
+            throw 'Signed release is missing the installer-stage sparse Explorer package'
+          } elseif (Test-Path -LiteralPath $shellPackageRelease) {
+            throw 'Stale portable sparse package exists without a current installer-stage package'
           }
           Copy-Item windows/build/installer-stage/crt/*.dll windows/build/Release/ -Force
       - uses: actions/upload-artifact@v4
@@ -191,6 +250,7 @@ jobs:
             windows/build/Release/CloudSyncDesktop.exe
             windows/build/Release/cloudsync.exe
             windows/build/Release/CloudSyncShellHost.exe
+            windows/build/Release/cloudsync-mount-helper.exe
             windows/build/Release/register-shell.ps1
             windows/build/Release/register-thumbnail-class.ps1
             windows/build/Release/CloudSync.Shell.msix

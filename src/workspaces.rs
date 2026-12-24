@@ -11,6 +11,16 @@ pub struct Registration{
 #[derive(Debug,Serialize)]
 pub struct Selection{pub workspace:Registration,pub relative:String,pub excluded:bool,pub repository_path:String}
 pub struct Registry{directory:PathBuf}
+/// In-memory reservation; dropping it leaves prior registrations unchanged.
+pub struct PendingDirectRegistration{registry:Registry,record:Registration,_lock:File}
+impl PendingDirectRegistration{
+    pub fn commit(self,direct:&crate::direct::Direct)->Result<()>{
+        let (root,state)=direct.registration_paths()?;
+        ensure!(root==self.record.root&&state==self.record.state
+            &&identity(root)?==self.record.root_id&&identity(state)?==self.record.state_id,"Direct registration identity changed");
+        self.registry.save(&self.record)
+    }
+}
 impl Registration{
     /// Stable directory identity used by the desktop binary IPC contract.
     pub fn root_id(&self)->&str{&self.root_id}
@@ -45,7 +55,17 @@ impl Registry{
         let p=self.directory.join("registry.lock");
         if let Ok(m)=fs::symlink_metadata(&p){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid registry lock");}
         let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p)?;
-        fs2::FileExt::lock_exclusive(&f)?;Ok(f)
+        let started=std::time::Instant::now();
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&f){
+                Ok(())=>break,
+                Err(e) if (e.kind()==std::io::ErrorKind::WouldBlock||e.raw_os_error().is_some_and(|v|Some(v)==fs2::lock_contended_error().raw_os_error()))&&started.elapsed()<std::time::Duration::from_secs(2)=>{
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(e)=>return Err(e).context("workspace registry is busy or unavailable; retry"),
+            }
+        }
+        Ok(f)
     }
     fn list_unlocked(&self)->Result<Vec<Registration>>{
         let mut out=Vec::new();
@@ -61,10 +81,71 @@ impl Registry{
         Ok(out)
     }
     pub fn list(&self)->Result<Vec<Registration>>{let _lock=self.lock()?;self.list_unlocked()}
+    fn reject_missing_direct_binding_unlocked(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let root=root.canonicalize()?;let root_id=identity(&root)?;
+        let (state_path,state_id)=match fs::symlink_metadata(state){
+            Ok(_)=>{let p=state.canonicalize()?;let id=identity(&p)?;(p,Some(id))},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(std::path::absolute(state)?,None),
+            Err(e)=>return Err(e.into()),
+        };
+        for old in self.list_unlocked()?{
+            if old.mode=="direct"&&(old.root_id==root_id||state_id.as_ref().is_some_and(|id|id==&old.state_id)
+                ||(old.profile==profile&&(old.root==root||old.state==state_path))){
+                anyhow::bail!("previous Direct workspace registration has no index; state retained; reconnect or recover the original index");
+            }
+        }
+        Ok(())
+    }
+    /// Missing-index preflight must not create the registry, its lock, a new
+    /// workspace record or metadata directory.
+    pub fn check_direct_fresh(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
+        let m=match fs::symlink_metadata(&self.directory){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into())};
+        ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid registry directory");
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"registry directory is a reparse point");}
+        let p=self.directory.join("registry.lock");
+        let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+            ensure!(fs::read_dir(&self.directory)?.next().transpose()?.is_none(),"existing registry has no coordination lock; retained");return Ok(())
+        },Err(e)=>return Err(e.into())};
+        ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid registry lock");
+        let mut options=OpenOptions::new();options.read(true).write(true);
+        #[cfg(windows)] {
+            use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
+            ensure!(m.file_attributes()&0x400==0,"registry lock is a reparse point");
+            options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let lock=options.open(&p)?;
+        let m=lock.metadata()?;ensure!(m.is_file(),"invalid opened registry lock");
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid opened registry lock");}
+        fs2::FileExt::try_lock_exclusive(&lock).context("workspace registry is busy")?;
+        self.reject_missing_direct_binding_unlocked(profile,root,state)
+    }
+    /// Hold the existing registry serialization and check all bindings before
+    /// a genuine Direct connection. Do not publish a registration on failure.
+    pub fn begin_direct_registration(self,profile:&str,root:&Path,state:&Path)->Result<PendingDirectRegistration>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let lock=self.lock()?;
+        let root=root.canonicalize()?;
+        if !state.join("direct.db").try_exists()?{self.reject_missing_direct_binding_unlocked(profile,&root,state)?;}
+        let (state,internal)=crate::model::prepare_state_directory(&root,state,true)?;
+        ensure!(internal||!overlap(&root,&state),"workspace and index must be disjoint except reserved .cloudsync-work/index");
+        let root_id=identity(&root)?;let state_id=identity(&state)?;
+        for old in self.list_unlocked()?{
+            if old.profile==profile{
+                ensure!(!old.cloud,"detach existing online-only workspace first");
+                continue;
+            }
+            for a in [&root,&state]{for b in [&old.root,&old.state]{ensure!(!overlap(a,b),"workspace or index overlaps desktop profile {}",old.profile);}}
+        }
+        let record=Registration{profile:profile.into(),root,state,mode:"direct".into(),cloud:false,root_id,state_id};
+        Ok(PendingDirectRegistration{registry:self,record,_lock:lock})
+    }
     pub fn register(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<()>{
         ensure!(valid_profile(profile)&&matches!(mode,"native"|"direct"|"restic"|"wps"),"invalid desktop profile");
         let _lock=self.lock()?;
         let root=root.canonicalize()?;
+        if mode=="direct"&&!state.join("direct.db").try_exists()?{self.reject_missing_direct_binding_unlocked(profile,&root,state)?;}
         let (state,internal)=crate::model::prepare_state_directory(&root,state,true)?;
         ensure!(internal||!overlap(&root,&state),"workspace and index must be disjoint except reserved .cloudsync-work/index");
         let root_id=identity(&root)?;let state_id=identity(&state)?;
@@ -174,5 +255,32 @@ mod tests{
         assert!(!reg.exclude(&a.join("a.txt"),false).unwrap().excluded);
         assert_eq!(reg.list().unwrap().len(),2);
         assert!(reg.select(t.path()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod direct_missing_registry_tests{
+    use super::*;
+    #[test]
+    fn first_direct_attempt_drop_does_not_publish_registration(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let directory=t.path().join("registry");
+        fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
+        let record=directory.join("fixture.json");
+        let pending=Registry{directory:directory.clone()}.begin_direct_registration("fixture",&root,&state).unwrap();
+        assert!(!record.exists());drop(pending);assert!(!record.exists());
+        let pending=Registry{directory:directory.clone()}.begin_direct_registration("fixture",&root,&state).unwrap();
+        assert!(!record.exists());drop(pending);assert!(!record.exists());
+    }
+    #[test]
+    fn prior_direct_registration_missing_index_is_retained(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let directory=t.path().join("registry");
+        fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
+        let registry=Registry{directory:directory.clone()};
+        registry.check_direct_fresh("fixture",&root,&state).unwrap();assert!(!directory.exists());
+        registry.register("fixture",&root,&state,"direct",false).unwrap();
+        let record=directory.join("fixture.json");let before=fs::read(&record).unwrap();
+        assert!(registry.check_direct_fresh("fixture",&root,&state).is_err());
+        assert!(registry.register("fixture",&root,&state,"direct",false).is_err());
+        assert_eq!(fs::read(&record).unwrap(),before);assert!(fs::read_dir(&state).unwrap().next().is_none());
     }
 }

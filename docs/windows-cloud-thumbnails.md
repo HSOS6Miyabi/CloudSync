@@ -1,4 +1,4 @@
-# Windows Explorer 默认云端缩略图（WPS FOD）
+# Windows Explorer 缩略图（WPS FOD）
 
 用户报告：在资源管理器中，WPS 365 Files On-Demand 的云独占文件（JPG/PPTX/PDF 等）显示通用图标；
 CloudSync 的 GUI 预览面板虽有 `/v1/thumbnail`，但 Explorer 默认缩略图没有接入。本文说明新增的
@@ -6,11 +6,9 @@ Explorer `IThumbnailProvider`（`CloudSyncThumbnail.dll`）及其注册、回退
 
 ## 行为
 
-- 当文件位于已注册的 CloudSync WPS 同步根下、且 Desktop 正在运行 WPS 365 云端媒体服务时，
-  Explorer 缩略图优先调用本机回环服务获取 **WPS 原生云端缩略图**（`max_edge=256`），不下载原文件。
-- 文件不在 WPS 同步根、或云端缩略图失败且本地已有内容时，回退到安装前生效的缩略图处理器
-  （图片：系统 `Photo Thumbnail Provider`；Office：原 `IExtractImage` 处理器），图片还有
-  WIC 本地解码兜底。不会改变非 CloudSync 文件原有的缩略图行为。
+- 当前 Explorer 实现对已完整下载的普通本地文件先尝试本地缩略图（图片 WIC 优先，再委托可用的原处理器；Office 视已安装处理器而定）。本地失败且文件属于已连接 WPS 工作区时才尝试云媒体服务。
+- 仅在线占位文件在所属 WPS 媒体服务可用时尝试版本绑定的云端缩略图（最大边长 256），不为生成缩略图主动读取原文件。
+- 非 CloudSync 文件仍尝试委托原处理器；由于现有注册是每用户扩展关联且图片 WIC 优先，实际展示结果可能与安装前不同。这不是仅限同步根的 Windows 11 注册。
 - 云独占占位文件（`FILE_ATTRIBUTE_OFFLINE` / `RECALL_ON_OPEN` / `RECALL_ON_DATA_ACCESS`）
   在云端失败时不读取本地内容，避免 Explorer 为生成缩略图而触发整文件水合/下载；此时显示通用图标。
 - 仅实现缩略图；Explorer 详细信息面板的云属性（`IPropertyStore`）未实现，云属性仍在 GUI 预览面板。
@@ -58,15 +56,14 @@ Explorer 的缩略图流水线对 `IThumbnailProvider` 的**进程外隔离宿�
 5. 服务端按 WPS 存储配置的 `thumbnail_policy`（GUI 启动服务时会注入
    `CLOUDSYNC_WPS_THUMBNAIL_POLICY=cloud_first`，除非配置显式指定 `local`/`local_first`）决定来源；
    响应头 `x-cloudsync-thumbnail-source` 为 `cloud` 或 `local`，两者都可作为 Explorer 缩略图返回。
-6. 失败回退顺序：原始 HKCU 处理器（`Thumbnail\Original`）→ 系统默认处理器（`Thumbnail\Fallback`）
-   → 图片 WIC 本地解码 → Office `IExtractImage`（`Thumbnail\ExtractImage`）。云独占占位符跳过本地回退。
+6. 对非占位文件首先 WIC（图片），再尝试记录的原处理器或系统回退（原处理器不存在时），最后尝试原 Office extractor。属于 CloudSync 的仅在线占位文件跳过本地处理。
 
 #### 安全边界
 
 - 只把已注册同步根内的相对路径发给本机回环端口；不跟随任意外部 URL；不调用 WPS 令牌以外的网络。
 - 云端响应的字节与尺寸有上限；WIC 解码失败/非图片视为云失败；不把响应内容/令牌写入日志。
 - 路径先规范化（`\\?\`、`/`→`\`、短名转长名、去尾斜线）；`C:\Data\Cloud` 不匹配 `C:\Data\Cloud2`。
-- 注册只改每用户扩展关联（并保存原值）与一个固定 CLSID 的机器类；不修改其他应用的关联。
+- 现有注册会改每用户扩展关联（并记录可识别的原值）以及本产品 COM 类，因此可能影响非同步根文件。回退与精确恢复仍需分别验收；不能据此保证其他应用行为不变。
 - 可选诊断：`HKCU\Software\CloudSync\Thumbnail\Diag=1` 时在 DLL 旁写
   `cloudsync-thumbnail-diag.log`（只含路径/阶段，无令牌）；默认关闭。
 
@@ -94,7 +91,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\installer\register-s
 - 当前 `PrivilegesRequired=lowest` 的安装器能正常使用每用户上下文菜单；缩略图类需要 HKLM 写权限，
   安装时会有一次 UAC（用户取消则缩略图不生效并给出警告，其他 Shell 集成不受影响）。
 
-## 测试与证据（2026-12-23，本机 Windows 11 x64）
+## 历史测试记录（2026-12-23，本机 Windows 11 x64）
+
+以下是仓库原记录，非当前候选重新运行结论；不能据此认定最新签名安装包、现代右键或真实 WPS 工作区已验收。
 
 ```text
 > windows\build\Release\CloudSyncThumbnailTest.exe windows\build\Release\CloudSyncThumbnail.dll tests\fixtures\cloud_thumbnail_test.png
@@ -126,6 +125,8 @@ PASS: live IShellItemImageFactory used the registered CloudSync thumbnail handle
   云端占位文件退回通用图标（本地普通文件仍走原处理器），不会为了缩略图启动整文件下载。
 - 云端媒体服务若配置了显式 `thumbnail_policy=local`，provider 尊重服务端策略（云端独占文件可能
   404/回退）；默认 GUI 注入 `cloud_first`。
+- 自托管缩略图在本地独立合成加密 pack 中已有跨设备读回证据，尚未接通全部 provider 的生产同步/Explorer 路径；不能把 PNG/PDF/MP4 系统测试当作任意格式的支持。
+- 本次验收仅覆盖原始源码审查、独立合成渲染及相应固定 COM/loopback 证据；当前用户真实 WPS 连接尚未成功，signed MSIX 未实际安装，不能宣称实际 Explorer 状态刷新或完整下载/仅在线切换验收通过。
 - 未实现 `IPropertyStore` 云属性、未注册 `.heic`/`.wps`/`.et`/`.dps` 等其余类型；未在 ARM64 实机
   或 signed MSIX 安装包上验证缩略图（MSIX 构建仍使用同一 HKCU 关联 + HKLM 类注册方式；
   `build-shell-package.ps1` 未新增 `ThumbnailHandler` 清单项）。

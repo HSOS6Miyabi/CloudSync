@@ -39,7 +39,7 @@ pub trait WpsConfig {
 ///
 /// A cookie can be supplied either as an inline option (`options.cookie`) or,
 /// preferably, through an environment variable named by `credentials.cookie`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub backend: String,
@@ -47,6 +47,17 @@ pub struct Config {
     pub options: BTreeMap<String, String>,
     #[serde(default)]
     pub credentials: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Options can contain legacy inline tokens or passwords. Never print values.
+        f.debug_struct("Config")
+            .field("backend", &self.backend)
+            .field("option_keys", &self.options.keys().collect::<Vec<_>>())
+            .field("credential_keys", &self.credentials.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl Config {
@@ -99,11 +110,25 @@ impl Config {
     /// Enable the transparent compress-then-encrypt pipeline using the values
     /// in `transform` (writes `transform_*` options).
     ///
-    /// Passwords are written inline by this helper; for configuration files
+    /// Passwords are written inline by this helper only if references are not configured; for configuration files
     /// prefer [`Self::with_transform_secrets_from_env`] so only environment
     /// variable names are persisted.
     pub fn with_transform(mut self, transform: &crate::transform::TransformConfig) -> Self {
+        let referenced = self.credentials.get("transform_crypt_password")
+            .is_some_and(|v| !v.trim().is_empty());
+        let referenced_salt = referenced || self.credentials.get("transform_crypt_password2")
+            .is_some_and(|v| !v.trim().is_empty());
+        if referenced {
+            self.options.remove("transform_crypt_password");
+        }
+        if referenced_salt {
+            self.options.remove("transform_crypt_password2");
+        }
         for (key, value) in transform.to_options() {
+            if (referenced && key == "transform_crypt_password")
+                || (referenced_salt && key == "transform_crypt_password2") {
+                continue;
+            }
             self.options.insert(key, value);
         }
         self
@@ -112,8 +137,12 @@ impl Config {
     /// Reference crypt secrets through environment variables (recommended):
     /// `transform_crypt_password` names `password_env`, and optionally
     /// `transform_crypt_password2` names `password2_env` (the OpenList/rclone
-    /// salt). Credential references take precedence over inline options.
+    /// salt). Existing inline crypt secrets are removed; later transform updates
+    /// keep using the references instead of persisting duplicate inline passwords.
     pub fn with_transform_secrets_from_env(mut self, password_env: &str, password2_env: Option<&str>) -> Self {
+        // Switching to references must not leave stale inline secrets in serialized options.
+        self.options.remove("transform_crypt_password");
+        self.options.remove("transform_crypt_password2");
         self.credentials.insert("transform_crypt_password".into(), password_env.into());
         match password2_env {
             Some(name) => {

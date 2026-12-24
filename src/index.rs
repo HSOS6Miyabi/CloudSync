@@ -41,7 +41,50 @@ pub struct Ranges{
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Mutation{pub id:String,pub path:String,pub epoch:String,pub basis:u64,pub entry:Entry}
 #[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pending{pub apply:Apply,pub mutation:Option<Mutation>}
+
+/// Original history restore request. Keep None distinct from an explicitly
+/// chosen path, even when both resolve to the same destination.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreQuery{pub id:String,pub operation:String,pub epoch:String,pub basis:u64,pub path:Option<String>}
+impl RestoreQuery{
+    pub(crate) fn validate(&self,epoch:&str)->Result<()>{
+        ensure!(self.epoch==epoch&&valid_hash(&self.operation)&&self.id.len()==32&&
+            self.id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())&&
+            self.path.as_deref().is_none_or(valid_path),"invalid restore request");
+        Ok(())
+    }
+    fn verify_mutation(&self,m:&Mutation)->Result<()>{
+        ensure!(m.id==self.operation&&m.epoch==self.epoch&&m.basis==self.basis&&valid_path(&m.path)&&
+            self.path.as_deref().is_none_or(|p|p==m.path)&&m.entry.kind=="file"&&m.entry.valid(),
+            "restore receipt binding is inconsistent");
+        Ok(())
+    }
+    fn verify_pending<'a>(&self,p:&'a Pending)->Result<&'a Mutation>{
+        let m=p.mutation.as_ref().context("restore pending mutation missing")?;
+        self.verify_mutation(m)?;
+        ensure!(p.apply.path==m.path&&p.apply.old.revision==m.basis&&p.apply.new==m.entry,
+            "restore pending state does not match its mutation");
+        Ok(m)
+    }
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestorePendingV1{request:RestoreQuery,pending:Pending}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaggedRestorePending{restore_pending_v1:RestorePendingV1}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PendingRecord{Restore(TaggedRestorePending),Ordinary(Pending)}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreReceiptV1{request:RestoreQuery,mutation:Mutation}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaggedRestoreReceipt{restore_receipt_v1:RestoreReceiptV1}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 pub struct ClientState{pub epoch:String,pub seq:u64,pub base:Entries,pub remote:Entries,pub observed:Entries}
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -133,6 +176,8 @@ fn flush_groups(t:&Transaction)->Result<()>{
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
         let db=Connection::open(path)?;db.set_prepared_statement_cache_capacity(128);
+        // This is a read before any normal bootstrap DDL, not a database-file age or size guess.
+        let initially_empty_schema:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",[],|r|r.get(0))?;
         crate::clientdb::register(&db)?;
         crate::range_tree::register(&db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-32768; PRAGMA temp.cache_size=-8192; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
@@ -157,7 +202,7 @@ impl Index{
         if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
         crate::catalog::init(&result.db)?;
         crate::sketch::init(&result.db)?;
-        crate::storage::init(&result.db)?;
+        crate::storage::init_with_fresh_history(&result.db,initially_empty_schema)?;
         crate::clientdb::init(&result.db)?;
         crate::range_tree::init(&result.db)?;
         result.db.execute_batch("CREATE INDEX IF NOT EXISTS entries_object_id ON entries(json_extract(entry,'$.object_id'));
@@ -398,13 +443,96 @@ impl Index{
         let row:Option<(String,String)>=self.db.query_row("SELECT mutation,entry FROM receipts WHERE id=?1",[&m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((a,b))=row{ensure!(a==json(m)?,"operation identifier reused");return Ok(Some(serde_json::from_str(&b)?))}Ok(None)
     }
+    // Typed receipts inhabit the existing namespace. Ordinary receipt() still
+    // compares the full naked Mutation JSON and rejects every typed envelope.
+    pub(crate) fn restore_receipt(&self,q:&RestoreQuery)->Result<Option<(String,Entry)>>{
+        q.validate(&self.epoch()?)?;
+        let row:Option<(String,String)>=self.db.query_row(
+            "SELECT mutation,entry FROM receipts WHERE id=?1",[&q.operation],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((stored,ack))=row else{return Ok(None)};
+        let tagged:TaggedRestoreReceipt=serde_json::from_str(&stored)
+            .context("operation has no verified restore request binding")?;
+        ensure!(json(&tagged)?==stored,"unrecognized restore receipt encoding");
+        let saved=tagged.restore_receipt_v1;
+        ensure!(saved.request==*q,"restore operation identifier reused");
+        saved.request.verify_mutation(&saved.mutation)?;
+        let entry:Entry=serde_json::from_str(&ack)?;
+        ensure!(json(&entry)?==ack&&entry.valid()&&entry.same(&saved.mutation.entry)&&entry.revision>=saved.mutation.basis,
+            "restore acknowledgement does not match its recorded mutation");
+        Ok(Some((saved.mutation.path,entry)))
+    }
     pub fn prepare(&self,p:&Pending)->Result<()>{ensure!(meta(&self.db,"pending")?.is_none(),"pending operation");set(&self.db,"pending",&json(p)?)}
-    pub fn pending(&self)->Result<Option<Pending>>{Ok(meta(&self.db,"pending")?.map(|v|serde_json::from_str(&v)).transpose()?)}
+    pub(crate) fn prepare_restore(&self,p:&Pending,q:&RestoreQuery)->Result<()>{
+        q.validate(&self.epoch()?)?;q.verify_pending(p)?;
+        ensure!(self.restore_receipt(q)?.is_none(),"restore operation already completed");
+        ensure!(meta(&self.db,"pending")?.is_none(),"pending operation");
+        // Nest rather than flatten: an older binary refuses this pending
+        // format instead of replaying it as an unbound ordinary mutation.
+        set(&self.db,"pending",&json(&TaggedRestorePending{
+            restore_pending_v1:RestorePendingV1{request:q.clone(),pending:p.clone()}})?)
+    }
+    fn pending_record(db:&Connection)->Result<Option<PendingRecord>>{
+        let record=meta(db,"pending")?.map(|v|->Result<PendingRecord>{
+            let record:PendingRecord=serde_json::from_str(&v)
+                .context("unrecognized pending operation; preserve staged data")?;
+            if let PendingRecord::Restore(tag)=&record{
+                ensure!(json(tag)?==v,"unrecognized restore journal encoding; preserve staged data");
+            }
+            Ok(record)
+        }).transpose()?;
+        if let Some(PendingRecord::Restore(v))=&record{
+            let v=&v.restore_pending_v1;
+            v.request.validate(&meta(db,"epoch")?.context("missing epoch")?)?;
+            v.request.verify_pending(&v.pending)?;
+        }
+        Ok(record)
+    }
+    pub fn pending(&self)->Result<Option<Pending>>{
+        Ok(Self::pending_record(&self.db)?.map(|p|match p{
+            PendingRecord::Restore(v)=>v.restore_pending_v1.pending,
+            PendingRecord::Ordinary(p)=>p,
+        }))
+    }
+    fn restore_binding_at_finish(db:&Connection,p:&Pending,expected:Option<&RestoreQuery>)->Result<Option<String>>{
+        match Self::pending_record(db)?{
+            Some(PendingRecord::Restore(v))=>{
+                let v=v.restore_pending_v1;
+                let q=expected.context("ordinary commit cannot finish a tagged restore")?;
+                ensure!(*q==v.request&&json(&v.pending)?==json(p)?,"restore journal changed before commit");
+                let m=q.verify_pending(p)?;
+                Ok(Some(json(&TaggedRestoreReceipt{restore_receipt_v1:RestoreReceiptV1{
+                    request:v.request,mutation:m.clone(),
+                }})?))
+            }
+            _=>{ensure!(expected.is_none(),"expected restore journal is missing or unbound");Ok(None)}
+        }
+    }
+    pub(crate) fn finish_restore(&mut self,p:&Pending,e:Entry,w:&Workspace,q:&RestoreQuery)->Result<Entry>{
+        self.finish_pending(p,e,w,Some(q))
+    }
     pub fn finish(&mut self,p:&Pending,e:Entry,w:&Workspace)->Result<Entry>{
+        self.finish_pending(p,e,w,None)
+    }
+    fn finish_pending(&mut self,p:&Pending,e:Entry,w:&Workspace,q:Option<&RestoreQuery>)->Result<Entry>{
         let t=self.db.transaction()?;
+        // Read the durable typed identity in the same SQLite transaction that
+        // will publish the receipt. A lost or downgraded tag is an error.
+        let tagged=Self::restore_binding_at_finish(&t,p,q)?;
+        if let Some(q)=q{
+            ensure!(e.same(&q.verify_pending(p)?.entry),"restored content differs before acknowledgement");
+        }else if let Some(m)=&p.mutation{
+            // A visible ordinary file can have been edited after apply and
+            // before inspection. Never acknowledge different content as
+            // this mutation; leave the durable pending for normal recovery.
+            ensure!(m.entry.same(&p.apply.new)&&e.valid()&&e.same(&p.apply.new),
+                "published content differs before ordinary acknowledgement");
+        }
         crate::storage::record(&t,p,w)?;
         let e=if p.mutation.is_some(){update(&t,&p.apply.path,e)?}else{e};
-        if let Some(m)=&p.mutation{t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&e.wire())?])?;}
+        if let Some(m)=&p.mutation{
+            let body=match tagged{Some(v)=>v,None=>json(m)?};
+            t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,body,json(&e.wire())?])?;
+        }
         t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;Ok(e)
     }
     pub fn subtree_entries(&self,root:&str)->Result<Entries>{
@@ -432,7 +560,8 @@ impl Index{
         for(name,mut e)in dest{
             let former=format!("{}{}",m.source,&name[m.destination.len()..]);
             if let Some(previous)=old.get(&former){
-                if previous.file_key==e.file_key{e.object_id=previous.object_id.clone();}
+                // Unknown physical identity is not positive evidence of a move.
+                if !previous.file_key.is_empty()&&previous.file_key==e.file_key{e.object_id=previous.object_id.clone();}
             }
             update(&t,&name,e)?;
         }
@@ -442,14 +571,19 @@ impl Index{
         t.execute("DELETE FROM meta WHERE key='pending_move'",[])?;prune_changes(&t)?;t.commit()?;Ok(())
     }
     pub fn recover(&mut self,w:&Workspace)->Result<()>{
+        let pending=Self::pending_record(&self.db)?;
         crate::moves::recover(w,self)?;
-        if let Some(p)=self.pending()?{
+        if let Some(record)=pending{
+            let (p,restore)=match record{
+                PendingRecord::Restore(r)=>(r.restore_pending_v1.pending,Some(r.restore_pending_v1.request)),
+                PendingRecord::Ordinary(p)=>(p,None),
+            };
             if let Err(err)=w.apply(&p.apply){
                 let path=w.path(&p.apply.path)?;
                 let backup=w.work.join(&p.apply.backup);
                 let mut current=w.inspect(&p.apply.path,None,true)?;
                 if !current.exists()&&backup.is_file(){
-                    std::fs::hard_link(&backup,&path)?;
+                    w.independent_history_copy(&backup,&path,&p.apply.old,false,false)?;
                     sync_dir(path.parent().unwrap())?;
                     current=w.inspect(&p.apply.path,None,true)?;
                 }
@@ -458,11 +592,12 @@ impl Index{
                 // A competing writer owns the current path. Retain the stage and
                 // retired version, and index the observed state without a receipt.
                 let t=self.db.transaction()?;
+                let _=Self::restore_binding_at_finish(&t,&p,restore.as_ref())?;
                 if p.mutation.is_some(){update(&t,&p.apply.path,current)?;}
                 t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;
                 return Ok(());
             }
-            self.finish(&p,w.inspect(&p.apply.path,None,true)?,w)?;
+            self.finish_pending(&p,w.inspect(&p.apply.path,None,true)?,w,restore.as_ref())?;
             if !p.apply.stage.is_empty(){let _=std::fs::remove_file(w.work.join(&p.apply.stage));}
         }Ok(())
     }
@@ -558,6 +693,99 @@ impl Index{
 #[cfg(test)]
 mod indexed_observation_tests{
     use super::*;
+    #[test]
+    fn move_finish_preserves_only_proven_child_identity(){
+        let t=tempfile::tempdir().unwrap();
+        let mut db=Index::open(&t.path().join("index.db"),t.path()).unwrap();
+        let dir=Entry{file_key:"known-directory".into(),..Entry::directory()};
+        let file=|key:&str|Entry{kind:"file".into(),hash:digest(b"ordinary fixture"),size:16,file_key:key.into(),..Entry::default()};
+        db.observe_scan(Entries::from([
+            ("old".into(),dir.clone()),
+            ("old/known".into(),file("known-child")),
+            ("old/unknown".into(),file("")),
+        ])).unwrap();
+        let old=db.subtree_entries("old").unwrap();
+        let known_id=old["old/known"].object_id.clone();
+        let unknown_id=old["old/unknown"].object_id.clone();
+        let m=crate::moves::MoveRequest{id:digest(b"ordinary synthetic move"),epoch:db.epoch().unwrap(),
+            source:"old".into(),destination:"new".into(),basis:crate::moves::digest_tree(&old,"old",true)};
+        let pending=crate::moves::MovePending{request:m.clone(),file_key:dir.file_key.clone()};
+        db.prepare_move(&pending).unwrap();
+        db.finish_move(&pending,&old,Entries::from([
+            ("new".into(),dir),
+            ("new/known".into(),file("known-child")),
+            ("new/unknown".into(),file("")),
+        ]),Entries::new()).unwrap();
+        assert!(db.subtree_entries("old").unwrap().is_empty());
+        assert_eq!(db.entry("new").unwrap().object_id,old["old"].object_id);
+        assert_eq!(db.entry("new/known").unwrap().object_id,known_id);
+        let unknown=db.entry("new/unknown").unwrap();
+        assert!(!unknown.object_id.is_empty());
+        assert_ne!(unknown.object_id,unknown_id);
+        assert_eq!(unknown.hash,old["old/unknown"].hash);
+        assert_eq!(db.resolve_file("old/known",&old["old/known"].hash,Some(&known_id)).unwrap().0,"new/known");
+        assert!(db.resolve_file("old/unknown",&unknown.hash,Some(&unknown_id)).is_err());
+        assert_eq!(db.move_receipt(&m).unwrap().unwrap().seq,db.seq().unwrap());
+        assert!(db.pending_move().unwrap().is_none());
+    }
+    #[cfg(any(windows,unix))]
+    #[test]
+    fn ordinary_finish_rejects_post_apply_changed_content_and_recovers_without_receipt(){
+        for changed in [false,true]{
+            let t=tempfile::tempdir().unwrap();
+            let root=t.path().join("files");let state=t.path().join("state");
+            std::fs::create_dir(&root).unwrap();
+            let w=Workspace::open(&root,&state).unwrap();
+            let live=root.join("file");std::fs::write(&live,b"before").unwrap();
+            let index=state.join("index.db");let mut db=Index::open(&index,&w.root).unwrap();
+            db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+            let old=db.entry("file").unwrap();let seq=db.seq().unwrap();let epoch=db.epoch().unwrap();
+            let new=manifest(&b"wanted"[..]).unwrap().entry();
+            let m=Mutation{id:digest(b"ordinary synthetic publication"),path:"file".into(),
+                epoch:epoch.clone(),basis:old.revision,entry:new.clone()};
+            let pending=Pending{apply:Apply{path:"file".into(),old:old.clone(),new:new.clone(),
+                stage:format!("upload-{}",m.id),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
+            let stage=w.work.join(&pending.apply.stage);
+            let backup=w.work.join(&pending.apply.backup);
+            let history_id=crate::storage::independent_history_id(&pending.apply.backup).unwrap();
+            let history=w.work.join(format!("retired-{history_id}"));
+            std::fs::write(&stage,b"wanted").unwrap();
+            std::fs::OpenOptions::new().write(true).open(&stage).unwrap().sync_all().unwrap();
+            db.prepare(&pending).unwrap();w.apply(&pending.apply).unwrap();
+            assert_eq!(std::fs::read(&live).unwrap(),b"wanted");
+            assert_eq!(std::fs::read(&backup).unwrap(),b"before");
+            assert_eq!(std::fs::read(&history).unwrap(),b"before");
+            if changed{std::fs::write(&live,b"edited").unwrap();}
+            let observed=w.inspect("file",None,true).unwrap();
+            if changed{
+                assert!(!observed.same(&new));assert_eq!(observed.size,new.size);
+                assert_eq!(std::fs::read(&stage).unwrap(),b"edited"); // extant hard link
+                let err=db.finish(&pending,observed.clone(),&w).unwrap_err();
+                assert!(err.to_string().contains("ordinary acknowledgement"));
+                assert_eq!(json(&db.pending().unwrap().unwrap()).unwrap(),json(&pending).unwrap());
+                assert!(db.receipt(&m).unwrap().is_none());
+                assert_eq!(db.seq().unwrap(),seq);assert_eq!(db.entry("file").unwrap(),old);
+                assert_eq!(db.epoch().unwrap(),epoch);
+                assert!(crate::storage::version(&db,&history_id).is_err()); // no false history row
+                drop(db);drop(w);
+                let w=Workspace::open(&root,&state).unwrap();
+                let mut db=Index::open(&index,&w.root).unwrap();db.recover(&w).unwrap();
+                assert!(db.pending().unwrap().is_none());assert!(db.receipt(&m).unwrap().is_none());
+                assert_eq!(db.seq().unwrap(),seq+1);assert_eq!(db.epoch().unwrap(),epoch);
+                assert!(db.entry("file").unwrap().same(&observed));
+                assert_eq!(std::fs::read(&live).unwrap(),b"edited");
+                assert_eq!(std::fs::read(&stage).unwrap(),b"edited");
+                assert_eq!(std::fs::read(&backup).unwrap(),b"before");
+                assert_eq!(std::fs::read(&history).unwrap(),b"before");
+            }else{
+                let ack=db.finish(&pending,observed,&w).unwrap();
+                assert!(ack.same(&new));assert_eq!(db.receipt(&m).unwrap().unwrap(),ack.wire());
+                assert!(db.pending().unwrap().is_none());assert_eq!(db.seq().unwrap(),seq+1);
+                assert_eq!(crate::storage::version(&db,&history_id).unwrap().entry.hash,old.hash);
+                assert_eq!(std::fs::read(&live).unwrap(),b"wanted");
+            }
+        }
+    }
     #[test]
     fn partial_observation_uses_identity_and_path_indexes(){
         let t=tempfile::tempdir().unwrap();

@@ -30,8 +30,27 @@ pub struct Usage{
 }
 pub fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
 pub fn init(db:&Connection)->Result<()>{
+    init_with_fresh_history(db,false)
+}
+fn history_object_exists(db:&Connection)->Result<bool>{
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+        WHERE name='history' COLLATE NOCASE OR name='history_path' COLLATE NOCASE)",[],|r|r.get(0))?)
+}
+pub(crate) fn init_with_fresh_history(db:&Connection,initially_empty_schema:bool)->Result<()>{
+    // Do not upgrade, repair or replace any prior history_path from routine open.
+    // A known-empty index may bootstrap the table and correctly ordered index
+    // together; recheck under the write transaction rather than assume no race.
+    if initially_empty_schema&&!history_object_exists(db)?{
+        let t=rusqlite::Transaction::new_unchecked(db,rusqlite::TransactionBehavior::Immediate)?;
+        if !history_object_exists(&t)?{
+            t.execute_batch("CREATE TABLE main.history(id TEXT PRIMARY KEY,path TEXT NOT NULL,entry TEXT NOT NULL,created INTEGER NOT NULL,size INTEGER NOT NULL);
+                CREATE INDEX main.history_path ON history(path,created DESC,id DESC);")?;
+            verify_history_path_index(&t,HistoryPathIndex::Descending)?;
+        }
+        t.commit()?;
+    }
     db.execute_batch("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,path TEXT NOT NULL,entry TEXT NOT NULL,created INTEGER NOT NULL,size INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS history_path ON history(path,created DESC,id);CREATE INDEX IF NOT EXISTS history_age ON history(created,id);
+        CREATE INDEX IF NOT EXISTS history_age ON history(created,id);
         CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY CHECK(id=1),bytes INTEGER NOT NULL);
         INSERT OR IGNORE INTO usage VALUES(1,0);
         CREATE TRIGGER IF NOT EXISTS entries_usage_insert AFTER INSERT ON entries BEGIN
@@ -53,12 +72,19 @@ pub fn init(db:&Connection)->Result<()>{
 }
 fn valid_id(id:&str)->bool{id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}
 fn backup_id(name:&str)->Option<&str>{name.strip_prefix("retired-").filter(|s|valid_id(s))}
+pub(crate) fn independent_history_id(backup:&str)->Option<String>{
+    let id=backup_id(backup)?;
+    let hashed=blake3::hash(format!("cloudsync-independent-history-v1:{id}").as_bytes()).to_hex();
+    Some(hashed.as_str()[..32].to_string())
+}
 pub fn record(db:&Connection,p:&Pending,w:&Workspace)->Result<()>{
-    if p.apply.old.kind!="file"{return Ok(());}
-    let Some(id)=backup_id(&p.apply.backup)else{return Ok(());};
-    let path=w.work.join(&p.apply.backup);
-    if !fs::symlink_metadata(path).is_ok_and(|m|m.is_file()&&!m.file_type().is_symlink()){return Ok(());}
-    record_version(db,id,&p.apply.path,&p.apply.old)
+    if p.apply.old.kind!="file"||p.apply.old.same(&p.apply.new){return Ok(());}
+    let Some(history_id)=independent_history_id(&p.apply.backup)else{return Ok(());};
+    // Only register the immutable copy prepared by Workspace::apply before
+    // publishing new visible contents. The original rollback is not history.
+    let independent=w.work.join(format!("retired-{history_id}"));
+    w.verify_prepared_history(&independent,&p.apply.old)?;
+    record_version(db,&history_id,&p.apply.path,&p.apply.old)
 }
 pub fn record_version(db:&Connection,id:&str,p:&str,e:&Entry)->Result<()>{
     ensure!(valid_id(id)&&valid_path(p)&&e.kind=="file"&&e.valid()&&e.size<=i64::MAX as u64,"invalid history version");
@@ -69,12 +95,110 @@ pub fn version(db:&Index,id:&str)->Result<Version>{
     let (p,e,t):(String,String,u64)=db.db.query_row("SELECT path,entry,created FROM history WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     Ok(Version{id:id.into(),path:p,entry:serde_json::from_str(&e)?,created:t})
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum HistoryPathIndex{Mixed,Descending}
+const HISTORY_TABLE_SQL:&str="CREATE TABLE history(id TEXT PRIMARY KEY,path TEXT NOT NULL,entry TEXT NOT NULL,created INTEGER NOT NULL,size INTEGER NOT NULL)";
+const HISTORY_PATH_MIXED_SQL:&str="CREATE INDEX history_path ON history(path,created DESC,id)";
+const HISTORY_PATH_DESCENDING_SQL:&str="CREATE INDEX history_path ON history(path,created DESC,id DESC)";
+
+fn history_path_definition(db:&Connection)->Result<Option<HistoryPathIndex>>{
+    // Read only canonical DDL produced by supported releases. Never normalize an
+    // unfamiliar or customized definition into one we are permitted to replace.
+    let mut q=db.prepare_cached("SELECT i.sql FROM main.sqlite_schema i
+        WHERE i.type='index' AND i.name='history_path' AND i.tbl_name='history'
+        AND EXISTS(SELECT 1 FROM main.sqlite_schema h WHERE h.type='table' AND h.name='history' AND h.sql=?1)
+        AND NOT EXISTS(SELECT 1 FROM temp.sqlite_schema t WHERE t.name='history' COLLATE NOCASE)")?;
+    let ddl:Option<String>=q.query_row([HISTORY_TABLE_SQL],|row|row.get(0)).optional()?;
+    Ok(match ddl.as_deref(){
+        Some(HISTORY_PATH_MIXED_SQL)=>Some(HistoryPathIndex::Mixed),
+        Some(HISTORY_PATH_DESCENDING_SQL)=>Some(HistoryPathIndex::Descending),
+        _=>None,
+    })
+}
+
+fn verify_history_path_index(db:&Connection,shape:HistoryPathIndex)->Result<()>{
+    ensure!(history_path_definition(db)?==Some(shape),"unsupported history_path definition");
+    let mut q=db.prepare("PRAGMA main.index_list('history')")?;
+    let mut rows=q.query([])?;let mut found=false;
+    while let Some(row)=rows.next()?{
+        if row.get::<_,String>(1)?=="history_path"{
+            ensure!(!found&&row.get::<_,i64>(2)?==0&&row.get::<_,String>(3)?=="c"&&row.get::<_,i64>(4)?==0,
+                "unsupported history_path index kind");
+            found=true;
+        }
+    }
+    ensure!(found,"missing history_path index");
+    let mut q=db.prepare("PRAGMA main.index_xinfo('history_path')")?;
+    let mut rows=q.query([])?;
+    let expected=[(1,Some("path"),0,1),(3,Some("created"),1,1),
+        (0,Some("id"),i64::from(shape==HistoryPathIndex::Descending),1),(-1,None,0,0)];
+    for (n,(cid,name,descending,key)) in expected.into_iter().enumerate(){
+        let row=rows.next()?.context("incomplete history_path index")?;
+        ensure!(row.get::<_,i64>(0)?==n as i64&&row.get::<_,i64>(1)?==cid
+            &&row.get::<_,Option<String>>(2)?.as_deref()==name&&row.get::<_,i64>(3)?==descending
+            &&row.get::<_,String>(4)?=="BINARY"&&row.get::<_,i64>(5)?==key,"unsupported history_path columns");
+    }
+    ensure!(rows.next()?.is_none(),"unexpected history_path index columns");
+    Ok(())
+}
+
+/// For an already verified, exclusively maintained Native Server workspace.
+/// Not called on client/server startup or from a request; caller must hold its
+/// normal workspace ownership lock and check rebuild/WAL space before invoking.
+pub fn maintain_history_path_order(db:&mut Index)->Result<bool>{
+    let t=db.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mode:String=t.pragma_query_value(Some(rusqlite::DatabaseName::Main),"journal_mode",|row|row.get(0))?;
+    let synchronous:i64=t.pragma_query_value(Some(rusqlite::DatabaseName::Main),"synchronous",|row|row.get(0))?;
+    ensure!(mode=="wal"&&synchronous>=2,"history index maintenance requires existing WAL/FULL");
+    let shape=history_path_definition(&t)?.context("unsupported history index; existing schema left unchanged")?;
+    verify_history_path_index(&t,shape)?;
+    if shape==HistoryPathIndex::Descending{
+        t.commit()?;
+        return Ok(false);
+    }
+    t.execute_batch("DROP INDEX main.history_path;CREATE INDEX main.history_path ON history(path,created DESC,id DESC);")?;
+    verify_history_path_index(&t,HistoryPathIndex::Descending)?;
+    {
+        let mut q=t.prepare("PRAGMA main.integrity_check('history')")?;
+        let mut rows=q.query([])?;
+        ensure!(rows.next()?.context("missing history integrity check")?.get::<_,String>(0)?=="ok"
+            &&rows.next()?.is_none(),"history integrity check failed");
+    }
+    t.commit()?;
+    Ok(true)
+}
+
+
+#[derive(Clone,Copy)]
+pub(crate) enum HistoryListPlan{Legacy,VerifiedDescending}
+
+pub(crate) fn exclusive_history_list_plan(db:&Index)->HistoryListPlan{
+    // Call once on the exclusively locked Native Server connection, after normal
+    // open/recovery. A maintenance transition uses the same owner lock offline
+    // and is picked up only on ordinary reopen. Shared workspaces stay legacy.
+    if verify_history_path_index(&db.db,HistoryPathIndex::Descending).is_ok(){
+        HistoryListPlan::VerifiedDescending
+    }else{HistoryListPlan::Legacy}
+}
+
 pub fn list(db:&Index,path:Option<&str>,before:Option<&str>,limit:usize)->Result<Vec<Version>>{
+    list_with_plan(db,path,before,limit,HistoryListPlan::Legacy)
+}
+pub(crate) fn list_with_plan(db:&Index,path:Option<&str>,before:Option<&str>,limit:usize,plan:HistoryListPlan)->Result<Vec<Version>>{
     ensure!((1..=512).contains(&limit)&&path.is_none_or(valid_path)&&before.is_none_or(valid_id),"invalid history query");
     let key=before.map(|id|version(db,id)).transpose()?;
     let time=key.as_ref().map_or(i64::MAX,|x|x.created as i64);
     let id=key.as_ref().map_or("~",|x|x.id.as_str());
-    let mut q=db.db.prepare_cached("SELECT id,path,entry,created FROM history WHERE (?1 IS NULL OR path=?1) AND (created<?2 OR (created=?2 AND id<?3)) ORDER BY created DESC,id DESC LIMIT ?4")?;
+    let sql=if path.is_some()&&matches!(plan,HistoryListPlan::VerifiedDescending){
+        "SELECT id,path,entry,created FROM main.history WHERE path=?1 AND (created,id)<(?2,?3) ORDER BY created DESC,id DESC LIMIT ?4"
+    }else if path.is_none()&&matches!(plan,HistoryListPlan::VerifiedDescending){
+        // Keep the full (created,id) cutoff on the existing global age index.
+        // The verified exclusive connection has the canonical table and no temp shadow.
+        "SELECT id,path,entry,created FROM main.history WHERE ?1 IS NULL AND (created,id)<(?2,?3) ORDER BY created DESC,id DESC LIMIT ?4"
+    }else{
+        "SELECT id,path,entry,created FROM history WHERE (?1 IS NULL OR path=?1) AND (created<?2 OR (created=?2 AND id<?3)) ORDER BY created DESC,id DESC LIMIT ?4"
+    };
+    let mut q=db.db.prepare_cached(sql)?;
     let mut rows=q.query(params![path,time,id,limit as i64])?;let mut out=vec![];
     while let Some(r)=rows.next()?{out.push(Version{id:r.get(0)?,path:r.get(1)?,entry:serde_json::from_str(&r.get::<_,String>(2)?)?,created:r.get(3)?});}
     Ok(out)
@@ -85,6 +209,42 @@ pub fn file(w:&Workspace,v:&Version)->Result<File>{
     let m=fs::symlink_metadata(&path)?;ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid historical file");
     verify_file(&path,&v.entry)?;
     Ok(File::open(path)?)
+}
+// Separate read-only public download from the existing restore/prune file path.
+pub(crate) fn download_file(w:&Workspace,v:&Version)->Result<File>{
+    w.verify()?;ensure!(valid_id(&v.id),"invalid version identifier");
+    let path=w.work.join(format!("retired-{}",v.id));
+    let file=open_verified_history_download(&path,&v.entry)?;
+    w.verify()?;
+    Ok(file)
+}
+#[cfg(any(windows,unix))]
+#[cfg(test)]
+#[test]
+fn history_download_verified_handle_reads_legacy_bytes_from_start(){
+    use std::io::{Read,Seek};
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("files");let state=t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let w=Workspace::open(&root,&state).unwrap();
+    let original=b"ordinary historical bytes";
+    fs::write(root.join("visible"),original).unwrap();
+    let mut entry=w.inspect("visible",None,true).unwrap();entry.file_key.clear();
+    let v=Version{id:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),path:"visible".into(),entry,created:1};
+    let archive=w.work.join(format!("retired-{}",v.id));fs::write(&archive,original).unwrap();
+    // A legacy entry has no old FileID and the ordinary archive doesn't need
+    // the newer private ACL/independent-copy contract merely to be read.
+    assert!(v.entry.file_key.is_empty());
+    let mut reader=download_file(&w,&v).unwrap();
+    assert_eq!(reader.stream_position().unwrap(),0);
+    let mut actual=Vec::new();reader.read_to_end(&mut actual).unwrap();
+    assert_eq!(actual,original);drop(reader);
+    let wrong=Version{id:v.id.clone(),path:v.path.clone(),entry:Entry{hash:digest(b"ordinary corrupted bytes"),..v.entry.clone()},created:1};
+    assert!(download_file(&w,&wrong).is_err());
+    let missing=Version{id:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),path:v.path.clone(),entry:v.entry.clone(),created:1};
+    assert!(download_file(&w,&missing).is_err());
+    assert_eq!(fs::read(&archive).unwrap(),original);
+    assert_eq!(fs::read(root.join("visible")).unwrap(),original);
 }
 pub fn capture_tree(w:&Workspace,db:&Index,root:&str)->Result<()>{
     let entries=crate::moves::scan(w,root)?;
@@ -143,12 +303,75 @@ pub fn usage(w:&Workspace,db:&Index)->Result<Usage>{
         if let Some(id)=backup_id(name){
             let known:bool=db.db.query_row("SELECT EXISTS(SELECT 1 FROM history WHERE id=?1)",[id],|r|r.get(0))?;
             if !known{unmanaged=unmanaged.saturating_add(e.metadata()?.len());}
+        }else if name.starts_with("history-copy-"){
+            // A crash may leave a private, unpublished history copy. Retain it
+            // and report its physical bytes, rather than counting only DB rows.
+            let p=e.path();let m=fs::symlink_metadata(&p)?;
+            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"unexpected history-copy reparse point");}
+            ensure!(!m.file_type().is_symlink(),"unexpected history-copy link");
+            if m.is_file(){unmanaged=unmanaged.checked_add(m.len()).context("history copy size overflow")?;}
+            else if m.is_dir(){for child in fs::read_dir(&p)?{let child=child?;let cm=fs::symlink_metadata(child.path())?;
+                #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(cm.file_attributes()&0x400==0,"unexpected history-copy reparse child");}
+                ensure!(cm.is_file()&&!cm.file_type().is_symlink(),"unexpected history-copy child");unmanaged=unmanaged.checked_add(cm.len()).context("history copy size overflow")?;}}
+            else{anyhow::bail!("unexpected history-copy path");}
         }
     }
     Ok(Usage{live_bytes:live(db)?,history_bytes:history,staging_bytes:staging(w)?,unmanaged_bytes:unmanaged})
 }
 pub fn old_enough(path:&Path,seconds:u64)->bool{
     fs::symlink_metadata(path).is_ok_and(|m|m.is_file()&&!m.file_type().is_symlink()&&m.modified().is_ok_and(|t|SystemTime::now().duration_since(t).is_ok_and(|d|d.as_secs()>=seconds)))
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum HistoryPathPresence{Present,Missing,Unknown}
+fn history_path_presence(result:std::io::Result<bool>)->HistoryPathPresence{
+    match result{
+        Ok(true)=>HistoryPathPresence::Present,
+        Ok(false)=>HistoryPathPresence::Missing,
+        Err(_)=>HistoryPathPresence::Unknown,
+    }
+}
+#[cfg(test)]
+#[test]
+fn history_path_presence_distinguishes_missing_from_io_error(){
+    use std::io::{Error,ErrorKind};
+    assert_eq!(history_path_presence(Ok(true)),HistoryPathPresence::Present);
+    assert_eq!(history_path_presence(Ok(false)),HistoryPathPresence::Missing);
+    for kind in [ErrorKind::PermissionDenied,ErrorKind::Interrupted,ErrorKind::Other,ErrorKind::NotFound]{
+        assert_eq!(history_path_presence(Err(Error::from(kind))),HistoryPathPresence::Unknown);
+    }
+}
+// The first try_exists() false may mean an unavailable ancestor, or a
+// dangling link rather than an absent directory entry. Recheck the existing
+// workspace identity around a no-follow name probe before retiring metadata.
+// This is a bounded ordinary-filesystem check, not an atomic FS+SQL snapshot.
+fn confirmed_missing_history(mut verify:impl FnMut()->Result<()>,probe:impl FnOnce()->std::io::Result<()>)->Result<bool>{
+    verify()?;
+    let missing=matches!(probe(),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+    verify()?;
+    Ok(missing)
+}
+#[cfg(test)]
+#[test]
+fn history_missing_requires_second_name_probe_and_workspace_identity(){
+    use std::cell::Cell;
+    use std::io::{Error,ErrorKind};
+    for (probe,expected) in [(Ok(()),false),(Err(Error::from(ErrorKind::NotFound)),true),
+        (Err(Error::from(ErrorKind::PermissionDenied)),false),(Err(Error::from(ErrorKind::Interrupted)),false)]{
+        let calls=Cell::new(0usize);
+        let decision=confirmed_missing_history(||{calls.set(calls.get()+1);Ok(())},||{
+            calls.set(calls.get()+10);probe
+        }).unwrap();
+        assert_eq!(decision,expected);assert_eq!(calls.get(),12);
+    }
+    for fail_at in [1,2]{
+        let calls=Cell::new(0usize);let probed=Cell::new(false);
+        let result=confirmed_missing_history(||{
+            calls.set(calls.get()+1);
+            if calls.get()==fail_at{anyhow::bail!("synthetic workspace identity unavailable");}
+            Ok(())
+        },||{probed.set(true);Err(Error::from(ErrorKind::NotFound))});
+        assert!(result.is_err());assert_eq!(calls.get(),fail_at);assert_eq!(probed.get(),fail_at==2);
+    }
 }
 // Do not prune an unverified retired file: a still-open writer may have
 // changed it after the original namespace operation.
@@ -169,7 +392,16 @@ pub fn prune_history(w:&Workspace,db:&Index,policy:&Policy)->Result<usize>{
             if created>cutoff&&(policy.history_bytes==0||total<=policy.history_bytes){return Ok(removed);}
             let v=Version{id:id.clone(),path,entry:serde_json::from_str(&e)?,created};
             let p=w.work.join(format!("retired-{id}"));
-            if !p.exists(){db.db.execute("DELETE FROM history WHERE id=?1",[&id])?;total=total.saturating_sub(v.entry.size);continue;}
+            match history_path_presence(p.try_exists()){
+                HistoryPathPresence::Missing=>{
+                    if confirmed_missing_history(||w.verify(),||fs::symlink_metadata(&p).map(|_|()))?{
+                        db.db.execute("DELETE FROM history WHERE id=?1",[&id])?;total=total.saturating_sub(v.entry.size);
+                    }
+                    continue;
+                }
+                HistoryPathPresence::Unknown=>continue,
+                HistoryPathPresence::Present=>{},
+            }
             if let Ok(f)=file(w,&v){drop(f);}
             else{continue;}
             if fs::remove_file(&p).is_ok(){db.db.execute("DELETE FROM history WHERE id=?1",[&id])?;total=total.saturating_sub(v.entry.size);removed+=1;}

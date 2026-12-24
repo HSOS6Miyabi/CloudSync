@@ -90,15 +90,14 @@ fn dir_size(root: &Path) -> Option<u64> {
     let mut total = 0u64;
     let mut visited = 0u64;
     for entry in WalkDir::new(root).follow_links(false).into_iter().take(200_001) {
-        let Ok(entry) = entry else { continue };
+        let entry = entry.ok()?;
         visited += 1;
         if visited > 200_000 || started.elapsed() > std::time::Duration::from_secs(4) {
             return None;
         }
         if entry.file_type().is_file() {
-            if let Ok(meta) = entry.metadata() {
-                total = total.saturating_add(meta.len());
-            }
+            let meta = entry.metadata().ok()?;
+            total = total.checked_add(meta.len())?;
         }
     }
     Some(total)
@@ -273,7 +272,6 @@ fn fetch_wps_quota(config: &Config) -> Result<(u64, u64, &'static str)> {
 fn report_wps(config: &Config, mut r: UsageReport) -> UsageReport {
     match fetch_wps_quota(config) {
         Ok((quota, used, source)) => {
-            let used = used.min(quota);
             let free = quota.saturating_sub(used);
             r.state = "ok".into();
             r.source = source.into();
@@ -283,10 +281,10 @@ fn report_wps(config: &Config, mut r: UsageReport) -> UsageReport {
             r.percent_used = Some(((used as f64) * 10000.0 / (quota as f64)).round() / 100.0);
             r.detail = "WPS 365 provider quota for the signed-in company account".into();
         }
-        Err(e) => {
+        Err(_) => {
             r.state = "unknown".into();
             r.source = "none".into();
-            r.detail = format!("WPS provider quota is unavailable: {e:#}");
+            r.detail = "WPS provider quota is unavailable".into();
         }
     }
     r

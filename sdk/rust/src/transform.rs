@@ -1,4 +1,4 @@
-//! OpenList/rclone-compatible transparent content transforms.
+//! Transparent content transforms based on rclone wire formats.
 //!
 //! The transform pipeline sits in front of the stored object: every write is
 //! `compress` then `encrypt` (when both are enabled) and every read is
@@ -19,11 +19,10 @@
 //! The 32-byte data key is the first 32 bytes of
 //! `scrypt(password, salt, N=16384, r=8, p=1, 80)`; `salt` is `password2`
 //! (the OpenList "salt" field) or rclone's built-in default salt when empty.
-//! Only content encryption is implemented here: use
-//! `filename_encryption=off` and `directory_name_encryption=false` in the
-//! rclone/OpenList crypt configuration. Content written by this module is
-//! decryptable by rclone/OpenList with the same `password`/`password2`, and
-//! ciphertext produced by them is decryptable here.
+//! Only content encryption is implemented here. Filename and directory name
+//! encryption are not implemented. A matching content cipher does not establish
+//! end-to-end interoperability: the stored object names and transform layout
+//! must also match. Independent cross-tool roundtrips remain to be established.
 //!
 //! # Compression format
 //!
@@ -40,12 +39,15 @@
 //! name. [`compress_rclone_parts`] and [`decompress_rclone_parts`] implement
 //! the full two-object rclone `compress` layout (including the incompressible
 //! `.bin` fallback and JSON metadata) for callers that can store multiple
-//! objects, and are verified against the `rclone compress` oracle in tests.
+//! objects. SDK helper roundtrips and an independent rclone reference fixture
+//! are distinct evidence; full SDK/rclone cross-tool roundtrips remain pending.
 //!
-//! The WPS integration also leaves stored file names unchanged. rclone's
-//! `crypt` driver with `filename_encryption=off` normally appends a suffix
-//! (default `.bin`); pass `--crypt-suffix ""` or name the OpenList crypt layer
-//! accordingly when exposing the same directory through rclone/OpenList.
+//! The WPS integration leaves stored file names unchanged. Both rclone and
+//! OpenList crypt normally append a suffix (default `.bin`) in filename-off
+//! mode. OpenList v4.2.10 rejects an empty or `none` suffix, so the unchanged
+//! WPS names cannot be exposed directly through that driver configuration.
+//! This is a layout limitation, not a request to rename or migrate existing data.
+//! OpenList transparent gzip/Zstd and combined layout interoperability are unverified.
 
 use anyhow::{bail, ensure, Context, Result};
 use crypto_secretbox::aead::{Aead, KeyInit};
@@ -78,6 +80,9 @@ pub const GZIP_BLOCK_SIZE: usize = 1024 * 1024;
 pub const RCLONE_COMPRESS_MIN_RATIO: f64 = 1.1;
 /// rclone compress `Mode` value for gzip.
 pub const RCLONE_COMPRESS_MODE_GZIP: u8 = 2;
+/// rclone compress Zstandard mode.
+pub const RCLONE_COMPRESS_MODE_ZSTD: u8 = 4;
+pub const ZSTD_BLOCK_SIZE: usize = 1024 * 1024;
 /// rclone compress `Mode` value for a raw (uncompressed) `.bin` object.
 pub const RCLONE_COMPRESS_MODE_UNCOMPRESSED: u8 = 0;
 /// rclone sgzip gzip header: ID1 ID2 CM FLG, MTIME (Go zero time low 32 bits),
@@ -93,6 +98,8 @@ pub enum CompressMode {
     Off,
     /// gzip (rclone `sgzip`-compatible block framing, standard RFC 1952).
     Gzip,
+    /// Standard checksummed Zstandard stream.
+    Zstd,
 }
 
 impl CompressMode {
@@ -100,7 +107,8 @@ impl CompressMode {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("off") | Some("false") | Some("0") | Some("no") => Ok(Self::Off),
             Some("gzip") | Some("true") | Some("on") | Some("yes") | Some("1") => Ok(Self::Gzip),
-            Some(other) => bail!("WPS option transform_compress must be 'off' or 'gzip', got {other:?}"),
+            Some("zstd") => Ok(Self::Zstd),
+            Some(other) => bail!("WPS option transform_compress must be off, gzip or zstd, got {other:?}"),
         }
     }
 }
@@ -111,7 +119,7 @@ impl CompressMode {
 /// callers see plaintext bytes. `Debug` redacts the crypt password.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TransformConfig {
-    /// Encrypt every stored object with rclone/OpenList-compatible crypt.
+    /// Encrypt stored content using the rclone crypt content framing.
     pub encrypt: bool,
     /// Compress before encrypting (on write) / decompress after decrypting.
     pub compress: CompressMode,
@@ -119,7 +127,8 @@ pub struct TransformConfig {
     pub crypt_password: String,
     /// Optional rclone `password2` (OpenList crypt `salt`). Empty uses rclone's default salt.
     pub crypt_password2: Option<String>,
-    /// gzip level 1..=9 (6 is the default).
+    /// Compression level 1..=9 (gzip default 6; zstd default 3).
+    /// Historical field name retained for callers.
     pub gzip_level: u32,
 }
 
@@ -154,7 +163,7 @@ impl TransformConfig {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"wps365-transform-v1\0");
         hasher.update(&[u8::from(self.encrypt)]);
-        hasher.update(&[match self.compress { CompressMode::Off => 0u8, CompressMode::Gzip => 1u8 }]);
+        hasher.update(&[match self.compress { CompressMode::Off => 0u8, CompressMode::Gzip => 1u8, CompressMode::Zstd => 2u8 }]);
         hasher.update(&self.gzip_level.to_le_bytes());
         if self.encrypt {
             hasher.update(blake3::hash(self.crypt_password.as_bytes()).as_bytes());
@@ -189,13 +198,14 @@ impl TransformConfig {
             Some(other) => bail!("WPS option transform_encrypt must be true or false, got {other:?}"),
         };
         let compress = CompressMode::parse(raw("transform_compress").as_deref())?;
+        let default_level = if compress == CompressMode::Zstd { 3 } else { 6 };
         let gzip_level = match raw("transform_compress_level").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
-            None => 6,
+            None => default_level as u32,
             Some(value) => {
                 let parsed: i64 = value.parse().context("WPS option transform_compress_level must be an integer")?;
                 // rclone accepts -1 as its default (about level 5); accept it
                 // as an alias and reject the other negative pseudo-levels.
-                let level = if parsed == -1 { 6 } else { parsed };
+                let level = if parsed == -1 { default_level } else { parsed };
                 ensure!((1..=9).contains(&level), "WPS option transform_compress_level must be between 1 and 9 (or -1 for the default)");
                 level as u32
             }
@@ -220,7 +230,7 @@ impl TransformConfig {
     pub fn to_options(&self) -> std::collections::BTreeMap<String, String> {
         let mut out = std::collections::BTreeMap::new();
         out.insert("transform_encrypt".into(), self.encrypt.to_string());
-        out.insert("transform_compress".into(), match self.compress { CompressMode::Off => "off", CompressMode::Gzip => "gzip" }.into());
+        out.insert("transform_compress".into(), match self.compress { CompressMode::Off => "off", CompressMode::Gzip => "gzip", CompressMode::Zstd => "zstd" }.into());
         out.insert("transform_compress_level".into(), self.gzip_level.to_string());
         if !self.crypt_password.is_empty() {
             out.insert("transform_crypt_password".into(), self.crypt_password.clone());
@@ -255,7 +265,7 @@ fn increment_nonce(nonce: &mut [u8; 24]) {
     }
 }
 
-/// rclone/OpenList crypt content cipher (XSalsa20-Poly1305, 64 KiB blocks).
+/// rclone crypt content cipher (XSalsa20-Poly1305, 64 KiB blocks).
 pub struct RcloneCrypt {
     cipher: XSalsa20Poly1305,
 }
@@ -272,9 +282,9 @@ impl RcloneCrypt {
             _ => &RCLONE_DEFAULT_SALT,
         };
         let params = scrypt::Params::new(14, 8, 1).context("invalid rclone scrypt parameters")?;
-        let mut key = [0u8; 32];
-        scrypt::scrypt(password.as_bytes(), salt, &params, &mut key).context("derive rclone crypt key")?;
-        let cipher = XSalsa20Poly1305::new_from_slice(&key).map_err(|_| anyhow::anyhow!("invalid rclone crypt key length"))?;
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        scrypt::scrypt(password.as_bytes(), salt, &params, &mut key[..]).context("derive rclone crypt key")?;
+        let cipher = XSalsa20Poly1305::new_from_slice(&key[..]).map_err(|_| anyhow::anyhow!("invalid rclone crypt key length"))?;
         Ok(Self { cipher })
     }
 
@@ -447,6 +457,24 @@ pub fn gzip_decompress<R: Read, W: Write>(input: R, mut output: W) -> Result<u64
     Ok(total)
 }
 
+/// Standard checksummed Zstandard stream. Single-object pipeline form,
+/// separate from the two-object rclone remote representation.
+pub fn zstd_compress<R: Read, W: Write>(mut input: R, output: W, level: u32) -> Result<u64> {
+    ensure!((1..=9).contains(&level), "zstd level must be between 1 and 9");
+    let mut encoder = zstd::stream::write::Encoder::new(output, level as i32)?;
+    encoder.include_checksum(true)?;
+    let size = std::io::copy(&mut input, &mut encoder)?;
+    let mut output = encoder.finish()?;
+    output.flush()?;
+    Ok(size)
+}
+pub fn zstd_decompress<R: Read, W: Write>(input: R, mut output: W) -> Result<u64> {
+    let mut decoder = zstd::stream::read::Decoder::new(input)?;
+    let size = std::io::copy(&mut decoder, &mut output)?;
+    output.flush()?;
+    Ok(size)
+}
+
 // ---------------------------------------------------------------------------
 // Full rclone `compress` two-object layout helpers
 // ---------------------------------------------------------------------------
@@ -505,8 +533,9 @@ fn decode_base64_size(value: &str) -> Result<u64> {
 pub fn rclone_compress_data_name(name: &str, original_size: u64, mode: u8) -> Result<String> {
     match mode {
         RCLONE_COMPRESS_MODE_GZIP => Ok(format!("{name}.{}.gz", base64_size(original_size))),
+        RCLONE_COMPRESS_MODE_ZSTD => Ok(format!("{name}.{}.zst", base64_size(original_size))),
         RCLONE_COMPRESS_MODE_UNCOMPRESSED => Ok(format!("{name}.bin")),
-        other => bail!("unsupported rclone compress mode {other} (zstd is not implemented; use gzip)"),
+        other => bail!("unsupported rclone compress mode {other}"),
     }
 }
 
@@ -557,21 +586,188 @@ pub fn compress_rclone_parts(name: &str, input: &[u8], level: u32) -> Result<Rcl
     }
 }
 
+/// rclone Zstd sidecar format. The official v1.72.1 writer records cumulative logical positions; older CloudSync writers recorded cumulative compressed positions. Both are checked against every authoritative seek-table entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RcloneZstdMetadata {
+    #[serde(rename = "BlockSize")]
+    pub block_size: usize,
+    #[serde(rename = "Size")]
+    pub size: i64,
+    #[serde(rename = "BlockData")]
+    pub block_data: Option<Vec<u32>>,
+}
+
+const SEEK_TABLE_SKIPPABLE: u32 = 0x184D2A5E;
+const SEEKABLE_MAGIC: u32 = 0x8F92EAB1;
+
+fn zstd_frame_checksum(bytes: &[u8]) -> u32 {
+    // Seekable format specifies the low 32 bits of XXH64 with seed zero.
+    xxhash_rust::xxh64::xxh64(bytes, 0) as u32
+}
+
+/// Encode independent 1 MiB frames and a standard seek table. This whole-object
+/// helper serves callers already holding bytes, not the streaming WPS path.
+fn encode_seekable_zstd(input: &[u8], level: u32) -> Result<(Vec<u8>, Vec<u32>)> {
+    let mut encoded = Vec::new();
+    let mut offsets = vec![0u32];
+    let mut entries = Vec::new();
+    for block in input.chunks(ZSTD_BLOCK_SIZE) {
+        let mut frame = Vec::new();
+        zstd_compress(block, &mut frame, level)?;
+        let compressed = u32::try_from(frame.len()).context("zstd frame too large")?;
+        let next = offsets.last().copied().unwrap().checked_add(compressed).context("zstd sidecar offset exceeds u32")?;
+        offsets.push(next);
+        entries.extend_from_slice(&compressed.to_le_bytes());
+        entries.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        entries.extend_from_slice(&zstd_frame_checksum(block).to_le_bytes());
+        encoded.extend_from_slice(&frame);
+    }
+    let count = u32::try_from(offsets.len()-1).context("too many zstd frames")?;
+    let length = u32::try_from(entries.len()).context("zstd table too large")?.checked_add(9).context("zstd table too large")?;
+    encoded.extend_from_slice(&SEEK_TABLE_SKIPPABLE.to_le_bytes());
+    encoded.extend_from_slice(&length.to_le_bytes());
+    encoded.extend_from_slice(&entries);
+    encoded.extend_from_slice(&count.to_le_bytes());
+    encoded.push(0x80);
+    encoded.extend_from_slice(&SEEKABLE_MAGIC.to_le_bytes());
+    Ok((encoded, offsets))
+}
+
+fn read_seek_u32(bytes: &[u8]) -> Result<u32> {
+    let word: [u8; 4] = bytes.get(..4).context("truncated zstd seek table")?.try_into()?;
+    Ok(u32::from_le_bytes(word))
+}
+
+/// A decoded frame or sidecar can never allocate more than its declared, validated size.
+struct LimitedDecoded { bytes: Vec<u8>, limit: usize }
+impl LimitedDecoded { fn new(limit: usize) -> Self { Self { bytes: Vec::new(), limit } } }
+impl std::io::Write for LimitedDecoded {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().checked_add(input.len()).is_none_or(|n| n > self.limit) {
+            return Err(std::io::Error::other("decoded output exceeds declared or allowed size"));
+        }
+        self.bytes.extend_from_slice(input);
+        Ok(input.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+/// rclone seekable frames have at most 1 MiB of logical data; an 8 MiB maximum
+/// decoder window allows normal framed writers while refusing oversized windows.
+const RCLONE_ZSTD_MAX_WINDOW_LOG: u32 = 23;
+
+/// Authoritative frame spans come only from the seek table, not the sidecar.
+/// Sidecar offsets must be one consistent convention over the entire object:
+/// legacy compressed offsets or official cumulative logical offsets. The two
+/// booleans can only become false, so a per-frame hybrid cannot pass.
+struct SeekOffsetMatch{stored:u64,logical:u64,compressed_sidecar:bool,logical_sidecar:bool}
+impl SeekOffsetMatch{
+    fn new()->Self{Self{stored:0,logical:0,compressed_sidecar:true,logical_sidecar:true}}
+    fn advance(&mut self,compressed:usize,decoded:usize,declared:u32,table_start:u64,logical_size:u64)->Result<(u64,u64)>{
+        ensure!(compressed>0&&compressed<=8*1024*1024&&decoded>0&&decoded<=ZSTD_BLOCK_SIZE,"invalid or excessive zstd frame sizes");
+        let a=self.stored;
+        self.stored=self.stored.checked_add(compressed as u64).context("compressed seek offset overflow")?;
+        self.logical=self.logical.checked_add(decoded as u64).context("logical seek offset overflow")?;
+        ensure!(self.stored<=table_start&&self.logical<=logical_size,"zstd seek entry exceeds declared bounds");
+        self.compressed_sidecar&=u64::from(declared)==self.stored;
+        self.logical_sidecar&=u64::from(declared)==self.logical;
+        ensure!(self.compressed_sidecar||self.logical_sidecar,"zstd metadata offset sequence mismatch");
+        Ok((a,self.stored))
+    }
+    fn finish(self,table_start:u64,logical_size:u64)->Result<()> {
+        ensure!(self.stored==table_start&&self.logical==logical_size,"zstd seek table final size mismatch");
+        ensure!(self.compressed_sidecar||self.logical_sidecar,"zstd metadata offset sequence mismatch");Ok(())
+    }
+}
+/// Decode known-rclone frame layout, checking table/sidecar before reading
+/// bounded-size frames and validating every declared checksum.
+fn decode_seekable_zstd(data: &[u8], meta: &RcloneZstdMetadata) -> Result<Vec<u8>> {
+    ensure!(meta.size >= 0 && data.len() >= 17, "invalid zstd size/seek table");
+    let footer = &data[data.len()-9..];
+    ensure!(read_seek_u32(&footer[5..])? == SEEKABLE_MAGIC, "missing zstd seekable footer");
+    let n = read_seek_u32(footer)? as usize;
+    let desc = footer[4];
+    ensure!(desc & 0x7c == 0, "unsupported zstd seek table descriptor");
+    let checksum = desc & 0x80 != 0;
+    let entry_size = if checksum { 12usize } else { 8usize };
+    let table_len = n.checked_mul(entry_size).and_then(|x| x.checked_add(17)).context("zstd seek table overflow")?;
+    let start = data.len().checked_sub(table_len).context("truncated zstd seek table")?;
+    ensure!(read_seek_u32(&data[start..])? == SEEK_TABLE_SKIPPABLE, "bad zstd seek table magic");
+    ensure!(read_seek_u32(&data[start+4..])? as usize == table_len-8, "bad zstd seek table size");
+    let offsets = meta.block_data.as_ref().context("missing zstd block table")?;
+    ensure!(offsets.len() == n.checked_add(1).context("zstd frame count overflow")? && offsets.first() == Some(&0), "zstd block table mismatch");
+    let mut positions=SeekOffsetMatch::new();
+    let mut plain = Vec::new();
+    for i in 0..n {
+        let off = start + 8 + i*entry_size;
+        let compressed = read_seek_u32(&data[off..])? as usize;
+        let decoded = read_seek_u32(&data[off+4..])? as usize;
+        let (a,b)=positions.advance(compressed,decoded,offsets[i+1],start as u64,meta.size as u64)?;
+        let (a,b)=(usize::try_from(a)?,usize::try_from(b)?);
+        ensure!(plain.len().checked_add(decoded).is_some_and(|x| x as u64 <= meta.size as u64), "zstd decoded data exceeds sidecar size");
+        ensure!(zstd::zstd_safe::find_frame_compressed_size(&data[a..b]).ok() == Some(compressed), "zstd seek table does not describe exactly one frame");
+        let mut decoder = zstd::stream::read::Decoder::new(&data[a..b])?;
+        decoder.window_log_max(RCLONE_ZSTD_MAX_WINDOW_LOG)?;
+        let mut output = LimitedDecoded::new(decoded);
+        std::io::copy(&mut decoder, &mut output).context("decode bounded zstd seekable frame")?;
+        let bytes = output.bytes;
+        ensure!(bytes.len() == decoded, "zstd frame decoded length mismatch");
+        if checksum {
+            ensure!(zstd_frame_checksum(&bytes) == read_seek_u32(&data[off+8..])?, "zstd seek table checksum mismatch");
+        }
+        plain.extend_from_slice(&bytes);
+    }
+    positions.finish(start as u64,meta.size as u64)?;
+    ensure!(plain.len() as i64 == meta.size, "zstd decoded size mismatch");
+    Ok(plain)
+}
+
+/// Candidate rclone Zstd two-object layout. Official-rclone interoperability
+/// must be independently validated before claiming whole-remote support.
+pub fn compress_rclone_zstd_parts(name: &str, input: &[u8], level: u32) -> Result<RcloneCompressedParts> {
+    ensure!((1..=9).contains(&level), "zstd level must be between 1 and 9");
+    let (encoded, offsets) = encode_seekable_zstd(input, level)?;
+    let size = i64::try_from(input.len()).context("logical file too large")?;
+    let compressible = !input.is_empty() && (input.len() as f64) / (encoded.len().max(1) as f64) > RCLONE_COMPRESS_MIN_RATIO;
+    use md5::Digest as _;
+    let md5 = md5::Md5::digest(input).iter().map(|b| format!("{b:02x}")).collect();
+    let mime_type = mime_guess::from_path(name).first_or_octet_stream().essence_str().to_owned();
+    let mode = if compressible { RCLONE_COMPRESS_MODE_ZSTD } else { RCLONE_COMPRESS_MODE_UNCOMPRESSED };
+    let zstd_meta = if compressible { RcloneZstdMetadata { block_size: ZSTD_BLOCK_SIZE, size, block_data: Some(offsets) } } else { RcloneZstdMetadata { block_size: 0, size: 0, block_data: None } };
+    let metadata_struct = RcloneObjectMetadata { mode, size, md5, mime_type, gzip: None, zstd: Some(serde_json::to_value(zstd_meta)?) };
+    let metadata = serde_json::to_vec(&metadata_struct)?;
+    let data_name = rclone_compress_data_name(name, input.len() as u64, mode)?;
+    Ok(RcloneCompressedParts { data_name, data: if compressible { encoded } else { input.to_vec() }, metadata_name: format!("{name}.json"), metadata, metadata_struct })
+}
+
 /// Decompress one rclone-compress object pair from its raw bytes.
 ///
 /// `data_name` is the stored data object name; `metadata` is the JSON sidecar.
-/// Both `Mode: 0` (`.bin`) and `Mode: 2` (gzip) are supported, and the decoded
+/// `Mode: 0` (`.bin`), `Mode: 2` (gzip), and `Mode: 4` (seekable Zstd) are supported; the decoded
 /// length and MD5 are verified against the metadata.
 pub fn decompress_rclone_parts(data_name: &str, data: &[u8], metadata: &[u8]) -> Result<Vec<u8>> {
+    // Preserve the historical buffered API. New untrusted-input callers must
+    // explicitly set their resource policy through the bounded entry point.
+    decompress_rclone_parts_bounded(data_name, data, metadata, usize::MAX, usize::MAX)
+}
+
+/// Single-pass, explicitly limited object-pair decoding. Validate the declared
+/// logical size and sidecar bytes before decoding; never silently treat corrupt
+/// compressed input as raw. Large streaming callers need a separate reader.
+pub fn decompress_rclone_parts_bounded(data_name: &str, data: &[u8], metadata: &[u8], max_plain: usize, max_metadata: usize) -> Result<Vec<u8>> {
+    ensure!(metadata.len() <= max_metadata, "rclone sidecar exceeds caller limit");
     let meta: RcloneObjectMetadata = serde_json::from_slice(metadata).context("decode rclone compress metadata")?;
+    let declared = usize::try_from(meta.size).context("invalid rclone logical size")?;
+    ensure!(declared <= max_plain, "rclone logical size exceeds caller limit");
     let mut plain = Vec::new();
     match meta.mode {
         RCLONE_COMPRESS_MODE_UNCOMPRESSED => {
             ensure!(data_name.ends_with(".bin"), "rclone compress: Mode 0 data object must end in .bin, got {data_name}");
+            ensure!(data.len() == declared, "rclone raw object differs from declared size");
             plain.extend_from_slice(data);
         }
         RCLONE_COMPRESS_MODE_GZIP => {
-            ensure!(data_name.ends_with(".gz"), "rclone compress: Mode 2 data object must end in .gz, got {data_name}");
+            ensure!(rclone_gzip_name_matches_size(data_name,declared as u64), "rclone compress: gzip data name/size mismatch");
             let gz = meta.gzip.as_ref().context("rclone compress: missing gzip metadata")?;
             ensure!(gz.block_size == GZIP_BLOCK_SIZE, "rclone compress: unsupported gzip block size {}", gz.block_size);
             ensure!(gz.size == meta.size, "rclone compress: gzip metadata size does not match object size");
@@ -583,9 +779,24 @@ pub fn decompress_rclone_parts(data_name: &str, data: &[u8], metadata: &[u8]) ->
             ensure!(block_data.len() as u64 >= expected_blocks, "rclone compress: gzip block table is incomplete");
             let stored: u64 = block_data.iter().map(|v| *v as u64).sum();
             ensure!(stored + 8 == data.len() as u64, "rclone compress: gzip block table does not match object length");
-            gzip_decompress(data, &mut plain).context("rclone compress: decompress gzip object")?;
+            let mut output = LimitedDecoded::new(declared);
+            // The seekable rclone pair has one gzip member with one trailer,
+            // like the streaming pair path. Keep general/legacy gzip separate.
+            let mut decoder = flate2::bufread::GzDecoder::new(data);
+            std::io::copy(&mut decoder, &mut output).context("rclone compress: decompress bounded gzip object")?;
+            ensure!(decoder.into_inner().is_empty(), "unexpected trailing gzip bytes");
+            output.flush().context("flush gunzip output")?;
+            plain = output.bytes;
         }
-        other => bail!("rclone compress: unsupported compression mode {other} (zstd is not implemented; use gzip)"),
+        RCLONE_COMPRESS_MODE_ZSTD => {
+            let size = u64::try_from(meta.size).context("rclone compress: invalid zstd logical size")?;
+            ensure!(rclone_compress_original_size(data_name) == Some(size) && data_name.ends_with(".zst"), "rclone compress: zstd data name/size mismatch");
+            ensure!(meta.md5.len() == 32 && meta.md5.bytes().all(|b| b.is_ascii_hexdigit()), "rclone compress: invalid zstd MD5");
+            let z: RcloneZstdMetadata = serde_json::from_value(meta.zstd.clone().context("missing zstd metadata")?)?;
+            ensure!(z.size == meta.size && z.block_size == ZSTD_BLOCK_SIZE, "rclone compress: invalid zstd metadata size/block size");
+            plain = decode_seekable_zstd(data, &z)?;
+        }
+        other => bail!("rclone compress: unsupported compression mode {other}"),
     }
     ensure!(plain.len() as i64 == meta.size, "rclone compress: decoded size {} differs from metadata size {}", plain.len(), meta.size);
     if !meta.md5.is_empty() {
@@ -606,21 +817,33 @@ pub fn parse_rclone_compress_data_name(data_name: &str) -> Option<(String, u8)> 
             return Some((base.to_owned(), RCLONE_COMPRESS_MODE_UNCOMPRESSED));
         }
     }
-    let (head, size_part) = data_name.strip_suffix(".gz")?.rsplit_once('.')?;
+    let (stem, mode) = if let Some(stem) = data_name.strip_suffix(".gz") { (stem, RCLONE_COMPRESS_MODE_GZIP) } else { (data_name.strip_suffix(".zst")?, RCLONE_COMPRESS_MODE_ZSTD) };
+    let (head, size_part) = stem.rsplit_once('.')?;
     if size_part.len() != 11 || head.is_empty() {
         return None;
     }
     decode_base64_size(size_part).ok()?;
-    Some((head.to_owned(), RCLONE_COMPRESS_MODE_GZIP))
+    Some((head.to_owned(), mode))
 }
 
 /// Parsed gzip size hint from a rclone compress data object name.
 pub fn rclone_compress_original_size(data_name: &str) -> Option<u64> {
-    let (_, size_part) = data_name.strip_suffix(".gz")?.rsplit_once('.')?;
+    let stem = data_name.strip_suffix(".gz").or_else(|| data_name.strip_suffix(".zst"))?;
+    let (_, size_part) = stem.rsplit_once('.')?;
     if size_part.len() != 11 {
         return None;
     }
     decode_base64_size(size_part).ok()
+}
+
+// A Mode 2 object is a rclone two-object pair, not a legacy single gzip
+// stream. rclone 1.54, 1.72 and 1.76 all write <logical>.<size>.gz,
+// where size is the eight-byte little-endian value encoded without padding.
+// Accept Unicode/dots/nested logical names and leave binding of the logical
+// name to the authenticated manifest caller; validate the size hint here.
+fn rclone_gzip_name_matches_size(data_name:&str,expected:u64)->bool{
+    let Some((logical,hint))=data_name.strip_suffix(".gz").and_then(|s|s.rsplit_once('.')) else {return false};
+    !logical.is_empty()&&hint.len()==11&&decode_base64_size(hint).ok()==Some(expected)
 }
 
 // ---------------------------------------------------------------------------
@@ -636,7 +859,7 @@ pub struct Transform {
 impl Transform {
     /// Validate a configuration and derive the crypt key if encryption is on.
     pub fn new(config: TransformConfig) -> Result<Self> {
-        ensure!((1..=9).contains(&config.gzip_level), "gzip level must be between 1 and 9");
+        ensure!((1..=9).contains(&config.gzip_level), "compression level must be between 1 and 9");
         let crypt = if config.encrypt {
             ensure!(!config.crypt_password.is_empty(), "transform_encrypt requires transform_crypt_password");
             Some(RcloneCrypt::new(&config.crypt_password, config.crypt_password2.as_deref())?)
@@ -680,7 +903,12 @@ impl Transform {
     }
 
     fn compress_reader<'a, R: Read + 'a>(&self, input: R) -> Result<Box<dyn Read + 'a>> {
-        if self.config.compress == CompressMode::Gzip {
+        if self.config.compress == CompressMode::Zstd {
+            let mut spool = tempfile::tempfile().context("create compression spill file")?;
+            zstd_compress(input, &mut spool, self.config.gzip_level)?;
+            spool.seek_to_start()?;
+            Ok(Box::new(spool))
+        } else if self.config.compress == CompressMode::Gzip {
             let mut spool = tempfile::tempfile().context("create compression spill file")?;
             let (size, _blocks) = gzip_compress(input, &mut spool, self.config.gzip_level)?;
             spool.seek_to_start()?;
@@ -700,7 +928,9 @@ impl Transform {
             return Ok(std::io::copy(&mut reader, &mut output).context("copy untransformed content")?);
         }
         let decrypted = self.decrypt_reader(input)?;
-        if self.config.compress == CompressMode::Gzip {
+        if self.config.compress == CompressMode::Zstd {
+            zstd_decompress(decrypted, output).context("decompress transformed content")
+        } else if self.config.compress == CompressMode::Gzip {
             gzip_decompress(decrypted, output).context("decompress transformed content")
         } else {
             let mut decrypted = decrypted;
@@ -911,6 +1141,24 @@ mod tests {
     }
 
     #[test]
+    fn buffered_compatible_gzip_pair_rejects_unconsumed_input() {
+        let plain = b"ordinary synthetic gzip content ".repeat(5000);
+        let parts = compress_rclone_parts("fixture.multi.txt", &plain, 6).unwrap();
+        assert_eq!(parts.metadata_struct.mode, RCLONE_COMPRESS_MODE_GZIP);
+        assert_eq!(decompress_rclone_parts_bounded(&parts.data_name, &parts.data, &parts.metadata, plain.len(), 256 * 1024).unwrap(), plain);
+        // Model a malformed producer whose length bookkeeping includes an
+        // accidental trailer; reach the gzip EOF check, not a size precheck.
+        let mut stored = parts.data.clone();
+        stored.extend_from_slice(b"trailing fixture");
+        let mut meta = parts.metadata_struct.clone();
+        let block = meta.gzip.as_mut().unwrap().block_data.as_mut().unwrap().last_mut().unwrap();
+        *block = block.checked_add(b"trailing fixture".len() as u32).unwrap();
+        let encoded = serde_json::to_vec(&meta).unwrap();
+        let err = decompress_rclone_parts_bounded(&parts.data_name, &stored, &encoded, plain.len(), 256 * 1024).unwrap_err();
+        assert!(err.to_string().contains("unexpected trailing gzip bytes"));
+    }
+
+    #[test]
     fn config_defaults_off_and_requires_password() {
         let options = std::collections::BTreeMap::new();
         let creds = std::collections::BTreeMap::new();
@@ -928,6 +1176,239 @@ mod tests {
         assert!(!format!("{config:?}").contains("secret"));
         let mut options = std::collections::BTreeMap::new();
         options.insert("transform_compress".into(), "zstd".into());
+        let cfg = TransformConfig::from_options(&options, &creds).unwrap();
+        assert_eq!(cfg.compress, CompressMode::Zstd);
+        assert_eq!(cfg.gzip_level, 3);
+        options.insert("transform_compress".into(), "unsupported".into());
         assert!(TransformConfig::from_options(&options, &creds).is_err());
     }
+}
+
+
+/// Resource limits for decoding an exact rclone-compatible data/sidecar pair
+/// already staged in a trusted private seekable source. No provider operations.
+#[derive(Clone,Copy,Debug)]
+pub struct DecodeStageLimits{pub max_plain:u64,pub max_stored:u64,pub max_metadata:usize}
+/// The caller obtains this from an authenticated logical manifest. MD5 in the
+/// rclone sidecar is checked for compatibility, but not treated as authentication.
+#[derive(Clone,Copy,Debug)]
+pub struct ExpectedLogical{pub len:u64,pub blake3:[u8;32]}
+/// A successful object is still a private temporary file; the caller must use
+/// its verified conditional publication protocol, not blindly replace a file.
+pub struct VerifiedDecoded{stage:tempfile::NamedTempFile,expected:ExpectedLogical}
+impl VerifiedDecoded{pub fn path(&self)->&Path{self.stage.path()}pub fn len(&self)->u64{self.expected.len}pub fn is_empty(&self)->bool{self.expected.len==0}pub fn digest(&self)->[u8;32]{self.expected.blake3}}
+struct StageDigest<W>{out:W,hash:blake3::Hasher,md5:md5::Md5,total:u64,limit:u64}
+impl<W:Write> Write for StageDigest<W>{
+ fn write(&mut self,b:&[u8])->std::io::Result<usize>{
+  use md5::Digest;
+  if self.total.checked_add(b.len() as u64).is_none_or(|n|n>self.limit){return Err(std::io::Error::other("logical file exceeds expected size"));}
+  let n=self.out.write(b)?;self.hash.update(&b[..n]);self.md5.update(&b[..n]);self.total+=n as u64;Ok(n)
+ }
+ fn flush(&mut self)->std::io::Result<()>{self.out.flush()}
+}
+fn decode_seekable_zstd_to_stage<R:Read+std::io::Seek,W:Write>(data:&mut R,stored:u64,meta:&RcloneZstdMetadata,out:&mut W)->Result<u64>{
+ use std::io::SeekFrom;
+ ensure!(meta.size>=0&&stored>=17,"invalid zstd size/seek table");
+ data.seek(SeekFrom::End(-9))?;let mut footer=[0u8;9];data.read_exact(&mut footer)?;
+ ensure!(read_seek_u32(&footer[5..])?==SEEKABLE_MAGIC,"missing zstd seekable footer");
+ let n=u64::from(read_seek_u32(&footer)?);let desc=footer[4];ensure!(desc&0x7c==0,"unsupported zstd descriptor");let checksum=desc&0x80!=0;
+ let entry_size=if checksum{12u64}else{8u64};let table_len=n.checked_mul(entry_size).and_then(|x|x.checked_add(17)).context("zstd seek table overflow")?;
+ let start=stored.checked_sub(table_len).context("truncated zstd seek table")?;
+ data.seek(SeekFrom::Start(start))?;let mut header=[0u8;8];data.read_exact(&mut header)?;
+ ensure!(read_seek_u32(&header)?==SEEK_TABLE_SKIPPABLE&&u64::from(read_seek_u32(&header[4..])?)==table_len-8,"invalid zstd seek table header");
+ let offsets=meta.block_data.as_ref().context("missing zstd block table")?;ensure!(offsets.len() as u64==n.checked_add(1).context("frame count overflow")?&&offsets.first()==Some(&0),"zstd block table mismatch");
+ let mut positions=SeekOffsetMatch::new();
+ for index in 0..n{
+  let i=usize::try_from(index)?;let entry_pos=start.checked_add(8).and_then(|x|x.checked_add(index.checked_mul(entry_size)?)).context("zstd entry offset overflow")?;
+  data.seek(SeekFrom::Start(entry_pos))?;let mut entry=[0u8;12];data.read_exact(&mut entry[..entry_size as usize])?;
+  let compressed=read_seek_u32(&entry)? as usize;let decoded=read_seek_u32(&entry[4..])? as usize;
+  let (a,_b)=positions.advance(compressed,decoded,offsets[i+1],start,meta.size as u64)?;
+  data.seek(SeekFrom::Start(a))?;let mut frame=vec![0u8;compressed];data.read_exact(&mut frame)?;
+  ensure!(zstd::zstd_safe::find_frame_compressed_size(&frame).ok()==Some(compressed),"seek entry must describe exactly one zstd frame");
+  let mut decoder=zstd::stream::read::Decoder::new(&frame[..])?;decoder.window_log_max(RCLONE_ZSTD_MAX_WINDOW_LOG)?;
+  let mut output=LimitedDecoded::new(decoded);std::io::copy(&mut decoder,&mut output)?;ensure!(output.bytes.len()==decoded,"zstd frame logical length mismatch");
+  if checksum{ensure!(zstd_frame_checksum(&output.bytes)==read_seek_u32(&entry[8..])?,"zstd frame checksum mismatch");}
+  out.write_all(&output.bytes)?;
+ }
+ let total=positions.logical;positions.finish(start,meta.size as u64)?;Ok(total)
+}
+/// Decode raw/gzip/Zstd pair using bounded per-frame memory and a private staging
+/// file. The caller must provide the exact expected strong logical hash/length,
+/// and a trusted workspace-private staging directory. Encrypted pair inputs
+/// are decrypted separately into private temporary sources first. No partial
+/// output is returned on failure, and no destination file is modified.
+pub fn decode_rclone_pair_to_private_stage<R:Read+std::io::Seek>(data_name:&str,mut data:R,metadata:&[u8],expected:ExpectedLogical,limits:DecodeStageLimits,stage_dir:&Path)->Result<VerifiedDecoded>{
+ use std::io::SeekFrom;use md5::Digest;
+ ensure!(metadata.len()<=limits.max_metadata&&expected.len<=limits.max_plain,"object exceeds caller resource limits");
+ let m=std::fs::symlink_metadata(stage_dir)?;ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid private staging directory");
+ #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"private staging reparse point");}
+ let meta:RcloneObjectMetadata=serde_json::from_slice(metadata).context("decode rclone sidecar")?;
+ ensure!(u64::try_from(meta.size).ok()==Some(expected.len),"sidecar and authenticated logical size disagree");
+ ensure!(meta.md5.is_empty()||(meta.md5.len()==32&&meta.md5.bytes().all(|b|b.is_ascii_hexdigit())),"rclone sidecar MD5 invalid");
+ let stored=data.seek(SeekFrom::End(0))?;ensure!(stored<=limits.max_stored,"stored object exceeds caller limit");data.seek(SeekFrom::Start(0))?;
+ let mut stage=tempfile::NamedTempFile::new_in(stage_dir)?;
+ let mut out=StageDigest{out:stage.as_file_mut(),hash:blake3::Hasher::new(),md5:md5::Md5::new(),total:0,limit:expected.len};
+ match meta.mode{
+  RCLONE_COMPRESS_MODE_UNCOMPRESSED=>{ensure!(data_name.ends_with(".bin")&&stored==expected.len,"raw pair name/size mismatch");std::io::copy(&mut data,&mut out)?;}
+  RCLONE_COMPRESS_MODE_GZIP=>{
+   ensure!(rclone_gzip_name_matches_size(data_name,expected.len),"gzip pair name/size mismatch");
+   let gz=meta.gzip.as_ref().context("missing gzip metadata")?;ensure!(gz.block_size==GZIP_BLOCK_SIZE&&gz.size==meta.size,"invalid gzip block metadata");
+   let blocks=gz.block_data.as_ref().context("missing gzip block table")?;let min=if expected.len==0{1}else{expected.len.div_ceil(GZIP_BLOCK_SIZE as u64)};
+   ensure!(!blocks.is_empty()&&blocks.len() as u64>=min,"incomplete gzip block table");
+   let sum=blocks.iter().try_fold(0u64,|sum,&n|sum.checked_add(u64::from(n)).context("gzip table overflow"))?;
+   ensure!(sum.checked_add(8)==Some(stored),"gzip block table stored length mismatch");
+   // BufRead preserves unread trailing bytes. Accept the official single-member
+   // rclone stream; reject additional/trailing data rather than silently ignore.
+   let mut decoder=flate2::bufread::GzDecoder::new(BufReader::new(&mut data));std::io::copy(&mut decoder,&mut out)?;
+   let mut source=decoder.into_inner();ensure!(source.fill_buf()?.is_empty(),"unexpected trailing gzip bytes");
+  }
+  RCLONE_COMPRESS_MODE_ZSTD=>{
+   ensure!(data_name.ends_with(".zst")&&rclone_compress_original_size(data_name)==Some(expected.len),"zstd pair name/size mismatch");ensure!(!meta.md5.is_empty(),"rclone zstd MD5 missing");
+   let z:RcloneZstdMetadata=serde_json::from_value(meta.zstd.clone().context("missing zstd metadata")?)?;
+   ensure!(z.size==meta.size&&z.block_size==ZSTD_BLOCK_SIZE,"zstd sidecar data mismatch");
+   decode_seekable_zstd_to_stage(&mut data,stored,&z,&mut out)?;
+  }
+  _=>bail!("unsupported rclone compression mode"),
+ }
+ ensure!(out.total==expected.len&&out.hash.finalize().as_bytes()==&expected.blake3,"logical file length or strong digest mismatch");
+ if !meta.md5.is_empty(){let actual:String=out.md5.clone().finalize().iter().map(|b|format!("{b:02x}")).collect();ensure!(actual.eq_ignore_ascii_case(&meta.md5),"rclone pair MD5 mismatch");}
+ out.flush()?;drop(out);stage.as_file().sync_all()?;
+ Ok(VerifiedDecoded{stage,expected})
+}
+
+
+/// A private staged rclone-compatible pair. Wire names describe the external
+/// compatible layout; an actual provider must separately prove safe conditional
+/// publication of both immutable objects and the authenticated manifest.
+pub struct StagedRclonePair{
+ data:tempfile::NamedTempFile,pub data_name:String,pub metadata_name:String,
+ pub metadata:Vec<u8>,pub metadata_struct:RcloneObjectMetadata,pub data_len:u64,pub data_blake3:[u8;32],
+}
+impl StagedRclonePair{pub fn data_path(&self)->&Path{self.data.path()}}
+struct InputDigest<R>{source:R,hash:blake3::Hasher,md5:md5::Md5,total:u64,expected:ExpectedLogical}
+impl<R:Read> Read for InputDigest<R>{
+ fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{
+  use md5::Digest;
+  if b.is_empty(){return Ok(0)}
+  let remaining=self.expected.len.checked_sub(self.total).ok_or_else(||std::io::Error::other("source exceeds expected size"))?;
+  let capacity=b.len().min(usize::try_from(remaining.saturating_add(1)).unwrap_or(usize::MAX));
+  let n=self.source.read(&mut b[..capacity])?;
+  if n as u64>remaining{return Err(std::io::Error::other("source exceeds expected size"));}
+  self.total+=n as u64;self.hash.update(&b[..n]);self.md5.update(&b[..n]);Ok(n)
+ }
+}
+impl<R> InputDigest<R>{
+ fn new(source:R,expected:ExpectedLogical)->Self{use md5::Digest;Self{source,hash:blake3::Hasher::new(),md5:md5::Md5::new(),total:0,expected}}
+ fn verify(&self)->Result<String>{use md5::Digest;ensure!(self.total==self.expected.len&&self.hash.finalize().as_bytes()==&self.expected.blake3,"source size or strong digest changed");Ok(self.md5.clone().finalize().iter().map(|b|format!("{b:02x}")).collect())}
+}
+struct LimitedStored<W>{out:W,hash:blake3::Hasher,total:u64,max:u64}
+impl<W:Write> Write for LimitedStored<W>{
+ fn write(&mut self,b:&[u8])->std::io::Result<usize>{if self.total.checked_add(b.len() as u64).is_none_or(|n|n>self.max){return Err(std::io::Error::other("stored output exceeds caller limit"));}let n=self.out.write(b)?;self.hash.update(&b[..n]);self.total+=n as u64;Ok(n)}
+ fn flush(&mut self)->std::io::Result<()>{self.out.flush()}
+}
+impl<W> LimitedStored<W>{fn new(out:W,max:u64)->Self{Self{out,hash:blake3::Hasher::new(),total:0,max}}}
+fn encode_seekable_zstd_to_stage<R:Read,W:Write>(mut input:R,mut out:W,level:u32,max_metadata:usize,max_offset:u32)->Result<Option<Vec<u32>>>{
+ ensure!((1..=9).contains(&level),"zstd level must be 1..=9");
+ let mut offsets=vec![0u32];let mut entries=Vec::new();let mut block=vec![0u8;ZSTD_BLOCK_SIZE];
+ loop{
+  let n=read_full(&mut input,&mut block)?;if n==0{break}
+  // Bound the metadata/footer growth before allocating, independently of the
+  // stored data or the caller's logical size.
+  ensure!(entries.len().checked_add(12).is_some_and(|n|n<=max_metadata.saturating_mul(4)),"zstd table exceeds resource limit");
+  let mut frame=Vec::new();zstd_compress(&block[..n],&mut frame,level)?;
+  let compressed=u32::try_from(frame.len()).context("zstd frame too large")?;let Some(next)=offsets.last().copied().unwrap().checked_add(compressed).filter(|n|*n<=max_offset) else{return Ok(None)};
+  offsets.push(next);entries.extend(compressed.to_le_bytes());entries.extend((n as u32).to_le_bytes());entries.extend(zstd_frame_checksum(&block[..n]).to_le_bytes());out.write_all(&frame)?;
+ }
+ let count=u32::try_from(offsets.len()-1).context("too many Zstd frames")?;let len=u32::try_from(entries.len()).context("zstd table too large")?.checked_add(9).context("zstd table too large")?;
+ out.write_all(&SEEK_TABLE_SKIPPABLE.to_le_bytes())?;out.write_all(&len.to_le_bytes())?;out.write_all(&entries)?;out.write_all(&count.to_le_bytes())?;out.write_all(&[0x80])?;out.write_all(&SEEKABLE_MAGIC.to_le_bytes())?;
+ Ok(Some(offsets))
+}
+/// Encode a validated private seekable source without holding whole logical or
+/// compressed objects in RAM. Incompressible candidates are discarded and the
+/// source is re-read to a raw stage, with its authenticated strong hash checked
+/// a second time. No live destination is written. Caller must choose a private
+/// staging directory and perform the separate verified publication transaction.
+pub fn encode_rclone_pair_to_private_stage<R:Read+std::io::Seek>(name:&str,source:R,expected:ExpectedLogical,mode:CompressMode,level:u32,limits:DecodeStageLimits,stage_dir:&Path)->Result<StagedRclonePair>{encode_rclone_pair_stage_inner(name,source,expected,mode,level,limits,stage_dir,u32::MAX)}
+fn encode_rclone_pair_stage_inner<R:Read+std::io::Seek>(name:&str,mut source:R,expected:ExpectedLogical,mode:CompressMode,level:u32,limits:DecodeStageLimits,stage_dir:&Path,zstd_offset_limit:u32)->Result<StagedRclonePair>{
+ use std::io::SeekFrom;
+ ensure!(!name.is_empty()&&!name.contains(['/', '\\', '\0'])&&expected.len<=limits.max_plain&&expected.len<=i64::MAX as u64,"invalid logical name or resource size");
+ ensure!((1..=9).contains(&level),"compression level must be 1..=9");
+ let m=std::fs::symlink_metadata(stage_dir)?;ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid private staging directory");
+ #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"private staging reparse point");}
+ ensure!(source.seek(SeekFrom::End(0))?==expected.len,"source size changed");source.seek(SeekFrom::Start(0))?;
+ // The existing gzip compressor allocates its block table; bound its maximum
+ // size before calling it. For other codecs this is also a metadata budget.
+ let blocks=expected.len.div_ceil(GZIP_BLOCK_SIZE as u64).max(1);
+ if mode!=CompressMode::Off{ensure!(blocks<=limits.max_metadata as u64,"compression metadata exceeds caller limit");}
+ let mut stage=tempfile::NamedTempFile::new_in(stage_dir)?;
+ let mut reader=InputDigest::new(&mut source,expected);let mut writer=LimitedStored::new(stage.as_file_mut(),limits.max_stored);
+ let mut representable=true;let (mut gzip,mut zstd)=match mode{
+  CompressMode::Off=>{std::io::copy(&mut reader,&mut writer)?;(None,None)},
+  CompressMode::Gzip=>{let(size,index)=gzip_compress(&mut reader,&mut writer,level)?;ensure!(size==expected.len,"gzip source size changed");(Some(RcloneGzipMetadata{block_size:GZIP_BLOCK_SIZE,size:expected.len as i64,block_data:Some(index)}),None)},
+  CompressMode::Zstd=>{match encode_seekable_zstd_to_stage(&mut reader,&mut writer,level,limits.max_metadata,zstd_offset_limit)?{Some(index)=>(None,Some(RcloneZstdMetadata{block_size:ZSTD_BLOCK_SIZE,size:expected.len as i64,block_data:Some(index)})),None=>{representable=false;(None,None)}}},
+ };
+ let mut md5=if representable{Some(reader.verify()?)}else{None};drop(reader);writer.flush()?;let mut size=writer.total;let mut hash=*writer.hash.finalize().as_bytes();drop(writer);
+ let useful=representable&&mode!=CompressMode::Off&&expected.len>0&&(expected.len as f64)/(size.max(1) as f64)>RCLONE_COMPRESS_MIN_RATIO;
+ let actual=if useful{match mode{CompressMode::Gzip=>RCLONE_COMPRESS_MODE_GZIP,CompressMode::Zstd=>RCLONE_COMPRESS_MODE_ZSTD,CompressMode::Off=>unreachable!()}}
+ else{
+  if mode!=CompressMode::Off{
+   // The second read is deliberate: no raw duplicate is kept in memory or on
+   // disk for compressible files, and a changed source cannot be published.
+   source.seek(SeekFrom::Start(0))?;let mut raw=tempfile::NamedTempFile::new_in(stage_dir)?;
+   let mut fresh=InputDigest::new(&mut source,expected);let mut raw_writer=LimitedStored::new(raw.as_file_mut(),limits.max_stored);
+   std::io::copy(&mut fresh,&mut raw_writer)?;let fresh_md5=fresh.verify()?;ensure!(md5.as_ref().is_none_or(|v|v==&fresh_md5),"source changed between compression and raw fallback");md5=Some(fresh_md5);raw_writer.flush()?;
+   size=raw_writer.total;hash=*raw_writer.hash.finalize().as_bytes();drop(raw_writer);drop(fresh);stage=raw;
+  }
+  if mode==CompressMode::Gzip{gzip=Some(RcloneGzipMetadata{block_size:0,size:0,block_data:None});}
+  if mode==CompressMode::Zstd{zstd=Some(RcloneZstdMetadata{block_size:0,size:0,block_data:None});}
+  RCLONE_COMPRESS_MODE_UNCOMPRESSED
+ };
+ let meta=RcloneObjectMetadata{mode:actual,size:expected.len as i64,md5:md5.context("source integrity not verified")?,mime_type:mime_guess::from_path(name).first_or_octet_stream().essence_str().to_owned(),gzip,zstd:zstd.map(serde_json::to_value).transpose()?};
+ let metadata=serde_json::to_vec(&meta)?;ensure!(metadata.len()<=limits.max_metadata,"rclone sidecar exceeds caller limit");
+ stage.as_file().sync_all()?;let data_name=rclone_compress_data_name(name,expected.len,actual)?;
+ Ok(StagedRclonePair{data:stage,data_name,metadata_name:format!("{name}.json"),metadata,metadata_struct:meta,data_len:size,data_blake3:hash})
+}
+
+
+#[cfg(test)]
+mod stream_encode_offset_tests{
+ use super::*;
+ #[test]fn unrepresentable_zstd_offset_explicit_raw_fallback(){
+  let temp=std::env::temp_dir().join(format!("dot-cs-stream-offset-{}",std::process::id()));std::fs::create_dir(&temp).unwrap();
+  let bytes=b"synthetic data to force small offset limit".repeat(50000);let expected=ExpectedLogical{len:bytes.len() as u64,blake3:*blake3::hash(&bytes).as_bytes()};
+  let limits=DecodeStageLimits{max_plain:8*1024*1024,max_stored:8*1024*1024,max_metadata:65536};
+  // Artificially small limit proves the offset-overflow branch without writing
+  // a multi-gigabyte synthetic object; production uses the actual u32 limit.
+  let stage=encode_rclone_pair_stage_inner("offset.txt",std::io::Cursor::new(&bytes),expected,CompressMode::Zstd,3,limits,&temp,16).unwrap();
+  assert_eq!(stage.metadata_struct.mode,RCLONE_COMPRESS_MODE_UNCOMPRESSED);assert_eq!(std::fs::read(stage.data_path()).unwrap(),bytes);
+  assert_eq!(stage.metadata_struct.zstd.as_ref().unwrap()["BlockSize"],0);drop(stage);assert_eq!(std::fs::read_dir(&temp).unwrap().count(),0);
+  println!("artificial offset-representation boundary raw fallback evidence={}",temp.display());
+ }
+}
+
+
+#[cfg(test)]
+mod gzip_pair_name_identity_tests{
+ use super::*;
+ #[test]
+ fn official_historical_gzip_names_are_preserved_and_mismatch_rejected(){
+  for (name,size) in [("fixture.txt",25000usize),("nested/fixture.bin",131103),("nested/fixture.bin",150017),("nested/资料.多点.txt",131103)]{
+   let plain=vec![b'A';size];
+   let p=compress_rclone_parts(name,&plain,6).unwrap();
+   assert_eq!(p.metadata_struct.mode,RCLONE_COMPRESS_MODE_GZIP);
+   assert_eq!(p.data_name,rclone_compress_data_name(name,size as u64,RCLONE_COMPRESS_MODE_GZIP).unwrap());
+   if size==25000{assert_eq!(p.data_name,"fixture.txt.qGEAAAAAAAA.gz");}
+   let expected=ExpectedLogical{len:size as u64,blake3:*blake3::hash(&plain).as_bytes()};
+   let limits=DecodeStageLimits{max_plain:1_000_000,max_stored:1_000_000,max_metadata:65536};
+   let d=tempfile::tempdir().unwrap();
+   assert_eq!(decompress_rclone_parts_bounded(&p.data_name,&p.data,&p.metadata,1_000_000,65536).unwrap(),plain);
+   let v=decode_rclone_pair_to_private_stage(&p.data_name,std::io::Cursor::new(&p.data),&p.metadata,expected,limits,d.path()).unwrap();
+   assert_eq!(std::fs::read(v.path()).unwrap(),plain);drop(v);
+   for wrong in [rclone_compress_data_name(name,size as u64+1,RCLONE_COMPRESS_MODE_GZIP).unwrap(),format!("{name}.gz"),format!(".{}.gz",base64_size(size as u64)),format!("{name}.{}.zst",base64_size(size as u64))]{
+    assert!(decompress_rclone_parts_bounded(&wrong,&p.data,&p.metadata,1_000_000,65536).is_err());
+    assert!(decode_rclone_pair_to_private_stage(&wrong,std::io::Cursor::new(&p.data),&p.metadata,expected,limits,d.path()).is_err());
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(),0);
+   }
+  }
+ }
 }

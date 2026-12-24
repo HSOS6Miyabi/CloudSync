@@ -48,7 +48,7 @@ try {
                 foreach ($backend in 's3','webdav','sftp','ftp','ftps') {
                     $categories = @('credentials')
                     if ($backend -eq 's3') { $categories += @('transfer','advanced') }
-                    if ($backend -eq 'webdav') { $categories += 'advanced' }
+                    if ($backend -eq 'webdav') { $categories += @('transfer','advanced') }
                     foreach ($category in $categories) {
                         foreach ($position in 'top','bottom') {
                             $capture = "$theme-$size-storage-editor-$backend-$category-$position.bmp"

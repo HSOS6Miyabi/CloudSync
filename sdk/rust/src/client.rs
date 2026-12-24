@@ -152,6 +152,60 @@ pub struct WpsSpace {
     pub root_folder_id: i64,
 }
 
+/// Raw, terminal directory observation. This is deliberately NOT an
+/// absence proof: pagination supplies no authenticated whole-tree generation
+/// or atomic parent-version lock. Keep use internal until that is established.
+#[derive(Debug)]
+pub(crate) struct StrictDirectoryObservation {
+    pub(crate) group_id:i64,
+    pub(crate) parent_id:i64,
+    pub(crate) files:Vec<WpsFile>,
+}
+struct StrictDirectoryCollector {
+    group:i64,parent:i64,expected:i64,pages:usize,terminal:bool,failed:bool,
+    ids:BTreeSet<i64>,files:Vec<WpsFile>,
+}
+impl StrictDirectoryCollector {
+    fn new(group:i64,parent:i64)->Result<Self> {
+        ensure!(group>0&&parent>=0,"invalid WPS observation scope");
+        Ok(Self{group,parent,expected:0,pages:0,terminal:false,failed:false,ids:BTreeSet::new(),files:Vec::new()})
+    }
+    fn ingest(&mut self,offset:i64,raw:&Value)->Result<Option<i64>>{
+        let result=self.ingest_inner(offset,raw);
+        if result.is_err(){self.failed=true}
+        result
+    }
+    fn ingest_inner(&mut self,offset:i64,raw:&Value)->Result<Option<i64>>{
+        ensure!(!self.failed&&!self.terminal&&offset==self.expected&&self.pages<500,"unproven WPS observation page sequence");
+        let next=raw.get("next_offset").and_then(json_i64).context("WPS observation missing terminal evidence")?;
+        let files=raw.get("files").and_then(Value::as_array).context("WPS observation missing files array")?;
+        ensure!(!files.is_empty()||next<0,"WPS observation empty nonterminal page");
+        for value in files {
+            // Do not infer missing group, parent, type, size, version or live
+            // state from defaults in the general WpsFile representation.
+            let group=value.get("groupid").and_then(json_i64).context("WPS observation missing group")?;
+            let parent=value.get("parentid").and_then(json_i64).context("WPS observation missing parent")?;
+            ensure!(group==self.group&&parent==self.parent,"WPS observation wrong directory scope");
+            ensure!(value.get("deleted").and_then(Value::as_bool)==Some(false),"WPS observation unproven live state");
+            let file:WpsFile=serde_json::from_value(value.clone())?;
+            ensure!(file.id>0&&!file.fname.is_empty()&&!file.deleted&&self.ids.insert(file.id),"WPS observation invalid or duplicate identity");
+            ensure!(matches!(file.ftype.as_str(),"folder"|"file")&&value.get("fsize").and_then(json_i64).is_some()&&file.fsize>=0,"WPS observation unproven representation or stored size");
+            ensure!(value.get("fver").and_then(json_i64).is_some()&&file.fver>=0&&(file.ftype=="folder"||file.fver>0),"WPS observation unproven version");
+            self.files.push(file);
+        }
+        self.pages+=1;
+        if next<0 {self.terminal=true;Ok(None)}
+        else{
+            ensure!(next>offset&&self.pages<500,"WPS observation nonadvancing or bounded partial listing");
+            self.expected=next;Ok(Some(next))
+        }
+    }
+    fn finish(self)->Result<StrictDirectoryObservation>{
+        ensure!(!self.failed&&self.terminal,"WPS observation not terminal");
+        Ok(StrictDirectoryObservation{group_id:self.group,parent_id:self.parent,files:self.files})
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WpsFile {
     #[serde(default, alias = "fileid")]
@@ -222,8 +276,10 @@ impl WpsFile {
 // our Java SDK. Normalize only known spellings; contradictory identity
 // or type evidence must never be used to select a synchronization root.
 fn decode_wps_metadata(value: Value, requested_id: i64) -> Result<(WpsFile, bool)> {
-    let body = value.get("fileinfo").or_else(|| value.get("data")).unwrap_or(&value);
-    let body = body.get("fileinfo").unwrap_or(body);
+    let direct = value.get("fileinfo").filter(|v| !v.is_null());
+    let data = value.get("data").filter(|v| !v.is_null()).map(|v| v.get("fileinfo").unwrap_or(v));
+    ensure!(direct.zip(data).is_none_or(|(one, other)| one == other), "conflicting WPS metadata wrappers");
+    let body = direct.or(data).unwrap_or(&value);
     let mut fields = body.as_object().context("invalid WPS metadata object")?.clone();
     for (canonical, aliases) in [
         ("id", &["Id", "fileid", "fileId", "FileId", "file_id"][..]),
@@ -271,15 +327,34 @@ fn decode_wps_metadata(value: Value, requested_id: i64) -> Result<(WpsFile, bool
     }
     let parent_known = fields.contains_key("parentid");
     let parsed: WpsFile = serde_json::from_value(Value::Object(fields)).context("decode WPS file metadata")?;
-    ensure!(requested_id > 0 && parsed.id == requested_id, "WPS metadata returned a different file id");
+    if requested_id<=0||parsed.id!=requested_id{return Err(FolderResolutionError::InvalidIdentity.into())}
     Ok((parsed, parent_known))
 }
 
+/// Stable, non-secret classification for selected-folder startup diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderResolutionError {
+    InvalidMetadata, InvalidIdentity, DifferentGroup, NotFolder, TypeUnconfirmed, ParentMissing,
+}
+impl std::fmt::Display for FolderResolutionError {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidMetadata=>"WPS metadata is invalid or inconsistent",
+            Self::InvalidIdentity=>"WPS selected folder metadata is invalid",
+            Self::DifferentGroup=>"WPS selected folder belongs to a different group",
+            Self::NotFolder=>"WPS selection is not a folder",
+            Self::TypeUnconfirmed=>"WPS selected folder could not be confirmed by its parent listing",
+            Self::ParentMissing=>"WPS metadata omitted folder type and parent",
+        })
+    }
+}
+impl std::error::Error for FolderResolutionError {}
+
 fn folder_metadata_group(file: &WpsFile, group_id: i64, file_id: i64) -> Result<i64> {
-    ensure!(file_id > 0 && file.id == file_id && !file.deleted, "WPS selected folder metadata is invalid");
+    if file_id<=0||file.id!=file_id||file.deleted{return Err(FolderResolutionError::InvalidIdentity.into())}
     let actual_group = if file.groupid != 0 { file.groupid } else { group_id };
-    ensure!(actual_group > 0 && (group_id == 0 || actual_group == group_id), "WPS folder {file_id} belongs to a different group");
-    ensure!(file.ftype.is_empty() || file.is_folder(), "WPS selection {file_id} is not a folder");
+    if actual_group<=0||(group_id!=0&&actual_group!=group_id){return Err(FolderResolutionError::DifferentGroup.into())}
+    if !file.ftype.is_empty()&&!file.is_folder(){return Err(FolderResolutionError::NotFolder.into())}
     Ok(actual_group)
 }
 
@@ -288,9 +363,10 @@ fn folder_from_metadata(file: WpsFile, group_id: i64, file_id: i64, listed: Opti
     let name = if file.is_folder() {
         file.fname
     } else {
-        let listed = listed.context("WPS metadata omitted the type and no matching folder was established")?;
-        ensure!(listed.id == file_id && listed.groupid == actual_group && listed.parentid == file.parentid && !listed.deleted && listed.is_folder(),
-            "WPS selected folder could not be confirmed by its parent listing");
+        let listed=listed.ok_or(FolderResolutionError::TypeUnconfirmed)?;
+        if !(listed.id==file_id&&listed.groupid==actual_group&&listed.parentid==file.parentid&&!listed.deleted&&listed.is_folder()){
+            return Err(FolderResolutionError::TypeUnconfirmed.into());
+        }
         listed.fname
     };
     Ok(WpsSpace { kind: "folder".into(), group_id: actual_group, company_id: 0, name, root_folder_id: file_id })
@@ -992,6 +1068,27 @@ impl WpsClient {
     /// and exhausting the page budget all fail closed so a partial listing can
     /// never be mistaken for remote deletions. Duplicate file ids are returned
     /// once.
+    /// Strict observation of exactly one already-selected directory, using
+    /// the existing normal authenticated listing transport. No callers yet:
+    /// a terminal result must never authorize deletion or restore.
+    pub(crate) fn observe_directory_readonly(&self,group_id:i64,parent_id:i64)->Result<StrictDirectoryObservation>{
+        let mut collector=StrictDirectoryCollector::new(group_id,parent_id)?;
+        let mut offset=0;
+        loop {
+            let query=vec![
+                ("parentid".into(),parent_id.to_string()),
+                ("offset".into(),offset.to_string()),
+                ("count".into(),"200".into()),
+            ];
+            let raw=self.request_json(Method::GET,&self.drive(&format!("/api/v5/groups/{group_id}/files")),&query,None)
+                .context("observe selected WPS directory")?;
+            match collector.ingest(offset,&raw)? {
+                Some(next)=>offset=next,
+                None=>return collector.finish(),
+            }
+        }
+    }
+
     pub fn list_children(&self, group_id: i64, parent_id: i64) -> Result<Vec<WpsFile>> {
         const MAX_LIST_PAGES: usize = 500;
         let mut out: Vec<WpsFile> = Vec::new();
@@ -1043,7 +1140,7 @@ impl WpsClient {
 
     fn metadata_with_parent_evidence(&self, file_id: i64) -> Result<(WpsFile, bool)> {
         let value = self.request_json(Method::GET, &self.drive(&format!("/api/v5/files/{file_id}/metadata")), &[("include".into(), "group".into())], None)?;
-        decode_wps_metadata(value, file_id)
+        decode_wps_metadata(value, file_id).map_err(|error|if error.downcast_ref::<FolderResolutionError>().is_some(){error}else{error.context(FolderResolutionError::InvalidMetadata)})
     }
 
     pub fn metadata(&self, file_id: i64) -> Result<WpsFile> {
@@ -1081,7 +1178,7 @@ impl WpsClient {
         let listed = if file.ftype.is_empty() {
             // Missing type is not evidence of a folder. Only consult the
             // explicitly identified parent in the same group, never recurse.
-            ensure!(parent_known && file.parentid >= 0, "WPS metadata omitted folder type and parent");
+            if !parent_known||file.parentid<0{return Err(FolderResolutionError::ParentMissing.into())}
             self.list_children(actual_group, file.parentid)?.into_iter().find(|f| f.id == file_id)
         } else {
             None
@@ -2166,6 +2263,7 @@ mod tests {
             json!({"id":42,"FileId":43,"ftype":"folder"}),
             json!({"id":42,"groupid":7,"GroupId":8,"ftype":"folder"}),
             json!({"id":42,"ftype":"file","Type":"folder"}),
+            json!({"fileinfo":{"id":42,"ftype":"folder"},"data":{"id":42,"ftype":"file"}}),
         ] {
             assert!(decode_wps_metadata(payload, 42).is_err());
         }
@@ -2189,7 +2287,10 @@ mod tests {
             assert!(folder_from_metadata(file.clone(), 7, 42, Some(candidate)).is_err());
         }
         let explicit = WpsFile { ftype:"file".into(), ..file.clone() };
-        assert!(folder_from_metadata(explicit, 7, 42, Some(matching.clone())).is_err());
+        let error=folder_from_metadata(explicit,7,42,Some(matching.clone())).unwrap_err();
+        assert_eq!(error.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::NotFolder));
+        let error=folder_from_metadata(file.clone(),8,42,Some(matching.clone())).unwrap_err();
+        assert_eq!(error.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::DifferentGroup));
         let deleted = WpsFile { deleted:true, ..file };
         assert!(folder_from_metadata(deleted, 7, 42, Some(matching)).is_err());
         assert!(!decode_wps_metadata(json!({"id":42,"groupid":7}), 42).unwrap().1);
@@ -2359,5 +2460,52 @@ mod tests {
         assert!(resolve_auth_sources(&partial_email).unwrap_err().to_string().contains("wps_password"));
         let partial_nwafu = crate::Config::wps().with_option("nwafu_username", "student");
         assert!(resolve_auth_sources(&partial_nwafu).unwrap_err().to_string().contains("nwafu_password"));
+    }
+}
+
+
+#[cfg(test)]
+mod strict_directory_collector_tests {
+    use super::StrictDirectoryCollector;
+    use serde_json::json;
+    #[test]
+    fn collector_accepts_only_complete_raw_parent_bound_directory_observations(){
+        let file=|id|json!({"id":id,"groupid":7,"parentid":8,"fname":"synthetic","ftype":"file","fsize":3,"fver":2,"deleted":false});
+        let c=StrictDirectoryCollector::new(7,8).unwrap();
+        assert!(c.finish().is_err());
+        let mut ok=StrictDirectoryCollector::new(7,8).unwrap();
+        assert_eq!(ok.ingest(0,&json!({"files":[file(1)],"next_offset":40})).unwrap(),Some(40));
+        assert_eq!(ok.ingest(40,&json!({"files":[file(2)],"next_offset":-1})).unwrap(),None);
+        let observed=ok.finish().unwrap();
+        assert_eq!((observed.group_id,observed.parent_id),(7,8));
+        assert_eq!(observed.files.iter().map(|f|(f.id,f.fver)).collect::<Vec<_>>(),vec![(1,2),(2,2)]);
+        for key in ["groupid","parentid","fver","fsize","deleted"] {
+            let mut item=file(1);item.as_object_mut().unwrap().remove(key);
+            let mut bad=StrictDirectoryCollector::new(7,8).unwrap();
+            assert!(bad.ingest(0,&json!({"files":[item],"next_offset":-1})).is_err());
+            assert!(bad.finish().is_err());
+        }
+        for page in [
+            json!({"next_offset":-1}),
+            json!({"files":[]}),
+            json!({"files":[],"next_offset":40}),
+            json!({"files":[file(1),file(1)],"next_offset":-1}),
+            json!({"files":[file(1)],"next_offset":0}),
+        ]{
+            let mut bad=StrictDirectoryCollector::new(7,8).unwrap();
+            assert!(bad.ingest(0,&page).is_err());
+            assert!(bad.finish().is_err());
+        }
+        let mut wrong=file(1);wrong["parentid"]=json!(9);
+        let mut bad=StrictDirectoryCollector::new(7,8).unwrap();
+        assert!(bad.ingest(0,&json!({"files":[wrong],"next_offset":-1})).is_err());
+        assert!(bad.finish().is_err());
+        let mut dup=StrictDirectoryCollector::new(7,8).unwrap();
+        assert!(dup.ingest(0,&json!({"files":[file(1)],"next_offset":40})).is_ok());
+        assert!(dup.ingest(40,&json!({"files":[file(1)],"next_offset":-1})).is_err());
+        assert!(dup.finish().is_err());
+        let mut empty=StrictDirectoryCollector::new(7,8).unwrap();
+        assert_eq!(empty.ingest(0,&json!({"files":[],"next_offset":-1})).unwrap(),None);
+        assert!(empty.finish().unwrap().files.is_empty());
     }
 }

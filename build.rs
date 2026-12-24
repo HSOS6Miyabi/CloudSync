@@ -27,5 +27,6 @@ fn main(){
     }
     println!("cargo:rerun-if-changed=native/cloud.cpp");
     println!("cargo:rerun-if-changed=native/shell.cpp");
+    println!("cargo:rerun-if-changed=native/shell_selection_scope.inc");
     println!("cargo:rerun-if-changed=native/signature.cpp");
 }

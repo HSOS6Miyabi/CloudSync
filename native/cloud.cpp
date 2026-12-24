@@ -17,7 +17,8 @@
 #include <cstdio>
 #include <mutex>
 #include <condition_variable>
-extern "C" int32_t cs_shell_register(const wchar_t*,const uint8_t*,uint32_t);
+#include <atomic>
+extern "C" int32_t cs_shell_register(const wchar_t*,const uint8_t*,uint32_t,int32_t);
 extern "C" int32_t cs_shell_registered(const wchar_t*);
 extern "C" int32_t cs_shell_unregister(const wchar_t*);
 extern "C" int32_t cs_root_owned(const wchar_t*);
@@ -73,6 +74,9 @@ struct Context{
     std::mutex mutex;
     std::condition_variable drained;
     size_t active=0;
+    // The provider's ordinary loop publishes its acknowledged pause policy.
+    // New hydrate requests never wait on the loop, filesystem or read session.
+    std::atomic<bool> reject_new_hydration{false};
 };
 struct CallbackActivity{
     Context& context;
@@ -191,6 +195,14 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
     CallbackActivity activity(*ctx);
     int64_t off=start&~int64_t(4095);
     const int64_t end=std::min(size,(start+length+4095)&~int64_t(4095));
+    // Reject only new requests after the policy is applied. An already accepted
+    // request may complete; this is not cancellation of in-flight I/O.
+    if(off<end&&ctx->reject_new_hydration.load(std::memory_order_acquire)){
+        // STATUS_CLOUD_FILE_REQUEST_ABORTED (official Windows SDK ntstatus.h).
+        const auto hr=transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC000CF16L));
+        if(FAILED(hr))std::fprintf(stderr,"CloudSync: paused hydration rejection could not be reported (0x%08lx).\n",static_cast<unsigned long>(hr));
+        return;
+    }
     try{
         while(off<end){
             LARGE_INTEGER total{},completed{};total.QuadPart=length;completed.QuadPart=std::clamp<int64_t>(off-start,0,length);
@@ -352,9 +364,8 @@ int32_t cs_local_data_available(const wchar_t* path){
     constexpr DWORD recall=FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
     if(!(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return (tag.FileAttributes&recall)?S_FALSE:S_OK;
     const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
-    if(state==CF_PLACEHOLDER_STATE_INVALID||!(state&CF_PLACEHOLDER_STATE_PLACEHOLDER)||
-        (state&CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK))return S_FALSE;
-    if(!(state&CF_PLACEHOLDER_STATE_PARTIAL)&&!(tag.FileAttributes&recall))return S_OK;
+    if(state==CF_PLACEHOLDER_STATE_INVALID||!(state&CF_PLACEHOLDER_STATE_PLACEHOLDER))return S_FALSE;
+    if(!(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK))&&!(tag.FileAttributes&recall))return S_OK;
     // Progressive hydration can keep PARTIAL/RECALL attributes even after
     // every byte is resident. Never trust those attrs alone; require the
     // Cloud Filter metadata to attest a complete, synchronized resident file.
@@ -367,6 +378,22 @@ int32_t cs_local_data_available(const wchar_t* path){
        (info->ValidatedDataSize.QuadPart<0||info->ModifiedDataSize.QuadPart<0||
         info->ValidatedDataSize.QuadPart>length.QuadPart||
         info->ModifiedDataSize.QuadPart!=length.QuadPart-info->ValidatedDataSize.QuadPart))return S_FALSE;
+    if(state&CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK){
+        // Immediately after a read, tag state can lag the fully validated
+        // resident bytes. Only then re-open a metadata handle and verify
+        // same file, length and a fresh non-partially-on-disk state.
+        if(info->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
+           info->ValidatedDataSize.QuadPart!=length.QuadPart||info->ModifiedDataSize.QuadPart!=0)return S_FALSE;
+        BY_HANDLE_FILE_INFORMATION a{},b{};
+        if(!GetFileInformationByHandle(h,&a))return S_FALSE;
+        auto refreshed=open(path,FILE_READ_ATTRIBUTES,sharing);FILE_ATTRIBUTE_TAG_INFO fresh{};LARGE_INTEGER new_length{};
+        if(!refreshed||!GetFileInformationByHandle(refreshed,&b)||
+           a.dwVolumeSerialNumber!=b.dwVolumeSerialNumber||a.nFileIndexHigh!=b.nFileIndexHigh||a.nFileIndexLow!=b.nFileIndexLow||
+           !GetFileSizeEx(refreshed,&new_length)||new_length.QuadPart!=length.QuadPart||
+           !GetFileInformationByHandleEx(refreshed,FileAttributeTagInfo,&fresh,sizeof(fresh)))return S_FALSE;
+        const auto now=CfGetPlaceholderStateFromAttributeTag(fresh.FileAttributes,fresh.ReparseTag);
+        if(now==CF_PLACEHOLDER_STATE_INVALID||!(now&CF_PLACEHOLDER_STATE_PLACEHOLDER)||(now&CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK))return S_FALSE;
+    }
     return S_OK;
 }
 int32_t cs_keep_local(const wchar_t* path){
@@ -502,8 +529,9 @@ int32_t cs_notify_sync_result(const wchar_t* path){
             const auto slash=parent.find_last_of(L"\\/");
             if(slash!=std::wstring::npos&&slash>2){
                 parent.resize(slash);
-                notify_shell(parent.c_str());
+
                 const auto display=shell_notification_path(parent.c_str());
+                SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
                 SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
             }
         }
@@ -550,8 +578,10 @@ int32_t cs_cloud_volume(const wchar_t* root){
         return HRESULT_FROM_WIN32(GetLastError());
     return _wcsicmp(filesystem,L"NTFS")==0?S_OK:S_FALSE;
 }
-int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
+int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_initial,int32_t wps_scope_capability,void** out){
+    if((reject_initial!=0&&reject_initial!=1)||(wps_scope_capability!=0&&wps_scope_capability!=1))return E_INVALIDARG;
     auto context=std::make_unique<Context>();context->read=read;context->user=user;
+    context->reject_new_hydration.store(reject_initial!=0,std::memory_order_release);
     CF_SYNC_REGISTRATION reg{};reg.StructSize=sizeof(reg);
     reg.ProviderName=L"CloudSync";reg.ProviderVersion=L"0.1";
     reg.ProviderId={0x47fd9afa,0x242a,0x4437,{0x91,0xf3,0x9a,0x5b,0x89,0x56,0x82,0x1c}};
@@ -573,7 +603,10 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
         if(SUCCEEDED(q))return E_ACCESSDENIED;
         if(!no_sync_root(q))return q;
     }
-    auto shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity));
+    // Only the current fresh-root admission may add a custom definition.
+    // An old CF-only root must not be migrated during ordinary reconnection.
+    const int32_t new_scope_registration=own!=S_OK&&wps_scope_capability==1?1:0;
+    auto shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity),new_scope_registration);
     own=cs_root_owned(root);
     if(FAILED(own))return own;
     HRESULT hr=S_OK;
@@ -583,7 +616,7 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
         if(FAILED(hr))return hr;
         // The initial driver registration can attach Cloud Filter to a volume.
         // Retry Shell integration without unregistering any existing files.
-        shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity));
+        shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity),new_scope_registration);
     }
     if(FAILED(shell))std::fprintf(stderr,"CloudSync: Explorer registration unavailable (0x%08lx); using Cloud Filter registration.\n",static_cast<unsigned long>(shell));
     static const CF_CALLBACK_REGISTRATION callbacks[]={
@@ -594,6 +627,11 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,void** out){
     hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_NONE,&context->key);
     if(FAILED(hr))return hr;
     *out=context.release();return S_OK;
+}
+int32_t cs_set_pause_hydration_reject(void* ptr,int32_t reject){
+    if(!ptr||(reject!=0&&reject!=1))return E_INVALIDARG;
+    static_cast<Context*>(ptr)->reject_new_hydration.store(reject!=0,std::memory_order_release);
+    return S_OK;
 }
 int32_t cs_disconnect(void* ptr){
     if(!ptr)return S_OK;

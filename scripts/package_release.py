@@ -32,7 +32,7 @@ def archive(destination, files, executable=()):
                 shutil.copyfileobj(source, target)
 
 
-def package(artifacts, destination, tag):
+def package(artifacts, destination, tag, require_shell_package=False):
     if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag):
         raise ValueError("Invalid release tag")
     version = tag[1:]
@@ -58,16 +58,19 @@ def package(artifacts, destination, tag):
             desktop = artifacts / f"cloudsync-desktop-{arch}"
             agent = regular(desktop / "cloudsync.exe")
             gui = regular(desktop / "CloudSyncDesktop.exe")
+            mount_helper = regular(desktop / "cloudsync-mount-helper.exe")
             regular(desktop / "Microsoft.WindowsAppRuntime.Bootstrap.dll")
             regular(desktop / "vcruntime140.dll")
             libraries = [regular(p) for p in desktop.glob("*.dll")]
             shell_host = regular(desktop / "CloudSyncShellHost.exe")
             shell_register = regular(desktop / "register-shell.ps1")
+            thumbnail_register = regular(desktop / "register-thumbnail-class.ps1")
             regular(desktop / "CloudSyncShell.dll")
+            regular(desktop / "CloudSyncThumbnail.dll")
             shell_package = desktop / "CloudSync.Shell.msix"
-            optional = [regular(shell_package)] if shell_package.exists() else []
-            archive(destination / f"cloudsync-desktop-{arch}.zip", [agent, gui, shell_host, shell_register, *optional, *libraries])
-            archive(destination / f"cloudsync-core-windows-{arch}.zip", [agent, *libraries])
+            optional = [regular(shell_package)] if require_shell_package or shell_package.exists() else []
+            archive(destination / f"cloudsync-desktop-{arch}.zip", [agent, gui, mount_helper, shell_host, shell_register, thumbnail_register, *optional, *libraries])
+            archive(destination / f"cloudsync-core-windows-{arch}.zip", [agent, mount_helper, *libraries])
         checksums = [f"{sha256(p)}  {p.name}\n" for p in sorted(destination.glob("*.zip"))]
         (destination / "portable.sha256").write_text("".join(checksums), encoding="ascii")
     except BaseException:
@@ -80,8 +83,9 @@ def main():
     parser.add_argument("artifacts", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("tag")
+    parser.add_argument("--require-shell-package", action="store_true", help="Require sparse Explorer package in each signed Windows desktop artifact")
     args = parser.parse_args()
-    package(args.artifacts, args.destination, args.tag)
+    package(args.artifacts, args.destination, args.tag, require_shell_package=args.require_shell_package)
 
 
 if __name__ == "__main__":

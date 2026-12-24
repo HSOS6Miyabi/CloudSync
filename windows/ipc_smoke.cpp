@@ -81,7 +81,9 @@ static std::string run_cli(std::wstring const& exe,std::wstring const& arguments
     SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0);
     STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;
     PROCESS_INFORMATION pi{};
-    BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,nullptr,fs::path(exe).parent_path().c_str(),&si,&pi);
+    auto env=desktop_ipc::detail::sanitized_environment();
+    BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),fs::path(exe).parent_path().c_str(),&si,&pi);
+    SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));
     CloseHandle(writer);
     if(!ok){CloseHandle(reader);throw std::runtime_error("cannot start cloudsync.exe for CLI baseline");}
     CloseHandle(pi.hThread);std::string out;char buffer[8192];DWORD n=0;
@@ -104,10 +106,11 @@ static double millis(std::chrono::steady_clock::time_point start,std::chrono::st
 int wmain(int argc,wchar_t** argv){
     std::error_code ec;
     auto temp=fs::temp_directory_path(ec)/(L"cloudsync-ipc-smoke-"+std::to_wstring(GetCurrentProcessId()));
-    fs::remove_all(temp,ec);fs::create_directories(temp,ec);
+    if(ec||!fs::create_directory(temp,ec)||ec){std::cout<<"FAIL: isolated IPC fixture root already exists or cannot be created\n";return 1;}auto ownCanonical=fs::canonical(temp,ec);if(ec){std::cout<<"FAIL: isolated IPC fixture could not be verified\n";return 1;}
     auto mounts=temp/L"mounts",local=temp/L"localappdata",wsRoot=temp/L"ws root",wsState=temp/L"ws state";
-    fs::create_directories(mounts,ec);fs::create_directories(local,ec);fs::create_directories(wsRoot,ec);fs::create_directories(wsState,ec);
+    // Only a newly created verified temporary root is eligible for cleanup.
     try{
+        for(auto const& d:{mounts,local,wsRoot,wsState})if(!fs::create_directory(d))throw std::runtime_error("cannot create isolated IPC fixture child");
         auto exe=argc>1?fs::path(argv[1]):(fs::path(L"windows/build/Release/cloudsync.exe"));
         exe=fs::absolute(exe,ec);
         if(!fs::is_regular_file(exe,ec))throw std::runtime_error("cloudsync.exe not found (pass its path as argv[1])");
@@ -116,6 +119,26 @@ int wmain(int argc,wchar_t** argv){
         SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",mounts.c_str());
         SetEnvironmentVariableW(L"CLOUDSYNC_IPC_TRACE",(temp/L"ipc-trace.log").c_str());
         SetEnvironmentVariableW(L"CLOUDSYNC_DESKTOP_PROFILE",L"smoke");
+        // Synthetic inherited values stay in this test process; the actual
+        // read-only IPC spawn must not forward managed or UI-managed secrets.
+        SetEnvironmentVariableW(L"cloudsync_managed_master",L"synthetic-managed-ipc-fixture-only");
+        SetEnvironmentVariableW(L"CLOUDSYNC_UI_STORAGE_0123456789abcdef0123456789abcdef",L"synthetic-storage-ipc-fixture-only");
+        auto sanitized=desktop_ipc::detail::sanitized_environment();bool isolated=sanitized.size()>=2&&sanitized[sanitized.size()-1]==0&&sanitized[sanitized.size()-2]==0;
+        if(!sanitized.empty())for(auto p=sanitized.data();*p;p+=wcslen(p)+1){
+            if(_wcsnicmp(p,L"CLOUDSYNC_MANAGED_MASTER=",wcslen(L"CLOUDSYNC_MANAGED_MASTER="))==0||
+               _wcsnicmp(p,L"CLOUDSYNC_UI_STORAGE_",wcslen(L"CLOUDSYNC_UI_STORAGE_"))==0)isolated=false;
+        }
+        if(!sanitized.empty())SecureZeroMemory(sanitized.data(),sanitized.size()*sizeof(wchar_t));
+        if(!isolated)throw std::runtime_error("ordinary IPC child environment was not isolated");
+        check(isolated,"read-only IPC child strips managed master and generated storage credentials");
+        auto own_server_handle=[](DWORD expected,DWORD access){
+            std::lock_guard<std::mutex> guard(desktop_ipc::detail::g_mutex);HANDLE result=nullptr;
+            auto process=desktop_ipc::detail::g_process;
+            if(process&&expected&&GetProcessId(process)==expected){
+                if(!DuplicateHandle(GetCurrentProcess(),process,GetCurrentProcess(),&result,access,FALSE,0))return static_cast<HANDLE>(nullptr);
+            }
+            return result;
+        };
 
         // ---- fixtures ------------------------------------------------
         const std::wstring remote=L"local:C:\\CloudSyncSmoke";
@@ -214,7 +237,7 @@ int wmain(int argc,wchar_t** argv){
         std::cout<<"recovery and lifecycle\n";
         DWORD firstPid=desktop_ipc::server_pid();
         check(firstPid!=0,"IPC server process is alive");
-        HANDLE victim=OpenProcess(PROCESS_TERMINATE|SYNCHRONIZE,FALSE,firstPid);
+        HANDLE victim=own_server_handle(firstPid,PROCESS_TERMINATE|SYNCHRONIZE);
         check(victim!=nullptr,"can open IPC server for crash simulation");
         if(victim){TerminateProcess(victim,1);WaitForSingleObject(victim,3000);CloseHandle(victim);}
         MountSnapshot recovered;
@@ -230,7 +253,7 @@ int wmain(int argc,wchar_t** argv){
         // and point the client at a missing executable; the typed IPC call
         // must report failure (so main.cpp falls back), and the CLI JSON
         // oracle must still produce the expected output.
-        HANDLE gone=OpenProcess(PROCESS_TERMINATE|SYNCHRONIZE,FALSE,secondPid);
+        HANDLE gone=own_server_handle(secondPid,PROCESS_TERMINATE|SYNCHRONIZE);
         if(gone){TerminateProcess(gone,1);WaitForSingleObject(gone,3000);CloseHandle(gone);}
         auto missingServer=temp/L"missing-cloudsync.exe";
         SetEnvironmentVariableW(L"CLOUDSYNC_IPC_SERVER",missingServer.c_str());
@@ -248,7 +271,7 @@ int wmain(int argc,wchar_t** argv){
         check(restartedOk&&restarted.available&&desktop_ipc::server_pid()!=0,"IPC restarts and recovers after a fallback");
         DWORD finalPid=desktop_ipc::server_pid();
 
-        HANDLE remaining=OpenProcess(SYNCHRONIZE,FALSE,finalPid);
+        HANDLE remaining=own_server_handle(finalPid,SYNCHRONIZE);
         desktop_ipc::shutdown();
         bool exited=remaining&&WaitForSingleObject(remaining,5000)==WAIT_OBJECT_0;
         if(remaining)CloseHandle(remaining);
@@ -257,7 +280,8 @@ int wmain(int argc,wchar_t** argv){
 
         auto tracePath=temp/L"ipc-trace.log";
         check(fs::is_regular_file(tracePath,ec),"IPC trace log written");
-        fs::remove_all(temp,ec);
+        auto attrs=GetFileAttributesW(temp.c_str());
+        if(attrs!=INVALID_FILE_ATTRIBUTES&&(attrs&FILE_ATTRIBUTE_REPARSE_POINT)==0&&fs::canonical(temp,ec)==ownCanonical&&!ec)fs::remove_all(temp,ec);
         if(failures){std::cout<<"FAIL: "<<failures<<" IPC checks failed\n";return 1;}
         std::cout<<"PASS: binary desktop IPC (mount_status, storage_usage, shell_lookup), CLI parity, recovery, fallback, shutdown, latency\n";
         return 0;

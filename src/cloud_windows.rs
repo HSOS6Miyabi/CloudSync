@@ -4,6 +4,8 @@ use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
 use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path,sync::Arc, time::{Duration,UNIX_EPOCH}};
 use reqwest::blocking::Client;
+#[path="cloud_selection_scope.rs"]
+mod selection_scope;
 type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
 extern "C"{
     fn cs_expose_placeholders()->i32;
@@ -22,10 +24,15 @@ extern "C"{
     fn cs_notify_sync_result(p:*const u16)->i32;
     fn cs_shell_transfer_progress(p:*const u16,completed:u64,total:u64,active:i32)->i32;
     fn cs_shell_sync_status(p:*const u16,state:i32)->i32;
+    fn cs_shell_read_sync_flags(p:*const u16,value:*mut u32)->i32;
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
     fn cs_shell_registered(p:*const u16)->i32;
+    fn cs_shell_selection_scope_qualified(root:*const u16)->i32;
+    fn cs_shell_publish_selection_scope(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,volume:u64,file:u64,
+        identity:*const u8,len:u32,exclude:i32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
     fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
-    fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
+    fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,reject_initial:i32,wps_scope_capability:i32,out:*mut *mut c_void)->i32;
+    fn cs_set_pause_hydration_reject(p:*mut c_void,reject:i32)->i32;
     fn cs_disconnect(p:*mut c_void)->i32;
     fn cs_unregister(p:*const u16)->i32;
     fn cs_root_owned(p:*const u16)->i32;
@@ -74,17 +81,52 @@ pub fn local_thumbnail_available(p:&Path)->Result<bool>{
 pub fn placeholder_is_pinned(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==1))}
 pub fn explorer_registered(p:&Path)->Result<bool>{Ok(hr(unsafe{cs_shell_registered(wide(p).as_ptr())})?==0)}
 pub fn placeholder_is_excluded(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==3))}
+// Explorer feedback is advisory: report one fixed diagnostic per failure
+// class in this process, without a path, raw error, or sync-result change.
+fn shell_feedback_first_failure(status:i32,reported:&std::sync::atomic::AtomicBool)->bool{
+    status<0&&!reported.swap(true,std::sync::atomic::Ordering::Relaxed)
+}
+static SHELL_REFRESH_FAILURE_REPORTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static SHELL_STATUS_FAILURE_REPORTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+#[test]
+fn explorer_feedback_reports_only_first_failure_per_class(){
+    let refresh=std::sync::atomic::AtomicBool::new(false);
+    let status=std::sync::atomic::AtomicBool::new(false);
+    assert!(!shell_feedback_first_failure(0,&refresh));
+    assert!(!shell_feedback_first_failure(1,&refresh));
+    assert!(shell_feedback_first_failure(-1,&refresh));
+    assert!(!shell_feedback_first_failure(-1,&refresh));
+    assert!(!shell_feedback_first_failure(0,&refresh));
+    assert!(shell_feedback_first_failure(-1,&status));
+    assert!(!shell_feedback_first_failure(-1,&status));
+}
+
 /// Volatile Explorer row status: no persistent file or remote state is written.
 pub fn notify_sync_result(p:&Path){
-    let _=unsafe{cs_notify_sync_result(wide(p).as_ptr())};
+    let result=unsafe{cs_notify_sync_result(wide(p).as_ptr())};
+    if shell_feedback_first_failure(result,&SHELL_REFRESH_FAILURE_REPORTED){
+        use std::io::Write;
+        let _=writeln!(std::io::stderr().lock(),"Explorer refresh request failed; display feedback only.");
+    }
 }
 pub fn shell_transfer_progress(p:&Path,completed:u64,total:u64,active:bool)->Result<()>{
     hr(unsafe{cs_shell_transfer_progress(wide(p).as_ptr(),completed,total,i32::from(active))})?;Ok(())
 }
 pub fn shell_sync_status(p:&Path,state:crate::cloud::ShellSyncState){
-    let _=unsafe{cs_shell_sync_status(wide(p).as_ptr(),state as i32)};
+    let result=unsafe{cs_shell_sync_status(wide(p).as_ptr(),state as i32)};
+    if shell_feedback_first_failure(result,&SHELL_STATUS_FAILURE_REPORTED){
+        use std::io::Write;
+        let _=writeln!(std::io::stderr().lock(),"Explorer status update failed; display feedback only.");
+    }
 }
-/// Read the same native Shell property store consumed by Explorer.
+pub fn shell_read_sync_flags(p:&Path)->Result<Option<u32>>{
+    let mut value=0;let code=hr(unsafe{cs_shell_read_sync_flags(wide(p).as_ptr(),&mut value)})?;
+    Ok((code==0).then_some(value))
+}
+/// Read the same native Shell property store consumed by Explorer. Values are
+/// actual bytes up to UINT32_MAX; larger transfers use a bounded ppm ratio.
 pub fn shell_read_transfer_progress(p:&Path)->Result<Option<(u64,u64)>>{
     let (mut completed,mut total,mut active)=(0,0,0);
     hr(unsafe{cs_shell_read_transfer_progress(wide(p).as_ptr(),&mut completed,&mut total,&mut active)})?;
@@ -268,7 +310,88 @@ pub fn excluded_placeholder(p:&Path)->Result<bool>{
     Ok(details(p)?.is_some_and(|d|d.identity==EXCLUDED_ID&&d.pin==3))
 }
 fn parse(b:&[u8])->Result<Identity>{let id:Identity=serde_json::from_slice(b)?;ensure!(id.provider=="CloudSync.Native"&&valid_path(&id.path)&&id.entry.kind=="file"&&id.entry.valid(),"invalid placeholder identity");Ok(id)}
-pub fn file_id(p:&Path)->Result<String>{let mut v=0;let mut i=0;hr(unsafe{cs_file_id(wide(p).as_ptr(),&mut v,&mut i)})?;Ok(format!("{v:x}:{i:x}"))}
+// A standard-library Windows open can supply a long-path representation
+// without canonicalizing through the target. Only ordinary normalized absolute
+// drive/UNC paths are eligible; no new handling of device/relative paths.
+fn ordinary_long_file_id_path(p:&Path)->bool{
+    use std::path::{Component,Prefix};
+    if !p.is_absolute(){return false}
+    let Some(raw)=p.to_str() else{return false};
+    fn ordinary_component(s:&str)->bool{
+        if s.is_empty()||s=="."||s==".."||s.ends_with(['.',' '])||
+            s.chars().any(|c|c.is_control()||matches!(c,'\0'|':'|'?'|'*'|'<'|'>'|'|'|'"')){return false}
+        let stem=s.split('.').next().unwrap_or("").trim_end_matches(['.',' ']).to_ascii_uppercase();
+        if matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$"|"CLOCK$"){return false}
+        if let Some(n)=stem.strip_prefix("COM").or_else(||stem.strip_prefix("LPT")){
+            if matches!(n,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"){return false}
+        }
+        true
+    }
+    let normalized=raw.replace('/',"\\");
+    match p.components().next(){
+        Some(Component::Prefix(prefix))=>match prefix.kind(){
+            Prefix::Disk(d) if d.is_ascii_alphabetic()=>{
+                normalized.as_bytes().get(2)==Some(&b'\\')&&normalized[3..].split('\\').all(ordinary_component)
+            },
+            Prefix::UNC(_,_)=>{
+                normalized.starts_with("\\\\")&&normalized[2..].split('\\').count()>=3&&normalized[2..].split('\\').all(ordinary_component)
+            },
+            _=>false,
+        },
+        _=>false,
+    }
+}
+fn ordinary_long_file_id(p:&Path)->Result<String>{
+    use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_BACKUP_SEMANTICS};
+    // Exactly the native cs_file_id open semantics: attributes-only,
+    // OPEN_EXISTING, same share flags, and examine the reparse point itself.
+    // std::fs::OpenOptions handles ordinary Windows extended-length syntax.
+    let mut opts=std::fs::OpenOptions::new();
+    opts.access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS);
+    let file=opts.open(p).context("open ordinary long path for file identity")?;
+    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}==0{return Err(std::io::Error::last_os_error().into())}
+    Ok(format!("{:x}:{:x}",info.dwVolumeSerialNumber,((info.nFileIndexHigh as u64)<<32)|info.nFileIndexLow as u64))
+}
+pub fn file_id(p:&Path)->Result<String>{
+    let w=wide(p);let mut v=0;let mut i=0;let result=unsafe{cs_file_id(w.as_ptr(),&mut v,&mut i)};
+    if result>=0{return Ok(format!("{v:x}:{i:x}"))}
+    // Do not retry access denied, other native failures, or ambiguous paths.
+    // 260 includes the legacy terminating NUL; preserve all existing short
+    // path and already-verbatim native behavior.
+    if w.len()>260&&matches!(result as u32,0x80070003|0x800700CE)&&ordinary_long_file_id_path(p){
+        return ordinary_long_file_id(p)
+    }
+    hr(result)?;unreachable!("negative HRESULT returned success")
+}
+#[cfg(test)]
+mod ordinary_long_file_id_tests{
+    use super::*;
+    #[test]
+    fn ordinary_long_path_identity_matches_verbatim_without_cf(){
+        let fixture=tempfile::tempdir().unwrap();let mut path=fixture.path().to_owned();
+        while path.as_os_str().encode_wide().count()<275{
+            path.push("ordinary-long-path-abcdefghijk");std::fs::create_dir(&path).unwrap();
+        }
+        let path=path.join("file.txt");std::fs::write(&path,b"ordinary long file identity fixture").unwrap();
+        assert!(ordinary_long_file_id_path(&path),"fixture must be a plain absolute drive/UNC path");
+        let m=std::fs::symlink_metadata(&path).unwrap();assert!(m.is_file()&&!m.file_type().is_symlink());
+        let canonical=path.canonicalize().unwrap();let native_verbatim=file_id(&canonical).unwrap();
+        assert_eq!(file_id(&path).unwrap(),native_verbatim);
+        assert_eq!(ordinary_long_file_id(&path).unwrap(),native_verbatim);
+        assert_eq!(std::fs::read(&path).unwrap(),b"ordinary long file identity fixture");
+    }
+    #[test]
+    fn long_file_id_conversion_rejects_relative_device_and_ambiguous_paths(){
+        for raw in [r"relative\file",r"C:relative\file",r"\\.\C:\file",r"\\?\GLOBALROOT\Device\HarddiskVolume1\file",r"C:\folder\..\file",r"C:\folder\.\file",r"C:\folder\NUL.txt",r"C:\folder\COM¹.txt",r"C:\folder\file.",r"C:\folder\file:stream",r"C:\folder\\file"]{
+            assert!(!ordinary_long_file_id_path(Path::new(raw)),"fallback accepted {raw}");
+        }
+        assert!(ordinary_long_file_id_path(Path::new(r"C:\folder\ordinary.txt")));
+        assert!(ordinary_long_file_id_path(Path::new(r"\\server\share\folder\ordinary.txt")));
+    }
+}
 pub fn is_placeholder(p:&Path)->bool{unsafe{cs_is_cloud(wide(p).as_ptr())==1}}
 pub fn placeholder(p:&Path)->Result<Option<Entry>>{placeholder_at(p,"")}
 /// Parse a WPS placeholder identity regardless of its sync state. Used only to
@@ -320,17 +443,54 @@ pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     Ok(None)
 }
 struct Network{endpoint:String,token:String,http:Client}
+// Traversal-only paths are structural ancestors, not candidates for the
+// file-availability actions. Keep the legacy Include/Exclude behavior.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ProviderScanDisposition{
+    apply_exclusion:Option<bool>,
+    check_known_descendants:bool,
+}
+fn provider_scan_disposition(scope:crate::allow_roots::Scope,is_directory:bool)->ProviderScanDisposition{
+    use crate::allow_roots::Scope;
+    match scope{
+        Scope::Include=>ProviderScanDisposition{apply_exclusion:Some(false),check_known_descendants:false},
+        Scope::Exclude=>ProviderScanDisposition{apply_exclusion:Some(true),check_known_descendants:is_directory},
+        Scope::TraverseOnly=>ProviderScanDisposition{apply_exclusion:None,check_known_descendants:false},
+    }
+}
+#[cfg(test)]
+#[test]
+fn provider_scan_disposition_preserves_legacy_and_traversal_only_structure(){
+    use crate::allow_roots::Scope;
+    for is_directory in [false,true]{
+        let check=|scope,action,check_known|{
+            let disposition=provider_scan_disposition(scope,is_directory);
+            assert_eq!(disposition.apply_exclusion,action);
+            assert_eq!(disposition.check_known_descendants,check_known);
+        };
+        check(Scope::Include,Some(false),false);
+        check(Scope::Exclude,Some(true),is_directory);
+        check(Scope::TraverseOnly,None,false);
+    }
+}
 pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
+        Self::start_with_pause_hydration(root,endpoint,token,false)
+    }
+    pub fn start_with_pause_hydration(root:&Path,endpoint:String,token:String,reject_initial:bool)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut net=Box::new(Network{endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
-        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),&mut ptr)})?;
+        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),0,&mut ptr)})?;
         Ok(Self{ptr,_net:Some(net)})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
+    pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
+        hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
+    }
     pub fn service_policy(&self,w:&crate::model::Workspace,scan:&crate::observer::Scan,rules:&crate::exclusions::Rules,db:&crate::index::Index)->Result<()>{
         use crate::observer::Scan;
         use std::os::windows::fs::MetadataExt;
@@ -341,7 +501,7 @@ impl Provider{
             if !valid_path(&name){return Ok(());}
             let m=match std::fs::symlink_metadata(path){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into())};
             if m.file_type().is_symlink(){return Ok(());}
-            let exclude=rules.excludes(&name);
+            let Some(exclude)=provider_scan_disposition(rules.scope(&name),m.is_dir()).apply_exclusion else{return Ok(());};
             let attrs=m.file_attributes();
             if !exclude&&attrs&(SPECIAL_ATTRS|0x80000|0x100000)==0{return Ok(());}
             let identity=if is_placeholder(path){
@@ -368,7 +528,7 @@ impl Provider{
                 let d=item?;
                 if d.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){if d.file_type().is_dir(){it.skip_current_dir();}continue;}
                 let name=d.path().strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
-                let excluded_directory=d.file_type().is_dir()&&rules.excludes(&name);
+                let excluded_directory=provider_scan_disposition(rules.scope(&name),d.file_type().is_dir()).check_known_descendants;
                 apply(d.path())?;
                 if excluded_directory{
                     let lo=format!("{}/",name.to_lowercase());let hi=format!("{}0",name.to_lowercase());
@@ -605,13 +765,20 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
 pub struct ResticCloud{ptr:*mut c_void,_session:Option<Box<crate::restic::SharedSession>>}
 impl ResticCloud{
     pub fn start(root:&Path,session:crate::restic::SharedSession)->Result<Self>{
+        Self::start_with_pause_hydration(root,session,false)
+    }
+    pub fn start_with_pause_hydration(root:&Path,session:crate::restic::SharedSession,reject_initial:bool)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(session);let mut ptr=std::ptr::null_mut();
-        hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),&mut ptr)})?;
+        hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),i32::from(reject_initial),0,&mut ptr)})?;
         Ok(Self{ptr,_session:Some(context)})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
+    pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
+        hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
+    }
     pub fn create(&self,p:&Path,r:&crate::restic::Reference,modified:u64)->Result<()>{
         let b=restic_identity(r)?;
         let parent=p.parent().ok_or_else(||anyhow::anyhow!("missing placeholder parent"))?;
@@ -707,16 +874,48 @@ extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,da
 /// the agent is scanning or planning.
 pub struct WpsReadContext{client:Arc<WpsClient>}
 /// Online-only Cloud Filter projection of WPS cloud files.
-pub struct WpsCloud{ptr:*mut c_void,_context:Option<Box<WpsReadContext>>}
+pub struct WpsCloud{ptr:*mut c_void,_context:Option<Box<WpsReadContext>>,
+    scope:Option<selection_scope::ScopeQueue>,scope_root:Option<(u64,u64)>}
+fn split_file_identity(p:&Path)->Option<(u64,u64)>{
+    let identity=file_id(p).ok()?;let (v,i)=identity.split_once(':')?;
+    Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(i,16).ok()?))
+}
+struct ScopeCurrent<'a>{f:&'a dyn Fn()->bool}
+extern "C" fn scope_current(context:*mut c_void)->i32{
+    if context.is_null(){return 0}
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let current=unsafe{&*context.cast::<ScopeCurrent<'_>>()};
+        i32::from((current.f)())
+    })).unwrap_or(0)
+}
+fn start_selection_scope(root:&Path)->(Option<selection_scope::ScopeQueue>,Option<(u64,u64)>){
+    if unsafe{cs_shell_selection_scope_qualified(wide(root).as_ptr())}!=0{return (None,None)}
+    let Some((volume,file))=split_file_identity(root) else{return (None,None)};
+    let q=selection_scope::ScopeQueue::start(format!("{volume:x}:{file:x}"),|w,current|{
+        let mut ctx=ScopeCurrent{f:current};
+        (unsafe{cs_shell_publish_selection_scope(wide(&w.root).as_ptr(),wide(&w.path).as_ptr(),w.root_volume,w.root_file,
+            w.volume,w.file_id,w.identity.as_ptr(),w.identity.len() as u32,i32::from(w.excluded),scope_current,
+            (&mut ctx as *mut ScopeCurrent<'_>).cast())})==0
+    });
+    (q,Some((volume,file)))
+}
 impl WpsCloud{
     pub fn start(root:&Path,client:Arc<WpsClient>)->Result<Self>{
+        Self::start_with_pause_hydration(root,client,false)
+    }
+    pub fn start_with_pause_hydration(root:&Path,client:Arc<WpsClient>,reject_initial:bool)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(WpsReadContext{client});let mut ptr=std::ptr::null_mut();
-        hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),&mut ptr)})?;
-        Ok(Self{ptr,_context:Some(context)})
+        hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,&mut ptr)})?;
+        let (scope,scope_root)=start_selection_scope(root);
+        Ok(Self{ptr,_context:Some(context),scope,scope_root})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
+    pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
+        hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
+    }
     /// Apply WPS rule presentation without fetching the contents of excluded
     /// placeholders. Ordinary excluded items use the existing local marker;
     /// provider placeholders retain their remote identity and available ranges.
@@ -724,6 +923,29 @@ impl WpsCloud{
     pub fn reconcile_exclusions(&self,w:&crate::model::Workspace,prefixes:&[String],rules:&crate::exclusions::Rules)->Result<()>{
         use std::os::windows::fs::MetadataExt;
         w.verify()?;
+        let epoch=self.scope.as_ref().and_then(|q|{
+            match serde_json::to_vec(rules){
+                Ok(v) if v.len()<=1024*1024=>q.snapshot(*blake3::hash(&v).as_bytes()),
+                _=>{let _=q.close(Duration::from_millis(0));None}
+            }
+        });
+        let enqueue_scope=|path:&Path,expected:&[u8],excluded:bool,before:Option<(u64,u64)>|{
+            let (Some(q),Some(epoch),Some((root_volume,root_file)),Some((volume,file_id)))=
+                (&self.scope,epoch,self.scope_root,before) else{return};
+            if !selection_scope::scope_path_valid(&w.root,path)||split_file_identity(&w.root)!=Some((root_volume,root_file))||
+                split_file_identity(path)!=Some((volume,file_id)){return;}
+            let Ok(Some(d))=details(path) else{return;};
+            let Ok(id)=parse_wps(&d.identity) else{return};
+            let Some(relative)=path.strip_prefix(&w.root).ok().and_then(Path::to_str) else{return};
+            if d.identity!=expected||(d.pin==PIN_EXCLUDED)!=excluded||id.path!=relative.replace('\\',"/"){return;}
+            if !q.enqueue(epoch,selection_scope::Witness{root:w.root.clone(),path:path.to_owned(),root_volume,root_file,
+                volume,file_id,identity:d.identity,excluded}){
+                static INCOMPLETE:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+                if !INCOMPLETE.swap(true,std::sync::atomic::Ordering::Relaxed){
+                    eprintln!("Explorer selection scope feedback queue incomplete; synchronization unaffected.");
+                }
+            }
+        };
         for prefix in prefixes{
             let root=w.path(prefix)?;
             let mut entries=walkdir::WalkDir::new(&root).into_iter();
@@ -748,8 +970,16 @@ impl WpsCloud{
                         if exclude&&d.pin==PIN_EXCLUDED{continue;}
                         hr(unsafe{cs_cache_policy(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
                     }else if parse_wps(&d.identity).is_ok(){
-                        if (d.pin==PIN_EXCLUDED)==exclude{continue;}
-                        hr(unsafe{cs_exclusion_pin(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
+                        let before=if epoch.is_some()&&selection_scope::scope_path_valid(&w.root,path)&&!meta.is_dir(){
+                            split_file_identity(path)
+                        }else{None};
+                        if (d.pin==PIN_EXCLUDED)==exclude{
+                            enqueue_scope(path,&d.identity,exclude,before);
+                            continue;
+                        }
+                        let result=hr(unsafe{cs_exclusion_pin(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))});
+                        if result.as_ref().is_ok_and(|code|*code==0){enqueue_scope(path,&d.identity,exclude,before);}
+                        result
                     }else{
                         if entry.file_type().is_dir(){entries.skip_current_dir();}
                         continue;
@@ -764,7 +994,7 @@ impl WpsCloud{
                     if !exclude{return Err(error).context("clear WPS exclusion state");}
                     eprintln!("WPS exclusion icon unavailable for {name}: {error:#}");
                 }else{
-                    shell_sync_status(path,if exclude{crate::cloud::ShellSyncState::Excluded}else{crate::cloud::ShellSyncState::Clear});
+                    shell_sync_status(path,if exclude{crate::cloud::ShellSyncState::Excluded}else{crate::cloud::ShellSyncState::Included});
                 }
             }
         }
@@ -865,6 +1095,12 @@ impl WpsCloud{
 }
 impl WpsCloud{
     pub fn disconnect(&mut self)->Result<()>{
+        if let Some(queue)=self.scope.take(){
+            let result=queue.close(Duration::from_millis(250));
+            if result!=selection_scope::Drain::Completed{
+                eprintln!("Explorer selection scope feedback incomplete or not confirmed at disconnect.");
+            }
+        }
         hr(unsafe{cs_disconnect(self.ptr)})?;
         self.ptr=std::ptr::null_mut();Ok(())
     }

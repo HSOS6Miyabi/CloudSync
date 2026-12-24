@@ -1,6 +1,7 @@
 """Verify direct mirroring and Restic over loopback storage protocols."""
 import contextlib
 import json
+import hashlib
 import os
 from pathlib import Path
 import socket
@@ -73,15 +74,31 @@ def exercise(directory, backend, options, read, head=None):
     assert read("direct/files/sample") == b"version one"
     assert read("direct/files/skip.tmp") is None
     if backend == "s3":
-        # A 12 MiB object must use three S3 parts with the 5 MiB setting.
-        # Validate the object contents and the server's multipart ETag.
+        # The configured native S3 part size changes the actual server
+        # multipart boundaries without changing the storage identity.
         payload = os.urandom(12 * 1024 * 1024 + 13)
-        large = source / "large.bin"
-        large.write_bytes(payload)
-        run(*args, "--delete-remote")
-        assert read("direct/files/large.bin") == payload
-        assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
-        large.unlink()
+        config_path = directory / "direct.json"
+        settings = json.loads(config_path.read_text())
+        original_part_size = settings["options"].get("multipart_part_mib")
+        for part_size, expected_parts in ((5, 3), (8, 2), (16, 1)):
+            settings["options"]["multipart_part_mib"] = str(part_size)
+            config_path.write_text(json.dumps(settings))
+            large = source / f"large-{part_size}.bin"
+            large.write_bytes(payload)
+            run(*args, "--delete-remote")
+            remote_path = "direct/files/" + large.name
+            assert read(remote_path) == payload
+            etag = head(remote_path)["ETag"].strip('"')
+            if expected_parts == 1:
+                assert etag == hashlib.md5(payload, usedforsecurity=False).hexdigest()
+            else:
+                assert etag.endswith(f"-{expected_parts}")
+            large.unlink()
+        if original_part_size is None:
+            settings["options"].pop("multipart_part_mib", None)
+        else:
+            settings["options"]["multipart_part_mib"] = original_part_size
+        config_path.write_text(json.dumps(settings))
     f.write_bytes(b"version two")
     run(*args, "--delete-remote")
     assert read("direct/files/sample") == b"version two"

@@ -102,7 +102,7 @@ jobs:
         with:
           path: artifacts
       - name: Package portable binaries and verify installer checksums
-        run: python scripts/package_release.py artifacts release "$TAG"
+        run: python scripts/package_release.py artifacts release "$TAG" --require-shell-package
       - name: Create or verify the version tag
         run: |
           if git show-ref --verify --quiet "refs/tags/$TAG"; then

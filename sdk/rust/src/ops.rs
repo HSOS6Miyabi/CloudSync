@@ -56,7 +56,9 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
         space_rows.push(json!({
             "kind": space.kind,
             "group_id": space.group_id,
+            "group_id_decimal": space.group_id.to_string(),
             "company_id": space.company_id,
+            "company_id_decimal": space.company_id.to_string(),
             "name": space.name,
         }));
         if folders.len() >= max_nodes {
@@ -67,8 +69,11 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
             "kind": "space",
             "root_kind": space.kind,
             "group_id": space.group_id,
+            "group_id_decimal": space.group_id.to_string(),
             "file_id": 0,
+            "file_id_decimal": "0",
             "parent_id": 0,
+            "parent_id_decimal": "0",
             "depth": 0,
             "name": display,
             "path": display,
@@ -93,8 +98,11 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
                     "kind": "folder",
                     "root_kind": space.kind,
                     "group_id": space.group_id,
+                    "group_id_decimal": space.group_id.to_string(),
                     "file_id": child.id,
+                    "file_id_decimal": child.id.to_string(),
                     "parent_id": parent_id,
+                    "parent_id_decimal": parent_id.to_string(),
                     "depth": depth + 1,
                     "name": child.fname,
                     "path": path,
@@ -116,7 +124,9 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
         "version": 1,
         "account": {
             "userid": info.userid,
+            "userid_decimal": info.userid.to_string(),
             "companyid": info.companyid,
+            "companyid_decimal": info.companyid.to_string(),
             "is_company_account": info.is_company_account,
             "is_plus": info.is_plus,
             "loginmode": info.loginmode,
@@ -130,7 +140,9 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
 fn account_json(info: &crate::client::LoginInfo) -> Value {
     json!({
         "userid": info.userid,
+        "userid_decimal": info.userid.to_string(),
         "companyid": info.companyid,
+        "companyid_decimal": info.companyid.to_string(),
         "is_company_account": info.is_company_account,
         "is_plus": info.is_plus,
         "loginmode": info.loginmode,
@@ -144,7 +156,9 @@ fn space_rows(spaces: &[crate::client::WpsSpace]) -> Vec<Value> {
             json!({
                 "kind": space.kind,
                 "group_id": space.group_id,
+                "group_id_decimal": space.group_id.to_string(),
                 "company_id": space.company_id,
+                "company_id_decimal": space.company_id.to_string(),
                 "name": space.name,
             })
         })
@@ -226,8 +240,11 @@ pub fn inspect_children<C: WpsConfig + ?Sized>(
                 "kind": "folder",
                 "root_kind": space.kind,
                 "group_id": group_id,
+                "group_id_decimal": group_id.to_string(),
                 "file_id": child.id,
+                "file_id_decimal": child.id.to_string(),
                 "parent_id": current_parent,
+                "parent_id_decimal": current_parent.to_string(),
                 "depth": depth + 1,
                 "name": child.fname,
                 "path": path,

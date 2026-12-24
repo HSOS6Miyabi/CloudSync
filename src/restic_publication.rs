@@ -72,7 +72,7 @@ pub fn acknowledge(w:&Workspace,snapshot:&str)->Result<()> {
 pub fn recover(w:&Workspace,config:&Config,label:&str,session:&SharedSession)->Result<Option<Snapshot>> {
     if !has_pending(w)?{return Ok(None)}
     let repository=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.repository_id();
-    resume(w,&config.open()?,&repository,label,||session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.latest(label))
+    resume(w,&checked_session_store(config,session)?,&repository,label,||session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.latest(label))
 }
 
 #[cfg(test)]

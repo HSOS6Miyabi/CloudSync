@@ -116,7 +116,12 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         match mode {
-                            LocalMode::Png => ([(header::CONTENT_TYPE, "image/png")], png(32, 24)).into_response(),
+                            LocalMode::Png => {
+    let img=image::RgbImage::from_fn(128,96,|x,y|image::Rgb([x as u8,y as u8,80]));
+    let mut bytes=Vec::new();
+    image::ImageEncoder::write_image(image::codecs::png::PngEncoder::new(&mut bytes),img.as_raw(),128,96,image::ExtendedColorType::Rgb8).unwrap();
+    ([(header::CONTENT_TYPE,"image/png")],bytes).into_response()
+},
                             LocalMode::Missing => (StatusCode::NOT_FOUND, "no local thumbnail").into_response(),
                         }
                     }
@@ -129,6 +134,10 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
     }
 
     async fn fixture_with_entries(policy: &str, local: LocalMode, wps_base: &str) -> (Router, tempfile::TempDir, cloudsync::model::Entry, cloudsync::model::Entry, Arc<AtomicUsize>) {
+        fixture_with_transform(policy,local,wps_base,false).await
+    }
+
+    async fn fixture_with_transform(policy: &str, local: LocalMode, wps_base: &str, transformed: bool) -> (Router, tempfile::TempDir, cloudsync::model::Entry, cloudsync::model::Entry, Arc<AtomicUsize>) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("files");
         std::fs::create_dir(&root).unwrap();
@@ -149,7 +158,7 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
         }
         drop(conn);
         let storage = directory.path().join("wps.json");
-        let config = json!({
+        let mut config = json!({
             "backend":"wps",
             "options":{
                 "cookie":"wps_sid=test-cookie",
@@ -161,6 +170,7 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
             },
             "credentials":{}
         });
+        if transformed { config["options"]["transform_compress"] = json!("gzip"); }
         std::fs::write(&storage, config.to_string()).unwrap();
         let (local_base, local_calls) = start_local(local).await;
         // reqwest::blocking::Client construction must happen outside the async
@@ -198,7 +208,8 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
     let (status, source, body) = fetch(&app, &format!("/v1/thumbnail?path=cloud-only.jpg&modified={}&size={}&hash={}&max_edge=64", cloud_only.modified, cloud_only.size, cloud_only.hash)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(source.as_deref(), Some("local"), "cloud failure must fall back to local");
-    assert_eq!(body, wps_png);
+    let im=image::load_from_memory(&body).unwrap();
+    assert_eq!((im.width(),im.height()),(64,48));
     assert!(counters.thumbnail.load(Ordering::SeqCst) > before);
 
     // ---- local_first: local success never calls WPS.
@@ -207,7 +218,8 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
     let (status, source, body) = fetch(&app, &format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64", photo.modified, photo.size, photo.hash)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(source.as_deref(), Some("local"));
-    assert_eq!(body, wps_png);
+    let im=image::load_from_memory(&body).unwrap();
+    assert_eq!((im.width(),im.height()),(64,48));
     assert!(local_calls.load(Ordering::SeqCst) >= 1);
     assert_eq!(counters.thumbnail.load(Ordering::SeqCst), before, "local_first must not call WPS when local succeeds");
 
@@ -219,6 +231,42 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
     assert_eq!(source.as_deref(), Some("cloud"), "local failure must fall through to cloud in local_first");
     assert_eq!(body, wps_thumb);
     assert!(counters.thumbnail.load(Ordering::SeqCst) > before);
+
+    // ---- A real transformed profile may request either cloud preference,
+    // but never exposes a vendor thumbnail for the transformed object.
+    for policy in ["cloud_first","local_first"] {
+        let before = counters.thumbnail.load(Ordering::SeqCst);
+        let (app, _dir, photo, _, local_calls) = fixture_with_transform(policy,LocalMode::Png,&wps_base,true).await;
+        let uri = format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64", photo.modified, photo.size, photo.hash);
+        let (status,source,_) = fetch(&app,&uri).await;
+        assert_eq!(status,StatusCode::OK);
+        assert_eq!(source.as_deref(),Some("local"));
+        assert!(local_calls.load(Ordering::SeqCst)>0);
+        assert_eq!(counters.thumbnail.load(Ordering::SeqCst),before);
+        let (app, _dir, photo, _, _) = fixture_with_transform(policy,LocalMode::Missing,&wps_base,true).await;
+        let uri = format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64",photo.modified,photo.size,photo.hash);
+        let (status,source,_) = fetch(&app,&uri).await;
+        assert!(!status.is_success());
+        assert_eq!(source,None);
+        assert_eq!(counters.thumbnail.load(Ordering::SeqCst),before);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW,SetFileAttributesW,FILE_ATTRIBUTE_OFFLINE};
+            let (app,dir,photo,_,local_calls)=fixture_with_transform(policy,LocalMode::Png,&wps_base,true).await;
+            let path=dir.path().join("files").join("photo.jpg");
+            let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let attrs=unsafe{GetFileAttributesW(wide.as_ptr())};
+            assert_ne!(attrs,u32::MAX);
+            assert_ne!(unsafe{SetFileAttributesW(wide.as_ptr(),attrs|FILE_ATTRIBUTE_OFFLINE)},0);
+            let uri=format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64",photo.modified,photo.size,photo.hash);
+            let (status,source,_)=fetch(&app,&uri).await;
+            assert_eq!(status,StatusCode::NOT_FOUND);
+            assert_eq!(source,None);
+            assert_eq!(local_calls.load(Ordering::SeqCst),0,"offline transformed preview must not invoke local content reader");
+            assert_eq!(counters.thumbnail.load(Ordering::SeqCst),before);
+        }
+    }
 
     // ---- local policy: WPS is never called even when local fails.
     let before = counters.thumbnail.load(Ordering::SeqCst);

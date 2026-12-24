@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fs::{self, File}, io::{Read, Seek, SeekFrom, Wr
 use walkdir::WalkDir;
 
 pub use wps365_sdk::model::{digest, valid_hash, valid_path, Entry, WORK};
+#[path="ordinary_root_claim.rs"] pub(crate) mod ordinary_root_claim;
 
 pub const MAX_CHUNK: usize = 1024 * 1024;
 pub type Entries = BTreeMap<String, Entry>;
@@ -102,6 +103,48 @@ pub(crate) fn prepare_state_directory(root:&Path,state:&Path,allow_create:bool)-
     let state=state.canonicalize()?;
     ensure!(!state.starts_with(root),"state must be outside workspace or its reserved .cloudsync-work/index");
     Ok((state,false))
+}
+/// Direct first-use allows unrelated regular external neighbors without
+/// reading or modifying their content. Known control/history names, directory
+/// entries and unverified locks stay HOLD. Return a stable metadata inventory
+/// for the second check under ordinary workspace exclusivity.
+pub(crate) type DirectFreshNeighbors=std::collections::BTreeMap<std::ffi::OsString,(String,u64,std::time::SystemTime)>;
+fn direct_reserved_neighbor(name:&std::ffi::OsStr)->bool{
+    let Some(name)=name.to_str() else{return true};
+    let n=name.to_lowercase();
+    n.starts_with(".cloudsync")||n.starts_with("cloudsync")||n.starts_with("direct.")||n.starts_with("direct-")||
+    n.starts_with("wps-")||n.starts_with("restic-")||n.starts_with("exclusions.")||n=="exclusions.txt"||n=="owner.json"||
+    n.ends_with(".db")||n.ends_with(".sqlite")||n.ends_with(".sqlite3")||n.ends_with("-wal")||n.ends_with("-shm")||
+    n.ends_with("-journal")||n.ends_with(".lock")||n.ends_with(".request")
+}
+pub(crate) fn verify_direct_fresh_state(root:&Path,state:&Path,allow_empty_lock_retry:bool,locked:bool)->Result<DirectFreshNeighbors>{
+    let mut neighbors=DirectFreshNeighbors::new();
+    let m=match fs::symlink_metadata(state){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(neighbors),Err(e)=>return Err(e.into())};
+    ensure!(m.is_dir(),"invalid Direct index directory");ordinary_directory(state)?;
+    let internal=state.canonicalize()?==root.join(WORK).join(INTERNAL_INDEX);
+    let mut saw_marker=false;let mut saw_lock=false;
+    for entry in fs::read_dir(state)?{
+        let entry=entry?;let name=entry.file_name();
+        if internal&&name==std::ffi::OsStr::new(INTERNAL_MARKER){internal_marker(state,false)?;saw_marker=true;continue;}
+        if name==std::ffi::OsStr::new("instance.lock"){
+            let m=fs::symlink_metadata(entry.path())?;
+            ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()==0,"unexpected Direct instance lock; retained");
+            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"unexpected Direct instance lock; retained");}
+            saw_lock=true;continue;
+        }
+        ensure!(!internal&&!direct_reserved_neighbor(&name),"Direct index missing from nonempty historical state; original retained");
+        let path=entry.path();let m=fs::symlink_metadata(&path)?;
+        ensure!(m.is_file()&&!m.file_type().is_symlink(),"Direct external index has an unverified neighbor; retained");
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"Direct external index has a reparse neighbor; retained");}
+        let id=file_key(&path,&m);ensure!(!id.is_empty(),"cannot determine Direct external neighbor identity");
+        neighbors.insert(name,(id,m.len(),m.modified()?));
+    }
+    if locked{
+        ensure!(saw_lock&&(!internal||saw_marker),"fresh Direct state changed during locked verification; retained");
+    }else if saw_lock{
+        ensure!(allow_empty_lock_retry&&internal&&saw_marker,"Direct index missing from ambiguous historical lock state; retained");
+    }
+    Ok(neighbors)
 }
 impl Workspace {
     pub fn open(root: &Path, state: &Path) -> Result<Self> {
@@ -212,11 +255,14 @@ impl Workspace {
     pub fn scan_each(&self,force:bool,lookup:impl FnMut(&str)->Result<Option<Entry>>,visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<()>{
         self.scan_each_filtered(force,lookup,visit,|_|true)
     }
-    pub fn scan_each_filtered(&self,force:bool,mut lookup:impl FnMut(&str)->Result<Option<Entry>>,mut visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str)->bool)->Result<()>{
+    pub fn scan_each_filtered(&self,force:bool,lookup:impl FnMut(&str)->Result<Option<Entry>>,visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str)->bool)->Result<()>{
+        self.scan_each_filtered_typed(force,lookup,visit,|path,_|include(path))
+    }
+    pub fn scan_each_filtered_typed(&self,force:bool,mut lookup:impl FnMut(&str)->Result<Option<Entry>>,mut visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str,bool)->bool)->Result<()>{
         self.verify()?;
         for d in WalkDir::new(&self.root).min_depth(1).into_iter().filter_entry(|d|{
             if d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK){return false;}
-            d.path().strip_prefix(&self.root).ok().and_then(|p|p.to_str()).is_none_or(|p|include(&p.replace('\\',"/")))
+            d.path().strip_prefix(&self.root).ok().and_then(|p|p.to_str()).is_none_or(|p|include(&p.replace('\\',"/"),d.file_type().is_dir()))
         }){
             let d=d?;
             let name=d.path().strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
@@ -386,9 +432,44 @@ pub fn sync_dir(p:&Path)->Result<()>{
 pub fn verify_manifest(p:&Path,m:&Manifest)->Result<()>{
     ensure!(m.valid(),"invalid manifest");
     let mut file=File::open(p)?;ensure!(file.metadata()?.len()==m.size,"file size mismatch");
-    let mut h=blake3::Hasher::new();
-    for c in &m.chunks{let data=read_chunk(&mut file,c)?;h.update(&data);}
+    // valid() proves contiguous offsets; this freshly opened handle is at 0.
+    verify_valid_manifest_stream(&mut file,m)
+}
+fn verify_valid_manifest_stream(mut file:impl Read,m:&Manifest)->Result<()>{
+    let mut h=blake3::Hasher::new();let mut data=Vec::new();
+    for c in &m.chunks{
+        data.resize(c.len as usize,0);file.read_exact(&mut data)?;
+        ensure!(digest(&data)==c.hash,"chunk changed");h.update(&data);
+    }
     ensure!(h.finalize().to_hex().as_str()==m.hash,"file hash mismatch");Ok(())
+}
+#[cfg(test)]
+#[test]
+fn sequential_manifest_verify_retains_chunk_whole_hash_short_read_and_random_seek_checks(){
+    let t=tempfile::tempdir().unwrap();let p=t.path().join("synthetic.bin");
+    let body=b"abcdefghijk";let parts=[2usize,7,2];let mut at=0;
+    let chunks=parts.into_iter().map(|n|{let c=Chunk{offset:at as u64,len:n as u32,hash:digest(&body[at..at+n])};at+=n;c}).collect();
+    let m=Manifest{size:body.len() as u64,hash:digest(body),chunks};
+    assert!(m.valid());std::fs::write(&p,body).unwrap();verify_manifest(&p,&m).unwrap();
+    let mut random=File::open(&p).unwrap();
+    assert_eq!(read_chunk(&mut random,&m.chunks[1]).unwrap(),b"cdefghi");
+    assert_eq!(read_chunk(&mut random,&m.chunks[0]).unwrap(),b"ab");
+    let mut wrong_chunk=m.clone();wrong_chunk.chunks[1].hash=digest(b"synthetic different chunk");
+    assert!(verify_manifest(&p,&wrong_chunk).unwrap_err().to_string().contains("chunk changed"));
+    let mut wrong_whole=m.clone();wrong_whole.hash=digest(b"synthetic different whole");
+    assert!(verify_manifest(&p,&wrong_whole).unwrap_err().to_string().contains("file hash mismatch"));
+    let mut invalid=m.clone();invalid.chunks[1].offset+=1;
+    assert!(verify_manifest(&p,&invalid).unwrap_err().to_string().contains("invalid manifest"));
+    // A deterministic short stream after successful size checking must still
+    // surface read_exact's error, not hash an old tail of the reused buffer.
+    let err=verify_valid_manifest_stream(std::io::Cursor::new(&body[..body.len()-1]),&m).unwrap_err();
+    assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(),std::io::ErrorKind::UnexpectedEof);
+    struct FailingRead;
+    impl Read for FailingRead{fn read(&mut self,_:&mut [u8])->std::io::Result<usize>{Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))}}
+    let err=verify_valid_manifest_stream(FailingRead,&m).unwrap_err();
+    assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(),std::io::ErrorKind::PermissionDenied);
+    std::fs::write(&p,&body[..body.len()-1]).unwrap();
+    assert!(verify_manifest(&p,&m).unwrap_err().to_string().contains("file size mismatch"));
 }
 pub fn verify_file(p:&Path,e:&Entry)->Result<()>{
     let mut f=File::open(p)?;
@@ -396,22 +477,159 @@ pub fn verify_file(p:&Path,e:&Entry)->Result<()>{
     let n=std::io::copy(&mut f,&mut h)?;
     ensure!(n==e.size&&h.finalize().to_hex().as_str()==e.hash,"file hash mismatch");Ok(())
 }
+fn ordinary_history_metadata(m:&fs::Metadata)->Result<()>{
+    ensure!(m.is_file()&&!m.file_type().is_symlink(),"history source must be an ordinary file");
+    #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"history reparse point refused");}
+    Ok(())
+}
+fn history_handle_key(f:&File)->Result<(String,u64)>{
+    #[cfg(windows)] {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+        let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+        ensure!(unsafe{GetFileInformationByHandle(f.as_raw_handle() as _,&mut i)}!=0&&i.dwFileAttributes&0x410==0,"history handle identity unavailable");
+        return Ok((format!("{:x}:{:x}",i.dwVolumeSerialNumber,((i.nFileIndexHigh as u64)<<32)|i.nFileIndexLow as u64),i.nNumberOfLinks as u64));
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        let m=f.metadata()?;ordinary_history_metadata(&m)?;
+        return Ok((format!("{}:{}",m.dev(),m.ino()),m.nlink()));
+    }
+    #[cfg(not(any(windows,unix)))] bail!("history identity not supported")
+}
+fn open_history_read(path:&Path)->Result<File>{
+    ordinary_history_metadata(&fs::symlink_metadata(path)?)?;
+    let mut opts=fs::OpenOptions::new();opts.read(true);
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT};
+        opts.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;opts.custom_flags(libc::O_NOFOLLOW);}
+    let f=opts.open(path)?;ordinary_history_metadata(&f.metadata()?)?;Ok(f)
+}
+fn history_verify_handle(f:&mut File,path:&Path,e:&Entry,key:&str,modified:std::time::SystemTime)->Result<()>{
+    let m=f.metadata()?;let current=fs::symlink_metadata(path)?;ordinary_history_metadata(&current)?;
+    ensure!(history_handle_key(f)?.0==key&&file_key(path,&current)==key&&m.len()==e.size&&current.len()==e.size&&m.modified()?==modified&&current.modified()?==modified,"history source identity or metadata changed");
+    f.seek(SeekFrom::Start(0))?;let mut h=blake3::Hasher::new();let n=std::io::copy(f,&mut h)?;
+    let after=f.metadata()?;let current=fs::symlink_metadata(path)?;ordinary_history_metadata(&current)?;
+    ensure!(n==e.size&&h.finalize().to_hex().as_str()==e.hash&&history_handle_key(f)?.0==key&&file_key(path,&current)==key&&after.len()==e.size&&current.len()==e.size&&after.modified()?==modified&&current.modified()?==modified,"history bytes or identity changed");
+    Ok(())
+}
+// The stream must consume the same ordinary handle that passed the full hash.
+// Old history metadata need not carry a source FileID or newer private ACL.
+// On Unix no mandatory writer exclusion is implied after validation.
+pub(crate) fn open_verified_history_download(path:&Path,e:&Entry)->Result<File>{
+    let mut file=open_history_read(path)?;
+    let (key,_)=history_handle_key(&file)?;
+    let stamp=file.metadata()?.modified()?;
+    history_verify_handle(&mut file,path,e,&key,stamp)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+struct HistoryCopyDirectory(PathBuf);
+impl Drop for HistoryCopyDirectory{fn drop(&mut self){let _=fs::remove_dir(&self.0);}}
+impl Workspace{
+    pub(crate) fn verify_prepared_history(&self,target:&Path,e:&Entry)->Result<()>{
+        self.verify()?;ensure!(e.kind=="file"&&e.valid()&&!e.file_key.is_empty(),"history source identity was not journaled");
+        let mut f=open_history_read(target)?;let (id,links)=history_handle_key(&f)?;
+        ensure!(id!=e.file_key&&links==1,"published history is not independent");
+        #[cfg(windows)] crate::managed_local_security::private_file_locked(&f)?;
+        #[cfg(unix)] {use std::os::unix::fs::MetadataExt;ensure!(f.metadata()?.mode()&0o077==0,"history is not private");}
+        let stamp=f.metadata()?.modified()?;
+        history_verify_handle(&mut f,target,e,&id,stamp)?;self.verify()?;Ok(())
+    }
+    /// Keep the transaction rollback object separate from any published history or restored file.
+    pub(crate) fn independent_history_copy(&self,source:&Path,target:&Path,e:&Entry,private:bool,replay:bool)->Result<()> {
+        self.verify()?;ensure!(e.kind=="file"&&e.valid(),"invalid history copy entry");
+        let mut from=open_history_read(source)?;
+        let (original_id,_)=history_handle_key(&from)?;
+        let modified=from.metadata()?.modified()?;
+        ensure!(e.file_key.is_empty()||e.file_key==original_id,"history rollback identity changed");
+        history_verify_handle(&mut from,source,e,&original_id,modified)?;
+        #[cfg(windows)] let original_acl=crate::managed_local_security::acl_fingerprint_handle(&from)?;
+        // A replay is accepted only after checking independent identity and complete bytes.
+        let validate_target=|dest:&Path,expected:Option<&str>|->Result<()>{
+            let mut f=open_history_read(dest)?;let (id,links)=history_handle_key(&f)?;
+            ensure!(id!=original_id&&links==1&&expected.is_none_or(|x|x==id),"history copy is not independent");
+            #[cfg(windows)] {
+                if private{crate::managed_local_security::private_file_locked(&f)?;}
+                else{ensure!(crate::managed_local_security::acl_fingerprint_handle(&f)?==original_acl,"ordinary restore ACL changed");}
+            }
+            let stamp=f.metadata()?.modified()?;history_verify_handle(&mut f,dest,e,&id,stamp)
+        };
+        match fs::symlink_metadata(target){
+            Ok(_)=>{ensure!(replay,"history restore destination occupied");validate_target(target,None)?;history_verify_handle(&mut from,source,e,&original_id,modified)?;self.verify()?;return Ok(());}
+            Err(err) if err.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(err)=>return Err(err.into()),
+        }
+        let stage_dir=if private{
+            let folder=self.work.join(format!("history-copy-{}",new_id()));
+            #[cfg(windows)] crate::managed_local_security::create_private(&folder)?;
+            #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&folder)?;}
+            Some(HistoryCopyDirectory(folder))
+        }else{None};
+        let stage_parent=stage_dir.as_ref().map(|x|x.0.as_path()).unwrap_or(&self.work);
+        let mut stage=tempfile::Builder::new().prefix("history-copy-").tempfile_in(stage_parent)?;
+        let (new_id,links)=history_handle_key(stage.as_file())?;
+        ensure!(new_id!=original_id&&links==1,"history stage identity unavailable");
+        // Never write old bytes into a broad-access history stage or a different
+        // ordinary ACL. On uncertain ordinary ACLs, retain the rollback and stop.
+        #[cfg(windows)] {
+            if private{crate::managed_local_security::private_file_locked(stage.as_file())?;}
+            else{ensure!(crate::managed_local_security::acl_fingerprint_handle(stage.as_file())?==original_acl,"ordinary restore ACL cannot be preserved");}
+        }
+        #[cfg(unix)] if !private{use std::os::unix::fs::{MetadataExt,PermissionsExt};let mode=from.metadata()?.mode()&0o777;stage.as_file().set_permissions(fs::Permissions::from_mode(mode))?;let sm=stage.as_file().metadata()?;let fm=from.metadata()?;ensure!(sm.uid()==fm.uid()&&sm.gid()==fm.gid()&&(sm.mode()&0o777)==mode,"ordinary restore owner or mode cannot be preserved");}
+        from.seek(SeekFrom::Start(0))?;
+        ensure!(std::io::copy(&mut from,stage.as_file_mut())?==e.size,"short history copy");
+        stage.as_file().sync_all()?;
+        let stamp=stage.as_file().metadata()?.modified()?;let stage_path=stage.path().to_path_buf();
+        history_verify_handle(stage.as_file_mut(),&stage_path,e,&new_id,stamp)?;
+        history_verify_handle(&mut from,source,e,&original_id,modified)?;
+        self.verify()?;
+        // Persist without replacing any existing destination; stage and source are
+        // never aliases. A failure leaves the old rollback and pending journal.
+        let output=stage.persist_noclobber(target).map_err(|x|x.error)?;
+        output.sync_all()?;drop(output);
+        sync_dir(target.parent().context("history target parent")?)?;
+        validate_target(target,Some(&new_id))?;history_verify_handle(&mut from,source,e,&original_id,modified)?;
+        self.verify()?;Ok(())
+    }
+}
 #[derive(Clone,Serialize,Deserialize,Debug)]
 pub struct Apply { pub path:String,pub old:Entry,pub new:Entry,pub stage:String,pub backup:String }
 impl Workspace {
     pub fn apply(&self,a:&Apply)->Result<()>{
         let p=self.path(&a.path)?;
         let before=self.inspect(&a.path,None,true)?;
-        if before.same(&a.new){return sync_dir(p.parent().unwrap())}
         let backup=self.work.join(&a.backup);
         let stage=self.work.join(&a.stage);
+        let history=crate::storage::independent_history_id(&a.backup).map(|id|self.work.join(format!("retired-{id}")));
+        let history=history.filter(|_|a.old.kind=="file"&&!a.old.same(&a.new));
+        if before.same(&a.new){
+            // Never manufacture missing history after new bytes are already visible.
+            if let Some(path)=&history{self.verify_prepared_history(path,&a.old)?;}
+            return sync_dir(p.parent().unwrap())
+        }
         ensure!(before.same(&a.old)||(!before.exists()&&(backup.exists()||a.old.kind=="dir")),"destination changed");
         if a.new.kind=="file"{verify_file(&stage,&a.new)?;}
         if before.kind=="dir"{ensure!(a.new.kind!="dir","directory conflict");fs::remove_dir(&p)?;}
+        if let Some(path)=&history{
+            // The pending Apply already binds this deterministic history ID.
+            // Verify/copy the old bytes before any original pathname mutation.
+            ensure!(!a.old.file_key.is_empty(),"history source identity was not journaled");
+            if before.kind=="file"{
+                ensure!(!backup.exists(),"retired version already exists");
+                self.independent_history_copy(&p,path,&a.old,true,true)?;
+            }else if !before.exists()&&backup.is_file(){
+                self.independent_history_copy(&backup,path,&a.old,true,true)?;
+            }else{bail!("cannot establish original version for history");}
+            self.verify_prepared_history(path,&a.old)?;
+        }
         if before.kind=="file"{
             ensure!(!backup.exists(),"retired version already exists");
             fs::rename(&p,&backup)?;sync_dir(&self.work)?;
-            if let Err(e)=verify_file(&backup,&a.old){let _=fs::hard_link(&backup,&p);return Err(e);}
+            verify_file(&backup,&a.old).context("retired transaction original retained; recovery required")?;
         }
         if !before.exists()&&backup.exists()&&a.old.kind=="file"{verify_file(&backup,&a.old)?;}
         if a.new.kind=="dir"{fs::create_dir(&p)?;}
@@ -431,4 +649,57 @@ pub fn summaries(entries:&Entries)->BTreeMap<u8,String>{
         h.update(&serde_json::to_vec(&v).expect("entry serialization"));
     }
     groups.into_iter().map(|(p,h)|(p,h.finalize().to_hex().to_string())).collect()
+}
+
+#[cfg(test)]
+mod independent_history_tests{
+    use super::*;
+    #[test]
+    fn independent_history_copy_refuses_collision_and_replays_verified_snapshot(){
+        let parent=tempfile::tempdir().unwrap();
+        let root=parent.path().join("root");fs::create_dir(&root).unwrap();
+        let state=parent.path().join("state");
+        let w=Workspace::open(&root,&state).unwrap();
+        let source=root.join("sample");let old=b"synthetic history payload";
+        fs::write(&source,old).unwrap();
+        let entry=w.inspect("sample",None,true).unwrap();
+        let rollback=w.work.join(format!("retired-{}",new_id()));
+        fs::rename(&source,&rollback).unwrap();
+        let occupied=w.work.join(format!("retired-{}",new_id()));
+        fs::write(&occupied,b"unrelated synthetic fixture").unwrap();
+        assert!(w.independent_history_copy(&rollback,&occupied,&entry,true,true).is_err());
+        assert_eq!(fs::read(&occupied).unwrap(),b"unrelated synthetic fixture");
+        assert_eq!(fs::read(&rollback).unwrap(),old);
+        let target=w.work.join(format!("retired-{}",new_id()));
+        w.independent_history_copy(&rollback,&target,&entry,true,true).unwrap();
+        let before=file_key(&target,&fs::metadata(&target).unwrap());
+        assert_ne!(before,file_key(&rollback,&fs::metadata(&rollback).unwrap()));
+        drop(w);
+        let w=Workspace::open(&root,&state).unwrap();
+        w.independent_history_copy(&rollback,&target,&entry,true,true).unwrap();
+        assert_eq!(file_key(&target,&fs::metadata(&target).unwrap()),before);
+        assert_eq!(fs::read(&target).unwrap(),old);
+        assert_eq!(fs::read(&rollback).unwrap(),old);
+    }
+    #[test]
+    fn history_prepublication_conflict_preserves_old_visible_and_pending_stage(){
+        let parent=tempfile::tempdir().unwrap();let root=parent.path().join("root");
+        fs::create_dir(&root).unwrap();let state=parent.path().join("state");
+        let w=Workspace::open(&root,&state).unwrap();let source=root.join("sample");
+        fs::write(&source,b"old synthetic bytes").unwrap();let old=w.inspect("sample",None,true).unwrap();
+        let id=file_key(&source,&fs::metadata(&source).unwrap());
+        let stage_name=format!("restore-{}",new_id());let stage=w.work.join(&stage_name);
+        let replacement=b"new synthetic bytes";fs::write(&stage,replacement).unwrap();
+        let new=Entry{kind:"file".into(),hash:digest(replacement),size:replacement.len() as u64,..Entry::default()};
+        let backup=format!("retired-{}",new_id());
+        let h=crate::storage::independent_history_id(&backup).unwrap();let occupied=w.work.join(format!("retired-{h}"));
+        fs::write(&occupied,b"unrelated fixture").unwrap();
+        let a=Apply{path:"sample".into(),old,new,stage:stage_name,backup:backup.clone()};
+        assert!(w.apply(&a).is_err());
+        assert_eq!(fs::read(&source).unwrap(),b"old synthetic bytes");
+        assert_eq!(file_key(&source,&fs::metadata(&source).unwrap()),id);
+        assert_eq!(fs::read(&stage).unwrap(),replacement);
+        assert_eq!(fs::read(&occupied).unwrap(),b"unrelated fixture");
+        assert!(!w.work.join(backup).exists());
+    }
 }

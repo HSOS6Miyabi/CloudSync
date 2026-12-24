@@ -8,7 +8,11 @@ members = ["sdk/rust"]
 default-members = ["."]
 resolver = "2"
 
+[features]
+webdav-http3 = ["reqwest013/http3"]
+
 [dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 anyhow = "1"
 aes256ctr_poly1305aes = "=0.2.1"
 getrandom = "0.4"
@@ -23,6 +27,8 @@ futures-util = "0.3"
 fs2 = "0.4"
 globset = "0.4"
 opendal = { version = "=0.59.5", features = ["services-s3", "services-webdav", "services-ftp"] }
+opendal-http-transport-reqwest = "=0.59.5"
+reqwest013 = { package = "reqwest", version = "=0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }
 bytes = "1"
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 suppaftp = { version = "=8.0.0", features = ["native-tls"] }
@@ -52,7 +58,8 @@ wps365-sdk = { path = "sdk/rust" }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices"] }
+openssh-sftp-client = { version = "=0.15.12", default-features = false }
 
 [build-dependencies]
 cc = "1"
