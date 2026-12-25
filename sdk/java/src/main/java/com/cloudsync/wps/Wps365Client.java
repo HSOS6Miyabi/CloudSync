@@ -1347,7 +1347,8 @@ public final class Wps365Client {
                 payload=multipart?streamMultipart(formData,"file",name,fileBody,boundary):fileBody;
             }catch(IOException e){throw new Wps365Exception("Held upload source changed before storage request",e);}
         }else{
-            payload=HttpRequest.BodyPublishers.ofByteArray(multipart?buildMultipart(formData,"file",name,bytes,boundary):bytes);
+            payload=multipart?snapshotMultipart(formData,"file",name,bytes,boundary)
+                    :HttpRequest.BodyPublishers.ofByteArray(bytes);
         }
         URI target = held!=null?HeldStoragePolicy.target(uploadUrl,config.driveBase()):URI.create(uploadUrl);
         HttpRequest.Builder rb = HttpRequest.newBuilder(target).timeout(config.downloadTimeout());
@@ -1426,6 +1427,17 @@ public final class Wps365Client {
         }catch(IOException e){throw new Wps365Exception("Cannot frame held multipart request",e);}
     }
 
+    // The byte-array compatibility path previously materialized two complete
+    // multipart bodies. Keep one private snapshot at the same construction
+    // boundary (caller-owned arrays remain mutable), and concatenate only the
+    // small framing bytes. Repeatable publisher and exact wire length remain.
+    private static HttpRequest.BodyPublisher snapshotMultipart(Map<String,Object> formData,String fileField,
+                                                                 String filename,byte[] bytes,String boundary){
+        byte[] snapshot=bytes.clone();
+        return streamMultipart(formData,fileField,filename,HttpRequest.BodyPublishers.ofByteArray(snapshot),boundary);
+    }
+
+    // Private historical framing reference for exact local allocation/bytes regression.
     private static byte[] buildMultipart(Map<String, Object> formData, String fileField, String filename, byte[] bytes,
                                          String boundary) {
         try {
