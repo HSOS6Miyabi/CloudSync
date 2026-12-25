@@ -6,19 +6,100 @@ use std::{fs,path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant}};
 
 pub struct Mounted{
     w:Workspace,db:Index,config:Config,password:String,label:String,store:Store,
-    session:SharedSession,provider:Option<ResticCloud>,repository:String,
+    session:SharedSession,provider:Option<ResticCloud>,repository:String,pause_hydration:crate::pause_hydration::Policy,startup_attach_deferred:std::sync::atomic::AtomicBool,
 }
 #[derive(serde::Serialize,serde::Deserialize)]
 struct Head{snapshot:String,root:String,#[serde(default)]paths:Option<Vec<String>>}
+/// Pure persistent binding gate, deliberately separate from provider registration.
+fn check_bound_trust(existing:bool,previous:Option<&str>,current:Option<(&str,bool)>)->Result<()>{
+    if let Some((marker,_))=current{
+        match previous{
+            Some(prior)=>ensure!(existing&&prior==marker,"repository certificate trust has changed; explicit revalidation is required"),
+            None=>ensure!(!existing,"legacy repository certificate trust requires explicit revalidation")
+        }
+    }else{
+        ensure!(previous.is_none(),"repository certificate trust is no longer established");
+    }
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn persistent_restic_trust_gate_never_adopts_legacy_or_changed_ca(){
+    assert!(check_bound_trust(false,None,Some(("cs-trust-v1:a",true))).is_ok());
+    assert!(check_bound_trust(true,Some("cs-trust-v1:a"),Some(("cs-trust-v1:a",true))).is_ok());
+    assert!(check_bound_trust(true,None,Some(("cs-trust-v1:a",true))).is_err());
+    assert!(check_bound_trust(true,None,Some(("cs-trust-v1:system",false))).is_err());
+    assert!(check_bound_trust(true,Some("cs-trust-v1:a"),Some(("cs-trust-v1:b",true))).is_err());
+    assert!(check_bound_trust(true,Some("cs-trust-v1:a"),None).is_err());
+    assert!(check_bound_trust(false,Some("cs-trust-v1:a"),Some(("cs-trust-v1:a",true))).is_err());
+    assert!(check_bound_trust(true,None,None).is_ok());
+}
+fn restic_availability_deferred(db:&rusqlite::Connection)->Result<bool>{
+    let value:Option<String>=db.query_row("SELECT value FROM meta WHERE key='restic_availability_deferred'",[],|r|r.get(0)).optional()?;
+    match value { None=>Ok(false), Some(value)=>{ensure!(value=="1","invalid deferred availability marker");Ok(true)} }
+}
+fn mark_restic_availability_deferred(db:&rusqlite::Connection)->Result<()>{
+    let tx=db.unchecked_transaction()?;
+    if !restic_availability_deferred(&tx)?{
+        ensure!(tx.execute("INSERT INTO meta(key,value) VALUES('restic_availability_deferred','1')",[])? == 1,"deferred availability marker not saved");
+    }
+    ensure!(restic_availability_deferred(&tx)?,"deferred availability marker missing");
+    tx.commit()?;Ok(())
+}
+fn acknowledge_restic_availability(db:&rusqlite::Connection)->Result<()>{
+    let tx=db.unchecked_transaction()?;
+    ensure!(restic_availability_deferred(&tx)?,"deferred availability marker missing");
+    ensure!(tx.execute("DELETE FROM meta WHERE key='restic_availability_deferred' AND value='1'",[])? == 1,"deferred availability marker changed");
+    tx.commit()?;Ok(())
+}
+#[cfg(test)]
+#[test]
+fn restic_deferred_availability_is_durable_and_unknown_holds(){
+    let temp=tempfile::tempdir().unwrap();
+    let path=temp.path().join("synthetic-availability.sqlite");
+    let db=rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO meta VALUES('unrelated','retained bytes')").unwrap();
+    assert!(!restic_availability_deferred(&db).unwrap());
+    mark_restic_availability_deferred(&db).unwrap();
+    mark_restic_availability_deferred(&db).unwrap();
+    drop(db);
+    let db=rusqlite::Connection::open(&path).unwrap();
+    assert!(restic_availability_deferred(&db).unwrap());
+    drop(db);
+    let db=rusqlite::Connection::open(&path).unwrap();
+    assert!(restic_availability_deferred(&db).unwrap());
+    db.execute("UPDATE meta SET value='unknown' WHERE key='restic_availability_deferred'",[]).unwrap();
+    assert!(restic_availability_deferred(&db).is_err());
+    assert!(mark_restic_availability_deferred(&db).is_err());
+    assert!(acknowledge_restic_availability(&db).is_err());
+    let value:String=db.query_row("SELECT value FROM meta WHERE key='restic_availability_deferred'",[],|r|r.get(0)).unwrap();
+    assert_eq!(value,"unknown");
+    db.execute("UPDATE meta SET value='1' WHERE key='restic_availability_deferred'",[]).unwrap();
+    acknowledge_restic_availability(&db).unwrap();
+    drop(db);
+    let db=rusqlite::Connection::open(&path).unwrap();
+    assert!(!restic_availability_deferred(&db).unwrap());
+    let other:String=db.query_row("SELECT value FROM meta WHERE key='unrelated'",[],|r|r.get(0)).unwrap();
+    assert_eq!(other.as_bytes(),b"retained bytes");
+}
+
 impl Mounted{
     pub fn open(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->Result<Self>{
+        Self::open_with_pause_hydration(root,state,config,password,label,crate::pause_hydration::Policy::Allow)
+    }
+    pub fn open_with_pause_hydration(root:&Path,state:&Path,config:&Config,password:&str,label:&str,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
         ensure!(!label.is_empty()&&label.len()<=256,"invalid workspace label");
         let w=Workspace::open(root,state)?;
         let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
-        let session=Session::open(config,password,Some(&w.state.join("restic-cache")))?;
+        let db=Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+        let previous_binding:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional()?;
+        let previous_trust:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='restic_ca_trust'",[],|r|r.get(0)).optional()?;
+        let trust=store.tls_trust_binding();
+        check_bound_trust(previous_binding.is_some(),previous_trust.as_deref(),trust)?;
+        // The bound trust gate runs before credentials are sent or locks acquired.
+        let session=Session::open_on_store(config,store.clone(),password,Some(&w.state.join("restic-cache")))?;
         let repository=session.repository_id();
         let session=Arc::new(Mutex::new(session));
-        let db=Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
         db.db.execute_batch("
             CREATE TABLE IF NOT EXISTS restic_files(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,reference TEXT) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS restic_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,version TEXT NOT NULL) WITHOUT ROWID;
@@ -37,11 +118,14 @@ impl Mounted{
                 bytes=bytes+CASE WHEN NEW.kind='file' THEN CAST(json_extract(NEW.reference,'$.size') AS INTEGER) ELSE 0 END-CASE WHEN OLD.kind='file' THEN CAST(json_extract(OLD.reference,'$.size') AS INTEGER) ELSE 0 END WHERE id=1;END;")?;
         crate::backup_changes::initialize(&db)?;
         let binding=serde_json::to_string(&(&repository,label))?;
-        let old:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional()?;
-        ensure!(old.as_deref().is_none_or(|v|v==binding),"workspace belongs to a different repository or label");
-        db.db.execute("INSERT OR IGNORE INTO meta VALUES('restic_binding',?1)",[binding])?;
-        let provider=ResticCloud::start(&w.root,session.clone())?;
-        Ok(Self{w,db,config:config.clone(),password:password.into(),label:label.into(),store,session,provider:Some(provider),repository})
+        ensure!(previous_binding.as_deref().is_none_or(|v|v==binding),"workspace belongs to a different repository or label");
+        let recorded=db.db.unchecked_transaction()?;
+        recorded.execute("INSERT OR IGNORE INTO meta VALUES('restic_binding',?1)",[binding])?;
+        if let Some((marker,_))=trust{recorded.execute("INSERT OR IGNORE INTO meta VALUES('restic_ca_trust',?1)",[marker])?;}
+        recorded.commit()?;
+        let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
+        let provider=ResticCloud::start_with_pause_hydration(&w.root,session.clone(),initial)?;
+        Ok(Self{w,db,config:config.clone(),password:password.into(),label:label.into(),store,session,provider:Some(provider),repository,pause_hydration,startup_attach_deferred:std::sync::atomic::AtomicBool::new(false)})
     }
     fn provider(&self)->&ResticCloud{self.provider.as_ref().expect("repository provider connected")}
     fn head(&self)->Result<Option<Head>>{
@@ -256,12 +340,20 @@ impl Mounted{
         Ok(true)
     }
     pub fn attach(&self,selected:Option<&str>,source:&str)->Result<()>{
+        // Only an already attached workspace can defer startup recovery.
+        // A first explicit attach still establishes its normal metadata.
+        if self.head()?.is_some()&&crate::client::pause_active(&self.w.state.join("pause.request"))?{
+            ensure!(selected.is_none(),"workspace already attached");
+            self.startup_attach_deferred.store(true,std::sync::atomic::Ordering::Relaxed);
+            return Ok(())
+        }
         self.resume_published()?;
         if let Some(raw)=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_refresh_pending'",[],|r|r.get::<_,String>(0)).optional()?{
             let head:Head=serde_json::from_str(&raw)?;
-            self.stage(&head)?;self.apply(&head,false)?;return Ok(())
+            self.stage(&head)?;self.apply(&head,false)?;
+            self.startup_attach_deferred.store(false,std::sync::atomic::Ordering::Relaxed);return Ok(())
         }
-        if self.head()?.is_some(){ensure!(selected.is_none(),"workspace already attached");return Ok(())}
+        if self.head()?.is_some(){ensure!(selected.is_none(),"workspace already attached");self.startup_attach_deferred.store(false,std::sync::atomic::Ordering::Relaxed);return Ok(())}
         let selected={
             let session=self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
             if let Some(s)=selected{Some(session.resolve(s)?)}else{session.latest(&self.label)?}
@@ -327,6 +419,9 @@ impl Mounted{
     }
     fn policy(&self,mode:Scan)->Result<()>{
         let rules=Rules::read(&self.w.state)?;
+        self.policy_with_rules(mode,&rules)
+    }
+    fn policy_with_rules(&self,mode:Scan,rules:&Rules)->Result<()>{
         let apply=|p:&Path|->Result<()>{
             let relative=p.strip_prefix(&self.w.root)?.to_str().context("invalid workspace path")?.replace('\\',"/");
             if !model::valid_path(&relative){return Ok(())}
@@ -347,6 +442,20 @@ impl Mounted{
             }
         }
         Ok(())
+    }
+    // Reconcile only from one current authorized rule snapshot; a failure
+    // or changed rule leaves the persisted marker pending across restarts.
+    fn reconcile_deferred_availability(&self)->Result<String>{
+        let rules=Rules::read(&self.w.state)?;
+        let checked=serde_json::to_string(&rules)?;
+        self.w.verify()?;
+        self.restore_reincluded(&rules)?;
+        crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;
+        self.policy_with_rules(Scan::Full(true),&rules)?;
+        let current=serde_json::to_string(&Rules::read(&self.w.state)?)?;
+        ensure!(checked==current,"availability rules changed during reconciliation");
+        acknowledge_restic_availability(&self.db.db)?;
+        Ok(checked)
     }
     pub fn commit(&self)->Result<()>{self.commit_changes(None)}
     fn commit_changes(&self,paths:Option<std::collections::BTreeMap<String,bool>>)->Result<()>{
@@ -372,10 +481,16 @@ impl Mounted{
         println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes}));self.provider().status(0);Ok(())
     }
     pub fn detach(&mut self)->Result<()>{
+        let reject=crate::pause_hydration::Controller::initial(self.pause_hydration,&self.w.state)?;
+        self.detach_with_pause_hydration(reject)
+    }
+    fn detach_with_pause_hydration(&mut self,reject:bool)->Result<()>{
         println!("DETACH START");
+        self.provider().set_pause_hydration_reject(reject)?;
         self.resume_published()?;
         #[cfg(test)] eprintln!("Hydrate repository placeholders");
-        cloud::hydrate_tree(&self.w.root)?;
+        let hydrated=cloud::hydrate_tree(&self.w.root);
+        if reject{hydrated.context("Could not download files while pause hydration is rejected; resume syncing before detaching")?;}else{hydrated?;}
         #[cfg(test)] eprintln!("Disconnect repository callbacks");
         self.provider.as_mut().context("repository provider disconnected")?.disconnect()?;
         drop(self.provider.take());
@@ -398,29 +513,65 @@ impl Mounted{
         let mut rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
         pending.changed(Instant::now());
         if let Some(o)=&observer{let _=o.take(false);}
-        let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),true)?;
-        self.policy(scan)?;
+        let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
+        let observation=hydration.refresh(&self.w.state,true,|reject|self.provider().set_pause_hydration_reject(reject))?;
+        let mut paused=false;
+        if observation.reject_new_fetch { mark_restic_availability_deferred(&self.db.db)?; }
+        crate::pause_hydration::announce(observation,&mut paused);
+        if !self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){
+            let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),true)?;
+            if !observation.reject_new_fetch&&!restic_availability_deferred(&self.db.db)?{self.policy(scan)?;}
+        }
         let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");
-        let pause=self.w.state.join("pause.request");let detach=self.w.state.join("detach.request");
+        let detach=self.w.state.join("detach.request");
         loop{
             if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
+            let observation=hydration.refresh(&self.w.state,true,|reject|self.provider().set_pause_hydration_reject(reject))?;
+            if observation.reject_new_fetch&&!restic_availability_deferred(&self.db.db)?{
+                mark_restic_availability_deferred(&self.db.db)?;
+            }
+            crate::pause_hydration::announce(observation,&mut paused);
+            if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){
+                if observation.paused{
+                    // Preserve the old publication/refresh receipts; avoid both
+                    // reshaping stale placeholders and replaying ordinary writes.
+                    if detach.exists(){fs::remove_file(&detach)?;eprintln!("DETACH ERROR: Pending repository recovery is paused; resume syncing before detaching");}
+                    let _=rx.recv_timeout(Duration::from_secs(1));continue;
+                }
+                if let Err(error)=self.attach(None,"workspace"){
+                    eprintln!("SYNC ERROR: repository startup recovery deferred: {error:#}");
+                    let _=rx.recv_timeout(Duration::from_secs(1));continue;
+                }
+                if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){let _=rx.recv_timeout(Duration::from_secs(1));continue;}
+                mark_restic_availability_deferred(&self.db.db)?;
+                pending.changed(Instant::now());
+            }
             if detach.exists(){
                 fs::remove_file(&detach)?;
-                return self.detach()
+                match self.detach_with_pause_hydration(observation.reject_new_fetch){
+                    Ok(())=>return Ok(()),
+                    Err(error)=>{if !observation.reject_new_fetch||self.provider.is_none(){return Err(error)}eprintln!("DETACH ERROR: {error:#}");}
+                }
             }
             let now=Instant::now();
-            if last_compact.elapsed()>=Duration::from_secs(3600){
+            if !observation.reject_new_fetch&&restic_availability_deferred(&self.db.db)?{
+                match self.reconcile_deferred_availability(){
+                    Ok(checked)=>{rules=checked;last_verify=now;last_pins=now;pending.changed(now);}
+                    Err(error)=>{eprintln!("Availability reconciliation deferred: {error:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue;}
+                }
+            }
+            if !observation.reject_new_fetch&&last_compact.elapsed()>=Duration::from_secs(3600){
                 if let Err(e)=self.compact_protection(){eprintln!("Reference maintenance deferred: {e:#}");}
                 last_compact=now;
             }
             // Cloud Filter only records the Explorer pinned/unpinned intent; it
             // does not ask the provider to hydrate or dehydrate. Re-apply pin
             // policy cheaply every two seconds (including while synchronized
-            // writes are paused) so "Always keep on this device" and "Free up
-            // space" take effect instead of waiting for the 15-minute verify
+            // writes are paused) when new hydration is allowed, so pin intents
+            // take effect instead of waiting for the 15-minute verify
             // scan. Unpinned files are validated against the repository before
             // release, so an unavailable snapshot never loses the local copy.
-            if last_pins.elapsed()>=Duration::from_secs(2){
+            if !observation.reject_new_fetch&&last_pins.elapsed()>=Duration::from_secs(2){
                 last_pins=now;
                 if let Err(e)=self.policy(Scan::Full(false)){eprintln!("SYNC ERROR: repository availability reconciliation: {e:#}");}
             }
@@ -431,24 +582,29 @@ impl Mounted{
             };
             if !matches!(mode,Scan::Unchanged){
                 pending.changed(now);
-                if let Err(e)=self.policy(mode){eprintln!("SYNC ERROR: {e:#}");}
+                if !observation.reject_new_fetch{if let Err(e)=self.policy(mode){eprintln!("SYNC ERROR: {e:#}");}}
             }
             if sync.exists(){
                 fs::remove_file(&sync)?;
-                let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;self.policy(scan)?;
+                let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;if !observation.reject_new_fetch{self.policy(scan)?;}
                 pending.changed(now);
             }
             let new_rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
-            if new_rules!=rules{
+            if !observation.reject_new_fetch&&new_rules!=rules{
                 self.restore_reincluded(&Rules::read(&self.w.state)?)?;
                 let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;
                 self.policy(scan)?;rules=new_rules;pending.changed(now);
             }
-            if last_verify.elapsed()>=Duration::from_secs(900){
+            if !observation.reject_new_fetch&&last_verify.elapsed()>=Duration::from_secs(900){
                 let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;
                 self.policy(scan)?;pending.changed(now);last_verify=now;
             }
-            if !crate::client::pause_active(&pause)?{
+            let late_observation=hydration.refresh(&self.w.state,true,|reject|self.provider().set_pause_hydration_reject(reject))?;
+            if late_observation.reject_new_fetch&&!restic_availability_deferred(&self.db.db)?{
+                mark_restic_availability_deferred(&self.db.db)?;
+            }
+            crate::pause_hydration::announce(late_observation,&mut paused);
+            if !late_observation.paused&&!restic_availability_deferred(&self.db.db)?{
                 let refresh_pending:bool=self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='restic_refresh_pending')",[],|r|r.get(0))?;
                 if refresh_pending||!remote_check.is_zero()&&last_remote.elapsed()>=remote_check{
                     match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);eprintln!("SYNC ERROR: {e:#}");last_remote=now;let _=rx.recv_timeout(Duration::from_secs(1));continue}}

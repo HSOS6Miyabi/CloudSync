@@ -1,0 +1,468 @@
+//! Admission of an existing ordinary Direct index before workspace registration
+//! or creation. SQLite only opens verified private local snapshots.
+use anyhow::{ensure,Context,Result};
+use rusqlite::{Connection,OpenFlags,OptionalExtension,functions::FunctionFlags};
+use std::{fs::{self,File,Metadata,OpenOptions},io::{Read,Seek,SeekFrom},path::{Path,PathBuf},time::SystemTime};
+use crate::model::{self,Workspace};
+
+const DB:&str="direct.db";
+const WAL:&str="direct.db-wal";
+const SHM:&str="direct.db-shm";
+const JOURNAL:&str="direct.db-journal";
+const SIDECARS:[&str;3]=[WAL,SHM,JOURNAL];
+
+fn metadata_if_present(path:&Path)->Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m)=>Ok(Some(m)),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
+        Err(e)=>Err(e.into()),
+    }
+}
+fn ordinary(m:&Metadata,directory:bool)->Result<()> {
+    ensure!(!m.file_type().is_symlink()&&if directory{m.is_dir()}else{m.is_file()},"invalid Direct index path; original retained");
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(m.file_attributes()&0x400==0,"Direct index path is a reparse point; original retained");
+    }
+    Ok(())
+}
+fn sidecars(state:&Path)->Result<Vec<&'static str>> {
+    let mut found=Vec::new();
+    for name in SIDECARS {
+        if let Some(m)=metadata_if_present(&state.join(name))?{ordinary(&m,false)?;found.push(name);}
+    }
+    Ok(found)
+}
+fn read_original(path:&Path)->Result<File> {
+    let mut opts=OpenOptions::new();opts.read(true);
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
+        opts.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let f=opts.open(path).context("read existing Direct index without modification")?;
+    ordinary(&f.metadata()?,false)?;
+    Ok(f)
+}
+fn hash_open(file:&mut File)->Result<String> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut h=blake3::Hasher::new();let mut buf=[0u8;64*1024];
+    loop {let n=file.read(&mut buf)?;if n==0{break}h.update(&buf[..n]);}
+    Ok(h.finalize().to_hex().to_string())
+}
+fn root_identity(root:&Path)->Result<String> {
+    let m=fs::metadata(root)?;ensure!(m.is_dir(),"workspace root is not a directory");
+    let id=model::file_key(root,&m);ensure!(!id.is_empty(),"cannot determine workspace root identity");Ok(id)
+}
+fn query_meta(db:&Connection,key:&str)->Result<Option<String>> {
+    Ok(db.query_row("SELECT value FROM meta WHERE key=?1",[key],|r|r.get(0)).optional()?)
+}
+#[derive(PartialEq,Eq)]
+struct Fingerprint {id:String,len:u64,modified:SystemTime}
+fn fingerprint(path:&Path)->Result<Fingerprint>{
+    let m=fs::symlink_metadata(path)?;ordinary(&m,false)?;
+    let id=model::file_key(path,&m);ensure!(!id.is_empty(),"cannot determine Direct index file identity");
+    Ok(Fingerprint{id,len:m.len(),modified:m.modified()?})
+}
+struct Held {name:&'static str,file:File,original:Fingerprint,hash:String}
+impl Held {
+    fn open(state:&Path,name:&'static str)->Result<Self>{
+        let path=state.join(name);let original=fingerprint(&path)?;let mut file=read_original(&path)?;
+        let m=file.metadata()?;ensure!(m.len()==original.len&&m.modified()?==original.modified,"Direct index changed during preflight; original retained");
+        if name==DB{
+            let mut header=[0u8;16];ensure!(file.read_exact(&mut header).is_ok()&&&header==b"SQLite format 3\0","Direct index is not a database; original retained");
+        }
+        let hash=hash_open(&mut file)?;
+        ensure!(fingerprint(&path)?==original,"Direct index changed during preflight; original retained");
+        Ok(Self{name,file,original,hash})
+    }
+    fn verify(&mut self,state:&Path)->Result<()>{
+        let path=state.join(self.name);
+        ensure!(fingerprint(&path)?==self.original&&hash_open(&mut self.file)?==self.hash&&fingerprint(&path)?==self.original,"Direct index changed during preflight; original retained");Ok(())
+    }
+    fn copy_to(&mut self,stage:&Path)->Result<()>{
+        let path=stage.join(self.name);let mut output=private_file(&path)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        ensure!(std::io::copy(&mut self.file,&mut output)?==self.original.len,"Direct index changed during snapshot");
+        ensure!(hash_open(&mut output)?==self.hash,"Direct index snapshot does not match original");
+        output.sync_all()?;Ok(())
+    }
+}
+// The first byte is not copied until a fresh private stage and its file have
+// been verified. Do not modify ACLs of any existing folder or original index.
+fn verify_private_dir(path:&Path)->Result<String>{
+    #[cfg(windows)] {
+        crate::managed_local_security::private_dir(path)?;
+        return crate::managed_local_security::identity(path,true);
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        let m=fs::symlink_metadata(path)?;ordinary(&m,true)?;
+        ensure!(m.mode()&0o077==0,"Direct snapshot directory is not private");
+        let id=model::file_key(path,&m);ensure!(!id.is_empty(),"unverified Direct snapshot directory identity");return Ok(id);
+    }
+    #[cfg(not(any(windows,unix)))] {anyhow::bail!("private Direct snapshot directory is unavailable on this platform")}
+}
+fn create_private_dir(path:&Path)->Result<String>{
+    #[cfg(windows)] crate::managed_local_security::create_private(path)?;
+    #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;let mut b=fs::DirBuilder::new();b.mode(0o700);b.create(path)?;}
+    verify_private_dir(path)
+}
+fn private_file(path:&Path)->Result<File>{
+    #[cfg(windows)] {
+        let f=crate::managed_local_security::open_move_locked(path,true)?;
+        crate::managed_local_security::private_file_locked(&f)?;return Ok(f);
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::{OpenOptionsExt,MetadataExt};
+        let f=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)?;
+        let m=f.metadata()?;ordinary(&m,false)?;ensure!(m.mode()&0o077==0&&m.nlink()==1,"Direct snapshot file is not private");return Ok(f);
+    }
+    #[cfg(not(any(windows,unix)))] {anyhow::bail!("private Direct snapshot file is unavailable on this platform")}
+}
+struct PrivateStage {root:PathBuf,id:String,children:Vec<(PathBuf,String)>}
+impl PrivateStage{
+    fn new()->Result<Self>{
+        let parent=std::env::temp_dir().canonicalize()?;
+        let root=parent.join(format!("cloudsync-direct-index-check-{}",model::new_id()));
+        let id=create_private_dir(&root)?;Ok(Self{root,id,children:Vec::new()})
+    }
+    fn child(&mut self,name:&str)->Result<PathBuf>{
+        ensure!(verify_private_dir(&self.root)?==self.id,"Direct snapshot directory changed");
+        let path=self.root.join(name);let id=create_private_dir(&path)?;self.children.push((path.clone(),id));Ok(path)
+    }
+    fn verify_child(&self,path:&Path)->Result<()>{
+        ensure!(verify_private_dir(&self.root)?==self.id,"Direct snapshot directory changed");
+        let (_,id)=self.children.iter().find(|(p,_)|p==path).context("unknown Direct snapshot directory")?;
+        ensure!(&verify_private_dir(path)?==id,"Direct snapshot child changed");Ok(())
+    }
+}
+impl Drop for PrivateStage{
+    fn drop(&mut self){
+        // No recursive path removal. Unknown or changed objects are retained.
+        if verify_private_dir(&self.root).ok().as_ref()!=Some(&self.id){return;}
+        for (path,id) in &self.children{
+            if verify_private_dir(path).ok().as_ref()!=Some(id){continue;}
+            if let Ok(entries)=fs::read_dir(path){
+                for entry in entries.flatten(){
+                    let name=entry.file_name();
+                    if ![DB,WAL,SHM,JOURNAL].iter().any(|n|name==std::ffi::OsStr::new(n)){continue;}
+                    let p=entry.path();if fs::symlink_metadata(&p).ok().is_some_and(|m|ordinary(&m,false).is_ok()){let _=fs::remove_file(p);}
+                }
+            }
+            let _=fs::remove_dir(path);
+        }
+        let _=fs::remove_dir(&self.root);
+    }
+}
+#[derive(PartialEq,Eq)]
+struct Binding {epoch:String,destination:Option<String>}
+fn snapshot_view(path:&Path,root:&Path,root_id:&str,write_clone:bool)->Result<(Connection,Binding)>{
+    let flags=if write_clone{OpenFlags::SQLITE_OPEN_READ_WRITE}else{OpenFlags::SQLITE_OPEN_READ_ONLY};
+    let db=Connection::open_with_flags(path,flags|OpenFlags::SQLITE_OPEN_NO_MUTEX).context("read Direct index snapshot; original retained")?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    if !write_clone{db.execute_batch("PRAGMA query_only=ON;")?;}
+    let flags=FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC|FunctionFlags::SQLITE_INNOCUOUS;
+    db.create_scalar_function("cloudsync_fold",1,flags,|ctx|Ok(ctx.get::<String>(0)?.to_lowercase()))?;
+    db.create_scalar_function("cloudsync_leaf",1,flags,|ctx|Ok(i64::from(crate::range_tree::leaf(&ctx.get::<String>(0)?))))?;
+    let bound=query_meta(&db,"root")?.context("existing Direct index has no root binding; original retained")?;
+    ensure!(bound==root.to_string_lossy(),"state belongs to another root");
+    let id=query_meta(&db,"root_identity")?.context("existing Direct index has no root identity; original retained")?;
+    ensure!(id==root_id,"workspace root identity changed; reconnect the original filesystem before synchronization");
+    let epoch=query_meta(&db,"epoch")?.filter(|v|!v.is_empty()).context("existing Direct index has no epoch; original retained")?;
+    let destination=query_meta(&db,"direct_destination")?;
+    {
+        let mut q=db.prepare("PRAGMA quick_check")?;let mut rows=q.query([])?;
+        let first:Option<String>=rows.next()?.map(|r|r.get(0)).transpose()?;
+        ensure!(first.as_deref()==Some("ok")&&rows.next()?.is_none(),"Direct index integrity check failed; original retained");
+    }
+    Ok((db,Binding{epoch,destination}))
+}
+// The independent SQLite clone has already accepted and checkpointed every
+// current committed frame. Consider only a complete, provable previous-cycle
+// extent beyond that endmark, never additional recovery data.
+fn wal_word(bytes:&[u8],start:usize)->u32 {
+    u32::from_be_bytes(bytes[start..start+4].try_into().expect("fixed WAL word"))
+}
+fn wal_checksum(data:&[u8],little_endian:bool,mut state:(u32,u32))->(u32,u32){
+    debug_assert_eq!(data.len()%8,0);
+    for pair in data.chunks_exact(8) {
+        let a: [u8;4]=pair[..4].try_into().expect("fixed WAL word");
+        let b: [u8;4]=pair[4..].try_into().expect("fixed WAL word");
+        let x=if little_endian{u32::from_le_bytes(a)}else{u32::from_be_bytes(a)};
+        let y=if little_endian{u32::from_le_bytes(b)}else{u32::from_be_bytes(b)};
+        state.0=state.0.wrapping_add(x).wrapping_add(state.1);
+        state.1=state.1.wrapping_add(y).wrapping_add(state.0);
+    }
+    state
+}
+fn recognized_prior_wal_extent(wal:&mut Held,page:u64,end:u64)->Result<bool> {
+    let frame=page.checked_add(24).context("Direct WAL frame overflow")?;
+    let Some(tail)=wal.original.len.checked_sub(end) else{return Ok(false)};
+    if !(512..=65536).contains(&page)||!page.is_power_of_two()
+        ||end<32+frame||(end-32)%frame!=0||tail%frame!=0||tail/frame<2||tail>8*1024*1024 {
+        return Ok(false);
+    }
+    wal.file.seek(SeekFrom::Start(0))?;
+    let mut header=[0u8;32];wal.file.read_exact(&mut header)?;
+    let magic=wal_word(&header,0);
+    if !matches!(magic,0x377f0682|0x377f0683)||wal_word(&header,4)!=3_007_000
+        ||u64::from(wal_word(&header,8))!=page{return Ok(false);}
+    let little=magic==0x377f0682;
+    if wal_checksum(&header[..24],little,(0,0))!=(wal_word(&header,24),wal_word(&header,28)){
+        return Ok(false);
+    }
+    let current=(wal_word(&header,16),wal_word(&header,20));
+    let mut h=[0u8;24];
+    wal.file.seek(SeekFrom::Start(end-frame))?;
+    wal.file.read_exact(&mut h)?;
+    if wal_word(&h,0)==0||wal_word(&h,4)==0||(wal_word(&h,8),wal_word(&h,12))!=current{
+        return Ok(false);
+    }
+    wal.file.seek(SeekFrom::Start(end))?;
+    let mut body=vec![0u8;page as usize];
+    let mut prior_salts=None;
+    let mut chain=None;
+    for _ in 0..tail/frame {
+        wal.file.read_exact(&mut h)?;
+        wal.file.read_exact(&mut body)?;
+        let salts=(wal_word(&h,8),wal_word(&h,12));
+        if wal_word(&h,0)==0||salts.0!=current.0.wrapping_sub(1)||salts.1==current.1
+            ||prior_salts.is_some_and(|prior|prior!=salts) {
+            return Ok(false);
+        }
+        prior_salts=Some(salts);
+        let stored=(wal_word(&h,16),wal_word(&h,20));
+        // Prior prefix was overwritten. Its first remaining stored checksum is
+        // a seed, not a verified frame; require at least one verified link.
+        if let Some(previous)=chain {
+            let acquired=wal_checksum(&body,little,wal_checksum(&h[..8],little,previous));
+            if acquired!=stored{return Ok(false);}
+        }
+        chain=Some(stored);
+    }
+    Ok(true)
+}
+
+
+fn validate_wal(main:&mut Held,wal:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<()>{
+    // Complete checkpointed binding is independent evidence; it never alone
+    // authorizes recovery when a WAL exists.
+    let base=stage.child("base")?;stage.verify_child(&base)?;main.copy_to(&base)?;
+    let (base_db,base_binding)=snapshot_view(&base.join(DB),root,root_id,false)?;drop(base_db);
+    let full=stage.child("full")?;stage.verify_child(&full)?;main.copy_to(&full)?;wal.copy_to(&full)?;
+    let (db,recovered)=snapshot_view(&full.join(DB),root,root_id,true)?;
+    ensure!(recovered==base_binding,"Direct WAL binding differs from checkpointed index; original retained");
+    let page:u64=db.query_row("PRAGMA page_size",[],|r|r.get(0))?;
+    // Only a complete, recognized committed prefix is admitted in this first
+    // recovery path. Any ambiguous ignored tail stays intact for recovery.
+    let (busy,frames,done):(i64,i64,i64)=db.query_row("PRAGMA wal_checkpoint(PASSIVE)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    ensure!(busy==0&&frames>0&&done==frames,"Direct WAL committed recovery could not be verified; original retained. Close other applications accessing this sync index, then reconnect normally. If this continues, keep the index and recovery files intact for diagnosis; do not delete them manually.");
+    let bytes=(frames as u64).checked_mul(page.checked_add(24).context("WAL frame size")?).and_then(|n|n.checked_add(32)).context("WAL length overflow")?;
+    ensure!(bytes==wal.original.len||recognized_prior_wal_extent(wal,page,bytes)?,"Direct WAL has an ambiguous tail; original retained");
+    drop(db);Ok(())
+}
+
+pub struct DirectIndexPreflight {root:PathBuf,root_id:String,state:PathBuf,state_before:Option<(PathBuf,String)>,files:Vec<Held>,sidecars:Vec<&'static str>,fresh_neighbors:Option<model::DirectFreshNeighbors>}
+impl DirectIndexPreflight {
+    pub(super) fn inspect(root:&Path,state:&Path,initialize:bool,allow_empty_lock_retry:bool)->Result<Self> {
+        let root=root.canonicalize().context(super::StartupIssue::RootUnavailable)?;let root_id=root_identity(&root)?;
+        let state=std::path::absolute(state)?;
+        let state_before=if let Some(m)=metadata_if_present(&state)? {
+            ordinary(&m,true)?;let canonical=state.canonicalize()?;let id=model::file_key(&canonical,&m);
+            ensure!(!id.is_empty(),"cannot determine Direct state identity");Some((canonical,id))
+        }else{None};
+        let path=state.join(DB);
+        let mut files=Vec::new();let mut fresh_neighbors=None;
+        let seen=match metadata_if_present(&path)? {
+            None=>{
+                ensure!(sidecars(&state)?.is_empty(),"Direct index recovery sidecars exist without a main database; all retained");
+                ensure!(initialize,super::StartupIssue::IndexRequired);
+                fresh_neighbors=Some(crate::model::verify_direct_fresh_state(&root,&state,allow_empty_lock_retry,false)?);
+                Vec::new()
+            },
+            Some(m)=>{
+                ordinary(&m,false)?;
+                let mut main=Held::open(&state,DB)?;
+                let seen=sidecars(&state)?;
+                ensure!(!seen.contains(&JOURNAL)&&(!seen.contains(&SHM)||seen.contains(&WAL)),"unverified Direct index recovery sidecars; all retained");
+                let mut stage=PrivateStage::new()?;
+                if seen.contains(&WAL){
+                    // On non-Windows the original held read handles are not
+                    // mandatory share-deny handles: keep the WAL recovery HOLD.
+                    #[cfg(not(windows))] anyhow::bail!("Direct WAL recovery requires verified stable original handles; all retained");
+                    #[cfg(windows)] {
+                        let mut wal=Held::open(&state,WAL)?;
+                        let shm=if seen.contains(&SHM){Some(Held::open(&state,SHM)?)}else{None};
+                        ensure!(sidecars(&state)?==seen,"Direct recovery files changed; original retained");
+                        validate_wal(&mut main,&mut wal,&mut stage,&root,&root_id)?;
+                        files.push(main);files.push(wal);if let Some(shm)=shm{files.push(shm);}
+                    }
+                } else {
+                    let base=stage.child("base")?;stage.verify_child(&base)?;main.copy_to(&base)?;
+                    let (db,_)=snapshot_view(&base.join(DB),&root,&root_id,false)?;drop(db);files.push(main);
+                }
+                ensure!(sidecars(&state)?==seen,"Direct recovery files changed; original retained");
+                for f in &mut files{f.verify(&state)?;}
+                seen
+            }
+        };
+        Ok(Self{root,root_id,state,state_before,files,sidecars:seen,fresh_neighbors})
+    }
+    pub fn is_fresh(&self)->bool{self.files.is_empty()}
+    pub(super) fn verify_locked(mut self,w:&Workspace)->Result<()> {
+        w.verify()?;
+        ensure!(w.root==self.root&&root_identity(&w.root)?==self.root_id,"workspace root identity changed during preflight");
+        ensure!(self.state.canonicalize()?==w.state,"Direct index location changed during preflight");
+        if let Some((path,id))=&self.state_before{let m=fs::symlink_metadata(&w.state)?;ordinary(&m,true)?;ensure!(path==&w.state&&model::file_key(&w.state,&m)==*id,"Direct index directory identity changed during preflight");}
+        ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");
+        if self.files.is_empty(){ensure!(metadata_if_present(&w.state.join(DB))?.is_none(),"Direct index appeared during preflight; retry or preserve");let actual=crate::model::verify_direct_fresh_state(&w.root,&w.state,false,true)?;ensure!(self.fresh_neighbors.as_ref()==Some(&actual),"Direct external neighbors changed during preflight; original retained");}
+        else {for f in &mut self.files{f.verify(&w.state)?;}}
+        ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");Ok(())
+    }
+}
+
+#[cfg(all(test,windows))]
+mod tests {
+    use super::*;
+    fn fixture()->(tempfile::TempDir,PathBuf,PathBuf){
+        let t=tempfile::Builder::new().prefix("cloudsync-direct-wal-fixture-").tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
+        (t,root.canonicalize().unwrap(),state)
+    }
+    fn inventory(state:&Path)->Vec<(String,Vec<u8>)>{
+        let mut v=fs::read_dir(state).unwrap().map(|e|{let e=e.unwrap();(e.file_name().into_string().unwrap(),fs::read(e.path()).unwrap())}).collect::<Vec<_>>();
+        v.sort_by(|a,b|a.0.cmp(&b.0));v
+    }
+    #[test]
+    fn healthy_wal_worker(){
+        let Some(p)=std::env::var_os("CS_DIRECT_INDEX_WAL_TEST_STATE")else{return};
+        let state=PathBuf::from(p).canonicalize().unwrap();
+        let parent=state.parent().unwrap();
+        assert_eq!(state.file_name().unwrap(),"state");assert_eq!(parent.parent(),Some(std::env::temp_dir().canonicalize().unwrap().as_path()));
+        assert!(parent.file_name().unwrap().to_str().unwrap().starts_with("cloudsync-direct-wal-fixture-"));
+        let db=Connection::open_with_flags(state.join(DB),OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        crate::clientdb::register(&db).unwrap();crate::range_tree::register(&db).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
+        if std::env::var_os("CS_DIRECT_INDEX_WAL_RESTART").is_some(){
+        let t=db.unchecked_transaction().unwrap();
+        for n in 0..32{
+            t.execute("INSERT INTO meta(key,value) VALUES(?1,?2)",[format!("direct_wal_previous_{n}"),"x".repeat(6144)]).unwrap();
+        }
+        t.commit().unwrap();
+        let old_len=state.join(WAL).metadata().unwrap().len();
+        let (busy,frames,done):(i64,i64,i64)=db.query_row("PRAGMA wal_checkpoint(RESTART)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert!(busy==0&&frames>10&&done==frames);
+        db.execute("INSERT INTO meta(key,value) VALUES('direct_wal_test_marker','committed after ordinary checkpoint restart')",[]).unwrap();
+        assert_eq!(state.join(WAL).metadata().unwrap().len(),old_len);
+    }else if std::env::var_os("CS_DIRECT_INDEX_WAL_WRONG").is_some(){
+            db.execute("UPDATE meta SET value='foreign fixture root' WHERE key='root'",[]).unwrap();
+        }else{db.execute("INSERT INTO meta(key,value) VALUES('direct_wal_test_marker','committed but uncheckpointed')",[]).unwrap();}
+        assert!(state.join(WAL).metadata().unwrap().len()>32);
+        // OS closes handles on the isolated child exit, but no SQLite clean-close
+        // checkpoint runs. No process other than this fixture owns the paths.
+        std::mem::forget(db);
+    }
+    fn committed_wal(root:&Path,state:&Path,wrong:bool){
+        let index=crate::index::Index::open(&state.join(DB),root).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('direct_destination','synthetic destination')",[]).unwrap();drop(index);
+        assert!(sidecars(state).unwrap().is_empty());
+        let mut child=std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact","direct::direct_index_preflight::tests::healthy_wal_worker","--test-threads=1"])
+            .env("CS_DIRECT_INDEX_WAL_TEST_STATE",state).env_remove("CS_DIRECT_INDEX_WAL_WRONG").env_remove("CS_DIRECT_INDEX_WAL_RESTART");
+        if wrong{child.env("CS_DIRECT_INDEX_WAL_WRONG","1");}
+        let output=child.output().unwrap();assert!(output.status.success(),"isolated WAL fixture worker failed");
+        assert!(state.join(WAL).metadata().unwrap().len()>32);
+    }
+    #[test]
+    fn healthy_committed_wal_admission_and_recovery_preserve_bytes(){
+        let(_t,root,state)=fixture();committed_wal(&root,&state,false);
+        let before=inventory(&state);
+        let checked=DirectIndexPreflight::inspect(&root,&state,false,false).unwrap();
+        assert_eq!(inventory(&state),before);
+        let w=Workspace::open(&root,&state).unwrap();checked.verify_locked(&w).unwrap();
+        let index=crate::index::Index::open(&state.join(DB),&root).unwrap();
+        assert_eq!(query_meta(&index.db,"direct_wal_test_marker").unwrap().as_deref(),Some("committed but uncheckpointed"));
+        drop(index);drop(w);
+        // A normal clean shutdown can reopen by the ordinary no-sidecar path.
+        let clean=inventory(&state);drop(DirectIndexPreflight::inspect(&root,&state,false,false).unwrap());assert_eq!(inventory(&state),clean);
+    }
+
+    fn restarted_wal(root:&Path,state:&Path){
+        let index=crate::index::Index::open(&state.join(DB),root).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('direct_destination','synthetic destination')",[]).unwrap();drop(index);
+        assert!(sidecars(state).unwrap().is_empty());
+        let output=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","direct::direct_index_preflight::tests::healthy_wal_worker","--test-threads=1"])
+            .env("CS_DIRECT_INDEX_WAL_TEST_STATE",state)
+            .env_remove("CS_DIRECT_INDEX_WAL_WRONG").env("CS_DIRECT_INDEX_WAL_RESTART","1")
+            .output().unwrap();
+        assert!(output.status.success(),"ordinary SQLite restart fixture failed");
+    }
+    #[test]
+    fn ordinary_wal_restart_with_verified_previous_extent_preserves_and_recovers(){
+        let(_t,root,state)=fixture();restarted_wal(&root,&state);
+        let before=inventory(&state);
+        let check=DirectIndexPreflight::inspect(&root,&state,false,false).unwrap();
+        assert_eq!(inventory(&state),before,"ordinary preflight must not alter DB, WAL or SHM");
+        let w=Workspace::open(&root,&state).unwrap();check.verify_locked(&w).unwrap();
+        let index=crate::index::Index::open(&state.join(DB),&root).unwrap();
+        assert_eq!(query_meta(&index.db,"direct_wal_test_marker").unwrap().as_deref(),Some("committed after ordinary checkpoint restart"));
+        assert_eq!(query_meta(&index.db,"direct_destination").unwrap().as_deref(),Some("synthetic destination"));
+        assert_eq!(query_meta(&index.db,"direct_wal_previous_31").unwrap().unwrap().len(),6144);
+    }
+    #[test]
+    fn restarted_wal_with_ambiguous_partial_tail_is_refused_without_mutation(){
+        use std::io::Write;
+        let(_t,root,state)=fixture();restarted_wal(&root,&state);
+        // Negative control: one deliberately incomplete trailing byte in this
+        // disposable *test* WAL; not a recovery procedure and never archived user data.
+        let mut output=OpenOptions::new().append(true).open(state.join(WAL)).unwrap();
+        output.write_all(&[0]).unwrap();output.sync_all().unwrap();drop(output);
+        let before=inventory(&state);
+        let failure=match DirectIndexPreflight::inspect(&root,&state,false,false){
+            Err(error)=>error,Ok(_)=>panic!("an ambiguous partial tail was admitted"),
+        };
+        assert!(format!("{failure:#}").contains("ambiguous tail"));
+        assert_eq!(inventory(&state),before);
+        assert!(!root.join(model::WORK).exists());
+    }
+
+    #[test]
+    fn wal_wrong_binding_rejected_without_origins_changed(){
+        let(_t,root,state)=fixture();committed_wal(&root,&state,true);
+        let before=inventory(&state);assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err());
+        assert_eq!(inventory(&state),before);assert!(!root.join(model::WORK).exists());
+    }
+    #[test]
+    fn direct_fresh_empty_and_marker_allowed_unknown_state_refused(){
+        let(_t,root,state)=fixture();
+        assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err());
+        assert!(DirectIndexPreflight::inspect(&root,&state,true,false).unwrap().is_fresh());
+        assert!(inventory(&state).is_empty());
+        fs::write(state.join("ordinary-neighbor.txt"),b"retain external").unwrap();
+        let before=inventory(&state);
+        let pending=DirectIndexPreflight::inspect(&root,&state,true,false).unwrap();assert_eq!(inventory(&state),before);
+        let w=Workspace::open(&root,&state).unwrap();pending.verify_locked(&w).unwrap();drop(w);
+        assert_eq!(fs::read(state.join("ordinary-neighbor.txt")).unwrap(),b"retain external");
+        let before=inventory(&state);assert!(DirectIndexPreflight::inspect(&root,&state,true,true).is_err());assert_eq!(inventory(&state),before);
+        let internal=root.join(model::WORK).join(model::INTERNAL_INDEX);
+        crate::model::prepare_state_directory(&root,&internal,true).unwrap();
+        let before=inventory(&internal);assert!(DirectIndexPreflight::inspect(&root,&internal,true,false).unwrap().is_fresh());assert_eq!(inventory(&internal),before);
+        File::create(internal.join("instance.lock")).unwrap();
+        let before=inventory(&internal);assert!(DirectIndexPreflight::inspect(&root,&internal,true,false).is_err());
+        let pending=DirectIndexPreflight::inspect(&root,&internal,true,true).unwrap();assert_eq!(inventory(&internal),before);
+        let w=Workspace::open(&root,&internal).unwrap();pending.verify_locked(&w).unwrap();
+        let(_u,root2,state2)=fixture();fs::write(state2.join("exclusions.manual.txt"),b"reserved state").unwrap();
+        let before=inventory(&state2);assert!(DirectIndexPreflight::inspect(&root2,&state2,true,false).is_err());assert_eq!(inventory(&state2),before);
+        let(_v,root3,state3)=fixture();fs::create_dir(state3.join("unknown-history")).unwrap();
+        assert!(DirectIndexPreflight::inspect(&root3,&state3,true,false).is_err());assert!(state3.join("unknown-history").is_dir());
+    }
+    #[test]
+    fn external_neighbor_change_during_admission_is_refused(){
+        let(_t,root,state)=fixture();let neighbor=state.join("ordinary-neighbor.txt");fs::write(&neighbor,b"old").unwrap();
+        let pending=DirectIndexPreflight::inspect(&root,&state,true,false).unwrap();
+        let w=Workspace::open(&root,&state).unwrap();fs::write(&neighbor,b"changed bytes").unwrap();
+        assert!(pending.verify_locked(&w).is_err());assert_eq!(fs::read(neighbor).unwrap(),b"changed bytes");assert!(!state.join(DB).exists());
+    }
+}

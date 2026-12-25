@@ -13,6 +13,8 @@ pub struct Rules{
     defaults:bool,
     paths:BTreeSet<String>,
     patterns:BTreeSet<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    allow_scope:Option<(u64,crate::allow_roots::Selection)>,
     #[serde(skip)]
     matcher:Arc<Matcher>,
 }
@@ -59,7 +61,7 @@ impl Rules{
             let g=GlobBuilder::new(p).literal_separator(true).backslash_escape(false).build()?;
             if p.contains('/'){path.add(g);}else{basename.add(g);}
         }
-        Ok(Self{defaults,paths,patterns,matcher:Arc::new(Matcher{basename:basename.build()?,path:path.build()?})})
+        Ok(Self{defaults,paths,patterns,allow_scope:None,matcher:Arc::new(Matcher{basename:basename.build()?,path:path.build()?})})
     }
     pub fn read(state:&Path)->Result<Self>{
         let custom=read_text(&state.join("exclusions.txt"))?;
@@ -67,9 +69,16 @@ impl Rules{
         let integration=if std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_CLIENT").as_deref()==Some(std::ffi::OsStr::new("1")){"\nglob:.document-indexer-*"}else{""};
         Self::parse(&format!("{custom}\n{manual}{integration}"))
     }
-    pub fn is_empty(&self)->bool{!self.defaults&&self.paths.is_empty()&&self.patterns.is_empty()}
-    pub fn excludes(&self,p:&str)->bool{
-        if self.is_empty(){return false;}
+    /// Only a backend that has verified its configured binding may attach
+    /// this previously validated client-local policy. Old unconfigured
+    /// clients retain the original serialized Rules shape.
+    pub fn with_selection_policy(mut self,policy:&crate::allow_roots::Policy)->Self{
+        if policy.revision()!=0{self.allow_scope=Some((policy.revision(),policy.selection().clone()));}
+        self
+    }
+    pub fn is_empty(&self)->bool{!self.defaults&&self.paths.is_empty()&&self.patterns.is_empty()&&self.allow_scope.is_none()}
+    fn manual_excludes(&self,p:&str)->bool{
+        if !self.defaults&&self.paths.is_empty()&&self.patterns.is_empty(){return false;}
         let p=p.to_lowercase();
         if self.paths.contains(&p)||self.matcher.path.is_match(&p){return true;}
         let mut start=0;
@@ -79,12 +88,27 @@ impl Rules{
         }
         self.matcher.basename.is_match(&p[start..])
     }
+    pub fn scope(&self,p:&str)->crate::allow_roots::Scope{
+        use crate::allow_roots::Scope;
+        if p.split('/').any(|part|part.eq_ignore_ascii_case(crate::model::WORK)){return Scope::Exclude}
+        if self.manual_excludes(p){return Scope::Exclude}
+        self.allow_scope.as_ref().map_or(Scope::Include,|(_,selection)|selection.classify(p,false).unwrap_or(Scope::Exclude))
+    }
+    /// Traversal-only ancestors are not transfer or deletion targets.
+    pub fn excludes(&self,p:&str)->bool{self.scope(p)!=crate::allow_roots::Scope::Include}
+    pub fn may_scan(&self,p:&str,is_directory:bool)->bool{
+        match self.scope(p){crate::allow_roots::Scope::Include=>true,crate::allow_roots::Scope::TraverseOnly=>is_directory,crate::allow_roots::Scope::Exclude=>false}
+    }
     /// Explicitly selected descendants are known even before they are indexed.
     /// Wildcard descendants are checked against the index during reconciliation.
     pub fn intersects(&self,p:&str)->bool{
         if self.excludes(p){return true;}
         let prefix=format!("{}/",p.to_lowercase());
-        self.paths.range(prefix.clone()..).next().is_some_and(|r|r.starts_with(&prefix))
+        if self.paths.range(prefix.clone()..).next().is_some_and(|r|r.starts_with(&prefix)){return true}
+        if let Some((_,crate::allow_roots::Selection::Overrides{prefix:policy,..}))=&self.allow_scope{
+            if policy.iter().any(|(r,include)|!*include&&r.starts_with(&prefix)){return true}
+        }
+        false
     }
     pub fn globs(&self)->impl Iterator<Item=&str>{
         self.patterns.iter().map(String::as_str).chain(DEFAULT_GLOBS.iter().copied().filter(|_|self.defaults))
@@ -130,6 +154,29 @@ mod tests{
         assert!(!rules.intersects("database"));
         for invalid in ["../outside","/absolute","C:/file",".cloudsync-work/x","a/*","a//b","glob:../x","glob:/foo","glob:a//b"]{
             assert!(Rules::parse(invalid).is_err(),"{invalid}");
+        }
+    }
+    #[test]
+    fn reserved_work_components_are_hard_excluded_even_without_selection(){
+        use crate::allow_roots::{Scope,Selection};
+        for input in ["","@no-defaults","glob:private"]{
+            let plain=Rules::parse(input).unwrap();
+            let mut all=plain.clone();
+            // The selection value is a test input, not a grant or persisted policy.
+            all.allow_scope=Some((1,Selection::All));
+            for rules in [&plain,&all]{
+                for p in [".cloudsync-work",".CLOUDSYNC-WORK/index","docs/.cloudsync-work/index","docs/.CloudSync-Work/data/object"]{
+                    assert_eq!(rules.scope(p),Scope::Exclude,"{p}");
+                    assert!(rules.excludes(p),"{p}");
+                    assert!(!rules.may_scan(p,true),"{p}");
+                    assert!(!rules.may_scan(p,false),"{p}");
+                    assert!(rules.intersects(p),"{p}");
+                }
+                for p in ["docs","docs/.cloudsync-workx","docs/.cloudsync-work-old/file","docs/foo.cloudsync-work/file","docs/work/index"]{
+                    assert_eq!(rules.scope(p),Scope::Include,"{p}");
+                    assert!(rules.may_scan(p,true),"{p}");
+                }
+            }
         }
     }
     #[test]

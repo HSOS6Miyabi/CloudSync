@@ -1,0 +1,121 @@
+use super::*;
+use super::backup_binding::{Binding as BackupBinding, Decision as BackupDecision, Ledger as BackupLedger, VerifiedRepository as BackupVerified};
+fn freeze_backup_scope(config:&Config)->Result<Option<(Config,String)>>{
+    if !matches!(config.backend.as_str(),"webdav"|"ftps"){return Ok(None)}
+    let mut scoped=config.clone();
+    // Resolve only scope fields. Normal Config::open resolves actual
+    // credentials and constructs the immutable verified TLS transport.
+    for key in ["endpoint","root","username","user"]{
+        if let Some(reference)=scoped.credentials.remove(key) {
+            let resolved=std::env::var(reference).context("missing configured backup scope")?;
+            scoped.options.insert(key.into(),resolved);
+        }
+    }
+    let endpoint=scoped.options.get("endpoint").context("missing backup endpoint")?;
+    let scheme=reqwest::Url::parse(endpoint)?.scheme().to_owned();
+    if scoped.backend=="webdav"&&scheme=="http"{return Ok(None)}
+    ensure!((scoped.backend=="webdav"&&scheme=="https")||(scoped.backend=="ftps"&&scheme=="ftps"),"invalid TLS backup endpoint");
+    // No stable principal for bearer token is available; reject unknown
+    // principal rather than silently assume it is the same account.
+    if scoped.backend=="webdav"{
+        ensure!(!scoped.credentials.contains_key("token")&&!scoped.options.get("token").is_some_and(|s|!s.is_empty()),"backup TLS profile binding requires a named WebDAV account");
+    }
+    let name=if scoped.backend=="webdav"{"username"}else{"user"};
+    let account=scoped.options.get(name).filter(|s|!s.is_empty()).context("backup TLS profile binding requires a named account")?;
+    let root=scoped.options.get("root").map(String::as_str).unwrap_or("/");
+    let digest=model::digest(&serde_json::to_vec(&("backup-destination-scope-v1",&scoped.backend,endpoint,root,account))?);
+    Ok(Some((scoped,digest)))
+}
+pub(super) fn backup_identity_read(config:&Config,store:&Store,password:&str)->Result<String>{
+    // Normal authenticated exact repository identity from the same verified
+    // Store; no local cache, lock file or remote snapshot write.
+    let backends=RepositoryBackends::new(Arc::new(backend(config,store.clone())?),None);
+    let mut opts=RepositoryOptions::default();opts.no_cache=true;
+    let repo=Repository::new(&opts,&backends)?.open(&credentials(password)?)?;
+    Ok(repo.config().id.to_hex().as_str().to_owned())
+}
+#[derive(Serialize)]
+pub struct BackupProfileIdentity{repository:String,destination:String,trust:String}
+pub fn backup_profile_inspect(config:&Config,password:&str)->Result<BackupProfileIdentity>{
+    let (scoped,destination)=freeze_backup_scope(config)?.context("TLS backup binding supports HTTPS WebDAV and FTPS only")?;
+    let store=scoped.open()?;
+    let (trust,_)=store.tls_trust_binding().context("TLS backup trust unavailable")?;
+    let repository=backup_identity_read(&scoped,&store,password)?;
+    Ok(BackupProfileIdentity{repository,destination,trust:trust.into()})
+}
+/// Explicit fresh setup or revalidation. Workspace exclusive lock spans
+/// pending proof and publication. Never infer ownership of a legacy index.
+pub fn bind_backup_profile(root:&Path,state:&Path,config:&Config,password:&str,expected_repository:&str,revalidate:bool)->Result<BackupProfileIdentity>{
+    ensure!(model::valid_hash(expected_repository),"expected authenticated repository identity required");
+    let (scoped,destination)=freeze_backup_scope(config)?.context("TLS backup binding supports HTTPS WebDAV and FTPS only")?;
+    let w=Workspace::open(root,state)?;w.verify()?;
+    let ledger=BackupLedger::open(&w.state)?;
+    if !revalidate{ledger.require_fresh_state()?;}
+    else{let old=ledger.current()?.context("legacy backup trust is unbound; create a new profile without migrating old state")?;old.verify_destination(&destination)?;old.verify_repository(expected_repository)?;}
+    let store=scoped.open()?;store.check_disjoint(&w.root,&w.state)?;
+    let (trust,_)=store.tls_trust_binding().context("TLS backup trust unavailable")?;
+    if revalidate{
+        let pending=ledger.begin_explicit_rotation(&destination,expected_repository,trust)?;
+        let repository=backup_identity_read(&scoped,&store,password)?;
+        ensure!(repository==expected_repository,"backup repository identity changed");
+        let verified=BackupVerified::from_authenticated_session(&destination,&repository,trust)?;
+        w.verify()?;
+        ledger.commit_rotation_under_workspace_lock(pending,&verified)?;
+    }else{
+        let BackupDecision::Fresh(pending)=ledger.begin_verified_new_profile(&destination,trust)? else{anyhow::bail!("backup state already bound")};
+        let repository=backup_identity_read(&scoped,&store,password)?;
+        ensure!(repository==expected_repository,"backup repository identity changed");
+        let verified=BackupVerified::from_authenticated_session(&destination,&repository,trust)?;
+        w.verify()?;
+        ledger.commit_fresh(pending,&verified)?;
+    }
+    Ok(BackupProfileIdentity{repository:expected_repository.into(),destination,trust:trust.into()})
+}
+/// Read persistent binding before remote locks; legacy TLS and downgrades
+/// are rejected. All subsequent operations use this immutable Store.
+pub(super) fn ready_backup_store(w:&Workspace,config:&Config)->Result<(Config,Store,Option<BackupBinding>)>{
+    let ledger=BackupLedger::open(&w.state)?;
+    let prior=ledger.current()?;
+    match freeze_backup_scope(config)?{
+        Some((scoped,destination))=>{
+            let old=prior.context("backup TLS trust is unbound; explicit setup for a new state is required")?;
+            old.verify_destination(&destination)?;
+            let store=scoped.open()?;
+            let (trust,_)=store.tls_trust_binding().context("TLS backup trust unavailable")?;
+            let bound=ledger.check_existing(&destination,trust)?;
+            Ok((scoped,store,Some(bound)))
+        },
+        None=>{ensure!(prior.is_none(),"backup certificate trust is no longer established");Ok((config.clone(),config.open()?,None))}
+    }
+}
+/// Existing authenticated Session must not use a different trust transport
+/// for recovery or incremental writer operations.
+pub(super) fn checked_session_store(config:&Config,session:&SharedSession)->Result<Store>{
+    let (destination,trust)={let prior=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+        (prior.destination.clone(),prior.store.tls_trust_binding().map(|(marker,explicit)|(marker.to_owned(),explicit)))};
+    ensure!(destination==config.destination_fingerprint()?,"repository destination changed");
+    let store=config.open()?;
+    ensure!(trust.as_ref().map(|(marker,explicit)|(marker.as_str(),*explicit))==store.tls_trust_binding(),"repository certificate trust has changed; explicit revalidation is required");
+    Ok(store)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn fixture()->Config{Config{backend:"webdav".into(),options:std::collections::BTreeMap::from([
+      ("endpoint".into(),"https://127.0.0.1:1/dav".into()),("root".into(),"/fixture".into()),
+      ("username".into(),"fixture".into()),("password".into(),"synthetic".into()),
+      ("tls_ca_file".into(),"synthetic-first-path".into())
+    ]),credentials:Default::default()}}
+    #[test]fn scope_keeps_same_account_but_rejects_unknown_and_different(){
+        let a=fixture();let (_,orig)=freeze_backup_scope(&a).unwrap().unwrap();
+        let mut b=a.clone();b.options.insert("tls_ca_file".into(),"synthetic-moved-path".into());b.options.insert("password".into(),"synthetic-new-password".into());
+        assert_eq!(freeze_backup_scope(&b).unwrap().unwrap().1,orig);
+        b.options.insert("username".into(),"other".into());assert_ne!(freeze_backup_scope(&b).unwrap().unwrap().1,orig);
+        b=a.clone();b.options.insert("root".into(),"/different".into());assert_ne!(freeze_backup_scope(&b).unwrap().unwrap().1,orig);
+        b=a.clone();b.options.insert("endpoint".into(),"https://127.0.0.1:2/dav".into());assert_ne!(freeze_backup_scope(&b).unwrap().unwrap().1,orig);
+        b=a.clone();b.options.insert("token".into(),"synthetic".into());assert!(freeze_backup_scope(&b).is_err());
+        b=a.clone();b.options.remove("username");assert!(freeze_backup_scope(&b).is_err());
+        b=a.clone();b.options.insert("endpoint".into(),"http://127.0.0.1:1/dav".into());assert!(freeze_backup_scope(&b).unwrap().is_none());
+        b.backend="local".into();assert!(freeze_backup_scope(&b).unwrap().is_none());
+    }
+}

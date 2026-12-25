@@ -1,0 +1,313 @@
+//! Native SFTP protocol adapter for a dedicated verified Direct session.
+//! Caller supplies a distinct, normally host/account-verified SSH session and root.
+//! Only the standard "sftp" subsystem is requested; no remote commands.
+use anyhow::{bail,ensure,Context,Result};
+use bytes::BytesMut;
+use openssh_sftp_client::{Sftp,SftpOptions};
+use std::{future::Future,io::{Read,Write,ErrorKind},net::TcpStream,num::NonZeroU64,path::{Path,PathBuf},
+sync::{Arc,OnceLock,atomic::{AtomicBool,Ordering}},time::Duration};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt},sync::mpsc,task::JoinHandle};
+
+#[cfg(windows)]
+mod readiness{
+ use super::*;use std::os::windows::io::AsRawSocket;
+ use windows_sys::Win32::Networking::WinSock::{WSACreateEvent,WSACloseEvent,WSASetEvent,WSAResetEvent,WSAEventSelect,WSAWaitForMultipleEvents,WSAEnumNetworkEvents,WSANETWORKEVENTS,FD_READ,FD_WRITE,FD_CLOSE};
+ pub struct Wake(isize);
+ impl Wake{fn new()->Result<Self>{let h=unsafe{WSACreateEvent()};ensure!(h!=0,"SFTP readiness event unavailable");Ok(Self(h))}pub fn wake(&self){unsafe{WSASetEvent(self.0 as usize as *mut core::ffi::c_void);}}}
+ impl Drop for Wake{fn drop(&mut self){unsafe{WSACloseEvent(self.0);}}}
+ pub struct Wait{socket:usize,network:Wake}
+ impl Wait{
+   pub fn new(s:&ssh2::Session)->Result<(Self,Arc<Wake>)>{let socket=s.as_raw_socket() as usize;let network=Wake::new()?;ensure!(unsafe{WSAEventSelect(socket,network.0,(FD_READ|FD_WRITE|FD_CLOSE) as i32)}==0,"SFTP socket readiness setup failed");Ok((Self{socket,network},Arc::new(Wake::new()?)))}
+   pub fn wait(&mut self,w:&Wake,_read:bool,_write:bool)->Result<()>{
+      let events=[self.network.0 as usize as *mut core::ffi::c_void,w.0 as usize as *mut core::ffi::c_void];
+      let r=unsafe{WSAWaitForMultipleEvents(2,events.as_ptr(),0,u32::MAX,0)};
+      match r{0=>{let mut report:WSANETWORKEVENTS=unsafe{core::mem::zeroed()};ensure!(unsafe{WSAEnumNetworkEvents(self.socket,self.network.0,&mut report)}==0,"SFTP real socket event read failed");},1=>{unsafe{WSAResetEvent(w.0 as usize as *mut core::ffi::c_void);}},_=>bail!("SFTP socket wait failed")}
+      Ok(())
+   }
+ }
+ impl Drop for Wait{fn drop(&mut self){unsafe{WSAEventSelect(self.socket,0,0);}}}
+}
+#[cfg(unix)]
+mod readiness{
+ use super::*;use std::os::{fd::AsRawFd,unix::net::UnixStream};
+ pub struct Wake(std::sync::Mutex<UnixStream>);
+ impl Wake{pub fn wake(&self){if let Ok(mut s)=self.0.lock(){let _=s.write(&[1]);}}}
+ pub struct Wait{socket:std::os::fd::RawFd,wake:UnixStream}
+ impl Wait{
+   pub fn new(s:&ssh2::Session)->Result<(Self,Arc<Wake>)>{let(a,b)=UnixStream::pair()?;a.set_nonblocking(true)?;b.set_nonblocking(true)?;Ok((Self{socket:s.as_raw_fd(),wake:a},Arc::new(Wake(std::sync::Mutex::new(b)))))}
+   pub fn wait(&mut self,_wake:&Wake,read:bool,write:bool)->Result<()>{
+      let flags=(if read{libc::POLLIN}else{0})|(if write{libc::POLLOUT}else{0});
+      let mut fds=[libc::pollfd{fd:self.socket,events:flags,revents:0},libc::pollfd{fd:self.wake.as_raw_fd(),events:libc::POLLIN,revents:0}];
+      loop{let n=unsafe{libc::poll(fds.as_mut_ptr(),2,-1)};if n>=0{break}if std::io::Error::last_os_error().kind()!=ErrorKind::Interrupted{bail!("SFTP socket wait failed")}}
+      if fds[1].revents&libc::POLLIN!=0{let mut b=[0u8;64];loop{match self.wake.read(&mut b){Ok(0)=>break,Ok(_)=>{},Err(e) if e.kind()==ErrorKind::WouldBlock=>break,Err(_)=>bail!("SFTP wake failed")}}}
+      Ok(())
+   }
+ }
+}
+
+fn bridge(mut channel:ssh2::Channel,session:ssh2::Session,mut wait:readiness::Wait,wake:Arc<readiness::Wake>,mut outbound:mpsc::Receiver<Vec<u8>>,inbound:mpsc::Sender<Vec<u8>>,stop:Arc<AtomicBool>)->Result<()>{
+ let mut out:Option<(Vec<u8>,usize)>=None;let mut input:Option<Vec<u8>>=None;let mut closed=false;let mut eof_sent=false;
+ while !stop.load(Ordering::Relaxed){
+   let mut progressed=false;
+   if out.is_none()&&!closed{match outbound.try_recv(){Ok(v)=>{out=Some((v,0));progressed=true;},Err(mpsc::error::TryRecvError::Disconnected)=>closed=true,Err(mpsc::error::TryRecvError::Empty)=>{}}}
+   if let Some((buf,offset))=out.as_mut(){match channel.write(&buf[*offset..]){Ok(n) if n>0=>{*offset+=n;progressed=true;},Ok(_)=>{},Err(e) if e.kind()==ErrorKind::WouldBlock=>{},Err(_)=>bail!("SFTP subsystem write failed")}if *offset==buf.len(){out=None;}}
+   if closed&&out.is_none()&&!eof_sent{match channel.send_eof(){Ok(())=>{eof_sent=true;progressed=true},Err(e) if e.code()==ssh2::ErrorCode::Session(-37)=>{},Err(_)=>bail!("SFTP subsystem EOF failed")}}
+   if let Some(buf)=input.take(){match inbound.try_send(buf){Ok(())=>progressed=true,Err(mpsc::error::TrySendError::Full(v))=>input=Some(v),Err(mpsc::error::TrySendError::Closed(_))=>return Ok(())}}
+   if input.is_none()&&!channel.eof(){let mut buf=[0u8;16384];match channel.read(&mut buf){Ok(n) if n>0=>{input=Some(buf[..n].to_vec());progressed=true},Ok(_)=>{},Err(e) if e.kind()==ErrorKind::WouldBlock=>{},Err(_)=>bail!("SFTP subsystem read failed")}}
+   if input.is_none()&&channel.eof(){return Ok(())}
+   if !progressed{
+      let directions=session.block_directions();let read=input.is_none()||matches!(directions,ssh2::BlockDirections::Inbound|ssh2::BlockDirections::Both);let write=out.is_some()||(closed&&!eof_sent)||matches!(directions,ssh2::BlockDirections::Outbound|ssh2::BlockDirections::Both);
+      wait.wait(&wake,read,write)?;
+   }
+ }
+ Ok(())
+}
+fn runtime()->Result<Arc<tokio::runtime::Runtime>>{
+ static RT:OnceLock<Result<Arc<tokio::runtime::Runtime>,String>>=OnceLock::new();
+ RT.get_or_init(||tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().map(Arc::new).map_err(|e|e.to_string())).as_ref().cloned().map_err(|_|anyhow::anyhow!("initialize native SFTP runtime"))
+}
+fn wait<T:Send,F:Future<Output=Result<T>>+Send>(r:&tokio::runtime::Runtime,f:F)->Result<T>{
+ if tokio::runtime::Handle::try_current().is_ok(){std::thread::scope(|s|s.spawn(move||r.block_on(f)).join().map_err(|_|anyhow::anyhow!("native SFTP worker failed"))?)}else{r.block_on(f)}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Caps{pub copy_data:bool,pub fsync:bool,pub statvfs:bool,pub posix_rename:bool}
+#[derive(Clone,Debug,PartialEq,Eq)]pub struct Exact{pub size:u64,pub blake3:String}
+impl Exact{fn valid(&self)->bool{self.blake3.len()==64&&self.blake3.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Publish{Confirmed{durability_verified:bool},Unsupported,Conflict,Pending}
+pub struct NativeSftp{client:Option<Sftp>,root:String,pub caps:Caps,rt:Arc<tokio::runtime::Runtime>,stop:Arc<AtomicBool>,wake:Arc<readiness::Wake>,send:JoinHandle<()>,recv:JoinHandle<()>,worker:Option<std::thread::JoinHandle<Result<()>>>}
+
+fn relative(p:&str)->bool{!p.is_empty()&&p.len()<=4096&&!p.starts_with('/')&&!p.ends_with('/')&&!p.contains(['\\',':','\0'])&&!p.chars().any(char::is_control)&&p.split('/').count()<=128&&p.split('/').all(|s|!s.is_empty()&&s!="."&&s!="..")}
+fn root_path(root:&str)->Result<String>{let r=if root=="/"{"/"}else{root.trim_end_matches('/')};ensure!(r=="/"||r.strip_prefix('/').is_some_and(relative),"invalid native SFTP root");Ok(r.to_string())}
+impl NativeSftp{
+ /// Takes a *dedicated* verified authenticated session, not the ordinary Store's legacy SFTP session.
+ pub fn open(session:ssh2::Session,control:TcpStream,configured_root:&str)->Result<Self>{
+    ensure!(session.authenticated(),"native SFTP requires authenticated session");
+    let root=root_path(configured_root)?;
+    let mut channel=session.channel_session()?;channel.subsystem("sftp")?;control.set_nonblocking(true)?;session.set_blocking(false);
+    let (readiness,wake)=readiness::Wait::new(&session)?;
+    let rt=runtime()?;let(client_pipe,bridge_pipe)=tokio::io::duplex(131072);let(read,write)=tokio::io::split(client_pipe);let(mut br,mut bw)=tokio::io::split(bridge_pipe);
+    let(otx,orx)=mpsc::channel(8);let(itx,mut irx)=mpsc::channel::<Vec<u8>>(8);let stop=Arc::new(AtomicBool::new(false));let worker_stop=stop.clone();let rw=wake.clone();let ww=wake.clone();let worker_wake=wake.clone();
+    let worker=std::thread::spawn(move||bridge(channel,session,readiness,worker_wake,orx,itx,worker_stop));
+    let send=rt.spawn(async move{let mut b=[0u8;16384];loop{match br.read(&mut b).await{Ok(0)|Err(_)=>break,Ok(n)=>{if otx.send(b[..n].to_vec()).await.is_err(){break}ww.wake();}}}drop(otx);ww.wake();});
+    let recv=rt.spawn(async move{while let Some(b)=irx.recv().await{rw.wake();if bw.write_all(&b).await.is_err(){break}}let _=bw.shutdown().await;rw.wake();});
+    let opened=wait(&rt,async{
+       let s=tokio::time::timeout(Duration::from_secs(10),Sftp::new(write,read,SftpOptions::default())).await.context("native SFTP negotiation timeout")??;
+       let mut fs=s.fs();let r=Path::new(&root);
+       ensure!(fs.canonicalize(r).await?==r&&fs.symlink_metadata(r).await?.file_type().is_some_and(|t|t.is_dir()),"native SFTP root not established");
+       let cap=Caps{copy_data:s.support_copy(),fsync:s.support_fsync(),statvfs:s.support_statvfs(),posix_rename:s.support_posix_rename()};
+       Ok((s,cap))
+    });
+    match opened{Ok((client,caps))=>Ok(Self{client:Some(client),root,caps,rt,stop,wake,send,recv,worker:Some(worker)}),Err(e)=>{stop.store(true,Ordering::Relaxed);wake.wake();send.abort();recv.abort();let _=worker.join();Err(e)}}
+ }
+ fn s(&self)->Result<&Sftp>{self.client.as_ref().context("native SFTP session closed")}
+ fn path(&self,p:&str)->Result<PathBuf>{ensure!(relative(p),"invalid native SFTP relative path");Ok(PathBuf::from(format!("{}/{}",self.root.trim_end_matches('/'),p)))}
+ async fn checked_parent(&self,p:&str)->Result<PathBuf>{
+    let path=self.path(p)?;let mut fs=self.s()?.fs();let root=Path::new(&self.root);ensure!(fs.symlink_metadata(root).await?.file_type().is_some_and(|t|t.is_dir())&&fs.canonicalize(root).await?==root,"native SFTP root changed");let parts:Vec<_>=p.split('/').collect();let mut prefix=String::new();
+    for part in &parts[..parts.len()-1]{if !prefix.is_empty(){prefix.push('/')}prefix.push_str(part);let current=self.path(&prefix)?;ensure!(fs.symlink_metadata(&current).await?.file_type().is_some_and(|t|t.is_dir())&&fs.canonicalize(&current).await?==current,"native SFTP parent scope not established");}Ok(path)
+ }
+ async fn existing(&self,p:&str)->Result<PathBuf>{
+    let path=self.checked_parent(p).await?;let mut fs=self.s()?.fs();ensure!(fs.symlink_metadata(&path).await?.file_type().is_some_and(|t|t.is_file())&&fs.canonicalize(&path).await?==path,"native SFTP file scope not established");Ok(path)
+ }
+ async fn matches_path(&self,p:&str,expected:&Exact)->Result<bool>{
+    ensure!(expected.valid(),"invalid expected hash");let path=self.existing(p).await?;
+    let mut f=self.s()?.open(&path).await?;if f.metadata().await?.len()!=Some(expected.size){f.close().await?;return Ok(false)}
+    let mut hasher=blake3::Hasher::new();let mut remaining=expected.size;
+    while remaining>0{let n=remaining.min(256*1024) as u32;let Some(b)=f.read(n,BytesMut::new()).await? else{f.close().await?;return Ok(false)};if b.is_empty()||b.len() as u64>remaining{f.close().await?;return Ok(false)}hasher.update(&b);remaining-=b.len() as u64;}
+    let end=f.read(1,BytesMut::new()).await?.is_none();let same=f.metadata().await?.len()==Some(expected.size);f.close().await?;Ok(end&&same&&hasher.finalize().to_hex().as_str()==expected.blake3)
+ }
+ async fn preserve_old(&self,dest:&str,history:&str,old:&Exact)->Result<bool>{
+    if self.matches_path(history,old).await.unwrap_or(false){return Ok(false)} // journal-owned prior history, verify before reuse
+    let from=self.existing(dest).await?;let to=self.checked_parent(history).await?;
+    let mut options=self.s()?.options();options.write(true).create_new(true);
+    let mut dst=options.open(&to).await?;let mut src=self.s()?.open(&from).await?;
+    if old.size>0&&self.caps.copy_data{src.copy_to(&mut dst,NonZeroU64::new(old.size).unwrap()).await?;}
+    else if old.size>0{let mut left=old.size;while left>0{let Some(b)=src.read(left.min(256*1024) as u32,BytesMut::new()).await? else{bail!("native SFTP history source changed")};ensure!(!b.is_empty()&&b.len() as u64<=left,"native SFTP history source changed");dst.write_all(&b).await?;left-=b.len() as u64}}
+    src.close().await?;
+    if self.caps.fsync{dst.sync_all().await?;}
+    dst.close().await?;ensure!(self.matches_path(history,old).await?,"native SFTP history verification failed");Ok(self.caps.fsync)
+ }
+ async fn do_publish(&self,stage:&str,dest:&str,history:&str,new:&Exact,old:&Exact)->Result<Publish>{
+    if !self.caps.posix_rename{return Ok(Publish::Unsupported)}
+    ensure!(stage!=dest&&stage!=history&&dest!=history&&new.valid()&&old.valid(),"invalid native SFTP publish identities");
+    // Caller owns a durable history reservation and cooperative destination lock.
+    if self.matches_path(dest,new).await.unwrap_or(false)&&self.matches_path(history,old).await.unwrap_or(false){return Ok(Publish::Confirmed{durability_verified:false})}
+    if !self.matches_path(stage,new).await.unwrap_or(false)||!self.matches_path(dest,old).await.unwrap_or(false){return Ok(Publish::Conflict)}
+    let prior=self.preserve_old(dest,history,old).await;
+    let Ok(mut durable)=prior else{return Ok(Publish::Pending)};
+    if self.caps.fsync{
+       let p=self.existing(stage).await?;let mut options=self.s()?.options();options.read(true).write(true);let mut f=options.open(&p).await?;if f.sync_all().await.is_err(){return Ok(Publish::Pending)}f.close().await?;
+       // Prior history reused cannot prove prior fsync, report uncertainty.
+       durable&=true;
+    }
+    if !self.matches_path(stage,new).await.unwrap_or(false)||!self.matches_path(dest,old).await.unwrap_or(false)||!self.matches_path(history,old).await.unwrap_or(false){return Ok(Publish::Conflict)}
+    let from=self.existing(stage).await?;let to=self.existing(dest).await?;if from==to{return Ok(Publish::Conflict)}
+    // Mature library chooses POSIX extension because actual handshake advertised it.
+    // There is NO standard rename/delete/retry fallback on uncertain mutation.
+    let _outcome=self.s()?.fs().rename(&from,&to).await;
+    if self.matches_path(dest,new).await.unwrap_or(false)&&self.matches_path(history,old).await.unwrap_or(false){Ok(Publish::Confirmed{durability_verified:durable})}else{Ok(Publish::Pending)}
+ }
+ pub fn publish_with_history(&self,stage:&str,dest:&str,history:&str,new:&Exact,old:&Exact)->Result<Publish>{
+   wait(&self.rt,async{match tokio::time::timeout(bounded_deadline(new.size.saturating_add(old.size)),self.do_publish(stage,dest,history,new,old)).await{Ok(r)=>r,Err(_)=>Ok(Publish::Pending)}})
+ }
+ pub fn capacity_root(&self)->Result<Option<(u64,u64)>>{
+   if !self.caps.statvfs{return Ok(None)}
+   wait(&self.rt,async{let r=tokio::time::timeout(Duration::from_secs(10),self.s()?.fs().statvfs(Path::new(&self.root))).await;match r{Ok(Ok(v)) if v.frsize>0&&v.bavail<=v.blocks=>Ok(v.blocks.checked_mul(v.frsize).zip(v.bavail.checked_mul(v.frsize))),_=>Ok(None)}})
+ }
+}
+impl Drop for NativeSftp{
+ fn drop(&mut self){
+    // Closing an uncertain channel must never issue another mutation.
+    self.stop.store(true,Ordering::Relaxed);self.wake.wake();self.send.abort();self.recv.abort();self.client.take();if let Some(worker)=self.worker.take(){let _=worker.join();}
+ }
+}
+
+
+#[derive(Clone,Debug,PartialEq,Eq)]pub struct RangePart{pub source:String,pub source_exact:Exact,pub offset:u64,pub range:Exact}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum StageCopy{Verified{durability_verified:bool},Unsupported,Conflict,Pending}
+fn bounded_deadline(bytes:u64)->Duration{
+    // Allow long real file verification; exceeding budget is an uncertain/pending
+    // stage, not permission to replay or remove it.
+    Duration::from_secs(120u64.saturating_add(bytes/(1024*1024)).min(24*60*60))
+}
+impl NativeSftp{
+ async fn region_matches(&self,part:&RangePart)->Result<bool>{
+    use tokio::io::AsyncSeekExt;
+    ensure!(part.range.valid()&&part.range.size>0&&part.offset.checked_add(part.range.size).is_some_and(|end|end<=part.source_exact.size),"invalid native SFTP range");
+    let path=self.existing(&part.source).await?;let mut f=self.s()?.open(&path).await?;
+    f.seek(std::io::SeekFrom::Start(part.offset)).await?;
+    let mut hasher=blake3::Hasher::new();let mut remaining=part.range.size;
+    while remaining>0{let Some(b)=f.read(remaining.min(256*1024) as u32,BytesMut::new()).await? else{f.close().await?;return Ok(false)};if b.is_empty()||b.len() as u64>remaining{f.close().await?;return Ok(false)}hasher.update(&b);remaining-=b.len() as u64;}
+    f.close().await?;Ok(hasher.finalize().to_hex().as_str()==part.range.blake3)
+ }
+ /// Copy verified immutable-source ranges to a new stage, NEVER publish or remove original packs.
+ /// A caller must separately verify the resulting manifest/identity before normal publication.
+ async fn do_ranges(&self,parts:&[RangePart],dest:&str,expected:&Exact)->Result<StageCopy>{
+    use tokio::io::AsyncSeekExt;
+    if !self.caps.copy_data{return Ok(StageCopy::Unsupported)}
+    ensure!(!parts.is_empty()&&parts.len()<=256&&expected.valid(),"invalid native SFTP range set");
+    let mut total=0u64;let mut sources=std::collections::BTreeMap::<&str,&Exact>::new();
+    for part in parts{
+      ensure!(part.source!=dest&&part.source_exact.valid()&&part.range.valid()&&part.range.size>0,"invalid native SFTP range source");
+      ensure!(part.offset.checked_add(part.range.size).is_some_and(|end|end<=part.source_exact.size),"native SFTP range outside source");
+      total=total.checked_add(part.range.size).context("native SFTP range total overflow")?;
+      if let Some(prior)=sources.insert(part.source.as_str(),&part.source_exact){
+        ensure!(prior==&part.source_exact,"inconsistent identity for repeated native SFTP range source");
+      }
+
+    }
+    ensure!(total==expected.size,"native SFTP range manifest size mismatch");
+    for (source,exact) in &sources{if !self.matches_path(source,exact).await.unwrap_or(false){return Ok(StageCopy::Conflict)}}
+    for part in parts{if !self.region_matches(part).await.unwrap_or(false){return Ok(StageCopy::Conflict)}}
+    let dst=self.checked_parent(dest).await?;let mut options=self.s()?.options();options.write(true).create_new(true);
+    let mut stage=match options.open(&dst).await{Ok(s)=>s,Err(_)=>return Ok(StageCopy::Pending)};
+    for part in parts{
+      let from=self.existing(&part.source).await?;
+      let mut f=self.s()?.open(&from).await?;
+      if f.seek(std::io::SeekFrom::Start(part.offset)).await.is_err()||f.copy_to(&mut stage,NonZeroU64::new(part.range.size).unwrap()).await.is_err(){return Ok(StageCopy::Pending)}
+      f.close().await?;
+    }
+    if self.caps.fsync&&stage.sync_all().await.is_err(){return Ok(StageCopy::Pending)}
+    stage.close().await?;
+    if !self.matches_path(dest,expected).await.unwrap_or(false){return Ok(StageCopy::Pending)}
+    for (source,exact) in &sources{if !self.matches_path(source,exact).await.unwrap_or(false){return Ok(StageCopy::Conflict)}}
+    Ok(StageCopy::Verified{durability_verified:self.caps.fsync})
+ }
+ pub fn copy_ranges_to_fresh(&self,parts:&[RangePart],dest:&str,expected:&Exact)->Result<StageCopy>{
+    let bytes=parts.iter().fold(expected.size,|a,p|a.saturating_add(p.source_exact.size).saturating_add(p.range.size));
+    wait(&self.rt,async{match tokio::time::timeout(bounded_deadline(bytes),self.do_ranges(parts,dest,expected)).await{Ok(r)=>r,Err(_)=>Ok(StageCopy::Pending)}})
+ }
+}
+
+impl NativeSftp {
+ async fn observe(&self,p:&str,limit:u64)->Result<Option<Exact>>{
+    use openssh_sftp_client::{Error, error::SftpErrorKind};
+    let path=self.checked_parent(p).await?;
+    let mut fs=self.s()?.fs();
+    let meta=match fs.symlink_metadata(&path).await {
+      Ok(m)=>m,
+      Err(Error::SftpError(SftpErrorKind::NoSuchFile,_))=>return Ok(None),
+      Err(e)=>return Err(e.into()),
+    };
+    ensure!(meta.file_type().is_some_and(|t|t.is_file())&&fs.canonicalize(&path).await?==path,"native SFTP file scope not established");
+    let size=meta.len().context("missing SFTP file length")?;
+    ensure!(size<=limit,"native SFTP observation limit exceeded");
+    let mut f=self.s()?.open(&path).await?;
+    ensure!(f.metadata().await?.len()==Some(size),"native SFTP observation changed");
+    let mut hasher=blake3::Hasher::new();let mut left=size;
+    while left>0{
+       let Some(b)=f.read(left.min(256*1024) as u32,BytesMut::new()).await? else{bail!("native SFTP observation shortened")};
+       ensure!(!b.is_empty()&&b.len() as u64<=left,"native SFTP observation changed");left-=b.len() as u64;hasher.update(&b);
+    }
+    ensure!(f.read(1,BytesMut::new()).await?.is_none()&&f.metadata().await?.len()==Some(size),"native SFTP observation changed");
+    f.close().await?;
+    ensure!(self.existing(p).await?==path,"native SFTP observation path changed");
+    Ok(Some(Exact{size,blake3:hasher.finalize().to_hex().to_string()}))
+ }
+ pub fn observe_exact(&self,p:&str,limit:u64)->Result<Option<Exact>>{
+    wait(&self.rt,async{tokio::time::timeout(bounded_deadline(limit),self.observe(p,limit)).await.context("native SFTP observation timed out")?})
+ }
+}
+impl NativeSftp {
+ /// Source must be a regular, immutable file under an explicitly owned local workspace.
+ pub fn stage_from_local_fresh(&self,p:&str,local_root:&Path,source:&Path,expected:&Exact)->Result<StageCopy>{
+   ensure!(expected.valid(),"invalid stage identity");
+   ensure!(local_root.is_absolute()&&source.is_absolute(),"local stage needs absolute paths");
+   let root_meta=std::fs::symlink_metadata(local_root)?;
+   ensure!(root_meta.is_dir()&&!root_meta.file_type().is_symlink(),"local stage root not established");
+   #[cfg(windows)]{
+      use std::os::windows::fs::MetadataExt;
+      ensure!(root_meta.file_attributes()&0x400==0,"local stage root reparse rejected");
+   }
+   let root=std::fs::canonicalize(local_root)?;
+   let actual=std::fs::canonicalize(source)?;
+   ensure!(actual.starts_with(&root)&&actual!=root,"local stage outside workspace");
+   let metadata=std::fs::symlink_metadata(source)?;
+   ensure!(metadata.is_file()&&!metadata.file_type().is_symlink()&&metadata.len()==expected.size,"local stage file not established");
+   let relative=source.strip_prefix(local_root).context("local stage requires explicit workspace path")?;
+   let mut current=local_root.to_path_buf();
+   for part in relative.components(){
+      ensure!(matches!(part,std::path::Component::Normal(_)),"invalid local stage path");
+      current.push(part);
+      let meta=std::fs::symlink_metadata(&current)?;
+      ensure!(!meta.file_type().is_symlink(),"local stage reparse rejected");
+      #[cfg(windows)]{
+         use std::os::windows::fs::MetadataExt;
+         ensure!(meta.file_attributes()&0x400==0,"local stage reparse rejected");
+      }
+   }
+   let mut input=std::fs::File::open(&actual)?;
+   ensure!(input.metadata()?.len()==expected.size,"local stage source changed");
+   wait(&self.rt,async{
+     let res=tokio::time::timeout(bounded_deadline(expected.size),async{
+       match self.observe(p,expected.size).await{
+         Ok(Some(found))=>{
+           if found!=*expected{return Ok(StageCopy::Conflict)}
+           let mut hasher=blake3::Hasher::new();let mut left=expected.size;let mut buffer=vec![0u8;256*1024];
+           while left>0{
+               let n=input.read(&mut buffer[..left.min(256*1024) as usize])?;
+               if n==0{return Ok(StageCopy::Conflict)}left-=n as u64;hasher.update(&buffer[..n]);
+           }
+           if input.read(&mut buffer[..1])?!=0||hasher.finalize().to_hex().as_str()!=expected.blake3{return Ok(StageCopy::Conflict)}
+           return Ok(StageCopy::Verified{durability_verified:false})
+         },
+         Ok(None)=>{},
+         Err(_)=>return Ok(StageCopy::Pending),
+       }
+       let path=self.checked_parent(p).await?;
+       let mut opts=self.s()?.options();opts.write(true).create_new(true);
+       let mut dst=match opts.open(&path).await{Ok(f)=>f,Err(_)=>return Ok(StageCopy::Pending)};
+       let mut buffer=vec![0u8;256*1024];let mut hasher=blake3::Hasher::new();let mut left=expected.size;
+       while left>0{
+          let len=left.min(buffer.len() as u64) as usize;
+          let n=input.read(&mut buffer[..len])?;
+          if n==0{return Ok(StageCopy::Conflict)}
+          hasher.update(&buffer[..n]);if dst.write_all(&buffer[..n]).await.is_err(){return Ok(StageCopy::Pending)}left-=n as u64;
+       }
+       if input.read(&mut buffer[..1])?!=0||hasher.finalize().to_hex().as_str()!=expected.blake3{return Ok(StageCopy::Conflict)}
+       if self.caps.fsync&&dst.sync_all().await.is_err(){return Ok(StageCopy::Pending)}
+       if dst.close().await.is_err(){return Ok(StageCopy::Pending)}
+       Ok(if self.matches_path(p,expected).await.unwrap_or(false){StageCopy::Verified{durability_verified:self.caps.fsync}}else{StageCopy::Pending})
+     }).await;
+     match res{Ok(r)=>r,Err(_)=>Ok(StageCopy::Pending)}
+   })
+ }
+}

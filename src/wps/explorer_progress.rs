@@ -7,11 +7,14 @@ use wps365_sdk::client::TransferProgress;
 #[derive(Clone,Copy,Default)]
 struct Folder{done:u64,total:u64}
 type Current=Arc<Mutex<(u64,Option<u64>)>>;
+#[derive(Clone,Copy)]
+pub(super) enum Direction{Upload,Download}
+impl Direction{fn as_str(self)->&'static str{match self{Self::Upload=>"upload",Self::Download=>"download"}}}
 
 pub(super) struct ExplorerPlan{
     root:PathBuf,
     shell:bool,
-    files:BTreeMap<PathBuf,Option<u64>>,
+    files:BTreeMap<PathBuf,(Option<u64>,Direction)>,
     folders:BTreeMap<PathBuf,Folder>,
     started:BTreeMap<PathBuf,Current>,
     touched:BTreeSet<PathBuf>,
@@ -34,11 +37,11 @@ fn display(path:&Path,done:u64,total:u64,active:bool){
         if std::env::var_os("CLOUDSYNC_CFAPI_TEST").is_some(){eprintln!("shell transfer update failed: {err:#}");}
     }
 }
-fn event(path:&str,phase:&str,completed:u64,total:Option<u64>){
+fn event(path:&str,phase:&str,direction:Direction,completed:u64,total:Option<u64>){
     // Stable, single-line agent protocol. Only a successful verified action
     // emits complete, even if the transport already consumed all bytes.
     println!("TRANSFER {}",serde_json::json!({
-        "path":path,"phase":phase,"completed_bytes":completed,"total_bytes":total
+        "path":path,"phase":phase,"direction":direction.as_str(),"completed_bytes":completed,"total_bytes":total
     }));
 }
 // Classify only typed, explicit permission denials. Authentication renewal,
@@ -74,11 +77,11 @@ fn relative(path:&Path,root:&Path)->String{
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\',"/")
 }
 impl ExplorerPlan{
-    pub(super) fn new(root:&Path,files:impl IntoIterator<Item=(PathBuf,Option<u64>)>,shell:bool)->Self{
+    pub(super) fn new(root:&Path,files:impl IntoIterator<Item=(PathBuf,(Option<u64>,Direction))>,shell:bool)->Self{
         let files:BTreeMap<_,_>=files.into_iter().filter(|(p,_)|p!=root&&p.starts_with(root)).collect();
         let mut folders:BTreeMap<PathBuf,Folder>=BTreeMap::new();
         if shell{
-            for (path,size) in &files{
+            for (path,(size,_)) in &files{
                 let Some(size)=*size else{continue;};
                 if size==0{continue;}
                 for folder in parents(path,root){
@@ -90,12 +93,12 @@ impl ExplorerPlan{
         Self{root:root.to_path_buf(),shell,files,folders,started:BTreeMap::new(),touched:BTreeSet::new()}
     }
     pub(super) fn begin(&mut self,path:&Path)->Option<TransferProgress>{
-        let &expected=self.files.get(path)?;
+        let &(expected,direction)=self.files.get(path)?;
         if self.started.contains_key(path){return None;}
         let current=Arc::new(Mutex::new((0,expected)));
         self.started.insert(path.to_path_buf(),current.clone());
         let name=relative(path,&self.root);
-        event(&name,"start",0,expected);
+        event(&name,"start",direction,0,expected);
         let file=path.to_path_buf();
         let shell=self.shell&&expected.is_some_and(|n|n>0);
         let folders:Vec<_>=if shell{
@@ -114,7 +117,7 @@ impl ExplorerPlan{
         let cb:TransferProgress=Arc::new(move|completed,total|{
             let done=completed.min(total);
             if let Ok(mut c)=current.lock(){*c=(done,Some(total));}
-            event(&name,"progress",done,Some(total));
+            event(&name,"progress",direction,done,Some(total));
             // Only compatible totals contribute to the original planned
             // directory bytes. Do not invent transformed/plaintext figures.
             if shell&&expected==Some(total){
@@ -129,10 +132,11 @@ impl ExplorerPlan{
     pub(super) fn finish(&mut self,path:&Path,success:bool){
         let Some(current)=self.started.remove(path) else{return;};
         let (done,total)=current.lock().map(|c|*c).unwrap_or((0,None));
-        event(&relative(path,&self.root),if success{"complete"}else{"error"},done,total);
+        let Some(&(_,direction))=self.files.get(path) else{return;};
+        event(&relative(path,&self.root),if success{"complete"}else{"error"},direction,done,total);
         if !self.shell{return;}
         if self.touched.remove(path){display(path,0,0,false);}
-        let size=self.files.get(path).copied().flatten().unwrap_or_default();
+        let size=self.files.get(path).and_then(|(size,_)|*size).unwrap_or_default();
         if !success||size==0{return;}
         // Only the verified operation can settle folder bytes. Source read
         // callbacks alone do not imply that the remote commit succeeded.
@@ -151,7 +155,7 @@ impl Drop for ExplorerPlan{
     fn drop(&mut self){
         for (path,current) in &self.started{
             let (done,total)=current.lock().map(|c|*c).unwrap_or((0,None));
-            event(&relative(path,&self.root),"error",done,total);
+            if let Some(&(_,direction))=self.files.get(path){event(&relative(path,&self.root),"error",direction,done,total);}
         }
         for path in &self.touched{display(path,0,0,false);}
     }

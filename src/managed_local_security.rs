@@ -1,0 +1,182 @@
+
+ //! Windows initial managed-local capability and private storage root.
+ //! No privilege elevation, ACL changes to existing directories, or remote FS.
+ use anyhow::{ensure,Context,Result};
+ use std::{fs::{self,File},path::{Path,PathBuf}};
+ // The return phase is not proof that a destination was left unchanged;
+ // after any uncertain syscall outcome the journal must recheck identity.
+ #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+ pub(crate) enum LockedRenameIssue{BeforeCall,SystemCallRejected,PostconditionUnconfirmed}
+ impl std::fmt::Display for LockedRenameIssue{
+  fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(match self{
+   Self::BeforeCall=>"rename preparation failed before system call",
+   Self::SystemCallRejected=>"rename system call returned failure; location must be verified",
+   Self::PostconditionUnconfirmed=>"rename system call returned success; target identity not confirmed",
+  })}
+ }
+ impl std::error::Error for LockedRenameIssue{}
+ #[cfg(windows)] mod platform{
+  use super::*;
+  use std::{ffi::c_void,os::windows::{ffi::OsStrExt,fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},ptr::null_mut};
+  use windows_sys::Win32::{
+   Foundation::{CloseHandle,LocalFree,HANDLE},
+   Security::{GetTokenInformation,TokenUser,TOKEN_USER,TOKEN_QUERY,PSID,IsValidSid,GetLengthSid,EqualSid,IsWellKnownSid,WinLocalSystemSid,WinBuiltinAdministratorsSid,GetAce,GetSecurityDescriptorControl,ACL,ACE_HEADER,ACCESS_ALLOWED_ACE,SECURITY_ATTRIBUTES,OWNER_SECURITY_INFORMATION,DACL_SECURITY_INFORMATION,SE_DACL_PROTECTED},
+   Security::Authorization::{ConvertSidToStringSidW,ConvertStringSecurityDescriptorToSecurityDescriptorW,GetSecurityInfo,SDDL_REVISION_1,SE_FILE_OBJECT},
+   Storage::FileSystem::{GetVolumePathNameW,GetVolumeInformationW,GetDriveTypeW,GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,CreateDirectoryW,READ_CONTROL,FILE_READ_ATTRIBUTES},
+   System::{Threading::{GetCurrentProcess,OpenProcessToken},SystemServices::{ACCESS_ALLOWED_ACE_TYPE,FILE_PERSISTENT_ACLS,FILE_SUPPORTS_HARD_LINKS}},
+  };
+  fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
+  struct Handle(HANDLE);impl Drop for Handle{fn drop(&mut self){unsafe{CloseHandle(self.0)};}}
+  struct Local(*mut c_void);impl Drop for Local{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0)};}}}
+  struct UserSid{_data:Vec<usize>,sid:PSID}
+  fn user_sid()->Result<UserSid>{unsafe{
+   let mut token:HANDLE=null_mut();ensure!(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut token)!=0,"cannot read process identity");let token=Handle(token);
+   let mut n=0;GetTokenInformation(token.0,TokenUser,null_mut(),0,&mut n);ensure!(n>0&&n<=65536,"invalid process SID size");
+   let words=(n as usize+size_of::<usize>()-1)/size_of::<usize>();let mut data=vec![0usize;words];
+   ensure!(GetTokenInformation(token.0,TokenUser,data.as_mut_ptr().cast(),n,&mut n)!=0,"cannot read process identity");
+   let sid=(*(data.as_ptr() as *const TOKEN_USER)).User.Sid;ensure!(!sid.is_null()&&IsValidSid(sid)!=0,"invalid process SID");Ok(UserSid{_data:data,sid})
+  }}
+  fn sid_string()->Result<String>{let user=user_sid()?;unsafe{let mut ptr=null_mut();ensure!(ConvertSidToStringSidW(user.sid,&mut ptr)!=0&&!ptr.is_null(),"cannot encode process SID");let _free=Local(ptr.cast());let mut n=0;while n<512&&*ptr.add(n)!=0{n+=1;}ensure!(n<512,"invalid SID string");let s=String::from_utf16(std::slice::from_raw_parts(ptr,n))?;ensure!(s.starts_with("S-")&&s.bytes().all(|b|b.is_ascii_digit()||b==b'S'||b==b'-'),"invalid SID string");Ok(s)}}
+  pub fn ordinary(p:&Path,dir:bool)->Result<fs::Metadata>{let m=fs::symlink_metadata(p)?;ensure!((if dir{m.is_dir()}else{m.is_file()})&&!m.file_type().is_symlink()&&m.file_attributes()&0x400==0,"unsafe local file type");Ok(m)}
+  pub fn open_regular_read(p:&Path)->Result<File>{ordinary(p,false)?;let f=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe opened regular file");Ok(f)}
+  fn handle(p:&Path)->Result<File>{Ok(fs::OpenOptions::new().read(true).access_mode(READ_CONTROL|FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(p)?)}
+  pub fn identity(p:&Path,dir:bool)->Result<String>{ordinary(p,dir)?;let f=handle(p)?;unsafe{let mut i:BY_HANDLE_FILE_INFORMATION=std::mem::zeroed();ensure!(GetFileInformationByHandle(f.as_raw_handle() as _,&mut i)!=0&&i.dwFileAttributes&0x400==0,"cannot verify local file identity");Ok(format!("{:08x}:{:08x}{:08x}",i.dwVolumeSerialNumber,i.nFileIndexHigh,i.nFileIndexLow))}}
+  pub fn local_ntfs(p:&Path)->Result<()>{
+   let q=if p.exists(){p}else{p.parent().context("new local root parent")?};let w=wide(q);let mut mount=[0u16;32768];let(mut fs_name,mut flags) = ([0u16;64],0);
+   unsafe{ensure!(GetVolumePathNameW(w.as_ptr(),mount.as_mut_ptr(),mount.len() as u32)!=0,"cannot identify local volume");ensure!(GetDriveTypeW(mount.as_ptr())==3,"managed mode requires local fixed volume");
+    ensure!(GetVolumeInformationW(mount.as_ptr(),null_mut(),0,null_mut(),null_mut(),&mut flags,fs_name.as_mut_ptr(),fs_name.len() as u32)!=0,"cannot inspect local filesystem");}
+   let n=fs_name.iter().position(|x|*x==0).context("invalid filesystem name")?;
+   ensure!(String::from_utf16(&fs_name[..n])?.eq_ignore_ascii_case("NTFS")&&flags&FILE_PERSISTENT_ACLS!=0&&flags&FILE_SUPPORTS_HARD_LINKS!=0,"managed mode requires local NTFS with ACL and immutable-link support");
+   Ok(())
+  }
+  fn private_acl(p:&Path,dir:bool,protected:bool)->Result<()>{ordinary(p,dir)?;local_ntfs(p)?;let file=handle(p)?;private_acl_handle(&file,protected)}
+  fn private_acl_handle(file:&File,protected:bool)->Result<()>{let user=user_sid()?;
+   unsafe{
+    let(mut owner,mut acl,mut sd):(PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut());
+    let error=GetSecurityInfo(file.as_raw_handle() as _,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&mut owner,null_mut(),&mut acl,null_mut(),&mut sd);
+    let _descriptor=Local(sd);ensure!(error==0&&!sd.is_null()&&!owner.is_null()&&!acl.is_null(),"local ACL unavailable");
+    ensure!(EqualSid(owner,user.sid)!=0,"managed directory must be owned by current user");
+    let(mut control,mut revision)=(0u16,0u32);ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0&&(!protected||control&SE_DACL_PROTECTED!=0),"managed ACL not protected");
+    let count=(*acl).AceCount;ensure!(count>0&&count<=64,"unsupported directory ACL");
+    let mut found=false;
+    for j in 0..count{let mut ace=null_mut();ensure!(GetAce(acl,j as u32,&mut ace)!=0&&!ace.is_null(),"cannot inspect directory ACL");
+     let h=&*(ace as *const ACE_HEADER);ensure!(h.AceType as u32==ACCESS_ALLOWED_ACE_TYPE&&h.AceSize as usize>=size_of::<ACCESS_ALLOWED_ACE>(),"unexpected directory ACL entry");
+     let a=&*(ace as *const ACCESS_ALLOWED_ACE);let sid=std::ptr::addr_of!(a.SidStart).cast_mut().cast();
+     ensure!(IsValidSid(sid)!=0&&GetLengthSid(sid) as usize+std::mem::offset_of!(ACCESS_ALLOWED_ACE,SidStart)<=h.AceSize as usize,"invalid directory ACL SID");
+     let owner=EqualSid(sid,user.sid)!=0;if owner{found=true;}
+     ensure!(owner||IsWellKnownSid(sid,WinLocalSystemSid)!=0||IsWellKnownSid(sid,WinBuiltinAdministratorsSid)!=0,"managed directory ACL grants another principal");
+    }
+    ensure!(found,"managed directory has no owner permission");Ok(())
+   }
+  }
+
+  pub fn private_dir(p:&Path)->Result<()>{private_acl(p,true,true)}
+  pub fn private_file_locked(f:&File)->Result<()>{let _=locked_id(f)?;private_acl_handle(f,false)}
+  pub fn private_file(p:&Path)->Result<()>{private_acl(p,false,false)}
+  pub fn ensure_hidden(p:&Path)->Result<()>{let m=ordinary(p,true)?;ensure!(m.file_attributes()&2!=0,"managed index is not hidden");Ok(())}
+  pub fn mark_hidden(p:&Path)->Result<()>{ordinary(p,true)?;let w=wide(p);unsafe{let old=windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(w.as_ptr());ensure!(old!=u32::MAX,"cannot inspect managed index attributes");ensure!(windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(w.as_ptr(),(old&!16)|2)!=0,"cannot hide managed index");}ensure_hidden(p)}
+  pub fn exclusive_lock(p:&Path)->Result<File>{let f=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe managed sync lock");Ok(f)}
+  pub fn move_no_replace(from:&Path,to:&Path)->Result<()>{ordinary(from,false)?;ordinary(to.parent().context("archive parent")?,true)?;unsafe{if windows_sys::Win32::Storage::FileSystem::MoveFileExW(wide(from).as_ptr(),wide(to).as_ptr(),0)==0{return Err(std::io::Error::last_os_error().into())}}Ok(())}
+
+  // The managed replacement path is current-user-owned and same-volume. The
+  // source is locked against writers, deletes and renames until the handle
+  // itself is relocated. No security descriptor is modified.
+  fn locked_path_matches(f:&File,p:&Path)->Result<()>{use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;let parent=p.parent().context("locked parent")?;ordinary(parent,true)?;let expected=parent.canonicalize()?.join(p.file_name().context("locked leaf")?);let expected=expected.as_os_str().encode_wide().collect::<Vec<_>>();let mut actual=vec![0u16;32768];let n=unsafe{GetFinalPathNameByHandleW(f.as_raw_handle() as _,actual.as_mut_ptr(),actual.len() as u32,0)} as usize;ensure!(n>0&&n<actual.len(),"locked path unavailable");let fold=|c:u16|if (65..=90).contains(&c){c+32}else{c};ensure!(n==expected.len()&&actual[..n].iter().copied().map(fold).eq(expected.into_iter().map(fold)),"locked path identity changed");Ok(())}
+  pub fn open_move_locked(p:&Path,create:bool)->Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE};
+   if !create{ordinary(p,false)?;}else{ordinary(p.parent().context("stage parent")?,true)?;}
+   let f=fs::OpenOptions::new().read(true).write(create).create_new(create).access_mode(FILE_GENERIC_READ|DELETE|if create{FILE_GENERIC_WRITE}else{0}).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+   let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe locked file");let _=locked_id(&f)?;locked_path_matches(&f,p)?;Ok(f)
+  }
+  // Create only a new, empty, journal-bound sibling from an already locked
+  // and current-user-private source descriptor. No existing ACL is changed.
+  // Caller verifies exact owner/group/DACL before writing any content.
+  pub fn create_private_replacement_locked(original:&File,p:&Path)->Result<File>{
+   use std::os::windows::io::FromRawHandle;use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Security::GROUP_SECURITY_INFORMATION,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE}};
+   private_acl_handle(original,false)?;ordinary(p.parent().context("private replacement parent")?,true)?;unsafe{let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;let err=GetSecurityInfo(original.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null(),"private replacement descriptor unavailable");let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};let handle=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT,null_mut());if handle==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into())}let f=File::from_raw_handle(handle as _);let _=locked_id(&f)?;locked_path_matches(&f,p)?;Ok(f)}
+  }
+  pub fn private_archive_locked(p:&Path)->Result<File>{ordinary(p,false)?;local_ntfs(p)?;let f=fs::OpenOptions::new().read(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;let _=locked_id(&f)?;locked_path_matches(&f,p)?;private_acl_handle(&f,false)?;Ok(f)}
+  pub fn locked_id(f:&File)->Result<String>{unsafe{let mut i:BY_HANDLE_FILE_INFORMATION=std::mem::zeroed();ensure!(GetFileInformationByHandle(f.as_raw_handle() as _,&mut i)!=0&&i.dwFileAttributes&0x410==0&&i.nNumberOfLinks==1,"unsafe linked/changed locked file");Ok(format!("{:08x}:{:08x}{:08x}",i.dwVolumeSerialNumber,i.nFileIndexHigh,i.nFileIndexLow))}}
+  pub fn acl_is_protected(f:&File)->Result<bool>{unsafe{let(mut acl,mut sd):(*mut ACL,*mut c_void)=(null_mut(),null_mut());let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,null_mut(),null_mut(),&mut acl,null_mut(),&mut sd);let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!acl.is_null(),"DACL unavailable");let(mut control,mut revision)=(0u16,0u32);ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0,"DACL control unavailable");Ok(control&SE_DACL_PROTECTED!=0)}}
+  pub fn acl_fingerprint_handle(f:&File)->Result<String>{
+   use windows_sys::Win32::Security::{GROUP_SECURITY_INFORMATION};use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+   let user=user_sid()?;unsafe{let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+    let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);let _d=Local(sd);ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null()&&EqualSid(owner,user.sid)!=0,"unsupported owner or ACL");let mut text=null_mut();let mut len=0;ensure!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,flags,&mut text,&mut len)!=0&&!text.is_null(),"cannot identify ACL");let _t=Local(text.cast());ensure!(len>0&&len<=65536,"ACL size bound");let text=std::slice::from_raw_parts(text,len as usize);let mut h=blake3::Hasher::new();for c in text{h.update(&c.to_le_bytes());}Ok(h.finalize().to_hex().to_string())
+   }
+  }
+  pub fn acl_fingerprint(p:&Path)->Result<String>{ordinary(p,false)?;acl_fingerprint_handle(&handle(p)?)}
+   pub fn rename_locked(f:&File,to:&Path)->Result<()>{
+    use windows_sys::Win32::Storage::FileSystem::{SetFileInformationByHandle,FileRenameInfo,FILE_RENAME_INFO};
+    // Win32 FILE_RENAME_INFO: the counted name excludes a terminator, while
+    // FileName is a NUL-terminated UTF-16 string. Satisfy both contracts within
+    // the declared input buffer and keep no-replace and postconditions intact.
+    let(name,name_bytes,base,buffer_bytes,words)=(||->Result<_>{
+     ordinary(to.parent().context("rename parent")?,true)?;
+     let name=to.as_os_str().encode_wide().collect::<Vec<_>>();
+     ensure!(!name.is_empty()&&name.len()<=32767&&!name.contains(&0),"rename name bound");
+     let base=std::mem::offset_of!(FILE_RENAME_INFO,FileName);
+     ensure!(std::mem::align_of::<FILE_RENAME_INFO>()<=std::mem::align_of::<usize>()&&base%std::mem::align_of::<u16>()==0,"rename buffer alignment");
+     let name_bytes=name.len().checked_mul(size_of::<u16>()).context("rename name overflow")?;
+     let bytes=base.checked_add(name_bytes).and_then(|n|n.checked_add(size_of::<u16>())).context("rename buffer overflow")?.max(size_of::<FILE_RENAME_INFO>());
+     let words=bytes.checked_add(size_of::<usize>()-1).context("rename allocation overflow")?/size_of::<usize>();
+     Ok((name,u32::try_from(name_bytes)?,base,u32::try_from(bytes)?,words))
+    })().context(LockedRenameIssue::BeforeCall)?;
+    let mut out=vec![0usize;words];
+    unsafe{
+     let p=out.as_mut_ptr().cast::<FILE_RENAME_INFO>();(*p).Anonymous.ReplaceIfExists=0;(*p).RootDirectory=null_mut();(*p).FileNameLength=name_bytes;
+     let dst=(out.as_mut_ptr().cast::<u8>().add(base)).cast::<u16>();std::ptr::copy_nonoverlapping(name.as_ptr(),dst,name.len());dst.add(name.len()).write(0);
+     if SetFileInformationByHandle(f.as_raw_handle() as _,FileRenameInfo,p.cast(),buffer_bytes)==0{return Err(anyhow::Error::new(std::io::Error::last_os_error()).context(LockedRenameIssue::SystemCallRejected))}
+    }
+    locked_path_matches(f,to).context(LockedRenameIssue::PostconditionUnconfirmed)
+   }
+   #[cfg(test)]
+   mod locked_rename_exact_tests{
+    use super::*;
+    #[test]
+    fn locked_rename_exact_odd_even_leaf_no_clobber_and_identity()->Result<()>{
+     let tmp=tempfile::tempdir()?;let parent=tmp.path().canonicalize()?;
+     let from=parent.join("source-fixture.tmp");let occupied=parent.join("occupied-fixture.tmp");
+     fs::write(&from,b"synthetic old retained bytes")?;fs::write(&occupied,b"synthetic no-clobber sentinel")?;
+     let f=open_move_locked(&from,false)?;let id=locked_id(&f)?;let acl=acl_fingerprint_handle(&f)?;
+     let names=[format!("{}.tmp","a".repeat(89)),format!("{}.tmp","b".repeat(94))];
+     let mut current=from;
+     for leaf in names{
+      let to=parent.join(leaf);ensure!(!to.exists(),"fixture destination occupied");rename_locked(&f,&to)?;
+      locked_path_matches(&f,&to)?;assert_eq!(locked_id(&f)?,id);assert_eq!(acl_fingerprint_handle(&f)?,acl);
+      let entries=fs::read_dir(&parent)?.map(|e|e.map(|v|v.path())).collect::<std::io::Result<Vec<_>>>()?;
+      assert_eq!(entries.len(),2);assert!(entries.contains(&to)&&entries.contains(&occupied)&&!entries.contains(&current));current=to;
+     }
+     let err=rename_locked(&f,&occupied).err().context("occupied destination unexpectedly replaced")?;
+     assert_eq!(err.downcast_ref::<LockedRenameIssue>(),Some(&LockedRenameIssue::SystemCallRejected));
+     locked_path_matches(&f,&current)?;assert_eq!(locked_id(&f)?,id);assert_eq!(acl_fingerprint_handle(&f)?,acl);drop(f);
+     assert_eq!(fs::read(&current)?,b"synthetic old retained bytes");assert_eq!(fs::read(&occupied)?,b"synthetic no-clobber sentinel");
+     Ok(())
+    }
+   }
+  pub fn delete_locked(f:&File)->Result<()>{use windows_sys::Win32::Storage::FileSystem::{SetFileInformationByHandle,FileDispositionInfo,FILE_DISPOSITION_INFO};let info=FILE_DISPOSITION_INFO{DeleteFile:1};unsafe{if SetFileInformationByHandle(f.as_raw_handle() as _,FileDispositionInfo,(&info as *const FILE_DISPOSITION_INFO).cast(),size_of::<FILE_DISPOSITION_INFO>() as u32)==0{return Err(std::io::Error::last_os_error().into())}}Ok(())}
+  #[cfg(test)] pub fn fixture_inherited_workspace(p:&Path)->Result<()>{
+   let parent=p.parent().context("fixture parent")?;ordinary(parent,true)?;local_ntfs(parent)?;ensure!(!p.exists(),"fixture path occupied");let user=sid_string()?;let sddl=format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;S-1-5-21-123456789-987654321-123456789-98765)");let w:Vec<u16>=sddl.encode_utf16().chain(Some(0)).collect();unsafe{let mut sd=null_mut();ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"fixture ACL");let _d=Local(sd);let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};ensure!(CreateDirectoryW(wide(p).as_ptr(),&attrs)!=0,"fixture create")};Ok(())
+  }
+  pub fn create_private(p:&Path)->Result<()>{
+   ensure!(!p.exists(),"managed path already exists");let parent=p.parent().context("new root parent")?;ordinary(parent,true)?;local_ntfs(parent)?;
+   let user=sid_string()?;let sddl=format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");let sddl:Vec<u16>=sddl.encode_utf16().chain(Some(0)).collect();
+   unsafe{let mut sd=null_mut();ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"cannot prepare private directory ACL");let _descriptor=Local(sd);
+    let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
+    if CreateDirectoryW(wide(p).as_ptr(),&attrs)==0{return Err(std::io::Error::last_os_error().into())}
+   }private_dir(p)
+  }
+ }
+ #[cfg(windows)]pub use platform::*;
+ #[cfg(not(windows))]mod platform{
+  use super::*;
+  pub fn ordinary(_:&Path,_:bool)->Result<fs::Metadata>{anyhow::bail!("managed-local initial mode currently requires verified Windows NTFS")}
+  pub fn open_regular_read(_:&Path)->Result<File>{anyhow::bail!("managed-local filesystem not verified")}
+  pub fn identity(_:&Path,_:bool)->Result<String>{anyhow::bail!("managed-local filesystem not verified")}
+  pub fn local_ntfs(_:&Path)->Result<()>{anyhow::bail!("managed-local filesystem not verified")}
+  pub fn private_dir(_:&Path)->Result<()>{anyhow::bail!("managed-local filesystem not verified")}
+  pub fn create_private(_:&Path)->Result<()>{anyhow::bail!("managed-local filesystem not verified")}
+ }
+ #[cfg(not(windows))]pub use platform::*;
+ pub fn new_path(path:&Path)->Result<PathBuf>{let parent=path.parent().context("managed path parent required")?;ordinary(parent,true)?;let leaf=path.file_name().context("managed path name required")?;let p=parent.canonicalize()?.join(leaf);ensure!(fs::symlink_metadata(&p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"managed path already exists or inaccessible");local_ntfs(parent)?;Ok(p)}
+ pub fn existing_dir(path:&Path)->Result<PathBuf>{ordinary(path,true)?;let path=path.canonicalize()?;local_ntfs(&path)?;Ok(path)}
+#[cfg(all(test,windows))]#[test]fn managed_private_ntfs_root_real(){let mut b=[0u8;8];getrandom::fill(&mut b).unwrap();let r=std::env::temp_dir().join(format!("dot-cs-security-fixture-{}-{:x}",std::process::id(),u64::from_le_bytes(b)));fs::create_dir(&r).unwrap();let p=r.join("private");local_ntfs(&r).unwrap();create_private(&p).unwrap();private_dir(&p).unwrap();assert!(!identity(&p,true).unwrap().is_empty());assert!(create_private(&p).is_err());let ordinary=r.join("ordinary");fs::create_dir(&ordinary).unwrap();assert!(private_dir(&ordinary).is_err());println!("MANAGED_PRIVATE_NTFS_PASS root={}",r.display());}

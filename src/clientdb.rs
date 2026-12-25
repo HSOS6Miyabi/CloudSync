@@ -263,6 +263,10 @@ pub fn observe_filtered(w:&Workspace,db:&Index,mode:Scan,rules:&crate::exclusion
     match mode{
         Scan::Unchanged=>w.verify(),
         Scan::Full(force)=>observe_inner(w,db,None,force,rules),
+        // A structural change to a traversal-only ancestor can affect any
+        // selected descendant. Re-observe the scoped tree without hashing
+        // a replacement regular file at that unselected ancestor.
+        Scan::Paths(paths) if paths.keys().any(|p|rules.scope(p)==crate::allow_roots::Scope::TraverseOnly)=>observe_inner(w,db,None,true,rules),
         Scan::Paths(paths)=>observe_inner(w,db,Some(paths),true,rules).or_else(|_|observe_inner(w,db,None,true,rules)),
     }
 }
@@ -302,7 +306,7 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
                 if directory&&subtree{
                     let root=w.path(&p)?;
                     for d in walkdir::WalkDir::new(root).min_depth(1).into_iter().filter_entry(|d|{
-                        !d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)&&d.path().strip_prefix(&w.root).ok().and_then(|p|p.to_str()).is_none_or(|p|!rules.excludes(&p.replace('\\',"/")))
+                        !d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)&&d.path().strip_prefix(&w.root).ok().and_then(|p|p.to_str()).is_none_or(|p|rules.may_scan(&p.replace('\\',"/"),d.file_type().is_dir()))
                     }){
                         let d=d?;let n=d.path().strip_prefix(&w.root)?.to_str().context("unsupported local path")?.replace('\\',"/");
                         let old=entry(&t,2,&n)?;let (e,m)=w.inspect_content(&n,Some(&old),force,true,false)?;
@@ -312,7 +316,7 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
                 }
             }
         }else{
-            w.scan_each_filtered(force,|p|{let e=entry(&t,2,p)?;Ok(e.exists().then_some(e))},&mut record,|p|!rules.excludes(p))?;
+            w.scan_each_filtered_typed(force,|p|{let e=entry(&t,2,p)?;Ok(e.exists().then_some(e))},&mut record,|p,is_dir|rules.may_scan(p,is_dir))?;
             t.execute("INSERT INTO observed_remove SELECT path FROM client_entries WHERE scope=2 AND NOT EXISTS(SELECT 1 FROM observed_stage s WHERE s.path=client_entries.path)",[])?;
         }
         drop(record);batch.flush(&mut |v|catalog::store_in(&t,v))?;
@@ -445,10 +449,10 @@ pub fn prepare(db:&Index)->Result<()>{
         let root:Option<String>=db.db.prepare_cached("SELECT path FROM sync_plan WHERE path>?1 AND side=0 AND (lk='dir')<>(rk='dir') ORDER BY path LIMIT 1")?.query_row([&after],|r|r.get(0)).optional()?;
         let Some(root)=root else{break;};after=root.clone();
         let (lo,hi)=prefix_bounds(&root);
-        let (l,r):(bool,bool)=db.db.query_row("SELECT EXISTS(SELECT 1 FROM sync_plan WHERE (path=?1 OR(path>=?2 AND path<?3)) AND NOT lb),EXISTS(SELECT 1 FROM sync_plan WHERE (path=?1 OR(path>=?2 AND path<?3)) AND NOT rb)",params![root,lo,hi],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (l,r):(bool,bool)=db.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_plan WHERE (path=?1 OR(path>=?2 AND path<?3)) AND NOT lb),EXISTS(SELECT 1 FROM sync_plan WHERE (path=?1 OR(path>=?2 AND path<?3)) AND NOT rb)")?.query_row(params![root,lo,hi],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let side=if l&&!r{1}else{2};
-        db.db.execute("UPDATE sync_plan SET side=?4 WHERE path=?1 OR(path>=?2 AND path<?3)",params![root,lo,hi,side])?;
-        db.db.execute("INSERT INTO sync_dirs VALUES(?1,?2)",params![root,l&&r])?;
+        db.db.prepare_cached("UPDATE sync_plan SET side=?4 WHERE path=?1 OR(path>=?2 AND path<?3)")?.execute(params![root,lo,hi,side])?;
+        db.db.prepare_cached("INSERT INTO sync_dirs VALUES(?1,?2)")?.execute(params![root,l&&r])?;
     }
     db.db.execute_batch("
         UPDATE sync_plan SET phase=CASE
@@ -540,5 +544,81 @@ mod move_query_tests {
             assert_eq!(found, vec![(String::from("old"),destination.to_owned())]);
             assert!(q.get_status(StatementStatus::VmStep)<1000, "a single candidate scanned unrelated namespace entries");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod selection_scope_observation_tests {
+    use super::*;
+    use crate::allow_roots::{Binding, LocalPolicyStore, Outcome, Proposal, Scope, Selection};
+    use crate::exclusions::Rules;
+    use std::fs;
+
+    #[test]
+    fn selected_descendant_scans_without_ancestor_or_excluded_transfer_plan() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        let state = t.path().join("state");
+        for d in ["parent/selected/deeper", "parent/unselected", "elsewhere"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for (p, b) in [("parent/selected/deeper/a.txt", &b"selected"[..]),
+                       ("parent/unselected/b.txt", &b"retained sibling"[..]),
+                       ("elsewhere/c.txt", &b"retained other"[..])] {
+            fs::write(root.join(p), b).unwrap();
+        }
+        let w = Workspace::open(&root, &state).unwrap();
+        let db = Index::open(&w.state.join("index.db"), &w.root).unwrap();
+        let binding = Binding::new("fixture", "independent-client", "fixture-root").unwrap();
+        let store = LocalPolicyStore::open(w.state.clone(), binding.clone()).unwrap();
+        assert_eq!(store.apply(0, &binding, Proposal::Replace(Selection::Only(vec!["parent/selected/deeper".into()]))).unwrap(), Outcome::Committed(1));
+        let rules = Rules::read(&w.state).unwrap().with_selection_policy(&store.load().unwrap());
+        for path in ["parent", "parent/selected"] {
+            assert_eq!(rules.scope(path), Scope::TraverseOnly);
+            assert!(rules.may_scan(path, true));
+            assert!(!rules.may_scan(path, false));
+            assert!(rules.excludes(path));
+        }
+        assert_eq!(rules.scope("parent/selected/deeper/a.txt"), Scope::Include);
+        assert_eq!(rules.scope("parent/unselected/b.txt"), Scope::Exclude);
+        assert_eq!(rules.scope("elsewhere/c.txt"), Scope::Exclude);
+        assert!(configure_rules(&db, &rules).unwrap());
+        observe_filtered(&w, &db, Scan::Full(true), &rules).unwrap();
+        for path in ["parent", "parent/selected"] {
+            assert_eq!(entry(&db.db, 2, path).unwrap().kind, "dir");
+        }
+        assert_eq!(entry(&db.db, 2, "parent/selected/deeper/a.txt").unwrap().kind, "file");
+        for path in ["parent/unselected/b.txt", "elsewhere/c.txt"] {
+            assert!(!entry(&db.db, 2, path).unwrap().exists());
+        }
+        prepare(&db).unwrap();
+        let planned: Vec<_> = work(&db).unwrap().into_iter().map(|(p, _)| p).collect();
+        assert!(planned.iter().any(|p| p == "parent/selected/deeper/a.txt"));
+        assert!(planned.iter().all(|p| p == "parent/selected/deeper" || p.starts_with("parent/selected/deeper/")));
+        // A genuine observation can seed a synthetic, previously synchronized
+        // index state. Empty selection must not plan a remote deletion or
+        // remove the retained remote/common entries from the local index.
+        let retained: Entries = db.client_state().unwrap().observed.into_iter()
+            .filter(|(p, _)| !rules.excludes(p)).collect();
+        assert_eq!(retained.len(), 2);
+        db.save_remote(&Entries::new(), &retained, "fixture-epoch", 1).unwrap();
+        for (p, e) in &retained {
+            db.save_base(p, e).unwrap();
+        }
+        finish_rules_scan(&db).unwrap();
+        assert_eq!(store.apply(1, &binding, Proposal::Replace(Selection::Only(vec![]))).unwrap(), Outcome::Committed(2));
+        let empty = Rules::read(&w.state).unwrap().with_selection_policy(&store.load().unwrap());
+        assert!(configure_rules(&db, &empty).unwrap());
+        observe_filtered(&w, &db, Scan::Full(true), &empty).unwrap();
+        prepare(&db).unwrap();
+        assert!(work(&db).unwrap().is_empty());
+        let after = db.client_state().unwrap();
+        assert!(after.observed.is_empty());
+        assert_eq!(after.remote, retained);
+        assert_eq!(after.base, retained);
+        assert_eq!(fs::read(root.join("parent/selected/deeper/a.txt")).unwrap(), b"selected");
+        assert_eq!(fs::read(root.join("parent/unselected/b.txt")).unwrap(), b"retained sibling");
+        assert_eq!(fs::read(root.join("elsewhere/c.txt")).unwrap(), b"retained other");
     }
 }
