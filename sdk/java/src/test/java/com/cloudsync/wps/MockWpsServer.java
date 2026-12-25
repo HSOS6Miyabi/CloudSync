@@ -116,9 +116,17 @@ final class MockWpsServer implements AutoCloseable {
     final AtomicInteger storageRequests = new AtomicInteger();
     final AtomicInteger rapidLookups = new AtomicInteger();
     final AtomicInteger rapidHits = new AtomicInteger();
+    volatile int rapidLookupFault; // owned synthetic only: status, or malformed identity/disagreeing miss
     final AtomicInteger blockMerges = new AtomicInteger();
     final AtomicInteger multipartUploads = new AtomicInteger();
     final AtomicInteger rawPutUploads = new AtomicInteger();
+    final AtomicInteger commitCalls = new AtomicInteger();
+    volatile int failFirstCommitAfterMutationStatus;
+    volatile boolean holdFirstCommitAfterMutation;
+    volatile int partialCommitReceipt; // 1 exact ID/version, 2 wrong version for synthetic denial
+    volatile boolean omitTerminalOffset,denyMetadata;
+    final java.util.concurrent.CountDownLatch commitApplied = new java.util.concurrent.CountDownLatch(1);
+    final java.util.concurrent.CountDownLatch releaseCommit = new java.util.concurrent.CountDownLatch(1);
 
     MockWpsServer() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -504,12 +512,14 @@ final class MockWpsServer implements AutoCloseable {
                 List<Object> files = new ArrayList<>();
                 for (Node n : all.subList(from, to)) files.add(fileJson(n));
                 long next = to < all.size() ? to : -1;
-                sendJson(ex, 200, Json.obj("result", "ok", "files", files, "next_offset", next));
+                if(omitTerminalOffset&&next==-1)sendJson(ex,200,Json.obj("result","ok","files",files));
+                else sendJson(ex, 200, Json.obj("result", "ok", "files", files, "next_offset", next));
             }
             return;
         }
         if ((m = Pattern.compile("^/api/v5/files/(\\d+)/metadata$").matcher(path)).matches() && method.equals("GET")) {
             synchronized (this) {
+                if(denyMetadata)throw new MockHttpError(403,"permissionDenied","synthetic metadata restriction");
                 Node n = requireNode(Long.parseLong(m.group(1)));
                 sendJson(ex, 200, Json.obj("result", "ok", "fileinfo", fileJson(n)));
             }
@@ -570,11 +580,19 @@ final class MockWpsServer implements AutoCloseable {
         }
         if (path.equals("/api/v5/files/rapidupload") && method.equals("GET")) {
             rapidLookups.incrementAndGet();
+            if(rapidLookupFault!=0){
+                int fault=rapidLookupFault;
+                if(fault==1)sendJson(ex,200,Json.obj("result","ok","store","ks3"));
+                else if(fault==2)sendJson(ex,403,Json.obj("result","fileNotExists","key","synthetic"));
+                else if(fault==3)sendJson(ex,200,Json.obj("result","fileNotExists"));
+                else sendJson(ex,fault,Json.obj("result","unavailable"));
+                return;
+            }
             synchronized (this) {
                 String sha1 = query.getOrDefault("sha1", "");
                 RapidBlob blob = rapidBlobs.get(sha1);
                 if (blob == null) {
-                    sendJson(ex, 200, Json.obj("result", "fileNotExists", "msg", "content not found"));
+                    sendJson(ex, 403, Json.obj("result", "fileNotExists", "msg", "content not found"));
                 } else {
                     rapidHits.incrementAndGet();
                     sendJson(ex, 200, Json.obj("result", "ok", "store", "ks3", "etag", "\"" + blob.etag + "\"", "key", blob.key));
@@ -1367,6 +1385,7 @@ final class MockWpsServer implements AutoCloseable {
     }
 
     private void handleCommit(HttpExchange ex, byte[] body) throws IOException {
+        int call=commitCalls.incrementAndGet();
         Map<String, Object> b = Json.parseObject(new String(body, StandardCharsets.UTF_8));
         long groupId = Json.longValue(b, "groupid");
         long parentId = Json.longValue(b, "parentid");
@@ -1399,7 +1418,23 @@ final class MockWpsServer implements AutoCloseable {
             } else {
                 target = newNode(groupId, parentId, name, "file", data.clone());
             }
-            sendJson(ex, 200, Json.obj("result", "ok", "fileinfo", fileJson(target)));
+            if(call==1&&holdFirstCommitAfterMutation){
+                commitApplied.countDown();
+                try{releaseCommit.await(5,java.util.concurrent.TimeUnit.SECONDS);}
+                catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new IOException("mock interrupted",interrupted);}
+            }
+            if(call==1&&failFirstCommitAfterMutationStatus!=0){
+                int status=failFirstCommitAfterMutationStatus;
+                if(status==307){
+                    ex.getResponseHeaders().set("Location","/api/v5/files/file");
+                    ex.sendResponseHeaders(307,-1);ex.close();
+                }else sendJson(ex,status,Json.obj("result",status==429?"apiRateLimitExceede":status==401?"TokenInvalid":"serviceUnavailable"));
+                return;
+            }
+            if(partialCommitReceipt!=0){
+                long version=partialCommitReceipt==2?target.fver+1:target.fver;
+                sendJson(ex,200,Json.obj("result","ok","fileinfo",Json.obj("fileid",Long.toString(target.id),"fver",Long.toString(version))));
+            }else sendJson(ex, 200, Json.obj("result", "ok", "fileinfo", fileJson(target)));
         }
     }
 

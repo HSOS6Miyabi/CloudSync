@@ -124,16 +124,16 @@ impl WpsMediaService {
         let options = CloudMediaOptions::from_config(&config).context("resolve WPS cloud thumbnail media options")?;
         let client = wps365_sdk::WpsClient::from_config(&config, Some(state))
             .context("initialize WPS client for cloud thumbnails and properties")?;
-        if client.transform_active() {
-            eprintln!(
-                "WPS transparent transforms are enabled; cloud thumbnails may be unavailable for transformed cloud objects ({}).",
-                if policy == ThumbnailPolicy::Local {
-                    "local-only policy is configured; local thumbnails depend on the DocumentIndexer reading the local plaintext"
-                } else {
-                    "cloud failures automatically fall back to the local thumbnail when the policy allows it"
-                }
-            );
-        }
+        // Provider thumbnails cannot represent the locally decoded source when
+        // a transparent transform is active. Until authenticated self-hosted
+        // preview routing exists, permit only the resident-local path; the
+        // handler already excludes unavailable/partial data before decoding.
+        let policy = if client.transform_active() {
+            eprintln!("WPS transparent transforms are enabled; provider thumbnails disabled. Only resident local previews are available.");
+            ThumbnailPolicy::Local
+        } else {
+            policy
+        };
         Ok(Self { client, options, policy, baseline_db: state.join("wps-sync.db") })
     }
 
@@ -183,6 +183,7 @@ impl Server {
     /// configuration JSON. The server's workspace state directory must be the
     /// same `--state` directory used by the WPS sync agent (`wps-sync.db`).
     pub fn with_wps_cloud_media(mut self, storage_config: &Path) -> Result<Self> {
+        crate::server::check_thumbnail_source_attachment(self.managed_preview_source().is_some(),self.wps_media.is_some(),false)?;
         let state = self.w.state.clone();
         let service = WpsMediaService::open(storage_config, &state)?;
         eprintln!(
@@ -236,6 +237,30 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
         Ok(value) => value,
         Err(response) => return response,
     };
+    // An explicitly attached Managed owner is a closed source branch, not
+    // vendor/local fallback. No changed defaults for existing unbound servers.
+    if let Some(owner)=server.managed_preview_source(){
+        let Some(hash)=q.hash.as_ref() else{return StatusCode::BAD_REQUEST.into_response()};
+        if q.modified!=version.modified||hash!=&before.hash{return stale();}
+        let request=crate::desktop_preview::Request{profile:owner.profile().profile,path:version.path.clone(),
+          version:crate::desktop_preview::Version{modified:version.modified.clone(),size:version.size,hash:hash.clone()},max_edge};
+        let reader=owner.clone();let w=server.w.clone();
+        let proof=match tokio::task::spawn_blocking(move||reader.read(&w,&request)).await{
+            Ok(Ok(proof))=>proof,_=>return StatusCode::NOT_FOUND.into_response()
+        };
+        if !version_is_current(&server,&version,&before).await{return stale();}
+        let w=server.w.clone();
+        let preview=match tokio::task::spawn_blocking(move||owner.finish(&w,proof)).await{
+            Ok(Ok(preview))=>preview,_=>return StatusCode::NOT_FOUND.into_response()
+        };
+        // Expensive validation and final owner observation were done in finish.
+        // No authority await or image decode after that observation.
+        let mime=match preview.mime.as_str(){"image/png"=>"image/png","image/jpeg"=>"image/jpeg",_=>return StatusCode::NOT_FOUND.into_response()};
+        if preview.source!=crate::desktop_preview::Source::Cloud||preview.bytes.is_empty()||
+          preview.bytes.len()>crate::desktop_preview::MAX_PREVIEW_BYTES{return StatusCode::NOT_FOUND.into_response();}
+        return with_source(([(header::CONTENT_TYPE,mime),(header::CACHE_CONTROL,"private, no-store"),
+          (header::X_CONTENT_TYPE_OPTIONS,"nosniff")],Body::from(preview.bytes)).into_response(),"managed");
+    }
     let service = server.wps_media.clone();
     let mapping = service
         .as_ref()
@@ -255,7 +280,7 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
                 if !server.w.path(&version.path).ok().is_some_and(|p|crate::cloud::local_thumbnail_available(&p).unwrap_or(false)){
                     continue;
                 }
-                let response = local_thumbnail(&server, &version, &before).await;
+                let response = local_thumbnail(&server, &version, &before, max_edge).await;
                 if response.status().is_success() {
                     return with_source(response, "local");
                 }

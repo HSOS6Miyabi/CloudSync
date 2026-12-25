@@ -1,0 +1,316 @@
+// Detached source-only include for native/shell.cpp. Existing provider guid,
+// root_id, shell_path, Handle and root helpers are reused in this TU.
+// No registry writes or content I/O. Qualified installation is deliberately
+// restricted to the exact default per-user install or qualified fixed machine generation.
+#include <cfapi.h>
+#include <cstring>
+#include <cstddef>
+#include <memory>
+#include <winrt/Windows.Security.Cryptography.Core.h>
+#pragma comment(lib,"CldApi.lib")
+extern "C" int32_t cs_machine_witness_context(wchar_t*,uint32_t,wchar_t*,uint32_t);
+namespace {
+constexpr int scope_property_id=1;
+constexpr wchar_t scope_property_name[]=L"CloudSync selection scope / \u540C\u6B65\u8303\u56F4";
+struct ScopeApartment {
+    ScopeApartment(){winrt::init_apartment(winrt::apartment_type::multi_threaded);}
+    ~ScopeApartment(){winrt::uninit_apartment();}
+};
+struct ModuleData {
+    HMODULE value{};
+    ~ModuleData(){if(value)FreeLibrary(value);}
+};
+bool same_path(std::wstring const& a,std::wstring const& b){
+    return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,FALSE)==CSTR_EQUAL;
+}
+std::wstring final_name(HANDLE h){
+    wchar_t out[32768]{};
+    const auto n=GetFinalPathNameByHandleW(h,out,32768,FILE_NAME_NORMALIZED|VOLUME_NAME_GUID);
+    if(!n||n>=32768)winrt::throw_last_error();return std::wstring(out,n);
+}
+bool identity(HANDLE h,uint64_t volume,uint64_t id){
+    BY_HANDLE_FILE_INFORMATION f{};
+    return GetFileInformationByHandle(h,&f)&&f.dwVolumeSerialNumber==volume&&
+      ((uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow)==id;
+}
+struct ScopeIcons {
+    Handle machineAdmission{INVALID_HANDLE_VALUE};
+    std::vector<std::unique_ptr<Handle>> machineHeld;
+    Handle directory{INVALID_HANDLE_VALUE}; Handle file{INVALID_HANDLE_VALUE};
+    ModuleData image; std::wstring module;
+};
+void qualify_machine_acl(HANDLE,DWORD,DWORD,SE_OBJECT_TYPE,DWORD);
+bool scope_trusted_machine_sid(PSID sid){
+    if(!sid||!IsValidSid(sid))return false;
+    if(IsWellKnownSid(sid,WinLocalSystemSid)||IsWellKnownSid(sid,WinBuiltinAdministratorsSid))return true;
+    PSID installer=nullptr;
+    if(!ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",&installer))return false;
+    const auto equal=EqualSid(sid,installer)!=FALSE;LocalFree(installer);return equal;
+}
+bool scope_machine_protected(HANDLE h){
+    PSID owner=nullptr;PACL dacl=nullptr;PSECURITY_DESCRIPTOR sd=nullptr;
+    const auto status=GetSecurityInfo(h,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,nullptr,&dacl,nullptr,&sd);
+    struct Free{PSECURITY_DESCRIPTOR p;~Free(){if(p)LocalFree(p);}} free{sd};
+    if(status||!scope_trusted_machine_sid(owner)||!dacl||!IsValidAcl(dacl))return false;
+    constexpr DWORD write=FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|FILE_DELETE_CHILD|DELETE|WRITE_DAC|WRITE_OWNER;
+    GENERIC_MAPPING mapping{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_GENERIC_EXECUTE,FILE_ALL_ACCESS};
+    for(DWORD i=0;i<dacl->AceCount;++i){
+        void* raw=nullptr;if(!GetAce(dacl,i,&raw)||!raw)return false;
+        const auto* header=static_cast<ACE_HEADER*>(raw);
+        if(header->AceFlags&INHERIT_ONLY_ACE)continue;
+        if(header->AceType==ACCESS_DENIED_ACE_TYPE)continue;
+        if(header->AceType!=ACCESS_ALLOWED_ACE_TYPE||header->AceSize<sizeof(ACCESS_ALLOWED_ACE))return false;
+        const auto* ace=static_cast<ACCESS_ALLOWED_ACE const*>(raw);
+        auto sid=reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart));
+        if(!IsValidSid(sid)||offsetof(ACCESS_ALLOWED_ACE,SidStart)+GetLengthSid(sid)>header->AceSize)return false;
+        DWORD mask=ace->Mask;MapGenericMask(&mask,&mapping);
+        if((mask&write)&&!scope_trusted_machine_sid(sid))return false;
+    }
+    return true;
+}
+bool scope_machine_hold(ScopeIcons& icons,std::filesystem::path const& path,bool directory,bool data){
+    std::unique_ptr<Handle> held(new Handle{INVALID_HANDLE_VALUE});
+    const DWORD access=READ_CONTROL|FILE_READ_ATTRIBUTES|(directory?FILE_LIST_DIRECTORY:(data?GENERIC_READ:0));
+    held->h=CreateFileW(path.c_str(),access,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT|(directory?FILE_FLAG_BACKUP_SEMANTICS:0),nullptr);
+    BY_HANDLE_FILE_INFORMATION meta{};
+    if(held->h==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(held->h,&meta)||(meta.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
+        bool(meta.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=directory||(!directory&&meta.nNumberOfLinks!=1)||
+        !scope_machine_protected(held->h))return false;
+    if(!icons.machineHeld.empty()){
+        const auto actual=std::filesystem::path(final_name(held->h));
+        // Only direct, named children of the preceding retained directory are
+        // accepted by each chain; callers hold the exact expected parent.
+        if(!same_path(actual.filename().wstring(),path.filename().wstring()))return false;
+    }
+    icons.machineHeld.push_back(std::move(held));return true;
+}
+bool scope_machine_child(ScopeIcons const& icons,size_t child,size_t parent){
+    return same_path(std::filesystem::path(final_name(icons.machineHeld.at(child)->h)).parent_path().wstring(),
+        final_name(icons.machineHeld.at(parent)->h));
+}
+bool scope_machine_manifest_hash(HANDLE h,std::wstring const& expected){
+    LARGE_INTEGER size{};if(!GetFileSizeEx(h,&size)||size.QuadPart<1||size.QuadPart>65536)return false;
+    std::vector<uint8_t> bytes(static_cast<size_t>(size.QuadPart));DWORD read=0;
+    if(!ReadFile(h,bytes.data(),static_cast<DWORD>(bytes.size()),&read,nullptr)||read!=bytes.size())return false;
+    auto provider=winrt::Windows::Security::Cryptography::Core::HashAlgorithmProvider::OpenAlgorithm(L"SHA256");
+    auto hash=CryptographicBuffer::EncodeToHexString(provider.HashData(CryptographicBuffer::CreateFromByteArray(winrt::array_view<const uint8_t>(bytes))));
+    return CompareStringOrdinal(hash.c_str(),static_cast<int>(hash.size()),expected.c_str(),static_cast<int>(expected.size()),TRUE)==CSTR_EQUAL;
+}
+bool scope_machine_install(ScopeIcons& icons,std::filesystem::path const& expected){
+    wchar_t base[32768]{},sid[512]{},againBase[32768]{},againSid[512]{};
+    if(cs_machine_witness_context(base,32768,sid,512)!=S_OK)return false;
+    auto lock=std::filesystem::path(base)/L"admission.lock";
+    icons.machineAdmission.h=CreateFileW(lock.c_str(),FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    BY_HANDLE_FILE_INFORMATION lockInfo{};
+    if(icons.machineAdmission.h==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(icons.machineAdmission.h,&lockInfo)||
+        (lockInfo.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||lockInfo.nNumberOfLinks!=1||
+        lockInfo.nFileSizeHigh||lockInfo.nFileSizeLow)return false;
+    qualify_machine_acl(icons.machineAdmission.h,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_GENERIC_READ|FILE_GENERIC_WRITE,
+        SE_FILE_OBJECT,FILE_ALL_ACCESS);
+    OVERLAPPED offset{};
+    if(!LockFileEx(icons.machineAdmission.h,LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&offset))return false;
+    // Lease is held through resource use and actual SetAsync/targeted refresh.
+    if(cs_machine_witness_context(againBase,32768,againSid,512)!=S_OK||
+        !same_path(base,againBase)||!same_path(sid,againSid))return false;
+    const wchar_t markerName[]=LR"(Software\CloudSync\MachineInstallV1)";
+    struct Reg{HKEY h{};~Reg(){if(h)RegCloseKey(h);}} marker;
+    if(RegOpenKeyExW(HKEY_LOCAL_MACHINE,markerName,0,KEY_READ|KEY_WOW64_64KEY,&marker.h)!=ERROR_SUCCESS)return false;
+    qualify_machine_acl(marker.h,KEY_READ,KEY_READ,SE_REGISTRY_KEY,KEY_ALL_ACCESS);
+    DWORD pendingType=0,pendingBytes=0;
+    if(RegQueryValueExW(marker.h,L"PendingGeneration",nullptr,&pendingType,nullptr,&pendingBytes)!=ERROR_FILE_NOT_FOUND)return false;
+    wchar_t generation[65]{};DWORD bytes=sizeof generation;
+    if(RegGetValueW(marker.h,nullptr,L"ShellGeneration",RRF_RT_REG_SZ,nullptr,generation,&bytes)!=ERROR_SUCCESS||
+        bytes!=sizeof generation||generation[64])return false;
+    const std::wstring gen(generation);
+    if(gen.size()!=64||gen.find_first_not_of(L"0123456789abcdef")!=std::wstring::npos)return false;
+    // Match the installer protected code path/active generation manifest under
+    // its shared admission lease; do not run scripts or load executable code.
+    const auto genParent=expected/L"shell-generations",genDir=genParent/gen;
+    if(!scope_machine_hold(icons,expected.parent_path(),true,false)||!scope_machine_hold(icons,expected,true,false)||
+        !scope_machine_child(icons,1,0)||!scope_machine_hold(icons,expected/L"cloudsync.exe",false,false)||
+        !scope_machine_child(icons,2,1)||!scope_machine_hold(icons,expected/L"CloudSyncDesktop.exe",false,false)||
+        !scope_machine_child(icons,3,1)||!scope_machine_hold(icons,genParent,true,false)||!scope_machine_child(icons,4,1)||
+        !scope_machine_hold(icons,genDir,true,false)||!scope_machine_child(icons,5,4)||
+        !scope_machine_hold(icons,genDir/L"shell-generation.manifest",false,true)||!scope_machine_child(icons,6,5)||
+        !scope_machine_manifest_hash(icons.machineHeld[6]->h,gen))return false;
+    return true;
+}
+bool installed_scope_icons(ScopeIcons& icons){
+    wchar_t current[32768]{};
+    auto n=GetModuleFileNameW(nullptr,current,32768);if(!n||n>=32768)return false;
+    PWSTR known=nullptr;
+    if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DEFAULT,nullptr,&known))||!known)return false;
+    std::filesystem::path expected=std::filesystem::path(known)/L"Programs"/L"CloudSync";
+    CoTaskMemFree(known);
+    if(!same_path(current,(expected/L"cloudsync.exe").wstring())){
+        PWSTR pf=nullptr;
+        if(FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles,KF_FLAG_DEFAULT,nullptr,&pf))||!pf)return false;
+        expected=std::filesystem::path(pf)/L"CloudSync";CoTaskMemFree(pf);
+        if(!same_path(current,(expected/L"cloudsync.exe").wstring())||!scope_machine_install(icons,expected))return false;
+    }
+    const auto desktop=expected/L"CloudSyncDesktop.exe";
+    auto& directory=icons.directory;directory.h=CreateFileW(expected.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    auto& file=icons.file;file.h=CreateFileW(desktop.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    FILE_ATTRIBUTE_TAG_INFO a{},b{};
+    if(directory.h==INVALID_HANDLE_VALUE||file.h==INVALID_HANDLE_VALUE||
+       !GetFileInformationByHandleEx(directory.h,FileAttributeTagInfo,&a,sizeof a)||
+       !GetFileInformationByHandleEx(file.h,FileAttributeTagInfo,&b,sizeof b)||
+       (a.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||(b.FileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)))return false;
+    if(!same_path(std::filesystem::path(final_name(file.h)).parent_path().wstring(),final_name(directory.h)))return false;
+    if(icons.machineAdmission.h!=INVALID_HANDLE_VALUE){
+        FILE_ID_INFO rootId{},heldRoot{},fileId{},heldFile{};
+        if(icons.machineHeld.size()!=7||
+            !GetFileInformationByHandleEx(directory.h,FileIdInfo,&rootId,sizeof rootId)||
+            !GetFileInformationByHandleEx(icons.machineHeld[1]->h,FileIdInfo,&heldRoot,sizeof heldRoot)||
+            !GetFileInformationByHandleEx(file.h,FileIdInfo,&fileId,sizeof fileId)||
+            !GetFileInformationByHandleEx(icons.machineHeld[3]->h,FileIdInfo,&heldFile,sizeof heldFile)||
+            rootId.VolumeSerialNumber!=heldRoot.VolumeSerialNumber||fileId.VolumeSerialNumber!=heldFile.VolumeSerialNumber||
+            memcmp(rootId.FileId.Identifier,heldRoot.FileId.Identifier,16)||memcmp(fileId.FileId.Identifier,heldFile.FileId.Identifier,16)||
+            !scope_machine_protected(icons.machineHeld[1]->h)||!scope_machine_protected(icons.machineHeld[3]->h))return false;
+    }
+    auto& image=icons.image;image.value=LoadLibraryExW(desktop.c_str(),nullptr,LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE|LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if(!image.value||!FindResourceW(image.value,MAKEINTRESOURCEW(231),MAKEINTRESOURCEW(14))||
+       !FindResourceW(image.value,MAKEINTRESOURCEW(202),MAKEINTRESOURCEW(14)))return false;
+    icons.module=desktop.wstring();return true;
+}
+bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root){
+    if(!info||info.ProviderId()!=provider||info.Id()!=root_id(root)||!info.Path()||
+       !same_path(info.Path().Path().c_str(),shell_path(root)))return false;
+    if(!info.Context())return false;
+    winrt::com_array<uint8_t> context;
+    CryptographicBuffer::CopyToByteArray(info.Context(),context);
+    constexpr char own[]="CloudSync.Native";
+    return context.size()==sizeof own&&memcmp(context.data(),own,sizeof own)==0;
+}
+bool scope_definition(StorageProviderSyncRootInfo const& info){
+    unsigned count=0;
+    for(auto const& d:info.StorageProviderItemPropertyDefinitions()){
+        if(d.Id()==scope_property_id){
+            if(d.DisplayNameResource()!=scope_property_name)return false;
+            ++count;
+        }
+    }
+    return count==1;
+}
+bool root_witness(HANDLE h,uint64_t id){
+    std::vector<uint8_t> buffer(8192);DWORD used=0;
+    auto hr=CfGetSyncRootInfoByHandle(h,CF_SYNC_ROOT_INFO_STANDARD,buffer.data(),static_cast<DWORD>(buffer.size()),&used);
+    constexpr char own[]="CloudSync.Native";
+    constexpr size_t offset=offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity);
+    if(FAILED(hr)||used<offset||used>buffer.size())return false;
+    auto* r=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO*>(buffer.data());
+    return uint64_t(r->SyncRootFileId.QuadPart)==id&&r->SyncRootIdentityLength==sizeof own&&
+       used-offset>=sizeof own&&memcmp(r->SyncRootIdentity,own,sizeof own)==0;
+}
+bool item_witness(HANDLE h,uint64_t root_file,uint64_t id,const uint8_t* expected,uint32_t len,bool excluded){
+    if(!expected||!len||len>4096)return false;
+    std::vector<uint8_t> buffer(8192);DWORD used=0;
+    auto hr=CfGetPlaceholderInfo(h,CF_PLACEHOLDER_INFO_STANDARD,buffer.data(),static_cast<DWORD>(buffer.size()),&used);
+    constexpr size_t offset=offsetof(CF_PLACEHOLDER_STANDARD_INFO,FileIdentity);
+    if(FAILED(hr)||used<offset||used>buffer.size())return false;
+    auto* i=reinterpret_cast<CF_PLACEHOLDER_STANDARD_INFO*>(buffer.data());
+    return uint64_t(i->SyncRootFileId.QuadPart)==root_file&&uint64_t(i->FileId.QuadPart)==id&&
+       i->FileIdentityLength==len&&used-offset>=len&&memcmp(i->FileIdentity,expected,len)==0&&
+       (i->PinState==CF_PIN_STATE_EXCLUDED)==excluded;
+}
+}
+extern "C" int32_t cs_shell_selection_scope_qualified(const wchar_t* root){
+    try{
+        if(!root||!*root)return E_INVALIDARG;
+        ScopeApartment apartment;
+        ScopeIcons icons;
+        if(!installed_scope_icons(icons))return S_FALSE;
+        auto info=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
+        return same_owned_registration(info,root)&&scope_definition(info)?S_OK:S_FALSE;
+    }catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,const uint8_t* expected,uint32_t len,int32_t exclude,int32_t(*current)(void*),void* context){
+    bool attempted=false;
+    try{
+        if(!root||!path||!current||(exclude!=0&&exclude!=1)||!current(context))return E_INVALIDARG;
+        ScopeApartment apartment;
+        ScopeIcons icons;
+        if(!installed_scope_icons(icons))return S_FALSE;
+        auto registered=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
+        if(!same_owned_registration(registered,root)||!scope_definition(registered))return S_FALSE;
+        const auto rp=std::filesystem::path(root), ip=std::filesystem::path(path);
+        if(!rp.is_absolute()||!ip.is_absolute())return S_FALSE;
+        const auto relative=ip.lexically_relative(rp);
+        if(relative.empty()||relative.is_absolute())return S_FALSE;
+        size_t depth=0;
+        for(auto const& part:relative){
+            const auto text=part.wstring();
+            if(text.empty()||text==L"."||text==L".."||text.find(L':')!=std::wstring::npos||++depth>32)return S_FALSE;
+        }
+        if(!depth)return S_FALSE;
+        Handle rh{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(rh.h==INVALID_HANDLE_VALUE||!identity(rh.h,root_volume,root_file)||!root_witness(rh.h,root_file))return S_FALSE;
+        // Retain every ordinary parent handle; refuse any reparse parent,
+        // nested other volume/root, or path replacement. No content reads.
+        struct Ancestor { std::unique_ptr<Handle> handle; uint64_t id; std::wstring leaf; };
+        std::vector<Ancestor> ancestors;
+        std::filesystem::path cursor=rp;const auto root_final=final_name(rh.h);auto parent_final=root_final;size_t i=0;
+        for(auto const& part:relative){
+            if(++i==depth)break;
+            cursor/=part;
+            std::unique_ptr<Handle> parent(new Handle{INVALID_HANDLE_VALUE});
+            parent->h=CreateFileW(cursor.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+            FILE_ATTRIBUTE_TAG_INFO meta{};BY_HANDLE_FILE_INFORMATION physical{};
+            if(parent->h==INVALID_HANDLE_VALUE||!GetFileInformationByHandleEx(parent->h,FileAttributeTagInfo,&meta,sizeof meta)||
+                !(meta.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(meta.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
+                !GetFileInformationByHandle(parent->h,&physical)||physical.dwVolumeSerialNumber!=root_volume||
+                !root_witness(parent->h,root_file))return S_FALSE;
+            const auto actual=final_name(parent->h);
+            if(!same_path(std::filesystem::path(actual).parent_path().wstring(),parent_final)||
+                !same_path(std::filesystem::path(actual).filename().wstring(),part.wstring()))return S_FALSE;
+            const uint64_t parent_file=(uint64_t(physical.nFileIndexHigh)<<32)|physical.nFileIndexLow;
+            ancestors.push_back(Ancestor{std::move(parent),parent_file,part.wstring()});parent_final=actual;
+        }
+        Handle ih{CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(ih.h==INVALID_HANDLE_VALUE)return S_FALSE;
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if(!GetFileInformationByHandleEx(ih.h,FileAttributeTagInfo,&tag,sizeof tag)||(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY))return S_FALSE;
+        auto verify=[&]{
+            if(!current(context)||!identity(rh.h,root_volume,root_file)||!identity(ih.h,volume,file)||root_volume!=volume||
+                !root_witness(rh.h,root_file)||!root_witness(ih.h,root_file)||!same_path(final_name(rh.h),root_final))return false;
+            auto last=root_final;
+            for(auto const& parent:ancestors){
+                FILE_ATTRIBUTE_TAG_INFO meta{};
+                if(!GetFileInformationByHandleEx(parent.handle->h,FileAttributeTagInfo,&meta,sizeof meta)||
+                   !(meta.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(meta.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
+                   !identity(parent.handle->h,root_volume,parent.id)||!root_witness(parent.handle->h,root_file))return false;
+                const auto actual=std::filesystem::path(final_name(parent.handle->h));
+                if(!same_path(actual.parent_path().wstring(),last)||!same_path(actual.filename().wstring(),parent.leaf))return false;
+                last=actual.wstring();
+            }
+            const auto leaf=std::filesystem::path(final_name(ih.h));
+            return same_path(last,parent_final)&&same_path(leaf.parent_path().wstring(),last)&&
+              same_path(leaf.filename().wstring(),ip.filename().wstring())&&item_witness(ih.h,root_file,file,expected,len,exclude!=0);
+        };
+        if(!verify())return S_FALSE;
+        auto item=StorageFile::GetFileFromPathAsync(shell_path(path)).get().as<IStorageItem>();
+        if(!same_path(item.Path().c_str(),shell_path(path))||!verify())return S_FALSE;
+        StorageProviderItemProperty property;
+        property.Id(scope_property_id);
+        property.Value(exclude?L"Excluded from sync / \u5DF2\u6392\u9664\u540C\u6B65":L"Included in sync scope / \u5DF2\u7EB3\u5165\u540C\u6B65\u8303\u56F4");
+        property.IconResource(icons.module+(exclude?L",-231":L",-202"));
+        auto properties=winrt::single_threaded_vector<StorageProviderItemProperty>();properties.Append(property);
+        if(!verify())return S_FALSE;
+        attempted=true;
+        StorageProviderItemProperties::SetAsync(item,properties).get();
+        if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
+        // Queue only a targeted item refresh while the path and handles are
+        // still qualified; this is not an Explorer acknowledgement.
+        const auto display=shell_path(path);
+        // PATHW accepts at most MAX_PATH characters including the terminator.
+        // Preserve the existing long-path publication contract; no refresh claim.
+        if(display.size()<MAX_PATH)
+            SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
+        return S_OK;
+    }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}
+}

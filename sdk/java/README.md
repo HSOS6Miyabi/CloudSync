@@ -37,7 +37,7 @@ The library has five public surfaces:
    through the helper process environment. `Wps365Config` supports
    `wps_email`/`wps_password`/`wps_email_helper` (plus env references and
    `WPS_EMAIL`/`WPS_PASSWORD`/`CLOUDSYNC_WPS_EMAIL_*` fallbacks); login
-   precedence is **cookie > email > NWAFU**, with stable session-file keys and
+   precedence is **cookie > email > NWAFU**, with optional legacy session-file reuse and
    automatic re-login.
 
 It also includes `Wps365LiveSmoke`, a read-only live smoke CLI, plus a
@@ -55,7 +55,8 @@ no-dependency mock HTTP test suite.
   Windows host because no `bash` was on PATH.
 
 ```powershell
-cd D:\Users\azusa\Documents\CloudSync\sdk\java
+# From the CloudSync repository root
+cd .\sdk\java
 .\build.ps1 -Task test       # clean compile + 30 mock/fixture-backed tests
 .\build.ps1 -Task examples   # compile the five API examples
 .\build.ps1 -Task compile    # library classes only
@@ -114,7 +115,7 @@ java -cp "build/classes;build/example-classes" examples.DirectApiExample
 - **Live built-in slider captcha verified** on 2026-12-22 13:05–13:06
   Asia/Singapore with a single serialized `NWAFU_CAPTCHA_FORCE=1
   NWAFU_CAPTCHA_TRACE=1` run of `examples.NwafuLoginExample` (credentials via
-  environment only; fresh temp session file outside the repo). Trace:
+  environment only; the historical run used a temp session file). Trace:
   `[nwafu-captcha] hole x=341 y=23 score=68.4 big=590x360 piece=90x90
   moveLength=161.831 waitMs=1508`, then `verify errorCode=1 errorMsg=success`;
   the same login continued through TOTP + WPS: `Signed in: userId=1662033382,
@@ -157,7 +158,6 @@ import java.util.List;
 
 Wps365Config config = Wps365Config.builder()
         .cookieFile(Path.of("D:/secrets/wps-cookie.txt")) // raw Cookie header, or JSON {"cookie":"..."}
-        .sessionFile(Path.of("D:/secrets/wps-session.json")) // optional rotated-session persistence
         .build();
 
 Wps365Client client = new Wps365Client(config);
@@ -172,7 +172,6 @@ With NWAFU campus credentials (or `CAMPUS_USERNAME` + `CAMPUS_PASSWORD` +
 Wps365Config config = Wps365Config.builder()
         .nwafuCredentials("campus-account", "campus-password", "BASE32TOTPSECRET")
         // .nwafuAuthBase("https://authserver.nwafu.edu.cn") // default
-        .sessionFile(Path.of("D:/secrets/wps-session.json"))
         .build();
 Wps365Client client = new Wps365Client(config);
 WpsLoginInfo me = client.authenticate(); // logs in via NWAFU automatically
@@ -193,7 +192,6 @@ Wps365Config config = Wps365Config.builder()
         .wpsEmail("account@example.test")              // or .wpsEmailEnv("WPS_EMAIL")
         .wpsPassword("account-password")                // or .wpsPasswordEnv("WPS_PASSWORD")
         // .wpsEmailHelper(Path.of(".../tools/wps-email-login/wps-email-login.mjs"))
-        .sessionFile(Path.of("D:/secrets/wps-session.json"))
         .build();
 Wps365Client client = new Wps365Client(config);       // no browser until first API call/authenticate()
 WpsLoginInfo me = client.authenticate();              // runs the helper lazily when no session exists
@@ -309,25 +307,24 @@ error; auto-discovery checks `CLOUDSYNC_WPS_EMAIL_HELPER`, then
 directory/class location and their ancestors, including the repository's
 `tools/wps-email-login`.
 
-**Login precedence and session reuse (matching Rust):**
+**Login precedence and session reuse:**
 
-1. A configured/loaded Cookie wins; email/NWAFU helpers are not invoked while
+1. An explicitly configured Cookie wins; email/NWAFU helpers are not invoked while
    it works.
 2. With no cookie, `wps_email` + `wps_password` are preferred over NWAFU
    credentials when both are configured. A partial email pair is an error, not
    a silent NWAFU fallback.
 3. With no email credentials, NWAFU SSO is used as before.
 
-Session keys are stable and match the Rust namespace: cookie mode keys by the
-configured cookie; credential-only email mode keys by
-`wps-email-login-v1:<lowercased trimmed email>:<accountBase without trailing '/'>`
-(`WpsEmailLoginClient.sessionSource(...)`); NWAFU keys by
-`nwafu-login-v1:<username>:<accountBase>`. `sessionFile` load/save uses
-`SHA-256(sourceMaterial)` as `sourceCookieHash`, so a new process reuses the
-helper-issued cookie without a second browser login; a helper-issued cookie
-is also saved under the cookie-derived key when an explicit cookie plus email
-credentials are both configured.
-
+Without an explicit session file, rotated/helper-issued cookies remain
+in memory. Existing `sessionFile` builder/config/environment/CLI calls retain
+legacy behavior: matching `sourceCookieHash` permits loading the JSON `cookie`,
+and rotation writes `sourceCookieHash`, `cookie`, and `updatedAt` to that explicitly
+configured file. This format contains a live plaintext session; keep it private.
+There is no implicit path, migration, or new default. No SDK consumer is required
+to change its existing call. A separate opt-in protected-store extension is
+planned, but not part of this legacy compatibility release. Do not assume that
+the legacy plaintext JSON is encrypted.
 **Automatic login/re-login:** with no cookie and configured email credentials,
 the first API call/`authenticate()`/`refreshSession()` lazily invokes the
 helper. An API auth error triggers one `refreshSession()`: `grant_token`
@@ -343,14 +340,14 @@ across session expiry. `Wps365Client.wpsEmailAutoLoginEnabled()` and
 ```powershell
 $env:WPS_EMAIL = '<wps account email>'
 $env:WPS_PASSWORD = '<wps account password>'
-.\build.ps1 -Task live-smoke -SessionFile "$env:TEMP\cloudsync-wps-java-email-session.json" -WithDownload
+.\build.ps1 -Task live-smoke -WithDownload
 ```
 
 The helper's Geetest solver may try headless + headed fallbacks (its own wait
 is ~45 s per attempt, Java bound default 240 s). Unusual accounts/IPs can
 still receive a different challenge; the helper's stderr tail is reported
 without credentials/cookies. Repeated email logins can trigger WPS risk
-controls, so reuse the session file and avoid parallel logins. No live email
+controls, so reuse the same client or an explicitly configured session file and avoid parallel logins. No live email
 run is attempted by the default unit suite.
 
 ### NWAFU campus login and automatic re-login
@@ -525,9 +522,9 @@ exists only for real server-clock skew; codes are never logged.
   grant-failure fallback; `autoRelogin(false)` still performs the initial
   login when no cookie is configured. `Wps365Client.nwafuAutoLoginEnabled()`
   reports whether automatic fallback is active.
-- `sessionFile`: a NWAFU-issued cookie is persisted like a rotated grant
-  cookie. On restart the matching session file is loaded first, so a new
-  client can reuse it without logging in; once it expires, re-login happens.
+- `sessionFile`: existing explicit legacy JSON cache, keyed by configured source.
+  A fresh matching client may reuse its NWAFU-issued cookie; with no file/store,
+  the cookie remains in memory.
 - Failure from the login flow is `WpsAuthException` from `Wps365Client` (with a
   `NwafuLoginException` cause); direct `NwafuLoginClient.login(...)` throws
   `NwafuLoginException`. Messages include HTTP status/CAS freeze hint but never
@@ -550,7 +547,7 @@ Tests cover RFC 6238 vector `T=59 → 287082`, AES round-trip/encrypted-field
 check, the complete mock HTTP login flow (including CAS `JSESSIONID`/`CASTGC`
 cookie retention and CSRF consistency), forced OTP rejection → next-window
 retry, automatic re-login after the WPS session is expired, and sync
-auto-login/session-file reuse/re-login.
+auto-login/session reuse/re-login.
 
 ### Session and authentication
 
@@ -569,11 +566,9 @@ auto-login/session-file reuse/re-login.
   to NWAFU re-login when configured) and retries.
   Transient results (`fileTaskDuplicated`, rate limits, HTTP 429, …) back off
   and retry a bounded number of times.
-- `Wps365Config.sessionFile(...)`: if present, a rotated session is saved
-  atomically as JSON (`sourceCookieHash` + `cookie` + `updatedAt`) and loaded
-  when it matches the configured cookie source (or the empty-source NWAFU
-  mode). It contains a live cookie: keep it outside the repository or
-  git-ignored, with appropriate file permissions.
+- `Wps365Config.sessionFile(...)`: existing explicit legacy file format and
+  source-cookie matching are preserved. It may contain a plaintext cookie; do
+  not use an untrusted directory or share that file. No automatic migration.
 - Storage signed URLs never receive the WPS `Cookie` header; only
   `User-Agent`/`Referer` are sent (asserted by tests and live smoke).
 
@@ -832,22 +827,20 @@ No mkdir/rename/move/delete/upload/recover call is made. Cookie values are
 never printed.
 
 ```powershell
-# Cookie stays in the system temp dir; session file is optional and stays outside the repo.
+# Use an explicitly provided current cookie; optional sessionFile remains legacy plaintext.
 .\build.ps1 -Task live-smoke `
   -CookieFile "$env:TEMP\cloudsync-wps-campus\session_cookie.txt" `
-  -SessionFile "$env:TEMP\cloudsync-wps-java-smoke-session.json" `
   -WithDownload -WithHistory
 ```
 
 Without a cookie, the same read-only smoke can perform the campus login
-(use after the CAS freeze window; a session file lets later runs reuse the
-issued cookies):
+(use after the CAS freeze window; a fresh client without matching explicit session storage logs in):
 
 ```powershell
 $env:CAMPUS_USERNAME = '<campus username>'
 $env:CAMPUS_PASSWORD = '<campus password>'
 $env:TOTP_SECRET     = '<base32 TOTP secret>'
-.\build.ps1 -Task live-smoke -SessionFile "$env:TEMP\cloudsync-wps-java-nwafu-session.json" -WithDownload
+.\build.ps1 -Task live-smoke -WithDownload
 ```
 
 For the native email/password helper (requires Node.js 20+ and Chrome/Edge;
@@ -856,13 +849,13 @@ uses `tools/wps-email-login` auto-discovery unless `wps_email_helper` is set):
 ```powershell
 $env:WPS_EMAIL = '<wps account email>'
 $env:WPS_PASSWORD = '<wps account password>'
-.\build.ps1 -Task live-smoke -SessionFile "$env:TEMP\cloudsync-wps-java-email-session.json" -WithDownload
+.\build.ps1 -Task live-smoke -WithDownload
 ```
 
 The live email/password helper is **gated** (not part of the default mock
 suite). It can take tens of seconds for the Geetest solve and may fail on a
 different challenge or WPS risk controls; failures are reported from the
-helper, never with credentials/cookie values. Reuse the session file to avoid
+helper, never with credentials/cookie values. Reuse the same live client or an explicitly configured session file to avoid
 repeated browser logins. **Attempted live result (2026-12-22, ~15:40
 Asia/Singapore):** helper invoked via Node; headless and headed attempts both
 ended with Geetest `验证失败 请重新尝试` / helper exit 1
@@ -898,8 +891,9 @@ client surfaces `WpsApiException` with `httpStatus=403`, `result=ErrNotSupportCk
 Live reads covered login, spaces, paginated listing (44 entries across
 multiple WPS pages), metadata, history listing, current download + SHA-1 and
 historical download + SHA-1. Cookie rotation via `grant_token` was exercised
-on first run; the rotated session was loaded from the temp session file on the
-second run. A further read-only smoke using the **verified NWAFU-issued Cookie**
+on first run; the historical legacy implementation loaded the rotated
+session from the temp session file on the second run. That legacy behavior is
+preserved for explicit `sessionFile` callers. A further read-only smoke using the **verified NWAFU-issued Cookie**
 from `%TEMP%\nwafu-login-spec\artifacts\verified_session_cookie.txt` also
 passed with the same PASS lines (including `grant_token` rotation on that
 session), confirming API compatibility with cookies produced by the campus
@@ -947,9 +941,8 @@ captcha fixtures (no network, no external credentials):
     code, retries and succeeds
 17. nwafu: WPS session expiry → `401` → grant-token failure → automatic NWAFU
     re-login with a fresh TOTP → original API call retried and succeeds
-18. nwafu: `WpsFolderSync` auto-login on first sync, session-file reuse by a
-    new client without a new login, then sync-driven re-login/upload after
-    expiry
+18. nwafu: `WpsFolderSync` auto-login on first sync, matching legacy session-file
+    reuse by a fresh client, then sync-driven re-login/upload after expiry
 19. nwafu: wrong campus password → `WpsAuthException` with no secret/password
     in the message, single password POST, no OTP/WPS login attempted
 20. nwafu slider: three real challenge fixtures → hole `x=234/215/221`,
@@ -1007,8 +1000,8 @@ captcha fixtures (no network, no external credentials):
     does not call the helper, and precedence is verified as cookie > email >
     NWAFU (valid cookie invokes neither; both email+NWAFU configured invokes
     only email)
-29. email: `WpsFolderSync` auto-login, session-file reuse by a new client
-    without another helper call, WPS session expiry → grant failure → one
+29. email: `WpsFolderSync` auto-login, matching legacy session-file reuse by a
+    fresh client, WPS session expiry → grant failure → one
     automatic email-helper re-login → original sync request retried and
     uploaded
 30. email: helper non-zero exit, `result!=ok`, invalid JSON, missing cookie
@@ -1077,7 +1070,7 @@ sdk/java/
   `tools/wps-email-login` tree; no helper/node_modules copy is shipped inside
   `sdk/java`). The default test suite uses a fake Node helper + mock WPS and
   does not open a browser. A live helper run depends on WPS's Geetest
-  challenge/risk controls; use the session file to avoid repeated browser
+  challenge/risk controls; reuse the same live client or explicitly configured session file to avoid repeated browser
   logins. Java maps `wps_email`/`wps_password`/`wps_email_helper` with env refs
   and `WPS_EMAIL`/`WPS_PASSWORD`/`CLOUDSYNC_WPS_EMAIL_*` fallbacks; the
   credentials are passed only in the helper process environment, and errors
@@ -1086,7 +1079,7 @@ sdk/java/
   account/IP risk block is reported rather than solved by Java itself. The
   live helper attempt on 2026-12-22 failed at Geetest verification
   (`验证失败 请重新尝试`); retry the gated command after the challenge/risk
-  state changes. Email login/session reuse/re-login are mock-verified.
+  state changes. Historical email login/session reuse/re-login were mock-verified; the restored legacy compatibility requires the updated fake-suite verification.
 - The Java NWAFU login was verified live at 10:51 Asia/Singapore and again with
   the built-in slider forced at 13:05–13:06 Asia/Singapore (one challenge,
   `verify errorCode=1`, then user 1662033382 and 4 spaces). TOTP retry/single-

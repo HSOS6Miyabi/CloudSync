@@ -4,6 +4,11 @@ use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
 use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path,sync::Arc, time::{Duration,UNIX_EPOCH}};
 use reqwest::blocking::Client;
+#[path="cloud_selection_scope.rs"]
+mod selection_scope;
+#[path="machine_registration_witness.rs"]
+mod machine_witness;
+use machine_witness::MachineWitness;
 type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
 extern "C"{
     fn cs_expose_placeholders()->i32;
@@ -11,6 +16,7 @@ extern "C"{
     fn cs_hide_local_directory(p:*const u16)->i32;
     fn cs_desktop_root(out:*mut u16,cap:u32)->i32;
     fn cs_check_agent_idle()->i32;
+    fn cs_check_workspace_retire_idle()->i32;
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
     fn cs_is_cloud(p:*const u16)->i32;
     fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,size:*mut u64,on_disk:*mut u64,pinned:*mut i32)->i32;
@@ -22,11 +28,22 @@ extern "C"{
     fn cs_notify_sync_result(p:*const u16)->i32;
     fn cs_shell_transfer_progress(p:*const u16,completed:u64,total:u64,active:i32)->i32;
     fn cs_shell_sync_status(p:*const u16,state:i32)->i32;
+    fn cs_shell_read_sync_flags(p:*const u16,value:*mut u32)->i32;
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
     fn cs_shell_registered(p:*const u16)->i32;
+    fn cs_machine_witness_context(base:*mut u16,base_cap:u32,sid:*mut u16,sid_cap:u32)->i32;
+    fn cs_machine_owner_dir_qualified(path:*const u16,sid:*const u16)->i32;
+    fn cs_machine_shell_registration_count(count:*mut u32)->i32;
+    fn cs_machine_uninstall_idle()->i32;
+    fn cs_sync_root_definitely_absent(p:*const u16)->i32;
+    fn cs_shell_selection_scope_qualified(root:*const u16)->i32;
+    fn cs_shell_publish_selection_scope(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,volume:u64,file:u64,
+        identity:*const u8,len:u32,exclude:i32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
     fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
-    fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,out:*mut *mut c_void)->i32;
-    fn cs_disconnect(p:*mut c_void)->i32;
+    fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,reject_initial:i32,wps_scope_capability:i32,out:*mut *mut c_void)->i32;
+    fn cs_set_pause_hydration_reject(p:*mut c_void,reject:i32)->i32;
+    fn cs_begin_disconnect(p:*mut c_void)->i32;
+    fn cs_disconnect(p:*mut c_void,terminal:i32)->i32;
     fn cs_unregister(p:*const u16)->i32;
     fn cs_root_owned(p:*const u16)->i32;
     fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
@@ -74,17 +91,55 @@ pub fn local_thumbnail_available(p:&Path)->Result<bool>{
 pub fn placeholder_is_pinned(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==1))}
 pub fn explorer_registered(p:&Path)->Result<bool>{Ok(hr(unsafe{cs_shell_registered(wide(p).as_ptr())})?==0)}
 pub fn placeholder_is_excluded(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==3))}
+// Explorer feedback is advisory: report one fixed diagnostic per failure
+// class in this process, without a path, raw error, or sync-result change.
+fn shell_feedback_first_failure(status:i32,reported:&std::sync::atomic::AtomicBool)->bool{
+    status<0&&!reported.swap(true,std::sync::atomic::Ordering::Relaxed)
+}
+static SHELL_REFRESH_FAILURE_REPORTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static SHELL_STATUS_FAILURE_REPORTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+#[test]
+fn explorer_feedback_reports_only_first_failure_per_class(){
+    let refresh=std::sync::atomic::AtomicBool::new(false);
+    let status=std::sync::atomic::AtomicBool::new(false);
+    assert!(!shell_feedback_first_failure(0,&refresh));
+    assert!(!shell_feedback_first_failure(1,&refresh));
+    assert!(shell_feedback_first_failure(-1,&refresh));
+    assert!(!shell_feedback_first_failure(-1,&refresh));
+    assert!(!shell_feedback_first_failure(0,&refresh));
+    assert!(shell_feedback_first_failure(-1,&status));
+    assert!(!shell_feedback_first_failure(-1,&status));
+}
+
 /// Volatile Explorer row status: no persistent file or remote state is written.
 pub fn notify_sync_result(p:&Path){
-    let _=unsafe{cs_notify_sync_result(wide(p).as_ptr())};
+    let result=unsafe{cs_notify_sync_result(wide(p).as_ptr())};
+    if shell_feedback_first_failure(result,&SHELL_REFRESH_FAILURE_REPORTED){
+        use std::io::Write;
+        let _=writeln!(std::io::stderr().lock(),"Explorer refresh request failed; display feedback only.");
+    }
 }
 pub fn shell_transfer_progress(p:&Path,completed:u64,total:u64,active:bool)->Result<()>{
     hr(unsafe{cs_shell_transfer_progress(wide(p).as_ptr(),completed,total,i32::from(active))})?;Ok(())
 }
 pub fn shell_sync_status(p:&Path,state:crate::cloud::ShellSyncState){
-    let _=unsafe{cs_shell_sync_status(wide(p).as_ptr(),state as i32)};
+    shell_feedback_status(p,crate::cloud::ShellFeedbackState::Legacy(state));
 }
-/// Read the same native Shell property store consumed by Explorer.
+pub(super) fn shell_feedback_status(p:&Path,state:crate::cloud::ShellFeedbackState){
+    let result=unsafe{cs_shell_sync_status(wide(p).as_ptr(),state.native_code())};
+    if shell_feedback_first_failure(result,&SHELL_STATUS_FAILURE_REPORTED){
+        use std::io::Write;
+        let _=writeln!(std::io::stderr().lock(),"Explorer status update failed; display feedback only.");
+    }
+}
+pub fn shell_read_sync_flags(p:&Path)->Result<Option<u32>>{
+    let mut value=0;let code=hr(unsafe{cs_shell_read_sync_flags(wide(p).as_ptr(),&mut value)})?;
+    Ok((code==0).then_some(value))
+}
+/// Read the same native Shell property store consumed by Explorer. Values are
+/// actual bytes up to UINT32_MAX; larger transfers use a bounded ppm ratio.
 pub fn shell_read_transfer_progress(p:&Path)->Result<Option<(u64,u64)>>{
     let (mut completed,mut total,mut active)=(0,0,0);
     hr(unsafe{cs_shell_read_transfer_progress(wide(p).as_ptr(),&mut completed,&mut total,&mut active)})?;
@@ -268,7 +323,88 @@ pub fn excluded_placeholder(p:&Path)->Result<bool>{
     Ok(details(p)?.is_some_and(|d|d.identity==EXCLUDED_ID&&d.pin==3))
 }
 fn parse(b:&[u8])->Result<Identity>{let id:Identity=serde_json::from_slice(b)?;ensure!(id.provider=="CloudSync.Native"&&valid_path(&id.path)&&id.entry.kind=="file"&&id.entry.valid(),"invalid placeholder identity");Ok(id)}
-pub fn file_id(p:&Path)->Result<String>{let mut v=0;let mut i=0;hr(unsafe{cs_file_id(wide(p).as_ptr(),&mut v,&mut i)})?;Ok(format!("{v:x}:{i:x}"))}
+// A standard-library Windows open can supply a long-path representation
+// without canonicalizing through the target. Only ordinary normalized absolute
+// drive/UNC paths are eligible; no new handling of device/relative paths.
+fn ordinary_long_file_id_path(p:&Path)->bool{
+    use std::path::{Component,Prefix};
+    if !p.is_absolute(){return false}
+    let Some(raw)=p.to_str() else{return false};
+    fn ordinary_component(s:&str)->bool{
+        if s.is_empty()||s=="."||s==".."||s.ends_with(['.',' '])||
+            s.chars().any(|c|c.is_control()||matches!(c,'\0'|':'|'?'|'*'|'<'|'>'|'|'|'"')){return false}
+        let stem=s.split('.').next().unwrap_or("").trim_end_matches(['.',' ']).to_ascii_uppercase();
+        if matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$"|"CLOCK$"){return false}
+        if let Some(n)=stem.strip_prefix("COM").or_else(||stem.strip_prefix("LPT")){
+            if matches!(n,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"){return false}
+        }
+        true
+    }
+    let normalized=raw.replace('/',"\\");
+    match p.components().next(){
+        Some(Component::Prefix(prefix))=>match prefix.kind(){
+            Prefix::Disk(d) if d.is_ascii_alphabetic()=>{
+                normalized.as_bytes().get(2)==Some(&b'\\')&&normalized[3..].split('\\').all(ordinary_component)
+            },
+            Prefix::UNC(_,_)=>{
+                normalized.starts_with("\\\\")&&normalized[2..].split('\\').count()>=3&&normalized[2..].split('\\').all(ordinary_component)
+            },
+            _=>false,
+        },
+        _=>false,
+    }
+}
+fn ordinary_long_file_id(p:&Path)->Result<String>{
+    use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_BACKUP_SEMANTICS};
+    // Exactly the native cs_file_id open semantics: attributes-only,
+    // OPEN_EXISTING, same share flags, and examine the reparse point itself.
+    // std::fs::OpenOptions handles ordinary Windows extended-length syntax.
+    let mut opts=std::fs::OpenOptions::new();
+    opts.access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS);
+    let file=opts.open(p).context("open ordinary long path for file identity")?;
+    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}==0{return Err(std::io::Error::last_os_error().into())}
+    Ok(format!("{:x}:{:x}",info.dwVolumeSerialNumber,((info.nFileIndexHigh as u64)<<32)|info.nFileIndexLow as u64))
+}
+pub fn file_id(p:&Path)->Result<String>{
+    let w=wide(p);let mut v=0;let mut i=0;let result=unsafe{cs_file_id(w.as_ptr(),&mut v,&mut i)};
+    if result>=0{return Ok(format!("{v:x}:{i:x}"))}
+    // Do not retry access denied, other native failures, or ambiguous paths.
+    // 260 includes the legacy terminating NUL; preserve all existing short
+    // path and already-verbatim native behavior.
+    if w.len()>260&&matches!(result as u32,0x80070003|0x800700CE)&&ordinary_long_file_id_path(p){
+        return ordinary_long_file_id(p)
+    }
+    hr(result)?;unreachable!("negative HRESULT returned success")
+}
+#[cfg(test)]
+mod ordinary_long_file_id_tests{
+    use super::*;
+    #[test]
+    fn ordinary_long_path_identity_matches_verbatim_without_cf(){
+        let fixture=tempfile::tempdir().unwrap();let mut path=fixture.path().to_owned();
+        while path.as_os_str().encode_wide().count()<275{
+            path.push("ordinary-long-path-abcdefghijk");std::fs::create_dir(&path).unwrap();
+        }
+        let path=path.join("file.txt");std::fs::write(&path,b"ordinary long file identity fixture").unwrap();
+        assert!(ordinary_long_file_id_path(&path),"fixture must be a plain absolute drive/UNC path");
+        let m=std::fs::symlink_metadata(&path).unwrap();assert!(m.is_file()&&!m.file_type().is_symlink());
+        let canonical=path.canonicalize().unwrap();let native_verbatim=file_id(&canonical).unwrap();
+        assert_eq!(file_id(&path).unwrap(),native_verbatim);
+        assert_eq!(ordinary_long_file_id(&path).unwrap(),native_verbatim);
+        assert_eq!(std::fs::read(&path).unwrap(),b"ordinary long file identity fixture");
+    }
+    #[test]
+    fn long_file_id_conversion_rejects_relative_device_and_ambiguous_paths(){
+        for raw in [r"relative\file",r"C:relative\file",r"\\.\C:\file",r"\\?\GLOBALROOT\Device\HarddiskVolume1\file",r"C:\folder\..\file",r"C:\folder\.\file",r"C:\folder\NUL.txt",r"C:\folder\COM¹.txt",r"C:\folder\file.",r"C:\folder\file:stream",r"C:\folder\\file"]{
+            assert!(!ordinary_long_file_id_path(Path::new(raw)),"fallback accepted {raw}");
+        }
+        assert!(ordinary_long_file_id_path(Path::new(r"C:\folder\ordinary.txt")));
+        assert!(ordinary_long_file_id_path(Path::new(r"\\server\share\folder\ordinary.txt")));
+    }
+}
 pub fn is_placeholder(p:&Path)->bool{unsafe{cs_is_cloud(wide(p).as_ptr())==1}}
 pub fn placeholder(p:&Path)->Result<Option<Entry>>{placeholder_at(p,"")}
 /// Parse a WPS placeholder identity regardless of its sync state. Used only to
@@ -320,17 +456,121 @@ pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     Ok(None)
 }
 struct Network{endpoint:String,token:String,http:Client}
-pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>}
+// Traversal-only paths are structural ancestors, not candidates for the
+// file-availability actions. Keep the legacy Include/Exclude behavior.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ProviderScanDisposition{
+    apply_exclusion:Option<bool>,
+    check_known_descendants:bool,
+}
+fn provider_scan_disposition(scope:crate::allow_roots::Scope,is_directory:bool)->ProviderScanDisposition{
+    use crate::allow_roots::Scope;
+    match scope{
+        Scope::Include=>ProviderScanDisposition{apply_exclusion:Some(false),check_known_descendants:false},
+        Scope::Exclude=>ProviderScanDisposition{apply_exclusion:Some(true),check_known_descendants:is_directory},
+        Scope::TraverseOnly=>ProviderScanDisposition{apply_exclusion:None,check_known_descendants:false},
+    }
+}
+#[cfg(test)]
+#[test]
+fn provider_scan_disposition_preserves_legacy_and_traversal_only_structure(){
+    use crate::allow_roots::Scope;
+    for is_directory in [false,true]{
+        let check=|scope,action,check_known|{
+            let disposition=provider_scan_disposition(scope,is_directory);
+            assert_eq!(disposition.apply_exclusion,action);
+            assert_eq!(disposition.check_known_descendants,check_known);
+        };
+        check(Scope::Include,Some(false),false);
+        check(Scope::Exclude,Some(true),is_directory);
+        check(Scope::TraverseOnly,None,false);
+    }
+}
+fn machine_context()->Result<Option<(std::path::PathBuf,String)>>{
+    use std::os::windows::ffi::OsStringExt;
+    let mut base=vec![0u16;32768];let mut sid=vec![0u16;512];
+    let result=hr(unsafe{cs_machine_witness_context(base.as_mut_ptr(),base.len() as u32,sid.as_mut_ptr(),sid.len() as u32)})?;
+    if result==1{return Ok(None)}
+    ensure!(result==0,"unqualified machine registration context");
+    let n=base.iter().position(|c|*c==0).context("invalid machine base")?;
+    let m=sid.iter().position(|c|*c==0).context("invalid machine user")?;
+    ensure!(n>0&&m>0,"invalid machine registration context");
+    Ok(Some((std::path::PathBuf::from(std::ffi::OsString::from_wide(&base[..n])),String::from_utf16(&sid[..m])?)))
+}
+/// Read-only machine census. Installer must already hold the exact installed
+/// admission.lock exclusively through the entire uninstall. This command
+/// alone does not acquire or attest that external lifetime fence.
+pub fn machine_uninstall_census()->Result<serde_json::Value>{
+    let Some((base,_))=machine_context()?else{anyhow::bail!("machine installation unavailable")};
+    let mut pending_owner_directories=0u32;let mut count=0usize;
+    for entry in std::fs::read_dir(&base)?{
+        let entry=entry?;count+=1;ensure!(count<=4096,"machine witness census exceeds bound");
+        let name=entry.file_name();
+        if name=="admission.lock"{continue}
+        let sid=name.to_str().context("unknown machine witness entry")?;
+        ensure!(sid.starts_with("S-")&&sid.len()<=184&&sid.bytes().all(|b|b.is_ascii_digit()||b==b'S'||b==b'-'),"unknown machine witness entry");
+        let sid:Vec<u16>=sid.encode_utf16().chain(Some(0)).collect();
+        ensure!(hr(unsafe{cs_machine_owner_dir_qualified(wide(&entry.path()).as_ptr(),sid.as_ptr())})?==0,"unknown machine witness owner");
+        // Presence only; never read another user's marker contents, profile,
+        // root path, credential or actual workspace data.
+        if std::fs::read_dir(entry.path())?.next().transpose()?.is_some(){pending_owner_directories+=1;}
+    }
+    let mut shell=0u32;
+    ensure!(hr(unsafe{cs_machine_shell_registration_count(&mut shell)})?==0,"machine Shell census unavailable");
+    let idle=hr(unsafe{cs_machine_uninstall_idle()})?==0;
+    let clear=pending_owner_directories==0&&shell==0&&idle;
+    Ok(serde_json::json!({"schema":1,"status":if clear{"clear"}else{"hold"},
+        "pending_owner_directories":pending_owner_directories,"shell_registrations":shell,"known_processes_idle":idle}))
+}
+/// Machine binaries hold a shared admission lease across all normal CLI
+/// execution. The uninstall census is the only exempt read-only command.
+pub fn machine_runtime_admission()->Result<Option<std::fs::File>>{
+    let Some((base,_))=machine_context()?else{return Ok(None)};
+    Ok(Some(machine_witness::acquire_admission(&base)?))
+}
+pub(crate) fn finish_machine_terminal_if_plain(root:&Path)->Result<()>{
+    if let Some(witness)=begin_machine_terminal(root,false)?{witness.finish_terminal(strict_machine_absence)?;}
+    Ok(())
+}
+pub(crate) fn ensure_retirement_unregistered_root(root:&Path)->Result<()>{
+    ensure!(hr(unsafe{cs_sync_root_definitely_absent(wide(root).as_ptr())})?==0
+        &&!explorer_registered(root)?,"Cloud Filter or Explorer registration remains or is unknown");
+    Ok(())
+}
+fn strict_machine_absence(root:&Path)->Result<()>{
+    ensure!(hr(unsafe{cs_sync_root_definitely_absent(wide(root).as_ptr())})?==0
+        &&!explorer_registered(root)?,"Cloud Filter or Explorer registration remains or is unknown");
+    ensure_plain_tree(root)
+}
+fn arm_machine_witness(root:&Path)->Result<Option<MachineWitness>>{
+    let Some((base,sid))=machine_context()?else{return Ok(None)};
+    let owned=owned_root(root)?;
+    if !owned{strict_machine_absence(root)?;}
+    Ok(Some(MachineWitness::arm(&base,&sid,root,owned)?))
+}
+fn begin_machine_terminal(root:&Path,registration_present:bool)->Result<Option<MachineWitness>>{
+    let Some((base,sid))=machine_context()?else{return Ok(None)};
+    Ok(Some(MachineWitness::terminal_begin(&base,&sid,root,registration_present)?))
+}
+pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
+        Self::start_with_pause_hydration(root,endpoint,token,false)
+    }
+    pub fn start_with_pause_hydration(root:&Path,endpoint:String,token:String,reject_initial:bool)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut net=Box::new(Network{endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
-        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),&mut ptr)})?;
-        Ok(Self{ptr,_net:Some(net)})
+        let machine_witness=arm_machine_witness(root)?;
+        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),0,&mut ptr)})?;
+        Ok(Self{ptr,_net:Some(net),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
+    pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
+        hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
+    }
     pub fn service_policy(&self,w:&crate::model::Workspace,scan:&crate::observer::Scan,rules:&crate::exclusions::Rules,db:&crate::index::Index)->Result<()>{
         use crate::observer::Scan;
         use std::os::windows::fs::MetadataExt;
@@ -341,7 +581,7 @@ impl Provider{
             if !valid_path(&name){return Ok(());}
             let m=match std::fs::symlink_metadata(path){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into())};
             if m.file_type().is_symlink(){return Ok(());}
-            let exclude=rules.excludes(&name);
+            let Some(exclude)=provider_scan_disposition(rules.scope(&name),m.is_dir()).apply_exclusion else{return Ok(());};
             let attrs=m.file_attributes();
             if !exclude&&attrs&(SPECIAL_ATTRS|0x80000|0x100000)==0{return Ok(());}
             let identity=if is_placeholder(path){
@@ -368,7 +608,7 @@ impl Provider{
                 let d=item?;
                 if d.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){if d.file_type().is_dir(){it.skip_current_dir();}continue;}
                 let name=d.path().strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
-                let excluded_directory=d.file_type().is_dir()&&rules.excludes(&name);
+                let excluded_directory=provider_scan_disposition(rules.scope(&name),d.file_type().is_dir()).check_known_descendants;
                 apply(d.path())?;
                 if excluded_directory{
                     let lo=format!("{}/",name.to_lowercase());let hi=format!("{}0",name.to_lowercase());
@@ -460,15 +700,17 @@ impl Provider{
     }
 }
 impl Provider{
-    pub fn disconnect(&mut self)->Result<()>{
-        hr(unsafe{cs_disconnect(self.ptr)})?;
-        self.ptr=std::ptr::null_mut();Ok(())
+    pub fn disconnect(&mut self)->Result<()>{self.disconnect_inner(false)}
+    fn disconnect_inner(&mut self,terminal:bool)->Result<()>{
+        hr(unsafe{cs_disconnect(self.ptr,i32::from(terminal))})?;
+        self.ptr=std::ptr::null_mut();self._machine_witness.take();Ok(())
     }
 }
 impl Drop for Provider{
     fn drop(&mut self){
-        if let Err(e)=self.disconnect(){
+        if let Err(e)=self.disconnect_inner(true){
             eprintln!("Cloud Filter disconnect failed: {e:#}");
+            if let Some(witness)=self._machine_witness.take(){let _=Box::leak(Box::new(witness));}
             // The operating system may still invoke callbacks after a failed
             // disconnect. Keep their context valid until process termination.
             if let Some(net)=self._net.take(){let _=Box::leak(net);}
@@ -476,9 +718,11 @@ impl Drop for Provider{
     }
 }
 pub fn unregister(root:&Path)->Result<()>{
+    let witness=begin_machine_terminal(root,true)?;
     hr(unsafe{cs_unregister(wide(root).as_ptr())})?;
     ensure!(!owned_root(root)?,"CloudSync sync root remains registered");
     ensure_plain_tree(root)?;
+    if let Some(witness)=witness{witness.finish_terminal(strict_machine_absence)?;}
     Ok(())
 }
 pub fn owned_root(root:&Path)->Result<bool>{
@@ -540,6 +784,10 @@ pub fn check_agent_idle()->Result<()>{
     hr(unsafe{cs_check_agent_idle()}).context("another installed CloudSync agent is running")?;
     Ok(())
 }
+pub fn check_workspace_retire_idle()->Result<()>{
+    hr(unsafe{cs_check_workspace_retire_idle()}).context("CloudSync agent or drive helper is active; disconnect before removal")?;
+    Ok(())
+}
 pub fn prepare_uninstall()->Result<()>{
     use std::os::windows::ffi::OsStringExt;
     check_agent_idle()?;
@@ -559,7 +807,13 @@ pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<(
     if !owned_root(&root)?{
         use std::os::windows::fs::MetadataExt;
         ensure!(std::fs::symlink_metadata(&root)?.file_attributes()&SPECIAL_ATTRS==0,"unresolved sync root");
-        return ensure_plain_tree(&root);
+        ensure_plain_tree(&root)?;
+        // Only a machine-qualified exact leftover marker may be completed;
+        // foreign/enclosing/Shell-only registrations cannot be guessed away.
+        if let Some(witness)=begin_machine_terminal(&root,false)?{
+            witness.finish_terminal(strict_machine_absence)?;
+        }
+        return Ok(());
     }
     let mut provider=if let Some(endpoint)=endpoint{
         let token=token.ok_or_else(||anyhow::anyhow!("access token required to download online-only files"))?;
@@ -602,16 +856,24 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
 
 /// Repository-backed Cloud Filter connection. The callback owns only a shared
 /// read session and never requires the synchronization database lock.
-pub struct ResticCloud{ptr:*mut c_void,_session:Option<Box<crate::restic::SharedSession>>}
+pub struct ResticCloud{ptr:*mut c_void,_session:Option<Box<crate::restic::SharedSession>>,_machine_witness:Option<MachineWitness>}
 impl ResticCloud{
     pub fn start(root:&Path,session:crate::restic::SharedSession)->Result<Self>{
+        Self::start_with_pause_hydration(root,session,false)
+    }
+    pub fn start_with_pause_hydration(root:&Path,session:crate::restic::SharedSession,reject_initial:bool)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(session);let mut ptr=std::ptr::null_mut();
-        hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),&mut ptr)})?;
-        Ok(Self{ptr,_session:Some(context)})
+        let machine_witness=arm_machine_witness(root)?;
+        hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),i32::from(reject_initial),0,&mut ptr)})?;
+        Ok(Self{ptr,_session:Some(context),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
+    pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
+        hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
+    }
     pub fn create(&self,p:&Path,r:&crate::restic::Reference,modified:u64)->Result<()>{
         let b=restic_identity(r)?;
         let parent=p.parent().ok_or_else(||anyhow::anyhow!("missing placeholder parent"))?;
@@ -675,15 +937,17 @@ impl ResticCloud{
     }
 }
 impl ResticCloud{
-    pub fn disconnect(&mut self)->Result<()>{
-        hr(unsafe{cs_disconnect(self.ptr)})?;
-        self.ptr=std::ptr::null_mut();Ok(())
+    pub fn disconnect(&mut self)->Result<()>{self.disconnect_inner(false)}
+    fn disconnect_inner(&mut self,terminal:bool)->Result<()>{
+        hr(unsafe{cs_disconnect(self.ptr,i32::from(terminal))})?;
+        self.ptr=std::ptr::null_mut();self._machine_witness.take();Ok(())
     }
 }
 impl Drop for ResticCloud{
     fn drop(&mut self){
-        if let Err(e)=self.disconnect(){
+        if let Err(e)=self.disconnect_inner(true){
             eprintln!("Cloud Filter disconnect failed: {e:#}");
+            if let Some(witness)=self._machine_witness.take(){let _=Box::leak(Box::new(witness));}
             if let Some(session)=self._session.take(){let _=Box::leak(session);}
         }
     }
@@ -707,16 +971,49 @@ extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,da
 /// the agent is scanning or planning.
 pub struct WpsReadContext{client:Arc<WpsClient>}
 /// Online-only Cloud Filter projection of WPS cloud files.
-pub struct WpsCloud{ptr:*mut c_void,_context:Option<Box<WpsReadContext>>}
+pub struct WpsCloud{ptr:*mut c_void,_context:Option<Box<WpsReadContext>>,
+    scope:Option<selection_scope::ScopeQueue>,scope_root:Option<(u64,u64)>,_machine_witness:Option<MachineWitness>}
+fn split_file_identity(p:&Path)->Option<(u64,u64)>{
+    let identity=file_id(p).ok()?;let (v,i)=identity.split_once(':')?;
+    Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(i,16).ok()?))
+}
+struct ScopeCurrent<'a>{f:&'a dyn Fn()->bool}
+extern "C" fn scope_current(context:*mut c_void)->i32{
+    if context.is_null(){return 0}
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let current=unsafe{&*context.cast::<ScopeCurrent<'_>>()};
+        i32::from((current.f)())
+    })).unwrap_or(0)
+}
+fn start_selection_scope(root:&Path)->(Option<selection_scope::ScopeQueue>,Option<(u64,u64)>){
+    if unsafe{cs_shell_selection_scope_qualified(wide(root).as_ptr())}!=0{return (None,None)}
+    let Some((volume,file))=split_file_identity(root) else{return (None,None)};
+    let q=selection_scope::ScopeQueue::start(format!("{volume:x}:{file:x}"),|w,current|{
+        let mut ctx=ScopeCurrent{f:current};
+        (unsafe{cs_shell_publish_selection_scope(wide(&w.root).as_ptr(),wide(&w.path).as_ptr(),w.root_volume,w.root_file,
+            w.volume,w.file_id,w.identity.as_ptr(),w.identity.len() as u32,i32::from(w.excluded),scope_current,
+            (&mut ctx as *mut ScopeCurrent<'_>).cast())})==0
+    });
+    (q,Some((volume,file)))
+}
 impl WpsCloud{
     pub fn start(root:&Path,client:Arc<WpsClient>)->Result<Self>{
+        Self::start_with_pause_hydration(root,client,false)
+    }
+    pub fn start_with_pause_hydration(root:&Path,client:Arc<WpsClient>,reject_initial:bool)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(WpsReadContext{client});let mut ptr=std::ptr::null_mut();
-        hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),&mut ptr)})?;
-        Ok(Self{ptr,_context:Some(context)})
+        let machine_witness=arm_machine_witness(root)?;
+        hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,&mut ptr)})?;
+        let (scope,scope_root)=start_selection_scope(root);
+        Ok(Self{ptr,_context:Some(context),scope,scope_root,_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
+    pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
+        hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
+    }
     /// Apply WPS rule presentation without fetching the contents of excluded
     /// placeholders. Ordinary excluded items use the existing local marker;
     /// provider placeholders retain their remote identity and available ranges.
@@ -724,6 +1021,25 @@ impl WpsCloud{
     pub fn reconcile_exclusions(&self,w:&crate::model::Workspace,prefixes:&[String],rules:&crate::exclusions::Rules)->Result<()>{
         use std::os::windows::fs::MetadataExt;
         w.verify()?;
+        let epoch=self.scope.as_ref().and_then(|q|{
+            match serde_json::to_vec(rules){
+                Ok(v) if v.len()<=1024*1024=>q.snapshot(*blake3::hash(&v).as_bytes()),
+                _=>{let _=q.close(Duration::from_millis(0));None}
+            }
+        });
+        let mut scope_scan=self.scope.as_ref().zip(epoch).and_then(|(q,e)|q.scan(e));
+        let mut enqueue_scope=|path:&Path,expected:&[u8],excluded:bool,before:Option<(u64,u64)>|{
+            let (Some(scan),Some((root_volume,root_file)),Some((volume,file_id)))=
+                (scope_scan.as_mut(),self.scope_root,before) else{return};
+            if !selection_scope::scope_path_valid(&w.root,path)||split_file_identity(&w.root)!=Some((root_volume,root_file))||
+                split_file_identity(path)!=Some((volume,file_id)){return;}
+            let Ok(Some(d))=details(path) else{return;};
+            let Ok(id)=parse_wps(&d.identity) else{return};
+            let Some(relative)=path.strip_prefix(&w.root).ok().and_then(Path::to_str) else{return};
+            if d.identity!=expected||(d.pin==PIN_EXCLUDED)!=excluded||id.path!=relative.replace('\\',"/"){return;}
+            scan.offer(selection_scope::Witness{root:w.root.clone(),path:path.to_owned(),root_volume,root_file,
+                volume,file_id,identity:d.identity,excluded});
+        };
         for prefix in prefixes{
             let root=w.path(prefix)?;
             let mut entries=walkdir::WalkDir::new(&root).into_iter();
@@ -748,8 +1064,16 @@ impl WpsCloud{
                         if exclude&&d.pin==PIN_EXCLUDED{continue;}
                         hr(unsafe{cs_cache_policy(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
                     }else if parse_wps(&d.identity).is_ok(){
-                        if (d.pin==PIN_EXCLUDED)==exclude{continue;}
-                        hr(unsafe{cs_exclusion_pin(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
+                        let before=if epoch.is_some()&&selection_scope::scope_path_valid(&w.root,path)&&!meta.is_dir(){
+                            split_file_identity(path)
+                        }else{None};
+                        if (d.pin==PIN_EXCLUDED)==exclude{
+                            enqueue_scope(path,&d.identity,exclude,before);
+                            continue;
+                        }
+                        let result=hr(unsafe{cs_exclusion_pin(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))});
+                        if result.as_ref().is_ok_and(|code|*code==0){enqueue_scope(path,&d.identity,exclude,before);}
+                        result
                     }else{
                         if entry.file_type().is_dir(){entries.skip_current_dir();}
                         continue;
@@ -764,9 +1088,13 @@ impl WpsCloud{
                     if !exclude{return Err(error).context("clear WPS exclusion state");}
                     eprintln!("WPS exclusion icon unavailable for {name}: {error:#}");
                 }else{
-                    shell_sync_status(path,if exclude{crate::cloud::ShellSyncState::Excluded}else{crate::cloud::ShellSyncState::Clear});
+                    shell_feedback_status(path,if exclude{crate::cloud::ShellFeedbackState::Legacy(crate::cloud::ShellSyncState::Excluded)}else{crate::cloud::ShellFeedbackState::Included});
                 }
             }
+        }
+        drop(enqueue_scope);
+        if let (Some(q),Some(scan))=(&self.scope,scope_scan){
+            if !q.admit_scan(scan){eprintln!("Explorer selection scope scan deferred; synchronization unaffected.");}
         }
         Ok(())
     }
@@ -864,15 +1192,25 @@ impl WpsCloud{
     }
 }
 impl WpsCloud{
-    pub fn disconnect(&mut self)->Result<()>{
-        hr(unsafe{cs_disconnect(self.ptr)})?;
-        self.ptr=std::ptr::null_mut();Ok(())
+    pub fn disconnect(&mut self)->Result<()>{self.disconnect_inner(false)}
+    fn disconnect_inner(&mut self,terminal:bool)->Result<()>{
+        // Close new hydrate admission before even the bounded scope-queue drain.
+        hr(unsafe{cs_begin_disconnect(self.ptr)})?;
+        if let Some(queue)=self.scope.take(){
+            let result=queue.close(Duration::from_millis(250));
+            if result!=selection_scope::Drain::Completed{
+                eprintln!("Explorer selection scope feedback incomplete or not confirmed at disconnect.");
+            }
+        }
+        hr(unsafe{cs_disconnect(self.ptr,i32::from(terminal))})?;
+        self.ptr=std::ptr::null_mut();self._machine_witness.take();Ok(())
     }
 }
 impl Drop for WpsCloud{
     fn drop(&mut self){
-        if let Err(e)=self.disconnect(){
+        if let Err(e)=self.disconnect_inner(true){
             eprintln!("Cloud Filter disconnect failed: {e:#}");
+            if let Some(witness)=self._machine_witness.take(){let _=Box::leak(Box::new(witness));}
             // The driver may still invoke the read callback after a failed
             // disconnect. Keep the shared client context valid until exit.
             if let Some(context)=self._context.take(){let _=Box::leak(context);}

@@ -227,7 +227,8 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
         }
     }
 
-    private Resolved resolveResolved(Wps365Path abs) throws IOException {
+    private Resolved resolveResolved(Wps365Path abs) throws IOException {return resolveResolved(abs,false);}
+    private Resolved resolveResolved(Wps365Path abs, boolean verified) throws IOException {
         String[] segs = abs.rawNames();
         if (fixedGroupId != 0) {
             if (segs.length == 0) {
@@ -237,7 +238,7 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
             long parent = fixedRootFolderId;
             WpsFile node = null;
             for (int i = 0; i < segs.length; i++) {
-                node = findChild(fixedGroupId, parent, segs[i], abs);
+                node = findChild(fixedGroupId, parent, segs[i], abs,verified);
                 if (node == null) throw new NoSuchFileException(abs.toString());
                 if (i < segs.length - 1 && !node.isFolder()) {
                     throw new NoSuchFileException(abs.toString(), null, "Not a directory: " + node.name());
@@ -264,7 +265,7 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
         long parent = space.rootFolderId();
         WpsFile node = null;
         for (int i = 1; i < segs.length; i++) {
-            node = findChild(space.groupId(), parent, segs[i], abs);
+            node = findChild(space.groupId(), parent, segs[i], abs,verified);
             if (node == null) throw new NoSuchFileException(abs.toString());
             if (i < segs.length - 1 && !node.isFolder()) {
                 throw new NoSuchFileException(abs.toString(), null, "Not a directory: " + node.name());
@@ -285,16 +286,16 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
         return resolveResolved(absolute(path));
     }
 
-    private WpsFile findChild(long groupId, long parentId, String name, Wps365Path abs) throws IOException {
-        for (WpsFile f : listChildren(groupId, parentId, abs)) {
+    private WpsFile findChild(long groupId, long parentId, String name, Wps365Path abs,boolean verified) throws IOException {
+        for (WpsFile f : listChildren(groupId, parentId, abs,verified)) {
             if (f.name().equals(name)) return f;
         }
         return null;
     }
 
-    private List<WpsFile> listChildren(long groupId, long parentId, Wps365Path abs) throws IOException {
+    private List<WpsFile> listChildren(long groupId, long parentId, Wps365Path abs,boolean verified) throws IOException {
         try {
-            return client().listFiles(groupId, parentId);
+            return verified?client().listFilesVerified(groupId,parentId):client().listFiles(groupId,parentId);
         } catch (Wps365Exception e) {
             throw asIOException(abs, e);
         }
@@ -320,9 +321,10 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
         return out;
     }
 
-    private Resolved tryResolve(Wps365Path abs) throws IOException {
+    private Resolved tryResolve(Wps365Path abs) throws IOException {return tryResolve(abs,true);}
+    private Resolved tryResolve(Wps365Path abs,boolean verified) throws IOException {
         try {
-            return resolveResolved(abs);
+            return resolveResolved(abs,verified);
         } catch (NoSuchFileException e) {
             return null;
         }
@@ -452,14 +454,15 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
 
     // ------------------------------------------------------------ directory
 
-    private List<Path> childPaths(Resolved r, Wps365Path dir) throws IOException {
+    private List<Path> childPaths(Resolved r, Wps365Path dir) throws IOException {return childPaths(r,dir,false);}
+    private List<Path> childPaths(Resolved r, Wps365Path dir,boolean verified) throws IOException {
         List<Path> out = new ArrayList<>();
         if (r.virtualRoot()) {
             for (WpsSpace s : listSpaces(dir)) out.add(dir.resolve(s.name()));
             return out;
         }
         if (!r.directory) throw new NotDirectoryException(dir.toString());
-        for (WpsFile f : listChildren(r.groupId, r.fileId, dir)) {
+        for (WpsFile f : listChildren(r.groupId, r.fileId, dir,verified)) {
             if (f.name().isEmpty() || f.name().equals(".") || f.name().equals("..")) continue;
             out.add(dir.resolve(f.name()));
         }
@@ -518,17 +521,18 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
         if (name.length() > 255) throw new FileSystemException(abs.toString(), null, "WPS name is too long");
     }
 
-    private Resolved resolveParent(Wps365Path abs) throws IOException {
+    private Resolved resolveParent(Wps365Path abs) throws IOException {return resolveParent(abs,true);}
+    private Resolved resolveParent(Wps365Path abs,boolean verified) throws IOException {
         Path parent = abs.getParent();
         if (parent == null) throw new FileSystemException(abs.toString(), null, "The filesystem root has no parent");
-        Resolved p = resolveResolved((Wps365Path) parent);
+        Resolved p = resolveResolved((Wps365Path) parent,verified);
         if (!p.directory) throw new NoSuchFileException(abs.toString(), null, "Parent is not a directory");
         return p;
     }
 
     private boolean isEmptyDirectory(Resolved r, Wps365Path abs) throws IOException {
         if (!r.directory) return false;
-        return childPaths(r, abs).isEmpty();
+        return childPaths(r, abs,true).isEmpty();
     }
 
     @Override
@@ -549,13 +553,13 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
     @Override
     public void delete(Path path) throws IOException {
         Wps365Path abs = absolute(path);
-        Resolved r = resolveResolved(abs);
+        Resolved r = resolveResolved(abs,true);
         if (r.root) throw new FileSystemException(abs.toString(), null, "Cannot delete the wps365 filesystem root");
         if (r.groupRoot) {
             if (!isEmptyDirectory(r, abs)) throw new DirectoryNotEmptyException(abs.toString());
             throw new FileSystemException(abs.toString(), null, "Cannot delete a WPS space root; delete its contents instead");
         }
-        if (r.directory && !childPaths(r, abs).isEmpty()) throw new DirectoryNotEmptyException(abs.toString());
+        if (r.directory && !childPaths(r, abs,true).isEmpty()) throw new DirectoryNotEmptyException(abs.toString());
         try {
             client().delete(r.groupId, r.fileId);
         } catch (Wps365Exception e) {
@@ -588,7 +592,8 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
             }
         }
         if (!read && !write) read = true;
-        Resolved target = tryResolve(abs);
+        Resolved target = tryResolve(abs,write&&deleteOnClose);
+        if(write&&target==null)target=tryResolve(abs,true); // absence-sensitive creation
         if (read && !write) {
             if (target == null) throw new NoSuchFileException(abs.toString());
             if (target.directory) throw new FileSystemException(abs.toString(), null, "Is a directory");
@@ -596,10 +601,11 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
             return new Wps365ByteChannel(this, abs, null, target.node, data, true, false, false, false, deleteOnClose);
         }
         if (abs.getNameCount() == 0) throw new FileSystemException(abs.toString(), null, "Cannot open the filesystem root as a file");
-        Resolved parent = resolveParent(abs);
+        Resolved parent = resolveParent(abs,target==null||deleteOnClose);
         String name = abs.getFileName().toString();
         validateNewName(name, abs);
         if (target != null && target.directory) throw new FileSystemException(abs.toString(), null, "Is a directory");
+        // CREATE_NEW checks the observed path at open; the provider has no verified atomic remote create-if-absent precondition.
         if (target != null && createNew) throw new FileAlreadyExistsException(abs.toString());
         if (target == null && !create && !createNew) throw new NoSuchFileException(abs.toString());
         byte[] initial = new byte[0];
@@ -673,7 +679,7 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
         Wps365Path srcAbs = absolute(source);
         Wps365Path tgtAbs = absolute(target);
         boolean replace = hasOption(options, StandardCopyOption.REPLACE_EXISTING);
-        Resolved src = resolveResolved(srcAbs);
+        Resolved src = resolveResolved(srcAbs,true);
         if (src.root || src.groupRoot) throw new FileSystemException(srcAbs.toString(), null, "Cannot copy a space/filesystem root");
         if (srcAbs.equals(tgtAbs)) return;
         if (src.directory && tgtAbs.startsWith(srcAbs) && !tgtAbs.equals(srcAbs)) {
@@ -712,7 +718,7 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
         Wps365Path srcAbs = absolute(source);
         Wps365Path tgtAbs = absolute(target);
         boolean replace = hasOption(options, StandardCopyOption.REPLACE_EXISTING);
-        Resolved src = resolveResolved(srcAbs);
+        Resolved src = resolveResolved(srcAbs,true);
         if (src.root || src.groupRoot) throw new FileSystemException(srcAbs.toString(), null, "Cannot move a space/filesystem root");
         if (srcAbs.equals(tgtAbs)) return;
         if (src.directory && tgtAbs.startsWith(srcAbs) && !tgtAbs.equals(srcAbs)) {

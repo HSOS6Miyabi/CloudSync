@@ -1,0 +1,176 @@
+// Machine registration marker primitive. Call only after the installer-owned
+// machine context has been physically/ACL qualified; never accept a path from
+// a network request or environment. No root paths stored in machine state.
+use anyhow::{ensure,Context,Result};
+use sha2::{Digest,Sha256};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
+use std::os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle};
+use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO,
+    FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,
+    FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_WRITE_THROUGH};
+use crate::managed_local_security as security;
+const PENDING:&[u8]=b"CloudSync machine registration pending v1\n";
+
+fn root_identity(file:&File)->Result<(u64,[u8;16])>{
+    let m=file.metadata()?;
+    ensure!(m.is_dir(),"root must be a directory");
+    let mut id:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+    ensure!(unsafe{GetFileInformationByHandleEx(file.as_raw_handle() as _,FileIdInfo,
+        (&mut id as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0
+        &&id.VolumeSerialNumber!=0&&id.FileId.Identifier!=[0;16],"root identity unavailable");
+    Ok((id.VolumeSerialNumber,id.FileId.Identifier))
+}
+fn directory_handle(path:&Path)->Result<File>{
+    let f=OpenOptions::new().access_mode(FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    ensure!(f.metadata()?.is_dir(),"registry directory unavailable");
+    Ok(f)
+}
+fn marker_name(id:(u64,[u8;16]))->String{
+    let mut hash=Sha256::new();hash.update(b"CloudSync machine root v1\0");
+    hash.update(id.0.to_le_bytes());hash.update(id.1);
+    format!("{:x}.pending",hash.finalize())
+}
+fn pending_content(file:&mut File)->Result<()>{
+    security::private_file_locked(file)?;
+    let mut bytes=Vec::new();file.take((PENDING.len()+1) as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes==PENDING,"unknown machine registration marker; retained");
+    Ok(())
+}
+fn owned_sid(s:&str)->bool{s.starts_with("S-")&&s.len()<=184&&s.bytes().all(|b|b.is_ascii_digit()||b==b'S'||b==b'-')}
+pub(super) fn acquire_admission(base:&Path)->Result<File>{
+    let admission_path=base.join("admission.lock");
+    security::ordinary(&admission_path,false)?;
+    let admission=OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&admission_path)?;
+    ensure!(admission.metadata()?.len()==0,"invalid machine admission lock");
+    let _=security::locked_id(&admission)?;
+    fs2::FileExt::try_lock_shared(&admission).context("machine removal is active; retry later")?;
+    Ok(admission)
+}
+pub(super) struct MachineWitness{
+    _admission:File,_base:File,_owner:File,root_handle:File,root:PathBuf,
+    marker:PathBuf,id:(u64,[u8;16]),marker_handle:Option<File>,
+}
+impl MachineWitness{
+    // Trusted installer adapter supplies only fixed qualified machine base
+    // and actual process SID. Test callers use an independent own fixture.
+    fn scope(base:&Path,sid:&str,root:&Path)->Result<Self>{
+        ensure!(owned_sid(sid),"machine registration user is unavailable");
+        security::ordinary(base,true)?;security::local_ntfs(base)?;
+        let base=base.canonicalize()?;
+        let base_handle=directory_handle(&base)?;
+        ensure!(base_handle.metadata()?.file_attributes()&0x400==0,"machine registry reparse");
+        let admission=acquire_admission(&base)?;
+        let owner=base.join(sid);
+        match fs::symlink_metadata(&owner){
+            Ok(_)=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                // Concurrent owner creation either qualifies as our directory
+                // below or refuses; no existing directory ACL is changed.
+                if let Err(error)=security::create_private(&owner){
+                    if fs::symlink_metadata(&owner).is_err(){return Err(error)}
+                }
+            }
+            Err(e)=>return Err(e.into()),
+        }
+        security::private_dir(&owner)?;
+        let owner_handle=directory_handle(&owner)?;
+        ensure!(owner_handle.metadata()?.file_attributes()&0x400==0,"machine owner directory reparse");
+        ensure!(owner.canonicalize()?==owner,"machine owner directory changed");
+        let root=root.canonicalize()?;
+        let root_handle=directory_handle(&root)?;
+        let id=root_identity(&root_handle)?;
+        let marker=owner.join(marker_name(id));
+        Ok(Self{_admission:admission,_base:base_handle,_owner:owner_handle,root_handle,root,marker,id,marker_handle:None})
+    }
+    fn verify_root(&self)->Result<()>{
+        ensure!(root_identity(&self.root_handle)?==self.id
+            &&root_identity(&directory_handle(&self.root)?)?==self.id,"machine root identity changed");
+        Ok(())
+    }
+    pub(super) fn arm(base:&Path,sid:&str,root:&Path,root_already_registered:bool)->Result<Self>{
+        let mut witness=Self::scope(base,sid,root)?;
+        witness.verify_root()?;
+        let mut file=match fs::symlink_metadata(&witness.marker){
+            Ok(_)=>{
+                security::ordinary(&witness.marker,false)?;
+                let mut f=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&witness.marker)?;
+                pending_content(&mut f)?;f
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                ensure!(!root_already_registered,"registered root has no machine witness; recover without creating a new binding");
+                let mut f=OpenOptions::new().read(true).write(true).create_new(true).share_mode(FILE_SHARE_READ)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH).open(&witness.marker)?;
+                security::private_file_locked(&f)?;
+                f.write_all(PENDING)?;f.sync_all()?;
+                use std::io::{Seek,SeekFrom};f.seek(SeekFrom::Start(0))?;pending_content(&mut f)?;
+                f
+            }
+            Err(e)=>return Err(e.into()),
+        };
+        // Flush existing or new marker before the external registration call.
+        // Existing handle is read-only: it was created/flushed previously;
+        // reopen exact contents instead of rewriting or clearing on reconnect.
+        use std::io::{Seek,SeekFrom};file.seek(SeekFrom::Start(0))?;pending_content(&mut file)?;
+        witness.verify_root()?;
+        witness.marker_handle=Some(file);
+        Ok(witness)
+    }
+    pub(super) fn terminal_begin(base:&Path,sid:&str,root:&Path,registration_present:bool)->Result<Self>{
+        let mut witness=Self::scope(base,sid,root)?;
+        witness.verify_root()?;
+        match fs::symlink_metadata(&witness.marker){
+            Ok(_)=>{
+                let mut f=security::open_move_locked(&witness.marker,false)?;
+                pending_content(&mut f)?;witness.marker_handle=Some(f);
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                ensure!(!registration_present,"registered root has no machine witness; recover without guessing");
+            }
+            Err(e)=>return Err(e.into()),
+        }
+        Ok(witness)
+    }
+    // The caller must complete exact current-user CF and Shell absence and
+    // plain-tree proof while the same root and admission handles remain held.
+    // No marker clears on a connection failure, ambiguous result or Drop.
+    pub(super) fn finish_terminal(mut self,verify_absence:impl FnOnce(&Path)->Result<()>)->Result<()>{
+        self.verify_root()?;verify_absence(&self.root)?;self.verify_root()?;
+        if let Some(file)=self.marker_handle.take(){
+            security::private_file_locked(&file)?;
+            security::delete_locked(&file)?;drop(file);
+            ensure!(!self.marker.try_exists()?,"machine witness removal unconfirmed");
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn machine_marker_unknown_survives_and_terminal_proof_is_required(){
+        let t=tempfile::tempdir().unwrap();let base=t.path().join("machine");let root=t.path().join("root");
+        fs::create_dir(&base).unwrap();fs::create_dir(&root).unwrap();
+        File::create(base.join("admission.lock")).unwrap();
+        // Own fixture directory name is only an opaque shape; production
+        // obtains and verifies actual process SID in the installer adapter.
+        let sid="S-1-5-21-1-2-3-4";
+        let unknown=MachineWitness::arm(&base,sid,&root,false).unwrap();
+        let marker=unknown.marker.clone();assert!(marker.exists());drop(unknown);
+        assert!(marker.exists());
+        let again=MachineWitness::arm(&base,sid,&root,true).unwrap();drop(again);
+        let terminal=MachineWitness::terminal_begin(&base,sid,&root,true).unwrap();
+        assert!(terminal.finish_terminal(|_|anyhow::bail!("synthetic unknown")).is_err());
+        assert!(marker.exists());
+        let terminal=MachineWitness::terminal_begin(&base,sid,&root,true).unwrap();
+        terminal.finish_terminal(|_|Ok(())).unwrap();assert!(!marker.exists());
+        assert!(MachineWitness::arm(&base,sid,&root,true).is_err());
+        let stop=OpenOptions::new().read(true).write(true).open(base.join("admission.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&stop).unwrap();
+        assert!(MachineWitness::arm(&base,sid,&root,false).is_err());
+        drop(stop);
+    }
+}

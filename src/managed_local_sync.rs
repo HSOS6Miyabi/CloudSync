@@ -1,0 +1,444 @@
+
+ // Opt-in new managed Local sync iteration. No automatic deletion; no broad
+ // scans outside bound workspace. Baseline/index is private, hidden and excluded.
+ use super::*;
+ use crate::ordinary_reconcile::{self,Seen,Side,Plan,DeletePolicy};
+ use crate::ordinary_file::Identity;
+ use std::collections::{BTreeMap,BTreeSet};
+ use rusqlite::{Connection,OptionalExtension,params};
+ const INDEX_NAME:&str=".cloudsync-managed-state";
+ const ENTRY_LIMIT:usize=8192;
+ // Test-only opt-in operation counts for the ordinary synthetic no-op fixture.
+ // No path, identifier, file contents, key, or timing/logging in production.
+ #[cfg(test)]
+ #[derive(Default,Serialize)]
+ pub(super) struct SyncCounts{
+  catalog_read_attempts:u64,local_observations:u64,full_digest_attempts:u64,
+  local_id_attempts:u64,baseline_queries:u64,baseline_save_attempts:u64,
+  directory_save_attempts:u64,workspace_scan_attempts:u64
+ }
+ #[cfg(test)]
+ thread_local!{static SYNC_COUNTS:std::cell::RefCell<Option<SyncCounts>>=const{std::cell::RefCell::new(None)};}
+ #[cfg(test)]
+ fn note_count(f:impl FnOnce(&mut SyncCounts)){SYNC_COUNTS.with(|c|{if let Some(v)=c.borrow_mut().as_mut(){f(v)}});}
+ #[cfg(test)]
+ pub(super) fn with_sync_counts<T>(f:impl FnOnce()->Result<T>)->Result<(T,SyncCounts)>{
+  struct Reset;
+  impl Drop for Reset{fn drop(&mut self){SYNC_COUNTS.with(|c|{c.borrow_mut().take();});}}
+  SYNC_COUNTS.with(|c|{assert!(c.borrow().is_none());*c.borrow_mut()=Some(SyncCounts::default());});
+  let _reset=Reset;
+  let result=f();
+  let counts=SYNC_COUNTS.with(|c|c.borrow_mut().take().expect("test-only counts"));
+  result.map(|r|(r,counts))
+ }
+ #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]struct IndexMarker{schema:u32,repo_id:String,workspace_id:String}
+ #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]struct Snapshot{digest:String,size:u64}
+ impl From<Identity> for Snapshot{fn from(i:Identity)->Self{Self{digest:i.digest,size:i.size}}}
+ impl Snapshot{fn identity(&self)->Identity{Identity{digest:self.digest.clone(),size:self.size}}}
+ #[derive(Clone,Debug)]struct DirAnchor{path:String,logical_id:Option<String>,local_id:Option<String>}
+ #[derive(Clone,Debug)]struct FileAnchor{path:String,logical_id:String,local_id:Option<String>,digest:String,size:u64}
+ #[derive(Clone,Debug,Serialize,Deserialize)]struct Upload{path:String,logical_id:String,proposal:String,expected:u64,content:Snapshot,#[serde(default,skip_serializing_if="Option::is_none")]local_id:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")]recipe:Option<crate::processor_policy::ManagedWriteRecipe>}
+ #[derive(Clone,Debug,Serialize,Deserialize)]struct Pending{op:String,path:String,before:Snapshot,after:Snapshot,remote_id:String,#[serde(default,skip_serializing_if="Option::is_none")]acl:Option<AclPending>}
+ #[derive(Clone,Debug,Serialize,Deserialize)]struct AclPending{fingerprint:String,original_id:String,stage_id:Option<String>,parent_id:String,#[serde(default)]same_parent:bool}
+ struct IndexDb{root:PathBuf,root_id:String,history_id:String,db:Connection,_lock:std::fs::File}
+ #[derive(Default,Debug,Serialize)]pub struct SyncReport{pub uploaded:usize,pub downloaded:usize,pub local_updates:usize,pub adopted:usize,pub local_directories:usize,pub remote_directories:usize,pub conflicts:Vec<String>,pub deferred:Vec<String>,pub conflict_proposals:BTreeMap<String,String>}
+ fn key(p:&str)->String{p.to_lowercase()}
+ fn identity_path(p:&Path)->Result<Identity>{#[cfg(test)] note_count(|c|c.full_digest_attempts+=1);let v=digest_file(p,DATA_LIMIT)?;Ok(Identity{size:v.len,digest:blake3::Hash::from_bytes(v.blake3).to_hex().to_string()})}
+ fn remote_identity(f:&crate::local_managed_repository::CatalogFileInfo)->Identity{Identity{size:f.size,digest:f.digest.clone()}}
+ fn to_seen(f:Option<&crate::local_managed_repository::CatalogFileInfo>)->Seen{f.map_or(Seen::Missing,|f|Seen::File(remote_identity(f)))}
+ fn read_seen(a:&ProfileAuthority,path:&str)->Seen{#[cfg(test)] note_count(|c|c.local_observations+=1);match workspace_target(a,path,false){Ok(p)=>match fs::symlink_metadata(&p){Ok(_)=>identity_path(&p).map(Seen::File).unwrap_or(Seen::Unknown),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Seen::Missing,Err(_)=>Seen::Unknown},Err(e)if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound)=>Seen::Missing,Err(_)=>Seen::Unknown}}
+ fn inside_blocked(path:&str,blocks:&BTreeSet<String>)->bool{blocks.iter().any(|b|path==b||path.strip_prefix(b).is_some_and(|s|s.starts_with('/')))}
+ fn reserved(p:&str)->bool{reserved_index(p)}
+ impl IndexDb{
+  fn open(s:&ManagedSession)->Result<Self>{
+   s.authority.work_ok()?;let root=s.profile.workspace.join(INDEX_NAME);let marker=IndexMarker{schema:1,repo_id:s.profile.public.repo_id.clone(),workspace_id:s.profile.workspace_id.clone()};
+   match fs::symlink_metadata(&root){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{security::create_private(&root)?;security::mark_hidden(&root)?;write_new(&root.join("index-marker.json"),&marker)?;security::create_private(&root.join("history"))?;},Ok(_)=>{},Err(e)=>return Err(e.into())}
+   security::private_dir(&root)?;let root_id=security::identity(&root,true)?;security::ensure_hidden(&root)?;let old:IndexMarker=read_json(&root.join("index-marker.json"))?;ensure!(old==marker,"workspace index identity mismatch");security::private_dir(&root.join("history"))?;let history_id=security::identity(&root.join("history"),true)?;
+   let lock=security::exclusive_lock(&root.join("sync.lock"))?;let file=root.join("index.sqlite");
+   if file.exists(){security::ordinary(&file,false)?;}let db=Connection::open(file)?;db.busy_timeout(std::time::Duration::from_secs(5))?;
+   db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS baseline(k TEXT PRIMARY KEY,path TEXT NOT NULL,logical_id TEXT NOT NULL,digest TEXT NOT NULL,size INTEGER NOT NULL,local_id TEXT); CREATE TABLE IF NOT EXISTS pending(k TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS upload_outbox(k TEXT PRIMARY KEY,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','conflict'))); CREATE TABLE IF NOT EXISTS dir_baseline(k TEXT PRIMARY KEY,path TEXT NOT NULL,logical_id TEXT,local_id TEXT);")?;
+   for table in ["baseline","dir_baseline"]{let mut q=db.prepare(&format!("PRAGMA table_info({table})"))?;let cols=q.query_map([],|row|row.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;drop(q);if !cols.iter().any(|x|x=="local_id"){db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN local_id TEXT;"))?;}}
+   let value=Self{root,root_id,history_id,db,_lock:lock};value.check_history_dirs()?;Ok(value)
+  }
+  fn base(&self,path:&str)->Result<Option<Identity>>{#[cfg(test)] note_count(|c|c.baseline_queries+=1);
+   let r:Option<(String,i64)>=self.db.query_row("SELECT digest,size FROM baseline WHERE k=?1",[key(path)],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+   r.map(|(digest,size)|{ensure!(opaque(&digest)&&size>=0,"invalid managed index baseline");Ok(Identity{digest,size:u64::try_from(size)?})}).transpose()
+  }
+  fn baseline_paths(&self)->Result<Vec<String>>{let mut stmt=self.db.prepare("SELECT path FROM baseline ORDER BY k LIMIT 8193")?;let r=stmt.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;ensure!(r.len()<=ENTRY_LIMIT&&r.iter().all(|p|valid_path(p)&&!reserved(p)),"invalid managed baseline paths");Ok(r)}
+  fn file_anchors(&self)->Result<Vec<FileAnchor>>{let mut q=self.db.prepare("SELECT path,logical_id,local_id,digest,size FROM baseline LIMIT 8193")?;let rows=q.query_map([],|r|Ok(FileAnchor{path:r.get(0)?,logical_id:r.get(1)?,local_id:r.get(2)?,digest:r.get(3)?,size:r.get(4)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;ensure!(rows.len()<=ENTRY_LIMIT&&rows.iter().all(|r|valid_path(&r.path)&&!reserved(&r.path)&&opaque(&r.logical_id)&&opaque(&r.digest)&&r.size<=DATA_LIMIT&&r.local_id.as_deref().is_none_or(valid_local_id)),"invalid file anchors");Ok(rows)}
+  fn dir_anchors(&self)->Result<Vec<DirAnchor>>{let mut q=self.db.prepare("SELECT path,logical_id,local_id FROM dir_baseline LIMIT 8193")?;let rows=q.query_map([],|r|Ok(DirAnchor{path:r.get(0)?,logical_id:r.get(1)?,local_id:r.get(2)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;ensure!(rows.len()<=ENTRY_LIMIT&&rows.iter().all(|r|valid_path(&r.path)&&!reserved(&r.path)&&r.logical_id.as_ref().is_none_or(|id|opaque(id))&&r.local_id.as_deref().is_none_or(valid_local_id)),"invalid directory anchors");Ok(rows)}
+  fn save_dir(&self,path:&str,id:Option<&str>,local_id:&str)->Result<()>{#[cfg(test)] note_count(|c|c.directory_save_attempts+=1);ensure!(valid_path(path)&&!reserved(path)&&id.is_none_or(opaque)&&valid_local_id(local_id),"invalid directory anchor");self.db.execute("INSERT INTO dir_baseline(k,path,logical_id,local_id) VALUES(?1,?2,?3,?4) ON CONFLICT(k) DO UPDATE SET path=excluded.path,logical_id=excluded.logical_id,local_id=excluded.local_id",params![key(path),path,id,local_id])?;Ok(())}
+  fn clear_dir(&self,path:&str)->Result<()>{self.db.execute("DELETE FROM dir_baseline WHERE k=?1",[key(path)])?;Ok(())}
+  fn save(&mut self,path:&str,id:Option<(&str,&Identity,&str)>)->Result<()>{#[cfg(test)] note_count(|c|c.baseline_save_attempts+=1);
+   let tx=self.db.transaction()?;if let Some((id,v,local_id))=id{ensure!(valid_local_id(local_id),"invalid local identity");tx.execute("INSERT INTO baseline(k,path,logical_id,digest,size,local_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(k) DO UPDATE SET path=excluded.path,logical_id=excluded.logical_id,digest=excluded.digest,size=excluded.size,local_id=excluded.local_id",params![key(path),path,id,v.digest,i64::try_from(v.size)?,local_id])?;}
+   else{tx.execute("DELETE FROM baseline WHERE k=?1",[key(path)])?;}
+   tx.execute("DELETE FROM pending WHERE k=?1",[key(path)])?;tx.commit()?;Ok(())
+  }
+  fn save_pending(&self,r:&Pending)->Result<()>{ensure!(opaque(&r.op)&&opaque(&r.remote_id)&&valid_path(&r.path)&&!reserved(&r.path),"invalid managed pending operation");let body=serde_json::to_string(r)?;ensure!(body.len()<=16*1024,"pending metadata size");self.db.execute("INSERT INTO pending VALUES(?1,?2)",params![key(&r.path),body])?;Ok(())}
+  fn update_pending(&self,old:&Pending,new:&Pending)->Result<()>{let n=self.db.execute("UPDATE pending SET body=?2 WHERE k=?1 AND body=?3",params![key(&old.path),serde_json::to_string(new)?,serde_json::to_string(old)?])?;ensure!(n==1,"pending changed");Ok(())}
+  fn clear_pending(&self,path:&str)->Result<()>{self.db.execute("DELETE FROM pending WHERE k=?1",[key(path)])?;Ok(())}
+  fn pendings(&self)->Result<Vec<Pending>>{read_pending_rows(&self.db)}
+  fn save_upload(&self,r:&Upload)->Result<()>{validate_upload(r)?;self.db.execute("INSERT INTO upload_outbox VALUES(?1,?2,'pending')",params![key(&r.path),serde_json::to_string(r)?])?;Ok(())}
+  fn upload_status(&self,r:&Upload,status:&str)->Result<()>{ensure!(status=="conflict","invalid upload status");let n=self.db.execute("UPDATE upload_outbox SET status=?2 WHERE k=?1 AND body=?3",params![key(&r.path),status,serde_json::to_string(r)?])?;ensure!(n==1,"upload changed");Ok(())}
+  fn clear_upload(&self,r:&Upload)->Result<()>{let n=self.db.execute("DELETE FROM upload_outbox WHERE k=?1 AND body=?2",params![key(&r.path),serde_json::to_string(r)?])?;ensure!(n==1,"upload changed");Ok(())}
+  fn commit_upload_anchor(&mut self,r:&Upload)->Result<bool>{let Some(local_id)=r.local_id.as_deref()else{return Ok(false)};validate_upload(r)?;let tx=self.db.transaction()?;tx.execute("INSERT INTO baseline(k,path,logical_id,digest,size,local_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(k) DO UPDATE SET path=excluded.path,logical_id=excluded.logical_id,digest=excluded.digest,size=excluded.size,local_id=excluded.local_id",params![key(&r.path),r.path,r.logical_id,r.content.digest,i64::try_from(r.content.size)?,local_id])?;let n=tx.execute("DELETE FROM upload_outbox WHERE k=?1 AND body=?2",params![key(&r.path),serde_json::to_string(r)?])?;ensure!(n==1,"upload changed before anchor");tx.commit()?;Ok(true)}
+  fn uploads(&self)->Result<Vec<(Upload,String)>>{read_upload_rows(&self.db)}
+  fn check_history_dirs(&self)->Result<()>{security::private_dir(&self.root)?;security::private_dir(&self.root.join("history"))?;ensure!(security::identity(&self.root,true)?==self.root_id&&security::identity(&self.root.join("history"),true)?==self.history_id,"history directory identity changed");Ok(())}
+  fn archive(&self,r:&Pending)->PathBuf{self.root.join("history").join(format!("{}.bin",r.op))}
+ }
+ // Bound SQLite TEXT before copying/decoding it in Rust. NULL is a rejection,
+ // not a filter: malformed rows must remain durable and block recovery.
+ const JOURNAL_BODY_LIMIT:usize=16*1024;
+ fn journal_text<'r>(row:&'r rusqlite::Row<'_>,col:usize)->Result<&'r str>{
+  row.get_ref(col)?.as_str().map_err(|_|anyhow::anyhow!("invalid bounded journal text"))
+ }
+ fn read_pending_rows(db:&Connection)->Result<Vec<Pending>>{
+  let mut q=db.prepare("SELECT CASE WHEN typeof(k)='text' AND length(CAST(k AS BLOB))<=65536 THEN k END, CASE WHEN typeof(body)='text' AND length(CAST(body AS BLOB))<=16384 THEN body END FROM pending LIMIT 8193")?;
+  let mut scanner=q.query([])?;let mut result=Vec::new();
+  while let Some(row)=scanner.next()?{
+   ensure!(result.len()<ENTRY_LIMIT,"pending count bound");
+   let row_key=journal_text(row,0)?;let body=journal_text(row,1)?;
+   ensure!(body.len()<=JOURNAL_BODY_LIMIT,"pending body bound");
+   let r:Pending=serde_json::from_str(body).map_err(|_|anyhow::anyhow!("invalid pending record encoding"))?;
+   ensure!(opaque(&r.op)&&opaque(&r.remote_id)&&opaque(&r.before.digest)&&opaque(&r.after.digest)&&valid_path(&r.path)&&!reserved(&r.path)&&r.before.size<=DATA_LIMIT&&r.after.size<=DATA_LIMIT&&r.acl.as_ref().is_none_or(|a|opaque(&a.fingerprint)&&valid_local_id(&a.original_id)&&valid_local_id(&a.parent_id)&&a.stage_id.as_deref().is_none_or(valid_local_id)),"invalid pending record");
+   ensure!(row_key==key(&r.path),"pending row key mismatch");result.push(r);
+  }Ok(result)
+ }
+ fn read_upload_rows(db:&Connection)->Result<Vec<(Upload,String)>>{
+  let mut q=db.prepare("SELECT CASE WHEN typeof(k)='text' AND length(CAST(k AS BLOB))<=65536 THEN k END, CASE WHEN typeof(body)='text' AND length(CAST(body AS BLOB))<=16384 THEN body END, CASE WHEN typeof(status)='text' AND status IN ('pending','conflict') THEN status END FROM upload_outbox LIMIT 8193")?;
+  let mut scanner=q.query([])?;let mut result=Vec::new();
+  while let Some(row)=scanner.next()?{
+   ensure!(result.len()<ENTRY_LIMIT,"upload count bound");
+   let row_key=journal_text(row,0)?;let body=journal_text(row,1)?;let status=journal_text(row,2)?;
+   ensure!(body.len()<=JOURNAL_BODY_LIMIT&&(status=="pending"||status=="conflict"),"upload metadata bound");
+   let r:Upload=serde_json::from_str(body).map_err(|_|anyhow::anyhow!("invalid upload record encoding"))?;
+   validate_upload(&r)?;ensure!(row_key==key(&r.path),"upload row key mismatch");result.push((r,status.to_owned()));
+  }Ok(result)
+ }
+ fn validate_upload(r:&Upload)->Result<()>{ensure!(valid_path(&r.path)&&!reserved(&r.path)&&opaque(&r.logical_id)&&opaque(&r.proposal)&&opaque(&r.content.digest)&&r.content.size<=DATA_LIMIT&&r.expected>0&&r.local_id.as_deref().is_none_or(valid_local_id)&&r.recipe.as_ref().is_none_or(|v|v.path==r.path),"invalid durable upload");Ok(())}
+ // Unknown observation or identity I/O cannot authorize dropping durable work.
+ fn pending_source_matches(r:&Upload,observed:Seen,local_id:impl FnOnce()->Result<String>)->Result<bool>{
+  match observed{
+   Seen::Unknown=>Err(anyhow::anyhow!("pending upload source observation unavailable; retain outbox")),
+   Seen::Excluded=>Err(anyhow::anyhow!("pending upload source excluded; retain outbox")),
+   Seen::Missing=>Ok(false),
+   Seen::File(v) if v!=r.content.identity()=>Ok(false),
+   Seen::File(_)=>match r.local_id.as_ref(){Some(id)=>Ok(local_id()?==*id),None=>Ok(true)},
+  }
+ }
+ // A one-shot, exact-path test-only observation seam. Normal builds read the
+ // same authorized source, and tests not arming it do the same.
+ #[derive(Clone,Copy,PartialEq,Eq)]
+ enum ReplacementRenamePhase{Quarantine,Publish,RecoverOriginal}
+ #[cfg(test)]
+ std::thread_local!{
+  static FIXTURE_UPLOAD_OBSERVATION:std::cell::RefCell<Option<(String,Seen)>>=std::cell::RefCell::new(None);
+  static FIXTURE_UPLOAD_IDENTITY_ERROR:std::cell::RefCell<Option<String>>=std::cell::RefCell::new(None);
+  static FIXTURE_POST_RENAME_UNKNOWN:std::cell::RefCell<Option<(String,ReplacementRenamePhase)>>=std::cell::RefCell::new(None);
+ }
+ fn upload_observation(a:&ProfileAuthority,path:&str)->Seen{
+  #[cfg(test)]
+  if let Some(seen)=FIXTURE_UPLOAD_OBSERVATION.with(|slot|{
+   let mut value=slot.borrow_mut();
+   if value.as_ref().is_some_and(|(p,_)|p==path){value.take().map(|(_,seen)|seen)}else{None}
+  }){return seen;}
+  read_seen(a,path)
+ }
+ fn upload_identity(a:&ManagedSession,path:&str)->Result<String>{
+  #[cfg(test)]
+  if FIXTURE_UPLOAD_IDENTITY_ERROR.with(|slot|{let mut value=slot.borrow_mut();if value.as_deref()==Some(path){value.take();true}else{false}}){anyhow::bail!("fixture pending source identity unavailable");}
+  local_id_for(a,path,false)
+ }
+ // A rename error does not prove the namespace is unchanged. Keep the
+ // journal and both versions; never attempt an unverified inverse rename.
+ fn replacement_rename(_path:&str,_phase:ReplacementRenamePhase,file:&std::fs::File,to:&Path)->Result<()>{
+  security::rename_locked(file,to)?;
+  #[cfg(test)]
+  if FIXTURE_POST_RENAME_UNKNOWN.with(|slot|{let mut v=slot.borrow_mut();if v.as_ref().is_some_and(|(p,phase)|p==_path&&*phase==_phase){v.take();true}else{false}}){return Err(anyhow::Error::new(security::LockedRenameIssue::PostconditionUnconfirmed).context("fixture after verified rename"));}
+  Ok(())
+ }
+ fn valid_local_id(id:&str)->bool{id.split_once(':').is_some_and(|(a,b)|a.len()==8&&b.len()==16&&a.bytes().chain(b.bytes()).all(|x|x.is_ascii_digit()||matches!(x,b'a'..=b'f')))}
+ fn local_id_for(s:&ManagedSession,path:&str,dir:bool)->Result<String>{#[cfg(test)] note_count(|c|c.local_id_attempts+=1);let p=workspace_target(&s.authority,path,false)?;let id=security::identity(&p,dir)?;ensure!(valid_local_id(&id),"invalid local identity");Ok(id)}
+ fn scan(s:&ManagedSession)->Result<(BTreeMap<String,String>,BTreeMap<String,String>)>{scan_workspace(&s.authority)}
+ pub(super) fn scan_workspace(a:&ProfileAuthority)->Result<(BTreeMap<String,String>,BTreeMap<String,String>)>{#[cfg(test)] note_count(|c|c.workspace_scan_attempts+=1);
+  a.work_ok()?;let mut stack=vec![(a.workspace.clone(),String::new())];let(mut files,mut dirs)=(BTreeMap::new(),BTreeMap::new());
+  while let Some((folder,prefix))=stack.pop(){security::ordinary(&folder,true)?;ensure!(folder.canonicalize()?.starts_with(&a.workspace),"workspace scan escaped");
+   for e in fs::read_dir(&folder)?{let e=e?;let leaf=e.file_name().into_string().map_err(|_|anyhow::anyhow!("unsupported local path"))?;let path=if prefix.is_empty(){leaf}else{format!("{prefix}/{leaf}")};ensure!(!crate::local_apply_contract::reserved(&path),"workspace contains a reserved local application transaction name; file retained, resolve the conflict before sync");if reserved(&path){continue}
+    ensure!(valid_path(&path),"invalid local path in managed scan");let p=e.path();let m=fs::symlink_metadata(&p)?;let norm=key(&path);ensure!(!files.contains_key(&norm)&&!dirs.contains_key(&norm),"case-colliding workspace names");
+    if m.is_dir(){security::ordinary(&p,true)?;dirs.insert(norm,path.clone());stack.push((p,path));}else{security::ordinary(&p,false)?;files.insert(norm,path);}
+    ensure!(files.len()+dirs.len()<=ENTRY_LIMIT,"managed scan entry limit");
+   }
+  }a.work_ok()?;Ok((files,dirs))
+ }
+ fn ensure_local_dir(s:&ManagedSession,path:&str)->Result<()>{
+  ensure!(valid_path(path)&&!reserved(path),"invalid managed directory");let mut p=s.profile.workspace.clone();for part in path.split('/'){p.push(part);match fs::symlink_metadata(&p){Ok(_)=>{security::ordinary(&p,true)?;},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{fs::create_dir(&p)?;security::ordinary(&p,true)?;},Err(e)=>return Err(e.into())}ensure!(p.canonicalize()?.starts_with(&s.profile.workspace),"local directory escaped");}Ok(())
+ }
+ fn remote_directory_paths(c:&crate::local_managed_repository::Catalog)->BTreeMap<String,String>{
+  let mut out=BTreeMap::new();for d in c.directories(){out.insert(key(&d.path),d.path.clone());for(i,_)in d.path.match_indices('/'){let p=&d.path[..i];out.entry(key(p)).or_insert_with(||p.to_owned());}}
+  for f in c.files(){for(i,_)in f.path.match_indices('/'){let p=&f.path[..i];out.entry(key(p)).or_insert_with(||p.to_owned());}}out
+ }
+ impl ManagedSession{
+  fn sync_catalog(&self)->Result<crate::local_managed_repository::Catalog>{#[cfg(test)] note_count(|c|c.catalog_read_attempts+=1);
+   let(state,p)=existing_profile(&self.state)?;ensure!(state==self.state&&p==self.profile,"managed profile changed; reopen session");
+   let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let g=object.catalog_latest(&self.keys.catalog)?;object.read_catalog(g,&self.keys.catalog)
+  }
+  fn finish_sync(&self,db:&mut IndexDb,path:&str)->Result<bool>{
+   let cat=self.sync_catalog()?;let remote=cat.file_by_path(path);let seen=read_seen(&self.authority,path);
+   match(seen,remote){(Seen::File(a),Some(f))if a==remote_identity(&f)=>{let local_id=local_id_for(self,path,false)?;if read_seen(&self.authority,path)!=Seen::File(a.clone())||local_id_for(self,path,false)?!=local_id{return Ok(false)}db.save(path,Some((&f.id,&a,&local_id)))?;Ok(true)},(Seen::Missing,None)=>{db.save(path,None)?;Ok(true)},_=>Ok(false)}
+  }
+  fn recover_pending(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{
+   if r.acl.is_some(){return self.recover_acl_pending(db,r)}
+   let local=read_seen(&self.authority,&r.path);let archive=db.archive(r);let missing_archive=fs::symlink_metadata(&archive).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+   if local==Seen::File(r.after.identity()){let _history=self.lock_history(db,r)?;if self.finish_sync(db,&r.path)?{return Ok(true)}}
+   if local==Seen::File(r.before.identity()){if !missing_archive{let _history=self.lock_history(db,r)?;}db.clear_pending(&r.path)?;return Ok(true)}
+   if local==Seen::Missing&&!missing_archive{
+    let mut source=self.lock_history(db,r)?;let fingerprint=security::acl_fingerprint_handle(&source)?;let stage=stage_dir(&self.state)?;let copy=stage.path().join("restored.bin");let mut out=if security::acl_is_protected(&source)?{security::create_private_replacement_locked(&source,&copy)?}else{security::open_move_locked(&copy,true)?};if security::acl_fingerprint_handle(&out)?!=fingerprint{security::delete_locked(&out)?;return Ok(false)}let n=std::io::copy(&mut (&mut source).take(r.before.size+1),&mut out)?;out.sync_all()?;ensure!(n==r.before.size&&Self::locked_digest(&mut out,r.before.size)?==r.before.identity(),"archived recovery copy integrity");drop(out);let dest=workspace_target(&self.authority,&r.path,true)?;self.authority.work_ok()?;fs::hard_link(&copy,&dest)?;drop(stage);let mut restored=security::private_archive_locked(&dest)?;ensure!(security::acl_fingerprint_handle(&restored)?==fingerprint&&Self::locked_digest(&mut restored,r.before.size)?==r.before.identity(),"restored history identity changed");drop(restored);db.clear_pending(&r.path)?;return Ok(true)
+   }Ok(false)
+  }
+  fn remote_replace(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str)->Result<bool>{
+   ensure!(read_seen(&self.authority,path)==Seen::File(old.clone()),"local file changed before replacement");let stage=stage_dir(&self.state)?;let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
+   let value=object.read_current(remote_id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;
+   ensure!(value.len()==new.size&&blake3::Hash::from_bytes(value.digest()).to_hex().as_str()==new.digest,"remote file changed before replacement");
+   self.remote_replace_inherited(db,path,old,new,remote_id,value.path(),false)
+  }
+  fn inherited_paths(&self,_db:&IndexDb,r:&Pending)->Result<(PathBuf,PathBuf,PathBuf)>{self.authority.work_ok()?;ensure!(valid_path(&r.path)&&!reserved(&r.path),"unsafe replacement path");let parts:Vec<_>=r.path.split('/').collect();let mut dest=self.profile.workspace.clone();for part in &parts[..parts.len()-1]{dest.push(part);security::ordinary(&dest,true)?;safe_workspace_canonical(&self.authority,&dest)?;}dest.push(parts.last().context("replacement leaf")?);let parent=dest.parent().context("replacement parent")?;let a=r.acl.as_ref().context("missing ACL transaction")?;ensure!(a.same_parent,"older ACL transaction retained for explicit recovery");ensure!(security::identity(parent,true)?==a.parent_id,"replacement parent changed");let stage=parent.join(format!(".cloudsync-managed-stage-{}.tmp",r.op));let quarantine=parent.join(format!(".cloudsync-managed-quarantine-{}.tmp",r.op));Ok((dest,stage,quarantine))}
+  fn locked_digest(f:&mut std::fs::File,max:u64)->Result<Identity>{use std::io::{Seek,SeekFrom};f.seek(SeekFrom::Start(0))?;let mut h=blake3::Hasher::new();let mut n=0;let mut buf=[0u8;65536];loop{let k=f.read(&mut buf)?;if k==0{break}n+=k as u64;ensure!(n<=max,"locked size bound");h.update(&buf[..k]);}Ok(Identity{digest:h.finalize().to_hex().to_string(),size:n})}
+  fn lock_history(&self,db:&IndexDb,r:&Pending)->Result<std::fs::File>{use std::io::{Seek,SeekFrom};db.check_history_dirs()?;let mut file=security::private_archive_locked(&db.archive(r))?;db.check_history_dirs()?;ensure!(Self::locked_digest(&mut file,r.before.size)?==r.before.identity(),"history integrity mismatch");file.seek(SeekFrom::Start(0))?;Ok(file)}
+  fn verified_history(&self,db:&IndexDb,r:&Pending,old:&mut std::fs::File)->Result<()>{use std::io::{Seek,SeekFrom};let archive=db.archive(r);let private=stage_dir(&self.state)?;let copy=private.path().join("history-copy");let mut out=fs::OpenOptions::new().write(true).create_new(true).open(&copy)?;old.seek(SeekFrom::Start(0))?;let n=std::io::copy(&mut old.take(r.before.size+1),&mut out)?;out.sync_all()?;drop(out);ensure!(n==r.before.size&&identity_path(&copy)?==r.before.identity(),"private history copy mismatch");security::private_file(&copy)?;db.check_history_dirs()?;fs::hard_link(&copy,&archive)?;drop(private);let _history=self.lock_history(db,r)?;Ok(())}
+  fn check_locked(f:&mut std::fs::File,id:&str,acl:&str,content:&Snapshot)->Result<()>{ensure!(security::locked_id(f)?==id&&security::acl_fingerprint_handle(f)?==acl&&Self::locked_digest(f,content.size)?==content.identity(),"locked replacement identity mismatch");Ok(())}
+  fn complete_acl_pending(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{let a=r.acl.as_ref().context("ACL transaction")?;let id=a.stage_id.as_deref().context("stage identity")?;let(dest,_,_)=self.inherited_paths(db,r)?;ensure!(security::identity(&dest,false)?==id&&security::acl_fingerprint(&dest)?==a.fingerprint,"published ACL identity changed");ensure!(identity_path(&dest)?==r.after.identity(),"published content changed");let _history=self.lock_history(db,r)?;db.save(&r.path,Some((&r.remote_id,&r.after.identity(),id)))?;Ok(true)}
+  fn recover_acl_pending(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{let a=r.acl.as_ref().context("ACL transaction")?;let(dest,stage,quarantine)=self.inherited_paths(db,r)?;let missing=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+   let old_at_dest=if missing(&dest){false}else{security::identity(&dest,false).is_ok_and(|id|id==a.original_id)&&security::acl_fingerprint(&dest).is_ok_and(|x|x==a.fingerprint)&&identity_path(&dest).is_ok_and(|x|x==r.before.identity())};
+   let new_at_dest=if let Some(id)=a.stage_id.as_deref(){!missing(&dest)&&security::identity(&dest,false).is_ok_and(|x|x==id)&&security::acl_fingerprint(&dest).is_ok_and(|x|x==a.fingerprint)&&identity_path(&dest).is_ok_and(|x|x==r.after.identity())}else{false};
+   if new_at_dest{ensure!(missing(&stage),"unexpected surviving stage");let _history=self.lock_history(db,r)?;if !missing(&quarantine){let mut old=security::open_move_locked(&quarantine,false)?;Self::check_locked(&mut old,&a.original_id,&a.fingerprint,&r.before)?;security::delete_locked(&old)?;drop(old);}drop(_history);return self.complete_acl_pending(db,r)}
+   if missing(&dest)&&!missing(&quarantine){let mut old=security::open_move_locked(&quarantine,false)?;Self::check_locked(&mut old,&a.original_id,&a.fingerprint,&r.before)?;self.authority.work_ok()?;replacement_rename(&r.path,ReplacementRenamePhase::RecoverOriginal,&old,&dest)?;drop(old);}else if !old_at_dest||!missing(&quarantine){return Ok(false)}
+   if !missing(&stage){let Some(id)=a.stage_id.as_deref()else{return Ok(false)};let mut file=security::open_move_locked(&stage,false)?;if Self::check_locked(&mut file,id,&a.fingerprint,&r.after).is_err(){return Ok(false)}security::delete_locked(&file)?;drop(file);}
+   db.clear_pending(&r.path)?;Ok(true)
+  }
+  fn remote_replace_inherited(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str,source_path:&Path,stop_after_move:bool)->Result<bool>{security::private_file(source_path)?;let dest=workspace_target(&self.authority,path,false)?;let private_original=security::private_file(&dest).is_ok();let mut original=security::open_move_locked(&dest,false)?;let original_id=security::locked_id(&original)?;let fingerprint=security::acl_fingerprint_handle(&original)?;ensure!(Self::locked_digest(&mut original,old.size)?==*old,"original changed before replacement");let parent_id=security::identity(dest.parent().context("replacement parent")?,true)?;
+   let mut r=Pending{op:random_id()?,path:path.to_owned(),before:old.clone().into(),after:new.clone().into(),remote_id:remote_id.to_owned(),acl:Some(AclPending{fingerprint,original_id,stage_id:None,parent_id,same_parent:true})};let(dest,stage,quarantine)=self.inherited_paths(db,&r)?;ensure!(!stage.exists()&&!quarantine.exists(),"replacement namespace collision");db.save_pending(&r)?;
+   // Protected private siblings use the exact source descriptor; unprotected
+   // siblings inherit from the same parent. Both are locked, empty, and must
+   // match the original fingerprint before any verified bytes are copied.
+   let mut next=if private_original&&security::acl_is_protected(&original)?{security::create_private_replacement_locked(&original,&stage)?}else{security::open_move_locked(&stage,true)?};let prior=r.clone();let a=r.acl.as_mut().context("ACL transaction")?;if security::acl_fingerprint_handle(&next)?!=a.fingerprint{security::delete_locked(&next)?;drop(next);db.clear_pending(path)?;return Ok(false)}a.stage_id=Some(security::locked_id(&next)?);db.update_pending(&prior,&r)?;self.verified_history(db,&r,&mut original)?;
+   let src=security::open_regular_read(source_path)?;let n=std::io::copy(&mut src.take(new.size+1),&mut next)?;next.sync_all()?;ensure!(n==new.size,"replacement length mismatch");let a=r.acl.as_ref().context("ACL transaction")?;Self::check_locked(&mut next,a.stage_id.as_deref().context("stage id")?,&a.fingerprint,&r.after)?;Self::check_locked(&mut original,&a.original_id,&a.fingerprint,&r.before)?;let _=self.inherited_paths(db,&r)?;self.authority.work_ok()?;replacement_rename(path,ReplacementRenamePhase::Quarantine,&original,&quarantine)?;Self::check_locked(&mut original,&a.original_id,&a.fingerprint,&r.before)?;
+   if stop_after_move{return Ok(false)}
+   replacement_rename(path,ReplacementRenamePhase::Publish,&next,&dest)?;
+   Self::check_locked(&mut next,a.stage_id.as_deref().context("stage id")?,&a.fingerprint,&r.after)?;let history=self.lock_history(db,&r)?;Self::check_locked(&mut original,&a.original_id,&a.fingerprint,&r.before)?;security::delete_locked(&original)?;drop(original);drop(next);drop(history);self.complete_acl_pending(db,&r)
+  }
+  fn try_upload(&self,r:&Upload)->Result<Option<PutOutcome>>{
+   validate_upload(r)?;let recipe=self.legacy_write_recipe(&r.path,&r.logical_id)?;ensure!(r.recipe.as_ref().is_none_or(|v|v==&recipe),"frozen recipe not current; retain pending upload");let p=&self.profile;let content_key=self.keys.legacy_content_for_recipe(&p.public,&recipe)?;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
+   let content=ExpectedLogical{len:r.content.size,blake3:*blake3::Hash::from_hex(&r.content.digest)?.as_bytes()};
+   if let Some(result)=object.recover_catalog_candidate(r.expected,&r.logical_id,&r.path,&r.proposal,&content,&recipe,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?{return Ok(Some(result))}
+   // Old rows may reconcile an existing authenticated exact legacy candidate.
+   // Without such a candidate no historical recipe is known; returning None
+   // would clear this durable outbox, so hold explicitly rather than rewrite.
+   ensure!(r.recipe.is_some(),"legacy pending upload has no frozen recipe or exact candidate; retain outbox");
+   if !pending_source_matches(r,upload_observation(&self.authority,&r.path),||upload_identity(self,&r.path))?{return Ok(None)}
+   let source=workspace_target(&self.authority,&r.path,false)?;
+   let prep=streaming_object::prepare_stream(p.public.binding.clone(),&r.path,security::open_regular_read(&source)?,content,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path())?;
+   Ok(Some(object.put_catalog(r.expected,&r.logical_id,&r.path,&r.proposal,&prep,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?))
+  }
+  fn process_upload(&self,db:&mut IndexDb,r:&Upload,report:&mut SyncReport)->Result<()> {
+   match self.try_upload(r)?{
+    Some(PutOutcome::Committed{..})=>{if self.finish_sync(db,&r.path)?{db.clear_upload(r)?;report.uploaded+=1}else{let _=db.commit_upload_anchor(r)?;report.deferred.push(r.path.clone());}},
+    Some(PutOutcome::ConflictRetained{proposal_id,..})=>{db.upload_status(r,"conflict")?;report.conflict_proposals.insert(r.path.clone(),proposal_id);report.conflicts.push(r.path.clone());},
+    None=>{db.clear_upload(r)?;report.deferred.push(r.path.clone());}
+   }Ok(())
+  }
+  pub fn sync_once(&self)->Result<SyncReport>{
+   let initial=self.sync_catalog()?;ensure!(!initial.files().iter().any(|f|reserved(&f.path))&&!initial.directories().iter().any(|d|reserved(&d.path)),"repository contains reserved workspace index name; rename it before automatic sync");
+   let mut db=IndexDb::open(self)?;let mut report=SyncReport::default();let mut blocked=BTreeSet::new();
+   for(r,status)in db.uploads()?{blocked.insert(key(&r.path));if status=="conflict"{if self.finish_sync(&mut db,&r.path)?{db.clear_upload(&r)?;report.adopted+=1}else{report.conflicts.push(r.path.clone());report.conflict_proposals.insert(r.path.clone(),r.proposal.clone());}}else if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(r.path.clone());}}
+   for r in db.pendings()?{match self.recover_pending(&mut db,&r){Ok(true)=>{},Err(e) if e.downcast_ref::<security::LockedRenameIssue>().is_some()=>{blocked.insert(key(&r.path));report.deferred.push(r.path.clone());},_=>{blocked.insert(key(&r.path));report.conflicts.push(r.path.clone());}}}
+   let(local_files,local_dirs)=scan(self)?;let current=self.sync_catalog()?;let remote_dirs=remote_directory_paths(&current);let explicit=current.directories();let remote_files=current.files();let mut blocked_dirs=BTreeSet::new();
+   let known_dirs=db.dir_anchors()?;let known_files=db.file_anchors()?;let mut local_dir_ids=BTreeMap::<String,Vec<String>>::new();for p in local_dirs.values(){local_dir_ids.entry(local_id_for(self,p,true)?).or_default().push(p.clone());}let mut local_file_ids=BTreeMap::<String,Vec<String>>::new();for p in local_files.values(){local_file_ids.entry(local_id_for(self,p,false)?).or_default().push(p.clone());}
+   // Retained/still-pending uploads are durable identity anchors too. A first
+   // candidate may commit before any normal baseline exists, including after a
+   // physical local rename. Without an old FileID, defer ambiguous new paths.
+   for (u,_) in db.uploads()?{if let Some(id)=u.local_id.as_deref(){for new in local_file_ids.get(id).into_iter().flatten(){if new!=&u.path{blocked.insert(key(&u.path));blocked.insert(key(new));report.deferred.push(u.path.clone());}}}else if !local_files.contains_key(&key(&u.path)){for (k,p) in &local_files{if !known_files.iter().any(|a|key(&a.path)==*k)&&!remote_files.iter().any(|f|key(&f.path)==*k){blocked.insert(k.clone());report.deferred.push(p.clone());}}}}
+   for a in &known_dirs{let k=key(&a.path);if let Some(id)=a.local_id.as_deref(){for new in local_dir_ids.get(id).into_iter().flatten(){if new!=&a.path{blocked_dirs.insert(k.clone());blocked_dirs.insert(key(new));report.deferred.push(a.path.clone());}}}let local=local_dirs.contains_key(&k);let remote=remote_dirs.contains_key(&k);let id_at=explicit.iter().find(|d|key(&d.path)==k).map(|d|d.id.as_str());
+    if let Some(id)=a.logical_id.as_deref(){if let Some(d)=explicit.iter().find(|d|d.id==id&&d.path!=a.path){blocked_dirs.insert(k.clone());blocked_dirs.insert(key(&d.path));report.deferred.push(a.path.clone());continue}if remote&&id_at!=Some(id){blocked_dirs.insert(k.clone());report.conflicts.push(a.path.clone());continue}}
+    if local!=remote{blocked_dirs.insert(k.clone());report.deferred.push(a.path.clone());}else if !local&&!remote{db.clear_dir(&a.path)?;}
+   }
+   for a in &known_files{if let Some(id)=a.local_id.as_deref(){for new in local_file_ids.get(id).into_iter().flatten(){if new!=&a.path{blocked.insert(key(&a.path));blocked.insert(key(new));report.deferred.push(a.path.clone());}}}if let Some(f)=remote_files.iter().find(|f|f.id==a.logical_id&&f.path!=a.path){blocked.insert(key(&a.path));blocked.insert(key(&f.path));report.deferred.push(a.path.clone());for(i,_)in a.path.match_indices('/'){let p=&a.path[..i];if !remote_dirs.contains_key(&key(p)){blocked_dirs.insert(key(p));}}}}
+   // Older device-local baselines have no FileId. For a missing known file,
+   // match actual content once among genuinely new local files, then defer all
+   // matching paths rather than infer an ambiguous move or duplicate upload.
+   let missing:Vec<_>=known_files.iter().filter(|a|!local_files.contains_key(&key(&a.path))&&a.local_id.is_none()).collect();let known_keys:BTreeSet<_>=known_files.iter().map(|a|key(&a.path)).collect();let remote_keys:BTreeSet<_>=remote_files.iter().map(|f|key(&f.path)).collect();for(k,p)in &local_files{if known_keys.contains(k)||remote_keys.contains(k)||missing.is_empty(){continue}let path=workspace_target(&self.authority,p,false)?;let size=security::ordinary(&path,false)?.len();if !missing.iter().any(|a|a.size==size){continue}let content=identity_path(&path)?;for a in &missing{if a.size==content.size&&a.digest==content.digest{blocked.insert(key(&a.path));blocked.insert(k.clone());report.deferred.push(a.path.clone());}}}
+   if known_dirs.iter().any(|d|d.local_id.is_none()&&!local_dirs.contains_key(&key(&d.path))){for(k,p)in &local_dirs{if !remote_dirs.contains_key(k)&&!known_dirs.iter().any(|d|key(&d.path)==*k){blocked_dirs.insert(k.clone());report.deferred.push(p.clone());}}}
+   for (k,path) in &local_dirs{if inside_blocked(k,&blocked_dirs){continue}if !remote_dirs.contains_key(k){let c=self.sync_catalog()?;if c.file_by_path(path).is_some(){report.conflicts.push(path.clone());continue}if remote_directory_paths(&c).contains_key(k){continue}
+    match self.execute(Action::MakeDirectory{path:path.clone(),expected:c.generation()}){Ok(_)=>report.remote_directories+=1,Err(_)=>report.deferred.push(path.clone())}
+   }}
+   for d in self.sync_catalog()?.directories(){if inside_blocked(&key(&d.path),&blocked_dirs){continue}if !local_dirs.contains_key(&key(&d.path)){match ensure_local_dir(self,&d.path){Ok(())=>report.local_directories+=1,Err(_)=>report.conflicts.push(d.path)}}}
+   let remote=self.sync_catalog()?;let mut paths=local_files;for f in remote.files(){paths.entry(key(&f.path)).or_insert(f.path);}for path in db.baseline_paths()?{paths.entry(key(&path)).or_insert(path);}
+   ensure!(paths.len()<=ENTRY_LIMIT,"managed union exceeds entry limit");
+   let deletes=DeletePolicy::default();for (k,path) in paths{if blocked.contains(&k)||inside_blocked(&k,&blocked_dirs)||reserved(&path){continue}
+    let cat=self.sync_catalog()?;let f=cat.file_by_path(&path);let canonical=f.as_ref().map_or(path.as_str(),|f|f.path.as_str());let local=read_seen(&self.authority,canonical);let remote=to_seen(f.as_ref());let base=db.base(canonical)?;
+    match ordinary_reconcile::plan(base.as_ref(),&local,&remote,&deletes){
+     Plan::Adopt(_)=>{if self.finish_sync(&mut db,canonical)?{report.adopted+=1}else{report.deferred.push(path.clone())}},
+     Plan::Copy{from:Side::Local,content,..}=>{let logical_id=f.as_ref().map(|f|f.id.clone()).map_or_else(random_id,Ok)?;let recipe=self.legacy_write_recipe(canonical,&logical_id)?;let r=Upload{path:canonical.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,canonical,false)?),recipe:Some(recipe)};db.save_upload(&r)?;if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(path.clone());}},
+     Plan::Copy{from:Side::Remote,expected:None,..}=>{match self.execute(Action::Get{path:canonical.to_owned()}){Ok(_)=>{if self.finish_sync(&mut db,canonical)?{report.downloaded+=1}else{report.deferred.push(path.clone())}},Err(_)=>report.conflicts.push(path.clone())}},
+     Plan::Copy{from:Side::Remote,expected:Some(old),content}=>{if let Some(f)=f.as_ref(){match self.remote_replace(&mut db,canonical,&old,&content,&f.id){Ok(true)=>report.local_updates+=1,Ok(false)=>report.conflicts.push(path.clone()),Err(_)=>report.deferred.push(path.clone())}}else{report.deferred.push(path.clone())}},
+     Plan::Conflict=>report.conflicts.push(path.clone()),Plan::Deferred|Plan::Delete{..}=>report.deferred.push(path.clone()),
+    }
+   }
+   let(_,actual_dirs)=scan(self)?;let current=self.sync_catalog()?;let explicit=current.directories();for(k,path)in remote_directory_paths(&current){if actual_dirs.contains_key(&k)&&!inside_blocked(&k,&blocked_dirs){let id=explicit.iter().find(|d|key(&d.path)==k).map(|d|d.id.as_str());let actual=actual_dirs.get(&k).context("directory disappeared")?;let local_id=local_id_for(self,actual,true)?;db.save_dir(&path,id,&local_id)?;}}
+   report.conflicts.sort();report.conflicts.dedup();report.deferred.sort();report.deferred.dedup();Ok(report)
+  }
+ }
+
+ #[cfg(test)]
+ impl ManagedSession{
+  /// Synthetic test interruption after durable journal and archive move, before
+  /// publishing the verified new file; no real data is used by this helper.
+  #[cfg(test)]
+  pub fn fixture_sync_post_rename_unknown(&self,path:&str,published:bool)->Result<serde_json::Value>{self.fixture_sync_rename_phase_unknown(path,if published{ReplacementRenamePhase::Publish}else{ReplacementRenamePhase::Quarantine})}
+  #[cfg(test)]
+  pub fn fixture_sync_recovery_rename_unknown(&self,path:&str)->Result<serde_json::Value>{self.fixture_sync_rename_phase_unknown(path,ReplacementRenamePhase::RecoverOriginal)}
+  #[cfg(test)]
+  fn fixture_sync_rename_phase_unknown(&self,path:&str,phase:ReplacementRenamePhase)->Result<serde_json::Value>{
+   ensure!(FIXTURE_POST_RENAME_UNKNOWN.with(|slot|slot.borrow().is_none()),"fixture already armed");
+   FIXTURE_POST_RENAME_UNKNOWN.with(|slot|{slot.replace(Some((path.to_owned(),phase)));});
+   let result=self.sync_once();let consumed=FIXTURE_POST_RENAME_UNKNOWN.with(|slot|slot.borrow_mut().take().is_none());
+   ensure!(consumed,"fixture did not reach real completed rename");Ok(serde_json::to_value(result?)?)
+  }
+  pub fn fixture_recover_pending_only(&self)->Result<()>{let mut db=IndexDb::open(self)?;let pendings=db.pendings()?;ensure!(pendings.len()==1,"fixture needs one pending");ensure!(self.recover_pending(&mut db,&pendings[0])?,"fixture recovery failed");Ok(())}
+  pub fn fixture_interrupt_inherited_update(&self,path:&str)->Result<()>{let mut db=IndexDb::open(self)?;let old=db.base(path)?.context("fixture baseline")?;let c=self.sync_catalog()?;let f=c.file_by_path(path).context("fixture remote")?;let new=remote_identity(&f);ensure!(old!=new,"fixture update required");let stage=stage_dir(&self.state)?;let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let value=object.read_current(&f.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;ensure!(!self.remote_replace_inherited(&mut db,path,&old,&new,&f.id,value.path(),true)?,"fixture interruption");let dest=workspace_target(&self.authority,path,false)?;ensure!(!dest.exists(),"fixture expected moved source");Ok(())}
+  pub fn fixture_interrupt_managed_update(&self,path:&str)->Result<()>{self.fixture_interrupt_inherited_update(path)}
+  pub fn fixture_interrupt_legacy_update(&self,path:&str)->Result<()>{
+   let db=IndexDb::open(self)?;let old=db.base(path)?.context("missing fixture baseline")?;
+   ensure!(read_seen(&self.authority,path)==Seen::File(old.clone()),"fixture local mismatch");
+   let catalog=self.sync_catalog()?;let f=catalog.file_by_path(path).context("fixture remote missing")?;let new=remote_identity(&f);
+   ensure!(new!=old,"fixture needs remote update");let pending=Pending{op:random_id()?,path:path.to_owned(),before:old.into(),after:new.into(),remote_id:f.id,acl:None};let dest=workspace_target(&self.authority,path,false)?;
+   security::private_file(&dest)?;db.save_pending(&pending)?;security::move_no_replace(&dest,&db.archive(&pending))?;Ok(())
+  }
+ }
+
+ #[cfg(test)]
+ impl ManagedSession{
+  pub fn fixture_stage_new_upload_before_candidate(&self,path:&str)->Result<()>{
+   let db=IndexDb::open(self)?;ensure!(db.uploads()?.is_empty(),"fixture requires empty outbox");let cat=self.sync_catalog()?;
+   let Seen::File(content)=read_seen(&self.authority,path)else{anyhow::bail!("fixture source missing")};
+   let logical_id=cat.file_by_path(path).map(|f|f.id).map_or_else(random_id,Ok)?;
+   let recipe=self.legacy_write_recipe(path,&logical_id)?;
+   let r=Upload{path:path.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,path,false)?),recipe:Some(recipe)};
+   db.save_upload(&r)
+  }
+  pub fn fixture_hold_new_upload_observation(&self,path:&str,mode:&str)->Result<serde_json::Value>{
+   let mut db=IndexDb::open(self)?;let uploads=db.uploads()?;ensure!(uploads.len()==1,"fixture requires one durable upload");
+   let (r,status)=uploads.into_iter().next().unwrap();ensure!(r.path==path&&status=="pending"&&r.recipe.is_some(),"fixture pending recipe mismatch");
+   let generation=self.sync_catalog()?.generation();ensure!(generation==r.expected,"fixture catalog changed");
+   let row=|db:&IndexDb|->Result<(String,String)>{Ok(db.db.query_row("SELECT body,status FROM upload_outbox WHERE k=?1",[key(path)],|row|Ok((row.get(0)?,row.get(1)?)))?)};
+   let before=row(&db)?;
+   ensure!(FIXTURE_UPLOAD_OBSERVATION.with(|slot|slot.borrow().is_none())&&FIXTURE_UPLOAD_IDENTITY_ERROR.with(|slot|slot.borrow().is_none()),"fixture already armed");
+   let expected_error=match mode{
+    "unknown"=>{FIXTURE_UPLOAD_OBSERVATION.with(|slot|{slot.replace(Some((path.to_owned(),Seen::Unknown)));});"pending upload source observation unavailable"},
+    "excluded"=>{FIXTURE_UPLOAD_OBSERVATION.with(|slot|{slot.replace(Some((path.to_owned(),Seen::Excluded)));});"pending upload source excluded"},
+    "identity"=>{FIXTURE_UPLOAD_IDENTITY_ERROR.with(|slot|{slot.replace(Some(path.to_owned()));});"fixture pending source identity unavailable"},
+    _=>anyhow::bail!("invalid fixture mode"),
+   };
+   let mut report=SyncReport::default();let err=self.process_upload(&mut db,&r,&mut report).err().context("fixture must hold")?;
+   ensure!(FIXTURE_UPLOAD_OBSERVATION.with(|slot|slot.borrow().is_none())&&FIXTURE_UPLOAD_IDENTITY_ERROR.with(|slot|slot.borrow().is_none()),"fixture observation was not consumed");
+   ensure!(format!("{err:#}").contains(expected_error),"fixture did not reach the injected observation");
+   ensure!(row(&db)?==before&&db.uploads()?.len()==1&&self.sync_catalog()?.generation()==generation&&report.uploaded==0,"held upload changed durable state");
+   Ok(serde_json::json!({"held":true,"mode":mode,"generation":generation,"body_digest":blake3::hash(before.0.as_bytes()).to_hex().to_string(),"status":before.1}))
+  }
+  pub fn fixture_interrupt_upload_after_candidate(&self,path:&str)->Result<()>{
+   let db=IndexDb::open(self)?;let cat=self.sync_catalog()?;let Seen::File(content)=read_seen(&self.authority,path)else{anyhow::bail!("fixture source missing")};
+   let logical_id=cat.file_by_path(path).map(|f|f.id).map_or_else(random_id,Ok)?;let recipe=self.legacy_write_recipe(path,&logical_id)?;let r=Upload{path:path.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,path,false)?),recipe:Some(recipe.clone())};db.save_upload(&r)?;
+   let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let source=workspace_target(&self.authority,path,false)?;let stage=stage_dir(&self.state)?;
+   let expected=ExpectedLogical{len:r.content.size,blake3:*blake3::Hash::from_hex(&r.content.digest)?.as_bytes()};
+   let prepared=streaming_object::prepare_stream(p.public.binding.clone(),path,security::open_regular_read(&source)?,expected,recipe.requested,recipe.naming,recipe.content_crypt,self.keys.write_content(&p.public),recipe.key_version,recipe.policy_revision,limits(),stage.path())?;
+   object.fixture_candidate_only(&r.logical_id,path,&r.proposal,&prepared,self.keys.write_content(&p.public),&self.keys.manifest,limits(),stage.path())
+  }
+ }
+#[cfg(test)]
+mod durable_recipe_legacy_json_tests{
+ use super::*;
+ #[test]
+ fn old_pending_body_roundtrips_without_inventing_recipe(){
+  let old=format!(r#"{{"path":"docs/old.txt","logical_id":"{}","proposal":"{}","expected":1,"content":{{"digest":"{}","size":3}}}}"#,"a".repeat(64),"b".repeat(64),"c".repeat(64));
+  let upload:Upload=serde_json::from_str(&old).unwrap();
+  assert!(upload.recipe.is_none());
+  validate_upload(&upload).unwrap();
+  assert_eq!(serde_json::to_string(&upload).unwrap(),old);
+ }
+ #[test]
+ fn pending_source_observation_error_is_not_cancellation(){
+  let mut r=Upload{path:"docs/a.txt".into(),logical_id:"a".repeat(64),proposal:"b".repeat(64),expected:1,content:Snapshot{digest:"c".repeat(64),size:3},local_id:Some("12345678:123456789abcdef0".into()),recipe:None};
+  assert!(pending_source_matches(&r,Seen::Unknown,||panic!("unknown must not ask identity")).is_err());
+  assert!(pending_source_matches(&r,Seen::Excluded,||panic!("excluded must not ask identity")).is_err());
+  assert!(pending_source_matches(&r,Seen::File(r.content.identity()),||Err(anyhow::anyhow!("temporary fixture observation error"))).is_err());
+  assert!(pending_source_matches(&r,Seen::File(r.content.identity()),||Ok(r.local_id.clone().unwrap())).unwrap());
+  assert!(!pending_source_matches(&r,Seen::Missing,||panic!("missing must not ask identity")).unwrap());
+  assert!(!pending_source_matches(&r,Seen::File(Identity{size:4,digest:"d".repeat(64)}),||panic!("changed content must not ask identity")).unwrap());
+  assert!(!pending_source_matches(&r,Seen::File(r.content.identity()),||Ok("12345678:123456789abcdef1".into())).unwrap());
+  r.local_id=None;
+  assert!(pending_source_matches(&r,Seen::File(r.content.identity()),||panic!("no saved identity")).unwrap());
+ }
+}
+
+#[cfg(test)]
+mod durable_journal_bound_tests{
+ use super::*;
+ fn db()->Connection{
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE pending(k TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE TABLE upload_outbox(k TEXT PRIMARY KEY,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','conflict')));").unwrap();db
+ }
+ fn pending(path:&str)->Pending{Pending{op:"a".repeat(64),path:path.into(),before:Snapshot{digest:"b".repeat(64),size:1},after:Snapshot{digest:"c".repeat(64),size:2},remote_id:"d".repeat(64),acl:None}}
+ fn upload(path:&str)->Upload{Upload{path:path.into(),logical_id:"a".repeat(64),proposal:"b".repeat(64),expected:1,content:Snapshot{digest:"c".repeat(64),size:3},local_id:None,recipe:None}}
+ #[test]
+ fn journal_reads_reject_wrong_row_key_and_oversized_text_without_mutation(){
+  let db=db();let p=pending("docs/A.txt");let u=upload("docs/B.txt");
+  let pb=serde_json::to_string(&p).unwrap();let ub=serde_json::to_string(&u).unwrap();
+  db.execute("INSERT INTO pending VALUES(?1,?2)",params![key(&p.path),&pb]).unwrap();
+  db.execute("INSERT INTO upload_outbox VALUES(?1,?2,'pending')",params![key(&u.path),&ub]).unwrap();
+  let before=db.total_changes();assert_eq!(serde_json::to_string(&read_pending_rows(&db).unwrap()[0]).unwrap(),pb);
+  let got=read_upload_rows(&db).unwrap();assert_eq!(got[0].1,"pending");assert!(got[0].0.recipe.is_none());assert_eq!(serde_json::to_string(&got[0].0).unwrap(),ub);assert_eq!(db.total_changes(),before);
+  db.execute("UPDATE pending SET k='wrong-key'",[]).unwrap();db.execute("UPDATE upload_outbox SET k='wrong-key'",[]).unwrap();
+  let before=db.total_changes();assert!(format!("{:#}",read_pending_rows(&db).unwrap_err()).contains("pending row key mismatch"));assert!(format!("{:#}",read_upload_rows(&db).unwrap_err()).contains("upload row key mismatch"));assert_eq!(db.total_changes(),before);
+  db.execute("UPDATE pending SET body=CAST(zeroblob(16385) AS TEXT)",[]).unwrap();db.execute("UPDATE upload_outbox SET body=CAST(zeroblob(16385) AS TEXT)",[]).unwrap();
+  let before=db.total_changes();assert!(read_pending_rows(&db).is_err());assert!(read_upload_rows(&db).is_err());assert_eq!(db.total_changes(),before);
+  for table in ["pending","upload_outbox"]{let size:i64=db.query_row(&format!("SELECT length(CAST(body AS BLOB)) FROM {table}"),[],|r|r.get(0)).unwrap();assert_eq!(size,16385);}
+
+  // SQLite's dynamic type system can retain BLOB in a TEXT-affinity column.
+  // The bytes may be valid UTF-8 JSON, but are still not an accepted TEXT row.
+  db.execute("UPDATE pending SET k=?1,body=CAST(?2 AS BLOB)",params![key(&p.path),&pb]).unwrap();
+  db.execute("UPDATE upload_outbox SET k=?1,body=CAST(?2 AS BLOB)",params![key(&u.path),&ub]).unwrap();
+  let before=db.total_changes();assert!(read_pending_rows(&db).is_err());assert!(read_upload_rows(&db).is_err());assert_eq!(db.total_changes(),before);
+  for table in ["pending","upload_outbox"]{let kind:String=db.query_row(&format!("SELECT typeof(body) FROM {table}"),[],|r|r.get(0)).unwrap();assert_eq!(kind,"blob");}
+  db.execute("UPDATE pending SET k=CAST(?1 AS BLOB),body=?2",params![key(&p.path),&pb]).unwrap();
+  db.execute("UPDATE upload_outbox SET k=CAST(?1 AS BLOB),body=?2",params![key(&u.path),&ub]).unwrap();
+  let before=db.total_changes();assert!(read_pending_rows(&db).is_err());assert!(read_upload_rows(&db).is_err());assert_eq!(db.total_changes(),before);
+  for table in ["pending","upload_outbox"]{let kind:String=db.query_row(&format!("SELECT typeof(k) FROM {table}"),[],|r|r.get(0)).unwrap();assert_eq!(kind,"blob");}
+
+  // Separate synthetic permissive table exercises malformed status readback.
+  // No production schema or CHECK policy is changed.
+  let corrupt=Connection::open_in_memory().unwrap();
+  corrupt.execute_batch("CREATE TABLE upload_outbox(k TEXT PRIMARY KEY,body TEXT NOT NULL,status TEXT NOT NULL);").unwrap();
+  corrupt.execute("INSERT INTO upload_outbox VALUES(?1,?2,'pending')",params![key(&u.path),&ub]).unwrap();
+  assert_eq!(read_upload_rows(&corrupt).unwrap().len(),1);
+  for status in ["other".to_owned(),"x".repeat(16385)]{
+   corrupt.execute("UPDATE upload_outbox SET status=?1",[&status]).unwrap();
+   let before=corrupt.total_changes();assert!(read_upload_rows(&corrupt).is_err());assert_eq!(corrupt.total_changes(),before);
+   let retained:String=corrupt.query_row("SELECT status FROM upload_outbox",[],|r|r.get(0)).unwrap();assert_eq!(retained,status);
+  }
+  corrupt.execute("UPDATE upload_outbox SET status=CAST('pending' AS BLOB)",[]).unwrap();
+  let before=corrupt.total_changes();assert!(read_upload_rows(&corrupt).is_err());assert_eq!(corrupt.total_changes(),before);
+  assert_eq!(corrupt.query_row("SELECT typeof(status) FROM upload_outbox",[],|r|r.get::<_,String>(0)).unwrap(),"blob");
+ }
+ #[test]
+ fn journal_count_bound_keeps_8192_and_rejects_8193_without_mutation(){
+  let mut db=db();let tx=db.transaction().unwrap();
+  {
+   let mut uq=tx.prepare("INSERT INTO upload_outbox VALUES(?1,?2,'conflict')").unwrap();
+   let mut pq=tx.prepare("INSERT INTO pending VALUES(?1,?2)").unwrap();
+   for i in 0..ENTRY_LIMIT{let path=format!("docs/{i:05}.txt");uq.execute(params![key(&path),serde_json::to_string(&upload(&path)).unwrap()]).unwrap();pq.execute(params![key(&path),serde_json::to_string(&pending(&path)).unwrap()]).unwrap();}
+  }
+  tx.commit().unwrap();let before=db.total_changes();assert_eq!(read_upload_rows(&db).unwrap().len(),ENTRY_LIMIT);assert_eq!(read_pending_rows(&db).unwrap().len(),ENTRY_LIMIT);assert_eq!(db.total_changes(),before);
+  let path="docs/extra.txt";db.execute("INSERT INTO upload_outbox VALUES(?1,?2,'pending')",params![key(path),serde_json::to_string(&upload(path)).unwrap()]).unwrap();db.execute("INSERT INTO pending VALUES(?1,?2)",params![key(path),serde_json::to_string(&pending(path)).unwrap()]).unwrap();let before=db.total_changes();
+  assert!(format!("{:#}",read_upload_rows(&db).unwrap_err()).contains("upload count bound"));assert!(format!("{:#}",read_pending_rows(&db).unwrap_err()).contains("pending count bound"));assert_eq!(db.total_changes(),before);
+  for table in ["pending","upload_outbox"]{assert_eq!(db.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get::<_,usize>(0)).unwrap(),ENTRY_LIMIT+1);}
+ }
+}

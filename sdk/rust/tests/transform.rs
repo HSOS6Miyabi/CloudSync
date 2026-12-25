@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 use wps365_sdk::transform::{
     compress_rclone_parts, decompress_rclone_parts, gzip_compress, gzip_decompress, parse_rclone_compress_data_name,
-    CompressMode, RcloneCrypt, Transform, TransformConfig, CRYPT_BLOCK_DATA_SIZE, CRYPT_HEADER_SIZE,
+    CompressMode, RcloneCrypt, Transform, TransformConfig, CompressModeV2, TransformV2, TransformConfigV2, CRYPT_BLOCK_DATA_SIZE, CRYPT_HEADER_SIZE,
     CRYPT_MAGIC, GZIP_BLOCK_SIZE, RCLONE_DEFAULT_SALT,
 };
 use wps365_sdk::{Config, WpsClient};
@@ -26,6 +26,9 @@ fn config(encrypt: bool, compress: CompressMode) -> TransformConfig {
     }
 }
 
+fn config_v2(encrypt:bool,compress:CompressModeV2)->TransformConfigV2{
+    TransformConfigV2{encrypt,compress,crypt_password:"oracle-password".into(),crypt_password2:Some("oracle-salt".into()),gzip_level:6}
+}
 fn pattern(len: usize) -> Vec<u8> {
     // Compressible but non-trivial deterministic data.
     let mut out = Vec::with_capacity(len);
@@ -160,6 +163,39 @@ fn combined_pipeline_is_compress_then_encrypt() {
     // plaintext does not start with RCLONE magic, so a compress-only decoder
     // could never yield the crypt header seen in `stored`.
     assert!(!plain.starts_with(CRYPT_MAGIC));
+}
+
+// A raw transform authenticates its crypt layer, not the historic logical
+// recipe. A successful low-level decode with the same key may still return
+// an earlier compressed representation. Keep product manifest verification
+// distinct from raw-codec success; do not infer old policy from current mode.
+#[test]
+fn historical_codec_success_does_not_prove_logical_recipe() {
+    let logical = pattern(250_000);
+    let logical_digest = blake3::hash(&logical);
+    let exact_logical = |v: &[u8]| v.len() == logical.len() && blake3::hash(v) == logical_digest;
+    let crypt_only = TransformV2::new(config_v2(true, CompressModeV2::Off)).unwrap();
+    for (actual, mismatched) in [(CompressModeV2::Gzip, CompressModeV2::Zstd), (CompressModeV2::Zstd, CompressModeV2::Gzip)] {
+        let old_recipe = TransformV2::new(config_v2(true, actual)).unwrap();
+        let old_stored = old_recipe.encode_bytes(&logical).unwrap();
+        let old_object_before = blake3::hash(&old_stored);
+        assert!(old_stored.starts_with(CRYPT_MAGIC));
+        // Current crypt-only settings authenticate the same ciphertext, but
+        // cannot establish that these bytes are the logical file.
+        let raw_representation = crypt_only.decode_bytes(&old_stored).unwrap();
+        assert!(!exact_logical(&raw_representation));
+        assert_ne!(raw_representation, logical);
+        // The older recipe is the only expected successful logical decode.
+        assert!(exact_logical(&old_recipe.decode_bytes(&old_stored).unwrap()));
+        let wrong_compression = TransformV2::new(config_v2(true, mismatched)).unwrap();
+        assert!(wrong_compression.decode_bytes(&old_stored).is_err());
+        let raw_encrypted = crypt_only.encode_bytes(&logical).unwrap();
+        assert!(old_recipe.decode_bytes(&raw_encrypted).is_err());
+        // This test oracle is not a new product guard. The existing object
+        // is never rewritten; callers need authenticated per-version metadata.
+        assert_eq!(blake3::hash(&old_stored), old_object_before);
+        assert_eq!(old_recipe.decode_bytes(&old_stored).unwrap(), logical);
+    }
 }
 
 #[test]
@@ -470,4 +506,172 @@ fn rclone_oracle_matches_without_password2_and_64k_boundary() {
     assert_eq!(meta["CompressionMetadataGzip"]["BlockSize"], 0);
     assert!(meta["CompressionMetadataGzip"]["BlockData"].is_null());
     let _ = fs::File::create(oracle.dir.path().join("plain").join("dummy")).and_then(|mut f| f.write_all(b"ok"));
+}
+
+
+#[test]
+fn zstd_stream_and_encryption_roundtrip() {
+    for plain in [Vec::new(), pattern(2 * 1024 * 1024 + 27), incompressible(3072)] {
+        for encrypt in [false, true] {
+            let transform = TransformV2::new(config_v2(encrypt, CompressModeV2::Zstd)).unwrap();
+            let stored = transform.encode_bytes(&plain).unwrap();
+            let compressed = if encrypt {
+                let mut out = Vec::new();
+                RcloneCrypt::new("oracle-password", Some("oracle-salt")).unwrap().decrypt(&stored[..], &mut out).unwrap();
+                out
+            } else {
+                stored.clone()
+            };
+            assert_eq!(zstd::stream::decode_all(&compressed[..]).unwrap(), plain);
+            assert_eq!(transform.decode_bytes(&stored).unwrap(), plain);
+            if !plain.is_empty() {
+                assert!(transform.decode_bytes(&stored[..stored.len()-1]).is_err());
+            }
+            if encrypt && !plain.is_empty() {
+                let wrong = TransformV2::new(TransformConfigV2 { crypt_password: "wrong".into(), ..config_v2(true, CompressModeV2::Zstd) }).unwrap();
+                assert!(wrong.decode_bytes(&stored).is_err());
+            }
+        }
+    }
+}
+#[test]
+fn zstd_seekable_parts_and_strict_checksums() {
+    use wps365_sdk::transform::{compress_rclone_zstd_parts, RCLONE_COMPRESS_MODE_ZSTD, RCLONE_COMPRESS_MODE_UNCOMPRESSED, ZSTD_BLOCK_SIZE};
+    let plain = vec![65u8; ZSTD_BLOCK_SIZE * 2 + 37];
+    let parts = compress_rclone_zstd_parts("large.txt", &plain, 3).unwrap();
+    assert_eq!(parts.metadata_struct.mode, RCLONE_COMPRESS_MODE_ZSTD);
+    assert!(parts.data_name.ends_with(".zst"));
+    assert_eq!(parts.metadata_name, "large.txt.json");
+    let meta = parts.metadata_struct.zstd.as_ref().unwrap();
+    assert_eq!(meta["BlockSize"].as_u64().unwrap(), ZSTD_BLOCK_SIZE as u64);
+    assert_eq!(meta["Size"].as_u64().unwrap(), plain.len() as u64);
+    assert_eq!(meta["BlockData"].as_array().unwrap().len(), 4);
+    assert_eq!(parse_rclone_compress_data_name(&parts.data_name), Some(("large.txt".into(), RCLONE_COMPRESS_MODE_ZSTD)));
+    assert_eq!(zstd::stream::decode_all(&parts.data[..]).unwrap(), plain);
+    assert_eq!(decompress_rclone_parts(&parts.data_name, &parts.data, &parts.metadata).unwrap(), plain);
+    let table_start = meta["BlockData"].as_array().unwrap()[3].as_u64().unwrap() as usize;
+    let mut corrupt = parts.data.clone();
+    corrupt[table_start+8+8] ^= 1; // alter a seek-table checksum, not the frame.
+    assert!(decompress_rclone_parts(&parts.data_name, &corrupt, &parts.metadata).is_err());
+    assert!(decompress_rclone_parts(&parts.data_name, &parts.data[..parts.data.len()-1], &parts.metadata).is_err());
+    let mut bad_meta = parts.metadata_struct.clone();
+    bad_meta.zstd.as_mut().unwrap()["BlockData"][1] = serde_json::json!(1);
+    assert!(decompress_rclone_parts(&parts.data_name, &parts.data, &serde_json::to_vec(&bad_meta).unwrap()).is_err());
+    assert!(decompress_rclone_parts("large.txt.AAAAAAAAAAA.zst", &parts.data, &parts.metadata).is_err());
+    for bad_md5 in ["", "not-a-hash", "00000000000000000000000000000000"] {
+        let mut bad = parts.metadata_struct.clone();
+        bad.md5 = bad_md5.to_owned();
+        assert!(decompress_rclone_parts(&parts.data_name, &parts.data, &serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    let mut bad = parts.metadata_struct.clone();
+    bad.size = -1;
+    assert!(decompress_rclone_parts(&parts.data_name, &parts.data, &serde_json::to_vec(&bad).unwrap()).is_err());
+    for raw in [Vec::new(), incompressible(1024)] {
+        let parts = compress_rclone_zstd_parts("raw.bin", &raw, 3).unwrap();
+        assert_eq!(parts.metadata_struct.mode, RCLONE_COMPRESS_MODE_UNCOMPRESSED);
+        assert_eq!(parts.data, raw);
+        assert_eq!(decompress_rclone_parts(&parts.data_name, &parts.data, &parts.metadata).unwrap(), raw);
+    }
+}
+#[test]
+fn rclone_oracle_zstd_parts_when_available() {
+    use wps365_sdk::transform::compress_rclone_zstd_parts;
+    let Some(oracle) = Oracle::new() else {
+        eprintln!("skipping rclone zstd oracle: normal rclone executable unavailable");
+        return;
+    };
+    let root = slash(oracle.dir.path());
+    fs::create_dir_all(oracle.dir.path().join("zstd_store")).unwrap();
+    let mut config = fs::OpenOptions::new().append(true).open(&oracle.config).unwrap();
+    writeln!(config, "\n[zstd]\ntype = compress\nremote = {root}/zstd_store\nmode = zstd\nlevel = -1").unwrap();
+    drop(config);
+    let plain = vec![77u8; 2 * 1024 * 1024 + 31];
+    let parts = compress_rclone_zstd_parts("ours.txt", &plain, 3).unwrap();
+    let dest = oracle.dir.path().join("zstd_store");
+    fs::write(dest.join(&parts.data_name), &parts.data).unwrap();
+    fs::write(dest.join(&parts.metadata_name), &parts.metadata).unwrap();
+    assert_eq!(oracle.run(&["cat", "zstd:ours.txt"]).stdout, plain);
+    fs::write(oracle.dir.path().join("plain").join("from.txt"), &plain).unwrap();
+    oracle.run(&["copyto", &oracle.plain_path("from.txt"), "zstd:from.txt"]);
+    let data_name = fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with("from.txt.") && n.ends_with(".zst")).unwrap();
+    let bytes = fs::read(dest.join(&data_name)).unwrap();
+    let metadata = fs::read(dest.join("from.txt.json")).unwrap();
+    assert_eq!(decompress_rclone_parts(&data_name, &bytes, &metadata).unwrap(), plain);
+}
+
+
+#[test]
+fn zstd_accepts_variable_frame_lengths_from_streaming_producer() {
+    use wps365_sdk::transform::{RCLONE_COMPRESS_MODE_ZSTD, ZSTD_BLOCK_SIZE, rclone_compress_data_name};
+    use md5::Digest;
+    let pieces = [vec![b'A'; 32*1024], vec![b'B'; 45*1024], vec![b'C'; 7]];
+    let mut data = Vec::new();
+    let mut offsets = vec![0u32];
+    let mut table = Vec::new();
+    let mut plain = Vec::new();
+    for p in &pieces {
+        let frame = zstd::stream::encode_all(&p[..], 2).unwrap();
+        table.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        table.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        table.extend_from_slice(&(xxhash_rust::xxh64::xxh64(p,0) as u32).to_le_bytes());
+        data.extend_from_slice(&frame);
+        offsets.push(data.len() as u32);
+        plain.extend_from_slice(p);
+    }
+    data.extend_from_slice(&0x184D2A5Eu32.to_le_bytes());
+    data.extend_from_slice(&((table.len()+9) as u32).to_le_bytes());
+    data.extend_from_slice(&table);
+    data.extend_from_slice(&3u32.to_le_bytes());
+    data.push(0x80);
+    data.extend_from_slice(&0x8F92EAB1u32.to_le_bytes());
+    let meta=serde_json::json!({"Mode":4,"Size":plain.len(),"MD5":format!("{:x}",md5::Md5::digest(&plain)), "MimeType":"application/octet-stream","CompressionMetadataGzip":null,"CompressionMetadataZstd":{"BlockSize":ZSTD_BLOCK_SIZE,"Size":plain.len(),"BlockData":offsets}});
+    let name=rclone_compress_data_name("stream.bin",plain.len() as u64,RCLONE_COMPRESS_MODE_ZSTD).unwrap();
+    assert_eq!(decompress_rclone_parts(&name,&data,&serde_json::to_vec(&meta).unwrap()).unwrap(),plain);
+}
+
+#[test]
+fn bounded_rclone_pair_limits_and_declared_size_mismatch() {
+ use wps365_sdk::transform::{decompress_rclone_parts_bounded, rclone_compress_data_name, RCLONE_COMPRESS_MODE_GZIP};
+ let plain=vec![b'x';32*1024];
+ let parts=compress_rclone_parts("bounded.txt", &plain,6).unwrap();
+ assert_eq!(parts.metadata_struct.mode,RCLONE_COMPRESS_MODE_GZIP);
+ assert_eq!(decompress_rclone_parts_bounded(&parts.data_name,&parts.data,&parts.metadata,plain.len(),parts.metadata.len()).unwrap(),plain);
+ assert!(decompress_rclone_parts_bounded(&parts.data_name,&parts.data,&parts.metadata,plain.len()-1,parts.metadata.len()).is_err());
+ assert!(decompress_rclone_parts_bounded(&parts.data_name,&parts.data,&parts.metadata,plain.len(),parts.metadata.len()-1).is_err());
+ let mut deceptive=parts.metadata_struct.clone();
+ deceptive.size=32;deceptive.gzip.as_mut().unwrap().size=32;
+ let name=rclone_compress_data_name("bounded.txt",32,RCLONE_COMPRESS_MODE_GZIP).unwrap();
+ assert!(decompress_rclone_parts_bounded(&name,&parts.data,&serde_json::to_vec(&deceptive).unwrap(),32,4096).is_err());
+ let raw=compress_rclone_parts("raw.bin",&incompressible(2048),6).unwrap();
+ assert!(decompress_rclone_parts_bounded(&raw.data_name,&raw.data,&raw.metadata,1,4096).is_err());
+}
+
+#[test]
+fn seekable_zstd_refuses_oversized_window_and_output() {
+ use wps365_sdk::transform::{decompress_rclone_parts_bounded,RCLONE_COMPRESS_MODE_ZSTD,ZSTD_BLOCK_SIZE,rclone_compress_data_name};
+ use md5::Digest;
+ let plain=vec![b'z';32*1024];
+ let mut frame=zstd::stream::encode_all(&plain[..],2).unwrap();
+ assert_eq!(&frame[..4],&[0x28,0xb5,0x2f,0xfd]);
+ // Standard frame without a single-segment header has an explicit window descriptor.
+ assert_eq!(frame[4]&0x20,0);
+ let normal_frame=frame.clone();
+ let build=|frame:Vec<u8>,advertised:u32|{
+   let offset=frame.len() as u32;let mut data=frame;
+   data.extend_from_slice(&0x184D2A5Eu32.to_le_bytes());data.extend_from_slice(&21u32.to_le_bytes());
+   data.extend_from_slice(&offset.to_le_bytes());data.extend_from_slice(&advertised.to_le_bytes());
+   data.extend_from_slice(&(xxhash_rust::xxh64::xxh64(&plain,0) as u32).to_le_bytes());
+   data.extend_from_slice(&1u32.to_le_bytes());data.push(0x80);data.extend_from_slice(&0x8F92EAB1u32.to_le_bytes());
+   let meta=serde_json::json!({"Mode":4,"Size":advertised,"MD5":format!("{:x}",md5::Md5::digest(&plain)),"MimeType":"application/octet-stream","CompressionMetadataGzip":null,"CompressionMetadataZstd":{"BlockSize":ZSTD_BLOCK_SIZE,"Size":advertised,"BlockData":[0,offset]}});
+   (rclone_compress_data_name("window.bin",advertised as u64,RCLONE_COMPRESS_MODE_ZSTD).unwrap(),data,serde_json::to_vec(&meta).unwrap())
+ };
+ let (name,data,meta)=build(normal_frame.clone(),plain.len() as u32);
+ assert_eq!(decompress_rclone_parts_bounded(&name,&data,&meta,plain.len(),4096).unwrap(),plain);
+ // Window descriptor exponent 14 means 16 MiB. No oversized output is needed to exercise the guard.
+ frame[5]=0x70;
+ let (name,data,meta)=build(frame,plain.len() as u32);
+ assert!(decompress_rclone_parts_bounded(&name,&data,&meta,plain.len(),4096).is_err());
+ let (name,data,meta)=build(normal_frame,16);
+ assert!(decompress_rclone_parts_bounded(&name,&data,&meta,16,4096).is_err());
 }

@@ -1,0 +1,339 @@
+use std::{collections::{BTreeMap,BTreeSet},path::PathBuf,sync::{Arc,Condvar,Mutex,OnceLock},time::{Duration,Instant}};
+const MAX_PENDING:usize=256;
+const MAX_PATH_UNITS:usize=1024;
+const MAX_DEPTH:usize=32;
+pub(super) fn scope_path_valid(root:&std::path::Path,path:&std::path::Path)->bool{
+    use std::path::Component;
+    let Ok(relative)=path.strip_prefix(root) else{return false};
+    let mut count=0;
+    for c in relative.components(){
+        if !matches!(c,Component::Normal(_)){return false}
+        count+=1;if count>MAX_DEPTH{return false}
+    }
+    count!=0&&path.to_string_lossy().encode_utf16().count()<=MAX_PATH_UNITS&&
+      root.to_string_lossy().encode_utf16().count()<=MAX_PATH_UNITS
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct Witness {
+    pub root:PathBuf,pub path:PathBuf,pub root_volume:u64,pub root_file:u64,pub volume:u64,pub file_id:u64,
+    pub identity:Vec<u8>,pub excluded:bool,
+}
+#[derive(Clone,PartialEq,Eq)]
+struct Job{epoch:u64,seq:u64,witness:Witness}
+pub(super) struct ScopeScan{epoch:u64,cursor:Option<PathBuf>,next:BTreeMap<PathBuf,Witness>}
+impl ScopeScan{
+    pub(super) fn offer(&mut self,witness:Witness){
+        if witness.identity.is_empty()||witness.identity.len()>4096||!scope_path_valid(&witness.root,&witness.path){return}
+        if self.cursor.as_ref().is_some_and(|p|&witness.path<=p){return}
+        if self.next.len()>=MAX_PENDING&&!self.next.contains_key(&witness.path){
+            if self.next.last_key_value().is_some_and(|(p,_)|&witness.path>=p){return}
+            self.next.pop_last();
+        }
+        self.next.insert(witness.path.clone(),witness);
+    }
+}
+struct State{
+    epoch:u64,seq:u64,rules:Option<[u8;32]>,pending:BTreeMap<PathBuf,Job>,
+    running:Option<Job>,running_invalidated:bool,cursor:Option<PathBuf>,dispatch_cursor:Option<PathBuf>,closing:bool,finished:bool,uncertain:bool,
+}
+impl State{
+    fn new()->Self{Self{epoch:0,seq:0,rules:None,pending:BTreeMap::new(),running:None,running_invalidated:false,cursor:None,dispatch_cursor:None,closing:false,finished:false,uncertain:false}}
+    fn snapshot(&mut self,rules:[u8;32])->Option<u64>{
+        if self.closing{return None}
+        if self.rules.as_ref()!=Some(&rules){
+            if !self.pending.is_empty()||self.running.is_some(){self.uncertain=true;}
+            self.pending.clear();self.cursor=None;self.dispatch_cursor=None;let Some(next)=self.epoch.checked_add(1) else{self.closing=true;self.uncertain=true;return None};self.epoch=next;
+            self.rules=Some(rules);
+        }
+        Some(self.epoch)
+    }
+    fn enqueue(&mut self,epoch:u64,witness:Witness)->bool{
+        if self.closing||epoch!=self.epoch{return false}
+        if witness.identity.is_empty()||witness.identity.len()>4096||!scope_path_valid(&witness.root,&witness.path){return false}
+        // A scan can observe the exact same complete witness while a slow
+        // publisher is in flight. Its repetition must not invalidate the
+        // current job. Compare all fields, never just a path or state.
+        if self.pending.get(&witness.path).is_some_and(|j|j.epoch==epoch&&j.witness==witness){return true}
+        if let Some(running)=self.running.as_ref(){
+            if running.epoch==epoch&&running.witness.path==witness.path{
+                if !self.running_invalidated&&!self.pending.contains_key(&witness.path)&&running.witness==witness{return true}
+                if running.witness!=witness{self.running_invalidated=true;}
+            }
+        }
+        // A changed running witness has already been fenced, even if this
+        // queue is too full to admit its replacement yet. Retrying a fresh
+        // scan can admit it later; never restore an invalidated old job.
+        if self.pending.len()>=MAX_PENDING&&!self.pending.contains_key(&witness.path){self.uncertain=true;return false}
+        let Some(seq)=self.seq.checked_add(1) else{self.uncertain=true;return false};self.seq=seq;
+        self.pending.insert(witness.path.clone(),Job{epoch,seq,witness});true
+    }
+    fn scan(&self,epoch:u64)->Option<ScopeScan>{
+        if self.closing||epoch!=self.epoch{return None}
+        Some(ScopeScan{epoch,cursor:self.cursor.clone(),next:BTreeMap::new()})
+    }
+    fn admit_scan(&mut self,scan:ScopeScan)->bool{
+        if self.closing||scan.epoch!=self.epoch||scan.cursor!=self.cursor{return false}
+        if scan.next.is_empty(){self.cursor=None;return true}
+        for (path,witness) in scan.next{
+            if !self.enqueue(scan.epoch,witness){return false}
+            self.cursor=Some(path);
+        }
+        true
+    }
+    // Separate rotating dispatch cursor: admission can wrap and requeue low
+    // paths while older high paths are still pending. Choosing pop_first
+    // indefinitely can starve those accepted paths under a slow publisher.
+    fn dequeue(&mut self)->Option<Job>{
+        if self.closing||self.running.is_some(){return None}
+        let key=self.dispatch_cursor.as_ref().and_then(|p|{
+            self.pending.range((std::ops::Bound::Excluded(p.clone()),std::ops::Bound::Unbounded))
+                .next().map(|(key,_)|key.clone())
+        }).or_else(||self.pending.first_key_value().map(|(key,_)|key.clone()))?;
+        let job=self.pending.remove(&key)?;
+        self.dispatch_cursor=Some(key.clone());
+        self.running=Some(job.clone());self.running_invalidated=false;
+        Some(job)
+    }
+    fn current(&self,j:&Job)->bool{
+        !self.closing&&!self.running_invalidated&&self.epoch==j.epoch&&self.running.as_ref()==Some(j)&&
+        !self.pending.contains_key(&j.witness.path)
+    }
+}
+type Shared=Arc<(Mutex<State>,Condvar)>;
+static ROOTS:OnceLock<Mutex<BTreeSet<String>>>=OnceLock::new();
+fn roots()->&'static Mutex<BTreeSet<String>>{ROOTS.get_or_init(||Mutex::new(BTreeSet::new()))}
+struct RootLease(String);
+impl Drop for RootLease{fn drop(&mut self){if let Ok(mut r)=roots().lock(){r.remove(&self.0);}}}
+struct Finish(Shared);
+impl Drop for Finish{fn drop(&mut self){if let Ok(mut s)=self.0.0.lock(){s.finished=true;s.running=None;self.0.1.notify_all();}}}
+#[derive(Debug,PartialEq,Eq)]
+pub(super) enum Drain{Completed,CancelledOrUncertain,StillRunningUnknown}
+pub(super) struct ScopeQueue{shared:Shared}
+impl ScopeQueue{
+    // One worker per physical owned root. The root gate survives a timed-out
+    // close until the actual worker exits; no raw provider/session pointer is retained.
+    pub(super) fn start(root_key:String,publish:impl Fn(&Witness,&dyn Fn()->bool)->bool+Send+'static)->Option<Self>{
+        {let mut roots=roots().lock().ok()?;if !roots.insert(root_key.clone()){return None}}
+        let lease=RootLease(root_key);
+        let shared=Arc::new((Mutex::new(State::new()),Condvar::new()));
+        let child=shared.clone();
+        std::thread::Builder::new().name("cloudsync-selection-scope".into()).spawn(move||{
+            let _lease=lease;
+            let _finish=Finish(child.clone());
+            loop{
+                let job={
+                    let mut s=match child.0.lock(){Ok(s)=>s,Err(_)=>return};
+                    while s.pending.is_empty()&&!s.closing{s=match child.1.wait(s){Ok(s)=>s,Err(_)=>return};}
+                    if s.closing{return}
+                    let Some(job)=s.dequeue() else{continue};job
+                };
+                let current=||child.0.lock().map(|s|s.current(&job)).unwrap_or(false);
+                let applied=current()&&std::panic::catch_unwind(std::panic::AssertUnwindSafe(||publish(&job.witness,&current))).unwrap_or(false);
+                if let Ok(mut s)=child.0.lock(){
+                    if !applied||!s.current(&job){s.uncertain=true;}
+                    s.running=None;child.1.notify_all();
+                }else{return}
+            }
+        }).ok()?;
+        Some(Self{shared})
+    }
+    pub(super) fn snapshot(&self,rules:[u8;32])->Option<u64>{self.shared.0.lock().ok()?.snapshot(rules)}
+    pub(super) fn scan(&self,epoch:u64)->Option<ScopeScan>{self.shared.0.lock().ok()?.scan(epoch)}
+    pub(super) fn admit_scan(&self,scan:ScopeScan)->bool{
+        let Ok(mut s)=self.shared.0.lock() else{return false};let ok=s.admit_scan(scan);
+        self.shared.1.notify_one();ok
+    }
+    pub(super) fn enqueue(&self,epoch:u64,witness:Witness)->bool{
+        let Ok(mut s)=self.shared.0.lock() else{return false};let ok=s.enqueue(epoch,witness);
+        if ok{self.shared.1.notify_one();}ok
+    }
+    pub(super) fn close(&self,limit:Duration)->Drain{
+        let deadline=Instant::now()+limit;
+        let Ok(mut s)=self.shared.0.lock() else{return Drain::StillRunningUnknown};
+        s.closing=true;if !s.pending.is_empty()||s.running.is_some(){s.uncertain=true;}
+        s.pending.clear();self.shared.1.notify_all();
+        while !s.finished{
+            let now=Instant::now();if now>=deadline{return Drain::StillRunningUnknown}
+            s=match self.shared.1.wait_timeout(s,deadline-now){Ok((s,_))=>s,Err(_)=>return Drain::StillRunningUnknown};
+        }
+        if s.uncertain{Drain::CancelledOrUncertain}else{Drain::Completed}
+    }
+}
+impl Drop for ScopeQueue{fn drop(&mut self){let _=self.close(Duration::from_millis(0));}}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn witness(name:&str,excluded:bool)->Witness{
+        Witness{root:PathBuf::from("synthetic-root"),path:PathBuf::from("synthetic-root").join(name),root_volume:1,root_file:1,volume:1,file_id:2,identity:vec![8],excluded}
+    }
+    #[test]
+    fn scope_queue_coalesces_bounds_and_invalidates_epoch(){
+        let mut s=State::new();let e=s.snapshot([1;32]).unwrap();
+        let root=PathBuf::from("synthetic-root");
+        assert!(scope_path_valid(&root,&root.join("remote-group").join("nested").join("file")));
+        assert!(!scope_path_valid(&root,&root));
+        assert!(!scope_path_valid(&root,&root.join("..").join("outside")));
+        assert!(!scope_path_valid(&root,&(0..33).fold(root.clone(),|p,_|p.join("a"))));
+        assert!(s.enqueue(e,witness("a",true)));assert!(s.enqueue(e,witness("a",false)));
+        assert_eq!(s.pending.len(),1);assert!(!s.pending.values().next().unwrap().witness.excluded);
+        let (_key,j)=s.pending.pop_first().unwrap();s.running=Some(j.clone());s.running_invalidated=false;assert!(s.current(&j));
+        assert!(s.enqueue(e,witness("a",true)));assert!(!s.current(&j));
+        let n=s.snapshot([2;32]).unwrap();assert_ne!(e,n);assert!(!s.current(&j));assert!(s.pending.is_empty());
+        assert!(!s.enqueue(e,witness("a",true)));
+        for i in 0..MAX_PENDING{assert!(s.enqueue(n,witness(&format!("file{i}"),true)))}
+        assert!(!s.enqueue(n,witness("overflow",true)));assert_eq!(s.pending.len(),MAX_PENDING);
+    }
+    #[test]
+    fn scope_scan_services_520_fresh_paths_and_discards_old_epoch(){
+        let mut s=State::new();let e=s.snapshot([1;32]).unwrap();let mut seen=BTreeSet::new();
+        for _ in 0..3{
+            let mut scan=s.scan(e).unwrap();
+            for i in (0..520).rev(){scan.offer(witness(&format!("file{i:04}"),true));}
+            assert!(scan.next.len()<=MAX_PENDING);
+            assert!(s.admit_scan(scan));assert!(s.pending.len()<=MAX_PENDING);
+            while let Some((key,j))=s.pending.pop_first(){s.running=Some(j.clone());s.running_invalidated=false;assert!(s.current(&j));seen.insert(key);s.running=None;}
+        }
+        assert_eq!(seen.len(),520);
+        let mut old=s.scan(e).unwrap();old.offer(witness("file9999",true));
+        let fresh=s.snapshot([2;32]).unwrap();assert_ne!(e,fresh);assert!(!s.admit_scan(old));assert!(s.pending.is_empty());assert!(s.cursor.is_none());
+        let mut fresh_scan=s.scan(fresh).unwrap();fresh_scan.offer(witness("file0000",false));assert!(s.admit_scan(fresh_scan));assert!(!s.pending.values().next().unwrap().witness.excluded);
+    }
+    #[test]
+    fn scope_scan_partial_admission_resumes_after_accepted_cursor(){
+        let mut s=State::new();let e=s.snapshot([1;32]).unwrap();
+        for i in 0..MAX_PENDING-1{assert!(s.enqueue(e,witness(&format!("prior{i:04}"),true)))}
+        let mut scan=s.scan(e).unwrap();scan.offer(witness("a",true));scan.offer(witness("b",true));assert!(!s.admit_scan(scan));
+        assert_eq!(s.cursor,Some(PathBuf::from("synthetic-root").join("a")));assert_eq!(s.pending.len(),MAX_PENDING);
+        s.pending.clear();let mut next=s.scan(e).unwrap();next.offer(witness("a",false));next.offer(witness("b",false));assert!(s.admit_scan(next));assert_eq!(s.pending.len(),1);assert!(!s.pending.values().next().unwrap().witness.excluded);
+    }
+    #[test]
+    fn scope_scan_dispatch_services_520_under_continuous_partial_drain(){
+        let mut s=State::new();let old=s.snapshot([1;32]).unwrap();
+        // Coalesce same path, retain latest whole witness, invalidate running
+        // old job on a replacement and then on a rules/epoch transition.
+        assert!(s.enqueue(old,witness("same-key",false)));
+        assert!(s.enqueue(old,witness("same-key",true)));
+        assert_eq!(s.pending.len(),1);
+        let job=s.dequeue().unwrap();
+        assert!(job.witness.excluded);assert!(s.current(&job));
+        assert!(s.enqueue(old,witness("same-key",false)));assert!(!s.current(&job));
+        let mut stale=s.scan(old).unwrap();stale.offer(witness("stale-scan",true));
+        let epoch=s.snapshot([2;32]).unwrap();assert_ne!(old,epoch);assert!(!s.current(&job));
+        assert!(!s.admit_scan(stale)&&!s.enqueue(old,witness("stale-enqueue",true)));
+        s.running=None;assert!(s.pending.is_empty()&&s.dispatch_cursor.is_none());
+        // The host periodically scans all selected roots, while the publisher
+        // may complete only one item between scans. Admission cursor alone is
+        // not a proof that every admitted trailing item is actually dispatched.
+        let mut seen=BTreeSet::new();let mut deferred=0;
+        for _ in 0..1700{
+            let mut scan=s.scan(epoch).unwrap();
+            for i in (0..520).rev(){scan.offer(witness(&format!("file{i:04}"),true));}
+            assert!(scan.next.len()<=MAX_PENDING);
+            if !s.admit_scan(scan){deferred+=1;}
+            assert!(s.pending.len()<=MAX_PENDING);
+            // Exercise the same rotating dispatch helper as ScopeQueue::start.
+            if let Some(j)=s.dequeue(){
+                let key=j.witness.path.clone();assert!(s.current(&j));
+                assert_eq!(j.epoch,epoch);assert!(j.witness.excluded);
+                assert_eq!(j.witness.root_file,1);assert_eq!(j.witness.file_id,2);
+                seen.insert(key);s.running=None;
+            }
+            if seen.len()==520{break}
+        }
+        assert!(deferred>0,"fixture did not exercise pressure");
+        assert_eq!(seen.len(),520,"continuous partial drain starved admitted trailing paths");
+    }
+    #[test]
+    fn scope_dispatch_rotates_past_superseded_keys_and_keeps_latest_identity(){
+        let mut s=State::new();let e=s.snapshot([1;32]).unwrap();
+        for name in ["a","b","z"]{assert!(s.enqueue(e,witness(name,false)));}
+        let a=s.dequeue().unwrap();assert_eq!(a.witness.path.file_name().unwrap(),"a");assert!(s.current(&a));
+        // A newer same-path witness invalidates the in-flight job; it does
+        // not pull the dispatch cursor back and starve a distinct tail item.
+        for id in [11,12,13]{let mut w=witness("a",true);w.file_id=id;w.identity=vec![id as u8];assert!(s.enqueue(e,w));}
+        assert!(!s.current(&a));assert!(s.dequeue().is_none());s.running=None;
+        let b=s.dequeue().unwrap();assert_eq!(b.witness.path.file_name().unwrap(),"b");
+        let mut latest_b=witness("b",true);latest_b.file_id=21;latest_b.identity=vec![21];assert!(s.enqueue(e,latest_b));
+        assert!(!s.current(&b));s.running=None;
+        let z=s.dequeue().unwrap();assert_eq!(z.witness.path.file_name().unwrap(),"z");assert!(s.current(&z));s.running=None;
+        let latest_a=s.dequeue().unwrap();assert_eq!(latest_a.witness.path.file_name().unwrap(),"a");assert_eq!((latest_a.witness.file_id,latest_a.witness.identity.as_slice(),latest_a.witness.excluded),(13,&[13u8][..],true));assert!(s.current(&latest_a));s.running=None;
+        let latest_b=s.dequeue().unwrap();assert_eq!(latest_b.witness.path.file_name().unwrap(),"b");assert_eq!((latest_b.witness.file_id,latest_b.witness.identity.as_slice()),(21,&[21u8][..]));assert!(s.current(&latest_b));
+        // Reset dispatch ordering with a new rules epoch, preserve exclusion
+        // of in-flight old witness, and keep single-running-worker semantics.
+        let mut stale=s.scan(e).unwrap();stale.offer(witness("za",true));
+        let fresh=s.snapshot([2;32]).unwrap();assert_ne!(e,fresh);assert!(s.dispatch_cursor.is_none());assert!(!s.current(&latest_b));assert!(!s.admit_scan(stale));
+        assert!(s.enqueue(fresh,witness("a",false)));assert!(s.enqueue(fresh,witness("z",false)));assert!(s.dequeue().is_none());s.running=None;
+        let next=s.dequeue().unwrap();assert_eq!(next.witness.path.file_name().unwrap(),"a");assert_eq!(next.epoch,fresh);assert!(s.current(&next));
+    }
+    #[test]
+    fn identical_scans_keep_running_witness_current_without_requeue(){
+        let mut s=State::new();let e=s.snapshot([1;32]).unwrap();
+        let w=witness("a",true);
+        assert!(s.enqueue(e,w.clone()));let seq=s.seq;
+        for _ in 0..64{assert!(s.enqueue(e,w.clone()));}
+        assert_eq!(s.seq,seq);assert_eq!(s.pending.len(),1);
+        let j=s.dequeue().unwrap();assert!(s.current(&j));
+        for _ in 0..128{
+            let mut scan=s.scan(e).unwrap();scan.offer(w.clone());
+            assert!(s.admit_scan(scan));assert!(s.enqueue(e,w.clone()));
+            assert!(s.current(&j));assert!(s.pending.is_empty());assert_eq!(s.seq,seq);
+        }
+        // Changed physical identity must still invalidate the running job.
+        let mut changed=w.clone();changed.file_id=99;changed.identity=vec![9];
+        assert!(s.enqueue(e,changed.clone()));assert!(!s.current(&j));
+        let new_seq=s.seq;assert!(s.enqueue(e,changed.clone()));assert_eq!(s.seq,new_seq);
+        s.running=None;let next=s.dequeue().unwrap();
+        assert_eq!(next.witness,changed);assert!(s.current(&next));
+        let next_epoch=s.snapshot([2;32]).unwrap();assert!(!s.current(&next));
+        assert!(s.enqueue(next_epoch,w));assert!(!s.current(&next));
+    }
+    #[test]
+    fn changed_running_witness_fences_even_when_queue_full(){
+        let mut s=State::new();let e=s.snapshot([1;32]).unwrap();
+        let w=witness("a",true);assert!(s.enqueue(e,w.clone()));
+        let old=s.dequeue().unwrap();
+        for i in 0..MAX_PENDING{assert!(s.enqueue(e,witness(&format!("other{i:04}"),false)))}
+        assert!(s.enqueue(e,w.clone()));assert!(s.current(&old));
+        let mut changed=w.clone();changed.excluded=false;
+        assert!(!s.enqueue(e,changed.clone()));assert!(!s.current(&old));
+        // Even an older-looking identical observation cannot resurrect the
+        // superseded in-flight job while admission remains blocked.
+        assert!(!s.enqueue(e,w));assert!(!s.current(&old));
+        assert_eq!(s.pending.len(),MAX_PENDING);
+        s.running=None;let other=s.dequeue().unwrap();assert!(s.current(&other));
+        s.running=None;assert!(s.enqueue(e,changed.clone()));
+        assert_eq!(s.pending.get(&changed.path).unwrap().witness,changed);
+    }
+    #[test]
+    fn pending_changed_witness_then_old_equal_never_revives_running_job(){
+        let mut s=State::new();let e=s.snapshot([1;32]).unwrap();
+        let a=witness("a",true);assert!(s.enqueue(e,a.clone()));
+        let running=s.dequeue().unwrap();assert!(s.current(&running));
+        let mut b=a.clone();b.file_id=99;b.identity=vec![9];b.excluded=false;
+        assert!(s.enqueue(e,b.clone()));assert!(!s.current(&running));
+        let changed_seq=s.seq;assert!(s.enqueue(e,b.clone()));assert_eq!(s.seq,changed_seq);
+        assert_eq!(s.pending.get(&b.path).unwrap().witness,b);
+        // A later old-equal observation is a new pending job, not a revival
+        // of the already invalidated in-flight job.
+        assert!(s.enqueue(e,a.clone()));assert!(s.seq>changed_seq);
+        assert!(!s.current(&running));
+        let latest=s.pending.get(&a.path).unwrap();assert_eq!(latest.witness,a);assert_eq!(latest.seq,s.seq);
+        let new_seq=s.seq;assert!(s.enqueue(e,a.clone()));assert_eq!(s.seq,new_seq);
+        assert!(!s.current(&running));s.running=None;
+        let job=s.dequeue().unwrap();assert!(job.seq>running.seq);assert!(s.current(&job));
+        assert_eq!(job.witness,a);
+    }
+    #[test]
+    fn scope_queue_close_reports_unknown_while_fake_publisher_is_held(){
+        let (entered,ready)=std::sync::mpsc::sync_channel(1);
+        let (release,held)=std::sync::mpsc::sync_channel(1);
+        let key="pure-test-owned-root".to_owned();
+        let q=ScopeQueue::start(key.clone(),move|_,current|{entered.send(()).unwrap();held.recv().unwrap();current()}).unwrap();
+        let e=q.snapshot([1;32]).unwrap();assert!(q.enqueue(e,witness("a",true)));
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(q.close(Duration::from_millis(1)),Drain::StillRunningUnknown);
+        assert!(ScopeQueue::start(key,|_,_|true).is_none());
+        release.send(()).unwrap();assert_eq!(q.close(Duration::from_secs(2)),Drain::CancelledOrUncertain);
+    }
+}

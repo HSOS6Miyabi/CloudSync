@@ -64,7 +64,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+#ifndef IsolatedPackageStage
 Name: "autostart"; Description: "Start CloudSync when I sign in to Windows"; Flags: unchecked
+#endif
 
 [Files]
 Source: "{#StageDir}\CloudSyncDesktop.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -89,6 +91,8 @@ Source: "{#StageDir}\unmount-drives.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\CloudSync.Shell.msix"; DestDir: "{app}"; Flags: ignoreversion
 #endif
 Source: "{#StageDir}\Microsoft.WindowsAppRuntime.Bootstrap.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\Microsoft.Web.WebView2.Core.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\crt\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\WindowsAppRuntimeInstall-{#AppArch}.exe"; Flags: dontcopy
 
@@ -105,8 +109,10 @@ Root: HKCU; Subkey: "Software\CloudSync\Desktop\MountOwners"; Flags: uninsdelete
 Root: HKCU; Subkey: "Software\CloudSync\Desktop"; ValueType: none; ValueName: "RepositoryPassword"; Flags: uninsdeletevalue
 
 [Run]
+#ifndef IsolatedPackageStage
 Filename: "{app}\CloudSyncDesktop.exe"; Description: "Open CloudSync"; Flags: nowait postinstall skipifsilent unchecked
 Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--restart-profiles --background"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
+#endif
 
 [Code]
 const
@@ -201,6 +207,20 @@ var
   ExitCode: Integer;
 begin
   Result := '';
+#ifdef IsolatedPackageStage
+  Result := 'Isolated identity staging is packaging-only; actual installation requires a separately authorized acceptance package.';
+  exit;
+  { This package is only for a separately authorized fresh Windows principal.
+    Refuse upgrades or existing CloudSync settings before any stop/unmount or
+    shell-registration action. Merely building this package does not install it. }
+  if CheckForMutexes(DesktopMutex) or RegKeyExists(HKCU, SettingsKey) or
+     RegValueExists(HKCU, RunKey, 'CloudSync') or DirExists(ExpandConstant('{app}')) or
+     (CompareText(ExpandConstant('{app}'), ExpandConstant('{localappdata}\Programs\CloudSync')) <> 0) then
+  begin
+    Result := 'Isolated CloudSync package requires a fresh Windows principal and the default empty install location.';
+    exit;
+  end;
+#else
   if not StopDesktop() then
   begin
     Result := 'CloudSync is still synchronizing. Allow it to finish and quit it from the notification area, then run Setup again.';
@@ -223,6 +243,7 @@ begin
     Result := 'Could not unregister CloudSync Explorer integration before upgrade.';
     exit;
   end;
+#endif
   WizardForm.StatusLabel.Caption := 'Installing Windows App Runtime 1.8...';
   ExtractTemporaryFile('WindowsAppRuntimeInstall-{#AppArch}.exe');
   if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-{#AppArch}.exe'), '--quiet',
@@ -250,11 +271,13 @@ begin
       ShellRegistrationFailed := True;
       RaiseException('Could not register CloudSync Explorer integration.');
     end;
+#ifndef IsolatedPackageStage
     if WizardIsTaskSelected('autostart') then
       RegWriteStringValue(HKCU, SettingsKey, 'Autostart', '1');
     if RegQueryStringValue(HKCU, SettingsKey, 'Autostart', Autostart) and (Autostart = '1') then
       RegWriteStringValue(HKCU, RunKey, 'CloudSync',
         '"' + ExpandConstant('{app}\CloudSyncDesktop.exe') + '" --all-profiles --background');
+#endif
   end;
 end;
 

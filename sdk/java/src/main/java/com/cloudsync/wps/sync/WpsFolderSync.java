@@ -315,7 +315,7 @@ public final class WpsFolderSync {
             while (!queue.isEmpty()) {
                 String dirRel = queue.removeFirst();
                 long dirId = scan.dirs.get(dirRel);
-                for (WpsFile f : client.listFiles(groupId, dirId)) {
+                for (WpsFile f : client.listFilesVerified(groupId, dirId)) {
                     String name = f.name();
                     if (name.isEmpty() || name.equals(".") || name.equals("..")) continue;
                     String rel = dirRel.isEmpty() ? name : dirRel + "/" + name;
@@ -503,7 +503,7 @@ public final class WpsFolderSync {
             WpsFile file = rf.file();
             byte[] data;
             try {
-                data = client.downloadFile(groupId, file.id());
+                data = client.downloadFileVerified(groupId, file.id());
             } catch (Wps365Exception e) {
                 throw e;
             }

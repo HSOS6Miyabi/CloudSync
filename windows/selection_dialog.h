@@ -1,0 +1,650 @@
+#pragma once
+// Independent selective-sync draft and directory browser. No product entry
+// point is enabled here. The host must provide an already scoped directory
+// source and revision-checked transaction service for the same binding.
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace selection_ui {
+enum class Check { Unchecked, Mixed, Checked };
+// Backend continuation streams are single-use. Do not queue a new search
+// (or clear its loading state) while a prior page request is in flight.
+inline constexpr bool search_change_allowed(bool loading,bool committing) { return !loading && !committing; }
+static_assert(search_change_allowed(false,false));
+static_assert(!search_change_allowed(true,false));
+static_assert(!search_change_allowed(false,true));
+static_assert(!search_change_allowed(true,true));
+inline constexpr bool clear_search_allowed(bool loading,bool committing,bool has_input,bool has_search) {
+    return search_change_allowed(loading,committing)&&(has_input||has_search);
+}
+static_assert(clear_search_allowed(false,false,true,false)); // typed or failed first query
+static_assert(clear_search_allowed(false,false,false,true)); // active results, input erased
+static_assert(!clear_search_allowed(false,false,false,false));
+static_assert(!clear_search_allowed(true,false,true,true));
+static_assert(!clear_search_allowed(false,true,true,true));
+static_assert(!clear_search_allowed(true,true,true,true));
+inline bool relative_path(std::wstring_view p) {
+    if (p.empty()) return true; // logical configured root
+    if (p.front()==L'/' || p.back()==L'/' || p.size()>8192) return false;
+    for (size_t i=0; i<p.size();) {
+        auto j=p.find(L'/',i); if(j==p.npos) j=p.size();
+        auto part=p.substr(i,j-i);
+        if(part.empty()||part==L"."||part==L".."||part==L".cloudsync-work") return false;
+        for(auto c:part) if(c<32||c==L'\\'||c==L':'||c==L'\0') return false;
+        i=j+1;
+    }
+    return true;
+}
+inline bool subtree(std::wstring_view path,std::wstring_view parent) {
+    return parent.empty()||path==parent||(path.size()>parent.size()&&path.starts_with(parent)&&path[parent.size()]==L'/');
+}
+struct Draft {
+    bool default_include=true;
+    // Canonical relative folder identity returned by the authorized source.
+    // These are draft display decisions; the server validates the proposal.
+    std::map<std::wstring,bool> overrides;
+    bool effective(std::wstring_view path) const {
+        bool included=default_include;size_t length=0;
+        for(auto const& [prefix,value]:overrides)
+            if(prefix.size()>=length&&subtree(path,prefix)){included=value;length=prefix.size();}
+        return included;
+    }
+    Check check(std::wstring_view path) const {
+        auto included=effective(path);
+        for(auto const& [prefix,value]:overrides)
+            if(prefix!=path&&subtree(prefix,path)&&value!=included)return Check::Mixed;
+        return included?Check::Checked:Check::Unchecked;
+    }
+    void set_subtree(std::wstring const& path,bool include) {
+        if(!relative_path(path))throw std::invalid_argument("Invalid folder identity");
+        if(path.empty()){default_include=include;overrides.clear();return;}
+        for(auto it=overrides.begin();it!=overrides.end();)
+            if(subtree(it->first,path))it=overrides.erase(it);else++it;
+        if(effective(path)!=include)overrides[path]=include;
+    }
+    bool operator==(Draft const&) const=default;
+};
+struct Binding {std::wstring backend,instance,root;bool operator==(Binding const&) const=default;};
+struct Proposal {Binding binding;uint64_t expected_revision=0;Draft selection;};
+struct Node {
+    // cursor is an opaque, server-issued handle; never construct it from
+    // the label/path or accept it from an arbitrary editable text control.
+    std::wstring cursor,relative,label;
+    bool has_children=false;
+};
+struct Query {std::wstring parent_cursor,continuation,search;};
+struct Page {
+    // Every response is bound to the same configured backend root AND query.
+    Binding binding;
+    std::wstring parent_cursor,search;
+    std::vector<Node> entries;
+    std::wstring continuation;
+};
+struct Preview {bool accepted=false;std::wstring message;};
+struct Commit {bool committed=false;uint64_t revision=0;std::wstring message;};
+struct Source {
+    Binding binding;
+    uint64_t revision=0;
+    Node root;
+    Draft initial;
+    std::function<Page(Query const&)> load;
+    std::function<Preview(Proposal const&)> preview;
+    std::function<Commit(Proposal const&)> commit;
+    std::function<std::wstring(std::wstring_view)> translate;
+};
+// Keep display order and membership separately; appending a page must not
+// scan every folder already displayed. Roll back the index if append fails.
+inline void append_unique_cursor(std::vector<std::wstring>& order,std::set<std::wstring>& membership,std::wstring const& cursor){
+    auto [it,added]=membership.insert(cursor);if(!added)return;
+    try{order.push_back(cursor);}catch(...){membership.erase(it);throw;}
+}
+struct FolderCache {
+    std::map<std::wstring,Node> nodes;
+    std::map<std::wstring,std::vector<std::wstring>> children;
+    std::map<std::wstring,std::set<std::wstring>> child_membership;
+    std::map<std::wstring,std::wstring> continuation;
+    std::set<std::wstring> loaded,expanded;
+    std::map<std::wstring,std::set<std::wstring>> seen_continuations;
+    void add_root(Node const& node) {
+        if(node.cursor.empty()||!node.relative.empty())throw std::invalid_argument("Invalid authorized root");
+        nodes.emplace(node.cursor,node);
+    }
+    // Validate the complete page before mutating any cache. A failed or
+    // stale page cannot affect the draft or lose existing selections.
+    void append(Binding const& binding,Query const& query,Page const& page,bool search=false){
+        if(page.binding!=binding||page.parent_cursor!=query.parent_cursor||page.search!=query.search)
+            throw std::runtime_error("Folder page does not match the current scope");
+        if(page.entries.size()>512)throw std::runtime_error("Folder page exceeds the agreed size");
+        auto stream=query.parent_cursor+L"\n"+query.search;
+        auto seen=seen_continuations.find(stream);
+        if(!page.continuation.empty()&&(page.continuation==query.continuation||
+            (!query.continuation.empty()&&seen!=seen_continuations.end()&&seen->second.contains(page.continuation))))
+            throw std::runtime_error("Folder pagination did not advance");
+        auto parent=nodes.find(query.parent_cursor);
+        if(!search&&parent==nodes.end())throw std::runtime_error("Unknown folder cursor");
+        std::set<std::wstring> page_keys;
+        for(auto const& row:page.entries){
+            if(row.cursor.empty()||row.label.empty()||!relative_path(row.relative)||row.relative.empty()||
+                !page_keys.insert(row.cursor).second)
+                throw std::runtime_error("Invalid or duplicate folder row");
+            if(!search){
+                auto const& base=parent->second.relative;
+                auto prefix=base.empty()?std::wstring{}:base+L"/";
+                if(!row.relative.starts_with(prefix)||row.relative.size()<=prefix.size()||
+                    row.relative.substr(prefix.size()).find(L'/')!=std::wstring::npos)
+                    throw std::runtime_error("Folder page is not a direct child of the authorized parent");
+            }
+            auto old=nodes.find(row.cursor);
+            if(old!=nodes.end()&&old->second.relative!=row.relative)
+                throw std::runtime_error("Folder identity changed");
+        }
+        for(auto const& row:page.entries)nodes.insert_or_assign(row.cursor,row);
+        auto& seen_tokens=seen_continuations[stream];if(query.continuation.empty())seen_tokens.clear();
+        if(!page.continuation.empty())seen_tokens.insert(page.continuation);
+        if(!search){
+            auto& list=children[query.parent_cursor];auto& membership=child_membership[query.parent_cursor];
+            if(query.continuation.empty()){list.clear();membership.clear();}
+            for(auto const& row:page.entries)append_unique_cursor(list,membership,row.cursor);
+            continuation[query.parent_cursor]=page.continuation;loaded.insert(query.parent_cursor);
+        }
+    }
+};
+} // namespace selection_ui
+
+#ifndef CLOUDSYNC_SELECTION_MODEL_ONLY
+// In the product this header is included inside an anonymous namespace.
+// Reuse its global SDK projections; never instantiate generated SDK namespaces here.
+#ifndef WINRT_Microsoft_UI_Xaml_H
+#include <windows.h>
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
+#ifdef GetClassName
+#undef GetClassName
+#endif
+#include <microsoft.ui.xaml.window.h>
+#include <winrt/Microsoft.UI.Windowing.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Xaml.Markup.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.System.h>
+#endif
+namespace selection_ui {
+namespace ux=winrt::Microsoft::UI::Xaml;
+namespace controls=winrt::Microsoft::UI::Xaml::Controls;
+namespace auto_ui=winrt::Microsoft::UI::Xaml::Automation;
+using winrt::hstring;
+using winrt::box_value;
+struct VisibleRow {std::wstring cursor;size_t depth=0;std::optional<size_t> parent_index;};
+class Dialog : public std::enable_shared_from_this<Dialog> {
+    Source source_;
+    Draft draft_;
+    FolderCache cache_;
+    std::vector<VisibleRow> visible_;
+    std::vector<std::wstring> search_rows_;
+    std::set<std::wstring> search_membership_;
+    std::wstring search_,search_next_,selected_;
+    bool restart_search_=false;
+    std::set<std::wstring> restart_children_;
+    bool loading_=false,committing_=false,previewed_=false,closed_=false,refreshing_=false,updatingRows_=false;
+    struct Realized {winrt::weak_ref<controls::Grid> grid;size_t depth;};
+    std::map<std::wstring,Realized> realized_;
+    uint64_t generation_=0;
+    controls::TextBox searchBox_{nullptr};
+    controls::TextBlock status_{nullptr},summary_{nullptr},focusStatus_{nullptr};
+    controls::Button expand_{nullptr},collapse_{nullptr},more_{nullptr},include_{nullptr},exclude_{nullptr};
+    controls::Button searchButton_{nullptr},clearSearch_{nullptr},all_{nullptr},none_{nullptr};
+    controls::Button primary_{nullptr},cancel_{nullptr};
+    ux::Window window_{nullptr};
+    HWND owner_=nullptr,handle_=nullptr;
+    bool owner_disabled_=false;
+    winrt::handle finished_;
+    void release_owner() noexcept {
+        if(owner_disabled_&&IsWindow(owner_))EnableWindow(owner_,TRUE);
+        owner_disabled_=false;
+    }
+    static HWND native_handle(ux::Window const& w){
+        HWND out{};winrt::check_hresult(w.as<::IWindowNative>()->get_WindowHandle(&out));return out;
+    }
+    void set_primary(std::wstring_view text){
+        primary_.Content(box_value(label(text)));auto_ui::AutomationProperties::SetName(primary_,label(text));
+    }
+    std::wstring tr(std::wstring_view s)const{return source_.translate?source_.translate(s):std::wstring(s);}
+    hstring label(std::wstring_view s)const{return hstring(tr(s));}
+    controls::Button button(std::wstring_view text,wchar_t const* id){
+        controls::Button b;b.Content(box_value(label(text)));
+        auto_ui::AutomationProperties::SetName(b,label(text));auto_ui::AutomationProperties::SetAutomationId(b,id);
+        return b;
+    }
+    Proposal proposal()const{return {source_.binding,source_.revision,draft_};}
+    void invalidate_preview(){previewed_=false;set_primary(L"Review changes");}
+    void status(std::wstring const& s){status_.Text(hstring(s));}
+    std::optional<Node> selected_node()const{
+        auto it=cache_.nodes.find(selected_);return it==cache_.nodes.end()?std::nullopt:std::optional<Node>(it->second);
+    }
+    void append_visible(std::wstring const& key,size_t depth,std::optional<size_t> parent={}){
+        auto current=visible_.size();
+        visible_.push_back({key,depth,parent});
+        if(!cache_.expanded.contains(key))return;
+        auto it=cache_.children.find(key);if(it==cache_.children.end())return;
+        for(auto const& child:it->second)append_visible(child,depth+1,current);
+    }
+    // A listing target is either the selected visible row itself or its
+    // nearest visible ancestor with an unfinished listing. The parent links
+    // come only from the validated FolderCache children used to render rows.
+    // This never derives a cursor from editable path input or changes draft.
+    std::optional<std::wstring> tree_listing_target() const{
+        if(!search_.empty())return {};
+        auto selectedIndex=list.SelectedIndex();
+        if(selectedIndex<0||static_cast<size_t>(selectedIndex)>=visible_.size())return {};
+        auto index=static_cast<size_t>(selectedIndex);
+        if(visible_[index].cursor!=selected_)return {};
+        for(;;){
+            auto const& row=visible_[index];
+            if(!cache_.nodes.contains(row.cursor))return {};
+            auto next=cache_.continuation.find(row.cursor);
+            if(restart_children_.contains(row.cursor)||(next!=cache_.continuation.end()&&!next->second.empty()))return row.cursor;
+            if(!row.parent_index||*row.parent_index>=index)return {};
+            index=*row.parent_index;
+        }
+    }
+    std::wstring row_caption(Node const& node)const{
+        if(search_.empty()||node.relative.empty())return node.label;
+        return node.label+L" — "+node.relative;
+    }
+    void refresh_clear_search(){
+        clearSearch_.IsEnabled(clear_search_allowed(loading_,committing_,!searchBox_.Text().empty(),!search_.empty()));
+    }
+    void refresh_buttons(){
+        auto node=selected_node();bool available=bool(node)&&!loading_&&!committing_;
+        expand_.IsEnabled(available&&node->has_children&&!cache_.expanded.contains(node->cursor)&&search_.empty());
+        collapse_.IsEnabled(available&&cache_.expanded.contains(node->cursor)&&search_.empty());
+        auto treeTarget=tree_listing_target();
+        bool restart=search_.empty()?(treeTarget&&restart_children_.contains(*treeTarget)):restart_search_;
+        bool next=search_.empty()?treeTarget.has_value():(restart||!search_next_.empty());
+        auto moreLabel=label(restart?L"Restart listing":L"Load more");
+        auto moreName=std::wstring(moreLabel);
+        if(treeTarget){auto const& n=cache_.nodes.at(*treeTarget);
+            moreName+=L" — "+(n.relative.empty()?n.label:n.relative);
+            if(*treeTarget!=selected_)moreLabel=hstring(std::wstring(moreLabel)+L" — "+n.label);
+        }
+        more_.Content(box_value(moreLabel));auto_ui::AutomationProperties::SetName(more_,hstring(moreName));
+        controls::ToolTipService::SetToolTip(more_,box_value(hstring(moreName)));
+        more_.IsEnabled(!loading_&&!committing_&&next);
+        include_.IsEnabled(bool(node)&&!committing_);exclude_.IsEnabled(bool(node)&&!committing_);
+        all_.IsEnabled(!committing_);none_.IsEnabled(!committing_);
+        searchBox_.IsEnabled(search_change_allowed(loading_,committing_));searchButton_.IsEnabled(search_change_allowed(loading_,committing_));refresh_clear_search();
+        list.IsEnabled(!committing_);
+        primary_.IsEnabled(!loading_&&!committing_);
+        cancel_.IsEnabled(!committing_);
+        if(node){
+            auto state=draft_.check(node->relative);
+            focusStatus_.Text(hstring(row_caption(*node)+L" — "+tr(state==Check::Checked?L"Included":state==Check::Mixed?L"Partially selected":L"Excluded")));
+        }else if(!search_.empty()&&search_rows_.empty()&&!loading_&&status_&&status_.Text().empty()){
+            focusStatus_.Text(label(search_next_.empty()?L"No matching folders.":L"No matches on this page. Choose Load more to continue."));
+        }else focusStatus_.Text(label(L"Choose a folder"));
+        summary_.Text(hstring(tr(draft_.default_include?L"Default: include all":L"Default: exclude all")+L" · "+std::to_wstring(draft_.overrides.size())+L" "+tr(L"explicit selections")+L" · "+tr(L"Search")+L": "+(search_.empty()?L"—":search_)));
+    }
+    void update_row(controls::Grid const& grid,Node const& node,size_t depth) {
+        auto parts=grid.Children();
+        auto indent=parts.GetAt(0).as<controls::Border>();auto expand=parts.GetAt(1).as<controls::Button>();
+        auto check=parts.GetAt(2).as<controls::CheckBox>();auto text=parts.GetAt(3).as<controls::TextBlock>();
+        indent.Width(search_.empty()?static_cast<double>(std::min<size_t>(depth,24)*14):0.0);
+        bool canExpand=search_.empty()&&node.has_children;
+        bool expanded=cache_.expanded.contains(node.cursor);
+        expand.Content(box_value(hstring(expanded?L"▾":L"▸")));expand.Opacity(canExpand?1.0:0.0);
+        expand.IsEnabled(canExpand&&!loading_&&!committing_);expand.IsTabStop(canExpand);
+        auto_ui::AutomationProperties::SetName(expand,hstring(tr(expanded?L"Collapse folder":L"Expand folder")+L" "+node.label));
+        auto expected=draft_.check(node.relative);
+        if(expected==Check::Mixed)check.IsChecked(nullptr);else check.IsChecked(expected==Check::Checked);
+        check.IsEnabled(!committing_);
+        auto state=tr(expected==Check::Checked?L"Included":expected==Check::Mixed?L"Partially selected":L"Excluded");
+        auto caption=row_caption(node);
+        auto_ui::AutomationProperties::SetName(check,hstring(caption+L" — "+state));
+        text.Text(hstring(caption));
+        controls::ToolTipService::SetToolTip(text,search_.empty()?winrt::Windows::Foundation::IInspectable{nullptr}:box_value(hstring(caption)));
+        auto_ui::AutomationProperties::SetName(grid,hstring(caption+L" — "+state));
+    }
+    void update_realized(){
+        updatingRows_=true;
+        for(auto it=realized_.begin();it!=realized_.end();){
+            auto grid=it->second.grid.get();auto const& key=it->first;
+            if(!grid||!cache_.nodes.contains(key)){it=realized_.erase(it);continue;}
+            update_row(grid,cache_.nodes.at(key),it->second.depth);++it;
+        }
+        updatingRows_=false;refresh_buttons();
+    }
+    void row_toggled(controls::CheckBox const& check){
+        if(updatingRows_||refreshing_||closed_||!check.Tag())return;
+        auto key=std::wstring(winrt::unbox_value<hstring>(check.Tag()));
+        auto node=cache_.nodes.find(key);if(node==cache_.nodes.end())return;
+        auto expected=draft_.check(node->second.relative);
+        auto value=check.IsChecked();
+        auto observed=value?(value.Value()?Check::Checked:Check::Unchecked):Check::Mixed;
+        if(expected==observed)return;
+        if(committing_){update_realized();return;}
+        // Native controls can cycle checked -> indeterminate; users need a
+        // deterministic include/exclude toggle, not a third editable value.
+        draft_.set_subtree(node->second.relative,expected!=Check::Checked);
+        invalidate_preview();
+        auto pos=std::find_if(visible_.begin(),visible_.end(),[&](auto const& row){return row.cursor==key;});
+        if(pos!=visible_.end()){selected_=key;list.SelectedIndex(static_cast<int32_t>(pos-visible_.begin()));}
+        update_realized(); // do NOT replace ItemsSource or lose scroll/focus
+    }
+    void row_expand(controls::Button const& button){
+        if(loading_||committing_||closed_||!button.Tag())return;
+        auto key=std::wstring(winrt::unbox_value<hstring>(button.Tag()));
+        auto pos=std::find_if(visible_.begin(),visible_.end(),[&](auto const& row){return row.cursor==key;});
+        if(pos==visible_.end())return;
+        selected_=key;list.SelectedIndex(static_cast<int32_t>(pos-visible_.begin()));
+        if(cache_.expanded.contains(key))collapse_selected();else expand_selected();
+    }
+    void container_changing(controls::ContainerContentChangingEventArgs const& args){
+        auto element=args.ItemContainer().ContentTemplateRoot().try_as<controls::Grid>();
+        if(args.InRecycleQueue()){
+            if(element&&element.Tag()){
+                auto key=std::wstring(winrt::unbox_value<hstring>(element.Tag()));
+                auto old=realized_.find(key);if(old!=realized_.end()&&old->second.grid.get()==element)realized_.erase(old);
+            }
+            return;
+        }
+        if(!element){
+            if(args.Phase()==0){
+                auto weak=weak_from_this();
+                args.RegisterUpdateCallback(1,[weak](auto&&,auto&& next){if(auto self=weak.lock())self->container_changing(next);});
+            }
+            return;
+        }
+        auto index=args.ItemIndex();
+        if(index<0||static_cast<size_t>(index)>=visible_.size())return;
+        auto key=std::wstring(winrt::unbox_value<hstring>(args.Item()));
+        if(visible_[static_cast<size_t>(index)].cursor!=key||!cache_.nodes.contains(key))return;
+        auto parts=element.Children();
+        if(parts.Size()!=4)return;
+        auto expand=parts.GetAt(1).as<controls::Button>();auto check=parts.GetAt(2).as<controls::CheckBox>();
+        if(!element.Tag()){
+            auto weak=weak_from_this();
+            expand.Click([weak](winrt::Windows::Foundation::IInspectable const& sender,auto&&){if(auto self=weak.lock())self->row_expand(sender.as<controls::Button>());});
+            auto onToggle=[weak](winrt::Windows::Foundation::IInspectable const& sender,auto&&){if(auto self=weak.lock())self->row_toggled(sender.as<controls::CheckBox>());};
+            check.Checked(onToggle);check.Unchecked(onToggle);check.Indeterminate(onToggle);
+        }else{
+            auto previous=std::wstring(winrt::unbox_value<hstring>(element.Tag()));
+            auto old=realized_.find(previous);if(old!=realized_.end()&&old->second.grid.get()==element)realized_.erase(old);
+        }
+        auto tag=box_value(hstring(key));
+        element.Tag(tag);expand.Tag(tag);check.Tag(tag);
+        auto depth=visible_[static_cast<size_t>(index)].depth;
+        realized_[key]={winrt::make_weak(element),depth};
+        updatingRows_=true;update_row(element,cache_.nodes.at(key),depth);updatingRows_=false;
+        args.Handled(true);
+    }
+    void render(bool preserveFocus=false){
+        auto priorSelection=selected_;visible_.clear();
+        if(search_.empty())append_visible(source_.root.cursor,0);
+        else for(auto const& key:search_rows_)visible_.push_back({key,0});
+        auto items=winrt::single_threaded_observable_vector<winrt::Windows::Foundation::IInspectable>();
+        int32_t selectedIndex=-1;int32_t index=0;
+        for(auto const& row:visible_){
+            items.Append(box_value(hstring(row.cursor)));if(row.cursor==priorSelection)selectedIndex=index;++index;
+        }
+        refreshing_=true;realized_.clear();list.ItemsSource(items);
+        if(selectedIndex<0&&!visible_.empty())selectedIndex=0;
+        list.SelectedIndex(selectedIndex);selected_=selectedIndex>=0?visible_[static_cast<size_t>(selectedIndex)].cursor:L"";
+        refreshing_=false;refresh_buttons();
+        if(preserveFocus&&selectedIndex>=0){
+            auto weak=weak_from_this();auto key=selected_;
+            list.DispatcherQueue().TryEnqueue([weak,key]{if(auto self=weak.lock()){
+                if(self->closed_||key!=self->selected_)return;
+                auto index=self->list.SelectedIndex();if(index<0)return;
+                auto item=self->list.Items().GetAt(static_cast<uint32_t>(index));
+                self->list.ScrollIntoView(item);
+                if(auto c=self->list.ContainerFromIndex(index).try_as<controls::Control>())c.Focus(ux::FocusState::Programmatic);
+                else self->list.Focus(ux::FocusState::Programmatic);
+            }});
+        }
+    }
+    void edit(bool include){
+        if(committing_)return;
+        if(auto node=selected_node()){draft_.set_subtree(node->relative,include);invalidate_preview();update_realized();}
+    }
+    void set_all(bool include){if(committing_)return;draft_.set_subtree(L"",include);invalidate_preview();update_realized();}
+    // The service consumes a continuation even if the page subsequently fails.
+    // Keep displayed rows and draft; only a new first page can recover it.
+    void mark_page_retry(Query const& query,bool search){
+        if(search){
+            if(!search_.empty()&&(!query.continuation.empty()||!search_next_.empty()))restart_search_=true;
+        }else if(!query.continuation.empty())restart_children_.insert(query.parent_cursor);
+    }
+    winrt::fire_and_forget request(Query query,bool search,bool replace){
+        auto self=shared_from_this();winrt::apartment_context ui;
+        auto gen=++generation_;loading_=true;status(tr(L"Loading folders…"));refresh_buttons();
+        std::optional<Page> answer;
+        try{co_await winrt::resume_background();answer=source_.load(query);}catch(...){}
+        co_await ui;
+        if(closed_||gen!=generation_)co_return;
+        loading_=false;
+        if(!answer){mark_page_retry(query,search);status(tr(L"Could not load folders. Existing selections were kept. Try again."));refresh_buttons();co_return;}
+        try{
+            cache_.append(source_.binding,query,*answer,search);
+            if(search){
+                if(replace){search_rows_.clear();search_membership_.clear();}
+                for(auto const& node:answer->entries)append_unique_cursor(search_rows_,search_membership_,node.cursor);
+                search_=query.search;search_next_=answer->continuation;restart_search_=false;
+            }else {cache_.expanded.insert(query.parent_cursor);restart_children_.erase(query.parent_cursor);}
+            status(L"");render(!search);
+        }catch(...){mark_page_retry(query,search);status(tr(L"Folder response did not match this workspace. Existing selections were kept."));refresh_buttons();}
+    }
+    void expand_selected(){
+        if(committing_||loading_||!search_.empty())return;
+        if(auto node=selected_node();node&&node->has_children){
+            if(cache_.loaded.contains(node->cursor)){cache_.expanded.insert(node->cursor);render(true);}
+            else request({node->cursor,L"",L""},false,true);
+        }
+    }
+    void collapse_selected(){if(closed_||loading_||committing_||!search_.empty())return;cache_.expanded.erase(selected_);render(true);}
+    void more(){
+        if(committing_||loading_)return;
+        if(!search_.empty()){
+            if(restart_search_)request({source_.root.cursor,L"",search_},true,true);
+            else if(!search_next_.empty())request({source_.root.cursor,search_next_,search_},true,false);
+        }else if(auto target=tree_listing_target()){
+            if(restart_children_.contains(*target))request({*target,L"",L""},false,true);
+            else if(cache_.continuation.contains(*target)&&!cache_.continuation.at(*target).empty())
+                request({*target,cache_.continuation.at(*target),L""},false,false);
+        }
+    }
+    void do_search(){
+        if(!search_change_allowed(loading_,committing_))return;
+        auto text=std::wstring(searchBox_.Text());if(text.empty()){clear_search();return;}
+        if(text.size()>256){status(tr(L"Search is too long."));return;}
+        request({source_.root.cursor,L"",text},true,true);
+    }
+    void clear_search(){if(!search_change_allowed(loading_,committing_))return;++generation_;loading_=false;search_.clear();search_next_.clear();search_rows_.clear();search_membership_.clear();restart_search_=false;searchBox_.Text(L"");status(L"");render();}
+    winrt::fire_and_forget review(){
+        auto self=shared_from_this();
+        if(closed_||loading_||committing_)co_return;
+        winrt::apartment_context ui;auto candidate=proposal();
+        committing_=true;refresh_buttons();
+        if(!previewed_){
+            std::optional<Preview> preview;
+            try{co_await winrt::resume_background();preview=source_.preview(candidate);}catch(...){}
+            co_await ui;committing_=false;
+            if(!closed_&&preview&&preview->accepted){
+                previewed_=true;status(preview->message);set_primary(L"Save selection");
+            }else if(!closed_)status(preview&&!preview->message.empty()?preview->message:tr(L"Unable to review selection. No changes saved."));
+        }else{
+            std::optional<Commit> commit;
+            try{co_await winrt::resume_background();commit=source_.commit(candidate);}catch(...){}
+            co_await ui;committing_=false;
+            if(!closed_&&commit&&commit->committed){saved=true;window_.Close();}
+            else if(!closed_){
+                invalidate_preview();
+                status(commit&&!commit->message.empty()?commit->message:tr(L"Selection could not be saved. Review again; previous settings were kept."));
+            }
+        }
+        if(!closed_)refresh_buttons();
+    }
+public:
+    controls::ListView list;
+    bool saved=false;
+    explicit Dialog(Source source):source_(std::move(source)),draft_(source_.initial){
+        if(!source_.load||!source_.preview||!source_.commit||source_.binding.backend.empty()||source_.binding.instance.empty()||source_.binding.root.empty())
+            throw std::invalid_argument("Selective sync source is not configured");
+        cache_.add_root(source_.root);
+    }
+    Draft const& draft() const{return draft_;}
+    size_t visible_count()const{return visible_.size();}
+    ~Dialog(){release_owner();}
+    ux::Window window()const{return window_;}
+    HWND window_handle()const noexcept{return handle_;}
+    ux::DependencyObject content()const{return window_.Content().as<ux::DependencyObject>();}
+    std::wstring primary_text()const{return std::wstring(winrt::unbox_value<hstring>(primary_.Content()));}
+    void initialize(ux::Window const& owner){
+        if(window_)throw std::invalid_argument("Selector window is already initialized");
+        auto weak=weak_from_this();
+        owner_=native_handle(owner);
+        if(!owner_||!IsWindow(owner_))throw std::invalid_argument("Selector owner is unavailable");
+        finished_.attach(CreateEventW(nullptr,TRUE,FALSE,nullptr));
+        if(!finished_)winrt::throw_last_error();
+        window_=ux::Window();handle_=native_handle(window_);
+        if(!handle_||handle_==owner_)throw std::runtime_error("Selector requires a distinct HWND");
+        SetLastError(ERROR_SUCCESS);
+        if(!SetWindowLongPtrW(handle_,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(owner_))&&GetLastError()!=ERROR_SUCCESS)
+            winrt::throw_last_error();
+        auto aw=window_.AppWindow();
+        if(auto presenter=aw.Presenter().try_as<winrt::Microsoft::UI::Windowing::OverlappedPresenter>()){
+            presenter.IsResizable(true);presenter.IsMinimizable(false);
+        }
+        RECT parent{};
+        MONITORINFO monitor{sizeof(monitor)};
+        if(GetWindowRect(owner_,&parent)&&GetMonitorInfoW(MonitorFromWindow(owner_,MONITOR_DEFAULTTONEAREST),&monitor)){
+            auto const& work=monitor.rcWork;
+            auto dpi=GetDpiForWindow(owner_);if(!dpi)dpi=96;
+            int w=std::min<int>(MulDiv(740,static_cast<int>(dpi),96),work.right-work.left);
+            int h=std::min<int>(MulDiv(700,static_cast<int>(dpi),96),work.bottom-work.top);
+            int x=std::clamp<int>(parent.left+(parent.right-parent.left-w)/2,work.left,work.right-w);
+            int y=std::clamp<int>(parent.top+(parent.bottom-parent.top-h)/2,work.top,work.bottom-h);
+            aw.MoveAndResize({x,y,w,h});
+        }
+        window_.Title(label(L"Choose folders to synchronize"));
+        auto grid=controls::Grid();grid.RowSpacing(8);grid.Padding({16,12,16,12});
+        for(auto type:{ux::GridUnitType::Auto,ux::GridUnitType::Auto,ux::GridUnitType::Star,ux::GridUnitType::Auto,ux::GridUnitType::Auto}){
+            controls::RowDefinition row;row.Height({1,type});grid.RowDefinitions().Append(row);
+        }
+        controls::StackPanel searchBar;searchBar.Orientation(controls::Orientation::Vertical);searchBar.Spacing(6);
+        searchBox_=controls::TextBox();searchBox_.PlaceholderText(label(L"Search authorized folders"));searchBox_.MaxLength(256);
+        auto_ui::AutomationProperties::SetAutomationId(searchBox_,L"SelectiveFolderSearch");
+        auto_ui::AutomationProperties::SetName(searchBox_,label(L"Search authorized folders"));searchBar.Children().Append(searchBox_);
+        auto searchButtons=controls::Grid();searchButtons.ColumnSpacing(6);searchButtons.RowSpacing(6);
+        for(int i=0;i<2;++i){controls::ColumnDefinition column;column.Width({1,ux::GridUnitType::Star});searchButtons.ColumnDefinitions().Append(column);controls::RowDefinition row;row.Height({1,ux::GridUnitType::Auto});searchButtons.RowDefinitions().Append(row);}
+        searchButton_=button(L"Search",L"SelectiveSearch");clearSearch_=button(L"Clear search",L"SelectiveClearSearch");
+        all_=button(L"Include all",L"SelectiveAll");none_=button(L"Exclude all",L"SelectiveNone");
+        int sb=0;for(auto const& b:{searchButton_,clearSearch_,all_,none_}){b.HorizontalAlignment(ux::HorizontalAlignment::Stretch);controls::Grid::SetColumn(b,sb%2);controls::Grid::SetRow(b,sb/2);searchButtons.Children().Append(b);++sb;}
+        searchBar.Children().Append(searchButtons);grid.Children().Append(searchBar);
+        auto actions=controls::Grid();actions.RowSpacing(6);actions.ColumnSpacing(6);
+        for(int i=0;i<3;++i){controls::ColumnDefinition column;column.Width({1,ux::GridUnitType::Star});actions.ColumnDefinitions().Append(column);}
+        for(int i=0;i<2;++i){controls::RowDefinition row;row.Height({1,ux::GridUnitType::Auto});actions.RowDefinitions().Append(row);}
+        expand_=button(L"Expand",L"SelectiveExpand");collapse_=button(L"Collapse",L"SelectiveCollapse");
+        include_=button(L"Include",L"SelectiveInclude");exclude_=button(L"Exclude",L"SelectiveExclude");
+        more_=button(L"Load more",L"SelectiveMore");
+        int action=0;for(auto const& b:{expand_,collapse_,more_,include_,exclude_}){b.HorizontalAlignment(ux::HorizontalAlignment::Stretch);controls::Grid::SetColumn(b,action%3);controls::Grid::SetRow(b,action/3);actions.Children().Append(b);++action;}
+        controls::Grid::SetRow(actions,1);grid.Children().Append(actions);
+        // ListView's default ItemsStackPanel virtualizes within this bounded
+        // viewport. Do not wrap it in an unbounded outer ScrollViewer.
+        list.SelectionMode(controls::ListViewSelectionMode::Single);
+        list.ItemTemplate(ux::Markup::XamlReader::Load(LR"xaml(
+            <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+              <Grid ColumnSpacing="4">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Border Grid.Column="0"/>
+                <Button Grid.Column="1" Width="34" Height="34" Padding="0" AutomationProperties.AutomationId="SelectiveRowExpand"/>
+                <CheckBox Grid.Column="2" Width="36" MinWidth="36" IsThreeState="True" AutomationProperties.AutomationId="SelectiveRowCheck"/>
+                <TextBlock Grid.Column="3" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+              </Grid>
+            </DataTemplate>)xaml").as<ux::DataTemplate>());
+        list.ContainerContentChanging([weak](auto&&,controls::ContainerContentChangingEventArgs const& args){if(auto self=weak.lock())self->container_changing(args);});
+        auto_ui::AutomationProperties::SetAutomationId(list,L"SelectiveFolderList");
+        auto_ui::AutomationProperties::SetName(list,label(L"Folder list"));
+        controls::Grid::SetRow(list,2);grid.Children().Append(list);
+        auto details=controls::StackPanel();details.Spacing(5);
+        focusStatus_=controls::TextBlock();focusStatus_.TextWrapping(ux::TextWrapping::Wrap);
+        summary_=controls::TextBlock();summary_.TextWrapping(ux::TextWrapping::Wrap);
+        status_=controls::TextBlock();status_.TextWrapping(ux::TextWrapping::Wrap);
+        details.Children().Append(focusStatus_);details.Children().Append(summary_);details.Children().Append(status_);
+        auto note=controls::TextBlock();note.TextWrapping(ux::TextWrapping::Wrap);
+        note.Text(label(L"Changing selection does not delete files on either side. Existing manual exclusions remain in effect."));
+        details.Children().Append(note);controls::Grid::SetRow(details,3);grid.Children().Append(details);
+        auto footer=controls::StackPanel();footer.Orientation(controls::Orientation::Horizontal);
+        footer.Spacing(8);footer.HorizontalAlignment(ux::HorizontalAlignment::Right);
+        primary_=button(L"Review changes",L"SelectiveReviewSave");cancel_=button(L"Cancel",L"SelectiveCancel");
+        footer.Children().Append(primary_);footer.Children().Append(cancel_);controls::Grid::SetRow(footer,4);grid.Children().Append(footer);
+        window_.Content(grid);
+        searchButton_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->do_search();});
+        clearSearch_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->clear_search();});
+        searchBox_.TextChanged([weak](auto&&,auto&&){if(auto self=weak.lock();self&&!self->closed_)self->refresh_clear_search();});
+        all_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->set_all(true);});
+        none_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->set_all(false);});
+        expand_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->expand_selected();});
+        collapse_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->collapse_selected();});
+        include_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->edit(true);});
+        exclude_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->edit(false);});
+        more_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->more();});
+        searchBox_.KeyDown([weak](auto&&,ux::Input::KeyRoutedEventArgs const& e){
+            if(e.Key()==winrt::Windows::System::VirtualKey::Enter){if(auto self=weak.lock())self->do_search();e.Handled(true);}
+        });
+        list.SelectionChanged([weak](auto&&,auto&&){if(auto self=weak.lock()){
+            if(self->refreshing_)return;auto i=self->list.SelectedIndex();
+            self->selected_=i>=0&&static_cast<size_t>(i)<self->visible_.size()?self->visible_[static_cast<size_t>(i)].cursor:L"";
+            self->refresh_buttons();
+        }});
+        list.KeyDown([weak](auto&&,ux::Input::KeyRoutedEventArgs const& e){if(auto self=weak.lock()){
+            if(e.Handled()||(e.OriginalSource()&&(e.OriginalSource().try_as<controls::Button>()||e.OriginalSource().try_as<controls::CheckBox>())))return;
+            using Key=winrt::Windows::System::VirtualKey;
+            if(e.Key()==Key::Right||e.Key()==Key::Enter){self->expand_selected();e.Handled(true);}
+            else if(e.Key()==Key::Left){self->collapse_selected();e.Handled(true);}
+            else if(e.Key()==Key::Space){if(auto node=self->selected_node())self->edit(self->draft_.check(node->relative)!=Check::Checked);e.Handled(true);}
+        }});
+        primary_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->review();});
+        cancel_.Click([weak](auto&&,auto&&){if(auto self=weak.lock();self&&!self->committing_)self->window_.Close();});
+        grid.KeyDown([weak](auto&&,ux::Input::KeyRoutedEventArgs const& e){if(auto self=weak.lock();self&&!e.Handled()&&e.Key()==winrt::Windows::System::VirtualKey::Escape){
+            if(!self->committing_)self->window_.Close();e.Handled(true);
+        }});
+        aw.Closing([weak](auto&&,auto const& args){if(auto self=weak.lock();self&&self->committing_)args.Cancel(true);});
+        window_.Closed([weak](auto&&,auto&&){if(auto self=weak.lock()){
+            self->closed_=true;++self->generation_;self->release_owner();SetEvent(self->finished_.get());
+        }});
+        render();
+    }
+    winrt::Windows::Foundation::IAsyncAction show(){
+        auto self=shared_from_this();
+        if(!window_||!finished_||closed_||owner_disabled_||!IsWindow(owner_))
+            throw std::invalid_argument("Selector window cannot be opened");
+        winrt::apartment_context ui;
+        try{
+            if(IsWindowEnabled(owner_)){EnableWindow(owner_,FALSE);owner_disabled_=true;}
+            window_.Activate();
+            auto weak=weak_from_this();
+            window_.DispatcherQueue().TryEnqueue([weak](){if(auto self=weak.lock();self&&!self->closed_)
+                self->searchBox_.Focus(ux::FocusState::Programmatic);});
+            co_await winrt::resume_on_signal(finished_.get());
+            co_await ui;
+        }catch(...){release_owner();throw;}
+    }
+};
+} // namespace selection_ui
+#endif

@@ -17,6 +17,22 @@ fn main(){
         if let (Some(sdk),Some(version))=(std::env::var_os("WindowsSdkDir"),std::env::var_os("WindowsSDKVersion")){
             build.include(std::path::PathBuf::from(sdk).join("Include").join(version).join("cppwinrt"));
         }
+        if std::env::var_os("CARGO_FEATURE_RESIDENT_PREVIEW_WORKER").is_some(){
+            build.file("native/resident_renderer_supervisor.cpp");
+            for library in ["Shcore","WindowsCodecs","Ole32","Gdi32","Uuid","Mfplat","Mfreadwrite","Mfuuid"]{
+                println!("cargo:rustc-link-lib={library}");
+            }
+            println!("cargo:rerun-if-changed=native/resident_renderer_supervisor.cpp");
+            println!("cargo:rerun-if-changed=native/resident_job_accounting_fence.h");
+            println!("cargo:rerun-if-changed=native/resident-renderer-candidate-pdf-mp4-r5.cpp");
+        }
+        if std::env::var_os("CARGO_FEATURE_OWNED_WPS_RECYCLE_FIXTURE").is_some(){
+            build.file("native/wps_shell_recycle_leaf_candidate.cpp");
+            for library in ["Shell32","Ole32","Uuid"]{
+                println!("cargo:rustc-link-lib={library}");
+            }
+            println!("cargo:rerun-if-changed=native/wps_shell_recycle_leaf_candidate.cpp");
+        }
         build.compile("cloudsync_cf");
         println!("cargo:rustc-link-lib=windowsapp");
         println!("cargo:rustc-link-lib=CldApi");
@@ -26,6 +42,8 @@ fn main(){
         println!("cargo:rustc-link-lib=Bcrypt");
     }
     println!("cargo:rerun-if-changed=native/cloud.cpp");
+    println!("cargo:rerun-if-changed=native/hydration_admission.h");
     println!("cargo:rerun-if-changed=native/shell.cpp");
+    println!("cargo:rerun-if-changed=native/shell_selection_scope.inc");
     println!("cargo:rerun-if-changed=native/signature.cpp");
 }

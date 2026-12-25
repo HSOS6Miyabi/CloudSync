@@ -10,6 +10,7 @@
 #pragma comment(lib,"propsys.lib")
 #pragma comment(lib,"ole32.lib")
 #include <sddl.h>
+#include <aclapi.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Storage.h>
@@ -66,6 +67,35 @@ struct PropertyValue{
     PROPVARIANT value{};
     ~PropertyValue(){PropVariantClear(&value);}
 };
+constexpr UINT32 progress_flags(UINT32 prior,bool active){
+    const UINT32 transfer=static_cast<UINT32>(STS_TRANSFERRING);
+    return active?(prior|transfer):(prior&~transfer);
+}
+constexpr UINT32 feedback_flags(UINT32 prior,int state){
+    switch(state){
+        case 0:return progress_flags(prior,false); // no ownership proof for older diagnostics
+        case 1:return prior|STS_EXCLUDED;
+        case 2:return prior|STS_HASERROR;
+        case 3:case 4:return prior|STS_HASWARNING;
+        case 5:return prior&~static_cast<UINT32>(STS_EXCLUDED); // verified reinclusion only
+        default:return prior;
+    }
+}
+static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,true)
+              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING));
+static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING,false)
+              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING,0)
+              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_HASERROR|STS_EXCLUDED,4)==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,5)==(STS_HASERROR|STS_HASWARNING));
+UINT32 existing_sync_flags(IPropertyStore* store){
+    PropertyValue prior;
+    check_hresult(store->GetValue(PKEY_SyncTransferStatus,&prior.value));
+    if(prior.value.vt==VT_EMPTY||prior.value.vt==VT_NULL)return 0;
+    if(prior.value.vt!=VT_UI4)throw_hresult(E_UNEXPECTED);
+    return prior.value.ulVal;
+}
 std::wstring shell_path(const wchar_t* root){
     std::wstring p(root);
     if(p.rfind(L"\\\\?\\UNC\\",0)==0)return L"\\\\"+p.substr(8);
@@ -144,6 +174,205 @@ std::wstring icon(){
     return L"%SystemRoot%\\System32\\shell32.dll,3";
 }
 }
+#include "shell_selection_scope.inc"
+namespace {
+// Installer contract: exact protected machine owner and only three
+// allow principals. Users may browse parent, create own SID child, and
+// share the fixed admission lock; no delete/WRITE_DAC/WRITE_OWNER rights.
+void qualify_machine_acl(HANDLE file,DWORD userAllowed,DWORD userRequired,SE_OBJECT_TYPE type=SE_FILE_OBJECT,DWORD ownerRequired=FILE_ALL_ACCESS){
+    PSID owner=nullptr;PACL dacl=nullptr;PSECURITY_DESCRIPTOR sd=nullptr;
+    auto result=GetSecurityInfo(file,type,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,
+        &owner,nullptr,&dacl,nullptr,&sd);
+    struct Free{PSECURITY_DESCRIPTOR sd;~Free(){if(sd)LocalFree(sd);}} cleanup{sd};
+    if(result||!owner||!dacl||!sd||!IsValidSid(owner)||
+       (!IsWellKnownSid(owner,WinLocalSystemSid)&&!IsWellKnownSid(owner,WinBuiltinAdministratorsSid)))
+        throw_hresult(E_ACCESSDENIED);
+    SECURITY_DESCRIPTOR_CONTROL control{};DWORD revision=0;
+    if(!GetSecurityDescriptorControl(sd,&control,&revision)||!(control&SE_DACL_PROTECTED)||dacl->AceCount!=3)
+        throw_hresult(E_ACCESSDENIED);
+    bool system=false,admin=false,users=false;
+    for(DWORD i=0;i<dacl->AceCount;++i){
+        void* raw=nullptr;if(!GetAce(dacl,i,&raw)||!raw)throw_hresult(E_ACCESSDENIED);
+        auto* ace=static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        if(ace->Header.AceType!=ACCESS_ALLOWED_ACE_TYPE||ace->Header.AceSize<sizeof(ACCESS_ALLOWED_ACE)||(ace->Header.AceFlags&INHERIT_ONLY_ACE))
+            throw_hresult(E_ACCESSDENIED);
+        auto sid=reinterpret_cast<PSID>(&ace->SidStart);
+        if(!IsValidSid(sid)||offsetof(ACCESS_ALLOWED_ACE,SidStart)+GetLengthSid(sid)>ace->Header.AceSize)
+            throw_hresult(E_ACCESSDENIED);
+        if(IsWellKnownSid(sid,WinLocalSystemSid)){
+            if(system||(ace->Mask&ownerRequired)!=ownerRequired)throw_hresult(E_ACCESSDENIED);system=true;
+        }else if(IsWellKnownSid(sid,WinBuiltinAdministratorsSid)){
+            if(admin||(ace->Mask&ownerRequired)!=ownerRequired)throw_hresult(E_ACCESSDENIED);admin=true;
+        }else if(IsWellKnownSid(sid,WinBuiltinUsersSid)){
+            if(users||ace->Header.AceFlags!=0||(ace->Mask&~userAllowed)||(ace->Mask&userRequired)!=userRequired)
+                throw_hresult(E_ACCESSDENIED);
+            users=true;
+        }else throw_hresult(E_ACCESSDENIED);
+    }
+    if(!system||!admin||!users)throw_hresult(E_ACCESSDENIED);
+}
+void qualify_machine_directory(const std::filesystem::path& path,bool allowChild){
+    Handle h{CreateFileW(path.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES|READ_CONTROL,
+      FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    if(h.h==INVALID_HANDLE_VALUE)throw_last_error();
+    BY_HANDLE_FILE_INFORMATION info{};
+    if(!GetFileInformationByHandle(h.h,&info)||!(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
+       (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))throw_hresult(E_ACCESSDENIED);
+    DWORD required=FILE_LIST_DIRECTORY|FILE_TRAVERSE|FILE_READ_ATTRIBUTES|READ_CONTROL;
+    DWORD allowed=FILE_GENERIC_READ|FILE_TRAVERSE|(allowChild?FILE_ADD_SUBDIRECTORY:0);
+    qualify_machine_acl(h.h,allowed,required|(allowChild?FILE_ADD_SUBDIRECTORY:0));
+}
+std::wstring machine_process_sid(){
+    Handle token{};if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.h))throw_last_error();
+    DWORD size=0;GetTokenInformation(token.h,TokenUser,nullptr,0,&size);if(!size||size>65536)throw_last_error();
+    std::vector<uint8_t> data(size);
+    if(!GetTokenInformation(token.h,TokenUser,data.data(),size,&size))throw_last_error();
+    LPWSTR text=nullptr;if(!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(data.data())->User.Sid,&text))throw_last_error();
+    std::wstring sid(text);LocalFree(text);return sid;
+}
+}
+extern "C" int32_t cs_machine_owner_dir_qualified(const wchar_t* path,const wchar_t* sidText){
+    try{
+        if(!path||!*path||!sidText||!*sidText)return E_INVALIDARG;
+        PSID sid=nullptr;if(!ConvertStringSidToSidW(sidText,&sid))throw_last_error();
+        struct SidFree{PSID sid;~SidFree(){if(sid)LocalFree(sid);}} sidFree{sid};
+        if(!IsValidSid(sid)||IsWellKnownSid(sid,WinLocalSystemSid)||IsWellKnownSid(sid,WinBuiltinAdministratorsSid))return E_ACCESSDENIED;
+        Handle h{CreateFileW(path,FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES|READ_CONTROL,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr)};
+        if(h.h==INVALID_HANDLE_VALUE)throw_last_error();
+        BY_HANDLE_FILE_INFORMATION info{};
+        if(!GetFileInformationByHandle(h.h,&info)||!(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
+            (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return E_ACCESSDENIED;
+        PSID owner=nullptr;PACL dacl=nullptr;PSECURITY_DESCRIPTOR sd=nullptr;
+        auto rc=GetSecurityInfo(h.h,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,nullptr,&dacl,nullptr,&sd);
+        struct FreeSd{PSECURITY_DESCRIPTOR sd;~FreeSd(){if(sd)LocalFree(sd);}} freeSd{sd};
+        SECURITY_DESCRIPTOR_CONTROL control{};DWORD revision=0;
+        if(rc||!owner||!dacl||!sd||!EqualSid(owner,sid)||!GetSecurityDescriptorControl(sd,&control,&revision)||
+            !(control&SE_DACL_PROTECTED)||dacl->AceCount!=3)return E_ACCESSDENIED;
+        bool own=false,system=false,admin=false;
+        for(DWORD i=0;i<dacl->AceCount;++i){
+            void* raw=nullptr;if(!GetAce(dacl,i,&raw)||!raw)return E_ACCESSDENIED;
+            auto* a=static_cast<ACCESS_ALLOWED_ACE*>(raw);
+            if(a->Header.AceType!=ACCESS_ALLOWED_ACE_TYPE||a->Header.AceSize<sizeof(ACCESS_ALLOWED_ACE)||a->Header.AceFlags!=(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE)||
+                (a->Mask&FILE_ALL_ACCESS)!=FILE_ALL_ACCESS)return E_ACCESSDENIED;
+            auto principal=reinterpret_cast<PSID>(&a->SidStart);
+            if(!IsValidSid(principal)||offsetof(ACCESS_ALLOWED_ACE,SidStart)+GetLengthSid(principal)>a->Header.AceSize)return E_ACCESSDENIED;
+            if(EqualSid(principal,sid)){if(own)return E_ACCESSDENIED;own=true;}
+            else if(IsWellKnownSid(principal,WinLocalSystemSid)){if(system)return E_ACCESSDENIED;system=true;}
+            else if(IsWellKnownSid(principal,WinBuiltinAdministratorsSid)){if(admin)return E_ACCESSDENIED;admin=true;}
+            else return E_ACCESSDENIED;
+        }
+        return own&&system&&admin?S_OK:E_ACCESSDENIED;
+    }catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_machine_shell_registration_count(uint32_t* count){
+    if(!count)return E_INVALIDARG;*count=0;
+    HKEY key=nullptr;
+    auto rc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager",
+        0,KEY_ENUMERATE_SUB_KEYS|KEY_WOW64_64KEY,&key);
+    if(rc==ERROR_FILE_NOT_FOUND||rc==ERROR_PATH_NOT_FOUND)return S_OK;
+    if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
+    struct CloseKey{HKEY h;~CloseKey(){RegCloseKey(h);}} close{key};
+    const wchar_t prefix[]=L"CloudSync!";
+    for(DWORD i=0;;++i){
+        wchar_t name[512]{};DWORD n=512;
+        rc=RegEnumKeyExW(key,i,name,&n,nullptr,nullptr,nullptr,nullptr);
+        if(rc==ERROR_NO_MORE_ITEMS)return S_OK;
+        if(rc!=ERROR_SUCCESS||i>=8192)return E_ACCESSDENIED;
+        // Names only. Never open another user's UserSyncRoots or profile.
+        if(n>=10&&CompareStringOrdinal(name,10,prefix,10,TRUE)==CSTR_EQUAL)++*count;
+    }
+}
+extern "C" int32_t cs_machine_witness_context(wchar_t* baseOut,uint32_t baseCap,wchar_t* sidOut,uint32_t sidCap){
+    try{
+        if(!baseOut||!sidOut||baseCap<2||baseCap>32768||sidCap<2||sidCap>512)return E_INVALIDARG;
+        baseOut[0]=0;sidOut[0]=0;
+        // The fixed machine binary cannot fall back to portable when a
+        // partial installation omitted or damaged its required marker.
+        PWSTR programFiles=nullptr;check_hresult(SHGetKnownFolderPath(FOLDERID_ProgramFiles,KF_FLAG_DEFAULT,nullptr,&programFiles));
+        struct FreeProgramFiles{PWSTR p;~FreeProgramFiles(){if(p)CoTaskMemFree(p);}} freeProgramFiles{programFiles};
+        if(!programFiles||!*programFiles)return E_FAIL;
+        auto fixed=std::filesystem::path(programFiles)/L"CloudSync";
+        wchar_t module[32768]{};auto n=GetModuleFileNameW(nullptr,module,32768);
+        if(!n||n>=32768)return E_FAIL;
+        auto exe=std::filesystem::path(std::wstring(module,n));
+        // A mapped image can outlive its installation directory. Missing
+        // ProgramFiles\CloudSync is not by itself proof of portable mode.
+        const auto lexical=[](const std::filesystem::path& p){
+            auto s=p.lexically_normal().native();
+            if(s.rfind(L"\\\\?\\",0)==0&&s.size()>6&&s[5]==L':')s.erase(0,4);
+            for(auto& c:s)if(c==L'/')c=L'\\';
+            return s;
+        };
+        const auto fixedName=lexical(fixed);
+        const auto namesFixed=[&](const std::filesystem::path& p){
+            auto s=lexical(p);
+            return s.size()>=fixedName.size()&&fixedName.size()<=32767&&
+                CompareStringOrdinal(s.c_str(),static_cast<int>(fixedName.size()),fixedName.c_str(),static_cast<int>(fixedName.size()),TRUE)==CSTR_EQUAL&&
+                (s.size()==fixedName.size()||s[fixedName.size()]==L'\\');
+        };
+        const bool lexicalMachine=namesFixed(exe.parent_path());
+        auto attributes=GetFileAttributesW(fixed.c_str());
+        if(attributes==INVALID_FILE_ATTRIBUTES){
+            auto e=GetLastError();
+            if(e!=ERROR_FILE_NOT_FOUND&&e!=ERROR_PATH_NOT_FOUND)return HRESULT_FROM_WIN32(e);
+            if(lexicalMachine)return E_ACCESSDENIED;
+            std::error_code parentError;
+            auto physicalParent=std::filesystem::canonical(exe.parent_path(),parentError);
+            if(parentError||namesFixed(physicalParent))return E_ACCESSDENIED;
+            // Only a positively existing, independent portable parent with
+            // the fixed directory still missing qualifies. No fallback from
+            // a disappeared image parent or an indeterminate path.
+            if(GetFileAttributesW(fixed.c_str())!=INVALID_FILE_ATTRIBUTES)return E_ACCESSDENIED;
+            e=GetLastError();if(e!=ERROR_FILE_NOT_FOUND&&e!=ERROR_PATH_NOT_FOUND)return HRESULT_FROM_WIN32(e);
+            return S_FALSE;
+        }
+        if(!(attributes&FILE_ATTRIBUTE_DIRECTORY)||(attributes&FILE_ATTRIBUTE_REPARSE_POINT))return E_ACCESSDENIED;
+        std::error_code ec;
+        auto atFixed=std::filesystem::equivalent(exe.parent_path(),fixed,ec);
+        if(ec)return E_ACCESSDENIED;
+        if(!atFixed){
+            auto physicalParent=std::filesystem::canonical(exe.parent_path(),ec);
+            if(ec||lexicalMachine||namesFixed(physicalParent))return E_ACCESSDENIED;
+            return S_FALSE;
+        }
+        const wchar_t key[]=L"Software\\CloudSync\\MachineInstallV1";
+        struct RegKey{HKEY h{};~RegKey(){if(h)RegCloseKey(h);}} marker;
+        auto openStatus=RegOpenKeyExW(HKEY_LOCAL_MACHINE,key,0,KEY_READ|KEY_WOW64_64KEY,&marker.h);
+        if(openStatus!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(openStatus);
+        qualify_machine_acl(marker.h,KEY_READ,KEY_READ,SE_REGISTRY_KEY,KEY_ALL_ACCESS);
+        DWORD bytes=0;
+        auto rc=RegGetValueW(HKEY_LOCAL_MACHINE,key,L"InstallDirectory",RRF_RT_REG_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,nullptr,&bytes);
+        if(rc==ERROR_FILE_NOT_FOUND||rc==ERROR_PATH_NOT_FOUND)return E_ACCESSDENIED;
+        if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
+        if(bytes<sizeof(wchar_t)||bytes>65536||bytes%sizeof(wchar_t))return E_INVALIDARG;
+        std::vector<wchar_t> value(bytes/sizeof(wchar_t));
+        rc=RegGetValueW(HKEY_LOCAL_MACHINE,key,L"InstallDirectory",RRF_RT_REG_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,value.data(),&bytes);
+        if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
+        if(bytes<sizeof(wchar_t)||bytes%sizeof(wchar_t)||bytes/sizeof(wchar_t)>value.size()||value[bytes/sizeof(wchar_t)-1])return E_INVALIDARG;
+        std::wstring installed(value.data(),bytes/sizeof(wchar_t)-1);
+        if(installed.empty()||installed.find(L'\0')!=std::wstring::npos)return E_INVALIDARG;
+        if(!std::filesystem::equivalent(fixed,std::filesystem::path(installed),ec)||ec)return E_ACCESSDENIED;
+        PWSTR folder=nullptr;check_hresult(SHGetKnownFolderPath(FOLDERID_ProgramData,KF_FLAG_DEFAULT,nullptr,&folder));
+        struct FreeFolder{PWSTR p;~FreeFolder(){if(p)CoTaskMemFree(p);}} freeFolder{folder};
+        if(!folder||!*folder)return E_FAIL;
+        auto parent=std::filesystem::path(folder)/L"CloudSync";
+        auto base=parent/L"MachineRegistrationV1";
+        qualify_machine_directory(parent,false);qualify_machine_directory(base,true);
+        auto lock=base/L"admission.lock";
+        Handle h{CreateFileW(lock.c_str(),FILE_GENERIC_READ|FILE_GENERIC_WRITE,
+            FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(h.h==INVALID_HANDLE_VALUE)throw_last_error();
+        BY_HANDLE_FILE_INFORMATION info{};
+        if(!GetFileInformationByHandle(h.h,&info)||(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
+            info.nNumberOfLinks!=1||info.nFileSizeHigh||info.nFileSizeLow)throw_hresult(E_ACCESSDENIED);
+        qualify_machine_acl(h.h,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_GENERIC_READ|FILE_GENERIC_WRITE);
+        auto b=base.wstring();auto sid=machine_process_sid();
+        if(b.empty()||sid.empty()||b.size()>=baseCap||sid.size()>=sidCap)return E_INVALIDARG;
+        memcpy(baseOut,b.c_str(),(b.size()+1)*sizeof(wchar_t));memcpy(sidOut,sid.c_str(),(sid.size()+1)*sizeof(wchar_t));
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
 extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t completed,uint64_t total,int active){
     try{
         if(!path||!*path||completed>total)return E_INVALIDARG;
@@ -151,8 +380,21 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         auto store=volatile_properties(path);
         PropertyValue progress,status;
         UINT64 values[]{active?completed:0,active?total:0};
+        // Observed Windows volatile store normalizes to two UINT32s and
+        // rejects either value above UINT32_MAX. It consumes the ratio;
+        // preserve real byte progress as a ppm fraction only for larger
+        // totals. The SDK/taskbar protocol retains full 64-bit actual bytes.
+        if(active&&total>UINT32_MAX){
+            constexpr UINT64 precision=1000000;
+            if(completed==total){values[0]=precision;}
+            else{
+                const auto scaled=static_cast<UINT64>((static_cast<long double>(completed)/static_cast<long double>(total))*precision);
+                values[0]=scaled<precision?scaled:precision-1;
+            }
+            values[1]=precision;
+        }
         check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
-        check_hresult(InitPropVariantFromUInt32(active?STS_TRANSFERRING:STS_NONE,&status.value));
+        check_hresult(InitPropVariantFromUInt32(progress_flags(existing_sync_flags(store.get()),active!=0),&status.value));
         check_hresult(store->SetValue(transfer_progress_key,progress.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
@@ -166,22 +408,29 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
 extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
     try{
         if(!path||!*path)return E_INVALIDARG;
-        UINT32 value=0;
-        switch(state){
-            case 0:value=STS_NONE;break;
-            case 1:value=STS_EXCLUDED;break;
-            case 2:value=STS_HASERROR;break;
-            case 3:value=STS_HASWARNING;break;
-            default:return E_INVALIDARG;
-        }
+        if(state<0||state>5)return E_INVALIDARG;
         PropertyApartment apartment;
         auto store=volatile_properties(path);
+        const UINT32 value=feedback_flags(existing_sync_flags(store.get()),state);
         PropertyValue status;
         check_hresult(InitPropVariantFromUInt32(value,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
         auto display=shell_path(path);
         SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_shell_read_sync_flags(const wchar_t* path,uint32_t* value){
+    try{
+        if(!path||!*path||!value)return E_INVALIDARG;
+        *value=0;
+        PropertyApartment apartment;
+        auto store=volatile_properties(path);
+        PropertyValue status;
+        check_hresult(store->GetValue(PKEY_SyncTransferStatus,&status.value));
+        if(status.value.vt!=VT_UI4)return S_FALSE;
+        *value=status.value.ulVal;
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
@@ -195,18 +444,35 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         check_hresult(store->GetValue(PKEY_SyncTransferStatus,&status.value));
         if(status.value.vt!=VT_UI4||!(status.value.ulVal&STS_TRANSFERRING))return S_FALSE;
         check_hresult(store->GetValue(transfer_progress_key,&progress.value));
-        if(progress.value.vt!=(VT_VECTOR|VT_UI8)||progress.value.cauh.cElems!=2)return E_INVALIDARG;
-        *completed=progress.value.cauh.pElems[0].QuadPart;*total=progress.value.cauh.pElems[1].QuadPart;*active=1;
+        if(progress.value.vt==(VT_VECTOR|VT_UI8)&&progress.value.cauh.cElems==2){
+            *completed=progress.value.cauh.pElems[0].QuadPart;*total=progress.value.cauh.pElems[1].QuadPart;
+        }else if(progress.value.vt==(VT_VECTOR|VT_UI4)&&progress.value.caul.cElems==2){
+            *completed=progress.value.caul.pElems[0];*total=progress.value.caul.pElems[1];
+        }else{return E_INVALIDARG;}
+        if(*total==0||*completed>*total)return E_INVALIDARG;
+        *active=1;
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
-extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len){
+extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration){
     const char* operation="initialize";
     try{
         Apartment apartment;
         auto id=root_id(root);
         operation="read existing registration";
         const bool existing=registry_root(id,root);
+        ScopeIcons scope_icons;
+        const bool qualified_icons=new_scope_registration==1&&installed_scope_icons(scope_icons);
+        if(existing){
+            // The established root is never migrated or re-registered by this
+            // new path. If supported identity readback is unavailable, preserve
+            // the prior registration and leave custom feedback unqualified.
+            try{
+                auto current=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+                if(same_owned_registration(current,root))return S_OK;
+                return E_ACCESSDENIED;
+            }catch(...){return winrt::to_hresult();}
+        }
         operation="open storage folder";
         auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
         operation="configure registration";
@@ -225,6 +491,11 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
         info.HardlinkPolicy(StorageProviderHardlinkPolicy::None);
         info.ShowSiblingsAsGroup(false);
         info.Context(CryptographicBuffer::CreateFromByteArray(array_view<const uint8_t>(identity,identity+len)));
+        if(!existing&&qualified_icons){
+            StorageProviderItemPropertyDefinition scope;
+            scope.Id(scope_property_id);scope.DisplayNameResource(scope_property_name);
+            info.StorageProviderItemPropertyDefinitions().Append(scope);
+        }
         operation="register sync root";
         for(int attempt=0;attempt<3;++attempt){
             try{

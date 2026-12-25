@@ -7,7 +7,11 @@
 #pragma once
 #include <climits>
 #include <map>
+#include <optional>
+#include <string_view>
 #include <set>
+#include "wps_deletion_intent.h"
+#include "wps_deletion_display.h"
 
 namespace wps_ui {
 constexpr wchar_t sign_in_url[]=L"https://www.kdocs.cn/latest";
@@ -93,12 +97,56 @@ inline std::wstring join_folders(std::vector<std::wstring> const& values){
     for(auto const& value:values){if(value.empty())continue;if(!result.empty())result.push_back(L',');result+=value;}
     return result;
 }
+inline long long parse_exact_decimal_identifier(std::wstring const& value){
+    auto invalid=[](){return std::runtime_error("The WPS folder listing contains an out-of-range identifier.");};
+    if(value.empty()||value.size()>20)throw invalid();
+    const bool negative=value[0]==L'-';
+    const size_t first=negative?1:0;
+    if(first==value.size()||(value[first]==L'0'&&(negative||value.size()>1)))throw invalid();
+    const unsigned long long positiveLimit=static_cast<unsigned long long>(LLONG_MAX);
+    const unsigned long long limit=negative?positiveLimit+1ull:positiveLimit;
+    unsigned long long magnitude=0;
+    for(size_t i=first;i<value.size();++i){
+        if(value[i]<L'0'||value[i]>L'9')throw invalid();
+        const unsigned long long digit=static_cast<unsigned long long>(value[i]-L'0');
+        if(magnitude>(limit-digit)/10ull)throw invalid();
+        magnitude=magnitude*10ull+digit;
+    }
+    if(negative&&magnitude==positiveLimit+1ull)return LLONG_MIN;
+    return negative?-static_cast<long long>(magnitude):static_cast<long long>(magnitude);
+}
 inline long long json_integer(StorageJson const& object,wchar_t const* key){
+    const std::wstring field(key);
+    const auto exactKey=hstring(field+L"_decimal");
+    const bool identity=field==L"group_id"||field==L"file_id"||field==L"parent_id"||
+                        field==L"userid"||field==L"companyid"||field==L"company_id";
+    if(identity&&object.HasKey(exactKey)){
+        const auto result=parse_exact_decimal_identifier(std::wstring(object.GetNamedString(exactKey)));
+        if(object.HasKey(key)){
+            const auto number=object.GetNamedNumber(key);
+            if(!std::isfinite(number)||number!=static_cast<double>(result))
+                throw std::runtime_error("The WPS folder listing contains an out-of-range identifier.");
+        }
+        return result;
+    }
     if(!object.HasKey(key))return 0;
-    auto number=object.GetNamedNumber(key);
-    if(!std::isfinite(number)||number<static_cast<double>(LLONG_MIN)||number>static_cast<double>(LLONG_MAX))
+    const auto number=object.GetNamedNumber(key);
+    constexpr double maxSafeInteger=9007199254740991.0;
+    if(!std::isfinite(number)||number< -maxSafeInteger||number>maxSafeInteger)
         throw std::runtime_error("The WPS folder listing contains an out-of-range identifier.");
-    return static_cast<long long>(number);
+    const auto converted=static_cast<long long>(number);
+    if(static_cast<double>(converted)!=number)
+        throw std::runtime_error("The WPS folder listing contains an out-of-range identifier.");
+    return converted;
+}
+inline long long json_required_identifier(StorageJson const& object,wchar_t const* key,bool positive=false){
+    const auto exactKey=hstring(std::wstring(key)+L"_decimal");
+    if(!object.HasKey(key)&&!object.HasKey(exactKey))
+        throw std::runtime_error("The WPS folder listing contains an out-of-range identifier.");
+    const auto value=json_integer(object,key);
+    if(value<0||(positive&&value==0))
+        throw std::runtime_error("The WPS folder listing contains an out-of-range identifier.");
+    return value;
 }
 inline std::wstring json_text(StorageJson const& object,wchar_t const* key){
     return object.HasKey(key)?std::wstring(object.GetNamedString(key)):std::wstring{};
@@ -106,8 +154,8 @@ inline std::wstring json_text(StorageJson const& object,wchar_t const* key){
 inline InspectResult parse_inspect(std::wstring const& payload){
     auto json=StorageJson::Parse(hstring(payload));
     InspectResult result;
-    result.version=static_cast<int>(json_integer(json,L"version"));
-    if(result.version!=1)throw std::runtime_error("Unsupported WPS folder listing version. Update CloudSync and try again.");
+    if(json_integer(json,L"version")!=1)throw std::runtime_error("Unsupported WPS folder listing version. Update CloudSync and try again.");
+    result.version=1;
     if(json.HasKey(L"account")){
         auto account=json.GetNamedObject(L"account");
         result.account.userid=json_integer(account,L"userid");
@@ -119,13 +167,16 @@ inline InspectResult parse_inspect(std::wstring const& payload){
     if(json.HasKey(L"truncated"))result.truncated=json.GetNamedBoolean(L"truncated");
     if(json.HasKey(L"spaces"))for(auto const& item:json.GetNamedArray(L"spaces")){
         auto space=item.GetObject();InspectSpace row;row.kind=json_text(space,L"kind");row.name=json_text(space,L"name");
-        row.group_id=json_integer(space,L"group_id");row.company_id=json_integer(space,L"company_id");result.spaces.push_back(std::move(row));
+        row.group_id=json_required_identifier(space,L"group_id",true);row.company_id=json_integer(space,L"company_id");result.spaces.push_back(std::move(row));
     }
     if(json.HasKey(L"folders"))for(auto const& item:json.GetNamedArray(L"folders")){
         auto object=item.GetObject();InspectFolder folder;folder.kind=json_text(object,L"kind");folder.root_kind=json_text(object,L"root_kind");
-        folder.group_id=json_integer(object,L"group_id");folder.file_id=json_integer(object,L"file_id");folder.parent_id=json_integer(object,L"parent_id");
-        folder.depth=static_cast<int>(json_integer(object,L"depth"));folder.name=json_text(object,L"name");folder.path=json_text(object,L"path");
-        if(folder.depth<0||folder.depth>64)folder.depth=0;
+        folder.group_id=json_required_identifier(object,L"group_id",true);folder.file_id=json_required_identifier(object,L"file_id");folder.parent_id=json_required_identifier(object,L"parent_id");
+        if((folder.is_space()&&(folder.file_id!=0||folder.parent_id!=0))||(!folder.is_space()&&(folder.kind!=L"folder"||folder.file_id==0)))
+            throw std::runtime_error("The WPS folder listing contains an out-of-range identifier.");
+        const auto depth=json_integer(object,L"depth");
+        folder.depth=depth>=0&&depth<=64?static_cast<int>(depth):0;
+        folder.name=json_text(object,L"name");folder.path=json_text(object,L"path");
         result.folders.push_back(std::move(folder));
     }
     return result;
@@ -150,19 +201,92 @@ inline std::wstring space_label(InspectFolder const& folder){
     return folder.name;
 }
 
+// Only preserve existing legacy deletion fields. New modes remain unsupported.
+struct LegacyDeletion {
+    std::optional<std::wstring> remote,local;
+    bool unsupported=false;
+    // Match the engine's trim and ASCII case folding, but preserve raw text.
+    static std::optional<bool> parse(std::optional<std::wstring> const& value){
+        if(!value)return true; // existing engine default
+        auto space=[](wchar_t c){
+            return (c>=0x0009&&c<=0x000D)||c==0x20||c==0x85||c==0xA0||c==0x1680||
+                   (c>=0x2000&&c<=0x200A)||c==0x2028||c==0x2029||c==0x202F||c==0x205F||c==0x3000;
+        };
+        std::wstring_view word=*value;
+        while(!word.empty()&&space(word.front()))word.remove_prefix(1);
+        while(!word.empty()&&space(word.back()))word.remove_suffix(1);
+        auto is=[word](std::wstring_view expected){
+            if(word.size()!=expected.size())return false;
+            for(size_t i=0;i<word.size();++i){
+                auto c=word[i];if(c>=L'A'&&c<=L'Z')c=wchar_t(c+L'a'-L'A');
+                if(c!=expected[i])return false;
+            }
+            return true;
+        };
+        if(is(L"true")||is(L"1")||is(L"yes")||is(L"on"))return true;
+        if(is(L"false")||is(L"0")||is(L"no")||is(L"off"))return false;
+        return std::nullopt;
+    }
+    static LegacyDeletion read(StorageMap const& o){
+        LegacyDeletion d;
+        if(auto i=o.find(L"delete_remote");i!=o.end())d.remote=i->second;
+        if(auto i=o.find(L"delete_local");i!=o.end())d.local=i->second;
+        d.unsupported=o.contains(L"delete_remote_mode")||o.contains(L"delete_local_mode")||!parse(d.remote).has_value()||!parse(d.local).has_value();
+        return d;
+    }
+    bool operator==(LegacyDeletion const&) const=default;
+    bool both() const{return parse(remote).value_or(false)&&parse(local).value_or(false);}
+    bool asymmetrical() const{return parse(remote)!=parse(local);}
+    bool edited_after_toggle(bool now) const noexcept {
+        return cloudsync::wps_deletion_intent::edited_after_toggle(!unsupported,asymmetrical(),both(),now);
+    }
+    bool explicit_off_available(bool edited,bool on) const noexcept {
+        return cloudsync::wps_deletion_intent::explicit_off_available(!unsupported,asymmetrical(),edited,on);
+    }
+    void copy_to(StorageJson& options) const{
+        if(remote)options.Insert(L"delete_remote",StorageValue::CreateStringValue(hstring(*remote)));
+        if(local)options.Insert(L"delete_local",StorageValue::CreateStringValue(hstring(*local)));
+    }
+};
+inline constexpr wchar_t legacy_deletion_hold[]=L"WPS deletion settings are not supported by this version. The saved settings have not been changed.";
+inline constexpr wchar_t legacy_deletion_changed[]=L"WPS deletion settings changed since they were opened. Reopen the configuration and review it before continuing.";
+inline constexpr wchar_t legacy_deletion_preserved[]=L"The saved deletion directions are different and will be kept unchanged unless you change the deletion setting.";
+inline std::wstring legacy_deletion_preserved_detail(LegacyDeletion const& d){
+    const auto remote=LegacyDeletion::parse(d.remote),local=LegacyDeletion::parse(d.local);
+    if(d.unsupported||!remote||!local)return ui::tr(legacy_deletion_hold);
+    auto note=ui::tr(legacy_deletion_preserved);
+    if(*remote&&!*local)note+=ui::chinese()?L" 本地删除→WPS 删除：开启；WPS 删除→本地删除：关闭。":L" Local deletion → WPS deletion: On; WPS deletion → local deletion: Off.";
+    else if(!*remote&&*local)note+=ui::chinese()?L" 本地删除→WPS 删除：关闭；WPS 删除→本地删除：开启（未修改的本地副本可能永久删除）。":L" Local deletion → WPS deletion: Off; WPS deletion → local deletion: On (unchanged local copies may be permanently removed).";
+    return note;
+}
+
+inline cloudsync::wps_deletion_display::Summary saved_deletion_summary(LegacyDeletion const& deletion){
+    const auto remote=LegacyDeletion::parse(deletion.remote),local=LegacyDeletion::parse(deletion.local);
+    return cloudsync::wps_deletion_display::describe(!deletion.unsupported&&remote.has_value()&&local.has_value(),
+        remote.value_or(false),local.value_or(false),ui::chinese());
+}
 // Build the WPS storage configuration. Saved configurations carry only the
 // managed DPAPI variable name in credentials.cookie; disposable candidate
-// files carry a plaintext options.cookie and no credentials object.
+// files use a random child-only environment reference, never plaintext.
+inline std::optional<std::wstring> rapid_upload_value(StorageMap const& options){
+    auto it=options.find(L"enable_rapid_upload");if(it==options.end())return std::nullopt;return it->second;
+}
+inline std::optional<bool> rapid_upload_enabled(StorageMap const& options){
+    auto value=rapid_upload_value(options);if(!value||*value==L"true")return true;if(*value==L"false")return false;return std::nullopt;
+}
 inline StorageJson make_config(std::wstring const& cookie,bool folders_scope,std::wstring const& folders,
                                bool delete_both,bool plaintext_cookie,std::wstring const& managed_name={},bool cloud_files=false,
-                               std::wstring const& conflict_policy=L"copy"){
+                               std::wstring const& conflict_policy=L"copy",LegacyDeletion const* unchanged=nullptr,bool enable_rapid_upload=true){
     StorageJson options;
     options.Insert(L"scope",StorageValue::CreateStringValue(folders_scope?L"folders":L"drive"));
     if(folders_scope)options.Insert(L"folders",StorageValue::CreateStringValue(hstring(folders)));
-    options.Insert(L"delete_remote",StorageValue::CreateStringValue(delete_both?L"true":L"false"));
-    options.Insert(L"delete_local",StorageValue::CreateStringValue(delete_both?L"true":L"false"));
+    if(unchanged)unchanged->copy_to(options);
+    else{
+        options.Insert(L"delete_remote",StorageValue::CreateStringValue(delete_both?L"true":L"false"));
+        options.Insert(L"delete_local",StorageValue::CreateStringValue(delete_both?L"true":L"false"));
+    }
     options.Insert(L"cloud_files",StorageValue::CreateStringValue(cloud_files?L"true":L"false"));
-    options.Insert(L"conflict_policy",StorageValue::CreateStringValue(conflict_policy==L"latest"?L"latest":L"copy"));
+    options.Insert(L"conflict_policy",StorageValue::CreateStringValue(conflict_policy==L"latest"?L"latest":L"copy")); options.Insert(L"enable_rapid_upload",StorageValue::CreateStringValue(enable_rapid_upload?L"true":L"false"));
     if(plaintext_cookie)options.Insert(L"cookie",StorageValue::CreateStringValue(hstring(cookie)));
     StorageJson result;
     result.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));
@@ -189,6 +313,13 @@ inline fs::path temporary_candidate_path(){
     return fs::path(std::wstring(buffer,n))/(L"cloudsync-wps-"+storage_id()+L".json");
 }
 inline void write_candidate(StorageJson const& json,TemporaryFile& target){
+    auto options=json.GetNamedObject(L"options");
+    auto credentials=json.GetNamedObject(L"credentials");
+    const std::wstring prefix=L"CLOUDSYNC_WPS_CANDIDATE_";
+    auto name=std::wstring(credentials.GetNamedString(L"cookie"));
+    if(options.HasKey(L"cookie")||name.find(prefix)!=0||name.size()!=prefix.size()+32||
+       name.substr(prefix.size()).find_first_not_of(L"0123456789abcdefABCDEF")!=std::wstring::npos)
+        throw std::runtime_error("WPS candidate requires a child-only credential reference");
     auto path=temporary_candidate_path();
     auto data=to_string(json.Stringify());
     try{
@@ -225,13 +356,18 @@ struct WpsSetup{
     ProgressRing progress{nullptr};
     PasswordBox cookie{nullptr};
     Button openSignIn{nullptr},paste{nullptr},verify{nullptr},test{nullptr},defaultIndex{nullptr};
-    Button webSignIn{nullptr};
+    Button webSignIn{nullptr},deleteBothOff{nullptr};
     RadioButton scopeDrive{nullptr},scopeFolders{nullptr};
     TextBox root{nullptr},state{nullptr},interval{nullptr};
     ToggleSwitch deleteBoth{nullptr};
+    std::optional<LegacyDeletion> savedDeletion;
+    bool deleteChanged=false;
     ToggleSwitch cloudFiles{nullptr};
     TextBlock cloudNote{nullptr};
     ToggleSwitch conflictCopies{nullptr};
+    CheckBox rapidUpload{nullptr};
+    std::optional<std::wstring> savedRapidUpload;
+    bool rapidUploadUnsupported=false;
     std::vector<WpsFolderRow> rows;
     std::vector<std::wstring> selectedKeys;
     InspectResult inspect;

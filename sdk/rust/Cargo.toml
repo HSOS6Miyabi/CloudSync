@@ -8,6 +8,10 @@ readme = "README.md"
 keywords = ["wps", "wps365", "cloud-drive", "sync", "sdk"]
 categories = ["api-bindings", "filesystem"]
 
+[features]
+# Deliberately disabled by default; the SDK rejects it in release builds.
+owned-wps-loopback-fixture = []
+
 [dependencies]
 anyhow = "1"
 aes = "0.8"
@@ -30,7 +34,10 @@ walkdir = "2"
 crypto_secretbox = "0.1"
 flate2 = "1"
 crc32fast = "1"
+zstd = "0.13"
+xxhash-rust = { version = "=0.8.21", features = ["xxh64"] }
 scrypt = "0.12"
+zeroize = "1"
 mime_guess = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 

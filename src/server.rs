@@ -8,6 +8,14 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{watch,Mutex as AsyncMutex};
 use tokio_stream::{wrappers::WatchStream,StreamExt};
 use dav_server::{DavHandler,davpath::DavPath,ls::DavLockSystem,memls::MemLs};
+// Restore stage reservation is based on the committed version size. Never
+// permit a replaced or growing source to write more than this reservation.
+fn copy_restore_stage(source:&mut impl std::io::Read,dest:&mut impl std::io::Write,e:&Entry)->Result<()>{
+    ensure!(e.kind=="file"&&e.valid(),"invalid restore version");
+    let actual=crate::ordinary_file::copy_checked(source,dest,e.size)?;
+    ensure!(actual.size==e.size&&actual.digest==e.hash,"restore source content changed");
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct Server{
@@ -19,6 +27,9 @@ pub struct Server{
     /// Optional WPS native cloud thumbnail / cloud properties service. Absent
     /// means `/v1/thumbnail` stays local-only and `/v1/wps/properties` is 503.
     pub(crate) wps_media:Option<Arc<crate::wps::media::WpsMediaService>>,
+    // Explicit already-authorized Managed owner only; never inferred from a
+    // request path or installed worker. Legacy construction remains None.
+    managed_preview:Option<Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>>,
     pub db:Arc<Mutex<Index>>,
     token:Arc<String>,
     pub notice:watch::Sender<u64>,
@@ -30,12 +41,60 @@ pub struct Server{
     upload_manifests:Arc<Mutex<HashMap<String,Arc<Upload>>>>,
     sketch:Arc<Mutex<Option<crate::sketch::SketchCache>>>,
     storage:Arc<crate::storage::Policy>,
+    history_list_plan:crate::storage::HistoryListPlan,
     staging_gate:Arc<Mutex<()>>,
     startup_observer:Arc<Mutex<Option<(crate::observer::Observer,tokio::sync::mpsc::Receiver<()>)>>>,
 }
-type Api<T>=std::result::Result<T,ApiError>;
+ // Both attachment orders are closed. Legacy WPS replacement on an unbound
+ // Server keeps its existing behavior.
+ pub(crate) fn check_thumbnail_source_attachment(managed:bool,wps:bool,want_managed:bool)->Result<()>{
+    ensure!(!managed&&(!want_managed||!wps),"thumbnail source attachment conflicts");
+    Ok(())
+ }
+ type Api<T>=std::result::Result<T,ApiError>;
 pub struct ApiError(StatusCode,String);
 impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,self.1).into_response()}}
+const DOWNLOAD_MANIFEST_CACHE_ENTRIES:usize=512;
+const DOWNLOAD_MANIFEST_CACHE_CHUNKS:usize=262144;
+fn remember_file_manifest(cache:&mut HashMap<String,Manifest>,m:&Manifest,max_entries:usize,max_chunks:usize){
+    // Retain the old whole-cache eviction policy, but cap aggregate chunk
+    // storage as well as entry count. Oversized responses still go to the
+    // caller and persisted catalog without evicting unrelated cached files.
+    if max_entries==0||m.chunks.len()>max_chunks{cache.remove(&m.hash);return;}
+    let retained_entries=cache.len()-usize::from(cache.contains_key(&m.hash));
+    let retained_chunks=cache.iter().filter(|(hash,_)|*hash!=&m.hash)
+        .fold(0usize,|n,(_,old)|n.saturating_add(old.chunks.len()));
+    if retained_entries>=max_entries||retained_chunks.saturating_add(m.chunks.len())>max_chunks{cache.clear();}
+    cache.insert(m.hash.clone(),m.clone());
+}
+#[cfg(test)]
+#[test]
+fn download_manifest_cache_bounds_aggregate_and_replaces_without_unrelated_eviction(){
+    let make=|body:&[u8],parts:&[usize]|{
+        let mut at=0usize;let mut chunks=Vec::new();
+        for &n in parts{chunks.push(Chunk{offset:at as u64,len:n as u32,hash:digest(&body[at..at+n])});at+=n;}
+        assert_eq!(at,body.len());
+        let m=Manifest{size:body.len() as u64,hash:digest(body),chunks};assert!(m.valid());m
+    };
+    let a=make(b"aaaaaaaa",&[2,2,2,2]);let a_small=make(b"aaaaaaaa",&[8]);
+    let a_large=make(b"aaaaaaaa",&[1,1,1,1,1,1,1,1]);let b=make(b"bbb",&[3]);
+    let oversized=make(b"cccccc",&[1,1,1,1,1,1]);let d=make(b"d",&[1]);
+    let mut cache=HashMap::new();
+    remember_file_manifest(&mut cache,&a,2,5);remember_file_manifest(&mut cache,&b,2,5);
+    assert_eq!(cache.len(),2);assert_eq!(cache.values().map(|m|m.chunks.len()).sum::<usize>(),5);
+    remember_file_manifest(&mut cache,&a_small,2,5);
+    assert_eq!(cache.get(&a.hash),Some(&a_small));assert_eq!(cache.get(&b.hash),Some(&b));
+    remember_file_manifest(&mut cache,&oversized,2,5);assert_eq!(cache.len(),2);
+    assert_eq!(cache.get(&b.hash),Some(&b));assert_eq!(cache.get(&a.hash),Some(&a_small));
+    remember_file_manifest(&mut cache,&a_large,2,5);assert_eq!(cache.len(),1);
+    assert_eq!(cache.get(&b.hash),Some(&b));assert!(!cache.contains_key(&a.hash));
+    remember_file_manifest(&mut cache,&a,2,5);assert_eq!(cache.len(),2);
+    remember_file_manifest(&mut cache,&d,2,5);assert_eq!(cache.len(),1);
+    assert_eq!(cache.get(&d.hash),Some(&d)); // old coarse eviction policy
+    remember_file_manifest(&mut cache,&a,5,5);assert_eq!(cache.len(),2);
+    remember_file_manifest(&mut cache,&b,5,5);assert_eq!(cache.len(),1);
+    assert_eq!(cache.get(&b.hash),Some(&b)); // chunk cap, independently of entries
+}
 fn bad(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::CONFLICT,e.to_string())}
 fn internal(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::INTERNAL_SERVER_ERROR,e.to_string())}
 async fn blocking<T:Send+'static>(f:impl FnOnce()->Result<T>+Send+'static)->Api<T>{
@@ -57,6 +116,273 @@ pub struct Upload{pub mutation:Mutation,pub manifest:Manifest}
 pub struct Missing{pub missing:Vec<usize>,pub committed:Option<Entry>}
 #[derive(Deserialize)]
 struct PutChunk{id:String,index:usize}
+
+// Never discard a resumable upload's description if its expired data could
+// not be removed. Unknown filesystem state is not proof of an absent upload.
+fn committed_upload_cleanup(
+    present:std::io::Result<bool>,
+    remove_data:impl FnOnce()->std::io::Result<()>,
+    remove_info:impl FnOnce()->std::io::Result<()>,
+)->bool{
+    // The receipt is already durable; no age requirement for this exact
+    // committed upload. Keep its description if data cleanup is uncertain.
+    expired_upload_cleanup(present,||true,remove_data,remove_info)
+}
+fn committed_stage_presence(w:&Workspace,p:&Path)->std::io::Result<bool>{
+    let unavailable=||std::io::Error::new(std::io::ErrorKind::Other,"workspace identity unavailable");
+    w.verify().map_err(|_|unavailable())?;
+    let state=match fs::symlink_metadata(p){
+        Ok(m)=>{
+            if !m.is_file()||m.file_type().is_symlink(){return Err(unavailable());}
+            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if m.file_attributes()&0x400!=0{return Err(unavailable());}}
+            true
+        }
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+        Err(e)=>return Err(e),
+    };
+    w.verify().map_err(|_|unavailable())?;
+    Ok(state)
+}
+
+fn expired_upload_cleanup(
+    present:std::io::Result<bool>,
+    expired:impl FnOnce()->bool,
+    remove_data:impl FnOnce()->std::io::Result<()>,
+    remove_info:impl FnOnce()->std::io::Result<()>,
+)->bool{
+    let cleared=match present{
+        Ok(false)=>true,
+        Ok(true)=>expired()&&remove_data().is_ok(),
+        Err(_)=>false,
+    };
+    cleared&&remove_info().is_ok()
+}
+#[cfg(test)]
+#[test]
+fn expired_upload_cleanup_preserves_descriptions_until_data_is_cleared(){
+    use std::{cell::RefCell,io::{Error,ErrorKind,Result}};
+    fn decision(present:Result<bool>,expired:bool,data:Result<()>,info:Result<()>)->(bool,Vec<&'static str>){
+        let calls=RefCell::new(Vec::new());
+        let clear=expired_upload_cleanup(present,
+            ||{calls.borrow_mut().push("expiry");expired},
+            ||{calls.borrow_mut().push("data");data},
+            ||{calls.borrow_mut().push("info");info});
+        (clear,calls.into_inner())
+    }
+    // These are pure ordering/failure decisions, not filesystem operations.
+    assert_eq!(decision(Ok(false),false,Err(Error::from(ErrorKind::Other)),Ok(())),
+        (true,vec!["info"]));
+    assert_eq!(decision(Ok(true),false,Ok(()),Ok(())),(false,vec!["expiry"]));
+    assert_eq!(decision(Ok(true),true,Ok(()),Ok(())),(true,vec!["expiry","data","info"]));
+    for kind in [ErrorKind::PermissionDenied,ErrorKind::Interrupted,ErrorKind::Other,ErrorKind::NotFound]{
+        assert_eq!(decision(Err(Error::from(kind)),true,Ok(()),Ok(())),(false,Vec::<&'static str>::new()));
+        assert_eq!(decision(Ok(true),true,Err(Error::from(kind)),Ok(())),(false,vec!["expiry","data"]));
+        assert_eq!(decision(Ok(true),true,Ok(()),Err(Error::from(kind))), (false,vec!["expiry","data","info"]));
+    }
+}
+#[cfg(test)]
+#[test]
+fn shared_full_refresh_does_not_prune_owner_history(){
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let old=b"ordinary retained owner history";let new=b"ordinary current visible content";
+    let adjacent=b"ordinary untouched neighbor";
+    fs::write(root.join("item.bin"),old).unwrap();fs::write(root.join("neighbor.bin"),adjacent).unwrap();
+    let policy=crate::storage::Policy{history_bytes:1,..Default::default()};
+    let owner=Server::open_with_policy(&root,&state,"isolated-history-fixture".into(),policy.clone()).unwrap();
+    let manifest=manifest(&new[..]).unwrap();
+    let change={let db=owner.db.lock().unwrap();Mutation{id:digest(b"fixture owner replacement"),path:"item.bin".into(),epoch:db.epoch().unwrap(),basis:db.entry("item.bin").unwrap().revision,entry:manifest.entry()}};
+    let missing=owner.prepare_upload(Upload{mutation:change.clone(),manifest:manifest.clone()}).unwrap();
+    assert!(missing.committed.is_none());
+    for i in missing.missing{let c=&manifest.chunks[i];owner.accept_chunk(&change.id,i,&new[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();}
+    let committed=owner.commit_mutation(change.clone()).unwrap();
+    let history={let db=owner.db.lock().unwrap();
+        let v=crate::storage::list(&db,Some("item.bin"),None,16).unwrap();
+        assert_eq!(v.len(),1);assert_eq!(v[0].entry.hash,digest(old));assert!(db.pending().unwrap().is_none());v[0].id.clone()
+    };
+    let archive=owner.w.work.join(format!("retired-{history}"));
+    let verify_retained=||{
+        assert_eq!(fs::read(&archive).unwrap(),old);
+        assert_eq!(fs::read(root.join("item.bin")).unwrap(),new);
+        assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),adjacent);
+        let db=owner.db.lock().unwrap();
+        let rows=crate::storage::list(&db,Some("item.bin"),None,16).unwrap();
+        assert_eq!(rows.len(),1);assert_eq!(rows[0].id,history);assert_eq!(rows[0].entry.hash,digest(old));
+        assert_eq!(db.receipt(&change).unwrap(),Some(committed.clone()));assert!(db.pending().unwrap().is_none());
+    };
+    verify_retained();
+    // Real exclusive owner remains open; companion uses ordinary local mode.
+    let shared=Server::open_with_policy_mode(&root,&state,"isolated-history-fixture".into(),policy,true).unwrap();
+    assert!(shared.shared_workspace);verify_retained();
+    shared.refresh(true).unwrap();
+    verify_retained();
+    drop(shared);
+    // Positive control: normal exclusive owner quota pruning still works.
+    owner.refresh(true).unwrap();
+    assert!(matches!(fs::symlink_metadata(&archive),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+    assert_eq!(fs::read(root.join("item.bin")).unwrap(),new);
+    assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),adjacent);
+    let db=owner.db.lock().unwrap();
+    assert!(crate::storage::list(&db,Some("item.bin"),None,16).unwrap().is_empty());
+    assert_eq!(db.receipt(&change).unwrap(),Some(committed));assert!(db.pending().unwrap().is_none());
+}
+
+ // Future test-only companion to the independently reviewed shared GC guard.
+ // Insert in src/server.rs test scope; no production change in this file.
+#[cfg(test)]
+#[test]
+fn shared_full_refresh_preserves_owner_expired_uploads(){
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    use std::fs::FileTimes;
+    use std::time::SystemTime;
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("files");let state=t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let old=b"ordinary visible old";let neighbor=b"ordinary neighbor untouched";
+    fs::write(root.join("item.bin"),old).unwrap();
+    fs::write(root.join("neighbor.bin"),neighbor).unwrap();
+    let policy=crate::storage::Policy{staging_days:1,..Default::default()};
+    let owner=Server::open_with_policy(&root,&state,"isolated-upload-expiry-fixture".into(),policy.clone()).unwrap();
+    let prepare=|name:&str,bytes:&[u8],label:&[u8]|{
+        let manifest=manifest(bytes).unwrap();
+        let m={let db=owner.db.lock().unwrap();Mutation{id:digest(label),path:name.into(),
+            epoch:db.epoch().unwrap(),basis:db.entry(name).unwrap().revision,entry:manifest.entry()}};
+        let u=Upload{mutation:m.clone(),manifest};
+        let missing=owner.prepare_upload(u.clone()).unwrap();assert!(missing.committed.is_none());
+        for i in missing.missing{let c=&u.manifest.chunks[i];
+            owner.accept_chunk(&m.id,i,&bytes[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();}
+        let data=owner.upload_path(&m.id).unwrap();let info=owner.upload_info(&m.id).unwrap();
+        verify_manifest(&data,&u.manifest).unwrap();
+        (m,data,info)
+    };
+    let (expired,data,info)=prepare("item.bin",b"ordinary uncommitted expired bytes",b"fixture expired upload");
+    let (fresh,fresh_data,fresh_info)=prepare("neighbor.bin",b"ordinary uncommitted fresh bytes",b"fixture fresh upload");
+    let aged=SystemTime::now().checked_sub(Duration::from_secs(2*86400)).unwrap();
+    for path in [&data,&info]{
+        assert!(path.parent()==Some(owner.w.work.as_path()));
+        let m=fs::symlink_metadata(path).unwrap();assert!(m.is_file()&&!m.file_type().is_symlink());
+        OpenOptions::new().write(true).open(path).unwrap().set_times(FileTimes::new().set_modified(aged)).unwrap();
+    }
+    let threshold=policy.staging_days*86400;
+    assert!(crate::storage::old_enough(&data,threshold)&&crate::storage::old_enough(&info,threshold));
+    assert!(!crate::storage::old_enough(&fresh_data,threshold)&&!crate::storage::old_enough(&fresh_info,threshold));
+    let aged_bytes=(fs::read(&data).unwrap(),fs::read(&info).unwrap());
+    let fresh_bytes=(fs::read(&fresh_data).unwrap(),fs::read(&fresh_info).unwrap());
+    let verify_common=||{
+        assert_eq!(fs::read(root.join("item.bin")).unwrap(),old);
+        assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),neighbor);
+        assert_eq!(fs::read(&fresh_data).unwrap(),fresh_bytes.0);
+        assert_eq!(fs::read(&fresh_info).unwrap(),fresh_bytes.1);
+        let db=owner.db.lock().unwrap();assert!(db.pending().unwrap().is_none());
+        assert!(db.receipt(&expired).unwrap().is_none()&&db.receipt(&fresh).unwrap().is_none());
+        assert!(crate::storage::list(&db,None,None,16).unwrap().is_empty());
+        assert!(owner.upload_manifests.lock().unwrap().contains_key(&fresh.id));
+    };
+    let verify_expired=||{
+        assert_eq!(fs::read(&data).unwrap(),aged_bytes.0);
+        assert_eq!(fs::read(&info).unwrap(),aged_bytes.1);
+        assert!(owner.upload_manifests.lock().unwrap().contains_key(&expired.id));
+        verify_common();
+    };
+    verify_expired();
+    let shared=Server::open_with_policy_mode(&root,&state,"isolated-upload-expiry-fixture".into(),policy,true).unwrap();
+    assert!(shared.shared_workspace);verify_expired();
+    // Only actual refresh entrypoint: do not call the cleanup helper directly.
+    shared.refresh(true).unwrap();verify_expired();
+    drop(shared);
+    owner.refresh(true).unwrap();
+    assert!(matches!(fs::symlink_metadata(&data),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+    assert!(!owner.upload_manifests.lock().unwrap().contains_key(&expired.id));
+    verify_common();
+}
+
+#[cfg(test)]
+#[test]
+fn expired_upload_cleanup_rechecks_pending_after_upload_lock_before_expiry_removal(){
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("files");let state=t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("recover.bin"),b"ordinary old contents").unwrap();
+    fs::write(root.join("expire.bin"),b"ordinary adjacent").unwrap();
+    let server=Server::open(&root,&state,"isolated-fixture".into()).unwrap();
+    let prepare=|name:&str,bytes:&[u8],label:&[u8]|{
+        let manifest=manifest(bytes).unwrap();
+        let mutation={
+            let db=server.db.lock().unwrap();let old=db.entry(name).unwrap();
+            Mutation{id:digest(label),path:name.into(),epoch:db.epoch().unwrap(),basis:old.revision,entry:manifest.entry()}
+        };
+        let upload=Upload{mutation:mutation.clone(),manifest};
+        let missing=server.prepare_upload(upload.clone()).unwrap();
+        assert!(missing.committed.is_none());
+        for i in missing.missing{
+            let chunk=&upload.manifest.chunks[i];
+            let start=chunk.offset as usize;let end=start+chunk.len as usize;
+            server.accept_chunk(&mutation.id,i,&bytes[start..end],false).unwrap();
+        }
+        let data=server.upload_path(&mutation.id).unwrap();
+        let info=server.upload_info(&mutation.id).unwrap();
+        verify_manifest(&data,&upload.manifest).unwrap();
+        OpenOptions::new().write(true).open(&data).unwrap().sync_all().unwrap();
+        assert!(crate::storage::old_enough(&data,0)&&crate::storage::old_enough(&info,0));
+        (mutation,data,info)
+    };
+    let new_bytes=b"ordinary complete replacement from staged upload";
+    let (mutation,data,info)=prepare("recover.bin",new_bytes,b"fixture pending upload");
+    let (expired,expired_data,expired_info)=prepare("expire.bin",b"ordinary expiry candidate",b"fixture unrelated expired upload");
+    // Model the deterministic interleaving: the cleanup loop has observed
+    // no pending operation; a commit acquires the same upload write lock,
+    // durably prepares, then returns before applying/finishing.
+    let stale_snapshot=server.db.lock().unwrap().pending().unwrap();
+    assert!(stale_snapshot.is_none());
+    {
+        let _commit=server.upload_lock(&mutation.id).unwrap().write().unwrap();
+        let db=server.db.lock().unwrap();let old=db.entry(&mutation.path).unwrap();
+        let pending=Pending{apply:Apply{path:mutation.path.clone(),old,new:mutation.entry.clone(),
+            stage:format!("upload-{}",mutation.id),backup:format!("retired-{}",new_id())},mutation:Some(mutation.clone())};
+        db.prepare(&pending).unwrap();
+    }
+    assert_eq!(server.db.lock().unwrap().pending().unwrap().unwrap().mutation.unwrap().id,mutation.id);
+    let old_info=fs::read(&info).unwrap();
+    let old_data=fs::read(&data).unwrap();
+    assert!(server.upload_manifests.lock().unwrap().contains_key(&mutation.id));
+    // Call the exact normal per-upload cleanup implementation after the
+    // stale scan and commit interleaving. Pending data/info/cache must stay.
+    server.cleanup_expired_upload(&mutation.id,0).unwrap();
+    assert_eq!(fs::read(&info).unwrap(),old_info);
+    assert_eq!(fs::read(&data).unwrap(),old_data);
+    assert!(server.upload_manifests.lock().unwrap().contains_key(&mutation.id));
+    assert!(server.db.lock().unwrap().receipt(&mutation).unwrap().is_none());
+    // An unrelated genuinely expired fixture remains eligible for the
+    // original cleanup behavior; no global retention or lock expansion.
+    server.cleanup_expired_upload(&expired.id,0).unwrap();
+    assert!(!expired_data.exists()&&!expired_info.exists());
+    assert!(!server.upload_manifests.lock().unwrap().contains_key(&expired.id));
+    assert!(server.db.lock().unwrap().pending().unwrap().is_some());
+    drop(server);
+    let reopened=Server::open(&root,&state,"isolated-fixture".into()).unwrap();
+    assert_eq!(fs::read(root.join("recover.bin")).unwrap(),new_bytes);
+    assert_eq!(fs::read(root.join("expire.bin")).unwrap(),b"ordinary adjacent");
+    let db=reopened.db.lock().unwrap();
+    assert!(db.pending().unwrap().is_none());
+    assert!(db.receipt(&mutation).unwrap().unwrap().same(&mutation.entry));
+    assert!(db.receipt(&expired).unwrap().is_none());
+}
+
+// Only the unpublished same-parent temporary file belongs to this attempt.
+// Never replace or clean an existing final description on error.
+fn publish_upload_description(work:&Path,info:&Path,write:impl FnOnce(&mut File)->Result<()>)->Result<()>{
+    ensure!(info.parent()==Some(work),"upload description parent differs");
+    let mut temp=tempfile::Builder::new().prefix("meta-").tempfile_in(work)?;
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(info).map_err(|e|e.error)?;
+    sync_dir(work)?;
+    Ok(())
+}
 impl Server{
     pub fn open(root:&Path,state:&Path,token:String)->Result<Self>{Self::open_with_policy(root,state,token,crate::storage::Policy::default())}
     pub fn open_with_policy(root:&Path,state:&Path,token:String,storage:crate::storage::Policy)->Result<Self>{
@@ -85,10 +411,12 @@ impl Server{
         crate::journal::save(&db,cursor.as_ref())?;
         if !shared_workspace{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;}
         eprintln!("INDEX STARTUP ready_ms={}",startup.elapsed().as_millis());
+        let history_list_plan=if shared_workspace{crate::storage::HistoryListPlan::Legacy}
+            else{crate::storage::exclusive_history_list_plan(&db)};
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,shared_workspace,document_indexer:None,wps_media:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
+        Ok(Self{w,shared_workspace,document_indexer:None,wps_media:None,managed_preview:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
@@ -112,9 +440,36 @@ impl Server{
         let scrub=Self::observe_mode(&self.w,&mut db,mode)?;
         crate::journal::save(&db,cursor.as_ref())?;
         if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
-        if scrub{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;}
-        drop(db);if scrub{self.cleanup_uploads()?;}
+        if scrub{
+            // GC belongs to the exclusive workspace owner, not its media companion.
+            // Preserve existing companion recovery, observation and summary.
+            if !self.shared_workspace{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
+            crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;
+        }
+        drop(db);if scrub&&!self.shared_workspace{self.cleanup_uploads()?;}
         Ok(())
+    }
+    fn with_managed_preview_owner(mut self,owner:Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>)->Result<Self>{
+        ensure!(!self.shared_workspace,"Managed preview owner unavailable");
+        check_thumbnail_source_attachment(self.managed_preview.is_some(),self.wps_media.is_some(),true)?;
+        owner.check_workspace(&self.w)?;
+        self.managed_preview=Some(owner);Ok(self)
+    }
+    pub(crate) fn managed_preview_source(&self)->Option<Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>>{
+        self.managed_preview.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn with_test_managed_preview_owner(self,owner:Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>)->Result<Self>{
+        self.with_managed_preview_owner(owner)
+    }
+    // Only an already constructed, trusted typed owner may attach. The
+    // caller must retain the returned lifecycle capability for its session.
+    // Normal Server::open and legacy WPS construction remain unchanged.
+    pub(crate) fn with_live_managed_thumbnail_owner<A,W>(self,owner:crate::local_managed_repository::ManagedThumbnailHttpOwner<A,W>)->Result<(Self,crate::local_managed_repository::ManagedThumbnailOwnerLifetime)>
+    where A:crate::local_managed_repository::Authority+Send+'static,W:crate::local_managed_repository::AuthenticatedManagedPreviewWitness+Send+'static{
+        let (source,lifetime)=owner.into_lifetime();
+        let server=self.with_managed_preview_owner(source)?;
+        Ok((server,lifetime))
     }
     pub fn router(&self)->Router{
         Router::new()
@@ -123,6 +478,7 @@ impl Server{
         .route("/v1/tree",get(tree_summary)).route("/v1/tree/branches",post(tree_branches)).route("/v1/tree/leaves",post(tree_entries))
         .route("/v1/sketch",get(sketch)).route("/v1/sketch/lookup",post(sketch_lookup))
         .route("/v1/manifest",get(file_manifest)).route("/v1/chunk",get(chunk))
+        .route("/v1/preview/item",get(native_preview_item))
         .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
         .route("/v1/commit",post(commit)).route("/v1/move",post(move_entry))
         .route("/v1/history",get(history_list)).route("/v1/history/file",get(history_file))
@@ -222,7 +578,7 @@ impl Server{
             crate::catalog::store(&self.db.lock().unwrap().db,std::slice::from_ref(&m))?;m
         };
         ensure!(m.hash==hash&&m.size==e.size,"file changed");
-        let mut cache=self.manifests.lock().unwrap();if cache.len()>=512{cache.clear();}cache.insert(hash.into(),m.clone());Ok(m)
+        let mut cache=self.manifests.lock().unwrap();remember_file_manifest(&mut cache,&m,DOWNLOAD_MANIFEST_CACHE_ENTRIES,DOWNLOAD_MANIFEST_CACHE_CHUNKS);Ok(m)
     }
     fn validate_mutation(&self,m:&Mutation,db:&Index)->Result<Entry>{
         ensure!(valid_hash(&m.id)&&valid_path(&m.path)&&m.entry.valid(),"invalid mutation");
@@ -260,12 +616,24 @@ impl Server{
             let Some(id)=name.strip_prefix("upload-").and_then(|v|v.strip_suffix(".json"))else{continue;};
             if !valid_hash(id){continue;}
             if pending.as_ref().is_some_and(|p|p.mutation.as_ref().is_some_and(|m|m.id==id)){continue;}
-            let _upload=self.upload_lock(id)?.write().unwrap();
-            let info=self.upload_info(id)?;let data=self.upload_path(id)?;
-            if crate::storage::old_enough(&info,seconds)&&(!data.exists()||crate::storage::old_enough(&data,seconds)){
-                let _=fs::remove_file(data);let _=fs::remove_file(info);
-                self.upload_manifests.lock().unwrap().remove(id);
-            }
+            self.cleanup_expired_upload(id,seconds)?;
+        }
+        Ok(())
+    }
+    fn cleanup_expired_upload(&self,id:&str,seconds:u64)->Result<()>{
+        let _upload=self.upload_lock(id)?.write().unwrap();
+        // The initial scan's pending snapshot can be stale after waiting for
+        // a commit holding this upload lock. Recheck the durable journal under
+        // the same upload -> DB lock order as prepare/commit/chunk handlers.
+        // A failed commit may retain its pending stage for recovery.
+        if self.db.lock().unwrap().pending()?.as_ref().is_some_and(|p|p.mutation.as_ref().is_some_and(|m|m.id==id)){
+            return Ok(());
+        }
+        let info=self.upload_info(id)?;let data=self.upload_path(id)?;
+        if crate::storage::old_enough(&info,seconds)&&expired_upload_cleanup(
+            data.try_exists(),||crate::storage::old_enough(&data,seconds),
+            ||fs::remove_file(&data),||fs::remove_file(&info)){
+            self.upload_manifests.lock().unwrap().remove(id);
         }
         Ok(())
     }
@@ -284,8 +652,7 @@ impl Server{
         let info=self.upload_info(&u.mutation.id)?;
         if info.exists(){let prior:Upload=serde_json::from_reader(File::open(&info)?)?;ensure!(serde_json::to_vec(&prior)?==serde_json::to_vec(&u)?,"upload identity reused");}
         else{
-            let temp=self.w.work.join(format!("meta-{}",new_id()));
-            let mut f=File::create(&temp)?;serde_json::to_writer(&mut f,&u)?;f.sync_all()?;fs::rename(&temp,&info)?;sync_dir(&self.w.work)?;
+            publish_upload_description(&self.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
         }
         let p=self.upload_path(&u.mutation.id)?;
         let mut f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p)?;
@@ -308,33 +675,53 @@ impl Server{
     }
     fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
         let _upload=self.upload_lock(id)?.read().unwrap();
-        ensure!(!self.db.lock().unwrap().pending()?.is_some_and(|p|p.mutation.is_some_and(|m|m.id==id)),"upload is being committed");
         let u=self.load_upload(id)?;
+        {
+            let db=self.db.lock().unwrap();
+            let pending=db.pending()?.is_some_and(|p|p.mutation.is_some_and(|m|m.id==id));
+            let committed=db.receipt(&u.mutation)?.is_some();
+            ensure_upload_stage_writable(&db.epoch()?,&u.mutation.epoch,pending,committed)?;
+        }
         let c=u.manifest.chunks.get(index).ok_or_else(||anyhow::anyhow!("invalid chunk index"))?;
         let data=if compressed{zstd::bulk::decompress(body,c.len as usize)?}else{body.to_vec()};
         let mut f=OpenOptions::new().write(true).open(self.upload_path(id)?)?;
         write_chunk(&mut f,c,&data)?;Ok(())
     }
-    fn restore_version(&self,q:RestoreQuery)->Result<Entry>{
-        let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
-        ensure!(q.epoch==db.epoch()?&&valid_hash(&q.operation),"invalid restore request");
+    fn restore_target(&self,q:&RestoreQuery)->Result<String>{
+        self.w.verify()?;
+        let db=self.db.lock().unwrap();
+        q.validate(&db.epoch()?)?;
+        if let Some((name,_))=db.restore_receipt(q)?{return Ok(name);}
+        if let Some(name)=&q.path{return Ok(name.clone());}
+        Ok(crate::storage::version(&db,&q.id)?.path)
+    }
+    fn restore_version(&self,q:RestoreQuery,name:String)->Result<Entry>{
+        self.w.verify()?;
+        let mut db=self.db.lock().unwrap();
+        q.validate(&db.epoch()?)?;
+        db.recover(&self.w)?;
+        q.validate(&db.epoch()?)?;
+        if let Some((target,e))=db.restore_receipt(&q)?{
+            ensure!(target==name,"restore acknowledgement target changed during lock check");
+            return Ok(e);
+        }
         let version=crate::storage::version(&db,&q.id)?;
-        let name=q.path.unwrap_or(version.path.clone());
-        let m=Mutation{id:q.operation,path:name.clone(),epoch:q.epoch,basis:q.basis,entry:version.entry.clone()};
-        if let Some(e)=db.receipt(&m)?{return Ok(e);}
+        ensure!(q.path.as_deref().unwrap_or(version.path.as_str())==name,
+            "restore target changed during lock check");
+        let m=Mutation{id:q.operation.clone(),path:name.clone(),epoch:q.epoch.clone(),basis:q.basis,entry:version.entry.clone()};
         let old=self.validate_mutation(&m,&db)?;
         ensure!(old.kind!="dir","restore target is a directory");
         crate::storage::check_live(&db,&self.storage,old.size,version.entry.size)?;
         let reservation=self.staging_gate.lock().unwrap();
         crate::storage::check_stage(&self.w,&self.storage,0,version.entry.size)?;
         let stage=format!("restore-{}",new_id());let target=self.w.work.join(&stage);
-        let mut source=crate::storage::file(&self.w,&version)?;
+        let mut source=crate::storage::download_file(&self.w,&version)?; // same verified source handle
         let mut f=OpenOptions::new().create_new(true).write(true).open(&target)?;
-        std::io::copy(&mut source,&mut f)?;f.sync_all()?;drop(f);drop(reservation);
+        copy_restore_stage(&mut source,&mut f,&version.entry)?;f.sync_all()?;drop(f);drop(reservation);
         verify_file(&target,&version.entry)?;sync_dir(&self.w.work)?;
         let p=Pending{apply:Apply{path:name.clone(),old,new:version.entry,stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m)};
-        db.prepare(&p)?;self.w.apply(&p.apply)?;
-        let e=db.finish(&p,self.w.inspect(&name,None,true)?,&self.w)?;
+        db.prepare_restore(&p,&q)?;self.w.apply(&p.apply)?;
+        let e=db.finish_restore(&p,self.w.inspect(&name,None,true)?,&self.w,&q)?;
         let _=fs::remove_file(target);self.notice.send_replace(db.seq()?);Ok(e.wire())
     }
     fn commit_mutation(&self,m:Mutation)->Result<Entry>{
@@ -355,7 +742,19 @@ impl Server{
         let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
         db.prepare(&p)?;self.w.apply(&p.apply)?;
         let e=db.finish(&p,self.w.inspect(&m.path,None,true)?,&self.w)?;
-        if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));let _=fs::remove_file(self.upload_info(&m.id)?);self.upload_manifests.lock().unwrap().remove(&m.id);}
+        if !stage.is_empty(){
+            let data=self.w.work.join(stage);let info=self.upload_info(&m.id)?;
+            // Same validated upload id and existing upload lock. A failed
+            // data removal must not lose the descriptor used by expiry scan.
+            let _=committed_upload_cleanup(committed_stage_presence(&self.w,&data),
+                ||fs::remove_file(&data),||{
+                    match committed_stage_presence(&self.w,&info){
+                        Ok(true)=>fs::remove_file(&info),Ok(false)=>Ok(()),Err(e)=>Err(e)
+                    }
+                });
+            // Keep the existing committed cache-release/receipt behavior.
+            self.upload_manifests.lock().unwrap().remove(&m.id);
+        }
         self.notice.send_replace(db.seq()?);Ok(e.wire())
     }
 }
@@ -397,6 +796,16 @@ async fn shared_read_only(State(s):State<Server>,req:Request<Body>,next:Next)->R
         }
     }
     next.run(req).await
+}
+async fn native_preview_item(State(s):State<Server>,Query(q):Query<NativePreviewQuery>)->Api<Json<NativeIndexedPreview>>{
+    // Shared media companions are not qualified Native owner observations.
+    // The router's existing ordinary authentication and read-only middleware
+    // cover this route; no new key, provider URL or original data endpoint.
+    blocking(move||{
+        ensure!(!s.shared_workspace,"Native preview owner unavailable");
+        s.w.verify()?;let db=s.db.lock().unwrap();
+        let v=db.native_indexed_preview(&q)?;s.w.verify()?;Ok(v)
+    }).await.map(Json)
 }
 async fn snapshot(State(s):State<Server>)->Api<Json<Snapshot>>{blocking(move||s.db.lock().unwrap().snapshot()).await.map(Json)}
 async fn snapshot_page(State(s):State<Server>,Query(q):Query<SnapshotQuery>)->Api<Json<SnapshotPage>>{blocking(move||s.db.lock().unwrap().snapshot_page(&q.epoch,q.seq,&q.after,q.limit)).await.map(Json)}
@@ -489,9 +898,9 @@ fn history_limit()->usize{100}
 #[derive(Deserialize)]
 struct HistoryFileQuery{id:String}
 #[derive(Deserialize)]
-struct RestoreQuery{id:String,operation:String,epoch:String,basis:u64,path:Option<String>}
+struct RestoreInput{id:String,operation:String,epoch:String,basis:u64,path:Option<String>}
 async fn history_list(State(s):State<Server>,Query(q):Query<HistoryQuery>)->Api<Json<Vec<crate::storage::Version>>>{
-    blocking(move||crate::storage::list(&s.db.lock().unwrap(),q.path.as_deref(),q.before.as_deref(),q.limit)).await.map(Json)
+    blocking(move||crate::storage::list_with_plan(&s.db.lock().unwrap(),q.path.as_deref(),q.before.as_deref(),q.limit,s.history_list_plan)).await.map(Json)
 }
 async fn storage_usage(State(s):State<Server>)->Api<Json<crate::storage::Usage>>{
     blocking(move||crate::storage::usage(&s.w,&s.db.lock().unwrap())).await.map(Json)
@@ -499,21 +908,23 @@ async fn storage_usage(State(s):State<Server>)->Api<Json<crate::storage::Usage>>
 async fn history_file(State(s):State<Server>,Query(q):Query<HistoryFileQuery>)->Api<Response>{
     let (file,size)=blocking(move||{
         let db=s.db.lock().unwrap();let v=crate::storage::version(&db,&q.id)?;
-        Ok((crate::storage::file(&s.w,&v)?,v.entry.size))
+        Ok((crate::storage::download_file(&s.w,&v)?,v.entry.size))
     }).await?;
     let stream=tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
     Ok(([("content-type","application/octet-stream".to_string()),("content-length",size.to_string()),("cache-control","no-store".into()),("content-disposition","attachment".into())],Body::from_stream(stream)).into_response())
 }
-async fn history_restore(State(s):State<Server>,Json(mut q):Json<RestoreQuery>)->Api<Json<Entry>>{
+async fn history_restore(State(s):State<Server>,Json(input):Json<RestoreInput>)->Api<Json<Entry>>{
+    let q=RestoreQuery{id:input.id,operation:input.operation,epoch:input.epoch,basis:input.basis,path:input.path};
     let guard=s.writes.clone().lock_owned().await;
-    let id=q.id.clone();let v=s.clone();
-    let name=if let Some(p)=q.path.clone(){p}else{blocking(move||Ok(crate::storage::version(&v.db.lock().unwrap(),&id)?.path)).await?};
+    let original=q.clone();let v=s.clone();
+    // The exact persisted request can recover the resolved path without
+    // opening its retired source. Apply the same path and WebDAV lock checks.
+    let name=blocking(move||v.restore_target(&original)).await?;
     if !valid_path(&name){return Err(bad("invalid restore path"));}
     let path=format!("/{}",name.split('/').map(url_component).collect::<Vec<_>>().join("/"));
     let path=DavPath::new(&path).map_err(|_|bad("invalid restore path"))?;
     if s.dav_locks.check(&path,None,true,false,vec![]).await.is_err(){return Err(ApiError(StatusCode::LOCKED,"resource locked by WebDAV".into()));}
-    q.path=Some(name);
-    blocking(move||{let _guard=guard;s.restore_version(q)}).await.map(Json)
+    blocking(move||{let _guard=guard;s.restore_version(q,name)}).await.map(Json)
 }
 async fn events(State(s):State<Server>)->impl IntoResponse{
     let stream=WatchStream::new(s.notice.subscribe()).map(|seq|Ok::<_,std::convert::Infallible>(Event::default().event("change").id(seq.to_string()).data(seq.to_string())));
@@ -538,9 +949,61 @@ fn dav_path(s:&Server,p:&str)->Result<String>{
     if name.is_empty(){s.w.verify()?;}else{s.w.path(name)?;}
     Ok(name.to_string())
 }
+
+/// Explicit CS-only DAV extension. Never translate it into recursive DELETE;
+/// the operating system's single empty-directory removal is the final guard.
+async fn dav_remove_empty_collection(s:Server,name:String)->Response{
+    if name.is_empty(){return (StatusCode::FORBIDDEN,"workspace root cannot be removed").into_response();}
+    if s.shared_workspace{return (StatusCode::FORBIDDEN,"shared workspace is read-only").into_response();}
+    let lock_path=format!("/{}",name.split('/').map(url_component).collect::<Vec<_>>().join("/"));
+    let lock_path=match DavPath::new(&lock_path){Ok(p)=>p,Err(_)=>return bad("invalid collection path").into_response()};
+    let guard=s.writes.clone().lock_owned().await;
+    if s.dav_locks.check(&lock_path,None,true,true,vec![]).await.is_err(){
+        return (StatusCode::LOCKED,"resource locked by WebDAV").into_response();
+    }
+    let work=s.clone();
+    let result=blocking(move||{
+        let _guard=guard;
+        let dest=work.w.path(&name)?;
+        // Refuse any symlink/reparse component, including Windows junctions.
+        let mut candidate=work.w.root.clone();
+        for component in name.split('/') {
+            candidate.push(component);
+            match fs::symlink_metadata(&candidate){
+                Ok(m)=>{
+                    ensure!(m.is_dir()&&!m.file_type().is_symlink(),"collection must be an ordinary directory");
+                    #[cfg(windows)] { use std::os::windows::fs::MetadataExt; ensure!(m.file_attributes()&0x400==0,"reparse collection path"); }
+                }
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(StatusCode::NO_CONTENT),
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        ensure!(dest.canonicalize()?.starts_with(work.w.root.canonicalize()?),"collection outside workspace");
+        // Do not list-and-delete recursively: a file inserted even at this
+        // exact point makes remove_dir fail; both old and new data stay intact.
+        match fs::remove_dir(&dest){
+            Ok(())=>{
+                work.refresh_scan(crate::observer::Scan::Paths(BTreeMap::from([(name,true)])),true)?;
+                Ok(StatusCode::NO_CONTENT)
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(StatusCode::NO_CONTENT),
+            Err(e) if e.kind()==std::io::ErrorKind::DirectoryNotEmpty=>Ok(StatusCode::CONFLICT),
+            Err(e)=>Err(e.into()),
+        }
+    }).await;
+    match result{
+        Ok(code)=>{let mut response=code.into_response();response.headers_mut().insert("x-cloudsync-empty-collection",axum::http::HeaderValue::from_static("1"));response}
+        Err(e)=>e.into_response(),
+    }
+}
 async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
     let name=match dav_path(&s,req.uri().path()){Ok(p)=>p,Err(e)=>return bad(e).into_response()};
     let method=req.method().as_str();
+    if method=="CLOUDSYNC-REMOVE-EMPTY-COLLECTION"{
+        if req.headers().contains_key("destination"){return bad("unexpected destination").into_response();}
+        return dav_remove_empty_collection(s,name).await;
+    }
+    let advertise=method=="OPTIONS"&&!s.shared_workspace;
     let writable=!matches!(method,"GET"|"HEAD"|"OPTIONS"|"PROPFIND");
     if name.is_empty()&&writable&&!matches!(method,"LOCK"|"UNLOCK"){return (StatusCode::FORBIDDEN,"workspace root cannot be replaced or removed").into_response();}
     let mut paths=BTreeMap::new();
@@ -593,7 +1056,8 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
                 crate::storage::capture_tree(&v.w,&v.db.lock().unwrap(),&path)
             }).await{return e.into_response();}
         }
-        let res=s.dav.handle(req).await.map(Body::new);
+        let mut res=s.dav.handle(req).await.map(Body::new);
+        if advertise{res.headers_mut().insert("x-cloudsync-empty-collection",axum::http::HeaderValue::from_static("1"));}
         if writable{
             let v=s.clone();
             if let Err(e)=blocking(move||{let _guard=guard;v.refresh_scan(crate::observer::Scan::Paths(paths),true)}).await{eprintln!("WebDAV observation: {}",e.1);}
@@ -632,5 +1096,237 @@ mod startup_tests{
             assert!(std::time::Instant::now()<until,"startup filesystem notification not observed");
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history(){
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("files");
+    let state=t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let old=b"ordinary prior index fixture";
+    let new=b"ordinary current index fixture";
+    let neighbor=b"ordinary unchanged neighbor";
+    fs::write(root.join("item.bin"),old).unwrap();
+    fs::write(root.join("neighbor.bin"),neighbor).unwrap();
+    let owner=Server::open(&root,&state,"isolated-index-fixture".into()).unwrap();
+    let verify_pragmas=|db:&Index|{
+        let journal:String=db.db.query_row("PRAGMA journal_mode",[],|r|r.get(0)).unwrap();
+        let synch:i64=db.db.query_row("PRAGMA synchronous",[],|r|r.get(0)).unwrap();
+        let temp:i64=db.db.query_row("PRAGMA temp_store",[],|r|r.get(0)).unwrap();
+        let fk:i64=db.db.query_row("PRAGMA foreign_keys",[],|r|r.get(0)).unwrap();
+        assert_eq!(journal,"wal");assert_eq!(synch,2);assert_eq!(temp,1);
+        // Characterize the actual connection; the current schema is not a
+        // declared FK-based consistency model. Do not enable/change settings.
+        assert!(matches!(fk,0|1));
+        let mut s=db.db.prepare("PRAGMA quick_check").unwrap();
+        let rows=s.query_map([],|r|r.get::<_,String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows,vec!["ok".to_owned()]);
+        fk
+    };
+    let (epoch,base,seq0,foreign_keys)={
+        let db=owner.db.lock().unwrap();
+        let e=db.entry("item.bin").unwrap();
+        assert_eq!(e.hash,digest(old));assert!(db.pending().unwrap().is_none());
+        (db.epoch().unwrap(),e,db.seq().unwrap(),verify_pragmas(&db))
+    };
+    let m=manifest(&new[..]).unwrap();
+    let change=Mutation{id:digest(b"fixture durable index change"),path:"item.bin".into(),
+        epoch:epoch.clone(),basis:base.revision,entry:m.entry()};
+    let missing=owner.prepare_upload(Upload{mutation:change.clone(),manifest:m.clone()}).unwrap();
+    assert!(missing.committed.is_none());
+    for i in missing.missing{
+        let c=&m.chunks[i];
+        owner.accept_chunk(&change.id,i,&new[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();
+    }
+    let committed=owner.commit_mutation(change.clone()).unwrap();
+    let (history,seq1)={
+        let db=owner.db.lock().unwrap();
+        assert_eq!(db.epoch().unwrap(),epoch);
+        assert_eq!(db.seq().unwrap(),seq0+1);
+        assert!(db.entry("item.bin").unwrap().same(&committed));
+        assert_eq!(db.receipt(&change).unwrap(),Some(committed.clone()));
+        assert!(db.pending().unwrap().is_none());
+        let h=crate::storage::list(&db,Some("item.bin"),None,16).unwrap();
+        assert_eq!(h.len(),1);assert_eq!(h[0].entry.hash,digest(old));
+        assert_eq!(verify_pragmas(&db),foreign_keys);
+        (h[0].id.clone(),db.seq().unwrap())
+    };
+    assert_eq!(fs::read(root.join("item.bin")).unwrap(),new);
+    assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),neighbor);
+    assert_eq!(fs::read(owner.w.work.join(format!("retired-{history}"))).unwrap(),old);
+    drop(owner);
+    let owner=Server::open(&root,&state,"isolated-index-fixture".into()).unwrap();
+    {
+        let db=owner.db.lock().unwrap();
+        assert_eq!(verify_pragmas(&db),foreign_keys);
+        assert_eq!(db.epoch().unwrap(),epoch);assert_eq!(db.seq().unwrap(),seq1);
+        assert!(db.entry("item.bin").unwrap().same(&committed));
+        assert_eq!(db.receipt(&change).unwrap(),Some(committed.clone()));
+        assert!(db.pending().unwrap().is_none());
+        let h=crate::storage::list(&db,Some("item.bin"),None,16).unwrap();
+        assert_eq!(h.len(),1);assert_eq!(h[0].id,history);assert_eq!(h[0].entry.hash,digest(old));
+    }
+    assert_eq!(fs::read(root.join("item.bin")).unwrap(),new);
+    assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),neighbor);
+    assert_eq!(fs::read(owner.w.work.join(format!("retired-{history}"))).unwrap(),old);
+    // Normal close/reopen only. This does not test power loss, fs/SQL
+    // atomicity or a real storage failure.
+}
+
+#[cfg(test)]
+#[test]
+fn upload_description_private_write_failure_preserves_owned_resume_and_existing_final(){
+    use std::io::{Error,ErrorKind,Write};
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("files");let state=t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let old=b"ordinary old descriptor fixture";let new=b"ordinary new descriptor fixture";
+    fs::write(root.join("item.bin"),old).unwrap();
+    let owner=Server::open(&root,&state,"isolated-upload-description-fixture".into()).unwrap();
+    let manifest=manifest(&new[..]).unwrap();
+    let change={let db=owner.db.lock().unwrap();
+        Mutation{id:digest(b"ordinary descriptor fixture"),path:"item.bin".into(),
+            epoch:db.epoch().unwrap(),basis:db.entry("item.bin").unwrap().revision,entry:manifest.entry()}};
+    let u=Upload{mutation:change.clone(),manifest:manifest.clone()};
+    let info=owner.upload_info(&change.id).unwrap();
+    let seq=owner.db.lock().unwrap().seq().unwrap();
+    let private_temp_count=||fs::read_dir(&owner.w.work).unwrap().filter(|entry|
+        entry.as_ref().unwrap().file_name().to_string_lossy().starts_with("meta-")).count();
+    let prior=private_temp_count();
+    let error=publish_upload_description(&owner.w.work,&info,|f|{
+        f.write_all(b"ordinary partial metadata fixture")?;
+        Err(Error::new(ErrorKind::Interrupted,"synthetic metadata write failure").into())
+    }).unwrap_err();
+    assert_eq!(error.downcast_ref::<Error>().unwrap().kind(),ErrorKind::Interrupted);
+    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==ErrorKind::NotFound));
+    assert_eq!(private_temp_count(),prior);
+    assert_eq!(fs::read(root.join("item.bin")).unwrap(),old);
+    assert!(!owner.upload_path(&change.id).unwrap().exists());
+    {let db=owner.db.lock().unwrap();assert_eq!(db.seq().unwrap(),seq);
+        assert!(db.pending().unwrap().is_none());assert!(db.receipt(&change).unwrap().is_none());}
+    let first=owner.prepare_upload(u.clone()).unwrap();
+    assert!(first.committed.is_none());
+    let saved=fs::read(&info).unwrap();assert_eq!(saved,serde_json::to_vec(&u).unwrap());
+    // Even direct helper use cannot overwrite this actual existing descriptor.
+    assert!(publish_upload_description(&owner.w.work,&info,|f|{
+        f.write_all(b"ordinary different fixture")?;Ok(())
+    }).is_err());
+    assert_eq!(fs::read(&info).unwrap(),saved);assert_eq!(private_temp_count(),prior);
+    let again=owner.prepare_upload(u.clone()).unwrap();
+    assert!(again.committed.is_none());assert_eq!(again.missing,first.missing);
+    assert_eq!(fs::read(&info).unwrap(),saved);
+    for i in again.missing{
+        let c=&manifest.chunks[i];owner.accept_chunk(&change.id,i,&new[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();
+    }
+    let committed=owner.commit_mutation(change.clone()).unwrap();
+    assert_eq!(fs::read(root.join("item.bin")).unwrap(),new);
+    assert_eq!(private_temp_count(),prior);
+    let db=owner.db.lock().unwrap();assert!(db.pending().unwrap().is_none());
+    assert_eq!(db.receipt(&change).unwrap(),Some(committed));assert_eq!(db.seq().unwrap(),seq+1);
+}
+
+#[cfg(test)]
+#[test]
+fn committed_upload_cleanup_keeps_description_until_data_is_cleared(){
+    use std::{cell::RefCell,io::{Error,ErrorKind,Result}};
+    fn decision(present:Result<bool>,data:Result<()>,info:Result<()>)->(bool,Vec<&'static str>){
+        let order=RefCell::new(Vec::new());
+        let ok=committed_upload_cleanup(present,||{order.borrow_mut().push("data");data},
+            ||{order.borrow_mut().push("info");info});
+        (ok,order.into_inner())
+    }
+    assert_eq!(decision(Ok(false),Err(Error::from(ErrorKind::Other)),Ok(())),(true,vec!["info"]));
+    assert_eq!(decision(Ok(true),Ok(()),Ok(())),(true,vec!["data","info"]));
+    for kind in [ErrorKind::PermissionDenied,ErrorKind::Interrupted,ErrorKind::Other,ErrorKind::NotFound]{
+        assert_eq!(decision(Err(Error::from(kind)),Ok(()),Ok(())),(false,vec![]));
+        assert_eq!(decision(Ok(true),Err(Error::from(kind)),Ok(())),(false,vec!["data"]));
+    }
+    assert_eq!(decision(Ok(true),Ok(()),Err(Error::from(ErrorKind::PermissionDenied))),(false,vec!["data","info"]));
+    // The above is a synthetic result-order contract, not an OS failure.
+    // Verify ordinary actual commit and receipt replay in a fresh own root.
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir().unwrap();
+    let root=t.path().join("files");let state=t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let old=b"ordinary committed old";let new=b"ordinary committed new fixture";
+    fs::write(root.join("item.bin"),old).unwrap();
+    let owner=Server::open(&root,&state,"isolated-committed-cleanup-fixture".into()).unwrap();
+    let manifest=manifest(&new[..]).unwrap();
+    let change={let db=owner.db.lock().unwrap();Mutation{id:digest(b"ordinary committed cleanup"),
+        path:"item.bin".into(),epoch:db.epoch().unwrap(),basis:db.entry("item.bin").unwrap().revision,entry:manifest.entry()}};
+    let seq0=owner.db.lock().unwrap().seq().unwrap();
+    let missing=owner.prepare_upload(Upload{mutation:change.clone(),manifest:manifest.clone()}).unwrap();
+    assert!(missing.committed.is_none());
+    for i in missing.missing{let c=&manifest.chunks[i];owner.accept_chunk(&change.id,i,&new[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();}
+    let result=owner.commit_mutation(change.clone()).unwrap();
+    let data=owner.upload_path(&change.id).unwrap();let info=owner.upload_info(&change.id).unwrap();
+    assert!(matches!(fs::symlink_metadata(&data),Err(e) if e.kind()==ErrorKind::NotFound));
+    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==ErrorKind::NotFound));
+    assert_eq!(owner.commit_mutation(change.clone()).unwrap(),result);
+    assert_eq!(fs::read(root.join("item.bin")).unwrap(),new);
+    let db=owner.db.lock().unwrap();assert_eq!(db.seq().unwrap(),seq0+1);assert!(db.pending().unwrap().is_none());
+    assert_eq!(db.receipt(&change).unwrap(),Some(result));
+    let h=crate::storage::list(&db,Some("item.bin"),None,16).unwrap();assert_eq!(h.len(),1);
+    assert_eq!(fs::read(owner.w.work.join(format!("retired-{}",h[0].id))).unwrap(),old);
+}
+
+fn ensure_upload_stage_writable(current_epoch:&str,upload_epoch:&str,pending:bool,committed:bool)->Result<()>{
+    ensure!(!pending,"upload is being committed");
+    ensure!(current_epoch==upload_epoch,"remote history changed");
+    ensure!(!committed,"upload already committed");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn upload_stage_write_admission_requires_current_uncommitted_state(){
+    for current in [false,true]{
+        for pending in [false,true]{
+            for committed in [false,true]{
+                let epoch=if current{"epoch-current"}else{"epoch-retired"};
+                let admitted=ensure_upload_stage_writable("epoch-current",epoch,pending,committed);
+                assert_eq!(admitted.is_ok(),current&&!pending&&!committed);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_restore_bounded_stage_tests{
+    use super::*;
+    use std::io::{self,Read};
+    struct Chunked<'a>{body:&'a [u8],offset:usize,chunk:usize}
+    impl Read for Chunked<'_>{
+        fn read(&mut self,out:&mut [u8])->io::Result<usize>{
+            let n=out.len().min(self.chunk).min(self.body.len()-self.offset);
+            out[..n].copy_from_slice(&self.body[self.offset..self.offset+n]);self.offset+=n;Ok(n)
+        }
+    }
+    fn expected(body:&[u8])->Entry{Entry{kind:"file".into(),hash:digest(body),size:body.len() as u64,..Default::default()}}
+    #[test]
+    fn native_restore_stage_caps_growth_and_rejects_changed_content()->Result<()>{
+        let wanted=b"abc";let e=expected(wanted);let mut out=Vec::new();
+        let mut oversized=Chunked{body:b"abcdefghi",offset:0,chunk:2};
+        assert!(copy_restore_stage(&mut oversized,&mut out,&e).is_err());
+        assert!(out.len()<=wanted.len());assert_eq!(out.as_slice(),b"ab");
+        for body in [b"ab".as_slice(),b"abd".as_slice()]{
+            let mut input=io::Cursor::new(body);let mut staged=Vec::new();
+            assert!(copy_restore_stage(&mut input,&mut staged,&e).is_err());
+            assert!(staged.len()<=wanted.len());
+        }
+        let mut input=io::Cursor::new(wanted);let mut staged=Vec::new();
+        copy_restore_stage(&mut input,&mut staged,&e)?;assert_eq!(staged.as_slice(),wanted);
+        let mut empty=io::Cursor::new(b"".as_slice());let mut staged=Vec::new();
+        copy_restore_stage(&mut empty,&mut staged,&expected(b""))?;assert!(staged.is_empty());
+        Ok(())
     }
 }

@@ -1,0 +1,67 @@
+#pragma once
+#include <string_view>
+namespace provider_recycle {
+enum class Mode {direct, native, managed_local, restic, wps, unknown};
+enum class Storage {local,s3,webdav,sftp,ftp,ftps,unknown};
+enum class Evidence {not_qualified, document_only, internal_implementation_only, independently_qualified};
+enum class Direction {local,remote};
+struct Scope {Mode mode;Storage storage;};
+struct ActiveEvidence {
+    unsigned schema=0;
+    Scope scope{Mode::unknown,Storage::unknown};
+    bool exact_workspace=false,exact_pair=false;
+    Evidence local=Evidence::not_qualified,remote=Evidence::not_qualified,
+             original_restore=Evidence::not_qualified;
+};
+constexpr bool equal(Scope a,Scope b){return a.mode==b.mode&&a.storage==b.storage;}
+constexpr bool valid_scope(Scope s){
+    if(s.mode==Mode::wps)return s.storage==Storage::unknown; // provider-managed, no borrowed Direct transport
+    if(s.mode==Mode::managed_local)return s.storage==Storage::local;
+    if(s.mode==Mode::direct||s.mode==Mode::native||s.mode==Mode::restic)return s.storage!=Storage::unknown;
+    return false;
+}
+constexpr bool valid_evidence(Scope requested,const ActiveEvidence& e){
+    return valid_scope(requested)&&e.schema==1&&equal(requested,e.scope)&&e.exact_workspace&&e.exact_pair;
+}
+constexpr bool can_recycle(Scope requested,Direction d,const ActiveEvidence& e){
+    return !(requested.mode==Mode::managed_local&&d==Direction::remote)&&valid_evidence(requested,e)&&
+        (d==Direction::local?e.local:e.remote)==Evidence::independently_qualified;
+}
+constexpr bool can_restore_original_both_ways(Scope requested,const ActiveEvidence& e){
+    return can_recycle(requested,Direction::local,e)&&can_recycle(requested,Direction::remote,e)&&
+        e.original_restore==Evidence::independently_qualified;
+}
+// Only the future exact active capability can select the default. Unknown or
+// incomplete qualification has no default choice; do not silently set off or
+// permanent, and never rewrite existing config on read or Cancel.
+constexpr bool default_both_recycle_for_new(Scope requested,const ActiveEvidence& e,bool new_workspace){
+    return new_workspace&&can_restore_original_both_ways(requested,e);
+}
+struct Copy {std::wstring_view zh,en;};
+constexpr Copy unqualified_local{L"尚未验证 Windows 回收站及原对象关联。",L"Windows Recycle Bin and original-object association are not yet verified."};
+constexpr Copy unqualified_remote{L"当前没有已验证的远端回收站或 CS 原对象回收实现。",L"No verified remote Trash or CloudSync original-object recycle implementation."};
+constexpr Copy unqualified_restore{L"尚未验证两端按原对象恢复。不能把重新上传当作恢复。",L"Original-object recovery on both sides is not verified. Upload is not a substitute for restore."};
+constexpr Copy local_ok{L"此工作区的 Windows 回收已验证。",L"Windows recycling is verified for this workspace."};
+constexpr Copy remote_ok{L"此工作区的远端原对象回收已验证。",L"Remote original-object recycling is verified for this workspace."};
+constexpr Copy restore_ok{L"此工作区已验证两端原对象恢复。",L"Original-object restore on both sides is verified for this workspace."};
+constexpr Copy wps_doc{L"WPS 文档说明云回收站；当前原对象回收与恢复尚未实际验证。",L"WPS documents a cloud Recycle Bin; original-object recycling and restore are not yet verified."};
+constexpr Copy core_native{L"Native 已具有内部原对象账本候选；实际工作区回收与恢复尚未资格化。",L"Native has internal original-object ledger work; workspace recycle and restore are not yet qualified."};
+constexpr Copy core_managed{L"受管理本地仓库是本地模式，当前无对端回收站；内部文件恢复不等于 Windows 回收站。",L"Managed Local is a local mode with no remote Trash; internal file-restore work is not Windows Recycle Bin proof."};
+constexpr Copy restic_history{L"Restic 快照/文件历史不是原对象回收站。",L"Restic snapshots and file history are not an original-object Recycle Bin."};
+constexpr Copy direct_general{L"此传输没有 CS 已验证的统一远端回收站。后续专用 CS 回收存储须独立验证，不借用普通目录。",L"This transport has no CloudSync-verified common remote Trash. Future dedicated CloudSync recycle storage must be qualified separately, not use an ordinary folder."};
+constexpr Copy direction_copy(Scope requested,Direction d,const ActiveEvidence& e){
+    if(can_recycle(requested,d,e))return d==Direction::local?local_ok:remote_ok;
+    if(d==Direction::local)return unqualified_local;
+    switch(requested.mode){
+        case Mode::wps:return wps_doc;
+        case Mode::native:return core_native;
+        case Mode::managed_local:return core_managed;
+        case Mode::restic:return restic_history;
+        case Mode::direct:return valid_scope(requested)?direct_general:unqualified_remote;
+        default:return unqualified_remote;
+    }
+}
+constexpr Copy restore_copy(Scope requested,const ActiveEvidence& e){
+    return can_restore_original_both_ways(requested,e)?restore_ok:unqualified_restore;
+}
+}

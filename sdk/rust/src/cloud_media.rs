@@ -382,6 +382,7 @@ impl<'a> CloudMedia<'a> {
 
     /// Build with explicit options (extra signed-URL hosts, size limit).
     pub fn with_options(client: &'a WpsClient, options: CloudMediaOptions) -> Result<Self> {
+        ensure!(!client.is_owned_loopback_fixture(),"WPS fixture cloud thumbnails unavailable");
         ensure!(!options.allowed_thumbnail_hosts.is_empty(), "WPS cloud thumbnail host allowlist is empty");
         ensure!((64 * 1024..=16 * 1024 * 1024).contains(&options.max_thumbnail_bytes), "WPS cloud thumbnail byte limit is out of range");
         let http = Client::builder()

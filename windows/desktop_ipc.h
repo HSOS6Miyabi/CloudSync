@@ -24,6 +24,7 @@
 #include <cwchar>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,53 @@ inline HANDLE g_process=nullptr;
 inline HANDLE g_event=nullptr;
 inline std::wstring g_pipe_name;
 inline Stats g_stats;
+inline bool g_retirement_quiesced=false;
+inline unsigned g_external_commands=0;
+// Dedicated retirement I/O owns its buffer, OVERLAPPED and event until
+// completion is observed. A timeout never frees a live overlapped request.
+struct retirement_io{
+    OVERLAPPED ov{};uint8_t bytes[HEADER_LEN]{};HANDLE event=nullptr;
+    ~retirement_io(){if(event)CloseHandle(event);}
+};
+inline retirement_io* g_retirement_io=nullptr;
+inline bool reap_retirement_io_locked(){
+    if(!g_retirement_io)return true;
+    if(WaitForSingleObject(g_retirement_io->event,0)!=WAIT_OBJECT_0)return false;
+    DWORD ignored=0;(void)GetOverlappedResult(g_pipe,&g_retirement_io->ov,&ignored,FALSE);
+    delete g_retirement_io;g_retirement_io=nullptr;return true;
+}
+inline bool retirement_exact_io_locked(bool writing,uint8_t* bytes,size_t length,DWORD timeout_ms){
+    if(g_retirement_io||g_pipe==INVALID_HANDLE_VALUE||length!=HEADER_LEN)return false;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);size_t offset=0;
+    while(offset<length){
+        auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();if(remaining<=0)return false;
+        auto io=new(std::nothrow) retirement_io;if(!io)return false;
+        io->event=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!io->event){delete io;return false;}io->ov.hEvent=io->event;g_retirement_io=io;
+        auto size=static_cast<DWORD>(length-offset);if(writing)memcpy(io->bytes,bytes+offset,size);
+        DWORD transferred=0;BOOL done=writing?WriteFile(g_pipe,io->bytes,size,&transferred,&io->ov):ReadFile(g_pipe,io->bytes,size,&transferred,&io->ov);
+        if(!done&&GetLastError()==ERROR_IO_PENDING){
+            if(WaitForSingleObject(io->event,static_cast<DWORD>(remaining))!=WAIT_OBJECT_0){
+                (void)CancelIoEx(g_pipe,&io->ov);
+                if(WaitForSingleObject(io->event,100)==WAIT_OBJECT_0){DWORD ignored=0;(void)GetOverlappedResult(g_pipe,&io->ov,&ignored,FALSE);delete io;g_retirement_io=nullptr;}
+                // Otherwise retain the request/event/buffer and the same pipe
+                // handle; no reconnect or process termination follows.
+                return false;
+            }
+            done=GetOverlappedResult(g_pipe,&io->ov,&transferred,FALSE);
+        }
+        if(done&&transferred&&transferred<=size&&!writing)memcpy(bytes+offset,io->bytes,transferred);
+        delete io;g_retirement_io=nullptr;
+        if(!done||!transferred||transferred>size)return false;offset+=transferred;
+    }
+    return true;
+}
+inline void close_retirement_transport_locked(){
+    // Caller has proved no retained request and no live process.
+    if(g_pipe!=INVALID_HANDLE_VALUE){CloseHandle(g_pipe);g_pipe=INVALID_HANDLE_VALUE;}
+    if(g_process){CloseHandle(g_process);g_process=nullptr;}
+    if(g_event){CloseHandle(g_event);g_event=nullptr;}
+    g_pipe_name.clear(); // g_job remains owned by the desktop.
+}
 
 inline bool utf8_to_wide(const std::string& value,std::wstring& out){
     out.clear();
@@ -131,21 +179,27 @@ inline std::wstring server_executable(){
 inline std::vector<wchar_t> sanitized_environment(){
     std::vector<std::wstring> entries;
     LPWCH block=GetEnvironmentStringsW();
-    if(!block)return {};
+    // Never return an empty vector: CreateProcess would inherit the entire
+    // parent environment. An explicit double-NUL block fails closed instead.
+    if(!block)return {L'\0',L'\0'};
     for(const wchar_t* p=block;*p;p+=wcslen(p)+1){
         std::wstring entry(p);auto eq=entry.find(L'=');
         if(eq!=std::wstring::npos){
             auto name=entry.substr(0,eq);
             if(_wcsicmp(name.c_str(),L"CLOUDSYNC_TOKEN")==0||_wcsicmp(name.c_str(),L"RESTIC_PASSWORD")==0||
-               _wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_STORAGE")==0||_wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_THUMBNAIL_POLICY")==0)continue;
+               _wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_STORAGE")==0||_wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_THUMBNAIL_POLICY")==0||
+               _wcsicmp(name.c_str(),L"CLOUDSYNC_MANAGED_MASTER")==0||
+               _wcsnicmp(name.c_str(),L"CLOUDSYNC_UI_STORAGE_",wcslen(L"CLOUDSYNC_UI_STORAGE_"))==0){
+                SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));continue;
+            }
         }
         entries.push_back(std::move(entry));
     }
     FreeEnvironmentStringsW(block);
     std::sort(entries.begin(),entries.end(),[](std::wstring const& a,std::wstring const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> out;
-    for(auto const& entry:entries){out.insert(out.end(),entry.begin(),entry.end());out.push_back(0);}
-    out.push_back(0);
+    for(auto& entry:entries){out.insert(out.end(),entry.begin(),entry.end());out.push_back(0);if(!entry.empty())SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));}
+    if(out.empty())out.push_back(0);out.push_back(0);
     return out;
 }
 inline bool write_all_locked(const uint8_t* data,size_t len,DWORD timeout_ms){
@@ -244,7 +298,7 @@ inline Rpc rpc_once_locked(uint8_t op,const std::vector<uint8_t>& payload,std::v
     return Rpc::Ok;
 }
 inline bool call(uint8_t op,const std::vector<uint8_t>& payload,std::vector<uint8_t>& response,std::wstring& error,DWORD timeout_ms){
-    std::lock_guard<std::mutex> guard(g_mutex);
+    std::lock_guard<std::mutex> guard(g_mutex);if(g_retirement_quiesced){error=L"Workspace retirement has paused desktop IPC";return false;}
     for(int attempt=0;attempt<2;++attempt){
         response.clear();
         Rpc result=rpc_once_locked(op,payload,response,error,timeout_ms);
@@ -399,9 +453,65 @@ inline bool shell_lookup(std::wstring const& path,ShellSelection& out){
     detail::trace(std::wstring(L"ipc shell_lookup ")+(ok?L"hit":L"miss")+L" "+std::to_wstring(detail::now_ms()-started)+L"ms");
     return ok;
 }
+// A JSON fallback must share the same admission boundary as typed IPC.
+// The retirement command uses its own bounded process wrapper, never this gate.
+class external_command_gate{
+    bool acquired_=false;
+public:
+    external_command_gate(){std::lock_guard<std::mutex> guard(detail::g_mutex);if(!detail::g_retirement_quiesced){++detail::g_external_commands;acquired_=true;}}
+    ~external_command_gate(){if(acquired_){std::lock_guard<std::mutex> guard(detail::g_mutex);--detail::g_external_commands;}}
+    external_command_gate(external_command_gate const&)=delete;external_command_gate& operator=(external_command_gate const&)=delete;
+    explicit operator bool()const noexcept{return acquired_;}
+};
+enum class retirement_quiesce_result{ready,busy,uncertain};
+inline retirement_quiesce_result quiesce_for_retirement(){
+    using namespace detail;std::lock_guard<std::mutex> guard(g_mutex);
+    if(g_retirement_quiesced)return retirement_quiesce_result::uncertain;
+    if(g_external_commands)return retirement_quiesce_result::busy;
+    g_retirement_quiesced=true;
+    if(!g_process){
+        if(g_pipe!=INVALID_HANDLE_VALUE||g_retirement_io)return retirement_quiesce_result::uncertain;
+        return retirement_quiesce_result::ready;
+    }
+    auto initial=WaitForSingleObject(g_process,0);
+    if(initial==WAIT_OBJECT_0){DWORD exit=1;if(!GetExitCodeProcess(g_process,&exit)||exit||g_retirement_io)return retirement_quiesce_result::uncertain;close_retirement_transport_locked();return retirement_quiesce_result::ready;}
+    if(initial!=WAIT_TIMEOUT||g_pipe==INVALID_HANDLE_VALUE||g_retirement_io)return retirement_quiesce_result::uncertain;
+    ULONG server=0;if(!GetNamedPipeServerProcessId(g_pipe,&server)||server!=GetProcessId(g_process))return retirement_quiesce_result::uncertain;
+    uint8_t request[HEADER_LEN]={'C','S','I','P',PROTOCOL_VERSION,OP_QUIT,0,0,0,0,0,0},reply[HEADER_LEN]{};
+    if(!retirement_exact_io_locked(true,request,HEADER_LEN,1000)||!retirement_exact_io_locked(false,reply,HEADER_LEN,2000))return retirement_quiesce_result::uncertain;
+    const uint8_t expected[HEADER_LEN]={'C','S','R','P',PROTOCOL_VERSION,STATUS_OK,OP_QUIT,0,0,0,0,0};
+    if(memcmp(reply,expected,HEADER_LEN)!=0)return retirement_quiesce_result::uncertain;
+    CloseHandle(g_pipe);g_pipe=INVALID_HANDLE_VALUE;
+    if(WaitForSingleObject(g_process,5000)!=WAIT_OBJECT_0)return retirement_quiesce_result::uncertain;
+    DWORD exit=1;if(!GetExitCodeProcess(g_process,&exit)||exit)return retirement_quiesce_result::uncertain;
+    close_retirement_transport_locked();trace(L"ipc retirement quiesced naturally");return retirement_quiesce_result::ready;
+}
+inline bool resume_after_active_readback(bool* failedPriorProcess=nullptr){
+    using namespace detail;std::lock_guard<std::mutex> guard(g_mutex);
+    if(failedPriorProcess)*failedPriorProcess=false;if(!g_retirement_quiesced)return true;
+    if(!reap_retirement_io_locked())return false;
+    if(g_process){
+        if(WaitForSingleObject(g_process,0)!=WAIT_OBJECT_0)return false;
+        DWORD exit=0;if(!GetExitCodeProcess(g_process,&exit))return false;
+        if(failedPriorProcess)*failedPriorProcess=exit!=0; // active readback, not a clean quiesce claim
+    }
+    close_retirement_transport_locked();g_retirement_quiesced=false;return true;
+}
+inline bool retirement_waiting(){
+    using namespace detail;std::lock_guard<std::mutex> guard(g_mutex);
+    if(!g_retirement_quiesced)return false;
+    if(!reap_retirement_io_locked())return true;
+    return g_process&&WaitForSingleObject(g_process,0)!=WAIT_OBJECT_0;
+}
 inline void shutdown(){
     using namespace detail;
     std::lock_guard<std::mutex> guard(g_mutex);
+    if(g_retirement_quiesced){
+        // Retirement callers hold the close fence while a live process or
+        // outstanding I/O exists; never fall into the ordinary force path.
+        if(!reap_retirement_io_locked()||(g_process&&WaitForSingleObject(g_process,0)!=WAIT_OBJECT_0))return;
+        close_retirement_transport_locked();g_job=nullptr;return;
+    }
     if(g_pipe!=INVALID_HANDLE_VALUE&&g_event){
         std::vector<uint8_t> frame;
         frame.insert(frame.end(),{'C','S','I','P',PROTOCOL_VERSION,OP_QUIT,0,0,0,0,0,0});

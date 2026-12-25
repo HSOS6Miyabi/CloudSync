@@ -14,6 +14,15 @@ struct Args{
 }
 #[derive(Subcommand)]
 enum Command{
+    /// Report the transport protocols implemented by this binary, with no connections or profile access.
+    TransportCapabilities,
+    /// Report implemented disconnected local folder-selection editors without accessing any profile.
+    SelectionCapabilities,
+    /// Report implemented pause hydration policy without accessing a profile.
+    PauseHydrationCapabilities,
+    /// Edit an already registered disconnected Direct profile through a local bounded stdin/stdout session.
+    #[cfg(windows)]
+    DirectSelection{#[arg(long)]profile:String},
     /// Check a storage destination without initializing a workspace.
     StorageTest{#[arg(long)]storage:PathBuf,#[arg(long)]write:bool},
     /// Remove an abandoned storage mutex after every destination client stops.
@@ -21,13 +30,30 @@ enum Command{
     /// Locate the workspace containing a Shell selection.
     ShellLookup{#[arg(long)]path:PathBuf},
     /// Exclude or reinclude a file or directory without changing remote data.
-    ShellExclude{#[arg(long)]path:PathBuf,#[arg(long)]include:bool},
+    ShellExclude{#[arg(long)]path:PathBuf,#[arg(long)]include:bool,#[arg(long)]report_refresh:bool},
+    /// Request synchronization after a committed exclusion edit without changing rules.
+    ShellRefreshExclusions{#[arg(long)]path:PathBuf},
     /// Discover updates and optionally download a verified installer.
     CheckUpdate{#[arg(long)]desktop:PathBuf,#[arg(long)]download:bool},
     /// Verify that the installed Windows agent is not in use.
     CheckAgentIdle,
     /// Safely detach the configured Windows desktop workspace before removal.
     PrepareUninstall,
+    /// Report only machine witness/Shell/process census; never detach another user.
+    #[cfg(windows)]
+    MachineUninstallCensus,
+    /// Query local workspace retirement without loading credentials.
+    #[cfg(windows)]
+    WorkspaceRetirementStatus{#[arg(long)]profile:String},
+    /// Retire a detached, idle workspace, retaining local files and its original index.
+    #[cfg(windows)]
+    WorkspaceRetire{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
+    /// Retire ordinary WPS, move only positively verified files to a new local recovery folder.
+    #[cfg(windows)]
+    WorkspaceRemoveLocal{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]recovery_parent:PathBuf},
+    /// Explicitly keep remaining files locally and finish a retired-pending WPS workspace.
+    #[cfg(windows)]
+    WorkspaceFinishRetiredKeepLocal{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf},
     /// Restore CloudSync placeholders to ordinary files and remove the sync root.
     Detach{#[arg(long)]root:PathBuf,#[arg(long)]server:Option<String>},
     /// Begin a new history after restoring server files; stop the server first.
@@ -39,11 +65,17 @@ enum Command{
         #[arg(long,default_value_t=7)]staging_days:u64,#[arg(long,default_value_t=0)]staging_bytes:u64,#[arg(long,default_value_t=0)]workspace_bytes:u64},
     /// Access a Restic repository using the native Rust engine.
     Restic{#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ResticCommand},
+    /// Explicit experimental ordinary visible bidirectional Local synchronization, never migrates Direct.
+    OrdinaryLocal{#[arg(long)]root:PathBuf,#[arg(long)]peer:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]delete_local:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=1)]policy_revision:u64,#[arg(long)]include:Vec<String>,#[arg(long,default_value_t=1099511627776_u64)]max_file_bytes:u64},
+    /// Explicit new private managed Local repository (manual operations; no automatic migration).
+    #[cfg(windows)]
+    ManagedLocal{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedLocalCommand},
     /// Mirror local files directly to a client-owned storage destination.
     Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
     /// Synchronize WPS 365 spaces or selected folders bidirectionally.
-    Wps{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]once:bool,#[arg(long,default_value_t=60)]interval:u64},
+    Wps{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]once:bool,#[arg(long,requires="once",help="Explicit dedicated ordinary saved-seed test pass; no session cache or renewal")]seed_only_ephemeral:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_metadata_only:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_file:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_id:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_version:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_scope_digest:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_storage_authority:Vec<String>,#[arg(long,requires="seed_only_ephemeral",conflicts_with="seed_only_storage_authority",help="Explicit isolated signed-storage addresses returned by this authenticated WPS operation; no caller URL")]seed_only_provider_signed_storage:bool,#[arg(long,default_value_t=60)]interval:u64,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
     /// Restore online-only WPS files locally and remove their Cloud Filter registration.
+    WpsSeedOnlyReconcile{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]snapshot:PathBuf,#[arg(long)]snapshot_sha256:String,#[arg(long)]name:String,#[arg(long)]bytes:u64,#[arg(long)]sha256:String,#[arg(long)]sha1:String,#[arg(long)]blake3:String,#[arg(long)]remote_id:Option<i64>,#[arg(long)]remote_version:Option<i64>,#[arg(long)]scope_digest:Option<String>,#[arg(long)]output:Option<PathBuf>},
     WpsDetach{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf},
     /// Inspect WPS sign-in and folder tree for the setup UI (read-only).
     /// With --parent-group, list only that parent's child folders for lazy expansion.
@@ -80,16 +112,66 @@ enum Command{
         /// Exit after the first client disconnects (tests); the desktop uses reconnect mode.
         #[arg(long)]once:bool,
     },
-    Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32},
+    Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
 }
+
+#[cfg(windows)]
+#[derive(Clone,Copy,clap::ValueEnum)]
+enum ManagedCompression{Raw,Gzip,Zstd}
+#[cfg(windows)]
 #[derive(Subcommand)]
-enum WpsPathHistoryCommand{ List, DownloadCopy{#[arg(long)]selection:String,#[arg(long)]version:i64,#[arg(long)]output:PathBuf} }
+enum ManagedLocalCommand{
+    /// Initialize an empty local workspace and a new private managed repository.
+    Init{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long,value_enum,default_value="raw")]compression:ManagedCompression,#[arg(long)]content_crypt:bool},
+    /// Attach a new empty workspace to an existing authenticated managed repository.
+    Attach{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf},
+    /// List current authenticated repository files and directories.
+    List,
+    /// Run one conservative managed synchronization pass (no automatic delete or rename).
+    SyncOnce,
+    /// Publish a real local file from the workspace at an expected generation.
+    Put{#[arg(long)]path:String,#[arg(long)]expected:u64},
+    /// Materialize a current file without overwriting a differing local file.
+    Get{#[arg(long)]path:String},
+    /// Create an explicit repository directory.
+    MakeDirectory{#[arg(long)]path:String,#[arg(long)]expected:u64},
+    /// Rename repository paths only, without mutating the local workspace.
+    Rename{#[arg(long)]from:String,#[arg(long)]to:String,#[arg(long)]expected:u64},
+    /// Tombstone repository paths only; historical immutable data is retained.
+    Delete{#[arg(long)]path:String,#[arg(long)]expected:u64},
+    /// Materialize an authorized historical revision to a new local relative path.
+    History{#[arg(long)]generation:u64,#[arg(long)]id:String,#[arg(long)]output:String},
+    /// Materialize a retained conflicting proposal to a new local relative path.
+    Proposal{#[arg(long)]id:String,#[arg(long)]output:String},
+}
+#[cfg(windows)]
+impl ManagedLocalCommand{
+    fn action(&self)->cloudsync::managed_local_profile::Action{
+        use cloudsync::managed_local_profile::{Action,Compression};
+        match self{
+            Self::Init{workspace,repository,compression,content_crypt}=>Action::Init{workspace:workspace.clone(),repository:repository.clone(),compression:match compression{ManagedCompression::Raw=>Compression::Raw,ManagedCompression::Gzip=>Compression::Gzip,ManagedCompression::Zstd=>Compression::Zstd},content_crypt:*content_crypt},
+            Self::Attach{workspace,repository}=>Action::Attach{workspace:workspace.clone(),repository:repository.clone()},
+            Self::List=>Action::List,
+            Self::SyncOnce=>Action::SyncOnce,
+            Self::Put{path,expected}=>Action::Put{path:path.clone(),expected:*expected},
+            Self::Get{path}=>Action::Get{path:path.clone()},
+            Self::MakeDirectory{path,expected}=>Action::MakeDirectory{path:path.clone(),expected:*expected},
+            Self::Rename{from,to,expected}=>Action::Rename{from:from.clone(),to:to.clone(),expected:*expected},
+            Self::Delete{path,expected}=>Action::Delete{path:path.clone(),expected:*expected},
+            Self::History{generation,id,output}=>Action::History{generation:*generation,id:id.clone(),output:output.clone()},
+            Self::Proposal{id,output}=>Action::Proposal{id:id.clone(),output:output.clone()},
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum WpsPathHistoryCommand{ List, DownloadCopy{#[arg(long)]selection:String,#[arg(long)]version:i64,#[arg(long)]output:PathBuf,#[arg(long,default_value_t=5)]reserve_percent:u32,#[arg(long,default_value_t=0)]reserve_bytes:u64} }
 #[derive(Subcommand)]
 enum WpsHistoryCommand{
     /// List historical revisions (current version has history id 0).
     List{#[arg(long)]group:i64,#[arg(long)]file:i64,#[arg(long,default_value_t=0)]offset:u32,#[arg(long,default_value_t=20)]count:u32},
     /// Download a verified historical revision to a new local file.
-    Download{#[arg(long)]group:i64,#[arg(long)]file:i64,#[arg(long)]version:i64,#[arg(long)]output:PathBuf},
+    Download{#[arg(long)]group:i64,#[arg(long)]file:i64,#[arg(long)]version:i64,#[arg(long)]output:PathBuf,#[arg(long,default_value_t=5)]reserve_percent:u32,#[arg(long,default_value_t=0)]reserve_bytes:u64},
     /// Restore a historical revision as a new current version in WPS.
     Restore{#[arg(long)]group:i64,#[arg(long)]file:i64,#[arg(long)]version:i64},
 }
@@ -107,13 +189,17 @@ enum ResticCommand{
     Maintain{#[arg(long,default_value_t=24)]hourly:i32,#[arg(long,default_value_t=30)]daily:i32,
         #[arg(long,default_value_t=12)]weekly:i32,#[arg(long,default_value_t=12)]monthly:i32,
         #[arg(long,default_value_t=1)]last:i32,#[arg(long)]apply:bool,#[arg(long)]exclusive:bool},
+    /// Read authenticated TLS repository identity without initializing or writing.
+    BackupProfileInspect,
+    /// Bind a new, empty backup state; revalidate only an existing exact repository.
+    BindBackupProfile{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]expected_repository:String,#[arg(long)]revalidate:bool},
     Backup{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String},
     /// Attach an on-demand Windows repository workspace.
     #[cfg(windows)]
     Mount{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String,#[arg(long)]snapshot:Option<String>,
         #[arg(long,default_value="workspace")]snapshot_path:String,#[arg(long,default_value_t=60)]remote_check_seconds:u64,
         #[arg(long,default_value_t=30)]quiet_seconds:u64,#[arg(long,default_value_t=120)]max_delay_seconds:u64,
-        #[arg(long,default_value_t=30)]min_interval_seconds:u64},
+        #[arg(long,default_value_t=30)]min_interval_seconds:u64,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
     #[cfg(windows)]
     DetachWorkspace{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String},
     Watch{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]label:String,
@@ -132,7 +218,93 @@ fn main()->Result<()>{
 fn run()->Result<()>{
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
-    cloudsync::cloud::expose_placeholders()?;
+    #[cfg(windows)]
+    let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus){None}
+        else{cloudsync::cloud::machine_runtime_admission()?};
+    if matches!(&a.command,Command::PauseHydrationCapabilities){
+        println!("{{\"pause_hydration\":{}}}",cfg!(windows));return Ok(());
+    }
+    if matches!(&a.command,Command::SelectionCapabilities){
+        println!("{{\"direct\":{}}}",cfg!(windows));return Ok(());
+    }
+    #[cfg(windows)]
+    if let Command::DirectSelection{profile}=&a.command{
+        let _lease=cloudsync::workspaces::Registry::user()?.admit_desktop_profile(profile)?;
+        return cloudsync::direct_selection::serve(profile)
+    }
+    #[cfg(windows)]
+    if let Command::WorkspaceRetirementStatus{profile}=&a.command{
+        let status=cloudsync::workspaces::Registry::user()?.retirement_status(profile)?;
+        println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":status}));return Ok(())
+    }
+    #[cfg(windows)]
+    if let Command::WorkspaceRetire{profile,root,state}=&a.command{
+        ensure!(a.desktop_profile.as_ref().is_none_or(|current|current==profile),"workspace profile binding changed");
+        cloudsync::workspaces::Registry::user()?.retire_preserve(profile,root,state)?;
+        println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":"retired","local_files_preserved":true,"remote_mutations":false}));return Ok(())
+    }
+    #[cfg(windows)]
+    if let Command::WorkspaceRemoveLocal{profile,root,state,storage,recovery_parent}=&a.command{
+        ensure!(a.desktop_profile.as_ref().is_none_or(|current|current==profile),"workspace profile binding changed");
+        let config=cloudsync::remote_store::Config::read(storage)?;
+        ensure!(config.backend=="wps","WPS local recovery requires existing WPS configuration");
+        let registry=cloudsync::workspaces::Registry::user()?;
+        // A previous retirement/unknown cleanup is never implicitly replayed.
+        let recovery_target=registry.prepare_wps_recovery_target(profile,root,state,recovery_parent)?;
+        registry.retire_for_wps_local_recovery(profile,root,state)?;
+        let result=registry.run_retired_wps_local_recovery(profile,root,state,&recovery_target,
+            |record,recovery|cloudsync::wps::sync::recover_retired_wps_local(record,&config,recovery));
+        match result{
+            Ok(value)=>println!("{}",value),
+            Err(_)=>println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":registry.retirement_status(profile).ok().filter(|s|*s=="retired_pending").unwrap_or("retired_cleanup_unverified"),
+                "moved_to_recovery":null,"retained":null,"unknown":null,"recovery_directory":null,
+                "remote_mutations":false,"disk_space_freed":false})),
+        }
+        return Ok(())
+    }
+    #[cfg(windows)]
+    if let Command::WorkspaceFinishRetiredKeepLocal{profile,root,state,storage}=&a.command{
+        ensure!(a.desktop_profile.as_ref().is_none_or(|current|current==profile),"workspace profile binding changed");
+        let config=cloudsync::remote_store::Config::read(storage)?;
+        ensure!(config.backend=="wps","existing WPS configuration required");
+        cloudsync::workspaces::Registry::user()?.finish_retired_wps_keep_local(profile,root,state,
+            |record|cloudsync::wps::sync::finish_retired_wps_keep_local(record,&config))?;
+        println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":"retired","local_files_preserved":true,"remote_mutations":false}));
+        return Ok(())
+    }
+    if matches!(&a.command,Command::TransportCapabilities){
+        println!("{{\"webdav_http2\":true,\"webdav_http3\":{},\"webdav_tls_ca\":true,\"managed_local_manual\":{},\"managed_local_sync_once\":{},\"managed_local_continuous_auto\":false,\"workspace_retirement_v1\":{},\"workspace_remove_local_recovery_v1\":{},\"workspace_remove_local_cloud_partial_v1\":{},\"workspace_finish_retired_keep_local_v1\":{}}}",cfg!(feature="webdav-http3"),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows));
+        return Ok(())
+    }
+    #[cfg(windows)]
+    if let Command::ManagedLocal{state,command}=&a.command{
+        let out=cloudsync::managed_local_profile::run(state,command.action())?;
+        println!("{}",serde_json::to_string(&out)?);
+        return Ok(());
+    }
+    // Qualified desktop primary agent lifetime, not shared cloud-media or
+    // virtual drive helper; existing concurrent helper behavior stays intact.
+    #[cfg(windows)]
+    let _desktop_lease=if let Some(profile)=&a.desktop_profile{
+        let primary=matches!(&a.command,Command::Client{..}|Command::Direct{..}|Command::Wps{seed_only_ephemeral:false,..}
+            |Command::Detach{..}|Command::WpsDetach{..}
+            |Command::Restic{command:ResticCommand::Mount{..}|ResticCommand::DetachWorkspace{..},..});
+        let auxiliary=matches!(&a.command,Command::Mount(_)|Command::Server{shared_workspace:true,..});
+        if primary{Some(cloudsync::workspaces::Registry::user()?.admit_desktop_profile(profile)?)}
+        else if auxiliary{Some(cloudsync::workspaces::Registry::user()?.admit_desktop_auxiliary(profile)?)}
+        else{None}
+    }else{None};
+    #[cfg(windows)]
+    if matches!(&a.command,Command::MachineUninstallCensus){
+        let result=cloudsync::cloud::machine_uninstall_census()?;
+        println!("{}",result);
+        ensure!(result.get("status").and_then(serde_json::Value::as_str)==Some("clear"),"machine removal is blocked; all owning users must disconnect first");
+        return Ok(())
+    }
+    if matches!(&a.command,Command::Wps{..}){
+        use cloudsync::wps::startup::{self,Stage};
+        startup::step(Stage::Environment,cloudsync::cloud::expose_placeholders).map_err(startup::report_failure)?;
+    }else{cloudsync::cloud::expose_placeholders()?;}
     let register=|root:&std::path::Path,state:&std::path::Path,mode:&str,cloud:bool|->Result<()>{
         if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.register(profile,root,state,mode,cloud)?;}Ok(())
     };
@@ -140,6 +312,17 @@ fn run()->Result<()>{
         if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.detached(profile)?;}Ok(())
     };
     match a.command{
+        Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
+        Command::SelectionCapabilities=>unreachable!("reported before backend initialization"),
+        Command::PauseHydrationCapabilities=>unreachable!("reported before backend initialization"),
+        #[cfg(windows)]
+        Command::DirectSelection{..}=>unreachable!("handled before ordinary workspace initialization"),
+        #[cfg(windows)]
+        Command::MachineUninstallCensus=>unreachable!("handled before ordinary workspace initialization"),
+        #[cfg(windows)]
+        Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
+        #[cfg(windows)]
+        Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         Command::StorageTest{storage,write}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;
             if config.backend=="wps"{
@@ -167,10 +350,18 @@ fn run()->Result<()>{
             cloudsync::remote_store::Config::read(&storage)?.open()?.unlock(&path,all_clients_stopped)
         },
         Command::ShellLookup{path}=>{println!("{}",serde_json::to_string(&cloudsync::workspaces::Registry::user()?.select(&path)?)?);Ok(())},
-        Command::ShellExclude{path,include}=>{println!("{}",serde_json::to_string(&cloudsync::workspaces::Registry::user()?.exclude(&path,!include)?)?);Ok(())},
+        Command::ShellExclude{path,include,report_refresh}=>{
+            let registry=cloudsync::workspaces::Registry::user()?;
+            if report_refresh{println!("{}",serde_json::to_string(&registry.exclude_report(&path,!include)?)?);}
+            else{println!("{}",serde_json::to_string(&registry.exclude(&path,!include)?)?);}
+            Ok(())
+        },
+        Command::ShellRefreshExclusions{path}=>cloudsync::workspaces::Registry::user()?.refresh_exclusions(&path),
         Command::CheckUpdate{desktop,download}=>{println!("{}",serde_json::to_string(&cloudsync::update::check(&desktop,download)?)?);Ok(())},
         Command::CheckAgentIdle=>cloudsync::cloud::check_agent_idle(),
         Command::PrepareUninstall=>{
+            #[cfg(windows)]
+            ensure!(_machine_runtime.is_none(),"machine installation removal requires the exclusive machine census, not per-user cleanup");
             cloudsync::cloud::check_agent_idle()?;
             #[cfg(windows)]
             cloudsync::workspaces::Registry::user()?.prepare_uninstall()?;
@@ -198,11 +389,13 @@ fn run()->Result<()>{
                 ResticCommand::Export{snapshot,path,output}=>r::Session::open(&config,&password,None)?.export(&snapshot,&path,&output),
                 ResticCommand::Check{read_data}=>r::check(&config,&password,read_data),
                 ResticCommand::Maintain{hourly,daily,weekly,monthly,last,apply,exclusive}=>{println!("{}",serde_json::to_string(&r::maintain(&config,&password,r::Retention{hourly,daily,weekly,monthly,last},apply,exclusive)?)?);Ok(())},
+                ResticCommand::BackupProfileInspect=>{println!("{}",serde_json::to_string(&r::backup_profile_inspect(&config,&password)?)?);Ok(())},
+                ResticCommand::BindBackupProfile{root,state,expected_repository,revalidate}=>{println!("{}",serde_json::to_string(&r::bind_backup_profile(&root,&state,&config,&password,&expected_repository,revalidate)?)?);Ok(())},
                 ResticCommand::Backup{root,state,label}=>{println!("{}",serde_json::to_string(&r::backup(&root,&state,&config,&password,&label)?)?);Ok(())}
                 #[cfg(windows)]
-                ResticCommand::Mount{root,state,label,snapshot,snapshot_path,remote_check_seconds,quiet_seconds,max_delay_seconds,min_interval_seconds}=>{
+                ResticCommand::Mount{root,state,label,snapshot,snapshot_path,remote_check_seconds,quiet_seconds,max_delay_seconds,min_interval_seconds,pause_hydration}=>{
                     register(&root,&state,"restic",true)?;
-                    let mut workspace=cloudsync::restic_workspace::Mounted::open(&root,&state,&config,&password,&label)?;
+                    let mut workspace=cloudsync::restic_workspace::Mounted::open_with_pause_hydration(&root,&state,&config,&password,&label,pause_hydration)?;
                     workspace.attach(snapshot.as_deref(),&snapshot_path)?;
                     workspace.run(cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)},Duration::from_secs(remote_check_seconds))?;
                     if !cloudsync::cloud::owned_root(&root)?{detached()?;}Ok(())
@@ -216,25 +409,87 @@ fn run()->Result<()>{
                     cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)}),
             }
         }
+        Command::OrdinaryLocal{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}=>cloudsync::run_ordinary_local(cloudsync::OrdinaryLocalOptions{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}),
         Command::Direct{root,state,storage,initialize,check_remote_mtime,delete_remote,once,interval}=>{
-            let config=cloudsync::remote_store::Config::read(&storage)?;
-            register(&root,&state,"direct",false)?;
-            let mut d=cloudsync::direct::Direct::open(&root,&state,&config,initialize,check_remote_mtime,delete_remote)?;
-            if once{d.sync(true)}else{d.run(Duration::from_secs(interval))}
+            use cloudsync::direct::{Direct,StartupIssue};
+            let cli_at=(once&&cloudsync::direct::direct_gap_timing_requested()).then(std::time::Instant::now);
+            let desktop=a.desktop_profile.is_some();
+            let preflight=StartupIssue::report(
+                if let Some(profile)=&a.desktop_profile{Direct::preflight_desktop_index(&root,&state,initialize,profile)}
+                else{Direct::preflight_index(&root,&state,initialize)},StartupIssue::IndexUnverified,desktop)?;
+            let preflight_us=cli_at.map(|start|start.elapsed().as_micros());
+            let config=StartupIssue::report(cloudsync::remote_store::Config::read(&storage),StartupIssue::ConfigUnreadable,desktop)?;
+            let config_us=cli_at.map(|start|start.elapsed().as_micros());
+            let pending=if let Some(profile)=&a.desktop_profile{
+                Some(StartupIssue::report(cloudsync::workspaces::Registry::user()
+                    .and_then(|registry|registry.begin_direct_registration(profile,&root,&state)),StartupIssue::RegistrationRejected,desktop)?)
+            }else{None};
+            let mut d=StartupIssue::report(Direct::open_preflight(&root,&state,&config,initialize,check_remote_mtime,delete_remote,preflight),
+                StartupIssue::DestinationUnverified,desktop)?;
+            if let Some(pending)=pending{StartupIssue::report(pending.commit(&d),StartupIssue::RegistrationRejected,desktop)?;}
+            if let (Some(start),Some(preflight_us),Some(config_total_us))=(cli_at,preflight_us,config_us){
+                if config.backend=="local"{
+                    use std::io::Write;
+                    let _=writeln!(std::io::stderr().lock(),"DIRECT PHASE TIMING phase=cli-startup preflight_us={preflight_us} config_us={} cli_before_sync_us={}",config_total_us-preflight_us,start.elapsed().as_micros());
+                }
+            }
+            if once{d.sync(true)}else{d.run_with_config(Duration::from_secs(interval),&config)}
         }
-        Command::Wps{root,state,storage,once,interval}=>{
-            ensure!(interval>=10,"WPS polling interval must be at least 10 seconds");
-            let config=cloudsync::remote_store::Config::read(&storage)?;
-            ensure!(config.backend=="wps","WPS sync requires a storage configuration with backend 'wps'");
-            let cloud=cloudsync::wps::WpsSyncOptions::from_config(&config)?.cloud_files;
-            register(&root,&state,"wps",cloud)?;
-            let mut sync=cloudsync::wps::WpsSync::open(&root,&state,&config)?;
-            if once{sync.sync(true)?;}else{sync.run(Duration::from_secs(interval))?;}
-            // A detach.request (or a fallback run without a registered Cloud
-            // Filter root) clears the desktop registration just like native mode.
-            #[cfg(windows)]
-            if cloud&&!cloudsync::cloud::owned_root(&root)?{detached()?;}
-            Ok(())
+        Command::Wps{root,state,storage,once,interval,pause_hydration,seed_only_ephemeral,seed_only_metadata_only,seed_only_file,seed_only_remote_id,seed_only_remote_version,seed_only_scope_digest,seed_only_storage_authority,seed_only_provider_signed_storage}=>{
+            use cloudsync::wps::startup::{self,Stage};
+            let mut seed_only_failure_reported=false;
+            let report_seed_only_failure=seed_only_ephemeral&&seed_only_provider_signed_storage&&!seed_only_metadata_only;
+            let result=(||->Result<()>{
+                startup::step(Stage::Options,||{ensure!(interval>=10,"WPS polling interval must be at least 10 seconds");ensure!(!once||pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");Ok(())})?;
+                let config=startup::step(Stage::Configuration,||{
+                    let config=cloudsync::remote_store::Config::read(&storage)?;
+                    ensure!(config.backend=="wps","WPS sync requires a storage configuration with backend 'wps'");
+                    Ok(config)
+                })?;
+                let cloud=startup::step(Stage::Options,||Ok(cloudsync::wps::WpsSyncOptions::from_config(&config)?.cloud_files))?;
+                let mut sync=if seed_only_ephemeral{
+                    ensure!(once&&!cloud,"saved-seed test requires a single ordinary pass");
+                    let scope=cloudsync::wps::sync::SeedOnlyScope::new_with_storage_policy(seed_only_file.ok_or_else(||anyhow::anyhow!("saved-seed test filename required"))?,seed_only_remote_id,seed_only_remote_version,seed_only_scope_digest,seed_only_storage_authority,seed_only_provider_signed_storage)?;
+                    if seed_only_metadata_only{
+                        let receipt=cloudsync::wps::WpsSync::seed_only_metadata_preflight(&state,&config,&scope)?;
+                        println!("WPS SEED ONLY PREFLIGHT {}",receipt);return Ok(())
+                    }
+                    cloudsync::wps::WpsSync::open_reported_seed_only_ephemeral(&root,&state,&config,scope)?
+                }else{
+                    startup::step(Stage::Registration,||register(&root,&state,"wps",cloud))?;
+                    cloudsync::wps::WpsSync::open_reported_with_pause_hydration(&root,&state,&config,pause_hydration)?
+                };
+                let synchronized=startup::step(Stage::Synchronization,||{if once{sync.sync(true)}else{sync.run(Duration::from_secs(interval))}});
+                if let Err(error)=synchronized{
+                    if report_seed_only_failure{println!("WPS SEED ONLY FAILURE {}",sync.seed_only_failure_payload(&error));seed_only_failure_reported=true;}
+                    return Err(error)
+                }
+                // A detach.request (or a fallback run without a registered Cloud
+                // Filter root) clears the desktop registration just like native mode.
+                #[cfg(windows)]
+                if cloud&&!cloudsync::cloud::owned_root(&root).map_err(|e|startup::tag(Stage::CloudProvider,e))?{
+                    detached().map_err(|e|startup::tag(Stage::Registration,e))?;
+                }
+                Ok(())
+            })();
+            if report_seed_only_failure&&!seed_only_failure_reported{if let Err(error)=&result{println!("WPS SEED ONLY FAILURE {}",cloudsync::wps::sync::seed_only_open_failure_json(error));}}
+            result.map_err(startup::report_failure)
+        }
+        Command::WpsSeedOnlyReconcile{root,state,storage,snapshot,snapshot_sha256,name,bytes,sha256,sha1,blake3,remote_id,remote_version,scope_digest,output}=>{
+            let recovered=(||->Result<serde_json::Value>{
+                let config=cloudsync::remote_store::Config::read(&storage)?;
+                let readback=match(remote_id,remote_version,scope_digest.as_deref(),output.as_deref()){
+                    (None,None,None,None)=>None,
+                    (Some(id),Some(version),Some(digest),Some(path)) if id>0&&version>0=>Some((id,version,digest,path)),
+                    _=>anyhow::bail!("pending recovery readback arguments incomplete"),
+                };
+                let args=cloudsync::wps::sync::SeedOnlyPendingRecovery{root:&root,state:&state,snapshot:&snapshot,snapshot_sha256:&snapshot_sha256,name:&name,bytes,sha256:&sha256,sha1:&sha1,blake3:&blake3,readback};
+                cloudsync::wps::sync::seed_only_pending_recovery(&config,&args)
+            })();
+            match recovered{
+                Ok(receipt)=>{println!("WPS SEED ONLY RECOVERY {}",receipt);Ok(())}
+                Err(_)=>{println!("WPS SEED ONLY RECOVERY {}",serde_json::json!({"state":"recovery-unverified","remote_count":"unknown","candidate":null,"pending_preserved":"unverified","business_mutation_requested":false}));Err(anyhow::anyhow!("saved-seed pending recovery was not verified"))}
+            }
         }
         Command::WpsDetach{root,state,storage}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;
@@ -260,8 +515,8 @@ fn run()->Result<()>{
     let history=cloudsync::wps::sync::WpsPathHistory::open(&config,&profile,&path)?;
     match command{
         WpsPathHistoryCommand::List=>{println!("{}",serde_json::to_string(&history.list()?)?);}
-        WpsPathHistoryCommand::DownloadCopy{selection,version,output}=>{
-            history.download_copy(&selection,version,&output)?;
+        WpsPathHistoryCommand::DownloadCopy{selection,version,output,reserve_percent,reserve_bytes}=>{
+            history.download_copy_with_reserve(&selection,version,&output,cloudsync::wps::sync::HistoryCopyReserve{percent:reserve_percent,minimum_bytes:reserve_bytes})?;
             println!("{}",serde_json::json!({"saved":true}));
         }
     }
@@ -275,9 +530,15 @@ fn run()->Result<()>{
   let entries=client.list_histories(group,file,offset,count)?;
   println!("{}",serde_json::to_string(&entries)?);
   }
-  WpsHistoryCommand::Download{group,file,version,output}=>{
-  let entry=client.download_history_to(group,file,version,&output)?;
-  println!("{}",serde_json::to_string(&serde_json::json!({"saved":output,"history_id":entry.id,"file_id":entry.fileid,"fver":entry.fver,"size":entry.fsize,"sha1":entry.fsha}))?);
+  WpsHistoryCommand::Download{group,file,version,output,reserve_percent,reserve_bytes}=>{
+  let entry=cloudsync::wps::sync::HistoryCopyTarget::prepare(&output,cloudsync::wps::sync::HistoryCopyReserve{percent:reserve_percent,minimum_bytes:reserve_bytes})?.download(&client,group,file,version)?;
+  // Keep legacy fields for scripts. WPS verifies the stored representation.
+  println!("{}",serde_json::json!({
+      "saved":output,"history_id":entry.id,"file_id":entry.fileid,"fver":entry.fver,
+      "size":entry.fsize,"sha1":entry.fsha,"size_basis":"stored","sha1_basis":"stored",
+      "output_basis":if client.transform_active() {"decoded"} else {"stored"},
+      "output_size":std::fs::metadata(&output).ok().map(|m|m.len())
+  }));
   }
   WpsHistoryCommand::Restore{group,file,version}=>{
   let value=client.recover_history(group,file,version)?;
@@ -298,8 +559,8 @@ fn run()->Result<()>{
         Command::MountStatus(args)=>cloudsync::vfs_mount::run_status(args),
         Command::StorageUsage(args)=>cloudsync::vfs_mount::run_storage_usage(args),
         Command::IpcServer{pipe,once}=>cloudsync::desktop_ipc::run_server(&pipe,once),
-  Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism}=>{
-            ensure!(interval>0,"invalid interval");register(&root,&state,"native",cloud_files)?;let mut c=Client::open(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files)?;
+  Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration}=>{
+            ensure!(interval>0,"invalid interval");ensure!(!once||pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");register(&root,&state,"native",cloud_files)?;let mut c=Client::open_with_pause_hydration(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files,pause_hydration)?;
             c.set_parallelism(parallelism as usize)?;
             if once{c.sync_once(true)?;}else{c.run(Duration::from_secs(interval),&notify)?;}
             #[cfg(windows)]

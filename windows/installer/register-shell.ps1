@@ -16,6 +16,12 @@ $verbs = @(
     @{ Name='Open'; Id='c41ee697-c171-4b53-bc66-d48830897a46'; Types=@('*','Directory','Drive') },
     @{ Name='Pin'; Id='c41ee697-c171-4b53-bc66-d48830897a47'; Types=@('Directory','Drive') }
 )
+# The Windows 11 sparse package supports * and Directory, but not Drive.
+# Retain the original three Drive-only classic verbs beside modern menus.
+function Get-ClassicVerbTypes($Verb,[bool]$ModernInstalled) {
+    if ($ModernInstalled) { return @($Verb.Types | Where-Object { $_ -eq 'Drive' }) }
+    return @($Verb.Types)
+}
 # Cloud thumbnail handler (IThumbnailProvider). It is registered per user for
 # the common WPS cloud-preview types and preserves whatever handler was
 # effective before, so non-CloudSync files keep their Explorer thumbnails.
@@ -178,24 +184,27 @@ try {
     }
     if (-not $Remove) {
         $packagePath = Join-Path $InstallDirectory 'CloudSync.Shell.msix'
+        $dll = Join-Path $InstallDirectory 'CloudSyncShell.dll'
+        if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Explorer command DLL missing: $dll" }
+        $modernInstalled = $false
         if ($modern -and (Test-Path -LiteralPath $packagePath)) {
             Add-AppxPackage -Path $packagePath -ExternalLocation $InstallDirectory
             if (-not (Get-AppxPackage -Name 'CloudSync.Shell')) { throw 'Explorer package was not registered' }
-        } else {
-            $dll = Join-Path $InstallDirectory 'CloudSyncShell.dll'
-            if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Explorer command DLL missing: $dll" }
-            foreach ($verb in $verbs) {
-                $id = '{' + $verb.Id + '}'
-                $key = $registry.CreateSubKey("$classes\CLSID\$id\InprocServer32",$true)
-                try {
-                    $key.SetValue('',$dll,[Microsoft.Win32.RegistryValueKind]::String)
-                    $key.SetValue('ThreadingModel','Apartment',[Microsoft.Win32.RegistryValueKind]::String)
-                } finally { $key.Dispose() }
-                foreach ($type in $verb.Types) {
-                    $key = $registry.CreateSubKey("$classes\$type\shell\CloudSync.$($verb.Name)",$true)
-                    try { $key.SetValue('ExplorerCommandHandler',$id,[Microsoft.Win32.RegistryValueKind]::String) }
-                    finally { $key.Dispose() }
-                }
+            $modernInstalled = $true
+        }
+        foreach ($verb in $verbs) {
+            $types = @(Get-ClassicVerbTypes $verb $modernInstalled)
+            if ($types.Count -eq 0) { continue }
+            $id = '{' + $verb.Id + '}'
+            $key = $registry.CreateSubKey("$classes\CLSID\$id\InprocServer32",$true)
+            try {
+                $key.SetValue('',$dll,[Microsoft.Win32.RegistryValueKind]::String)
+                $key.SetValue('ThreadingModel','Apartment',[Microsoft.Win32.RegistryValueKind]::String)
+            } finally { $key.Dispose() }
+            foreach ($type in $types) {
+                $key = $registry.CreateSubKey("$classes\$type\shell\CloudSync.$($verb.Name)",$true)
+                try { $key.SetValue('ExplorerCommandHandler',$id,[Microsoft.Win32.RegistryValueKind]::String) }
+                finally { $key.Dispose() }
             }
         }
         Register-ThumbnailProvider

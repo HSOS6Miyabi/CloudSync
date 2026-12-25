@@ -24,6 +24,9 @@ final class Wps365ByteChannel implements SeekableByteChannel {
     private final boolean readable;
     private final boolean writable;
     private final boolean deleteOnClose;
+    // Conservative maximum for a single Java byte array. Seek alone may
+    // exceed this; a write that would materialize it fails before allocation.
+    private static final int MAX_ARRAY_BYTES = Integer.MAX_VALUE - 8;
     private byte[] buf;
     private int size;
     private int pos;
@@ -63,9 +66,14 @@ final class Wps365ByteChannel implements SeekableByteChannel {
         if (!writable) throw new NonWritableChannelException();
         int n = src.remaining();
         if (n == 0) return 0;
-        ensureCapacity(pos + n);
+        long end = (long) pos + n;
+        if (end > MAX_ARRAY_BYTES) throw new IOException("WPS in-memory channel write exceeds its size limit");
+        ensureCapacity((int) end);
+        // A seek after truncate must not expose stale bytes from the old
+        // backing array in the gap between the current end and the write.
+        if (pos > size) Arrays.fill(buf, size, pos, (byte) 0);
         src.get(buf, pos, n);
-        pos += n;
+        pos = (int) end;
         if (pos > size) size = pos;
         modified = true;
         return n;
@@ -73,8 +81,8 @@ final class Wps365ByteChannel implements SeekableByteChannel {
 
     private void ensureCapacity(int needed) {
         if (needed <= buf.length) return;
-        int cap = buf.length;
-        while (cap < needed) cap = Math.max(cap * 2, needed);
+        // Widen before doubling and clamp to the array limit; no int wrap.
+        int cap = (int) Math.min((long) MAX_ARRAY_BYTES, Math.max((long) buf.length * 2, needed));
         buf = Arrays.copyOf(buf, cap);
     }
 

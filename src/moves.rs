@@ -72,13 +72,21 @@ pub fn rename_no_replace(from:&Path,to:&Path)->Result<()>{
     sync_dir(to.parent().context("missing move destination parent")?)?;
     Ok(())
 }
+// Only a completed business observation can retire a pre-rename intent.
+// I/O/DB/partial observation failures retain their actual cause and pending.
+#[derive(Debug)]
+struct ObservedMoveRefusal(&'static str);
+impl std::fmt::Display for ObservedMoveRefusal{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(self.0)}
+}
+impl std::error::Error for ObservedMoveRefusal{}
 fn verify_source(w:&Workspace,db:&Index,m:&MoveRequest)->Result<(Entries,Entries)>{
     let indexed=db.subtree_entries(&m.source)?;
-    ensure!(!indexed.is_empty()&&digest_tree(&indexed,&m.source,true)==m.basis,"stale move revision");
-    ensure!(db.subtree_entries(&m.destination)?.is_empty(),"indexed move destination exists");
+    if indexed.is_empty()||digest_tree(&indexed,&m.source,true)!=m.basis{return Err(ObservedMoveRefusal("stale move revision").into());}
+    if !db.subtree_entries(&m.destination)?.is_empty(){return Err(ObservedMoveRefusal("indexed move destination exists").into());}
     let actual=scan(w,&m.source)?;
-    ensure!(digest_tree(&actual,&m.source,false)==digest_tree(&indexed,&m.source,false),"move source changed");
-    ensure!(!w.inspect(&m.destination,None,true)?.exists(),"move destination exists");
+    if digest_tree(&actual,&m.source,false)!=digest_tree(&indexed,&m.source,false){return Err(ObservedMoveRefusal("move source changed").into());}
+    if w.inspect(&m.destination,None,true)?.exists(){return Err(ObservedMoveRefusal("move destination exists").into());}
     Ok((indexed,actual))
 }
 pub fn execute(w:&Workspace,db:&mut Index,m:MoveRequest)->Result<MoveReceipt>{
@@ -94,6 +102,12 @@ pub fn execute(w:&Workspace,db:&mut Index,m:MoveRequest)->Result<MoveReceipt>{
     db.move_receipt(&p.request)?.context("move did not commit")
 }
 pub fn recover(w:&Workspace,db:&mut Index)->Result<()>{
+    recover_with_verifier(w,db,verify_source)
+}
+fn recover_with_verifier(w:&Workspace,db:&mut Index,verify:impl FnOnce(&Workspace,&Index,&MoveRequest)->Result<(Entries,Entries)>)->Result<()>{
+    recover_with_verifier_and_renamer(w,db,verify,rename_no_replace)
+}
+fn recover_with_verifier_and_renamer(w:&Workspace,db:&mut Index,verify:impl FnOnce(&Workspace,&Index,&MoveRequest)->Result<(Entries,Entries)>,rename:impl FnOnce(&Path,&Path)->Result<()>)->Result<()>{
     let Some(p)=db.pending_move()? else{return Ok(());};
     let m=&p.request;validate_paths(&m.source,&m.destination)?;
     let from=w.inspect(&m.source,None,true)?;let to=w.inspect(&m.destination,None,true)?;
@@ -106,11 +120,15 @@ pub fn recover(w:&Workspace,db:&mut Index)->Result<()>{
         return Ok(());
     }
     if !to.exists()&&from.file_key==p.file_key{
-        if let Err(e)=verify_source(w,db,m){db.clear_move()?;return Err(e);}
-        if let Err(e)=rename_no_replace(&w.path(&m.source)?,&w.path(&m.destination)?){
-            if w.inspect(&m.source,None,true)?.file_key==p.file_key{db.clear_move()?;}
+        if let Err(e)=verify(w,db,m){
+            if e.downcast_ref::<ObservedMoveRefusal>().is_some(){db.clear_move()?;}
             return Err(e);
         }
+        // An ordinary rename error is not completed business evidence. In
+        // particular the rename helper can fail during post-rename directory
+        // sync. Keep the intent; normal recovery will reobserve both names
+        // and identity, then verify the original basis before any retry.
+        rename(&w.path(&m.source)?,&w.path(&m.destination)?)?;
         let old=db.subtree_entries(&m.source)?;
         let dest=scan(w,&m.destination)?;let source=scan(w,&m.source)?;
         ensure!(dest.get(&m.destination).is_some_and(|e|e.file_key==p.file_key),"renamed object changed");
@@ -160,6 +178,140 @@ pub fn clean_move(base:&Entries,unchanged:&Entries,moved:&Entries,source:&str,de
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(any(windows,target_os="linux",target_os="macos"))]
+    #[test]
+    fn pending_move_retains_unknown_verification_and_resumes_once(){
+        use std::io::{Error,ErrorKind};
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("files");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("old")).unwrap();
+        fs::write(root.join("old/one.bin"),b"synthetic one").unwrap();
+        fs::write(root.join("old/two.bin"),b"synthetic two").unwrap();
+        let w=Workspace::open(&root,&state).unwrap();
+        let index=w.state.join("index.db");
+        let mut db=Index::open(&index,&w.root).unwrap();
+        db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+        let indexed=db.subtree_entries("old").unwrap();
+        let actual=scan(&w,"old").unwrap();
+        let request=MoveRequest{id:digest(b"ordinary move with temporary observation error"),
+            epoch:db.epoch().unwrap(),source:"old".into(),destination:"new".into(),basis:digest_tree(&indexed,"old",true)};
+        let pending=MovePending{request:request.clone(),file_key:actual["old"].file_key.clone()};
+        assert!(!pending.file_key.is_empty());
+        db.prepare_move(&pending).unwrap();
+        let seq=db.seq().unwrap();
+        let before_receipts:i64=db.db.query_row("SELECT COUNT(*) FROM move_receipts",[],|r|r.get(0)).unwrap();
+        let mut called=false;
+        let failure=recover_with_verifier(&w,&mut db,|_,_,_|{
+            called=true;
+            Err(Error::new(ErrorKind::Interrupted,"synthetic incomplete observation").into())
+        }).unwrap_err();
+        assert!(called);assert_eq!(failure.downcast_ref::<Error>().unwrap().kind(),ErrorKind::Interrupted);
+        let retained=db.pending_move().unwrap().unwrap();
+        assert_eq!(retained.request,pending.request);assert_eq!(retained.file_key,pending.file_key);
+        assert_eq!(db.seq().unwrap(),seq);assert_eq!(db.subtree_entries("old").unwrap(),indexed);
+        assert!(db.subtree_entries("new").unwrap().is_empty());
+        assert!(db.move_receipt(&request).unwrap().is_none());
+        let count:i64=db.db.query_row("SELECT COUNT(*) FROM move_receipts",[],|r|r.get(0)).unwrap();assert_eq!(count,before_receipts);
+        assert_eq!(scan(&w,"old").unwrap(),actual);
+        assert!(!root.join("new").exists());
+        drop(db);drop(w);
+        let w=Workspace::open(&root,&state).unwrap();
+        let mut db=Index::open(&index,&w.root).unwrap();
+        recover(&w,&mut db).unwrap();
+        assert!(db.pending_move().unwrap().is_none());assert!(db.subtree_entries("old").unwrap().is_empty());
+        assert!(!root.join("old").exists());
+        let after=db.subtree_entries("new").unwrap();
+        assert_eq!(after.len(),indexed.len());
+        for (old,e) in &indexed{
+            let dest=format!("new{}",&old["old".len()..]);
+            assert!(after[&dest].same(e));assert_eq!(after[&dest].object_id,e.object_id);
+            assert_eq!(after[&dest].file_key,e.file_key);
+        }
+        assert_eq!(fs::read(root.join("new/one.bin")).unwrap(),b"synthetic one");
+        assert_eq!(fs::read(root.join("new/two.bin")).unwrap(),b"synthetic two");
+        let ack=db.move_receipt(&request).unwrap().unwrap();
+        assert_eq!(ack.seq,db.seq().unwrap());assert!(ack.seq>seq);
+        let count:i64=db.db.query_row("SELECT COUNT(*) FROM move_receipts",[],|r|r.get(0)).unwrap();assert_eq!(count,before_receipts+1);
+        assert_eq!(execute(&w,&mut db,request).unwrap().seq,ack.seq);
+        assert_eq!(db.seq().unwrap(),ack.seq);
+        let count:i64=db.db.query_row("SELECT COUNT(*) FROM move_receipts",[],|r|r.get(0)).unwrap();assert_eq!(count,before_receipts+1);
+    }
+    #[cfg(any(windows,target_os="linux",target_os="macos"))]
+    #[test]
+    fn pending_move_confirmed_changed_source_still_refuses_without_receipt(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("files");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();fs::create_dir(root.join("old")).unwrap();
+        fs::write(root.join("old/item.bin"),b"synthetic original").unwrap();
+        let w=Workspace::open(&root,&state).unwrap();
+        let mut db=Index::open(&w.state.join("index.db"),&w.root).unwrap();
+        db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+        let indexed=db.subtree_entries("old").unwrap();
+        let request=MoveRequest{id:digest(b"ordinary move known changed source"),
+            epoch:db.epoch().unwrap(),source:"old".into(),destination:"new".into(),basis:digest_tree(&indexed,"old",true)};
+        let pending=MovePending{request:request.clone(),file_key:scan(&w,"old").unwrap()["old"].file_key.clone()};
+        assert!(!pending.file_key.is_empty());db.prepare_move(&pending).unwrap();
+        let seq=db.seq().unwrap();
+        fs::write(root.join("old/item.bin"),b"synthetic ordinary later edit").unwrap();
+        let refused=recover(&w,&mut db).unwrap_err();
+        assert!(refused.downcast_ref::<ObservedMoveRefusal>().is_some());
+        assert_eq!(refused.to_string(),"move source changed");
+        assert!(db.pending_move().unwrap().is_none());
+        assert!(db.move_receipt(&request).unwrap().is_none());assert_eq!(db.seq().unwrap(),seq);
+        assert_eq!(fs::read(root.join("old/item.bin")).unwrap(),b"synthetic ordinary later edit");
+        assert!(!root.join("new").exists());
+    }
+    #[cfg(any(windows,target_os="linux",target_os="macos"))]
+    #[test]
+    fn pending_move_unknown_rename_result_retries_only_after_reobservation(){
+        use std::io::{Error,ErrorKind};
+        #[cfg(windows)]
+        assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("files");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();fs::create_dir(root.join("old")).unwrap();
+        fs::write(root.join("old/item.bin"),b"ordinary rename source").unwrap();
+        fs::write(root.join("neighbor.bin"),b"ordinary untouched neighbor").unwrap();
+        let w=Workspace::open(&root,&state).unwrap();
+        let index=w.state.join("index.db");
+        let mut db=Index::open(&index,&w.root).unwrap();
+        db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+        let indexed=db.subtree_entries("old").unwrap();
+        let request=MoveRequest{id:digest(b"ordinary uncertain rename result"),epoch:db.epoch().unwrap(),
+            source:"old".into(),destination:"new".into(),basis:digest_tree(&indexed,"old",true)};
+        let pending=MovePending{request:request.clone(),file_key:scan(&w,"old").unwrap()["old"].file_key.clone()};
+        assert!(!pending.file_key.is_empty());db.prepare_move(&pending).unwrap();
+        let seq=db.seq().unwrap();
+        let mut called=false;
+        // Synthetic owned-fixture result only: no system fault or rename is
+        // induced. The normal verifier must run before reaching this seam.
+        let e=recover_with_verifier_and_renamer(&w,&mut db,verify_source,|_,_|{
+            called=true;Err(Error::new(ErrorKind::Interrupted,"synthetic uncertain rename result").into())
+        }).unwrap_err();
+        assert!(called);assert_eq!(e.downcast_ref::<Error>().unwrap().kind(),ErrorKind::Interrupted);
+        let retained=db.pending_move().unwrap().unwrap();
+        assert_eq!(retained.request,pending.request);assert_eq!(retained.file_key,pending.file_key);
+        assert_eq!(db.seq().unwrap(),seq);assert_eq!(db.subtree_entries("old").unwrap(),indexed);
+        assert!(db.subtree_entries("new").unwrap().is_empty());assert!(db.move_receipt(&request).unwrap().is_none());
+        assert_eq!(fs::read(root.join("old/item.bin")).unwrap(),b"ordinary rename source");
+        assert!(!root.join("new").exists());
+        drop(db);drop(w);
+        let w=Workspace::open(&root,&state).unwrap();
+        let mut db=Index::open(&index,&w.root).unwrap();
+        recover(&w,&mut db).unwrap();
+        assert!(db.pending_move().unwrap().is_none());assert!(!root.join("old").exists());
+        let after=db.subtree_entries("new").unwrap();assert_eq!(after.len(),indexed.len());
+        for (p,e) in &indexed{
+            let dest=format!("new{}",&p["old".len()..]);assert!(after[&dest].same(e));
+            assert_eq!(after[&dest].object_id,e.object_id);assert_eq!(after[&dest].file_key,e.file_key);
+        }
+        assert_eq!(fs::read(root.join("new/item.bin")).unwrap(),b"ordinary rename source");
+        assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),b"ordinary untouched neighbor");
+        let ack=db.move_receipt(&request).unwrap().unwrap();assert_eq!(ack.seq,db.seq().unwrap());
+        assert_eq!(execute(&w,&mut db,request).unwrap().seq,ack.seq);
+        assert_eq!(db.db.query_row("SELECT COUNT(*) FROM move_receipts",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
     #[test]
     fn no_replace_rename_preserves_destination(){
         let t=tempfile::tempdir().unwrap();let a=t.path().join("a");let b=t.path().join("b");

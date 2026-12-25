@@ -13,7 +13,7 @@
 //!   a destructive operation. Root containers are never renamed or deleted.
 
 use wps365_sdk::client::{TransferProgress, WpsClient, WpsFile, WpsIdentity, WpsSpace};
-use super::explorer_progress::ExplorerPlan;
+use super::explorer_progress::{Direction,ExplorerPlan};
 use crate::cloud::{self, wps_placeholder_at, WpsCloud};
 use crate::exclusions::Rules;
 use crate::model::{self, Entry, Entries, Workspace};
@@ -29,6 +29,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_REMOTE_NODES: usize = 500_000;
 const MAX_DEPTH: usize = 96;
+
+// A missing workspace fingerprint cannot establish the transform provenance
+// of an existing upload journal, whether pending or previously confirmed.
+fn missing_transform_fingerprint_has_history(db:&Connection)->Result<bool>{
+    let kind:Option<String>=db.query_row("SELECT type FROM sqlite_master WHERE name='wps_upload_revision' COLLATE NOCASE",[],|r|r.get(0)).optional()?;
+    Ok(match kind.as_deref(){
+        None=>false,
+        Some("table")=>db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision)",[],|r|r.get::<_,i64>(0))?!=0,
+        Some(_)=>true,
+    })
+}
+
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Options {
@@ -77,8 +89,62 @@ fn default_thumbnail_policy() -> String {
     "local".into()
 }
 
+// New explicit deletion policies are distinct from the legacy bool contract.
+// Old profiles with no mode keys retain original meaning and serialization.
+// Active mode support is capability-gated before Workspace/account startup.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ExplicitDeleteMode{Off,Recycle,Permanent}
+// Separate, versioned, fail-closed descriptor; do not add keys to the
+// existing normal CLI capabilities or Options serde schema. A future owner
+// may explicitly request a fresh qualified descriptor, not synthesize it
+// from a configured mode, provider brand, or generic Windows file support.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+pub(crate) struct WpsRecycleCapabilitiesV1{
+    schema:u8,provider:&'static str,explicit_off:bool,
+    local_recycle_exact:bool,remote_recycle_exact:bool,
+    recycle_restore_exact:bool,remote_permanent_exact:bool,
+    restore_status:&'static str,
+}
+pub(crate) fn wps_recycle_capabilities_v1()->WpsRecycleCapabilitiesV1{
+    WpsRecycleCapabilitiesV1{schema:1,provider:"wps",explicit_off:true,
+        local_recycle_exact:false,remote_recycle_exact:false,recycle_restore_exact:false,
+        remote_permanent_exact:false,restore_status:"unsupported"}
+}
+fn explicit_delete_mode(config:&Config,key:&str,legacy_key:&str)->Result<Option<ExplicitDeleteMode>>{
+    let Some(value)=config.options.get(key) else{return Ok(None)};
+    ensure!(!config.options.contains_key(legacy_key),
+        "WPS deletion policy is unsupported by this version; ambiguous explicit mode and legacy flag");
+    let mode=match value.as_str(){
+        "off"=>ExplicitDeleteMode::Off,
+        "recycle"=>ExplicitDeleteMode::Recycle,
+        "permanent"=>ExplicitDeleteMode::Permanent,
+        _=>bail!("WPS deletion policy is unsupported by this version; unrecognized explicit mode"),
+    };
+    // Off has no deletion side effect and may be selected now. A future actual
+    // local recycling adapter requires a qualified native owner, durable intent
+    // and observed per-item receipt. Remote recycle/restore and purge require
+    // qualified selected-object identity and durable one-attempt semantics.
+    // An explicit active choice must never fall back to an old bool operation.
+    // Until actual owner-bound recycle/restore proof exists, report and
+    // enforce the same closed capability. In particular, documented normal
+    // batch/delete does not establish exact original-object restoration.
+    let capabilities=wps_recycle_capabilities_v1();
+    ensure!(mode==ExplicitDeleteMode::Off&&capabilities.explicit_off,
+        "WPS deletion policy is unsupported by this version; requested active mode is not qualified");
+    Ok(Some(mode))
+}
+
 impl Options {
     pub fn from_config(config: &Config) -> Result<Self> {
+        let explicit_remote=explicit_delete_mode(config,"delete_remote_mode","delete_remote")?;
+        let explicit_local=explicit_delete_mode(config,"delete_local_mode","delete_local")?;
+        if explicit_remote.is_some()||explicit_local.is_some(){
+            // A newly versioned choice may not silently enable the other
+            // direction through an absent legacy default.
+            ensure!((explicit_remote.is_some()||config.options.contains_key("delete_remote"))&&
+                (explicit_local.is_some()||config.options.contains_key("delete_local")),
+                "WPS deletion policy is unsupported by this version; both directions must be specified");
+        }
         let scope = config.options.get("scope").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_else(|| "drive".into());
         ensure!(matches!(scope.as_str(), "drive" | "folders"), "WPS option scope must be 'drive' or 'folders'");
         let folders = config.options.get("folders").cloned().unwrap_or_default();
@@ -110,8 +176,8 @@ impl Options {
         Ok(Self {
             scope,
             folders,
-            delete_remote: boolean("delete_remote", true)?,
-            delete_local: boolean("delete_local", true)?,
+            delete_remote: if explicit_remote==Some(ExplicitDeleteMode::Off){false}else{boolean("delete_remote",true)?},
+            delete_local: if explicit_local==Some(ExplicitDeleteMode::Off){false}else{boolean("delete_local",true)?},
             check_seconds,
             cloud_files: boolean("cloud_files", false)?,
             conflict_policy,
@@ -121,7 +187,11 @@ impl Options {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct UploadRevision { id:String, hash:String, size:u64 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Baseline {
+    #[serde(default)]
+    upload_revision: Option<UploadRevision>,
     kind: String,
     hash: String,
     size: u64,
@@ -150,6 +220,7 @@ impl Baseline {
     }
     fn from_parts(local: &Entry, remote: &WpsFile, parent_id: i64) -> Self {
         Self {
+            upload_revision: None,
             kind: if remote.is_folder() { "dir".into() } else { "file".into() },
             hash: local.hash.clone(),
             size: local.size,
@@ -167,6 +238,7 @@ impl Baseline {
     }
     fn dir(group_id: i64, remote_id: i64, parent_id: i64, remote_name: &str, remote_mtime: i64, fver: i64) -> Self {
         Self {
+            upload_revision: None,
             kind: "dir".into(),
             hash: String::new(),
             size: 0,
@@ -291,17 +363,748 @@ impl Action {
     }
 }
 
+// Dedicated seed-only mapping is narrower than ordinary WPS display-name
+// sanitization. Never adopt a lossy or truncated alias as the local component.
+fn seed_only_local_component(provider_name:&str,folder_id:i64)->Result<String>{
+    let mapped=safe_segment(provider_name,folder_id);
+    let stem=provider_name.split('.').next().unwrap_or("");
+    let superscript_device=matches!(stem.to_ascii_uppercase().as_str(),
+        "COM\u{b9}"|"COM\u{b2}"|"COM\u{b3}"|"LPT\u{b9}"|"LPT\u{b2}"|"LPT\u{b3}");
+    ensure!(!provider_name.is_empty()&&!provider_name.starts_with('.')&&provider_name.len()<=170&&
+        !provider_name.contains(['/', '\\', ':', '\0'])&&
+        !superscript_device&&!stem.ends_with(' ')&&model::valid_path(provider_name)&&
+        !provider_name.eq_ignore_ascii_case(model::WORK)&&mapped==provider_name,
+        "saved-seed selected-folder local component is not exact and ordinary");
+    Ok(mapped)
+}
+fn seed_only_require_same_root(expected:&Root,observed:&Root)->Result<()>{
+    ensure!(expected.group_id==observed.group_id&&expected.folder_id==observed.folder_id&&expected.display==observed.display,
+        "saved-seed selected root changed");
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn saved_seed_only_selected_root_receipt_rejects_rename_and_identity_change(){
+    let expected=Root{display:"Folder".into(),group_id:11,folder_id:22};
+    assert!(seed_only_require_same_root(&expected,&Root{display:"Folder".into(),group_id:11,folder_id:22}).is_ok());
+    assert!(seed_only_require_same_root(&expected,&Root{display:"folder".into(),group_id:11,folder_id:22}).is_err());
+    assert!(seed_only_require_same_root(&expected,&Root{display:"Other".into(),group_id:11,folder_id:22}).is_err());
+    assert!(seed_only_require_same_root(&expected,&Root{display:"Folder".into(),group_id:12,folder_id:22}).is_err());
+    assert!(seed_only_require_same_root(&expected,&Root{display:"Folder".into(),group_id:11,folder_id:23}).is_err());
+}
+fn seed_only_component_wire(component:&str)->Result<String>{
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine as _};
+    let checked=seed_only_local_component(component,1)?;
+    let encoded=URL_SAFE_NO_PAD.encode(checked.as_bytes());
+    ensure!(!encoded.is_empty()&&encoded.len()<=227,"saved-seed local component receipt exceeds bound");
+    Ok(encoded)
+}
+/// One explicit ordinary synthetic file; remote identity is absent only for
+/// the initial upload. Caller must establish ownership of the test folder.
+#[derive(Clone,Debug)]
+pub struct SeedOnlyScope{name:String,remote:Option<(i64,i64)>,expected_scope_digest:Option<String>,approved_authorities:Vec<String>,allow_provider_signed_storage:bool}
+impl SeedOnlyScope{
+    pub fn new(name:String,id:Option<i64>,version:Option<i64>,expected_scope_digest:Option<String>,authorities:Vec<String>)->Result<Self>{
+        Self::new_with_storage_policy(name,id,version,expected_scope_digest,authorities,false)
+    }
+    pub fn new_with_storage_policy(name:String,id:Option<i64>,version:Option<i64>,expected_scope_digest:Option<String>,authorities:Vec<String>,allow_provider_signed_storage:bool)->Result<Self>{
+        ensure!(!allow_provider_signed_storage||authorities.is_empty(),"saved-seed provider signed storage cannot mix fixed authorities");
+        ensure!(!name.is_empty()&&name.len()<=128&&name.as_bytes()[0].is_ascii_alphanumeric()&&
+            name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-'))&&model::valid_path(&name)&&safe_segment(&name,1)==name,
+            "invalid saved-seed test filename");
+        let remote=match(id,version){(None,None)=>None,(Some(id),Some(version)) if id>0&&version>0=>Some((id,version)),_=>bail!("invalid saved-seed remote identity")};
+        ensure!(expected_scope_digest.as_ref().is_none_or(|d|crate::ordinary_file::valid_digest(d)),
+            "invalid saved-seed scope digest");
+        Ok(Self{name,remote,expected_scope_digest,approved_authorities:WpsClient::checked_seed_only_storage_authorities(&authorities)?,allow_provider_signed_storage})
+    }
+    fn digest(&self,binding:&str,component:&str)->Result<String>{
+        ensure!(crate::ordinary_file::valid_digest(binding),"saved-seed authenticated binding unavailable");
+        let component=seed_only_local_component(component,1)?;
+        // Old explicit fixed authorities keep the V3 local mapping digest.
+        // A provider-returned signed address policy is not a wildcard list and
+        // has a distinct domain, requiring a fresh matching metadata receipt.
+        if self.allow_provider_signed_storage{
+            Ok(model::digest(&serde_json::to_vec(&("CloudSync/WPS-seed-only-scope/v4-provider-signed",binding,&component,&self.name,self.remote,&self.approved_authorities,true))?))
+        }else{
+            Ok(model::digest(&serde_json::to_vec(&("CloudSync/WPS-seed-only-scope/v3",binding,&component,&self.name,self.remote,&self.approved_authorities))?))
+        }
+    }
+    fn selection(options:&Options)->Result<(i64,i64)>{
+        let selected=super::parse_folders(&options.folders)?;
+        ensure!(!options.cloud_files&&!options.delete_local&&!options.delete_remote&&options.scope=="folders"&&
+            selected.len()==1&&selected[0].0>0&&selected[0].1>0,
+            "saved-seed test requires one selected ordinary WPS folder with both deletion flags off");
+        Ok(selected[0])
+    }
+    fn check_remote(&self,group:i64,parent:i64,files:&[WpsFile])->Result<()>{
+        match(self.remote,files){
+            (None,[])=>Ok(()),
+            (Some((id,version)),[file]) if file.id==id&&file.fver==version&&file.groupid==group&&file.parentid==parent&&
+                file.ftype=="file"&&!file.deleted&&file.fname==self.name&&file.fsize>=0=>Ok(()),
+            _=>bail!("saved-seed test folder contents do not match the authorized synthetic item"),
+        }
+    }
+    fn observe(&self,client:&WpsClient,group:i64,parent:i64)->Result<(Root,Vec<WpsFile>)>{
+        let (folder,files)=client.seed_only_test_folder(group,parent)
+            .map_err(|_|anyhow::anyhow!("saved-seed selected-folder metadata unavailable"))?;
+        self.check_remote(group,parent,&files)?;
+        let display=seed_only_local_component(&folder.name,parent)?;
+        Ok((Root{display,group_id:group,folder_id:parent},files))
+    }
+}
+#[cfg(test)]
+#[test]
+fn saved_seed_only_provider_signed_scope_has_distinct_receipt_and_rejects_mixed_policy()->Result<()>{
+    let name="synthetic.bin".to_owned();let binding="a".repeat(64);
+    let fixed=SeedOnlyScope::new(name.clone(),None,None,None,vec![])?;
+    let explicit_fixed=SeedOnlyScope::new_with_storage_policy(name.clone(),None,None,None,vec![],false)?;
+    let dynamic=SeedOnlyScope::new_with_storage_policy(name.clone(),None,None,None,vec![],true)?;
+    assert_eq!(fixed.digest(&binding,"Folder")?,explicit_fixed.digest(&binding,"Folder")?);
+    assert_ne!(fixed.digest(&binding,"Folder")?,dynamic.digest(&binding,"Folder")?);
+    assert_ne!(dynamic.digest(&binding,"Folder")?,dynamic.digest(&binding,"folder")?);
+    assert!(SeedOnlyScope::new_with_storage_policy(name.clone(),None,None,None,vec!["fixture.invalid".into()],true).is_err());
+    let known=SeedOnlyScope::new_with_storage_policy(name,Some(7),Some(2),None,vec![],true)?;
+    assert!(known.allow_provider_signed_storage);assert_ne!(known.digest(&binding,"Folder")?,dynamic.digest(&binding,"Folder")?);
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn saved_seed_only_scope_refuses_unknown_or_wrong_identity_without_mutation(){
+    let name="cs-synthetic.bin".to_owned();
+    let empty=SeedOnlyScope::new(name.clone(),None,None,None,vec![]).unwrap();
+    let known=SeedOnlyScope::new(name.clone(),Some(10),Some(2),None,vec![]).unwrap();
+    let binding="a".repeat(64);
+    assert_ne!(empty.digest(&binding,"Fixture").unwrap(),known.digest(&binding,"Fixture").unwrap());
+    assert_ne!(known.digest(&binding,"Fixture").unwrap(),known.digest(&"b".repeat(64),"Fixture").unwrap());
+    let mut approved=known.clone();approved.approved_authorities=vec!["fixture.invalid".into()];
+    assert_ne!(known.digest(&binding,"Fixture").unwrap(),approved.digest(&binding,"Fixture").unwrap());
+    assert_ne!(known.digest(&binding,"Fixture").unwrap(),known.digest(&binding,"fixture").unwrap());
+    assert_ne!(known.digest(&binding,"Fixture").unwrap(),known.digest(&binding,"Other").unwrap());
+    let f=WpsFile{id:10,groupid:7,parentid:8,fname:name,ftype:"file".into(),fver:2,fsize:3,..WpsFile::default()};
+    assert!(empty.check_remote(7,8,&[]).is_ok());
+    assert!(empty.check_remote(7,8,&[f.clone()]).is_err());
+    assert!(known.check_remote(7,8,&[f.clone()]).is_ok());
+    assert!(known.check_remote(7,8,&[]).is_err());
+    let mut wrong=f.clone();wrong.fver+=1;assert!(known.check_remote(7,8,&[wrong]).is_err());
+    let mut wrong=f.clone();wrong.fname="unknown".into();assert!(known.check_remote(7,8,&[wrong]).is_err());
+    let mut wrong=f.clone();wrong.parentid+=1;assert!(known.check_remote(7,8,&[wrong]).is_err());
+    assert!(known.check_remote(7,8,&[f.clone(),f]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn saved_seed_only_local_component_rejects_lossy_or_case_alias_and_bounds_wire(){
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine as _};
+    for valid in ["CloudSync-test","中文测试", "test 2", "x.y"]{
+        let component=seed_only_local_component(valid,17).unwrap();
+        assert_eq!(component,valid);
+        let wire=seed_only_component_wire(&component).unwrap();
+        assert_eq!(URL_SAFE_NO_PAD.decode(&wire).unwrap(),valid.as_bytes());
+        assert!(wire.len()<=227);
+    }
+    for invalid in ["",".","..",".hidden",".hidden.txt","../x","a/b","a\\b","a:b","name.","name "," name","CON","CON .txt","COM\u{b9}","com\u{b2}.txt","COM\u{b3}","LPT\u{b9}.txt","lpt\u{b2}","LPT\u{b3}.bin","<x>","a\0b",model::WORK]{
+        assert!(seed_only_local_component(invalid,17).is_err());
+    }
+    assert!(seed_only_local_component(&"a".repeat(171),17).is_err());
+    assert!(seed_only_local_component("a/b",17).is_err()); // no adoption of a_b alias
+    assert!(seed_only_local_component("a_b",17).is_ok());
+    assert_ne!(seed_only_component_wire("Folder").unwrap(),seed_only_component_wire("folder").unwrap());
+}
+#[cfg(test)]
+fn seed_only_persist_download(file:tempfile::NamedTempFile,dest:&Path)->Result<()>{
+    ensure!(fs::symlink_metadata(dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "saved-seed download destination is not absent");
+    file.persist_noclobber(dest).map_err(|_|anyhow::anyhow!("saved-seed download no-clobber publication refused"))?;
+    Ok(())
+}
+#[cfg(all(test,windows))]
+#[test]
+fn saved_seed_only_original_handle_refuses_replace_or_writer()->Result<()>{
+    use std::io::Write;
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir()?;let path=t.path().join("source.bin");
+    let mut initial=fs::File::create(&path)?;initial.write_all(b"synthetic held source")?;initial.sync_all()?;drop(initial);
+    let meta=fs::symlink_metadata(&path)?;
+    let entry=Entry{kind:"file".into(),size:meta.len(),hash:blake3::hash(b"synthetic held source").to_hex().to_string(),file_key:model::file_key(&path,&meta),..Entry::default()};
+    let (file,id)=seed_only_open_original(&path,&entry)?;
+    assert!(!id.is_empty());assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+    assert!(fs::remove_file(&path).is_err());assert!(fs::rename(&path,t.path().join("other.bin")).is_err());
+    assert_eq!(seed_only_source_identity(&file)?.1,id);
+    let mut wrong=entry.clone();wrong.file_key="invalid".into();assert!(seed_only_open_original(&path,&wrong).is_err());
+    drop(file);assert_eq!(fs::read(&path)?.as_slice(),b"synthetic held source".as_slice());Ok(())
+}
+#[cfg(test)]
+#[test]
+fn saved_seed_only_download_noclobber_preserves_existing_file(){ use std::io::Write;
+    let t=tempfile::tempdir().unwrap();let dest=t.path().join("fixture.bin");
+    fs::write(&dest,b"existing synthetic").unwrap();
+    let mut staged=tempfile::NamedTempFile::new_in(t.path()).unwrap();staged.write_all(b"new synthetic").unwrap();
+    assert!(seed_only_persist_download(staged,&dest).is_err());assert_eq!(fs::read(&dest).unwrap(),b"existing synthetic");
+    let mut staged=tempfile::NamedTempFile::new_in(t.path()).unwrap();staged.write_all(b"new synthetic").unwrap();
+    let absent=t.path().join("absent.bin");seed_only_persist_download(staged,&absent).unwrap();
+    assert_eq!(fs::read(&absent).unwrap(),b"new synthetic");
+}
+/// Publish a planned absent ordinary destination without replacing a late arrival.
+/// The caller must still establish its ordinary workspace/path invariants; this
+/// is a no-clobber leaf publication, not an ancestor lease or an existing-file CAS.
+fn persist_absent_ordinary_download(file:tempfile::NamedTempFile,dest:&Path,path:&str)->Result<()>{
+    file.persist_noclobber(dest).map_err(|e|anyhow!("replace local file {path}: {}",e.error))?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_absent_download_never_clobbers_late_arrival()->Result<()>{
+    use std::io::Write;
+    let t=tempfile::tempdir()?;
+    let dest=t.path().join("late.bin");
+    let mut staged=tempfile::NamedTempFile::new_in(t.path())?;
+    staged.write_all(b"remote synthetic")?;
+    assert!(!dest.exists());
+    // A local file arrives after the planner's final absent observation.
+    fs::write(&dest,b"local late synthetic")?;
+    let prior=model::file_key(&dest,&fs::symlink_metadata(&dest)?);
+    #[cfg(any(unix,windows))]
+    assert!(!prior.is_empty(),"owned fixture identity unavailable");
+    assert!(persist_absent_ordinary_download(staged,&dest,"late.bin").is_err());
+    assert_eq!(fs::read(&dest)?,b"local late synthetic");
+    assert_eq!(model::file_key(&dest,&fs::symlink_metadata(&dest)?),prior);
+
+    let absent=t.path().join("absent.bin");
+    let mut staged=tempfile::NamedTempFile::new_in(t.path())?;
+    staged.write_all(b"remote synthetic")?;
+    persist_absent_ordinary_download(staged,&absent,"absent.bin")?;
+    assert_eq!(fs::read(&absent)?,b"remote synthetic");
+    Ok(())
+}
+
+// WPS allocates the conflict name in the original item's directory. Windows
+// MoveFileExW with zero flags must not replace an existing destination or copy
+// across volumes. This protects the target leaf only, not the source identity
+// or ancestor path from concurrent changes; no automatic rollback on failure.
+#[cfg(windows)]
+fn move_wps_conflict_copy(from:&Path,to:&Path)->std::io::Result<()>{
+    use std::os::windows::ffi::OsStrExt;
+    if !from.is_absolute()||!to.is_absolute()||from.parent().is_none()||from.parent()!=to.parent()||from==to{
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"invalid WPS conflict copy paths"));
+    }
+    let wide=|p:&Path|->std::io::Result<Vec<u16>>{
+        let mut out=p.as_os_str().encode_wide().collect::<Vec<_>>();
+        if out.contains(&0){return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"invalid WPS conflict copy path"));}
+        out.push(0);Ok(out)
+    };
+    let f=wide(from)?;let t=wide(to)?;
+    if unsafe{windows_sys::Win32::Storage::FileSystem::MoveFileExW(f.as_ptr(),t.as_ptr(),0)}==0{
+        Err(std::io::Error::last_os_error())
+    }else{Ok(())}
+}
+// Retain existing non-Windows rename semantics in this Windows-focused repair.
+#[cfg(not(windows))]
+fn move_wps_conflict_copy(from:&Path,to:&Path)->std::io::Result<()>{fs::rename(from,to)}
+
+fn persist_wps_canonical_conflict(file:tempfile::NamedTempFile,dest:&Path,path:&str)->Result<()>{
+    file.persist_noclobber(dest).map_err(|e|anyhow!("install canonical conflict file {path}: {}",e.error))?;
+    Ok(())
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn ordinary_conflict_publication_preserves_both_late_arrivals()->Result<()>{
+    use std::io::Write;
+    let t=tempfile::tempdir()?;let root=t.path().canonicalize()?;
+    let original=root.join("original.bin");let target=root.join("conflict.bin");
+    fs::write(&original,b"local conflict original")?;
+    let old=model::file_key(&original,&fs::symlink_metadata(&original)?);
+    assert!(!old.is_empty());
+    assert!(!target.exists());
+    // Target appeared after unique conflict name allocation.
+    fs::write(&target,b"independent late target")?;
+    let late_target=model::file_key(&target,&fs::symlink_metadata(&target)?);
+    assert!(!late_target.is_empty());
+    assert!(move_wps_conflict_copy(&original,&target).is_err());
+    assert_eq!(fs::read(&original)?,b"local conflict original");
+    assert_eq!(fs::read(&target)?,b"independent late target");
+    assert_eq!(model::file_key(&original,&fs::symlink_metadata(&original)?),old);
+    assert_eq!(model::file_key(&target,&fs::symlink_metadata(&target)?),late_target);
+    let copy=root.join("conflict-second.bin");
+    move_wps_conflict_copy(&original,&copy)?;
+    assert!(!original.exists());assert_eq!(model::file_key(&copy,&fs::symlink_metadata(&copy)?),old);
+    let mut staged=tempfile::NamedTempFile::new_in(&root)?;staged.write_all(b"remote conflict replacement")?;
+    // A third independent local version appears after a successful preservation move.
+    fs::write(&original,b"independent late original")?;
+    let late_original=model::file_key(&original,&fs::symlink_metadata(&original)?);
+    assert!(!late_original.is_empty());
+    assert!(persist_wps_canonical_conflict(staged,&original,"original.bin").is_err());
+    assert_eq!(fs::read(&original)?,b"independent late original");
+    assert_eq!(fs::read(&copy)?,b"local conflict original");
+    assert_eq!(fs::read(&target)?,b"independent late target");
+    assert_eq!(model::file_key(&original,&fs::symlink_metadata(&original)?),late_original);
+    assert_eq!(model::file_key(&copy,&fs::symlink_metadata(&copy)?),old);
+    assert_eq!(model::file_key(&target,&fs::symlink_metadata(&target)?),late_target);
+    let fresh=root.join("canonical-fresh.bin");
+    let mut staged=tempfile::NamedTempFile::new_in(&root)?;staged.write_all(b"remote conflict replacement")?;
+    persist_wps_canonical_conflict(staged,&fresh,"canonical-fresh.bin")?;
+    assert_eq!(fs::read(&fresh)?,b"remote conflict replacement");
+    Ok(())
+}
+
+// Seed-only ordinary source identity. The held read handle denies write/delete
+// sharing and is retained with its selected-directory lease through RESULT.
+#[cfg(windows)]
+fn seed_only_source_identity(file:&fs::File)->Result<(String,String)>{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,GetFileInformationByHandleEx,BY_HANDLE_FILE_INFORMATION,FileIdInfo,FILE_ID_INFO};
+    let _=crate::managed_local_security::locked_id(file)?;
+    let mut old:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut old)}!=0&&old.dwVolumeSerialNumber!=0&&
+        (old.nFileIndexHigh!=0||old.nFileIndexLow!=0),"saved-seed source identity unavailable");
+    let mut full:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+    ensure!(unsafe{GetFileInformationByHandleEx(file.as_raw_handle() as _,FileIdInfo,(&mut full as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0&&
+        full.VolumeSerialNumber!=0&&full.FileId.Identifier!=[0;16],"saved-seed full source identity unavailable");
+    let legacy=format!("{:x}:{:x}",old.dwVolumeSerialNumber,((old.nFileIndexHigh as u64)<<32)|old.nFileIndexLow as u64);
+    let id=full.FileId.Identifier.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    Ok((legacy,format!("{:016x}:{id}",full.VolumeSerialNumber)))
+}
+#[cfg(windows)]
+fn seed_only_open_original(path:&Path,entry:&Entry)->Result<(fs::File,String)>{
+    use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
+    let before=fs::symlink_metadata(path)?;
+    ensure!(before.is_file()&&before.file_attributes()&0x400==0&&entry.kind=="file"&&!entry.file_key.is_empty(),"saved-seed original not ordinary");
+    let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let (legacy,physical)=seed_only_source_identity(&file)?;
+    let meta=fs::symlink_metadata(path)?;
+    ensure!(meta.is_file()&&meta.file_attributes()&0x400==0&&legacy==entry.file_key&&model::file_key(path,&meta)==legacy&&file.metadata()?.len()==entry.size,
+        "saved-seed original identity changed before staging");
+    Ok((file,physical))
+}
+#[cfg(windows)]
+fn seed_only_held_path_matches(file:&fs::File,path:&Path)->Result<()>{
+    use std::os::windows::{ffi::OsStrExt,io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let parent=path.parent().context("saved-seed held parent unavailable")?;
+    crate::managed_local_security::ordinary(parent,true)?;
+    let expected=parent.canonicalize()?.join(path.file_name().context("saved-seed held leaf unavailable")?);
+    ensure!(expected==path,"saved-seed held namespace not canonical");
+    let expected:Vec<u16>=expected.as_os_str().encode_wide().collect();
+    let mut actual=vec![0u16;32768];
+    let n=unsafe{GetFinalPathNameByHandleW(file.as_raw_handle() as _,actual.as_mut_ptr(),actual.len() as u32,0)} as usize;
+    ensure!(n>0&&n<actual.len()&&actual[..n]==expected,"saved-seed held namespace changed");Ok(())
+}
+#[cfg(windows)]
+fn seed_only_verify_parent(file:&fs::File,path:&Path,private:bool)->Result<()>{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}!=0&&
+        info.dwFileAttributes&0x410==0x10&&info.dwVolumeSerialNumber!=0&&
+        (info.nFileIndexHigh!=0||info.nFileIndexLow!=0),"saved-seed ordinary directory handle unavailable");
+    let id=format!("{:08x}:{:08x}{:08x}",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow);
+    crate::managed_local_security::local_ntfs(path)?;
+    ensure!(crate::managed_local_security::identity(path,true)?==id,"saved-seed held directory identity changed");
+    seed_only_held_path_matches(file,path)?;
+    if private{crate::managed_local_security::private_dir(path)?;}
+    Ok(())
+}
+#[cfg(windows)]
+fn seed_only_hold_archive_parent(path:&Path)->Result<fs::File>{
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
+    crate::managed_local_security::private_dir(path)?;
+    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    seed_only_verify_parent(&file,path,true)?;Ok(file)
+}
+struct SeedOnlyHeldOriginal{file:fs::File,_parent:fs::File,path:PathBuf,entry:Entry,physical:String}
+impl SeedOnlyHeldOriginal{
+    #[cfg(windows)]
+    fn verify(&mut self,path:&Path,expected_hash:&str,expected_size:u64)->Result<()>{
+        use std::os::windows::fs::MetadataExt;
+        use std::io::{Seek,SeekFrom};
+        ensure!(path==self.path&&self.entry.hash==expected_hash&&self.entry.size==expected_size,"saved-seed original expected identity changed");
+        let expected_key=&self.entry.file_key;let expected_physical=&self.physical;
+        let parent=path.parent().context("saved-seed original parent unavailable")?;
+        let parent_handle=&self._parent;
+        let check=|file:&fs::File|->Result<()>{
+            seed_only_verify_parent(parent_handle,parent,false)?;
+            seed_only_held_path_matches(file,path)?;
+            let meta=fs::symlink_metadata(path)?;let (legacy,physical)=seed_only_source_identity(file)?;
+            ensure!(meta.is_file()&&meta.file_attributes()&0x400==0&&legacy.as_str()==expected_key.as_str()&&physical.as_str()==expected_physical.as_str()&&
+                model::file_key(path,&meta)==legacy&&file.metadata()?.len()==expected_size,"saved-seed original physical identity changed");Ok(())
+        };
+        check(&self.file)?;self.file.seek(SeekFrom::Start(0))?;
+        let got=crate::ordinary_file::copy_checked(&mut self.file,&mut std::io::sink(),expected_size)?;
+        ensure!(got.size==expected_size&&got.digest==expected_hash,"saved-seed original held bytes changed");
+        check(&self.file)?;Ok(())
+    }
+    #[cfg(not(windows))]
+    fn verify(&mut self,_:&Path,_:&str,_:u64)->Result<()>{bail!("saved-seed original handle unsupported")}
+}
+// Seed-only download publication retains the actual exclusively held new file,
+// not a pathname re-open or an ordinary Workspace::inspect result.
+struct SeedOnlyHeldDownload{file:fs::File,_parent:fs::File,path:PathBuf,physical:String}
+impl SeedOnlyHeldDownload{
+    #[cfg(windows)]
+    fn entry(&mut self,path:&Path,hash:&str,size:u64)->Result<Entry>{
+        use std::io::{Seek,SeekFrom};
+        ensure!(self.path==path,"saved-seed download path changed");
+        let parent=path.parent().context("saved-seed download parent unavailable")?;
+        seed_only_verify_parent(&self._parent,parent,false)?;
+        seed_only_held_path_matches(&self.file,path)?;
+        let (key,id)=seed_only_source_identity(&self.file)?;
+        ensure!(id==self.physical,"saved-seed download physical identity changed");
+        let before=self.file.metadata()?;
+        self.file.seek(SeekFrom::Start(0))?;
+        let got=crate::ordinary_file::copy_checked(&mut self.file,&mut std::io::sink(),size)?;
+        let after=self.file.metadata()?;
+        let (key_after,id_after)=seed_only_source_identity(&self.file)?;
+        ensure!(got.size==size&&got.digest==hash&&before.len()==size&&after.len()==size&&
+            before.modified()?==after.modified()?&&key==key_after&&id==id_after,
+            "saved-seed held download changed");
+        seed_only_held_path_matches(&self.file,path)?;
+        seed_only_verify_parent(&self._parent,parent,false)?;
+        let modified=after.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().min(u64::MAX as u128) as u64;
+        Ok(Entry{kind:"file".into(),hash:hash.into(),size,modified,file_key:key,..Entry::default()})
+    }
+    #[cfg(not(windows))]
+    fn entry(&mut self,_:&Path,_:&str,_:u64)->Result<Entry>{bail!("saved-seed held download unsupported")}
+}
+#[cfg(windows)]
+fn seed_only_publish_held_download(mut downloaded:tempfile::NamedTempFile,dest:&Path,parent:fs::File,hash:&str,size:u64)->Result<SeedOnlyHeldDownload>{
+    use std::io::{Seek,SeekFrom};
+    ensure!(fs::symlink_metadata(dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "saved-seed download destination not known absent");
+    let dir=dest.parent().context("saved-seed download parent unavailable")?;
+    seed_only_verify_parent(&parent,dir,false)?;
+    let stage_path=dir.join(format!(".cloudsync-download-{}",crate::model::new_id()));
+    let mut stage=crate::managed_local_security::open_move_locked(&stage_path,true)?;
+    let prepared=(||->Result<String>{
+        let (_,id)=seed_only_source_identity(&stage)?;
+        downloaded.as_file_mut().seek(SeekFrom::Start(0))?;
+        let got=crate::ordinary_file::copy_checked(downloaded.as_file_mut(),&mut stage,size)?;
+        ensure!(got.size==size&&got.digest==hash,"saved-seed download stage content mismatch");
+        stage.sync_all()?;stage.seek(SeekFrom::Start(0))?;
+        let verified=crate::ordinary_file::copy_checked(&mut stage,&mut std::io::sink(),size)?;
+        ensure!(verified.size==size&&verified.digest==hash&&seed_only_source_identity(&stage)?.1==id,
+            "saved-seed download stage verification failed");
+        Ok(id)
+    })();
+    let physical=match prepared{
+        Ok(id)=>id,
+        Err(e)=>{if crate::managed_local_security::delete_locked(&stage).is_err(){return Err(e.context("saved-seed owned unpublished stage retained"))}return Err(e)}
+    };
+    // Last check within the qualified local owner scope; absolute native
+    // path calls are not an atomic defence against an arbitrary same-user actor.
+    // Never remove by pathname or retry an uncertain rename. Native helper
+    // sets ReplaceIfExists=0 and checks the resulting held-handle pathname.
+    seed_only_verify_parent(&parent,dir,false)?;
+    seed_only_held_path_matches(&stage,&stage_path)?;
+    crate::managed_local_security::rename_locked(&stage,dest)?;
+    crate::model::sync_dir(dir)?;
+    let mut held=SeedOnlyHeldDownload{file:stage,_parent:parent,path:dest.to_owned(),physical};
+    let _=held.entry(dest,hash,size)?;
+    Ok(held)
+}
+#[cfg(all(test,windows))]
+#[test]
+fn saved_seed_only_download_held_publication_retains_no_clobber_identity()->Result<()>{
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let tmp=tempfile::tempdir()?;
+    let dir=tmp.path().canonicalize()?;
+    let lease=||->Result<fs::File>{Ok(fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(&dir)?)};
+    let data=b"synthetic download exact";
+    let hash=blake3::hash(data).to_hex().to_string();let size=data.len() as u64;
+    let make=||->Result<tempfile::NamedTempFile>{let mut t=tempfile::NamedTempFile::new_in(&dir)?;t.write_all(data)?;t.as_file().sync_all()?;Ok(t)};
+    let occupied=dir.join("occupied.bin");fs::write(&occupied,b"synthetic sentinel")?;
+    assert!(seed_only_publish_held_download(make()?,&occupied,lease()?,&hash,size).is_err());
+    assert_eq!(fs::read(&occupied)?,b"synthetic sentinel");
+    let absent=dir.join("new.bin");
+    assert!(seed_only_publish_held_download(make()?,&absent,lease()?,&"0".repeat(64),size).is_err());
+    assert!(!absent.exists());
+    let mut held=seed_only_publish_held_download(make()?,&absent,lease()?,&hash,size)?;
+    let first=held.entry(&absent,&hash,size)?;
+    assert!(!first.file_key.is_empty());
+    assert!(fs::OpenOptions::new().write(true).open(&absent).is_err());
+    assert!(fs::rename(&absent,dir.join("replacement.bin")).is_err());
+    assert!(fs::remove_file(&absent).is_err());
+    assert_eq!(held.entry(&absent,&hash,size)?.file_key,first.file_key);
+    assert!(held.entry(&occupied,&hash,size).is_err());
+    drop(held);assert_eq!(fs::read(&absent)?,data);
+    assert_eq!(fs::read(&occupied)?,b"synthetic sentinel");Ok(())
+}
+struct SeedOnlyHeldArchive{file:fs::File,parent:fs::File,path:PathBuf,physical:String}
+impl SeedOnlyHeldArchive{
+    #[cfg(windows)]
+    fn verify(&mut self,expected:&Path,hash:&str,size:u64)->Result<()>{
+        use std::io::{Seek,SeekFrom};
+        ensure!(self.path==expected,"saved-seed archive path changed");
+        let dir=expected.parent().context("saved-seed archive parent unavailable")?;
+        seed_only_verify_parent(&self.parent,dir,true)?;
+        seed_only_held_path_matches(&self.file,expected)?;
+        crate::managed_local_security::private_file_locked(&self.file)?;
+        ensure!(seed_only_source_identity(&self.file)?.1==self.physical,"saved-seed archive physical identity changed");
+        self.file.seek(SeekFrom::Start(0))?;
+        let got=crate::ordinary_file::copy_checked(&mut self.file,&mut std::io::sink(),size)?;
+        ensure!(got.digest==hash&&got.size==size&&seed_only_source_identity(&self.file)?.1==self.physical,
+            "saved-seed held archive bytes changed");
+        crate::managed_local_security::private_file_locked(&self.file)?;
+        seed_only_held_path_matches(&self.file,expected)?;
+        seed_only_verify_parent(&self.parent,dir,true)?;Ok(())
+    }
+    #[cfg(not(windows))]
+    fn verify(&mut self,_:&Path,_:&str,_:u64)->Result<()>{bail!("saved-seed held archive unsupported")}
+}
+#[cfg(windows)]
+fn seed_only_publish_held_archive(input:&mut fs::File,expected:&Path,hash:&str,size:u64)->Result<SeedOnlyHeldArchive>{
+    use std::io::{Seek,SeekFrom};
+    let dir=expected.parent().context("saved-seed archive parent unavailable")?;
+    let parent=seed_only_hold_archive_parent(dir)?;
+    ensure!(fs::symlink_metadata(expected).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "saved-seed archive target not known absent");
+    let stage_path=dir.join(format!(".cloudsync-archive-{}",crate::model::new_id()));
+    let mut file=crate::managed_local_security::open_move_locked(&stage_path,true)?;
+    let prepared=(||->Result<String>{
+        crate::managed_local_security::private_file_locked(&file)?;
+        let (_,id)=seed_only_source_identity(&file)?;
+        input.seek(SeekFrom::Start(0))?;
+        let got=crate::ordinary_file::copy_checked(input,&mut file,size)?;
+        input.seek(SeekFrom::Start(0))?;
+        ensure!(got.digest==hash&&got.size==size,"saved-seed archive stage mismatch");
+        file.sync_all()?;file.seek(SeekFrom::Start(0))?;
+        let readback=crate::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),size)?;
+        ensure!(readback.digest==hash&&readback.size==size&&seed_only_source_identity(&file)?.1==id,"saved-seed archive readback mismatch");
+        seed_only_verify_parent(&parent,dir,true)?;
+        Ok(id)
+    })();
+    let physical=match prepared{Ok(id)=>id,Err(e)=>{
+        if crate::managed_local_security::delete_locked(&file).is_err(){return Err(e.context("saved-seed unpublished archive retained"))}
+        return Err(e)
+    }};
+    // Existing no-replace native handle rename; on an uncertain outcome no
+    // pathname cleanup or retry. Windows directory sync has no crash-durability guarantee.
+    crate::managed_local_security::rename_locked(&file,expected)?;
+    crate::model::sync_dir(dir)?;
+    let mut held=SeedOnlyHeldArchive{file,parent,path:expected.to_owned(),physical};
+    held.verify(expected,hash,size)?;Ok(held)
+}
+#[cfg(all(test,windows))]
+#[test]
+fn saved_seed_only_archive_holds_private_parent_and_final_identity()->Result<()>{
+    use std::io::{Write,Seek,SeekFrom};
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let tmp=tempfile::tempdir()?;let root=tmp.path().canonicalize()?;
+    let dir=root.join("private-archive");crate::managed_local_security::create_private(&dir)?;
+    let other=root.join("other-archive");crate::managed_local_security::create_private(&other)?;
+    let data=b"synthetic archived source";let hash=blake3::hash(data).to_hex().to_string();let size=data.len() as u64;
+    let mut input=tempfile::NamedTempFile::new_in(&root)?;input.write_all(data)?;input.as_file().sync_all()?;
+    let dest=dir.join("owned.revision");
+    let mut held=seed_only_publish_held_archive(input.as_file_mut(),&dest,&hash,size)?;
+    assert_eq!(input.as_file_mut().stream_position()?,0);
+    held.verify(&dest,&hash,size)?;
+    assert!(seed_only_verify_parent(&held.parent,&other,true).is_err());
+    assert!(held.verify(&other.join("owned.revision"),&hash,size).is_err());
+    assert!(fs::rename(&dir,root.join("moved")).is_err());
+    assert!(fs::OpenOptions::new().write(true).open(&dest).is_err());
+    assert!(fs::remove_file(&dest).is_err());
+    assert!(seed_only_publish_held_archive(input.as_file_mut(),&dest,&hash,size).is_err());
+    held.verify(&dest,&hash,size)?;drop(held);
+    assert_eq!(fs::read(&dest)?,data);
+    input.as_file_mut().seek(SeekFrom::Start(0))?;let got=crate::ordinary_file::copy_checked(input.as_file_mut(),&mut std::io::sink(),size)?;
+    assert_eq!(got.digest,hash);Ok(())
+}
+// Closed diagnostic state for a dedicated one-shot; never format an error chain.
+#[derive(Clone,Copy)]
+enum SeedOnlyDiagnosticPhase{Open,Admission,OriginalStaging,ArchivePublication,ArchiveInsert,UploadRequest,UploadRemoteConfirm,UploadLocalConfirm,UploadBaseline,DownloadRequest,DownloadPublication,DownloadBaseline,FinalVerify}
+impl SeedOnlyDiagnosticPhase{fn key(self)->&'static str{match self{
+ Self::Open=>"host-open",Self::Admission=>"admission",Self::OriginalStaging=>"original-staging",Self::ArchivePublication=>"archive-publication",
+ Self::ArchiveInsert=>"archive-insert",Self::UploadRequest=>"upload-request",Self::UploadRemoteConfirm=>"upload-remote-confirm",
+ Self::UploadLocalConfirm=>"upload-local-confirm",Self::UploadBaseline=>"upload-baseline",Self::DownloadRequest=>"download-request",
+ Self::DownloadPublication=>"download-publication",Self::DownloadBaseline=>"download-baseline",Self::FinalVerify=>"final-verify"}}}
+#[derive(Clone,Copy)]
+enum SeedOnlyRevisionObservation{NotObserved,Unknown,Pending,Confirmed,ExistingConfirmed}
+impl SeedOnlyRevisionObservation{fn key(self)->&'static str{match self{
+ Self::NotObserved=>"not-observed",Self::Unknown=>"unknown",Self::Pending=>"pending",Self::Confirmed=>"confirmed",Self::ExistingConfirmed=>"existing-confirmed"}}}
+fn seed_only_failure_json(error:&anyhow::Error,phase:SeedOnlyDiagnosticPhase,pending:SeedOnlyRevisionObservation)->serde_json::Value{
+ let category=error.downcast_ref::<wps365_sdk::client::SeedOnlyStorageFault>().map(|v|v.key()).unwrap_or("host-stage-unverified");
+ serde_json::json!({"category":category,"phase":phase.key(),"pending":pending.key(),"transfer_verified":false,"automatic_retry":false,"remote_mutation":"unknown"})
+}
+pub fn seed_only_open_failure_json(error:&anyhow::Error)->serde_json::Value{
+ seed_only_failure_json(error,SeedOnlyDiagnosticPhase::Open,SeedOnlyRevisionObservation::NotObserved)
+}
+#[cfg(test)]
+#[test]
+fn seed_only_failure_diagnostic_is_fixed_and_preserves_uncertainty(){
+ let error=anyhow::anyhow!("synthetic-private-value-must-not-escape");
+ let v=seed_only_failure_json(&error,SeedOnlyDiagnosticPhase::ArchiveInsert,SeedOnlyRevisionObservation::Unknown);
+ assert_eq!(v["category"],"host-stage-unverified");assert_eq!(v["phase"],"archive-insert");assert_eq!(v["pending"],"unknown");
+ assert_eq!(v["transfer_verified"],false);assert_eq!(v["automatic_retry"],false);assert_eq!(v["remote_mutation"],"unknown");
+ assert_eq!(v.as_object().unwrap().len(),6);assert!(!v.to_string().contains("synthetic-private-value"));
+}
 pub struct WpsSync {
     w: Workspace,
     db: Connection,
     client: Arc<WpsClient>,
     options: Options,
+    explicit_local_recycle_requested:bool,
+    #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
+    local_recycle_capability:Option<crate::wps_local_recycle_host_adapter::QualifiedLocalRecycle>,
     roots: Vec<Root>,
     baseline: BTreeMap<String, Baseline>,
     provider: Option<WpsCloud>,
     pin_errors_active: bool,
+    pause_hydration: crate::pause_hydration::Policy,
+    #[cfg(windows)] seed_only_owner:Option<crate::model::WpsSessionCacheOwner>,
+    seed_only_scope:Option<SeedOnlyScope>,
+    seed_only_pass_started:bool,
+    seed_only_diag_phase:SeedOnlyDiagnosticPhase,
+    seed_only_diag_revision:SeedOnlyRevisionObservation,
+    seed_only_download_witness:Option<(u64,String)>,
+    seed_only_download_held:Option<SeedOnlyHeldDownload>,
+    seed_only_upload_original:Option<SeedOnlyHeldOriginal>,
+    seed_only_upload_archive:Option<SeedOnlyHeldArchive>,
 }
 
+const LOCAL_RECYCLE_SHIELD_DDL:&str="CREATE TABLE wps_local_recycle_intent_v1(path TEXT PRIMARY KEY,scope TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_id INTEGER NOT NULL,remote_ver INTEGER NOT NULL,remote_name TEXT NOT NULL,base_data TEXT NOT NULL,local_key TEXT NOT NULL,full_key TEXT NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,nonce TEXT NOT NULL,phase TEXT NOT NULL,receipt_digest TEXT) WITHOUT ROWID";
+fn valid_recycle_legacy_key(key:&str)->bool{
+    key.split_once(':').is_some_and(|(a,b)|!a.is_empty()&&a.len()<=8&&!b.is_empty()&&b.len()<=16&&
+        a.bytes().chain(b.bytes()).all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')))
+}
+fn valid_recycle_full_key(key:&str)->bool{
+    key.split_once(':').is_some_and(|(a,b)|a.len()==16&&b.len()==32&&
+        a.bytes().chain(b.bytes()).all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))&&
+        a.bytes().any(|v|v!=b'0')&&b.bytes().any(|v|v!=b'0'))
+}
+// Read-only exact journal shield. Never infer restore from a same-name/hash.
+#[derive(Default)]
+struct LocalRecycleShield{
+    direct:BTreeSet<String>,ancestors:BTreeSet<String>,ids:BTreeSet<(i64,i64)>,
+    parents:BTreeSet<(i64,i64)>,names:BTreeSet<(i64,i64,String)>,local_keys:BTreeSet<String>,
+    budget:usize,
+}
+impl LocalRecycleShield{
+    fn insert_path(set:&mut BTreeSet<String>,budget:&mut usize,path:&str)->Result<()>{
+        ensure!(model::valid_path(path)&&path.len()<=8192&&path.split('/').count()<=128,"invalid WPS recycle shield path");
+        if set.insert(path.to_owned()){
+            *budget=budget.checked_add(path.len()).context("WPS recycle shield budget overflow")?;
+            ensure!(set.len()<=100_000&&*budget<=32*1024*1024,"WPS recycle shield budget exceeded");
+        }
+        Ok(())
+    }
+    fn mark_parent(&mut self,path:&str)->Result<()>{
+        let mut p=path;
+        loop{
+            Self::insert_path(&mut self.ancestors,&mut self.budget,p)?;
+            let Some((parent,_))=p.rsplit_once('/')else{break};p=parent;
+        }
+        Ok(())
+    }
+    fn add_path(&mut self,path:&str)->Result<()>{
+        Self::insert_path(&mut self.direct,&mut self.budget,path)?;
+        if let Some((parent,_))=path.rsplit_once('/'){self.mark_parent(parent)?;}
+        Ok(())
+    }
+    fn load(db:&Connection)->Result<Self>{
+        let mut result=Self::default();
+        let schema:Option<(String,String)>=db.query_row("SELECT type,sql FROM sqlite_master WHERE name='wps_local_recycle_intent_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((kind,sql))=schema else{return Ok(result)};
+        ensure!(kind=="table"&&sql==LOCAL_RECYCLE_SHIELD_DDL,"WPS recycle journal exact schema differs; refusing reconciliation");
+        let scope:String=db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
+        ensure!(crate::ordinary_file::valid_digest(&scope),"WPS recycle journal binding unavailable");
+        let mut query=db.prepare("SELECT
+            CASE WHEN length(CAST(path AS BLOB))<=8192 THEN path END,
+            CASE WHEN length(CAST(scope AS BLOB))=64 THEN scope END,
+            group_id,parent_id,remote_id,remote_ver,
+            CASE WHEN length(CAST(remote_name AS BLOB))<=8192 THEN remote_name END,
+            CASE WHEN length(CAST(local_key AS BLOB))<=256 THEN local_key END,
+            CASE WHEN length(CAST(phase AS BLOB))<=32 THEN phase END,
+            CASE WHEN length(CAST(base_data AS BLOB))<=1048576 THEN base_data END,
+            CASE WHEN length(CAST(full_key AS BLOB))=49 THEN full_key END,
+            CASE WHEN length(CAST(hash AS BLOB))=64 THEN hash END,size,
+            CASE WHEN length(CAST(nonce AS BLOB))=32 THEN nonce END,
+            CASE WHEN receipt_digest IS NULL THEN NULL WHEN length(CAST(receipt_digest AS BLOB))=64 THEN receipt_digest ELSE '' END
+            FROM wps_local_recycle_intent_v1 LIMIT 100001")?;
+        let mut rows=query.query([])?;let mut count=0usize;
+        while let Some(row)=rows.next()?{
+            count+=1;ensure!(count<=100000,"WPS recycle journal row budget exceeded");
+            let path:String=row.get(0)?;let bound:String=row.get(1)?;let group:i64=row.get(2)?;
+            let parent:i64=row.get(3)?;let id:i64=row.get(4)?;let ver:i64=row.get(5)?;
+            let name:String=row.get(6)?;let key:String=row.get(7)?;let phase:String=row.get(8)?;
+            let base_data:String=row.get(9)?;let full_key:String=row.get(10)?;let hash:String=row.get(11)?;
+            let size:u64=row.get(12)?;let nonce:String=row.get(13)?;let receipt:Option<String>=row.get(14)?;
+            ensure!(bound==scope&&group>0&&parent>=0&&id>0&&ver>0&&!name.is_empty()&&name.len()<=8192&&
+                valid_recycle_legacy_key(&key)&&valid_recycle_full_key(&full_key)&&crate::ordinary_file::valid_digest(&hash)&&
+                size<=i64::MAX as u64&&nonce.len()==32&&nonce.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))&&
+                matches!(phase.as_str(),"armed-unknown"|"no-request"|"observed-current-only"|"fully-deleted-incident")&&
+                match phase.as_str(){"observed-current-only"=>receipt.as_deref().is_some_and(crate::ordinary_file::valid_digest),_=>receipt.is_none()},
+                "WPS recycle journal scope, identity, phase or receipt unqualified");
+            let prior:Baseline=serde_json::from_str(&base_data).context("WPS recycle exact prior baseline invalid")?;
+            ensure!(prior.kind=="file"&&prior.group_id==group&&prior.parent_id==parent&&prior.remote_id==id&&
+                prior.fver==ver&&prior.remote_name==name&&prior.local_file_key==key&&prior.hash==hash&&prior.size==size,
+                "WPS recycle exact prior baseline differs from intent");
+            result.add_path(&path)?;
+            result.budget=result.budget.checked_add(name.len()).and_then(|n|n.checked_add(key.len())).context("recycle shield identity budget overflow")?;
+            ensure!(result.budget<=32*1024*1024,"recycle shield identity budget exceeded");
+            result.ids.insert((group,id));result.names.insert((group,parent,name));
+            if parent>0{result.parents.insert((group,parent));}result.local_keys.insert(key);
+        }
+        Ok(result)
+    }
+    fn active(&self)->bool{!self.direct.is_empty()}
+    fn path_direct(&self,path:&str)->bool{
+        if self.direct.contains(path){return true}
+        let mut p=path;
+        while let Some((parent,_))=p.rsplit_once('/'){
+            if self.direct.contains(parent){return true}
+            p=parent;
+        }
+        false
+    }
+    fn target(&self,path:&str,group:i64,parent:i64,name:&str,id:i64)->bool{
+        self.path_direct(path)||(group>0&&id>0&&self.ids.contains(&(group,id)))||
+            (group>0&&parent>=0&&self.names.contains(&(group,parent,name.to_owned())))
+    }
+    fn project_baseline(&mut self,baseline:&BTreeMap<String,Baseline>)->Result<()>{
+        for (path,base) in baseline{
+            if self.target(path,base.group_id,base.parent_id,&base.remote_name,base.remote_id)||
+                (!base.local_file_key.is_empty()&&self.local_keys.contains(&base.local_file_key)){self.add_path(path)?;}
+            if base.kind=="dir"&&self.parents.contains(&(base.group_id,base.remote_id)){self.mark_parent(path)?;}
+        }
+        Ok(())
+    }
+    fn project_current(&mut self,local:&BTreeMap<String,Entry>,remote:&BTreeMap<String,RemoteNode>)->Result<()>{
+        for (path,entry) in local{
+            if !entry.file_key.is_empty()&&self.local_keys.contains(&entry.file_key){self.add_path(path)?;}
+        }
+        for (path,node) in remote{
+            if self.target(path,node.group_id,node.parent_id,&node.remote_name,node.id){self.add_path(path)?;}
+            if node.kind=="dir"&&self.parents.contains(&(node.group_id,node.id)){self.mark_parent(path)?;}
+        }
+        Ok(())
+    }
+    fn seal_topology(&mut self,baseline:&BTreeMap<String,Baseline>,local:&BTreeMap<String,Entry>,remote:&BTreeMap<String,RemoteNode>,roots:&[Root])->Result<()>{
+        let paths:Vec<String>=self.ancestors.iter().cloned().collect();
+        for path in paths{
+            let base=baseline.get(&path);let node=remote.get(&path);
+            let stable_parent=matches!((base,node),(Some(b),Some(n)) if b.kind=="dir"&&n.kind=="dir"&&
+                b.group_id>0&&b.remote_id>0&&b.group_id==n.group_id&&b.remote_id==n.id&&b.parent_id==n.parent_id&&
+                b.remote_name==n.remote_name&&local.get(&path).is_some_and(|e|e.kind=="dir"));
+            // Virtual roots intentionally omitted from local scan; actual
+            // selected root ID + current virtual node must agree.
+            let stable_root=roots.iter().any(|root|root.display==path&&node.is_some_and(|n|n.is_root&&n.kind=="dir"&&
+                n.group_id==root.group_id&&n.id==root.folder_id));
+            if !stable_parent&&!stable_root{self.add_path(&path)?;}
+        }
+        Ok(())
+    }
+    fn retain_baseline(&self,path:&str)->bool{self.path_direct(path)||self.ancestors.contains(path)}
+}
+fn ordinary_recycle_startup_allowed(active:bool, requested_cloud:bool, owned_cloud_root:bool)->bool{
+    !active||(!requested_cloud&&!owned_cloud_root)
+}
 fn scope_binding(info: &wps365_sdk::client::LoginInfo, options: &Options, roots: &[Root]) -> Result<String> {
     let selections: Vec<(i64,i64)> = roots.iter().map(|r| (r.group_id,r.folder_id)).collect();
     Ok(model::digest(&serde_json::to_vec(&serde_json::json!({
@@ -310,24 +1113,881 @@ fn scope_binding(info: &wps365_sdk::client::LoginInfo, options: &Options, roots:
     }))?))
 }
 
+
+// Separate dedicated read-only pending reconciliation. No Workspace open,
+// state-schema writes, upload ticket, commit, adoption, or provider deletion.
+pub struct SeedOnlyPendingRecovery<'a>{
+ pub root:&'a Path,pub state:&'a Path,pub snapshot:&'a Path,pub snapshot_sha256:&'a str,
+ pub name:&'a str,pub bytes:u64,pub sha256:&'a str,pub sha1:&'a str,pub blake3:&'a str,
+ pub readback:Option<(i64,i64,&'a str,&'a Path)>,
+}
+#[cfg(windows)]
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct RecoveryBytes{size:u64,blake3:String,sha1:String,sha256:String}
+#[cfg(windows)]
+fn recovery_bytes(file:&mut fs::File,limit:u64)->Result<RecoveryBytes>{
+ use sha2::Digest;use std::io::{Read,Seek,SeekFrom};
+ let before=file.metadata()?;ensure!(before.len()<=limit,"pending recovery local byte bound");
+ file.seek(SeekFrom::Start(0))?;let mut reader=file.take(limit+1);
+ let mut b3=blake3::Hasher::new();let mut s1=sha1::Sha1::new();let mut s2=sha2::Sha256::new();
+ let mut buffer=[0u8;65536];let mut size=0u64;
+ loop{let n=reader.read(&mut buffer)?;if n==0{break}size=size.checked_add(n as u64).context("pending recovery byte count")?;
+  ensure!(size<=limit,"pending recovery byte bound");b3.update(&buffer[..n]);s1.update(&buffer[..n]);s2.update(&buffer[..n]);}
+ ensure!(size==before.len(),"pending recovery local bytes incomplete");
+ let hex=|b:&[u8]|b.iter().map(|v|format!("{v:02x}")).collect::<String>();
+ Ok(RecoveryBytes{size,blake3:b3.finalize().to_hex().to_string(),sha1:hex(&s1.finalize()),sha256:hex(&s2.finalize())})
+}
+#[cfg(windows)]
+fn recovery_ordinary_canonical(path:&Path,dir:bool)->Result<PathBuf>{
+ crate::managed_local_security::ordinary(path,dir)?;
+ for p in path.ancestors().skip(1).filter(|p|p.has_root()){crate::managed_local_security::ordinary(p,true)?;}
+ crate::managed_local_security::local_ntfs(path)?;
+ Ok(path.canonicalize()?)
+}
+#[cfg(windows)]
+fn recovery_read_held(path:&Path)->Result<fs::File>{
+ use std::os::windows::fs::OpenOptionsExt;
+ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
+ let p=recovery_ordinary_canonical(path,false)?;
+ let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&p)?;
+ crate::managed_local_security::private_file_locked(&file)?;seed_only_held_path_matches(&file,&p)?;Ok(file)
+}
+#[cfg(windows)]
+fn recovery_full_id(file:&fs::File)->Result<String>{
+ use std::os::windows::io::AsRawHandle;
+ use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO};
+ let mut id:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+ ensure!(unsafe{GetFileInformationByHandleEx(file.as_raw_handle() as _,FileIdInfo,(&mut id as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0,"pending recovery physical identity unavailable");
+ Ok(format!("{:016x}:{}",id.VolumeSerialNumber,id.FileId.Identifier.iter().map(|b|format!("{b:02x}")).collect::<String>()))
+}
+#[cfg(windows)]
+fn recovery_directory(path:&Path,private:bool)->Result<fs::File>{
+ use std::os::windows::fs::OpenOptionsExt;
+ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
+ let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+ .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+ seed_only_verify_parent(&file,path,private)?;Ok(file)
+}
+#[cfg(windows)]
+fn recovery_original_sidecars(path:&Path)->Result<Vec<(fs::File,PathBuf,u64,&'static str)>>{
+ use std::os::windows::fs::OpenOptionsExt;
+ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ};
+ let parent=path.parent().context("pending recovery DB parent")?;
+ let mut held=Vec::new();
+ for (leaf,size,id) in [("wps-sync.db-wal",0,"f850a56450a529f8:71932d0000000a000000000000000000"),("wps-sync.db-shm",32768,"f850a56450a529f8:72932d00000003000000000000000000")]{
+  let side=parent.join(leaf);let canonical=recovery_ordinary_canonical(&side,false)?;
+  let f=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&canonical)?;
+  ensure!(f.metadata()?.len()==size&&recovery_full_id(&f)?==id,"pending recovery original sidecar changed");
+  seed_only_held_path_matches(&f,&canonical)?;
+  held.push((f,canonical,size,id));
+ }
+ ensure!(fs::symlink_metadata(parent.join("wps-sync.db-journal")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"pending recovery rollback journal unknown");Ok(held)
+}
+#[cfg(windows)]
+fn recovery_recheck_sidecars(path:&Path,held:&[(fs::File,PathBuf,u64,&str)])->Result<()>{
+ ensure!(held.len()==2,"pending recovery sidecar leases unavailable");
+ for (f,p,size,id) in held{
+  seed_only_held_path_matches(f,p)?;
+  ensure!(f.metadata()?.len()==*size&&recovery_full_id(f)?==*id,"pending recovery original sidecar changed");
+ }
+ ensure!(fs::symlink_metadata(path.with_file_name("wps-sync.db-journal")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"pending recovery rollback journal unknown");Ok(())
+}
+#[cfg(windows)]
+fn recovery_no_sidecars(path:&Path)->Result<()>{
+ let leaf=path.file_name().context("pending recovery DB leaf")?.to_str().context("pending recovery DB leaf")?;
+ let parent=path.parent().context("pending recovery DB parent")?;
+ for suffix in ["-wal","-shm","-journal"]{
+  ensure!(fs::symlink_metadata(parent.join(format!("{leaf}{suffix}"))).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"pending recovery DB sidecar unknown");
+ }Ok(())
+}
+fn recovery_remote_unknown(count:&str)->serde_json::Value{
+ serde_json::json!({"state":"remote-unknown","remote_count":count,"candidate":null,"pending_preserved":true,"business_mutation_requested":false})
+}
+#[cfg(windows)]
+pub fn seed_only_pending_recovery(config:&Config,args:&SeedOnlyPendingRecovery<'_>)->Result<serde_json::Value>{
+ use rusqlite::OpenFlags;
+ ensure!(args.bytes>0&&args.bytes<20*1024*1024&&crate::ordinary_file::valid_digest(args.blake3)&&
+  args.sha1.len()==40&&args.sha1.bytes().all(|b|b.is_ascii_hexdigit())&&args.sha256.len()==64&&args.sha256.bytes().all(|b|b.is_ascii_hexdigit())&&
+  args.snapshot_sha256.len()==64&&args.snapshot_sha256.bytes().all(|b|b.is_ascii_hexdigit()),"pending recovery exact digests required");
+ let options=Options::from_config(config)?;let (group,parent)=SeedOnlyScope::selection(&options)?;
+ let scope=SeedOnlyScope::new_with_storage_policy(args.name.to_owned(),None,None,None,vec![],true)?;
+ let root=recovery_ordinary_canonical(args.root,true)?;let state=recovery_ordinary_canonical(args.state,true)?;
+ ensure!(root!=state&&!root.starts_with(&state)&&!state.starts_with(&root),"pending recovery overlapping root/state");
+ let root_lease=seed_only_hold_archive_parent(&root)?;let state_lease=seed_only_hold_archive_parent(&state)?;
+ ensure!(recovery_full_id(&root_lease)?=="f850a56450a529f8:068a2d00000006000000000000000000"&&recovery_full_id(&state_lease)?=="f850a56450a529f8:078a2d00000004000000000000000000","pending recovery owner root/state changed");
+ ensure!(args.name=="wps-synthetic-96256.bin"&&args.bytes==96256&&args.sha256.eq_ignore_ascii_case("1697E7F13130094AA6E679F5778512958A3F97F35C723A7FB27C39DAF1EE9385")&&args.sha1.eq_ignore_ascii_case("925C34B64B10B8DAFF219D02199A34B126B24FC9")&&args.blake3.eq_ignore_ascii_case("4FA951DEB326C0875DC47C7BCCFC8472DCCD146468A0B3104A1C5BF9D3230193")&&args.snapshot_sha256.eq_ignore_ascii_case("2661CF094B1CAE2E6CC2CFB8582F1769346B3C0FBCBBF52D100CF51444A402B8"),"pending recovery exact synthetic scope refused");
+ let snapshot=recovery_ordinary_canonical(args.snapshot,false)?;
+ ensure!(snapshot.file_name().and_then(|s|s.to_str())==Some("wps-pending-reconcile.db")&&!snapshot.starts_with(&root)&&!snapshot.starts_with(&state),"pending recovery snapshot scope refused");
+ let snapshot_parent=snapshot.parent().context("pending recovery snapshot parent")?;
+ let snapshot_parent_lease=seed_only_hold_archive_parent(snapshot_parent)?;
+ ensure!(recovery_full_id(&snapshot_parent_lease)?=="f850a56450a529f8:9d942d0000000c000000000000000000","pending recovery snapshot owner changed");
+ let original=state.join("wps-sync.db");let sidecars=recovery_original_sidecars(&original)?;recovery_no_sidecars(&snapshot)?;
+ let mut original_db=recovery_read_held(&original)?;let mut snapshot_db=recovery_read_held(&snapshot)?;
+ let original_id=seed_only_source_identity(&original_db)?.1;let snapshot_id=seed_only_source_identity(&snapshot_db)?.1;
+ ensure!(original_id=="f850a56450a529f8:67932d00000002000000000000000000"&&snapshot_id=="f850a56450a529f8:9f942d00000002000000000000000000"&&original_id!=snapshot_id,"pending recovery snapshot aliases original DB");
+ let original_hash=recovery_bytes(&mut original_db,16*1024*1024)?;
+ let snapshot_hash=recovery_bytes(&mut snapshot_db,16*1024*1024)?;
+ ensure!(original_hash==snapshot_hash&&original_hash.sha256.eq_ignore_ascii_case(args.snapshot_sha256),"pending recovery stopped DB snapshot mismatch");
+ // URI immutable mode on a distinct owner-supplied snapshot; neither original
+ // nor snapshot is opened in writable SQLite mode, and no schema/pragma writes.
+ let mut uri=reqwest::Url::from_file_path(args.snapshot).map_err(|_|anyhow!("pending recovery snapshot URI unavailable"))?;
+ uri.set_query(Some("mode=ro&immutable=1"));
+ let db=Connection::open_with_flags(uri.as_str(),OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_URI)?;
+ ensure!(db.query_row("SELECT COUNT(*) FROM wps_upload_revision",[],|r|r.get::<_,i64>(0))?==1&&
+  db.query_row("SELECT COUNT(*) FROM wps_base",[],|r|r.get::<_,i64>(0))?==0,"pending recovery journal not exact");
+ let binding:String=db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
+ let transform:String=db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'",[],|r|r.get(0))?;
+ ensure!(crate::ordinary_file::valid_digest(&binding)&&transform=="off","pending recovery binding unavailable");
+ let (id,path,rg,rp,name,eid,ever,hash,size,confirmed,version):(String,String,i64,i64,String,i64,i64,String,u64,Option<i64>,Option<i64>)=
+  db.query_row("SELECT id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver FROM wps_upload_revision",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?)))?;
+ drop(db);
+ ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit())&&rg==group&&rp==parent&&name==args.name&&eid==0&&ever==0&&
+  confirmed.is_none()&&version.is_none()&&hash==args.blake3&&size==args.bytes,"pending recovery exact initial row unavailable");
+ let (component,leaf)=path.rsplit_once('/').context("pending recovery mapped leaf")?;
+ ensure!(leaf==args.name&&seed_only_local_component(component,parent)?==component&&path==format!("{component}/{}",args.name),"pending recovery mapped path invalid");
+ ensure!(component=="CloudSync-ResumeLive-1797872470"&&id=="c801c1730cf84200bef2216cc633a9d7","pending recovery original row identity changed");
+ let selected=root.join(component);let selected_lease=recovery_directory(&selected,false)?;
+ ensure!(recovery_full_id(&selected_lease)?=="f850a56450a529f8:63932d00000002000000000000000000","pending recovery selected directory changed");
+ let local=selected.join(args.name);let mut local_file=recovery_read_held(&local)?;
+ let archive_dir=state.join("wps-upload-history-v1");let archive_parent=seed_only_hold_archive_parent(&archive_dir)?;
+ let archive=archive_dir.join(format!("{id}.revision"));let mut archive_file=recovery_read_held(&archive)?;
+ ensure!(recovery_full_id(&archive_parent)?=="f850a56450a529f8:6b932d00000002000000000000000000"&&recovery_full_id(&archive_file)?=="f850a56450a529f8:6c932d00000002000000000000000000"&&recovery_full_id(&local_file)?=="f850a56450a529f8:64932d00000002000000000000000000","pending recovery original/archive identity changed");
+ let source=recovery_bytes(&mut archive_file,args.bytes)?;
+ ensure!(source.size==args.bytes&&source.blake3==args.blake3&&source.sha1.eq_ignore_ascii_case(args.sha1)&&source.sha256.eq_ignore_ascii_case(args.sha256)&&
+  recovery_bytes(&mut local_file,args.bytes)?==source,"pending recovery held source/archive mismatch");
+ let client=WpsClient::from_config_seed_only_ephemeral_with_storage_policy(config,args.state,&[],true)?;
+ let info=client.authenticate().map_err(|_|anyhow!("pending recovery sign-in unavailable"))?;
+ let bound_root=Root{display:component.to_owned(),group_id:group,folder_id:parent};
+ ensure!(scope_binding(&info,&options,&[bound_root])?==binding,"pending recovery authenticated binding mismatch");
+ let observe=||->Result<(Root,Vec<WpsFile>)>{
+  let (folder,files)=client.seed_only_test_folder(group,parent).map_err(|_|anyhow!("pending recovery metadata unknown"))?;
+  let display=seed_only_local_component(&folder.name,parent)?;
+  ensure!(display==component,"pending recovery mapped folder changed");
+  Ok((Root{display,group_id:group,folder_id:parent},files))
+ };
+ let verify_local=|original_db:&mut fs::File,snapshot_db:&mut fs::File,archive_file:&mut fs::File,local_file:&mut fs::File|->Result<()>{
+  seed_only_verify_parent(&root_lease,&root,true)?;seed_only_verify_parent(&state_lease,&state,true)?;
+  seed_only_verify_parent(&selected_lease,&selected,false)?;seed_only_verify_parent(&archive_parent,&archive_dir,true)?;
+  seed_only_verify_parent(&snapshot_parent_lease,snapshot_parent,true)?;
+  recovery_recheck_sidecars(&original,&sidecars)?;recovery_no_sidecars(&snapshot)?;
+  for (f,p) in [(&*original_db,&original),(&*snapshot_db,&snapshot),(&*archive_file,&archive),(&*local_file,&local)]{seed_only_held_path_matches(f,p)?;}
+  ensure!(seed_only_source_identity(original_db)?.1==original_id&&seed_only_source_identity(snapshot_db)?.1==snapshot_id&&
+   recovery_bytes(original_db,16*1024*1024)?==original_hash&&recovery_bytes(snapshot_db,16*1024*1024)?==snapshot_hash&&
+   recovery_bytes(archive_file,args.bytes)?==source&&recovery_bytes(local_file,args.bytes)?==source,"pending recovery evidence changed");Ok(())
+ };
+ verify_local(&mut original_db,&mut snapshot_db,&mut archive_file,&mut local_file)?;
+ let observed=observe();
+ verify_local(&mut original_db,&mut snapshot_db,&mut archive_file,&mut local_file)?;
+ let (_,files)=match observed{Ok(x)=>x,Err(_)=>return Ok(recovery_remote_unknown("unknown"))};
+ if files.is_empty(){
+  ensure!(args.readback.is_none(),"pending recovery readback candidate absent");
+  return Ok(serde_json::json!({"state":"remote-empty-observed","remote_count":"0","candidate":null,"pending_preserved":true,"business_mutation_requested":false}));
+ }
+ let [file]=files.as_slice() else{return Ok(recovery_remote_unknown("other"))};
+ let exact=|f:&WpsFile|f.id>0&&f.fver>0&&f.groupid==group&&f.parentid==parent&&f.fname==scope.name&&f.ftype=="file"&&!f.deleted&&
+  f.fsize>=0&&f.fsize as u64==args.bytes&&f.fsha.len()==40&&f.fsha.eq_ignore_ascii_case(args.sha1);
+ if !exact(file){return Ok(recovery_remote_unknown("1"))}
+ let known=SeedOnlyScope::new_with_storage_policy(scope.name.clone(),Some(file.id),Some(file.fver),None,vec![],true)?;
+ let digest=known.digest(&binding,component)?;
+ let candidate=serde_json::json!({"file_id":file.id,"version":file.fver,"scope_digest":digest});
+ let Some((expected_id,expected_version,expected_digest,output))=args.readback else{
+  return Ok(serde_json::json!({"state":"remote-exact-candidate","remote_count":"1","candidate":candidate,"pending_preserved":true,"business_mutation_requested":false}));
+ };
+ ensure!(expected_id==file.id&&expected_version==file.fver&&expected_digest==digest,"pending recovery fresh candidate proof changed");
+ let parent_out=recovery_ordinary_canonical(output.parent().context("pending recovery output parent")?,true)?;
+ let out=parent_out.join(output.file_name().context("pending recovery output leaf")?);
+ ensure!(out.file_name().and_then(|s|s.to_str())==Some(format!("{}.recovered-readback",scope.name).as_str())&&
+  !parent_out.starts_with(&root)&&!root.starts_with(&parent_out)&&!parent_out.starts_with(&state)&&!state.starts_with(&parent_out)&&!parent_out.starts_with(snapshot_parent)&&!snapshot_parent.starts_with(&parent_out)&&
+  fs::symlink_metadata(&out).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"pending recovery output scope refused");
+ let output_lease=seed_only_hold_archive_parent(&parent_out)?;
+ ensure!(recovery_full_id(&output_lease)?=="f850a56450a529f8:9e942d00000006000000000000000000","pending recovery output owner changed");
+ let mut download=client.download_seed_only_exact(group,file.id,&parent_out,args.bytes,None)?;
+ ensure!(download.size==source.size&&download.stored_size==source.size&&download.hash==source.blake3&&download.stored_sha1.eq_ignore_ascii_case(&source.sha1)&&
+  recovery_bytes(download.file.as_file_mut(),args.bytes)?==source,"pending recovery readback bytes differ");
+ let (_,after)=observe()?;let [visible]=after.as_slice() else{bail!("pending recovery readback identity changed")};
+ ensure!(exact(visible)&&visible.id==file.id&&visible.fver==file.fver,"pending recovery readback identity changed");
+ verify_local(&mut original_db,&mut snapshot_db,&mut archive_file,&mut local_file)?;
+ let mut held=seed_only_publish_held_download(download.file,&out,output_lease,&source.blake3,source.size)?;
+ let _=held.entry(&out,&source.blake3,source.size)?;
+ ensure!(recovery_bytes(&mut held.file,args.bytes)?==source,"pending recovery final readback identity mismatch");
+ let (_,final_rows)=observe()?;let [final_row]=final_rows.as_slice() else{bail!("pending recovery final identity changed")};
+ ensure!(exact(final_row)&&final_row.id==file.id&&final_row.fver==file.fver,"pending recovery final identity changed");
+ verify_local(&mut original_db,&mut snapshot_db,&mut archive_file,&mut local_file)?;
+ let _=held.entry(&out,&source.blake3,source.size)?;
+ Ok(serde_json::json!({"state":"recovered-observation-verified","remote_count":"1","candidate":candidate,
+  "local_bytes":source.size,"local_sha256":source.sha256,"local_blake3":source.blake3,"http_status":200,
+  "pending_preserved":true,"business_mutation_requested":false}))
+}
+#[cfg(not(windows))]
+pub fn seed_only_pending_recovery(_: &Config,_:&SeedOnlyPendingRecovery<'_>)->Result<serde_json::Value>{bail!("pending recovery requires Windows")}
+
+// Commit response is a presence-aware hint, not a current storage receipt.
+// Missing documented fields are not replaced by values from the request;
+// only fresh authenticated metadata/readback can establish them.
+fn validate_observed_commit_hint(h:&wps365_sdk::client::CommitIdentityHint,group:i64,parent:i64,name:&str,size:u64,sha1:&str)->Result<()>{
+    ensure!(h.file_id>0&&h.version>0&&group>0&&parent>=0&&!name.is_empty()&&sha1.len()==40&&sha1.bytes().all(|b|b.is_ascii_hexdigit()),"saved-seed response identity unavailable");
+    ensure!(h.group_id.is_none_or(|v|v==group)&&h.parent_id.is_none_or(|v|v==parent)&&
+        h.name.as_deref().is_none_or(|v|v==name)&&h.size.is_none_or(|v|v==size)&&
+        h.sha1.as_deref().is_none_or(|v|v.is_empty()||(v.len()==40&&v.bytes().all(|b|b.is_ascii_hexdigit())&&v.eq_ignore_ascii_case(sha1))),
+        "saved-seed explicit commit hint mismatched; retain unconfirmed revision");
+    Ok(())
+}
+
+#[cfg(test)]
+mod observed_commit_hint_tests {
+ use super::*;
+ use wps365_sdk::client::CommitIdentityHint;
+ #[test]
+ fn documented_partial_commit_hint_requires_positive_identity_and_refuses_explicit_disagreement(){
+  let sha="a".repeat(40);
+  let h=CommitIdentityHint{file_id:11,version:3,group_id:None,parent_id:None,name:None,size:None,sha1:None};
+  assert!(validate_observed_commit_hint(&h,7,9,"file",12,&sha).is_ok());
+  let exact=CommitIdentityHint{group_id:Some(7),parent_id:Some(9),name:Some("file".into()),size:Some(12),sha1:Some(sha.clone()),..h.clone()};
+  assert!(validate_observed_commit_hint(&exact,7,9,"file",12,&sha).is_ok());
+  for wrong in [
+   CommitIdentityHint{version:0,..h.clone()},CommitIdentityHint{file_id:0,..h.clone()},
+   CommitIdentityHint{group_id:Some(8),..h.clone()},CommitIdentityHint{parent_id:Some(0),..h.clone()},
+   CommitIdentityHint{name:Some("other".into()),..h.clone()},CommitIdentityHint{size:Some(0),..h.clone()},
+   CommitIdentityHint{sha1:Some("b".repeat(40)),..h.clone()},
+  ] {assert!(validate_observed_commit_hint(&wrong,7,9,"file",12,&sha).is_err());}
+ }
+}
+
+fn current_upload_metadata_matches(h:&wps365_sdk::client::CommitIdentityHint,m:&wps365_sdk::client::CommitMetadataObservation,group:i64,parent:i64,name:&str,stored_size:u64,stored_sha1:&str,existing:Option<(i64,i64)>)->Result<bool>{
+ validate_observed_commit_hint(h,group,parent,name,stored_size,stored_sha1)?;
+ ensure!(m.file_id==h.file_id&&m.version==h.version&&m.group_id==group&&m.parent_id==Some(parent)&&
+    m.name.as_deref()==Some(name)&&m.size==Some(stored_size)&&m.kind.as_deref()==Some("file")&&m.deleted==Some(false)&&m.mtime.is_some()&&
+    existing.is_none_or(|(id,version)|id==m.file_id&&version>0&&m.version>version),"ordinary committed metadata not exact; preserve pending revision");
+ if let Some(sha)=m.sha1.as_deref().filter(|v|!v.is_empty()){ensure!(sha.eq_ignore_ascii_case(stored_sha1),"ordinary committed metadata checksum mismatch");Ok(false)}
+ else{Ok(true)}
+}
+#[cfg(windows)]
+struct OrdinaryCommitReadLease{
+ local_path:PathBuf,local_parent:fs::File,local_file:fs::File,local_id:String,
+ archive_path:PathBuf,archive_parent:fs::File,archive_file:fs::File,archive_id:String,
+ expected:RecoveryBytes,
+}
+#[cfg(windows)]
+fn ordinary_commit_hold_directory(path:&Path,private:bool)->Result<fs::File>{
+ use std::os::windows::fs::OpenOptionsExt;
+ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
+ let f=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+  .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+ seed_only_verify_parent(&f,path,private)?;Ok(f)
+}
+// The ordinary workspace work directory follows the historical inherited ACL
+// contract. Never rewrite its ACL or relax the private readback requirement.
+// A fresh child is protected at creation and its held identity is retained.
+#[cfg(windows)]
+struct OrdinaryCommitPrivateWork {
+ path:PathBuf,
+ dir:fs::File,
+}
+#[cfg(windows)]
+impl OrdinaryCommitPrivateWork {
+ fn new(work:&Path,work_parent:&fs::File)->Result<Self>{
+  seed_only_verify_parent(work_parent,work,false)?;
+  let path=work.join(format!("wps-commit-readback-{}",uuid::Uuid::new_v4().simple()));
+  crate::managed_local_security::create_private(&path)?;
+  // Win32 CreateDirectory does not return the creation handle. This is
+  // an independently qualified held private child, not proven atomic
+  // creation ownership. Request no DELETE access and require empty.
+  let dir=ordinary_commit_hold_directory(&path,true)?;
+  ensure!(fs::read_dir(&path)?.next().is_none(),"ordinary readback private child not empty; retain");
+  seed_only_verify_parent(work_parent,work,false)?;
+  Ok(Self{path,dir})
+ }
+ fn verify(&self,work:&Path,work_parent:&fs::File)->Result<()>{
+  seed_only_verify_parent(work_parent,work,false)?;
+  ensure!(self.path.parent()==Some(work),"ordinary readback private child changed parent");
+  seed_only_verify_parent(&self.dir,&self.path,true)
+ }
+ fn close(self,work:&Path,work_parent:&fs::File)->Result<()>{
+  self.verify(work,work_parent)?;
+  ensure!(fs::read_dir(&self.path)?.next().is_none(),"ordinary readback private child not empty; retain");
+  // The create/open gap does not prove the directory is the original
+  // created object. Retain the verified empty private child instead of
+  // deleting it by handle or path. A future qualified cleanup needs an
+  // independent creation-identity witness; no recursive fallback.
+  seed_only_verify_parent(work_parent,work,false)
+ }
+}
+
+#[cfg(windows)]
+impl OrdinaryCommitReadLease{
+ fn verify(&mut self)->Result<()>{
+  let local_parent=self.local_path.parent().context("ordinary commit original parent")?;
+  let archive_parent=self.archive_path.parent().context("ordinary commit archive parent")?;
+  seed_only_verify_parent(&self.local_parent,local_parent,false)?;
+  seed_only_verify_parent(&self.archive_parent,archive_parent,true)?;
+  seed_only_held_path_matches(&self.local_file,&self.local_path)?;
+  seed_only_held_path_matches(&self.archive_file,&self.archive_path)?;
+  ensure!(seed_only_source_identity(&self.local_file)?.1==self.local_id&&seed_only_source_identity(&self.archive_file)?.1==self.archive_id&&
+      recovery_bytes(&mut self.local_file,self.expected.size)?==self.expected&&recovery_bytes(&mut self.archive_file,self.expected.size)?==self.expected,
+      "ordinary commit held original or archive changed; retain pending");Ok(())
+ }
+}
+#[cfg(not(windows))]
+struct OrdinaryCommitReadLease;
+#[cfg(not(windows))]
+impl OrdinaryCommitReadLease{fn verify(&mut self)->Result<()>{bail!("ordinary held commit readback unsupported")}}
+
+#[cfg(test)]
+mod ordinary_stable_commit_metadata_tests {
+ use super::*;
+ use wps365_sdk::client::{CommitIdentityHint,CommitMetadataObservation};
+ #[test]
+ fn ordinary_metadata_empty_sha1_is_unavailable_but_not_a_mismatch(){
+  let sha="a".repeat(40);let hint=CommitIdentityHint{file_id:11,version:8,group_id:None,parent_id:None,name:None,size:None,sha1:Some(String::new())};
+  let m=CommitMetadataObservation{file_id:11,version:8,group_id:3,parent_id:Some(4),name:Some("file".into()),size:Some(3),sha1:Some(String::new()),kind:Some("file".into()),deleted:Some(false),mtime:Some(100)};
+  assert!(validate_observed_commit_hint(&hint,3,4,"file",3,&sha).is_ok());
+  assert!(current_upload_metadata_matches(&hint,&m,3,4,"file",3,&sha,None).unwrap());
+  assert!(current_upload_metadata_matches(&hint,&CommitMetadataObservation{sha1:None,..m.clone()},3,4,"file",3,&sha,None).unwrap());
+  assert!(!current_upload_metadata_matches(&hint,&CommitMetadataObservation{sha1:Some(sha.clone()),..m.clone()},3,4,"file",3,&sha,None).unwrap());
+  for wrong in [" ","bad","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] {
+   assert!(validate_observed_commit_hint(&CommitIdentityHint{sha1:Some(wrong.into()),..hint.clone()},3,4,"file",3,&sha).is_err());
+   assert!(current_upload_metadata_matches(&hint,&CommitMetadataObservation{sha1:Some(wrong.into()),..m.clone()},3,4,"file",3,&sha,None).is_err());
+  }
+  assert!(current_upload_metadata_matches(&hint,&CommitMetadataObservation{file_id:12,..m.clone()},3,4,"file",3,&sha,None).is_err());
+ }
+ #[test]
+ fn ordinary_metadata_confirms_large_exact_hash_without_readback_and_rejects_missing_identity(){
+  let sha="a".repeat(40);let large=96*1024*1024u64;
+  let hint=CommitIdentityHint{file_id:11,version:8,group_id:None,parent_id:None,name:None,size:None,sha1:None};
+  let m=CommitMetadataObservation{file_id:11,version:8,group_id:3,parent_id:Some(4),name:Some("file".into()),size:Some(large),sha1:Some(sha.clone()),kind:Some("file".into()),deleted:Some(false),mtime:Some(100)};
+  let check=|m:&CommitMetadataObservation|current_upload_metadata_matches(&hint,m,3,4,"file",large,&sha,Some((11,7)));
+  assert!(!check(&m).unwrap());
+  assert!(check(&CommitMetadataObservation{sha1:None,..m.clone()}).unwrap());
+  for wrong in [
+   CommitMetadataObservation{mtime:None,..m.clone()},
+   CommitMetadataObservation{version:7,..m.clone()},
+   CommitMetadataObservation{parent_id:None,..m.clone()},
+   CommitMetadataObservation{size:None,..m.clone()},
+   CommitMetadataObservation{sha1:Some("b".repeat(40)),..m.clone()},
+   CommitMetadataObservation{deleted:None,..m.clone()},
+  ]{assert!(check(&wrong).is_err());}
+ }
+}
+
+// A target with a still-unverified mutation cannot safely submit another
+// upload just because the next scan has a different hash, expected version,
+// local path or observed remote ID. The existing Workspace binding scopes
+// this database. Match the exact local path, exact remote namespace, or
+// the same known positive remote object ID within the same group.
+// These are exact stored path/name comparisons, not a case-folding or alias
+// proof for an unresolved create with no known remote ID.
+// Return the original archive identity, never reconstruct it from today's file.
+fn pending_upload_revision_for_target(db:&Connection,path:&str,group:i64,parent:i64,name:&str,expected_id:i64)->Result<Option<UploadRevision>>{
+ ensure!(model::valid_path(path)&&group>0&&parent>=0&&!name.is_empty()&&expected_id>=0,"invalid pending upload target");
+ Ok(db.query_row(
+  "SELECT id,hash,size FROM wps_upload_revision WHERE
+   (confirmed_id IS NULL OR confirmed_ver IS NULL
+    OR typeof(confirmed_id)<>'integer' OR typeof(confirmed_ver)<>'integer'
+    OR confirmed_id<=0 OR confirmed_ver<=0)
+   AND (path=?1 OR (group_id=?2 AND parent_id=?3 AND remote_name=?4)
+    OR (?5>0 AND group_id=?2 AND expected_id=?5))
+   ORDER BY id LIMIT 1",
+  params![path,group,parent,name,expected_id],
+  |r|Ok(UploadRevision{id:r.get(0)?,hash:r.get(1)?,size:r.get(2)?})).optional()?)
+}
+
+// Read-only decision for ordinary sync actions that would replace or delete
+// a selected target. The local relation uses the existing exact slash-delimited
+// logical paths, not a textual prefix or a guessed case/alias mapping. For a
+// directory action also match actual snapshot descendants by their exact WPS
+// namespace or known stable positive ID within the same group. No remote I/O.
+fn pending_upload_subtree_intersects(db:&Connection,prefix:&str,remote:&BTreeMap<String,RemoteNode>,target_dir:Option<(i64,i64)>)->Result<bool>{
+ ensure!(model::valid_path(prefix),"invalid pending upload subtree");
+ let mut statement=db.prepare("SELECT path,group_id,parent_id,remote_name,expected_id FROM wps_upload_revision
+   WHERE confirmed_id IS NULL OR confirmed_ver IS NULL
+    OR typeof(confirmed_id)<>'integer' OR typeof(confirmed_ver)<>'integer'
+    OR confirmed_id<=0 OR confirmed_ver<=0")?;
+ let mut rows=statement.query([])?;
+ while let Some(row)=rows.next()? {
+  let path:String=row.get(0)?;let group:i64=row.get(1)?;let parent:i64=row.get(2)?;
+  let name:String=row.get(3)?;let id:i64=row.get(4)?;
+  if is_descendant(&path,prefix){return Ok(true)}
+  // An unresolved create can be absent from the listing. Its persisted
+  // positive parent ID still proves intersection with the target directory
+  // or an observed descendant directory in the same positive group.
+  if group>0&&parent>0&&target_dir==Some((group,parent)){return Ok(true)}
+  if remote.iter().any(|(p,n)|!n.is_root&&is_descendant(p,prefix)&&n.group_id==group&&
+       ((id>0&&n.id==id)||(n.parent_id==parent&&n.remote_name==name)||
+        (group>0&&parent>0&&n.kind=="dir"&&n.id==parent))){return Ok(true)}
+ }
+ Ok(false)
+}
+fn ensure_pending_upload_action_clear(db:&Connection,path:&str,group:i64,parent:i64,name:&str,id:i64,subtree:Option<(&BTreeMap<String,RemoteNode>,bool)>)->Result<()>{
+ if pending_upload_revision_for_target(db,path,group,parent,name,id)?.is_some(){
+    return Err(super::startup::reconciliation_required("Unconfirmed WPS upload intersects this target; reconcile before replacing or deleting it"));
+ }
+ if let Some((remote,target_is_dir))=subtree{
+  if pending_upload_subtree_intersects(db,path,remote,(target_is_dir&&group>0&&id>0).then_some((group,id)))?{
+    return Err(super::startup::reconciliation_required("Unconfirmed WPS upload intersects this subtree; reconcile before replacing or deleting it"));
+  }
+ }
+ Ok(())
+}
+
+// Read-only planner decision. An old baseline and the current observed
+// remote node can name different actual namespaces; check both instead of
+// letting baseline bookkeeping discard a pending target's prior provenance.
+// No current node/valid scoped identity is required for exact local-path
+// retention. No fabricated ID, case-folding, or remote query.
+fn pending_planner_bookkeeping(db:&Connection,path:&str,base:Option<&Baseline>,node:Option<&RemoteNode>,remote:&BTreeMap<String,RemoteNode>,subtree:bool)->Result<bool>{
+ ensure!(model::valid_path(path),"invalid pending bookkeeping path");
+ let exact:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE path=?1 AND
+  (confirmed_id IS NULL OR confirmed_ver IS NULL OR typeof(confirmed_id)<>'integer' OR typeof(confirmed_ver)<>'integer' OR confirmed_id<=0 OR confirmed_ver<=0))",[path],|r|r.get(0))?;
+ if exact{return Ok(true)}
+ if let Some(b)=base{
+  if b.group_id>0&&b.parent_id>=0&&b.remote_id>=0&&!b.remote_name.is_empty()&&
+     pending_upload_revision_for_target(db,path,b.group_id,b.parent_id,&b.remote_name,b.remote_id)?.is_some(){return Ok(true)}
+  if subtree&&b.kind=="dir"&&b.group_id>0&&b.remote_id>0&&pending_upload_subtree_intersects(db,path,remote,Some((b.group_id,b.remote_id)))?{return Ok(true)}
+ }
+ if let Some(n)=node{
+  if n.group_id>0&&n.parent_id>=0&&n.id>=0&&!n.remote_name.is_empty()&&
+     pending_upload_revision_for_target(db,path,n.group_id,n.parent_id,&n.remote_name,n.id)?.is_some(){return Ok(true)}
+  if subtree&&n.kind=="dir"&&n.group_id>0&&n.id>0&&pending_upload_subtree_intersects(db,path,remote,Some((n.group_id,n.id)))?{return Ok(true)}
+ }
+ if subtree&&pending_upload_subtree_intersects(db,path,remote,None)?{return Ok(true)}
+ Ok(false)
+}
+
+// Child writes resolve their remote parent from the stored baseline. If an
+// unresolved upload deferred a directory topology change, no descendant may
+// consume that retained, stale parent identity. Exact unchanged directory
+// identity (not merely a matching display path) remains usable by children.
+fn deferred_planner_directory_topology(base:Option<&Baseline>,node:Option<&RemoteNode>)->bool{
+ let old_dir=base.is_some_and(|b|b.kind=="dir");
+ let new_dir=node.is_some_and(|n|n.kind=="dir");
+ if !old_dir&&!new_dir{return false}
+ !matches!((base,node),(Some(b),Some(n)) if old_dir&&new_dir&&
+    b.group_id>0&&b.remote_id>0&&b.parent_id>=0&&!b.remote_name.is_empty()&&
+    b.group_id==n.group_id&&b.remote_id==n.id&&b.parent_id==n.parent_id&&b.remote_name==n.remote_name)
+}
+fn planner_path_skipped(skip:&BTreeSet<String>,path:&str)->bool{
+ skip.iter().any(|prefix|path==prefix||is_descendant(path,prefix))
+}
+
+// Before a rename/move, both actual namespaces must be free of unresolved
+// upload evidence. When the old group changes, the source ID is not evidence
+// of identity in the other group. Check the intermediate rename namespace too
+// if the operation will rename in the old parent before moving.
+fn ensure_pending_file_rename_clear(db:&Connection,old_path:&str,old_group:i64,old_parent:i64,old_name:&str,old_id:i64,new_path:&str,new_group:i64,new_parent:i64,new_name:&str,new_id:i64,rename_then_move:bool)->Result<()>{
+ ensure_pending_upload_action_clear(db,old_path,old_group,old_parent,old_name,old_id,None)?;
+ ensure_pending_upload_action_clear(db,new_path,new_group,new_parent,new_name,new_id,None)?;
+ if rename_then_move{
+  ensure_pending_upload_action_clear(db,old_path,old_group,old_parent,new_name,old_id,None)?;
+ }
+ Ok(())
+}
+
+// Read only. A pending observation, including a partially populated confirmation,
+// cannot manufacture original-commit provenance or be hidden by older history.
+fn confirmed_upload_history_id(db:&Connection,path:&str,group:i64,parent:i64,name:&str,hash:&str,size:u64,remote_id:i64,remote_version:i64)->Result<Option<String>>{
+ ensure!(group>0&&parent>=0&&remote_id>0&&remote_version>0,"invalid observed upload identity");
+ let unresolved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE path=?1 AND group_id=?2 AND parent_id=?3 AND remote_name=?4 AND hash=?5 AND size=?6 AND (confirmed_id IS NULL OR confirmed_ver IS NULL) AND (expected_id=0 OR expected_id=?7) AND expected_ver<?8)",params![path,group,parent,name,hash,size,remote_id,remote_version],|v|v.get(0))?;
+ ensure!(!unresolved,"Observed bytes match a pending upload revision; original commit is unverified, retain pending and archive for recovery");
+ Ok(db.query_row("SELECT id FROM wps_upload_revision WHERE path=?1 AND group_id=?2 AND parent_id=?3 AND remote_name=?4 AND hash=?5 AND size=?6 AND confirmed_id=?7 AND confirmed_ver>0 AND confirmed_ver<=?8 ORDER BY confirmed_ver DESC,id LIMIT 1",params![path,group,parent,name,hash,size,remote_id,remote_version],|v|v.get(0)).optional()?)
+}
+
+#[cfg(test)]
+mod ordinary_upload_provenance_tests{
+ use super::*;
+ #[test]
+ fn unresolved_upload_target_blocks_new_version_new_bytes_and_alias_but_not_unrelated(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,confirmed_id INTEGER,confirmed_ver INTEGER);
+    INSERT INTO wps_upload_revision VALUES('old-update','root/file',1,2,'file',3,4,'old-hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('old-create','root/new',1,2,'new',0,0,'new-hash',11,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('partial','root/partial',1,2,'partial',5,1,'partial-hash',12,5,NULL);
+    INSERT INTO wps_upload_revision VALUES('invalid-confirm','root/invalid',1,2,'invalid',8,1,'invalid-hash',15,0,2);
+    INSERT INTO wps_upload_revision VALUES('text-confirm','root/text',1,2,'text',13,1,'text-hash',16,'not-an-integer',3);
+    INSERT INTO wps_upload_revision VALUES('real-confirm','root/real',1,2,'real',14,1,'real-hash',17,14,2.5);
+    INSERT INTO wps_upload_revision VALUES('blob-confirm','root/blob',1,2,'blob',15,1,'blob-hash',18,X'01',3);
+    INSERT INTO wps_upload_revision VALUES('confirmed','root/done',1,2,'done',9,2,'done-hash',9,9,3);").unwrap();
+  let lookup=|path:&str,group,parent,name:&str,id|pending_upload_revision_for_target(&db,path,group,parent,name,id).unwrap();
+  // The current caller hash/version are intentionally not query keys. The
+  // returned identity is the original archive, not today's edited bytes.
+  let old=lookup("root/file",1,2,"file",3).unwrap();
+  assert_eq!((old.id.as_str(),old.hash.as_str(),old.size),("old-update","old-hash",7));
+  assert_eq!(lookup("root/file",1,2,"renamed",99).unwrap().id,"old-update");
+  assert_eq!(lookup("different/path",1,2,"file",77).unwrap().id,"old-update");
+  assert_eq!(lookup("other/moved",1,42,"other-name",3).unwrap().id,"old-update");
+  assert_eq!(lookup("fresh/local",1,2,"new",71).unwrap().id,"old-create");
+  assert_eq!(lookup("same/path/new-parent",1,2,"partial",5).unwrap().id,"partial");
+  assert_eq!(lookup("root/invalid",1,2,"invalid",8).unwrap().id,"invalid-confirm");
+  assert_eq!(lookup("root/text",1,2,"text",13).unwrap().id,"text-confirm");
+  assert_eq!(lookup("root/real",1,2,"real",14).unwrap().id,"real-confirm");
+  assert_eq!(lookup("root/blob",1,2,"blob",15).unwrap().id,"blob-confirm");
+  assert!(lookup("elsewhere/file",9,2,"file",3).is_none());
+  assert!(lookup("elsewhere/file",1,6,"file",77).is_none());
+  assert!(lookup("root/done",1,2,"done",9).is_none());
+  assert!(lookup("root/other",1,2,"other",99).is_none());
+  let count:i64=db.query_row("SELECT COUNT(*) FROM wps_upload_revision",[],|r|r.get(0)).unwrap();
+  assert_eq!(count,8);
+  let still_pending:(Option<i64>,Option<i64>,String,u64)=db.query_row(
+   "SELECT confirmed_id,confirmed_ver,hash,size FROM wps_upload_revision WHERE id='old-update'",[],
+   |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+  assert_eq!(still_pending,(None,None,"old-hash".to_owned(),7));
+ }
+ #[test]
+ fn unresolved_upload_action_preflight_holds_exact_target_and_truthful_subtree_only(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,confirmed_id INTEGER,confirmed_ver INTEGER);
+    INSERT INTO wps_upload_revision VALUES('child','root/tree/child',1,10,'child',3,4,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('moved','elsewhere/old',2,20,'old',42,7,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('create','elsewhere/new',3,77,'new',0,0,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('confirmed','root/safe/child',1,11,'child',8,2,'hash',7,8,3);").unwrap();
+  let mut remote=BTreeMap::new();
+  let node=|path:&str,group,id,parent,name:&str|RemoteNode::from_file(path.into(),
+   &WpsFile{id,groupid:group,parentid:parent,fname:name.into(),ftype:"file".into(),fver:9,..WpsFile::default()},parent,false);
+  for n in [
+   node("root/moved/renamed",2,42,99,"renamed"),
+   node("root/create/new",3,55,77,"new"),
+   node("root/other/renamed",9,42,99,"renamed"),
+   node("root/treehouse/child",1,88,12,"child"),
+  ]{remote.insert(n.path.clone(),n);}
+  let check=|path:&str,group,parent,name:&str,id,subtree:bool|
+   ensure_pending_upload_action_clear(&db,path,group,parent,name,id,subtree.then_some((&remote,true)));
+  assert!(check("root/tree/child",1,10,"child",3,false).is_err());
+  assert!(check("other/path",1,10,"child",88,false).is_err());
+  assert!(check("root/tree",1,2,"tree",2,true).is_err());
+  assert!(check("root/moved",2,2,"moved",7,true).is_err());
+  assert!(check("root/create",3,2,"create",9,true).is_err());
+  assert!(check("root/treehouse",1,2,"treehouse",100,true).is_ok());
+  assert!(check("root/other",9,2,"other",11,true).is_ok());
+  assert!(check("root/safe",1,2,"safe",12,true).is_ok());
+  assert!(check("root/unrelated",1,2,"unrelated",13,false).is_ok());
+  assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_upload_revision WHERE confirmed_id IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+  assert_eq!(db.query_row("SELECT hash FROM wps_upload_revision WHERE id='child'",[],|r|r.get::<_,String>(0)).unwrap(),"hash");
+ }
+ #[test]
+ fn absent_pending_file_intersects_only_proved_positive_directory_parent(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,confirmed_id INTEGER,confirmed_ver INTEGER);
+    INSERT INTO wps_upload_revision VALUES('target-create','old/target/file',1,55,'file',0,0,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('child-create','old/child/file',2,77,'file',0,0,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('zero-parent','old/zero/file',3,0,'file',0,0,'hash',7,NULL,NULL);").unwrap();
+  let mut remote=BTreeMap::new();
+  for (path,group,id,ftype) in [("root/tree/dir",2,77,"folder"),("root/other/dir",9,77,"folder"),("root/fileid/node",2,77,"file"),("root/zero/dir",3,0,"folder")] {
+   let n=RemoteNode::from_file(path.into(),&WpsFile{id,groupid:group,parentid:4,fname:"node".into(),ftype:ftype.into(),fver:9,..WpsFile::default()},4,false);
+   remote.insert(n.path.clone(),n);
+  }
+  let check=|path:&str,group,id,is_dir|ensure_pending_upload_action_clear(&db,path,group,4,"target",id,Some((&remote,is_dir)));
+  assert!(check("root/target",1,55,true).is_err());
+  assert!(check("root/target",9,55,true).is_ok());
+  assert!(check("root/target",1,55,false).is_ok());
+  assert!(check("root/tree",2,66,true).is_err());
+  assert!(check("root/other",9,66,true).is_ok());
+  assert!(check("root/fileid",2,66,true).is_ok());
+  assert!(check("root/zero",3,0,true).is_ok());
+  assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_upload_revision WHERE confirmed_id IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+ }
+ #[test]
+ fn pending_file_rename_guard_checks_old_new_and_intermediate_exact_scope(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,confirmed_id INTEGER,confirmed_ver INTEGER);
+    INSERT INTO wps_upload_revision VALUES('old','other/old',1,11,'old',51,2,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('new','other/new',2,22,'new',0,0,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('intermediate','other/intermediate',3,33,'new',0,0,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('path','root/path',4,44,'path',0,0,'hash',7,NULL,NULL);").unwrap();
+  let check=|old_path,old_group,old_parent,old_name,old_id,new_path,new_group,new_parent,new_name,new_id,intermediate|
+   ensure_pending_file_rename_clear(&db,old_path,old_group,old_parent,old_name,old_id,new_path,new_group,new_parent,new_name,new_id,intermediate);
+  assert!(check("root/old",1,99,"renamed",51,"root/new",9,99,"new",0,false).is_err());
+  assert!(check("root/old",1,11,"old",99,"root/new",9,99,"new",0,false).is_err());
+  assert!(check("root/old",9,99,"old",51,"root/new",2,22,"new",0,false).is_err());
+  assert!(check("root/old",3,33,"old",51,"root/new",9,99,"new",0,true).is_err());
+  assert!(check("root/old",3,33,"old",51,"root/new",9,99,"new",0,false).is_ok());
+  assert!(check("root/path",9,99,"old",51,"root/new",9,99,"new",0,false).is_err());
+  assert!(check("root/old",9,99,"old",51,"root/path",9,99,"new",0,false).is_err());
+  assert!(check("root/old",9,11,"old",51,"root/new",9,22,"new",0,true).is_ok());
+  assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_upload_revision WHERE confirmed_id IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),4);
+ }
+ #[test]
+ fn rename_namespace_rebind_preserves_old_content_witness_on_changed_remote(){
+  let local=Entry{kind:"file".into(),hash:"old-local".into(),size:7,modified:5,file_key:"local-key".into(),..Entry::default()};
+  let old=WpsFile{id:51,groupid:1,parentid:11,fname:"old".into(),ftype:"file".into(),fsize:7,fver:2,mtime:12,fsha:"a".repeat(40),..WpsFile::default()};
+  let mut base=Baseline::from_parts(&local,&old,11);
+  base.upload_revision=Some(UploadRevision{id:"old-revision".into(),hash:"old-local".into(),size:7});
+  let renamed=|sha:String,version,size,mtime,group|RemoteNode::from_file("root/new".into(),
+   &WpsFile{id:51,groupid:group,parentid:22,fname:"new".into(),ftype:"file".into(),fsize:size,fver:version,mtime,fsha:sha,..WpsFile::default()},22,false);
+  let same=renamed("A".repeat(40),3,7,13,1);
+  let (r,verified)=rebind_rename_baseline(&base,&same,&local).unwrap();
+  assert!(verified&&matches_base_remote(&r,&same)&&r.local_matches(&local));
+  assert_eq!((r.parent_id,r.remote_name.as_str()),(22,"new"));
+  let changed=renamed("b".repeat(40),4,9,14,1);
+  let (r,verified)=rebind_rename_baseline(&base,&changed,&local).unwrap();
+  assert!(!verified&&!matches_base_remote(&r,&changed)&&r.local_matches(&local));
+  assert_eq!((r.fver,r.remote_mtime,r.remote_size,r.fsha.as_str()),(2,12,7,base.fsha.as_str()));
+  assert_eq!((r.parent_id,r.remote_name.as_str()),(22,"new"));
+  let edited=Entry{hash:"edited-local".into(),..local.clone()};
+  let (r,verified)=rebind_rename_baseline(&base,&changed,&edited).unwrap();
+  assert!(!verified&&!r.local_matches(&edited)&&!matches_base_remote(&r,&changed));
+  let missing=renamed(String::new(),5,7,15,1);
+  let (r,verified)=rebind_rename_baseline(&base,&missing,&local).unwrap();
+  assert!(!verified&&!matches_base_remote(&r,&missing));
+  let other_group=renamed("b".repeat(40),4,9,14,2);
+  let (r,verified)=rebind_rename_baseline(&base,&other_group,&local).unwrap();
+  assert!(!verified&&!matches_base_remote(&r,&other_group));
+  assert_eq!(r.group_id,2);
+  // The old confirmed archive reference is retained, never requalified as
+  // the new namespace's current upload or rewritten by the rename helper.
+  assert_eq!(r.upload_revision,base.upload_revision);
+  let mut no_sha=base.clone();
+  no_sha.fsha.clear();
+  // Existing positive same-group/version/stamp identity needs no new SHA.
+  let same_stamps_same_group=renamed(String::new(),2,7,12,1);
+  let (r,verified)=rebind_rename_baseline(&no_sha,&same_stamps_same_group,&local).unwrap();
+  assert!(verified&&matches_base_remote(&r,&same_stamps_same_group));
+  assert_eq!(r.upload_revision,base.upload_revision);
+  let same_stamps_other_group=renamed(String::new(),2,7,12,2);
+  assert!(rebind_rename_baseline(&no_sha,&same_stamps_other_group,&local).is_err());
+  let mut invalid_version=base.clone();
+  invalid_version.fver=0;
+  let invalid_same_stamps=renamed("a".repeat(40),0,7,12,1);
+  assert!(rebind_rename_baseline(&invalid_version,&invalid_same_stamps,&local).is_err());
+  assert_eq!(no_sha.upload_revision,base.upload_revision);
+  assert_eq!(invalid_version.upload_revision,base.upload_revision);
+ }
+ #[test]
+ fn pending_planner_bookkeeping_retains_old_and_new_scope_without_blocking_unrelated(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,confirmed_id INTEGER,confirmed_ver INTEGER);
+    INSERT INTO wps_upload_revision VALUES('old','other/old',1,11,'old',51,2,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('new','other/new',2,22,'new',0,0,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('child','other/child',3,77,'child',0,0,'hash',7,NULL,NULL);
+    INSERT INTO wps_upload_revision VALUES('path','root/path',4,44,'path',0,0,'hash',7,NULL,NULL);").unwrap();
+  let local=Entry{kind:"file".into(),hash:"old-local".into(),size:7,..Entry::default()};
+  let old_file=WpsFile{id:51,groupid:1,parentid:11,fname:"old".into(),ftype:"file".into(),fver:2,..WpsFile::default()};
+  let mut old=Baseline::from_parts(&local,&old_file,11);
+  old.upload_revision=Some(UploadRevision{id:"old-confirmed-reference".into(),hash:"old-local".into(),size:7});
+  let new=RemoteNode::from_file("root/new".into(),&WpsFile{id:60,groupid:2,parentid:22,fname:"new".into(),ftype:"folder".into(),..WpsFile::default()},22,false);
+  let dir=Baseline::dir(3,77,33,"dir",0,1);
+  let unrelated=Baseline::dir(9,77,33,"dir",0,1);
+  let remote=BTreeMap::new();
+  let before=old.clone();
+  let check=|path,base,node,subtree|pending_planner_bookkeeping(&db,path,base,node,&remote,subtree).unwrap();
+  assert!(check("root/moved",Some(&old),None,false));
+  assert!(check("root/new",None,Some(&new),false));
+  assert!(check("root/path",None,None,false));
+  assert!(check("root/dir",Some(&dir),None,true));
+  assert!(!check("root/dir",Some(&dir),None,false));
+  assert!(!check("root/unrelated",Some(&unrelated),None,true));
+  assert_eq!(old,before);
+  assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_upload_revision WHERE confirmed_id IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),4);
+ }
+ #[test]
+ fn deferred_pending_directory_topology_skips_only_dependent_descendants(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,confirmed_id INTEGER,confirmed_ver INTEGER);
+    INSERT INTO wps_upload_revision VALUES('pending','root/dir',1,11,'dir',0,0,'hash',7,NULL,NULL);").unwrap();
+  let old=Baseline::dir(1,51,11,"dir",12,2);
+  let node=|group,id,parent,name:&str|RemoteNode::from_file("root/dir".into(),
+   &WpsFile{id,groupid:group,parentid:parent,fname:name.into(),ftype:"folder".into(),fver:3,mtime:13,..WpsFile::default()},parent,false);
+  let unchanged=node(1,51,11,"dir");
+  let replaced=node(1,52,11,"dir");
+  let moved=node(1,51,12,"dir");
+  let cross_group=node(2,51,11,"dir");
+  let recased=node(1,51,11,"Dir");
+  let remote=BTreeMap::new();
+  for n in [&replaced,&moved,&cross_group,&recased]{
+   assert!(pending_planner_bookkeeping(&db,"root/dir",Some(&old),Some(n),&remote,false).unwrap());
+   assert!(deferred_planner_directory_topology(Some(&old),Some(n)));
+  }
+  assert!(deferred_planner_directory_topology(Some(&old),None));
+  assert!(deferred_planner_directory_topology(None,Some(&unchanged)));
+  assert!(pending_planner_bookkeeping(&db,"root/dir",Some(&old),Some(&unchanged),&remote,false).unwrap());
+  assert!(!deferred_planner_directory_topology(Some(&old),Some(&unchanged)));
+  assert!(!deferred_planner_directory_topology(None,None));
+  let mut skip=BTreeSet::new();
+  if deferred_planner_directory_topology(Some(&old),Some(&replaced)){skip.insert("root/dir".to_owned());}
+  assert!(planner_path_skipped(&skip,"root/dir"));
+  assert!(planner_path_skipped(&skip,"root/dir/child"));
+  assert!(planner_path_skipped(&skip,"root/dir/child/deeper"));
+  assert!(!planner_path_skipped(&skip,"root/dirhouse/child"));
+  assert!(!planner_path_skipped(&skip,"root/sibling"));
+  assert_eq!((old.group_id,old.remote_id,old.parent_id,old.remote_name.as_str()),(1,51,11,"dir"));
+  assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_upload_revision WHERE confirmed_id IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+ }
+ #[test]
+ fn observed_matching_bytes_do_not_turn_pending_into_original_confirmation(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,confirmed_id INTEGER,confirmed_ver INTEGER); INSERT INTO wps_upload_revision VALUES('confirmed','root/file',1,2,'file',0,0,'hash',7,3,4); INSERT INTO wps_upload_revision VALUES('pending','root/file',1,2,'file',3,4,'hash',7,NULL,NULL);").unwrap();
+  let lookup=||confirmed_upload_history_id(&db,"root/file",1,2,"file","hash",7,3,5);
+  assert!(lookup().is_err());
+  let status:(Option<i64>,Option<i64>)=db.query_row("SELECT confirmed_id,confirmed_ver FROM wps_upload_revision WHERE id='pending'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+  assert_eq!(status,(None,None));
+  assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_upload_revision",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+  // A different item cannot claim this row; genuine confirmed history alone
+  // remains available after an ordinary baseline-save interruption.
+  assert_eq!(confirmed_upload_history_id(&db,"root/file",1,2,"file","hash",7,99,5).unwrap(),None);
+  db.execute("DELETE FROM wps_upload_revision WHERE id='pending'",[]).unwrap();
+  assert_eq!(lookup().unwrap().as_deref(),Some("confirmed"));
+ }
+}
+
 impl WpsSync {
     pub fn open(root: &Path, state: &Path, config: &Config) -> Result<Self> {
+        Self::open_staged(root,state,config,false,crate::pause_hydration::Policy::Allow,None)
+    }
+    /// Normal desktop CLI startup: publish fixed phases, never provider text.
+    pub fn open_reported(root:&Path,state:&Path,config:&Config)->Result<Self>{
+        Self::open_staged(root,state,config,true,crate::pause_hydration::Policy::Allow,None)
+    }
+    pub fn open_reported_with_pause_hydration(root:&Path,state:&Path,config:&Config,policy:crate::pause_hydration::Policy)->Result<Self>{
+        Self::open_staged(root,state,config,true,policy,None)
+    }
+    /// Explicit owned ordinary-file, one-pass saved-seed test operation.
+    pub fn open_reported_seed_only_ephemeral(root:&Path,state:&Path,config:&Config,scope:SeedOnlyScope)->Result<Self>{
+        Self::open_staged(root,state,config,true,crate::pause_hydration::Policy::Allow,Some(scope))
+    }
+    /// Read-only metadata qualification; no Workspace/index/cache open and no
+    /// business data operation. This is not a lock or host qualification.
+    pub fn seed_only_metadata_preflight(state:&Path,config:&Config,scope:&SeedOnlyScope)->Result<serde_json::Value>{
+        ensure!(cfg!(windows),"saved-seed metadata preflight requires Windows");
+        let options=Options::from_config(config)?;
+        let (group,parent)=SeedOnlyScope::selection(&options)?;
+        let client=WpsClient::from_config_seed_only_ephemeral_with_storage_policy(config,state,&scope.approved_authorities,scope.allow_provider_signed_storage)?;
+        ensure!(scope.expected_scope_digest.is_none(),"metadata preflight does not consume a prior scope digest");
+        let info=client.authenticate().map_err(|_|anyhow::anyhow!("saved-seed sign-in unavailable"))?;
+        let (root,files)=scope.observe(&client,group,parent)?;
+        let component=root.display.clone();
+        let binding=scope_binding(&info,&options,&[root])?;
+        Ok(serde_json::json!({"remote_scope_matched":true,"remote_count":files.len(),"expected_count":if scope.remote.is_some(){1}else{0},
+            "scope_digest":scope.digest(&binding,&component)?,"local_component_b64":seed_only_component_wire(&component)?,
+            "host_qualified":false,"actual_sync":false}))
+    }
+    fn open_staged(root:&Path,state:&Path,config:&Config,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>)->Result<Self>{
+        Self::open_staged_inner(root,state,config,reporting,pause_hydration,seed_only_scope,None)
+    }
+    // The integration fixture uses only its own TempDir and retained
+    // listener. No user-supplied config, existing profile, or session cache.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn open_owned_loopback_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener)->Result<Self>{
+        let root=temp.path().join("workspace");
+        let state=temp.path().join("state");
+        let owner=temp.path().canonicalize()?;
+        for dir in [temp.path(),root.as_path(),state.as_path()]{
+            let metadata=fs::symlink_metadata(dir)?;
+            ensure!(metadata.is_dir()&&!metadata.file_type().is_symlink(),"WPS fixture owned directory unavailable");
+            #[cfg(windows)]{
+                use std::os::windows::fs::MetadataExt;
+                ensure!(metadata.file_attributes()&0x400==0,"WPS fixture reparse directory unavailable");
+            }
+        }
+        ensure!(root.canonicalize()?.parent()==Some(owner.as_path())&&state.canonicalize()?.parent()==Some(owner.as_path()),
+            "WPS fixture directory outside owned temporary root");
+        let config=Config{backend:"wps".into(),options:BTreeMap::from([
+            ("scope".into(),"folders".into()),("folders".into(),"100:200".into()),
+            ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};
+        let client=WpsClient::from_owned_loopback_fixture(listener)?;
+        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client))
+    }
+    // Explicit fresh owned-loopback test only. Unlike the historical fixture,
+    // this selects one exact observed dedicated folder and disables both
+    // deletion directions and Files On-Demand. Normal account entry unchanged.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn open_owned_fresh_scope_loopback_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,folder:i64,name:&str)->Result<Self>{
+        let suffix=name.strip_prefix("CloudSync-Test-").context("WPS fixture dedicated folder name invalid")?;
+        ensure!(folder>0&&folder!=200&&suffix.len()==32&&suffix.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),
+            "WPS fixture dedicated folder identity invalid");
+        let root=temp.path().join("workspace");let state=temp.path().join("state");let owner=temp.path().canonicalize()?;
+        for dir in [temp.path(),root.as_path(),state.as_path()]{
+            let metadata=fs::symlink_metadata(dir)?;
+            ensure!(metadata.is_dir()&&!metadata.file_type().is_symlink(),"WPS fixture owned directory unavailable");
+            #[cfg(windows)]{
+                use std::os::windows::fs::MetadataExt;
+                ensure!(metadata.file_attributes()&0x400==0,"WPS fixture reparse directory unavailable");
+            }
+        }
+        ensure!(root.canonicalize()?.parent()==Some(owner.as_path())&&state.canonicalize()?.parent()==Some(owner.as_path()),
+            "WPS fixture directory outside owned temporary root");
+        ensure!(fs::read_dir(&root)?.next().is_none()&&fs::read_dir(&state)?.next().is_none(),"WPS fresh fixture workspace already used");
+        let client=WpsClient::from_owned_loopback_fixture(listener)?;
+        let raw=client.owned_fresh_scope_metadata_raw(folder)?;
+        ensure!(raw.get("result").and_then(serde_json::Value::as_str)==Some("ok")&&raw.get("data").is_none(),"WPS fixture folder metadata unavailable");
+        let value=if let Some(info)=raw.get("fileinfo"){
+            ensure!(info.is_object()&&["id","fileid","groupid","parentid","fname","ftype","deleted"].iter().all(|k|raw.get(*k).is_none()),"WPS fixture folder wrapper ambiguous");info
+        }else{&raw};
+        let number=|v:&serde_json::Value|v.as_i64().or_else(||v.as_str().and_then(|s|s.parse::<i64>().ok().filter(|n|n.to_string()==s)));
+        let id=value.get("id");let fileid=value.get("fileid");
+        ensure!((id.is_none()||fileid.is_none())&&id.or(fileid).and_then(number)==Some(folder)&&
+            value.get("groupid").and_then(number)==Some(100)&&value.get("parentid").and_then(number)==Some(200)&&
+            value.get("fname").and_then(serde_json::Value::as_str)==Some(name)&&value.get("ftype").and_then(serde_json::Value::as_str)==Some("folder")&&
+            value.get("deleted").and_then(serde_json::Value::as_bool)==Some(false),"WPS fixture dedicated folder readback mismatch");
+        let config=Config{backend:"wps".into(),options:BTreeMap::from([
+            ("scope".into(),"folders".into()),("folders".into(),format!("100:{folder}")),
+            ("delete_remote".into(),"false".into()),("delete_local".into(),"false".into()),("cloud_files".into(),"false".into())]),credentials:BTreeMap::new()};
+        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client))
+    }
+    fn open_staged_inner(root:&Path,state:&Path,config:&Config,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>,fixture_client:Option<WpsClient>)->Result<Self>{
+        let seed_only_ephemeral=seed_only_scope.is_some();
+        ensure!(fixture_client.is_none()||!seed_only_ephemeral,"WPS fixture cannot use saved-seed mode");
+        use super::startup::{self,Stage,Code};
+        let mut phase=Stage::Options;
+        let mut enter=|next:Stage|{phase=next;if reporting{startup::stage(next)}};
+        let result=(||->Result<Self>{
+        enter(Stage::Options);
         ensure!(config.backend == "wps", "WPS sync requires backend 'wps'");
         let options = Options::from_config(config)?;
+        // Explicit active mode is presently rejected by the parser before
+        // auth. Never manufacture capability from this requested string.
+        let explicit_local_recycle_requested=config.options.get("delete_local_mode").is_some_and(|v|v=="recycle");
         #[cfg(not(windows))]
         ensure!(!options.cloud_files, "WPS option cloud_files (Files On-Demand) requires Windows");
-        let w = Workspace::open(root, state)?;
-        let client = Arc::new(WpsClient::from_config(config, Some(&w.state))?);
+        #[cfg(not(windows))]
+        ensure!(!seed_only_ephemeral,"saved-seed owner qualification requires Windows");
+        if seed_only_ephemeral{
+            SeedOnlyScope::selection(&options)?;
+            ensure!(root.is_dir()&&state.is_dir(),"saved-seed test requires existing dedicated workspace and state");
+        }
+        enter(Stage::Workspace);
+        #[cfg(windows)]
+        let (w,seed_only_owner)=if seed_only_ephemeral{
+            let (workspace,owner)=Workspace::open_existing_wps_seed_only(root,state)?;
+            ensure!(!cloud::owned_root(&workspace.root)?,"saved-seed test cannot use a Cloud Filter root");
+            (workspace,Some(owner))
+        }else{(Workspace::open(root,state)?,None)};
+        #[cfg(not(windows))]
+        let w=Workspace::open(root,state)?;
+        enter(Stage::SessionConfiguration);
+        let client = Arc::new(if let Some(client)=fixture_client{client}else if seed_only_ephemeral{
+            let scope=seed_only_scope.as_ref().expect("checked saved-seed scope");
+            WpsClient::from_config_seed_only_ephemeral_with_storage_policy(config,&w.state,&scope.approved_authorities,scope.allow_provider_signed_storage)?
+        }else{WpsClient::from_config(config,Some(&w.state))?});
         let transforms_active = client.transform_active();
+        ensure!(!seed_only_ephemeral||!transforms_active,"saved-seed test requires ordinary untransformed bytes");
+        enter(Stage::SignIn);
         let info = client.authenticate().context("sign in to WPS")?;
-        let spaces = client.list_spaces().context("list WPS spaces")?;
-        let mut roots = resolve_roots(config, &options, &spaces, &client)?;
+        let mut roots=if let Some(scope)=seed_only_scope.as_ref(){
+            enter(Stage::Scope);
+            let (group,parent)=SeedOnlyScope::selection(&options)?;
+            let (root,_)=scope.observe(&client,group,parent)?;
+            vec![root]
+        }else{
+            enter(Stage::Spaces);
+            let spaces=client.list_spaces().context("list WPS spaces")?;
+            enter(Stage::Scope);
+            resolve_roots(config,&options,&spaces,&client)?
+        };
+        if reporting&&roots.is_empty(){return Err(startup::explicit(Stage::Scope,Code::ScopeUnavailable))}
         ensure!(!roots.is_empty(), "no WPS spaces or folders are available for this account");
+        if reporting&&roots.iter().any(|r|r.display.eq_ignore_ascii_case(model::WORK)){return Err(startup::explicit(Stage::Scope,Code::ReservedRoot))}
         ensure!(roots.iter().all(|r|!r.display.eq_ignore_ascii_case(model::WORK)),
             "a selected WPS root uses the reserved local metadata name .cloudsync-work; remote object has not been changed");
         // Stable identity binding: account + numeric selected roots. Display
         // names and cookies are deliberately excluded.
+        enter(Stage::Binding);
         let binding = scope_binding(&info, &options, &roots)?;
+        if let Some(scope)=seed_only_scope.as_ref(){
+            let component=&roots.first().context("saved-seed selected root unavailable")?.display;
+            ensure!(scope.expected_scope_digest.as_deref()==Some(scope.digest(&binding,component)?.as_str()),
+                "saved-seed metadata or exact local mapping scope digest changed or absent");
+        }
+        enter(Stage::Index);
         let db = Connection::open(w.state.join("wps-sync.db")).context("open WPS sync state")?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -337,28 +1997,48 @@ impl WpsSync {
         )?;
         let previous: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous {
+            if reporting&&previous!=binding{return Err(startup::explicit(Stage::Binding,Code::StateBindingMismatch))}
             ensure!(previous == binding, "WPS sync state belongs to a different account or folder selection; use a new index directory or the original selection");
         } else {
+            let recycle_table_exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='wps_local_recycle_intent_v1' COLLATE NOCASE)",[],|r|r.get(0))?;
+            ensure!(!recycle_table_exists,"WPS recycle journal lacks original authenticated binding; refusing to initialize it");
             db.execute("INSERT INTO wps_meta VALUES('binding',?1)", [&binding])?;
+        }
+        let startup_recycle_active=LocalRecycleShield::load(&db)?.active();
+        // The ordinary scoped planner is reached later. An options change
+        // must not connect/hydrate/revert/unregister an existing Cloud Filter
+        // root before pending original-object recovery is qualified.
+        if startup_recycle_active{
+            let owned=cloud::owned_root(&w.root)?;
+            ensure!(!seed_only_ephemeral&&ordinary_recycle_startup_allowed(true,options.cloud_files,owned),
+                "WPS local recycle journal requires ordinary non-placeholder startup; retained");
         }
         // Transparent compression/encryption changes the bytes stored in WPS.
         // Bind the workspace to the non-secret transform fingerprint so a
         // changed key/mode cannot silently mix plaintext and ciphertext objects.
+        enter(Stage::Transforms);
         let transform_fingerprint = client.transform_fingerprint().unwrap_or_else(|| "off".to_owned());
         let previous_transform: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous_transform {
+            if reporting&&previous!=transform_fingerprint{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
             ensure!(
                 previous == transform_fingerprint,
                 "WPS transparent transform configuration changed for this workspace; restore the original transform settings or use a new index directory"
             );
         } else {
+            let history_present=missing_transform_fingerprint_has_history(&db)?||startup_recycle_active;
+            if reporting&&history_present{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
+            ensure!(!history_present,"WPS transform provenance is missing for existing upload history; retain the original index");
             let baseline_count: i64 = db.query_row("SELECT COUNT(*) FROM wps_base", [], |r| r.get(0))?;
+            if reporting&&baseline_count!=0&&transform_fingerprint!="off"{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
             ensure!(
                 baseline_count == 0 || transform_fingerprint == "off",
                 "enabling transparent transform on an existing plaintext WPS workspace requires a new index directory or a fresh full upload"
             );
             db.execute("INSERT INTO wps_meta VALUES('transform_fingerprint',?1)", [&transform_fingerprint])?;
         }
+        enter(Stage::Index);
+        db.execute_batch("CREATE TABLE IF NOT EXISTS wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>=0),confirmed_id INTEGER,confirmed_ver INTEGER); CREATE INDEX IF NOT EXISTS wps_upload_revision_pending ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) WHERE confirmed_id IS NULL; CREATE INDEX IF NOT EXISTS wps_upload_revision_adopt ON wps_upload_revision(path,group_id,parent_id,remote_name,hash,size,confirmed_ver DESC,id);")?;
         let mut baseline = BTreeMap::new();
         {
             let mut query = db.prepare("SELECT path,data FROM wps_base ORDER BY path")?;
@@ -380,12 +2060,17 @@ impl WpsSync {
                 suffix = suffix.wrapping_add(1);
             }
         }
+        enter(Stage::CloudProvider);
         let mut provider = None;
         if options.cloud_files && transforms_active {
+            if reporting{startup::warning(Stage::CloudProvider,Code::CloudProviderUnavailable)}
             eprintln!("WPS transparent transforms are enabled; Files On-Demand is disabled and files are downloaded as ordinary local files");
         }
-        if options.cloud_files && !transforms_active {
-            match WpsCloud::start(&w.root, client.clone()) {
+        if seed_only_ephemeral{
+            ensure!(!cloud::owned_root(&w.root)?,"saved-seed test cannot use a Cloud Filter root");
+        }else if options.cloud_files && !transforms_active {
+            let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
+            match WpsCloud::start_with_pause_hydration(&w.root,client.clone(),initial) {
                 Ok(connected) => provider = Some(connected),
                 Err(error) => {
                     if cloud::owned_root(&w.root)? {
@@ -394,36 +2079,41 @@ impl WpsSync {
                     // The configuration may be shared with a machine that has
                     // no Cloud Filter. Match the UI promise: keep synchronizing
                     // normally and download files unless placeholders are live.
-                    eprintln!("WPS Files On-Demand unavailable ({error:#}); downloading files normally");
+                    if reporting{startup::warning(Stage::CloudProvider,Code::CloudProviderUnavailable)}
+                    eprintln!("WPS Files On-Demand unavailable; downloading files normally");
                 }
             }
         } else if cloud::owned_root(&w.root)? {
             // A previous WPS Files-On-Demand (or other CloudSync cloud) run
             // left this root registered. With the option off, restore ordinary
             // local files so later reads do not depend on a provider callback.
-            let mut connected = WpsCloud::start(&w.root, client.clone()).context("connect WPS Files On-Demand to restore existing online-only files")?;
+            let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
+            let mut connected = WpsCloud::start_with_pause_hydration(&w.root,client.clone(),initial).context("connect WPS Files On-Demand to restore existing online-only files")?;
             let hydrated = cloud::hydrate_tree(&w.root);
             let disconnected = connected.disconnect();
             drop(connected);
-            hydrated.context("download online-only files before disabling WPS Files On-Demand")?;
+            if initial{hydrated.context("Could not download files while pause hydration is rejected; resume syncing before disabling WPS Files On-Demand")?;}else{hydrated.context("download online-only files before disabling WPS Files On-Demand")?;}
             disconnected.context("disconnect WPS Cloud Filter provider")?;
             cloud::revert_tree(&w.root, false)?;
             cloud::ensure_plain_tree(&w.root)?;
             cloud::unregister(&w.root)?;
         }
-        Ok(Self { w, db, client, options, roots, baseline, provider, pin_errors_active: false })
+        Ok(Self { w, db, client, options, explicit_local_recycle_requested, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, roots, baseline, provider, pin_errors_active: false, pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None })
+        })();
+        drop(enter);
+        if reporting{result.map_err(|error|startup::tag(phase,error))}else{result}
     }
 
     fn save_baseline(&self, path: &str, value: &Baseline) -> Result<()> {
-        self.db.execute(
+        let data=serde_json::to_string(value)?;
+        self.db.prepare_cached(
             "INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",
-            params![path, serde_json::to_string(value)?],
-        )?;
+        )?.execute(params![path, data])?;
         Ok(())
     }
 
     fn remove_baseline(&self, path: &str) -> Result<()> {
-        self.db.execute("DELETE FROM wps_base WHERE path=?1", [path])?;
+        self.db.prepare_cached("DELETE FROM wps_base WHERE path=?1")?.execute([path])?;
         Ok(())
     }
 
@@ -483,8 +2173,8 @@ impl WpsSync {
         under_root && !rules.excludes(name) && !name.split('/').any(|segment| segment.starts_with('.'))
     }
 
-    fn prune_unsynced_baseline(&mut self, rules: &Rules) -> Result<()> {
-        let stale: Vec<String> = self.baseline.keys().filter(|path| !self.is_synced_path(rules, path)).cloned().collect();
+    fn prune_unsynced_baseline(&mut self, rules: &Rules,recycle:&LocalRecycleShield) -> Result<()> {
+        let stale: Vec<String> = self.baseline.keys().filter(|path| !recycle.retain_baseline(path)&&!self.is_synced_path(rules, path)).cloned().collect();
         for path in stale {
             self.remove_baseline(&path)?;
             self.baseline.remove(&path);
@@ -542,6 +2232,66 @@ impl WpsSync {
         Ok(found.clone())
     }
 
+    fn seed_only_snapshot(&self)->Result<BTreeMap<String,RemoteNode>>{
+        let scope=self.seed_only_scope.as_ref().context("saved-seed scope unavailable")?;
+        let root=self.roots.first().context("saved-seed selected root unavailable")?;
+        let (observed,files)=scope.observe(&self.client,root.group_id,root.folder_id)?;
+        ensure!(observed.display==root.display,"saved-seed selected root changed");
+        let path=format!("{}/{}",root.display,scope.name);
+        let mut nodes=BTreeMap::new();
+        let virtual_file=WpsFile{id:root.folder_id,groupid:root.group_id,parentid:-1,fname:root.display.clone(),ftype:"folder".into(),..WpsFile::default()};
+        nodes.insert(root.display.clone(),RemoteNode::from_file(root.display.clone(),&virtual_file,-1,true));
+        for f in files{nodes.insert(path.clone(),RemoteNode::from_file(path.clone(),&f,root.folder_id,false));}
+        Ok(nodes)
+    }
+    fn seed_only_local_admission(&self)->Result<()>{
+        let scope=self.seed_only_scope.as_ref().context("saved-seed scope unavailable")?;
+        let root=self.roots.first().context("saved-seed root unavailable")?;
+        let expected=format!("{}/{}",root.display,scope.name);
+        for (path,base) in &self.baseline{
+            ensure!((path==&root.display&&base.kind=="dir")||(path==&expected&&base.kind=="file"&&
+                scope.remote==Some((base.remote_id,base.fver))&&base.group_id==root.group_id&&base.parent_id==root.folder_id&&base.remote_name==scope.name),
+                "saved-seed test has existing unrelated baseline");
+        }
+        let mut local_present=false;let mut selected_present=false;
+        for row in fs::read_dir(&self.w.root)?{
+            let row=row?;let name=row.file_name();
+            if name==std::ffi::OsStr::new(model::WORK){continue}
+            ensure!(!selected_present&&name==std::ffi::OsStr::new(&root.display),
+                "saved-seed workspace contains an unexpected or aliased local entry");
+            selected_present=true;
+            let meta=fs::symlink_metadata(row.path())?;
+            ensure!(meta.is_dir()&&!meta.file_type().is_symlink(),"saved-seed selected local root is not ordinary");
+            #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(meta.file_attributes()&0x400==0,"saved-seed selected local root is reparse");}
+            for item in fs::read_dir(row.path())?{
+                let item=item?;ensure!(!local_present&&item.file_name()==std::ffi::OsStr::new(&scope.name),"saved-seed local folder contains unexpected entry");
+                let meta=fs::symlink_metadata(item.path())?;
+                ensure!(meta.is_file()&&!meta.file_type().is_symlink(),"saved-seed local item is not ordinary");
+                #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(meta.file_attributes()&0x400==0,"saved-seed local item is reparse");}
+                local_present=true;
+            }
+        }
+        ensure!(selected_present,"saved-seed selected local directory must already exist; no implicit creation");
+        if scope.remote.is_some(){
+            ensure!(!local_present,"saved-seed download requires an absent local synthetic destination");
+            let base=self.baseline.get(&expected).context("saved-seed download requires its verified prior upload baseline")?;
+            ensure!(crate::ordinary_file::valid_digest(&base.hash),"saved-seed prior upload digest unavailable");
+            let revision=base.upload_revision.as_ref().context("saved-seed confirmed prior upload revision unavailable")?;
+            ensure!(revision.hash==base.hash&&revision.size==base.size,"saved-seed prior upload revision bytes changed");
+            let exact:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE id=?1 AND path=?2 AND
+                group_id=?3 AND parent_id=?4 AND remote_name=?5 AND expected_id=0 AND expected_ver=0 AND
+                hash=?6 AND size=?7 AND confirmed_id=?8 AND confirmed_ver=?9)",
+                params![revision.id,expected,root.group_id,root.folder_id,scope.name,revision.hash,revision.size,base.remote_id,base.fver],|r|r.get(0))?;
+            ensure!(exact,"saved-seed confirmed prior upload identity unavailable");
+            self.read_upload_revision(revision,&mut std::io::sink())?;
+        }else{
+            ensure!(local_present,"saved-seed initial upload requires the authorized synthetic local file");
+            let prior:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE path=?1 AND group_id=?2 AND parent_id=?3 AND remote_name=?4)",
+                params![expected,root.group_id,root.folder_id,scope.name],|r|r.get(0))?;
+            ensure!(!prior,"saved-seed initial upload has an existing revision; no retry or adoption");
+        }
+        Ok(())
+    }
     fn remote_snapshot(&self, rules: &Rules) -> Result<BTreeMap<String, RemoteNode>> {
         let mut nodes = BTreeMap::new();
         for root in &self.roots {
@@ -610,7 +2360,8 @@ impl WpsSync {
             match fs::symlink_metadata(&path) {
                 Ok(metadata) => ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(), "WPS sync root is not a local directory: {prefix}"),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir(&path).with_context(|| format!("create local WPS sync root {prefix}"))?;
+                    ensure!(self.seed_only_scope.is_none(),"saved-seed selected local directory must already exist");
+                fs::create_dir(&path).with_context(|| format!("create local WPS sync root {prefix}"))?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -674,6 +2425,7 @@ impl WpsSync {
         &mut self,
         local: &mut BTreeMap<String, Entry>,
         remote: &mut BTreeMap<String, RemoteNode>,
+        recycle:&mut LocalRecycleShield,
     ) -> Result<()> {
         let root_display: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
         let parent_ready_local = |parent: &str, local: &BTreeMap<String, Entry>| {
@@ -696,6 +2448,17 @@ impl WpsSync {
             if local_old.kind != "file" || local.contains_key(&new_path) {
                 continue;
             }
+            if recycle.target(old,base.group_id,base.parent_id,&base.remote_name,base.remote_id)||
+                recycle.target(&new_path,node.group_id,node.parent_id,&node.remote_name,node.id){
+                recycle.add_path(old)?;recycle.add_path(&new_path)?;continue;
+            }
+            ensure_pending_file_rename_clear(&self.db,old,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
+                &new_path,node.group_id,node.parent_id,&node.remote_name,node.id,false)?;
+            let (mut refreshed,same_content)=rebind_rename_baseline(base,&node,&local_old)?;
+            // An old placeholder's synthetic hash is not a regular file
+            // witness. Do not move/reidentify under a changed or unknown
+            // content stamp in a provider-backed workspace.
+            ensure!(same_content||self.provider.is_none(),"WPS provider rename content was not proved unchanged");
             let (parent, _) = split_parent(&new_path);
             if !parent_ready_local(parent, local) {
                 // If the remote parent is a known directory, materialize the
@@ -711,19 +2474,10 @@ impl WpsSync {
             self.baseline.remove(old);
             self.remove_baseline(old)?;
             let mut moved_local = local_old.clone();
-            let mut refreshed = base.clone();
-            refreshed.group_id = node.group_id;
-            refreshed.remote_id = node.id;
-            refreshed.parent_id = node.parent_id;
-            refreshed.remote_name = node.remote_name.clone();
-            refreshed.remote_mtime = node.mtime;
-            refreshed.remote_size = node.size;
-            refreshed.fver = node.fver;
-            refreshed.fsha = node.fsha.clone();
-            refreshed.local_mtime = local_old.modified;
-            refreshed.local_file_key = local_old.file_key.clone();
-            if let Some(next) = self.placeholder_identity(&new_path, &node) {
-                self.settle_placeholder_after_move(&new_path, &next, &mut moved_local, &mut refreshed)?;
+            if same_content{
+                if let Some(next) = self.placeholder_identity(&new_path, &node) {
+                    self.settle_placeholder_after_move(&new_path, &next, &mut moved_local, &mut refreshed)?;
+                }
             }
             local.remove(old);
             local.insert(new_path.clone(), moved_local);
@@ -784,6 +2538,16 @@ impl WpsSync {
             }
             let renamed = new_segment != base.remote_name;
             let moved = target_group != base.group_id || target_parent != base.parent_id;
+            if renamed || moved {
+                let target_id=if target_group==old_remote.group_id {old_remote.id} else {0};
+                if recycle.target(&old,old_remote.group_id,old_remote.parent_id,&old_remote.remote_name,old_remote.id)||
+                    recycle.target(&new_path,target_group,target_parent,new_segment,target_id)||
+                    (renamed&&moved&&recycle.target(&old,old_remote.group_id,old_remote.parent_id,new_segment,old_remote.id)){
+                    recycle.add_path(&old)?;recycle.add_path(&new_path)?;continue;
+                }
+                ensure_pending_file_rename_clear(&self.db,&old,old_remote.group_id,old_remote.parent_id,&old_remote.remote_name,old_remote.id,
+                    &new_path,target_group,target_parent,new_segment,target_id,renamed&&moved)?;
+            }
             if renamed {
                 self.client.rename(base.group_id, base.remote_id, new_segment).with_context(|| format!("rename WPS file {old} -> {new_segment}"))?;
             }
@@ -793,23 +2557,17 @@ impl WpsSync {
             if renamed || moved {
                 let metadata = self.confirm_rename_move(base.remote_id, &new_segment, target_parent, target_group)?;
                 let node = RemoteNode::from_file(new_path.clone(), &metadata, target_parent, false);
+                let (mut updated,same_content)=rebind_rename_baseline(&base,&node,&entry)?;
+                ensure!(same_content||self.provider.is_none(),"WPS provider move content was not proved unchanged; baseline retained");
                 remote.remove(&old);
                 remote.insert(new_path.clone(), node.clone());
                 self.baseline.remove(&old);
                 self.remove_baseline(&old)?;
-                let mut updated = base.clone();
-                updated.group_id = target_group;
-                updated.parent_id = target_parent;
-                updated.remote_name = new_segment.to_owned();
-                updated.remote_mtime = metadata.mtime;
-                updated.remote_size = metadata.fsize.max(0) as u64;
-                updated.fver = metadata.fver;
-                updated.fsha = metadata.fsha.clone();
-                updated.local_mtime = entry.modified;
-                updated.local_file_key = entry.file_key.clone();
                 let mut moved_entry = entry.clone();
-                if let Some(next) = self.placeholder_identity(&new_path, &node) {
-                    self.settle_placeholder_after_move(&new_path, &next, &mut moved_entry, &mut updated)?;
+                if same_content{
+                    if let Some(next) = self.placeholder_identity(&new_path, &node) {
+                        self.settle_placeholder_after_move(&new_path, &next, &mut moved_entry, &mut updated)?;
+                    }
                 }
                 local.insert(new_path.clone(), moved_entry.clone());
                 self.save_baseline(&new_path, &updated)?;
@@ -843,7 +2601,7 @@ impl WpsSync {
         );
     }
 
-    fn plan(&mut self, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<Vec<Action>> {
+    fn plan(&mut self, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,recycle:&LocalRecycleShield) -> Result<(Vec<Action>,bool)> {
         let mut paths: BTreeSet<String> = BTreeSet::new();
         paths.extend(local.keys().cloned());
         paths.extend(remote.iter().filter(|(_, n)| !n.is_root).map(|(p, _)| p.clone()));
@@ -852,11 +2610,28 @@ impl WpsSync {
         let mut skip: BTreeSet<String> = BTreeSet::new();
         let mut restore_local: Vec<String> = Vec::new();
         let mut restore_remote: Vec<String> = Vec::new();
+        let mut pending_bookkeeping=false;
+        // Defer only the matched bookkeeping target, not unrelated paths.
+        // Return a separate incomplete-pass flag after other legal actions.
+        macro_rules! protect_bookkeeping{
+            ($path:expr,$subtree:expr,$skip_children:expr)=>{
+                if pending_planner_bookkeeping(&self.db,$path,self.baseline.get($path),remote.get($path),remote,$subtree)?{
+                    pending_bookkeeping=true;
+                    if $skip_children||deferred_planner_directory_topology(self.baseline.get($path),remote.get($path)){
+                        skip.insert(($path).to_string());
+                    }
+                    continue;
+                }
+            }
+        }
 
         for path in paths {
-            if skip.iter().any(|prefix| path == *prefix || is_descendant(&path, prefix)) {
+            if planner_path_skipped(&skip,&path){
                 continue;
             }
+            // Exact protected item or unsafe parent dependency skipped; stable
+            // observed ancestors retain their old baseline but not siblings.
+            if recycle.retain_baseline(&path){continue}
             let base = self.baseline.get(&path).cloned();
             let l = local.get(&path);
             let r = remote.get(&path);
@@ -867,6 +2642,7 @@ impl WpsSync {
                         if !l.is_some_and(|e| e.kind == "dir") {
                             actions.push(Action::CreateLocalDir { path: path.clone() });
                         } else {
+                            protect_bookkeeping!(&path,false,false);
                             self.save_baseline(&path, &Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver))?;
                             self.baseline.insert(path.clone(), Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver));
                         }
@@ -886,6 +2662,7 @@ impl WpsSync {
                     // Remote deleted this previously synced path while another
                     // part of the subtree changed: restore the current remote
                     // shape, which no longer contains this entry.
+                    protect_bookkeeping!(&path,false,false);
                     self.remove_baseline(&path)?;
                     self.baseline.remove(&path);
                 }
@@ -898,19 +2675,16 @@ impl WpsSync {
                             actions.push(Action::CreateRemoteDir { path: path.clone() });
                         }
                     } else {
-                        let remote_is_unchanged_same = match (&base, r) {
-                            (Some(b), Some(n)) if b.kind == "file" && n.kind == "file" => b.local_matches(entry) && matches_base_remote(b, n),
-                            _ => false,
-                        };
-                        if remote_is_unchanged_same {
-                            actions.push(Action::DownloadFile { path: path.clone() });
-                        } else {
-                            actions.push(Action::UploadNew { path: path.clone() });
+                        let action=restore_remote_file_action(&path,entry,base.as_ref(),r);
+                        if matches!(&action,Action::Conflict{..})&&r.is_some_and(|node|node.kind=="dir"){
+                            skip.insert(path.clone());
                         }
+                        actions.push(action);
                     }
                 } else if self.baseline.contains_key(&path) {
                     // Local deleted this path while another part of the subtree
                     // changed: recreate the remote from what remains locally.
+                    protect_bookkeeping!(&path,false,false);
                     self.remove_baseline(&path)?;
                     self.baseline.remove(&path);
                 }
@@ -930,6 +2704,7 @@ impl WpsSync {
                     let mut refreshed = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
                     refreshed.local_mtime = le.modified;
                     refreshed.local_file_key = le.file_key.clone();
+                    protect_bookkeeping!(&path,false,false);
                     self.save_baseline(&path, &refreshed)?;
                     self.baseline.insert(path.clone(), refreshed);
                     continue;
@@ -944,6 +2719,7 @@ impl WpsSync {
                             // synthetic hash as a local edit or conflict.
                             let mut refreshed = Baseline::from_parts(&identity.entry(), &re.as_file(), re.parent_id);
                             refreshed.local_file_key = le.file_key.clone();
+                            protect_bookkeeping!(&path,false,false);
                             self.save_baseline(&path, &refreshed)?;
                             self.baseline.insert(path.clone(), refreshed);
                             continue;
@@ -960,6 +2736,17 @@ impl WpsSync {
                     None => true,
                 };
                 if kind_changed || both_changed {
+                    // A reachable unresolved create can have both a local
+                    // file and a real remote file but no confirmed baseline.
+                    // Holding that exact regular-file conflict in the plan
+                    // lets unrelated actions progress without retry/adoption.
+                    // The actual mutation-time pending checks remain intact.
+                    if !kind_changed && le.kind=="file" && re.kind=="file" &&
+                        base.as_ref().is_none_or(|b|b.kind=="file") &&
+                        pending_planner_bookkeeping(&self.db,&path,base.as_ref(),Some(re),remote,false)? {
+                        pending_bookkeeping=true;
+                        continue;
+                    }
                     let file_policy = !kind_changed
                         && le.kind == "file"
                         && re.kind == "file"
@@ -984,6 +2771,7 @@ impl WpsSync {
                             let mut refreshed = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
                             refreshed.local_mtime = le.modified;
                             refreshed.local_file_key = le.file_key.clone();
+                            protect_bookkeeping!(&path,false,false);
                             self.save_baseline(&path, &refreshed)?;
                             self.baseline.insert(path.clone(), refreshed);
                         }
@@ -1021,6 +2809,7 @@ impl WpsSync {
                             skip.insert(path.clone());
                         }
                         (None, None) => {
+                            protect_bookkeeping!(&path,true,true);
                             self.remove_baseline_tree(&path)?;
                             self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
                         }
@@ -1032,6 +2821,7 @@ impl WpsSync {
                 }
                 Some(base) if base.kind == "file" => match (l, r) {
                     (None, None) => {
+                        protect_bookkeeping!(&path,false,false);
                         self.remove_baseline(&path)?;
                         self.baseline.remove(&path);
                     }
@@ -1065,6 +2855,7 @@ impl WpsSync {
                     (None, Some(re)) if re.kind == "dir" => {
                         // A former file was deleted locally and replaced by a
                         // remote directory. Remove the stale file baseline.
+                        protect_bookkeeping!(&path,false,true);
                         self.remove_baseline(&path)?;
                         self.baseline.remove(&path);
                         actions.push(Action::CreateLocalDir { path: path.clone() });
@@ -1089,6 +2880,7 @@ impl WpsSync {
                             let mut refreshed = base.clone();
                             refreshed.local_mtime = le.modified;
                             refreshed.local_file_key = le.file_key.clone();
+                            protect_bookkeeping!(&path,false,false);
                             self.save_baseline(&path, &refreshed)?;
                             self.baseline.insert(path.clone(), refreshed);
                         }
@@ -1104,6 +2896,7 @@ impl WpsSync {
                         let mut refreshed = refreshed;
                         refreshed.local_mtime = le.modified;
                         refreshed.local_file_key = le.file_key.clone();
+                        protect_bookkeeping!(&path,false,false);
                         self.save_baseline(&path, &refreshed)?;
                         self.baseline.insert(path.clone(), refreshed);
                     }
@@ -1136,7 +2929,7 @@ impl WpsSync {
             0 => b.depth().cmp(&a.depth()),
             _ => a.path().cmp(b.path()),
         }));
-        Ok(actions)
+        Ok((actions,pending_bookkeeping))
     }
 
     fn activity(path: &str, action: &str, size: u64) {
@@ -1147,12 +2940,24 @@ impl WpsSync {
     /// Copy a local file to a temporary upload source and return its actual
     /// BLAKE3 hash. Clean WPS placeholders carry a synthetic entry hash, so the
     /// real content is computed while the read callback hydrates the file.
-    fn snapshot_local(&self, path: &str, entry: &Entry) -> Result<(tempfile::NamedTempFile, String, String, u64)> {
+    fn snapshot_local(&self, path: &str, entry: &Entry) -> Result<(tempfile::NamedTempFile, String, String, u64,Option<SeedOnlyHeldOriginal>)> {
         use sha1::Digest;
         let source = self.w.path(path)?;
         let placeholder = entry.kind == "file"
             && wps_placeholder_at(&source, path).ok().flatten().is_some_and(|id| id.hash() == entry.hash && id.size == entry.size);
-        let mut file = fs::File::open(&source)?;
+        let seed_only=self.seed_only_scope.is_some();
+        ensure!(!seed_only||(!placeholder&&entry.size<20*1024*1024),"saved-seed staging requires small ordinary file");
+        #[cfg(windows)]
+        let (mut file,held)=if seed_only{
+            let selected=self.roots.first().context("saved-seed root unavailable")?;
+            let parent=self.w.path(&selected.display)?;
+            ensure!(source.parent()==Some(parent.as_path()),"saved-seed original outside selected child");
+            let parent_lease=self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.hold_seed_only_child_directory(&parent)?;
+            let (file,id)=seed_only_open_original(&source,entry)?;
+            (file,Some((parent_lease,id)))
+        }else{(fs::File::open(&source)?,None)};
+        #[cfg(not(windows))]
+        let (mut file,held):(fs::File,Option<(fs::File,String)>)={ensure!(!seed_only,"saved-seed source handle unsupported");(fs::File::open(&source)?,None)};
         let mut temp = tempfile::NamedTempFile::new_in(&self.w.work)?;
         let mut hasher = blake3::Hasher::new();
         let mut sha1 = sha1::Sha1::new();
@@ -1160,14 +2965,15 @@ impl WpsSync {
         let mut buffer = vec![0u8; 1024 * 1024];
         use std::io::{Read, Write};
         loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
+            let limit=if seed_only{entry.size.checked_sub(size).context("saved-seed staging exceeds expected length")?.saturating_add(1).min(buffer.len() as u64) as usize}else{buffer.len()};
+            let count = file.read(&mut buffer[..limit])?;
+            if count == 0 {break;}
+            let next=size.checked_add(count as u64).context("WPS staging byte count overflow")?;
+            ensure!(!seed_only||next<=entry.size,"saved-seed staging exceeds expected length");
             hasher.update(&buffer[..count]);
             sha1.update(&buffer[..count]);
             temp.write_all(&buffer[..count])?;
-            size += count as u64;
+            size=next;
         }
         temp.flush()?;
         let hash = hasher.finalize().to_hex().to_string();
@@ -1177,41 +2983,222 @@ impl WpsSync {
             ensure!(size == entry.size && hash == entry.hash, "local file changed while staging: {path}");
         }
         let sha1 = sha1.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
-        Ok((temp, hash, sha1, size))
+        let mut held=held.map(|(parent,physical)|SeedOnlyHeldOriginal{file,_parent:parent,path:source.clone(),entry:entry.clone(),physical});
+        if let Some(original)=held.as_mut(){original.verify(&source,&hash,size)?;}
+        Ok((temp, hash, sha1, size,held))
+    }
+
+    // Exact local candidate retained before mutation in the bound private index.
+    fn upload_archive_dir(&self)->Result<PathBuf>{
+        self.w.verify()?;let state=self.w.state.canonicalize()?;ensure!(state==self.w.state,"upload history state replaced");let dir=state.join("wps-upload-history-v1");
+        if !dir.exists(){
+            #[cfg(windows)] crate::managed_local_security::create_private(&dir)?;
+            #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&dir)?;}
+            #[cfg(not(any(windows,unix)))] bail!("upload history requires private local storage");
+        }
+        let md=fs::symlink_metadata(&dir)?;ensure!(md.is_dir()&&!md.file_type().is_symlink()&&dir.canonicalize()?==dir,"unsafe upload history directory");
+        #[cfg(windows)] crate::managed_local_security::private_dir(&dir)?;
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;ensure!(md.permissions().mode()&0o077==0,"upload history directory not private");}Ok(dir)
+    }
+    fn upload_archive_path(&self,r:&UploadRevision)->Result<PathBuf>{ensure!(r.id.len()==32&&r.id.bytes().all(|b|b.is_ascii_hexdigit())&&crate::ordinary_file::valid_digest(&r.hash),"invalid upload revision");Ok(self.upload_archive_dir()?.join(format!("{}.revision",r.id)))}
+    fn read_upload_revision(&self,r:&UploadRevision,out:&mut impl std::io::Write)->Result<()>{let p=self.upload_archive_path(r)?;
+        #[cfg(windows)] let mut f=crate::managed_local_security::private_archive_locked(&p)?;
+        #[cfg(not(windows))] let mut f={let md=fs::symlink_metadata(&p)?;ensure!(md.is_file()&&!md.file_type().is_symlink(),"unsafe upload archive");fs::File::open(&p)?};
+        let got=crate::ordinary_file::copy_checked(&mut f,out,r.size)?;ensure!(got.digest==r.hash&&got.size==r.size,"upload archive changed");Ok(())}
+    fn stage_upload_revision(&mut self,path:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,source:Option<&Path>,held_stage:Option<&mut fs::File>,hash:&str,size:u64)->Result<UploadRevision>{
+        ensure!(model::valid_path(path)&&crate::ordinary_file::valid_digest(hash)&&size<=i64::MAX as u64,"invalid upload revision");let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
+        if let Some(prior)=pending_upload_revision_for_target(&self.db,path,group_id,parent_id,remote_name,expected_id)?{
+            self.read_upload_revision(&prior,&mut std::io::sink())?;
+            if self.seed_only_scope.is_none(){
+                return Err(super::startup::reconciliation_required("A previous upload remains unconfirmed. Reconcile its stored revision before any retry; local history is preserved."));
+            }
+            bail!("A previous upload remains unconfirmed. Reconcile its stored revision before any retry; local history is preserved.")
+        }
+        if self.seed_only_scope.is_some(){self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::ArchivePublication;}
+        let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:hash.into(),size};let p=self.upload_archive_path(&r)?;
+        if let Some(input)=held_stage{
+            ensure!(self.seed_only_scope.is_some()&&source.is_none()&&input.metadata()?.len()==size&&self.seed_only_upload_archive.is_none(),"saved-seed held archive stage unavailable");
+            #[cfg(windows)]
+            {
+                self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
+                self.seed_only_upload_archive=Some(seed_only_publish_held_archive(input,&p,hash,size)?);
+            }
+            #[cfg(not(windows))]
+            bail!("saved-seed held archive unsupported");
+        }else{
+            ensure!(self.seed_only_scope.is_none(),"saved-seed archive must use held stage");
+            let mut t=tempfile::NamedTempFile::new_in(p.parent().context("archive parent")?)?;
+            let mut input=fs::File::open(source.context("upload archive source unavailable")?)?;
+            let got=crate::ordinary_file::copy_checked(&mut input,&mut t,size)?;
+            ensure!(got.digest==hash&&got.size==size,"upload source changed before archiving");t.as_file().sync_all()?;
+            #[cfg(windows)] crate::managed_local_security::private_file(t.path())?;
+            t.persist_noclobber(&p).map_err(|e|anyhow!("publish private upload history: {}",e.error))?;self.read_upload_revision(&r,&mut std::io::sink())?;
+        }
+        if self.seed_only_scope.is_some(){self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::ArchiveInsert;self.seed_only_diag_revision=SeedOnlyRevisionObservation::Unknown;}
+        self.db.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![r.id,path,group_id,parent_id,remote_name,expected_id,expected_ver,r.hash,r.size])?;
+        if self.seed_only_scope.is_some(){self.seed_only_diag_revision=SeedOnlyRevisionObservation::Pending;}
+        Ok(r)
+    }
+    fn verify_seed_only_upload_archive(&mut self,r:&UploadRevision)->Result<()>{
+        let p=self.upload_archive_path(r)?;
+        #[cfg(windows)] self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
+        self.seed_only_upload_archive.as_mut().context("saved-seed held upload archive unavailable")?.verify(&p,&r.hash,r.size)
+    }
+    fn confirm_upload_revision(&self,r:&UploadRevision,group_id:i64,file_id:i64,version:i64)->Result<()>{ensure!(file_id>0&&version>0,"invalid confirmed upload revision");let n=self.db.execute("UPDATE wps_upload_revision SET confirmed_id=?1,confirmed_ver=?2 WHERE id=?3 AND group_id=?4 AND hash=?5 AND size=?6 AND confirmed_id IS NULL",params![file_id,version,r.id,group_id,r.hash,r.size])?;ensure!(n==1,"upload revision confirmation lost");Ok(())}
+    // Only reattach genuine confirmed history after a baseline-save interruption.
+    // An observed equal-byte remote object is not evidence of the original upload
+    // receipt. A pending row must stay unconfirmed until separately qualified
+    // recovered-observation provenance is available; never silently re-upload.
+    fn adopt_observed_upload_revision(&self,path:&str,local:&Entry,remote:&RemoteNode)->Result<Option<UploadRevision>>{
+        let row=confirmed_upload_history_id(&self.db,path,remote.group_id,remote.parent_id,&remote.remote_name,&local.hash,local.size,remote.id,remote.fver)?;
+        let Some(id)=row else{return Ok(None)};let r=UploadRevision{id,hash:local.hash.clone(),size:local.size};self.read_upload_revision(&r,&mut std::io::sink())?;
+        Ok(Some(r))
+    }
+    // Local-only retained copies are outside selected remote roots and any normal
+    // directory tree deletion. Existing unknown non-empty directories are never
+    // taken over; the index records the actual directory identity.
+    fn retained_upload_root(&self)->Result<PathBuf>{
+        ensure!(!self.roots.iter().any(|root|root.display.eq_ignore_ascii_case(".cloudsync-retained")),"selected remote root collides with local retained upload directory");
+        let dir=self.w.path(".cloudsync-retained")?;
+        let prior:Option<String>=self.db.query_row("SELECT value FROM wps_meta WHERE key='upload_retained_identity'",[],|v|v.get(0)).optional()?;
+        if !dir.exists(){ensure!(prior.is_none(),"retained upload directory missing; archive preserved");
+            #[cfg(windows)] crate::managed_local_security::create_private(&dir)?;
+            #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&dir)?;}
+            #[cfg(not(any(windows,unix)))] bail!("retained upload requires private local storage");
+        }
+        let md=fs::symlink_metadata(&dir)?;ensure!(md.is_dir()&&!md.file_type().is_symlink(),"retained upload directory unsafe");
+        #[cfg(windows)] crate::managed_local_security::private_dir(&dir)?;
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;ensure!(md.permissions().mode()&0o077==0,"retained upload directory not private");}
+        let identity=model::file_key(&dir,&md);ensure!(!identity.is_empty(),"retained upload directory identity unavailable");
+        if let Some(prior)=prior{ensure!(prior==identity,"retained upload directory replaced")}
+        else{ensure!(fs::read_dir(&dir)?.next().is_none(),"unknown retained upload directory is not empty");self.db.execute("INSERT INTO wps_meta VALUES('upload_retained_identity',?1)",[&identity])?;}
+        Ok(dir)
+    }
+    // A later remote revision cannot disprove concurrent last-writer-wins.
+    // Publish the earlier acknowledged bytes as a deterministic no-clobber copy.
+    fn preserve_upload_revision(&self,path:&str,base:&Baseline,remote:&BTreeMap<String,RemoteNode>,incoming_hash:Option<&str>)->Result<()>{
+        let Some(r)=base.upload_revision.as_ref()else{return Ok(())};if incoming_hash==Some(r.hash.as_str()){return Ok(())}
+        let Some(next)=remote.get(path)else{return Ok(())};if matches_base_remote(base,next){return Ok(())}
+        if incoming_hash.is_none()&&!base.fsha.is_empty()&&!next.fsha.is_empty()&&base.remote_size==next.size&&base.fsha.eq_ignore_ascii_case(&next.fsha){return Ok(())}
+        let confirmed:Option<(i64,i64,i64,String,u64)>=self.db.query_row("SELECT group_id,confirmed_id,confirmed_ver,hash,size FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NOT NULL",[&r.id],|v|Ok((v.get(0)?,v.get(1)?,v.get(2)?,v.get(3)?,v.get(4)?))).optional()?;
+        ensure!(confirmed.as_ref().is_some_and(|(g,id,v,h,n)|*g==base.group_id&&*id==base.remote_id&&*v<=base.fver&&h==&r.hash&&*n==r.size),"upload revision identity changed");
+        let (parent,name)=split_parent(path);let (stem,suffix)=split_extension(name);let segment=format!("{stem} (conflict copy upload {}){suffix}",r.id);let segment=if segment.encode_utf16().count()>240{format!("conflict copy upload {}.revision",r.id)}else{segment};let copy=if parent.is_empty(){format!(".cloudsync-retained/{segment}")}else{format!(".cloudsync-retained/{parent}/{segment}")};ensure!(model::valid_path(&copy),"cannot name retained upload revision");
+        self.retained_upload_root()?;let dest=self.w.path(&copy)?;let dir=dest.parent().context("retained upload parent")?;fs::create_dir_all(dir)?;let dest=self.w.path(&copy)?;
+        if dest.exists(){let current=self.w.inspect(&copy,None,true)?;ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())}
+        ensure!(!remote.contains_key(&copy),"upload conflict destination exists remotely; retain history");let mut t=tempfile::NamedTempFile::new_in(dest.parent().context("retained upload parent")?)?;self.read_upload_revision(r,&mut t)?;t.as_file().sync_all()?;
+        #[cfg(windows)] crate::managed_local_security::private_file(t.path())?;
+        t.persist_noclobber(&dest).map_err(|e|anyhow!("publish retained upload conflict: {}",e.error))?;let after=self.w.inspect(&copy,None,true)?;ensure!(after.kind=="file"&&after.hash==r.hash&&after.size==r.size,"retained upload verification failed");Self::activity(&copy,"conflict",r.size);if self.provider.is_some(){cloud::shell_sync_status(&dest,cloud::ShellSyncState::Conflict);}Ok(())
+    }
+
+    // Seed-only acceptance cannot adopt an existing same-name object after a
+    // missing response. The ordinary path remains unchanged.
+    fn seed_only_confirm_uploaded(&self,group:i64,parent:i64,name:&str,committed:Option<&wps365_sdk::client::CommitIdentityHint>,
+        logical_hash:&str,size:u64,sha1:&str)->Result<WpsFile>{
+        let committed=committed.context("saved-seed upload response identity unavailable; retain unconfirmed revision")?;
+        validate_observed_commit_hint(committed,group,parent,name,size,sha1)?;
+        let scope=self.seed_only_scope.as_ref().context("saved-seed scope unavailable")?;
+        let expected=SeedOnlyScope::new_with_storage_policy(name.to_owned(),Some(committed.file_id),Some(committed.version),None,scope.approved_authorities.clone(),scope.allow_provider_signed_storage)?;
+        let selected=self.roots.first().context("saved-seed selected root unavailable")?;
+        let (observed,files)=expected.observe(&self.client,group,parent)?;
+        seed_only_require_same_root(selected,&observed)?;
+        let current=files.into_iter().next().context("saved-seed upload current identity unavailable")?;
+        ensure!(current.fsize>=0&&current.fsize as u64==size,"saved-seed upload current size mismatch");
+        if !current.fsha.is_empty(){
+            ensure!(current.fsha.eq_ignore_ascii_case(sha1),"saved-seed upload current checksum mismatch");
+        }else{
+            let downloaded=self.client.download_seed_only_exact(group,current.id,&self.w.work,size,None)?;
+            ensure!(downloaded.size==size&&downloaded.stored_size==size&&downloaded.hash==logical_hash&&
+                downloaded.stored_sha1.eq_ignore_ascii_case(sha1),"saved-seed actual upload readback bytes differ");
+            let (observed,files)=expected.observe(&self.client,group,parent)?;
+            seed_only_require_same_root(selected,&observed)?;
+            let after=files.first().context("saved-seed upload identity changed after readback")?;
+            ensure!(after.fsize==current.fsize&&after.mtime==current.mtime&&
+                (after.fsha.is_empty()||after.fsha.eq_ignore_ascii_case(sha1)),"saved-seed upload changed during readback");
+        }
+        Ok(current)
+    }
+    fn confirm_ordinary_stable_upload(&self,group:i64,parent:i64,name:&str,existing:Option<&RemoteNode>,hint:&wps365_sdk::client::CommitIdentityHint,stored_size:u64,stored_sha1:&str,source_path:&Path,local:&Entry,revision:&UploadRevision)->Result<(WpsFile,Option<OrdinaryCommitReadLease>)>{
+        ensure!(self.client.ordinary_commit_metadata_supported(),"ordinary stable commit metadata unavailable");
+        validate_observed_commit_hint(hint,group,parent,name,stored_size,stored_sha1)?;
+        let mut current=self.client.observe_commit_metadata_exact(group,hint.file_id)?;
+        let expected=existing.map(|n|(n.id,n.fver));
+        let needs_readback=current_upload_metadata_matches(hint,&current,group,parent,name,stored_size,stored_sha1,expected)?;
+        let held=if needs_readback {
+            #[cfg(windows)]{
+                // This fallback proves current bytes only. No fixed file-size cap:
+                // its maximum is this exact known file and the measured work-volume
+                // space minus the existing history-copy reserve. No hydration.
+                ensure!(self.provider.is_none()&&!self.client.transform_active()&&stored_size==revision.size&&local.size==revision.size&&local.hash==revision.hash,
+                    "ordinary held readback scope unavailable; preserve pending");
+                self.w.verify()?;
+                let source_parent=source_path.parent().context("ordinary commit original parent")?;
+                let local_parent=ordinary_commit_hold_directory(source_parent,false)?;
+                let (mut local_file,local_id)=seed_only_open_original(source_path,local)?;
+                let archive_dir=self.w.state.join("wps-upload-history-v1");
+                let archive_parent=ordinary_commit_hold_directory(&archive_dir,true)?;
+                ensure!(revision.id.len()==32&&revision.id.bytes().all(|b|b.is_ascii_hexdigit()),"ordinary commit archive identity invalid");
+                let archive_path=archive_dir.join(format!("{}.revision",revision.id));
+                let mut archive_file=crate::managed_local_security::private_archive_locked(&archive_path)?;
+                let archive_id=seed_only_source_identity(&archive_file)?.1;
+                let archive=recovery_bytes(&mut archive_file,revision.size)?;
+                ensure!(archive.size==revision.size&&archive.blake3==revision.hash&&archive.sha1.eq_ignore_ascii_case(stored_sha1)&&
+                    recovery_bytes(&mut local_file,revision.size)?==archive&&archive_id!=local_id,"ordinary commit held archive/original mismatch");
+                let mut lease=OrdinaryCommitReadLease{local_path:source_path.to_owned(),local_parent,local_file,local_id,archive_path,archive_parent,archive_file,archive_id,expected:archive};
+                lease.verify()?;
+                let work=self.w.work.canonicalize()?;
+                let work_parent=ordinary_commit_hold_directory(&work,false)?; let private_work=OrdinaryCommitPrivateWork::new(&work,&work_parent)?;
+                let total=fs2::total_space(&work)?;let available=fs2::available_space(&work)?;
+                let reserve=HistoryCopyReserve::default().bytes(total)?;
+                ensure!(total>0&&available<=total&&available.checked_sub(reserve).is_some_and(|n|n>=stored_size),"ordinary readback volume reserve unavailable");
+                let timeout=Duration::from_secs(90u64.saturating_add(stored_size.div_ceil(256*1024)).min(86400));
+                let budget=wps365_sdk::client::CommitReadbackBudget{owner_max_bytes:stored_size.max(1),owner_available_bytes:available,owner_reserve_bytes:reserve,timeout};
+                private_work.verify(&work,&work_parent)?; let mut readback=self.client.readback_commit_exact(&current,&private_work.path,stored_sha1,&lease.expected.sha256,budget)?;
+                ensure!(readback.metadata==current&&readback.download.size==stored_size&&readback.download.stored_size==stored_size&&
+                    readback.download.hash==lease.expected.blake3&&readback.sha256.eq_ignore_ascii_case(&lease.expected.sha256)&&
+                    recovery_bytes(readback.download.file.as_file_mut(),stored_size)?==lease.expected,"ordinary commit readback bytes differ");
+                current=readback.metadata.clone();
+                private_work.verify(&work,&work_parent)?; drop(readback); private_work.close(&work,&work_parent)?;
+                ensure!(fs2::available_space(&work)? >= reserve,"ordinary readback volume reserve changed");
+                self.w.verify()?;lease.verify()?;Some(lease)
+            }
+            #[cfg(not(windows))]{bail!("ordinary held readback unavailable; preserve pending")}
+        }else{None};
+        // Every field used by the baseline is directly observed, not request
+        // defaulted. Missing provider checksum stays missing even after GET.
+        let file=WpsFile{id:current.file_id,fver:current.version,groupid:current.group_id,
+            parentid:current.parent_id.context("ordinary metadata parent absent")?,
+            fname:current.name.context("ordinary metadata name absent")?,
+            fsize:i64::try_from(current.size.context("ordinary metadata size absent")?)?,
+            ftype:current.kind.context("ordinary metadata type absent")?,
+            mtime:current.mtime.context("ordinary metadata mtime absent")?,
+            fsha:current.sha1.unwrap_or_default(),deleted:current.deleted.context("ordinary metadata delete evidence absent")?,..WpsFile::default()};
+        Ok((file,held))
     }
 
     fn find_uploaded(&self, group_id: i64, parent_id: i64, name: &str, existing: Option<&RemoteNode>, committed: Option<&WpsFile>, expected_size: u64, expected_sha1: &str) -> Result<WpsFile> {
+        let committed=Some(committed.context("ordinary upload response identity unavailable; preserve pending revision")?);
         let sha_matches = |a: &str, b: &str| -> bool { a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b) };
         if let Some(committed) = committed {
-            ensure!(committed.id != 0, "WPS commit returned an invalid file id for {name}");
+            ensure!(committed.id>0&&committed.fver>0,"ordinary upload response id/version unavailable; preserve pending revision");
             ensure!(committed.fname == name, "WPS commit returned unexpected name {:?} for {name}", committed.fname);
             ensure!(committed.parentid == 0 || committed.parentid == parent_id, "WPS commit returned unexpected parent {} for {name}", committed.parentid);
             ensure!(committed.groupid == 0 || committed.groupid == group_id, "WPS commit returned unexpected group {} for {name}", committed.groupid);
             ensure!(committed.fsize.max(0) as u64 == expected_size, "WPS commit returned size {} for {name}, expected {expected_size}", committed.fsize);
             ensure!(sha_matches(&committed.fsha, expected_sha1), "WPS commit returned checksum {:?} for {name}, expected {expected_sha1}", committed.fsha);
             if let Some(existing) = existing {
-                ensure!(committed.id == existing.id, "WPS commit changed file id from {} to {} for {name}", existing.id, committed.id);
+                ensure!(committed.id==existing.id&&committed.fver>existing.fver,"ordinary update response identity or version not advanced; preserve pending revision");
             }
         }
         let mut last = Vec::new();
         for attempt in 0..12 {
             last = self.client.list_children(group_id, parent_id)?;
             let matches: Vec<WpsFile> = last.iter().filter(|f| f.fname == name).cloned().collect();
-            let candidate = if let Some(committed) = committed {
-                matches
-                    .iter()
-                    .find(|f| f.id == committed.id && f.fver == committed.fver && f.fsize == committed.fsize && sha_matches(&f.fsha, &committed.fsha))
-                    .cloned()
-            } else if let Some(existing) = existing {
-                matches
-                    .iter()
-                    .find(|f| f.id == existing.id && (f.fver != existing.fver || f.mtime != existing.mtime || f.fsize as u64 != existing.size))
-                    .cloned()
-            } else if matches.len() == 1 {
-                Some(matches[0].clone())
-            } else {
-                None
-            };
+            let candidate = if let (Some(committed),[observed])=(committed,matches.as_slice()){
+                (observed.id==committed.id&&observed.fver==committed.fver&&observed.fsize==committed.fsize&&
+                    observed.groupid==group_id&&observed.parentid==parent_id&&observed.ftype=="file"&&!observed.deleted&&
+                    observed.fsha.len()==40&&observed.fsha.bytes().all(|b|b.is_ascii_hexdigit())&&observed.fsha.eq_ignore_ascii_case(expected_sha1)&&
+                    sha_matches(&observed.fsha,&committed.fsha)).then(||observed.clone())
+            }else{None};
             if let Some(file) = candidate {
                 let size_matches = file.fsize.max(0) as u64 == expected_size;
                 let checksum_matches = sha_matches(&file.fsha, expected_sha1);
@@ -1223,8 +3210,32 @@ impl WpsSync {
                 std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1).min(4)));
             }
         }
-        let summary: Vec<String> = last.iter().filter(|f| f.fname == name).map(|f| format!("id={} fver={} mtime={} size={}", f.id, f.fver, f.mtime, f.fsize)).collect();
-        bail!("WPS upload was committed but no listing entry confirmed size {expected_size} and sha1 {expected_sha1} for {name} (matches: {summary:?})");
+        bail!("ordinary upload response not confirmed by current scoped listing; preserve pending revision");
+    }
+
+    /// A missing provider checksum is not a successful receipt. Fetch through
+    /// the authorized ordinary SDK download into private staging, compare full
+    /// logical bytes, and reobserve the exact same remote file/version before
+    /// the local journal can confirm. This is evidence of observed content,
+    /// NOT proof of CAS/ownership; external writers remain uncoordinated.
+    fn verify_ambiguous_upload(&self,group:i64,parent:i64,name:&str,file:&WpsFile,logical_hash:&str,logical_size:u64,stored_size:u64,stored_sha1:&str)->Result<()>{
+        let sha_valid=|s:&str|s.len()==40&&s.bytes().all(|b|b.is_ascii_hexdigit());
+        ensure!(file.id>0&&file.fver>0&&file.fsize>=0&&(file.fsize as u64)==stored_size,"invalid observed upload revision");
+        if sha_valid(&file.fsha)&&sha_valid(stored_sha1){
+            ensure!(file.fsha.eq_ignore_ascii_case(stored_sha1),"observed upload checksum mismatch");
+            return Ok(())
+        }
+        // Full verification is needed only without the normal provider
+        // checksum; avoid doubling every ordinary upload's network transfer.
+        let downloaded=self.client.download_to(group,file.id,&self.w.work)?;
+        ensure!(downloaded.hash==logical_hash&&downloaded.size==logical_size&&downloaded.stored_size==stored_size,"unconfirmed upload content differs");
+        if sha_valid(stored_sha1){ensure!(downloaded.stored_sha1.eq_ignore_ascii_case(stored_sha1),"unconfirmed stored upload checksum differs");}
+        let candidates=self.client.list_children(group,parent)?;
+        let mut exact=candidates.iter().filter(|f|f.id==file.id&&f.fver==file.fver&&f.fname==name&&f.groupid==group&&f.parentid==parent&&f.fsize==file.fsize);
+        let current=exact.next().context("upload observation changed during verification")?;
+        ensure!(exact.next().is_none(),"ambiguous uploaded revision");
+        if !current.fsha.is_empty(){ensure!(sha_valid(&current.fsha)&&current.fsha.eq_ignore_ascii_case(&downloaded.stored_sha1),"upload observation checksum changed");}
+        Ok(())
     }
 
     /// Re-inspect a path at action time and require it to still match the
@@ -1238,28 +3249,15 @@ impl WpsSync {
         Ok(())
     }
 
-    /// Verify a directory delete against the scanned snapshot, including newly
-    /// appearing or modified visible children. Excluded/hidden children are
-    /// outside synchronization and do not block the directory removal.
+    /// Strict physical-tree observation for an interim destructive-action
+    /// hold. An excluded/hidden/unmapped child is never permission to move or
+    /// remove it. A successful observation still does NOT hold native handles.
     fn verify_local_subtree(&self, path: &str, local: &BTreeMap<String, Entry>) -> Result<()> {
-        let rules = Rules::read(&self.w.state)?;
-        let dest = self.w.path(path)?;
-        for entry in walkdir::WalkDir::new(&dest).min_depth(1) {
-            let entry = entry?;
-            let name = entry.path().strip_prefix(&self.w.root)?.to_str().context("non-UTF8 path")?.replace('\\', "/");
-            if !self.is_synced_path(&rules, &name) {
-                continue;
-            }
-            let current = self.w.inspect(&name, None, true)?;
-            ensure!(local.get(&name).is_some_and(|expected| expected.same(&current)), "local directory changed since scan; retrying next pass: {name}");
-        }
-        for (name, expected) in local.iter() {
-            if (name == path || is_descendant(name, path)) && self.is_synced_path(&rules, name) {
-                let current = self.w.inspect(name, None, true)?;
-                ensure!(current.same(expected), "local directory changed since scan; retrying next pass: {name}");
-            }
-        }
-        Ok(())
+        let rules=Rules::read(&self.w.state)?;
+        let dest=self.w.path(path)?;
+        verify_wps_selected_local_tree(&self.w.root,&dest,path,local,
+            |name|self.is_synced_path(&rules,name),
+            |name|self.w.inspect(name,None,true))
     }
 
     fn unique_conflict_path(&self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<String> {
@@ -1303,11 +3301,29 @@ impl WpsSync {
 
     fn apply_download_with_progress(&mut self,path:&str,remote:&BTreeMap<String,RemoteNode>,expected_local:Option<&Entry>,progress:Option<&TransferProgress>)->Result<()>{
         let node = self.resolve_remote_node(remote, path, "file")?;
-        self.ensure_local_unchanged(path, expected_local)?;
-        if let Some(parent) = self.w.path(path)?.parent() {
-            fs::create_dir_all(parent)?;
+        let seed_only=self.seed_only_scope.is_some();
+        if !seed_only{
+            ensure_pending_upload_action_clear(&self.db,path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;
         }
-        let download = self.client.download_to_with_progress(node.group_id, node.id, &self.w.work,progress)?;
+        if seed_only{
+            ensure!(expected_local.is_none()&&Self::placeholder_eligible(path),"saved-seed download requires an absent ordinary item");
+        }
+        self.ensure_local_unchanged(path, expected_local)?;
+        if !seed_only{
+            if let Some(parent) = self.w.path(path)?.parent() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        #[cfg(windows)]
+        let seed_parent_lease=if seed_only{
+            let dest=self.w.path(path)?;
+            let parent=dest.parent().context("saved-seed download parent unavailable")?;
+            Some(self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.hold_seed_only_child_directory(parent)?)
+        }else{None};
+        let download=if seed_only{
+            self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadRequest;self.seed_only_diag_revision=SeedOnlyRevisionObservation::ExistingConfirmed;
+            self.client.download_seed_only_exact(node.group_id,node.id,&self.w.work,node.size,progress)?
+        }else{self.client.download_to_with_progress(node.group_id,node.id,&self.w.work,progress)?};
         // WPS listing size/sha1 describe the real bytes for regular files.
         // Converted `.pof` exports may legitimately differ, so they keep only
         // the streamed download's own BLAKE3/size verification below.
@@ -1321,32 +3337,75 @@ impl WpsSync {
         }
         // The local file may have changed while the download was in flight.
         self.ensure_local_unchanged(path, expected_local)?;
+        if !seed_only{
+            // Resolve ambiguity before any conflict retention or destination
+            // publication. Ordinary private readback alone is not a receipt.
+            ensure_pending_upload_action_clear(&self.db,path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;
+        }
         let dest = self.w.path(path)?;
         if dest.is_dir() {
             bail!("cannot replace local directory with downloaded file: {path}");
         }
+        if seed_only{
+            let base=self.baseline.get(path).context("saved-seed prior upload baseline unavailable")?;
+            ensure!(base.hash==download.hash&&base.size==download.size,"saved-seed downloaded bytes differ from verified upload");
+            let current=self.seed_only_snapshot()?;
+            let now=current.get(path).context("saved-seed remote item changed")?;
+            ensure!(now.id==node.id&&now.fver==node.fver&&now.group_id==node.group_id&&now.parent_id==node.parent_id&&
+                now.size==node.size&&now.fsha==node.fsha,"saved-seed remote download identity changed");
+        }else if let Some(base)=self.baseline.get(path){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}
+        self.ensure_local_unchanged(path, expected_local)?;
         let expected_hash = download.hash.clone();
         let downloaded_size = download.size;
-        // MoveFileEx cannot reliably replace a Cloud Filter placeholder with an
-        // ordinary file; detach the placeholder first. Clean placeholders are
-        // normally updated in place, so this is the safe fallback path.
-        if cloud::is_placeholder(&dest) {
-            fs::remove_file(&dest).with_context(|| format!("remove online-only placeholder before replacing {path}"))?;
-        }
-        download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
-        let local = self.w.inspect(path, None, true)?;
+        let mut held_download=if seed_only{
+            self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadPublication;
+            #[cfg(windows)]
+            {Some(seed_only_publish_held_download(download.file,&dest,seed_parent_lease.context("saved-seed held download parent unavailable")?,&expected_hash,downloaded_size)?)}
+            #[cfg(not(windows))]
+            {bail!("saved-seed held download unsupported")}
+        }else if expected_local.is_none(){
+            // Another local writer may create this path after our last inspection.
+            // Do not remove or overwrite a newly appeared item, including a placeholder.
+            persist_absent_ordinary_download(download.file,&dest,path)?;
+            None
+        }else{
+            // MoveFileEx cannot reliably replace a Cloud Filter placeholder with an
+            // ordinary file; detach the placeholder first. Clean placeholders are
+            // normally updated in place, so this is the safe fallback path.
+            if cloud::is_placeholder(&dest) {
+                fs::remove_file(&dest).with_context(|| format!("remove online-only placeholder before replacing {path}"))?;
+            }
+            download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
+            None
+        };
+        let local = if let Some(held)=held_download.as_mut(){held.entry(&dest,&expected_hash,downloaded_size)?}
+            else{self.w.inspect(path, None, true)?};
         ensure!(local.kind == "file" && local.hash == expected_hash && local.size == downloaded_size, "downloaded file failed local verification: {path}");
-        let base = Baseline::from_parts(&local, &node.as_file(), node.parent_id);
+        let mut base = Baseline::from_parts(&local, &node.as_file(), node.parent_id);
+        if let Some(old)=self.baseline.get(path){if old.remote_id==node.id&&old.group_id==node.group_id&&old.upload_revision.as_ref().is_some_and(|r|r.hash==local.hash&&r.size==local.size){base.upload_revision=old.upload_revision.clone();}}
+        if seed_only{
+            ensure!(base.upload_revision.is_some(),"saved-seed download cannot adopt an unconfirmed upload revision");
+        }else if base.upload_revision.is_none(){base.upload_revision=self.adopt_observed_upload_revision(path,&local,&node)?;}
+        if let Some(held)=held_download.as_mut(){
+            self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadBaseline;
+            let current=held.entry(&dest,&expected_hash,downloaded_size)?;
+            ensure!(current.file_key==local.file_key&&current.modified==local.modified,"saved-seed held download baseline identity changed");
+        }
         self.remove_baseline_tree(path)?;
         self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
         self.save_baseline(path, &base)?;
         self.baseline.insert(path.to_owned(), base);
+        if seed_only{
+            self.seed_only_download_held=Some(held_download.take().context("saved-seed held download unavailable after baseline")?);
+            self.seed_only_download_witness=Some((downloaded_size,expected_hash));
+        }
         Self::activity(path, "downloaded", downloaded_size);
         Ok(())
     }
 
     fn apply_create_placeholder(&mut self, path: &str, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
         let node = self.resolve_remote_node(remote, path, "file")?;
+        if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;}
         self.ensure_local_unchanged(path, None)?;
         let Some(identity) = self.placeholder_identity(path, &node) else { return self.apply_download(path, remote, None) };
         let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote, None) };
@@ -1380,6 +3439,7 @@ impl WpsSync {
     /// local state falls back to a normal verified download.
     fn apply_update_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
         let node = self.resolve_remote_node(remote, path, "file")?;
+        if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;}
         let Some(base) = self.baseline.get(path).cloned() else { return self.apply_download(path, remote, local.get(path)) };
         let Some(le) = local.get(path).cloned() else { return self.apply_download(path, remote, None) };
         let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote, Some(&le)) };
@@ -1392,11 +3452,13 @@ impl WpsSync {
         if le.kind != "file" || le.hash != current.hash() || le.size != current.size || current.group_id != base.group_id || current.file_id != base.remote_id {
             return self.apply_download(path, remote, Some(&le));
         }
+        self.preserve_upload_revision(path,&base,remote,None)?;
         match provider.update(&dest, &current, &next) {
             Ok(()) => {
                 let synthetic = next.entry();
                 let mut updated = Baseline::from_parts(&synthetic, &node.as_file(), node.parent_id);
                 updated.local_file_key = le.file_key.clone();
+                if !base.fsha.is_empty()&&!node.fsha.is_empty()&&base.remote_size==node.size&&base.fsha.eq_ignore_ascii_case(&node.fsha){updated.upload_revision=base.upload_revision.clone();}
                 self.remove_baseline_tree(path)?;
                 self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
                 self.save_baseline(path, &updated)?;
@@ -1415,7 +3477,9 @@ impl WpsSync {
     /// placeholder for that version. Remove it through Cloud Filter so no
     /// hydration or ordinary file deletion is involved.
     fn apply_delete_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>) -> Result<()> {
+        ensure!(!self.explicit_local_recycle_requested,"WPS local recycle of cloud placeholders is not qualified");
         let Some(base) = self.baseline.get(path).cloned() else { return Ok(()) };
+        if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,None)?;}
         let le = local.get(path).with_context(|| format!("missing local entry for placeholder delete {path}"))?;
         self.ensure_local_unchanged(path, Some(le))?;
         let dest = self.w.path(path)?;
@@ -1441,26 +3505,34 @@ impl WpsSync {
         let Some(re) = remote.get(path).cloned() else {
             bail!("conflict planner lost remote entry {path}");
         };
+        if self.seed_only_scope.is_none(){
+            ensure_pending_upload_action_clear(&self.db,path,re.group_id,re.parent_id,&re.remote_name,re.id,
+                (le.kind=="dir"||re.kind=="dir").then_some((remote,re.kind=="dir")))?;
+        }
         self.ensure_local_unchanged(path, Some(&le))?;
         if le.kind == "file" && re.kind == "file" {
             let download = self.client.download_to(re.group_id, re.id, &self.w.work)?;
             // Preserve edits made while the remote version was downloading.
             self.ensure_local_unchanged(path, Some(&le))?;
+            if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,re.group_id,re.parent_id,&re.remote_name,re.id,None)?;}
             if download.size == le.size && download.hash == le.hash {
-                let base = Baseline::from_parts(&le, &re.as_file(), re.parent_id);
+                let mut base = Baseline::from_parts(&le, &re.as_file(), re.parent_id);
+                base.upload_revision=self.adopt_observed_upload_revision(path,&le,&re)?;
                 self.save_baseline(path, &base)?;
                 self.baseline.insert(path.to_owned(), base);
                 return Ok(());
             }
+            if let Some(base)=self.baseline.get(path){if base.upload_revision.as_ref().is_some_and(|r|r.hash!=le.hash||r.size!=le.size){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}}
+            self.ensure_local_unchanged(path,Some(&le))?;
             let conflict = self.unique_conflict_path(path, local, remote)?;
             let original = self.w.path(path)?;
             let target = self.w.path(&conflict)?;
-            fs::rename(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
+            move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
             Self::activity(&conflict, "conflict", le.size);
             if self.provider.is_some(){cloud::shell_sync_status(&target,cloud::ShellSyncState::Conflict);}
             let downloaded_size = download.size;
             let expected_hash = download.hash.clone();
-            download.file.persist(&original).map_err(|e| anyhow!("install canonical conflict file {path}: {}", e.error))?;
+            persist_wps_canonical_conflict(download.file,&original,path)?;
             let local_remote = self.w.inspect(path, None, true)?;
             ensure!(local_remote.kind == "file" && local_remote.hash == expected_hash && local_remote.size == downloaded_size, "conflict file verification failed: {path}");
             self.remove_baseline_tree(path)?;
@@ -1469,10 +3541,14 @@ impl WpsSync {
             self.save_baseline(path, &base)?;
             self.baseline.insert(path.to_owned(), base);
         } else {
+            if le.kind=="dir"{
+                self.verify_local_subtree(path,local)?;
+                bail!("WPS directory conflict relocation requires a held physical tree; current folder retained");
+            }
             let conflict = self.unique_conflict_path(path, local, remote)?;
             let original = self.w.path(path)?;
             let target = self.w.path(&conflict)?;
-            fs::rename(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
+            move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
             Self::activity(&conflict, "conflict", le.size);
             if self.provider.is_some(){cloud::shell_sync_status(&target,cloud::ShellSyncState::Conflict);}
             self.remove_baseline_tree(path)?;
@@ -1490,9 +3566,11 @@ impl WpsSync {
         Ok(())
     }
 
-    fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,progress:Option<&TransferProgress>) -> Result<()> {
+    fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,progress:Option<&TransferProgress>,representation_pending:&mut bool) -> Result<()> {
         let action_path = action.path().to_owned();
         let is_update = matches!(&action, Action::UpdateFile { .. });
+        let remote_directory_delete=matches!(&action,Action::DeleteRemoteDir{..});
+        let local_directory_delete=matches!(&action,Action::DeleteLocalDir{..});
         match action {
             Action::Conflict { path } => self.apply_conflict(&path, local, remote),
             Action::CreateRemoteDir { path } => {
@@ -1500,6 +3578,12 @@ impl WpsSync {
                 ensure!(le.kind == "dir", "local entry is not a directory: {path}");
                 let (_, segment) = split_parent(&path);
                 let (group_id, parent_id) = self.remote_parent_for(&path, local, remote)?;
+                if self.seed_only_scope.is_none(){
+                    if pending_planner_bookkeeping(&self.db,&path,self.baseline.get(&path),remote.get(&path),remote,false)?{
+                        return Err(super::startup::reconciliation_required("Unconfirmed WPS upload intersects directory creation target"));
+                    }
+                    ensure_pending_upload_action_clear(&self.db,&path,group_id,parent_id,segment,0,None)?;
+                }
                 // Reuse an existing same-name directory when WPS reports it.
                 if let Some(existing) = remote.values().find(|n| n.kind == "dir" && n.group_id == group_id && n.parent_id == parent_id && !n.is_root && n.path == path && n.remote_name == segment) {
                     let mut base = Baseline::dir(existing.group_id, existing.id, existing.parent_id, &existing.remote_name, existing.mtime, existing.fver);
@@ -1527,6 +3611,11 @@ impl WpsSync {
             }
             Action::CreateLocalDir { path } => {
                 let re = self.resolve_remote_node(remote, &path, "dir")?;
+                if self.seed_only_scope.is_none(){
+                    if pending_planner_bookkeeping(&self.db,&path,self.baseline.get(&path),Some(&re),remote,false)?{
+                        return Err(super::startup::reconciliation_required("Unconfirmed WPS upload intersects directory creation target"));
+                    }
+                }
                 fs::create_dir_all(self.w.path(&path)?)?;
                 let base = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
                 self.save_baseline(&path, &base)?;
@@ -1539,8 +3628,20 @@ impl WpsSync {
                 if base.remote_id == 0 || base.group_id == 0 {
                     bail!("refusing to delete protected WPS root {path}");
                 }
-                // The root container has no baseline entry; root children are
-                // protected only from accidental path replacement.
+                if self.seed_only_scope.is_none(){
+                    let observed=remote.get(&path).context("WPS planned delete snapshot identity unavailable")?;
+                    ensure!(!observed.is_root&&observed.kind==base.kind&&observed.group_id==base.group_id&&
+                        observed.parent_id==base.parent_id&&observed.id==base.remote_id&&observed.remote_name==base.remote_name,
+                        "WPS planned delete snapshot target differs");
+                    ensure_pending_upload_action_clear(&self.db,&path,observed.group_id,observed.parent_id,&observed.remote_name,observed.id,
+                        (base.kind=="dir").then_some((remote,true)))?;
+                }
+                // The selected snapshot is filtered: it cannot prove absence
+                // of excluded/hidden descendants. No raw terminal recursive
+                // proof/atomic provider condition exists in this path.
+                ensure!(!remote_directory_delete&&base.kind!="dir",
+                    "WPS recursive remote directory deletion is not qualified; folder retained");
+                // Explicit legacy single-file delete remains non-atomic.
                 self.client.delete_node(base.group_id, base.remote_id).with_context(|| format!("delete WPS item {path}"))?;
                 self.confirm_remote_deleted(base.group_id, base.parent_id, base.remote_id, &path)?;
                 self.remove_baseline_tree(&path)?;
@@ -1550,6 +3651,10 @@ impl WpsSync {
             }
             Action::DeleteLocalFile { path } | Action::DeleteLocalDir { path } => {
                 let base = self.baseline.get(&path).cloned().with_context(|| format!("missing baseline for local delete {path}"))?;
+                if self.seed_only_scope.is_none(){
+                    ensure_pending_upload_action_clear(&self.db,&path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
+                        (base.kind=="dir").then_some((remote,true)))?;
+                }
                 let le = local.get(&path).cloned().with_context(|| format!("missing local entry for local delete {path}"))?;
                 self.ensure_local_unchanged(&path, Some(&le))?;
                 let dest = self.w.path(&path)?;
@@ -1558,10 +3663,25 @@ impl WpsSync {
                     ensure!(le.kind == "dir", "local path changed type since scan: {path}");
                     ensure!(!metadata.file_type().is_symlink(), "refusing to remove symlinked directory {path}");
                     self.verify_local_subtree(&path, local)?;
-                    fs::remove_dir_all(&dest)?;
+                    // A read-time tree check cannot prevent a new excluded or
+                    // replaced child before a pathname recursive unlink.
+                    bail!("WPS recursive local directory deletion requires held physical identities; folder retained");
                 } else {
-                    ensure!(le.kind == "file", "local path changed type since scan: {path}");
+                    ensure!(!local_directory_delete&&le.kind == "file", "local path changed type since scan: {path}");
                     ensure!(!metadata.file_type().is_symlink(), "refusing to remove symlinked file {path}");
+                    if self.explicit_local_recycle_requested{
+                        #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
+                        {
+                            let capability=self.local_recycle_capability.take().context("WPS local recycle owner authority unavailable")?;
+                            let raw=serde_json::to_string(&base)?;
+                            let status=crate::wps_local_recycle_host_adapter::execute_qualified(&mut self.db,capability,&path,&dest,
+                                base.group_id,base.parent_id,base.remote_id,base.fver,&base.remote_name,&raw,
+                                &base.local_file_key,&le.hash,le.size)?;
+                            bail!("WPS local recycle disposition {:?}; prior baseline and intent retained; no replay",status);
+                        }
+                        #[cfg(not(all(windows,debug_assertions,feature="owned-wps-recycle-fixture")))]
+                        bail!("WPS local recycle capability unavailable; file retained");
+                    }
                     fs::remove_file(&dest)?;
                 }
                 self.remove_baseline_tree(&path)?;
@@ -1579,28 +3699,64 @@ impl WpsSync {
                 // otherwise Explorer keeps showing the grey pending-sync icon
                 // for a file that is already fully synchronized.
                 let was_wps_placeholder = self.provider.is_some() && cloud::is_placeholder(&source_path) && cloud::wps_identity_at(&source_path)?.is_some();
-                let (group_id, parent_id, remote_name, existing) = match remote.get(&path) {
-                    Some(re) if re.kind == "file" && is_update => (re.group_id, re.parent_id, re.remote_name.clone(), Some(re.clone())),
-                    Some(re) if re.kind == "file" => {
-                        // Recreate after remote deletion. If a same-name node
-                        // still exists (race), use it as the update target.
-                        (re.group_id, re.parent_id, re.remote_name.clone(), Some(re.clone()))
-                    }
-                    _ => {
+                let (group_id, parent_id, remote_name, existing) = match planned_upload_target(&path,is_update,remote.get(&path))? {
+                    Some(re) => (re.group_id, re.parent_id, re.remote_name.clone(), Some(re.clone())),
+                    None => {
                         let (group_id, parent_id) = self.remote_parent_for(&path, local, remote)?;
                         let (_, segment) = split_parent(&path);
                         (group_id, parent_id, segment.to_owned(), None)
                     }
                 };
-                let (temp, actual_hash, actual_sha1, actual_size) = self.snapshot_local(&path, &le)?;
-                let outcome = self.client.upload_file_with_stats_progress(group_id, parent_id, &remote_name, temp.path(), existing.as_ref().map(|n| n.as_file()).as_ref(),progress)
-                    .with_context(|| format!("upload {path} to WPS"))?;
+                if self.seed_only_scope.is_some(){self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::OriginalStaging;}
+                let (mut temp, actual_hash, actual_sha1, actual_size,held_original) = self.snapshot_local(&path, &le)?;
+                if self.seed_only_scope.is_some(){
+                    ensure!(self.seed_only_upload_original.is_none(),"saved-seed original already held");
+                    self.seed_only_upload_original=Some(held_original.context("saved-seed original physical hold unavailable")?);
+                }
+                let upload_revision=if self.seed_only_scope.is_some(){
+                    self.stage_upload_revision(&path,group_id,parent_id,&remote_name,existing.as_ref(),None,Some(temp.as_file_mut()),&actual_hash,actual_size)?
+                }else{self.stage_upload_revision(&path,group_id,parent_id,&remote_name,existing.as_ref(),Some(temp.path()),None,&actual_hash,actual_size)?};
+                if let Some(original)=self.seed_only_upload_original.as_mut(){original.verify(&source_path,&actual_hash,actual_size)?;}
+                let outcome=if self.seed_only_scope.is_some(){
+                    ensure!(existing.is_none(),"saved-seed upload cannot replace an object");
+                    self.verify_seed_only_upload_archive(&upload_revision)?;
+                    self.seed_only_snapshot()?;
+                    self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::UploadRequest;
+                    self.client.upload_seed_only_observed_exact(group_id,parent_id,&remote_name,temp.as_file_mut(),actual_size,&actual_hash,progress)?
+                }else{
+                    self.client.upload_ordinary_held_stage_observed_with_stats_progress(group_id,parent_id,&remote_name,temp.as_file(),actual_size,&actual_hash,&actual_sha1,existing.as_ref().map(|n| n.as_file()).as_ref(),progress)
+                        .with_context(||format!("upload {path} to WPS"))?
+                };
                 // WPS listings and the baseline describe the stored bytes
                 // (compressed/encrypted when transforms are on). The local
                 // entry stays plaintext: hash/size below are of the local file.
                 let stored_size = outcome.stored_size;
-                let stored_sha1 = if outcome.stored_sha1.is_empty() { actual_sha1.clone() } else { outcome.stored_sha1.clone() };
-                let uploaded = self.find_uploaded(group_id, parent_id, &remote_name, existing.as_ref(), outcome.file.as_ref(), stored_size, &stored_sha1)?;
+                let stored_sha1 = if outcome.stored_sha1.is_empty() && !self.client.transform_active() { actual_sha1.clone() } else { outcome.stored_sha1.clone() };
+                let mut ordinary_commit_hold=None;
+                let uploaded=if self.seed_only_scope.is_some(){
+                    self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::UploadRemoteConfirm;
+                    ensure!(existing.is_none()&&stored_size==actual_size,"saved-seed upload cannot replace or transform an object");
+                    self.seed_only_confirm_uploaded(group_id,parent_id,&remote_name,outcome.commit_identity_hint.as_ref(),&actual_hash,actual_size,&stored_sha1)?
+                }else if self.client.ordinary_commit_metadata_supported(){
+                    // All documented direct/rapid/block SDK paths now preserve
+                    // the actual raw presence-aware response hint. No reconstruction
+                    // from request-filled compatibility DTO fields is permitted.
+                    let hint=outcome.commit_identity_hint.as_ref().context("ordinary commit result identity unavailable; preserve pending revision")?;
+                    let (file,hold)=self.confirm_ordinary_stable_upload(group_id,parent_id,&remote_name,existing.as_ref(),hint,stored_size,&stored_sha1,&source_path,&le,&upload_revision)?;
+                    ordinary_commit_hold=hold;file
+                }else{
+                    // Keep existing alternate/transform path only for an actual
+                    // positive response identity, never a name-only adoption.
+                    let hint=outcome.commit_identity_hint.as_ref().context("ordinary commit result identity unavailable; preserve pending revision")?;
+                    validate_observed_commit_hint(hint,group_id,parent_id,&remote_name,stored_size,&stored_sha1)?;
+                    ensure!(outcome.file.as_ref().is_some_and(|f|f.id==hint.file_id&&f.fver==hint.version),"ordinary compatibility DTO identity differs; preserve pending revision");
+                    let uploaded=self.find_uploaded(group_id,parent_id,&remote_name,existing.as_ref(),outcome.file.as_ref(),stored_size,&stored_sha1)?;
+                    // The alternate/transform route has no qualified bounded
+                    // ordinary readback API. Never fall back to unbounded GET.
+                    ensure!(stored_sha1.len()==40&&stored_sha1.bytes().all(|b|b.is_ascii_hexdigit())&&uploaded.fsha.eq_ignore_ascii_case(&stored_sha1),
+                        "ordinary alternate upload checksum unavailable; preserve pending revision");
+                    uploaded
+                };
                 let actual = Entry {
                     kind: "file".into(),
                     hash: actual_hash,
@@ -1609,7 +3765,17 @@ impl WpsSync {
                     file_key: le.file_key.clone(),
                     ..Entry::default()
                 };
+                if let Some(original)=self.seed_only_upload_original.as_mut(){original.verify(&source_path,&actual.hash,actual.size)?;}
+                if self.seed_only_scope.is_some(){self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::UploadLocalConfirm;self.verify_seed_only_upload_archive(&upload_revision)?;self.seed_only_diag_revision=SeedOnlyRevisionObservation::Unknown;}
+                if let Some(held)=ordinary_commit_hold.as_mut(){held.verify()?;}
+                else if self.seed_only_scope.is_none()&&self.provider.is_none(){
+                    self.ensure_local_unchanged(&path,Some(&le))?;
+                    self.read_upload_revision(&upload_revision,&mut std::io::sink())?;
+                }
+                self.confirm_upload_revision(&upload_revision,group_id,uploaded.id,uploaded.fver)?;
+                if self.seed_only_scope.is_some(){self.seed_only_diag_revision=SeedOnlyRevisionObservation::Confirmed;}
                 let mut base = Baseline::from_parts(&actual, &uploaded, parent_id);
+                base.upload_revision=Some(upload_revision);
                 base.group_id = group_id;
                 if let Some(provider) = self.provider.as_ref() {
                     // The identity describes the local file (plaintext length)
@@ -1628,6 +3794,9 @@ impl WpsSync {
                     let marked = match mark {
                         Some(Ok(())) => true,
                         Some(Err(error)) => {
+                            // Remote commit has already been verified; keep a distinct
+                            // presentation warning instead of replaying the upload.
+                            *representation_pending=true;
                             eprintln!("WPS placeholder mark after upload failed for {path}: {error:#}");
                             false
                         }
@@ -1642,10 +3811,17 @@ impl WpsSync {
                         // Leave an ordinary local file rather than a placeholder
                         // with a stale identity and an ordinary (real-hash) baseline.
                         if let Err(error) = provider.revert_local(&source_path) {
+                            *representation_pending=true;
                             eprintln!("WPS placeholder could not be restored to an ordinary file after upload for {path}: {error:#}");
                         }
                     }
                 }
+                if self.seed_only_scope.is_some(){
+                    self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::UploadBaseline;
+                    let revision=base.upload_revision.as_ref().context("saved-seed upload baseline revision unavailable")?;
+                    self.verify_seed_only_upload_archive(revision)?;
+                }
+                if let Some(held)=ordinary_commit_hold.as_mut(){held.verify()?;}
                 self.remove_baseline_tree(&path)?;
                 self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
                 self.save_baseline(&path, &base)?;
@@ -1807,7 +3983,16 @@ impl WpsSync {
     }
 
     /// Run one reconciliation pass and report provider activity to the Shell.
+    pub fn seed_only_failure_payload(&self,error:&anyhow::Error)->serde_json::Value{seed_only_failure_json(error,self.seed_only_diag_phase,self.seed_only_diag_revision)}
     pub fn sync(&mut self, _force: bool) -> Result<()> {
+        if self.seed_only_scope.is_some(){
+            ensure!(!self.seed_only_pass_started,"saved-seed test permits only one attempted pass");
+            self.seed_only_pass_started=true;
+        }
+        #[cfg(windows)] if let Some(owner)=&self.seed_only_owner{
+            owner.verify()?;
+            ensure!(!cloud::owned_root(&self.w.root)?,"saved-seed test cannot use a Cloud Filter root");
+        }
         if let Some(provider) = &self.provider {
             provider.status(1);
         }
@@ -1824,43 +4009,82 @@ impl WpsSync {
     fn sync_pass(&mut self) -> Result<()> {
         println!("SYNC START");
         self.w.verify()?;
+        let mut recycle=LocalRecycleShield::load(&self.db)?;
+        recycle.project_baseline(&self.baseline)?;
+        ensure!(!recycle.active()||(self.seed_only_scope.is_none()&&self.provider.is_none()),
+            "WPS local recycle journal requires ordinary non-placeholder reconciliation");
         let rules = Rules::read(&self.w.state)?;
+        // Seed-only requires the selected existing ordinary directory to stay
+        // pinned through snapshot, publication and receipt.
+        #[cfg(windows)]
+        let _seed_selected_child_lease=if self.seed_only_scope.is_some(){
+            let selected=self.roots.first().context("saved-seed root unavailable")?;
+            let path=self.w.path(&selected.display)?;
+            Some(self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.hold_seed_only_child_directory(&path)?)
+        }else{None};
         // Baseline rows for excluded/hidden paths are dropped before planning:
         // excluded cloud items stay untouched and future inclusion starts from
         // a clean local-vs-remote comparison rather than stale metadata.
-        self.prune_unsynced_baseline(&rules)?;
+        if self.seed_only_scope.is_some(){
+            self.seed_only_local_admission()?;
+            self.seed_only_snapshot()?;
+        }else if !recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
         // Always finish a full, consistent snapshot before planning. Paginated
         // listings are terminal-only, so a truncated listing can never be
         // interpreted as remote deletions.
-        let mut remote = self.remote_snapshot(&rules).context("enumerate WPS drive")?;
+        let mut remote=if self.seed_only_scope.is_some(){self.seed_only_snapshot()?}else{self.remote_snapshot(&rules).context("enumerate WPS drive")?};
         let mut local = self.scan_local(&rules).context("scan local WPS workspace")?;
-        self.reconcile_file_renames(&mut local, &mut remote).context("reconcile WPS renames")?;
-        let actions = self.plan(&local, &remote).context("plan WPS actions")?;
+        recycle.project_current(&local,&remote)?;
+        recycle.seal_topology(&self.baseline,&local,&remote,&self.roots)?;
+        // Active intent must first protect current aliases and unproved parent
+        // topology; no excluded old baseline may be pruned before this seal.
+        // Absent/empty exact journal retains original earlier pruning order.
+        if recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
+        if self.seed_only_scope.is_none(){self.reconcile_file_renames(&mut local,&mut remote,&mut recycle).context("reconcile WPS renames")?;}
+        let (actions,pending_bookkeeping)=if let Some(scope)=self.seed_only_scope.as_ref(){
+            let path=format!("{}/{}",self.roots[0].display,scope.name);
+            ensure!(self.is_synced_path(&rules,&path)&&local.keys().all(|p|p==&path),"saved-seed synthetic item excluded or local scope changed");
+            if scope.remote.is_none(){
+                ensure!(local.get(&path).is_some_and(|e|e.kind=="file")&&!remote.contains_key(&path),"saved-seed initial upload admission changed");
+                (vec![Action::UploadNew{path}],false)
+            }else{
+                ensure!(!local.contains_key(&path)&&remote.get(&path).is_some_and(|n|n.kind=="file"),"saved-seed download admission changed");
+                (vec![Action::DownloadFile{path}],false)
+            }
+        }else{self.plan(&local,&remote,&recycle).context("plan WPS actions")?};
         // Only planned data transfers contribute bytes. Directory metadata,
         // placeholder creation and deletes do not invent transfer progress.
         let transformed=self.client.transform_active();
         let mut explorer=ExplorerPlan::new(&self.w.root,actions.iter().filter_map(|action|{
             let path=action.path();
-            let size=match action{
-                Action::UploadNew{..}|Action::UpdateFile{..}=>if transformed{None}else{Some(local.get(path)?.size)},
-                Action::DownloadFile{..}=>if transformed||!Self::placeholder_eligible(path){None}else{Some(remote.get(path)?.size)},
+            let (size,direction)=match action{
+                Action::UploadNew{..}|Action::UpdateFile{..}=>(if transformed{None}else{Some(local.get(path)?.size)},Direction::Upload),
+                Action::DownloadFile{..}=>(if transformed||!Self::placeholder_eligible(path){None}else{Some(remote.get(path)?.size)},Direction::Download),
                 _=>return None,
             };
-            Some((self.w.path(path).ok()?,size))
+            Some((self.w.path(path).ok()?,(size,direction)))
         }),self.provider.is_some());
         let mut failed: Option<anyhow::Error> = None;
         for action in actions {
+            ensure!(!recycle.retain_baseline(action.path()),"WPS recycle shield rejected stale planned action");
+            if self.seed_only_scope.is_some(){self.seed_only_local_admission()?;self.seed_only_snapshot()?;}
             let label = format!("{:?}", action);
             let target=self.w.path(action.path())?;
             let callback=explorer.begin(&target);
-            let result=self.apply_action(action, &local, &remote, callback.as_ref());
+            let mut representation_pending=false;
+            let result=self.apply_action(action, &local, &remote, callback.as_ref(),&mut representation_pending);
             explorer.finish(&target,result.is_ok());
             // Namespace-only folder changes do not necessarily invoke a
             // Cloud Filter file callback. Refresh the affected view only after
             // the existing action and its baseline have settled.
-            if result.is_ok()&&self.provider.is_some(){
-                cloud::shell_sync_status(&target,cloud::ShellSyncState::Clear);
-                cloud::notify_sync_result(&target);
+            if self.provider.is_some(){
+                if let Some(state)=cloud::ShellFeedbackState::after_verified_action(result.is_ok(),representation_pending){
+                    if representation_pending{
+                        eprintln!("WPS upload committed; Explorer representation pending.");
+                    }
+                    cloud::shell_feedback_status(&target,state);
+                    cloud::notify_sync_result(&target);
+                }
             }
             match result {
                 Ok(()) => {}
@@ -1874,7 +4098,41 @@ impl WpsSync {
         if let Some(error) = failed {
             bail!(error);
         }
-        self.retrofit_in_sync_placeholders(&rules, &remote)?;
+        if pending_bookkeeping{return Err(super::startup::reconciliation_required("Unconfirmed WPS upload requires reconciliation; related baseline bookkeeping retained"));}
+        if recycle.active(){return Err(super::startup::reconciliation_required("WPS local recycle intent requires qualified recovery; related targets retained"));}
+        if self.seed_only_scope.is_some(){
+            self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::FinalVerify;
+            let scope=self.seed_only_scope.as_ref().expect("checked seed-only scope");
+            let r=&self.roots[0];let path=format!("{}/{}",r.display,scope.name);
+            let baseline=self.baseline.get(&path).context("saved-seed test completion baseline unavailable")?;
+            ensure!(baseline.kind=="file"&&baseline.remote_id>0&&baseline.fver>0&&baseline.group_id==r.group_id&&
+                baseline.parent_id==r.folder_id&&baseline.remote_name==scope.name,"saved-seed test completion identity unavailable");
+            let known=SeedOnlyScope::new_with_storage_policy(scope.name.clone(),Some(baseline.remote_id),Some(baseline.fver),None,scope.approved_authorities.clone(),scope.allow_provider_signed_storage)?;
+            let (observed,_)=known.observe(&self.client,r.group_id,r.folder_id)?;
+            seed_only_require_same_root(r,&observed)?;
+            let download=if scope.remote.is_some(){
+                let (bytes,hash)=self.seed_only_download_witness.as_ref().context("saved-seed complete HTTP download witness unavailable")?;
+                ensure!(*bytes==baseline.size&&hash==&baseline.hash,"saved-seed held download receipt differs from baseline");
+                let held=self.seed_only_download_held.as_mut().context("saved-seed final physical download unavailable at result")?;
+                let _=held.entry(&self.w.path(&path)?,hash,*bytes)?;
+                // download_stored returns only after a real full HTTP 200,
+                // stream-to-EOF, exact advertised length (if present), hash,
+                // flush and sync. Transforms are disabled in this mode.
+                Some(serde_json::json!({"http_status":200,"bytes":bytes,"blake3":hash}))
+            }else{
+                let original=self.seed_only_upload_original.as_mut().context("saved-seed original physical hold unavailable at result")?;
+                original.verify(&self.w.path(&path)?,&baseline.hash,baseline.size)?;
+                let revision=baseline.upload_revision.as_ref().context("saved-seed final upload revision unavailable")?;
+                ensure!(revision.hash==baseline.hash&&revision.size==baseline.size,"saved-seed final upload revision mismatch");
+                let p=self.w.state.join("wps-upload-history-v1").join(format!("{}.revision",revision.id));
+                #[cfg(windows)] self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
+                self.seed_only_upload_archive.as_mut().context("saved-seed final held upload archive unavailable")?.verify(&p,&revision.hash,revision.size)?;
+                None
+            };
+            println!("WPS SEED ONLY RESULT {}",serde_json::json!({"remote_count":1,"file_id":baseline.remote_id,"version":baseline.fver,
+                "name":scope.name,"scope_digest":scope.expected_scope_digest.as_deref().context("saved-seed scope receipt unavailable")?,
+                "operation":if scope.remote.is_some(){"download"}else{"upload"},"local_bytes":baseline.size,"local_blake3":baseline.hash,"download":download}));
+        }else{self.retrofit_in_sync_placeholders(&rules,&remote)?;}
         let (files, bytes): (u64, u64) = self.db.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CAST(json_extract(data,'$.size') AS INTEGER)),0) FROM wps_base WHERE json_extract(data,'$.kind')='file'",
             [],
@@ -1889,15 +4147,24 @@ impl WpsSync {
     /// files and edits are preserved. When the root is no longer registered
     /// this is a no-op; it never guesses a foreign sync root.
     pub fn detach(&mut self) -> Result<()> {
+        ensure!(self.seed_only_scope.is_none(),"saved-seed test cannot detach or restore a Cloud Filter root");
+        let reject=crate::pause_hydration::Controller::initial(self.pause_hydration,&self.w.state)?;
+        self.detach_with_pause_hydration(reject)
+    }
+    fn detach_with_pause_hydration(&mut self,reject:bool)->Result<()> {
         let root = self.w.root.clone();
         if self.provider.is_none() && !cloud::owned_root(&root)? {
             bail!("Cloud Filter is not connected");
         }
         if self.provider.is_none() {
-            self.provider = Some(WpsCloud::start(&root, self.client.clone()).context("connect WPS Files On-Demand provider for detach")?);
+            self.provider = Some(WpsCloud::start_with_pause_hydration(&root,self.client.clone(),reject).context("connect WPS Files On-Demand provider for detach")?);
         }
-        let mut provider = self.provider.take().expect("provider connected");
+        self.provider.as_ref().expect("provider connected").set_pause_hydration_reject(reject)?;
         let hydrated = cloud::hydrate_tree(&root);
+        // Never disconnect a provider on an expected rejected download; keep
+        // placeholders and the active paused connection usable.
+        let hydrated=if reject{hydrated.context("Could not download files while pause hydration is rejected; resume syncing before detaching")?;Ok(())}else{hydrated};
+        let mut provider = self.provider.take().expect("provider connected");
         let disconnected = provider.disconnect();
         drop(provider);
         hydrated.context("download online-only WPS files before detaching")?;
@@ -1909,9 +4176,12 @@ impl WpsSync {
     }
 
     pub fn run(&mut self, interval: Duration) -> Result<()> {
+        ensure!(self.seed_only_scope.is_none(),"saved-seed test cannot start a continuous watcher");
         ensure!(!interval.is_zero(), "invalid interval");
         let mut consecutive_errors = 0u32;
+        let mut startup_succeeded=false;
         let mut paused = false;
+        let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
         let detach = self.w.state.join("detach.request");
         let pause = self.w.state.join("pause.request");
         let selected_groups: BTreeSet<i64> = self.roots.iter().map(|r| r.group_id).collect();
@@ -1926,38 +4196,40 @@ impl WpsSync {
                 fs::remove_file(&stop)?;
                 return Ok(());
             }
+            let observation=hydration.refresh(&self.w.state,self.provider.is_some(),|reject|match &self.provider{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
+            crate::pause_hydration::announce(observation,&mut paused);
             if detach.exists() {
                 let _ = fs::remove_file(&detach);
                 println!("DETACH START");
-                match self.detach() {
+                match self.detach_with_pause_hydration(observation.reject_new_fetch) {
                     Ok(()) => {
                         println!("DETACH OK");
                         return Ok(());
                     }
                     Err(error) => {
-                        eprintln!("DETACH ERROR: {error:#}");
-                        return Err(error);
+                        eprintln!("DETACH ERROR: {}",super::startup::public_watch_failure(super::startup::Stage::CloudProvider,&error));
+                        if !observation.reject_new_fetch||self.provider.is_none(){return Err(error);}
                     }
                 }
             }
             let mut synced = false;
-            let active_pause = crate::client::pause_active(&pause)?;
-            if active_pause != paused {
-                println!("{}", if active_pause { "SYNC PAUSED" } else { "SYNC RESUMED" });
-                paused = active_pause;
-            }
             if !paused {
                 match self.sync(false) {
                     Ok(()) => {
                         consecutive_errors = 0;
                         synced = true;
+                        startup_succeeded=true;
                         println!("SYNC OK");
                     }
                     Err(error) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         event_cursor = None;
-                        println!("SYNC STATUS {}",serde_json::json!({"state":super::explorer_progress::failure_state(&error)}));
-                        println!("SYNC ERROR {error:#}");
+                        if !startup_succeeded{
+                            let fault=super::startup::retry_failure(&error);
+                            println!("SYNC STATUS {}\nSYNC ERROR {fault}",serde_json::json!({"state":super::explorer_progress::failure_state(&error)}));
+                        }else{
+                            println!("SYNC STATUS {}\nSYNC ERROR {}",serde_json::json!({"state":super::explorer_progress::failure_state(&error)}),super::startup::public_watch_failure(super::startup::Stage::Synchronization,&error));
+                        }
                     }
                 }
             }
@@ -1991,15 +4263,16 @@ impl WpsSync {
                 && !detach.exists()
             {
                 // Explorer "Always keep on this device" / "Free up space" only
-                // changes pin state; reconcile every second even while sync is
-                // paused so both commands take effect promptly.
+                // changes pin state; reconcile while sync is paused only when
+                // new hydration is allowed. Durable pin intent remains pending.
                 if Instant::now() >= next_pin_reconcile {
                     next_pin_reconcile = Instant::now() + Duration::from_secs(1);
-                    self.reconcile_pin_states();
-                    if crate::client::pause_active(&pause)? != paused { break; }
+                    let pin_observation=hydration.refresh(&self.w.state,self.provider.is_some(),|reject|match &self.provider{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
+                    if pin_observation.paused != paused { break; }
+                    if !pin_observation.reject_new_fetch { self.reconcile_pin_states(); }
                 }
                 if let Some(cursor) = event_cursor.as_mut() {
-                    if !pause.exists() && Instant::now() >= next_event_poll {
+                    if Instant::now() >= next_event_poll && matches!(crate::client::pause_active(&pause), Ok(false)) {
                         next_event_poll = Instant::now() + event_poll;
                         match self.client.latest_group_events() {
                             Ok(latest) => {
@@ -2055,6 +4328,179 @@ fn verify_history_local_path(path: &Path, allow_cloud: bool) -> Result<()> {
         let _=allow_cloud;
     }
     Ok(())
+}
+
+/// Explicit caller-configurable reserve for a historical copy. The percent
+/// uses real target-volume total bytes, not remote quota or transfer percent.
+/// A free-space observation is not a reservation against concurrent writers.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct HistoryCopyReserve{pub percent:u32,pub minimum_bytes:u64}
+impl Default for HistoryCopyReserve{
+    fn default()->Self{Self{percent:5,minimum_bytes:0}}
+}
+impl HistoryCopyReserve{
+    fn bytes(self,total:u64)->Result<u64>{
+        ensure!(self.percent<=100,"History copy volume reserve percent must be between 0 and 100");
+        let proportional=((total as u128*self.percent as u128+99)/100) as u64;
+        Ok(self.minimum_bytes.max(proportional))
+    }
+}
+fn history_parent_identity(path:&Path)->Result<String>{
+    verify_history_local_path(path,false)?;
+    ensure!(path.is_dir()&&path.canonicalize()?==path,"Choose an existing canonical historical-copy parent");
+    #[cfg(windows)]{
+        crate::managed_local_security::local_ntfs(path)?;
+        crate::managed_local_security::identity(path,true)
+    }
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        let m=fs::symlink_metadata(path)?;
+        ensure!(m.is_dir()&&!m.file_type().is_symlink(),"Historical-copy parent unavailable");
+        Ok(format!("{}:{}",m.dev(),m.ino()))
+    }
+    #[cfg(not(any(windows,unix)))]{anyhow::bail!("Historical-copy target volume identity unsupported")}
+}
+/// An exact existing local destination parent and a bounded operation budget.
+/// This object only validates the user-selected destination; it does not
+/// grant remote read access or enumerate other files.
+pub struct HistoryCopyTarget{
+    output:PathBuf,parent:PathBuf,identity:String,reserve:HistoryCopyReserve,
+    min_observed_reserve:u64,budget:wps365_sdk::HistoryDownloadBudget,
+}
+impl HistoryCopyTarget{
+    pub fn prepare(output:&Path,reserve:HistoryCopyReserve)->Result<Self>{
+        let absolute=if output.is_absolute(){output.to_owned()}else{
+            ensure!(!output.has_root()&&!matches!(output.components().next(),Some(std::path::Component::Prefix(_))),"Choose an unambiguous historical-copy path");
+            std::env::current_dir()?.join(output)
+        };
+        let parent=absolute.parent().context("Choose an existing historical-copy folder")?;
+        verify_history_local_path(parent,false)?;
+        let parent=parent.canonicalize()?;
+        let leaf=absolute.file_name().and_then(|p|p.to_str()).context("Choose a new filename to preserve existing data.")?;
+        ensure!(model::valid_path(leaf),"Choose a new filename to preserve existing data.");
+        let candidate=parent.join(leaf);
+        match fs::symlink_metadata(&candidate){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+            Ok(_)=>anyhow::bail!("Choose a new filename to preserve existing data."),
+        }
+        let identity=history_parent_identity(&parent)?;
+        let total=fs2::total_space(&parent).context("Query historical-copy target volume capacity")?;
+        let free=fs2::available_space(&parent).context("Query historical-copy target volume free bytes")?;
+        ensure!(total>0&&free<=total,"Historical-copy target volume capacity unavailable");
+        let min_observed_reserve=reserve.bytes(total)?;
+        ensure!(free>=min_observed_reserve,"Historical-copy target volume lacks its configured reserve");
+        let budget=wps365_sdk::HistoryDownloadBudget::from_peak(free-min_observed_reserve);
+        let target=Self{output:candidate,parent,identity,reserve,min_observed_reserve,budget};
+        target.validate(&target.parent,0)?;
+        Ok(target)
+    }
+    fn validate(&self,parent:&Path,remaining:u64)->Result<()>{
+        ensure!(parent==self.parent&&history_parent_identity(parent)?==self.identity,"Historical-copy parent identity changed");
+        let total=fs2::total_space(parent).context("Recheck historical-copy target volume capacity")?;
+        let free=fs2::available_space(parent).context("Recheck historical-copy target volume free bytes")?;
+        ensure!(total>0&&free<=total,"Historical-copy target volume capacity unavailable");
+        let reserve=self.min_observed_reserve.max(self.reserve.bytes(total)?);
+        let needed=reserve.checked_add(remaining).context("Historical-copy target capacity overflow")?;
+        ensure!(free>=needed,"Historical-copy output exceeds the target volume budget");
+        ensure!(history_parent_identity(parent)?==self.identity,"Historical-copy parent identity changed");
+        Ok(())
+    }
+    pub fn download(&self,client:&WpsClient,group:i64,file:i64,version:i64)->Result<wps365_sdk::WpsHistoryEntry>{
+        self.validate(&self.parent,0)?;
+        let stage=HistoryPrivateStageOwner::new(self)?;
+        client.download_history_to_bounded_owned(group,file,version,&self.output,self.budget,&stage)
+    }
+}
+
+/// One owned private child directory on the verified destination volume.
+/// No existing directory is reused; no recursive removal or path-only delete
+/// is allowed, and unresolved identity retains the private artifact.
+struct HistoryPrivateStageOwner<'a>{target:&'a HistoryCopyTarget,path:PathBuf,identity:String}
+impl<'a> HistoryPrivateStageOwner<'a>{
+    fn new(target:&'a HistoryCopyTarget)->Result<Self>{
+        target.validate(&target.parent,0)?;
+        let path=target.parent.join(format!("history-private-{}",uuid::Uuid::new_v4().simple()));
+        #[cfg(windows)] crate::managed_local_security::create_private(&path)?;
+        #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&path)?;}
+        #[cfg(not(any(windows,unix)))] anyhow::bail!("Private historical staging is unavailable");
+        let identity=history_parent_identity(&path)?;
+        let out=Self{target,path,identity};
+        out.verify_directory()?;
+        Ok(out)
+    }
+    fn verify_directory(&self)->Result<()>{
+        ensure!(self.path.parent()==Some(self.target.parent.as_path())&&history_parent_identity(&self.path)?==self.identity,
+            "Private historical staging directory identity changed");
+        #[cfg(windows)] crate::managed_local_security::private_dir(&self.path)?;
+        #[cfg(unix)]{
+            use std::os::unix::fs::MetadataExt;
+            ensure!(fs::symlink_metadata(&self.path)?.mode()&0o077==0,"Historical staging directory not private");
+        }
+        Ok(())
+    }
+}
+impl Drop for HistoryPrivateStageOwner<'_>{
+    fn drop(&mut self){
+        if self.verify_directory().is_ok()&&history_parent_identity(&self.target.parent).is_ok_and(|v|v==self.target.identity){
+            let _=fs::remove_dir(&self.path);
+        }
+    }
+}
+impl wps365_sdk::HistoryPrivateStage for HistoryPrivateStageOwner<'_>{
+    fn checkpoint(&self,output:&Path,remaining_peak:u64)->Result<()>{
+        ensure!(output==self.target.output,"Historical-copy target changed");
+        self.target.validate(&self.target.parent,remaining_peak)?;
+        self.verify_directory()
+    }
+    fn create(&self)->Result<tempfile::NamedTempFile>{
+        self.verify_directory()?;
+        let mut builder=tempfile::Builder::new();
+        builder.prefix("history-stage-").disable_cleanup(true);
+        #[cfg(windows)] let file={
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE};
+            builder.make_in(&self.path,|p|fs::OpenOptions::new().read(true).write(true).create_new(true)
+                .access_mode(FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE)
+                .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p))?
+        };
+        #[cfg(not(windows))] let file=builder.tempfile_in(&self.path)?;
+        self.verify(&file)?;
+        Ok(file)
+    }
+    fn verify(&self,file:&tempfile::NamedTempFile)->Result<()>{
+        self.verify_directory()?;
+        ensure!(file.path().parent()==Some(self.path.as_path()),"Historical stage outside private directory");
+        #[cfg(windows)]{
+            use crate::managed_local_security as secure;
+            secure::private_file_locked(file.as_file())?;
+            ensure!(secure::locked_id(file.as_file())?==secure::identity(file.path(),false)?,"Historical staging file identity changed");
+        }
+        #[cfg(unix)]{
+            use std::os::unix::fs::MetadataExt;
+            let m=fs::symlink_metadata(file.path())?;let opened=file.as_file().metadata()?;
+            ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.mode()&0o077==0&&m.nlink()==1&&
+                (m.dev(),m.ino())==(opened.dev(),opened.ino()),"Historical staging file identity or permissions changed");
+        }
+        Ok(())
+    }
+    fn discard(&self,file:&tempfile::NamedTempFile)->Result<()>{
+        self.verify(file)?;
+        #[cfg(windows)]{crate::managed_local_security::delete_locked(file.as_file())?;}
+        #[cfg(unix)]{fs::remove_file(file.path())?;}
+        #[cfg(not(any(windows,unix)))] anyhow::bail!("Historical cleanup unavailable");
+        Ok(())
+    }
+    fn publish(&self,file:tempfile::NamedTempFile,output:&Path)->Result<()>{
+        self.checkpoint(output,0)?;
+        self.verify(&file)?;
+        // File was flushed/synced by the SDK. Same-volume no-clobber remains
+        // mandatory; a concurrently created target is not an overwrite grant.
+        match file.persist_noclobber(output){
+            Ok(published)=>{drop(published);Ok(())}
+            Err(e)=>{let _=self.discard(&e.file);Err(e.error).context("Save a verified new historical copy without overwriting existing data")}
+        }
+    }
 }
 
 impl WpsPathHistory {
@@ -2134,7 +4580,7 @@ impl WpsPathHistory {
             && (h.fileid == 0 || h.fileid == self.file)), "WPS history identity mismatch");
         let versions: Vec<_> = histories.into_iter().filter(|h| h.id >= 0 && h.fsize >= 0).map(|h| {
             serde_json::json!({
-                "id": h.id.to_string(), "version": h.fver, "size": h.fsize,
+                "id": h.id.to_string(), "version": h.fver, "size": h.fsize, "size_basis": "stored",
                 "time": h.mtime, "current": h.id == 0
             })
         }).collect();
@@ -2142,6 +4588,9 @@ impl WpsPathHistory {
     }
 
     pub fn download_copy(&self, expected: &str, version: i64, output: &Path) -> Result<()> {
+        self.download_copy_with_reserve(expected,version,output,HistoryCopyReserve::default())
+    }
+    pub fn download_copy_with_reserve(&self, expected: &str, version: i64, output: &Path, reserve:HistoryCopyReserve) -> Result<()> {
         ensure!(expected == self.selection && version > 0, "The selected WPS file or version changed; open its history again");
         ensure!(!output.exists(), "Choose a new filename to preserve existing data.");
         let output_parent=output.parent().context("Choose an existing folder outside synchronized workspaces")?;verify_history_local_path(output_parent,false)?;let parent=output_parent.canonicalize()?;
@@ -2159,7 +4608,7 @@ impl WpsPathHistory {
                 && !folded(&candidate).starts_with(folded(&registration.state)),
                 "Choose an existing folder outside synchronized workspaces");
         }
-        self.client.download_history_to(self.group,self.file,version,&candidate)?;
+        HistoryCopyTarget::prepare(&candidate,reserve)?.download(&self.client,self.group,self.file,version)?;
         Ok(())
     }
 }
@@ -2183,20 +4632,38 @@ pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
         ensure!(root.is_dir(), "WPS sync root must be a directory");
         if !cloud::owned_root(&root)? {
             cloud::ensure_plain_tree(&root)?;
+            cloud::finish_machine_terminal_if_plain(&root)?;
             return Ok(());
         }
         let client = Arc::new(WpsClient::from_config(config, Some(state))?);
-        let mut provider = WpsCloud::start(&root, client).context("connect WPS Files On-Demand provider for detach")?;
-        let hydrated = cloud::hydrate_tree(&root);
-        let disconnected = provider.disconnect();
-        drop(provider);
-        hydrated.context("download online-only WPS files before detaching")?;
-        disconnected.context("disconnect WPS Cloud Filter provider")?;
-        cloud::revert_tree(&root, false).context("restore local WPS files")?;
-        cloud::ensure_plain_tree(&root)?;
-        cloud::unregister(&root).context("remove CloudSync sync root registration")?;
-        Ok(())
+        detach_with_bound_client(&root,client)
     }
+}
+#[cfg(windows)]
+fn detach_with_bound_client(root:&Path,client:Arc<WpsClient>)->Result<()>{
+    let mut provider = WpsCloud::start(root, client).context("connect WPS Files On-Demand provider for detach")?;
+    let hydrated = cloud::hydrate_tree(root);
+    let disconnected = provider.disconnect();
+    drop(provider);
+    hydrated.context("download online-only WPS files before detaching")?;
+    disconnected.context("disconnect WPS Cloud Filter provider")?;
+    cloud::revert_tree(root, false).context("restore local WPS files")?;
+    cloud::ensure_plain_tree(root)?;
+    cloud::unregister(root).context("remove CloudSync sync root registration")?;
+    Ok(())
+}
+#[cfg(windows)]
+pub fn finish_retired_wps_keep_local(record:&crate::workspaces::Registration,config:&Config)->Result<()>{
+    ensure!(record.is_retired()&&record.cleanup_pending()&&record.cloud&&record.mode=="wps","retired pending WPS required");
+    if !cloud::owned_root(&record.root)?{
+        // Explicit completion of an already-detached exact root needs no
+        // network or guessed account; strictly verify both registrations.
+        cloud::ensure_retirement_unregistered_root(&record.root)?;
+        cloud::ensure_plain_tree(&record.root)?;
+        return cloud::finish_machine_terminal_if_plain(&record.root)
+    }
+    let client=retire_local_recovery::bound_keep_local_client(record,config)?;
+    detach_with_bound_client(&record.root,client)
 }
 
 fn resolve_roots(config: &Config, options: &Options, spaces: &[WpsSpace], client: &WpsClient) -> Result<Vec<Root>> {
@@ -2214,7 +4681,7 @@ fn resolve_roots(config: &Config, options: &Options, spaces: &[WpsSpace], client
     } else {
         for (group_id, folder_id) in super::parse_folders(&options.folders)? {
             if folder_id == 0 {
-                let space = spaces.iter().find(|s| s.group_id == group_id).with_context(|| format!("WPS group {group_id} is not accessible"))?;
+                let space = spaces.iter().find(|s| s.group_id == group_id).ok_or_else(||super::startup::explicit(super::startup::Stage::Scope,super::startup::Code::ScopeUnavailable))?;
                 roots.push(Root { display: safe_segment(&space.name, group_id), group_id, folder_id });
             } else {
                 let folder = client.resolve_folder(group_id, folder_id)?;
@@ -2223,6 +4690,189 @@ fn resolve_roots(config: &Config, options: &Options, spaces: &[WpsSpace], client
         }
     }
     Ok(roots)
+}
+
+// A rename is namespace evidence, not content evidence. Refresh the remote
+// version stamp only when the existing positive version snapshot is unchanged
+// or the same stored byte size and valid provider SHA-1 prove equal content.
+// A moved ordinary file otherwise keeps its prior content witness for the
+// normal three-way planner to see the changed remote version.
+// Read-only complete local tree observation. This helper does NOT authorize
+// deletion or relocation; the caller holds those recursive actions until a
+// same-handle, ancestor-pinned operation is available.
+fn verify_wps_selected_local_tree(root:&Path,dest:&Path,path:&str,local:&BTreeMap<String,Entry>,
+    selected:impl Fn(&str)->bool,inspect:impl Fn(&str)->Result<Entry>)->Result<()>{
+ ensure!(model::valid_path(path)&&selected(path)&&!path.split('/').any(|segment|segment.starts_with('.')),"WPS recursive target is outside selection");
+ for entry in walkdir::WalkDir::new(dest).follow_links(false){
+    let entry=entry?;
+    let name=entry.path().strip_prefix(root)?.to_str().context("non-UTF8 WPS tree path")?.replace('\\',"/");
+    ensure!(model::valid_path(&name)&&(name==path||is_descendant(&name,path))&&selected(&name)&&!name.split('/').any(|segment|segment.starts_with('.')),
+        "WPS recursive action intersects excluded, hidden or unmapped local entry; folder retained");
+    let metadata=fs::symlink_metadata(entry.path())?;
+    ensure!((metadata.is_file()||metadata.is_dir())&&!metadata.file_type().is_symlink(),
+        "WPS recursive action intersects nonordinary local entry; folder retained");
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        ensure!(metadata.file_attributes()&(0x400|0x2)==0,"WPS recursive action intersects reparse or hidden entry; folder retained");
+    }
+    let current=inspect(&name)?;
+    let expected=local.get(&name).context("WPS recursive action intersects unobserved local entry; folder retained")?;
+    ensure!(!expected.file_key.is_empty()&&current.file_key==expected.file_key&&current.same(expected),
+        "WPS recursive action local physical observation changed; folder retained");
+ }
+ for (name,expected) in local.iter(){
+    if name==path||is_descendant(name,path){
+        ensure!(selected(name)&&!name.split('/').any(|segment|segment.starts_with('.')),"WPS recursive action intersects excluded local baseline; folder retained");
+        let current=inspect(name)?;
+        ensure!(!expected.file_key.is_empty()&&current.file_key==expected.file_key&&current.same(expected),
+            "WPS recursive action local physical observation changed; folder retained");
+    }
+ }
+ Ok(())
+}
+
+#[cfg(test)]
+mod wps_recursive_exclusion_safety_tests{
+ use super::*;
+ #[test]
+ fn physical_tree_refuses_excluded_hidden_unknown_and_replaced_entries(){
+    let temp=tempfile::tempdir().unwrap();
+    let root=temp.path();
+    let fixture=|dir:&str,leaves:&[&str]|{
+        let dest=root.join(dir);
+        fs::create_dir(&dest).unwrap();
+        let mut entries=BTreeMap::new();
+        entries.insert(dir.to_owned(),Entry{kind:"dir".into(),file_key:format!("fake-{dir}"),..Entry::default()});
+        for leaf in leaves{
+            let name=format!("{dir}/{leaf}");
+            fs::write(root.join(&name),b"own synthetic bytes").unwrap();
+            entries.insert(name.clone(),Entry{kind:"file".into(),file_key:format!("fake-{name}"),
+                hash:model::digest(b"own synthetic bytes"),size:19,..Entry::default()});
+        }
+        (dest,entries)
+    };
+    let (clean,clean_entries)=fixture("clean",&["visible"]);
+    let inspect=|name:&str|clean_entries.get(name).cloned().context("missing synthetic scan row");
+    assert!(verify_wps_selected_local_tree(root,&clean,"clean",&clean_entries,|_|true,inspect).is_ok());
+    let replaced=|name:&str|->Result<Entry>{let mut e=inspect(name)?;if name=="clean/visible"{e.file_key="fake-replacement".into();}Ok(e)};
+    assert!(verify_wps_selected_local_tree(root,&clean,"clean",&clean_entries,|_|true,replaced).is_err());
+    let (excluded,excluded_entries)=fixture("excluded-tree",&["visible","excluded"]);
+    assert!(verify_wps_selected_local_tree(root,&excluded,"excluded-tree",&excluded_entries,|n|n!="excluded-tree/excluded",
+        |n|excluded_entries.get(n).cloned().context("missing synthetic row")).is_err());
+    let (hidden,hidden_entries)=fixture("hidden-tree",&["visible",".hidden"]);
+    assert!(verify_wps_selected_local_tree(root,&hidden,"hidden-tree",&hidden_entries,|_|true,
+        |n|hidden_entries.get(n).cloned().context("missing synthetic row")).is_err());
+    let (unknown,mut unknown_entries)=fixture("unknown-tree",&["visible","new"]);
+    unknown_entries.remove("unknown-tree/new");
+    assert!(verify_wps_selected_local_tree(root,&unknown,"unknown-tree",&unknown_entries,|_|true,
+        |n|unknown_entries.get(n).cloned().context("missing synthetic row")).is_err());
+    fs::write(root.join("sibling"),b"own sibling").unwrap();
+    assert_eq!(fs::read(excluded.join("excluded")).unwrap(),b"own synthetic bytes");
+    assert_eq!(fs::read(hidden.join(".hidden")).unwrap(),b"own synthetic bytes");
+    assert_eq!(fs::read(unknown.join("new")).unwrap(),b"own synthetic bytes");
+    assert_eq!(fs::read(clean.join("visible")).unwrap(),b"own synthetic bytes");
+    assert_eq!(fs::read(root.join("sibling")).unwrap(),b"own sibling");
+ }
+}
+
+fn rename_content_unchanged(base:&Baseline,node:&RemoteNode)->bool{
+ let valid_sha1=|s:&str|s.len()==40&&s.bytes().all(|c|c.is_ascii_hexdigit());
+ base.kind=="file"&&node.kind=="file"&&base.remote_id>0&&base.remote_id==node.id&&
+ node.group_id>0&&base.group_id>0&&base.fver>0&&node.fver>0&&
+ (matches_base_remote(base,node)||(base.remote_size==node.size&&valid_sha1(&base.fsha)&&
+  valid_sha1(&node.fsha)&&base.fsha.eq_ignore_ascii_case(&node.fsha)))
+}
+fn rebind_rename_baseline(base:&Baseline,node:&RemoteNode,entry:&Entry)->Result<(Baseline,bool)>{
+ let same_content=rename_content_unchanged(base,node);
+ let mut next=base.clone();
+ next.group_id=node.group_id;
+ next.remote_id=node.id;
+ next.parent_id=node.parent_id;
+ next.remote_name=node.remote_name.clone();
+ next.local_mtime=entry.modified;
+ next.local_file_key=entry.file_key.clone();
+ if same_content{
+  next.remote_mtime=node.mtime;
+  next.remote_size=node.size;
+  next.fver=node.fver;
+  next.fsha=node.fsha.clone();
+ }
+ // Namespace rebinding itself must not turn unproved content into an
+ // apparently matching remote stamp (e.g. same stamps after a group move).
+ ensure!(same_content||!matches_base_remote(&next,node),"WPS rename content remains unproved and would appear unchanged; baseline retained");
+ Ok((next,same_content))
+}
+
+/// A restore of a deleted remote subtree is not authority to replace a newly
+/// observed file. Keep the existing unchanged/download case; only an exact
+/// prior remote witness permits an explicit update of a surviving file.
+fn restore_remote_file_action(path:&str,local:&Entry,base:Option<&Baseline>,remote:Option<&RemoteNode>)->Action{
+    let Some(node)=remote else{return Action::UploadNew{path:path.to_owned()}};
+    if let Some(base)=base{
+        if qualified_planned_update(path,node)&&base.kind=="file"&&base.parent_id==node.parent_id
+            &&base.remote_name==node.remote_name&&matches_base_remote(base,node){
+            return if base.local_matches(local){Action::DownloadFile{path:path.to_owned()}}
+                else{Action::UpdateFile{path:path.to_owned()}};
+        }
+    }
+    Action::Conflict{path:path.to_owned()}
+}
+fn qualified_planned_update(path:&str,node:&RemoteNode)->bool{
+    node.path==path&&node.kind=="file"&&!node.is_root&&node.group_id>0&&node.id>0
+        &&node.fver>0&&node.parent_id>=0&&!node.remote_name.is_empty()
+}
+/// Validate only the already planned snapshot. This is neither a fresh server
+/// observation nor a conditional provider update; there is no atomic CAS claim.
+fn planned_upload_target<'a>(path:&str,is_update:bool,remote:Option<&'a RemoteNode>)->Result<Option<&'a RemoteNode>>{
+    match (is_update,remote){
+        (false,None)=>Ok(None),
+        (true,Some(node)) if qualified_planned_update(path,node)=>Ok(Some(node)),
+        _=>bail!("WPS upload plan target changed or is unqualified; refusing implicit replacement or recreation"),
+    }
+}
+
+#[cfg(test)]
+mod restore_remote_upload_classification_tests{
+    use super::*;
+    #[test]
+    fn restore_surviving_file_requires_exact_prior_remote_witness(){
+        let path="root/file";
+        let local=Entry{kind:"file".into(),hash:"local".into(),size:5,..Entry::default()};
+        let mut node=RemoteNode{path:path.into(),group_id:1,id:2,parent_id:3,kind:"file".into(),
+            remote_name:"file".into(),size:5,mtime:7,fver:8,fsha:"sha".into(),is_root:false};
+        let base=Baseline::from_parts(&local,&node.as_file(),node.parent_id);
+        assert!(matches!(restore_remote_file_action(path,&local,Some(&base),None),Action::UploadNew{..}));
+        assert!(matches!(restore_remote_file_action(path,&local,Some(&base),Some(&node)),Action::DownloadFile{..}));
+        let mut edited=local.clone();edited.hash="edited".into();
+        assert!(matches!(restore_remote_file_action(path,&edited,Some(&base),Some(&node)),Action::UpdateFile{..}));
+        assert!(matches!(restore_remote_file_action(path,&edited,None,Some(&node)),Action::Conflict{..}));
+        node.id=9;
+        assert!(matches!(restore_remote_file_action(path,&edited,Some(&base),Some(&node)),Action::Conflict{..}));
+        node.id=2;node.fver=10;
+        assert!(matches!(restore_remote_file_action(path,&edited,Some(&base),Some(&node)),Action::Conflict{..}));
+        node.fver=8;node.parent_id=11;
+        assert!(matches!(restore_remote_file_action(path,&edited,Some(&base),Some(&node)),Action::Conflict{..}));
+        node.parent_id=3;node.remote_name="other".into();
+        assert!(matches!(restore_remote_file_action(path,&edited,Some(&base),Some(&node)),Action::Conflict{..}));
+        node.remote_name="file".into();node.kind="dir".into();
+        assert!(matches!(restore_remote_file_action(path,&edited,Some(&base),Some(&node)),Action::Conflict{..}));
+        assert!(matches!(restore_remote_file_action("root/sibling",&edited,None,None),Action::UploadNew{..}));
+    }
+    #[test]
+    fn upload_executor_does_not_convert_create_or_update_to_the_other(){
+        let path="root/file";
+        let mut node=RemoteNode{path:path.into(),group_id:1,id:2,parent_id:3,kind:"file".into(),
+            remote_name:"file".into(),size:5,mtime:7,fver:8,fsha:"sha".into(),is_root:false};
+        assert!(planned_upload_target(path,false,None).unwrap().is_none());
+        assert!(planned_upload_target(path,true,Some(&node)).unwrap().is_some());
+        assert!(planned_upload_target(path,false,Some(&node)).is_err());
+        assert!(planned_upload_target(path,true,None).is_err());
+        assert!(planned_upload_target("root/other",true,Some(&node)).is_err());
+        node.fver=0;assert!(planned_upload_target(path,true,Some(&node)).is_err());
+        node.fver=8;node.kind="dir".into();
+        assert!(planned_upload_target(path,true,Some(&node)).is_err());
+        assert!(planned_upload_target(path,false,Some(&node)).is_err());
+    }
 }
 
 fn matches_base_remote(base: &Baseline, node: &RemoteNode) -> bool {
@@ -2302,6 +4952,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn absent_transform_fingerprint_does_not_relabel_existing_upload_history(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL);").unwrap();
+        assert!(!missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("INSERT INTO wps_base VALUES('ordinary','synthetic')",[]).unwrap();
+        assert!(!missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("DELETE FROM wps_base",[]).unwrap();
+        db.execute_batch("CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,confirmed_id INTEGER,confirmed_ver INTEGER);").unwrap();
+        assert!(!missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("INSERT INTO wps_upload_revision VALUES('pending',NULL,NULL)",[]).unwrap();
+        assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("UPDATE wps_upload_revision SET confirmed_id=1,confirmed_ver=2",[]).unwrap();
+        assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_upload_revision",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        db.execute_batch("DROP TABLE wps_upload_revision; CREATE TABLE WPS_Upload_Revision(id TEXT PRIMARY KEY);").unwrap();
+        assert!(!missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute("INSERT INTO WPS_Upload_Revision VALUES('synthetic-case-variant')",[]).unwrap();
+        assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+        db.execute_batch("DROP TABLE wps_upload_revision; CREATE VIEW wps_upload_revision AS SELECT 1 AS id;").unwrap();
+        assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+    }
+
+    #[test]
     fn segments_are_safe_and_stable() {
         assert_eq!(safe_segment("normal.txt", 1), "normal.txt");
         assert_eq!(safe_segment("a/b:c?.txt", 2), "a_b_c_.txt");
@@ -2329,6 +5002,68 @@ mod tests {
     }
 
     #[test]
+    fn legacy_wps_boolean_defaults_and_explicit_pairs_preserve_each_direction() {
+        let make=|remote:Option<&str>,local:Option<&str>,cloud:Option<&str>| {
+            let mut options=BTreeMap::new();
+            for (key,value) in [("delete_remote",remote),("delete_local",local),("cloud_files",cloud)] {
+                if let Some(value)=value{options.insert(key.to_owned(),value.to_owned());}
+            }
+            Config { backend:"wps".into(),options,credentials:BTreeMap::new() }
+        };
+        for (remote,local,cloud,expected) in [
+            (None,None,None,(true,true,false)),
+            (Some("false"),Some("false"),Some("true"),(false,false,true)),
+            (Some("true"),Some("true"),Some("false"),(true,true,false)),
+            (Some("false"),None,None,(false,true,false)),
+            (None,Some("false"),None,(true,false,false)),
+            (Some("  NO "),Some("YeS"),Some("1"),(false,true,true)),
+            (Some(" ON "),Some("0"),Some("off"),(true,false,false)),
+        ]{
+            let parsed=Options::from_config(&make(remote,local,cloud)).unwrap();
+            assert_eq!((parsed.delete_remote,parsed.delete_local,parsed.cloud_files),expected);
+            let roundtrip:Options=serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+            assert_eq!((roundtrip.delete_remote,roundtrip.delete_local,roundtrip.cloud_files),expected);
+        }
+        for (remote,local,cloud) in [
+            (Some(""),None,None),(None,Some("maybe"),None),(None,None,Some("invalid")),
+        ]{assert!(Options::from_config(&make(remote,local,cloud)).is_err());}
+        // The old serde schema also independently defaults missing booleans.
+        let old=Options::from_config(&make(None,None,None)).unwrap();
+        let mut raw=serde_json::to_value(&old).unwrap();
+        for field in ["delete_remote","delete_local","cloud_files"]{raw.as_object_mut().unwrap().remove(field);}
+        let decoded:Options=serde_json::from_value(raw).unwrap();
+        assert!(decoded.delete_remote&&decoded.delete_local&&!decoded.cloud_files);
+    }
+
+    #[test]
+    fn option_rejects_unimplemented_deletion_modes_before_legacy_default() {
+        for mode_key in ["delete_remote_mode", "delete_local_mode"] {
+            for mode in ["recycle", "off", "permanent", "unknown", ""] {
+                for legacy in [None, Some("false"), Some("true")] {
+                    let mut options = BTreeMap::new();
+                    options.insert(mode_key.into(), mode.into());
+                    if let Some(value) = legacy {
+                        options.insert("delete_remote".into(), value.into());
+                        options.insert("delete_local".into(), value.into());
+                    }
+                    let config = Config { backend: "wps".into(), options, credentials: BTreeMap::new() };
+                    let err = Options::from_config(&config).err().expect("incomplete, ambiguous or unqualified mode must be rejected");
+                    assert!(err.to_string().contains("WPS deletion policy is unsupported by this version"));
+                }
+            }
+        }
+        for (remote, local, expected_remote, expected_local) in [("false", "true", false, true), ("true", "false", true, false)] {
+            let mut options = BTreeMap::new();
+            options.insert("delete_remote".into(), remote.into());
+            options.insert("delete_local".into(), local.into());
+            let parsed = Options::from_config(&Config { backend: "wps".into(), options, credentials: BTreeMap::new() }).unwrap();
+            assert_eq!((parsed.delete_remote, parsed.delete_local), (expected_remote, expected_local));
+        }
+        let parsed = Options::from_config(&Config { backend: "wps".into(), options: BTreeMap::new(), credentials: BTreeMap::new() }).unwrap();
+        assert!(parsed.delete_remote && parsed.delete_local);
+    }
+
+    #[test]
     fn baseline_compares_local_content_not_mtime_and_remote_revision() {
         let local = Entry { kind: "file".into(), hash: model::digest(b"x"), size: 1, modified: 10, file_key: "k".into(), ..Entry::default() };
         let file = WpsFile { id: 7, groupid: 3, parentid: 0, fname: "x".into(), fsize: 1, ftype: "file".into(), mtime: 100, fver: 2, fsha: "abc".into(), ..WpsFile::default() };
@@ -2342,4 +5077,882 @@ mod tests {
         changed.fver = 3;
         assert!(!matches_base_remote(&base, &changed));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn history_copy_volume_reserve_is_checked_without_fixed_file_threshold(){
+    assert_eq!(HistoryCopyReserve{percent:5,minimum_bytes:0}.bytes(101).unwrap(),6);
+    assert_eq!(HistoryCopyReserve{percent:5,minimum_bytes:900}.bytes(1000).unwrap(),900);
+    assert_eq!(HistoryCopyReserve{percent:0,minimum_bytes:0}.bytes(u64::MAX).unwrap(),0);
+    assert_eq!(HistoryCopyReserve{percent:100,minimum_bytes:0}.bytes(u64::MAX).unwrap(),u64::MAX);
+    assert!(HistoryCopyReserve{percent:101,minimum_bytes:0}.bytes(100).is_err());
+}
+
+#[cfg(all(test,windows))]
+mod history_private_stage_actual_caller_tests{
+    use super::*;
+    use std::io::{Cursor,Write};
+    use sha1::Digest;
+    use wps365_sdk::{CompressModeV2,TransformV2,TransformConfigV2,HistoryDownloadBudget,HistoryPrivateStage,RcloneCrypt};
+    use wps365_sdk::client::publish_history_copy_from_declared_stream_v2;
+    use wps365_sdk::transform::{gzip_compress,zstd_compress};
+    fn sha(bytes:&[u8])->String{
+        sha1::Sha1::digest(bytes).iter().map(|b|format!("{b:02x}")).collect()
+    }
+    fn encode_fixture(data:&[u8],compress:CompressModeV2,encrypt:bool)->Result<Vec<u8>>{
+        // Actual existing streaming codecs in memory only, tiny synthetic fixture.
+        let mut compressed=Vec::new();
+        match compress{
+            CompressModeV2::Off=>compressed.extend_from_slice(data),
+            CompressModeV2::Gzip=>{gzip_compress(Cursor::new(data),&mut compressed,3)?;},
+            CompressModeV2::Zstd=>{zstd_compress(Cursor::new(data),&mut compressed,3)?;},
+        }
+        if encrypt{
+            let mut encrypted=Vec::new();
+            RcloneCrypt::new("synthetic-caller-key",None)?.encrypt(Cursor::new(compressed),&mut encrypted)?;
+            Ok(encrypted)
+        }else{Ok(compressed)}
+    }
+    fn transform(compress:CompressModeV2,encrypt:bool,key:&str)->Result<TransformV2>{
+        TransformV2::new(TransformConfigV2{encrypt,compress,crypt_password:if encrypt{key.into()}else{String::new()},
+            crypt_password2:None,gzip_level:3})
+    }
+    fn target(root:&Path,name:&str)->Result<HistoryCopyTarget>{
+        // Test owns only this temporary local directory; no actual WPS/account.
+        HistoryCopyTarget::prepare(&root.join(name),HistoryCopyReserve{percent:0,minimum_bytes:0})
+    }
+    fn finish_stage(stage:HistoryPrivateStageOwner<'_>)->Result<()>{
+        let path=stage.path.clone();stage.verify_directory()?;
+        ensure!(fs::read_dir(&path)?.next().is_none(),"owned history stages not completely cleaned");
+        drop(stage);ensure!(!path.exists(),"owned private history directory cleanup failed");Ok(())
+    }
+    struct RaceAtPublish<'a,'b>(&'a HistoryPrivateStageOwner<'b>);
+    impl HistoryPrivateStage for RaceAtPublish<'_,'_>{
+        fn checkpoint(&self,output:&Path,remaining:u64)->Result<()>{self.0.checkpoint(output,remaining)}
+        fn create(&self)->Result<tempfile::NamedTempFile>{self.0.create()}
+        fn verify(&self,file:&tempfile::NamedTempFile)->Result<()>{self.0.verify(file)}
+        fn discard(&self,file:&tempfile::NamedTempFile)->Result<()>{self.0.discard(file)}
+        fn publish(&self,file:tempfile::NamedTempFile,output:&Path)->Result<()>{
+            // Actual deliberately owned destination race; the production
+            // publisher must refuse to replace this concurrent file.
+            let mut sentinel=fs::OpenOptions::new().write(true).create_new(true).open(output)?;
+            sentinel.write_all(b"concurrent local sentinel")?;sentinel.sync_all()?;drop(sentinel);
+            self.0.publish(file,output)
+        }
+    }
+    #[test]
+    fn history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
+        let bytes=b"synthetic historical content and checksum".repeat(2048);
+        let budget=HistoryDownloadBudget::from_peak(3*1024*1024);
+        for (i,(compress,encrypt)) in [
+            (CompressModeV2::Off,false),(CompressModeV2::Gzip,false),(CompressModeV2::Zstd,false),
+            (CompressModeV2::Off,true),(CompressModeV2::Gzip,true),(CompressModeV2::Zstd,true),
+        ].into_iter().enumerate(){
+            let stored=encode_fixture(&bytes,compress,encrypt)?;
+            let active=if compress==CompressModeV2::Off&&!encrypt{None}
+                else{Some(transform(compress,encrypt,"synthetic-caller-key")?)};
+            let t=target(&root,&format!("success-{i}"))?;
+            let stage=HistoryPrivateStageOwner::new(&t)?;
+            stage.verify_directory()?;
+            publish_history_copy_from_declared_stream_v2(Cursor::new(&stored),stored.len() as i64,&sha(&stored),
+                active.as_ref(),&t.output,budget,&stage)?;
+            ensure!(fs::read(&t.output)?==bytes,"actual private stage published wrong content");
+            finish_stage(stage)?;
+        }
+        let stored=encode_fixture(&bytes,CompressModeV2::Gzip,true)?;
+        let wrong=transform(CompressModeV2::Gzip,true,"synthetic-wrong-caller-key")?;
+        let t=target(&root,"wrong-key")?;let stage=HistoryPrivateStageOwner::new(&t)?;
+        assert!(publish_history_copy_from_declared_stream_v2(Cursor::new(&stored),stored.len() as i64,&sha(&stored),
+            Some(&wrong),&t.output,budget,&stage).is_err());
+        assert!(!t.output.exists());finish_stage(stage)?;
+
+        let mut broken=encode_fixture(&bytes,CompressModeV2::Zstd,false)?;
+        *broken.last_mut().context("empty synthetic frame")?^=1;
+        let zstd=transform(CompressModeV2::Zstd,false,"")?;
+        let t=target(&root,"corrupt-checksum")?;let stage=HistoryPrivateStageOwner::new(&t)?;
+        assert!(publish_history_copy_from_declared_stream_v2(Cursor::new(&broken),broken.len() as i64,&sha(&broken),
+            Some(&zstd),&t.output,budget,&stage).is_err());
+        assert!(!t.output.exists());finish_stage(stage)?;
+
+        let valid=encode_fixture(&bytes,CompressModeV2::Gzip,false)?;
+        let gzip=transform(CompressModeV2::Gzip,false,"")?;
+        let t=target(&root,"wrong-stored-digest")?;let stage=HistoryPrivateStageOwner::new(&t)?;
+        assert!(publish_history_copy_from_declared_stream_v2(Cursor::new(&valid),valid.len() as i64,&"0".repeat(40),
+            Some(&gzip),&t.output,budget,&stage).is_err());
+        assert!(!t.output.exists());finish_stage(stage)?;
+
+        let low=HistoryDownloadBudget{max_logical_bytes:1,..budget};
+        let t=target(&root,"too-much-decoded-data")?;let stage=HistoryPrivateStageOwner::new(&t)?;
+        assert!(publish_history_copy_from_declared_stream_v2(Cursor::new(&valid),valid.len() as i64,&sha(&valid),
+            Some(&gzip),&t.output,low,&stage).is_err());
+        assert!(!t.output.exists());finish_stage(stage)?;
+
+        let t=target(&root,"race-existing-target")?;let stage=HistoryPrivateStageOwner::new(&t)?;
+        let race=RaceAtPublish(&stage);
+        assert!(publish_history_copy_from_declared_stream_v2(Cursor::new(&valid),valid.len() as i64,&sha(&valid),
+            Some(&gzip),&t.output,budget,&race).is_err());
+        assert_eq!(fs::read(&t.output)?,b"concurrent local sentinel");
+        finish_stage(stage)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn saved_seed_only_original_same_bytes_replaced_after_scan_is_refused()->Result<()>{
+    use std::io::Write;
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir()?;
+    let path=t.path().join("source.bin");
+    let retained=t.path().join("retained-original.bin");
+    let bytes=b"synthetic identical bytes";
+    let mut first=fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    first.write_all(bytes)?;first.sync_all()?;drop(first);
+    let meta=fs::symlink_metadata(&path)?;
+    let entry=Entry{kind:"file".into(),size:meta.len(),hash:blake3::hash(bytes).to_hex().to_string(),
+        file_key:model::file_key(&path,&meta),..Entry::default()};
+    assert!(!entry.file_key.is_empty());
+    {
+        let (qualified,physical)=seed_only_open_original(&path,&entry)?;
+        assert!(!physical.is_empty());
+        drop(qualified);
+    }
+    // The old ordinary object still exists under a different own fixture name.
+    fs::rename(&path,&retained)?;
+    let mut replacement=fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    replacement.write_all(bytes)?;replacement.sync_all()?;drop(replacement);
+    let old_key=model::file_key(&retained,&fs::symlink_metadata(&retained)?);
+    let new_key=model::file_key(&path,&fs::symlink_metadata(&path)?);
+    assert_eq!(old_key,entry.file_key);assert!(!new_key.is_empty());assert_ne!(new_key,entry.file_key);
+    assert_eq!(fs::read(&retained)?.as_slice(),bytes);
+    assert_eq!(fs::read(&path)?.as_slice(),bytes);
+    assert!(seed_only_open_original(&path,&entry).is_err());
+    assert_eq!(model::file_key(&retained,&fs::symlink_metadata(&retained)?),old_key);
+    assert_eq!(model::file_key(&path,&fs::symlink_metadata(&path)?),new_key);
+    assert_eq!(fs::read(&retained)?.as_slice(),bytes);
+    assert_eq!(fs::read(&path)?.as_slice(),bytes);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn saved_seed_only_preupload_projection_changed_is_refused_before_fixture_action()->Result<()>{
+    use std::cell::Cell;
+    let retained=Root{display:seed_only_local_component("Synthetic-Folder",22)?,group_id:11,folder_id:22};
+    let unchanged=Root{display:seed_only_local_component("Synthetic-Folder",22)?,group_id:11,folder_id:22};
+    let renamed=Root{display:seed_only_local_component("Synthetic-Renamed",22)?,group_id:11,folder_id:22};
+    let recased=Root{display:seed_only_local_component("synthetic-folder",22)?,group_id:11,folder_id:22};
+    // Pure contract only: the production call must independently reobserve
+    // its actual selected folder immediately before upload. No network here.
+    let calls=Cell::new(0);
+    let gate=|observed:&Root|->Result<()>{
+        seed_only_require_same_root(&retained,observed)?;
+        calls.set(calls.get()+1);
+        Ok(())
+    };
+    assert!(gate(&renamed).is_err());assert!(gate(&recased).is_err());assert_eq!(calls.get(),0);
+    gate(&unchanged)?;assert_eq!(calls.get(),1);
+    Ok(())
+}
+
+
+// Contract fixture only: no migration or ordinary provider grant. The eventual
+// real caller must construct this evidence from held physical files and bounded
+// authenticated same-version readback, not from a list match or caller flags.
+#[cfg(test)]
+mod recovered_observation_transaction_fixture {
+    use super::*;
+
+    #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+    struct Witness {
+        schema:u32, owner_binding:String, pending_id:String, path:String,
+        group:i64, parent:i64, name:String, expected_id:i64, expected_version:i64,
+        observed_id:i64, observed_version:i64, bytes:u64, logical_hash:String,
+        archive_hash:String, local_hash:String, stored_sha1:String, readback_sha1:String,
+        readback_sha256:String, archive_sha256:String, local_sha256:String, archive_physical:String, local_physical:String,
+        metadata_before_after_exact:bool, transform_off:bool,
+        provenance:String,
+    }
+    fn fixture_db()->Connection {
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("
+         CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,confirmed_id INTEGER,confirmed_ver INTEGER);
+         CREATE TABLE fixture_schema(version INTEGER NOT NULL CHECK(version=1),owner_binding TEXT NOT NULL);
+         CREATE TABLE fixture_recovered_observation(pending_id TEXT PRIMARY KEY,evidence TEXT NOT NULL,provenance TEXT NOT NULL CHECK(provenance='observed_content_verified'));
+         CREATE TABLE fixture_observed_baseline_link(path TEXT PRIMARY KEY,pending_id TEXT NOT NULL UNIQUE);
+        ").unwrap();
+        db.execute("INSERT INTO fixture_schema VALUES(1,?1)",[blake3::hash(b"synthetic owner").to_hex().to_string()]).unwrap();db
+    }
+    fn witness()->Witness {
+        use sha2::Digest;
+        let hash=blake3::hash(b"synthetic recovered bytes").to_hex().to_string();
+        let sha1=format!("{:x}",sha1::Sha1::digest(b"synthetic recovered bytes"));
+        let sha256=format!("{:x}",sha2::Sha256::digest(b"synthetic recovered bytes"));
+        Witness{schema:1,owner_binding:blake3::hash(b"synthetic owner").to_hex().to_string(),
+            pending_id:"original-pending".into(),path:"root/file".into(),group:3,parent:4,name:"file".into(),
+            expected_id:11,expected_version:7,observed_id:11,observed_version:8,
+            bytes:b"synthetic recovered bytes".len() as u64,logical_hash:hash.clone(),archive_hash:hash.clone(),local_hash:hash,
+            stored_sha1:sha1.clone(),readback_sha1:sha1,readback_sha256:sha256.clone(),archive_sha256:sha256.clone(),local_sha256:sha256,
+            archive_physical:"0000000000000001:00000000000000000000000000000001".into(),
+            local_physical:"0000000000000001:00000000000000000000000000000002".into(),
+            metadata_before_after_exact:true,transform_off:true,provenance:"observed_content_verified".into()}
+    }
+    fn seed_pending(db:&Connection,w:&Witness) {
+        db.execute("INSERT INTO wps_upload_revision VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,NULL)",
+            params![w.pending_id,w.path,w.group,w.parent,w.name,w.expected_id,w.expected_version,w.logical_hash,w.bytes]).unwrap();
+    }
+    fn fixture_record(db:&mut Connection,w:&Witness,stop_before_link:bool)->Result<()> {
+        let hex=|s:&str,n:usize| s.len()==n&&s.bytes().all(|x|x.is_ascii_hexdigit());
+        let physical=|s:&str|s.split_once(':').is_some_and(|(volume,id)|hex(volume,16)&&hex(id,32));
+        ensure!(w.schema==1&&w.provenance=="observed_content_verified"&&hex(&w.owner_binding,64)&&
+            w.group>0&&w.parent>=0&&w.observed_id>0&&w.observed_version>0&&w.bytes<=20*1024*1024&&
+            ((w.expected_id==0&&w.expected_version==0)||(w.expected_id==w.observed_id&&w.expected_version>0&&w.observed_version>w.expected_version))&&
+            hex(&w.logical_hash,64)&&w.archive_hash==w.logical_hash&&w.local_hash==w.logical_hash&&
+            hex(&w.stored_sha1,40)&&w.readback_sha1==w.stored_sha1&&hex(&w.readback_sha256,64)&&w.archive_sha256==w.readback_sha256&&w.local_sha256==w.readback_sha256&&physical(&w.archive_physical)&&physical(&w.local_physical)&&
+            w.archive_physical!=w.local_physical&&w.metadata_before_after_exact&&w.transform_off,"fixture unverified evidence");
+        let tx=db.transaction()?;
+        let owner:(u32,String)=tx.query_row("SELECT version,owner_binding FROM fixture_schema",[],|r|Ok((r.get(0)?,r.get(1)?)))?;ensure!(owner.0==w.schema&&owner.1==w.owner_binding,"fixture schema or owner unknown");
+        let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE id=?1 AND path=?2 AND group_id=?3 AND parent_id=?4 AND remote_name=?5 AND expected_id=?6 AND expected_ver=?7 AND hash=?8 AND size=?9 AND confirmed_id IS NULL AND confirmed_ver IS NULL)",params![w.pending_id,w.path,w.group,w.parent,w.name,w.expected_id,w.expected_version,w.logical_hash,w.bytes],|r|r.get(0))?;
+        ensure!(exact,"fixture original pending row changed");
+        let evidence=serde_json::to_string(w)?;
+        let prior:Option<String>=tx.query_row("SELECT evidence FROM fixture_recovered_observation WHERE pending_id=?1",[&w.pending_id],|r|r.get(0)).optional()?;
+        if let Some(prior)=prior {
+            ensure!(prior==evidence,"fixture conflicting recovered observation");
+            let linked:Option<String>=tx.query_row("SELECT pending_id FROM fixture_observed_baseline_link WHERE path=?1",[&w.path],|r|r.get(0)).optional()?;
+            ensure!(linked.as_deref()==Some(w.pending_id.as_str()),"fixture prior provenance link missing");
+        } else {
+            tx.execute("INSERT INTO fixture_recovered_observation VALUES(?1,?2,'observed_content_verified')",params![w.pending_id,evidence])?;
+            ensure!(!stop_before_link,"fixture deliberate precommit interruption");
+            tx.execute("INSERT INTO fixture_observed_baseline_link VALUES(?1,?2)",params![w.path,w.pending_id])?;
+        }
+        tx.commit()?;Ok(())
+    }
+    fn counts(db:&Connection)->(i64,i64,i64) {
+        (db.query_row("SELECT COUNT(*) FROM wps_upload_revision WHERE confirmed_id IS NULL AND confirmed_ver IS NULL",[],|r|r.get(0)).unwrap(),
+         db.query_row("SELECT COUNT(*) FROM fixture_recovered_observation",[],|r|r.get(0)).unwrap(),
+         db.query_row("SELECT COUNT(*) FROM fixture_observed_baseline_link",[],|r|r.get(0)).unwrap())
+    }
+    #[test]
+    fn recovered_observation_transaction_preserves_original_pending_and_rolls_back_incomplete_link() {
+        let mut db=fixture_db();let w=witness();seed_pending(&db,&w);
+        assert_eq!(counts(&db),(1,0,0));
+        assert!(fixture_record(&mut db,&w,true).is_err());assert_eq!(counts(&db),(1,0,0));
+        fixture_record(&mut db,&w,false).unwrap();assert_eq!(counts(&db),(1,1,1));
+        fixture_record(&mut db,&w,false).unwrap();assert_eq!(counts(&db),(1,1,1));
+        let mut changed=w.clone();changed.observed_version+=1;
+        assert!(fixture_record(&mut db,&changed,false).is_err());assert_eq!(counts(&db),(1,1,1));
+        assert_eq!(db.query_row("SELECT provenance FROM fixture_recovered_observation",[],|r|r.get::<_,String>(0)).unwrap(),"observed_content_verified");
+        let pending:(Option<i64>,Option<i64>)=db.query_row("SELECT confirmed_id,confirmed_ver FROM wps_upload_revision",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(pending,(None,None));
+    }
+    #[test]
+    fn recovered_observation_refuses_changed_scope_identity_and_bytes_without_writes() {
+        let mut db=fixture_db();let w=witness();seed_pending(&db,&w);
+        for wrong in [
+            Witness{parent:99,..w.clone()},Witness{observed_id:99,..w.clone()},Witness{owner_binding:"f".repeat(64),..w.clone()},Witness{readback_sha256:"d".repeat(64),..w.clone()},
+            Witness{observed_version:7,..w.clone()},Witness{archive_hash:"c".repeat(64),..w.clone()},
+            Witness{metadata_before_after_exact:false,..w.clone()},Witness{local_physical:w.archive_physical.clone(),..w.clone()},
+            Witness{transform_off:false,..w.clone()},Witness{schema:2,..w.clone()},
+        ] {assert!(fixture_record(&mut db,&wrong,false).is_err());assert_eq!(counts(&db),(1,0,0));}
+    }
+}
+
+#[cfg(test)]
+mod wps_recycle_capability_v1_tests{
+    use super::*;
+    #[test]
+    fn unqualified_restore_descriptor_never_advertises_active_mode_support(){
+        let actual=serde_json::to_value(wps_recycle_capabilities_v1()).unwrap();
+        let object=actual.as_object().unwrap();
+        assert_eq!(object.len(),8);
+        assert_eq!(actual,serde_json::json!({"schema":1,"provider":"wps","explicit_off":true,
+            "local_recycle_exact":false,"remote_recycle_exact":false,"recycle_restore_exact":false,
+            "remote_permanent_exact":false,"restore_status":"unsupported"}));
+        let old=Options::from_config(&Config{backend:"wps".into(),options:BTreeMap::new(),credentials:BTreeMap::new()}).unwrap();
+        assert!(old.delete_local&&old.delete_remote);
+        let serialized=serde_json::to_value(old).unwrap();
+        assert!(serialized.get("recycle_restore_exact").is_none());
+    }
+}
+
+#[cfg(test)]
+mod explicit_wps_deletion_modes_regression{
+    use super::*;
+    #[test]
+    fn explicit_off_preserves_legacy_shape_and_active_modes_remain_unqualified(){
+        let make=|options:BTreeMap<String,String>|Config{backend:"wps".into(),options,credentials:BTreeMap::new()};
+        let old=Options::from_config(&make(BTreeMap::new())).unwrap();
+        assert!(old.delete_remote&&old.delete_local);
+        let old_json=serde_json::to_value(&old).unwrap();
+        let restored:Options=serde_json::from_value(old_json.clone()).unwrap();
+        assert!(restored.delete_remote&&restored.delete_local);
+        let mut explicit=BTreeMap::new();
+        explicit.insert("delete_remote_mode".into(),"off".into());
+        explicit.insert("delete_local_mode".into(),"off".into());
+        let parsed=Options::from_config(&make(explicit.clone())).unwrap();
+        assert!(!parsed.delete_remote&&!parsed.delete_local);
+        let value=serde_json::to_value(&parsed).unwrap();
+        assert_eq!(value.get("delete_remote"),Some(&serde_json::json!(false)));
+        assert_eq!(value.get("delete_local"),Some(&serde_json::json!(false)));
+        assert_eq!(value.as_object().unwrap().keys().collect::<Vec<_>>(),old_json.as_object().unwrap().keys().collect::<Vec<_>>());
+        assert!(value.get("delete_remote_mode").is_none()&&value.get("delete_local_mode").is_none());
+        let mut ambiguous=explicit.clone();ambiguous.insert("delete_local".into(),"false".into());
+        assert!(Options::from_config(&make(ambiguous)).is_err());
+        for key in ["delete_local_mode","delete_remote_mode"]{
+            for mode in ["recycle","permanent","unknown",""]{
+                let mut values=explicit.clone();values.insert(key.into(),mode.into());
+                assert!(Options::from_config(&make(values)).is_err());
+            }
+        }
+        // New mode key on one direction never rewrites another legacy bool.
+        let mut mixed=BTreeMap::new();mixed.insert("delete_local_mode".into(),"off".into());
+        mixed.insert("delete_remote".into(),"false".into());
+        let mut incomplete=mixed.clone();incomplete.remove("delete_remote");
+        assert!(Options::from_config(&make(incomplete)).is_err());
+        let mixed=Options::from_config(&make(mixed)).unwrap();
+        assert!(!mixed.delete_remote&&!mixed.delete_local);
+    }
+}
+#[cfg(test)]
+mod local_recycle_workspace_restart_guard_tests{
+    use super::*;
+    #[test]
+    fn active_recycle_intent_blocks_placeholder_startup_before_cloud_mutation(){
+        for requested in [false,true]{
+            for owned in [false,true]{
+                assert!(ordinary_recycle_startup_allowed(false,requested,owned));
+                assert_eq!(ordinary_recycle_startup_allowed(true,requested,owned),!requested&&!owned);
+            }
+        }
+    }
+    #[test]
+    fn durable_recycle_armed_without_receipt_reopens_and_shields_original_not_sibling(){
+        // Fresh owner-provisioned synthetic database only. This models a
+        // committed arm with lost/rolled-back receipt, not an actual Shell
+        // invocation or original-provider restore. Exercise real readers and
+        // known snapshot classification without opening any WPS client.
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("recycle-armed.sqlite");
+        let scope="a".repeat(64);
+        let data=Baseline{upload_revision:None,kind:"file".into(),hash:"b".repeat(64),size:5,
+            local_mtime:1,local_file_key:"1:3".into(),group_id:1,remote_id:3,parent_id:2,remote_name:"file".into(),
+            fver:4,remote_mtime:2,remote_size:5,fsha:"c".repeat(40)};
+        let base_data=serde_json::to_string(&data).unwrap();
+        let full="0000000000000001:02020202020202020202020202020202";
+        let nonce="d".repeat(32);
+        let baseline_path="root/tree/file";
+        {
+            let mut db=Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT); CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;").unwrap();
+            db.execute_batch(LOCAL_RECYCLE_SHIELD_DDL).unwrap();
+            db.execute("INSERT INTO wps_meta VALUES('binding',?1)",[&scope]).unwrap();
+            db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![baseline_path,base_data]).unwrap();
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            tx.execute("INSERT INTO wps_local_recycle_intent_v1 VALUES(?1,?2,1,2,3,4,'file',?3,'1:3',?4,?5,5,?6,'armed-unknown',NULL)",
+                params![baseline_path,scope,base_data,full,data.hash,nonce]).unwrap();
+            tx.commit().unwrap();
+            // Receipt write began but did not commit: emulate rollback on
+            // interrupted acknowledgement. The already-durable arm survives.
+            let interrupted=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            interrupted.execute("UPDATE wps_local_recycle_intent_v1 SET phase='observed-current-only',receipt_digest=?1",[&"e".repeat(64)]).unwrap();
+            drop(interrupted);
+        }
+        for _ in 0..2 {
+            let db=Connection::open(&path).unwrap();
+            let mut shield=LocalRecycleShield::load(&db).unwrap();
+            let saved:String=db.query_row("SELECT data FROM wps_base WHERE path=?1",[baseline_path],|r|r.get(0)).unwrap();
+            assert_eq!(saved,base_data);
+            let stored:(String,Option<String>,String)=db.query_row("SELECT phase,receipt_digest,base_data FROM wps_local_recycle_intent_v1",[],
+                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(stored,("armed-unknown".into(),None,base_data.clone()));
+            let mut baseline=BTreeMap::new();
+            baseline.insert(baseline_path.into(),serde_json::from_str::<Baseline>(&saved).unwrap());
+            baseline.insert("root/tree".into(),Baseline::dir(1,2,0,"tree",1,1));
+            let mut remote=BTreeMap::new();
+            remote.insert("root".into(),RemoteNode{path:"root".into(),group_id:1,id:0,parent_id:-1,kind:"dir".into(),
+                remote_name:"root".into(),size:0,mtime:0,fver:0,fsha:String::new(),is_root:true});
+            remote.insert("root/tree".into(),RemoteNode{path:"root/tree".into(),group_id:1,id:2,parent_id:0,kind:"dir".into(),
+                remote_name:"tree".into(),size:0,mtime:1,fver:1,fsha:String::new(),is_root:false});
+            remote.insert("root/tree/remote-alias".into(),RemoteNode{path:"root/tree/remote-alias".into(),group_id:1,id:3,parent_id:2,
+                kind:"file".into(),remote_name:"remote-alias".into(),size:5,mtime:3,fver:5,fsha:"c".repeat(40),is_root:false});
+            let mut local=BTreeMap::new();
+            local.insert("root/tree".into(),Entry{kind:"dir".into(),..Entry::default()});
+            let recovered=Entry{kind:"file".into(),file_key:"1:3".into(),hash:"b".repeat(64),size:5,..Entry::default()};
+            local.insert("root/tree/local-alias".into(),recovered.clone());
+            let sibling=Entry{kind:"file".into(),file_key:"1:4".into(),hash:"b".repeat(64),size:5,..Entry::default()};
+            local.insert("root/tree/sibling".into(),sibling.clone());
+            shield.project_baseline(&baseline).unwrap();
+            shield.project_current(&local,&remote).unwrap();
+            shield.seal_topology(&baseline,&local,&remote,&[Root{display:"root".into(),group_id:1,folder_id:0}]).unwrap();
+            // Both original identity channels follow the object across names.
+            // Hash equality alone does not mark an unrelated sibling.
+            for blocked in [baseline_path,"root/tree/local-alias","root/tree/remote-alias"]{
+                assert!(shield.retain_baseline(blocked)&&shield.path_direct(blocked));
+            }
+            assert!(shield.retain_baseline("root/tree")&&!shield.path_direct("root/tree"));
+            assert!(!shield.retain_baseline("root/tree/sibling"));
+            // Actual plan's earlier shield gate prevents this otherwise
+            // ordinary missing-remote UploadNew; sibling stays eligible.
+            assert!(matches!(restore_remote_file_action("root/tree/local-alias",&recovered,None,None),Action::UploadNew{..}));
+            assert!(matches!(restore_remote_file_action("root/tree/sibling",&sibling,None,None),Action::UploadNew{..}));
+            assert!(planned_upload_target("root/tree/sibling",false,None).unwrap().is_none());
+            assert!(shield.target("different",1,99,"renamed",3));
+            assert!(!shield.target("different",9,99,"renamed",3));
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_local_recycle_intent_v1",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(db.query_row("SELECT data FROM wps_base WHERE path=?1",[baseline_path],|r|r.get::<_,String>(0)).unwrap(),base_data);
+        }
+    }
+    #[test]
+    fn scoped_recycle_intent_retains_exact_paths_aliases_and_stable_parent_siblings(){
+        let db=Connection::open_in_memory().unwrap();
+        assert!(!LocalRecycleShield::load(&db).unwrap().active());
+        db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT); CREATE TABLE wps_local_recycle_intent_v1(path TEXT,scope TEXT,group_id INTEGER,parent_id INTEGER,remote_id INTEGER,remote_ver INTEGER,remote_name TEXT,local_key TEXT,phase TEXT)").unwrap();
+        let scope="a".repeat(64);
+        db.execute("INSERT INTO wps_meta VALUES('binding',?1)",[&scope]).unwrap();
+        assert!(LocalRecycleShield::load(&db).is_err()); // even empty compatible-column schema is unqualified
+        db.execute_batch("DROP TABLE wps_local_recycle_intent_v1").unwrap();
+        db.execute_batch(LOCAL_RECYCLE_SHIELD_DDL).unwrap();
+        assert!(!LocalRecycleShield::load(&db).unwrap().active());
+        for phase in ["armed-unknown","no-request","observed-current-only","fully-deleted-incident"]{
+            db.execute("DELETE FROM wps_local_recycle_intent_v1",[]).unwrap();
+            let data=Baseline{upload_revision:None,kind:"file".into(),hash:"b".repeat(64),size:5,
+                local_mtime:1,local_file_key:"1:3".into(),group_id:1,remote_id:3,parent_id:2,remote_name:"file".into(),
+                fver:4,remote_mtime:2,remote_size:5,fsha:"c".repeat(40)};
+            let base_data=serde_json::to_string(&data).unwrap();
+            let full="0000000000000001:02020202020202020202020202020202";
+            let nonce="d".repeat(32);let receipt=(phase=="observed-current-only").then(||"e".repeat(64));
+            db.execute("INSERT INTO wps_local_recycle_intent_v1 VALUES('root/tree/file',?1,1,2,3,4,'file',?2,'1:3',?3,?4,5,?5,?6,?7)",
+                params![scope,base_data,full,data.hash,nonce,phase,receipt]).unwrap();
+            let mut shield=LocalRecycleShield::load(&db).unwrap();
+            let mut baseline=BTreeMap::new();let mut local=BTreeMap::new();let mut remote=BTreeMap::new();
+            baseline.insert("root/tree".into(),Baseline::dir(1,2,0,"tree",1,1));
+            let tree=RemoteNode{path:"root/tree".into(),group_id:1,id:2,parent_id:0,kind:"dir".into(),remote_name:"tree".into(),size:0,mtime:1,fver:1,fsha:String::new(),is_root:false};
+            let root=RemoteNode{path:"root".into(),group_id:1,id:0,parent_id:-1,kind:"dir".into(),remote_name:"root".into(),size:0,mtime:0,fver:0,fsha:String::new(),is_root:true};
+            remote.insert("root/tree".into(),tree.clone());remote.insert("root".into(),root);
+            local.insert("root/tree".into(),Entry{kind:"dir".into(),..Entry::default()});
+            local.insert("root/tree/restored-alias".into(),Entry{kind:"file".into(),file_key:"1:3".into(),..Entry::default()});
+            shield.project_baseline(&baseline).unwrap();shield.project_current(&local,&remote).unwrap();
+            let roots=[Root{display:"root".into(),group_id:1,folder_id:0}];
+            shield.seal_topology(&baseline,&local,&remote,&roots).unwrap();
+            assert!(shield.active()&&shield.path_direct("root/tree/file")&&shield.path_direct("root/tree/file/child"));
+            assert!(shield.path_direct("root/tree/restored-alias"));
+            assert!(shield.target("different",1,2,"file",99)&&shield.target("different",1,99,"renamed",3));
+            assert!(!shield.target("different",9,2,"file",3));
+            assert!(shield.retain_baseline("root/tree")&&!shield.path_direct("root/tree"));
+            assert!(!shield.retain_baseline("root/tree/sibling")&&!shield.retain_baseline("root/tree-other"));
+            remote.insert("root/tree".into(),RemoteNode{id:20,..tree});
+            shield.seal_topology(&baseline,&local,&remote,&roots).unwrap();
+            assert!(shield.path_direct("root/tree/sibling")&&!shield.path_direct("root/other"));
+        }
+        db.execute("UPDATE wps_local_recycle_intent_v1 SET nonce='bad'",[]).unwrap();
+        assert!(LocalRecycleShield::load(&db).is_err());
+        db.execute("UPDATE wps_local_recycle_intent_v1 SET nonce=?1",["d".repeat(32)]).unwrap();
+        db.execute("UPDATE wps_local_recycle_intent_v1 SET phase='observed-current-only',receipt_digest=NULL",[]).unwrap();
+        assert!(LocalRecycleShield::load(&db).is_err());
+        db.execute("UPDATE wps_local_recycle_intent_v1 SET receipt_digest=?1",["e".repeat(64)]).unwrap();
+        assert!(LocalRecycleShield::load(&db).is_ok());
+        db.execute("UPDATE wps_local_recycle_intent_v1 SET full_key='invalid'",[]).unwrap();
+        assert!(LocalRecycleShield::load(&db).is_err());
+        db.execute("UPDATE wps_local_recycle_intent_v1 SET full_key='0000000000000001:02020202020202020202020202020202',base_data='invalid'",[]).unwrap();
+        assert!(LocalRecycleShield::load(&db).is_err());
+    }
+}
+// Detached owner seam, deliberately not called by the path-only Explorer feedback.
+// Only a WPS owner with held full root/parent/item identities, fresh authenticated
+// remote version and exact durable baseline/pending observations can supply it.
+// No OS call, delete permission, public API or registration is granted here.
+#[allow(dead_code)]
+mod settled_placeholder_feedback {
+    use super::*;
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    struct Physical { volume:u64, id:[u8;16] }
+    impl Physical { fn valid(self)->bool { self.volume!=0 && self.id!=[0;16] } }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    struct OwnerEpoch { session:[u8;32], epoch:u64, sequence:u64 }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    enum DataAction { UploadCommitted, DownloadCommitted, Unsupported }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    enum Pending { VerifiedClear, Blocked, Unknown }
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct HeldItem {
+        root:Physical, parent:Physical, item:Physical,
+        relative:String, file_key:String, placeholder_bytes:Vec<u8>,
+        in_sync:bool, excluded:bool,
+    }
+    // These fields are inputs from the future trusted owner, not a UI request.
+    // "committed" must denote an exact successful data action with settled
+    // representation and durable baseline; cached pre-action listings are not enough.
+    #[derive(Clone,Copy)]
+    struct Observation<'a> {
+        owner:OwnerEpoch, action:DataAction, representation_pending:bool,
+        pending:Pending, held:&'a HeldItem, durable_baseline:&'a Baseline,
+        remote:&'a RemoteNode,
+    }
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct SettledWitness { owner:OwnerEpoch, action:DataAction, held:HeldItem, baseline:Baseline }
+    fn checked(observation:&Observation<'_>)->Option<SettledWitness> {
+        let o=observation;
+        let h=o.held;
+        let b=o.durable_baseline;
+        let r=o.remote;
+        if o.owner.session==[0;32] || o.owner.epoch==0 || o.owner.sequence==0
+            || o.action==DataAction::Unsupported || o.representation_pending
+            || o.pending!=Pending::VerifiedClear || !h.in_sync || h.excluded
+            || !h.root.valid() || !h.parent.valid() || !h.item.valid()
+            || h.root.volume!=h.parent.volume || h.root.volume!=h.item.volume
+            || h.item==h.root || h.item==h.parent
+            || h.relative.is_empty() || h.relative.len()>4096
+            || h.relative.contains(['\\',':'])
+            || h.relative.split('/').any(|p|p.is_empty()||p=="."||p=="..")
+            || h.file_key.is_empty() || h.file_key!=b.local_file_key
+            || h.placeholder_bytes.is_empty() || h.placeholder_bytes.len()>4096
+            || b.kind!="file" || r.kind!="file" || r.is_root || r.path!=h.relative
+            || r.group_id<=0 || r.id<=0 || r.fver<=0 || r.parent_id<0
+            || b.parent_id!=r.parent_id || b.remote_name!=r.remote_name
+            || split_parent(&h.relative).1!=r.remote_name || r.fsha.is_empty()
+            || !matches_base_remote(b,r) {
+            return None;
+        }
+        let id=WpsIdentity::parsed(&h.placeholder_bytes).ok()?;
+        if id.path!=h.relative || id.group_id!=r.group_id || id.file_id!=r.id
+            || id.fver!=r.fver || id.size!=r.size || id.fsha!=r.fsha
+            || !b.local_matches(&id.entry()) {
+            return None;
+        }
+        Some(SettledWitness{owner:o.owner,action:o.action,held:h.clone(),baseline:b.clone()})
+    }
+    // Both private owner observations must match. Not an atomic lease: caller
+    // must still retain handles and current context through native publication.
+    fn settled(commit:&Observation<'_>,current:&Observation<'_>)->Option<SettledWitness>{
+        let first=checked(commit)?;
+        (checked(current)?==first).then_some(first)
+    }
+    // Future owner adapter must supply independently checked post-commit and
+    // current observations. No default or production owner implementation.
+    // The output is a queue admission candidate, never a shell acknowledgement.
+    trait OwnerObservations {
+        fn committed(&self,expected:OwnerEpoch)->Option<Observation<'_>>;
+        fn current(&self,expected:&SettledWitness)->Option<Observation<'_>>;
+    }
+    fn offer_candidate(owner:&impl OwnerObservations,expected:OwnerEpoch,
+        offer:impl FnOnce(SettledWitness)->bool)->bool{
+        let Some(commit)=owner.committed(expected) else{return false;};
+        if commit.owner!=expected{return false;}
+        let Some(candidate)=checked(&commit) else{return false;};
+        let Some(current)=owner.current(&candidate) else{return false;};
+        let Some(verified)=settled(&commit,&current) else{return false;};
+        offer(verified)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn wps_settled_id2_witness_requires_exact_owner_object_version_and_clear_pending() {
+            let path="root/file.bin";
+            let fsha="a".repeat(40);
+            let id=WpsIdentity::new(path,3,7,2,1,100,&fsha);
+            let mut local=id.entry();
+            local.file_key="synthetic-full-file-key-only".into();
+            let remote_file=WpsFile{id:7,groupid:3,parentid:5,fname:"file.bin".into(),fsize:1,ftype:"file".into(),mtime:100,fver:2,fsha:fsha.clone(),..WpsFile::default()};
+            let baseline=Baseline::from_parts(&local,&remote_file,5);
+            let remote=RemoteNode{path:path.into(),group_id:3,id:7,parent_id:5,kind:"file".into(),remote_name:"file.bin".into(),size:1,mtime:100,fver:2,fsha,is_root:false};
+            let h=HeldItem{root:Physical{volume:1,id:[1;16]},parent:Physical{volume:1,id:[2;16]},item:Physical{volume:1,id:[3;16]},
+                relative:path.into(),file_key:local.file_key,placeholder_bytes:serde_json::to_vec(&id).unwrap(),in_sync:true,excluded:false};
+            let epoch=OwnerEpoch{session:[1;32],epoch:1,sequence:9};
+            let commit=Observation{owner:epoch,action:DataAction::UploadCommitted,representation_pending:false,pending:Pending::VerifiedClear,
+                held:&h,durable_baseline:&baseline,remote:&remote};
+            assert!(settled(&commit,&commit).is_some());
+            let mut replacement=h.clone();replacement.item.id=[4;16];
+            let mut stale=Observation{held:&replacement,..commit};
+            assert!(settled(&commit,&stale).is_none()); // identical placeholder bytes, different object
+            let mut parent=h.clone();parent.parent.id=[5;16];
+            stale.held=&parent;assert!(settled(&commit,&stale).is_none());
+            stale.held=&h;stale.owner.sequence+=1;assert!(settled(&commit,&stale).is_none());
+            stale.owner=epoch;stale.pending=Pending::Unknown;assert!(settled(&commit,&stale).is_none());
+            stale.pending=Pending::Blocked;assert!(settled(&commit,&stale).is_none());
+            stale.pending=Pending::VerifiedClear;stale.representation_pending=true;assert!(settled(&commit,&stale).is_none());
+            stale.representation_pending=false;stale.action=DataAction::Unsupported;assert!(settled(&commit,&stale).is_none());
+            stale.action=DataAction::UploadCommitted;
+            let mut new_remote=remote.clone();new_remote.fver+=1;
+            stale.remote=&new_remote;assert!(settled(&commit,&stale).is_none());
+            let mut moved_remote=remote.clone();moved_remote.parent_id+=1;stale.remote=&moved_remote;assert!(settled(&commit,&stale).is_none());
+            stale.remote=&remote;
+            let mut changed_base=baseline.clone();changed_base.local_file_key="same-name-replacement".into();
+            stale.durable_baseline=&changed_base;assert!(settled(&commit,&stale).is_none());
+            stale.durable_baseline=&baseline;
+            let mut dirty=h.clone();dirty.in_sync=false;stale.held=&dirty;assert!(settled(&commit,&stale).is_none());
+            let mut excluded=h.clone();excluded.excluded=true;stale.held=&excluded;assert!(settled(&commit,&stale).is_none());
+            stale.held=&h;assert!(settled(&commit,&stale).is_some());
+            // Concrete in-memory owner/queue handoff. No actual shell or root.
+            struct FixtureOwner<'a>{commit:Option<Observation<'a>>,current:Option<Observation<'a>>}
+            impl OwnerObservations for FixtureOwner<'_>{
+                fn committed(&self,_:OwnerEpoch)->Option<Observation<'_>>{self.commit}
+                fn current(&self,_:&SettledWitness)->Option<Observation<'_>>{self.current}
+            }
+            let mut owner=FixtureOwner{commit:Some(commit),current:Some(stale)};
+            let mut offered=Vec::new();
+            assert!(offer_candidate(&owner,epoch,|v|{offered.push(v);true}));
+            assert_eq!(offered.len(),1);assert_eq!(offered[0].held,h);
+            // Queue rejection is not an acknowledgement and never retries.
+            let mut reject_count=0;
+            assert!(!offer_candidate(&owner,epoch,|_|{reject_count+=1;false}));
+            assert_eq!(reject_count,1);
+            owner.current=Some(Observation{held:&replacement,..stale});
+            assert!(!offer_candidate(&owner,epoch,|v|{offered.push(v);true}));
+            owner.current=Some(Observation{pending:Pending::Unknown,..stale});
+            assert!(!offer_candidate(&owner,epoch,|v|{offered.push(v);true}));
+            owner.current=Some(Observation{remote:&new_remote,..stale});
+            assert!(!offer_candidate(&owner,epoch,|v|{offered.push(v);true}));
+            owner.current=None;
+            assert!(!offer_candidate(&owner,epoch,|v|{offered.push(v);true}));
+            owner.current=Some(stale);owner.commit=None;
+            assert!(!offer_candidate(&owner,epoch,|v|{offered.push(v);true}));
+            owner.commit=Some(commit);
+            let wrong_epoch=OwnerEpoch{epoch:2,..epoch};
+            assert!(!offer_candidate(&owner,wrong_epoch,|v|{offered.push(v);true}));
+            assert_eq!(offered.len(),1);
+        }
+    }
+}
+
+// Future physical observation seam. Only ordinary local objects are admitted.
+// No Cf API, publisher, registration, content read, or owner issuance. A live
+// WPS placeholder must remain HOLD until a CF-compatible held receipt exists.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod settled_ordinary_physical_observation {
+    use super::*;
+    use std::os::windows::{ffi::OsStrExt,fs::{MetadataExt,OpenOptionsExt},io::{AsRawHandle,FromRawHandle}};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo,FILE_ID_INFO,GetFileInformationByHandleEx,GetFinalPathNameByHandleW,
+        FILE_READ_ATTRIBUTES,FILE_READ_DATA,FILE_LIST_DIRECTORY,FILE_SHARE_READ,FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,FILE_ATTRIBUTE_REPARSE_POINT,FILE_ATTRIBUTE_DEVICE,
+        FileStandardInfo,FILE_STANDARD_INFO,ReOpenFile
+    };
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    struct Physical {volume:u64,id:[u8;16]}
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    struct Owner {session:[u8;32], epoch:u64, sequence:u64}
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct Observation {owner:Owner,relative:String,ancestors:Vec<Physical>,item:Physical}
+    struct HeldPair {metadata:fs::File,strong:fs::File}
+    struct Lease {owner:Owner,relative:String,paths:Vec<PathBuf>,handles:Vec<HeldPair>}
+    fn ordinary_metadata_supported(attrs:u32,is_directory:bool,is_file:bool,want_directory:bool)->bool{
+        // Same unresolved attribute mask as existing cloud_windows SPECIAL_ATTRS:
+        // REPARSE_POINT, OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS.
+        const SPECIAL:u32=FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DEVICE|0x1000|0x40000|0x400000;
+        attrs&SPECIAL==0 && if want_directory {is_directory&&!is_file}else{is_file&&!is_directory}
+    }
+    fn identity(handle:&fs::File,path:&Path,directory:bool)->Result<Physical>{
+        let meta=handle.metadata()?;
+        ensure!(ordinary_metadata_supported(meta.file_attributes(),meta.is_dir(),meta.is_file(),directory),
+            "ordinary physical observation unavailable");
+        let mut info:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+        ensure!(unsafe{GetFileInformationByHandleEx(handle.as_raw_handle() as _,FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0
+            &&info.VolumeSerialNumber!=0&&info.FileId.Identifier!=[0;16],"full physical identity unavailable");
+        let mut standard:FILE_STANDARD_INFO=unsafe{std::mem::zeroed()};
+        ensure!(unsafe{GetFileInformationByHandleEx(handle.as_raw_handle() as _,FileStandardInfo,
+            (&mut standard as *mut FILE_STANDARD_INFO).cast(),std::mem::size_of::<FILE_STANDARD_INFO>() as u32)}!=0
+            &&standard.DeletePending==0&&(standard.Directory!=0)==directory
+            &&(directory||standard.NumberOfLinks==1),"ordinary held object state unavailable");
+        let mut final_name=vec![0u16;32768];
+        let n=unsafe{GetFinalPathNameByHandleW(handle.as_raw_handle() as _,final_name.as_mut_ptr(),final_name.len() as u32,0)} as usize;
+        let expected:Vec<u16>=path.as_os_str().encode_wide().collect();
+        // Exact canonical spelling only. Case aliases/ambiguous normalization HOLD.
+        ensure!(n>0&&n<final_name.len()&&final_name[..n]==expected,"held physical name differs");
+        Ok(Physical{volume:info.VolumeSerialNumber,id:info.FileId.Identifier})
+    }
+    impl HeldPair {
+        fn open(path:&Path,directory:bool)->Result<Self>{
+            let flags=FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS;
+            let metadata=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ).custom_flags(flags).open(path)?;
+            let before=identity(&metadata,path,directory)?;
+            // Ordinary no-follow observation only; metadata-only opens do not
+            // establish a rename share restriction. R4 proved a direct directory
+            // read/list lease in an owned NTFS scope, not a ReOpenFile directory.
+            let strong=if directory{
+                fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES)
+                    .share_mode(FILE_SHARE_READ).custom_flags(flags).open(path)?
+            }else{
+                let h=unsafe{ReOpenFile(metadata.as_raw_handle() as _,FILE_READ_DATA|FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ,flags)};
+                if h==windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE{
+                    return Err(std::io::Error::last_os_error().into())
+                }
+                // Successful ReOpenFile returns a separate owned handle.
+                unsafe{fs::File::from_raw_handle(h as _)}
+            };
+            let pair=Self{metadata,strong};
+            ensure!(pair.observe(path,directory)?==before,"held physical object changed during qualification");
+            Ok(pair)
+        }
+        fn observe(&self,path:&Path,directory:bool)->Result<Physical>{
+            let observed=identity(&self.metadata,path,directory)?;
+            ensure!(identity(&self.strong,path,directory)?==observed,"held physical pair differs");
+            // Independent no-follow name observation, metadata access only;
+            // retained strong handle remains alive for the whole check.
+            let named=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?;
+            ensure!(identity(&named,path,directory)?==observed&&identity(&self.metadata,path,directory)?==observed
+                &&identity(&self.strong,path,directory)?==observed,"held physical name changed");
+            Ok(observed)
+        }
+    }
+    impl Lease {
+        fn open(root:&Path,relative:&str,owner:Owner)->Result<Self>{
+            ensure!(owner.session!=[0;32]&&owner.epoch>0&&owner.sequence>0&&
+                model::valid_path(relative)&&root.is_absolute()&&root.canonicalize()?==root,
+                "physical observation owner/path unavailable");
+            let parts:Vec<&str>=relative.split('/').collect();
+            ensure!(!parts.is_empty()&&parts.len()<=32,"physical observation depth");
+            let mut paths=vec![root.to_owned()];
+            for part in parts { paths.push(paths.last().context("ancestor")?.join(part)); }
+            let mut handles=Vec::new();
+            for (i,p) in paths.iter().enumerate(){
+                let directory=i+1<paths.len();
+                handles.push(HeldPair::open(p,directory)?);
+            }
+            let lease=Self{owner,relative:relative.to_owned(),paths,handles};
+            lease.observe(owner)?;
+            Ok(lease)
+        }
+        fn observe(&self,current:Owner)->Result<Observation>{
+            ensure!(current==self.owner&&self.handles.len()==self.paths.len()&&self.handles.len()>=2,"physical owner changed");
+            let mut all=Vec::new();
+            for (i,(handle,path)) in self.handles.iter().zip(&self.paths).enumerate(){
+                all.push(handle.observe(path,i+1<self.paths.len())?);
+            }
+            let item=all.pop().context("held item unavailable")?;
+            ensure!(all.iter().all(|p|p.volume==item.volume&&*p!=item)
+                &&all.iter().enumerate().all(|(i,p)|!all[..i].contains(p)),"physical root/ancestor mismatch");
+            Ok(Observation{owner:current,relative:self.relative.clone(),ancestors:all,item})
+        }
+        fn matches(&self,expected:&Observation,current:Owner)->Result<()>{
+            ensure!(self.observe(current)?==*expected,"physical observation changed");Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn ordinary_feedback_metadata_rejects_unresolved_cloud_and_foreign_reparse(){
+            for attr in [0x400,0x1000,0x40000,0x400000,0x400|0x400000]{
+                assert!(!ordinary_metadata_supported(attr|0x20,false,true,false));
+                assert!(!ordinary_metadata_supported(attr|0x10,true,false,true));
+            }
+            assert!(ordinary_metadata_supported(0x20,false,true,false));
+            assert!(ordinary_metadata_supported(0x10,true,false,true));
+            assert!(!ordinary_metadata_supported(0x10,true,false,false));
+            assert!(!ordinary_metadata_supported(0x20,false,true,true));
+            assert!(!ordinary_metadata_supported(0,false,false,false));
+        }
+        #[test]
+        #[ignore = "fresh independently qualified private ordinary NTFS scope only; no contents or CFAPI"]
+        fn ordinary_held_feedback_pair_pins_root_intermediate_and_leaf()->Result<()>{
+            ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off")
+                &&std::env::var("CS_ORDINARY_HELD_PAIR_ARM").as_deref()==Ok("cs-own-held-pair-v1"),
+                "explicit synthetic test scope required");
+            let parent=std::env::temp_dir().canonicalize()?;
+            crate::managed_local_security::private_dir(&parent)?;
+            crate::managed_local_security::local_ntfs(&parent)?;
+            let unique=tempfile::tempdir_in(&parent)?.keep().canonicalize()?;
+            let owner=Owner{session:[19;32],epoch:1,sequence:1};
+            let move_no_replace=|from:&Path,to:&Path|->std::io::Result<()>{
+                let f=from.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+                let t=to.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+                if unsafe{windows_sys::Win32::Storage::FileSystem::MoveFileExW(f.as_ptr(),t.as_ptr(),0)}==0{
+                    Err(std::io::Error::last_os_error())
+                }else{Ok(())}
+            };
+            for level in 0..3{
+                let root=unique.join(format!("root-{level}"));
+                crate::managed_local_security::create_private(&root)?;
+                let root=root.canonicalize()?;
+                let mid=root.join("mid");
+                fs::create_dir(&mid)?;
+                let leaf=mid.join("empty.bin");
+                drop(fs::OpenOptions::new().write(true).create_new(true).open(&leaf)?);
+                let (from,to,next_root,next_relative)=match level{
+                    0=>(root.clone(),unique.join("root-0-target"),unique.join("root-0-target"),"mid/empty.bin"),
+                    1=>(mid.clone(),root.join("mid-target"),root.clone(),"mid-target/empty.bin"),
+                    _=>(leaf.clone(),mid.join("empty-target.bin"),root.clone(),"mid/empty-target.bin"),
+                };
+                ensure!(fs::symlink_metadata(&to).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fixture target exists");
+                let lease=Lease::open(&root,"mid/empty.bin",owner)?;
+                let before=lease.observe(owner)?;
+                ensure!(lease.matches(&before,Owner{epoch:2,..owner}).is_err(),"stale owner accepted");
+                let error=move_no_replace(&from,&to).expect_err("held ordinary path rename succeeded");
+                ensure!(matches!(error.raw_os_error(),Some(5|32)),"rename not denied by expected Windows condition");
+                lease.matches(&before,owner)?;
+                ensure!(fs::symlink_metadata(&to).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unexpected target");
+                drop(lease);
+                move_no_replace(&from,&to)?;
+                ensure!(fs::symlink_metadata(&from).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"original name remains");
+                let next_root=next_root.canonicalize()?;
+                let after=Lease::open(&next_root,next_relative,owner)?.observe(owner)?;
+                ensure!(after.ancestors==before.ancestors&&after.item==before.item,"released move changed physical identity");
+            }
+            Ok(())
+        }
+        #[test]
+        #[ignore = "requires fresh independently qualified private ordinary NTFS test scope; no actual CFAPI"]
+        fn ordinary_held_feedback_observation_rejects_replaced_item_parent_and_owner()->Result<()>{
+            ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"explicit synthetic test scope required");
+            let parent=std::env::temp_dir().canonicalize()?;
+            crate::managed_local_security::private_dir(&parent)?;
+            crate::managed_local_security::local_ntfs(&parent)?;
+            let unique=tempfile::tempdir_in(&parent)?.keep();
+            let root=unique.join("owned");
+            crate::managed_local_security::create_private(&root)?;
+            crate::managed_local_security::private_dir(&root)?;
+            let root=root.canonicalize()?;
+            fs::create_dir(root.join("parent"))?;
+            let path=root.join("parent").join("item.bin");
+            fs::write(&path,b"owned synthetic fixture")?;
+            let owner=Owner{session:[7;32],epoch:1,sequence:1};
+            let lease=Lease::open(&root,"parent/item.bin",owner)?;
+            let first=lease.observe(owner)?;
+            lease.matches(&first,owner)?;
+            ensure!(lease.matches(&first,Owner{epoch:2,..owner}).is_err(),"stale owner accepted");
+            ensure!(fs::rename(&path,root.join("parent").join("unexpected.bin")).is_err(),"held ordinary item rename succeeded");
+            lease.matches(&first,owner)?;
+            drop(lease);
+            fs::rename(&path,root.join("parent").join("original.bin"))?;
+            fs::write(&path,b"owned synthetic fixture")?;
+            let replacement=Lease::open(&root,"parent/item.bin",owner)?;
+            ensure!(replacement.matches(&first,owner).is_err(),"same bytes replacement accepted");
+            let replacement_snapshot=replacement.observe(owner)?;
+            drop(replacement);
+            fs::rename(root.join("parent"),root.join("original-parent"))?;
+            fs::create_dir(root.join("parent"))?;
+            fs::write(&path,b"owned synthetic fixture")?;
+            let moved_parent=Lease::open(&root,"parent/item.bin",owner)?;
+            ensure!(moved_parent.matches(&replacement_snapshot,owner).is_err(),"parent replacement accepted");
+            ensure!(moved_parent.observe(owner)?.ancestors!=replacement_snapshot.ancestors,"parent full identity unchanged");
+            // Retain the unique owned fixture/evidence for independent post review.
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+#[path="retire_local_recovery.rs"]
+mod retire_local_recovery;
+#[cfg(windows)]
+pub fn recover_retired_wps_local(record:&crate::workspaces::Registration,config:&Config,recovery:&crate::workspaces::RecoveryTarget)->Result<serde_json::Value>{
+    let report=retire_local_recovery::recover_known(record,config,recovery)?;
+    let complete=report.retained==0&&report.unknown==0&&report.remaining_observed==Some(0)
+        &&report.unknown_remaining_observed==Some(0);
+    let mut json=serde_json::to_value(report)?;
+    json["schema"]=serde_json::json!(1);
+    json["status"]=serde_json::json!(if record.cleanup_pending(){"retired_pending"}else if complete{"retired_recovered"}else{"retired_partial"});
+    json["profile"]=serde_json::json!(&record.profile);
+    Ok(json)
 }

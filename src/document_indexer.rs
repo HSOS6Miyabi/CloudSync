@@ -8,6 +8,9 @@ use std::{net::IpAddr, sync::Arc, time::Duration};
 
 const MAX_INDEX_RESPONSE: usize = 8 * 1024 * 1024;
 const MAX_THUMBNAIL: usize = 1024 * 1024;
+#[path = "preview_image.rs"]
+mod preview_image;
+static PREVIEW_WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
 
 pub(crate) enum DocumentIndexer {
     Http { url: reqwest::Url, token: String, http: reqwest::Client },
@@ -245,18 +248,37 @@ pub(crate) async fn document(State(server): State<Server>, Query(q): Query<Docum
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
     let Some((v, before)) = resolve(&server, v, q.hash).await else { return stale() };
+    // The index can lag an ordinary external edit or removal. This is only
+    // a metadata/identity check, not a replacement for the source hash.
+    let initial=local_document_metadata(&server,&v,&before).await;
+    match initial{
+        LocalPreviewMetadata::Current|LocalPreviewMetadata::CloudPlaceholder=>{},
+        LocalPreviewMetadata::Changed=>return stale(),
+        LocalPreviewMetadata::Unverified=>return unavailable(),
+    }
     let response = indexer.call("document", serde_json::json!({"workspace":workspace,
         "path":v.path,"modified":v.modified,"size":v.size,"offset":q.offset.unwrap_or(0),
         "limit":q.limit.unwrap_or(50_000),"revision":q.revision}), MAX_INDEX_RESPONSE).await;
     let Ok(response) = response else { return unavailable() };
     if response.status == StatusCode::CONFLICT { return stale() }
-    if response.status == StatusCode::NOT_FOUND { return missing() }
+    if response.status == StatusCode::NOT_FOUND { return document_no_store(missing()) }
     if !response.status.is_success() { return unavailable() }
     let Ok(page) = serde_json::from_slice::<IndexedPage>(&response.bytes) else { return unavailable() };
     if page.hash != before.hash || !entry(&server, &v).await.is_some_and(|e| e.hash == before.hash) {
         return stale();
     }
-    Json(page.page).into_response()
+    match local_document_metadata(&server,&v,&before).await{
+        LocalPreviewMetadata::Current=>{},
+        LocalPreviewMetadata::CloudPlaceholder if initial==LocalPreviewMetadata::CloudPlaceholder=>{},
+        LocalPreviewMetadata::Changed|LocalPreviewMetadata::CloudPlaceholder=>return stale(),
+        LocalPreviewMetadata::Unverified=>return unavailable(),
+    }
+    document_no_store(Json(page.page).into_response())
+}
+
+fn document_no_store(mut response:Response)->Response{
+    response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("private, no-store"));
+    response
 }
 
 pub(crate) async fn thumbnail(State(server): State<Server>, Query(q): Query<Thumbnail>) -> Response {
@@ -278,10 +300,101 @@ pub(crate) async fn version_is_current(server: &Server, v: &Version, before: &En
     entry(server, v).await.is_some_and(|e| e.hash == before.hash)
 }
 
+// Metadata-only defense for ordinary local previews while filesystem
+// observation may lag. It does NOT attest the indexer's source hash,
+// nor detect in-place same-metadata edits/ABA. Do not hydrate a placeholder
+// or change the existing Cloud Filter/cloud-thumbnail path.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum LocalPreviewMetadata { Current, Changed, Unverified, CloudPlaceholder }
+
+fn preview_file_kind(symlink:bool,dir:bool,file:bool,reparse:bool,cloud:bool)->LocalPreviewMetadata{
+    use LocalPreviewMetadata::*;
+    if symlink||dir{return Changed}
+    // checked_path also accepts a verified CF placeholder that does not
+    // present as a regular file to Rust's metadata API.
+    if cloud{return CloudPlaceholder}
+    if reparse{return Unverified}
+    if !file{return Changed}
+    Current
+}
+fn preview_residency(kind:LocalPreviewMetadata,available:bool)->LocalPreviewMetadata{
+    use LocalPreviewMetadata::*;
+    match kind{
+        Current|CloudPlaceholder if !available=>Unverified,
+        other=>other,
+    }
+}
+
+fn preview_residency_if_needed(kind:LocalPreviewMetadata,decode:bool,available:impl FnOnce()->bool)->LocalPreviewMetadata{
+    if decode{preview_residency(kind,available())}else{kind}
+}
+fn ordinary_preview_metadata(w:&crate::model::Workspace,v:&Version,before:&Entry)->LocalPreviewMetadata{
+    local_version_metadata(w,v,before,true)
+}
+fn local_version_metadata(w:&crate::model::Workspace,v:&Version,before:&Entry,decode:bool)->LocalPreviewMetadata{
+    use LocalPreviewMetadata::*;
+    let Ok(path)=w.path(&v.path) else{return Unverified};
+    let m=match std::fs::symlink_metadata(&path){
+        Ok(m)=>m,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Changed,
+        Err(_)=>return Unverified,
+    };
+    if m.file_type().is_symlink()||m.is_dir(){return Changed}
+    #[cfg(windows)]
+    let reparse={use std::os::windows::fs::MetadataExt;m.file_attributes()&0x400!=0};
+    #[cfg(not(windows))]
+    let reparse=false;
+    let kind=preview_file_kind(false,false,m.is_file(),reparse,crate::cloud::is_placeholder(&path));
+    if !matches!(kind,Current|CloudPlaceholder){return kind}
+    // Fresh metadata-only residency check immediately before permitting
+    // the local indexer route, including a verified CF placeholder. This
+    // cannot guarantee no hydration if residency changes after the check.
+    // Indexed document retrieval consumes an existing indexed page, not
+    // a file decode. Keep the legitimate offline CF index route without
+    // requiring local data residency or probing the original data.
+    let kind=preview_residency_if_needed(kind,decode,||matches!(crate::cloud::local_thumbnail_available(&path),Ok(true)));
+    if kind!=Current{return kind}
+    // Unknown ordinary filesystem identity cannot prove a current preview.
+    let Ok(modified)=m.modified() else{return Unverified};
+    let Ok(modified)=modified.duration_since(std::time::UNIX_EPOCH) else{return Unverified};
+    let modified=modified.as_nanos().min(u64::MAX as u128) as u64;
+    let key=crate::model::file_key(&path,&m);
+    if key.is_empty()||before.file_key.is_empty(){return Unverified}
+    if before.kind!="file"||m.len()!=before.size||modified!=before.modified||key!=before.file_key{return Changed}
+    Current
+}
+
+async fn local_preview_metadata(server:&Server,v:&Version,before:&Entry)->LocalPreviewMetadata{
+    let w=server.w.clone();let v=v.clone();let before=before.clone();
+    tokio::task::spawn_blocking(move||ordinary_preview_metadata(&w,&v,&before))
+        .await.unwrap_or(LocalPreviewMetadata::Unverified)
+}
+
+async fn local_document_metadata(server:&Server,v:&Version,before:&Entry)->LocalPreviewMetadata{
+    let w=server.w.clone();let v=v.clone();let before=before.clone();
+    tokio::task::spawn_blocking(move||local_version_metadata(&w,&v,&before,false))
+        .await.unwrap_or(LocalPreviewMetadata::Unverified)
+}
+
 /// Local DocumentIndexer thumbnail for an already resolved version.
-pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry) -> Response {
+pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry, max_edge: u32) -> Response {
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
+    // Retain the caller's CF gate and recheck residency before decoding.
+    // If a request began as an ordinary file, a later CF transition cannot
+    // relax its current-version check.
+    let ordinary=match local_preview_metadata(server,v,before).await{
+        LocalPreviewMetadata::Current=>true,
+        LocalPreviewMetadata::CloudPlaceholder=>false,
+        LocalPreviewMetadata::Changed=>return stale(),
+        LocalPreviewMetadata::Unverified=>return unavailable(),
+    };
+    // The existing sidecar protocol has no authenticated capability for the
+    // optional max_edge request field. Preserve the legacy exact request shape
+    // for both HTTP and inherited pipes; a strict older DTO may reject extras.
+    // The validated returned image is still resized locally to max_edge below.
+    // A future positively negotiated capability may add the field, never an
+    // error-driven retry or a caller/config assertion.
     let response = indexer.call("thumbnail", serde_json::json!({"workspace":workspace,
         "path":v.path,"modified":v.modified,"size":v.size}), MAX_THUMBNAIL).await;
     let Ok(response) = response else { return unavailable() };
@@ -295,8 +408,30 @@ pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry
     };
     let bytes = response.bytes;
     if !version_is_current(server, v, before).await { return stale() }
-    if (mime == "image/png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
-        || (mime == "image/jpeg" && !bytes.starts_with(b"\xff\xd8\xff")) { return unavailable() }
+    if ordinary{
+        match local_preview_metadata(server,v,before).await{
+            LocalPreviewMetadata::Current=>{},
+            LocalPreviewMetadata::Changed|LocalPreviewMetadata::CloudPlaceholder=>return stale(),
+            LocalPreviewMetadata::Unverified=>return unavailable(),
+        }
+    }
+    // No decoded image work on Tokio router threads. Reject overload instead of
+    // allowing an unbounded waiting queue. Retain the permit until work really ends.
+    let workers = PREVIEW_WORKERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))).clone();
+    let Ok(permit) = workers.try_acquire_owned() else { return unavailable() };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        preview_image::normalize_image(mime, &bytes, max_edge)
+    }).await;
+    let Ok(Ok((mime, bytes))) = result else { return unavailable() };
+    if !version_is_current(server, v, before).await { return stale() }
+    if ordinary{
+        match local_preview_metadata(server,v,before).await{
+            LocalPreviewMetadata::Current=>{},
+            LocalPreviewMetadata::Changed|LocalPreviewMetadata::CloudPlaceholder=>return stale(),
+            LocalPreviewMetadata::Unverified=>return unavailable(),
+        }
+    }
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, no-store"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], Body::from(bytes)).into_response()
 }
@@ -304,6 +439,80 @@ pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_preview_file_classification_and_residency_require_safe_local_route(){
+        use LocalPreviewMetadata::*;
+        assert_eq!(preview_file_kind(false,false,true,false,false),Current);
+        assert_eq!(preview_file_kind(false,false,false,true,true),CloudPlaceholder);
+        assert_eq!(preview_file_kind(false,false,true,true,true),CloudPlaceholder);
+        assert_eq!(preview_file_kind(true,false,true,true,true),Changed);
+        assert_eq!(preview_file_kind(false,true,false,true,true),Changed);
+        assert_eq!(preview_file_kind(false,false,true,true,false),Unverified);
+        assert_eq!(preview_file_kind(false,false,false,false,false),Changed);
+        for kind in [Current,CloudPlaceholder]{
+            assert_eq!(preview_residency(kind,true),kind);
+            assert_eq!(preview_residency(kind,false),Unverified);
+        }
+        for kind in [Changed,Unverified]{
+            assert_eq!(preview_residency(kind,true),kind);
+            assert_eq!(preview_residency(kind,false),kind);
+        }
+    }
+    #[cfg(any(windows,unix))]
+    #[test]
+    fn ordinary_preview_metadata_detects_identity_change_before_observer_update(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("state");
+        std::fs::create_dir(&root).unwrap();
+        let path=root.join("picture.txt");std::fs::write(&path,b"ordinary preview fixture").unwrap();
+        let w=crate::model::Workspace::open(&root,&state).unwrap();
+        let old=w.inspect("picture.txt",None,true).unwrap();
+        assert!(!old.file_key.is_empty());
+        let version=Version{path:"picture.txt".into(),modified:old.modified.to_string(),size:old.size};
+        assert_eq!(ordinary_preview_metadata(&w,&version,&old),LocalPreviewMetadata::Current);
+        let mut unknown=old.clone();unknown.file_key.clear();
+        assert_eq!(ordinary_preview_metadata(&w,&version,&unknown),LocalPreviewMetadata::Unverified);
+        // Preserve the old ordinary fixture elsewhere. A replacement at the
+        // old path can have the same bytes/size but must not share its ID.
+        std::fs::rename(&path,root.join("previous.txt")).unwrap();
+        assert_eq!(ordinary_preview_metadata(&w,&version,&old),LocalPreviewMetadata::Changed);
+        std::fs::write(&path,b"ordinary preview fixture").unwrap();
+        let next=w.inspect("picture.txt",None,true).unwrap();
+        assert_ne!(next.file_key,old.file_key);
+        assert_eq!(ordinary_preview_metadata(&w,&version,&old),LocalPreviewMetadata::Changed);
+        let next_version=Version{path:"picture.txt".into(),modified:next.modified.to_string(),size:next.size};
+        assert_eq!(ordinary_preview_metadata(&w,&next_version,&next),LocalPreviewMetadata::Current);
+        std::fs::write(&path,b"ordinary changed preview size").unwrap();
+        assert_eq!(ordinary_preview_metadata(&w,&next_version,&next),LocalPreviewMetadata::Changed);
+    }
+
+    #[test]
+    fn indexed_document_does_not_require_placeholder_residency_or_cache_missing_page(){
+        use LocalPreviewMetadata::*;
+        assert_eq!(preview_residency_if_needed(CloudPlaceholder,false,||panic!("indexed document must not probe residency")),CloudPlaceholder);
+        assert_eq!(preview_residency_if_needed(CloudPlaceholder,true,||false),Unverified);
+        let missing=document_no_store(missing());
+        assert_eq!(missing.status(),StatusCode::NOT_FOUND);
+        assert_eq!(missing.headers().get(header::CACHE_CONTROL).unwrap(),"private, no-store");
+    }
+    #[cfg(any(windows,unix))]
+    #[test]
+    fn indexed_document_metadata_rejects_removed_or_replaced_ordinary_source(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("state");
+        std::fs::create_dir(&root).unwrap();
+        let path=root.join("document.txt");std::fs::write(&path,b"synthetic indexed source").unwrap();
+        let w=crate::model::Workspace::open(&root,&state).unwrap();
+        let old=w.inspect("document.txt",None,true).unwrap();
+        let v=Version{path:"document.txt".into(),modified:old.modified.to_string(),size:old.size};
+        assert_eq!(local_version_metadata(&w,&v,&old,false),LocalPreviewMetadata::Current);
+        std::fs::rename(&path,root.join("previous.txt")).unwrap();
+        assert_eq!(local_version_metadata(&w,&v,&old,false),LocalPreviewMetadata::Changed);
+        std::fs::write(&path,b"synthetic indexed source").unwrap();
+        let next=w.inspect("document.txt",None,true).unwrap();
+        assert_ne!(next.file_key,old.file_key);
+        assert_eq!(local_version_metadata(&w,&v,&old,false),LocalPreviewMetadata::Changed);
+        let next_v=Version{path:"document.txt".into(),modified:next.modified.to_string(),size:next.size};
+        assert_eq!(local_version_metadata(&w,&next_v,&next,false),LocalPreviewMetadata::Current);
+    }
     #[test]
     fn version_and_directory_scope() {
         let v = Version { path: "a/report.pdf".into(), modified: "1234567890123456789".into(), size: 12 };

@@ -6,7 +6,7 @@ It is the WPS protocol implementation extracted from [CloudSync](../../README.md
 
 ## Features
 
-- **Client and session** — cookie-authenticated `WpsClient` with native `grant_token` renewal, automatic cookie rotation persisted to `state_dir/wps-session.json`, retry/backoff, and re-authentication on auth errors.
+- **Client and session** — cookie-authenticated `WpsClient` with native `grant_token` renewal, automatic cookie rotation persisted to legacy unencrypted `state_dir/wps-session.json` only when a state directory is supplied, retry/backoff, and re-authentication on auth errors.
 - **File operations** — account/space discovery, paginated listing, metadata, folder creation, rename, move, delete, streaming download with BLAKE3/SHA-1 verification, random-access range reads, upload with rapid upload / direct ticket / block (multipart) handling, and native file history (list, download, recover).
 - **Cloudpush probe** — `cloudpush::auth_probe` performs the recovered native TCP Auth handshake with a fresh connector token.
 - **Two-way sync** — `Syncer` with a SQLite baseline, conflict policies (`copy`, `latest`, `local`, `remote`), independent local/remote delete switches and glob exclusions. See [`src/sync.rs`](src/sync.rs).
@@ -78,7 +78,7 @@ let config = Config::wps()
         crypt_password2: None,
         gzip_level: 6,
     })
-    .with_transform_secrets_from_env("CLOUDSYNC_WPS_CRYPT_PASSWORD", None);
+    .with_transform_secrets_from_env_only("CLOUDSYNC_WPS_CRYPT_PASSWORD", None);
 
 let client = wps365_sdk::WpsClient::from_config(&config, Some(std::path::Path::new("./state")))?;
 assert!(client.transform_active());
@@ -324,10 +324,12 @@ configured `credentials.cookie` whose environment variable is missing or empty
 is an error and does **not** fall through to email/NWAFU. When both email and
 NWAFU credentials are complete, the native email flow is used.
 
-**Session reuse and re-login.** With a state directory, the cookie is persisted
-to `state_dir/wps-session.json` under a stable key derived from
+**Session reuse and re-login.** An explicit state directory preserves the historical
+unencrypted `state_dir/wps-session.json` format, under a stable key derived from
 `wps-email-login-v1:{lowercased email}:{account_base}`. A subsequent client
-reuses that cookie without running the helper. If `grant_token` renewal fails
+reuses that cookie without running the helper. Choose a caller-owned private
+state directory; `None` keeps rotation in memory. The legacy API does not
+silently migrate or enable protected storage. If `grant_token` renewal fails
 or an authenticated request returns an auth error (`TokenInvalid`,
 `InvalidWpssid`, `userNotLogin`, HTTP 401, ...), the client invokes the helper
 **once** and retries the request; the new cookie is persisted. There is no

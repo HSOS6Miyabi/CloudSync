@@ -1,9 +1,50 @@
 use anyhow::Result;
 use std::path::Path;
 use crate::model::Entry;
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(i32)]
-pub enum ShellSyncState { Clear=0, Excluded=1, PermanentError=2, Conflict=3 }
+pub enum ShellSyncState {
+    // Clear only this presentation's transfer indicator; older diagnostic
+    // flags require a verified, separately owned resolution.
+    Clear=0, Excluded=1, PermanentError=2, Conflict=3,
+}
+// Keep the public, exhaustively matchable legacy enum unchanged. New feedback
+// semantics are private to the normal provider and use the existing native codes.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ShellFeedbackState { Legacy(ShellSyncState), RepresentationPending, Included }
+impl ShellFeedbackState {
+    pub(crate) fn native_code(self)->i32{
+        match self { Self::Legacy(s)=>s as i32,Self::RepresentationPending=>4,Self::Included=>5 }
+    }
+    pub(crate) fn after_verified_action(success:bool,representation_pending:bool)->Option<Self>{
+        if !success { None }
+        else if representation_pending { Some(Self::RepresentationPending) }
+        else { Some(Self::Legacy(ShellSyncState::Clear)) }
+    }
+}
+#[cfg(windows)]
+pub(crate) fn shell_feedback_status(p:&Path,state:ShellFeedbackState){windows::shell_feedback_status(p,state)}
+#[cfg(not(windows))]
+pub(crate) fn shell_feedback_status(_:&Path,_:ShellFeedbackState){}
+#[cfg(test)]
+mod shell_feedback_tests {
+    use super::{ShellFeedbackState as S,ShellSyncState as Legacy};
+    #[test]
+    fn commit_and_representation_are_distinct(){
+        assert_eq!(S::after_verified_action(false,false),None);
+        assert_eq!(S::after_verified_action(false,true),None);
+        assert_eq!(S::after_verified_action(true,true),Some(S::RepresentationPending));
+        assert_eq!(S::after_verified_action(true,false),Some(S::Legacy(Legacy::Clear)));
+    }
+    #[test]
+    fn private_feedback_uses_existing_native_codes_without_public_variants(){
+        for (state,code) in [(Legacy::Clear,0),(Legacy::Excluded,1),(Legacy::PermanentError,2),(Legacy::Conflict,3)] {
+            assert_eq!(S::Legacy(state).native_code(),code);
+        }
+        assert_eq!(S::RepresentationPending.native_code(),4);
+        assert_eq!(S::Included.native_code(),5);
+    }
+}
 #[cfg(not(windows))]
 pub fn shell_sync_status(_:&Path,_:ShellSyncState){}
 #[derive(Clone,Debug)]
@@ -43,6 +84,8 @@ pub struct WpsCloud;
 #[cfg(not(windows))]
 impl WpsCloud{
     pub fn start(_: &Path,_:std::sync::Arc<crate::wps::WpsClient>)->Result<Self>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn start_with_pause_hydration(_: &Path,_:std::sync::Arc<crate::wps::WpsClient>,_:bool)->Result<Self>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn set_pause_hydration_reject(&self,_:bool)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn status(&self,_:i32){}
     pub fn reconcile_exclusions(&self,_:&crate::model::Workspace,_:&[String],_:&crate::exclusions::Rules)->Result<()>{Ok(())}
     pub fn create(&self,_:&Path,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
@@ -58,6 +101,8 @@ pub struct Provider;
 #[cfg(not(windows))]
 impl Provider{
     pub fn start(_: &Path,_:String,_:String)->Result<Self>{anyhow::bail!("Cloud Filter requires Windows")}
+    pub fn start_with_pause_hydration(_: &Path,_:String,_:String,_:bool)->Result<Self>{anyhow::bail!("Cloud Filter requires Windows")}
+    pub fn set_pause_hydration_reject(&self,_:bool)->Result<()>{anyhow::bail!("Cloud Filter requires Windows")}
     pub fn install(&self,_:&Path,_:&str,_:&Entry,_:&Entry)->Result<bool>{Ok(false)}
     pub fn mark(&self,_:&Path,_:&str,_:&Entry)->Result<()>{Ok(())}
     pub fn status(&self,_:i32){}

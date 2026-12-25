@@ -1,13 +1,21 @@
 param(
     [string]$BuildDirectory = 'windows/build',
     [string]$AgentPath = 'target/release/cloudsync.exe',
+    [string]$GuiArtifactDirectory,
+    [switch]$IsolatedPackageStage,
     [string]$OutputDirectory = 'dist/installer',
     [string]$RuntimeInstaller,
     [string]$InnoCompiler,
     [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
     [switch]$RequireSigning,
-    [switch]$TestSigning
+    [switch]$TestSigning,
+    [switch]$AgentIdentityTest,
+    [string]$AgentIdentityContextPath,
+    [string]$AgentIdentityContextSHA
 )
+if ([bool]$IsolatedPackageStage -ne [bool]$AgentIdentityTest) { throw 'Isolated package staging and agent identity must be explicitly opted in together' }
+if ($AgentIdentityTest -and (!$TestSigning -or $RequireSigning -or !$AgentIdentityContextPath -or !$AgentIdentityContextSHA -or !$GuiArtifactDirectory)) { throw 'Agent identity experiment requires explicit isolated GUI, owner context and TestSigning only' }
+if (!$AgentIdentityTest -and ($AgentIdentityContextPath -or $AgentIdentityContextSHA)) { throw 'Unexpected identity context without explicit opt-in' }
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 Push-Location $root
@@ -17,12 +25,52 @@ try {
     $build = (Resolve-Path $BuildDirectory).Path
     $agent = (Resolve-Path $AgentPath).Path
     $out = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory)) }
-    New-Item -ItemType Directory -Path $out -Force | Out-Null
     $stage = Join-Path $build 'installer-stage'
-    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-    New-Item -ItemType Directory -Path $stage,(Join-Path $stage 'crt') -Force | Out-Null
-    foreach ($file in 'CloudSyncDesktop.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll') {
-        Copy-Item (Join-Path $build "Release/$file") $stage
+    $gui = if ($GuiArtifactDirectory) { (Resolve-Path -LiteralPath $GuiArtifactDirectory).Path } else { Join-Path $build 'Release' }
+    $guiBinaries = @('CloudSyncDesktop.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','WebView2Loader.dll','Microsoft.Web.WebView2.Core.dll')
+    foreach ($file in $guiBinaries) {
+        if (-not (Test-Path -LiteralPath (Join-Path $gui $file) -PathType Leaf)) { throw "Required GUI artifact missing: $file" }
+    }
+    if ($AgentIdentityTest) {
+        . (Join-Path $PSScriptRoot 'agent-identity-test-guard.ps1')
+        $identityContext=Get-AgentIdentityOwnerContext $AgentIdentityContextPath $AgentIdentityContextSHA $stage
+        if($build-cne$identityContext.buildDirectory-or$out-cne$identityContext.outputDirectory-or$Architecture-cne$identityContext.architecture-or
+           $gui-cne$identityContext.guiArtifactDirectory-or!$RuntimeInstaller-or!$InnoCompiler-or![IO.Path]::IsPathFullyQualified($OutputDirectory)-or
+           !$PSBoundParameters.ContainsKey('BuildDirectory')-or!$PSBoundParameters.ContainsKey('OutputDirectory')-or!$PSBoundParameters.ContainsKey('AgentPath')-or
+           ![IO.Path]::IsPathFullyQualified($GuiArtifactDirectory)){throw 'Explicit owner build/output/GUI/runtime/compiler paths required'}
+        [void](Assert-AgentIdentityOrdinary $gui $true)
+        [void](Assert-AgentIdentityOrdinary $build $true)
+        if(@(Get-ChildItem -LiteralPath $build -Force -ErrorAction Stop).Count-ne0){throw 'Isolated build directory must be empty'}
+        Assert-AgentIdentityAbsent $stage
+        Assert-AgentIdentityAbsent $out
+        Assert-AgentIdentityPin $identityContext 'agent' $agent
+        Assert-AgentIdentityPin $identityContext 'runtime' $RuntimeInstaller
+        Assert-AgentIdentityPin $identityContext 'inno' $InnoCompiler
+        Assert-AgentIdentityPin $identityContext 'captcha' (Join-Path (Split-Path $agent) 'nwafu-captcha.exe')
+        Assert-AgentIdentityPin $identityContext 'mountHelper' (Join-Path $root 'mount-helper/cloudsync-mount-helper.exe')
+        foreach($file in $guiBinaries){
+            Assert-AgentIdentityPin $identityContext ('release/'+$file) (Join-Path $gui $file)
+        }
+        foreach($name in 'mt','makeappx','signTool'){
+            $pins=@($identityContext.pins|Where-Object name -CEQ $name)
+            if($pins.Count-ne1){throw 'Missing owned SDK tool pin'}
+            Assert-AgentIdentityPin $identityContext $name $pins[0].path
+        }
+        New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+        New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $stage 'crt') -ErrorAction Stop | Out-Null
+    } else {
+        New-Item -ItemType Directory -Path $out -Force | Out-Null
+        if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+        New-Item -ItemType Directory -Path $stage,(Join-Path $stage 'crt') -Force | Out-Null
+    }
+    foreach ($file in $guiBinaries) {
+        Copy-Item -LiteralPath (Join-Path $gui $file) -Destination $stage
+        if($AgentIdentityTest){
+            $pins=@($identityContext.pins|Where-Object name -CEQ ('release/'+$file))
+            $staged=Assert-AgentIdentityOrdinary (Join-Path $stage $file) $false
+            if($pins.Count-ne1-or$staged.Length-ne$pins[0].bytes-or(Get-FileHash -LiteralPath $staged.FullName -Algorithm SHA256).Hash-cne$pins[0].sha){throw 'Staged GUI artifact lineage mismatch'}
+        }
     }
     Copy-Item $agent (Join-Path $stage 'cloudsync.exe')
     $mountHelper = Join-Path $root 'mount-helper/cloudsync-mount-helper.exe'
@@ -34,6 +82,7 @@ try {
     $agentDirectory = Split-Path $agent
     $captchaHelper = Join-Path $agentDirectory 'nwafu-captcha.exe'
     if (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf)) {
+        if($AgentIdentityTest){throw 'No helper auto-build in isolated identity packaging'}
         $triple = $null
         if ((Split-Path $agentDirectory -Leaf) -eq 'release') {
             $candidate = Split-Path (Split-Path $agentDirectory) -Leaf
@@ -176,13 +225,14 @@ try {
             throw "Incorrect PE architecture (0x$('{0:x4}' -f $machine)) in $File; expected 0x$('{0:x4}' -f $expected)"
         }
     }
-    $architectureBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','cloudsync-mount-helper.exe')
+    $architectureBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','WebView2Loader.dll','cloudsync-mount-helper.exe')
     if ($captchaAvailable) { $architectureBinaries += 'nwafu-captcha.exe' }
     foreach ($binary in $architectureBinaries) {
         if ($binary -eq 'cloudsync-mount-helper.exe') { Assert-PEArchitecture (Join-Path $stage $binary) -AllowX64Emulation }
         else { Assert-PEArchitecture (Join-Path $stage $binary) }
     }
     $args = @("/DAppVersion=$version","/DStageDir=$stage","/DOutputDir=$out","/DAppArch=$Architecture")
+    if($IsolatedPackageStage){$args += '/DIsolatedPackageStage=1'}
     if ($captchaAvailable) { $args += '/DCaptchaAvailable=1' }
     if ($emailHelperAvailable) { $args += '/DEmailHelperAvailable=1' }
     if ($yoloAvailable) { $args += '/DYoloAvailable=1' }
@@ -211,7 +261,25 @@ try {
             } else {
                 $signingArgs += @('/tr','http://timestamp.digicert.com','/td','SHA256')
             }
-            & "$PSScriptRoot/build-shell-package.ps1" -StageDirectory $stage -Version $version -Publisher $cert.Subject -SignTool $tool -SigningArguments $signingArgs
+            if($AgentIdentityTest){
+                if($cert.Subject-cne$identityContext.publisher){throw 'Disposable signer differs from owner context'}
+                Assert-AgentIdentityPin $identityContext 'signTool' $tool
+                $proofPath=Join-Path $identityContext.ownerRoot 'agent-identity-parent.json'
+                Assert-AgentIdentityAbsent $proofPath
+                $stagedAgent=Assert-AgentIdentityOrdinary (Join-Path $stage 'cloudsync.exe') $false
+                $stagedSHA=(Get-FileHash -LiteralPath $stagedAgent.FullName -Algorithm SHA256).Hash
+                $pin=@($identityContext.pins|Where-Object name -CEQ 'agent')
+                if($pin.Count-ne1-or$pin[0].sha-cne$stagedSHA-or$pin[0].bytes-ne$stagedAgent.Length){throw 'Staged agent lineage mismatch'}
+                $process=[Diagnostics.Process]::GetCurrentProcess()
+                try{$proof=[ordered]@{state='ACTUAL_PARENT_STAGED_EXACT_AGENT';contextSHA=$AgentIdentityContextSHA;stageDirectory=$stage;pid=$process.Id;startFiletime=[string]$process.StartTime.ToUniversalTime().ToFileTimeUtc();agentSHA=$stagedSHA;agentBytes=$stagedAgent.Length}}finally{$process.Dispose()}
+                $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($proof|ConvertTo-Json -Depth 4))
+                $f=[IO.File]::Open($proofPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+                try{$f.Write($bytes,0,$bytes.Length);$f.Flush($true)}finally{$f.Dispose()}
+                $proofSHA=(Get-FileHash -LiteralPath $proofPath -Algorithm SHA256).Hash
+                & "$PSScriptRoot/build-shell-package.ps1" -StageDirectory $stage -Version $version -Publisher $cert.Subject -SignTool $tool -SigningArguments $signingArgs -GrantAgentPackageIdentity -AgentIdentityContextPath $AgentIdentityContextPath -AgentIdentityContextSHA $AgentIdentityContextSHA -AgentIdentityParentProofPath $proofPath -AgentIdentityParentProofSHA $proofSHA
+            }
+            # Normal global installer uses the signed native machine COM binaries;
+            # only the explicitly isolated package-identity fixture above needs sparse MSIX.
             # Sign the x64 mount helper on every architecture (including ARM64,
             # where it runs under x64 emulation) so all shipped executables are
             # covered by the same publisher signature.
@@ -228,10 +296,20 @@ try {
             }
             # Inno Setup invokes the same signer for Setup and its uninstaller.
             $sign = '/SCloudSyncSign=$q' + $tool + '$q ' + ($signingArgs -join ' ') + ' $f'
-            $args += @('/DSignBuild=1','/DShellPackage=1',$sign)
+            $args += @('/DSignBuild=1',$sign)
+            if($IsolatedPackageStage){$args += '/DShellPackage=1'}
         } elseif ($RequireSigning -or $TestSigning) { throw 'Signing credentials are required' }
+        if($IsolatedPackageStage){
+            $installerScript="$PSScriptRoot/CloudSync.iss"  # package-only fixture, never a normal installer
+        }else{
+            $manifestOut=Join-Path $out ("shell-generation-proof-"+[Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $manifestOut -ErrorAction Stop|Out-Null
+            $generation=& "$PSScriptRoot/New-ShellGenerationManifest.ps1" -StageDirectory $stage -OutputDirectory $manifestOut -Architecture $Architecture
+            $args += @("/DShellGeneration=$($generation.generation)","/DShellGenerationManifest=$($generation.manifest)")
+            $installerScript="$PSScriptRoot/CloudSyncMachine.iss"
+        }
         Write-Host "Compiling $Architecture installer, version $version"
-        & $InnoCompiler @args "$PSScriptRoot/CloudSync.iss"
+        & $InnoCompiler @args $installerScript
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed: $LASTEXITCODE" }
         $setup = Join-Path $out "CloudSync-Setup-$version-$Architecture.exe"
         if ($cert) {

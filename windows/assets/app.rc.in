@@ -22,6 +22,18 @@
 226 ICON "@ASSET_DIR@/state-paused.ico"
 227 ICON "@ASSET_DIR@/state-synced.ico"
 228 ICON "@ASSET_DIR@/state-offline.ico"
+231 ICON "@ASSET_DIR@/explorer-state-excluded.ico"
+232 ICON "@ASSET_DIR@/explorer-state-permanent-error.ico"
+233 ICON "@ASSET_DIR@/explorer-state-conflict.ico"
+234 ICON "@ASSET_DIR@/explorer-state-retry.ico"
+235 ICON "@ASSET_DIR@/explorer-state-syncing.ico"
+236 ICON "@ASSET_DIR@/explorer-state-paused.ico"
+237 ICON "@ASSET_DIR@/explorer-state-synced.ico"
+238 ICON "@ASSET_DIR@/explorer-state-offline.ico"
+241 ICON "@ASSET_DIR@/processor-crypt.ico"
+242 ICON "@ASSET_DIR@/processor-compress.ico"
+243 ICON "@ASSET_DIR@/processor-pack.ico"
+244 ICON "@ASSET_DIR@/processor-preview.ico"
 1 VERSIONINFO
  FILEVERSION @CLOUDSYNC_VERSION_COMMAS@
  PRODUCTVERSION @CLOUDSYNC_VERSION_COMMAS@

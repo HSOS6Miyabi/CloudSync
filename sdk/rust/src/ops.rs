@@ -3,7 +3,7 @@
 //! setup wizard. Inspection never refreshes or rotates the session so a cookie
 //! entered in the wizard remains usable when the saved configuration starts.
 
-use super::client::{parse_folders, WpsClient, WpsFile};
+use super::client::{connection_test_upload_fault,parse_folders, CommitMetadataObservation, ConnectionTestUploadObservation, WpsClient, WpsFile};
 use crate::config::WpsConfig;
 use crate::model;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -56,7 +56,9 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
         space_rows.push(json!({
             "kind": space.kind,
             "group_id": space.group_id,
+            "group_id_decimal": space.group_id.to_string(),
             "company_id": space.company_id,
+            "company_id_decimal": space.company_id.to_string(),
             "name": space.name,
         }));
         if folders.len() >= max_nodes {
@@ -67,8 +69,11 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
             "kind": "space",
             "root_kind": space.kind,
             "group_id": space.group_id,
+            "group_id_decimal": space.group_id.to_string(),
             "file_id": 0,
+            "file_id_decimal": "0",
             "parent_id": 0,
+            "parent_id_decimal": "0",
             "depth": 0,
             "name": display,
             "path": display,
@@ -93,8 +98,11 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
                     "kind": "folder",
                     "root_kind": space.kind,
                     "group_id": space.group_id,
+                    "group_id_decimal": space.group_id.to_string(),
                     "file_id": child.id,
+                    "file_id_decimal": child.id.to_string(),
                     "parent_id": parent_id,
+                    "parent_id_decimal": parent_id.to_string(),
                     "depth": depth + 1,
                     "name": child.fname,
                     "path": path,
@@ -116,7 +124,9 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
         "version": 1,
         "account": {
             "userid": info.userid,
+            "userid_decimal": info.userid.to_string(),
             "companyid": info.companyid,
+            "companyid_decimal": info.companyid.to_string(),
             "is_company_account": info.is_company_account,
             "is_plus": info.is_plus,
             "loginmode": info.loginmode,
@@ -130,7 +140,9 @@ pub fn inspect<C: WpsConfig + ?Sized>(config: &C, max_depth: usize, max_nodes: u
 fn account_json(info: &crate::client::LoginInfo) -> Value {
     json!({
         "userid": info.userid,
+        "userid_decimal": info.userid.to_string(),
         "companyid": info.companyid,
+        "companyid_decimal": info.companyid.to_string(),
         "is_company_account": info.is_company_account,
         "is_plus": info.is_plus,
         "loginmode": info.loginmode,
@@ -144,7 +156,9 @@ fn space_rows(spaces: &[crate::client::WpsSpace]) -> Vec<Value> {
             json!({
                 "kind": space.kind,
                 "group_id": space.group_id,
+                "group_id_decimal": space.group_id.to_string(),
                 "company_id": space.company_id,
+                "company_id_decimal": space.company_id.to_string(),
                 "name": space.name,
             })
         })
@@ -226,8 +240,11 @@ pub fn inspect_children<C: WpsConfig + ?Sized>(
                 "kind": "folder",
                 "root_kind": space.kind,
                 "group_id": group_id,
+                "group_id_decimal": group_id.to_string(),
                 "file_id": child.id,
+                "file_id_decimal": child.id.to_string(),
                 "parent_id": current_parent,
+                "parent_id_decimal": current_parent.to_string(),
                 "depth": depth + 1,
                 "name": child.fname,
                 "path": path,
@@ -271,15 +288,31 @@ fn choose_write_target<C: WpsConfig + ?Sized>(client: &WpsClient, config: &C) ->
 
 fn find_child(client: &WpsClient, group_id: i64, parent_id: i64, name: &str) -> Result<Option<WpsFile>> {
     for attempt in 0..12 {
-        let found = client.list_children(group_id, parent_id)?.into_iter().find(|f| f.fname == name);
-        if found.is_some() {
-            return Ok(found);
+        let mut matching = client.list_children(group_id, parent_id)?.into_iter().filter(|f| f.fname == name);
+        if let Some(found) = matching.next() {
+            ensure!(matching.next().is_none(), "WPS temporary test item name is ambiguous");
+            return Ok(Some(found));
         }
         if attempt < 11 {
             std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1).min(4)));
         }
     }
     Ok(None)
+}
+
+fn connection_test_payload(nonce: &str) -> Result<Vec<u8>> {
+    ensure!(nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "WPS connection test nonce unavailable");
+    Ok(format!("CloudSync WPS storage connection test\nnonce={nonce}\n").into_bytes())
+}
+
+fn verify_connection_test_metadata(meta:&CommitMetadataObservation,observation:&ConnectionTestUploadObservation,group:i64,parent:i64,name:&str)->Result<()> {
+    ensure!(meta.file_id==observation.commit.file_id&&meta.version==observation.commit.version&&meta.group_id==group&&
+        meta.parent_id==Some(parent)&&meta.name.as_deref()==Some(name)&&meta.size==Some(observation.stored_size)&&
+        meta.kind.as_deref()==Some("file")&&meta.deleted==Some(false)&&meta.mtime.is_some()&&
+        meta.sha1.as_deref().is_none_or(|v|v.is_empty()||v.eq_ignore_ascii_case(&observation.stored_sha1)),
+        "WPS connection test exact metadata differs or is incomplete");
+    Ok(())
 }
 
 /// Verify sign-in and listing. With `write`, upload and read back one uniquely
@@ -297,38 +330,115 @@ pub fn connection_test<C: WpsConfig + ?Sized>(config: &C, write: bool) -> Result
         return Ok(());
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
+    connection_test_write(&client,group_id,parent_id,&scope_name,&before,&id).map(|_| ())
+}
+
+fn connection_test_failure(name:&str,stage:&'static str,detail:Option<String>)->anyhow::Error{
+    // Name is generated locally from a validated nonce. No provider ID,
+    // signed URL, response text, credential, or folder path is emitted.
+    let detail=detail.map(|value|format!("; {value}")).unwrap_or_default();
+    anyhow!("WPS connection test incomplete: stage={stage}; temporary item {name} may remain; verify cleanup before another test{detail}")
+}
+
+fn connection_test_write(client:&WpsClient,group_id:i64,parent_id:i64,scope_name:&str,before:&[WpsFile],id:&str)->Result<&'static str> {
+    // Validate before slicing; deterministic fixture nonce is still index-safe.
+    let payload = connection_test_payload(id)?;
     let name = format!("cloudsync-connection-test-{}.txt", &id[..16]);
-    let payload = b"CloudSync WPS storage connection test\n";
-    client.upload_bytes(group_id, parent_id, &name, payload).with_context(|| format!("upload WPS test object {name} in {scope_name}"))?;
-    let uploaded = match find_child(&client, group_id, parent_id, &name) {
+    ensure!(!before.iter().any(|file| file.fname == name), "WPS temporary test item already exists");
+    // A unique name alone does not defeat content-hash rapid upload.
+    let observation=client.upload_connection_test_observed(group_id,parent_id,&name,&payload)
+        .map_err(|error|connection_test_failure(&name,"upload-or-commit",connection_test_upload_fault(&error)))?;
+    let uploaded = match find_child(client, group_id, parent_id, &name) {
         Ok(Some(file)) => file,
-        Ok(None) => bail!("WPS upload test committed but {name} was not listed"),
-        Err(error) => return Err(error).with_context(|| format!("resolve WPS test object {name}")),
+        Ok(None)|Err(_) => return Err(connection_test_failure(&name,"committed-listing",None)),
     };
-    let directory = tempfile::tempdir()?;
+    if uploaded.id!=observation.commit.file_id||uploaded.fver!=observation.commit.version{return Err(connection_test_failure(&name,"committed-listing-identity",None));}
+    let metadata=client.observe_commit_metadata_exact(group_id,uploaded.id)
+        .map_err(|_|connection_test_failure(&name,"committed-metadata",None))?;
+    verify_connection_test_metadata(&metadata,&observation,group_id,parent_id,&name).map_err(|_|connection_test_failure(&name,"committed-metadata",None))?;
+    let directory = tempfile::tempdir().map_err(|_|connection_test_failure(&name,"readback",None))?;
     let verify = (|| -> Result<()> {
         let download = client.download_to(group_id, uploaded.id, directory.path()).with_context(|| format!("download WPS test object {name}"))?;
-        ensure!(download.size == payload.len() as u64 && download.hash == model::digest(payload), "WPS test object read-back differs from uploaded content");
+        ensure!(download.size == payload.len() as u64 && download.hash == model::digest(&payload), "WPS test object read-back differs from uploaded content");
         Ok(())
     })();
-    let cleanup = client.delete_node(group_id, uploaded.id).with_context(|| format!("delete WPS test object {name} (id {}) from {scope_name}", uploaded.id));
-    verify?;
-    if let Err(error) = cleanup {
-        return Err(anyhow!(
-            "{error:#}; cleanup may be incomplete—the temporary item {name} (id {}) could remain in WPS",
-            uploaded.id
-        ));
-    }
+    // A failed or differing read-back does not authorize cleanup of this listing entry.
+    verify.map_err(|_|connection_test_failure(&name,"readback",None))?;
+    let current=client.observe_commit_metadata_exact(group_id,uploaded.id)
+        .map_err(|_|connection_test_failure(&name,"predelete-recheck",None))?;
+    if current!=metadata{return Err(connection_test_failure(&name,"predelete-recheck",None));}
+    // Single acknowledged mutation; the provider does not offer a remote CAS.
+    client.delete_node_once_acknowledged(group_id,uploaded.id)
+        .map_err(|_|connection_test_failure(&name,"delete-ack",None))?;
     // Verify cleanup by listing; an async delete may need a short settle.
     let mut still_listed = true;
     for _ in 0..8 {
-        still_listed = client.list_children(group_id, parent_id)?.iter().any(|f| f.id == uploaded.id || f.fname == name);
+        still_listed = client.list_children(group_id, parent_id).map_err(|_|connection_test_failure(&name,"cleanup-listing",None))?.iter().any(|f| f.id == uploaded.id || f.fname == name);
         if !still_listed {
             break;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    ensure!(!still_listed, "WPS test object {name} (id {}) still appears after deletion; cleanup is incomplete", uploaded.id);
+    if still_listed{return Err(connection_test_failure(&name,"cleanup-listing",None));}
+    println!("WPS CONNECTION TEST TRANSFER {}",observation.transfer.label());
     println!("Storage connection test passed (WPS sign-in, listing, upload, read-back, deletion in {scope_name})");
-    Ok(())
+    Ok(observation.transfer.label())
+}
+
+// This temporary deterministic nonce injection is only compiled into the
+// retained-listener synthetic test feature, never the normal application.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[doc(hidden)]
+pub fn owned_loopback_connection_test_write(listener:&std::net::TcpListener,group_id:i64,parent_id:i64,nonce:&str)->Result<&'static str>{
+    owned_loopback_connection_test_write_with_rapid(listener,group_id,parent_id,nonce,true)
+}
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[doc(hidden)]
+pub fn owned_loopback_connection_test_write_with_rapid(listener:&std::net::TcpListener,group_id:i64,parent_id:i64,nonce:&str,enable_rapid_upload:bool)->Result<&'static str>{
+    let client=WpsClient::from_owned_loopback_fixture_with_rapid(listener,enable_rapid_upload)?;
+    ensure!(client.is_owned_loopback_fixture()&&group_id>0&&parent_id>0,"WPS connection test fixture scope unavailable");
+    let before=client.list_children(group_id,parent_id)?;
+    connection_test_write(&client,group_id,parent_id,"owned-loopback-fixture",&before,nonce)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_test_branch_label_requires_exact_own_commit_metadata() {
+        use super::super::client::{CommitIdentityHint,ConnectionTestTransfer};
+        let hash="0123456789abcdef0123456789abcdef01234567".to_owned();
+        let observation=ConnectionTestUploadObservation{
+            transfer:ConnectionTestTransfer::RapidHit,
+            commit:CommitIdentityHint{file_id:7,version:2,group_id:Some(3),parent_id:Some(5),name:Some("own.txt".into()),size:Some(9),sha1:Some(hash.clone())},
+            stored_size:9,stored_sha1:hash.clone(),
+        };
+        let meta=CommitMetadataObservation{file_id:7,version:2,group_id:3,parent_id:Some(5),name:Some("own.txt".into()),
+            size:Some(9),sha1:Some(hash),mtime:Some(1),kind:Some("file".into()),deleted:Some(false)};
+        assert!(verify_connection_test_metadata(&meta,&observation,3,5,"own.txt").is_ok());
+        assert_eq!(observation.transfer.label(),"rapid-hit");
+        assert_eq!(ConnectionTestTransfer::RawPut.label(),"raw-put");
+        let mut changed=meta.clone();changed.version=3;
+        assert!(verify_connection_test_metadata(&changed,&observation,3,5,"own.txt").is_err());
+        let mut changed=meta.clone();changed.parent_id=None;
+        assert!(verify_connection_test_metadata(&changed,&observation,3,5,"own.txt").is_err());
+        let mut changed=meta.clone();changed.deleted=None;
+        assert!(verify_connection_test_metadata(&changed,&observation,3,5,"own.txt").is_err());
+        let mut changed=meta.clone();changed.sha1=Some("different".into());
+        assert!(verify_connection_test_metadata(&changed,&observation,3,5,"own.txt").is_err());
+    }
+
+    #[test]
+    fn connection_test_payload_nonce_changes_content_without_affecting_identity_check() {
+        let first = connection_test_payload("0123456789abcdef0000000000000001").unwrap();
+        let second = connection_test_payload("0123456789abcdef0000000000000002").unwrap();
+        assert_eq!(first.len(), second.len());
+        assert_ne!(first, second);
+        assert_ne!(model::digest(&first), model::digest(&second));
+        assert_eq!(first, connection_test_payload("0123456789abcdef0000000000000001").unwrap());
+        for invalid in ["", "synthetic-not-a-nonce", "0123456789abcdef000000000000000g"] {
+            assert!(connection_test_payload(invalid).is_err());
+        }
+    }
 }

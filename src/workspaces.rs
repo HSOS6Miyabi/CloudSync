@@ -7,15 +7,70 @@ use std::{fs::{self,File,OpenOptions},io::Write,path::{Path,PathBuf}};
 pub struct Registration{
     pub profile:String,pub root:PathBuf,pub state:PathBuf,pub mode:String,pub cloud:bool,
     root_id:String,state_id:String,
+    #[serde(default,skip_serializing_if="is_false")]
+    retired:bool,
+    #[serde(default,skip_serializing_if="is_false")]
+    cleanup_pending:bool,
+}
+fn request_exclusion_refresh(state:&Path)->Result<()>{
+    let signal=state.join("sync.request");
+    fn ordinary_marker(path:&Path)->Result<bool>{
+        match fs::symlink_metadata(path){
+            Ok(meta)=>{
+                ensure!(meta.file_type().is_file(),"refresh marker is not an ordinary file");
+                #[cfg(windows)]{
+                    use std::os::windows::fs::MetadataExt;
+                    ensure!(meta.file_attributes()&0x00441400==0,"refresh marker is not ordinary");
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),
+            Err(e)=>Err(e.into()),
+        }
+    }
+    if ordinary_marker(&signal)?{return Ok(())}
+    let mut tmp=tempfile::NamedTempFile::new_in(state)?;
+    tmp.write_all(b"1\n")?;tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(&signal){
+        Ok(_)=>Ok(()),
+        Err(e)=>{
+            // Existing ordinary marker requests the same level-triggered wake.
+            // Never replace an unknown entry or repeat the rule mutation.
+            if ordinary_marker(&signal)?{Ok(())}else{Err(e.error.into())}
+        }
+    }
 }
 #[derive(Debug,Serialize)]
 pub struct Selection{pub workspace:Registration,pub relative:String,pub excluded:bool,pub repository_path:String}
+/// Report only committed rule state and requested (not acknowledged) refresh.
+#[derive(Debug,Serialize)]
+pub struct ExclusionReport{pub schema:u8,pub rule_committed:bool,pub refresh_requested:bool,pub effective_excluded:Option<bool>}
 pub struct Registry{directory:PathBuf}
+#[cfg(windows)]
+pub struct RecoveryTarget{path:PathBuf,parent_id:String}
+#[cfg(windows)]
+impl RecoveryTarget{
+    pub fn path(&self)->&Path{&self.path}
+    pub fn parent_id(&self)->&str{&self.parent_id}
+}
+/// In-memory reservation; dropping it leaves prior registrations unchanged.
+pub struct PendingDirectRegistration{registry:Registry,record:Registration,_lock:File}
+impl PendingDirectRegistration{
+    pub fn commit(self,direct:&crate::direct::Direct)->Result<()>{
+        let (root,state)=direct.registration_paths()?;
+        ensure!(root==self.record.root&&state==self.record.state
+            &&identity(root)?==self.record.root_id&&identity(state)?==self.record.state_id,"Direct registration identity changed");
+        self.registry.save(&self.record)
+    }
+}
 impl Registration{
     /// Stable directory identity used by the desktop binary IPC contract.
     pub fn root_id(&self)->&str{&self.root_id}
     pub fn state_id(&self)->&str{&self.state_id}
+    pub fn is_retired(&self)->bool{self.retired}
+    pub fn cleanup_pending(&self)->bool{self.cleanup_pending}
 }
+fn is_false(value:&bool)->bool{!*value}
 fn valid_profile(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')}
 fn identity(p:&Path)->Result<String>{
     let m=fs::symlink_metadata(p)?;
@@ -45,7 +100,17 @@ impl Registry{
         let p=self.directory.join("registry.lock");
         if let Ok(m)=fs::symlink_metadata(&p){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid registry lock");}
         let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p)?;
-        fs2::FileExt::lock_exclusive(&f)?;Ok(f)
+        let started=std::time::Instant::now();
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&f){
+                Ok(())=>break,
+                Err(e) if (e.kind()==std::io::ErrorKind::WouldBlock||e.raw_os_error().is_some_and(|v|Some(v)==fs2::lock_contended_error().raw_os_error()))&&started.elapsed()<std::time::Duration::from_secs(2)=>{
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(e)=>return Err(e).context("workspace registry is busy or unavailable; retry"),
+            }
+        }
+        Ok(f)
     }
     fn list_unlocked(&self)->Result<Vec<Registration>>{
         let mut out=Vec::new();
@@ -61,21 +126,352 @@ impl Registry{
         Ok(out)
     }
     pub fn list(&self)->Result<Vec<Registration>>{let _lock=self.lock()?;self.list_unlocked()}
-    pub fn register(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<()>{
-        ensure!(valid_profile(profile)&&matches!(mode,"native"|"direct"|"restic"|"wps"),"invalid desktop profile");
-        let _lock=self.lock()?;
+
+    // Keep this lease for the entire desktop agent/editor lifetime, and use
+    // the same lease for retirement. No wait while holding the registry lock.
+    fn retirement_registry_lock(&self)->Result<File>{
+        let ordinary=|m:fs::Metadata|->Result<()>{
+            ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid registry directory");
+            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid registry directory");}
+            Ok(())
+        };
+        match fs::symlink_metadata(&self.directory){
+            Ok(m)=>ordinary(m)?,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>fs::create_dir_all(&self.directory)?,
+            Err(e)=>return Err(e.into()),
+        }
+        ordinary(fs::symlink_metadata(&self.directory)?)?;
+        let path=self.directory.join("registry.lock");
+        match fs::symlink_metadata(&path){
+            Ok(m)=>{
+                ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()==0,"invalid registry lock");
+                #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid registry lock");}
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        let mut options=OpenOptions::new();options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]{
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
+            options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let lock=options.open(&path)?;
+        let m=lock.metadata()?;ensure!(m.is_file()&&m.len()==0,"invalid opened registry lock");
+        #[cfg(windows)] Self::qualify_lock_handle(&lock)?;
+        fs2::FileExt::try_lock_exclusive(&lock).context("workspace registry busy; retry later")?;
+        Ok(lock)
+    }
+    fn profile_lock(&self,profile:&str,auxiliary:bool,exclusive:bool)->Result<File>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let _registry=self.retirement_registry_lock()?;
+        let directory=fs::symlink_metadata(&self.directory)?;
+        ensure!(directory.is_dir()&&!directory.file_type().is_symlink(),"invalid registry directory");
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(directory.file_attributes()&0x400==0,"invalid registry directory");}
+        let path=self.directory.join(format!("{}-{profile}.lock",if auxiliary{"auxiliary"}else{"lifecycle"}));
+        if let Ok(m)=fs::symlink_metadata(&path){
+            ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()==0,"invalid profile lifecycle lock");
+            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid profile lifecycle lock");}
+        }
+        let mut options=OpenOptions::new();options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]{
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
+            options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let lock=options.open(&path)?;
+        let m=lock.metadata()?;
+        ensure!(m.is_file()&&m.len()==0,"invalid opened profile lifecycle lock");
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid opened profile lifecycle lock");}
+        #[cfg(windows)] Self::qualify_lock_handle(&lock)?;
+        (if exclusive{fs2::FileExt::try_lock_exclusive(&lock)}else{fs2::FileExt::try_lock_shared(&lock)}).context("workspace agent, helper or maintenance is active")?;
+        Ok(lock)
+    }
+    pub fn admit_desktop_profile(&self,profile:&str)->Result<File>{
+        let lease=self.profile_lock(profile,false,true)?;
+        ensure!(matches!(self.retirement_status(profile)?,"active"|"unregistered"),"workspace is retired or cleanup pending; original binding and index are retained");
+        Ok(lease)
+    }
+    pub fn admit_desktop_auxiliary(&self,profile:&str)->Result<File>{
+        let lease=self.profile_lock(profile,true,false)?;
+        ensure!(matches!(self.retirement_status(profile)?,"active"|"unregistered"),"workspace is retired or cleanup pending; original binding and index are retained");
+        Ok(lease)
+    }
+    #[cfg(windows)]
+    fn qualify_lock_handle(file:&File)->Result<()>{
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+        let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+        ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}!=0
+            &&info.dwFileAttributes&0x410==0&&info.nNumberOfLinks==1
+            &&info.dwVolumeSerialNumber!=0&&(info.nFileIndexHigh!=0||info.nFileIndexLow!=0)
+            &&info.nFileSizeHigh==0&&info.nFileSizeLow==0,"invalid ordinary single-link lock");
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn existing_workspace_locks(record:&Registration)->Result<Vec<File>>{
+        use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
+        let work=record.root.join(crate::model::WORK);
+        for directory in [&record.root,&record.state,&work]{
+            let m=fs::symlink_metadata(directory)?;
+            ensure!(m.is_dir()&&m.file_attributes()&0x400==0&&directory.canonicalize()?==*directory,
+                "workspace metadata directory is unavailable or replaced");
+        }
+        let mut retained=Vec::new();
+        for path in [work.join("instance.lock"),record.state.join("instance.lock")]{
+            let m=fs::symlink_metadata(&path)?;
+            ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.file_attributes()&0x400==0&&m.len()==0,
+                "workspace lock is missing or invalid; original binding retained");
+            let file=OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+            Self::qualify_lock_handle(&file)?;
+            fs2::FileExt::try_lock_exclusive(&file).context("workspace or index is active")?;
+            retained.push(file);
+        }
+        Ok(retained)
+    }
+    pub fn retirement_status(&self,profile:&str)->Result<&'static str>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        match fs::symlink_metadata(&self.directory){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok("unregistered"),
+            Err(e)=>return Err(e.into()),
+            Ok(m)=>{
+                ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid registry directory");
+                #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid registry directory");}
+            }
+        }
+        let path=self.directory.join("registry.lock");
+        match fs::symlink_metadata(&path){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                ensure!(fs::read_dir(&self.directory)?.next().transpose()?.is_none(),"unqualified registry; retained");
+                return Ok("unregistered")
+            }
+            Err(e)=>return Err(e.into()),
+            Ok(m)=>{
+                ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()==0,"invalid registry lock");
+                #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid registry lock");}
+            }
+        }
+        let mut options=OpenOptions::new();options.read(true);
+        #[cfg(windows)] {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
+            options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let lock=options.open(&path)?;
+        let meta=lock.metadata()?;ensure!(meta.is_file()&&meta.len()==0,"invalid opened registry lock");
+        #[cfg(windows)] Self::qualify_lock_handle(&lock)?;
+        fs2::FileExt::try_lock_shared(&lock).context("workspace registry is busy; retry status only")?;
+        Ok(match self.list_unlocked()?.into_iter().find(|r|r.profile==profile){
+            Some(r) if r.retired&&r.cleanup_pending=>"retired_pending",
+            Some(r) if r.retired=>"retired",Some(_)=>"active",None=>"unregistered",
+        })
+    }
+    fn retire_with<T>(&self,profile:&str,root:&Path,state:&Path,qualify:impl FnOnce(&Registration)->Result<T>)->Result<()>{
+        self.retire_with_policy(profile,root,state,false,qualify)
+    }
+    fn retire_with_policy<T>(&self,profile:&str,root:&Path,state:&Path,allow_cloud_pending:bool,qualify:impl FnOnce(&Registration)->Result<T>)->Result<()>{
+        let _lease=self.profile_lock(profile,false,true)?;
+        let _auxiliary=self.profile_lock(profile,true,true)?;
+        let _lock=self.retirement_registry_lock()?;
+        let mut record=self.list_unlocked()?.into_iter().find(|r|r.profile==profile).context("workspace registration not found")?;
+        ensure!(!record.retired,"workspace is already retired; query status");
+        ensure!(!record.cloud||allow_cloud_pending,"keep local files and detach the Files On-Demand workspace first");
+        ensure!(root.canonicalize()?==record.root&&state.canonicalize()?==record.state
+            &&identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,
+            "workspace or index binding changed; original registration retained");
+        let _qualification=qualify(&record)?;
+        ensure!(identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,
+            "workspace or index binding changed; original registration retained");
+        record.retired=true;record.cleanup_pending=record.cloud;
+        // Never delete this record: it remains a binding barrier even after
+        // disappearing from shell lookup / the normal profile list in UI.
+        self.save(&record)
+    }
+    #[cfg(windows)]
+    pub fn retire_preserve(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
+        self.retire_with(profile,root,state,|record|{
+            // Conservative compatibility guard for older same-install agents.
+            // Current primary agent admission is also fenced by the lease.
+            crate::cloud::check_workspace_retire_idle()?;
+            let held=Self::existing_workspace_locks(record)?;
+            crate::cloud::expose_placeholders()?;
+            ensure!(!crate::cloud::owned_root(&record.root)?,"detach the Files On-Demand workspace first");
+            crate::cloud::ensure_plain_tree(&record.root)?;
+            crate::cloud::check_workspace_retire_idle()?;
+            Ok(held)
+        })
+    }
+    #[cfg(windows)]
+    pub fn retire_for_wps_local_recovery(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
+        self.retire_with_policy(profile,root,state,true,|record|{
+            ensure!(record.mode=="wps","local recovery currently supports WPS only");
+            crate::cloud::check_workspace_retire_idle()?;
+            let held=Self::existing_workspace_locks(record)?;
+            crate::cloud::expose_placeholders()?;
+            // Only root registration is checked. Special/untracked items in
+            // an ordinary workspace are individually retained, not traversed.
+            if record.cloud{
+                ensure!(crate::cloud::owned_root(&record.root)?,"original Files-On-Demand root ownership is unavailable");
+            }else{crate::cloud::ensure_retirement_unregistered_root(&record.root)?;}
+            Ok(held)
+        })
+    }
+    #[cfg(windows)]
+    pub fn prepare_wps_recovery_target(&self,profile:&str,root:&Path,state:&Path,parent:&Path)->Result<RecoveryTarget>{
+        let _lock=self.retirement_registry_lock()?;
+        let records=self.list_unlocked()?;
+        let record=records.iter().find(|r|r.profile==profile).context("workspace registration unavailable")?;
+        ensure!(!record.retired&&record.mode=="wps","only active WPS currently supports recovery");
+        ensure!(root.canonicalize()?==record.root&&state.canonicalize()?==record.state
+            &&identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,"workspace binding changed");
+        ensure!(parent.is_absolute(),"choose an existing absolute local recovery parent");
+        let parent=parent.canonicalize()?;
+        crate::managed_local_security::ordinary(&parent,true)?;
+        crate::managed_local_security::local_ntfs(&parent)?;
+        let root_id=identity(&record.root)?;let parent_id=identity(&parent)?;
+        ensure!(root_id.split_once(':').is_some_and(|(v,_)|!v.is_empty()&&parent_id.split_once(':').is_some_and(|(p,_)|p==v)),"choose recovery parent on the same local volume");
+        let mut random=[0u8;16];getrandom::fill(&mut random)?;
+        let leaf=format!("CloudSync-Recovery-{}",random.iter().map(|c|format!("{c:02x}")).collect::<String>());
+        let target=parent.join(leaf);
+        for old in &records{ensure!(!overlap(&target,&old.root)&&!overlap(&target,&old.state),"choose recovery folder outside every workspace and index");}
+        ensure!(!target.try_exists()?,"recovery scope collision");
+        Ok(RecoveryTarget{path:target,parent_id})
+    }
+    #[cfg(windows)]
+    pub fn run_retired_wps_local_recovery(&self,profile:&str,root:&Path,state:&Path,
+        recovery_target:&RecoveryTarget,action:impl FnOnce(&Registration,&RecoveryTarget)->Result<serde_json::Value>)->Result<serde_json::Value>{
+        let _primary=self.profile_lock(profile,false,true)?;
+        let _auxiliary=self.profile_lock(profile,true,true)?;
+        let _registry=self.retirement_registry_lock()?;
+        let records=self.list_unlocked()?;
+        let record=records.iter().find(|r|r.profile==profile).context("retired workspace registration unavailable")?;
+        ensure!(record.retired&&record.mode=="wps"&&record.cloud==record.cleanup_pending,"workspace is not retired WPS");
+        ensure!(root.canonicalize()?==record.root&&state.canonicalize()?==record.state
+            &&identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,"retired workspace or index changed");
+        let _workspace=Self::existing_workspace_locks(record)?;
+        crate::cloud::check_workspace_retire_idle()?;
+        if record.cloud{
+            ensure!(crate::cloud::owned_root(&record.root)?,"retired Files-On-Demand root ownership unavailable");
+        }else{crate::cloud::ensure_retirement_unregistered_root(&record.root)?;}
+        let parent=recovery_target.path().parent().context("recovery parent unavailable")?.canonicalize()?;
+        let leaf=recovery_target.path().file_name().context("recovery leaf unavailable")?.to_str().context("invalid recovery name")?;
+        let suffix=leaf.strip_prefix("CloudSync-Recovery-").context("invalid recovery name")?;
+        ensure!(suffix.len()==32&&suffix.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')),"invalid recovery name");
+        let target=parent.join(leaf);
+        ensure!(recovery_target.path()==target,"recovery parent changed");
+        crate::managed_local_security::ordinary(&parent,true)?;
+        crate::managed_local_security::local_ntfs(&parent)?;
+        let root_id=identity(&record.root)?;let parent_id=identity(&parent)?;
+        ensure!(parent_id==recovery_target.parent_id()&&root_id.split_once(':').is_some_and(|(v,_)|!v.is_empty()&&parent_id.split_once(':').is_some_and(|(p,_)|p==v)),"recovery parent physical identity or volume changed");
+        for old in &records{
+            ensure!(!overlap(&target,&old.root)&&!overlap(&target,&old.state),"choose recovery folder outside every workspace and index");
+        }
+        ensure!(!target.try_exists()?,"recovery scope collision");
+        match action(record,recovery_target){
+            Ok(report)=>Ok(report),
+            Err(_)=>Ok(serde_json::json!({"schema":1,"profile":profile,"status":if record.cleanup_pending{"retired_pending"}else{"retired_cleanup_unverified"},
+                "moved_to_recovery":null,"retained":null,"unknown":null,"recovery_directory":null,"proposed_recovery_directory":target,
+                "remote_mutations":false,"disk_space_freed":false,"remaining_cloud_registration":record.cloud})),
+        }
+    }
+    #[cfg(windows)]
+    pub fn finish_retired_wps_keep_local(&self,profile:&str,root:&Path,state:&Path,
+        action:impl FnOnce(&Registration)->Result<()>)->Result<()>{
+        let _primary=self.profile_lock(profile,false,true)?;
+        let _auxiliary=self.profile_lock(profile,true,true)?;
+        let _registry=self.retirement_registry_lock()?;
+        let mut record=self.list_unlocked()?.into_iter().find(|r|r.profile==profile).context("pending retired workspace unavailable")?;
+        ensure!(record.retired&&record.cleanup_pending&&record.cloud&&record.mode=="wps","workspace is not retired pending WPS");
+        ensure!(root.canonicalize()?==record.root&&state.canonicalize()?==record.state
+            &&identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,"retired workspace/index changed");
+        let _workspace=Self::existing_workspace_locks(&record)?;
+        crate::cloud::check_workspace_retire_idle()?;
+        action(&record)?;
+        crate::cloud::ensure_retirement_unregistered_root(&record.root)?;
+        crate::cloud::ensure_plain_tree(&record.root)?;
+        ensure!(identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,"retired workspace/index changed");
+        record.cloud=false;record.cleanup_pending=false;self.save(&record)
+    }
+    fn reject_missing_direct_binding_unlocked(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let root=root.canonicalize()?;let root_id=identity(&root)?;
+        let (state_path,state_id)=match fs::symlink_metadata(state){
+            Ok(_)=>{let p=state.canonicalize()?;let id=identity(&p)?;(p,Some(id))},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(std::path::absolute(state)?,None),
+            Err(e)=>return Err(e.into()),
+        };
+        for old in self.list_unlocked()?{
+            if old.mode=="direct"&&(old.root_id==root_id||state_id.as_ref().is_some_and(|id|id==&old.state_id)
+                ||(old.profile==profile&&(old.root==root||old.state==state_path))){
+                anyhow::bail!("previous Direct workspace registration has no index; state retained; reconnect or recover the original index");
+            }
+        }
+        Ok(())
+    }
+    /// Missing-index preflight must not create the registry, its lock, a new
+    /// workspace record or metadata directory.
+    pub fn check_direct_fresh(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
+        let m=match fs::symlink_metadata(&self.directory){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into())};
+        ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid registry directory");
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"registry directory is a reparse point");}
+        let p=self.directory.join("registry.lock");
+        let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+            ensure!(fs::read_dir(&self.directory)?.next().transpose()?.is_none(),"existing registry has no coordination lock; retained");return Ok(())
+        },Err(e)=>return Err(e.into())};
+        ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid registry lock");
+        let mut options=OpenOptions::new();options.read(true).write(true);
+        #[cfg(windows)] {
+            use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
+            ensure!(m.file_attributes()&0x400==0,"registry lock is a reparse point");
+            options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let lock=options.open(&p)?;
+        let m=lock.metadata()?;ensure!(m.is_file(),"invalid opened registry lock");
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid opened registry lock");}
+        fs2::FileExt::try_lock_exclusive(&lock).context("workspace registry is busy")?;
+        self.reject_missing_direct_binding_unlocked(profile,root,state)
+    }
+    /// Hold the existing registry serialization and check all bindings before
+    /// a genuine Direct connection. Do not publish a registration on failure.
+    pub fn begin_direct_registration(self,profile:&str,root:&Path,state:&Path)->Result<PendingDirectRegistration>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let lock=self.lock()?;
         let root=root.canonicalize()?;
+        if !state.join("direct.db").try_exists()?{self.reject_missing_direct_binding_unlocked(profile,&root,state)?;}
         let (state,internal)=crate::model::prepare_state_directory(&root,state,true)?;
         ensure!(internal||!overlap(&root,&state),"workspace and index must be disjoint except reserved .cloudsync-work/index");
         let root_id=identity(&root)?;let state_id=identity(&state)?;
         for old in self.list_unlocked()?{
             if old.profile==profile{
+                ensure!(!old.retired,"workspace is retired; original binding and index are retained");
+                ensure!(!old.cloud,"detach existing online-only workspace first");
+                continue;
+            }
+            for a in [&root,&state]{for b in [&old.root,&old.state]{ensure!(!overlap(a,b),"workspace or index overlaps desktop profile {}",old.profile);}}
+        }
+        let record=Registration{profile:profile.into(),root,state,mode:"direct".into(),cloud:false,root_id,state_id,retired:false,cleanup_pending:false};
+        Ok(PendingDirectRegistration{registry:self,record,_lock:lock})
+    }
+    pub fn register(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<()>{
+        ensure!(valid_profile(profile)&&matches!(mode,"native"|"direct"|"restic"|"wps"),"invalid desktop profile");
+        let _lock=self.lock()?;
+        let root=root.canonicalize()?;
+        if mode=="direct"&&!state.join("direct.db").try_exists()?{self.reject_missing_direct_binding_unlocked(profile,&root,state)?;}
+        let (state,internal)=crate::model::prepare_state_directory(&root,state,true)?;
+        ensure!(internal||!overlap(&root,&state),"workspace and index must be disjoint except reserved .cloudsync-work/index");
+        let root_id=identity(&root)?;let state_id=identity(&state)?;
+        for old in self.list_unlocked()?{
+            if old.profile==profile{
+                ensure!(!old.retired,"workspace is retired; original binding and index are retained");
                 if old.cloud{ensure!(old.root_id==root_id&&old.state_id==state_id&&old.mode==mode&&cloud,"detach existing online-only workspace first");}
                 continue
             }
             for a in [&root,&state]{for b in [&old.root,&old.state]{ensure!(!overlap(a,b),"workspace or index overlaps desktop profile {}",old.profile);}}
         }
-        let record=Registration{profile:profile.into(),root,state,mode:mode.into(),cloud,root_id,state_id};
+        let record=Registration{profile:profile.into(),root,state,mode:mode.into(),cloud,root_id,state_id,retired:false,cleanup_pending:false};
         self.save(&record)
     }
     fn save(&self,r:&Registration)->Result<()>{
@@ -86,13 +482,14 @@ impl Registry{
     }
     pub fn detached(&self,profile:&str)->Result<()>{
         let _lock=self.lock()?;
-        if let Some(mut r)=self.list_unlocked()?.into_iter().find(|r|r.profile==profile){r.cloud=false;self.save(&r)?;}
+        if let Some(mut r)=self.list_unlocked()?.into_iter().find(|r|r.profile==profile){ensure!(!r.retired,"workspace is retired");r.cloud=false;self.save(&r)?;}
         Ok(())
     }
     pub fn select(&self,path:&Path)->Result<Selection>{
         let path=path.canonicalize()?;
         let _lock=self.lock()?;
         for r in self.list_unlocked()?{
+            if r.retired{continue}
             let Ok(rel)=path.strip_prefix(&r.root)else{continue};
             if rel.as_os_str().is_empty(){continue}
             ensure!(identity(&r.root)?==r.root_id&&identity(&r.state)?==r.state_id,"workspace or index replaced");
@@ -121,6 +518,26 @@ impl Registry{
         let mut selection=selection;
         selection.excluded=crate::exclusions::Rules::read(&selection.workspace.state)?.excludes(&selection.relative);
         Ok(selection)
+    }
+    /// Opt-in report for paired newer Desktop. Rule mutation and refresh are separate.
+    pub fn exclude_report(&self,path:&Path,exclude:bool)->Result<ExclusionReport>{
+        let selection=self.select(path)?;
+        crate::exclusions::set_manual(&selection.workspace.state,&selection.relative,exclude)?;
+        // A completed rule write is not an unperformed mutation just because
+        // notification or effective-rule readback fails.
+        let same_binding=|| -> Result<()>{
+            ensure!(identity(&selection.workspace.root)?==selection.workspace.root_id&&identity(&selection.workspace.state)?==selection.workspace.state_id,"workspace or index replaced");
+            Ok(())
+        };
+        let effective_excluded=same_binding().and_then(|_|crate::exclusions::Rules::read(&selection.workspace.state)).ok().map(|r|r.excludes(&selection.relative));
+        let refresh_requested=same_binding().and_then(|_|request_exclusion_refresh(&selection.workspace.state)).is_ok();
+        Ok(ExclusionReport{schema:1,rule_committed:true,refresh_requested,effective_excluded})
+    }
+    /// Idempotent signal-only retry. Never calls set_manual or changes rules.
+    pub fn refresh_exclusions(&self,path:&Path)->Result<()>{
+        let selection=self.select(path)?;
+        ensure!(identity(&selection.workspace.root)?==selection.workspace.root_id&&identity(&selection.workspace.state)?==selection.workspace.state_id,"workspace or index replaced");
+        request_exclusion_refresh(&selection.workspace.state)
     }
     #[cfg(windows)]
     pub fn prepare_uninstall(&self)->Result<()>{
@@ -174,5 +591,171 @@ mod tests{
         assert!(!reg.exclude(&a.join("a.txt"),false).unwrap().excluded);
         assert_eq!(reg.list().unwrap().len(),2);
         assert!(reg.select(t.path()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod direct_missing_registry_tests{
+    use super::*;
+    #[test]
+    fn first_direct_attempt_drop_does_not_publish_registration(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let directory=t.path().join("registry");
+        fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
+        let record=directory.join("fixture.json");
+        let pending=Registry{directory:directory.clone()}.begin_direct_registration("fixture",&root,&state).unwrap();
+        assert!(!record.exists());drop(pending);assert!(!record.exists());
+        let pending=Registry{directory:directory.clone()}.begin_direct_registration("fixture",&root,&state).unwrap();
+        assert!(!record.exists());drop(pending);assert!(!record.exists());
+    }
+    #[test]
+    fn prior_direct_registration_missing_index_is_retained(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let directory=t.path().join("registry");
+        fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
+        let registry=Registry{directory:directory.clone()};
+        registry.check_direct_fresh("fixture",&root,&state).unwrap();assert!(!directory.exists());
+        registry.register("fixture",&root,&state,"direct",false).unwrap();
+        let record=directory.join("fixture.json");let before=fs::read(&record).unwrap();
+        assert!(registry.check_direct_fresh("fixture",&root,&state).is_err());
+        assert!(registry.register("fixture",&root,&state,"direct",false).is_err());
+        assert_eq!(fs::read(&record).unwrap(),before);assert!(fs::read_dir(&state).unwrap().next().is_none());
+    }
+}
+
+#[cfg(test)]
+mod exclusion_report_tests{
+    use super::*;
+    #[test]
+    fn notification_failure_does_not_undo_rule_and_refresh_only_keeps_custom_glob(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("index");
+        let reg=Registry{directory:t.path().join("registry")};
+        fs::create_dir(&root).unwrap();
+        reg.register("fixture",&root,&state,"native",false).unwrap();
+        let file=root.join("cache.tmp");fs::write(&file,b"own").unwrap();
+        let custom=state.join("exclusions.txt");fs::write(&custom,b"@no-defaults\nglob:*.tmp\n").unwrap();
+        let marker=state.join("sync.request");fs::create_dir(&marker).unwrap();
+        let report=reg.exclude_report(&file,true).unwrap();
+        assert!(report.rule_committed&&!report.refresh_requested);
+        assert_eq!(report.effective_excluded,Some(true));
+        let manual=state.join("exclusions.manual.txt");
+        let committed=fs::read(&manual).unwrap();assert_eq!(committed,b"path:cache.tmp\n");
+        // Retain our exact synthetic blocker under a new name, do not delete it.
+        fs::rename(&marker,state.join("owned-blocked-marker")).unwrap();
+        reg.refresh_exclusions(&file).unwrap();assert!(marker.is_file());
+        assert_eq!(fs::read(&manual).unwrap(),committed);
+        reg.refresh_exclusions(&file).unwrap();assert_eq!(fs::read(&manual).unwrap(),committed);
+        let include=reg.exclude_report(&file,false).unwrap();
+        assert!(include.rule_committed&&include.refresh_requested);
+        assert_eq!(include.effective_excluded,Some(true));
+        assert_eq!(fs::read(&manual).unwrap(),b"");assert_eq!(fs::read(&custom).unwrap(),b"@no-defaults\nglob:*.tmp\n");
+        assert!(reg.select(&file).unwrap().excluded);
+    }
+}
+
+
+#[cfg(test)]
+mod retirement_tests{
+    use super::*;
+    #[test]
+    fn retirement_retains_files_index_and_binding_and_fences_startup(){
+        let t=tempfile::tempdir().unwrap();
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");let state=t.path().join("state");let peer=t.path().join("peer");
+        fs::create_dir(&root).unwrap();fs::create_dir(&peer).unwrap();
+        reg.register("fixture",&root,&state,"direct",false).unwrap();
+        fs::write(root.join("local"),b"local").unwrap();fs::write(state.join("direct.db"),b"index-fixture").unwrap();fs::write(peer.join("remote"),b"remote").unwrap();
+        let lease=reg.admit_desktop_profile("fixture").unwrap();
+        assert!(reg.retire_with("fixture",&root,&state,|_|->Result<()>{panic!("busy must not qualify")}).is_err());
+        assert_eq!(reg.retirement_status("fixture").unwrap(),"active");
+        drop(lease);
+        let helper=reg.admit_desktop_auxiliary("fixture").unwrap();
+        let helper2=reg.admit_desktop_auxiliary("fixture").unwrap();
+        let primary=reg.admit_desktop_profile("fixture").unwrap();
+        drop(primary);
+        assert!(reg.retire_with("fixture",&root,&state,|_|->Result<()>{panic!("helper must fence retirement")}).is_err());
+        drop(helper);drop(helper2);
+        assert!(reg.retire_with("fixture",&peer,&state,|_|->Result<()>{panic!("wrong binding must not qualify")}).is_err());
+        assert!(reg.retire_with("fixture",&root,&state,|_|->Result<()>{anyhow::bail!("synthetic unresolved placeholder")}).is_err());
+        assert_eq!(reg.retirement_status("fixture").unwrap(),"active");
+        reg.retire_with("fixture",&root,&state,|_|Ok(())).unwrap();
+        let reopened=Registry{directory:reg.directory.clone()};
+        assert_eq!(reopened.retirement_status("fixture").unwrap(),"retired");
+        assert!(reopened.admit_desktop_profile("fixture").is_err());
+        assert!(reopened.admit_desktop_auxiliary("fixture").is_err());
+        assert!(reopened.select(&root.join("local")).is_err());
+        assert!(reopened.register("fixture",&root,&state,"direct",false).is_err());
+        assert!(reopened.register("another",&root,&state,"native",false).is_err());
+        assert!(reopened.list().unwrap()[0].is_retired());
+        assert_eq!(fs::read(root.join("local")).unwrap(),b"local");
+        assert_eq!(fs::read(state.join("direct.db")).unwrap(),b"index-fixture");
+        assert_eq!(fs::read(peer.join("remote")).unwrap(),b"remote");
+    }
+    #[test]
+    fn retirement_legacy_record_and_cloud_hold(){
+        let t=tempfile::tempdir().unwrap();
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root).unwrap();
+        reg.register("fixture",&root,&state,"wps",true).unwrap();
+        let record=reg.directory.join("fixture.json");let raw=fs::read(&record).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&raw).unwrap().get("retired").is_none());
+        assert!(reg.retire_with("fixture",&root,&state,|_|->Result<()>{panic!("cloud must not qualify")}).is_err());
+        assert_eq!(fs::read(&record).unwrap(),raw);
+        assert_eq!(reg.retirement_status("fixture").unwrap(),"active");
+        assert_eq!(reg.retirement_status("unknown").unwrap(),"unregistered");
+        let empty=Registry{directory:t.path().join("empty-registry")};
+        assert_eq!(empty.retirement_status("fixture").unwrap(),"unregistered");
+        assert!(!empty.directory.exists());
+        fs::create_dir(&empty.directory).unwrap();
+        assert_eq!(empty.retirement_status("fixture").unwrap(),"unregistered");
+        assert!(fs::read_dir(&empty.directory).unwrap().next().is_none());
+    }
+}
+
+
+#[cfg(all(test,windows))]
+mod retirement_existing_lock_tests{
+    use super::*;
+    #[test]
+    fn existing_workspace_lock_qualification_retains_and_rejects_hardlink(){
+        let t=tempfile::tempdir().unwrap();
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();reg.register("fixture",&root,&state,"wps",false).unwrap();
+        let record=reg.list().unwrap().pop().unwrap();
+        assert!(Registry::existing_workspace_locks(&record).is_err());
+        let work=record.root.join(crate::model::WORK);fs::create_dir(&work).unwrap();
+        let a=work.join("instance.lock");let b=record.state.join("instance.lock");
+        File::create(&a).unwrap();File::create(&b).unwrap();
+        let held=Registry::existing_workspace_locks(&record).unwrap();
+        assert_eq!(held.len(),2);assert!(Registry::existing_workspace_locks(&record).is_err());
+        drop(held);
+        let alias=work.join("owned-lock-alias");fs::hard_link(&a,&alias).unwrap();
+        assert!(Registry::existing_workspace_locks(&record).is_err());
+        assert_eq!(fs::metadata(&a).unwrap().len(),0);assert_eq!(fs::metadata(&alias).unwrap().len(),0);
+        fs::remove_file(&alias).unwrap(); // only the synthetic alias just created above
+        assert_eq!(Registry::existing_workspace_locks(&record).unwrap().len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod retirement_cloud_pending_tests{
+    use super::*;
+    #[test]
+    fn retired_cloud_pending_cannot_start_or_be_adopted(){
+        let t=tempfile::tempdir().unwrap();let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root).unwrap();
+        reg.register("fixture",&root,&state,"wps",true).unwrap();
+        fs::write(root.join("ordinary"),b"retained").unwrap();
+        reg.retire_with_policy("fixture",&root,&state,true,|_|Ok(())).unwrap();
+        let reopened=Registry{directory:reg.directory.clone()};
+        assert_eq!(reopened.retirement_status("fixture").unwrap(),"retired_pending");
+        assert!(reopened.admit_desktop_profile("fixture").is_err());
+        assert!(reopened.admit_desktop_auxiliary("fixture").is_err());
+        assert!(reopened.register("fixture",&root,&state,"wps",true).is_err());
+        assert!(reopened.select(&root.join("ordinary")).is_err());
+        let record=reopened.list().unwrap().pop().unwrap();
+        assert!(record.is_retired()&&record.cleanup_pending()&&record.cloud);
+        assert_eq!(fs::read(root.join("ordinary")).unwrap(),b"retained");
     }
 }

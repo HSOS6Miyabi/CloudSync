@@ -71,6 +71,8 @@ public final class Wps365Client {
 
     private final Wps365Config config;
     private final HttpClient http;
+    private final HttpClient heldStorageHttp;
+    private final HttpClient commitHttp;
     private volatile CookieJar cookies;
     private final String sourceCookieHash;
     private final ReentrantLock refreshLock = new ReentrantLock();
@@ -128,6 +130,10 @@ public final class Wps365Client {
                 .connectTimeout(config.connectTimeout())
                 .followRedirects(HttpClient.Redirect.NORMAL)
                 .build();
+        this.heldStorageHttp = HeldStoragePolicy.client(config.connectTimeout());
+        // API commit is a distinct non-idempotent business mutation. Never follow its redirect.
+        this.commitHttp = HttpClient.newBuilder().connectTimeout(config.connectTimeout())
+                .followRedirects(HttpClient.Redirect.NEVER).build();
         this.nextRefreshMillis.set(cookies.header().isEmpty() ? 0L
                 : System.currentTimeMillis() + ttlOrWaitMillis(cookies.ttlSeconds()));
     }
@@ -384,8 +390,14 @@ public final class Wps365Client {
     }
 
     private HttpResponse<byte[]> sendRaw(HttpRequest request) {
+        return sendRaw(request, WpsControlResponse.handler());
+    }
+
+    private HttpResponse<byte[]> sendRaw(HttpRequest request, HttpResponse.BodyHandler<byte[]> handler) {
+        if (Thread.currentThread().isInterrupted())
+            throw new Wps365Exception("Interrupted before WPS request");
         try {
-            return http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            return http.send(request, handler);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new Wps365Exception("Interrupted while calling WPS", e);
@@ -402,6 +414,13 @@ public final class Wps365Client {
 
     private Map<String, Object> sendJson(String method, String url, Map<String, String> query, Object body,
                                          Map<String, String> extraHeaders) {
+        return sendJson(method,url,query,body,extraHeaders,false);
+    }
+
+    private Map<String, Object> sendJson(String method, String url, Map<String, String> query, Object body,
+                                         Map<String, String> extraHeaders,boolean commitOnce) {
+        if(commitOnce&&(!"POST".equals(method)||body==null))throw new IllegalArgumentException("Commit requires a POST JSON body");
+        if(commitOnce&&Thread.currentThread().isInterrupted())throw new Wps365Exception("Interrupted before WPS commit");
         ensureFresh();
         String fullUrl = url;
         if (query != null && !query.isEmpty()) {
@@ -425,12 +444,20 @@ public final class Wps365Client {
             if (body == null) {
                 rb.method(method, HttpRequest.BodyPublishers.noBody());
             } else {
+                String json=Json.stringify(body);
+                HttpRequest.BodyPublisher publisher;
+                if(commitOnce){
+                    byte[] commitBytes=json.getBytes(StandardCharsets.UTF_8);
+                    var subscribed=new java.util.concurrent.atomic.AtomicBoolean();
+                    publisher=HttpRequest.BodyPublishers.fromPublisher(HttpRequest.BodyPublishers.ofInputStream(
+                            ()->subscribed.compareAndSet(false,true)?new java.io.ByteArrayInputStream(commitBytes):null),commitBytes.length);
+                }else publisher=HttpRequest.BodyPublishers.ofString(json,StandardCharsets.UTF_8);
                 rb.header("Content-Type", "application/json")
                         .header("Origin", ORIGIN)
                         .header("Referer", REFERER)
-                        .method(method, HttpRequest.BodyPublishers.ofString(Json.stringify(body), StandardCharsets.UTF_8));
+                        .method(method,publisher);
             }
-            HttpResponse<byte[]> response = sendRaw(rb.build());
+            HttpResponse<byte[]> response = commitOnce?sendCommitOnce(rb.build()):sendRaw(rb.build());
             int status = response.statusCode();
             String text = new String(response.body(), StandardCharsets.UTF_8);
             Map<String, Object> payload = null;
@@ -451,6 +478,13 @@ public final class Wps365Client {
             else errorResult = "HTTP " + status;
             WpsApiException error = new WpsApiException(status, errorResult,
                     msg.isEmpty() && payload == null ? abbreviate(text) : msg);
+            boolean transientError = status == 429 || Set.of("fileTaskDuplicated", "apiRateLimitExceede",
+                    "serviceUnavailable", "tryLate").contains(errorResult);
+            if(commitOnce){
+                if(transientError||error.isAuthError()||status>=500||(status>=300&&status<400)||successStatus)
+                    throw commitUnverified(status);
+                throw error; // retain non-retryable reported error without automatic replay
+            }
             if (!authRetried && error.isAuthError()) {
                 authRetried = true;
                 try {
@@ -460,11 +494,9 @@ public final class Wps365Client {
                     // fall through and report the original API error; attach refresh failure context.
                 }
             }
-            boolean transientError = status == 429 || Set.of("fileTaskDuplicated", "apiRateLimitExceede",
-                    "serviceUnavailable", "tryLate").contains(errorResult);
             if (transientError && transientAttempt < config.maxTransientRetries()) {
                 transientAttempt++;
-                long delay = config.retryBaseMillis() * (1L << Math.min(transientAttempt, 5));
+                long delay = Math.min(config.retryBaseMillis(), 10_000L) * (1L << Math.min(transientAttempt, 5));
                 try {
                     Thread.sleep(Math.min(delay, 10_000L));
                 } catch (InterruptedException ie) {
@@ -475,6 +507,18 @@ public final class Wps365Client {
             }
             throw error;
         }
+    }
+
+    private static WpsApiException commitUnverified(int status){
+        return new WpsApiException(status,"commitOutcomeUnverified",
+                "WPS commit result is unverified; observe the remote object before any further mutation. The SDK did not request a second commit.");
+    }
+
+    private HttpResponse<byte[]> sendCommitOnce(HttpRequest request){
+        if(Thread.currentThread().isInterrupted())throw new Wps365Exception("Interrupted before WPS commit");
+        try{return commitHttp.send(request,WpsControlResponse.handler());}
+        catch(InterruptedException e){Thread.currentThread().interrupt();throw commitUnverified(0);}
+        catch(IOException e){throw commitUnverified(0);}
     }
 
     private static String abbreviate(String text) {
@@ -539,15 +583,29 @@ public final class Wps365Client {
 
     /**
      * List every child of a group folder. {@code parentId == 0} is the group
-     * root. Pagination must end with {@code next_offset < 0}; partial or
-     * stalled listings fail closed instead of looking like remote deletions.
+     * root. For compatibility, an omitted optional next_offset is treated as
+     * the final page. This method alone is not proof of a complete snapshot.
      */
     public List<WpsFile> listFiles(long groupId, long parentId) {
+        return listFilesInternal(groupId,parentId,false).items();
+    }
+
+    /** Strict observed pagination: requires an explicit terminal marker.
+     * This still is not a provider transaction/snapshot across pages.
+     */
+    public List<WpsFile> listFilesVerified(long groupId,long parentId) {
+        return listFilesInternal(groupId,parentId,true).items();
+    }
+
+    private record ListObservation(List<WpsFile> items,boolean explicitTerminal) {}
+    private ListObservation listFilesInternal(long groupId,long parentId,boolean requireTerminal) {
         if (groupId <= 0) throw new IllegalArgumentException("groupId must be positive");
         if (parentId < 0) throw new IllegalArgumentException("parentId must be >= 0");
         LinkedHashMap<Long, WpsFile> out = new LinkedHashMap<>();
+        Map<Long,Map<String,Object>> observedStrict=requireTerminal?new LinkedHashMap<>():null;
         Set<Long> seenOffsets = new LinkedHashSet<>();
         long offset = 0;
+        boolean explicitTerminal=false;
         for (int page = 0; page < MAX_LIST_PAGES; page++) {
             if (offset < 0) throw new WpsApiException(200, "invalidPagination", "WPS listing returned a negative offset");
             if (!seenOffsets.add(offset)) {
@@ -559,12 +617,10 @@ public final class Wps365Client {
             query.put("offset", Long.toString(offset));
             query.put("count", Integer.toString(LIST_PAGE_SIZE));
             Map<String, Object> v = requestJson("GET", config.driveBase() + "/api/v5/groups/" + groupId + "/files", query, null);
-            if (!v.containsKey("next_offset")) {
-                throw new WpsApiException(200, "invalidPagination",
-                        "WPS listing for parent " + parentId + " omitted next_offset; refusing a partial snapshot");
-            }
-            long next = Json.longValue(v, "next_offset");
-            List<Object> files = Json.list(v, "files");
+            WpsResponseContracts.ListPage parsedPage = WpsResponseContracts.listing(v,requireTerminal);
+            long next = parsedPage.next();
+            if(next<0)explicitTerminal=v.containsKey("next_offset");
+            List<?> files = parsedPage.files();
             if (files.isEmpty()) {
                 if (next >= 0) {
                     throw new WpsApiException(200, "invalidPagination",
@@ -573,9 +629,10 @@ public final class Wps365Client {
                 break;
             }
             for (Object o : files) {
-                Map<String, Object> m = Json.map(o);
+                Map<String, Object> m = WpsResponseContracts.listedObject(o);
+                if(requireTerminal)WpsResponseContracts.verifyListedScope(m,groupId,parentId,observedStrict);
                 WpsFile f = parseFile(m);
-                if (f.id() == 0 || f.deleted()) continue;
+                if (f.deleted()) continue;
                 WpsFile normalized = new WpsFile(f.id(), f.groupId() == 0 ? groupId : f.groupId(),
                         f.parentId() == 0 ? parentId : f.parentId(), f.name(), f.size(), f.type(),
                         f.ctime(), f.mtime(), f.fver(), f.sha1(), false);
@@ -594,29 +651,54 @@ public final class Wps365Client {
             }
             offset = next;
         }
-        return List.copyOf(out.values());
+        return new ListObservation(List.copyOf(out.values()),explicitTerminal);
     }
 
     /** Return a direct child with the exact display name, if present. */
     public Optional<WpsFile> findChild(long groupId, long parentId, String name) {
-        for (WpsFile f : listFiles(groupId, parentId)) {
-            if (f.name().equals(name)) return Optional.of(f);
+        return findChildInternal(groupId,parentId,name,false);
+    }
+
+    /** Lookup from explicitly terminal pagination; suitable for absence-sensitive callers. */
+    public Optional<WpsFile> findChildVerified(long groupId,long parentId,String name) {
+        return findChildInternal(groupId,parentId,name,true);
+    }
+
+    // Preserve an actually observed legacy positive match; a missing optional
+    // terminal marker is not evidence that a missing name is safe to create.
+    private Optional<WpsFile> findChildForUpload(long groupId,long parentId,String name) {
+        ListObservation observation=listFilesInternal(groupId,parentId,false);
+        for(WpsFile f:observation.items())if(f.name().equals(name))return Optional.of(f);
+        if(!observation.explicitTerminal())throw new WpsApiException(200,"invalidPagination",
+                "WPS listing omitted terminal marker; cannot establish target absence for upload");
+        return Optional.empty();
+    }
+
+    private Optional<WpsFile> findChildInternal(long groupId,long parentId,String name,boolean verified) {
+        for(WpsFile f: verified?listFilesVerified(groupId,parentId):listFiles(groupId,parentId)){
+            if(f.name().equals(name))return Optional.of(f);
         }
         return Optional.empty();
     }
 
     /** Fetch metadata for a stable file id ({@code include=group}). */
     public WpsFile getMetadata(long fileId) {
+        return parseFile(getMetadataObject(fileId));
+    }
+
+    private Map<String,Object> getMetadataObject(long fileId) {
         if (fileId <= 0) throw new IllegalArgumentException("fileId must be positive");
         Map<String, String> query = new LinkedHashMap<>();
         query.put("include", "group");
         Map<String, Object> v = requestJson("GET", config.driveBase() + "/api/v5/files/" + fileId + "/metadata", query, null);
-        Map<String, Object> info = Json.map(v.get("fileinfo"));
-        if (info == null) info = Json.map(v.get("data"));
-        if (info == null) info = v;
-        WpsFile f = parseFile(info);
-        if (f.id() == 0) throw new WpsApiException(200, "invalidResponse", "WPS metadata response has no file id");
-        return f;
+        Map<String,Object> nested=Json.map(v.get("result"));
+        boolean top=v.containsKey("fileinfo"),data=v.containsKey("data"),inner=nested!=null&&nested.containsKey("fileinfo");
+        if((top?1:0)+(data?1:0)+(inner?1:0)>1)
+            throw new WpsApiException(200,"invalidMetadata","WPS metadata response has ambiguous wrappers");
+        Map<String,Object> info=top?Json.map(v.get("fileinfo")):data?Json.map(v.get("data")):inner?Json.map(nested.get("fileinfo")):v;
+        if(info==null)throw new WpsApiException(200,"invalidMetadata","WPS metadata response is malformed");
+        WpsResponseContracts.metadataIdentity(info,fileId);
+        return info;
     }
 
     private static WpsFile parseFile(Map<String, Object> m) {
@@ -797,7 +879,7 @@ public final class Wps365Client {
                         .header("Referer", config.driveBase() + "/")
                         .header("Accept", "application/octet-stream")
                         .GET().build();
-                HttpResponse<byte[]> response = sendRaw(request);
+                HttpResponse<byte[]> response = sendRaw(request, HttpResponse.BodyHandlers.ofByteArray());
                 if (response.statusCode() != 200) {
                     last = new WpsApiException(response.statusCode(), "downloadFailed",
                             "WPS object storage returned HTTP " + response.statusCode());
@@ -820,25 +902,64 @@ public final class Wps365Client {
 
     /** Download a current file to {@code output}, creating parent directories. */
     public Path downloadFile(long groupId, long fileId, Path output) {
-        byte[] data = downloadFile(groupId, fileId);
-        writeAtomically(output, data);
+        // Historical download-only permission path, using the issued signed
+        // URL and actual bytes. This does not claim independent metadata proof.
+        writeAtomically(output,downloadFile(groupId,fileId));
         return output;
     }
 
-    private static void writeAtomically(Path output, byte[] data) {
+    /** Download with independently compared before/after current metadata and SHA-1/size. */
+    public byte[] downloadFileVerified(long groupId,long fileId) {
+        Map<String,Object> info=getMetadataObject(fileId);
+        WpsFile expected=parseFile(info);
+        WpsResponseContracts.admitUpdate(groupId,expected.parentId(),expected.name(),expected);
+        WpsResponseContracts.verifyUpdate(info,expected);
+        byte[] data=downloadFile(groupId,fileId);
+        verifyDownloadedBytes(expected,data);
+        WpsResponseContracts.verifyUpdate(getMetadataObject(fileId),expected);
+        return data;
+    }
+
+    /** Strict verified download then the ordinary Path publication contract. */
+    public Path downloadFileVerified(long groupId,long fileId,Path output) {
+        writeAtomically(output,downloadFileVerified(groupId,fileId));
+        return output;
+    }
+
+    static void verifyDownloadedBytes(WpsFile expected,byte[] data){
+        if(data.length!=expected.size()||!Checksums.sha1Hex(data).equalsIgnoreCase(expected.sha1()))
+            throw new WpsIntegrityException("WPS current file bytes do not match the observed metadata");
+    }
+
+    @FunctionalInterface interface AtomicMove {
+        Path move(Path source,Path target,java.nio.file.CopyOption... options)throws IOException;
+    }
+    static void writeAtomically(Path output,byte[] data){
+        writeAtomically(output,data,Files::move);
+    }
+    static void writeAtomically(Path output, byte[] data,AtomicMove move) {
+        Path abs=output.toAbsolutePath();
+        Path parent=abs.getParent();
+        Path tmp=abs.resolveSibling(abs.getFileName()+".wps-tmp-"+UUID.randomUUID());
+        boolean created=false;
         try {
-            Path abs = output.toAbsolutePath();
-            Path parent = abs.getParent();
-            if (parent != null) Files.createDirectories(parent);
-            Path tmp = abs.resolveSibling(abs.getFileName() + ".wps-tmp-" + UUID.randomUUID());
-            Files.write(tmp, data, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-            try {
-                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException e) {
-                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING);
+            if(parent!=null)Files.createDirectories(parent);
+            try(var out=Files.newOutputStream(tmp,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE)){
+                created=true;
+                out.write(data);
             }
-        } catch (IOException e) {
-            throw new Wps365Exception("Failed to write " + output + ": " + e.getMessage(), e);
+            // Legacy Path download supports providers without atomic replacement.
+            // Only the documented unsupported-atomic case permits fallback; a
+            // generic I/O failure is not evidence that a second replacement is safe.
+            try {
+                move.move(tmp,abs,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);
+            } catch(java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                move.move(tmp,abs,StandardCopyOption.REPLACE_EXISTING);
+            }
+            created=false;
+        } catch(IOException e) {
+            if(created)try{Files.deleteIfExists(tmp);}catch(IOException cleanup){e.addSuppressed(cleanup);}
+            throw new Wps365Exception("Failed to write "+output+": "+e.getMessage(),e);
         }
     }
 
@@ -847,6 +968,7 @@ public final class Wps365Client {
             Thread.sleep(millis);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            throw new Wps365Exception("Interrupted while waiting to retry WPS download", e);
         }
     }
 
@@ -992,7 +1114,7 @@ public final class Wps365Client {
     public WpsFile uploadFile(long groupId, long parentId, String name, byte[] content) {
         validateName(name);
         if (content == null) throw new IllegalArgumentException("content is required");
-        WpsFile existing = findChild(groupId, parentId, name).orElse(null);
+        WpsFile existing = findChildForUpload(groupId, parentId, name).orElse(null);
         if (existing != null && existing.isFolder()) {
             throw new IllegalArgumentException("A folder named '" + name + "' already exists under parent " + parentId);
         }
@@ -1014,7 +1136,7 @@ public final class Wps365Client {
     public WpsFile uploadFile(long groupId, long parentId, String name, Path source) {
         validateName(name);
         if (source == null) throw new IllegalArgumentException("source is required");
-        WpsFile existing = findChild(groupId, parentId, name).orElse(null);
+        WpsFile existing = findChildForUpload(groupId, parentId, name).orElse(null);
         if (existing != null && existing.isFolder()) {
             throw new IllegalArgumentException("A folder named '" + name + "' already exists under parent " + parentId);
         }
@@ -1032,6 +1154,19 @@ public final class Wps365Client {
     private WpsFile uploadInternal(long groupId, long parentId, String name, byte[] content, Path source, WpsFile existing) {
         if (groupId <= 0) throw new IllegalArgumentException("groupId must be positive");
         if (parentId < 0) throw new IllegalArgumentException("parentId must be >= 0");
+        WpsResponseContracts.admitUpdate(groupId,parentId,name,existing);
+        // Ordinary positive files on the default filesystem use one held source;
+        // other providers retain their previous route.
+        if(source!=null&&source.getFileSystem().equals(java.nio.file.FileSystems.getDefault())){
+            try{
+                var attrs=Files.readAttributes(source,java.nio.file.attribute.BasicFileAttributes.class,java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                if(HeldUploadSource.supportsIdentity(attrs)){
+                    try(HeldUploadSource held=HeldUploadSource.open(source,attrs)){
+                        return uploadHeld(groupId,parentId,name,held,existing);
+                    }
+                }
+            }catch(IOException e){throw new Wps365Exception("Cannot qualify held upload source",e);}
+        }
         long size;
         Checksums.Digests digests;
         try {
@@ -1049,7 +1184,7 @@ public final class Wps365Client {
         if (existing != null) {
             verifyUnchanged(existing, "before upload");
         } else {
-            Optional<WpsRapidUpload> rapid = rapidUploadLookup(size, digests.md5(), digests.sha1(), digests.sha256());
+            Optional<WpsRapidUpload> rapid = strictUploadRapidLookup(size, digests.md5(), digests.sha1(), digests.sha256());
             if (rapid.isPresent()) {
                 // Some deployments expect the rapid-capable ticket context before accepting commit.
                 createUploadTicket(groupId, parentId, name, size, digests, null, true);
@@ -1063,10 +1198,10 @@ public final class Wps365Client {
                 commit.put("size", size);
                 commit.put("store", rapid.get().store());
                 commit.put("storekey", rapid.get().key());
-                return postCommit(commit, groupId, parentId, name, size);
+                return postCommit(commit, groupId, parentId, name, size, digests.sha1(), null);
             }
             if (size >= config.blockThresholdBytes()) {
-                return blockUpload(groupId, parentId, name, source, content, size, digests);
+                return blockUpload(groupId, parentId, name, source, content, size, digests, null);
             }
         }
         Map<String, Object> ticket = createUploadTicket(groupId, parentId, name, size, digests, existing, existing == null);
@@ -1076,7 +1211,64 @@ public final class Wps365Client {
         } catch (IOException e) {
             throw new Wps365Exception("Cannot read upload source: " + e.getMessage(), e);
         }
-        return uploadViaTicket(ticket, groupId, parentId, name, size, digests, bytes, existing);
+        return uploadViaTicket(ticket, groupId, parentId, name, size, digests, bytes, null, existing);
+    }
+
+    private WpsFile uploadHeld(long groupId,long parentId,String name,HeldUploadSource held,WpsFile existing)throws IOException{
+        long size=held.size();Checksums.Digests digests=held.digests();
+        if(existing!=null)verifyUnchanged(existing,"before upload");
+        else{
+            Optional<WpsRapidUpload> rapid=strictUploadRapidLookup(size,digests.md5(),digests.sha1(),digests.sha256());
+            if(rapid.isPresent()){
+                createUploadTicket(groupId,parentId,name,size,digests,null,true);
+                held.recheck();
+                Map<String,Object> commit=new LinkedHashMap<>();
+                commit.put("etag",rapid.get().etag());commit.put("groupid",groupId);commit.put("key",rapid.get().key());
+                commit.put("name",name);commit.put("parentid",parentId);commit.put("sha1",digests.sha1());
+                commit.put("size",size);commit.put("store",rapid.get().store());commit.put("storekey",rapid.get().key());
+                return postCommit(commit,groupId,parentId,name,size,digests.sha1(),null);
+            }
+            if(size>=config.blockThresholdBytes())
+                return blockUpload(groupId,parentId,name,null,null,size,digests,held);
+        }
+        Map<String,Object> ticket=createUploadTicket(groupId,parentId,name,size,digests,existing,existing==null);
+        return uploadViaTicket(ticket,groupId,parentId,name,size,digests,null,held,existing);
+    }
+
+    // Uploads may proceed to a fresh PUT only on the documented explicit miss.
+    // Keep the historical public best-effort Optional lookup unchanged.
+    private Optional<WpsRapidUpload> strictUploadRapidLookup(long size,String md5,String sha1,String sha256) {
+        ensureFresh();
+        String url=appendQuery(config.driveBase()+"/api/v5/files/rapidupload",
+                "size",Long.toString(size),"md5",md5,"sha1",sha1,"sha256",sha256);
+        var request=HttpRequest.newBuilder(URI.create(url)).timeout(config.requestTimeout())
+                .header("Cookie",cookies.header()).header("Accept","application/json")
+                .header("User-Agent",config.userAgent()).GET().build();
+        HttpResponse<byte[]> response;
+        try { response=sendRaw(request); }
+        catch(Wps365Exception e) { throw new WpsApiException(0,"rapidLookupUnverified","WPS rapid lookup unavailable; object upload not started"); }
+        final int status=response.statusCode();
+        Map<String,Object> raw;
+        try { raw=Json.map(Json.parse(new String(response.body(),StandardCharsets.UTF_8))); }
+        catch(RuntimeException e) { throw new WpsApiException(status,"rapidLookupUnverified","WPS rapid response malformed; object upload not started"); }
+        if(raw==null)throw new WpsApiException(status,"rapidLookupUnverified","WPS rapid response malformed; object upload not started");
+        Object result=raw.get("result");
+        boolean outerFields=raw.containsKey("store")||raw.containsKey("etag")||raw.containsKey("key");
+        if(status==403&&"fileNotExists".equals(result)&&!outerFields)return Optional.empty();
+        if(status!=200||(raw.containsKey("result")&&!"ok".equals(result)&&!(result instanceof Map<?,?>)))
+            throw new WpsApiException(status,"rapidLookupUnverified","WPS rapid lookup unavailable; object upload not started");
+        Map<String,Object> payload=raw;
+        if(result instanceof Map<?,?>){
+            if(outerFields)throw new WpsApiException(status,"rapidLookupUnverified","WPS rapid response ambiguous; object upload not started");
+            payload=Json.map(result);
+        }
+        Object store=payload.get("store"),etag=payload.get("etag"),key=payload.get("key");
+        if(!(store instanceof String ss)||!(etag instanceof String ee)||!(key instanceof String kk)||
+                ss.isEmpty()||ss.length()>8192||ee.isEmpty()||ee.length()>8192||kk.isEmpty()||kk.length()>8192)
+            throw new WpsApiException(status,"rapidLookupUnverified","WPS rapid hit identity unavailable; object upload not started");
+        String normalized=Checksums.normalizeEtag(ee);
+        if(normalized.isEmpty())throw new WpsApiException(status,"rapidLookupUnverified","WPS rapid hit identity unavailable; object upload not started");
+        return Optional.of(new WpsRapidUpload(ss,normalized,kk));
     }
 
     /** Official rapid-upload lookup; a miss or transient error returns empty. */
@@ -1101,16 +1293,7 @@ public final class Wps365Client {
     }
 
     private void verifyUnchanged(WpsFile existing, String when) {
-        if (existing.id() <= 0) throw new IllegalArgumentException("existing target has no file id");
-        WpsFile current = getMetadata(existing.id());
-        boolean fverChanged = current.fver() != existing.fver();
-        boolean sizeChanged = existing.size() >= 0 && current.size() != existing.size();
-        boolean shaChanged = !existing.sha1().isEmpty() && !existing.sha1().equalsIgnoreCase(current.sha1());
-        if (fverChanged || sizeChanged || shaChanged) {
-            throw new WpsApiException(0, "versionConflict", "WPS target " + existing.id() + " changed " + when
-                    + " (fver " + existing.fver() + " -> " + current.fver() + ", size " + existing.size()
-                    + " -> " + current.size() + ")");
-        }
+        WpsResponseContracts.verifyUpdate(getMetadataObject(existing.id()),existing);
     }
 
     private Map<String, Object> createUploadTicket(long groupId, long parentId, String name, long size,
@@ -1141,7 +1324,7 @@ public final class Wps365Client {
     }
 
     private WpsFile uploadViaTicket(Map<String, Object> ticket, long groupId, long parentId, String name, long size,
-                                    Checksums.Digests digests, byte[] bytes, WpsFile existing) {
+                                    Checksums.Digests digests, byte[] bytes, HeldUploadSource held, WpsFile existing) {
         String method = Json.string(ticket, "method").trim().toUpperCase(java.util.Locale.ROOT);
         if (method.isEmpty()) method = "PUT";
         String uploadUrl = Json.string(ticket, "url", "upload_url");
@@ -1157,13 +1340,24 @@ public final class Wps365Client {
         if (responseSpec == null) responseSpec = Map.of();
         boolean multipart = method.equals("POST") && !formData.isEmpty();
         String boundary = multipart ? "----Wps365Sdk" + UUID.randomUUID().toString().replace("-", "") : null;
-        byte[] payload = multipart ? buildMultipart(formData, "file", name, bytes, boundary) : bytes;
-        HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(uploadUrl)).timeout(config.downloadTimeout());
+        HttpRequest.BodyPublisher payload;
+        if(held!=null){
+            try{
+                var fileBody=held.publisher();
+                payload=multipart?streamMultipart(formData,"file",name,fileBody,boundary):fileBody;
+            }catch(IOException e){throw new Wps365Exception("Held upload source changed before storage request",e);}
+        }else{
+            payload=HttpRequest.BodyPublishers.ofByteArray(multipart?buildMultipart(formData,"file",name,bytes,boundary):bytes);
+        }
+        URI target = held!=null?HeldStoragePolicy.target(uploadUrl,config.driveBase()):URI.create(uploadUrl);
+        HttpRequest.Builder rb = HttpRequest.newBuilder(target).timeout(config.downloadTimeout());
         String contentType = "application/octet-stream";
         if (multipart) contentType = "multipart/form-data; boundary=" + boundary;
         if (headers != null) {
             for (Map.Entry<String, Object> e : headers.entrySet()) {
                 if (e.getKey().equalsIgnoreCase("content-length")) continue;
+                if(held!=null&&HeldStoragePolicy.prohibitedHeader(e.getKey()))
+                    throw new Wps365Exception("Held storage ticket contains a prohibited session header");
                 if (multipart && e.getKey().equalsIgnoreCase("content-type")) continue;
                 if (e.getValue() != null) rb.header(e.getKey(), String.valueOf(e.getValue()));
             }
@@ -1175,8 +1369,13 @@ public final class Wps365Client {
         if (headers == null || headers.keySet().stream().noneMatch(k -> k.equalsIgnoreCase("user-agent"))) {
             rb.header("User-Agent", config.userAgent());
         }
-        rb.method(method, HttpRequest.BodyPublishers.ofByteArray(payload));
-        HttpResponse<byte[]> response = sendRaw(rb.build());
+        rb.method(method, payload);
+        HttpResponse<byte[]> response;
+        if(held!=null){
+            try{response=heldStorageHttp.send(rb.build(),WpsControlResponse.handler());held.requireVerified();}
+            catch(InterruptedException e){Thread.currentThread().interrupt();throw new Wps365Exception("Interrupted held storage request",e);}
+            catch(IOException e){throw new Wps365Exception("Held storage request or byte verification failed; no commit was issued",e);}
+        }else response=sendRaw(rb.build());
         int status = response.statusCode();
         if (!expectedStatus(responseSpec, status)) {
             throw new WpsApiException(status, "uploadFailed",
@@ -1206,7 +1405,25 @@ public final class Wps365Client {
         commit.put("store", store);
         commit.put("storekey", commitKey);
         if (existing != null) verifyUnchanged(existing, "before commit");
-        return postCommit(commit, groupId, parentId, name, size);
+        return postCommit(commit, groupId, parentId, name, size, digests.sha1(), existing);
+    }
+
+    private static HttpRequest.BodyPublisher streamMultipart(Map<String,Object> formData,String fileField,String filename,
+                                                              HttpRequest.BodyPublisher fileBody,String boundary){
+        try{
+            ByteArrayOutputStream prefix=new ByteArrayOutputStream(4096);
+            for(Map.Entry<String,Object> e:formData.entrySet()){
+                prefix.write(("--"+boundary+"\r\n").getBytes(StandardCharsets.UTF_8));
+                prefix.write(("Content-Disposition: form-data; name=\""+e.getKey().replace("\"","%22")+"\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                prefix.write(String.valueOf(e.getValue()).getBytes(StandardCharsets.UTF_8));prefix.write("\r\n".getBytes(StandardCharsets.UTF_8));
+            }
+            prefix.write(("--"+boundary+"\r\n").getBytes(StandardCharsets.UTF_8));
+            String safe=filename.replace("\"","%22").replace("\r","").replace("\n","");
+            prefix.write(("Content-Disposition: form-data; name=\""+fileField+"\"; filename=\""+safe+"\"\r\n").getBytes(StandardCharsets.UTF_8));
+            prefix.write("Content-Type: application/octet-stream\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            byte[] suffix=("\r\n--"+boundary+"--\r\n").getBytes(StandardCharsets.UTF_8);
+            return HttpRequest.BodyPublishers.concat(HttpRequest.BodyPublishers.ofByteArray(prefix.toByteArray()),fileBody,HttpRequest.BodyPublishers.ofByteArray(suffix));
+        }catch(IOException e){throw new Wps365Exception("Cannot frame held multipart request",e);}
     }
 
     private static byte[] buildMultipart(Map<String, Object> formData, String fileField, String filename, byte[] bytes,
@@ -1285,30 +1502,30 @@ public final class Wps365Client {
         }
     }
 
-    private WpsFile postCommit(Map<String, Object> body, long groupId, long parentId, String name, long size) {
-        Map<String, Object> v = requestJson("POST", config.driveBase() + "/api/v5/files/file", Map.of(), body);
-        Map<String, Object> info = Json.map(v.get("fileinfo"));
-        if (info == null) info = Json.map(v.get("data"));
-        if (info == null && (v.containsKey("id") || v.containsKey("fileid"))) info = v;
-        WpsFile f = info == null ? null : parseFile(info);
-        if (f == null || f.id() == 0) {
-            f = findChild(groupId, parentId, name).orElse(null);
+    private WpsFile postCommit(Map<String, Object> body, long groupId, long parentId, String name, long size,
+                               String expectedSha1, WpsFile existing) {
+        Map<String, Object> response = sendJson("POST", config.driveBase() + "/api/v5/files/file", Map.of(), body,Map.of(),true);
+        WpsResponseContracts.CommitIdentity identity = WpsResponseContracts.commitIdentity(response);
+        WpsResponseContracts.verify(identity, groupId, parentId, name, size, expectedSha1, existing);
+        // Native FileInfo does not guarantee all scope/byte fields. The actual
+        // positive committed ID and version are mandatory. Obtain any missing
+        // evidence from that exact stable ID, never a same-name listing.
+        if (identity.needsMetadata()) {
+            Map<String,Object> metadata = getMetadataObject(identity.id());
+            WpsResponseContracts.CommitIdentity verified = WpsResponseContracts.commitIdentity(Json.obj("fileinfo",metadata));
+            WpsResponseContracts.verify(verified, groupId, parentId, name, size, expectedSha1, existing);
+            if (verified.id() != identity.id() || verified.version() != identity.version())
+                throw new WpsApiException(200, "commitResponseUnverified",
+                        "WPS committed revision changed before metadata verification; remote outcome unverified");
+            identity = verified;
         }
-        if (f == null || f.id() == 0) {
-            throw new WpsApiException(200, "invalidResponse",
-                    "WPS commit succeeded but returned no fileinfo for '" + name + "'");
-        }
-        String type = f.type().isEmpty() ? "file" : f.type();
-        String fname = f.name().isEmpty() ? name : f.name();
-        return new WpsFile(f.id(), f.groupId() == 0 ? groupId : f.groupId(),
-                f.parentId() == 0 ? parentId : f.parentId(), fname, f.size() == 0 ? size : f.size(),
-                type, f.ctime(), f.mtime(), f.fver(), f.sha1(), false);
+        return WpsResponseContracts.confirmedFile(identity);
     }
 
     // ------------------------------------------------------ native block upload
 
     private WpsFile blockUpload(long groupId, long parentId, String name, Path source, byte[] content,
-                                long size, Checksums.Digests digests) {
+                                long size, Checksums.Digests digests, HeldUploadSource held) {
         Map<String, Object> create = new LinkedHashMap<>();
         create.put("file_id", "0");
         create.put("group_id", Long.toString(groupId));
@@ -1331,24 +1548,32 @@ public final class Wps365Client {
         if (minPart <= 0) minPart = 5L * 1024 * 1024;
         if (maxPart <= 0) maxPart = 5L * 1024 * 1024 * 1024;
         if (maxParts <= 0) maxParts = 10_000;
+        maxParts = Math.min(maxParts, 10_000L);
+        if(size<=0||minPart>maxPart)throw new Wps365Exception("WPS block limits are inconsistent");
         long partSize = config.blockPartSize() > 0 ? config.blockPartSize() : Math.max(minPart, 10L * 1024 * 1024);
         partSize = Math.max(minPart, Math.min(maxPart, partSize));
-        long count = (size + partSize - 1) / partSize;
+        long count = 1+(size-1)/partSize;
         if (count > maxParts) {
-            partSize = Math.max(minPart, Math.min(maxPart, (size + maxParts - 1) / maxParts));
-            count = (size + partSize - 1) / partSize;
+            partSize = Math.max(minPart, Math.min(maxPart, 1+(size-1)/maxParts));
+            count = 1+(size-1)/partSize;
         }
-        if (partSize <= 0 || count < 1 || count > maxParts || partSize > Integer.MAX_VALUE) {
+        if (partSize <= 0 || count < 1 || count > maxParts || count > 10_000 || (held==null&&partSize > Integer.MAX_VALUE-8L)) {
             throw new Wps365Exception("WPS block limits are unusable: partSize=" + partSize + ", parts=" + count + ", max=" + maxParts);
         }
+        HeldUploadSource.BlockSequence sequence;
+        try{sequence=held==null?null:held.blockSequence();}
+        catch(IOException e){throw new Wps365Exception("Cannot begin held block sequence",e);}
         List<Object> partInfos = new ArrayList<>();
         long lastLen = 0;
         for (long part = 1; part <= count; part++) {
             long offset = (part - 1) * partSize;
             long len = Math.min(partSize, size - offset);
             lastLen = len;
-            byte[] data = readPart(source, content, offset, len);
-            String md5 = Checksums.md5Hex(data);
+            byte[] data = sequence==null?readPart(source, content, offset, len):null;
+            HeldUploadSource.BlockSequence.BlockPart heldPart;
+            try{heldPart=sequence==null?null:sequence.part(offset,len);}
+            catch(IOException e){throw new Wps365Exception("Cannot prepare held block part",e);}
+            String md5 = heldPart==null?Checksums.md5Hex(data):heldPart.md5();
             Map<String, Object> ticketReq = new LinkedHashMap<>();
             ticketReq.put("key", key);
             ticketReq.put("store", store);
@@ -1359,12 +1584,18 @@ public final class Wps365Client {
             Map<String, Object> ticket = sendJson("PUT", config.driveBase() + "/api/v5/files/upload/block",
                     Map.of(), ticketReq, Map.of("X-Content-MD5", md5));
             Map<String, Object> responseSpec = Json.map(ticket.get("response"));
-            StorageResponse partResponse = executeTicket(ticket, data);
+            StorageResponse partResponse;
+            try{
+                partResponse=heldPart==null?executeTicket(ticket,data):executeHeldBlockTicket(ticket,heldPart.publisher(),false);
+                if(heldPart!=null)sequence.accept(heldPart);
+            }catch(IOException e){throw new Wps365Exception("Held block part was not verified; no merge was issued",e);}
             String etag = Checksums.normalizeEtag(partResponse.headers().firstValue("ETag").orElse(""));
             if (etag.isEmpty()) etag = Checksums.normalizeEtag(resolveArg(Json.string(responseSpec, "args_etag"), null, partResponse.headers()));
             if (etag.isEmpty()) throw new Wps365Exception("WPS block part " + part + " returned no ETag");
             partInfos.add(Json.obj("part_number", part, "etag", etag, "md5", md5));
         }
+        if(sequence!=null)try{sequence.requireVerified();}
+        catch(IOException e){throw new Wps365Exception("Held block sequence was not verified; no merge was issued",e);}
         Map<String, Object> mergeReq = new LinkedHashMap<>();
         mergeReq.put("group_id", Long.toString(groupId));
         mergeReq.put("parent_id", Long.toString(parentId));
@@ -1375,7 +1606,7 @@ public final class Wps365Client {
         mergeReq.put("key", key);
         mergeReq.put("part_infos", partInfos);
         Map<String, Object> mergeTicket = requestJson("POST", config.driveBase() + "/api/v5/files/upload/block/merge", Map.of(), mergeReq);
-        StorageResponse mergeResponse = executeTicket(mergeTicket, new byte[0]);
+        StorageResponse mergeResponse=sequence==null?executeTicket(mergeTicket,new byte[0]):executeHeldBlockTicket(mergeTicket,null,true);
         String mergeText = new String(mergeResponse.body(), StandardCharsets.UTF_8);
         String etag = Checksums.normalizeEtag(Checksums.xmlTag(mergeText, "ETag"));
         if (etag.isEmpty()) etag = Checksums.normalizeEtag(mergeResponse.headers().firstValue("ETag").orElse(""));
@@ -1390,7 +1621,7 @@ public final class Wps365Client {
         commit.put("size", size);
         commit.put("store", store);
         commit.put("storekey", key);
-        return postCommit(commit, groupId, parentId, name, size);
+        return postCommit(commit, groupId, parentId, name, size, digests.sha1(), null);
     }
 
     private static byte[] readPart(Path source, byte[] content, long offset, long len) {
@@ -1407,6 +1638,44 @@ public final class Wps365Client {
         } catch (IOException e) {
             throw new Wps365Exception("Failed to read block source " + source + ": " + e.getMessage(), e);
         }
+    }
+
+    /** Held block parts and merge acknowledgements use the isolated storage client. */
+    private StorageResponse executeHeldBlockTicket(Map<String,Object> ticket,HttpRequest.BodyPublisher source,boolean merge){
+        String url=Json.string(ticket,"url");
+        URI target=HeldStoragePolicy.target(url,config.driveBase());
+        String method=Json.string(ticket,"method").trim().toUpperCase(java.util.Locale.ROOT);
+        if(method.isEmpty())method="PUT";
+        if((!merge&&!method.equals("PUT"))||(merge&&!method.equals("PUT")&&!method.equals("POST")))
+            throw new Wps365Exception("Unsupported held block storage method");
+        Map<String,Object> req=Json.map(ticket.get("request"));
+        Map<String,Object> headers=req==null?null:Json.map(req.get("headers"));
+        if(!merge&&req!=null&&req.containsKey("body_data"))
+            throw new Wps365Exception("Held block ticket cannot replace source bytes");
+        if(merge){
+            Object value=req==null?null:req.get("body_data");
+            if(value!=null&&!(value instanceof String))throw new Wps365Exception("Invalid held block merge body");
+            byte[] body=value==null?new byte[0]:((String)value).getBytes(StandardCharsets.UTF_8);
+            var once=new java.util.concurrent.atomic.AtomicBoolean();
+            source=body.length==0?HttpRequest.BodyPublishers.noBody():HttpRequest.BodyPublishers.fromPublisher(HttpRequest.BodyPublishers.ofInputStream(
+                ()->once.compareAndSet(false,true)?new java.io.ByteArrayInputStream(body):null),body.length);
+        }
+        HttpRequest.Builder rb=HttpRequest.newBuilder(target).timeout(config.downloadTimeout());
+        boolean hasUa=false;
+        if(headers!=null)for(var e:headers.entrySet()){
+            if(e.getKey().equalsIgnoreCase("content-length"))continue;
+            if(HeldStoragePolicy.prohibitedHeader(e.getKey()))throw new Wps365Exception("Held block ticket contains prohibited session header");
+            if(e.getValue()!=null){rb.header(e.getKey(),String.valueOf(e.getValue()));if(e.getKey().equalsIgnoreCase("user-agent"))hasUa=true;}
+        }
+        if(!hasUa)rb.header("User-Agent",config.userAgent());
+        HttpResponse<byte[]> response;
+        try{response=heldStorageHttp.send(rb.method(method,source).build(),WpsControlResponse.handler());}
+        catch(InterruptedException e){Thread.currentThread().interrupt();throw new Wps365Exception("Interrupted held block storage request",e);}
+        catch(IOException e){throw new Wps365Exception("Held block storage request unverified",e);}
+        Map<String,Object> responseSpec=Json.map(ticket.get("response"));
+        if(!expectedStatus(responseSpec==null?Map.of():responseSpec,response.statusCode()))
+            throw new Wps365Exception("Held block storage request rejected");
+        return new StorageResponse(response.statusCode(),response.headers(),response.body());
     }
 
     /** Execute a direct-storage upload ticket without adding WPS cookies. */

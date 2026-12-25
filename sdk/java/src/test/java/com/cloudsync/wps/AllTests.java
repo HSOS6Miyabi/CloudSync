@@ -128,12 +128,24 @@ public final class AllTests {
 
     public static void main(String[] args) {
         test("auth: islogin, spaces, cookie rotation and invalid-session errors", AllTests::authRefreshAndSpaces);
+        test("auth: legacy sessionFile format/reuse/rotation (fake loopback)", AllTests::legacySessionFileReuseAndRotation);
         test("direct: paginated listing, metadata and exact child lookup", AllTests::listingMetadataAndPagination);
+        test("direct: closed listing and commit response contracts (pure)", () -> WpsResponseContractsTest.main(new String[0]));
+        test("direct: held source byte identity and replay refusal (local)", () -> HeldUploadSourceTest.main(new String[0]));
+        test("direct: held storage endpoint and credential boundary (pure)", () -> HeldStoragePolicyTest.main(new String[0]));
+        test("direct: held block sequence and byte integrity (local)", () -> HeldBlockSourceTest.main(new String[0]));
+        test("direct: bounded control response (loopback)", () -> WpsControlResponseTest.main(new String[0]));
+        test("direct: interrupted download retry (loopback)", () -> WpsDownloadCancellationTest.main(new String[0]));
+        test("direct: current target metadata and atomic download publication (local)", () -> WpsMetadataAtomicTest.main(new String[0]));
         test("direct: mkdir, rename, move, copy, delete", AllTests::directMutations);
         test("direct: raw PUT, multipart update, rapid hit and native block upload", AllTests::uploadModesAndRapidBlock);
+        test("direct: commit failure after side effect and interruption (loopback)", () -> WpsCommitNoReplayTest.main(new String[0]));
+        test("direct: rapid lookup contract and no blind upload fallback (loopback)", () -> WpsStrictRapidUploadTest.main(new String[0]));
         test("direct: history list, verified download and recover", AllTests::historyFlow);
         test("direct: stale version protection", AllTests::versionConflictProtection);
         test("nio: fixed group create/write/read/move/copy/delete/append/attrs", AllTests::nioFixedGroup);
+        test("nio: sparse truncate/seek and overflow safety (mock)", () -> WpsNioSparseChannelTest.main(new String[0]));
+        test("nio: legacy delete-on-close exact opened object (loopback)", () -> WpsNioDeleteOnCloseTest.main(new String[0]));
         test("nio: root spaces, wps365 URI, authority form and ServiceLoader installation", AllTests::nioRootSpacesAndServiceLoader);
         test("nio: fixed sub-folder root", AllTests::nioFixedSubfolderRoot);
         test("sync: download mirror, idempotence and extraneous deletion", AllTests::syncDownloadMirror);
@@ -163,6 +175,33 @@ public final class AllTests {
     }
 
     // ------------------------------------------------------------- direct API
+
+    private static void legacySessionFileReuseAndRotation() throws Exception {
+        Path own = Files.createTempDirectory("wps-sdk-fake-legacy-compat-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            Path path = own.resolve("session.json");
+            Wps365Config config = srv.config().toBuilder().sessionFile(path).build();
+            String hash = Checksums.hex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(config.cookie().getBytes(StandardCharsets.UTF_8)));
+            String otherSeed = "wps_sid=synthetic-different-source; exp=3600";
+            Files.writeString(path, Json.stringify(Json.obj("sourceCookieHash", hash,
+                    "cookie", config.cookie(), "updatedAt", "synthetic-old-format")),
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            Wps365Client first = new Wps365Client(config);
+            check(first.cookieHeader().contains("wps_sid=seed-sid"), "matching legacy source reused");
+            first.refreshSession();
+            eq(1, srv.rotations(), "one fake grant rotation");
+            Map<String,Object> saved = Json.parseObject(Files.readString(path));
+            eq(hash, Json.string(saved, "sourceCookieHash"), "legacy key unchanged");
+            eq(first.cookieHeader(), Json.string(saved, "cookie"), "legacy JSON cookie format retained");
+            check(!Json.string(saved, "updatedAt").isEmpty(), "legacy updatedAt retained");
+            Wps365Client next = new Wps365Client(config);
+            eq(first.cookieHeader(), next.cookieHeader(), "fresh old caller reuses matching legacy session");
+            eq(2, next.listSpaces().size(), "fake rotated session usable");
+            Wps365Client unrelated = new Wps365Client(config.toBuilder().cookie(otherSeed).build());
+            check(unrelated.cookieHeader().contains("synthetic-different-source"), "wrong source not adopted");
+        } finally { deleteTree(own); }
+    }
 
     private static void authRefreshAndSpaces() throws Exception {
         try (MockWpsServer srv = new MockWpsServer()) {

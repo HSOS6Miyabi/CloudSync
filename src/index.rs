@@ -41,7 +41,50 @@ pub struct Ranges{
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Mutation{pub id:String,pub path:String,pub epoch:String,pub basis:u64,pub entry:Entry}
 #[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pending{pub apply:Apply,pub mutation:Option<Mutation>}
+
+/// Original history restore request. Keep None distinct from an explicitly
+/// chosen path, even when both resolve to the same destination.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreQuery{pub id:String,pub operation:String,pub epoch:String,pub basis:u64,pub path:Option<String>}
+impl RestoreQuery{
+    pub(crate) fn validate(&self,epoch:&str)->Result<()>{
+        ensure!(self.epoch==epoch&&valid_hash(&self.operation)&&self.id.len()==32&&
+            self.id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())&&
+            self.path.as_deref().is_none_or(valid_path),"invalid restore request");
+        Ok(())
+    }
+    fn verify_mutation(&self,m:&Mutation)->Result<()>{
+        ensure!(m.id==self.operation&&m.epoch==self.epoch&&m.basis==self.basis&&valid_path(&m.path)&&
+            self.path.as_deref().is_none_or(|p|p==m.path)&&m.entry.kind=="file"&&m.entry.valid(),
+            "restore receipt binding is inconsistent");
+        Ok(())
+    }
+    fn verify_pending<'a>(&self,p:&'a Pending)->Result<&'a Mutation>{
+        let m=p.mutation.as_ref().context("restore pending mutation missing")?;
+        self.verify_mutation(m)?;
+        ensure!(p.apply.path==m.path&&p.apply.old.revision==m.basis&&p.apply.new==m.entry,
+            "restore pending state does not match its mutation");
+        Ok(m)
+    }
+}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestorePendingV1{request:RestoreQuery,pending:Pending}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaggedRestorePending{restore_pending_v1:RestorePendingV1}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PendingRecord{Restore(TaggedRestorePending),Ordinary(Pending)}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreReceiptV1{request:RestoreQuery,mutation:Mutation}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaggedRestoreReceipt{restore_receipt_v1:RestoreReceiptV1}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 pub struct ClientState{pub epoch:String,pub seq:u64,pub base:Entries,pub remote:Entries,pub observed:Entries}
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -133,6 +176,8 @@ fn flush_groups(t:&Transaction)->Result<()>{
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
         let db=Connection::open(path)?;db.set_prepared_statement_cache_capacity(128);
+        // This is a read before any normal bootstrap DDL, not a database-file age or size guess.
+        let initially_empty_schema:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",[],|r|r.get(0))?;
         crate::clientdb::register(&db)?;
         crate::range_tree::register(&db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-32768; PRAGMA temp.cache_size=-8192; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
@@ -157,7 +202,7 @@ impl Index{
         if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
         crate::catalog::init(&result.db)?;
         crate::sketch::init(&result.db)?;
-        crate::storage::init(&result.db)?;
+        crate::storage::init_with_fresh_history(&result.db,initially_empty_schema)?;
         crate::clientdb::init(&result.db)?;
         crate::range_tree::init(&result.db)?;
         result.db.execute_batch("CREATE INDEX IF NOT EXISTS entries_object_id ON entries(json_extract(entry,'$.object_id'));
@@ -398,13 +443,96 @@ impl Index{
         let row:Option<(String,String)>=self.db.query_row("SELECT mutation,entry FROM receipts WHERE id=?1",[&m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((a,b))=row{ensure!(a==json(m)?,"operation identifier reused");return Ok(Some(serde_json::from_str(&b)?))}Ok(None)
     }
+    // Typed receipts inhabit the existing namespace. Ordinary receipt() still
+    // compares the full naked Mutation JSON and rejects every typed envelope.
+    pub(crate) fn restore_receipt(&self,q:&RestoreQuery)->Result<Option<(String,Entry)>>{
+        q.validate(&self.epoch()?)?;
+        let row:Option<(String,String)>=self.db.query_row(
+            "SELECT mutation,entry FROM receipts WHERE id=?1",[&q.operation],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((stored,ack))=row else{return Ok(None)};
+        let tagged:TaggedRestoreReceipt=serde_json::from_str(&stored)
+            .context("operation has no verified restore request binding")?;
+        ensure!(json(&tagged)?==stored,"unrecognized restore receipt encoding");
+        let saved=tagged.restore_receipt_v1;
+        ensure!(saved.request==*q,"restore operation identifier reused");
+        saved.request.verify_mutation(&saved.mutation)?;
+        let entry:Entry=serde_json::from_str(&ack)?;
+        ensure!(json(&entry)?==ack&&entry.valid()&&entry.same(&saved.mutation.entry)&&entry.revision>=saved.mutation.basis,
+            "restore acknowledgement does not match its recorded mutation");
+        Ok(Some((saved.mutation.path,entry)))
+    }
     pub fn prepare(&self,p:&Pending)->Result<()>{ensure!(meta(&self.db,"pending")?.is_none(),"pending operation");set(&self.db,"pending",&json(p)?)}
-    pub fn pending(&self)->Result<Option<Pending>>{Ok(meta(&self.db,"pending")?.map(|v|serde_json::from_str(&v)).transpose()?)}
+    pub(crate) fn prepare_restore(&self,p:&Pending,q:&RestoreQuery)->Result<()>{
+        q.validate(&self.epoch()?)?;q.verify_pending(p)?;
+        ensure!(self.restore_receipt(q)?.is_none(),"restore operation already completed");
+        ensure!(meta(&self.db,"pending")?.is_none(),"pending operation");
+        // Nest rather than flatten: an older binary refuses this pending
+        // format instead of replaying it as an unbound ordinary mutation.
+        set(&self.db,"pending",&json(&TaggedRestorePending{
+            restore_pending_v1:RestorePendingV1{request:q.clone(),pending:p.clone()}})?)
+    }
+    fn pending_record(db:&Connection)->Result<Option<PendingRecord>>{
+        let record=meta(db,"pending")?.map(|v|->Result<PendingRecord>{
+            let record:PendingRecord=serde_json::from_str(&v)
+                .context("unrecognized pending operation; preserve staged data")?;
+            if let PendingRecord::Restore(tag)=&record{
+                ensure!(json(tag)?==v,"unrecognized restore journal encoding; preserve staged data");
+            }
+            Ok(record)
+        }).transpose()?;
+        if let Some(PendingRecord::Restore(v))=&record{
+            let v=&v.restore_pending_v1;
+            v.request.validate(&meta(db,"epoch")?.context("missing epoch")?)?;
+            v.request.verify_pending(&v.pending)?;
+        }
+        Ok(record)
+    }
+    pub fn pending(&self)->Result<Option<Pending>>{
+        Ok(Self::pending_record(&self.db)?.map(|p|match p{
+            PendingRecord::Restore(v)=>v.restore_pending_v1.pending,
+            PendingRecord::Ordinary(p)=>p,
+        }))
+    }
+    fn restore_binding_at_finish(db:&Connection,p:&Pending,expected:Option<&RestoreQuery>)->Result<Option<String>>{
+        match Self::pending_record(db)?{
+            Some(PendingRecord::Restore(v))=>{
+                let v=v.restore_pending_v1;
+                let q=expected.context("ordinary commit cannot finish a tagged restore")?;
+                ensure!(*q==v.request&&json(&v.pending)?==json(p)?,"restore journal changed before commit");
+                let m=q.verify_pending(p)?;
+                Ok(Some(json(&TaggedRestoreReceipt{restore_receipt_v1:RestoreReceiptV1{
+                    request:v.request,mutation:m.clone(),
+                }})?))
+            }
+            _=>{ensure!(expected.is_none(),"expected restore journal is missing or unbound");Ok(None)}
+        }
+    }
+    pub(crate) fn finish_restore(&mut self,p:&Pending,e:Entry,w:&Workspace,q:&RestoreQuery)->Result<Entry>{
+        self.finish_pending(p,e,w,Some(q))
+    }
     pub fn finish(&mut self,p:&Pending,e:Entry,w:&Workspace)->Result<Entry>{
+        self.finish_pending(p,e,w,None)
+    }
+    fn finish_pending(&mut self,p:&Pending,e:Entry,w:&Workspace,q:Option<&RestoreQuery>)->Result<Entry>{
         let t=self.db.transaction()?;
+        // Read the durable typed identity in the same SQLite transaction that
+        // will publish the receipt. A lost or downgraded tag is an error.
+        let tagged=Self::restore_binding_at_finish(&t,p,q)?;
+        if let Some(q)=q{
+            ensure!(e.same(&q.verify_pending(p)?.entry),"restored content differs before acknowledgement");
+        }else if let Some(m)=&p.mutation{
+            // A visible ordinary file can have been edited after apply and
+            // before inspection. Never acknowledge different content as
+            // this mutation; leave the durable pending for normal recovery.
+            ensure!(m.entry.same(&p.apply.new)&&e.valid()&&e.same(&p.apply.new),
+                "published content differs before ordinary acknowledgement");
+        }
         crate::storage::record(&t,p,w)?;
         let e=if p.mutation.is_some(){update(&t,&p.apply.path,e)?}else{e};
-        if let Some(m)=&p.mutation{t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,json(m)?,json(&e.wire())?])?;}
+        if let Some(m)=&p.mutation{
+            let body=match tagged{Some(v)=>v,None=>json(m)?};
+            t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,body,json(&e.wire())?])?;
+        }
         t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;Ok(e)
     }
     pub fn subtree_entries(&self,root:&str)->Result<Entries>{
@@ -432,7 +560,8 @@ impl Index{
         for(name,mut e)in dest{
             let former=format!("{}{}",m.source,&name[m.destination.len()..]);
             if let Some(previous)=old.get(&former){
-                if previous.file_key==e.file_key{e.object_id=previous.object_id.clone();}
+                // Unknown physical identity is not positive evidence of a move.
+                if !previous.file_key.is_empty()&&previous.file_key==e.file_key{e.object_id=previous.object_id.clone();}
             }
             update(&t,&name,e)?;
         }
@@ -442,14 +571,19 @@ impl Index{
         t.execute("DELETE FROM meta WHERE key='pending_move'",[])?;prune_changes(&t)?;t.commit()?;Ok(())
     }
     pub fn recover(&mut self,w:&Workspace)->Result<()>{
+        let pending=Self::pending_record(&self.db)?;
         crate::moves::recover(w,self)?;
-        if let Some(p)=self.pending()?{
+        if let Some(record)=pending{
+            let (p,restore)=match record{
+                PendingRecord::Restore(r)=>(r.restore_pending_v1.pending,Some(r.restore_pending_v1.request)),
+                PendingRecord::Ordinary(p)=>(p,None),
+            };
             if let Err(err)=w.apply(&p.apply){
                 let path=w.path(&p.apply.path)?;
                 let backup=w.work.join(&p.apply.backup);
                 let mut current=w.inspect(&p.apply.path,None,true)?;
                 if !current.exists()&&backup.is_file(){
-                    std::fs::hard_link(&backup,&path)?;
+                    w.independent_history_copy(&backup,&path,&p.apply.old,false,false)?;
                     sync_dir(path.parent().unwrap())?;
                     current=w.inspect(&p.apply.path,None,true)?;
                 }
@@ -458,11 +592,12 @@ impl Index{
                 // A competing writer owns the current path. Retain the stage and
                 // retired version, and index the observed state without a receipt.
                 let t=self.db.transaction()?;
+                let _=Self::restore_binding_at_finish(&t,&p,restore.as_ref())?;
                 if p.mutation.is_some(){update(&t,&p.apply.path,current)?;}
                 t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;
                 return Ok(());
             }
-            self.finish(&p,w.inspect(&p.apply.path,None,true)?,w)?;
+            self.finish_pending(&p,w.inspect(&p.apply.path,None,true)?,w,restore.as_ref())?;
             if !p.apply.stage.is_empty(){let _=std::fs::remove_file(w.work.join(&p.apply.stage));}
         }Ok(())
     }
@@ -559,6 +694,99 @@ impl Index{
 mod indexed_observation_tests{
     use super::*;
     #[test]
+    fn move_finish_preserves_only_proven_child_identity(){
+        let t=tempfile::tempdir().unwrap();
+        let mut db=Index::open(&t.path().join("index.db"),t.path()).unwrap();
+        let dir=Entry{file_key:"known-directory".into(),..Entry::directory()};
+        let file=|key:&str|Entry{kind:"file".into(),hash:digest(b"ordinary fixture"),size:16,file_key:key.into(),..Entry::default()};
+        db.observe_scan(Entries::from([
+            ("old".into(),dir.clone()),
+            ("old/known".into(),file("known-child")),
+            ("old/unknown".into(),file("")),
+        ])).unwrap();
+        let old=db.subtree_entries("old").unwrap();
+        let known_id=old["old/known"].object_id.clone();
+        let unknown_id=old["old/unknown"].object_id.clone();
+        let m=crate::moves::MoveRequest{id:digest(b"ordinary synthetic move"),epoch:db.epoch().unwrap(),
+            source:"old".into(),destination:"new".into(),basis:crate::moves::digest_tree(&old,"old",true)};
+        let pending=crate::moves::MovePending{request:m.clone(),file_key:dir.file_key.clone()};
+        db.prepare_move(&pending).unwrap();
+        db.finish_move(&pending,&old,Entries::from([
+            ("new".into(),dir),
+            ("new/known".into(),file("known-child")),
+            ("new/unknown".into(),file("")),
+        ]),Entries::new()).unwrap();
+        assert!(db.subtree_entries("old").unwrap().is_empty());
+        assert_eq!(db.entry("new").unwrap().object_id,old["old"].object_id);
+        assert_eq!(db.entry("new/known").unwrap().object_id,known_id);
+        let unknown=db.entry("new/unknown").unwrap();
+        assert!(!unknown.object_id.is_empty());
+        assert_ne!(unknown.object_id,unknown_id);
+        assert_eq!(unknown.hash,old["old/unknown"].hash);
+        assert_eq!(db.resolve_file("old/known",&old["old/known"].hash,Some(&known_id)).unwrap().0,"new/known");
+        assert!(db.resolve_file("old/unknown",&unknown.hash,Some(&unknown_id)).is_err());
+        assert_eq!(db.move_receipt(&m).unwrap().unwrap().seq,db.seq().unwrap());
+        assert!(db.pending_move().unwrap().is_none());
+    }
+    #[cfg(any(windows,unix))]
+    #[test]
+    fn ordinary_finish_rejects_post_apply_changed_content_and_recovers_without_receipt(){
+        for changed in [false,true]{
+            let t=tempfile::tempdir().unwrap();
+            let root=t.path().join("files");let state=t.path().join("state");
+            std::fs::create_dir(&root).unwrap();
+            let w=Workspace::open(&root,&state).unwrap();
+            let live=root.join("file");std::fs::write(&live,b"before").unwrap();
+            let index=state.join("index.db");let mut db=Index::open(&index,&w.root).unwrap();
+            db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+            let old=db.entry("file").unwrap();let seq=db.seq().unwrap();let epoch=db.epoch().unwrap();
+            let new=manifest(&b"wanted"[..]).unwrap().entry();
+            let m=Mutation{id:digest(b"ordinary synthetic publication"),path:"file".into(),
+                epoch:epoch.clone(),basis:old.revision,entry:new.clone()};
+            let pending=Pending{apply:Apply{path:"file".into(),old:old.clone(),new:new.clone(),
+                stage:format!("upload-{}",m.id),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
+            let stage=w.work.join(&pending.apply.stage);
+            let backup=w.work.join(&pending.apply.backup);
+            let history_id=crate::storage::independent_history_id(&pending.apply.backup).unwrap();
+            let history=w.work.join(format!("retired-{history_id}"));
+            std::fs::write(&stage,b"wanted").unwrap();
+            std::fs::OpenOptions::new().write(true).open(&stage).unwrap().sync_all().unwrap();
+            db.prepare(&pending).unwrap();w.apply(&pending.apply).unwrap();
+            assert_eq!(std::fs::read(&live).unwrap(),b"wanted");
+            assert_eq!(std::fs::read(&backup).unwrap(),b"before");
+            assert_eq!(std::fs::read(&history).unwrap(),b"before");
+            if changed{std::fs::write(&live,b"edited").unwrap();}
+            let observed=w.inspect("file",None,true).unwrap();
+            if changed{
+                assert!(!observed.same(&new));assert_eq!(observed.size,new.size);
+                assert_eq!(std::fs::read(&stage).unwrap(),b"edited"); // extant hard link
+                let err=db.finish(&pending,observed.clone(),&w).unwrap_err();
+                assert!(err.to_string().contains("ordinary acknowledgement"));
+                assert_eq!(json(&db.pending().unwrap().unwrap()).unwrap(),json(&pending).unwrap());
+                assert!(db.receipt(&m).unwrap().is_none());
+                assert_eq!(db.seq().unwrap(),seq);assert_eq!(db.entry("file").unwrap(),old);
+                assert_eq!(db.epoch().unwrap(),epoch);
+                assert!(crate::storage::version(&db,&history_id).is_err()); // no false history row
+                drop(db);drop(w);
+                let w=Workspace::open(&root,&state).unwrap();
+                let mut db=Index::open(&index,&w.root).unwrap();db.recover(&w).unwrap();
+                assert!(db.pending().unwrap().is_none());assert!(db.receipt(&m).unwrap().is_none());
+                assert_eq!(db.seq().unwrap(),seq+1);assert_eq!(db.epoch().unwrap(),epoch);
+                assert!(db.entry("file").unwrap().same(&observed));
+                assert_eq!(std::fs::read(&live).unwrap(),b"edited");
+                assert_eq!(std::fs::read(&stage).unwrap(),b"edited");
+                assert_eq!(std::fs::read(&backup).unwrap(),b"before");
+                assert_eq!(std::fs::read(&history).unwrap(),b"before");
+            }else{
+                let ack=db.finish(&pending,observed,&w).unwrap();
+                assert!(ack.same(&new));assert_eq!(db.receipt(&m).unwrap().unwrap(),ack.wire());
+                assert!(db.pending().unwrap().is_none());assert_eq!(db.seq().unwrap(),seq+1);
+                assert_eq!(crate::storage::version(&db,&history_id).unwrap().entry.hash,old.hash);
+                assert_eq!(std::fs::read(&live).unwrap(),b"wanted");
+            }
+        }
+    }
+    #[test]
     fn partial_observation_uses_identity_and_path_indexes(){
         let t=tempfile::tempdir().unwrap();
         let db=Index::open(&t.path().join("index.db"),t.path()).unwrap();
@@ -577,5 +805,459 @@ mod indexed_observation_tests{
             assert!(move_plan.iter().any(|s|s.contains("SEARCH")&&s.contains("entries_file_key")),"{move_plan:?}");
             assert!(move_plan.iter().any(|s|s.contains("SEARCH")&&s.contains("scan_stage_key")),"{move_plan:?}");
         }
+    }
+}
+
+// Native current indexed metadata only. It does not establish a managed
+// catalog/processor-policy mapping, nor certify that a local file is hydrated.
+// The ordinary server token protects this metadata exactly as its snapshot.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativePreviewQuery{
+ pub epoch:String,pub seq:u64,pub checkpoint:String,pub path:String,
+ pub object_id:String,pub directory_id:String,pub parent_id:String,
+ pub revision:u64,pub hash:String,pub size:u64,pub modified:u64,
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeIndexedPreview{
+ pub query:NativePreviewQuery,pub item:Entry,pub directory:Entry,pub parent:Entry,
+}
+fn native_preview_id(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
+impl NativePreviewQuery{
+ pub(crate) fn paths(&self)->Result<(&str,&str)>{
+  ensure!(crate::desktop_preview::valid_path(&self.path)&&native_preview_id(&self.epoch)&&self.seq>0&&
+   valid_hash(&self.checkpoint)&&valid_hash(&self.hash)&&self.revision>0&&self.revision<=self.seq&&[&self.object_id,&self.directory_id,&self.parent_id].iter().all(|x|native_preview_id(x))&&
+   self.object_id!=self.directory_id&&self.object_id!=self.parent_id&&self.directory_id!=self.parent_id,
+   "invalid Native preview observation request");
+  let (dir,_)=self.path.rsplit_once('/').context("explicit preview directory unavailable")?;
+  let (parent,_)=dir.rsplit_once('/').context("explicit preview parent unavailable")?;
+  Ok((dir,parent))
+ }
+}
+impl NativeIndexedPreview{
+ pub(crate) fn check(&self,q:&NativePreviewQuery)->Result<()>{
+  q.paths()?;
+  ensure!(self.query==*q&&self.item.kind=="file"&&self.directory.kind=="dir"&&self.parent.kind=="dir"&&
+   self.item.object_id==q.object_id&&self.directory.object_id==q.directory_id&&self.parent.object_id==q.parent_id&&
+   self.item.revision==q.revision&&self.item.hash==q.hash&&self.item.size==q.size&&self.item.modified==q.modified&&
+   [&self.item,&self.directory,&self.parent].iter().all(|e|e.valid()&&e.revision>0&&e.revision<=q.seq&&e.file_key.is_empty()),
+   "Native preview observation identity mismatch");
+  Ok(())
+ }
+}
+impl Index{
+ pub(crate) fn native_indexed_preview(&self,q:&NativePreviewQuery)->Result<NativeIndexedPreview>{
+  let (dir,parent)=q.paths()?;
+  ensure!(self.pending()?.is_none()&&self.pending_move()?.is_none(),"Native observation has unresolved owner work");
+  ensure!(self.epoch()?==q.epoch&&self.seq()?==q.seq&&self.history_checkpoint(q.seq)?.as_deref()==Some(q.checkpoint.as_str()),
+   "Native preview observation is stale");
+  // Exact current names only. Do not use resolve_file (rename fallback) or
+  // access any bytes of the original file.
+  let v=NativeIndexedPreview{query:q.clone(),item:self.entry(&q.path)?.wire(),directory:self.entry(dir)?.wire(),parent:self.entry(parent)?.wire()};
+  v.check(q)?;
+  ensure!(self.epoch()?==q.epoch&&self.seq()?==q.seq&&self.history_checkpoint(q.seq)?.as_deref()==Some(q.checkpoint.as_str())&&
+   self.pending()?.is_none()&&self.pending_move()?.is_none(),"Native preview observation changed");
+  Ok(v)
+ }
+}
+
+#[cfg(test)]
+#[test]
+fn native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete(){
+ #[cfg(windows)]
+ assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+ let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("state");
+ std::fs::create_dir(&root).unwrap();std::fs::create_dir_all(root.join("Projects/Docs")).unwrap();
+ std::fs::write(root.join("Projects/Docs/Photo.PNG"),b"ordinary source witness").unwrap();
+ let w=Workspace::open(&root,&state).unwrap();let mut db=Index::open(&w.state.join("index.db"),&w.root).unwrap();
+ db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+ let query=|db:&Index,path:&str|{
+  let item=db.entry(path).unwrap();
+  NativePreviewQuery{epoch:db.epoch().unwrap(),seq:db.seq().unwrap(),checkpoint:db.history_checkpoint(db.seq().unwrap()).unwrap().unwrap(),
+   path:path.into(),object_id:db.entry(path).unwrap().object_id,directory_id:db.entry("Projects/Docs").unwrap().object_id,
+   parent_id:db.entry("Projects").unwrap().object_id,revision:item.revision,hash:item.hash,size:item.size,modified:item.modified}
+ };
+ let q=query(&db,"Projects/Docs/Photo.PNG");let observed=db.native_indexed_preview(&q).unwrap();
+ assert_eq!(observed.item.hash,digest(b"ordinary source witness"));assert_eq!(observed.item.size,b"ordinary source witness".len() as u64);
+ assert_eq!(observed.item.modified,db.entry(&q.path).unwrap().modified);
+ assert_eq!(db.native_indexed_preview(&q).unwrap(),observed);
+ let mut bad=q.clone();bad.epoch="0".repeat(32);assert!(db.native_indexed_preview(&bad).is_err());
+ let mut bad=q.clone();bad.checkpoint="0".repeat(64);assert!(db.native_indexed_preview(&bad).is_err());
+ let mut bad=q.clone();bad.object_id="0".repeat(32);assert!(db.native_indexed_preview(&bad).is_err());
+ let mut bad=q.clone();bad.directory_id="0".repeat(32);assert!(db.native_indexed_preview(&bad).is_err());
+ let mut bad=q.clone();bad.hash="0".repeat(64);assert!(db.native_indexed_preview(&bad).is_err());
+ let mut bad=q.clone();bad.modified=bad.modified.saturating_add(1);assert!(db.native_indexed_preview(&bad).is_err());
+ let mut bad=q.clone();bad.path="projects/docs/photo.png".into();assert!(db.native_indexed_preview(&bad).is_err());
+ std::fs::rename(root.join("Projects/Docs/Photo.PNG"),root.join("Projects/Docs/Renamed.PNG")).unwrap();
+ db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+ assert!(db.native_indexed_preview(&q).is_err());
+ let mut old_path=q.clone();old_path.seq=db.seq().unwrap();old_path.checkpoint=db.history_checkpoint(old_path.seq).unwrap().unwrap();
+ assert!(db.native_indexed_preview(&old_path).is_err());
+ let renamed=query(&db,"Projects/Docs/Renamed.PNG");assert!(db.native_indexed_preview(&renamed).is_ok());
+ std::fs::remove_file(root.join("Projects/Docs/Renamed.PNG")).unwrap();
+ db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();assert!(db.native_indexed_preview(&renamed).is_err());
+}
+
+// Detached opt-in original-ID deletion ledger. No current caller or startup
+// registration. The future owning mutation transaction must independently
+// qualify authority and physical deletion/archive; old history is not a tombstone.
+#[allow(dead_code)]
+mod original_id_deletion_ledger_candidate {
+    use super::*;
+    const DDL:&str="CREATE TABLE native_original_delete_v1(object_id TEXT PRIMARY KEY,epoch TEXT NOT NULL,path TEXT NOT NULL,parent_id TEXT NOT NULL,old_revision INTEGER NOT NULL,deleted_revision INTEGER NOT NULL,history_id TEXT NOT NULL UNIQUE,old_entry TEXT NOT NULL,delete_operation TEXT NOT NULL UNIQUE,delete_ack TEXT NOT NULL) WITHOUT ROWID";
+    fn id(v:&str)->bool{v.len()==32&&v.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
+    fn schema(t:&Transaction)->Result<bool>{
+        let row:Option<(String,String)>=t.query_row("SELECT type,sql FROM main.sqlite_schema WHERE name='native_original_delete_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        match row {None=>Ok(false),Some((kind,sql))=>{ensure!(kind=="table"&&sql==DDL,"original deletion ledger schema differs");Ok(true)}}
+    }
+    // All original tombstone history remains pinned, even after a revive,
+    // until a separate explicitly qualified retirement protocol exists.
+    // No startup table creation or retroactive inference from old history.
+    pub(super) fn retention_enabled(db:&Connection)->Result<bool>{
+        let row:Option<(String,String)>=db.query_row("SELECT type,sql FROM main.sqlite_schema WHERE name='native_original_delete_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let shadow:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='native_original_delete_v1' COLLATE NOCASE)",[],|r|r.get(0))?;
+        ensure!(!shadow,"original deletion ledger shadowed; retain history");
+        let Some((kind,sql))=row else{return Ok(false)};
+        ensure!(kind=="table"&&sql==DDL,"original deletion ledger schema differs; retain history");
+        let history_exact:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='history' AND sql=?1)
+          AND NOT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='history' COLLATE NOCASE)",
+          [crate::storage::HISTORY_TABLE_SQL],|r|r.get(0))?;
+        ensure!(history_exact,"original retained history schema differs; retain history");
+        let bad:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.native_original_delete_v1 d
+          WHERE typeof(d.history_id)<>'text' OR length(d.history_id)<>32 OR d.history_id GLOB '*[^0-9a-f]*'
+          OR NOT EXISTS(SELECT 1 FROM main.history h WHERE h.id=d.history_id AND h.path=d.path AND h.entry=d.old_entry))",[],|r|r.get(0))?;
+        ensure!(!bad,"original deletion history reference unqualified; retain history");
+        Ok(true)
+    }
+    pub(super) fn retained(db:&Connection,history_id:&str)->Result<bool>{
+        ensure!(id(history_id),"invalid history ID");
+        Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM main.native_original_delete_v1 WHERE history_id=?1)",[history_id],|r|r.get(0))?)
+    }
+    // No call on legacy startup or ordinary APIs. Only explicit qualified
+    // capability may invoke this in its mutation transaction.
+    fn initialize(t:&Transaction)->Result<()>{if !schema(t)?{t.execute_batch(DDL)?;}ensure!(schema(t)?,"ledger schema unavailable");Ok(())}
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct Consent{epoch:String,object_id:String,path:String,parent_id:String,old_revision:u64,operation:String,history_id:String}
+    struct Prepared<'a,'db>{t:&'a Transaction<'db>,consent:Consent,old:Entry,head:u64}
+    fn prepare<'a,'db>(t:&'a Transaction<'db>,c:&Consent)->Result<Prepared<'a,'db>>{
+        ensure!(schema(t)?,"original deletion capability unavailable");
+        ensure!(id(&c.epoch)&&id(&c.object_id)&&id(&c.parent_id)&&id(&c.history_id)&&c.object_id!=c.parent_id&&
+            valid_path(&c.path)&&valid_hash(&c.operation)&&c.old_revision>0,"invalid explicit deletion witness");
+        let parent=c.path.rsplit_once('/').context("top-level original deletion unsupported")?.0;
+        let old=get_entry(t,&c.path)?;let dir=get_entry(t,parent)?;
+        let head=number(t,"seq")?;
+        ensure!(meta(t,"epoch")?.as_deref()==Some(c.epoch.as_str())&&old.kind=="file"&&old.valid()&&
+            old.revision==c.old_revision&&old.object_id==c.object_id&&head>=old.revision&&
+            dir.kind=="dir"&&dir.object_id==c.parent_id,"original deletion scope not current");
+        let live:i64=t.query_row("SELECT count(*) FROM (SELECT 1 FROM entries WHERE json_extract(entry,'$.object_id')=?1 LIMIT 2)",[&c.object_id],|r|r.get(0))?;
+        ensure!(live==1,"original live object not unique");
+        let used:bool=t.query_row("SELECT EXISTS(SELECT 1 FROM native_original_delete_v1 WHERE object_id=?1 OR history_id=?2 OR delete_operation=?3)",params![c.object_id,c.history_id,c.operation],|r|r.get(0))?;
+        ensure!(!used,"original deletion already recorded");
+        Ok(Prepared{t,consent:c.clone(),old,head})
+    }
+    // Prepare and record use the SAME borrowed SQLite Transaction. Future
+    // caller must call only after independently verified immutable history
+    // and exact physical removal, in the transaction writing legacy ACK.
+    impl Prepared<'_,'_>{
+        fn record(self)->Result<()>{
+            let t=self.t;let c=self.consent;
+            let deleted=self.head.checked_add(1).filter(|v|*v<=i64::MAX as u64).context("deletion sequence overflow")?;
+            ensure!(number(t,"seq")?==deleted&&meta(t,"epoch")?.as_deref()==Some(c.epoch.as_str()),"deletion epoch/head changed");
+            let parent=c.path.rsplit_once('/').context("missing parent")?.0;let dir=get_entry(t,parent)?;
+            ensure!(dir.kind=="dir"&&dir.object_id==c.parent_id&&!get_entry(t,&c.path)?.exists(),"deletion path or parent differs");
+            let live:bool=t.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE json_extract(entry,'$.object_id')=?1)",[&c.object_id],|r|r.get(0))?;
+            ensure!(!live,"original identity remains live");
+            let (hp,he):(String,String)=t.query_row("SELECT path,entry FROM history WHERE id=?1",[&c.history_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            ensure!(hp==c.path&&he==json(&self.old.wire())?,"immutable original history metadata differs");
+            let (change_path,change):(String,String)=t.query_row("SELECT path,entry FROM changes WHERE seq=?1",[deleted],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (mutation,ack):(String,String)=t.query_row("SELECT mutation,entry FROM receipts WHERE id=?1",[&c.operation],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let m:Mutation=serde_json::from_str(&mutation)?;
+            let e:Entry=serde_json::from_str(&ack)?;
+            ensure!(json(&m)?==mutation&&m.id==c.operation&&m.epoch==c.epoch&&m.path==c.path&&
+                m.basis==c.old_revision&&!m.entry.exists()&&m.entry.valid()&&
+                !e.exists()&&e.valid()&&e.revision==deleted&&json(&e)?==ack&&
+                change_path==c.path&&change==ack,"deletion receipt or change differs");
+            ensure!(t.execute("INSERT INTO native_original_delete_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![c.object_id,c.epoch,c.path,c.parent_id,c.old_revision,deleted,c.history_id,json(&self.old.wire())?,c.operation,ack])?==1,
+                "deletion witness not inserted");Ok(())
+        }
+    }
+    const REVIVE_DDL:&str="CREATE TABLE native_original_revive_v1(operation TEXT PRIMARY KEY,object_id TEXT NOT NULL UNIQUE,request TEXT NOT NULL,entry TEXT NOT NULL) WITHOUT ROWID";
+    fn revive_schema(t:&Transaction)->Result<bool>{
+        let row:Option<(String,String)>=t.query_row("SELECT type,sql FROM main.sqlite_schema WHERE name='native_original_revive_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        match row{None=>Ok(false),Some((kind,sql))=>{ensure!(kind=="table"&&sql==REVIVE_DDL,"original revive ledger schema differs");Ok(true)}}
+    }
+    fn initialize_revive(t:&Transaction)->Result<()>{
+        ensure!(schema(t)?,"original deletion ledger unavailable");
+        if !revive_schema(t)?{t.execute_batch(REVIVE_DDL)?;}
+        ensure!(revive_schema(t)?,"original revive ledger unavailable");Ok(())
+    }
+    #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReviveConsent{
+        epoch:String,object_id:String,path:String,parent_id:String,deleted_revision:u64,
+        head:u64,history_id:String,operation:String,hash:String,size:u64
+    }
+    // This typed fact is not created from metadata. A future owner must
+    // independently open and verify the immutable history's actual bytes,
+    // retain the stage/parent scope, and bind the qualified proof here.
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct VerifiedHistory{epoch:String,history_id:String,hash:String,size:u64}
+    struct PreparedRevive<'a,'db>{t:&'a Transaction<'db>,consent:ReviveConsent,old:Entry}
+    fn prepare_revive<'a,'db>(t:&'a Transaction<'db>,c:&ReviveConsent,h:&VerifiedHistory)->Result<PreparedRevive<'a,'db>>{
+        ensure!(schema(t)?&&revive_schema(t)?,"original revive capability unavailable");
+        ensure!(id(&c.epoch)&&id(&c.object_id)&&id(&c.parent_id)&&c.object_id!=c.parent_id&&
+            id(&c.history_id)&&valid_hash(&c.operation)&&valid_hash(&c.hash)&&valid_path(&c.path)&&
+            c.deleted_revision>0&&c.head>=c.deleted_revision&&c.head<i64::MAX as u64,"invalid revive request");
+        ensure!(h.epoch==c.epoch&&h.history_id==c.history_id&&h.hash==c.hash&&h.size==c.size,
+            "authenticated history evidence differs");
+        let (epoch,path,parent_id,deleted,history_id,old_entry,delete_op):(String,String,String,u64,String,String,String)=
+            t.query_row("SELECT epoch,path,parent_id,deleted_revision,history_id,old_entry,delete_operation FROM native_original_delete_v1 WHERE object_id=?1",
+                [&c.object_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
+        let old:Entry=serde_json::from_str(&old_entry)?;
+        ensure!(epoch==c.epoch&&path==c.path&&parent_id==c.parent_id&&deleted==c.deleted_revision&&history_id==c.history_id&&
+            old.kind=="file"&&old.valid()&&old.object_id==c.object_id&&old.hash==c.hash&&old.size==c.size&&
+            old.revision>0&&old.revision<deleted&&json(&old.wire())?==old_entry,"original tombstone differs");
+        let (hp,he):(String,String)=t.query_row("SELECT path,entry FROM history WHERE id=?1",[&c.history_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        ensure!(hp==c.path&&he==old_entry,"original retained history metadata differs");
+        let parent=c.path.rsplit_once('/').context("top-level original revive unsupported")?.0;let dir=get_entry(t,parent)?;
+        ensure!(meta(t,"epoch")?.as_deref()==Some(c.epoch.as_str())&&number(t,"seq")?==c.head&&
+            dir.kind=="dir"&&dir.object_id==c.parent_id&&!get_entry(t,&c.path)?.exists(),"revive path/head differs");
+        let conflict:bool=t.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE json_extract(entry,'$.object_id')=?1)
+            OR EXISTS(SELECT 1 FROM native_original_revive_v1 WHERE object_id=?1 OR operation=?2)
+            OR EXISTS(SELECT 1 FROM receipts WHERE id=?2) OR EXISTS(SELECT 1 FROM move_receipts WHERE id=?2)",
+            params![c.object_id,c.operation],|r|r.get(0))?;
+        ensure!(!conflict&&delete_op!=c.operation,"revive object or operation already in use");
+        Ok(PreparedRevive{t,consent:c.clone(),old})
+    }
+    impl PreparedRevive<'_,'_>{
+        // After actual same-stage publication, the future qualified owner
+        // feeds the actual inspected physical Entry through existing update,
+        // with the original ID only after this check. No legacy call added.
+        fn qualified_entry(&self,mut actual:Entry)->Result<Entry>{
+            ensure!(actual.kind=="file"&&actual.valid()&&actual.same(&self.old)&&
+                !actual.file_key.is_empty()&&actual.object_id.is_empty(),"stage publication evidence differs");
+            actual.object_id=self.consent.object_id.clone();Ok(actual)
+        }
+        // Consume + receipt in SAME transaction as new live Entry and
+        // revision. Tombstone and history are retained; no row is purged.
+        fn record(self,actual:&Entry)->Result<()>{
+            let t=self.t;let c=self.consent;
+            let revision=c.head.checked_add(1).context("revive revision overflow")?;
+            let live=get_entry(t,&c.path)?;
+            let parent=c.path.rsplit_once('/').context("missing parent")?.0;let dir=get_entry(t,parent)?;
+            ensure!(number(t,"seq")?==revision&&meta(t,"epoch")?.as_deref()==Some(c.epoch.as_str())&&
+                dir.kind=="dir"&&dir.object_id==c.parent_id&&live==*actual&&live.revision==revision&&
+                live.object_id==c.object_id&&live.same(&self.old)&&!live.file_key.is_empty(),"original revive publication differs");
+            let count:i64=t.query_row("SELECT count(*) FROM (SELECT 1 FROM entries WHERE json_extract(entry,'$.object_id')=?1 LIMIT 2)",[&c.object_id],|r|r.get(0))?;
+            let (hp,he):(String,String)=t.query_row("SELECT path,entry FROM history WHERE id=?1",[&c.history_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (change_path,change):(String,String)=t.query_row("SELECT path,entry FROM changes WHERE seq=?1",[revision],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            ensure!(count==1&&hp==c.path&&he==json(&self.old.wire())?&&change_path==c.path&&change==json(&live.wire())?,
+                "original revive history/identity/change differs");
+            ensure!(t.execute("INSERT INTO native_original_revive_v1 VALUES(?1,?2,?3,?4)",params![c.operation,c.object_id,json(&c)?,json(&live.wire())?])?==1,
+                "original revive receipt not inserted");Ok(())
+        }
+    }
+    fn revive_ack(t:&Transaction,c:&ReviveConsent)->Result<Option<Entry>>{
+        ensure!(schema(t)?&&revive_schema(t)?,"original revive capability unavailable");
+        ensure!(meta(t,"epoch")?.as_deref()==Some(c.epoch.as_str()),"original revive acknowledgement epoch differs");
+        let row:Option<(String,String,String)>=t.query_row("SELECT object_id,request,entry FROM native_original_revive_v1 WHERE operation=?1",
+            [&c.operation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((id,request,entry))=row else{return Ok(None)};
+        let e:Entry=serde_json::from_str(&entry)?;
+        ensure!(id==c.object_id&&request==json(c)?&&json(&e)?==entry&&e.kind=="file"&&e.valid()&&
+            e.object_id==c.object_id&&e.hash==c.hash&&e.size==c.size&&c.head.checked_add(1)==Some(e.revision),
+            "original revive acknowledgement differs");Ok(Some(e))
+    }
+    #[cfg(test)]
+    mod tests{
+        use super::*;
+        #[test]
+        fn original_delete_history_ack_and_ledger_share_transaction(){
+            let mut db=Connection::open_in_memory().unwrap();
+            qualified_delete_revive_scenario(&mut db);
+        }
+        fn qualified_delete_revive_scenario(db:&mut Connection)->ReviveConsent{
+            db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE history(id TEXT PRIMARY KEY,path TEXT NOT NULL,entry TEXT NOT NULL,created INTEGER NOT NULL,size INTEGER NOT NULL);CREATE TABLE changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);").unwrap();
+            let c=Consent{epoch:"a".repeat(32),object_id:"b".repeat(32),path:"dir/file".into(),parent_id:"c".repeat(32),old_revision:7,operation:"d".repeat(64),history_id:"e".repeat(32)};
+            let old=Entry{kind:"file".into(),hash:"f".repeat(64),size:5,revision:7,object_id:c.object_id.clone(),..Entry::default()};
+            let dir=Entry{object_id:c.parent_id.clone(),..Entry::directory()};
+            db.execute("INSERT INTO meta VALUES('epoch',?1),('seq','7')",[&c.epoch]).unwrap();
+            db.execute("INSERT INTO entries VALUES('dir',?1),('dir/file',?2)",params![json(&dir).unwrap(),json(&old).unwrap()]).unwrap();
+            {
+                let t=db.transaction().unwrap();assert!(!schema(&t).unwrap());assert!(prepare(&t,&c).is_err());initialize(&t).unwrap();
+                let p=prepare(&t,&c).unwrap();
+                // Receipt is absent; do not write a tombstone. Rollback also
+                // removes newly created optional schema.
+                assert!(p.record().is_err());t.rollback().unwrap();
+            }
+            {
+                let t=db.transaction().unwrap();assert!(!schema(&t).unwrap());initialize(&t).unwrap();
+                let p=prepare(&t,&c).unwrap();
+                let m=Mutation{id:c.operation.clone(),path:c.path.clone(),epoch:c.epoch.clone(),basis:7,entry:Entry::default()};
+                let ack=Entry{revision:8,..Entry::default()};
+                t.execute("INSERT INTO history VALUES(?1,?2,?3,1,?4)",params![c.history_id,c.path,json(&old.wire()).unwrap(),old.size]).unwrap();
+                t.execute("DELETE FROM entries WHERE path=?1",[&c.path]).unwrap();
+                t.execute("UPDATE meta SET value='8' WHERE key='seq'",[]).unwrap();
+                t.execute("INSERT INTO changes VALUES(8,?1,?2)",params![c.path,json(&ack).unwrap()]).unwrap();
+                t.execute("INSERT INTO receipts VALUES(?1,?2,?3)",params![c.operation,json(&m).unwrap(),json(&ack).unwrap()]).unwrap();
+                p.record().unwrap();assert!(prepare(&t,&c).is_err());t.commit().unwrap();
+            }
+            let (saved_id,saved_entry,rev):(String,String,u64)=db.query_row("SELECT object_id,old_entry,deleted_revision FROM native_original_delete_v1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(saved_id,c.object_id);assert_eq!(saved_entry,json(&old.wire()).unwrap());assert_eq!(rev,8);
+            assert!(!get_entry(&db,&c.path).unwrap().exists());
+            db.execute_batch("CREATE TABLE move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL)").unwrap();
+            let restore=ReviveConsent{epoch:c.epoch.clone(),object_id:c.object_id.clone(),path:c.path.clone(),
+                parent_id:c.parent_id.clone(),deleted_revision:8,head:8,history_id:c.history_id.clone(),
+                operation:"1".repeat(64),hash:old.hash.clone(),size:old.size};
+            let history=VerifiedHistory{epoch:restore.epoch.clone(),history_id:restore.history_id.clone(),hash:restore.hash.clone(),size:restore.size};
+            {
+                let t=db.transaction().unwrap();initialize_revive(&t).unwrap();
+                let mut wrong=history.clone();wrong.hash="2".repeat(64);
+                assert!(prepare_revive(&t,&restore,&wrong).is_err());
+                let mut stale=restore.clone();stale.head=9;assert!(prepare_revive(&t,&stale,&history).is_err());
+                let pending=prepare_revive(&t,&restore,&history).unwrap();
+                assert!(pending.record(&Entry::default()).is_err());
+                t.rollback().unwrap();
+            }
+            {
+                let t=db.transaction().unwrap();initialize_revive(&t).unwrap();
+                let pending=prepare_revive(&t,&restore,&history).unwrap();
+                let observed=Entry{kind:"file".into(),hash:old.hash.clone(),size:old.size,file_key:"synthetic new physical key".into(),..Entry::default()};
+                let mut live=pending.qualified_entry(observed).unwrap();live.revision=9;
+                t.execute("INSERT INTO entries VALUES(?1,?2)",params![c.path,json(&live).unwrap()]).unwrap();
+                t.execute("INSERT INTO changes VALUES(9,?1,?2)",params![c.path,json(&live.wire()).unwrap()]).unwrap();
+                t.execute("UPDATE meta SET value='9' WHERE key='seq'",[]).unwrap();
+                pending.record(&live).unwrap();
+                assert!(prepare_revive(&t,&restore,&history).is_err());
+                assert_eq!(revive_ack(&t,&restore).unwrap().unwrap().object_id,c.object_id);
+                t.commit().unwrap();
+            }
+            assert_eq!(get_entry(&db,&c.path).unwrap().object_id,c.object_id);
+            assert_eq!(db.query_row("SELECT count(*) FROM native_original_delete_v1",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(db.query_row("SELECT count(*) FROM history",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+            // The old version remains pinned after successful revival; a
+            // malformed/missing private history reference holds all pruning.
+            assert!(retention_enabled(&db).unwrap());
+            assert!(retained(&db,&c.history_id).unwrap());
+            assert!(!retained(&db,&"0".repeat(32)).unwrap());
+            db.execute_batch("CREATE TEMP TABLE history(id TEXT)").unwrap();
+            assert!(retention_enabled(&db).is_err());
+            db.execute_batch("DROP TABLE temp.history").unwrap();
+            assert!(retention_enabled(&db).unwrap());
+            {
+                let t=db.transaction().unwrap();
+                t.execute("DELETE FROM history WHERE id=?1",[&c.history_id]).unwrap();
+                assert!(retention_enabled(&t).is_err());t.rollback().unwrap();
+            }
+            restore
+        }
+        // Test only: scoped synthetic SQLite, no physical operation or
+        // production pending format/authority. It proves restart-visible
+        // transaction/receipt behavior, not real crash-safe publication.
+        #[test]
+        #[ignore="requires independent private synthetic TEMP owner qualification"]
+        fn original_revive_lost_receipt_reopen_preserves_history_and_current_replacement(){
+            let owner=tempfile::tempdir().unwrap();
+            let path=owner.path().join("owned-ledger-test.db");
+            let mut db=Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;").unwrap();
+            let restore=qualified_delete_revive_scenario(&mut db);
+            // Simulate loss of response: transaction committed but caller
+            // receives no acknowledgment, then connection disappears.
+            drop(db);
+            let mut db=Connection::open(&path).unwrap();
+            let t=db.transaction().unwrap();
+            let ack=revive_ack(&t,&restore).unwrap().expect("durably committed original receipt");
+            assert_eq!(ack.object_id,restore.object_id);assert_eq!(ack.revision,9);
+            let history=VerifiedHistory{epoch:restore.epoch.clone(),history_id:restore.history_id.clone(),
+                hash:restore.hash.clone(),size:restore.size};
+            assert!(prepare_revive(&t,&restore,&history).is_err());
+            assert!(retained(&t,&restore.history_id).unwrap());
+            // Independent later replacement, even same bytes, has new ID
+            // and must not be adopted or altered by historical ACK lookup.
+            let replacement=Entry{kind:"file".into(),hash:restore.hash.clone(),size:restore.size,
+                object_id:"9".repeat(32),file_key:"different synthetic physical identity".into(),revision:10,..Entry::default()};
+            t.execute("UPDATE entries SET entry=?1 WHERE path=?2",params![json(&replacement).unwrap(),restore.path]).unwrap();
+            t.execute("UPDATE meta SET value='10' WHERE key='seq'",[]).unwrap();t.commit().unwrap();
+            drop(db);
+            let mut db=Connection::open(&path).unwrap();
+            let t=db.transaction().unwrap();
+            assert_eq!(revive_ack(&t,&restore).unwrap().unwrap(),ack);
+            assert_eq!(get_entry(&t,&restore.path).unwrap(),replacement);
+            let mut retry=restore.clone();retry.operation="8".repeat(64);retry.head=10;
+            assert!(prepare_revive(&t,&retry,&history).is_err());
+            assert!(retained(&t,&restore.history_id).unwrap());t.rollback().unwrap();
+        }
+    }
+}
+// Read-only retention consultation by existing storage policy. No table
+// creation and no new authority. The caller owns the existing Index guard.
+pub(crate) fn original_history_retention_enabled(db:&Connection)->Result<bool>{
+    original_id_deletion_ledger_candidate::retention_enabled(db)
+}
+pub(crate) fn original_history_retained(db:&Connection,history_id:&str)->Result<bool>{
+    original_id_deletion_ledger_candidate::retained(db,history_id)
+}
+#[cfg(all(test,windows))]
+mod sqlite_owned_longpath_fixture_tests{
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use rusqlite::{Connection,OpenFlags};
+
+    // Explicit owned fixture only. Do not modify environment, cwd, global VFS
+    // defaults or existing DB. Preserve own evidence on failure; outer fixture
+    // owner handles authorized scoped cleanup.
+    fn owned_longpath_wal(vfs:Option<&str>)->anyhow::Result<()>{
+        let owner=tempfile::tempdir()?.keep().canonicalize()?;
+        let mut parent=owner.clone();
+        let mut depth=0usize;
+        while parent.as_os_str().encode_wide().count()<300{
+            anyhow::ensure!(depth<16,"owned path depth bound");
+            parent=parent.join(format!("sqlite-ntfs-owned-fixture-{depth:02}"));
+            std::fs::create_dir(&parent)?;
+            depth+=1;
+        }
+        let parent=parent.canonicalize()?;
+        anyhow::ensure!(parent.starts_with(&owner)&&parent.as_os_str().encode_wide().count()<=512,
+            "owned long path bound");
+        // Canonicalize existing parent, not nonexistent DB; preserve extended
+        // Windows form and avoid a lossy path rewrite or VFS fallback.
+        let path=parent.join("fixture.db");
+        let chars=path.as_os_str().encode_wide().count();
+        anyhow::ensure!(chars>260&&chars<=530,"fixture not a bounded long path");
+        let open=||->rusqlite::Result<Connection>{
+            match vfs{
+                None=>Connection::open(&path),
+                Some(v)=>Connection::open_with_flags_and_vfs(&path,OpenFlags::default(),v),
+            }
+        };
+        let mut db=open()?;
+        let mode:String=db.query_row("PRAGMA journal_mode=WAL",[],|r|r.get(0))?;
+        anyhow::ensure!(mode.eq_ignore_ascii_case("wal"),"WAL activation not confirmed");
+        db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE fixture(id INTEGER PRIMARY KEY,data BLOB NOT NULL);")?;
+        let sync:i64=db.query_row("PRAGMA synchronous",[],|r|r.get(0))?;
+        anyhow::ensure!(sync>=2,"FULL not confirmed");
+        let payload=b"synthetic owned long-path WAL data";
+        {let t=db.transaction()?;t.execute("INSERT INTO fixture VALUES(1,?1)",[payload.as_slice()])?;t.commit()?;}
+        let wal=parent.join("fixture.db-wal");let shm=parent.join("fixture.db-shm");
+        anyhow::ensure!(std::fs::metadata(&wal)?.len()>0&&std::fs::metadata(&shm)?.len()>0,"WAL sidecars not observed");
+        drop(db);
+        let db=open()?;
+        let got:Vec<u8>=db.query_row("SELECT data FROM fixture WHERE id=1",[],|r|r.get(0))?;
+        anyhow::ensure!(got==payload,"reopen bytes differ");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore="requires independently owned private synthetic TEMP and native SQLite slot"]
+    fn sqlite_owned_canonical_longpath_default_wal_reopen()->anyhow::Result<()>{
+        owned_longpath_wal(None)
+    }
+    #[test]
+    #[ignore="requires independently owned private synthetic TEMP and native SQLite slot"]
+    fn sqlite_owned_canonical_longpath_named_locking_vfs_wal_reopen()->anyhow::Result<()>{
+        owned_longpath_wal(Some("win32-longpath"))
     }
 }

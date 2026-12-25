@@ -4,9 +4,69 @@ use reqwest::blocking::{Client as Http,Response};
 use serde::de::DeserializeOwned;
 use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRead,BufReader},path::{Path,PathBuf},sync::mpsc,time::Duration};
 
-pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize,idle:Option<(String,u64,u64,u64)>,exclusions:crate::exclusions::Rules}
+/// Failures from the bounded indexed reconcile pass, in original reporting order.
+/// Keep the exact prior display text while preserving each real error for callers.
+pub struct SyncFailures{failures:Vec<(String,anyhow::Error)>}
+impl SyncFailures{
+    pub fn errors(&self)->impl Iterator<Item=(&str,&anyhow::Error)>{
+        self.failures.iter().map(|(path,cause)|(path.as_str(),cause))
+    }
+}
+impl std::fmt::Display for SyncFailures{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        for (i,(path,cause)) in self.failures.iter().enumerate(){
+            if i!=0{f.write_str("\n")?;}
+            write!(f,"{path}: {cause}")?;
+        }
+        Ok(())
+    }
+}
+impl std::fmt::Debug for SyncFailures{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{std::fmt::Display::fmt(self,f)}
+}
+// Do not expose a single selected source as the cause of a multi-path batch;
+// alternate anyhow Display must remain the original path-prefixed aggregate.
+impl std::error::Error for SyncFailures{}
+
+#[cfg(test)]
+#[test]
+fn sync_failures_preserve_typed_causes_and_legacy_display(){
+    #[derive(Debug)]
+    struct FixtureCause;
+    impl std::fmt::Display for FixtureCause{
+        fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("ordinary synthetic failure")}
+    }
+    impl std::error::Error for FixtureCause{}
+    let first=anyhow::Error::new(FixtureCause).context("ordinary synthetic context");
+    let second=anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::Other,"ordinary second failure"));
+    let expected=format!("one.bin: {first}\ntwo.bin: {second}");
+    let wrapped=anyhow::Error::new(SyncFailures{failures:vec![("one.bin".into(),first),("two.bin".into(),second)]});
+    assert_eq!(format!("{wrapped}"),expected);
+    assert_eq!(format!("{wrapped:#}"),expected);
+    let mut causes=wrapped.downcast_ref::<SyncFailures>().unwrap().errors();
+    let (path,cause)=causes.next().unwrap();assert_eq!(path,"one.bin");assert!(cause.downcast_ref::<FixtureCause>().is_some());
+    let (path,cause)=causes.next().unwrap();assert_eq!(path,"two.bin");assert_eq!(cause.downcast_ref::<std::io::Error>().unwrap().kind(),std::io::ErrorKind::Other);
+    assert!(causes.next().is_none());
+}
+
+// One path (max 4096 bytes) and three bounded Entry metadata rows, not content.
+// Keep a hard independent read cap even if a server advertises a shorter body.
+const NATIVE_PREVIEW_METADATA_MAX:u64=64*1024;
+fn read_native_preview_metadata(reader:impl std::io::Read)->Result<NativeIndexedPreview>{
+    use std::io::Read;
+    let mut body=Vec::new();
+    reader.take(NATIVE_PREVIEW_METADATA_MAX+1).read_to_end(&mut body)?;
+    ensure!(body.len() as u64<=NATIVE_PREVIEW_METADATA_MAX,"Native preview metadata response exceeds limit");
+    let text=std::str::from_utf8(&body).context("Native preview metadata response is not UTF-8")?;
+    Ok(serde_json::from_str(text)?)
+}
+
+pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize,idle:Option<(String,u64,u64,u64)>,exclusions:crate::exclusions::Rules,pause_hydration:crate::pause_hydration::Policy}
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
+        Self::open_with_pause_hydration(root,state,endpoint,token,cloud,crate::pause_hydration::Policy::Allow)
+    }
+    pub fn open_with_pause_hydration(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let u=reqwest::Url::parse(&endpoint)?;
         ensure!(matches!(u.scheme(),"http"|"https")&&u.host().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none(),"invalid endpoint");
@@ -15,14 +75,42 @@ impl Client{
         let old:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='endpoint'",[],|r|r.get(0)).optional_value()?;
         if let Some(v)=old{ensure!(v==endpoint,"state belongs to another server");}else{db.db.execute("INSERT INTO meta VALUES ('endpoint',?1)",[&endpoint])?;}
         let id=db.epoch()?;
-        let provider=if cloud{Some(Provider::start(&w.root,endpoint.clone(),token.clone())?)}else{None};
+        let provider=if cloud{let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;Some(Provider::start_with_pause_hydration(&w.root,endpoint.clone(),token.clone(),initial)?)}else{None};
         db.recover(&w)?;
         let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,idle:None,exclusions:crate::exclusions::Rules::default()})
+        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration})
     }
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
     fn req(&self,method:reqwest::Method,route:&str)->reqwest::blocking::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
     fn get<T:DeserializeOwned>(&self,route:&str,q:&[(&str,String)])->Result<T>{Ok(self.req(reqwest::Method::GET,route).query(q).send()?.error_for_status()?.json()?)}
+    // Owner-only Native indexed metadata observation. Bind to the already
+    // verified client cursor; no full snapshot, original read, or hydration.
+    pub(crate) fn native_preview_indexed_observation(&self,path:&str)->Result<NativeIndexedPreview>{
+        use crate::clientdb as d;
+        self.w.verify()?;
+        ensure!(crate::desktop_preview::valid_path(path)&&!self.exclusions.excludes(path),"preview path unavailable");
+        ensure!(!d::recovery_scan_pending(&self.db)?&&!d::has_pending(&self.db)?&&
+            self.db.pending()?.is_none()&&self.db.pending_move()?.is_none(),"Native preview owner work unresolved");
+        let (dir,_)=path.rsplit_once('/').context("explicit preview directory unavailable")?;
+        let (parent,_)=dir.rsplit_once('/').context("explicit preview parent unavailable")?;
+        ensure!(!self.exclusions.excludes(dir)&&!self.exclusions.excludes(parent),"preview directory excluded");
+        let (epoch,seq)=d::cursor(&self.db)?;let checkpoint=d::checkpoint(&self.db)?.context("Native preview checkpoint unavailable")?;
+        let item=d::entry(&self.db.db,1,path)?.wire();let directory=d::entry(&self.db.db,1,dir)?.wire();let parent_entry=d::entry(&self.db.db,1,parent)?.wire();
+        let q=NativePreviewQuery{epoch,seq,checkpoint,path:path.to_owned(),object_id:item.object_id.clone(),
+            directory_id:directory.object_id.clone(),parent_id:parent_entry.object_id.clone(),revision:item.revision,hash:item.hash.clone(),size:item.size,modified:item.modified};
+        let expected=NativeIndexedPreview{query:q.clone(),item,directory,parent:parent_entry};expected.check(&q)?;
+        let response=self.req(reqwest::Method::GET,"/v1/preview/item").query(&q).send()?.error_for_status()?;
+        // An advertised length can reject early but cannot authorize more reads.
+        ensure!(response.content_length().is_none_or(|n|n<=NATIVE_PREVIEW_METADATA_MAX),"Native preview metadata response exceeds advertised limit");
+        let response=read_native_preview_metadata(response)?;
+        response.check(&q)?;
+        ensure!(response==expected,"Native preview observation differs from verified client snapshot");
+        self.w.verify()?;
+        ensure!(d::cursor(&self.db)?==(q.epoch.clone(),q.seq)&&d::checkpoint(&self.db)?.as_deref()==Some(q.checkpoint.as_str())&&
+            !d::recovery_scan_pending(&self.db)?&&!d::has_pending(&self.db)?&&self.db.pending()?.is_none()&&self.db.pending_move()?.is_none(),
+            "Native preview owner observation changed");
+        Ok(response)
+    }
     fn mutation_request(&self,request:reqwest::blocking::RequestBuilder)->Result<reqwest::blocking::RequestBuilder>{
         if let Some(checkpoint)=crate::clientdb::checkpoint(&self.db)?{
             let (epoch,seq)=crate::clientdb::cursor(&self.db)?;
@@ -471,7 +559,7 @@ impl Client{
                     None=>self.reconcile(&mut state,&p,local),
                 };
                 if let Err(e)=outcome{
-                    if let Some(o)=observer{o.invalidate();}errors.push(format!("{p}: {e}"));
+                    if let Some(o)=observer{o.invalidate();}errors.push((p.clone(),e));
                 }
                 else{d::finish_remark(&self.db,&p)?;}
                 d::done(&self.db,&p)?;
@@ -480,7 +568,7 @@ impl Client{
             if errors.len()>=32{break;}
         }
         d::settle(&self.db)?;
-        ensure!(errors.is_empty(),"{}",errors.join("\n"));
+        if !errors.is_empty(){return Err(anyhow::Error::new(SyncFailures{failures:errors}));}
         ensure!(d::protected_count(&self.db)?==0,"Synchronization deferred: a directory change affects excluded files or folders");
         if let Some(c)=&self.cloud{c.release_requests(&self.w,&self.db,&self.exclusions)?;}
         let (count,bytes)=d::summary(&self.db)?;
@@ -522,13 +610,15 @@ impl Client{
         let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");let pause=self.w.state.join("pause.request");let detach=self.w.state.join("detach.request");
         for a in self.db.recent_activity()?{println!("ACTIVITY {}",serde_json::to_string(&a)?);}
         let mut paused=false;
+        let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
         loop{
             if stop.exists(){fs::remove_file(&stop)?;return Ok(());}
+            let observation=hydration.refresh(&self.w.state,self.cloud.is_some(),|reject|match &self.cloud{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
             if detach.exists(){
                 fs::remove_file(&detach)?;
                 if self.cloud.is_some(){
                     println!("DETACH START");
-                    match crate::cloud::hydrate_tree(&self.w.root).and_then(|_|self.cloud.as_mut().expect("connected provider").disconnect()){
+                    match crate::cloud::hydrate_tree(&self.w.root).map_err(|e|if observation.reject_new_fetch{e.context("Could not download files while pause hydration is rejected; resume syncing before detaching")}else{e}).and_then(|_|self.cloud.as_mut().expect("connected provider").disconnect()){
                         Ok(())=>{
                             drop(self.cloud.take());
                             match crate::cloud::revert_tree(&self.w.root,false).and_then(|_|crate::cloud::ensure_plain_tree(&self.w.root)).and_then(|_|crate::cloud::unregister(&self.w.root)){
@@ -540,11 +630,11 @@ impl Client{
                     }
                 }else{eprintln!("DETACH ERROR: Cloud Filter is not connected");}
             }
-            if pause_active(&pause)?{
-                if !paused{println!("SYNC PAUSED");paused=true;}
+            if observation.paused{
+                crate::pause_hydration::announce(observation,&mut paused);
                 let _=rx.recv_timeout(Duration::from_millis(250));continue;
             }
-            if paused{println!("SYNC RESUMED");paused=false;}
+            crate::pause_hydration::announce(observation,&mut paused);
             let manual=sync.exists();if manual{let _=fs::remove_file(&sync);}
             let force=manual||last.elapsed()>Duration::from_secs(900);
             let mode=observer.as_ref().map(|o|o.take(force||first)).unwrap_or(Scan::Full(force||first));
@@ -555,7 +645,7 @@ impl Client{
                 Err(e)=>{if let Some(c)=&self.cloud{c.status(2);}eprintln!("SYNC ERROR: {e:#}");},
             }
             let deadline=std::time::Instant::now()+interval;
-            while std::time::Instant::now()<deadline&&!stop.exists()&&!sync.exists()&&!pause.exists()&&!detach.exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
+            while std::time::Instant::now()<deadline&&!stop.exists()&&!sync.exists()&&matches!(pause_active(&pause),Ok(false))&&!detach.exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
             std::thread::sleep(Duration::from_millis(150));while rx.try_recv().is_ok(){}
         }
     }
@@ -572,11 +662,245 @@ trait OptionalValue<T>{fn optional_value(self)->rusqlite::Result<Option<T>>;}
 impl<T> OptionalValue<T> for rusqlite::Result<T>{fn optional_value(self)->rusqlite::Result<Option<T>>{use rusqlite::OptionalExtension;self.optional()}}
 
 fn unix_seconds()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()}
+fn pause_value_active_at(value:&str,now:u64)->bool{
+    // Empty or invalid contents are a pause request, making a concurrent write safe.
+    let until=value.trim().parse::<u64>().unwrap_or(0);
+    until==0||until>now
+}
 pub fn pause_active(path:&Path)->Result<bool>{
     let value=match fs::read_to_string(path){Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),Err(e)=>return Err(e.into())};
-    // An empty file is also a pause request, which makes a concurrent write safe.
-    let until=value.trim().parse::<u64>().unwrap_or(0);
-    if until==0||until>unix_seconds(){return Ok(true);}
-    match fs::remove_file(path){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())}
-    Ok(false)
+    // Observing expiration is read-only. Unlinking by name could erase a new
+    // pause request written after this read. Explicit Resume owns removal.
+    Ok(pause_value_active_at(&value,unix_seconds()))
+}
+
+#[cfg(test)]
+mod pause_expiry_tests{
+    use super::*;
+    #[test]
+    fn expired_pause_observation_preserves_marker_and_later_request(){
+        assert!(!pause_value_active_at("10",10));
+        assert!(!pause_value_active_at("9",10));
+        assert!(pause_value_active_at("11",10));
+        assert!(pause_value_active_at("0",10));
+        assert!(pause_value_active_at("",10));
+        assert!(pause_value_active_at("invalid",10));
+        let state=tempfile::tempdir().unwrap();
+        let marker=state.path().join("pause.request");
+        assert!(!pause_active(&marker).unwrap());
+        fs::write(&marker,"1\n").unwrap();
+        assert!(!pause_active(&marker).unwrap());
+        assert_eq!(fs::read_to_string(&marker).unwrap(),"1\n");
+        fs::write(&marker,"0\n").unwrap();
+        assert!(pause_active(&marker).unwrap());
+        assert_eq!(fs::read_to_string(&marker).unwrap(),"0\n");
+        fs::write(&marker,format!("{}\n",u64::MAX)).unwrap();
+        assert!(pause_active(&marker).unwrap());
+        assert_eq!(fs::read_to_string(&marker).unwrap(),format!("{}\n",u64::MAX));
+        fs::remove_file(&marker).unwrap(); // Explicit Resume of this owned fixture.
+        assert!(!pause_active(&marker).unwrap());
+    }
+}
+
+// Test-only contract for a future ordinary Native history UI.
+// Do not wire to HTTP or shell before the current authorized session exposes a
+// real workspace/profile/generation/remote-epoch binding. This is not auth.
+#[cfg(test)]
+mod history_ui_binding_contract {
+    use crate::{model::{digest, valid_path, Entry}, storage::Version};
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Stamp {
+        profile: String,
+        workspace: String,
+        generation: u64,
+        epoch: String,
+    }
+    #[derive(Clone)]
+    struct Listed {
+        stamp: Stamp,
+        row: Version,
+    }
+    fn bind(stamp: &Stamp, approved_path: &str, row: Version) -> Option<Listed> {
+        if stamp.profile.is_empty() || stamp.workspace.is_empty() || stamp.epoch.is_empty()
+            || !valid_path(approved_path) || row.path != approved_path
+            || row.entry.kind != "file" || !row.entry.valid()
+            || row.id.len() != 32
+            || !row.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return None;
+        }
+        Some(Listed { stamp: stamp.clone(), row })
+    }
+    // Called only after the real owner has revalidated authorization and refreshed
+    // the same selected history record; test projection does not implement either.
+    fn same_selection(listed: &Listed, current: &Stamp, fresh: &Version) -> bool {
+        listed.stamp == *current
+            && listed.row.id == fresh.id
+            && listed.row.path == fresh.path
+            && listed.row.created == fresh.created
+            && listed.row.entry == fresh.entry
+    }
+    // Synthetic bytes only. A real copy must be staged and verified before
+    // publishing a new destination, never replacing an existing file.
+    fn bytes_match(listed: &Listed, bytes: &[u8]) -> bool {
+        u64::try_from(bytes.len()).ok() == Some(listed.row.entry.size)
+            && digest(bytes) == listed.row.entry.hash
+    }
+    fn stamp() -> Stamp {
+        Stamp { profile: "synthetic-profile".into(), workspace: "synthetic-root".into(), generation: 1, epoch: "synthetic-epoch".into() }
+    }
+    fn row(bytes: &[u8]) -> Version {
+        Version {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            path: "docs/example.txt".into(),
+            entry: Entry { kind: "file".into(), size: bytes.len() as u64, hash: digest(bytes), revision: 7, modified: 1, object_id: "synthetic-object".into(), ..Entry::default() },
+            created: 2,
+        }
+    }
+    #[test]
+    fn exact_listed_file_and_bytes() {
+        let s = stamp(); let v = row(b"old"); let listed = bind(&s, &v.path.clone(), v.clone()).unwrap();
+        assert!(same_selection(&listed, &s, &v));
+        assert!(bytes_match(&listed, b"old"));
+        assert!(!bytes_match(&listed, b"new"));
+        assert!(!bytes_match(&listed, b"old "));
+    }
+    #[test]
+    fn session_and_version_changes_require_fresh_review() {
+        let s = stamp(); let v = row(b"old"); let listed = bind(&s, &v.path.clone(), v.clone()).unwrap();
+        for changed in [
+            Stamp { profile: "other".into(), ..s.clone() },
+            Stamp { workspace: "other".into(), ..s.clone() },
+            Stamp { generation: 2, ..s.clone() },
+            Stamp { epoch: "other".into(), ..s.clone() },
+        ] { assert!(!same_selection(&listed, &changed, &v)); }
+        let mut changed = v.clone(); changed.id = "fedcba9876543210fedcba9876543210".into();
+        assert!(!same_selection(&listed, &s, &changed)); // even same bytes
+        let mut changed = v.clone(); changed.path = "docs/renamed.txt".into();
+        assert!(!same_selection(&listed, &s, &changed));
+        let mut changed = v.clone(); changed.entry.object_id = "different".into();
+        assert!(!same_selection(&listed, &s, &changed));
+        let mut changed = v.clone(); changed.entry.revision += 1;
+        assert!(!same_selection(&listed, &s, &changed));
+    }
+    #[test]
+    fn invalid_and_other_path_records_never_bind() {
+        let s = stamp(); let v = row(b"old");
+        assert!(bind(&s, "docs/other.txt", v.clone()).is_none());
+        let mut dir = v.clone(); dir.entry = Entry::directory();
+        assert!(bind(&s, "docs/example.txt", dir).is_none());
+        let mut invalid = v.clone(); invalid.entry.hash = String::new();
+        assert!(bind(&s, "docs/example.txt", invalid).is_none());
+        let mut missing = s.clone(); missing.epoch.clear();
+        assert!(bind(&missing, "docs/example.txt", v.clone()).is_none());
+        let mut legacy = v.clone(); legacy.entry.object_id.clear();
+        let selected = bind(&s, "docs/example.txt", legacy.clone()).unwrap();
+        assert!(same_selection(&selected, &s, &legacy));
+        assert!(bytes_match(&selected, b"old"));
+    }
+}
+
+// Test-only projection from the actual desktop selection wire into a still
+// missing live Native Client session capability. No Registry calls, IPC,
+// credentials, network, filesystem access, or production scope decisions.
+#[cfg(test)]
+mod native_history_selection_contract {
+    use crate::{desktop_ipc::ShellSelectionWire, model::valid_path};
+    #[derive(Clone)]
+    struct LiveBinding {
+        profile: String,
+        root: String,
+        state: String,
+        root_id: String,
+        state_id: String,
+        generation: u64,
+        epoch: String,
+    }
+    // LiveBinding must be handed from the actual existing authenticated Client
+    // owner. It cannot be made from this wire; this function is only a test.
+    fn eligible(wire: &ShellSelectionWire, live: &LiveBinding) -> bool {
+        wire.mode == "native"
+            && !wire.excluded
+            && valid_path(&wire.relative)
+            && !live.profile.is_empty()
+            && !live.root_id.is_empty()
+            && !live.state_id.is_empty()
+            && !live.epoch.is_empty()
+            && wire.profile == live.profile
+            && wire.root == live.root
+            && wire.state == live.state
+            && wire.root_id == live.root_id
+            && wire.state_id == live.state_id
+    }
+    fn same_live(a: &LiveBinding, b: &LiveBinding) -> bool {
+        a.profile == b.profile && a.root == b.root && a.state == b.state
+            && a.root_id == b.root_id && a.state_id == b.state_id
+            && a.generation == b.generation && a.epoch == b.epoch
+    }
+    fn fixture() -> (ShellSelectionWire, LiveBinding) {
+        let wire = ShellSelectionWire {
+            profile: "synthetic-profile".into(), root: "synthetic-root".into(),
+            state: "synthetic-state".into(), mode: "native".into(), cloud: false,
+            root_id: "synthetic-root-id".into(), state_id: "synthetic-state-id".into(),
+            relative: "docs/example.txt".into(), excluded: false, repository_path: "workspace/docs/example.txt".into(),
+        };
+        let live = LiveBinding {
+            profile: wire.profile.clone(), root: wire.root.clone(), state: wire.state.clone(),
+            root_id: wire.root_id.clone(), state_id: wire.state_id.clone(), generation: 1,
+            epoch: "synthetic-epoch".into(),
+        };
+        (wire, live)
+    }
+    #[test]
+    fn exact_wire_is_not_a_session() {
+        let (wire, live) = fixture();
+        assert!(eligible(&wire, &live));
+        let mut excluded = wire.clone(); excluded.excluded = true;
+        assert!(!eligible(&excluded, &live));
+        let mut other = wire.clone(); other.mode = "restic".into();
+        assert!(!eligible(&other, &live));
+        let mut other = wire.clone(); other.root_id = "different".into();
+        assert!(!eligible(&other, &live));
+        let mut other = wire.clone(); other.state_id = "different".into();
+        assert!(!eligible(&other, &live));
+        let mut other = wire.clone(); other.profile = "different".into();
+        assert!(!eligible(&other, &live));
+        let mut unknown = live.clone(); unknown.epoch.clear();
+        assert!(!eligible(&wire, &unknown));
+    }
+    #[test]
+    fn live_generation_and_epoch_are_independent_of_local_wire() {
+        let (wire, live) = fixture();
+        let mut changed = live.clone(); changed.generation += 1;
+        assert!(eligible(&wire, &changed)); // same local path; not same session
+        assert!(!same_live(&live, &changed));
+        let mut changed = live.clone(); changed.epoch = "new-epoch".into();
+        assert!(eligible(&wire, &changed));
+        assert!(!same_live(&live, &changed));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_preview_metadata_body_is_bounded_and_strictly_decoded(){
+    use std::io::Cursor;
+    let item=Entry{kind:"file".into(),hash:digest(b"synthetic preview metadata"),size:b"synthetic preview metadata".len() as u64,revision:1,
+        modified:1,object_id:"1".repeat(32),file_key:String::new()};
+    let directory=Entry{kind:"dir".into(),revision:1,object_id:"2".repeat(32),..Entry::default()};
+    let parent=Entry{kind:"dir".into(),revision:1,object_id:"3".repeat(32),..Entry::default()};
+    let q=NativePreviewQuery{epoch:"4".repeat(32),seq:1,checkpoint:"5".repeat(64),path:"docs/sub/item.png".into(),
+        object_id:item.object_id.clone(),directory_id:directory.object_id.clone(),parent_id:parent.object_id.clone(),
+        revision:item.revision,hash:item.hash.clone(),size:item.size,modified:item.modified};
+    let expected=NativeIndexedPreview{query:q,item,directory,parent};
+    let raw=serde_json::to_vec(&expected).unwrap();
+    assert_eq!(read_native_preview_metadata(Cursor::new(&raw)).unwrap(),expected);
+    assert!(read_native_preview_metadata(Cursor::new(&raw[..raw.len()-1])).is_err());
+    assert!(read_native_preview_metadata(Cursor::new([0xffu8,0xfe])).is_err());
+    let mut unknown=serde_json::to_value(&expected).unwrap();
+    unknown.as_object_mut().unwrap().insert("unsupported".into(),serde_json::Value::Null);
+    assert!(read_native_preview_metadata(Cursor::new(serde_json::to_vec(&unknown).unwrap())).is_err());
+    // Reader larger than the cap: verify only limit+1 bytes are consumed,
+    // not the whole declared/available body. Pure in-memory synthetic bytes.
+    let mut oversized=Cursor::new(vec![b' ';(NATIVE_PREVIEW_METADATA_MAX*2) as usize]);
+    assert!(read_native_preview_metadata(&mut oversized).is_err());
+    assert_eq!(oversized.position(),NATIVE_PREVIEW_METADATA_MAX+1);
 }
