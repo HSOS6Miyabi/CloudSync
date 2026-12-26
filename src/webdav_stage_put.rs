@@ -85,7 +85,7 @@ impl EmptyCollection {
         };
         // Error/status is always terminal for this attempt. Leave a possible
         // staging object for inspection; no retry, target MOVE, or stage DELETE.
-        let reply = request.send().await.map_err(|_| {
+        let mut reply = request.send().await.map_err(|_| {
             anyhow::anyhow!("WebDAV staged PUT outcome unconfirmed; preserve source and stage")
         })?;
         self.plan.observe(reply.version());
@@ -95,6 +95,23 @@ impl EmptyCollection {
                 && matches!(reply.status().as_u16(), 200 | 201 | 204),
             "WebDAV staged PUT refused or outcome unconfirmed; preserve source and stage"
         );
+        // In reqwest H3, request-frame transmission runs in a background
+        // task; its late errors can surface while consuming the response.
+        // Never advance on headers alone, nor collect arbitrary response data.
+        let mut response_bytes = 0usize;
+        while let Some(chunk) = reply
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("WebDAV staged PUT response incomplete; preserve stage"))?
+        {
+            response_bytes = response_bytes
+                .checked_add(chunk.len())
+                .context("WebDAV staged PUT response size overflow")?;
+            ensure!(
+                response_bytes <= 64 * 1024,
+                "WebDAV staged PUT response exceeds bound; preserve stage"
+            );
+        }
         let after = source_check.metadata().await?;
         ensure!(
             after.len() == before.len() && after.modified()? == before.modified()?,
