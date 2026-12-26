@@ -7011,7 +7011,32 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         co_await winrt::resume_background();try{require_known_profile_mode();run_agent(L"restic --storage "+quote(config)+L" init",std::move(password),config);}catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}if(!password.empty())SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
         co_await ui;if(!quitting){if(error.empty())settings_message(L"Repository initialized",1);else settings_failure(L"",std::wstring(to_hstring(error)));}
     }
-    struct HistoryPresentation{ContentDialog dialog;ListView list;std::vector<std::wstring> ids;};
+    static constexpr wchar_t historyBusyMessage[]=L"A file history operation is already open. Finish or close it before opening another file.";
+    bool historyBusyRequested=false;TextBlock historyBusyNotice{nullptr};
+    void begin_history(){historyBusyRequested=false;historyBusyNotice=nullptr;historyOpen=true;}
+    void end_history(){historyBusyNotice=nullptr;historyBusyRequested=false;historyOpen=false;}
+    void render_history_busy_notice(){
+        if(!historyBusyNotice||!historyBusyRequested)return;
+        historyBusyNotice.Text(ui::htr(historyBusyMessage));
+        historyBusyNotice.Visibility(Visibility::Visible);
+    }
+    void history_busy_feedback() noexcept {
+        historyBusyRequested=true;
+        try{
+            if(historyBusyNotice)render_history_busy_notice();
+            else settings_message(historyBusyMessage,0);
+        }catch(...){} // Presentation cannot interrupt the original operation.
+    }
+    TextBlock make_history_busy_notice(){
+        auto notice=text(L"");notice.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(notice,L"HistoryBusyNotice");
+        Automation::AutomationProperties::SetLiveSetting(notice,Automation::Peers::AutomationLiveSetting::Polite);
+        return notice;
+    }
+    void attach_history_busy_notice(TextBlock const& notice) noexcept {
+        historyBusyNotice=notice;try{render_history_busy_notice();}catch(...){}
+    }
+    struct HistoryPresentation{ContentDialog dialog;ListView list;std::vector<std::wstring> ids;TextBlock notice;};
     HistoryPresentation make_history_dialog(std::wstring const& selected,Windows::Data::Json::JsonArray const& versions){
         auto list=ListView();list.MaxHeight(380);list.SelectionMode(ListViewSelectionMode::Single);
         std::vector<std::wstring> ids;
@@ -7019,7 +7044,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto body=StackPanel();body.Spacing(12);body.Children().Append(raw_text(hstring(fs::path(selected).filename().wstring()),16,true));body.Children().Append(subdued(L"Save a separate copy from this workspace's Restic snapshots. This does not replace the current file."));
         if(ids.empty())body.Children().Append(text(L"No file versions were found in this workspace's Restic snapshots."));else{list.SelectedIndex(0);body.Children().Append(list);}
         auto dialog=ContentDialog();auto content=settings.Content().as<FrameworkElement>();dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());dialog.Title(box_value(ui::htr(L"File history")));dialog.Content(body);dialog.PrimaryButtonText(ui::htr(L"Save historical copy"));dialog.IsPrimaryButtonEnabled(!ids.empty());dialog.CloseButtonText(ui::htr(L"Close"));
-        return {dialog,list,std::move(ids)};
+        auto notice=make_history_busy_notice();body.Children().InsertAt(1,notice);
+        return {dialog,list,std::move(ids),notice};
     }
 
     HistoryPresentation make_wps_history_dialog(std::wstring const& selected,Windows::Data::Json::JsonArray const& versions){
@@ -7039,7 +7065,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         body.Children().Append(subdued(L"Save a copy from WPS 365 outside synchronized folders. This does not replace the current file."));
         if(ids.empty())body.Children().Append(text(L"WPS 365 did not return any historical copies for this file."));else{list.SelectedIndex(0);body.Children().Append(list);}
         auto dialog=ContentDialog();auto content=settings.Content().as<FrameworkElement>();dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());dialog.Title(box_value(ui::htr(L"File history")));dialog.Content(body);dialog.PrimaryButtonText(ui::htr(L"Download copy"));dialog.IsPrimaryButtonEnabled(!ids.empty());dialog.CloseButtonText(ui::htr(L"Close"));dialog.DefaultButton(ContentDialogButton::Close);
-        return {dialog,list,std::move(ids)};
+        auto notice=make_history_busy_notice();body.Children().InsertAt(1,notice);
+        return {dialog,list,std::move(ids),notice};
     }
     static std::wstring history_error_display(std::wstring const& raw){
         // Rust CLI may decorate a single known internal validation message with
@@ -7050,7 +7077,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto const& translated=ui::lookup(known);return translated.empty()?raw:translated;
     }
     winrt::fire_and_forget show_wps_history(std::wstring selected){
-        if(historyOpen||quitting)co_return;auto lifetime=get_strong();winrt::apartment_context ui;historyOpen=true;
+        if(quitting)co_return;if(historyOpen){history_busy_feedback();co_return;}auto lifetime=get_strong();winrt::apartment_context ui;begin_history();
         show_settings(1);settings_message(L"Loading file history…",0);
         auto config=std::wstring(storageConfig.Text()),profile=profileId;std::string response,error;
         try{
@@ -7058,9 +7085,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             co_await winrt::resume_background();
             try{response=run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" list",L"",config);}
             catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
-            co_await ui;if(quitting){historyOpen=false;co_return;}if(!error.empty())throw std::runtime_error(error);
+            co_await ui;if(quitting){end_history();co_return;}if(!error.empty())throw std::runtime_error(error);
             auto data=Windows::Data::Json::JsonObject::Parse(to_hstring(response));auto binding=std::wstring(data.GetNamedString(L"selection"));
-            auto history=make_wps_history_dialog(selected,data.GetNamedArray(L"versions"));auto choice=co_await history.dialog.ShowAsync();
+            auto history=make_wps_history_dialog(selected,data.GetNamedArray(L"versions"));attach_history_busy_notice(history.notice);
+            auto choice=co_await history.dialog.ShowAsync();historyBusyNotice=nullptr;
             if(choice==ContentDialogResult::Primary&&history.list.SelectedIndex()>=0&&static_cast<size_t>(history.list.SelectedIndex())<history.ids.size()){
                 if(!child||mode()!=3||detaching||std::wstring(storageConfig.Text())!=config)throw std::runtime_error("The selected WPS file or version changed; open its history again");
                 auto id=history.ids[history.list.SelectedIndex()];auto source=fs::path(selected);auto save=create_instance<IFileSaveDialog>(CLSID_FileSaveDialog);
@@ -7077,15 +7105,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }else if(!quitting)settings_message(L"File history",0);
         }catch(hresult_error const& e){if(!quitting)settings_message(std::wstring(e.message()),2);}
         catch(std::exception const& e){if(!quitting)settings_message(history_error_display(std::wstring(to_hstring(e.what()))),2);}
-        historyOpen=false;
+        end_history();
     }
 
     winrt::fire_and_forget choose_history_source(int expectedMode){
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
         if(seed_only_ui_blocking()){settings_message(L"Wait for the dedicated WPS test outcome and cleanup.",2);co_return;}
 #endif
-        if(historyOpen||quitting||(expectedMode!=2&&expectedMode!=3)||mode()!=expectedMode)co_return;
-        auto lifetime=get_strong();historyOpen=true;
+        if(quitting)co_return;
+        if(historyOpen){history_busy_feedback();co_return;}
+        if((expectedMode!=2&&expectedMode!=3)||mode()!=expectedMode)co_return;
+        auto lifetime=get_strong();begin_history();
         try{
             auto owner=settings;auto profile=profileId;auto config=std::wstring(storageConfig.Text());
             auto content=owner.Content().as<FrameworkElement>();
@@ -7104,7 +7134,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             form.Children().Append(choose);
             TextBlock invalid;invalid.TextWrapping(TextWrapping::Wrap);invalid.Foreground(critical_brush(content.ActualTheme()));
             Automation::AutomationProperties::SetLiveSetting(invalid,Automation::Peers::AutomationLiveSetting::Assertive);
-            form.Children().Append(invalid);picker.Content(form);
+            form.Children().Append(invalid);auto notice=make_history_busy_notice();form.Children().Append(notice);picker.Content(form);
             auto showInvalid=[invalid]{invalid.Text(ui::htr(L"Choose an absolute local file path"));};
             selected.TextChanged([invalid](auto&&,auto&&){invalid.Text(hstring{});});
             choose.Click([this,selected,showInvalid](auto&&,auto&&){
@@ -7122,20 +7152,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     source=std::move(value);
                 }catch(...){args.Cancel(true);showInvalid();}
             });
-            auto result=co_await picker.ShowAsync();
-            if(result!=ContentDialogResult::Primary||quitting){historyOpen=false;co_return;}
+            attach_history_busy_notice(notice);auto result=co_await picker.ShowAsync();historyBusyNotice=nullptr;
+            if(result!=ContentDialogResult::Primary||quitting){end_history();co_return;}
             if(settings!=owner||profileId!=profile||mode()!=expectedMode||std::wstring(storageConfig.Text())!=config)
                 throw std::runtime_error("File history is available in Restic and WPS 365 workspaces");
-            historyOpen=false;
+            end_history();
             show_history(std::move(source),true);
             co_return; // The history reader now owns historyOpen until it ends.
         }catch(hresult_error const& e){if(!quitting)settings_message(std::wstring(e.message()),2);}
         catch(std::exception const& e){if(!quitting)settings_message(history_error_display(std::wstring(to_hstring(e.what()))),2);}
-        historyOpen=false;
+        end_history();
     }
 
-    winrt::fire_and_forget show_history(std::wstring selected,bool fromSettingsPicker=false){ if(mode()==3){show_wps_history(std::move(selected));co_return;}
-        if(historyOpen||quitting)co_return;auto lifetime=get_strong();winrt::apartment_context ui;historyOpen=true;
+    winrt::fire_and_forget show_history(std::wstring selected,bool fromSettingsPicker=false){
+        if(quitting)co_return;if(historyOpen){history_busy_feedback();co_return;}
+        if(mode()==3){show_wps_history(std::move(selected));co_return;}
+        auto lifetime=get_strong();winrt::apartment_context ui;begin_history();
         show_settings(1);settings_message(L"Loading file history…",0);auto config=std::wstring(storageConfig.Text()),password=std::wstring(repositoryPassword.Password()),label=std::wstring(repositoryLabel.Text());std::string result,error;std::wstring relative;
         try{
             co_await winrt::resume_background();
@@ -7147,10 +7179,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 relative=selection.repositoryPath;if(password.empty())throw std::runtime_error("Enter the repository password in Settings");
                 result=run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(relative)+L" --label "+quote(label),password,config);
             }catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
-            co_await ui;if(quitting){historyOpen=false;co_return;}if(!error.empty())throw std::runtime_error(error);
+            co_await ui;if(quitting){end_history();co_return;}if(!error.empty())throw std::runtime_error(error);
             auto history=make_history_dialog(selected,Windows::Data::Json::JsonArray::Parse(to_hstring(result)));
-            auto dialog=history.dialog;auto list=history.list;auto& ids=history.ids;
-            auto choice=co_await dialog.ShowAsync();if(choice==ContentDialogResult::Primary&&list.SelectedIndex()>=0&&static_cast<size_t>(list.SelectedIndex())<ids.size()){
+            auto dialog=history.dialog;auto list=history.list;auto& ids=history.ids;attach_history_busy_notice(history.notice);
+            auto choice=co_await dialog.ShowAsync();historyBusyNotice=nullptr;if(choice==ContentDialogResult::Primary&&list.SelectedIndex()>=0&&static_cast<size_t>(list.SelectedIndex())<ids.size()){
                 auto id=ids[list.SelectedIndex()];auto source=fs::path(selected);auto save=create_instance<IFileSaveDialog>(CLSID_FileSaveDialog);auto name=source.stem().wstring()+L" (version "+id.substr(0,8)+L")"+source.extension().wstring();check_hresult(save->SetFileName(name.c_str()));
                 auto hr=save->Show(hwnd(settings));if(hr!=HRESULT_FROM_WIN32(ERROR_CANCELLED)){
                     check_hresult(hr);com_ptr<IShellItem> item;check_hresult(save->GetResult(item.put()));PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));std::wstring output(raw);CoTaskMemFree(raw);
@@ -7161,7 +7193,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }else if(!quitting)settings_message(L"File history",0);
             }else if(!quitting)settings_message(L"File history",0);
         }catch(hresult_error const& e){if(!quitting)settings_message(std::wstring(e.message()),2);}catch(std::exception const& e){if(!quitting)settings_message(history_error_display(std::wstring(to_hstring(e.what()))),2);}
-        SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));historyOpen=false;
+        SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));end_history();
     }
     void rebuild_ui_for_language(int pageIndex){
         if(rebuilding||quitting)return;
@@ -8143,7 +8175,30 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(events.size()!=1||std::wstring(summary.Text())!=std::to_wstring(1)+ui::tr(L" file · ")+L"1.0 KB")throw std::runtime_error("activity message not displayed"); handle_line("SYNC PAUSED");handle_line("SYNC OK");if(!paused||panelStatusState!=state_paused)throw std::runtime_error("late completion falsely cleared pause");handle_line("SYNC RESUMED");update_status(L"Syncing files",L"Checking for changes.",false,state_syncing);if(statusIcon.Glyph()!=L"\uE895")throw std::runtime_error("non-busy sync state displayed success icon");syncSummaryKnown=false;render_sync_summary();if(std::wstring(summary.Text())!=ui::tr(L"No workspace connected"))throw std::runtime_error("disconnected summary was stale");handle_line(R"(TRANSFER {"path":"a.txt","phase":"progress","completed_bytes":25,"total_bytes":100})");if(panelTransferBar.Visibility()!=Visibility::Visible||panelTransferBar.IsIndeterminate()||std::abs(panelTransferBar.Value()-25.0)>0.001)throw std::runtime_error("tray did not display actual active transfer bytes");handle_line(R"(TRANSFER {"path":"b.txt","phase":"progress","completed_bytes":10,"total_bytes":null})");if(!panelTransferBar.IsIndeterminate())throw std::runtime_error("tray invented a percentage for an unknown total");handle_line(R"(TRANSFER {"path":"a.txt","phase":"complete","completed_bytes":100,"total_bytes":100})");handle_line(R"(TRANSFER {"path":"b.txt","phase":"complete","completed_bytes":10,"total_bytes":null})");if(panelTransferBar.Visibility()!=Visibility::Collapsed)throw std::runtime_error("tray retained stale transfer bar after all transfers ended");handle_line(R"(TRANSFER {"path":"up","phase":"progress","direction":"upload","completed_bytes":30,"total_bytes":100})");handle_line(R"(TRANSFER {"path":"down","phase":"progress","direction":"download","completed_bytes":50,"total_bytes":200})");auto up=current_transfer_progress(TransferDirection::Upload),down=current_transfer_progress(TransferDirection::Download),all=current_transfer_progress();if(!up.known||up.done!=30||up.total!=100||!down.known||down.done!=50||down.total!=200||!all.known||all.done!=80||all.total!=300)throw std::runtime_error("direction progress differs from measured aggregate");handle_line(R"(TRANSFER {"path":"old","phase":"start","completed_bytes":0,"total_bytes":null})");if(!current_transfer_progress(TransferDirection::Unknown).active||current_transfer_progress().known)throw std::runtime_error("legacy unknown transfer was misclassified");handle_line(R"(TRANSFER {"path":"up","phase":"error"})");if(current_transfer_progress(TransferDirection::Upload).active)throw std::runtime_error("failed upload stale");clear_current_transfers();if(current_transfer_progress().active)throw std::runtime_error("direction reset stale");
             hide_panel();show_settings(1);
             co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;
-            if(navigation.SelectedIndex()!=1)throw std::runtime_error("account navigation failed"); {auto wpsVersions=Windows::Data::Json::JsonArray::Parse(LR"([{"id":"0","version":3,"size":12,"time":1700000000,"current":true},{"id":"9007199254740993","version":2,"size":10,"time":1699000000,"current":false}])");auto wpsHistory=make_wps_history_dialog(L"C:\\Test\\history.txt",wpsVersions);if(wpsHistory.ids.size()!=1||wpsHistory.ids.front()!=L"9007199254740993"||!wpsHistory.dialog.IsPrimaryButtonEnabled())throw std::runtime_error("WPS history dialog lost an opaque ID, exposed current version as downloadable, or did not enable a historical copy");}auto check_numeric=[&](TextBox const& control,std::function<uint64_t()> read,wchar_t const* message){auto before=control.Text();for(auto const& invalid:{L"",L"abc",L"-1",L"99999999999999999999999999999"}){control.Text(invalid);bool correct=false;try{(void)read();}catch(std::exception const& e){correct=to_hstring(e.what())==hstring(message);}if(!correct){control.Text(before);throw std::runtime_error("numeric input did not show its field-specific message");}}control.Text(before);};check_numeric(interval,[this]{return scan_interval();},L"Enter a synchronization interval from 1 to 3600 seconds.");check_numeric(parallelism,[this]{return transfer_parallelism();},L"Enter a transfer concurrency from 1 to 32.");check_numeric(remoteCheck,[this]{return remote_check();},L"Remote checking interval must be 0 to 86400 seconds");
+            if(navigation.SelectedIndex()!=1)throw std::runtime_error("account navigation failed"); {auto wpsVersions=Windows::Data::Json::JsonArray::Parse(LR"([{"id":"0","version":3,"size":12,"time":1700000000,"current":true},{"id":"9007199254740993","version":2,"size":10,"time":1699000000,"current":false}])");auto wpsHistory=make_wps_history_dialog(L"C:\\Test\\history.txt",wpsVersions);if(wpsHistory.ids.size()!=1||wpsHistory.ids.front()!=L"9007199254740993"||!wpsHistory.dialog.IsPrimaryButtonEnabled())throw std::runtime_error("WPS history dialog lost an opaque ID, exposed current version as downloadable, or did not enable a historical copy");}
+            {
+                auto verify_busy=[this](HistoryPresentation const& history){
+                    if(historyOpen||history.notice.Visibility()!=Visibility::Collapsed)throw std::runtime_error("History busy notice initial state changed");
+                    auto ids=history.ids;auto selected=history.list.SelectedIndex();auto primary=history.dialog.IsPrimaryButtonEnabled();
+                    begin_history();attach_history_busy_notice(history.notice);
+                    show_history(L"synthetic second selection");
+                    if(!historyOpen||!historyBusyRequested||history.notice.Visibility()!=Visibility::Visible||
+                        history.notice.Text()!=ui::htr(historyBusyMessage)||history.ids!=ids||
+                        history.list.SelectedIndex()!=selected||history.dialog.IsPrimaryButtonEnabled()!=primary)
+                        throw std::runtime_error("Busy history request replaced the existing presentation");
+                    end_history();
+                    auto next=make_history_busy_notice();
+                    if(historyOpen||historyBusyRequested||historyBusyNotice||next.Visibility()!=Visibility::Collapsed)
+                        throw std::runtime_error("History busy notice leaked into the next operation");
+                };
+                if(ui::lookup(historyBusyMessage)!=L"已有文件历史操作正在进行。请完成或关闭后再打开其他文件。")
+                    throw std::runtime_error("History busy notice translation missing");
+                auto versions=Windows::Data::Json::JsonArray::Parse(LR"([{"kind":"file","snapshot":"0123456789abcdef","time":"2026-11-29","size":10}])");
+                verify_busy(make_history_dialog(L"synthetic first.txt",versions));
+                auto wpsVersions=Windows::Data::Json::JsonArray::Parse(LR"([{"id":"123","version":2,"size":10,"time":1699000000,"current":false}])");
+                verify_busy(make_wps_history_dialog(L"synthetic first.txt",wpsVersions));
+            }
+            auto check_numeric=[&](TextBox const& control,std::function<uint64_t()> read,wchar_t const* message){auto before=control.Text();for(auto const& invalid:{L"",L"abc",L"-1",L"99999999999999999999999999999"}){control.Text(invalid);bool correct=false;try{(void)read();}catch(std::exception const& e){correct=to_hstring(e.what())==hstring(message);}if(!correct){control.Text(before);throw std::runtime_error("numeric input did not show its field-specific message");}}control.Text(before);};check_numeric(interval,[this]{return scan_interval();},L"Enter a synchronization interval from 1 to 3600 seconds.");check_numeric(parallelism,[this]{return transfer_parallelism();},L"Enter a transfer concurrency from 1 to 32.");check_numeric(remoteCheck,[this]{return remote_check();},L"Remote checking interval must be 0 to 86400 seconds");
             // WPS 365 onboarding invariants and a real layout/selection pass.
             auto normalized=wps_ui::normalize_cookie(L"  Cookie: sid=smoke; csrf=smoke-token\r\n");
             if(normalized!=L"sid=smoke; csrf=smoke-token")throw std::runtime_error("WPS cookie normalization is incorrect");

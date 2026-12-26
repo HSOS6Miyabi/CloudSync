@@ -431,6 +431,7 @@ inline std::wstring const& lookup(std::wstring const& english){
         {L"Repository initialized",L"仓库已初始化"},
         {L"File history",L"文件历史记录"},
         {L"Loading file history…",L"正在加载文件历史…"},
+        {L"A file history operation is already open. Finish or close it before opening another file.",L"已有文件历史操作正在进行。请完成或关闭后再打开其他文件。"},
         {L"Select a file in this repository workspace",L"请选择此仓库工作区中的文件"},
         {L"Enter the repository password in Settings",L"请在“设置”中输入仓库密码"},
         {L"Save a separate copy from this workspace's Restic snapshots. This does not replace the current file.",L"从此工作区的 Restic 快照中另存副本，不会覆盖当前文件。"},
