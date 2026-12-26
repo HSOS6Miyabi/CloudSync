@@ -759,11 +759,8 @@ fn seed_only_verify_parent(file:&fs::File,path:&Path,private:bool)->Result<()>{
 }
 #[cfg(windows)]
 fn seed_only_hold_archive_parent(path:&Path)->Result<fs::File>{
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
     crate::managed_local_security::private_dir(path)?;
-    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let file=crate::model::wps_session_directory_lease(path)?;
     seed_only_verify_parent(&file,path,true)?;Ok(file)
 }
 struct SeedOnlyHeldOriginal{file:fs::File,_parent:fs::File,path:PathBuf,entry:Entry,physical:String}
@@ -1227,10 +1224,7 @@ fn recovery_full_id(file:&fs::File)->Result<String>{
 }
 #[cfg(windows)]
 fn recovery_directory(path:&Path,private:bool)->Result<fs::File>{
- use std::os::windows::fs::OpenOptionsExt;
- use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
- let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
- .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+ let file=crate::model::wps_session_directory_lease(path)?;
  seed_only_verify_parent(&file,path,private)?;Ok(file)
 }
 #[cfg(windows)]

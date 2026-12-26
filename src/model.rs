@@ -214,11 +214,11 @@ impl Workspace {
         // the normal exclusive opener; absent ones are created only under
         // the already retained dedicated ordinary root/state.
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_DATA,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
         for path in [work.join("instance.lock"),state.join("instance.lock")]{
             match fs::symlink_metadata(&path){
                 Ok(_)=>{
-                    let f=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+                    let f=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_READ_DATA).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
                         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
                     let _=wps_session_handle_identity(&f,false)?;
                     preflight.push(f);
@@ -828,10 +828,11 @@ fn wps_session_handle_identity(file:&File,directory:bool)->Result<String>{
     Ok(format!("{:08x}:{:08x}{:08x}",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow))
 }
 #[cfg(windows)]
-fn wps_session_directory_lease(path:&Path)->Result<File>{
+pub(crate) fn wps_session_directory_lease(path:&Path)->Result<File>{
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
-    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
+    // Attribute-only handles do not enforce the no-delete share mode.
+    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY)
         .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     let _=wps_session_handle_identity(&file,true)?;
@@ -840,8 +841,8 @@ fn wps_session_directory_lease(path:&Path)->Result<File>{
 #[cfg(windows)]
 fn wps_session_lock_name_lease(path:&Path,original:&File)->Result<File>{
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
-    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_DATA,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
+    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_READ_DATA)
         .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     ensure!(wps_session_handle_identity(&file,false)?==wps_session_handle_identity(original,false)?,
         "WPS session exclusive lock identity changed");Ok(file)
@@ -880,4 +881,39 @@ impl WpsSessionCacheOwner{
     pub(crate) fn physical_scope(&self)->Result<(&str,&str)>{
         self.verify()?;Ok((&self.root_id,&self.state_id))
     }
+}
+
+#[cfg(all(windows,test))]
+#[test]
+fn saved_seed_only_owner_holds_directory_and_lock_names_until_drop()->Result<()>{
+    let scope=tempfile::tempdir()?;
+    let parent=scope.path().join("parent");
+    fs::create_dir(&parent)?;
+    let root=parent.join("files");
+    let state=parent.join("index");
+    fs::create_dir(&root)?;
+    crate::managed_local_security::create_private(&state)?;
+    let child=root.join("selection");
+    fs::create_dir(&child)?;
+    // Exercise both fresh and existing lock preflight without opening any session.
+    for _ in 0..2{
+        let (workspace,owner)=Workspace::open_existing_wps_seed_only(&root,&state)?;
+        let held=owner.hold_seed_only_child_directory(&child.canonicalize()?)?;
+        let names=[child.clone(),state.join("instance.lock"),workspace.work.join("instance.lock"),
+            workspace.work.clone(),state.clone(),root.clone(),parent.clone()];
+        let moved=scope.path().join("moved");
+        for path in &names{
+            let err=fs::rename(path,&moved).expect_err("held WPS workspace name could be moved");
+            assert!(matches!(err.raw_os_error(),Some(32|5)),"{path:?}: {err}");
+            owner.verify()?;
+        }
+        drop(held);
+        drop(owner);
+        drop(workspace);
+        for path in &names{
+            fs::rename(path,&moved)?;
+            fs::rename(&moved,path)?;
+        }
+    }
+    Ok(())
 }

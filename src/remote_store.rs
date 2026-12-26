@@ -200,7 +200,7 @@ fn direct_local_file_id(file:&File)->Result<String>{
 fn direct_local_path_lease(root:&Path,p:&str)->Result<Option<(PathBuf,Vec<File>)>>{
     use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ};
+        FILE_FLAG_OPEN_REPARSE_POINT,FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
     crate::managed_local_security::ordinary(root,true)?;
     crate::managed_local_security::local_ntfs(root)?;
     let path=local_path(root,p)?;
@@ -210,8 +210,10 @@ fn direct_local_path_lease(root:&Path,p:&str)->Result<Option<(PathBuf,Vec<File>)
     ensure!(chain.len()<=MAX_DELETE_DEPTH+32,"Direct local ancestry exceeds safe limit");
     let mut parents=Vec::with_capacity(chain.len());
     for directory in chain {
-        let handle=match fs::OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)
+        // Attribute-only opens do not enforce delete sharing. List access
+        // denies directory renames. Child publication needs write sharing.
+        let handle=match fs::OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)
             .open(directory){
                 Ok(f)=>f,
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound&&directory.starts_with(root)&&directory!=root=>return Ok(None),
@@ -340,6 +342,24 @@ impl Store {
         // SFTP v3 check/unlink and FTP/WebDAV ordinary delete are not atomic.
         bail!("Direct identity-bound delete unavailable for this backend; preserve object and pending baseline")
     }
+}
+#[cfg(all(test,windows))]
+#[test]
+fn direct_local_parent_name_held_until_last_lease_drops()->Result<()>{
+    let t=tempfile::tempdir()?;
+    let root=t.path().canonicalize()?;
+    let parent=root.join("files");
+    let moved=root.join("moved");
+    fs::create_dir(&parent)?;
+    // Leave the leaf unopened so only the ancestor handles can block rename.
+    let (_,first)=direct_local_path_lease(&root,"files/one")?.context("missing first lease")?;
+    let (_,second)=direct_local_path_lease(&root,"files/two")?.context("missing sibling lease")?;
+    drop(first);
+    assert!(fs::rename(&parent,&moved).is_err());
+    assert!(parent.is_dir()&&!moved.exists());
+    drop(second);
+    fs::rename(&parent,&moved)?;
+    Ok(())
 }
 #[cfg(all(test,windows))]
 #[test]

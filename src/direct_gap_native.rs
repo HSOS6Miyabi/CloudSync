@@ -24,8 +24,8 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileAttributesW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 const UNORDINARY: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000; // reparse/offline/recall open/recall data
@@ -140,6 +140,31 @@ fn checked_leaf(p: &Path) -> Result<PathBuf> {
     );
     Ok(parent.join(name))
 }
+fn hold_directory(path: &Path) -> std::io::Result<File> {
+    // Attribute-only opens do not enforce delete sharing on Windows.
+    fs::OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[test]
+fn held_directory_blocks_rename_until_drop() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let original = temp.path().join("original");
+    let moved = temp.path().join("moved");
+    fs::create_dir(&original)?;
+    let held = hold_directory(&original)?;
+    fs::write(original.join("stage"), b"test")?;
+    fs::rename(original.join("stage"), original.join("published"))?;
+    fs::rename(&original, &moved).expect_err("held directory was renamed");
+    drop(held);
+    fs::rename(&original, &moved)?;
+    Ok(())
+}
+
 struct Parent {
     file: File,
     id: ObjectId,
@@ -164,12 +189,7 @@ impl Anchors {
         let mut all = BTreeMap::new();
         let mut volume = None;
         for p in paths {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .access_mode(FILE_READ_ATTRIBUTES)
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&p)?;
+            let file = hold_directory(&p)?;
             let m = file.metadata()?;
             ensure!(
                 m.is_dir() && m.file_attributes() & UNORDINARY == 0 && final_path(&file)? == p,
@@ -772,12 +792,7 @@ mod tests {
         let root = root.canonicalize()?;
         sec::private_dir(&root)?;
         sec::local_ntfs(&root)?;
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&root)?;
+        let f = hold_directory(&root)?;
         let id = full_id(&f)?;
         ensure!(
             std::env::var("CLOUDSYNC_GAP_NATIVE_FIXTURE_ROOT_ID")? == expected_id
