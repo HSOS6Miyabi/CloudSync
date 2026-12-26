@@ -290,15 +290,20 @@ impl Registry{
         self.save(&record)
     }
     #[cfg(windows)]
+    fn qualify_preserved_tree(record:&Registration)->Result<Vec<File>>{
+        let held=Self::existing_workspace_locks(record)?;
+        crate::cloud::expose_placeholders()?;
+        crate::cloud::ensure_retirement_unregistered_root(&record.root)?;
+        crate::cloud::ensure_plain_tree(&record.root)?;
+        Ok(held)
+    }
+    #[cfg(windows)]
     pub fn retire_preserve(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
         self.retire_with(profile,root,state,|record|{
             // Conservative compatibility guard for older same-install agents.
             // Current primary agent admission is also fenced by the lease.
             crate::cloud::check_workspace_retire_idle()?;
-            let held=Self::existing_workspace_locks(record)?;
-            crate::cloud::expose_placeholders()?;
-            crate::cloud::ensure_retirement_unregistered_root(&record.root)?;
-            crate::cloud::ensure_plain_tree(&record.root)?;
+            let held=Self::qualify_preserved_tree(record)?;
             crate::cloud::check_workspace_retire_idle()?;
             Ok(held)
         })
@@ -663,6 +668,43 @@ mod exclusion_report_tests{
 #[cfg(test)]
 mod retirement_tests{
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn detached_workspace_preserves_binding_until_both_live_locks_release()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");
+        let state=t.path().join("state");
+        let work=root.join(crate::model::WORK);
+        fs::create_dir_all(&work)?;
+        reg.register("fixture",&root,&state,"wps",true)?;
+        fs::write(root.join("local"),b"resident")?;
+        fs::write(state.join("baseline"),b"index")?;
+        let locks=[work.join("instance.lock"),state.join("instance.lock")];
+        for path in &locks{File::create(path)?;}
+        // Exercise the filesystem phase independently from the machine-wide census.
+        let retire=||reg.retire_with("fixture",&root,&state,Registry::qualify_preserved_tree);
+        assert!(retire().is_err());
+        reg.detached("fixture")?;
+        let path=reg.directory.join("fixture.json");
+        let active=fs::read(&path)?;
+        for lock in &locks{
+            let held=OpenOptions::new().read(true).write(true).open(lock)?;
+            fs2::FileExt::try_lock_exclusive(&held)?;
+            let error=retire().unwrap_err();
+            assert!(error.to_string().contains("workspace or index is active"),"{error:#}");
+            assert_eq!(fs::read(&path)?,active);
+            assert_eq!(reg.retirement_status("fixture")?,"active");
+            drop(held);
+        }
+        retire()?;
+        assert_eq!(reg.retirement_status("fixture")?,"retired");
+        assert!(reg.select(&root.join("local")).is_err());
+        assert!(reg.admit_desktop_profile("fixture").is_err());
+        assert_eq!(fs::read(root.join("local"))?,b"resident");
+        assert_eq!(fs::read(state.join("baseline"))?,b"index");
+        Ok(())
+    }
     #[test]
     fn retirement_retains_files_index_and_binding_and_fences_startup(){
         let t=tempfile::tempdir().unwrap();
