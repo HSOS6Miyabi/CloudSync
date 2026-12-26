@@ -5538,6 +5538,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             cloudPreferred=setup_ui::wps_cloud_config(options).value_or(false);
             conflictCopies=!(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest");
             s->savedRapidUpload=wps_ui::rapid_upload_value(options);
+            s->openedEditScope=cloudsync::wps_existing_edit::scope(options);
+            s->openedCookieReference=cloudsync::wps_existing_edit::cookie_reference(credentials);
+            s->openedCloudFiles=cloudsync::wps_existing_edit::option_value(options,L"cloud_files");
+            s->openedConflictPolicy=cloudsync::wps_existing_edit::option_value(options,L"conflict_policy");
             auto rapid=wps_ui::rapid_upload_enabled(options);s->rapidUploadUnsupported=!rapid;rapidEnabled=rapid.value_or(false);
             if(auto it=credentials.find(L"cookie");it!=credentials.end()){
                 if(managed_storage_secret(it->second)){
@@ -5552,6 +5556,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                 }
             }
+            s->savedCookieFromReference=s->openedCookieReference.has_value()&&!s->savedCookie.empty();
             if(s->savedCookie.empty()&&options.contains(L"cookie"))s->savedCookie=options.at(L"cookie");
         }
         s->dialog=ContentDialog();s->dialog.XamlRoot(settingsRoot.XamlRoot());s->dialog.RequestedTheme(theme);
@@ -5777,8 +5782,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         check_new_workspace_disjoint(data.root,data.state);
         if(wizardActive)wizardReturnWorkspace.clear(); // A failed save can still follow publication.
+        StorageJson existingDisk{nullptr};
         if(s->savedDeletion){
-            auto disk=read_storage_json(fs::path(s->existingConfigPath));
+            existingDisk=read_storage_json(fs::path(s->existingConfigPath));
+            auto const& disk=existingDisk;
             if(disk.GetNamedString(L"backend")!=L"wps"||
                wps_ui::LegacyDeletion::read(storage_map(disk,L"options"))!=*s->savedDeletion)
                 throw hresult_error(E_FAIL,hstring(wps_ui::legacy_deletion_changed));
@@ -5789,9 +5796,67 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         std::wstring managed;StorageMap secrets;
         bool reuse=!s->existingManagedCookie.empty()&&data.cookie==s->savedCookie;
         if(reuse)managed=s->existingManagedCookie;
-        else{managed=std::wstring(storage_secret_prefix)+storage_id();secrets.emplace(managed,data.cookie);}
+        else{managed=std::wstring(storage_secret_prefix)+storage_id();}
         auto json=wps_ui::make_config(data.cookie,data.foldersScope,wps_ui::join_folders(data.folders),data.deleteBoth,false,managed,data.cloudFiles,data.conflictPolicy,
             s->savedDeletion&&!s->deleteChanged?&*s->savedDeletion:nullptr,data.enableRapidUpload);
+        if(existingDisk){
+            for(auto const& item:existingDisk){
+                auto key=std::wstring(item.Key());
+                if(key!=L"backend"&&key!=L"options"&&key!=L"credentials")
+                    throw std::runtime_error("Saved WPS configuration has unsupported top-level fields; original configuration retained");
+            }
+            auto oldOptions=storage_map(existingDisk,L"options");
+            auto oldCredentials=storage_map(existingDisk,L"credentials");
+            auto diskScope=cloudsync::wps_existing_edit::scope(oldOptions);
+            auto diskReference=cloudsync::wps_existing_edit::cookie_reference(oldCredentials);
+            if(!s->openedEditScope||*s->openedEditScope!=diskScope||s->openedCookieReference!=diskReference)
+                throw std::runtime_error("Saved WPS scope or credential reference changed after opening; reopen the configuration");
+            if(!setup_ui::wps_cloud_config(oldOptions))
+                throw std::runtime_error("Unsupported saved WPS on-demand setting; original configuration retained");
+            if(s->openedCloudFiles!=cloudsync::wps_existing_edit::option_value(oldOptions,L"cloud_files")||
+               s->openedConflictPolicy!=cloudsync::wps_existing_edit::option_value(oldOptions,L"conflict_policy"))
+                throw std::runtime_error("Saved WPS on-demand or conflict setting changed after opening; reopen the configuration");
+            bool sameSignin=!s->savedCookie.empty()&&data.cookie==s->savedCookie&&data.cookie==s->verifiedCookie;
+            if(sameSignin){
+                // Re-resolve only the already-selected cookie source using
+                // the existing local mechanism. A mutable reference name
+                // alone does not prove the original sign-in is unchanged.
+                std::wstring current;
+                bool matches=false;
+                try{
+                    if(diskReference&&s->savedCookieFromReference){
+                        if(managed_storage_secret(*diskReference))current=load_secret(diskReference->c_str());
+                        else if(!diskReference->empty()&&diskReference->size()<=256){
+                            auto needed=GetEnvironmentVariableW(diskReference->c_str(),nullptr,0);
+                            if(needed&&needed<=131072){
+                                std::vector<wchar_t> value(needed);
+                                struct ZeroBuffer{std::vector<wchar_t>& data;~ZeroBuffer(){if(!data.empty())SecureZeroMemory(data.data(),data.size()*sizeof(wchar_t));}} zero{value};
+                                auto length=GetEnvironmentVariableW(diskReference->c_str(),value.data(),needed);
+                                if(length&&length<needed)current.assign(value.data(),length);
+                            }
+                        }
+                    }else if(!diskReference){
+                        auto inlineCookie=oldOptions.find(L"cookie");
+                        if(inlineCookie!=oldOptions.end())current=inlineCookie->second;
+                    }
+                    matches=cloudsync::wps_existing_edit::unchanged_cookie_value(s->savedCookie,s->verifiedCookie,data.cookie,current);
+                }catch(...){matches=false;}
+                wps_ui::zero_string(current);
+                if(!matches)throw std::runtime_error("The saved WPS sign-in changed or cannot be verified; reopen the original configuration");
+            }
+            auto nextCredentials=storage_map(json,L"credentials");
+            // Advanced configurations keep their existing verified reference
+            // (even an external environment name) rather than migrating it
+            // as a side effect of changing the rapid toggle.
+            if(cloudsync::wps_existing_edit::has_advanced(oldOptions,oldCredentials)&&sameSignin&&diskReference){
+                managed=*diskReference;nextCredentials[L"cookie"]=managed;reuse=true;
+            }
+            auto merged=cloudsync::wps_existing_edit::preserve(oldOptions,oldCredentials,
+                storage_map(json,L"options"),std::move(nextCredentials),sameSignin);
+            json.Insert(L"options",storage_object(merged.options));
+            json.Insert(L"credentials",storage_object(merged.credentials));
+        }
+        if(!reuse)secrets.emplace(managed,data.cookie);
         if(!registered_root().empty()){
             auto registeredMode=load_setting(L"RegisteredMode",L"0");
             std::error_code sameEc;
@@ -5808,10 +5873,26 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 fail(L"Keep files locally and disconnect the registered workspace before changing its WPS 365 scope or folder selection.");
         }
         std::wstring path;
-        try{path=save_storage_configuration(json,secrets,s->existingConfigPath);}
-        catch(...){for(auto& [name,value]:secrets)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));throw;}
+        try{
+            if(existingDisk){
+                // Immediate ordinary file readback: compare the parsed full
+                // maps and root shape, not merely the edited rapid option.
+                // This is not an atomic compare-and-replace with an external writer.
+                auto current=read_storage_json(fs::path(s->existingConfigPath));
+                if(current.Size()!=existingDisk.Size()||current.GetNamedString(L"backend")!=existingDisk.GetNamedString(L"backend")||
+                   current.HasKey(L"options")!=existingDisk.HasKey(L"options")||
+                   current.HasKey(L"credentials")!=existingDisk.HasKey(L"credentials")||
+                   storage_map(current,L"options")!=storage_map(existingDisk,L"options")||
+                   storage_map(current,L"credentials")!=storage_map(existingDisk,L"credentials"))
+                    throw std::runtime_error("Saved WPS configuration changed before publication; reopen it");
+            }
+            // On existing WPS edits retain obsolete reference slots as well:
+            // they may be shared by another configuration. Explicit cleanup
+            // with a complete owner census is separate from this editor.
+            path=save_storage_configuration(json,secrets,s->existingConfigPath,static_cast<bool>(existingDisk));
+        }catch(...){for(auto& [name,value]:secrets)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));throw;}
         storageConfig.Text(hstring(path));root.Text(hstring(data.root));state.Text(hstring(data.state));wpsPolling=std::to_wstring(data.interval);s->interval.Text(hstring(wpsPolling));
-        s->existingConfigPath=path;s->existingManagedCookie=managed;
+        s->existingConfigPath=path;s->existingManagedCookie=managed_storage_secret(managed)?managed:std::wstring{};
         wps_ui::zero_string(s->savedCookie);s->savedCookie=data.cookie;
         refresh_storage_summary();refresh_wps_card();update_mode_cards();
     }

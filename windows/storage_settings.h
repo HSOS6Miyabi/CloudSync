@@ -511,7 +511,7 @@ bool storage_configuration_can_update(std::wstring const& current,StorageJson co
         return true;
     }catch(...){return false;}
 }
-std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secrets,std::wstring const& current={}){
+std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secrets,std::wstring const& current={},bool retain_previous_references=false){
     auto directory=managed_storage_directory();
     fs::create_directories(directory);
     auto path=current.empty()?directory/(storage_id()+L".json"):fs::path(current);
@@ -537,6 +537,6 @@ std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secr
     // The new configuration is published. Only now retire DPAPI values that
     // belonged to replaced or removed managed credentials, so a failed save
     // leaves the previous configuration and its secrets intact.
-    for(auto const& name:previousManaged)if(!retained.contains(name))RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name.c_str());
+    if(!retain_previous_references)for(auto const& name:previousManaged)if(!retained.contains(name))RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name.c_str());
     return path.wstring();
 }

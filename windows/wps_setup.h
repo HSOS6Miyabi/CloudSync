@@ -11,6 +11,7 @@
 #include <string_view>
 #include <set>
 #include "wps_deletion_intent.h"
+#include "wps_existing_edit_contract.h"
 #include "wps_deletion_display.h"
 
 namespace wps_ui {
@@ -388,6 +389,10 @@ struct WpsSetup{
     ToggleSwitch conflictCopies{nullptr};
     CheckBox rapidUpload{nullptr};
     std::optional<std::wstring> savedRapidUpload;
+    std::optional<cloudsync::wps_existing_edit::Scope> openedEditScope;
+    std::optional<std::wstring> openedCookieReference;
+    std::optional<std::wstring> openedCloudFiles,openedConflictPolicy;
+    bool savedCookieFromReference=false;
     bool rapidUploadUnsupported=false;
     std::vector<WpsFolderRow> rows;
     std::vector<std::wstring> selectedKeys;
