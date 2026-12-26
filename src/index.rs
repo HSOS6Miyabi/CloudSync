@@ -531,16 +531,17 @@ impl Index{
             ensure!(m.entry.same(&p.apply.new)&&e.valid()&&e.same(&p.apply.new),
                 "published content differs before ordinary acknowledgement");
         }
-        // Exact R2 ordinary upload candidate only. The read-share-only live
-        // handle prevents a Windows writer (or leaf delete/rename) from
-        // invalidating the earlier Entry before the receipt commits. On error
-        // the transaction rolls back; pending and original upload survive.
+        // For an exact R2 ordinary upload or a typed history restore, hold
+        // the revalidated live file read-share-only through receipt commit.
+        // An earlier Entry observation does not exclude a later Windows
+        // writer or leaf rename. On error the transaction rolls back and
+        // the pending journal and independent recovery bytes survive.
         // Do not pretend Unix advisory sharing excludes external writers.
         #[cfg(windows)]
-        let _ordinary_publish_lease=if q.is_none()&&p.apply.new.kind=="file"&&
-            p.mutation.as_ref().is_some_and(|m|p.apply.stage==format!("publish-{}",m.id)){
+        let _ordinary_publish_lease=if p.apply.new.kind=="file"&&
+            (q.is_some()||p.mutation.as_ref().is_some_and(|m|p.apply.stage==format!("publish-{}",m.id))){
             Some(w.hold_ordinary_publish_readback(&p.apply.path,&p.apply.new,&e)
-                .context("published content differs before ordinary acknowledgement")?)
+                .with_context(||if q.is_some(){"restored content differs before acknowledgement"}else{"published content differs before ordinary acknowledgement"})?)
         }else{None};
         crate::storage::record(&t,p,w)?;
         let e=if p.mutation.is_some(){update(&t,&p.apply.path,e)?}else{e};
@@ -839,6 +840,73 @@ mod indexed_observation_tests{
                 assert!(ack.same(&new));assert!(db.receipt(&m).unwrap().is_some());
                 assert!(db.pending().unwrap().is_none());
                 assert_eq!(std::fs::read(&live).unwrap(),b"wanted");
+            }
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn typed_restore_finish_revalidates_and_holds_live_writer_exclusion(){
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+        for stale in [true,false]{
+            let t=tempfile::tempdir().unwrap();
+            let root=t.path().join("files");let state=t.path().join("state");
+            std::fs::create_dir(&root).unwrap();
+            let w=Workspace::open(&root,&state).unwrap();let live=root.join("file");
+            std::fs::write(&live,b"wanted").unwrap();
+            let index=state.join("index.db");let mut db=Index::open(&index,&w.root).unwrap();
+            db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+            let initial=db.entry("file").unwrap();let epoch=db.epoch().unwrap();
+            let before=manifest(&b"before"[..]).unwrap().entry();
+            let first=Mutation{id:digest(b"synthetic history creation"),path:"file".into(),epoch:epoch.clone(),basis:initial.revision,entry:before.clone()};
+            let first_pending=Pending{apply:Apply{path:"file".into(),old:initial,new:before.clone(),
+                stage:format!("publish-{}",first.id),backup:format!("retired-{}",new_id())},mutation:Some(first)};
+            let source=w.work.join("fixture-source");let first_stage=w.work.join(&first_pending.apply.stage);
+            std::fs::write(&source,b"before").unwrap();
+            w.independent_history_copy(&source,&first_stage,&before.wire(),false,false).unwrap();
+            let history_id=crate::storage::independent_history_id(&first_pending.apply.backup).unwrap();
+            db.prepare(&first_pending).unwrap();w.apply(&first_pending.apply).unwrap();
+            db.finish(&first_pending,w.inspect("file",None,true).unwrap(),&w).unwrap();
+            std::fs::remove_file(&first_stage).unwrap();
+            let old=db.entry("file").unwrap();let seq=db.seq().unwrap();
+            let version=crate::storage::version(&db,&history_id).unwrap();
+            let history=w.work.join(format!("retired-{history_id}"));
+            assert_eq!(std::fs::read(&history).unwrap(),b"wanted");
+            let q=RestoreQuery{id:history_id.clone(),operation:digest(b"synthetic typed restore"),epoch:epoch.clone(),basis:old.revision,path:Some("file".into())};
+            let m=Mutation{id:q.operation.clone(),path:"file".into(),epoch,basis:old.revision,entry:version.entry.clone()};
+            let pending=Pending{apply:Apply{path:"file".into(),old:old.clone(),new:version.entry.clone(),
+                stage:format!("restore-{}",new_id()),backup:format!("retired-{}",new_id())},mutation:Some(m)};
+            let stage=w.work.join(&pending.apply.stage);let backup=w.work.join(&pending.apply.backup);
+            let mut from=crate::storage::download_file(&w,&version).unwrap();
+            let mut to=std::fs::OpenOptions::new().create_new(true).write(true).open(&stage).unwrap();
+            std::io::copy(&mut from,&mut to).unwrap();to.sync_all().unwrap();drop(to);drop(from);
+            db.prepare_restore(&pending,&q).unwrap();w.apply(&pending.apply).unwrap();
+            let observed=w.inspect("file",None,true).unwrap();assert!(observed.same(&version.entry));
+            let writer=if stale{std::fs::write(&live,b"edited").unwrap();None}else{
+                Some(std::fs::OpenOptions::new().write(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&live).unwrap())};
+            let error=db.finish_restore(&pending,observed,&w,&q).unwrap_err();
+            assert!(error.to_string().contains("restored content differs before acknowledgement"));
+            assert_eq!(json(&db.pending().unwrap().unwrap()).unwrap(),json(&pending).unwrap());
+            assert!(db.restore_receipt(&q).unwrap().is_none());assert_eq!(db.seq().unwrap(),seq);
+            assert_eq!(db.entry("file").unwrap(),old);assert_eq!(std::fs::read(&history).unwrap(),b"wanted");
+            assert_eq!(std::fs::read(&backup).unwrap(),b"before");drop(writer);
+            if stale{
+                drop(db);drop(w);
+                let w=Workspace::open(&root,&state).unwrap();let mut db=Index::open(&index,&w.root).unwrap();
+                db.recover(&w).unwrap();
+                assert!(db.pending().unwrap().is_none()&&db.restore_receipt(&q).unwrap().is_none());
+                assert_eq!(std::fs::read(&live).unwrap(),b"edited");
+                assert_eq!(std::fs::read(&history).unwrap(),b"wanted");
+                assert_eq!(std::fs::read(&backup).unwrap(),b"before");
+            }else{
+                TEST_ORDINARY_PUBLISH_PRECOMMIT.with(|armed|assert!(!armed.replace(true)));
+                let ack=db.finish_restore(&pending,w.inspect("file",None,true).unwrap(),&w,&q).unwrap();
+                TEST_ORDINARY_PUBLISH_PRECOMMIT.with(|armed|assert!(!armed.get(),"restore precommit lease hook did not execute"));
+                assert!(ack.same(&version.entry));assert!(db.pending().unwrap().is_none());
+                let (target,saved)=db.restore_receipt(&q).unwrap().unwrap();assert_eq!(target,"file");assert_eq!(saved,ack.wire());
+                let writer=std::fs::OpenOptions::new().write(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&live).unwrap();drop(writer);
+                assert_eq!(std::fs::read(&live).unwrap(),b"wanted");
+                assert_eq!(std::fs::read(&history).unwrap(),b"wanted");
             }
         }
     }
