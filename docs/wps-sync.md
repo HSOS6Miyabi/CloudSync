@@ -291,7 +291,7 @@ cloudsync.exe server --root <WPS同步根> --state <WPS同步的state目录> --l
 
 ### 兼容性与已知边界
 
-- 桌面 GUI 的 WPS 模式现已自动管理本地云端媒体 HTTP 服务并提供预览面板，见下节「桌面 GUI 集成（WPS 模式）」；GUI 启动的伴随 server 注入 `CLOUDSYNC_WPS_THUMBNAIL_POLICY=cloud_first`，因此未显式配置时预览优先云端、失败自动回退本地。手动启动的 `cloudsync server` 仍保持 `thumbnail_policy` 默认 `local`，要使用云端缩略图请设置存储 `options.thumbnail_policy=cloud_first`/`cloud` 或该环境变量。
+- 桌面 GUI 的 WPS 模式现已自动管理本地云端媒体 HTTP 服务并提供预览面板，见下节「桌面 GUI 集成（WPS 模式）」；GUI 启动的伴随 server 注入 `CLOUDSYNC_WPS_THUMBNAIL_POLICY=local_first`，因此未显式配置时优先本地，仅在符合未转换基线条件时才可尝试云端；显式设置的策略仍保留。手动启动的 `cloudsync server` 仍保持 `thumbnail_policy` 默认 `local`，要使用云端缩略图请设置存储 `options.thumbnail_policy=cloud_first`/`cloud` 或该环境变量。
 - 云属性仅在本地基线与条目一致时可用；本地未同步修改后、或 WPS 新版本尚未同步完成时，返回 404（属性）或走本地（缩略图），不猜测旧云对象。已下载文件的 cloud-first 使用 `wps_base` 中同一个 `remote_id`（不会因本地修改上传新 `fver` 而改变）。
 - 未发现 EXIF/原图分辨率/相机参数的原生 HTTP 接口；云属性面板只能展示 metadata 字段；缩略图尺寸是缩略图本身的尺寸，不等同原图尺寸。原生 `KFileThumbnailStorage` 的缓存宽高/状态只在客户端本地 SQLite，未接入。
 - v3 group thumbnail 与 v1 thumbnail 实测对图片也不可用（403 thumbnailNotSupported / 405），保留为研究结论；`/api/v5/files/pic/thumbnail` 的 `failed.<id>.result`（如 `thumbnailNotSupported`）是唯一的“不支持”信号。签名 URL 为短时地址，SDK 每次按需获取，不持久化、不返回给 HTTP 客户端、不写日志。
@@ -314,7 +314,7 @@ env: CLOUDSYNC_TOKEN=<随机 64 位十六进制 token>
 - **面板**：**设置 → 账户 → WPS cloud preview**（仅 WPS 模式显示；en-US / zh-CN）。可输入相对路径、用 `Choose file…` 选择同步根内文件、或 `Use latest recent file` 取最近活动（非 `removed`）。预览需要文件已进入 WPS 同步索引：GUI 先带 Bearer token 调用 `/v1/snapshot`，按路径（大小写不敏感回退）取得**精确的** `modified`（纳秒十进制直接解析 raw JSON，避免 double 丢精度）、`size`、`hash`，再请求 `/v1/thumbnail?...&max_edge=256` 与 `/v1/wps/properties?...`，只读这两个端点，不调用下载接口。
 - **来源/回退显示**：读取 `x-cloudsync-thumbnail-source`：`cloud` 显示「来源：云端缩略图」；`local` 显示「来源：本地回退」并注明云端不可用/策略优先本地；策略为 `local` 时解释当前仅能使用本地缩略图，不建议切换策略来绕过转换限制；无缩略图（404，如 `thumbnailNotSupported` 或未索引）明确显示「无可用缩略图」，不伪造图片。属性区显示 name/kind·size/version/modified/owner/space/storage zone/link/permissions/attribute 数量；403/404/409/502/503 分别给出可操作提示；本地路径校验拒绝 `..`、越界绝对路径和非法字符，全部查询值 UTF-8 URL 编码；响应体上限 snapshot 64 MiB、缩略图 8 MiB、属性 4 MiB。重连/新请求使旧请求失效时会清理 busy 状态，避免永久 Loading。
 - **错误与资源**：HTTP 客户端为 WinHTTP，仅连接 `127.0.0.1:<解析端口>` 并显式禁用代理；请求在后台线程执行，UI 只显示状态/属性/图片（最大 240×160 缩略图槽）；预览失败不会断开同步。`cloudsync.exe` 缺失、WPS 配置失效或 server 启动失败时，同步代理继续工作，面板显示 `Cloud media server unavailable: …`，`Load preview` 可重试启动。
-- **限制**：本地回退缩略图依赖本机 DocumentIndexer 服务（`/v1/thumbnail` 的 local 源）；桌面端尚未启动/配置 DocumentIndexer，因此在只有 GUI 的机器上本地回退或云失败且无本地索引时可能没有图片，但云属性仍可显示；GUI 已默认注入 `cloud_first`，正常应显示云端缩略图。预览仅对已同步且本地条目与 WPS 基线一致的索引条目生效（本地修改未同步 → 属性 404/缩略图回退）；不包含 EXIF/原图分辨率；transform（加密/压缩）对象的云缩略图行为仍是未 live 验证边界。`--shared-workspace` 强制只读 HTTP/DAV，跳过启动期 prune；仍假设独占锁持有者（`wps` 代理）是唯一工作区写者。两进程各自持有 WPS SDK 客户端，手工刷新会话时可能重复续期（均使用同一 Cookie/state，未做跨进程锁）。本次未用真实 WPS 账号做桌面点击级 live 验证，真实网络下 GUI 的缩略图/属性显示需用有效 Cookie 再走一遍。
+- **限制**：本地回退缩略图依赖本机 DocumentIndexer 服务（`/v1/thumbnail` 的 local 源）；桌面端尚未启动/配置 DocumentIndexer，因此在只有 GUI 的机器上本地回退或云失败且无本地索引时可能没有图片，但云属性仍可显示；GUI 默认注入 `local_first`，普通未转换对象的本地缩略图不可用时可尝试符合授权条件的云端缩略图。预览仅对已同步且本地条目与 WPS 基线一致的索引条目生效（本地修改未同步 → 属性 404/缩略图回退）；不包含 EXIF/原图分辨率；transform（加密/压缩）对象的供应商缩略图当前强制禁用；实际跨设备自托管加密缩略图链路仍未完成。`--shared-workspace` 强制只读 HTTP/DAV，跳过启动期 prune；仍假设独占锁持有者（`wps` 代理）是唯一工作区写者。两进程各自持有 WPS SDK 客户端，手工刷新会话时可能重复续期（均使用同一 Cookie/state，未做跨进程锁）。本次未用真实 WPS 账号做桌面点击级 live 验证，真实网络下 GUI 的缩略图/属性显示需用有效 Cookie 再走一遍。
 
 **本轮验证**（2026-12-22 本机 x64）：
 

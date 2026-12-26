@@ -9,6 +9,8 @@
 namespace cloudsync_desktop_cloud_http {
 struct CloudHttpResponse{
     DWORD status=0;bool complete=false;std::string body;std::wstring contentType,thumbnailSource,error;
+    // WinHTTP header visibility, not a claim about the original wire.
+    bool content_length_visible=false,duplicate_content_length_visible=false,transfer_encoding_visible=false;
     bool has_success_body() const {return complete&&status==200&&!body.empty();}
 };
 inline CloudHttpResponse cloud_http_get(std::wstring const& pathAndQuery,unsigned short port,std::wstring const& token,size_t maxBytes){
@@ -22,6 +24,8 @@ inline CloudHttpResponse cloud_http_get(std::wstring const& pathAndQuery,unsigne
     if(!connection){out.error=L"cannot connect to the local cloud media server";close();return out;}
     request=WinHttpOpenRequest(connection,L"GET",pathAndQuery.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,0);
     if(!request){out.error=L"cannot create the local cloud media request";close();return out;}
+    DWORD redirect_policy=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if(!WinHttpSetOption(request,WINHTTP_OPTION_REDIRECT_POLICY,&redirect_policy,sizeof(redirect_policy))){out.error=L"cannot disable local cloud media redirects";close();return out;}
     std::wstring headers=L"Authorization: Bearer "+token+L"\r\nAccept: application/json, image/*\r\nCache-Control: no-store\r\n";
     if(!WinHttpSendRequest(request,headers.c_str(),static_cast<DWORD>(headers.size()),WINHTTP_NO_REQUEST_DATA,0,0,0)||!WinHttpReceiveResponse(request,nullptr)){
         out.error=L"the local cloud media server did not respond";close();return out;
@@ -36,6 +40,7 @@ inline CloudHttpResponse cloud_http_get(std::wstring const& pathAndQuery,unsigne
     wchar_t length_text[32]{};
     DWORD length_size=sizeof(length_text),length_index=0;
     if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CONTENT_LENGTH,WINHTTP_HEADER_NAME_BY_INDEX,length_text,&length_size,&length_index)){
+        out.content_length_visible=true;
         size_t n=0;bool valid=length_size<sizeof(length_text)&&length_text[0]!=L'\0'&&length_text[31]==L'\0';
         for(const wchar_t* c=length_text;valid&&*c;++c){
             if(*c<L'0'||*c>L'9'){valid=false;break;}
@@ -45,11 +50,27 @@ inline CloudHttpResponse cloud_http_get(std::wstring const& pathAndQuery,unsigne
         }
         if(!valid){out.error=L"the local cloud media server returned an invalid content length";close();return out;}
         wchar_t duplicate[32]{};DWORD duplicate_size=sizeof(duplicate);
-        if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CONTENT_LENGTH,WINHTTP_HEADER_NAME_BY_INDEX,duplicate,&duplicate_size,&length_index)||GetLastError()!=ERROR_WINHTTP_HEADER_NOT_FOUND){
+        if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CONTENT_LENGTH,WINHTTP_HEADER_NAME_BY_INDEX,duplicate,&duplicate_size,&length_index)){
+            out.duplicate_content_length_visible=true;out.error=L"the local cloud media server returned duplicate content lengths";close();return out;
+        }
+        const DWORD duplicate_error=GetLastError();
+        if(duplicate_error!=ERROR_WINHTTP_HEADER_NOT_FOUND){
+            out.duplicate_content_length_visible=duplicate_error==ERROR_INSUFFICIENT_BUFFER;
             out.error=L"the local cloud media server returned duplicate content lengths";close();return out;
         }
         declared=n;
     }else if(GetLastError()!=ERROR_WINHTTP_HEADER_NOT_FOUND){out.error=L"the local cloud media server returned an invalid content length";close();return out;}
+    // Reject ambiguous *visible* transfer framing. WinHTTP may normalize or
+    // reject wire headers itself; do not reconstruct a raw HTTP parser here.
+    DWORD transfer_size=0;
+    if(WinHttpQueryHeaders(request,WINHTTP_QUERY_TRANSFER_ENCODING,WINHTTP_HEADER_NAME_BY_INDEX,nullptr,&transfer_size,WINHTTP_NO_HEADER_INDEX)){
+        out.transfer_encoding_visible=true;
+    }else{
+        const DWORD transfer_error=GetLastError();
+        if(transfer_error==ERROR_INSUFFICIENT_BUFFER)out.transfer_encoding_visible=true;
+        else if(transfer_error!=ERROR_WINHTTP_HEADER_NOT_FOUND){out.error=L"the local cloud media server returned invalid transfer encoding";close();return out;}
+    }
+    if(out.content_length_visible&&out.transfer_encoding_visible){out.error=L"the local cloud media server returned ambiguous transfer framing";close();return out;}
     auto read_header=[&](wchar_t const* name,std::wstring& target){
         DWORD size=0;WinHttpQueryHeaders(request,WINHTTP_QUERY_CUSTOM,name,nullptr,&size,WINHTTP_NO_HEADER_INDEX);
         if(GetLastError()!=ERROR_INSUFFICIENT_BUFFER||!size)return;
@@ -73,6 +94,9 @@ inline CloudHttpResponse cloud_http_get(std::wstring const& pathAndQuery,unsigne
         if(declared&&out.body.size()>*declared){out.error=L"the local cloud media response exceeded its content length";close();return out;}
     }
     if(declared&&out.body.size()!=*declared){out.error=L"the local cloud media response was interrupted";close();return out;}
+    // With no declared length, clean transport EOF also supports legitimate
+    // close-delimited responses. It cannot prove semantic completeness of a
+    // server's intended payload; callers must still validate the representation.
     out.complete=true;
     close();return out;
 }
