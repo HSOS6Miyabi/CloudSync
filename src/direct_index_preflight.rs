@@ -326,6 +326,7 @@ impl DirectIndexPreflight {
 
 #[cfg(all(test,windows))]
 mod tests {
+    include!("direct_s3_preflight_wal_fixture.rs");
     use super::*;
     fn fixture()->(tempfile::TempDir,PathBuf,PathBuf){
         let t=tempfile::Builder::new().prefix("cloudsync-direct-wal-fixture-").tempdir().unwrap();

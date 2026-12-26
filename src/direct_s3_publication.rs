@@ -1,5 +1,7 @@
 //! Durable Direct-only uncertainty fence. No replay, provider CAS, or clear
 //! path is inferred from ordinary PUT/multipart or readback outcomes.
+//! A binary predating this fence cannot qualify an unresolved index: never
+//! downgrade or remove its records before separately authorized recovery.
 use anyhow::{ensure,Result};
 use rusqlite::{params,Connection,OptionalExtension,Transaction};
 use crate::model::{self,Entry};

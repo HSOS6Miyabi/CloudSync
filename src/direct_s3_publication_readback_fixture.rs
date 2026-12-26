@@ -15,7 +15,7 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
     assert_eq!(NEW.len(),DIFFERENT.len());
     #[derive(Clone,Copy,PartialEq,Eq)]
     enum Case{Exact,EqualLengthMismatch,ReadError}
-    struct Oracle{body:Vec<u8>,writes:Vec<Vec<u8>>,gets:usize,heads:usize,unexpected:usize}
+    struct Oracle{body:Vec<u8>,writes:Vec<Vec<u8>>,gets:usize,heads:usize,unexpected:usize,calls:usize}
     for mode in [Case::Exact,Case::EqualLengthMismatch,Case::ReadError]{
         let t=tempfile::tempdir()?;
         let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("local-init-only");
@@ -31,7 +31,7 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         let before=baseline(&d)?;
         let observed=d.w.inspect("item.bin",None,true)?;
         ensure!(observed.hash==model::digest(NEW)&&observed.size==NEW.len() as u64,"fixture local source differs");
-        let oracle=Arc::new(Mutex::new(Oracle{body:OLD.to_vec(),writes:Vec::new(),gets:0,heads:0,unexpected:0}));
+        let oracle=Arc::new(Mutex::new(Oracle{body:OLD.to_vec(),writes:Vec::new(),gets:0,heads:0,unexpected:0,calls:0}));
         let runtime=Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?);
         let (endpoint,stop,task)=runtime.block_on(async{
             let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await?;
@@ -43,6 +43,7 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
                     async move{
                         let method=req.method().as_str().to_owned();
                         let path=req.uri().path().to_owned();
+                        oracle.lock().unwrap().calls+=1;
                         let response=Response::builder();
                         // S3 may create an explicit directory marker for the
                         // owned prefix. No unrelated object is served.
@@ -102,12 +103,14 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         let mut wrong=observed.clone();wrong.hash=model::digest(b"wrong local fixture hash");
         let pre=d.apply("item.bin",&wrong,&old,&Rules::default()).err().context("bad local source accepted")?;
         ensure!(pre.to_string()=="local file changed during copy: item.bin"&&direct_s3_publication::gate(&d.db.db).is_ok()&&baseline(&d)?==before&&pending_count(&d)==1,"pre-dispatch error armed or settled");
-        ensure!(!d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='direct_s3_publication_v1')",[],|r|r.get::<_,bool>(0))?&&oracle.lock().unwrap().writes.is_empty(),"pre-dispatch error touched journal or provider");
+        ensure!(!d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='direct_s3_publication_v1')",[],|r|r.get::<_,bool>(0))?&&oracle.lock().unwrap().calls==0,"pre-dispatch error touched journal or provider");
         let result=d.apply("item.bin",&observed,&old,&Rules::default());
         let attempt=if mode!=Case::Exact{
             let row:(String,String,String)=d.db.db.query_row("SELECT id,desired_digest,phase FROM direct_s3_publication_v1 WHERE path='item.bin'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             ensure!(row.1==observed.hash&&row.2=="dispatch_uncertain"&&direct_s3_publication::gate(&d.db.db).err().is_some_and(|e|e.downcast_ref::<direct_s3_publication::Hold>().is_some()),"unknown publication not durably held");
+            let before_calls=oracle.lock().unwrap().calls;
             let held=d.sync(false).err().context("unresolved publication admitted a subsequent pass")?;
+            ensure!(oracle.lock().unwrap().calls==before_calls,"held pass touched provider");
             ensure!(held.downcast_ref::<direct_s3_publication::Hold>().is_some(),"subsequent pass did not use durable hold");
             let after:(String,String,String)=d.db.db.query_row("SELECT id,desired_digest,phase FROM direct_s3_publication_v1 WHERE path='item.bin'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             ensure!(after==row,"subsequent pass changed witness");Some(row)
@@ -143,6 +146,6 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
             ensure!(actual==row&&db.query_row("SELECT COUNT(*) FROM client_pending",[],|r|r.get::<_,i64>(0))?==1&&direct_s3_publication::gate(&db).err().is_some_and(|e|e.downcast_ref::<direct_s3_publication::Hold>().is_some()),"reopened unknown state changed");
         }
     }
-    println!("DIRECT_S3_PUBLISHED_READBACK_PASS exact_settled=1 equal_length_mismatch_held=1 read_error_held=1 original_baseline_pending_retained=2 data_writes=3 full_reads=3 retry_cleanup=0 predispatch_unarmed=3 durable_pass_hold=2 reopen_hold=2 cas_claim=0");
+    println!("DIRECT_S3_PUBLISHED_READBACK_PASS exact_settled=1 equal_length_mismatch_held=1 read_error_held=1 original_baseline_pending_retained=2 data_writes=3 full_reads=3 retry_cleanup=0 predispatch_unarmed=3 durable_pass_hold=2 held_pass_provider_calls=0 reopen_hold=2 cas_claim=0");
     Ok(())
 }
