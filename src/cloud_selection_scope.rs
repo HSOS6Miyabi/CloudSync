@@ -130,8 +130,11 @@ impl ScopeQueue{
         let shared=Arc::new((Mutex::new(State::new()),Condvar::new()));
         let child=shared.clone();
         std::thread::Builder::new().name("cloudsync-selection-scope".into()).spawn(move||{
-            let _lease=lease;
+            // Locals drop in reverse declaration order: release the held
+            // root gate before Finish publishes the terminal acknowledgement.
+            // A clean close can therefore immediately start its successor.
             let _finish=Finish(child.clone());
+            let _lease=lease;
             loop{
                 let job={
                     let mut s=match child.0.lock(){Ok(s)=>s,Err(_)=>return};
@@ -356,6 +359,17 @@ mod tests{
         let mut old=s.scan(e).unwrap();old.offer(changed);
         s.running=None;let successor=s.dequeue().unwrap();
         assert!(s.admit_scan(old));assert!(s.current(&successor));
+    }
+    #[test]
+    fn completed_close_releases_root_gate_before_returning(){
+        let key="pure-test-close-restart".to_owned();
+        for _ in 0..32{
+            let q=ScopeQueue::start(key.clone(),|_,_|true).expect("completed close must release root gate");
+            assert!(ScopeQueue::start(key.clone(),|_,_|true).is_none());
+            assert_eq!(q.close(Duration::from_secs(2)),Drain::Completed);
+            // Test the actual gate, not a sleep or a probabilistic retry.
+            assert!(!roots().lock().unwrap().contains(&key));
+        }
     }
     #[test]
     fn scope_queue_close_reports_unknown_while_fake_publisher_is_held(){
