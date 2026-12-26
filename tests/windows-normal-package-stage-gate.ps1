@@ -49,6 +49,9 @@ Need (((Get-FileHash -LiteralPath $f).Hash) -ceq ((Get-FileHash -LiteralPath $to
 NeedReject {Copy-NormalPackageFile $sentinel $to} 'file destination exists'
 Need (((Get-FileHash -LiteralPath $f).Hash) -ceq ((Get-FileHash -LiteralPath $to).Hash)) 'destination not overwritten'
 NeedReject {Copy-NormalPackageTree $tree (Join-Path $stage 'bad-exclusion') @('../other')} 'traversal'
+NeedReject {Copy-NormalPackageTree $tree (Join-Path $stage 'depth-bound') @() -DepthLimit 2} 'recursion depth bound'
+NeedReject {Copy-NormalPackageTree $tree (Join-Path $stage 'entry-bound') @() -EntryLimit 2} 'entry count bound'
+NeedReject {Copy-NormalPackageTree $tree (Join-Path $stage 'byte-bound') @() -ByteLimit 1} 'byte bound'
 $outside=Join-Path $root 'outside';[void](New-NormalPackageDirectory $outside);$outsideFile=Join-Path $outside 'outside.bin';[IO.File]::WriteAllBytes($outsideFile,[byte[]](8,6,4));$outsideHash=(Get-FileHash -LiteralPath $outsideFile).Hash
 $link=Join-Path $tree 'linked-directory';[void](New-Item -ItemType Junction -Path $link -Target $outside -ErrorAction Stop)
 NeedReject {Copy-NormalPackageTree $tree (Join-Path $stage 'linked-copy')} 'reparse source rejected'
