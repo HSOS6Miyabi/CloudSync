@@ -82,3 +82,13 @@ pub(crate) mod managed_tree_executor;
 #[cfg(windows)]
 pub(crate) mod sftp_native;
 pub(crate) mod trust_binding;
+
+// Reverse sync has no default dispatcher. Native moves remain fixture-only.
+#[allow(dead_code)]
+mod direct_reverse_plan;
+#[allow(dead_code)]
+mod direct_reverse_pull;
+#[allow(dead_code)]
+mod direct_gap_publish;
+#[cfg(all(test, windows))]
+mod direct_gap_native;

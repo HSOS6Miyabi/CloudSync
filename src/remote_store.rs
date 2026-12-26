@@ -1819,3 +1819,7 @@ fn standard_s3_conditional_delete_preserves_replaced_object_and_exact_match_remo
  // and 412/204 (absent rejection may be 404/412), not just local error mapping.
 }
 #[path="s3_preview_read_bridge.rs"] pub(crate) mod s3_preview_read_bridge;
+
+#[path="s3_direct_read.rs"]
+#[allow(dead_code)]
+mod s3_direct_read;

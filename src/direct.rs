@@ -26,6 +26,21 @@ fn direct_recycle_ordinary_gate(c:&Connection)->Result<()>{
     Ok(())
 }
 
+// Legacy Direct must never resume ordinary publication/deletion over an
+// explicit reverse journal or required marker. A future reviewed S3
+// conditional dispatch owns these reserved names; until that branch exists,
+// all reverse state is HOLD, including empty journals and other providers.
+// Old default creates neither object and continues unchanged.
+fn direct_reverse_legacy_gate(c:&Connection)->Result<()>{
+    let held:bool=c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name COLLATE NOCASE IN('direct_pull_intent_v1','direct_gap_intent_v1','direct_reverse_baseline_v1'))
+         OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN('direct_pull_intent_v1','direct_gap_intent_v1','direct_reverse_baseline_v1'))
+         OR EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' COLLATE NOCASE)",
+        [],|r|r.get(0))?;
+    ensure!(!held,"Direct reverse state requires explicit qualified recovery; ordinary synchronization held");
+    Ok(())
+}
+
 // Fixed, non-secret diagnostic for the desktop child. Persisted state and
 // normal CLI error text/exit status are unchanged.
 #[derive(Debug,Clone,Copy)]
@@ -162,6 +177,7 @@ impl Direct{
         let store_overlap_us=gap_lap(&mut at);
         let db=Index::open(&w.state.join("direct.db"),&w.root)?;
         direct_recycle_ordinary_gate(&db.db)?; // before remote owner/lock and ordinary Direct bootstrap
+        direct_reverse_legacy_gate(&db.db)?; // never legacy-write with pending or required reverse state
         db.db.execute_batch("
             CREATE TABLE IF NOT EXISTS direct_files(path TEXT PRIMARY KEY,shard INTEGER NOT NULL,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS direct_shard ON direct_files(shard,path);
@@ -472,6 +488,7 @@ impl Direct{
         self.w.verify()?;
         let verify_workspace_us=gap_lap(&mut at);
         direct_recycle_ordinary_gate(&self.db.db)?; // before writer lock/pre-shards/observation/pending
+        direct_reverse_legacy_gate(&self.db.db)?; // before every ordinary writer pass, no reverse fallback
         let writer=self.store.lock(".cloudsync-direct/write.lock")?;
         let writer_lock_us=gap_lap(&mut at);
         ensure!(self.store.read_all(OWNER)?==self.owner,"remote destination changed");
@@ -576,6 +593,7 @@ impl Direct{
         Ok(())
     }
     fn reconnect_sftp_at_pass_boundary(&mut self,config:&Config)->Result<()>{
+        direct_reverse_legacy_gate(&self.db.db)?; // no alternate-provider reconnect on reverse-owned state
         self.w.verify()?;
         let original:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0))?;
         let destination:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0))?;
@@ -671,6 +689,25 @@ impl Direct{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn direct_reverse_reserved_state_holds_legacy_without_new_schema(){
+        let c=Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);").unwrap();
+        direct_reverse_legacy_gate(&c).unwrap();
+        for sql in [
+            "CREATE TABLE DIRECT_PULL_INTENT_V1(scope BLOB);",
+            "CREATE TABLE direct_gap_intent_v1(scope BLOB);",
+            "CREATE TABLE direct_reverse_baseline_v1(scope BLOB);",
+            "CREATE TEMP VIEW Direct_Pull_Intent_V1 AS SELECT 1;",
+            "INSERT INTO meta VALUES('DIRECT_REVERSE_REQUIRED_V1','1');",
+        ]{
+            let db=Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);").unwrap();
+            db.execute_batch(sql).unwrap();
+            assert!(direct_reverse_legacy_gate(&db).is_err());
+        }
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'direct_reverse_%' OR name LIKE 'direct_pull_%' OR name LIKE 'direct_gap_%'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
     #[test]
     fn direct_paused_manual_request_waits_for_resume_or_stop(){
         let mut request=true;let mut admitted=0;
