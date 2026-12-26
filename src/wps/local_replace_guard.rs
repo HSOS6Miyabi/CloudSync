@@ -11,6 +11,26 @@ const RECEIPT:&str="wps_local_replace_receipt_v1";
 const PENDING_DDL:&str="CREATE TABLE wps_local_replace_pending_v1(op TEXT PRIMARY KEY,path TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 65536)) WITHOUT ROWID";
 const RECEIPT_DDL:&str="CREATE TABLE wps_local_replace_receipt_v1(op TEXT PRIMARY KEY,epoch INTEGER NOT NULL CHECK(epoch>0),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 65536)) WITHOUT ROWID";
 
+#[derive(Debug)]
+struct Occupied;
+impl std::fmt::Display for Occupied{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("WPS local replacement recovery not enabled; original data and index retained")
+    }
+}
+impl std::error::Error for Occupied{}
+
+// Only a qualified exact nonempty schema maps to the existing closed
+// startup/watch status. Detach and pin callers use require_clear directly;
+// malformed schema or SQLite errors retain their original generic meaning.
+pub(super) fn require_sync_clear(db:&Connection)->Result<()>{
+    require_clear(db).map_err(|error|{
+        if error.downcast_ref::<Occupied>().is_some(){
+            super::startup::reconciliation_required("WPS local replacement recovery not enabled; original data and index retained")
+        }else{error}
+    })
+}
+
 // Called under the host workspace admission/instance lock. This is an
 // observational read guard, not a SQLite or filesystem CAS against an
 // unrelated external writer. It does not create or activate any schema.
@@ -59,7 +79,7 @@ pub(super) fn require_clear(db:&Connection)->Result<()>{
     let occupied:bool=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.wps_local_replace_pending_v1)
            OR EXISTS(SELECT 1 FROM main.wps_local_replace_receipt_v1)",[],|r|r.get(0))?;
-    ensure!(!occupied,"WPS local replacement recovery not enabled; original data and index retained");
+    if occupied{return Err(Occupied.into())}
     Ok(())
 }
 #[cfg(test)]
@@ -117,6 +137,35 @@ mod tests{
             let table=if pending{"main.wps_local_replace_pending_v1"}else{"main.wps_local_replace_receipt_v1"};
             assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0))?,1);
         }
+        Ok(())
+    }
+    #[test]
+    fn occupied_only_maps_existing_sync_status_not_detach()->Result<()>{
+        use crate::wps::startup::{self,Code,Fault,Stage};
+        let db=db()?;
+        require_sync_clear(&db)?;
+        both(&db)?;require_sync_clear(&db)?;
+        db.execute("INSERT INTO wps_local_replace_pending_v1 VALUES('op','Team/file',1,X'01')",[])?;
+        let changes=db.total_changes();
+        let err=require_sync_clear(&db).unwrap_err();
+        let fault=err.downcast_ref::<Fault>().expect("existing sync fault");
+        assert_eq!(fault.stage,Stage::Synchronization);
+        assert_eq!(fault.code,Code::ReconciliationRequired);
+        assert_eq!(startup::payload(*fault)["code"],"reconciliation-required");
+        assert_eq!(startup::public_watch_failure(Stage::Synchronization,&err),"WPS watch stage synchronization (reconciliation-required)");
+        let detach=require_clear(&db).unwrap_err();
+        assert!(detach.downcast_ref::<Occupied>().is_some());
+        assert!(detach.downcast_ref::<Fault>().is_none());
+        assert_eq!(startup::public_watch_failure(Stage::CloudProvider,&detach),"WPS watch stage cloud-provider (cloud-provider-unavailable)");
+        assert_eq!(db.total_changes(),changes);
+        let receipt=Connection::open_in_memory()?;
+        both(&receipt)?;receipt.execute("INSERT INTO wps_local_replace_receipt_v1 VALUES('op',1,X'01')",[])?;
+        let err=require_sync_clear(&receipt).unwrap_err();
+        assert_eq!(err.downcast_ref::<Fault>().map(|f|f.code),Some(Code::ReconciliationRequired));
+        let unknown=Connection::open_in_memory()?;
+        unknown.execute_batch("CREATE TABLE wps_local_replace_pending_v2(op TEXT)")?;
+        let err=require_sync_clear(&unknown).unwrap_err();
+        assert!(err.downcast_ref::<Occupied>().is_none()&&err.downcast_ref::<Fault>().is_none());
         Ok(())
     }
 }

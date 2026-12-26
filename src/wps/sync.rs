@@ -2412,7 +2412,7 @@ impl WpsSync {
         }
         enter(Stage::Index);
         let db = Connection::open(w.state.join("wps-sync.db")).context("open WPS sync state")?;
-        super::local_replace_guard::require_clear(&db)?;
+        super::local_replace_guard::require_sync_clear(&db)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -4535,7 +4535,7 @@ impl WpsSync {
     }
 
     fn sync_pass(&mut self) -> Result<()> {
-        super::local_replace_guard::require_clear(&self.db)?;
+        super::local_replace_guard::require_sync_clear(&self.db)?;
         println!("SYNC START");
         self.client.check_bound_sync_session()?;
         self.w.verify()?;
