@@ -1492,6 +1492,30 @@ mod windows_cloud {
         }
     }
 
+    // This specific status fixture can have a partially registered root on
+    // failure. Never let TempDir recursively delete unknown registration or
+    // failed-detach evidence. Only the explicit successful test tail may opt
+    // back into ordinary cleanup.
+    fn retained_cloud_status_temp() -> tempfile::TempDir {
+        let mut temp=tempfile::Builder::new().prefix("cloudsync-owned-fod-status-").tempdir().unwrap();
+        temp.disable_cleanup(true);
+        temp
+    }
+
+    #[test]
+    fn status_fixture_retains_owned_evidence_when_dropped_without_success(){
+        let temp=retained_cloud_status_temp();
+        let path=temp.path().to_owned();
+        let marker=path.join("synthetic-evidence.bin");
+        fs::write(&marker,b"owned fixture only").unwrap();
+        drop(temp);
+        assert_eq!(fs::read(&marker).unwrap(),b"owned fixture only");
+        // Pure test, no provider or registration: remove only our exact file
+        // and empty directory after proving the failure-retention behavior.
+        fs::remove_file(&marker).unwrap();
+        fs::remove_dir(&path).unwrap();
+    }
+
     fn placeholder_clean(path: &Path, name: &str) -> bool {
         cloudsync::cloud::placeholder_at(path, name).unwrap().is_some()
     }
@@ -2326,10 +2350,13 @@ mod windows_cloud {
         let mock=MockWps::start();
         let remote_bytes=data(60,8192);
         let remote_id=mock.add_file(0,"excluded-remote.bin",&remote_bytes);
-        let temp=tempfile::tempdir().unwrap();
+        let mut temp=retained_cloud_status_temp();
+        eprintln!("Owned CFAPI status fixture (retained on failure): {}",temp.path().display());
         let (root,state)=upload_root(&temp);
-        let _cleanup=Cleanup{root:root.clone()};
+        let id=|p:&Path|cloudsync::cloud::file_id(p).unwrap();
+        let temp_id=id(temp.path());let root_id=id(&root);let state_id=id(&state);
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert!(!cloudsync::cloud::explorer_registered(&root).unwrap());
         let mut sync = open_upload(&temp, &mock, true);
         sync.sync(true).unwrap();
         let team=root.join("Team");
@@ -2452,6 +2479,18 @@ mod windows_cloud {
         assert_eq!(fs::read(&remote).unwrap(),remote_bytes);
         assert!(mock.errors().is_empty(),"{:?}",mock.errors());
         assert!(progress_observed,"expected actual transfer progress in native file/folder Shell property store");
+        // detach() is the normal checked hydrate/disconnect/revert/unregister
+        // path. Do not call unregister from a destructor on failure.
+        drop(sync);
+        assert_eq!(id(temp.path()),temp_id);
+        assert_eq!(id(&root),root_id);
+        assert_eq!(id(&state),state_id);
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert!(!cloudsync::cloud::explorer_registered(&root).unwrap());
+        cloudsync::cloud::ensure_plain_tree(temp.path()).unwrap();
+        // A failure anywhere above leaves this exact fixture intact for
+        // owner-qualified recovery; only full success permits cleanup.
+        temp.disable_cleanup(false);
     }
 
     #[test]
