@@ -576,7 +576,7 @@ pub fn dispatch(op: u8, payload: &[u8]) -> Response {
                 return error(STATUS_BAD_REQUEST, e.to_string());
             }
             let dir = status::state_dir();
-            let (mounts, stale) = status::live_status(&dir);
+            let (mounts, stale) = status::live_snapshot(&dir);
             match encode_mount_status(status::now_unix(), &mounts, &stale) {
                 Ok(p) => ok(p),
                 Err(e) => error(STATUS_ERROR, format!("{e:#}")),
@@ -710,6 +710,36 @@ async fn serve_connection(
     }
 }
 
+// The '!' delimiter cannot occur in a caller-supplied IPC name (including
+// legacy servers). This separate, local-only endpoint proves a process role
+// for the retirement census. It never carries requests, paths or credentials.
+#[cfg(windows)]
+fn advertise_query_role() -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let name = format!(r"\\.\pipe\CloudSync!DesktopQueryV1!{}", std::process::id());
+    // Retirement checks twice with the registry locked. Keep spare listeners
+    // ready even while the dispatch thread is waiting on that same lock.
+    for slot in 0..4 {
+        let mut pipe = ServerOptions::new()
+            .first_pipe_instance(slot == 0)
+            .access_outbound(false)
+            .reject_remote_clients(true)
+            .create(&name)?;
+        tokio::spawn(async move {
+            while pipe.connect().await.is_ok() {
+                let mut byte = [0u8; 1];
+                let _ = tokio::time::timeout(Duration::from_secs(2), pipe.read(&mut byte)).await;
+                if pipe.disconnect().is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 /// Run the read-only IPC server on `pipe_name`.  `once=true` exits after the
 /// first client disconnects (tests); the desktop uses the persistent default.
 pub fn run_server(pipe_name: &str, once: bool) -> Result<()> {
@@ -719,7 +749,13 @@ pub fn run_server(pipe_name: &str, once: bool) -> Result<()> {
             .enable_all()
             .build()
             .context("create IPC server runtime")?;
-        rt.block_on(serve_pipe(pipe_name, once))
+        rt.block_on(async {
+            validate_pipe_name(pipe_name)?;
+            // If the role cannot be advertised, IPC still works but other
+            // processes will conservatively reject concurrent retirement.
+            let _ = advertise_query_role();
+            serve_pipe(pipe_name, once).await
+        })
     }
     #[cfg(not(windows))]
     {
@@ -851,7 +887,10 @@ mod tests {
 
         let (cli_mounts, cli_stale) = status::live_status(&mount_dir);
         let cli_status = json!({"version": 1, "mounts": cli_mounts, "stale": cli_stale});
+        let summary = mount_dir.join("state.json");
+        std::fs::write(&summary, b"previous summary").unwrap();
         let response = dispatch(OP_MOUNT_STATUS, &[]);
+        assert_eq!(std::fs::read(&summary).unwrap(), b"previous summary");
         assert_eq!(response.status, STATUS_OK, "mount_status dispatch failed");
         let (updated_at, bin_mounts, bin_stale) = decode_mount_status(&response.payload).unwrap();
         assert!(updated_at > 0);

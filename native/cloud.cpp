@@ -336,8 +336,19 @@ int32_t cs_check_agent_idle(){
     auto e=GetLastError();
     return e==ERROR_NO_MORE_FILES?S_OK:HRESULT_FROM_WIN32(e);
 }
-/* Retirement is deliberately more conservative than installer idle checks.
-   No process is opened, stopped, or modified; no credentials are inspected. */
+// Only the dedicated IPC command publishes this versioned, reserved pipe.
+// Check the kernel-reported server PID on the open handle. A stale or busy
+// endpoint, another process imitating the name, or a legacy agent fails closed.
+// No command is sent and no process is stopped or inspected for credentials.
+int32_t cs_workspace_query_process(uint32_t pid){
+    if(!pid)return 0;
+    wchar_t name[96]{};
+    if(swprintf_s(name,L"\\\\.\\pipe\\CloudSync!DesktopQueryV1!%lu",static_cast<unsigned long>(pid))<0)return 0;
+    Handle pipe(CreateFileW(name,GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
+                            SECURITY_SQOS_PRESENT|SECURITY_ANONYMOUS,nullptr));
+    ULONG server=0;
+    return pipe&&GetNamedPipeServerProcessId(pipe,&server)&&server==pid ? 1 : 0;
+}
 int32_t cs_check_workspace_retire_idle(){
     Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));
     if(!snapshot)return HRESULT_FROM_WIN32(GetLastError());
@@ -345,7 +356,7 @@ int32_t cs_check_workspace_retire_idle(){
     if(!Process32FirstW(snapshot,&entry))return HRESULT_FROM_WIN32(GetLastError());
     do{
         if(entry.th32ProcessID==GetCurrentProcessId())continue;
-        if(_wcsicmp(entry.szExeFile,L"cloudsync.exe")==0||
+        if((_wcsicmp(entry.szExeFile,L"cloudsync.exe")==0&&!cs_workspace_query_process(entry.th32ProcessID))||
            _wcsicmp(entry.szExeFile,L"cloudsync-mount-helper.exe")==0)
             return HRESULT_FROM_WIN32(ERROR_BUSY);
     }while(Process32NextW(snapshot,&entry));

@@ -1,5 +1,5 @@
-//! Explicit own Windows integration only. The owner runner must provide a
-//! private fresh TEMP + localappdata child and exact paired cloudsync.exe pin.
+//! The ignored legacy integration runner must provide a
+//! private fresh TEMP + localappdata child and exact legacy cloudsync.exe pin.
 //! No account, user data, network, CF registration, or force termination.
 #![cfg(windows)]
 use anyhow::{ensure, Context, Result};
@@ -8,7 +8,7 @@ use std::{fs,os::windows::fs::MetadataExt,path::PathBuf,process::{Command,Stdio}
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::ClientOptions};
 
 #[tokio::test(flavor="current_thread")]
-#[ignore="requires root-approved isolated Windows paired CLI and private sterile scope, no existing app processes"]
+#[ignore="requires isolated Windows pre-query-role legacy CLI and private sterile scope, no existing app processes"]
 async fn owned_ipc_natural_quit_allows_retire_without_weakening_busy_gate()->Result<()> {
     ensure!(std::env::var("CS_OWNED_IPC_RETIRE_ARM").as_deref()==Ok("owned-ipc-retire-v1"),"fixture not explicitly armed");
     let scope=std::env::temp_dir();
@@ -20,7 +20,7 @@ async fn owned_ipc_natural_quit_allows_retire_without_weakening_busy_gate()->Res
     ensure!(exe.is_absolute()&&exe.file_name().and_then(|v|v.to_str())==Some("cloudsync.exe")&&exe.canonicalize()?==exe,
         "paired CLI must be exact immutable cloudsync.exe path");
     let meta=fs::symlink_metadata(&exe)?;ensure!(meta.is_file()&&meta.file_attributes()&0x400==0,"paired CLI is not ordinary");
-    // Outer actual runner pins source/PE IDs/hash and verifies no other agents.
+    // Use a legacy build without the query-role pipe. The outer runner pins source/PE IDs/hash and verifies no other agents.
     fs::create_dir(&localapp)?;
     let root=scope.join("root");let state=scope.join("state");let peer=scope.join("peer");
     fs::create_dir(&root)?;fs::create_dir(&peer)?;
@@ -80,5 +80,72 @@ async fn owned_ipc_natural_quit_allows_retire_without_weakening_busy_gate()->Res
     ensure!(fs::read(root.join("local"))?==b"owned local retained"&&fs::read(state.join("direct.db"))?==b"owned index retained"&&fs::read(peer.join("remote"))?==b"owned peer retained","original synthetic data changed");
     println!("ipc_busy_guard=1 exact_quit_ack=1 primary_lease_guard=1 retirement=1 local_index_peer_preserved=1");
     // Preserve own test evidence. No cleanup/restart, no explicit child kill.
+    Ok(())
+}
+
+unsafe extern "C" {
+    fn cs_workspace_query_process(pid: u32) -> i32;
+    fn cs_check_workspace_retire_idle() -> i32;
+}
+
+// Test only the specific child. This test also runs on a developer desktop
+// where unrelated older agents legitimately keep the global census busy.
+#[tokio::test(flavor = "current_thread")]
+async fn query_role_is_bound_to_the_live_ipc_server_pid() -> Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let scope = tempfile::tempdir()?;
+    // Only assert an explicit expected census in a controlled harness. Normal
+    // test runs can legitimately see unrelated agents start or stop.
+    let expected = match std::env::var("CS_EXPECT_RETIRE_CENSUS").as_deref() {
+        Ok("busy") => Some(0x800700aau32 as i32),
+        Ok("idle") => Some(0),
+        _ => None,
+    };
+    if let Some(hr) = expected {
+        assert_eq!(unsafe { cs_check_workspace_retire_idle() }, hr);
+    }
+    let pipe = format!(r"\\.\pipe\cloudsync-ipc-role-test-{}", uuid::Uuid::new_v4());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .args(["ipc-server", "--pipe", &pipe, "--once"])
+        .current_dir(scope.path())
+        .env("LOCALAPPDATA", scope.path())
+        .stdin(Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    let started = Instant::now();
+    let client = loop {
+        match ClientOptions::new().open(&pipe) {
+            Ok(c) => break c,
+            Err(_) if started.elapsed() < Duration::from_secs(10) && child.try_wait()?.is_none() =>
+                tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(e) => return Err(e).context("owned IPC startup failed"),
+        }
+    };
+    let mut accepted = 0;
+    for _ in 0..12 {
+        accepted += unsafe { cs_workspace_query_process(pid) };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let census = expected.map(|_| unsafe { cs_check_workspace_retire_idle() });
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(exit) = child.try_wait()? {
+            ensure!(exit.success(), "IPC unsuccessful exit");
+            break;
+        }
+        ensure!(Instant::now() < deadline, "IPC did not exit after disconnect");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(accepted, 12);
+    assert_eq!(census, expected);
+    if let Some(hr) = expected {
+        assert_eq!(unsafe { cs_check_workspace_retire_idle() }, hr);
+    }
+    assert_eq!(unsafe { cs_workspace_query_process(pid) }, 0);
+    // The right pipe name served by a different process must not qualify.
+    let name = format!(r"\\.\pipe\CloudSync!DesktopQueryV1!{pid}");
+    let _other_server = ServerOptions::new().first_pipe_instance(true).create(&name)?;
+    assert_eq!(unsafe { cs_workspace_query_process(pid) }, 0);
     Ok(())
 }

@@ -256,6 +256,13 @@ pub fn helper_healthy(port: u16, token: &str) -> bool {
 /// Reconcile persisted records with the live system. Returns (mounts, stale)
 /// and refreshes `state.json` (best effort).
 pub fn live_status(dir: &Path) -> (Vec<MountRecord>, Vec<MountRecord>) {
+    let (mounts, stale) = live_snapshot(dir);
+    let _ = write_state_summary(dir, &mounts, &stale);
+    (mounts, stale)
+}
+
+/// Probe live and stale mounts without changing the registry or its summary.
+pub fn live_snapshot(dir: &Path) -> (Vec<MountRecord>, Vec<MountRecord>) {
     let records = load_records(dir);
     let mut mounts = Vec::new();
     let mut stale = Vec::new();
@@ -289,7 +296,6 @@ pub fn live_status(dir: &Path) -> (Vec<MountRecord>, Vec<MountRecord>) {
             stale.push(with_state(record, "stale"));
         }
     }
-    let _ = write_state_summary(dir, &mounts, &stale);
     (mounts, stale)
 }
 
@@ -314,13 +320,27 @@ mod tests {
     }
 
     #[test]
+    fn live_snapshot_leaves_missing_registry_and_existing_summary_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("mounts");
+        let _ = live_snapshot(&dir);
+        assert!(!dir.exists());
+
+        fs::create_dir(&dir).unwrap();
+        let summary = dir.join("state.json");
+        fs::write(&summary, b"previous summary").unwrap();
+        let _ = live_snapshot(&dir);
+        assert_eq!(fs::read(&summary).unwrap(), b"previous summary");
+    }
+
+    #[test]
     fn mount_ids_are_stable_and_case_insensitive() {
         assert_eq!(mount_id("R:"), mount_id("r:"));
         let base = std::env::temp_dir().join(format!("cs-status-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let rec = MountRecord {
-            mountpoint: "R:".into(), remote: "local:C:/x".into(), backend: "local".into(), state: "mounted".into(), pid: 999999,
+            mountpoint: "R:".into(), remote: "local:C:/x".into(), backend: "local".into(), state: "mounted".into(), pid: 0,
             network_mode: true, drive_type: None, volname: "CloudSync".into(), read_only: false, profile: "local".into(),
             cache_mode: "off".into(), cache_dir: String::new(), cache_max_size: "unlimited".into(), cache_max_age: "never".into(),
             read_ahead: "disabled".into(), read_chunk_size: "256Ki".into(), dir_cache_time: "1s".into(), attr_timeout: "1s".into(),
@@ -332,6 +352,12 @@ mod tests {
         let loaded = load_records(&base);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].mountpoint, "R:");
+        let (mounts, stale) = live_snapshot(&base);
+        assert!(mounts.is_empty());
+        assert_eq!(stale[0].state, "stale");
+        assert_eq!(load_records(&base)[0].state, "mounted");
+        assert!(!base.join("state.json").exists());
+
         let (mounts, stale) = live_status(&base);
         assert!(mounts.is_empty());
         assert_eq!(stale.len(), 1);
