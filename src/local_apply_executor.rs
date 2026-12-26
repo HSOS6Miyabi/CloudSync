@@ -200,3 +200,7 @@ mod actual_local_apply {
   assert_eq!(f.reopen()?.root(),f.scope.root());Ok(())
  }
 }
+
+#[cfg(test)]
+#[path="local_apply_held_sibling_fixture.rs"]
+mod held_sibling_fixture;
