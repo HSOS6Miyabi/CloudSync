@@ -4385,7 +4385,8 @@ fn owned_loopback_leaf_delete_requires_durable_intent_before_post() {
 #[test]
 fn owned_loopback_namespace_settlement_rollback_refuses_replay() {
     let h=Harness::new();
-    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::NamespaceSettlementFailure).unwrap();
     sync_ok(&h,&mut sync);
     let old="Root/hello.txt";
     let target="Root/docs/renamed-by-fixture.txt";
@@ -4393,8 +4394,6 @@ fn owned_loopback_namespace_settlement_rollback_refuses_replay() {
     let leaf=h.server.child(ROOT_ID,"hello.txt").unwrap();
     fs::rename(h.root.join(old),h.root.join(target)).unwrap();
     let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
-    db.execute_batch("CREATE TRIGGER fixture_namespace_settlement_failure BEFORE DELETE ON wps_meta
-        WHEN OLD.key='remote_namespace_intent_v1' BEGIN SELECT RAISE(ABORT,'fixture namespace settlement interrupted'); END;").unwrap();
     let result=sync.sync(false).expect_err("cannot report success after failed settlement");
     assert!(format!("{result:#}").contains("fixture namespace settlement interrupted"),"{result:#}");
     assert_eq!(h.server.rename_requests().len(),1);
@@ -4406,7 +4405,6 @@ fn owned_loopback_namespace_settlement_rollback_refuses_replay() {
     assert!(h.root.join(target).is_file());
     sync.sync(false).expect_err("same process cannot replay");
     drop(sync);
-    db.execute_batch("DROP TRIGGER fixture_namespace_settlement_failure").unwrap();
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
     assert!(WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).is_err(),"restart must hold unresolved namespace journal");
     assert_eq!(count(),1);
@@ -4421,17 +4419,18 @@ fn owned_loopback_namespace_settlement_rollback_refuses_replay() {
 #[test]
 fn owned_loopback_namespace_arm_failure_sends_no_mutation() {
     let h=Harness::new();
-    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::NamespaceArmFailure).unwrap();
     sync_ok(&h,&mut sync);
     let old="Root/hello.txt";
     let target="Root/docs/rename-not-dispatched.txt";
     let prior=owned_fixture_baseline_raw(&h,old);
     fs::rename(h.root.join(old),h.root.join(target)).unwrap();
     let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
-    db.execute_batch("CREATE TRIGGER fixture_namespace_arm_failure BEFORE INSERT ON wps_meta
-        WHEN NEW.key='remote_namespace_intent_v1' BEGIN SELECT RAISE(ABORT,'fixture namespace arm interrupted'); END;").unwrap();
     let err=sync.sync(false).expect_err("no submission without durable arm");
     assert!(format!("{err:#}").contains("fixture namespace arm interrupted"),"{err:#}");
+    let count:i64=db.query_row("SELECT count(*) FROM wps_meta WHERE key='remote_namespace_intent_v1'",[],|r|r.get(0)).unwrap();
+    assert_eq!(count,0,"failed arm must roll back the uncommitted row");
     assert!(h.server.rename_requests().is_empty());
     assert!(h.server.move_requests().is_empty());
     assert_eq!(owned_fixture_baseline_raw(&h,old),prior);

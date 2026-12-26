@@ -836,7 +836,9 @@ fn rename_ordinary_local_held(w:&Workspace,old:&str,new:&str,expected:&Entry,qua
 #[test]
 fn remote_ordinary_rename_never_clobbers_late_target_or_same_byte_source_replacement(){
     let temp=tempfile::tempdir().unwrap();
-    let w=Workspace::open(&temp.path().join("root"),&temp.path().join("state")).unwrap();
+    let root=temp.path().join("root");let state=temp.path().join("state");
+    fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
+    let w=Workspace::open(&root,&state).unwrap();
     fs::create_dir(w.root.join("folder")).unwrap();
     let from=w.root.join("old.bin");let to=w.root.join("folder/new.bin");
     fs::write(&from,b"source witness").unwrap();
@@ -902,7 +904,9 @@ fn remove_ordinary_local_held(w:&Workspace,name:&str,expected:&Entry,qualified:i
 #[test]
 fn ordinary_local_disposition_refuses_replacement_and_hardlink() {
     let temp=tempfile::tempdir().unwrap();
-    let w=Workspace::open(&temp.path().join("root"),&temp.path().join("state")).unwrap();
+    let root=temp.path().join("root");let state=temp.path().join("state");
+    fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
+    let w=Workspace::open(&root,&state).unwrap();
     let target=w.root.join("leaf.bin");
     fs::write(&target,b"fixture bytes").unwrap();
     let prior=w.inspect("leaf.bin",None,true).unwrap();
@@ -1221,7 +1225,13 @@ pub struct WpsSync {
     seed_only_download_held:Option<SeedOnlyHeldDownload>,
     seed_only_upload_original:Option<SeedOnlyHeldOriginal>,
     seed_only_upload_archive:Option<SeedOnlyHeldArchive>,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    namespace_fixture_fault:Option<NamespaceFixtureFault>,
 }
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum NamespaceFixtureFault{Arm,Settle}
 
 const LOCAL_RECYCLE_SHIELD_DDL:&str="CREATE TABLE wps_local_recycle_intent_v1(path TEXT PRIMARY KEY,scope TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_id INTEGER NOT NULL,remote_ver INTEGER NOT NULL,remote_name TEXT NOT NULL,base_data TEXT NOT NULL,local_key TEXT NOT NULL,full_key TEXT NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,nonce TEXT NOT NULL,phase TEXT NOT NULL,receipt_digest TEXT) WITHOUT ROWID";
 fn valid_recycle_legacy_key(key:&str)->bool{
@@ -2098,6 +2108,8 @@ mod ordinary_upload_provenance_tests{
 pub enum OwnedSyncFixture<'a> {
     Ordinary,
     OrdinaryNoRapid,
+    NamespaceArmFailure,
+    NamespaceSettlementFailure,
     Transform(&'a Config),
     Reported,
     ReportedSecond,
@@ -2182,6 +2194,11 @@ impl WpsSync {
             ("scope".into(),"folders".into()),("folders".into(),"100:200".into()),
             ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};
         let reporting=matches!(mode,OwnedSyncFixture::Reported|OwnedSyncFixture::ReportedSecond);
+        let namespace_fixture_fault=match &mode{
+            OwnedSyncFixture::NamespaceArmFailure=>Some(NamespaceFixtureFault::Arm),
+            OwnedSyncFixture::NamespaceSettlementFailure=>Some(NamespaceFixtureFault::Settle),
+            _=>None,
+        };
         let client=match mode {
             OwnedSyncFixture::Transform(settings)=>WpsClient::from_owned_transformed_fixture(listener,settings)?,
             OwnedSyncFixture::ReportedSecond=>WpsClient::from_owned_second_fixture(listener)?,
@@ -2192,7 +2209,9 @@ impl WpsSync {
         if reporting {
             for key in ["delete_remote","delete_local","cloud_files"] {config.options.insert(key.into(),"false".into());}
         }
-        Self::open_staged_inner(&root,&state,&config,reporting,crate::pause_hydration::Policy::Allow,None,Some(client))
+        let mut sync=Self::open_staged_inner(&root,&state,&config,reporting,crate::pause_hydration::Policy::Allow,None,Some(client))?;
+        sync.namespace_fixture_fault=namespace_fixture_fault;
+        Ok(sync)
     }
     // Explicit fresh owned-loopback test only. Unlike the historical fixture,
     // this selects one exact observed dedicated folder and disables both
@@ -2415,7 +2434,7 @@ impl WpsSync {
             cloud::ensure_plain_tree(&w.root)?;
             cloud::unregister(&w.root)?;
         }
-        Ok(Self { w, db, client, options, explicit_local_recycle_requested, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, roots, baseline, provider, pin_errors_active: false, pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None })
+        Ok(Self { w, db, client, options, explicit_local_recycle_requested, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, roots, baseline, provider, pin_errors_active: false, pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None,#[cfg(feature="owned-wps-loopback-fixture")] namespace_fixture_fault:None })
         })();
         drop(enter);
         if reporting{result.map_err(|error|startup::tag(phase,error))}else{result}
@@ -2733,6 +2752,11 @@ impl WpsSync {
         false
     }
 
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn take_namespace_fixture_fault(&mut self,fault:NamespaceFixtureFault)->bool{
+        if self.namespace_fixture_fault==Some(fault){self.namespace_fixture_fault=None;true}else{false}
+    }
+
     /// Detect unambiguous file renames/moves before the ordinary three-way
     /// plan. Remote moves are paired by stable `(group_id, file_id)`; local
     /// moves are paired only when exactly one missing baseline file and one new
@@ -2892,6 +2916,11 @@ impl WpsSync {
                     &new_path,target_group,target_parent,new_segment,target_id,renamed&&moved)?;
             }
             if renamed || moved {
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                let fail_arm=self.take_namespace_fixture_fault(NamespaceFixtureFault::Arm);
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment,fail_arm)?;
+                #[cfg(not(feature="owned-wps-loopback-fixture"))]
                 remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment)?;
             }
             if renamed {
@@ -2916,6 +2945,11 @@ impl WpsSync {
                         self.settle_placeholder_after_move(&new_path, &next, &mut moved_entry, &mut updated)?;
                     }
                 }
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                let fail_settle=self.take_namespace_fixture_fault(NamespaceFixtureFault::Settle);
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                remote_namespace::settle(&mut self.db,&old,&new_path,&updated,fail_settle)?;
+                #[cfg(not(feature="owned-wps-loopback-fixture"))]
                 remote_namespace::settle(&mut self.db,&old,&new_path,&updated)?;
                 remote.remove(&old);
                 remote.insert(new_path.clone(), node.clone());
