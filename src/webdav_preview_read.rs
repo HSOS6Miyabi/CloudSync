@@ -125,6 +125,9 @@ mod tests{
  struct Own{base:String,mode:Arc<AtomicU8>,stop:Arc<AtomicBool>,seen:Seen,thread:Option<std::thread::JoinHandle<()>>}
  impl Drop for Own{fn drop(&mut self){self.stop.store(true,Ordering::SeqCst);if let Some(t)=self.thread.take(){let _=t.join();}}}
  fn serve(mut stream:TcpStream,objects:&std::collections::BTreeMap<String,Vec<u8>>,mode:u8,active:&AtomicBool,seen:&Seen)->Result<()>{
+  // On Windows an accepted socket can inherit nonblocking mode from the listener.
+  // The bounded test parser expects blocking reads even when headers arrive in fragments.
+  stream.set_nonblocking(false)?;
   stream.set_read_timeout(Some(Duration::from_secs(2)))?;stream.set_write_timeout(Some(Duration::from_secs(2)))?;
   let mut raw=Vec::new();let mut c=[0u8;1];while raw.len()<8192{if stream.read(&mut c)?==0{break}raw.push(c[0]);if raw.ends_with(b"\r\n\r\n"){break}}
   ensure!(raw.ends_with(b"\r\n\r\n"),"own request bounds");let mut lines=std::str::from_utf8(&raw)?.split("\r\n");
