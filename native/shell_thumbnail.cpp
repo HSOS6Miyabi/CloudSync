@@ -45,6 +45,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <new>
+#include <optional>
 #include <string>
 #include <vector>
 #include "shell_thumbnail_dispatch.h"
@@ -551,6 +552,7 @@ bool is_image_ext(const std::wstring& ext) {
 
 struct HttpResponse {
     DWORD status = 0;
+    bool complete = false;
     std::string body;
     std::wstring contentType;
     std::wstring source;
@@ -587,6 +589,27 @@ HttpResponse http_get(unsigned short port, const std::wstring& path_and_query, c
         out.error = L"status"; close(); return out;
     }
     out.status = status;
+    // A 200 status is only the start of the response. A failed or oversized
+    // body read can leave a syntactically valid prefix in out.body; callers
+    // must never parse/decode that prefix as a complete authenticated reply.
+    std::optional<size_t> declared;
+    wchar_t length_text[32]{};
+    DWORD length_size=sizeof(length_text), length_index=0;
+    if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CONTENT_LENGTH,WINHTTP_HEADER_NAME_BY_INDEX,length_text,&length_size,&length_index)){
+        size_t n=0;bool valid=length_size<sizeof(length_text)&&length_text[0]!=L'\0'&&length_text[31]==L'\0';
+        for(const wchar_t* c=length_text;valid&&*c;++c){
+            if(*c<L'0'||*c>L'9'){valid=false;break;}
+            size_t digit=static_cast<size_t>(*c-L'0');
+            if(digit>max_bytes||n>(max_bytes-digit)/10){valid=false;break;}
+            n=n*10+digit;
+        }
+        if(!valid){out.error=L"invalid content length";close();return out;}
+        wchar_t duplicate[32]{};DWORD duplicate_size=sizeof(duplicate);
+        if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CONTENT_LENGTH,WINHTTP_HEADER_NAME_BY_INDEX,duplicate,&duplicate_size,&length_index)||GetLastError()!=ERROR_WINHTTP_HEADER_NOT_FOUND){
+            out.error=L"duplicate content length";close();return out;
+        }
+        declared=n;
+    }else if(GetLastError()!=ERROR_WINHTTP_HEADER_NOT_FOUND){out.error=L"content length";close();return out;}
     auto read_header = [&](const wchar_t* name, std::wstring& target) {
         DWORD size = 0;
         WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, nullptr, &size, WINHTTP_NO_HEADER_INDEX);
@@ -599,17 +622,22 @@ HttpResponse http_get(unsigned short port, const std::wstring& path_and_query, c
     };
     read_header(L"Content-Type", out.contentType);
     read_header(L"x-cloudsync-thumbnail-source", out.source);
+    // ReadData's successful zero-byte read is the EOF indicator, unlike
+    // QueryDataAvailable. Reuse one bounded buffer, and allow one extra byte
+    // at the cap to detect an oversized chunked/lengthless response.
+    char chunk[64*1024]{};
     for (;;) {
-        DWORD available = 0;
-        if (!WinHttpQueryDataAvailable(request, &available)) { out.error = L"read"; close(); return out; }
-        if (!available) break;
-        if (out.body.size() + available > max_bytes) { out.error = L"too large"; close(); return out; }
-        std::string chunk(available, '\0');
-        DWORD read = 0;
-        if (!WinHttpReadData(request, chunk.data(), available, &read)) { out.error = L"read-data"; close(); return out; }
-        if (!read) break;
-        out.body.append(chunk.data(), read);
+        const size_t remaining=max_bytes-out.body.size();
+        DWORD requested=static_cast<DWORD>(remaining>=sizeof(chunk)?sizeof(chunk):remaining+1);
+        DWORD read=0;
+        if(!WinHttpReadData(request,chunk,requested,&read)){out.error=L"read-data";close();return out;}
+        if(!read)break;
+        if(read>requested||read>remaining){out.error=L"too large";close();return out;}
+        out.body.append(chunk,read);
+        if(declared&&out.body.size()>*declared){out.error=L"content length exceeded";close();return out;}
     }
+    if(declared&&out.body.size()!=*declared){out.error=L"content length mismatch";close();return out;}
+    out.complete=true; // WinHTTP clean EOF; chunked/no-length responses remain supported.
     close();
     return out;
 }
@@ -866,7 +894,7 @@ bool fetch_cloud_thumbnail(CloudEndpoint& endpoint, const std::wstring& path, UI
     auto relative = relative_to_root(path, endpoint.root);
     if (relative.empty()) return false;
     auto snapshot = http_get(endpoint.port, L"/v1/snapshot", endpoint.token, kMaxSnapshotBytes);
-    if (snapshot.status != 200 || snapshot.body.empty()) {
+    if (!snapshot.complete || snapshot.status != 200 || snapshot.body.empty()) {
         trace(L"cloud: snapshot unavailable");
         return false;
     }
@@ -887,7 +915,7 @@ bool fetch_cloud_thumbnail(CloudEndpoint& endpoint, const std::wstring& path, UI
     std::wstring query = L"/v1/thumbnail?path=" + narrow_to_wide(url_encode(wide_to_utf8(relative))) + L"&modified=" + narrow_to_wide(modified) +
         L"&size=" + narrow_to_wide(size) + L"&hash=" + narrow_to_wide(hash) + L"&max_edge=" + std::to_wstring(std::min<UINT>(cx, 1024));
     auto response = http_get(endpoint.port, query, endpoint.token, kMaxThumbnailBytes);
-    if (response.status != 200 || response.body.empty()) {
+    if (!response.complete || response.status != 200 || response.body.empty()) {
         trace(L"cloud: thumbnail unavailable");
         return false;
     }
