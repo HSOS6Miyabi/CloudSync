@@ -3865,7 +3865,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if((!wasError||panelStatusState!=errorState)&&notifyError.IsOn())
                 balloon(L"CloudSync needs attention",identityRejected?identityMessage:s3Notice?s3Message:needsAttention?L"Open Activity in Settings for error details before retrying synchronization.":L"Synchronization will retry. Open activity in settings for details.",NIIF_WARNING);
             wasError=true;update_status(needsAttention?L"Synchronization needs attention":L"Syncing is interrupted",identityRejected?identityMessage:s3Notice?s3Message:needsAttention?L"Review the error details in Activity before retrying.":L"CloudSync will retry automatically.",false,errorState);
-            if(child&&setupWizard&&setupWizard->waiting_for_reconnect()){if(identityRejected)setupWizard->first_sync_identity_hold();else setupWizard->first_sync_retry(s3Notice?std::wstring(s3Message):wpsStartup.retrying?startup_detail():std::wstring{});}
+            if(child&&setupWizard&&setupWizard->waiting_for_reconnect()){if(identityRejected)setupWizard->first_sync_identity_hold();else if(s3Notice)setupWizard->first_sync_protective_hold(s3Message);else setupWizard->first_sync_retry(wpsStartup.retrying?startup_detail():std::wstring{});}
         }
     }
     static std::string update_tool(bool download){
