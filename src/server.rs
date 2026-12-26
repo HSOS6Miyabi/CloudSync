@@ -696,34 +696,45 @@ impl Server{
         crate::storage::check_live(&db,&self.storage,old.size,u.manifest.size)?;drop(db);
         let reservation=self.staging_gate.lock().unwrap();
         let stage=self.upload_path(&u.mutation.id)?;
-        let previous=fs::metadata(&stage).map_or(0,|m|m.len());
-        crate::storage::check_stage(&self.w,&self.storage,previous,u.manifest.size)?;
         let info=self.upload_info(&u.mutation.id)?;
-        if info.exists(){let prior:Upload=serde_json::from_reader(File::open(&info)?)?;ensure!(serde_json::to_vec(&prior)?==serde_json::to_vec(&u)?,"upload identity reused");}
-        else{
+        let known=committed_stage_presence(&self.w,&info)?;
+        let present=committed_stage_presence(&self.w,&stage)?;
+        // Normal prepare publishes the exact description before stage creation.
+        // A stage without that description cannot be adopted by a later request.
+        ensure!(!present||known,"upload stage has no qualified description; retained");
+        if known{
+            let prior:Upload=serde_json::from_reader(File::open(&info)?)?;
+            ensure!(serde_json::to_vec(&prior)?==serde_json::to_vec(&u)?,"upload identity reused");
+        }
+        // Reserve from the same held ordinary stage whose size we will change.
+        let existing=if present{Some(ScopedUploadStage::open(&self.w,&stage,true,false)?)}else{None};
+        let previous=match &existing{Some(f)=>f.file.metadata()?.len(),None=>0};
+        crate::storage::check_stage(&self.w,&self.storage,previous,u.manifest.size)?;
+        if !known{
             publish_upload_description(&self.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
         }
-        let p=self.upload_path(&u.mutation.id)?;
-        let mut f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p)?;
-        f.set_len(u.manifest.size)?;drop(reservation);
+        let mut stage=match existing{Some(f)=>f,None=>ScopedUploadStage::open(&self.w,&stage,true,true)?};
+        stage.verify(&self.w)?;stage.file.set_len(u.manifest.size)?;drop(reservation);
+        let f=&mut stage.file;
         let mut reused=HashMap::new();
         let mut basis=if old.kind=="file"{let file=self.w.path(&u.mutation.path)?;let m=self.manifest(&u.mutation.path,&old.hash)?;if m.hash==old.hash{for c in m.chunks{reused.insert(c.hash.clone(),c);}Some(File::open(file)?)}else{None}}else{None};
         let mut missing=vec![];
         for (i,c) in u.manifest.chunks.iter().enumerate(){
-            if read_chunk(&mut f,c).is_ok(){continue;}
+            if read_chunk(f,c).is_ok(){continue;}
             if let (Some(b),Some(src))=(&mut basis,reused.get(&c.hash)){
-                if let Ok(data)=read_chunk(b,src){write_chunk(&mut f,c,&data)?;continue;}
+                if let Ok(data)=read_chunk(b,src){write_chunk(f,c,&data)?;continue;}
             }
             let sources=crate::catalog::candidates(&self.db.lock().unwrap().db,c)?;
-            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(&mut f,c,&data)?;continue;}
+            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(f,c,&data)?;continue;}
             missing.push(i);
         }
-        f.set_len(u.manifest.size)?;f.sync_all()?;sync_dir(&self.w.work)?;
+        f.set_len(u.manifest.size)?;f.sync_all()?;stage.verify(&self.w)?;sync_dir(&self.w.work)?;
         self.remember_upload(Arc::new(u));
         Ok(Missing{missing,committed:None})
     }
     fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
         let _upload=self.upload_lock(id)?.read().unwrap();
+        ensure!(committed_stage_presence(&self.w,&self.upload_info(id)?)?,"upload stage description absent; retain");
         let u=self.load_upload(id)?;
         {
             let db=self.db.lock().unwrap();
@@ -734,8 +745,12 @@ impl Server{
         }
         let c=u.manifest.chunks.get(index).ok_or_else(||anyhow::anyhow!("invalid chunk index"))?;
         let data=if compressed{zstd::bulk::decompress(body,c.len as usize)?}else{body.to_vec()};
-        let mut f=OpenOptions::new().write(true).open(self.upload_path(id)?)?;
-        write_chunk(&mut f,c,&data)?;Ok(())
+        let mut stage=ScopedUploadStage::open(&self.w,&self.upload_path(id)?,false,false)?;
+        ensure!(stage.file.metadata()?.len()==u.manifest.size,"upload stage length changed; retain");
+        stage.verify(&self.w)?;
+        write_chunk(&mut stage.file,c,&data)?;
+        ensure!(stage.file.metadata()?.len()==u.manifest.size,"upload stage length changed; retain");
+        stage.verify(&self.w)
     }
     fn restore_target(&self,q:&RestoreQuery)->Result<String>{
         self.w.verify()?;
@@ -1560,5 +1575,68 @@ fn restore_prejournal_production_copy_uses_optional_exact_disposition()->Result<
     assert!(!failed.exists()&&!failed.parent().unwrap().exists());
     assert_eq!(crate::storage::staging(&w)?,12);
     assert_eq!(fs::read(&neighbor)?,b"keep");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold()->Result<()>{
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let server=Server::open(&root,&state,"owned-upload-stage-fixture".into())?;
+    let a=b"first owned chunk";let b=b"second owned chunk";
+    let data=[a.as_slice(),b.as_slice()].concat();
+    let manifest=Manifest{size:data.len() as u64,hash:digest(&data),chunks:vec![
+        Chunk{offset:0,len:a.len() as u32,hash:digest(a)},
+        Chunk{offset:a.len() as u64,len:b.len() as u32,hash:digest(b)}
+    ]};
+    let new_upload=|server:&Server,name:&str,label:&[u8]|->Result<Upload>{
+        let db=server.db.lock().unwrap();
+        Ok(Upload{mutation:Mutation{id:digest(label),path:name.into(),epoch:db.epoch()?,basis:db.entry(name)?.revision,entry:manifest.entry()},manifest:manifest.clone()})
+    };
+    let u=new_upload(&server,"sample.txt",b"owned stage exact")?;
+    let id=u.mutation.id.clone();
+    let first=server.prepare_upload(u.clone())?;
+    assert_eq!(first.missing,vec![0,1]);assert!(first.committed.is_none());
+    let path=server.upload_path(&id)?;
+    let before=file_key(&path,&fs::metadata(&path)?);
+    assert!(!before.is_empty());
+    // Simultaneous distinct held chunk handles must remain compatible.
+    let one=ScopedUploadStage::open(&server.w,&path,false,false)?;
+    let two=ScopedUploadStage::open(&server.w,&path,false,false)?;
+    one.verify(&server.w)?;two.verify(&server.w)?;drop(one);drop(two);
+    std::thread::scope(|scope|->Result<()>{
+        let x=scope.spawn(||server.accept_chunk(&id,0,a,false));
+        let y=scope.spawn(||server.accept_chunk(&id,1,b,false));
+        x.join().map_err(|_|anyhow::anyhow!("fixture chunk panic"))??;
+        y.join().map_err(|_|anyhow::anyhow!("fixture chunk panic"))??;
+        Ok(())
+    })?;
+    drop(server);
+    let server=Server::open(&root,&state,"owned-upload-stage-fixture".into())?;
+    let resumed=server.prepare_upload(u.clone())?;
+    assert!(resumed.missing.is_empty()&&resumed.committed.is_none());
+    assert_eq!(file_key(&path,&fs::metadata(&path)?),before);
+    assert_eq!(fs::read(&path)?,data);
+    // No-clobber create for an already existing, known owned stage.
+    assert!(ScopedUploadStage::open(&server.w,&path,true,true).is_err());
+    assert_eq!(fs::read(&path)?,data);
+    let committed=server.commit_mutation(u.mutation.clone())?;
+    assert_eq!(committed.hash,manifest.hash);
+    assert_eq!(fs::read(root.join("sample.txt"))?,data);
+    // A pre-existing ordinary stage without its qualifying description must
+    // not be adopted, resized or cleaned by the next prepare.
+    let orphan=new_upload(&server,"another.txt",b"owned orphan fixture")?;
+    let orphan_path=server.upload_path(&orphan.mutation.id)?;
+    let orphan_info=server.upload_info(&orphan.mutation.id)?;
+    fs::write(&orphan_path,b"unqualified retained stage")?;
+    let orphan_id=file_key(&orphan_path,&fs::metadata(&orphan_path)?);
+    assert!(server.prepare_upload(orphan).is_err());
+    assert_eq!(fs::read(&orphan_path)?,b"unqualified retained stage");
+    assert_eq!(file_key(&orphan_path,&fs::metadata(&orphan_path)?),orphan_id);
+    assert!(!orphan_info.exists());
+    drop(server);t.disable_cleanup(false);
     Ok(())
 }

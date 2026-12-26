@@ -626,6 +626,72 @@ fn open_history_read(path:&Path)->Result<File>{
     #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;opts.custom_flags(libc::O_NOFOLLOW);}
     let f=opts.open(path)?;ordinary_history_metadata(&f.metadata()?)?;Ok(f)
 }
+// A stage handle protects the exact ordinary object for this operation only.
+// Legacy upload descriptions do not establish durable physical ownership
+// across a restart. No new ACL/DELETE access or pathname cleanup is used.
+pub(crate) struct ScopedUploadStage {
+    pub(crate) file:File,
+    path:PathBuf,
+    key:String,
+    #[cfg(windows)]
+    _parent:Option<File>,
+}
+impl ScopedUploadStage {
+    pub(crate) fn open(w:&Workspace,path:&Path,read:bool,create_new:bool)->Result<Self>{
+        w.verify()?;
+        ensure!(path.parent()==Some(w.work.as_path())&&
+            path.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("upload-")).is_some_and(valid_hash),
+            "upload stage outside workspace");
+        // Retain an ordinary parent no-delete lease where already available.
+        // No new directory permission is required for legacy ordinary uploads.
+        #[cfg(windows)]
+        let parent=ordinary_directory_lease(&w.work).ok();
+        let observed=if create_new{None}else{
+            let metadata=fs::symlink_metadata(path)?;
+            ordinary_history_metadata(&metadata)?;
+            let key=file_key(path,&metadata);ensure!(!key.is_empty(),"upload stage identity unavailable");
+            Some(key)
+        };
+        w.verify()?;
+        let mut opts=OpenOptions::new();
+        opts.read(read).write(true).create_new(create_new);
+        #[cfg(windows)] {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
+            // Multiple authorized chunk writers may coexist; no DELETE sharing.
+            opts.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        #[cfg(unix)] {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file=opts.open(path)?;
+        #[cfg(windows)] let _=ordinary_handle_identity(&file,false)?;
+        let (key,links)=history_handle_key(&file)?;
+        ensure!(!key.is_empty()&&links==1&&observed.as_ref().is_none_or(|v|v==&key),
+            "upload stage identity changed or linked");
+        let stage=Self{file,path:path.to_owned(),key,#[cfg(windows)] _parent:parent};
+        stage.verify(w)?;Ok(stage)
+    }
+    pub(crate) fn verify(&self,w:&Workspace)->Result<()>{
+        w.verify()?;
+        ensure!(self.path.parent()==Some(w.work.as_path()),"upload stage parent changed");
+        let metadata=fs::symlink_metadata(&self.path)?;
+        ordinary_history_metadata(&metadata)?;
+        let held=self.file.metadata()?;
+        ordinary_history_metadata(&held)?;
+        let (key,links)=history_handle_key(&self.file)?;
+        ensure!(links==1&&key==self.key&&file_key(&self.path,&metadata)==key,
+            "upload stage identity changed or linked");
+        #[cfg(windows)] if let Some(parent)=&self._parent{
+            let prepared=ordinary_handle_identity(parent,true)?;
+            let now=ordinary_directory_lease(&w.work)?;
+            ensure!(ordinary_handle_identity(&now,true)?==prepared,"upload stage parent identity changed");
+        }
+        w.verify()
+    }
+}
+
 fn history_verify_handle(f:&mut File,path:&Path,e:&Entry,key:&str,modified:std::time::SystemTime)->Result<()>{
     let m=f.metadata()?;let current=fs::symlink_metadata(path)?;ordinary_history_metadata(&current)?;
     ensure!(history_handle_key(f)?.0==key&&file_key(path,&current)==key&&m.len()==e.size&&current.len()==e.size&&m.modified()?==modified&&current.modified()?==modified,"history source identity or metadata changed");
