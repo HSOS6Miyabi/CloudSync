@@ -9251,12 +9251,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                             co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
                         }
                         bool retired=attempt&&testIdle;
-                        if(readProof(sentinel)!="kept"||readProof(indexFile)!=indexBefore||smokeRetireDialog||workspaceRetireProbeBusy||
-                           workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed!=retired||
-                           smokeRetireBusyObserved!=(attempt&&testBusy)||profile_retirement_pending(profileId)||
-                           profile_retired_marker(profileId)!=retired||query_workspace_retirement(profileId)!=
-                              (retired?WorkspaceRetireStatus::retired:WorkspaceRetireStatus::active))
-                            throw std::runtime_error("Workspace removal state or file preservation failed");
+                        // Ordered short-circuit smoke assertion: label the first
+                        // failed existing check without any extra read or action.
+                        const char* failed=readProof(sentinel)!="kept"?"sentinel_bytes":
+                            readProof(indexFile)!=indexBefore?"index_bytes":
+                            smokeRetireDialog?"dialog_open":
+                            workspaceRetireProbeBusy?"probe_busy":
+                            workspaceRetireBusy?"retire_busy":
+                            workspaceRetirementUncertain?"uncertain":
+                            workspaceRetiredConfirmed!=retired?"confirmed_state":
+                            smokeRetireBusyObserved!=(attempt&&testBusy)?"preflight_busy_state":
+                            profile_retirement_pending(profileId)?"pending_marker":
+                            profile_retired_marker(profileId)!=retired?"retired_marker":
+                            query_workspace_retirement(profileId)!=(retired?WorkspaceRetireStatus::retired:WorkspaceRetireStatus::active)?
+                                "backend_state":nullptr;
+                        if(failed)throw std::runtime_error(std::string("Workspace removal state or file preservation failed")+
+                            " phase="+(attempt?"confirm":"cancel")+" mode="+(testIdle?"idle":"busy")+" first_failure="+failed);
                     }
                     // Stay inside the synthetic registry. Never open a second desktop.
                     std::wstring replacement;
