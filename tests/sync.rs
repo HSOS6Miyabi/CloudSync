@@ -4,6 +4,12 @@ const TOKEN:&str="native-integration-token";
 #[cfg(all(windows,feature="owned-explorer-recovery-diagnostic"))]
 #[path="support/owned_explorer_old_source.rs"]
 mod owned_explorer_old_source;
+macro_rules! owned_checkpoint{
+    ($fixture:literal,$stage:literal)=>{
+        #[cfg(feature="owned-explorer-recovery-diagnostic")]
+        eprintln!(concat!("OWN_EXPLORER_CHECKPOINT fixture=",$fixture," stage=",$stage))
+    }
+}
 fn put(root:&Path,p:&str,b:&[u8]){let f=root.join(p);fs::create_dir_all(f.parent().unwrap()).unwrap();fs::write(f,b).unwrap();}
 fn get(root:&Path,p:&str)->Vec<u8>{fs::read(root.join(p)).unwrap()}
 /// Owned test-only observation of an existing native commit error. Never emit
@@ -146,24 +152,50 @@ fn cloud_filter_hydration(){
     let source=owned_explorer_old_source::SourceRoot::new(&t,&s.w.root).unwrap();
     #[cfg(feature="owned-explorer-recovery-diagnostic")]
     let remote=source.create("remote.txt",b"cloud filter test").unwrap();
+    owned_checkpoint!("hydration","client_open");
     let mut c=Client::open(&path,&t.path().join("cloud-index"),url,TOKEN.into(),true).unwrap();
     #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
     put(&s.w.root,"remote.txt",b"cloud filter test");
+    owned_checkpoint!("hydration","initial_refresh");
     s.refresh(true).unwrap();
+    owned_checkpoint!("hydration","initial_sync");
     c.sync_once(true).unwrap();
+    owned_checkpoint!("hydration","initial_readback");
     assert!(cloudsync::cloud::is_placeholder(&path.join("remote.txt")));
     assert_eq!(get(&path,"remote.txt"),b"cloud filter test");
+    owned_checkpoint!("hydration","remote_edit");
     #[cfg(feature="owned-explorer-recovery-diagnostic")]
     source.edit(&remote,b"new remote content").unwrap();
     #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
     put(&s.w.root,"remote.txt",b"new remote content");
+    owned_checkpoint!("hydration","remote_refresh");
     s.refresh(true).unwrap();
-    c.sync_once(true).unwrap();assert_eq!(get(&path,"remote.txt"),b"new remote content");
-    put(&path,"remote.txt",b"local content");c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"remote.txt"),b"local content");
-    fs::remove_file(s.w.root.join("remote.txt")).unwrap();s.refresh(true).unwrap();c.sync_once(true).unwrap();assert!(!path.join("remote.txt").exists());
-    drop(c);cloudsync::cloud::detach(&path,None,None).unwrap();
+    owned_checkpoint!("hydration","remote_sync");
+    c.sync_once(true).unwrap();
+    owned_checkpoint!("hydration","remote_readback");
+    assert_eq!(get(&path,"remote.txt"),b"new remote content");
+    owned_checkpoint!("hydration","local_edit");
+    put(&path,"remote.txt",b"local content");
+    owned_checkpoint!("hydration","local_sync");
+    c.sync_once(true).unwrap();
+    owned_checkpoint!("hydration","local_readback");
+    assert_eq!(get(&s.w.root,"remote.txt"),b"local content");
+    owned_checkpoint!("hydration","remote_delete");
+    fs::remove_file(s.w.root.join("remote.txt")).unwrap();
+    owned_checkpoint!("hydration","deletion_refresh");
+    s.refresh(true).unwrap();
+    owned_checkpoint!("hydration","deletion_sync");
+    c.sync_once(true).unwrap();
+    owned_checkpoint!("hydration","deletion_readback");
+    assert!(!path.join("remote.txt").exists());
+    owned_checkpoint!("hydration","provider_drop");
+    drop(c);
+    owned_checkpoint!("hydration","detach");
+    cloudsync::cloud::detach(&path,None,None).unwrap();
+    owned_checkpoint!("hydration","detach_absence");
     assert_native_fixture_detached(&path);let _=stop.send(());
     assert!(!diagnostic_failed.load(std::sync::atomic::Ordering::SeqCst),"owned commit diagnostic bound failed");
+    owned_checkpoint!("hydration","completed");
 }
 
 #[test]
@@ -454,32 +486,49 @@ fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     }
     #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
     {put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);put(&s.w.root,"unchanged.bin",b"same");}
+    owned_checkpoint!("exclusion","initial_refresh");
     s.refresh(true).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
     t.disable_cleanup(true);
+    owned_checkpoint!("exclusion","client_open");
     let mut c=Client::open(&root,&state,url.clone(),TOKEN.into(),true).unwrap();
+    owned_checkpoint!("exclusion","initial_sync");
     c.sync_once(true).unwrap();
+    owned_checkpoint!("exclusion","exclude_write");
     put(&root,"private.bin",b"local only");
     fs::write(state.join("exclusions.txt"),"private.bin\nonline.bin\nunchanged.bin\n").unwrap();
+    owned_checkpoint!("exclusion","exclusion_sync");
     c.sync_once(true).unwrap();
+    owned_checkpoint!("exclusion","exclusion_readback");
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("private.bin")).unwrap(),Some(true));
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("online.bin")).unwrap(),Some(true));
     assert_eq!(get(&root,"online.bin"),vec![42;MAX_CHUNK]);
     assert!(!s.w.root.join("private.bin").exists());
+    owned_checkpoint!("exclusion","excluded_edit");
     put(&root,"online.bin",b"local edit while excluded");
+    owned_checkpoint!("exclusion","excluded_resync");
     c.sync_once(true).unwrap();
+    owned_checkpoint!("exclusion","excluded_readback");
     assert_eq!(get(&s.w.root,"online.bin"),vec![42;MAX_CHUNK]);
+    owned_checkpoint!("exclusion","reinclusion_write");
     fs::remove_file(state.join("exclusions.txt")).unwrap();
+    owned_checkpoint!("exclusion","reinclusion_sync");
     c.sync_once(true).unwrap();
+    owned_checkpoint!("exclusion","reinclusion_readback");
     assert_eq!(get(&s.w.root,"private.bin"),b"local only");
     assert_eq!(get(&s.w.root,"online.bin"),b"local edit while excluded");
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("private.bin")).unwrap(),Some(false));
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("unchanged.bin")).unwrap(),Some(false));
     assert_eq!(get(&root,"unchanged.bin"),b"same");
-    drop(c);cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
+    owned_checkpoint!("exclusion","provider_drop");
+    drop(c);
+    owned_checkpoint!("exclusion","detach");
+    cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
+    owned_checkpoint!("exclusion","detach_absence");
     assert_native_fixture_detached(&root);let _=stop.send(());
     assert!(!diagnostic_failed.load(std::sync::atomic::Ordering::SeqCst),"owned commit diagnostic bound failed");
+    owned_checkpoint!("exclusion","completed");
 }
 #[cfg(windows)]
 #[test]

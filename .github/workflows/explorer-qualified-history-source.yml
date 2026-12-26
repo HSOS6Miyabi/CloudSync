@@ -1,11 +1,11 @@
-name: Owned Explorer qualified history source witness
+name: Owned Explorer qualified source checkpoint witness
 on:
   push:
-    branches: [diagnostic/owned-explorer-qualified-history-source]
+    branches: [diagnostic/owned-explorer-qualified-source-checkpoints]
 permissions:
   contents: read
 concurrency:
-  group: owned-explorer-qualified-history-source-${{ github.ref }}
+  group: owned-explorer-qualified-source-checkpoints-${{ github.ref }}
   cancel-in-progress: false
 env:
   CARGO_PROFILE_DEV_DEBUG: '0'
@@ -13,8 +13,8 @@ env:
   CARGO_INCREMENTAL: '0'
   RUSTFLAGS: --cfg reqwest_unstable
 jobs:
-  owned-explorer-qualified-history-source:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/owned-explorer-qualified-history-source'
+  owned-explorer-qualified-source-checkpoints:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/owned-explorer-qualified-source-checkpoints'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -34,7 +34,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64' -or
               $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
-              $env:GITHUB_REF -cne 'refs/heads/diagnostic/owned-explorer-qualified-history-source') { throw 'Hosted diagnostic qualification failed' }
+              $env:GITHUB_REF -cne 'refs/heads/diagnostic/owned-explorer-qualified-source-checkpoints') { throw 'Hosted diagnostic qualification failed' }
           $head = (& git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Exact checkout qualification failed' }
           $base = @('test','--locked','--target','x86_64-pc-windows-msvc','--features','webdav-http3,owned-explorer-recovery-diagnostic','--test','sync')
@@ -58,6 +58,9 @@ jobs:
               if ($line.StartsWith($prefix,[StringComparison]::Ordinal)) { $line=$line.Substring($prefix.Length) }
               if ($line -cmatch ('^OWN_EXPLORER_COMMIT_409 category=(' + $category + ')$') -or
                   $line -cmatch ('^OWN_EXPLORER_RECOVERY stage=(' + $stages + ')$')) { Write-Output $line }
+              if ($line -cmatch '^OWN_EXPLORER_CHECKPOINT fixture=(hydration|exclusion) stage=(client_open|initial_refresh|initial_sync|initial_readback|remote_edit|remote_refresh|remote_sync|remote_readback|local_edit|local_sync|local_readback|remote_delete|deletion_refresh|deletion_sync|deletion_readback|exclude_write|exclusion_sync|exclusion_readback|excluded_edit|excluded_resync|excluded_readback|reinclusion_write|reinclusion_sync|reinclusion_readback|provider_drop|detach|detach_absence|completed)$') { Write-Output $line }
+              if ($line -ceq 'CloudSync Explorer unregister failed at stage (WinRT lookup by ID)' -or
+                  $line -ceq 'CloudSync Explorer verify sync root before removal: 0x80070490') { Write-Output $line }
               if ($line -cmatch '^OWN_EXPLORER_OLD_SOURCE default_owner_matches_user=(true|false) fresh_owner_matches_user=true same_group_dacl=true$') {
                 Write-Output $line
                 ++$qualifiedSources
