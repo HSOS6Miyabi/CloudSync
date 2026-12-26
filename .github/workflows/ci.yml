@@ -35,6 +35,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
+      - name: Verify standalone WPS SDK state and one-attempt deletion
+        if: runner.os == 'Windows'
+        run: |
+          cargo test --locked -p wps365-sdk --lib --features owned-wps-loopback-fixture sync:: -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --features owned-wps-loopback-fixture --test wps_mock sdk_syncer_ -- --test-threads=1
       - name: Verify local recycle journal guards without invoking the Windows Shell
         if: runner.os == 'Windows'
         run: cargo test --locked --features owned-wps-recycle-fixture --lib recycle

@@ -222,7 +222,10 @@ Behaviour:
   - `Remote`: download the cloud version.
 - Local edits survive a cloud deletion (the file is re-uploaded); cloud edits survive a local deletion (the file is restored locally).
 - `SyncOptions::keep_deleted()` keeps both copies when one side is deleted; `delete_local`/`delete_remote` can be toggled independently.
-- A failed action returns an error; actions already committed are baselined so the next `sync_once()` resumes.
+- Keep one live `Syncer` per state directory. The SDK locks the state and records the canonical local root path. On the first upgraded open, use the original root because older indexes did not record it. Replacing the directory at the same path is not detected by this path check.
+- Remote deletes require a complete listing, an exact parent, name and object revision, and an absent local path. A folder must also be empty in an unfiltered listing. The WPS endpoint does not offer atomic conditional deletion. A change between the final check and submission can still race.
+- The SDK journals one pending delete before sending it. If confirmation fails, keep the state directory intact. Later calls check for absence without resubmitting, including after a restart. A still-visible target or same-name replacement holds related paths and other remote deletions. Unrelated changes may sync while the call reports an unresolved deletion. A restored local path or changed binding stops reconciliation.
+- Failed actions return an error. Committed baseline changes are immediately visible on the same instance.
 
 CloudSync's desktop agent keeps its own Files-On-Demand sync orchestration (`src/wps/sync.rs`) because it integrates Windows Cloud Filter placeholders, exclusions and pause/detach signals; it calls the SDK's `WpsClient` for every WPS protocol operation. The SDK `Syncer` is the standalone two-way sync API for ordinary local files and other consumers.
 

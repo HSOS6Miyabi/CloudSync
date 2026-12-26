@@ -3221,6 +3221,19 @@ fn open_fixed_owned_deletion_fixture(h:&Harness)->WpsSync{
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
     WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).expect("open owned deletion fixture")
 }
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn open_owned_sdk_syncer(h:&Harness)->wps365_sdk::Syncer{
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let client=Arc::new(WpsClient::from_owned_loopback_fixture(&h.server.fixture_listener).expect("open owned SDK client"));
+    wps365_sdk::Syncer::open(&h.root,&h.state,client,wps365_sdk::SyncScope::folder(GROUP_ID,ROOT_ID),wps365_sdk::SyncOptions::default())
+        .expect("open SDK Syncer on owned loopback fixture")
+}
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn owned_sdk_baseline_raw(h:&Harness,path:&str)->String{
+    let db=rusqlite::Connection::open_with_flags(h.state.join("wps-sdk-sync.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).expect("open SDK baseline read-only");
+    db.query_row("SELECT data FROM sync_base WHERE path=?1",[path],|row|row.get(0)).expect("SDK baseline row")
+}
 #[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
 #[test]
 fn owned_loopback_empty_checksum_with_positive_commit_requires_same_id_readback(){
@@ -3455,6 +3468,179 @@ fn owned_sdk_single_delete_ack_and_strict_parent_readback_are_independent(){
         assert!(h.server.protocol_errors().is_empty());
     }
 }
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn sdk_syncer_commit_rollback_reopens_without_repeating_remote_delete(){
+    let h=Harness::new();
+    let mut sync=open_owned_sdk_syncer(&h);
+    sync.sync_once().unwrap();
+    let before=owned_sdk_baseline_raw(&h,"hello.txt");
+    let db=rusqlite::Connection::open(h.state.join("wps-sdk-sync.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_settlement BEFORE DELETE ON sync_base
+        WHEN OLD.path='hello.txt' BEGIN SELECT RAISE(ABORT,'settlement fault'); END;").unwrap();
+    fs::rename(h.root.join("hello.txt"),h.temp.path().join("saved-hello")).unwrap();
+    let err=sync.sync_once().unwrap_err();
+    assert!(format!("{err:#}").contains("settlement fault"),"{err:#}");
+    assert!(h.server.child(ROOT_ID,"hello.txt").is_none());
+    assert_eq!(h.server.delete_requests().len(),1);
+    assert_eq!(owned_sdk_baseline_raw(&h,"hello.txt"),before);
+    let pending=||db.query_row("SELECT count(*) FROM sync_meta WHERE key='remote_delete_v1'",[],|r|r.get::<_,i64>(0)).unwrap();
+    assert_eq!(pending(),1);
+    drop(sync);
+    db.execute_batch("DROP TRIGGER fail_settlement").unwrap();
+    let mut reopened=open_owned_sdk_syncer(&h);
+    reopened.sync_once().unwrap();
+    assert_eq!(pending(),0);
+    assert_eq!(h.server.delete_requests().len(),1);
+    assert_eq!(reopened.baseline_len().unwrap(),2);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn sdk_syncer_rejects_second_writer_and_different_local_root(){
+    let h=Harness::new();
+    let mut sync=open_owned_sdk_syncer(&h);
+    sync.sync_once().unwrap();
+    let open=|root:&std::path::Path|{
+        let client=Arc::new(WpsClient::from_owned_loopback_fixture(&h.server.fixture_listener).unwrap());
+        wps365_sdk::Syncer::open(root,&h.state,client,wps365_sdk::SyncScope::folder(GROUP_ID,ROOT_ID),wps365_sdk::SyncOptions::default())
+    };
+    assert!(open(&h.root).err().unwrap().to_string().contains("already in use"));
+    drop(sync);
+    let empty=h.temp.path().join("another-local-root");
+    assert!(open(&empty).err().unwrap().to_string().contains("different local root"));
+    assert!(h.server.delete_requests().is_empty());
+    assert!(!open(&h.root).unwrap().sync_once().unwrap().changed());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn sdk_syncer_only_deletes_confirmed_leaves_and_empty_folders(){
+    let h=Harness::new();
+    let mut sync=open_owned_sdk_syncer(&h);
+    sync.sync_once().unwrap();
+    assert!(!sync.sync_once().unwrap().changed());
+    let docs=h.server.child(ROOT_ID,"docs").unwrap();
+    let hidden=h.server.fixture_add_file(docs.id,".keep",b"not part of the sync plan");
+    let before=h.server.delete_requests().len();
+    fs::rename(h.root.join("docs"),h.temp.path().join("saved-docs")).unwrap();
+    let err=sync.sync_once().expect_err("filtered child prevents recursive deletion");
+    assert!(format!("{err:#}").contains("nonempty directory"),"{err:#}");
+    assert_eq!(h.server.delete_requests().len(),before+1);
+    assert!(h.server.child(docs.id,"nested.txt").is_none());
+    assert!(h.server.node(docs.id).is_some());
+    assert_eq!(h.server.node(hidden).unwrap().content,b"not part of the sync plan");
+    h.server.fixture_delete(hidden);
+    assert_eq!(sync.sync_once().unwrap().deleted_remote,1);
+    assert!(h.server.node(docs.id).is_none());
+    assert_eq!(h.server.delete_requests().len(),before+2);
+    assert!(!sync.sync_once().unwrap().changed());
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn sdk_syncer_ambiguous_delete_503_is_not_replayed_after_reopen_and_settles_on_absence(){
+    let h=Harness::new();
+    let mut sync=open_owned_sdk_syncer(&h);
+    let initial=sync.sync_once().expect("SDK Syncer downloads the initial remote tree");
+    assert_eq!(initial.downloaded,2,"hello.txt and docs/nested.txt are downloaded from the initial mock tree");
+    let path="hello.txt";
+    let leaf=h.server.child(ROOT_ID,path).expect("initial mock leaf");
+    let baseline=owned_sdk_baseline_raw(&h,path);
+    let original=fs::read(h.root.join(path)).expect("read SDK-downloaded target");
+    let saved=h.temp.path().join("sdk-hello-preserved-503.bin");
+    fs::rename(h.root.join(path),&saved).expect("preserve local file while simulating its deletion");
+    {
+        let mut st=state_lock(&h.server.state);
+        st.defer_single_leaf_delete_ack=true;
+        st.sdk_delete_503_once=true;
+    }
+    let old_deletes=h.server.delete_requests().len();
+    let old_mutations=h.server.mutations();
+
+    let first_err=sync.sync_once().expect_err("ambiguous SDK 503 must keep the delete unresolved");
+    assert!(h.server.protocol_errors().is_empty(),"mock protocol remained valid: {first_err:#}");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1);
+    assert_eq!(h.server.delete_requests()[old_deletes]["fileids"],json!([leaf.id]));
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    assert_eq!(owned_sdk_baseline_raw(&h,path),baseline);
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(fs::read(&saved).unwrap(),original);
+
+    let next_err=sync.sync_once().expect_err("same still-listed object stays held after the ambiguous 503");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"same-object reconciliation must not replay the delete");
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    assert_eq!(owned_sdk_baseline_raw(&h,path),baseline);
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert!(h.server.protocol_errors().is_empty(),"mock protocol remained valid: {next_err:#}");
+    drop(sync);
+
+    let mut reopened=open_owned_sdk_syncer(&h);
+    let reopen_err=reopened.sync_once().expect_err("same still-listed object stays held after reopen");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"reopen must not replay the ambiguous delete");
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    assert_eq!(owned_sdk_baseline_raw(&h,path),baseline);
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(fs::read(&saved).unwrap(),original);
+    assert!(h.server.protocol_errors().is_empty(),"mock protocol remained valid: {reopen_err:#}");
+
+    // A later terminal listing with the exact original id absent settles the
+    // durable intent observationally, without another delete request.
+    h.server.fixture_delete(leaf.id);
+    reopened.sync_once().expect("exact original absence settles the pending delete");
+    assert!(h.server.node(leaf.id).is_none());
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"absence settlement must not submit another delete");
+    assert!(rusqlite::Connection::open_with_flags(h.state.join("wps-sdk-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap().query_row("SELECT COUNT(*) FROM sync_base WHERE path=?1",[path],|row|row.get::<_,i64>(0)).unwrap()==0);
+    assert!(!h.root.join(path).exists());
+    assert_eq!(fs::read(&saved).unwrap(),original);
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn sdk_syncer_ambiguous_delete_keeps_same_name_replacement_held(){
+    let h=Harness::new();
+    let mut sync=open_owned_sdk_syncer(&h);
+    sync.sync_once().expect("SDK Syncer downloads the initial remote tree");
+    let path="hello.txt";
+    let leaf=h.server.child(ROOT_ID,path).expect("initial mock leaf");
+    let baseline=owned_sdk_baseline_raw(&h,path);
+    let original=fs::read(h.root.join(path)).expect("read SDK-downloaded target");
+    let saved=h.temp.path().join("sdk-hello-preserved-replacement.bin");
+    fs::rename(h.root.join(path),&saved).expect("preserve local file while simulating its deletion");
+    {
+        let mut st=state_lock(&h.server.state);
+        st.defer_single_leaf_delete_ack=true;
+        st.sdk_delete_503_once=true;
+    }
+    let old_deletes=h.server.delete_requests().len();
+    let old_mutations=h.server.mutations();
+    sync.sync_once().expect_err("ambiguous SDK 503 must keep the delete unresolved");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1);
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    drop(sync);
+
+    let mut reopened=open_owned_sdk_syncer(&h);
+    h.server.fixture_delete(leaf.id);
+    let replacement_bytes=b"synthetic same-name SDK replacement";
+    let replacement_id=h.server.fixture_add_file(ROOT_ID,path,replacement_bytes);
+    assert_ne!(replacement_id,leaf.id);
+    let replacement_err=reopened.sync_once().expect_err("same-name replacement must remain held behind the unresolved original intent");
+    assert!(h.server.node(leaf.id).is_none());
+    let replacement=h.server.node(replacement_id).expect("same-name replacement retained remotely");
+    assert_eq!(replacement.content.as_slice(),replacement_bytes);
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"replacement reconciliation must not replay the old delete");
+    assert_eq!(owned_sdk_baseline_raw(&h,path),baseline);
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert!(!h.root.join(path).exists(),"replacement is not adopted while original delete intent is unresolved");
+    assert_eq!(fs::read(&saved).unwrap(),original);
+    assert!(h.server.protocol_errors().is_empty(),"mock protocol remained valid: {replacement_err:#}");
+}
+
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_leaf_delete_ack_still_listed_retains_exact_baseline_once(){

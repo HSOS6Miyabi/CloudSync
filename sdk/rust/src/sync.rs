@@ -53,6 +53,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
+mod remote_delete;
+#[cfg(all(test, feature = "owned-wps-loopback-fixture"))]
+mod baseline_tests;
+
 const MAX_REMOTE_NODES: usize = 500_000;
 const MAX_REMOTE_DEPTH: usize = 64;
 const MAX_PLAN_ROUNDS: usize = 16;
@@ -179,7 +183,7 @@ impl SyncReport {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Baseline {
     kind: String,
     hash: String,
@@ -352,6 +356,7 @@ pub struct Syncer {
     options: SyncOptions,
     globs: GlobSet,
     db: Connection,
+    _state_lock: fs::File,
     baseline: BTreeMap<String, Baseline>,
     /// Paths whose local side was renamed to a conflict copy and which must be
     /// restored from the cloud on the next planning round.
@@ -373,6 +378,11 @@ impl Syncer {
         fs::create_dir_all(state).context("create WPS sync state directory")?;
         let state = state.canonicalize()?;
         ensure!(!state.starts_with(&root), "WPS sync state must be outside the synchronized root");
+        // A second writer could otherwise apply a plan from before the
+        // durable delete intent, or overwrite its protected baseline.
+        let state_lock = fs::OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).open(state.join("wps-sdk-sync.lock"))?;
+        state_lock.try_lock().context("WPS SDK sync state is already in use")?;
         let work = state.join("work");
         fs::create_dir_all(&work)?;
 
@@ -412,6 +422,12 @@ impl Syncer {
         } else {
             db.execute("INSERT INTO sync_meta VALUES('binding', ?1)", [&binding])?;
         }
+        // Reusing a populated state with an empty, different local root
+        // would make every previously synced file look locally deleted.
+        let root_key = digest(root.as_os_str().as_encoded_bytes());
+        db.execute("INSERT OR IGNORE INTO sync_meta(key,value) VALUES('local_root_v1',?1)", [&root_key])?;
+        let stored: String = db.query_row("SELECT value FROM sync_meta WHERE key='local_root_v1'", [], |r| r.get(0))?;
+        ensure!(stored == root_key, "WPS SDK sync state belongs to a different local root");
         let mut baseline = BTreeMap::new();
         {
             let mut query = db.prepare("SELECT path, data FROM sync_base ORDER BY path")?;
@@ -430,7 +446,7 @@ impl Syncer {
                 pending_restore.insert(row?);
             }
         }
-        Ok(Self { root, state, work, client, scope, options, globs, db, baseline, pending_restore })
+        Ok(Self { _state_lock: state_lock, root, state, work, client, scope, options, globs, db, baseline, pending_restore })
     }
 
     /// The local sync root (canonical absolute path).
@@ -460,7 +476,9 @@ impl Syncer {
         for _ in 0..MAX_PLAN_ROUNDS {
             let local = self.scan_local()?;
             let remote = self.scan_remote()?;
-            let plan = plan_actions(&local, &remote, &self.baseline, &self.options, &self.pending_restore)?;
+            let pending = self.reconcile_delete(&remote)?;
+            let mut plan = plan_actions(&local, &remote, &self.baseline, &self.options, &self.pending_restore)?;
+            if let Some(path) = &pending { remote_delete::hold(&mut plan, path); }
             report.conflicts += plan.conflicts;
             if !plan.renames.is_empty() {
                 for (from, to) in &plan.renames {
@@ -469,6 +487,7 @@ impl Syncer {
                 continue;
             }
             self.apply_actions(plan.actions, &local, &remote, &mut report)?;
+            ensure!(pending.is_none(), "WPS SDK deletion unresolved; no delete was resubmitted");
             return Ok(report);
         }
         bail!("WPS sync conflict handling did not converge after {MAX_PLAN_ROUNDS} rounds")
@@ -478,37 +497,46 @@ impl Syncer {
         relative.split('/').fold(self.root.clone(), |path, part| path.join(part))
     }
 
-    fn save_baseline(&self, path: &str, value: &Baseline) -> Result<()> {
-        self.db.execute(
+    fn save_baseline(&mut self, path: &str, value: &Baseline) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute(
             "INSERT INTO sync_base(path, data) VALUES(?1, ?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",
             params![path, serde_json::to_string(value)?],
         )?;
+        // Once a canonical copy is committed it must no longer be treated
+        // as a conflict awaiting restoration, including on a directory.
+        if self.pending_restore.contains(path) {
+            ensure!(tx.execute("DELETE FROM sync_pending WHERE path=?1", [path])? == 1,
+                    "missing WPS SDK conflict restore record");
+        }
+        tx.commit()?;
+        self.pending_restore.remove(path);
+        self.baseline.insert(path.to_owned(), value.clone());
         Ok(())
     }
 
-    fn remove_baseline(&self, path: &str) -> Result<()> {
+    fn remove_baseline(&mut self, path: &str) -> Result<()> {
         self.db.execute("DELETE FROM sync_base WHERE path=?1", [path])?;
+        self.baseline.remove(path);
         Ok(())
     }
 
-    fn remove_baseline_tree(&self, path: &str) -> Result<()> {
+    fn remove_baseline_tree(&mut self, path: &str) -> Result<()> {
+        // Under SQLite's default binary ordering, '0' immediately follows '/'.
+        // This range matches literal descendants, including names with % or _.
+        let prefix = format!("{path}/");
         self.db.execute(
-            "DELETE FROM sync_base WHERE path=?1 OR path LIKE ?2 ESCAPE '\\'",
-            params![path, format!("{}/%", path.replace('%', "\\%").replace('_', "\\_"))],
+            "DELETE FROM sync_base WHERE path=?1 OR (path>=?2 AND path<?3)",
+            params![path, prefix, format!("{path}0")],
         )?;
+        self.baseline.retain(|key, _| key != path && !key.starts_with(&prefix));
         Ok(())
     }
 
     fn mark_pending(&mut self, path: &str) -> Result<()> {
-        if self.pending_restore.insert(path.to_owned()) {
+        if !self.pending_restore.contains(path) {
             self.db.execute("INSERT OR IGNORE INTO sync_pending(path) VALUES(?1)", [path])?;
-        }
-        Ok(())
-    }
-
-    fn clear_pending(&mut self, path: &str) -> Result<()> {
-        if self.pending_restore.remove(path) {
-            self.db.execute("DELETE FROM sync_pending WHERE path=?1", [path])?;
+            self.pending_restore.insert(path.to_owned());
         }
         Ok(())
     }
@@ -576,10 +604,12 @@ impl Syncer {
 
     fn scan_remote(&self) -> Result<BTreeMap<String, RemoteNode>> {
         let mut out = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
         let mut stack: Vec<(String, i64, usize)> = vec![(String::new(), self.scope.folder_id, 1)];
         while let Some((prefix, parent_id, depth)) = stack.pop() {
             ensure!(depth <= MAX_REMOTE_DEPTH, "WPS folder nesting exceeds {MAX_REMOTE_DEPTH} levels under {prefix:?}");
-            let children = self.client.list_children(self.scope.group_id, parent_id).with_context(|| {
+            let listing = self.client.observe_directory_readonly(self.scope.group_id, parent_id).with_context(|| {
                 if prefix.is_empty() {
                     format!("list WPS folder {}", self.scope.folder_id)
                 } else {
@@ -587,10 +617,13 @@ impl Syncer {
                 }
             })?;
             let mut child_dirs = Vec::new();
-            for child in children {
-                ensure!(child.id != 0 && !child.fname.is_empty(), "WPS returned an invalid directory entry under {prefix:?}");
+            for child in listing.files {
+                ensure!(child.id != self.scope.folder_id && ids.insert(child.id), "WPS returned a duplicate or cyclic entry");
+                ensure!(ids.len() <= MAX_REMOTE_NODES, "WPS sync listing exceeds node limit");
+                ensure!(!child.fname.contains('/') && !child.fname.is_empty(), "WPS returned an invalid directory entry under {prefix:?}");
                 let path = if prefix.is_empty() { child.fname.clone() } else { format!("{prefix}/{}", child.fname) };
                 ensure!(valid_path(&path), "WPS entry sanitized to an unsupported local path: {path}");
+                ensure!(names.insert(path.to_lowercase()), "ambiguous WPS sync path: {path}");
                 if path.split('/').any(|part| part.starts_with('.')) || self.globs.is_match(&path) {
                     continue;
                 }
@@ -742,19 +775,11 @@ impl Syncer {
                     let modified = fs::metadata(&destination)?.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|time| time.as_nanos() as u64).unwrap_or(0);
                     let local_node = LocalNode { kind: "file".into(), hash: download.hash.clone(), size: download.size, modified };
                     self.save_baseline(&path, &Baseline::from_parts(&local_node, node))?;
-                    self.clear_pending(&path)?;
                     report.downloaded += 1;
                 }
-                Action::DeleteRemoteFile { path } => {
-                    let node = remote.get(&path).with_context(|| format!("remote file disappeared before delete: {path}"))?;
-                    self.client.delete_node(node.group_id, node.id).with_context(|| format!("delete WPS file {path}"))?;
-                    self.remove_baseline(&path)?;
-                    report.deleted_remote += 1;
-                }
-                Action::DeleteRemoteDir { path } => {
-                    let node = remote.get(&path).with_context(|| format!("remote directory disappeared before delete: {path}"))?;
-                    self.client.delete_node(node.group_id, node.id).with_context(|| format!("delete WPS folder {path}"))?;
-                    self.remove_baseline_tree(&path)?;
+                Action::DeleteRemoteFile { path } | Action::DeleteRemoteDir { path } => {
+                    let node = remote.get(&path).context("missing WPS SDK deletion target")?;
+                    self.delete_remote_once(&path, node)?;
                     report.deleted_remote += 1;
                 }
                 Action::DeleteLocalFile { path } => {
