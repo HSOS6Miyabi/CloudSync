@@ -88,7 +88,13 @@ fn cloud_filter_hydration(){
 fn pause_requests_and_activity_history(){
     let t=tempfile::tempdir().unwrap();let p=t.path().join("pause.request");
     assert!(!cloudsync::client::pause_active(&p).unwrap());fs::write(&p,"0").unwrap();assert!(cloudsync::client::pause_active(&p).unwrap());
-    fs::write(&p,"1").unwrap();assert!(!cloudsync::client::pause_active(&p).unwrap());assert!(!p.exists());
+    fs::write(&p,"1").unwrap();assert!(!cloudsync::client::pause_active(&p).unwrap());
+    // Expiry is read-only. Only explicit resume may remove a renewed pause.
+    assert_eq!(fs::read_to_string(&p).unwrap(),"1");
+    fs::write(&p,"0").unwrap();
+    assert!(cloudsync::client::pause_active(&p).unwrap());
+    fs::remove_file(&p).unwrap();
+    assert!(!cloudsync::client::pause_active(&p).unwrap());
     let(t,s,url,stop)=fixture();let mut c=client(t.path(),"history",&url);
     put(&s.w.root,"recent.txt",b"recent");s.refresh(true).unwrap();c.sync_once(true).unwrap();
     let rows=c.db.recent_activity().unwrap();assert!(rows.iter().any(|a|a.path=="recent.txt"&&a.action=="downloaded"));
