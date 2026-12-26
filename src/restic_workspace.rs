@@ -675,13 +675,17 @@ mod tests{
     #[test]
     fn restic_workspace_hydration_and_backup(){
         if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return}
-        let t=tempfile::tempdir().unwrap();
+        let mut t=tempfile::tempdir().unwrap();
         let source=t.path().join("source");let root=t.path().join("workspace");fs::create_dir(&source).unwrap();fs::create_dir(&root).unwrap();
         let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="test-repository-password";
         restic::init(&cfg,password).unwrap();
         let bytes=vec![0xA3;2*1024*1024];fs::write(source.join("file.bin"),&bytes).unwrap();
         let snap=restic::backup(&source,&t.path().join("source-state"),&cfg,password,"mount-test").unwrap().unwrap();
+        // Do not let TempDir delete the registered tree when attach or detach
+        // fails. Retain this opt-in native fixture even on success; its
+        // disposable runner owns the evidence and eventual environment cleanup.
+        t.disable_cleanup(true);
         let mounted=Mounted::open(&root,&t.path().join("state"),&cfg,password,"mount-test").unwrap();
         mounted.attach(Some(&snap.id),"workspace").unwrap();
         let p=root.join("file.bin");
