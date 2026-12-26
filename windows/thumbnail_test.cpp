@@ -101,6 +101,8 @@ struct MockCloudMedia {
     std::atomic<int> snapshot_hits{0};
     std::atomic<int> thumbnail_hits{0};
     std::atomic<int> auth_failures{0};
+    // Owned synthetic framing fault modes, never external network.
+    std::atomic<int> body_mode{0};
     std::mutex mutex;
     std::string last_query;
 
@@ -148,6 +150,24 @@ struct MockCloudMedia {
         send_all(client, head.data(), head.size());
         if (!body.empty()) send_all(client, body.data(), body.size());
     }
+    void respond_framed(SOCKET client, const std::string& content_type, const std::string& body, const char* source, int mode) {
+        std::string head = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type + "\r\n";
+        if (source) head += std::string("x-cloudsync-thumbnail-source: ") + source + "\r\n";
+        bool chunked=mode==3||mode==4;
+        if(chunked) head += "Transfer-Encoding: chunked\r\n";
+        else head += "Content-Length: " + std::to_string(mode==5?8u*1024u*1024u+1:body.size()+17) + "\r\n";
+        head += "Connection: close\r\n\r\n";
+        send_all(client,head.data(),head.size());
+        // Even the invalid replies contain a complete parseable JSON/PNG
+        // prefix. Only the valid framing permits that prefix to be consumed.
+        if(!chunked){send_all(client,body.data(),body.size());return;}
+        auto send_chunk=[&](const char* data,size_t size){
+            char length[32]{};sprintf_s(length,"%zx\r\n",size);send_all(client,length,strlen(length));send_all(client,data,size);send_all(client,"\r\n",2);
+        };
+        const size_t first=body.size()/2;
+        send_chunk(body.data(),first);send_chunk(body.data()+first,body.size()-first);
+        if(mode==3)send_all(client,"0\r\n\r\n",5);
+    }
     std::string snapshot_body() const {
         std::string hash(64, 'a');
         auto file_entry = [&](int size) {
@@ -181,7 +201,9 @@ struct MockCloudMedia {
         }
         if (path == "/v1/snapshot") {
             ++snapshot_hits;
-            respond(client, 200, "OK", "application/json", snapshot_body());
+            int mode=body_mode.load();
+            if(mode==1||mode==3) respond_framed(client,"application/json",snapshot_body(),nullptr,mode);
+            else respond(client, 200, "OK", "application/json", snapshot_body());
             return;
         }
         if (path.rfind("/v1/thumbnail?", 0) == 0) {
@@ -191,7 +213,9 @@ struct MockCloudMedia {
                 last_query = path;
             }
             if (path.find("path=photo.jpg") != std::string::npos) {
-                respond(client, 200, "OK", "image/png", std::string(reinterpret_cast<const char*>(png.data()), png.size()), "cloud");
+                auto image=std::string(reinterpret_cast<const char*>(png.data()),png.size());int mode=body_mode.load();
+                if(mode>=2&&mode<=5)respond_framed(client,"image/png",image,"cloud",mode);
+                else respond(client, 200, "OK", "image/png", image, "cloud");
             } else {
                 respond(client, 404, "Not Found", "text/plain", "no local or cloud thumbnail");
             }
@@ -395,6 +419,23 @@ int wmain(int argc, wchar_t** argv) {
             DeleteObject(bitmap);
             require(mock.thumbnail_hits.load() == before, "local file inside root unexpectedly requested a cloud thumbnail");
         }
+        // 4b. Real private transport body framing: matching JSON/PNG bytes
+        // alone do not authorize use of a truncated HTTP response. Complete
+        // chunked responses must remain compatible with the same route.
+        for(int mode:{1,2,3,4,5}){
+            auto before_snapshot=mock.snapshot_hits.load(),before_thumb=mock.thumbnail_hits.load();mock.body_mode.store(mode);
+            auto provider=make_provider(get_class);ComPtr<IShellItem> item;
+            check(SHCreateItemFromParsingName(photo.c_str(),nullptr,IID_PPV_ARGS(&item)));check(provider.initialize(item.Get()));
+            HBITMAP bitmap=nullptr;WTS_ALPHATYPE alpha=WTSAT_UNKNOWN;
+            auto hr=provider.provider->GetThumbnail(256,&bitmap,&alpha);
+            mock.body_mode.store(0);
+            if(mode==3){check(hr);check_bitmap(bitmap,64,32);DeleteObject(bitmap);}
+            else{require(FAILED(hr)&&bitmap==nullptr,"incomplete or overlimit cloud response returned a bitmap");}
+            require(mock.snapshot_hits.load()==before_snapshot+1,"unexpected framing snapshot count");
+            require(mock.thumbnail_hits.load()==before_thumb+(mode==1?0:1),"incomplete snapshot triggered thumbnail request or unexpected count");
+            require(mock.auth_failures.load()==0,"framing fixture authorization changed");
+        }
+        std::cout << "THUMBNAIL_HTTP_COMPLETION_PASS bad_snapshot=1 bad_thumbnail=3 valid_chunked=1 offline_fallback=0\n";
         std::cout << "PASS: cloud thumbnail fetch (snapshot + version-bound 256px request), bearer auth, offline-placeholder no-hydration failure, local WIC fallback, local-first inside WPS root\n";
 
         // 5. Live Shell path: IShellItemImageFactory resolves the registered
