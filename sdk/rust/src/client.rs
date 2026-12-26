@@ -3172,6 +3172,20 @@ impl WpsClient {
         Self::validate_delete_ack(&value,file_id)
     }
 
+    /// Return the original item or any same-name replacement from an exact,
+    /// terminal parent listing. Neither a filtered snapshot nor a failed read
+    /// is evidence of absence. This cannot provide server-side conditional delete.
+    pub fn observe_delete_target(&self, group: i64, parent: i64, id: i64, name: &str) -> Result<Option<WpsFile>> {
+        ensure!(group > 0 && parent >= 0 && id > 0 && !name.is_empty(), "invalid WPS delete observation scope");
+        self.ordinary_control_origin()?;
+        let listing = self.observe_directory_readonly(group, parent)?;
+        ensure!(listing.group_id == group && listing.parent_id == parent, "WPS delete parent differs");
+        let mut found = listing.files.into_iter().filter(|f| f.id == id || f.fname == name);
+        let target = found.next();
+        ensure!(found.next().is_none(), "ambiguous WPS delete target");
+        Ok(target)
+    }
+
     /// Ordinary host one-attempt acknowledgement only. The caller must
     /// independently persist the exact intended object before calling.
     /// No automatic mutation replay, redirect, or claim of recycle/CAS.

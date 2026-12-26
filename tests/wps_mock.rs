@@ -541,6 +541,19 @@ impl MockWps {
             st.nodes.remove(&id);
         }
     }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn fixture_add_file(&self, parent_id: i64, name: &str, bytes: &[u8]) -> i64 {
+        let mut st=state_lock(&self.state);
+        assert!(st.nodes.get(&parent_id).is_some_and(|node|node.is_folder),"fixture parent must be an existing folder");
+        let id=st.next_id;
+        st.next_id+=1;
+        let mtime=st.clock+1;
+        st.clock=mtime;
+        st.nodes.insert(id,Node{id,group_id:GROUP_ID,parent_id,name:name.to_owned(),is_folder:false,
+            content:bytes.to_vec(),fver:1,ctime:mtime,mtime});
+        id
+    }
 }
 
 impl Drop for MockWps {
@@ -3378,8 +3391,14 @@ fn owned_loopback_leaf_delete_ack_still_listed_retains_exact_baseline_once(){
     let mut sync=open_fixed_owned_deletion_fixture(&h);
     sync_ok(&h,&mut sync);
     let leaf=h.server.child(200,"hello.txt").expect("owned hello leaf");
-    let prior=baseline_rows(&h.state).get("Root/hello.txt").expect("old fixture baseline").clone();
+    // Record the freshly created directory file key before capturing stable peers.
+    sync_ok(&h,&mut sync);
+    let initial_rows=baseline_rows(&h.state);
+    let prior=initial_rows.get("Root/hello.txt").expect("old fixture baseline").clone();
+    let other_baselines:BTreeMap<_,_>=initial_rows.into_iter().filter(|(path,_)|path!="Root/hello.txt").collect();
     let original=fs::read(h.root.join("Root/hello.txt")).unwrap();
+    let nested_before=h.server.child(202,"nested.txt").expect("other owned fixture leaf");
+    let nested_local=h.read_local("Root/docs/nested.txt");
     let saved=h.temp.path().join("hello-preserved.bin");
     fs::rename(h.root.join("Root/hello.txt"),&saved).expect("preserve own local leaf");
     state_lock(&h.server.state).defer_single_leaf_delete_ack=true;
@@ -3406,8 +3425,108 @@ fn owned_loopback_leaf_delete_ack_still_listed_retains_exact_baseline_once(){
     assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
     assert_eq!(fs::read(&saved).unwrap(),original);
     assert_eq!(baseline_rows(&h.state).get("Root/hello.txt"),Some(&prior));
-    // Deliberately no second sync pass: current ordinary host has no durable
-    // per-leaf delete intent, so this test does not claim cross-pass no-replay.
+
+    let _second_err=sync.sync(false).expect_err("still-listed acknowledged leaf must remain held on next sync");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"next sync must not replay the acknowledged delete");
+    assert_eq!(owned_fixture_baseline_raw(&h,"Root/hello.txt"),prior_raw);
+    assert_eq!(baseline_rows(&h.state).get("Root/hello.txt"),Some(&prior));
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    assert_eq!(fs::read(&saved).unwrap(),original);
+
+    drop(sync);
+    let mut restarted=open_fixed_owned_deletion_fixture(&h);
+    let _restart_err=restarted.sync(false).expect_err("still-listed acknowledged leaf must remain held after reopen");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"reopen must not replay the acknowledged delete");
+    assert_eq!(owned_fixture_baseline_raw(&h,"Root/hello.txt"),prior_raw);
+    assert_eq!(baseline_rows(&h.state).get("Root/hello.txt"),Some(&prior));
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    assert_eq!(fs::read(&saved).unwrap(),original);
+
+    // Once the exact synthetic target is absent, settle from read-only state:
+    // remove its baseline without sending another delete or disturbing peers.
+    h.server.fixture_delete(leaf.id);
+    sync_ok(&h,&mut restarted);
+    assert!(h.server.node(leaf.id).is_none());
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"absence settlement must not send another delete");
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(fs::read(&saved).unwrap(),original);
+    assert!(!baseline_rows(&h.state).contains_key("Root/hello.txt"));
+    assert_eq!(baseline_rows(&h.state),other_baselines);
+    let nested_after=h.server.child(202,"nested.txt").expect("other fixture leaf preserved");
+    assert_eq!((nested_after.id,nested_after.parent_id,nested_after.name.as_str(),nested_after.is_folder,nested_after.fver,nested_after.content.as_slice()),
+        (nested_before.id,nested_before.parent_id,nested_before.name.as_str(),nested_before.is_folder,nested_before.fver,nested_before.content.as_slice()));
+    assert_eq!(h.read_local("Root/docs/nested.txt"),nested_local);
+    assert!(!h.root.join("Root/hello.txt").exists());
+    assert!(h.server.protocol_errors().is_empty());
+}
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_leaf_delete_503_is_not_replayed_after_reopen(){
+    let h=Harness::new();
+    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h,&mut sync);
+    let leaf=h.server.child(200,"hello.txt").expect("owned hello leaf");
+    let prior=baseline_rows(&h.state).get("Root/hello.txt").expect("old fixture baseline").clone();
+    let prior_raw=owned_fixture_baseline_raw(&h,"Root/hello.txt");
+    let original=fs::read(h.root.join("Root/hello.txt")).unwrap();
+    let saved=h.temp.path().join("hello-preserved-503.bin");
+    fs::rename(h.root.join("Root/hello.txt"),&saved).expect("preserve own local leaf");
+    {
+        let mut st=state_lock(&h.server.state);
+        st.defer_single_leaf_delete_ack=true;
+        st.sdk_delete_503_once=true;
+    }
+    let old_deletes=h.server.delete_requests().len();
+    let old_mutations=h.server.mutations();
+
+    let first_err=sync.sync(false).expect_err("one-shot SDK 503 must leave delete unsettled");
+    assert!(h.server.protocol_errors().is_empty(),"mock protocol remained valid: {first_err:#}");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1);
+    assert_eq!(h.server.delete_requests()[old_deletes]["fileids"],json!([leaf.id]));
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    assert_eq!(owned_fixture_baseline_raw(&h,"Root/hello.txt"),prior_raw);
+    assert_eq!(baseline_rows(&h.state).get("Root/hello.txt"),Some(&prior));
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(fs::read(&saved).unwrap(),original);
+
+    let next_err=sync.sync(false).expect_err("still-listed target after SDK 503 must remain held");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"next sync must not replay after SDK 503");
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    assert_eq!(owned_fixture_baseline_raw(&h,"Root/hello.txt"),prior_raw);
+    assert_eq!(baseline_rows(&h.state).get("Root/hello.txt"),Some(&prior));
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(fs::read(&saved).unwrap(),original);
+    assert!(h.server.protocol_errors().is_empty(),"mock protocol remained valid: {next_err:#}");
+
+    drop(sync);
+    let mut restarted=open_fixed_owned_deletion_fixture(&h);
+    let restart_err=restarted.sync(false).expect_err("still-listed target after SDK 503 must remain held after reopen");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"reopen must not replay after SDK 503");
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    assert_eq!(owned_fixture_baseline_raw(&h,"Root/hello.txt"),prior_raw);
+    assert_eq!(baseline_rows(&h.state).get("Root/hello.txt"),Some(&prior));
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(fs::read(&saved).unwrap(),original);
+    assert!(h.server.protocol_errors().is_empty(),"mock protocol remained valid: {restart_err:#}");
+
+    // A different same-name remote id cannot be mistaken for the deletion
+    // target or adopted while the original delete outcome remains unresolved.
+    h.server.fixture_delete(leaf.id);
+    let replacement_bytes=b"own replacement with the same synthetic name";
+    let replacement_id=h.server.fixture_add_file(ROOT_ID,"hello.txt",replacement_bytes);
+    assert_ne!(replacement_id,leaf.id);
+    let replacement_err=restarted.sync(false).expect_err("same-name replacement must remain held after an ambiguous delete");
+    assert!(h.server.node(leaf.id).is_none());
+    assert_eq!(h.server.node(replacement_id).unwrap().content.as_slice(),replacement_bytes);
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1,"same-name replacement check must not replay the old delete");
+    assert_eq!(owned_fixture_baseline_raw(&h,"Root/hello.txt"),prior_raw);
+    assert_eq!(baseline_rows(&h.state).get("Root/hello.txt"),Some(&prior));
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(fs::read(&saved).unwrap(),original);
+    assert!(!h.root.join("Root/hello.txt").exists());
+    assert!(h.server.protocol_errors().is_empty(),"mock protocol remained valid: {replacement_err:#}");
 }
 #[cfg(all(feature="owned-wps-loopback-fixture",windows))]
 #[test]
@@ -3652,3 +3771,84 @@ fn owned_loopback_pending_file_conflict_allows_unrelated_sibling_upload_but_hold
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[path="fixtures/wps_fresh_scope_contract.rs"]
 mod fresh_scope_contract;
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_leaf_delete_settlement_rollback_reopens_without_post() {
+    let h=Harness::new();
+    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h,&mut sync);
+    let path="Root/hello.txt";
+    let leaf=h.server.child(ROOT_ID,"hello.txt").unwrap();
+    let prior=owned_fixture_baseline_raw(&h,path);
+    let saved=h.temp.path().join("saved-before-settlement.bin");
+    fs::rename(h.root.join(path),&saved).unwrap();
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fixture_fail_settlement BEFORE DELETE ON wps_base
+        WHEN OLD.path='Root/hello.txt' BEGIN SELECT RAISE(ABORT,'fixture settlement interrupted'); END;").unwrap();
+    let err=sync.sync(false).expect_err("remote success must not hide a failed local commit");
+    assert!(format!("{err:#}").contains("fixture settlement interrupted"),"{err:#}");
+    assert!(h.server.node(leaf.id).is_none());
+    assert_eq!(h.server.delete_requests().len(),1);
+    assert_eq!(owned_fixture_baseline_raw(&h,path),prior);
+    let count=||db.query_row("SELECT count(*) FROM wps_meta WHERE key='remote_delete_intent_v1'",[],|r|r.get::<_,i64>(0)).unwrap();
+    assert_eq!(count(),1,"intent and baseline must roll back together");
+    drop(sync);
+    db.execute_batch("DROP TRIGGER fixture_fail_settlement").unwrap();
+    h.write_local(path,b"restored during recovery");
+    let mut resumed=open_fixed_owned_deletion_fixture(&h);
+    resumed.sync(false).expect_err("restored local file must remain held");
+    assert_eq!(count(),1);
+    assert_eq!(fs::read(h.root.join(path)).unwrap(),b"restored during recovery");
+    assert!(h.server.child(ROOT_ID,"hello.txt").is_none());
+    fs::rename(h.root.join(path),h.temp.path().join("restored.bin")).unwrap();
+    sync_ok(&h,&mut resumed);
+    assert_eq!(count(),0);
+    assert!(!baseline_rows(&h.state).contains_key(path));
+    assert_eq!(h.server.delete_requests().len(),1);
+    assert_eq!(fs::read(saved).unwrap(),leaf.content);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_leaf_delete_hold_allows_independent_sibling_upload() {
+    let h=Harness::new();
+    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h,&mut sync);
+    let original=owned_fixture_baseline_raw(&h,"Root/hello.txt");
+    fs::rename(h.root.join("Root/hello.txt"),h.temp.path().join("saved-leaf.bin")).unwrap();
+    {
+        let mut st=state_lock(&h.server.state);
+        st.defer_single_leaf_delete_ack=true;
+        st.sdk_delete_503_once=true;
+    }
+    sync.sync(false).expect_err("uncertain delete must be held");
+    h.write_local("Root/independent.txt",b"independent sibling");
+    sync.sync(false).expect_err("pending deletion still needs reconciliation");
+    assert_eq!(h.server.child(ROOT_ID,"independent.txt").unwrap().content,b"independent sibling");
+    assert_eq!(h.server.delete_requests().len(),1);
+    assert_eq!(owned_fixture_baseline_raw(&h,"Root/hello.txt"),original);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_leaf_delete_requires_durable_intent_before_post() {
+    let h=Harness::new();
+    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h,&mut sync);
+    let path="Root/hello.txt";
+    let leaf=h.server.child(ROOT_ID,"hello.txt").unwrap();
+    let prior=owned_fixture_baseline_raw(&h,path);
+    fs::rename(h.root.join(path),h.temp.path().join("saved-before-submit.bin")).unwrap();
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fixture_no_intent BEFORE INSERT ON wps_meta
+        WHEN NEW.key='remote_delete_intent_v1' BEGIN SELECT RAISE(ABORT,'intent write failed'); END;").unwrap();
+    let err=sync.sync(false).unwrap_err();
+    assert!(format!("{err:#}").contains("intent write failed"),"{err:#}");
+    assert!(h.server.delete_requests().is_empty());
+    assert_eq!(owned_fixture_baseline_raw(&h,path),prior);
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    assert!(h.server.protocol_errors().is_empty());
+}

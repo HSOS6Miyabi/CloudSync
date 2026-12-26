@@ -1252,10 +1252,10 @@ fn delete_item_failures_and_unconfirmed_deletes_keep_baseline_until_confirmed() 
     let content = data(95, 300);
     let id = mock.add_file(0, "gone.txt", &content);
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("root");
+    let root = temp.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
     let state = temp.path().join("state");
-    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    let mut sync = open_drive_test(&temp,&mock,"copy");
     sync.sync(true).unwrap();
     let path = root.join("Team").join("gone.txt");
     assert_eq!(std::fs::read(&path).unwrap(), content);
@@ -1264,10 +1264,20 @@ fn delete_item_failures_and_unconfirmed_deletes_keep_baseline_until_confirmed() 
     std::fs::remove_file(&path).unwrap();
     mock.set_delete_behavior(true, false);
     let error = sync.sync(true).unwrap_err();
-    assert!(format!("{error:#}").contains("failed item"), "{error:#}");
+    if !cfg!(feature="owned-wps-loopback-fixture") {
+        assert!(format!("{error:#}").contains("ordinary control endpoint unavailable"),"{error:#}");
+        assert_eq!(lock(&mock.state).delete_requests,0);
+        assert!(baseline_paths(&state).iter().any(|p| p=="Team/gone.txt"));
+        assert_eq!(mock.content(id),content);
+        return;
+    }
+    assert!(format!("{error:#}").contains("acknowledgement failure"), "{error:#}");
     assert!(baseline_paths(&state).iter().any(|p| p == "Team/gone.txt"), "baseline must survive a failed delete");
     assert_eq!(mock.content(id), content);
     mock.set_delete_behavior(false, false);
+    sync.sync(true).expect_err("failed delete must not be automatically resubmitted");
+    assert_eq!(lock(&mock.state).delete_requests,1);
+    mock.fixture_delete(id);
     sync.sync(true).unwrap();
     assert!(!baseline_paths(&state).iter().any(|p| p == "Team/gone.txt"));
     assert!(lock(&mock.state).nodes.get(&id).is_none());
@@ -1283,10 +1293,14 @@ fn delete_item_failures_and_unconfirmed_deletes_keep_baseline_until_confirmed() 
     mock.set_delete_behavior(false, true);
     let error = sync.sync(true).unwrap_err();
     assert!(format!("{error:#}").contains("still listed"), "{error:#}");
-    assert!(baseline_paths(&state).iter().any(|p| p == "Team/lag.txt"), "unconfirmed delete must keep baseline for retry");
+    assert!(baseline_paths(&state).iter().any(|p| p == "Team/lag.txt"), "unconfirmed delete must retain its baseline");
     assert_eq!(mock.content(lag_id), lag);
     mock.set_delete_behavior(false, false);
+    sync.sync(true).expect_err("delayed acknowledgement must not trigger a retry");
+    assert_eq!(lock(&mock.state).delete_requests,2);
+    mock.fixture_delete(lag_id);
     sync.sync(true).unwrap();
+    assert_eq!(lock(&mock.state).delete_requests,2);
     assert!(!baseline_paths(&state).iter().any(|p| p == "Team/lag.txt"));
     assert!(lock(&mock.state).nodes.get(&lag_id).is_none());
     assert!(mock.errors().is_empty(), "{:?}", mock.errors());

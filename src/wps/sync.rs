@@ -12,6 +12,7 @@
 //! * roots are pinned by numeric IDs so changing a display name cannot redirect
 //!   a destructive operation. Root containers are never renamed or deleted.
 
+mod remote_delete;
 use wps365_sdk::client::{TransferProgress, WpsClient, WpsFile, WpsIdentity, WpsSpace};
 use super::explorer_progress::{Direction,ExplorerPlan};
 use crate::cloud::{self, wps_placeholder_at, WpsCloud};
@@ -2076,6 +2077,7 @@ impl WpsSync {
              CREATE TABLE IF NOT EXISTS wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;",
         )?;
+        let _pending_delete = remote_delete::Intent::load(&db)?;
         let previous: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous {
             if reporting&&previous!=binding{return Err(startup::explicit(Stage::Binding,Code::StateBindingMismatch))}
@@ -3722,11 +3724,18 @@ impl WpsSync {
                     ensure_pending_upload_action_clear(&self.db,&path,observed.group_id,observed.parent_id,&observed.remote_name,observed.id,
                         (base.kind=="dir").then_some((remote,true)))?;
                 }
-                // Explicit legacy single-file delete remains non-atomic.
-                self.client.delete_node(base.group_id, base.remote_id).with_context(|| format!("delete WPS item {path}"))?;
-                self.confirm_remote_deleted(base.group_id, base.parent_id, base.remote_id, &path)?;
-                self.remove_baseline_tree(&path)?;
-                self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
+                // Revalidate the unfiltered parent and the local absence as late
+                // as possible. The provider still has no conditional delete.
+                let current=self.client.observe_delete_target(base.group_id,base.parent_id,base.remote_id,&base.remote_name)?
+                    .context("WPS delete target disappeared before submission")?;
+                verify_remote_delete(self.options.delete_remote,&base,
+                    &RemoteNode::from_file(path.clone(),&current,current.parentid,false))?;
+                self.ensure_local_unchanged(&path,None)?;
+                let intent=remote_delete::Intent::arm(&mut self.db,&path,&base)?;
+                self.client.delete_node_once_acknowledged(base.group_id,base.remote_id)
+                    .with_context(||format!("delete WPS item {path}"))?;
+                self.confirm_remote_deleted(&base,&path)?;
+                intent.settle(self)?;
                 Self::activity(&path, "removed", base.size);
                 Ok(())
             }
@@ -3923,11 +3932,10 @@ impl WpsSync {
 
     /// Deleting is acknowledged asynchronously by WPS. Do not drop the baseline
     /// until a bounded fresh listing shows that the object is really gone.
-    fn confirm_remote_deleted(&self, group_id: i64, parent_id: i64, file_id: i64, path: &str) -> Result<()> {
-        let mut seen = Vec::new();
+    fn confirm_remote_deleted(&self, base: &Baseline, path: &str) -> Result<()> {
+        let (group_id,parent_id,file_id)=(base.group_id,base.parent_id,base.remote_id);
         for attempt in 0..6 {
-            seen = self.client.list_children(group_id, parent_id)?;
-            if !seen.iter().any(|f| f.id == file_id) {
+            if self.client.observe_delete_target(group_id,parent_id,file_id,&base.remote_name)?.is_none() {
                 return Ok(());
             }
             if attempt < 5 {
@@ -4091,6 +4099,8 @@ impl WpsSync {
     fn sync_pass(&mut self) -> Result<()> {
         println!("SYNC START");
         self.w.verify()?;
+        let delete_intent=remote_delete::Intent::load(&self.db)?;
+        ensure!(delete_intent.is_none()||self.seed_only_scope.is_none(),"pending WPS deletion requires ordinary reconciliation");
         let mut recycle=LocalRecycleShield::load(&self.db)?;
         recycle.project_baseline(&self.baseline)?;
         ensure!(!recycle.active()||(self.seed_only_scope.is_none()&&self.provider.is_none()),
@@ -4110,7 +4120,7 @@ impl WpsSync {
         if self.seed_only_scope.is_some(){
             self.seed_only_local_admission()?;
             self.seed_only_snapshot()?;
-        }else if !recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
+        }else if delete_intent.is_none()&&!recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
         // Always finish a full, consistent snapshot before planning. Paginated
         // listings are terminal-only, so a truncated listing can never be
         // interpreted as remote deletions.
@@ -4118,12 +4128,15 @@ impl WpsSync {
         let mut local = self.scan_local(&rules).context("scan local WPS workspace")?;
         #[cfg(debug_assertions)]
         probe_pair::check_snapshot(&local, &remote, &self.baseline)?;
+        let delete_pending=if let Some(intent)=&delete_intent{
+            intent.reconcile(self,&rules,&remote,&mut recycle)?
+        }else{false};
         recycle.project_current(&local,&remote)?;
         recycle.seal_topology(&self.baseline,&local,&remote,&self.roots)?;
         // Active intent must first protect current aliases and unproved parent
         // topology; no excluded old baseline may be pruned before this seal.
         // Absent/empty exact journal retains original earlier pruning order.
-        if recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
+        if delete_intent.is_some()||recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
         if self.seed_only_scope.is_none(){self.reconcile_file_renames(&mut local,&mut remote,&mut recycle).context("reconcile WPS renames")?;}
         let (actions,pending_bookkeeping)=if let Some(scope)=self.seed_only_scope.as_ref(){
             let path=format!("{}/{}",self.roots[0].display,scope.name);
@@ -4154,6 +4167,7 @@ impl WpsSync {
         }),self.provider.is_some());
         let mut failed: Option<anyhow::Error> = None;
         for action in actions {
+            if delete_pending && matches!(action,Action::DeleteRemoteFile{..}){continue;}
             ensure!(!recycle.retain_baseline(action.path()),"WPS recycle shield rejected stale planned action");
             if self.seed_only_scope.is_some(){self.seed_only_local_admission()?;self.seed_only_snapshot()?;}
             let label = format!("{:?}", action);
@@ -4186,6 +4200,7 @@ impl WpsSync {
         if let Some(error) = failed {
             bail!(error);
         }
+        if delete_pending{return Err(super::startup::reconciliation_required("Unconfirmed WPS deletion requires reconciliation; original retained and request not repeated"));}
         if pending_bookkeeping{return Err(super::startup::reconciliation_required("Unconfirmed WPS upload requires reconciliation; related baseline bookkeeping retained"));}
         if recycle.active(){return Err(super::startup::reconciliation_required("WPS local recycle intent requires qualified recovery; related targets retained"));}
         if self.seed_only_scope.is_some(){
