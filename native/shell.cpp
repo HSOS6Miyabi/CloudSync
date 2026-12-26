@@ -103,12 +103,47 @@ std::wstring shell_path(const wchar_t* root){
     if(p.rfind(L"\\\\?\\",0)==0)return p.substr(4);
     return p;
 }
-winrt::com_ptr<IPropertyStore> volatile_properties(const wchar_t* path){
+winrt::com_ptr<IPropertyStore> volatile_properties(const wchar_t* path,winrt::com_ptr<IShellItem2>* resolved=nullptr){
     winrt::com_ptr<IShellItem2> item;
     check_hresult(SHCreateItemFromParsingName(shell_path(path).c_str(),nullptr,__uuidof(IShellItem2),item.put_void()));
     winrt::com_ptr<IPropertyStore> store;
     check_hresult(item->GetPropertyStore(static_cast<GETPROPERTYSTOREFLAGS>(GPS_READWRITE|GPS_VOLATILEPROPERTIESONLY),__uuidof(IPropertyStore),store.put_void()));
+    if(resolved)*resolved=std::move(item);
     return store;
+}
+enum class UpdateNotification { ItemIdList, ShortPath, Unavailable };
+constexpr UpdateNotification update_notification(bool hasPidl,size_t pathLength){
+    return hasPidl?UpdateNotification::ItemIdList:
+        pathLength<MAX_PATH?UpdateNotification::ShortPath:UpdateNotification::Unavailable;
+}
+static_assert(update_notification(true,MAX_PATH+100)==UpdateNotification::ItemIdList);
+static_assert(update_notification(true,0)==UpdateNotification::ItemIdList);
+static_assert(update_notification(false,MAX_PATH-1)==UpdateNotification::ShortPath);
+static_assert(update_notification(false,MAX_PATH)==UpdateNotification::Unavailable);
+static_assert(update_notification(false,MAX_PATH+100)==UpdateNotification::Unavailable);
+struct UpdatePidl {
+    PIDLIST_ABSOLUTE value=nullptr;
+    ~UpdatePidl(){CoTaskMemFree(value);}
+};
+// The property store and its already resolved Shell item are both alive.
+// Obtain the desktop-relative PIDL from that item, not by parsing/opening a
+// second pathname. SHChangeNotify is advisory, not an Explorer display ACK.
+HRESULT notify_property_update(IShellItem2* item,const wchar_t* path){
+    UpdatePidl pidl;
+    const auto hr=SHGetIDListFromObject(item,&pidl.value);
+    const bool available=SUCCEEDED(hr)&&pidl.value;
+    if(update_notification(available,0)==UpdateNotification::ItemIdList){
+        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_IDLIST|SHCNF_FLUSHNOWAIT,pidl.value,nullptr);
+        return S_OK;
+    }
+    auto display=shell_path(path);
+    if(update_notification(false,display.size())==UpdateNotification::ShortPath){
+        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        return S_OK;
+    }
+    // PATHW requires a MAX_PATH-bounded string. The property commit already
+    // succeeded; report unavailable advisory notification, not false success.
+    return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
 }
 BY_HANDLE_FILE_INFORMATION folder_id(const wchar_t* root){
     Handle f{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
@@ -379,7 +414,8 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
     try{
         if(!path||!*path||completed>total)return E_INVALIDARG;
         PropertyApartment apartment;
-        auto store=volatile_properties(path);
+        winrt::com_ptr<IShellItem2> item;
+        auto store=volatile_properties(path,&item);
         PropertyValue progress,status;
         UINT64 values[]{active?completed:0,active?total:0};
         // Observed Windows volatile store normalizes to two UINT32s and
@@ -400,9 +436,7 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         check_hresult(store->SetValue(transfer_progress_key,progress.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
-        auto display=shell_path(path);
-        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
-        return S_OK;
+        return notify_property_update(item.get(),path);
     }catch(...){return winrt::to_hresult();}
 }
 // Standard Explorer state flags. Only call following verified provider
@@ -412,15 +446,14 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
         if(!path||!*path)return E_INVALIDARG;
         if(state<0||state>5)return E_INVALIDARG;
         PropertyApartment apartment;
-        auto store=volatile_properties(path);
+        winrt::com_ptr<IShellItem2> item;
+        auto store=volatile_properties(path,&item);
         const UINT32 value=feedback_flags(existing_sync_flags(store.get()),state);
         PropertyValue status;
         check_hresult(InitPropVariantFromUInt32(value,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
-        auto display=shell_path(path);
-        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
-        return S_OK;
+        return notify_property_update(item.get(),path);
     }catch(...){return winrt::to_hresult();}
 }
 extern "C" int32_t cs_shell_read_sync_flags(const wchar_t* path,uint32_t* value){
