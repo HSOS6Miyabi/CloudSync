@@ -2412,6 +2412,7 @@ impl WpsSync {
         }
         enter(Stage::Index);
         let db = Connection::open(w.state.join("wps-sync.db")).context("open WPS sync state")?;
+        super::local_replace_guard::require_clear(&db)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -4490,7 +4491,7 @@ impl WpsSync {
         // A background callback may have failed the account witness after the
         // last pass, or a namespace transaction may remain unresolved.
         // Do not initiate local residency changes on that stale authority.
-        if self.client.check_bound_sync_session().is_err() || remote_namespace::require_clear(&self.db).is_err() {
+        if super::local_replace_guard::require_clear(&self.db).is_err() || self.client.check_bound_sync_session().is_err() || remote_namespace::require_clear(&self.db).is_err() {
             return;
         }
         match cloud::reconcile_pin_states(&self.w.root) {
@@ -4534,6 +4535,7 @@ impl WpsSync {
     }
 
     fn sync_pass(&mut self) -> Result<()> {
+        super::local_replace_guard::require_clear(&self.db)?;
         println!("SYNC START");
         self.client.check_bound_sync_session()?;
         self.w.verify()?;
@@ -5171,6 +5173,7 @@ impl WpsPathHistory {
 
 
 fn require_resolved_journals(db:&Connection)->Result<()> {
+    super::local_replace_guard::require_clear(db)?;
     ensure!(!LocalRecycleShield::load(db)?.active(),
         "WPS local recycle recovery pending; keep workspace registration");
     remote_namespace::require_clear(db)?;
