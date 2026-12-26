@@ -2544,8 +2544,7 @@ impl WpsSync {
     }
 
     fn remove_baseline_tree(&self, path: &str) -> Result<()> {
-        self.db.execute("DELETE FROM wps_base WHERE path=?1 OR path LIKE ?2 ESCAPE '\\'", params![path, format!("{}/%", escape_like(path))])?;
-        Ok(())
+        delete_baseline_tree_exact(&self.db,path)
     }
 
     /// Files with server-converted download content (ProcessOn `.pof`) may not
@@ -5576,13 +5575,86 @@ fn matches_base_remote(base: &Baseline, node: &RemoteNode) -> bool {
         && base.fsha == node.fsha
 }
 
+/// Match the exact local baseline key and slash-delimited descendants, just
+/// as the in-memory BTreeMap does. Remote display-name case is not consulted.
+fn delete_baseline_tree_exact(db:&Connection,path:&str)->Result<()> {
+    let prefix=format!("{path}/");
+    let encoding:String=db.query_row("PRAGMA encoding",[],|r|r.get(0))?;
+    match encoding.as_str(){
+        // UTF-8 BINARY compares bytes. '/' (0x2f) is immediately followed
+        // by '0' (0x30), so this indexed half-open range is exact.
+        "UTF-8"=>{
+            let end=format!("{path}0");
+            db.execute("DELETE FROM wps_base WHERE path COLLATE BINARY=?1 OR (path COLLATE BINARY>=?2 AND path COLLATE BINARY<?3)",params![path,prefix,end])?;
+        }
+        // UTF-16LE BINARY byte ordering can admit a non-slash code unit
+        // whose low byte is 0x2f. Compare the exact encoded prefix instead.
+        "UTF-16le"|"UTF-16be"=>{
+            db.execute("DELETE FROM wps_base WHERE path COLLATE BINARY=?1 OR substr(CAST(path AS BLOB),1,length(CAST(?2 AS BLOB)))=CAST(?2 AS BLOB)",params![path,prefix])?;
+        }
+        _=>bail!("WPS baseline database encoding unavailable"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn baseline_tree_exact_prefix_preserves_case_wildcard_and_unicode_aliases()->Result<()> {
+    for encoding in ["UTF-8","UTF-16le","UTF-16be"] {
+        // Constant synthetic in-memory test encodings only; production never
+        // changes database encoding or collation.
+        let mut db=Connection::open_in_memory()?;
+        db.execute_batch(match encoding {
+            "UTF-8"=>"PRAGMA encoding='UTF-8';",
+            "UTF-16le"=>"PRAGMA encoding='UTF-16le';",
+            "UTF-16be"=>"PRAGMA encoding='UTF-16be';",
+            _=>unreachable!(),
+        })?;
+        db.execute_batch("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;")?;
+        let actual_encoding:String=db.query_row("PRAGMA encoding",[],|r|r.get(0))?;
+        assert_eq!(actual_encoding,encoding);
+        for target in ["root/Target","root/%_A","羊/é"] {
+            let paths=[target.to_owned(),format!("{target}/child"),format!("{target}/深/💡"),
+                format!("{target}-sibling"),format!("{target}0"),format!("{target}įforeign"),
+                format!("{}/alias",target.to_lowercase()),format!("{}/foreign",target.to_uppercase()),
+                "root/zzA/foreign".to_owned()];
+            let mut baseline=BTreeMap::new();
+            for (id,path) in paths.into_iter().enumerate(){
+                if baseline.contains_key(&path){continue}
+                let base=Baseline::dir(1,id as i64+2,1,&path,10,1);
+                db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![path,serde_json::to_string(&base)?])?;
+                baseline.insert(path,base);
+            }
+            let mut expected=baseline.clone();
+            expected.retain(|path,_|path!=target&&!is_descendant(path,target));
+            let next=Baseline::dir(1,2,1,target,11,2);
+            replace_baseline_tree_atomic(&mut db,&mut baseline,target,next.clone())?;
+            expected.insert(target.to_owned(),next);
+            assert_eq!(baseline,expected);
+            fn stored(db:&Connection)->Result<BTreeMap<String,Baseline>> {
+                let mut q=db.prepare("SELECT path,data FROM wps_base")?;
+                let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+                let mut out=BTreeMap::new();
+                for row in rows{let(path,raw)=row?;out.insert(path,serde_json::from_str(&raw)?);}
+                Ok(out)
+            }
+            assert_eq!(stored(&db)?,expected);
+            delete_baseline_tree_exact(&db,target)?;
+            expected.remove(target);
+            assert_eq!(stored(&db)?,expected);
+            db.execute("DELETE FROM wps_base",[])?; // own in-memory test only
+        }
+    }
+    Ok(())
+}
+
 /// Settle an already verified transfer's baseline as one SQLite transaction.
 /// This is not a filesystem compare-and-swap or remote mutation receipt.
 /// Retain the prior raw baseline and in-memory projection on SQL failure.
 fn replace_baseline_tree_atomic(db:&mut Connection,baseline:&mut BTreeMap<String,Baseline>,path:&str,value:Baseline)->Result<()> {
     let data=serde_json::to_string(&value)?;
     let tx=db.transaction()?;
-    tx.execute("DELETE FROM wps_base WHERE path=?1 OR path LIKE ?2 ESCAPE '\\'",params![path,format!("{}/%",escape_like(path))])?;
+    delete_baseline_tree_exact(&tx,path)?;
     tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",params![path,data])?;
     tx.commit()?;
     baseline.retain(|key,_| key!=path&&!is_descendant(key,path));
@@ -5649,9 +5721,6 @@ fn split_extension(name: &str) -> (&str, &str) {
     }
 }
 
-fn escape_like(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-}
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
