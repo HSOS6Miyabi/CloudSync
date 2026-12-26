@@ -133,6 +133,14 @@ impl PackStore for HttpFixture{
 }
 #[test]
 fn first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body()->Result<()>{
+ first_folder_http_fixture(immutable_pack::DEFAULT_PREVIEW_SOFT,false)
+}
+#[test]
+fn repeated_permuted_and_gapped_viewport_exact_range_budget()->Result<()>{
+ // Larger supported target fits three ~256KiB records in one pack.
+ first_folder_http_fixture(immutable_pack::DEFAULT_PREVIEW_HARD,true)
+}
+fn first_folder_http_fixture(target:usize,repeat_gap:bool)->Result<()>{
  ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"synthetic scope required");
  let parent=std::env::temp_dir().canonicalize()?;security::local_ntfs(&parent)?;
  let unique=tempfile::tempdir_in(&parent)?;let root=unique.path().canonicalize()?.join("private");
@@ -157,7 +165,7 @@ fn first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body()->R
  }
  // Directory mode is one exact class. Preserve the observed mixed-folder denial,
  // then build one group per the publisher's identity tuple (plus binding).
- let builder=PackBuilder::new(stage,immutable_pack::DEFAULT_PREVIEW_SOFT)?;
+ let builder=PackBuilder::new(stage,target)?;
  let rejected=builder.build(Domain::Preview,&encoded,GroupMode::Directory,&key).err().context("mixed directory input unexpectedly accepted")?;
  ensure!(rejected.to_string()=="pack authorization/policy/key/domain/placement boundary mismatch","wrong mixed-folder rejection");
  ensure!(class_keys.len()==encoded.len(),"fixture grouping cardinality");
@@ -188,7 +196,7 @@ fn first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body()->R
  for p in m.packs.values(){objects.insert(format!("/pack/{}",p.id),store.read_range(p,0,p.len)?);}
  ensure!(fs::read_dir(repo_path.join("logical"))?.next().is_none(),"fixture original object unexpectedly present");
  let server=OwnServer::start(objects)?;
- let http=HttpFixture{client:reqwest::blocking::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build()?,
+ let mut http=HttpFixture{client:reqwest::blocking::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build()?,
     url:server.url.clone(),binding:binding_id,folder:folder_a.clone(),manifest_len,manifest_hash,spans,log:RefCell::new(Vec::new())};
  let tickets=idx.0.values().filter(|c|c.directory_id==folder_a).map(|c|capture(&idx,&profile,&c.relative_path)).collect::<Result<Vec<_>>>()?;
  let refs:Vec<_>=tickets.iter().collect();
@@ -222,6 +230,39 @@ fn first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body()->R
     "actual_status":positive.iter().map(|x|x.status).collect::<Vec<_>>(),"actual_reads":positive.iter().map(|x|x.consumed).collect::<Vec<_>>(),
     "server_offered":offered.iter().map(|x|x.offered).collect::<Vec<_>>(),
     "unrelated_requests":0,"original_requests":0,"negative_206_200_cases":negative_raw}));
+ if repeat_gap{
+    // Independently authenticate and fetch the same exact spans once each.
+    server.reset(0);http.log.borrow_mut().clear();
+    let mut permuted=refs.clone();permuted.reverse();
+    let repeated=read_preview_batch(&http,&idx,&permuted,1,&key)?;
+    ensure!(repeated.len()==read.len(),"permuted result count");
+    for (id,p) in &read{ensure!(repeated.get(id).is_some_and(|q|q.bytes==p.bytes&&q.width==p.width&&q.height==p.height),"permuted bytes changed");}
+    let repeat=http.log.borrow().clone();let repeat_offered=server.log.lock().unwrap().clone();
+    ensure!(repeat.len()==positive.len()&&repeat_offered.len()==repeat.len(),"repeat request count");
+    for ((a,b),o) in repeat.iter().zip(&positive).zip(&repeat_offered){ensure!(a.key==b.key&&a.range==b.range&&a.status==b.status&&a.consumed==b.consumed&&a.key==o.key&&a.range==o.range&&a.status==o.status&&a.consumed==o.offered,"repeat exact HTTP bytes");}
+    // Two nonadjacent selections in the same pack, omitting the middle
+    // record. Pack-wide/gap-merging reads are outside the exact allowlist.
+    let mut packed=BTreeMap::<String,Vec<(&CurrentPreview,&immutable_pack::Entry)>>::new();
+    for c in idx.0.values().filter(|c|c.directory_id==folder_a){let e=&m.entries[&format!("preview:{}",c.logical_id)];packed.entry(e.pack_id.clone()).or_default().push((c,e));}
+    let (id,group)=packed.iter_mut().find(|(_,g)|g.len()>=3).context("fixture needs three same-pack records")?;
+    group.sort_unstable_by_key(|(_,e)|e.offset);
+    let (first,a)=group[0];let (_,gap)=group[1];let (last,b)=group[2];
+    ensure!(a.offset+a.stored_len==gap.offset&&gap.offset+gap.stored_len==b.offset,"fixture gap must be exact omitted record");
+    let pack=&m.packs[id];http.spans=BTreeMap::from([((id.clone(),a.offset,a.stored_len),pack.clone()),((id.clone(),b.offset,b.stored_len),pack.clone())]);
+    let selected=[capture(&idx,&profile,&first.relative_path)?,capture(&idx,&profile,&last.relative_path)?];
+    let selected_refs=[&selected[1],&selected[0]];
+    server.reset(0);http.log.borrow_mut().clear();
+    let gapped=read_preview_batch(&http,&idx,&selected_refs,1,&key)?;
+    ensure!(gapped.len()==2&&[first,last].iter().all(|c|gapped.get(&c.logical_id).is_some_and(|p|p.bytes==pngs[&c.relative_path])),"gapped selected bytes mismatch");
+    let actual=http.log.borrow().clone();let offered=server.log.lock().unwrap().clone();
+    ensure!(actual.len()==3&&offered.len()==3&&actual[0].key=="/manifest/1"&&actual[0].consumed as u64==manifest_len,"gapped request count");
+    for ((r,o),e) in actual[1..].iter().zip(&offered[1..]).zip([a,b]){ensure!(r.key==format!("/pack/{id}")&&r.range==format!("bytes={}-{}",e.offset,e.offset+e.stored_len-1)&&r.status==206&&r.consumed as u64==e.stored_len&&r.key==o.key&&r.range==o.range&&r.status==o.status&&r.consumed==o.offered,"gap transferred or unexpected range");}
+    // Revocation after successful reads must not reuse cached bytes.
+    let mut revoked=Index(idx.0.clone());revoked.0.remove(&first.relative_path);
+    server.reset(0);http.log.borrow_mut().clear();
+    ensure!(read_preview_batch(&http,&revoked,&selected_refs,1,&key).is_err()&&http.log.borrow().is_empty()&&server.log.lock().unwrap().is_empty(),"revoked viewport read or cached bytes returned");
+    println!("REPEATED_GAPPED_VIEWPORT_PASS full_manifest_requests=2 full_range_requests={} full_range_bytes={} gapped_manifest_requests=1 gapped_range_requests=2 selected_ciphertext_bytes={} omitted_ciphertext_bytes={} revoked_requests=0",2*(positive.len()-1),2*wanted,a.stored_len+b.stored_len,gap.stored_len);
+ }
  Ok(())
 }
 
