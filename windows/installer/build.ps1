@@ -221,6 +221,9 @@ try {
             if(!$workerStageLease.rows.ContainsKey($required)){throw 'Normal stage required capability member absent'}
         }
     }
+    if ($emailHelperAvailable) {
+        & "$PSScriptRoot/Assert-WpsRuntime.ps1" -Stage $stage -InstallerSource $PSScriptRoot -Architecture $Architecture
+    }
     if (-not $InnoCompiler) {
         $candidates = @(
             (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'),

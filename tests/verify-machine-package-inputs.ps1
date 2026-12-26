@@ -61,33 +61,9 @@ foreach ($item in Get-ChildItem -LiteralPath $Stage -Force -Recurse) {
     }
 }
 
-# A Git archive can contain the helper but omit ignored runtime dependencies.
-# Check the source lock against the staged dependency graph without running Node.
-$helper = 'tools\wps-email-login'
-$sourceHelper = Join-Path (Split-Path (Split-Path $InstallerSource)) $helper
-if (Test-Path -LiteralPath $sourceHelper -PathType Container) {
-    $lockPath = Get-OrdinaryPath (Join-Path $sourceHelper 'package-lock.json')
-    $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -AsHashtable
-    $stagedHelper = Join-Path $Stage $helper
-    $stagedLock = Get-OrdinaryPath (Join-Path $stagedHelper 'package-lock.json')
-    if ((Get-FileHash -LiteralPath $lockPath).Hash -ne (Get-FileHash -LiteralPath $stagedLock).Hash) {
-        throw 'WPS helper lockfile differs from source'
-    }
-    foreach ($key in $lock.packages.Keys) {
-        if (!$key) { continue }
-        if ($key -notmatch '^node_modules/(?:@[\w.-]+/)?[\w-][\w.-]*(?:/node_modules/(?:@[\w.-]+/)?[\w-][\w.-]*)*$') {
-            throw "Unexpected WPS package path: $key"
-        }
-        $manifest = Join-Path $stagedHelper "$key/package.json"
-        if (!(Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Missing WPS runtime dependency: $key" }
-        $installed = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -AsHashtable
-        if ($installed.version -cne $lock.packages[$key].version) { throw "WPS package version mismatch: $key" }
-    }
-    foreach ($file in @('wps-email-login.mjs','slotnet.mjs','node_modules\playwright-core\index.js',
-            "node_modules\onnxruntime-node\bin\napi-v6\win32\$arch\onnxruntime_binding.node",
-            "node_modules\onnxruntime-node\bin\napi-v6\win32\$arch\onnxruntime.dll")) {
-        [void]$expected.Add((Join-Path $stagedHelper $file))
-    }
+# The wildcard inventory above already includes every staged helper file.
+if (Test-Path -LiteralPath (Join-Path (Split-Path (Split-Path $InstallerSource)) 'tools/wps-email-login') -PathType Container) {
+    & "$PSScriptRoot/../windows/installer/Assert-WpsRuntime.ps1" -Stage $Stage -InstallerSource $InstallerSource -Architecture $arch
 }
 
 $lines = [IO.File]::ReadAllLines($Log)
