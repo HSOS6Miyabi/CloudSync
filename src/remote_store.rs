@@ -1094,15 +1094,15 @@ impl Store{
         let Self::Remote{op,runtime,..}=self else{bail!("Direct WebDAV verification unavailable")};
         ensure!(op.info().scheme()=="webdav","Direct WebDAV verification unavailable");
         runtime.block_on(async{
-            if let Some(tag)=published.strong_etag.as_deref(){
-                let m=op.stat(&published.target).await?;
-                ensure!(m.is_file()&&m.content_length()==published.stamp.size&&m.last_modified().map(|v|v.to_string())==published.stamp.modified&&m.etag()==Some(tag),"Direct WebDAV published target changed before baseline; preserve versions and witness");
-            }else{
-                // No qualified strong validator: do not mistake matching
-                // size/mtime alone for the same bytes at the final check.
-                let observed=remote_full_read::copy_observed(op,&published.target,published.stamp.size,&mut std::io::sink()).await?;
-                ensure!(observed.digest==published.digest&&observed.modified==published.stamp.modified,"Direct WebDAV published target changed before baseline; preserve versions and witness");
-            }
+            // A quoted tag and an advertised conditional-read capability do
+            // not establish peer-specific strong representation semantics.
+            // Until a separately qualified authority exists, every Direct
+            // WebDAV final check must verify the full current target bytes.
+            // Keep a previously observed tag as an additional check only.
+            let observed=remote_full_read::copy_observed(op,&published.target,published.stamp.size,&mut std::io::sink()).await?;
+            ensure!(observed.digest==published.digest&&observed.modified==published.stamp.modified
+                &&published.strong_etag.as_ref().is_none_or(|tag|observed.strong_etag.as_ref()==Some(tag)),
+                "Direct WebDAV published target changed before baseline; preserve versions and witness");
             // This is an observation; no server-side CAS against a writer
             // after the final check is claimed.
             Ok(())
