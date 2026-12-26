@@ -206,6 +206,8 @@ struct MockState {
     upload_read_delay_ms:u64,
     omit_listing_sha:bool, verification_blob_unavailable:bool, receipt_interrupted_fault:bool, receipt_failed_blobs:Vec<i64>,
     omit_commit_identity_once:Option<String>,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    commit_503_after_apply_once:Option<String>,
     empty_checksum_target:Option<String>,
     alias_folder_metadata:bool,
     multiple_sessions:bool,
@@ -293,6 +295,8 @@ impl MockState {
             upload_read_delay_ms:0,
             omit_listing_sha:false, verification_blob_unavailable:false, receipt_interrupted_fault:false, receipt_failed_blobs:Vec::new(),
             omit_commit_identity_once:None,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            commit_503_after_apply_once:None,
             empty_checksum_target:None,
             alias_folder_metadata:false,
             multiple_sessions:false,
@@ -1304,6 +1308,11 @@ fn handle_commit(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, 
     debug_assert_eq!(bytes_len, pending.size);
     // A single synthetic fault *after* true object commit. Never change the
     // usual response or its identity except for the expressly selected leaf.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if st.commit_503_after_apply_once.as_deref()==Some(name.as_str()){
+        st.commit_503_after_apply_once.take();
+        return Ok(HttpResponse::json(503,json!({"result":"serviceUnavailable"})));
+    }
     if st.omit_commit_identity_once.as_deref()==Some(name.as_str()){
         st.omit_commit_identity_once.take();
         return Ok(HttpResponse::json(200,json!({"result":"ok"})));
@@ -4414,4 +4423,88 @@ fn owned_loopback_namespace_rename_503_after_apply_holds_move_and_replay() {
     assert!(h.server.move_requests().is_empty());
     assert_eq!(owned_fixture_baseline_raw(&h,old),prior);
     assert!(h.root.join(target).is_file());
+}
+
+
+// Ordinary host synchronization with the rapid switch explicitly OFF. The
+// cached object is available in the fixture, so zero lookup is distinguishable
+// from the existing "lookup missed" path. On an applied commit followed by a
+// 503, neither the body nor the business commit may be submitted again.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_host_rapid_disabled_commit_503_retains_revision_no_replay(){
+    for existing in [false,true]{
+        let h=Harness::new();
+        {let mut st=state_lock(&h.server.state);st.current_kso=Some("fixture-fixed".into());st.rapid_fixture_enabled=true;}
+        let open=||WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::OrdinaryNoRapid).unwrap();
+        let mut sync=open();
+        sync_ok(&h,&mut sync);
+        let name=if existing{"hello.txt"}else{"host-rapid-disabled-uncertain.txt"};
+        let path=format!("Root/{name}");
+        let previous=baseline_rows(&h.state).get(&path).cloned();
+        let old=h.server.child(ROOT_ID,name);
+        assert_eq!(old.is_some(),existing);
+        let before=h.server.requests().len();
+        let count_before=h.server.commits().len();
+        h.write_local(&path,RAPID_FIXTURE_BYTES);
+        state_lock(&h.server.state).commit_503_after_apply_once=Some(name.into());
+        sync.sync(false).expect_err("applied commit with unconfirmed result must hold");
+        let requests=h.server.requests();
+        let attempts=&requests[before..];
+        assert_eq!(attempts.iter().filter(|x|x.method=="GET"&&x.path=="/api/v5/files/rapidupload").count(),0);
+        assert_eq!(attempts.iter().filter(|x|x.method=="PUT"&&x.path=="/api/v5/files/upload/create_update").count(),1);
+        assert_eq!(attempts.iter().filter(|x|x.method=="PUT"&&x.path.starts_with("/upload/")).count(),1);
+        assert_eq!(attempts.iter().filter(|x|x.method=="POST"&&x.path=="/api/v5/files/file").count(),1);
+        let creates=h.server.create_updates();
+        assert!(creates.last().unwrap().get("with_rapid").is_none()&&creates.last().unwrap().get("md5").is_none());
+        assert_eq!(h.server.commits().len(),count_before+1);
+        let remote=h.server.child(ROOT_ID,name).unwrap();
+        assert_eq!(remote.content,RAPID_FIXTURE_BYTES);
+        if let Some(old)=old{assert_eq!(remote.id,old.id);assert_eq!(remote.fver,old.fver+1);}
+        assert_eq!(baseline_rows(&h.state).get(&path).cloned(),previous);
+        let db=rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let pending=||db.query_row("SELECT id,hash,size,confirmed_id,confirmed_ver FROM wps_upload_revision WHERE path=?1",[&path],
+            |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?))).unwrap();
+        let row=pending();assert_eq!(row.1,blake3::hash(RAPID_FIXTURE_BYTES).to_hex().to_string());
+        assert_eq!(row.2,RAPID_FIXTURE_BYTES.len() as u64);assert_eq!((row.3,row.4),(None,None));
+        assert_eq!(fs::read(h.state.join("wps-upload-history-v1").join(format!("{}.revision",row.0))).unwrap(),RAPID_FIXTURE_BYTES);
+        let before_retry=h.server.requests().len();
+        sync.sync(false).expect_err("same-process pending revision must remain held");
+        drop(sync);
+        let mut restarted=open();
+        restarted.sync(false).expect_err("restart pending revision must remain held");
+        assert_eq!(pending(),row);
+        assert_eq!(baseline_rows(&h.state).get(&path).cloned(),previous);
+        assert_eq!(fs::read(h.root.join(&path)).unwrap(),RAPID_FIXTURE_BYTES);
+        let requests=h.server.requests();
+        assert!(!requests[before_retry..].iter().any(|x|x.method=="POST"||x.method=="PUT"),"unconfirmed target must not be submitted again");
+        assert_eq!(h.server.commits().len(),count_before+1);
+        assert!(h.server.protocol_errors().is_empty()&&h.server.auth_rejections().is_empty());
+    }
+}
+
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_host_rapid_disabled_cached_upload_settles_ordinary_baseline(){
+    let h=Harness::empty();
+    {let mut st=state_lock(&h.server.state);st.current_kso=Some("fixture-fixed".into());st.rapid_fixture_enabled=true;}
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::OrdinaryNoRapid).unwrap();
+    sync_ok(&h,&mut sync);
+    let name="host-rapid-disabled-cached.bin";
+    let path=format!("Root/{name}");
+    h.write_local(&path,RAPID_FIXTURE_BYTES);
+    sync_ok(&h,&mut sync);
+    let requests=h.server.requests();
+    assert_eq!(requests.iter().filter(|r|r.method=="GET"&&r.path=="/api/v5/files/rapidupload").count(),0);
+    assert_eq!(requests.iter().filter(|r|r.method=="PUT"&&r.path=="/api/v5/files/upload/create_update").count(),1);
+    assert_eq!(requests.iter().filter(|r|r.method=="PUT"&&r.path.starts_with("/upload/")).count(),1);
+    assert_eq!(requests.iter().filter(|r|r.method=="POST"&&r.path=="/api/v5/files/file").count(),1);
+    let creates=h.server.create_updates();assert_eq!(creates.len(),1);
+    assert!(creates[0].get("with_rapid").is_none()&&creates[0].get("md5").is_none());
+    let remote=h.server.child(ROOT_ID,name).unwrap();assert_eq!(remote.content,RAPID_FIXTURE_BYTES);
+    let base=baseline_rows(&h.state);assert_eq!(base[&path]["remote_id"],remote.id);assert_eq!(base[&path]["fver"],remote.fver);
+    assert_eq!(base[&path]["hash"],blake3::hash(RAPID_FIXTURE_BYTES).to_hex().to_string());
+    sync_ok(&h,&mut sync);
+    assert_eq!(h.server.commits().len(),1);
 }

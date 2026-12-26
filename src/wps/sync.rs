@@ -2019,6 +2019,7 @@ mod ordinary_upload_provenance_tests{
 #[doc(hidden)]
 pub enum OwnedSyncFixture<'a> {
     Ordinary,
+    OrdinaryNoRapid,
     Transform(&'a Config),
     Reported,
     ReportedSecond,
@@ -2106,6 +2107,7 @@ impl WpsSync {
         let client=match mode {
             OwnedSyncFixture::Transform(settings)=>WpsClient::from_owned_transformed_fixture(listener,settings)?,
             OwnedSyncFixture::ReportedSecond=>WpsClient::from_owned_second_fixture(listener)?,
+            OwnedSyncFixture::OrdinaryNoRapid=>WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?,
             _=>WpsClient::from_owned_loopback_fixture(listener)?,
         };
         let mut config=config;
