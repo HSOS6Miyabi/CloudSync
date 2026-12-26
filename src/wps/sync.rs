@@ -4981,7 +4981,11 @@ impl<'a> HistoryPrivateStageOwner<'a>{
     fn new(target:&'a HistoryCopyTarget)->Result<Self>{
         target.validate(&target.parent,0)?;
         let path=target.parent.join(format!("history-private-{}",uuid::Uuid::new_v4().simple()));
-        #[cfg(windows)] crate::managed_local_security::create_private(&path)?;
+        #[cfg(windows)] {
+            let qualified=crate::managed_local_security::create_private(&path);
+            #[cfg(test)] eprintln!("WPS_HISTORY_OWNER_STAGE create-private-qualified={}",qualified.is_ok());
+            qualified?;
+        }
         #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&path)?;}
         #[cfg(not(any(windows,unix)))] anyhow::bail!("Private historical staging is unavailable");
         let identity=history_parent_identity(&path)?;
@@ -4992,7 +4996,11 @@ impl<'a> HistoryPrivateStageOwner<'a>{
     fn verify_directory(&self)->Result<()>{
         ensure!(self.path.parent()==Some(self.target.parent.as_path())&&history_parent_identity(&self.path)?==self.identity,
             "Private historical staging directory identity changed");
-        #[cfg(windows)] crate::managed_local_security::private_dir(&self.path)?;
+        #[cfg(windows)] {
+            let qualified=crate::managed_local_security::private_dir(&self.path);
+            #[cfg(test)] eprintln!("WPS_HISTORY_OWNER_STAGE recheck-private-directory={}",qualified.is_ok());
+            qualified?;
+        }
         #[cfg(unix)]{
             use std::os::unix::fs::MetadataExt;
             ensure!(fs::symlink_metadata(&self.path)?.mode()&0o077==0,"Historical staging directory not private");
@@ -5033,7 +5041,9 @@ impl wps365_sdk::HistoryPrivateStage for HistoryPrivateStageOwner<'_>{
         ensure!(file.path().parent()==Some(self.path.as_path()),"Historical stage outside private directory");
         #[cfg(windows)]{
             use crate::managed_local_security as secure;
-            secure::private_file_locked(file.as_file())?;
+            let qualified=secure::private_file_locked(file.as_file());
+            #[cfg(test)] eprintln!("WPS_HISTORY_OWNER_STAGE created-file-qualified={}",qualified.is_ok());
+            qualified?;
             ensure!(secure::locked_id(file.as_file())?==secure::identity(file.path(),false)?,"Historical staging file identity changed");
         }
         #[cfg(unix)]{

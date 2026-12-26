@@ -117,12 +117,18 @@ impl RecoverySession{
         ensure!(identity(&parent_lease)?.volume==root_volume&&!expected_parent_key.is_empty()
             &&model::file_key(&parent,&fs::symlink_metadata(&parent)?)==expected_parent_key,
             "recovery parent physical identity or local volume changed");
-        security::create_private(recovery)?;security::private_dir(recovery)?;
+        let created=security::create_private(recovery);
+        #[cfg(test)] eprintln!("WPS_RECOVERY_OWNER_STAGE create-private-qualified={}",created.is_ok());
+        created?;let checked=security::private_dir(recovery);
+        #[cfg(test)] eprintln!("WPS_RECOVERY_OWNER_STAGE recheck-private-directory={}",checked.is_ok());
+        checked?;
         let recovery_lease=dir_lease(recovery,false)?;
         ensure!(identity(&recovery_lease)?.volume==root_volume,"recovery volume changed");
         let journal=OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH).open(recovery.join("recovery.jsonl"))?;
-        security::private_file_locked(&journal)?;
+        let checked=security::private_file_locked(&journal);
+        #[cfg(test)] eprintln!("WPS_RECOVERY_OWNER_STAGE created-journal-qualified={}",checked.is_ok());
+        checked?;
         Ok(Self{root,recovery:recovery.to_owned(),_root:root_lease,_recovery:recovery_lease,_chains:chains,journal,root_volume,cloud_root})
     }
     fn log(&mut self,value:serde_json::Value)->Result<()>{
