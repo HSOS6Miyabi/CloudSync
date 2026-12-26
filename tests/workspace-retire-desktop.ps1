@@ -4,7 +4,7 @@
 # local sync root. Do not stop any existing processes to change the outcome.
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [Parameter(Mandatory)][ValidateSet('busy','idle')][string]$Expected,
+    [Parameter(Mandatory)][ValidateSet('busy','idle','reuse')][string]$Expected,
     [ValidateSet('en-US','zh-CN')][string]$Language='zh-CN'
 )
 Set-StrictMode -Version Latest
@@ -44,6 +44,12 @@ try {
         if (Test-Path -LiteralPath $trace) { Get-Content -LiteralPath $trace -Tail 6 }
         if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result -Tail 1 }
         throw "UI test failed ($($process.ExitCode))"
+    }
+    if ($Expected -eq 'reuse') {
+        $marker='smoke: replacement wizard opened with independent identity'
+        if ((Get-Content -LiteralPath $trace) -cnotcontains $marker) { throw 'Missing replacement wizard outcome' }
+        Write-Output "PASS $Language $marker"
+        return
     }
     $outcome=if ($Expected -eq 'busy') {'blocked'} else {'retired'}
     $marker="smoke: removal cancelled then $outcome, files kept, index unchanged"

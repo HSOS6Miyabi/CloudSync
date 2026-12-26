@@ -130,6 +130,7 @@ void trace(std::string const& stage) noexcept{
 std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
+std::wstring smokeRetiredName;
 std::atomic_bool smokePassed{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
 std::wstring shellMountPath,shellPinPath;
@@ -186,7 +187,16 @@ bool profile_is_managed_manual(std::wstring const& id){
     DWORD bytes=0;auto status=RegQueryValueExW(key,L"ManagedLocalManualV1",nullptr,nullptr,nullptr,&bytes);RegCloseKey(key);return status==ERROR_SUCCESS;
 }
 bool profile_exists(std::wstring const& id){HKEY key{};auto status=RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_READ,&key);if(status==ERROR_SUCCESS)RegCloseKey(key);return status==ERROR_SUCCESS;}
-std::wstring managed_window_title(){return profile_title()+L" — "+(ui::chinese()?L"受管理本地仓库":L"Managed Local repository");}
+// These auxiliary windows are activated by exact caption. Keep the immutable
+// ID for disambiguation, but put the recognizable display name first.
+std::wstring auxiliary_workspace_caption(){
+    auto caption=workspace_caption();
+    return caption==profile_title()?caption:caption+L" ["+profileId+L"]";
+}
+std::wstring pending_window_title(){
+    return auxiliary_workspace_caption()+L" — "+(ui::chinese()?L"待处理":L"Pending recovery");
+}
+std::wstring managed_window_title(){return auxiliary_workspace_caption()+L" — "+(ui::chinese()?L"受管理本地仓库":L"Managed Local repository");}
 bool profile_autostart(std::wstring const& id){
     if(profile_is_managed_manual(id)||profile_retired_marker(id)||profile_retirement_pending(id))return false;
     wchar_t b[8]{};DWORD bytes=sizeof b;return RegGetValueW(HKEY_CURRENT_USER,profile_key(id).c_str(),L"Autostart",RRF_RT_REG_SZ,nullptr,b,&bytes)==ERROR_SUCCESS&&wcscmp(b,L"1")==0;
@@ -7741,6 +7751,33 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(n&&n<32768){std::ofstream out(fs::path(file),std::ios::trunc);out<<value<<"\n";}
         };
         try{
+            if(!smokeRetiredName.empty()){
+                for(int i=0;i<100&&(!setupWizard||!setupWizard->active()||setupWizard->title_block().ActualWidth()<=0);++i){
+                    co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
+                }
+                if(!smoke||!setupWizard||!setupWizard->active()||setupWizard->title_block().ActualWidth()<=0||
+                   setupWizard->step()!=setup_ui::Step::Welcome||setupWizard->mode_chosen()||child||workspace_configured()||
+                   !root.Text().empty()||!state.Text().empty()||!storageConfig.Text().empty()||!token.Password().empty()||
+                   !repositoryPassword.Password().empty()||!load_setting(L"SetupWizardCompleted").empty()||
+                   !load_setting(L"SetupWizardPendingWps").empty()||profile_autostart(profileId)||profile_autostart(smokeRetiredName))
+                    throw std::runtime_error("Replacement wizard inherited prior settings or did not render Welcome");
+                auto ids=profile_ids();
+                if(profileId==smokeRetiredName||workspace_label(profileId)!=smokeRetiredName||
+                   selected_workspace_id()!=profileId||std::find(ids.begin(),ids.end(),profileId)==ids.end()||
+                   std::find(ids.begin(),ids.end(),smokeRetiredName)!=ids.end()||
+                   query_workspace_retirement(profileId)!=WorkspaceRetireStatus::unregistered||
+                   query_workspace_retirement(smokeRetiredName)!=WorkspaceRetireStatus::retired)
+                    throw std::runtime_error("Replacement identity was not isolated");
+                wchar_t caption[256]{};
+                if(!GetWindowTextW(trayWindow,caption,256)||std::wstring(caption)!=L"CloudSync "+profileId||
+                   workspace_caption()!=L"CloudSync "+smokeRetiredName||
+                   !pending_window_title().starts_with(workspace_caption())||!managed_window_title().starts_with(workspace_caption())||
+                   pending_window_title().find(profileId)==std::wstring::npos||managed_window_title().find(profileId)==std::wstring::npos)
+                    throw std::runtime_error("Display name leaked into activation routing");
+                trace("smoke: replacement wizard opened with independent identity");
+                report("PASS: replacement wizard opened with independent identity");
+                smokePassed=true;quit();co_return;
+            }
             auto directory=screenshot_directory();
             if(!directory.empty())co_await visual_test(directory);
             for(int i=0;i<4;++i){
@@ -9070,7 +9107,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else status.Text(hstring(ui::chinese()?L"剩余按需文件仍保留。原配置或完成能力无法确认；不会下载或重新连接。":L"Remaining on-demand files are preserved. Original configuration or finish capability is unconfirmed; no download or reconnect."));
     }
     void open_pending_recovery_window(){
-        settings=Window();settings.Title(hstring(profile_title()+L" — "+(ui::chinese()?L"待处理":L"Pending recovery")));fit_settings(settings,580,460);
+        settings=Window();settings.Title(hstring(pending_window_title()));fit_settings(settings,580,460);
         settings.AppWindow().Closing([this](auto&&,auto const& e){if(workspaceRetireBusy||workspaceRetireProbeBusy||desktop_ipc::retirement_waiting())e.Cancel(true);});settings.Closed([this](auto&&,auto&&){quitting=true;if(!workspaceRetireBusy)Application::Current().Exit();});
         auto body=StackPanel();body.Padding({24,20,24,20});body.Spacing(12);
         body.Children().Append(text(hstring(ui::chinese()?L"剩余按需文件待处理":L"Remaining on-demand files pending"),22,true));
@@ -9134,7 +9171,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(firstUseTest||firstUseFailure||firstUseResume||firstUseWps||firstUseWpsDiagnostic||firstUsePause||firstUseWebdav||firstUseFtps||firstUseSftp){show_settings(0);first_use_local_test(firstUseFailure,firstUseResume,firstUseWps,firstUseWpsDiagnostic,firstUsePause,firstUseWebdav,firstUseRetained,firstUseCapability,firstUseFtps,firstUseSftp,firstUseDirectSelection);return;}
         if(pauseRestartRequested){fs::path local,index,remote;if(!pause_restart_fixture(local,index,remote)){first_use_pause_restart_test();return;}}
 #endif
-        if(!smokeDirectory.empty()&&!pauseRestartRequested){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
+        if(!smokeDirectory.empty()&&smokeRetiredName.empty()&&!pauseRestartRequested){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
         auto directStartup=review_unfinished_direct_startup();
         if(directStartup!=DirectPendingStartup::Legacy){
             show_settings(1);
@@ -9159,7 +9196,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             show_settings(1);
             return;
         }
-        if(wizard_should_auto_open()){trace("wizard: first run");open_setup_wizard();return;}
+        if(wizard_should_auto_open()){
+            trace("wizard: first run");open_setup_wizard();
+            if(!smokeRetiredName.empty())smoke_test();
+            return;
+        }
+        if(!smokeRetiredName.empty()){trace("smoke: replacement did not open wizard");quit();return;}
         if(!shellMountPath.empty()){
             auto point=next_free_drive_letter();if(!point.empty())mountPoint.Text(hstring(point));
             show_settings(0);trace("shell: mount requested");safe([this]{mount_drive();});return;
@@ -9210,6 +9252,28 @@ struct SmokeIsolation {
         if(!SetEnvironmentVariableW(L"LOCALAPPDATA",smokeDirectory.c_str()))
             throw std::runtime_error("Cannot isolate smoke storage");
     }
+    // Simulate a previous run's completed retirement in the private smoke
+    // namespace. This exercises real CLI status reads, never retirement itself.
+    void seed_retired_workspace(){
+        if(!ownsDirectory||!ownsKey||!profileId.starts_with(L"smoke-"))throw std::runtime_error("Smoke isolation missing");
+        auto records=smokeDirectory/L"CloudSync"/L"Workspaces";
+        auto oldRoot=smokeDirectory/L"original",oldState=smokeDirectory/L"original-index";
+        if(!fs::create_directories(records)||!fs::create_directory(oldRoot)||!fs::create_directory(oldState))
+            throw std::runtime_error("Cannot create synthetic retired workspace");
+        std::ofstream(records/L"registry.lock",std::ios::binary).close();
+        std::ofstream record(records/(profileId+L".json"),std::ios::binary);
+        record<<"{\"profile\":\""<<json_escape_utf8(profileId)<<"\",\"root\":\""<<json_escape_utf8(oldRoot.wstring())
+              <<"\",\"state\":\""<<json_escape_utf8(oldState.wstring())
+              <<"\",\"mode\":\"wps\",\"cloud\":false,\"root_id\":\"fixture-root\",\"state_id\":\"fixture-index\",\"retired\":true}";
+        record.close();if(!record)throw std::runtime_error("Cannot persist retired fixture");
+        save_setting(L"WorkspaceRetiredV1",L"1");save_setting(L"Autostart",L"1");
+        save_setting(L"SetupWizardCompleted",L"1");save_setting(L"Mode",L"3");
+        save_setting(L"Root",oldRoot.wstring());save_setting(L"State",oldState.wstring());
+        save_setting(L"StorageConfig",(oldState/L"fixture.json").wstring());
+        smokeRetiredName=profileId;
+        choose_profile(reserve_replacement_workspace(smokeRetiredName));
+        trace("smoke: seeded retired workspace and reserved independent replacement");
+    }
     ~SmokeIsolation(){
         if(ownsKey)RegDeleteTreeW(HKEY_CURRENT_USER,baseSettings.c_str());
         if(ownsDirectory){std::error_code ec;fs::remove_all(smokeDirectory,ec);}
@@ -9246,6 +9310,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         if(smoke){
             if(args.size()!=1)return 64;
             isolation.initialize();
+            wchar_t census[16]{};
+            if(GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16)==5&&std::wstring_view(census)==L"reuse"){
+                try{isolation.seed_retired_workspace();}catch(...){trace("smoke: replacement fixture failed");return 1;}
+            }
         }
         workspaceChooserRequested=has(L"--workspace-chooser");workspaceBackgroundRequested=has(L"--background");workspacePendingRecoveryRequested=has(L"--workspace-retired-recovery");if(workspacePendingRecoveryRequested&&(args.size()!=3||args[0]!=L"--profile"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--workspace-retired-recovery"))return 1;
         newWorkspaceNameRequested=has(L"--fresh-workspace-name");if(newWorkspaceNameRequested&&(args.size()!=3||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-name"))return 1;
@@ -9457,7 +9525,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     auto mutexName=workspaceChooserRequested?std::wstring(L"Local\\CloudSync.Desktop.WorkspaceChooser"):workspacePendingRecoveryRequested?L"Local\\CloudSync.Desktop.PendingRecovery."+profileId:L"Local\\CloudSync.Desktop.Profile."+profileId;HANDLE instance=CreateMutexW(nullptr,TRUE,mutexName.c_str());
     if(!instance){if(presence)CloseHandle(presence);return 1;}
     if(GetLastError()==ERROR_ALREADY_EXISTS){
-        if(workspacePendingRecoveryRequested){auto title=profile_title()+L" — "+(ui::chinese()?L"待处理":L"Pending recovery");if(auto window=FindWindowW(nullptr,title.c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}else if(workspaceChooserRequested){auto window=FindWindowW(nullptr,L"CloudSync 工作区");if(!window)window=FindWindowW(nullptr,L"CloudSync workspaces");if(window){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}
+        if(workspacePendingRecoveryRequested){auto title=pending_window_title();if(auto window=FindWindowW(nullptr,title.c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}else if(workspaceChooserRequested){auto window=FindWindowW(nullptr,L"CloudSync 工作区");if(!window)window=FindWindowW(nullptr,L"CloudSync workspaces");if(window){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}
         else if(managedLocalSetupRequested||profile_is_managed_manual(profileId)){if(auto window=FindWindowW(nullptr,managed_window_title().c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}
         else if(auto h=FindWindowW(L"CloudSync.NotificationHost",profile_title().c_str())){
             if(!historySelection.empty()){COPYDATASTRUCT data{0x43534831,static_cast<DWORD>((historySelection.size()+1)*sizeof(wchar_t)),historySelection.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}

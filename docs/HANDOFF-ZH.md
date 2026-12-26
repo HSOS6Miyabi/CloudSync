@@ -32,11 +32,13 @@
 在 Windows 上使用 PowerShell 7.4 或更新版本运行，桌面程序与配套代理需位于同一目录。测试使用独立临时配置，连接本机临时服务器后断开，在未同步文件存在时先取消，再次点击移除并确认。日志保留在脚本输出的 Evidence 目录。
 
 ```powershell
+pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable <CloudSyncDesktop.exe路径> -Expected reuse -Language zh-CN
 pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable <CloudSyncDesktop.exe路径> -Expected busy -Language zh-CN
 pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable <CloudSyncDesktop.exe路径> -Expected idle -Language en-US
 ```
 
-- 按实际机器状态选择一条命令。参数只指定期望结果，测试使用真实进程检查。busy 要求检测到阻塞进程，已在旧后台运行时分别用中文和英文界面通过。还会验证受阻工作区的名称不可复用。两次操作后均核对未同步文件内容、索引数据库原始字节、工作区活动状态及无待处理和退役标记。
+- reuse 在临时注册表和独立本地目录内构造已移除的工作区存档，由配套 CLI 判定状态，在同一测试进程中预留新标识并走桌面首次启动路径。检查向导欢迎页已实际显示、旧设置没有转移、列表选择和隐藏窗口寻址使用新标识。该用例不执行移除，也不操作真实工作区。
+- busy 和 idle 按实际机器状态选择。参数只指定期望结果，测试使用真实进程检查。busy 要求检测到阻塞进程，已在旧后台运行时分别用中文和英文界面通过。还会验证受阻工作区的名称不可复用。两次操作后均核对未同步文件内容、索引数据库原始字节、工作区活动状态及无待处理和退役标记。
 - idle 要求无阻塞进程，确认后必须收到退役结果，界面和代理均报告已退役，未同步文件和索引数据库内容不变，并在测试注册表中用相同显示名称创建独立标识，拒绝重复创建。已接入 Windows x64 和 ARM64 的 desktop CI 任务，此分支尚未在空闲机器验证。隔离测试不会启动外部工作区选择器，真实重新启动与旧名称拒绝重连另行验收。
 - 测试使用普通本机回环工作区，按需文件下载和反注册由其他测试覆盖。不要通过终止现有进程或跳过进程检查改变结果。
 
@@ -66,8 +68,8 @@ Windows 本地 Debug 出包时，CMake 配置需指定 `-DCMAKE_MSVC_RUNTIME_LIB
 - Windows 交互通知提供“查看活动”和“打开文件夹”。前者展开当前工作区的诊断与活动日志，后者打开同步目录。通知只路由到发出提醒且仍在运行的工作区。退出时请求清理本次通知。
 - 保留每个工作区原有的通知开关。同步完成提醒静音，每分钟至多一次。相同警告 30 秒内不重复弹出。系统禁用应用通知时尊重该设置，现代接口不可用时回退托盘提醒。
 - 系统以独立进程激活通知时，在工作区选择、自动连接和单实例转发之前通过 Windows App SDK 取得操作参数。只将活动或目录操作转交仍持有对应随机标识的窗口。原窗口已关闭则不打开其他工作区。实现依据见 [Windows App SDK 激活示例](https://learn.microsoft.com/en-us/windows/apps/develop/notifications/app-notifications/app-notifications-quickstart) 和 [未打包应用的激活开关](https://github.com/microsoft/WindowsAppSDK/blob/main/dev/AppNotifications/AppNotificationUtility.h)。
-- 可单独构建 CloudSyncNotificationPayloadTest、CloudSyncNotificationRoutingTest 和 CloudSyncNotificationLiveTest。前两个测试已通过，覆盖中英文 XML、跨进程向两个隐藏窗口传递按钮、错误动作、低 32 位相同的标识以及窗口退出。桌面 --smoke-test 使用隔离配置检查活动按钮和错误目标拒绝，不发送系统通知。
-- CloudSyncNotificationLiveTest --live 只注册独立测试程序，发送一条合成的静音通知，在系统历史中核对两个按钮及参数并移除测试组和注册。本机已通过。--click 另需在 30 秒内点击“查看活动”。自动化未发现可操作的横幅，点击等待超时。真实点击及由 Windows 启动新进程的完整交互仍未通过验收。
+- 可单独构建 CloudSyncNotificationPayloadTest、CloudSyncNotificationRoutingTest 和 CloudSyncNotificationLiveTest。前两个测试已通过，覆盖中英文 XML、跨进程向两个隐藏窗口传递按钮、错误动作、低 32 位相同的标识以及窗口退出后同名新窗口拒绝接收旧通知。桌面 --smoke-test 使用隔离配置检查活动按钮和错误目标拒绝，不发送系统通知。
+- CloudSyncNotificationLiveTest --live 只注册独立测试程序，发送一条合成的静音通知，从系统历史的 XML 读取两个按钮的标签、激活类型和参数。通过应用自己的分发函数验证两条消息到达对应测试窗口，然后移除测试组和注册。本机已通过。--click 和 --click-folder 分别需要在 30 秒内点击“查看活动”和“打开文件夹”。测试程序也支持独立激活进程转发。这两种模式不会自行分发模拟点击。自动化未发现可操作的横幅，点击等待超时。真实点击及由 Windows 启动新进程的完整交互仍未通过验收。
 
 ## 2026-12-26 增量验收
 

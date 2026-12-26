@@ -104,7 +104,18 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "notification_routing: invalid action check failed\n";
         return 1;
     }
+    // A user can reuse a retired display name. Even a host with the exact
+    // old window caption must never receive the old notification's action.
+    constexpr wchar_t reused[] = L"CloudSync synthetic-reused-display-name";
+    if (!SetWindowTextW(first.window, reused)) return 1;
     first.close();
+    Host replacement(first.token ^ (LPARAM{1} << 41));
+    if (!replacement.window || !SetWindowTextW(replacement.window, reused) ||
+        !check(first.key + L".activity") ||
+        !check(replacement.key + L".folder", &replacement, cs_notice::Action::folder)) {
+        std::cerr << "notification_routing: replacement confused with retired host\n";
+        return 1;
+    }
     if (!check(first.key + L".folder") ||
         !check(second.key + L".activity", &second, cs_notice::Action::activity)) {
         std::cerr << "notification_routing: stale target or surviving host check failed\n";
