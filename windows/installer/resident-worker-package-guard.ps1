@@ -158,7 +158,10 @@ function Assert-ResidentWorkerImportPlan($Proof,[string]$Architecture,[string]$W
        $Proof.delayImportsEnumerated-ne$true-or$Proof.transitiveCoverageVerified-ne$true-or$Proof.unclassifiedCount-ne0-or
        @($Proof.imports).Count-lt1-or@($Proof.imports).Count-gt256){throw 'Worker exact import closure required'}
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $known=@('kernel32.dll','kernelbase.dll','ntdll.dll','ole32.dll','oleaut32.dll','combase.dll','shcore.dll','windowscodecs.dll','gdi32.dll','gdi32full.dll','user32.dll','mfplat.dll','mfreadwrite.dll','mfuuid.dll','bcrypt.dll','advapi32.dll','rpcrt4.dll','shell32.dll','shlwapi.dll','ucrtbase.dll','msvcrt.dll','sechost.dll','crypt32.dll','version.dll','propsys.dll','runtimeobject.dll','winmm.dll')
+    # Exact system API-set imported by the normal x64 worker; its loader target
+    # still requires independent systemTargetPresenceVerified proof, as do all
+    # other system imports. Do not generalize the api-ms-win-shcore namespace.
+    $known=@('api-ms-win-shcore-stream-winrt-l1-1-0.dll','kernel32.dll','kernelbase.dll','ntdll.dll','ole32.dll','oleaut32.dll','combase.dll','shcore.dll','windowscodecs.dll','gdi32.dll','gdi32full.dll','user32.dll','mfplat.dll','mfreadwrite.dll','mfuuid.dll','bcrypt.dll','advapi32.dll','rpcrt4.dll','shell32.dll','shlwapi.dll','ucrtbase.dll','msvcrt.dll','sechost.dll','crypt32.dll','version.dll','propsys.dll','runtimeobject.dll','winmm.dll')
     foreach($r in $Proof.imports){
         if($r.name-cnotmatch'^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}\.dll$'-or!$seen.Add($r.name)){throw 'Worker import name or duplicate'}
         if($r.kind-ceq'system'){

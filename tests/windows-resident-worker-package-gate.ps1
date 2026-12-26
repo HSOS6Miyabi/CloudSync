@@ -19,6 +19,16 @@ $proof=[pscustomobject]@{state='ACTUAL_NORMAL_WORKER_IMPORT_CLOSURE_VERIFIED';wo
  [pscustomobject]@{name='vcruntime140.dll';kind='crt';sha=('B'*64);bytes=1024}
 )}
 Assert-ResidentWorkerImportPlan $proof 'x64' $hash
+# Synthetic allowlist shape only; actual system target proof must still be
+# provided by the independent import verifier (not by this fixture).
+$knownSystem=$proof|ConvertTo-Json -Depth 5|ConvertFrom-Json
+$knownSystem.imports[0].name='api-ms-win-shcore-stream-winrt-l1-1-0.dll'
+Assert-ResidentWorkerImportPlan $knownSystem 'x64' $hash
+$knownSystem.imports[0].systemTargetPresenceVerified=$false
+MustThrow {Assert-ResidentWorkerImportPlan $knownSystem 'x64' $hash}
+$knownSystem.imports[0].systemTargetPresenceVerified=$true
+$knownSystem.imports[0].name='api-ms-win-shcore-stream-winrt-l1-1-1.dll'
+MustThrow {Assert-ResidentWorkerImportPlan $knownSystem 'x64' $hash}
 MustThrow {Assert-ResidentWorkerImportPlan $proof 'arm64' $hash}
 MustThrow {Assert-ResidentWorkerImportPlan $proof 'x64' ('C'*64)}
 $bad=$proof|ConvertTo-Json -Depth 5|ConvertFrom-Json;$bad.delayImportsEnumerated=$false
