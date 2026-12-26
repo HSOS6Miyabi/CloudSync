@@ -1640,3 +1640,70 @@ fn ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold()->Result<(
     drop(server);t.disable_cleanup(false);
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write()->Result<()>{
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let server=Server::open(&root,&state,"owned-upload-interrupted-size-fixture".into())?;
+    let a=b"first exact owned bytes";let b=b"second exact owned bytes";
+    let data=[a.as_slice(),b.as_slice()].concat();
+    let manifest=Manifest{size:data.len() as u64,hash:digest(&data),chunks:vec![
+        Chunk{offset:0,len:a.len() as u32,hash:digest(a)},
+        Chunk{offset:a.len() as u64,len:b.len() as u32,hash:digest(b)}
+    ]};
+    let u={
+        let db=server.db.lock().unwrap();
+        Upload{mutation:Mutation{id:digest(b"owned interrupted staging fixture"),path:"sample.txt".into(),
+            epoch:db.epoch()?,basis:db.entry("sample.txt")?.revision,entry:manifest.entry()},manifest}
+    };
+    let id=&u.mutation.id;
+    let stage=server.upload_path(id)?;
+    let info=server.upload_info(id)?;
+    // Model an ordinary interruption after the description was durably
+    // published but before the first stage file was created. No foreign path.
+    publish_upload_description(&server.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
+    let description=fs::read(&info)?;
+    assert!(!stage.exists());
+    let initial=server.prepare_upload(u.clone())?;
+    assert_eq!(initial.missing,vec![0,1]);assert!(initial.committed.is_none());
+    assert_eq!(fs::read(&info)?,description);
+    let identity=file_key(&stage,&fs::metadata(&stage)?);
+    assert!(!identity.is_empty());
+    server.accept_chunk(id,0,a,false)?;
+    // Model the exact owned stage left short across an interrupted sizing
+    // step. The valid first chunk is still present.
+    {
+        let short=OpenOptions::new().write(true).open(&stage)?;
+        short.set_len(a.len() as u64)?;short.sync_all()?;
+    }
+    let prior=fs::read(&stage)?;
+    assert_eq!(prior,a);
+    assert!(server.accept_chunk(id,1,b,false).is_err());
+    assert_eq!(fs::read(&stage)?,prior);
+    assert_eq!(file_key(&stage,&fs::metadata(&stage)?),identity);
+    assert_eq!(fs::read(&info)?,description);
+    let resumed=server.prepare_upload(u.clone())?;
+    assert_eq!(resumed.missing,vec![1]);assert!(resumed.committed.is_none());
+    let resized=fs::read(&stage)?;
+    assert_eq!(&resized[..a.len()],a);
+    assert_eq!(resized.len(),data.len());
+    // Same length with wrong digest must be refused before any payload write.
+    let wrong=vec![0u8;b.len()];
+    assert!(server.accept_chunk(id,1,&wrong,false).is_err());
+    assert_eq!(fs::read(&stage)?,resized);
+    assert_eq!(file_key(&stage,&fs::metadata(&stage)?),identity);
+    assert_eq!(fs::read(&info)?,description);
+    server.accept_chunk(id,1,b,false)?;
+    assert_eq!(fs::read(&stage)?,data);
+    assert!(server.prepare_upload(u.clone())?.missing.is_empty());
+    let expected=u.manifest.hash.clone();
+    let committed=server.commit_mutation(u.mutation)?;
+    assert_eq!(committed.hash,expected);
+    assert_eq!(fs::read(root.join("sample.txt"))?,data);
+    drop(server);t.disable_cleanup(false);
+    Ok(())
+}
