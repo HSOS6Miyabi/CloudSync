@@ -61,6 +61,7 @@ foreach ($item in Get-ChildItem -LiteralPath $Stage -Force -Recurse) {
     }
 }
 
+& "$PSScriptRoot/../windows/installer/Assert-AppRuntime.ps1" -Stage $Stage
 # The wildcard inventory above already includes every staged helper file.
 if (Test-Path -LiteralPath (Join-Path (Split-Path (Split-Path $InstallerSource)) 'tools/wps-email-login') -PathType Container) {
     & "$PSScriptRoot/../windows/installer/Assert-WpsRuntime.ps1" -Stage $Stage -InstallerSource $InstallerSource -Architecture $arch

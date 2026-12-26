@@ -221,6 +221,7 @@ try {
             if(!$workerStageLease.rows.ContainsKey($required)){throw 'Normal stage required capability member absent'}
         }
     }
+    & "$PSScriptRoot/Assert-AppRuntime.ps1" -Stage $stage
     if ($emailHelperAvailable) {
         & "$PSScriptRoot/Assert-WpsRuntime.ps1" -Stage $stage -InstallerSource $PSScriptRoot -Architecture $Architecture
     }

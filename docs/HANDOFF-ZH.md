@@ -23,6 +23,8 @@
 
 ## Windows 安装包依赖验收
 
+Windows 本地 Debug 出包时，CMake 配置需指定 `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL`，构建仍使用 `--config Debug`。打包和验收时均检查应用组件的直接导入表，拒绝依赖开发机专用 Debug 运行库的程序。
+
 打包前须在隔离源码目录按 tools/wps-email-login/package-lock.json 准备完整运行时依赖。仅解开 Git 归档可能只有 playwright-core。构建脚本会在调用 Inno 前执行 windows/installer/Assert-WpsRuntime.ps1，包含本机库 PE 架构检查。完成打包后用 tests/verify-machine-package-inputs.ps1 核对锁文件、已安装模块版本、目标架构 ONNX 文件和 Inno 编译输入。本机已验证缺件样本被拒绝，补齐后 721 项输入与前版相比仅 cloudsync.exe 哈希发生变化。此检查不代替安装测试。
 
 ## 桌面通知与许可证
