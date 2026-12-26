@@ -8,6 +8,8 @@ use opendal::{Operator,ErrorKind};
 mod webdav_transport;
 #[path="sftp_path_mapping.rs"]
 mod sftp_path_mapping;
+#[path="remote_full_read.rs"]
+mod remote_full_read;
 
 #[cfg(all(test,windows))]
 #[path="direct_local_recycle_held.rs"]
@@ -1244,6 +1246,12 @@ impl Store{
  /// This is content verification, not a server-native conditional read.
  pub(crate) fn copy_full_checked(&self,p:&str,size:u64,out:&mut impl Write)->Result<crate::ordinary_file::Identity>{
     checked_relative(p)?;
+    // HTTP object reads have their own exact metadata/stream verification to
+    // avoid one separate GET per MiB and preserve an available ETag witness.
+    if let Self::Remote{op,runtime,..}=self{
+        let digest=runtime.block_on(remote_full_read::copy(op,p,size,out))?;
+        return Ok(crate::ordinary_file::Identity{size,digest})
+    }
     let before=self.stat(p)?.context("storage file missing")?;
     ensure!(before.file&&before.size==size,"storage file length changed");
     let identity=match self{
@@ -1256,15 +1264,7 @@ impl Store{
          crate::ordinary_file::copy_checked(&mut f,out,size)?
       },
       Self::Ftp(ftp)=>ftp.copy_full_checked(p,size,out)?,
-      Self::Remote{..}=>{
-         let mut offset=0u64;let mut hash=blake3::Hasher::new();
-         while offset<size{
-            let len=(size-offset).min(1024*1024);let bytes=self.read(p,offset,len)?;
-            ensure!(bytes.len() as u64==len,"short storage object read");
-            hash.update(&bytes);out.write_all(&bytes)?;offset+=len;
-         }
-         crate::ordinary_file::Identity{size:offset,digest:hash.finalize().to_hex().to_string()}
-      }
+      Self::Remote{..}=>unreachable!("HTTP read handled above"),
     };
     ensure!(identity.size==size&&self.stat(p)?.as_ref()==Some(&before),"storage changed during complete read");
     Ok(identity)
