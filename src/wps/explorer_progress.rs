@@ -146,9 +146,54 @@ fn terminal_feedback_with(path:&Path,state:cloud::ShellSyncState,
 pub(super) fn terminal_feedback(path:&Path,state:cloud::ShellSyncState){
     terminal_feedback_with(path,state,cloud::shell_sync_status,cloud::notify_sync_result);
 }
+// Snapshot the planned target before execution. For active data transfers
+// share the exact sticky native witness with progress and terminal clear.
+// For other actions do not invent identity for absent or unknown targets.
+// This is an observation immediately before an advisory Shell call,
+// not a lease or an atomic Shell/property transaction.
+pub(super) struct FailureFeedbackWitness{root:PathBuf,path:PathBuf,scope:NativeWitness,target:NativeWitness}
+fn permanent_failure_feedback_with(path:&Path,witness:Option<&FailureFeedbackWitness>,
+    scope_current:impl FnOnce()->NativeIdentity,target_current:impl FnOnce()->NativeIdentity,
+    publish:impl FnOnce(&Path,cloud::ShellSyncState),refresh:impl FnOnce(&Path)){
+    if let Some(w)=witness.filter(|w|w.path.as_path()==path){
+        observed_display_with(&w.scope,scope_current,&w.target,target_current,
+            ||publish(path,cloud::ShellSyncState::PermanentError));
+    }
+    // Unknown/replaced targets may refresh their view without writing the
+    // previous object's permanent error to a newly observed name.
+    refresh(path);
+}
+pub(super) fn permanent_failure_feedback(path:&Path,witness:Option<&FailureFeedbackWitness>){
+    permanent_failure_feedback_with(path,witness,
+        ||witness.map_or(NativeIdentity::Unknown,|w|observe_native_identity(&w.root)),
+        ||observe_native_identity(path),cloud::shell_sync_status,cloud::notify_sync_result);
+}
 #[cfg(test)]
 mod failure_tests{
     use super::{failure_state,terminal_feedback_with};
+    #[test]
+    fn permanent_failure_feedback_requires_current_plan_identity_but_always_refreshes(){
+        use super::{FailureFeedbackWitness,NativeIdentity,NativeWitness,permanent_failure_feedback_with};
+        use crate::cloud::ShellSyncState;
+        use std::{cell::RefCell,path::{Path,PathBuf}};
+        let root=PathBuf::from("synthetic-root");let path=root.join("item");
+        let id=|s:&str|NativeIdentity::Known(s.into());
+        let w=FailureFeedbackWitness{root:root.clone(),path:path.clone(),scope:NativeWitness::new(id("root")),
+            target:NativeWitness::planned_file(Some("old"),false,id("old"))};
+        let calls=RefCell::new(Vec::new());
+        let publish=|p:&Path,s|{assert_eq!(p,path.as_path());assert_eq!(s,ShellSyncState::PermanentError);calls.borrow_mut().push("status");};
+        let refresh=|p:&Path|{assert_eq!(p,path.as_path());calls.borrow_mut().push("refresh");};
+        permanent_failure_feedback_with(&path,Some(&w),||id("root"),||id("old"),publish,refresh);
+        assert_eq!(*calls.borrow(),vec!["status","refresh"]);calls.borrow_mut().clear();
+        permanent_failure_feedback_with(&path,Some(&w),||id("root"),||id("replacement"),publish,refresh);
+        permanent_failure_feedback_with(&path,Some(&w),||panic!("invalidated scope query"),||panic!("invalidated target query"),publish,refresh);
+        let changed_root=FailureFeedbackWitness{root:root.clone(),path:path.clone(),scope:NativeWitness::new(id("root")),target:NativeWitness::new(id("old"))};
+        permanent_failure_feedback_with(&path,Some(&changed_root),||id("other-root"),||panic!("descendant query after root change"),publish,refresh);
+        let unknown=FailureFeedbackWitness{root:root.clone(),path:path.clone(),scope:NativeWitness::new(id("root")),target:NativeWitness::planned_file(None,true,NativeIdentity::Missing)};
+        permanent_failure_feedback_with(&path,Some(&unknown),||panic!("missing scope query"),||panic!("missing target query"),publish,refresh);
+        permanent_failure_feedback_with(&path,None,||panic!("unbound scope query"),||panic!("unbound target query"),publish,refresh);
+        assert_eq!(*calls.borrow(),vec!["refresh";5]);
+    }
     #[test]
     fn terminal_diagnostic_and_refresh_remain_independent(){
         use crate::cloud::ShellSyncState::*;
@@ -278,6 +323,15 @@ impl ExplorerPlan{
             }
         });
         Some(cb)
+    }
+    pub(super) fn failure_witness(&self,path:&Path,planned_id:Option<&str>)->Option<FailureFeedbackWitness>{
+        if !self.shell||path==self.root.as_path()||!path.starts_with(&self.root){return None}
+        let expected=planned_id.filter(|id|!id.is_empty())?;
+        let scope=self.root_witness.clone().unwrap_or_else(||NativeWitness::new(observe_native_identity(&self.root)));
+        let target=if self.started.contains_key(path){self.touched.get(path).cloned()}else{None};
+        let target=target.unwrap_or_else(||NativeWitness::planned_file(Some(expected),false,
+            if scope.bound()&&scope.admit(observe_native_identity(&self.root)){observe_native_identity(path)}else{NativeIdentity::Unknown}));
+        Some(FailureFeedbackWitness{root:self.root.clone(),path:path.to_owned(),scope,target})
     }
     pub(super) fn finish(&mut self,path:&Path,success:bool,verified_new_file_id:Option<&str>){
         let Some(current)=self.started.remove(path) else{return;};

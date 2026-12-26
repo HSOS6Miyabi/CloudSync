@@ -4615,6 +4615,7 @@ impl WpsSync {
             let target=self.w.path(action.path())?;
             let planned_local=local.get(action.path());
             let callback=explorer.begin(&target,planned_local.map(|entry|entry.file_key.as_str()),planned_local.is_none());
+            let failure_witness=explorer.failure_witness(&target,planned_local.map(|entry|entry.file_key.as_str()));
             let namespace_removal=action.namespace_removal();
             let absent_download=matches!(&action,Action::DownloadFile{..})&&!local.contains_key(action.path());
             let mut representation_pending=false;
@@ -4645,7 +4646,7 @@ impl WpsSync {
             match result {
                 Ok(()) => {}
                 Err(error) => {
-                    if self.provider.is_some()&&super::explorer_progress::failure_state(&error)=="permanent-error"{super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::PermanentError);}
+                    if self.provider.is_some()&&super::explorer_progress::failure_state(&error)=="permanent-error"{super::explorer_progress::permanent_failure_feedback(&target,failure_witness.as_ref());}
                     failed = Some(error.context(format!("WPS sync action {label}")));
                     break;
                 }
