@@ -1,10 +1,13 @@
 """Verify direct mirroring and Restic over loopback storage protocols."""
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -96,9 +99,58 @@ def exercise(directory, backend, options, read, head=None):
     prior_bytes = b"version one" if sftp_posix_hold else b"version two"
     # Keep multipart data present until the positive update completes; otherwise
     # an unsupported POSIX deletion would hide the ordinary update coverage.
+    @contextlib.contextmanager
+    def direct_snapshot():
+        # Every caller follows a naturally exited CLI. A plain SQLite mode=ro
+        # open of the original WAL-mode DB can itself create persistent WAL/SHM
+        # metadata, changing the next Direct preflight. Never open it in SQLite.
+        original = directory / "state" / "direct.db"
+        def require_clean_main():
+            parent = original.parent.lstat()
+            assert stat.S_ISDIR(parent.st_mode) and not getattr(parent, "st_file_attributes", 0) & 0x400
+            for suffix in ("-wal", "-shm", "-journal"):
+                try:
+                    original.with_name(original.name + suffix).lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise AssertionError("HOLD: original Direct index has recovery sidecar; preserve all")
+            m = original.lstat()
+            assert stat.S_ISREG(m.st_mode) and not getattr(m, "st_file_attributes", 0) & 0x400
+            assert m.st_nlink == 1 and 0 < m.st_size <= 16 * 1024 * 1024
+            return (m.st_dev, m.st_ino, m.st_size, m.st_mtime_ns)
+        def read_main(expected):
+            assert require_clean_main() == expected
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(original, flags)
+            with os.fdopen(fd, "rb") as file:
+                m = os.fstat(file.fileno())
+                assert stat.S_ISREG(m.st_mode)
+                assert (m.st_dev, m.st_ino, m.st_size, m.st_mtime_ns) == expected
+                raw = file.read(expected[2] + 1)
+            assert len(raw) == expected[2] and require_clean_main() == expected
+            return raw
+        identity = require_clean_main()
+        raw = read_main(identity)
+        pin = hashlib.sha256(raw).digest()
+        with tempfile.TemporaryDirectory(prefix="direct-state-readback-", dir=directory) as private:
+            snapshot = Path(private) / "direct.db"
+            with snapshot.open("xb") as copy:
+                copy.write(raw)
+            assert hashlib.sha256(snapshot.read_bytes()).digest() == pin
+            # Immutable is used only on the exact private checkpointed copy.
+            # The original must have positive sidecar absence, not an ignored WAL.
+            try:
+                with contextlib.closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                    yield db
+            finally:
+                assert hashlib.sha256(snapshot.read_bytes()).digest() == pin
+                assert hashlib.sha256(read_main(identity)).digest() == pin
+                assert not any(os.path.lexists(snapshot.with_name(snapshot.name + suffix))
+                               for suffix in ("-wal", "-shm", "-journal"))
+
     def direct_state():
-        uri = (directory / "state" / "direct.db").resolve().as_uri() + "?mode=ro"
-        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+        with direct_snapshot() as db:
             baseline = db.execute("SELECT path,shard,entry,stamp FROM direct_files ORDER BY path").fetchall()
             pending = db.execute("SELECT path FROM client_pending ORDER BY path").fetchall()
         return baseline, pending
@@ -166,8 +218,7 @@ def exercise(directory, backend, options, read, head=None):
         assert f.read_bytes() == b"version two"
         assert read("direct/files/sample") == prior_bytes
         assert direct_state() == (baseline, [("sample",)])
-        uri = (directory / "state" / "direct.db").resolve().as_uri() + "?mode=ro"
-        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+        with direct_snapshot() as db:
             jobs = db.execute("SELECT id,target,archive,old_hash,old_size,new_hash,new_size,committed FROM direct_history_jobs WHERE target='files/sample' ORDER BY id").fetchall()
             observed = db.execute("SELECT entry FROM client_entries WHERE scope=2 AND path='sample'").fetchone()
         assert len(jobs) == 1 and observed is not None
@@ -335,8 +386,17 @@ FTPServer(("127.0.0.1", int(sys.argv[2])), handler).serve_forever()
             run("sudo", "update-ca-certificates")
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="cloudsync-protocols-") as t:
+    t = tempfile.mkdtemp(prefix="cloudsync-protocols-")
+    try:
         for backend in sys.argv[2:] or ["s3", "webdav", "sftp", "ftp", "ftps"]:
             directory = Path(t) / backend
             directory.mkdir()
             test(directory, backend)
+    except BaseException:
+        # In particular, preserve the exact original DB and any observed
+        # sidecars on a snapshot qualification HOLD. The disposable runner
+        # owns this synthetic fixture; never repair it or retry by deleting.
+        print("OWNED_PROTOCOL_FIXTURE_RETAINED after failure", flush=True)
+        raise
+    else:
+        shutil.rmtree(t)
