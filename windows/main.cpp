@@ -422,6 +422,11 @@ bool query_workspace_capability(wchar_t const* name) noexcept{
     }catch(...){return false;}
 }
 bool query_workspace_recovery_capability() noexcept{return query_workspace_capability(L"workspace_remove_local_recovery_v1");}
+bool query_wps_startup_stop_pipe_capability() noexcept{
+    try{auto result=retirement_command(L"wps-startup-stop-capabilities",false);if(!result.terminal||result.output.empty()||result.output.size()>4096)return false;
+        auto value=Windows::Data::Json::JsonObject::Parse(to_hstring(result.output));return value.Size()==1&&value.GetNamedBoolean(L"wps_startup_stop_pipe_v1");
+    }catch(...){return false;}
+}
 WorkspaceRetireStatus query_workspace_retirement(std::wstring const& id) noexcept {
     try{
         if(!workspace_name_ui::valid_syntax(id))return WorkspaceRetireStatus::unknown;
@@ -1621,13 +1626,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool updateBusy=false;
     uint64_t nextUpdateCheck=0;
     bool recentDirty=false,activeCloud=false,detaching=false,detachOnly=false,detachSucceeded=false;
-    // An unnamed event exists only for its exact freshly launched WPS child.
-    struct StartupStopEvent{
-        HANDLE event=nullptr,child=nullptr;
+    // An unnamed stop pipe exists only for its exact freshly launched WPS child.
+    struct StartupStopPipe{
+        HANDLE writer=nullptr,child=nullptr;
         fs::path root,state;
-        void reset() noexcept {if(event)CloseHandle(event);event=nullptr;child=nullptr;root.clear();state.clear();}
-        ~StartupStopEvent(){reset();}
+        void reset() noexcept {if(writer)CloseHandle(writer);writer=nullptr;child=nullptr;root.clear();state.clear();}
+        ~StartupStopPipe(){reset();}
     } wpsStartupStop;
+    std::optional<bool> wpsStartupStopPipeCapability;
+    bool wpsStartupStopPipeProbeBusy=false;
     bool agentStopPending=false;
     bool connection_transition() const noexcept {
         return agentStopPending||restart||quitting||detaching||detachOnly||detachSucceeded;
@@ -2144,6 +2151,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(panelHydrationState){bool show=confirmed&&pauseHydrationActual->paused;panelHydrationState.Visibility(show?Visibility::Visible:Visibility::Collapsed);if(show)panelHydrationState.Text(ui::htr(pauseHydrationActual->rejectNewFetch?L"New on-demand downloads are rejected while paused.":L"On-demand downloads are allowed while paused."));}
     }
+    winrt::fire_and_forget refresh_wps_startup_stop_pipe_capability(){
+        if(wpsStartupStopPipeCapability.has_value()||wpsStartupStopPipeProbeBusy||quitting)co_return;
+        wpsStartupStopPipeProbeBusy=true;auto lifetime=get_strong();winrt::apartment_context ui;
+        co_await winrt::resume_background();auto supported=query_wps_startup_stop_pipe_capability();co_await ui;
+        wpsStartupStopPipeProbeBusy=false;if(!quitting&&!wpsStartupStopPipeCapability.has_value())wpsStartupStopPipeCapability=supported;
+    }
     winrt::fire_and_forget refresh_pause_hydration_capability(){
         if(pauseHydrationProbeBusy||quitting)co_return;pauseHydrationProbeBusy=true;auto lifetime=get_strong();winrt::apartment_context ui;
         co_await winrt::resume_background();auto capabilityRaw=probe_transport_capabilities(false,true);co_await ui;pauseHydrationProbeBusy=false;if(quitting)co_return;pauseHydrationCapability=parse_pause_hydration_capability(capabilityRaw);render_pause_hydration();
@@ -2310,7 +2323,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         PROCESS_INFORMATION pi{};
         BOOL ok=FALSE;
         if(startupStopChild){
-            // Only the pipe writer and the SYNCHRONIZE-only event duplicate
+            // Only the pipe writer and the read-only stop pipe duplicate
             // are inherited for this exact targeted launch.
             STARTUPINFOEXW sx{};sx.StartupInfo=si;sx.StartupInfo.cb=sizeof(sx);
             SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,1,0,&size);
@@ -3002,6 +3015,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(policy==L"reject"&&!sendHydration)throw std::runtime_error("The saved reject policy requires a compatible synchronization agent. Update the agent before connecting.");
         }
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
+        bool startupStopSupported=false;
+        if(selectedMode==3&&setup_ui::exact_internal_index_path(folder,db)){
+            const auto attrs=GetFileAttributesW(db.c_str());const auto error=attrs==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_SUCCESS;
+            if(attrs==INVALID_FILE_ATTRIBUTES&&(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND)){
+                // Resolve the capability before any settings/registration
+                // change. Do not duplicate a pending background query.
+                if(!wpsStartupStopPipeCapability.has_value()){
+                    if(wpsStartupStopPipeProbeBusy)throw std::runtime_error(to_string(hstring(ui::chinese()?L"正在检查同步代理的启动取消能力，请稍后连接。":L"Checking the synchronization agent startup cancellation capability. Please connect shortly.")));
+                    wpsStartupStopPipeCapability=query_wps_startup_stop_pipe_capability();
+                }
+                startupStopSupported=wpsStartupStopPipeCapability.value_or(false);
+            }
+        }
         auto validated=validate_persist();auto secs=validated.interval;
         // Do not create an index or clear a stop/detach marker in a replacement
         // directory. The agent repeats this check under the registration lock.
@@ -3036,19 +3062,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else{cmd+=L" wps"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
         if(sendHydration)cmd+=L" --pause-hydration "+policy;pauseHydrationActual.reset();
         struct HandleGuard{HANDLE value=nullptr;~HandleGuard(){if(value)CloseHandle(value);}};
-        HandleGuard startupEvent,startupChild;
+        HandleGuard startupReader,startupWriter,startupChild;
         fs::path startupRoot,startupState;
         if(selectedMode==3&&setup_ui::exact_internal_index_path(folder,db)){
             const auto attrs=GetFileAttributesW(activeState.c_str());const auto missingError=attrs==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_SUCCESS;
             if(attrs==INVALID_FILE_ATTRIBUTES&&(missingError==ERROR_FILE_NOT_FOUND||missingError==ERROR_PATH_NOT_FOUND)){
-                bool supported=false;
-                try{auto caps=Windows::Data::Json::JsonObject::Parse(to_hstring(probe_transport_capabilities()));supported=caps.GetNamedBoolean(L"wps_startup_stop_v1",false);}catch(...){}
-                if(supported){
-                    startupEvent.value=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-                    if(!startupEvent.value||!DuplicateHandle(GetCurrentProcess(),startupEvent.value,GetCurrentProcess(),&startupChild.value,SYNCHRONIZE,TRUE,0))
+                if(startupStopSupported){
+
+                    if(!CreatePipe(&startupReader.value,&startupWriter.value,nullptr,0)
+                        ||!DuplicateHandle(GetCurrentProcess(),startupReader.value,GetCurrentProcess(),&startupChild.value,GENERIC_READ,TRUE,0))
                         throw std::runtime_error("Cannot create private WPS startup cancellation");
+                    CloseHandle(startupReader.value);startupReader.value=nullptr;
                     startupRoot=activeRoot;startupState=activeState;
-                    cmd+=L" --desktop-startup-stop-handle "+std::to_wstring(reinterpret_cast<std::uintptr_t>(startupChild.value));
+                    cmd+=L" --desktop-startup-stop-pipe-handle "+std::to_wstring(reinterpret_cast<std::uintptr_t>(startupChild.value));
                 }
             }
         }
@@ -3056,8 +3082,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         wpsStartupStop.reset();
         spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config,startupChild.value);
         if(startupChild.value){CloseHandle(startupChild.value);startupChild.value=nullptr;}
-        if(startupEvent.value){
-            wpsStartupStop.event=startupEvent.value;startupEvent.value=nullptr;wpsStartupStop.child=child;
+        if(startupWriter.value){
+            wpsStartupStop.writer=startupWriter.value;startupWriter.value=nullptr;wpsStartupStop.child=child;
             wpsStartupStop.root=std::move(startupRoot);wpsStartupStop.state=std::move(startupState);
         }
         connectedWorkspaceMode=selectedMode;if(selectedMode==3)wpsDiagnosticChild=child;
@@ -3377,11 +3403,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(connection_transition())throw std::runtime_error("Wait for the current connection change to finish.");
         if(!child){if(reconnect)safe([this]{launch();},true);return;}
-        if(!reconnect&&wpsStartupStop.event){
+        if(!reconnect&&wpsStartupStop.writer){
             if(!wps_startup_stop_guard::matches(reinterpret_cast<std::uintptr_t>(wpsStartupStop.child),reinterpret_cast<std::uintptr_t>(child),
                 wpsStartupStop.root.native(),wpsStartupStop.state.native(),activeRoot.native(),activeState.native(),
-                connectedWorkspaceMode==3,WaitForSingleObject(child,0)==WAIT_TIMEOUT)||!SetEvent(wpsStartupStop.event))
+                connectedWorkspaceMode==3,WaitForSingleObject(child,0)==WAIT_TIMEOUT))
                 throw std::runtime_error("Cannot signal the original WPS startup process");
+            const unsigned char stop=1;DWORD written=0;if(!WriteFile(wpsStartupStop.writer,&stop,1,&written,nullptr)||written!=1)throw std::runtime_error("Cannot signal the original WPS startup process");
         }else{
             // Old CLI: no authority to create the internal index from the
             // desktop. If it is still absent, keep manual-disconnect persisted
@@ -4052,7 +4079,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(reopening&&panelBodyScroll)panelBodyScroll.ChangeView(nullptr,box_value(0.0).as<Windows::Foundation::IReference<double>>(),nullptr,true);
     }
     void show_settings(int page=0){
-        if(quitting)return;nextMountPoll=0;nextCapacityPoll=0;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;settings.Activate();safe([this]{refresh_workspace_list();});refresh_direct_selection_controls(true);refresh_pause_hydration_capability();apply_taskbar_overlay(panelStatusState);render_current_transfers();
+        if(quitting)return;nextMountPoll=0;nextCapacityPoll=0;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;settings.Activate();safe([this]{refresh_workspace_list();});refresh_direct_selection_controls(true);refresh_pause_hydration_capability();refresh_wps_startup_stop_pipe_capability();apply_taskbar_overlay(panelStatusState);render_current_transfers();
     }
     void show_drive_settings(){
         if(quitting)return;

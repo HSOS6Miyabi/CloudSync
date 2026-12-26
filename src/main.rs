@@ -20,6 +20,8 @@ enum Command{
     SelectionCapabilities,
     /// Report implemented pause hydration policy without accessing a profile.
     PauseHydrationCapabilities,
+    #[command(hide=true)]
+    WpsStartupStopCapabilities,
     /// Edit an already registered disconnected Direct profile through a local bounded stdin/stdout session.
     #[cfg(windows)]
     DirectSelection{#[arg(long)]profile:String},
@@ -81,7 +83,7 @@ enum Command{
     /// Mirror local files directly to a client-owned storage destination.
     Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
     /// Synchronize WPS 365 spaces or selected folders bidirectionally.
-    Wps{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long,hide=true)]desktop_startup_stop_handle:Option<usize>,#[arg(long)]once:bool,#[arg(long,requires="once",help="Explicit dedicated ordinary saved-seed test pass; no session cache or renewal")]seed_only_ephemeral:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_metadata_only:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_file:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_id:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_version:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_scope_digest:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_storage_authority:Vec<String>,#[arg(long,requires="seed_only_ephemeral",conflicts_with="seed_only_storage_authority",help="Explicit isolated signed-storage addresses returned by this authenticated WPS operation; no caller URL")]seed_only_provider_signed_storage:bool,#[arg(long,default_value_t=60)]interval:u64,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
+    Wps{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long,hide=true)]desktop_startup_stop_pipe_handle:Option<usize>,#[arg(long)]once:bool,#[arg(long,requires="once",help="Explicit dedicated ordinary saved-seed test pass; no session cache or renewal")]seed_only_ephemeral:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_metadata_only:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_file:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_id:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_version:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_scope_digest:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_storage_authority:Vec<String>,#[arg(long,requires="seed_only_ephemeral",conflicts_with="seed_only_storage_authority",help="Explicit isolated signed-storage addresses returned by this authenticated WPS operation; no caller URL")]seed_only_provider_signed_storage:bool,#[arg(long,default_value_t=60)]interval:u64,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
     /// Restore online-only WPS files locally and remove their Cloud Filter registration.
     WpsSeedOnlyReconcile{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]snapshot:PathBuf,#[arg(long)]snapshot_sha256:String,#[arg(long)]name:String,#[arg(long)]bytes:u64,#[arg(long)]sha256:String,#[arg(long)]sha1:String,#[arg(long)]blake3:String,#[arg(long)]remote_id:Option<i64>,#[arg(long)]remote_version:Option<i64>,#[arg(long)]scope_digest:Option<String>,#[arg(long)]output:Option<PathBuf>},
     WpsDetach{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf},
@@ -262,7 +264,7 @@ fn run()->Result<()>{
         else{cloudsync::cloud::machine_runtime_admission()?};
     // A pre-signalled paired desktop stop exits before profile admission,
     // configuration reads or provider activity; ordinary callers cannot opt in.
-    if let Command::Wps{desktop_startup_stop_handle:Some(handle),once,seed_only_ephemeral,..}=&a.command{
+    if let Command::Wps{desktop_startup_stop_pipe_handle:Some(handle),once,seed_only_ephemeral,..}=&a.command{
         ensure!(a.desktop_profile.is_some()&&!*once&&!*seed_only_ephemeral,"startup stop is for a paired desktop WPS watch");
         cloudsync::wps::startup::install_desktop_stop_handle(*handle)?;
         if cloudsync::wps::startup::desktop_stop_requested()?{return Ok(())}
@@ -275,6 +277,9 @@ fn run()->Result<()>{
             ensure!(saved_card_test_guard(&config.backend,*write,Some(mode.as_str()))?,"WPS saved-card admission unavailable");
             return cloudsync::wps::ops::saved_card_readonly_connection_test(&config);
         }
+    }
+    if matches!(&a.command,Command::WpsStartupStopCapabilities){
+        println!("{{\"wps_startup_stop_pipe_v1\":{}}}",cfg!(windows));return Ok(());
     }
     if matches!(&a.command,Command::PauseHydrationCapabilities){
         println!("{{\"pause_hydration\":{}}}",cfg!(windows));return Ok(());
@@ -333,7 +338,7 @@ fn run()->Result<()>{
         return Ok(())
     }
     if matches!(&a.command,Command::TransportCapabilities){
-        println!("{{\"webdav_http2\":true,\"webdav_http3\":{},\"webdav_tls_ca\":true,\"managed_local_manual\":{},\"managed_local_sync_once\":{},\"managed_local_continuous_auto\":false,\"workspace_retirement_v1\":{},\"workspace_remove_local_recovery_v1\":{},\"workspace_remove_local_cloud_partial_v1\":{},\"workspace_finish_retired_keep_local_v1\":{},\"wps_startup_stop_v1\":{}}}",cfg!(feature="webdav-http3"),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows));
+        println!("{{\"webdav_http2\":true,\"webdav_http3\":{},\"webdav_tls_ca\":true,\"managed_local_manual\":{},\"managed_local_sync_once\":{},\"managed_local_continuous_auto\":false,\"workspace_retirement_v1\":{},\"workspace_remove_local_recovery_v1\":{},\"workspace_remove_local_cloud_partial_v1\":{},\"workspace_finish_retired_keep_local_v1\":{}}}",cfg!(feature="webdav-http3"),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows));
         return Ok(())
     }
     #[cfg(windows)]
@@ -387,6 +392,7 @@ fn run()->Result<()>{
         Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
         Command::SelectionCapabilities=>unreachable!("reported before backend initialization"),
         Command::PauseHydrationCapabilities=>unreachable!("reported before backend initialization"),
+        Command::WpsStartupStopCapabilities=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
         Command::DirectSelection{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
@@ -536,7 +542,7 @@ fn run()->Result<()>{
             }
             if once{d.sync(true)}else{d.run_with_config(Duration::from_secs(interval),&config)}
         }
-        Command::Wps{root,state,storage,desktop_startup_stop_handle:_,once,interval,pause_hydration,seed_only_ephemeral,seed_only_metadata_only,seed_only_file,seed_only_remote_id,seed_only_remote_version,seed_only_scope_digest,seed_only_storage_authority,seed_only_provider_signed_storage}=>{
+        Command::Wps{root,state,storage,desktop_startup_stop_pipe_handle:_,once,interval,pause_hydration,seed_only_ephemeral,seed_only_metadata_only,seed_only_file,seed_only_remote_id,seed_only_remote_version,seed_only_scope_digest,seed_only_storage_authority,seed_only_provider_signed_storage}=>{
             use cloudsync::wps::startup::{self,Stage};
             let mut seed_only_failure_reported=false;
             let report_seed_only_failure=seed_only_ephemeral&&seed_only_provider_signed_storage&&!seed_only_metadata_only;

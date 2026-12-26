@@ -189,9 +189,10 @@ mod tests{
 }
 
 // Private paired-desktop cooperative stop. Only the explicit WPS watch
-// command installs an inherited, SYNCHRONIZE-only event handle. The child
-// does not signal, close, duplicate or otherwise mutate that handle; its
-// inherited reference is released by normal process exit.
+// command installs an inherited anonymous byte-pipe read endpoint. A parent
+// byte permanently latches stop because the child never consumes it. Unlike
+// an arbitrary dispatcher handle, no wait can acquire or consume anything.
+// The inherited reference is released by natural process exit.
 #[cfg(windows)]
 static DESKTOP_STOP:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
 #[derive(Debug)]
@@ -202,26 +203,33 @@ impl std::fmt::Display for DesktopStopRequested{
 impl std::error::Error for DesktopStopRequested{}
 #[cfg(windows)]
 fn inherited_stop_status(raw:usize)->Result<bool>{
-    use windows_sys::Win32::{Foundation::{GetHandleInformation,HANDLE_FLAG_INHERIT,WAIT_OBJECT_0,WAIT_TIMEOUT},System::Threading::WaitForSingleObject};
-    anyhow::ensure!(raw!=0&&raw!=usize::MAX,"invalid WPS desktop stop event");
+    use windows_sys::Win32::{Foundation::{GetHandleInformation,HANDLE_FLAG_INHERIT},
+        Storage::FileSystem::{GetFileType,FILE_TYPE_PIPE},System::Pipes::{GetNamedPipeInfo,PIPE_SERVER_END,PeekNamedPipe}};
+    anyhow::ensure!(raw!=0&&raw!=usize::MAX,"invalid WPS desktop stop channel");
     let handle=raw as windows_sys::Win32::Foundation::HANDLE;
     let mut flags=0;
-    anyhow::ensure!(unsafe{GetHandleInformation(handle,&mut flags)}!=0&&flags&HANDLE_FLAG_INHERIT!=0,
-        "WPS desktop stop event not inherited");
-    match unsafe{WaitForSingleObject(handle,0)}{
-        WAIT_OBJECT_0=>Ok(true),WAIT_TIMEOUT=>Ok(false),
-        _=>anyhow::bail!("WPS desktop stop event unavailable"),
-    }
+    anyhow::ensure!(unsafe{GetHandleInformation(handle,&mut flags)}!=0&&flags&HANDLE_FLAG_INHERIT!=0
+        &&unsafe{GetFileType(handle)}==FILE_TYPE_PIPE,"WPS desktop stop channel is not an inherited pipe");
+    let mut mode=0;
+    anyhow::ensure!(unsafe{GetNamedPipeInfo(handle,&mut mode,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut())}!=0
+        &&mode&!PIPE_SERVER_END==0,"WPS desktop stop pipe type unavailable");
+    // Peek requires the read endpoint and does not consume data. A wrong
+    // endpoint or lost parent is rejected; no unsafe continuation.
+    let mut ready=0u32;
+    anyhow::ensure!(unsafe{PeekNamedPipe(handle,std::ptr::null_mut(),0,std::ptr::null_mut(),&mut ready,std::ptr::null_mut())}!=0,
+        "WPS desktop stop pipe unavailable or disconnected");
+    anyhow::ensure!(ready<=1,"WPS desktop stop pipe unexpected signal length");
+    Ok(ready==1)
 }
 #[doc(hidden)]
 pub fn install_desktop_stop_handle(raw:usize)->Result<()>{
     #[cfg(windows)] {
         let _=inherited_stop_status(raw)?;
         anyhow::ensure!(DESKTOP_STOP.compare_exchange(0,raw,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_ok(),
-            "WPS desktop stop event already set");
+            "WPS desktop stop channel already set");
         Ok(())
     }
-    #[cfg(not(windows))]{let _=raw;anyhow::bail!("WPS desktop stop event unsupported")}
+    #[cfg(not(windows))]{let _=raw;anyhow::bail!("WPS desktop stop channel unsupported")}
 }
 #[doc(hidden)]
 pub fn desktop_stop_requested()->Result<bool>{
@@ -240,19 +248,41 @@ pub fn is_desktop_stop(error:&Error)->bool{error.downcast_ref::<DesktopStopReque
 
 #[cfg(all(windows,test))]
 #[test]
-fn desktop_stop_event_distinguishes_inherited_and_signalled_only()->Result<()>{
-    use windows_sys::Win32::{Foundation::{CloseHandle,SetHandleInformation,HANDLE_FLAG_INHERIT},System::Threading::{CreateEventW,SetEvent}};
-    let event=unsafe{CreateEventW(std::ptr::null(),1,0,std::ptr::null())};
-    anyhow::ensure!(!event.is_null(),"owned test event unavailable");
-    struct Event(windows_sys::Win32::Foundation::HANDLE);
-    impl Drop for Event{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
-    let _guard=Event(event);
+fn desktop_stop_pipe_is_latched_and_rejects_wrong_objects()->Result<()>{
+    use windows_sys::Win32::{Foundation::{CloseHandle,SetHandleInformation,HANDLE_FLAG_INHERIT,HANDLE,WAIT_OBJECT_0,WAIT_TIMEOUT},
+        Storage::FileSystem::WriteFile,System::{Pipes::CreatePipe,Threading::{CreateEventW,CreateSemaphoreW,CreateMutexW,WaitForSingleObject}}};
+    struct Owned(HANDLE);
+    impl Drop for Owned{fn drop(&mut self){if !self.0.is_null(){unsafe{CloseHandle(self.0);}}}}
+    let mut read=std::ptr::null_mut();let mut write=std::ptr::null_mut();
+    anyhow::ensure!(unsafe{CreatePipe(&mut read,&mut write,std::ptr::null(),0)}!=0,"owned pipe unavailable");
+    let read=Owned(read);let write=Owned(write);
     assert!(inherited_stop_status(0).is_err());
-    assert!(inherited_stop_status(event as usize).is_err());
-    anyhow::ensure!(unsafe{SetHandleInformation(event,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0,"fixture inherit flag");
-    assert!(!inherited_stop_status(event as usize)?);
-    anyhow::ensure!(unsafe{SetEvent(event)}!=0,"fixture signal failed");
-    assert!(inherited_stop_status(event as usize)?);
-    assert!(inherited_stop_status(event as usize)?); // manual-reset; no consume
+    assert!(inherited_stop_status(read.0 as usize).is_err());
+    for handle in [read.0,write.0]{
+        anyhow::ensure!(unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0,"fixture inherit flag");
+    }
+    assert!(!inherited_stop_status(read.0 as usize)?);
+    assert!(inherited_stop_status(write.0 as usize).is_err());
+    let mut n=0;let byte=[1u8];
+    anyhow::ensure!(unsafe{WriteFile(write.0,byte.as_ptr(),1,&mut n,std::ptr::null_mut())}!=0&&n==1,"owned fixture signal");
+    assert!(inherited_stop_status(read.0 as usize)?);
+    assert!(inherited_stop_status(read.0 as usize)?); // no consumption
+    anyhow::ensure!(unsafe{WriteFile(write.0,byte.as_ptr(),1,&mut n,std::ptr::null_mut())}!=0&&n==1,"owned excess signal fixture");
+    assert!(inherited_stop_status(read.0 as usize).is_err());
+    drop(write);assert!(!matches!(inherited_stop_status(read.0 as usize),Ok(false)));
+
+    // Query rejection occurs before any wait. Prove a signalled auto-reset
+    // event and semaphore remain signalled after our rejected inspection.
+    let event=Owned(unsafe{CreateEventW(std::ptr::null(),0,1,std::ptr::null())});
+    let sem=Owned(unsafe{CreateSemaphoreW(std::ptr::null(),1,1,std::ptr::null())});
+    let mutex=Owned(unsafe{CreateMutexW(std::ptr::null(),0,std::ptr::null())});
+    for handle in [event.0,sem.0,mutex.0]{
+        anyhow::ensure!(!handle.is_null()&&unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0,"owned wrong-object fixture");
+        assert!(inherited_stop_status(handle as usize).is_err());
+    }
+    for handle in [event.0,sem.0]{
+        assert_eq!(unsafe{WaitForSingleObject(handle,0)},WAIT_OBJECT_0);
+        assert_eq!(unsafe{WaitForSingleObject(handle,0)},WAIT_TIMEOUT);
+    }
     Ok(())
 }
