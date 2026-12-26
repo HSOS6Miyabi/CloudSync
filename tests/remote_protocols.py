@@ -265,8 +265,12 @@ def exercise(directory, backend, options, read, head=None):
     output = directory / "export"
     run(*base, "export", "--snapshot", "latest", "--path", "workspace/sample", "--output", output)
     assert output.read_bytes() == b"restic payload"
+    # The Rust test sets this child-only mode itself. An inherited mode would
+    # bypass the parent process-boundary assertions.
+    mutex_env = dict(ENV, CLOUDSYNC_MUTEX_TEST_CONFIG=str(config("mutex")))
+    mutex_env.pop("CLOUDSYNC_LOCK_PROCESS_MODE", None)
     subprocess.run(["cargo", "test", "--locked", "--release", "--test", "storage_mutex", "--", "--nocapture"],
-                   env=dict(ENV, CLOUDSYNC_MUTEX_TEST_CONFIG=str(config("mutex"))),
+                   env=mutex_env,
                    check=True, timeout=600)
     if sftp_posix_hold:
         assert f.read_bytes() == b"version two"
@@ -357,7 +361,8 @@ FTPServer(("127.0.0.1", int(sys.argv[2])), handler).serve_forever()
                 client.create_bucket(Bucket=opts["bucket"])
                 def read(path):
                     try:
-                        return client.get_object(Bucket=opts["bucket"], Key=path)["Body"].read()
+                        with contextlib.closing(client.get_object(Bucket=opts["bucket"], Key=path)["Body"]) as body:
+                            return body.read()
                     except ClientError as e:
                         if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
                             return None
