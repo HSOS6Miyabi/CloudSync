@@ -167,6 +167,9 @@ jobs:
       - name: Launch WinUI 3 and validate the settings and activity center
         shell: pwsh
         run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots
+      - name: Reject unsupported WPS probes before desktop startup
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/wps-desktop-probe-routing.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Configuration Release
       - name: Reject renamed workspace and index descendants before Direct initialization
         shell: pwsh
         run: pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyRenameOnly

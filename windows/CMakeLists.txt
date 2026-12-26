@@ -53,6 +53,9 @@ target_compile_definitions(CloudSyncDesktop PRIVATE UNICODE _UNICODE NOMINMAX WI
 if(NOT "${CLOUDSYNC_LOCAL_BUILD_ID}" STREQUAL "")
     target_compile_definitions(CloudSyncDesktop PRIVATE CLOUDSYNC_LOCAL_BUILD_ID=L\"${CLOUDSYNC_LOCAL_BUILD_ID}\")
 endif()
+# The Debug configuration can use the redistributable /MD runtime, which
+# does not define _DEBUG. Keep the diagnostic paired with Rust debug_assertions.
+target_compile_definitions(CloudSyncDesktop PRIVATE "$<$<CONFIG:Debug>:CLOUDSYNC_DEBUG_WPS_PROBE>")
 target_compile_options(CloudSyncDesktop PRIVATE /bigobj /utf-8 /W4)
 # cmake -S windows -B windows/build -DCLOUDSYNC_FAST_DEBUG=ON
 # cmake --build windows/build --config Debug --target CloudSyncDesktop

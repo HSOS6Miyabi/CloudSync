@@ -9435,6 +9435,35 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
 #endif
         auto has=[&](std::wstring const& v){return std::find(args.begin(),args.end(),v)!=args.end();};
         auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};
+        // Validate before profile access, shell dispatch, single-instance forwarding
+        // or any other switch. A diagnostic must never launch the normal UI.
+        const bool probe=has(L"--wps-probe-folder");
+        const bool statusTest=has(L"--wps-test-status");
+        const bool readonly=has(L"--wps-readonly-test");
+        if(probe||statusTest||readonly){
+            if(args.size()<3||args[0]!=L"--profile"||args[1].starts_with(L"--")||!workspace_name_ui::valid_syntax(args[1]))return 64;
+            if(probe){
+#ifndef CLOUDSYNC_DEBUG_WPS_PROBE
+                return 64;
+#else
+                if(args.size()!=5||args[2]!=L"--wps-probe-folder")return 64;
+                auto const& folder=args[3];auto const& mode=args[4];
+                if(!folder.starts_with(L"CloudSync-")||folder.size()>80||
+                   folder.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")!=std::wstring::npos||
+                   (mode!=L"check"&&mode!=L"write-direct"&&mode!=L"write-rapid"&&mode!=L"sync-pair"&&mode!=L"sync-revision"&&mode!=L"sync-placeholder"))return 64;
+                if(mode.starts_with(L"sync-")){
+                    constexpr std::wstring_view prefix=L"CloudSync-Acceptance-";
+                    if(!folder.starts_with(prefix)||folder.size()!=prefix.size()+32||
+                       folder.find_first_not_of(L"0123456789abcdefABCDEF",prefix.size())!=std::wstring::npos)return 64;
+                }
+#endif
+            }else if(statusTest){
+                constexpr std::wstring_view prefix=L"cloudsync-connection-test-";
+                if(args.size()!=4||args[2]!=L"--wps-test-status"||args[3].size()!=prefix.size()+24||
+                   !args[3].starts_with(prefix)||!args[3].ends_with(L".txt")||
+                   args[3].substr(prefix.size(),20).find_first_not_of(L"0123456789abcdef")!=std::wstring::npos)return 64;
+            }else if(args.size()!=3||args[2]!=L"--wps-readonly-test")return 64;
+        }
         if(std::any_of(args.begin(),args.end(),[](auto const& arg){return arg.starts_with(cs_notice::activation_switch);})){
             // Notification activation is a short-lived relay, before any
             // profile choice, instance forwarding or automatic connection.
@@ -9517,17 +9546,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             auto layout=workspace_fresh_layout::qualify(args[3],args[5]);if(!layout)return 1;freshWorkspaceRoot=layout->root;freshWorkspaceIndex=layout->index;
         }
         if(!id.empty())choose_profile(id);
-        bool probe=false;
-#ifdef _DEBUG
-        probe=args.size()==5 && args[2]==L"--wps-probe-folder";
-#endif
-        if(probe||has(L"--wps-test-status")||has(L"--wps-readonly-test")){
-            const bool readonly=args.size()==3&&args[2]==L"--wps-readonly-test";
-            if((!probe&&!readonly&&(args.size()!=4||args[2]!=L"--wps-test-status"))||args[0]!=L"--profile"||id.empty())return 64;
+        if(probe||statusTest||readonly){
             auto name=readonly?std::wstring{}:args[3];
-            if(!probe&&!readonly&&(name.size()!=std::wstring(L"cloudsync-connection-test-").size()+20||
-               !name.starts_with(L"cloudsync-connection-test-")||!name.ends_with(L".txt")||
-               name.substr(name.size()-20,16).find_first_not_of(L"0123456789abcdef")!=std::wstring::npos))return 64;
             try{
                 auto config=load_setting(L"StorageConfig");
                 if(config.empty()&&load_setting(L"SetupWizardCompleted").empty()){
@@ -9538,11 +9558,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 if(config.empty()||path.extension()!=L".json"||!fs::is_regular_file(path)||
                    !fs::equivalent(path.parent_path(),managed_storage_directory()))return 65;
                 if(read_storage_json(path).GetNamedString(L"backend")!=L"wps")return 65;
-#ifdef _DEBUG
+#ifdef CLOUDSYNC_DEBUG_WPS_PROBE
                 if(probe){
-                    if(!name.starts_with(L"CloudSync-")||name.size()>80||
-                       name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")!=std::wstring::npos||
-                       (args[4]!=L"check"&&args[4]!=L"write-direct"&&args[4]!=L"write-rapid"&&args[4]!=L"sync-pair"&&args[4]!=L"sync-revision"&&args[4]!=L"sync-placeholder"))return 64;
                     auto report=[](std::string const& text){
                         DWORD written{};
                         WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),text.data(),static_cast<DWORD>(text.size()),&written,nullptr);
@@ -9554,15 +9571,24 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                         if(!SetEnvironmentVariableW(L"CS_OWNED_WPS_PAIR_FOD",placeholder?L"verify-placeholder-detach-v1":nullptr)
                             &&(placeholder||GetLastError()!=ERROR_ENVVAR_NOT_FOUND))return 66;
                         auto output=run_agent(L"wps-probe-folder --storage "+quote(config)+L" --folder "+quote(name)+L" --mode "+(placeholder?std::wstring(L"sync-pair"):args[4]),L"",config);
+                        auto verified=[&](std::string_view expected){
+                            std::istringstream stream(output);std::string line;
+                            while(std::getline(stream,line)){
+                                if(!line.empty()&&line.back()=='\r')line.pop_back();
+                                if(line==expected)return true;
+                            }
+                            return false;
+                        };
                         if(placeholder){
-                            if(output.find("WPS PLACEHOLDER DETACH VERIFIED")==std::string::npos)return 66;
+                            if(!verified("WPS OVERLAPPING RANGES VERIFIED")||!verified("WPS PLACEHOLDER DETACH VERIFIED")||
+                               !verified("WPS STANDALONE AND REPEAT DETACH VERIFIED")||!verified("WPS PAIR VERIFIED"))return 66;
                             report("sync-placeholder verified");return 0;
                         }
-                        if(output.find("WPS PROBE EMPTY")!=std::string::npos)report("empty");
-                        else if(output.find("WPS REVISION VERIFIED")!=std::string::npos)report("sync-revision verified");
-                        else if(output.find("WPS PAIR VERIFIED")!=std::string::npos)report("sync-pair verified");
-                        else if(output.find("WPS CONNECTION TEST TRANSFER rapid-hit")!=std::string::npos)report("rapid-hit verified");
-                        else if(output.find("WPS CONNECTION TEST TRANSFER raw-put")!=std::string::npos)report("raw-put verified");
+                        if(args[4]==L"check"&&verified("WPS PROBE EMPTY"))report("empty");
+                        else if(args[4]==L"sync-revision"&&verified("WPS REVISION VERIFIED"))report("sync-revision verified");
+                        else if(args[4]==L"sync-pair"&&verified("WPS PAIR VERIFIED"))report("sync-pair verified");
+                        else if(args[4].starts_with(L"write-")&&verified("WPS CONNECTION TEST TRANSFER rapid-hit"))report("rapid-hit verified");
+                        else if(args[4].starts_with(L"write-")&&verified("WPS CONNECTION TEST TRANSFER raw-put"))report("raw-put verified");
                         else return 66;
                         return 0;
                     }catch(std::exception const& e){
