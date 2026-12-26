@@ -329,15 +329,46 @@ try {
     if ($TestSigning -and $RequireSigning) { throw 'Test signing is not valid for production releases' }
     $cert = $null
     $pfx = $null
+    $pfxOwned=$false
+    $pfxExpectedSHA=$null
+    $pfxExpectedBytes=0
+    $signerDecision=$null
+    $importedSignerThumbprint=''
     try {
         if ($env:CLOUDSYNC_SIGNING_PFX_BASE64) {
             if (-not $env:CLOUDSYNC_SIGNING_PASSWORD) { throw 'Signing certificate password is missing' }
             $pfx = Join-Path $env:TEMP ("cloudsync-sign-" + [guid]::NewGuid().ToString('N') + ".pfx")
-            [IO.File]::WriteAllBytes($pfx,[Convert]::FromBase64String($env:CLOUDSYNC_SIGNING_PFX_BASE64))
+            $pfxBytes=[Convert]::FromBase64String($env:CLOUDSYNC_SIGNING_PFX_BASE64)
+            $shaProvider=[Security.Cryptography.SHA256]::Create()
+            try{$pfxExpectedSHA=([BitConverter]::ToString($shaProvider.ComputeHash($pfxBytes))).Replace('-','');$pfxExpectedBytes=$pfxBytes.Length}
+            finally{$shaProvider.Dispose()}
+            try{
+                $pfxFile=[IO.File]::Open($pfx,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                $pfxOwned=$true
+                try{$pfxFile.Write($pfxBytes,0,$pfxBytes.Length);$pfxFile.Flush($true)}finally{$pfxFile.Dispose()}
+            }finally{[Array]::Clear($pfxBytes,0,$pfxBytes.Length)}
             $password = ConvertTo-SecureString $env:CLOUDSYNC_SIGNING_PASSWORD -AsPlainText -Force
-            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
-            $cert = @($cert | Where-Object { $_.HasPrivateKey })[0]
-            if (-not $cert) { throw 'No signing certificate with private key' }
+            . (Join-Path $PSScriptRoot 'package-signer-preservation.ps1')
+            # Parse the explicitly supplied PFX without importing it. Avoid
+            # overwriting or deleting any existing personal-store certificate.
+            $pfxData=Get-PfxData -FilePath $pfx -Password $password -ErrorAction Stop
+            $pfxEnd=@($pfxData.EndEntityCertificates|Where-Object {$null -ne $_}|ForEach-Object Thumbprint)
+            $pfxOther=@($pfxData.OtherCertificates|Where-Object {$null -ne $_}|ForEach-Object Thumbprint)
+            $beforeStore=@(Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop|Select-Object Thumbprint,HasPrivateKey)
+            $signerDecision=Get-PackageSignerDecision $pfxEnd $pfxOther $beforeStore
+            $signerPath="Cert:\CurrentUser\My\$($signerDecision.thumbprint)"
+            if($signerDecision.mode -ceq 'ReuseExactExisting'){
+                $cert=Get-Item -LiteralPath $signerPath -ErrorAction Stop
+            }else{
+                $again=Get-PackageSignerDecision $pfxEnd $pfxOther @(Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop|Select-Object Thumbprint,HasPrivateKey)
+                if($again.mode -cne 'ImportNew' -or $again.thumbprint -cne $signerDecision.thumbprint){throw 'Signing store changed before import; preserve it'}
+                $imported=@(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password -ErrorAction Stop)
+                $matches=@($imported|Where-Object {$_.Thumbprint -ieq $signerDecision.thumbprint -and $_.HasPrivateKey})
+                if($matches.Count -ne 1){throw 'Exact imported signer not qualified; preserve ambiguous store entries'}
+                $cert=$matches[0]
+                $importedSignerThumbprint=$cert.Thumbprint
+            }
+            if(!$cert -or !$cert.HasPrivateKey -or $cert.Thumbprint -ine $signerDecision.thumbprint){throw 'Exact signing certificate with private key not qualified'}
             $kit = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
             $kits = Get-ChildItem $kit -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending
             $tool = $kits | ForEach-Object { Join-Path $_.FullName "$Architecture/signtool.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -431,8 +462,25 @@ try {
             if (-not $TestSigning -and -not $sig.TimeStamperCertificate) { throw 'Installer has no trusted timestamp' }
         }
     } finally {
-        if ($pfx -and (Test-Path $pfx)) { Remove-Item $pfx -Force }
-        if ($cert) { Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue }
+        if($pfxOwned -and $pfx){
+            try{
+                $tempItem=Get-Item -LiteralPath $pfx -Force -ErrorAction Stop
+                if(!$tempItem.PSIsContainer -and !($tempItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $tempItem.Length -eq $pfxExpectedBytes -and (Get-FileHash -LiteralPath $pfx -Algorithm SHA256).Hash -ceq $pfxExpectedSHA){
+                    Remove-Item -LiteralPath $pfx -ErrorAction Stop
+                }else{Write-Warning 'Temporary signing input changed; preserve for safe inspection'}
+            }catch{Write-Warning 'Temporary signing input cleanup could not be qualified'}
+        }
+        if($signerDecision -and $importedSignerThumbprint -and $signerDecision.cleanupAllowed){
+            # Only clean a newly imported exact signer, never a pre-existing
+            # leaf or chain. Any unreadable/mismatched state is preserved.
+            try{
+                $cleanupPath="Cert:\CurrentUser\My\$($signerDecision.thumbprint)"
+                $current=Get-Item -LiteralPath $cleanupPath -ErrorAction Stop
+                if(Test-PackageSignerCleanup $signerDecision $importedSignerThumbprint $current.Thumbprint ([bool]$current.HasPrivateKey)){
+                    Remove-Item -LiteralPath $cleanupPath -ErrorAction Stop
+                }
+            }catch{Write-Warning 'Signing store cleanup could not be qualified; certificate preserved'}
+        }
     }
     if (-not (Test-Path $setup)) { throw 'Installer output missing' }
     if($residentWorker){
