@@ -418,9 +418,9 @@ fn local_thumbnail_observation(w:&crate::model::Workspace,v:&Version,before:&Ent
 fn recheck_thumbnail_observation(initial:&LocalThumbnailObservation,current:Result<LocalThumbnailObservation,LocalPreviewMetadata>)->Result<(),LocalPreviewMetadata>{
     if &current?==initial{Ok(())}else{Err(LocalPreviewMetadata::Changed)}
 }
-async fn local_preview_metadata(server:&Server,v:&Version,before:&Entry)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
-    let w=server.w.clone();let v=v.clone();let before=before.clone();
-    tokio::task::spawn_blocking(move||local_thumbnail_observation(&w,&v,&before))
+async fn local_preview_metadata(server:&Server,v:&Version,before:&Entry,permit:&Arc<tokio::sync::OwnedSemaphorePermit>)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
+    let w=server.w.clone();let v=v.clone();let before=before.clone();let permit=permit.clone();
+    tokio::task::spawn_blocking(move||{let _permit=permit;local_thumbnail_observation(&w,&v,&before)})
         .await.unwrap_or(Err(LocalPreviewMetadata::Unverified))
 }
 fn thumbnail_observation_error(error:LocalPreviewMetadata)->Response{
@@ -437,9 +437,17 @@ async fn local_document_metadata(server:&Server,v:&Version,before:&Entry)->Local
 pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry, max_edge: u32) -> Response {
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
+    // Admit the entire local preview job before metadata IO or an indexer
+    // request, rather than fetching potentially large images before the
+    // decoder budget can refuse them. No waiting queue or unauthenticated cache.
+    // A blocking observation/decoder retains its own shared permit if its
+    // caller is cancelled; async transport cancellation remains unchanged.
+    let workers=PREVIEW_WORKERS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(2))).clone();
+    let Ok(permit)=workers.try_acquire_owned() else{return unavailable()};
+    let permit=Arc::new(permit);
     // Require the same physical and provider identity for every local thumbnail
     // observation. Do not let an ordinary/CF transition relax the check.
-    let initial=match local_preview_metadata(server,v,before).await{
+    let initial=match local_preview_metadata(server,v,before,&permit).await{
         Ok(value)=>value,
         Err(error)=>return thumbnail_observation_error(error),
     };
@@ -462,20 +470,19 @@ pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry
     };
     let bytes = response.bytes;
     if !version_is_current(server, v, before).await { return stale() }
-    if let Err(error)=recheck_thumbnail_observation(&initial,local_preview_metadata(server,v,before).await){
+    if let Err(error)=recheck_thumbnail_observation(&initial,local_preview_metadata(server,v,before,&permit).await){
         return thumbnail_observation_error(error);
     }
-    // No decoded image work on Tokio router threads. Reject overload instead of
-    // allowing an unbounded waiting queue. Retain the permit until work really ends.
-    let workers = PREVIEW_WORKERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))).clone();
-    let Ok(permit) = workers.try_acquire_owned() else { return unavailable() };
+    // The admission permit spans fetch, normalization and final observation;
+    // its blocking clone also survives task cancellation until decode ends.
+    let work_permit=permit.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _permit=work_permit;
         preview_image::normalize_image(mime, &bytes, max_edge)
     }).await;
     let Ok(Ok((mime, bytes))) = result else { return unavailable() };
     if !version_is_current(server, v, before).await { return stale() }
-    if let Err(error)=recheck_thumbnail_observation(&initial,local_preview_metadata(server,v,before).await){
+    if let Err(error)=recheck_thumbnail_observation(&initial,local_preview_metadata(server,v,before,&permit).await){
         return thumbnail_observation_error(error);
     }
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, no-store"),

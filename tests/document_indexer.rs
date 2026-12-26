@@ -22,6 +22,9 @@ async fn document_routes_require_authentication_and_current_version() {
     let document_hash = e.hash.clone();
     let thumb_calls=Arc::new(AtomicUsize::new(0));let sidecar_calls=thumb_calls.clone();
     let thumb_refuse=Arc::new(AtomicBool::new(false));let sidecar_refuse=thumb_refuse.clone();
+    let hold=Arc::new(AtomicBool::new(false));let sidecar_hold=hold.clone();
+    let arrivals=Arc::new(tokio::sync::Semaphore::new(0));let sidecar_arrivals=arrivals.clone();
+    let releases=Arc::new(tokio::sync::Semaphore::new(0));let sidecar_releases=releases.clone();
     let sidecar = Router::new()
         .route("/api/cloud-export/document", get(move || {
             let hash = document_hash.clone();
@@ -32,8 +35,9 @@ async fn document_routes_require_authentication_and_current_version() {
             async move { Json(json!({"hits":[hit, wrong]})) }
         }))
         .route("/api/cloud-export/thumbnail", get(move |axum::extract::Query(q):axum::extract::Query<std::collections::HashMap<String,String>>| {
-            let calls=sidecar_calls.clone();let refuse=sidecar_refuse.clone();async move {
+            let calls=sidecar_calls.clone();let refuse=sidecar_refuse.clone();let hold=sidecar_hold.clone();let arrivals=sidecar_arrivals.clone();let releases=sidecar_releases.clone();async move {
             calls.fetch_add(1,Ordering::SeqCst);
+            if hold.load(Ordering::SeqCst){arrivals.add_permits(1);releases.acquire().await.unwrap().forget();}
             // Strict legacy sidecar: unknown fields (including max_edge) are errors.
             if q.len()!=4 || !["workspace","path","modified","size"].iter().all(|k|q.contains_key(*k)) || refuse.load(Ordering::SeqCst) {
                 return axum::response::IntoResponse::into_response(StatusCode::BAD_REQUEST);
@@ -76,6 +80,25 @@ async fn document_routes_require_authentication_and_current_version() {
         .header("authorization",format!("Bearer {token}")).body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(),StatusCode::OK);
     assert_eq!(thumb_calls.load(Ordering::SeqCst),3);
+    // Deterministic admission boundary: two actual local thumbnail calls are
+    // held inside the owned sidecar. A third request cannot reach the sidecar
+    // (or collect its body), and a later retry succeeds after both release.
+    hold.store(true,Ordering::SeqCst);let before=thumb_calls.load(Ordering::SeqCst);
+    let first=tokio::spawn(app.clone().oneshot(request(&modified,true)));
+    let second=tokio::spawn(app.clone().oneshot(request(&modified,true)));
+    tokio::time::timeout(std::time::Duration::from_secs(5),arrivals.acquire_many(2)).await.expect("both sidecar calls must arrive").unwrap().forget();
+    assert_eq!(thumb_calls.load(Ordering::SeqCst),before+2);
+    let overload=tokio::time::timeout(std::time::Duration::from_secs(5),app.clone().oneshot(request(&modified,true))).await.expect("overload must not queue behind sidecar").unwrap();
+    assert_eq!(overload.status(),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(thumb_calls.load(Ordering::SeqCst),before+2,"overload must cause zero extra sidecar requests");
+    hold.store(false,Ordering::SeqCst);releases.add_permits(2);
+    for held in [first,second]{
+        let response=tokio::time::timeout(std::time::Duration::from_secs(5),held).await.expect("release must finish admitted request").unwrap().unwrap();
+        assert_eq!(response.status(),StatusCode::OK);let body=axum::body::to_bytes(response.into_body(),1024*1024).await.unwrap();let decoded=image::load_from_memory(&body).unwrap();assert_eq!((decoded.width(),decoded.height()),(128,72));
+    }
+    let retry=app.clone().oneshot(request(&modified,true)).await.unwrap();assert_eq!(retry.status(),StatusCode::OK);let body=axum::body::to_bytes(retry.into_body(),1024*1024).await.unwrap();let decoded=image::load_from_memory(&body).unwrap();assert_eq!((decoded.width(),decoded.height()),(128,72));
+    assert_eq!(thumb_calls.load(Ordering::SeqCst),before+3);
+    println!("LOCAL_THUMBNAIL_ADMISSION_PASS held=2 overload_status=503 extra_overload_sidecar_calls=0 retry=1 dimensions=128x72");
     let response = app.oneshot(Request::builder().method("POST").uri("/v1/index/search")
         .header("authorization",format!("Bearer {token}")).header("content-type","application/json")
         .body(Body::from(r#"{"query":"report"}"#)).unwrap()).await.unwrap();
