@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Executable,[switch]$CustomCommands)
+param([Parameter(Mandatory=$true)][string]$Executable,[switch]$CustomCommands,[switch]$VerifyNativeStatusRefresh)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Explorer UI validation requires an isolated GitHub-hosted Windows runner' }
 $os = Get-CimInstance Win32_OperatingSystem
@@ -8,6 +8,7 @@ $exe = (Resolve-Path $Executable).Path
 $out = [IO.Path]::GetFullPath('dist/explorer-review')
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase,System.Drawing,System.Windows.Forms
+if ($VerifyNativeStatusRefresh) { . "$PSScriptRoot/windows-explorer-native-status-observation.ps1" }
 if (-not ('ExplorerInput' -as [type])) {
     Add-Type @'
 using System;
@@ -197,17 +198,38 @@ try {
     $ui = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
     $null = Select-ExplorerFile 'online.cloudsyncdemo'
     Capture '01-availability-states'
+    if ($VerifyNativeStatusRefresh) {
+        $statusPid=[uint32]$ui.Current.ProcessId
+        $baselineStatus=Wait-NativeStatusObservation $window $hwnd $statusPid $local 'online.cloudsyncdemo' {param($s) $true}
+    }
     Open-Menu 'online.cloudsyncdemo'
     Capture '02-windows11-context-menu'
     $pin = Wait-Until { Find-Menu 'Always keep on this device' } 'native pin command in primary context menu' 15
+    if ($VerifyNativeStatusRefresh) { $pinStart=[Diagnostics.Stopwatch]::GetTimestamp() }
     Invoke-Menu $pin
     $null = Wait-Until { ((Attr 'online.cloudsyncdemo') -band 0x80000) -and -not (Is-Online 'online.cloudsyncdemo') } 'pin through Explorer menu'
+    if ($VerifyNativeStatusRefresh) {
+        $pinNative=[Diagnostics.Stopwatch]::GetTimestamp()
+        $pinStatus=Wait-NativeStatusObservation $window $hwnd $statusPid $local 'online.cloudsyncdemo' {param($s) $s.header -ceq $baselineStatus.header -and $s.text -cne $baselineStatus.text}
+    }
     Capture '03-pinned-through-menu'
     Open-Menu 'online.cloudsyncdemo'
     Capture '04-free-space-menu'
     $free = Wait-Until { Find-Menu 'Free up space' } 'native free-space command in primary context menu' 15
+    if ($VerifyNativeStatusRefresh) { $freeStart=[Diagnostics.Stopwatch]::GetTimestamp() }
     Invoke-Menu $free
     $null = Wait-Until { Is-Online 'online.cloudsyncdemo' } 'release space through Explorer menu'
+    if ($VerifyNativeStatusRefresh) {
+        $freeNative=[Diagnostics.Stopwatch]::GetTimestamp()
+        $freeStatus=Wait-NativeStatusObservation $window $hwnd $statusPid $local 'online.cloudsyncdemo' {param($s) $s.header -ceq $baselineStatus.header -and $s.text -ceq $baselineStatus.text}
+        $nativeStatusReceipt=[ordered]@{
+            result='NATIVE_STATUS_TEXT_ROUNDTRIP';view='Details';statusColumn=$baselineStatus.header
+            baseline=$baselineStatus.text;pinned=$pinStatus.text;released=$freeStatus.text
+            pinNativeMs=(Get-NativeStatusElapsed $pinStart $pinNative);pinObservedMs=(Get-NativeStatusElapsed $pinStart $pinStatus.tick)
+            releaseNativeMs=(Get-NativeStatusElapsed $freeStart $freeNative);releaseObservedMs=(Get-NativeStatusElapsed $freeStart $freeStatus.tick)
+            manualRefresh=$false;customPropertyIdsVerified=$false;glyphPixelAssertion=$false
+        }
+    }
     Capture '05-online-through-menu'
     if (-not (Test-Path (Join-Path $remote 'online.cloudsyncdemo'))) {throw 'Release removed server content'}
     if ([IO.File]::ReadAllText((Join-Path $local 'excluded.cloudsyncdemo')) -ne 'Local-only test data') {throw 'Excluded content changed'}
@@ -244,6 +266,10 @@ try {
     }
     if ([IO.File]::ReadAllText((Join-Path $local 'excluded.cloudsyncdemo')) -ne 'Local-only test data') {throw 'Detached excluded file content differs'}
     $detached = $true
+    if ($VerifyNativeStatusRefresh) {
+        $nativeStatusReceipt.detachConfirmedByAgent=$true
+        $nativeStatusReceipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'native-status-refresh.json')
+    }
     'PASS: native Windows 11 menu, pin, release, exclusions, and complete local file restoration' | Set-Content (Join-Path $out 'result.txt')
 } catch {
     $_ | Out-String | Set-Content (Join-Path $out 'failure.txt')
