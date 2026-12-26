@@ -13,9 +13,12 @@ enum Pass {
     Reopen,
     Update,
     Pull,
+    Delete,
 }
 struct Expected {
     pass: Pass,
+    group: i64,
+    parent: i64,
     path: String,
     hash: String,
     prior: Option<((i64, i64), String)>,
@@ -63,7 +66,9 @@ pub(super) fn check_snapshot(
         if let Some(receipt) = e.receipt {
             let file = remote.get(&e.path).context("missing")?;
             ensure!(
-                file.kind == "file" && (file.id, file.fver) == receipt,
+                file.kind == "file" && (file.id, file.fver) == receipt
+                    && file.group_id == e.group && file.parent_id == e.parent
+                    && file.remote_name == e.path.rsplit('/').next().unwrap_or_default(),
                 "remote"
             );
             if let Some((previous, hash)) = &e.prior {
@@ -83,7 +88,8 @@ pub(super) fn check_plan(actions: &[Action]) -> Result<()> {
         ensure!(
             match (e.pass, actions) {
                 (Pass::Empty | Pass::Reopen, []) => true,
-                (Pass::Placeholder, [Action::CreatePlaceholder { path }])
+                (Pass::Delete, [Action::DeleteRemoteFile { path }])
+                | (Pass::Placeholder, [Action::CreatePlaceholder { path }])
                 | (Pass::Upload, [Action::UploadNew { path }])
                 | (Pass::Update, [Action::UpdateFile { path }])
                 | (Pass::Download | Pass::Pull, [Action::DownloadFile { path }]) => path == &e.path,
@@ -161,6 +167,8 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         let set = |pass, receipt, prior, local_hash: &str| {
             EXPECTED.replace(Some(Expected {
                 pass,
+                group,
+                parent,
                 path: path.clone(),
                 hash: local_hash.to_owned(),
                 prior,
@@ -173,6 +181,12 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
             let state = temp.path().join(format!("{side}-state"));
             let use_cloud = fod && side == "B";
             let mut scoped = scoped.clone();
+            let deleting = EXPECTED.with_borrow(|e| e.as_ref().is_some_and(|v| v.pass == Pass::Delete));
+            if deleting {
+                ensure!(side == "A" && !use_cloud, "deletion scope");
+                scoped.options.remove("delete_remote_mode");
+                scoped.options.insert("delete_remote".into(), "true".into());
+            }
             if use_cloud {
                 scoped.options.insert("cloud_files".into(), "true".into());
             }
@@ -192,7 +206,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                     && sync.roots[0].group_id == group
                     && sync.roots[0].folder_id == parent
                     && !sync.options.delete_local
-                    && !sync.options.delete_remote
+                    && sync.options.delete_remote == deleting
                     && sync.provider.is_some() == use_cloud,
                 "root"
             );
@@ -396,7 +410,27 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                 continue;
             }
             stage = "stage=pair-delete";
-            client.delete_node_once_acknowledged(group, id)?;
+            // Preserve A outside the sync root. Only allow the ordinary engine
+            // to remove this exact, fully read-back synthetic revision.
+            let local = a.w.path(&path)?;
+            let saved = temp.path().join(&name);
+            ensure!(verify(&a, bytes)? == (id, version) && !saved.try_exists()?, "local");
+            fs::rename(&local, &saved)?;
+            ensure!(fs::read(&saved)? == *bytes && !local.try_exists()?, "saved");
+            let digest = blake3::hash(bytes).to_hex().to_string();
+            set(Pass::Delete, Some((id, version)), Some(((id, version), digest.clone())), &digest);
+            drop(a);
+            let mut a = open("A")?;
+            a.sync(true)?;
+            ensure!(a.baseline.is_empty() && remote_delete::Intent::load(&a.db)?.is_none(), "settlement");
+            drop(a);
+            stage = "stage=pair-delete-reopen";
+            set(Pass::Empty, None, None, &digest);
+            let mut reopened = open("A")?;
+            ensure!(reopened.baseline.is_empty() && remote_delete::Intent::load(&reopened.db)?.is_none(), "restart");
+            reopened.sync(true)?;
+            ensure!(reopened.baseline.is_empty() && !local.try_exists()? && fs::read(&saved)? == *bytes, "restart bytes");
+            let client = &reopened.client;
             stage = "stage=pair-absent";
             ensure!(
                 client.single_delete_parent_observed_absent(group, parent, id)?,

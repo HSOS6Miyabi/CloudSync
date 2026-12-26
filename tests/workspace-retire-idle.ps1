@@ -1,0 +1,116 @@
+#requires -Version 7.4
+# pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli target/release/cloudsync.exe
+# Exit 77 means the production idle gate blocked the test. Retain the private
+# synthetic fixture for inspection on all outcomes. Never stop another process.
+param([Parameter(Mandatory)][string]$Cli)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Invoke-FixtureCli([string[]]$Arguments) {
+    $start = [Diagnostics.ProcessStartInfo]::new($binary.FullName)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.WorkingDirectory = $scope
+    $start.RedirectStandardOutput = $start.RedirectStandardError = $start.RedirectStandardInput = $true
+    $start.Environment.Clear()
+    $start.Environment['CLOUDSYNC_USN_ACCESS'] = 'off'
+    foreach ($key in 'SystemRoot','WINDIR','COMSPEC','SystemDrive','ProgramFiles','ProgramFiles(x86)','ProgramW6432','OS','PROCESSOR_ARCHITECTURE') {
+        $value = [Environment]::GetEnvironmentVariable($key)
+        if ($value) { $start.Environment[$key] = $value }
+    }
+    foreach ($key in 'TEMP','TMP','HOME','USERPROFILE') { $start.Environment[$key] = $scope }
+    foreach ($key in 'LOCALAPPDATA','APPDATA') { $start.Environment[$key] = $app }
+    foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $child.StandardInput.Close()
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
+        $child.WaitForExit()
+        return @{ Code = $child.ExitCode; Out = $stdout.GetAwaiter().GetResult(); Err = $stderr.GetAwaiter().GetResult() }
+    } finally { $child.Dispose() }
+}
+
+function Assert-FixtureStatus([string]$Expected) {
+    $result = Invoke-FixtureCli @('workspace-retirement-status','--profile',$id)
+    if ($result.Code -ne 0) { throw 'status' }
+    $json = $result.Out | ConvertFrom-Json
+    if ($json.schema -ne 1 -or $json.profile -cne $id -or $json.status -cne $Expected) { throw 'status' }
+}
+
+function Assert-FixturePreserved {
+    foreach ($path in $hashes.Keys) {
+        if ((Get-FileHash -LiteralPath $path).Hash -ne $hashes[$path]) { throw 'changed' }
+    }
+}
+
+$stage = 'setup'
+try {
+    $binary = Get-Item -LiteralPath $Cli
+    if (!$IsWindows -or $binary.Name -ine 'cloudsync.exe' -or $binary.PSIsContainer -or
+        ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'CLI' }
+    $id = 'idle-' + [guid]::NewGuid().ToString('N')
+    $base = [Environment]::GetFolderPath('LocalApplicationData')
+    if ($base -notmatch '^[a-zA-Z]:\\' -or [IO.DriveInfo]::new($base).DriveType -ne 'Fixed') { throw 'base' }
+    for ($dir = [IO.DirectoryInfo]::new($base); $null -ne $dir; $dir = $dir.Parent) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'redirected' }
+    }
+    $scope = Join-Path $base $id
+    if (Test-Path -LiteralPath $scope) { throw 'collision' }
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true,$false)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($scope),$acl)
+    Write-Output "Fixture $scope"
+    $app = Join-Path $scope 'app'
+    $root = Join-Path $scope 'root'
+    $state = Join-Path $scope 'state'
+    $peer = Join-Path $scope 'peer'
+    foreach ($path in $app,$root,$peer) { $null = New-Item -ItemType Directory -Path $path }
+    $config = Join-Path $scope 'storage.json'
+    [IO.File]::WriteAllText($config,(@{backend='local';options=@{root=$peer}} | ConvertTo-Json))
+    $localFile = Join-Path $root 'proof.txt'
+    $peerFile = Join-Path $peer 'files/proof.txt'
+    $index = Join-Path $state 'direct.db'
+    [IO.File]::WriteAllText($localFile,'Synthetic Direct retirement proof')
+    $digest = (Get-FileHash -LiteralPath $localFile).Hash
+
+    $stage = 'register'
+    $direct = @('direct','--desktop-profile',$id,'--root',$root,'--state',$state,'--storage',$config,'--once')
+    # Direct uses ordinary files. Natural --once exit releases its desktop lease.
+    if ((Invoke-FixtureCli ($direct + '--initialize')).Code -ne 0) { throw 'sync' }
+    Assert-FixtureStatus 'active'
+    $record = Join-Path $app "CloudSync/Workspaces/$id.json"
+    $original = (Get-FileHash -LiteralPath $record).Hash
+    if ((Get-Item -LiteralPath $index).Length -le 0) { throw 'index' }
+    $hashes = @{ $localFile = $digest; $peerFile = $digest; $index = (Get-FileHash -LiteralPath $index).Hash }
+    Assert-FixturePreserved
+
+    $stage = 'retire'
+    $retire = Invoke-FixtureCli @('workspace-retire','--profile',$id,'--root',$root,'--state',$state)
+    if ($retire.Code -ne 0) {
+        if ($retire.Err -notmatch 'agent or drive helper is active' -or $retire.Err -notmatch '0x800700AA') { throw 'retire' }
+        Assert-FixtureStatus 'active'
+        Assert-FixturePreserved
+        if ((Get-FileHash -LiteralPath $record).Hash -ne $original) { throw 'registration' }
+        Write-Output 'SKIP workspace-retire-idle busy; active registration and data preserved'
+        exit 77
+    }
+    $receipt = $retire.Out | ConvertFrom-Json
+    if ($receipt.schema -ne 1 -or $receipt.profile -cne $id -or $receipt.status -cne 'retired' -or
+        $true -ne $receipt.local_files_preserved -or $false -ne $receipt.remote_mutations) { throw 'receipt' }
+    Assert-FixtureStatus 'retired'
+    Assert-FixturePreserved
+
+    $stage = 'reconnect'
+    $retry = Invoke-FixtureCli $direct
+    if ($retry.Code -eq 0 -or $retry.Err -notmatch 'workspace is retired or cleanup pending') { throw 'admission' }
+    Assert-FixtureStatus 'retired'
+    Assert-FixturePreserved
+    Write-Output 'PASS workspace-retire-idle retired; local file, index and peer retained; reconnect rejected'
+    exit 0
+} catch {
+    Write-Output "FAIL workspace-retire-idle stage=$stage"
+    exit 1
+}
