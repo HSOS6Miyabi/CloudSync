@@ -14,7 +14,7 @@ inline void apply(Grid const& grid, Button const& use, Button const& cancel, boo
     Grid::SetRow(cancel, stacked ? 1 : 0);
 }
 }
-inline winrt::Microsoft::UI::Xaml::Controls::Grid make_wps_login_action_grid(
+inline winrt::Microsoft::UI::Xaml::Controls::Grid make_responsive_two_action_grid(
     winrt::Microsoft::UI::Xaml::Controls::Button const& use,
     winrt::Microsoft::UI::Xaml::Controls::Button const& cancel) {
     using namespace winrt::Microsoft::UI::Xaml;
@@ -37,4 +37,9 @@ inline winrt::Microsoft::UI::Xaml::Controls::Grid make_wps_login_action_grid(
         if((Grid::GetRow(second)==1)!=stacked)wps_login_layout_detail::apply(g,first,second,stacked);
     });
     return grid;
+}
+inline winrt::Microsoft::UI::Xaml::Controls::Grid make_wps_login_action_grid(
+    winrt::Microsoft::UI::Xaml::Controls::Button const& use,
+    winrt::Microsoft::UI::Xaml::Controls::Button const& cancel) {
+    return make_responsive_two_action_grid(use,cancel);
 }

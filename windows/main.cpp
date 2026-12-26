@@ -92,6 +92,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "workspace_profile_cleanup.h"
 #include "workspace_reconnect_guard.h"
 #include "workspace_fresh_layout.h"
+#include "settings_window_layout.h"
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
 #include "isolated_first_use_gate.h"
 #endif
@@ -730,11 +731,12 @@ void fit_settings(Window const& w,int widthDip,int heightDip){
     if(!GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&info))throw std::runtime_error("Cannot obtain display work area");
     auto dpi=GetDpiForWindow(h);if(!dpi)dpi=96;
     int availableWidth=info.rcWork.right-info.rcWork.left,availableHeight=info.rcWork.bottom-info.rcWork.top;
+    if(availableWidth<=0||availableHeight<=0)throw std::runtime_error("Invalid display work area");
     int width=std::min(MulDiv(widthDip,dpi,96),availableWidth),height=std::min(MulDiv(heightDip,dpi,96),availableHeight);
     auto aw=w.AppWindow();
     if(auto p=aw.Presenter().try_as<Microsoft::UI::Windowing::OverlappedPresenter>()){
-        p.PreferredMinimumWidth(box_value(std::min(MulDiv(700,dpi,96),availableWidth)).as<Windows::Foundation::IReference<int32_t>>());
-        p.PreferredMinimumHeight(box_value(std::min(MulDiv(480,dpi,96),availableHeight)).as<Windows::Foundation::IReference<int32_t>>());
+        p.PreferredMinimumWidth(box_value(std::min(MulDiv(settings_window_layout::minimum_width_dip(widthDip),dpi,96),availableWidth)).as<Windows::Foundation::IReference<int32_t>>());
+        p.PreferredMinimumHeight(box_value(std::min(MulDiv(settings_window_layout::minimum_height_dip(heightDip),dpi,96),availableHeight)).as<Windows::Foundation::IReference<int32_t>>());
     }
     aw.MoveAndResize({int(info.rcWork.left)+(availableWidth-width)/2,int(info.rcWork.top)+(availableHeight-height)/2,width,height});
 }
@@ -7194,10 +7196,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         server=TextBox();server.Header(box_value(ui::htr(L"Server URL")));server.PlaceholderText(L"https://sync.example.com");server.Text(hstring(load_setting(L"Server")));connection.Children().Append(server);
         token=PasswordBox();token.Header(box_value(ui::htr(L"Access token")));token.PlaceholderText(ui::htr(L"Server access token"));auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
         remember=toggle(L"Remember credentials on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
-        auto buttons=Grid();buttons.ColumnSpacing(8);col_def(buttons,GridUnitType::Star);col_def(buttons,GridUnitType::Star);
         workspaceConnectGuided=false;connect=button(L"Connect");connect.Background(brush(23,110,199));connect.Foreground(brush(255,255,255));connect.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(connect,L"CurrentWorkspaceConnect");
-        disconnect=button(L"Disconnect");disconnect.IsEnabled(false);disconnect.HorizontalAlignment(HorizontalAlignment::Stretch);Grid::SetColumn(disconnect,1);
-        buttons.Children().Append(connect);buttons.Children().Append(disconnect);auto workspaceActions=StackPanel();workspaceActions.Spacing(8);Automation::AutomationProperties::SetAutomationId(workspaceActions,L"WorkspaceConnectionActions");workspaceActions.Children().Append(buttons);
+        disconnect=button(L"Disconnect");disconnect.IsEnabled(false);disconnect.HorizontalAlignment(HorizontalAlignment::Stretch);
+        auto buttons=make_responsive_two_action_grid(connect,disconnect);auto workspaceActions=StackPanel();workspaceActions.Spacing(8);Automation::AutomationProperties::SetAutomationId(workspaceActions,L"WorkspaceConnectionActions");workspaceActions.Children().Append(buttons);
         settingsPauseButton=button(L"Pause syncing");settingsPauseButton.HorizontalAlignment(HorizontalAlignment::Stretch);settingsPauseButton.IsEnabled(false);
         Automation::AutomationProperties::SetAutomationId(settingsPauseButton,L"SettingsPauseSync");workspaceActions.Children().Append(settingsPauseButton);
         auto pauseHint=subdued(L"Pausing does not disconnect the workspace. The pause is saved across exits and restarts until resumed or the selected duration ends.",13);
