@@ -1,6 +1,6 @@
 // Tests for CloudSyncThumbnail.dll.
 //
-// Usage: CloudSyncThumbnailTest.exe <CloudSyncThumbnail.dll> <cloud_thumbnail_test.png> [--live]
+// Usage: CloudSyncThumbnailTest.exe <CloudSyncThumbnail.dll> <cloud_thumbnail_test.png> [--live | --isolated-hkcu]
 //
 // The default run exercises the COM class directly against a loopback mock of
 // the Desktop cloud-media server (snapshot + authenticated thumbnail fetch),
@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -91,6 +92,92 @@ void delete_reg_value(const std::wstring& key, const wchar_t* name) {
 void delete_reg_tree(const std::wstring& key) {
     RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
 }
+
+std::wstring unique_fixture_id(){
+    GUID g{};check(CoCreateGuid(&g));wchar_t text[40]{};
+    require(StringFromGUID2(g,text,40)>0,"fixture GUID unavailable");
+    std::wstring id;for(wchar_t ch:text)if(iswxdigit(ch))id+=ch;
+    require(id.size()==32,"fixture GUID invalid");return id;
+}
+// Optional in-process test isolation. Never load the DLL, enumerate a normal
+// CloudSync profile, or run the --live registered-handler path in this mode.
+// RegOverridePredefKey affects this process only. Its exact newly created key
+// is not a user profile and is retained on unknown keys/values or failed undo.
+class IsolatedCurrentUser {
+    HKEY held_{};bool owned_=false,overridden_=false;
+    std::wstring name_,marker_,profile_;
+    static constexpr const wchar_t* marker_name=L"FixtureOwnerMarker";
+    bool marker_matches(HKEY key) const{
+        wchar_t value[64]{};DWORD type=0,bytes=sizeof(value);
+        return RegQueryValueExW(key,marker_name,nullptr,&type,reinterpret_cast<BYTE*>(value),&bytes)==ERROR_SUCCESS&&
+            type==REG_SZ&&bytes==(marker_.size()+1)*sizeof(wchar_t)&&value[63]==L'\0'&&std::wstring(value)==marker_;
+    }
+    bool known_tree(HKEY key,size_t depth) const{
+        // Enumerate names only within the held exact fixture tree. Never read
+        // other profiles, tokens, or unknown registry data.
+        const wchar_t* chain[]={L"Software",L"CloudSync",L"Desktop",L"Profiles",profile_.c_str()};
+        if(depth==0&&!marker_matches(key))return false;
+        for(DWORD i=0;;++i){
+            wchar_t value[256]{};DWORD n=256;auto rc=RegEnumValueW(key,i,value,&n,nullptr,nullptr,nullptr,nullptr);
+            if(rc==ERROR_NO_MORE_ITEMS)break;if(rc!=ERROR_SUCCESS)return false;
+            bool known=depth==0&&_wcsicmp(value,marker_name)==0;
+            if(depth==5){for(auto name:{L"CloudMediaToken",L"Mode",L"Root",L"ShellRoot",L"State"})if(_wcsicmp(value,name)==0)known=true;}
+            if(!known)return false;
+        }
+        wchar_t child[256]{};DWORD n=256;auto rc=RegEnumKeyExW(key,0,child,&n,nullptr,nullptr,nullptr,nullptr);
+        if(rc==ERROR_NO_MORE_ITEMS)return true;
+        if(rc!=ERROR_SUCCESS||depth>=5||_wcsicmp(child,chain[depth])!=0)return false;
+        wchar_t extra[256]{};n=256;if(RegEnumKeyExW(key,1,extra,&n,nullptr,nullptr,nullptr,nullptr)!=ERROR_NO_MORE_ITEMS)return false;
+        HKEY next{};if(RegOpenKeyExW(key,child,0,KEY_READ,&next)!=ERROR_SUCCESS)return false;
+        bool ok=known_tree(next,depth+1);RegCloseKey(next);return ok;
+    }
+    bool undo(){
+        if(!overridden_)return true;
+        if(RegOverridePredefKey(HKEY_CURRENT_USER,nullptr)!=ERROR_SUCCESS)return false;
+        overridden_=false;return true;
+    }
+    bool no_children(HKEY key) const{
+        wchar_t name[256]{};DWORD n=256;return RegEnumKeyExW(key,0,name,&n,nullptr,nullptr,nullptr,nullptr)==ERROR_NO_MORE_ITEMS;
+    }
+public:
+    IsolatedCurrentUser()=default;IsolatedCurrentUser(const IsolatedCurrentUser&)=delete;IsolatedCurrentUser& operator=(const IsolatedCurrentUser&)=delete;
+    ~IsolatedCurrentUser(){(void)undo();if(held_)RegCloseKey(held_);}
+    void begin(const std::wstring& id,const std::wstring& profile){
+        name_=L"CloudSyncThumbnailTest-Isolated-"+id;marker_=unique_fixture_id();profile_=profile;
+        // Disable cached predefined handles before any in-process HKCU use.
+        require(RegDisablePredefinedCacheEx()==ERROR_SUCCESS,"fixture predefined-key cache unavailable");
+        DWORD disposition=0;HKEY candidate{};
+        auto rc=RegCreateKeyExW(HKEY_CURRENT_USER,name_.c_str(),0,nullptr,0,KEY_ALL_ACCESS,nullptr,&candidate,&disposition);
+        require(rc==ERROR_SUCCESS,"fixture isolated key creation failed");
+        if(disposition!=REG_CREATED_NEW_KEY){RegCloseKey(candidate);throw std::runtime_error("fixture isolated registry key already exists");}
+        held_=candidate;owned_=true;
+        require(RegSetValueExW(held_,marker_name,0,REG_SZ,reinterpret_cast<const BYTE*>(marker_.c_str()),static_cast<DWORD>((marker_.size()+1)*sizeof(wchar_t)))==ERROR_SUCCESS,"fixture registry ownership marker failed");
+        require(marker_matches(held_)&&no_children(held_),"fixture registry key not fresh");
+        require(RegOverridePredefKey(HKEY_CURRENT_USER,held_)==ERROR_SUCCESS,"fixture HKCU override failed");overridden_=true;
+        require(marker_matches(HKEY_CURRENT_USER)&&known_tree(HKEY_CURRENT_USER,0),"fixture HKCU override not observed");
+    }
+    bool cleanup(){
+        if(!undo())return false; // no real-HKCU path deletion while override uncertain
+        if(!owned_)return true;
+        HKEY reopened{};if(RegOpenKeyExW(HKEY_CURRENT_USER,name_.c_str(),0,KEY_READ|KEY_WRITE,&reopened)!=ERROR_SUCCESS)return false;
+        bool ok=marker_matches(held_)&&marker_matches(reopened)&&known_tree(held_,0)&&known_tree(reopened,0);
+        // Non-recursive removal, deepest first, only exact known branches. A
+        // new unexpected child prevents deletion, not an invitation to erase it.
+        const std::wstring levels[]={L"Software\\CloudSync\\Desktop\\Profiles\\"+profile_,L"Software\\CloudSync\\Desktop\\Profiles",L"Software\\CloudSync\\Desktop",L"Software\\CloudSync",L"Software"};
+        for(auto const& path:levels){
+            if(!ok||!known_tree(held_,0)||!known_tree(reopened,0)){ok=false;break;}
+            auto rc=RegDeleteKeyW(held_,path.c_str());if(rc!=ERROR_SUCCESS&&rc!=ERROR_FILE_NOT_FOUND&&rc!=ERROR_PATH_NOT_FOUND){ok=false;break;}
+        }
+        ok=ok&&marker_matches(held_)&&marker_matches(reopened)&&known_tree(held_,0)&&known_tree(reopened,0)&&no_children(held_)&&no_children(reopened);
+        RegCloseKey(reopened);
+        if(!ok)return false;
+        if(RegDeleteKeyW(HKEY_CURRENT_USER,name_.c_str())!=ERROR_SUCCESS)return false;
+        RegCloseKey(held_);held_=nullptr;owned_=false;
+        HKEY after{};auto rc=RegOpenKeyExW(HKEY_CURRENT_USER,name_.c_str(),0,KEY_READ,&after);
+        if(rc==ERROR_SUCCESS){RegCloseKey(after);return false;}
+        return rc==ERROR_FILE_NOT_FOUND||rc==ERROR_PATH_NOT_FOUND;
+    }
+};
 
 struct MockCloudMedia {
     std::atomic<bool> stop{false};
@@ -305,21 +392,32 @@ ProviderHandle make_provider(void* factory) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 3) {
-        std::wcerr << L"usage: CloudSyncThumbnailTest <CloudSyncThumbnail.dll> <cloud_thumbnail_test.png> [--live]\n";
+        std::wcerr << L"usage: CloudSyncThumbnailTest <CloudSyncThumbnail.dll> <cloud_thumbnail_test.png> [--live | --isolated-hkcu]\n";
         return 2;
     }
     bool live = argc > 3 && std::wstring(argv[3]) == L"--live";
-    check(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    bool isolated = argc > 3 && std::wstring(argv[3]) == L"--isolated-hkcu";
+    if(argc>4||(argc==4&&!live&&!isolated)){std::cerr<<"choose at most one of --live or --isolated-hkcu\n";return 2;}
     int result = 0;
     HMODULE module = nullptr;
     std::error_code ec;
-    auto base = std::filesystem::temp_directory_path() / (L"cloudsync-thumbnail-test-" + std::to_wstring(GetCurrentProcessId()));
+    IsolatedCurrentUser isolated_hive;
+    std::wstring suffix=std::to_wstring(GetCurrentProcessId());
+    if(isolated){
+        try{suffix=unique_fixture_id();isolated_hive.begin(suffix,L"thumb-test-"+suffix);}
+        catch(std::exception const& e){std::cerr<<"FAIL isolated HKCU: "<<e.what()<<"\n";if(!isolated_hive.cleanup())std::cerr<<"fixture registry key retained\n";return 1;}
+    }
+    auto hr_co=CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if(FAILED(hr_co)){if(isolated&&!isolated_hive.cleanup())std::cerr<<"fixture registry key retained\n";return 1;}
+    auto base = std::filesystem::temp_directory_path() / (L"cloudsync-thumbnail-test-" + suffix);
     auto root = base / L"workspace";
     auto state = base / L"state";
-    auto profile = L"thumb-test-" + std::to_wstring(GetCurrentProcessId());
+    auto profile = L"thumb-test-" + suffix;
     auto profile_key = std::wstring(L"Software\\CloudSync\\Desktop\\Profiles\\") + profile;
     MockCloudMedia mock;
+    bool owned_base=false;
     try {
+        if(isolated){require(fs::create_directory(base,ec)&&!ec,"isolated test root already exists or unavailable");owned_base=true;}
         require(fs::create_directories(root / L"sub", ec) && !ec, "cannot create test root");
         require(fs::create_directories(state, ec) && !ec, "cannot create test state dir");
         std::ofstream(root / L"photo.jpg", std::ios::binary).put('\0');
@@ -506,8 +604,12 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (module) FreeLibrary(module);
     mock.shutdown();
-    delete_reg_tree(profile_key);
-    fs::remove_all(base, ec);
+    if(!isolated){delete_reg_tree(profile_key);fs::remove_all(base,ec);}
     CoUninitialize();
+    if(isolated){
+        if(!isolated_hive.cleanup()){std::cerr<<"FAIL: isolated HKCU ownership/cleanup unconfirmed; retain fixture\n";result=1;}
+        else if(owned_base){fs::remove_all(base,ec);if(ec){std::cerr<<"FAIL: isolated fixture directory cleanup\n";result=1;}}
+        if(result==0)std::cout<<"THUMBNAIL_ISOLATED_HKCU_PASS unique_key=1 override_undone=1 exact_cleanup=1 live_registration=0\n";
+    }
     return result;
 }
