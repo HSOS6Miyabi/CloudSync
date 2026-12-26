@@ -648,3 +648,115 @@ fn durable_published_before_ack_crash_exact_recovery_or_hold()->Result<()>{
     }
     Ok(())
 }
+
+// Test-only cleanup *eligibility* model. A successful SQL acknowledgement is
+// not deletion authority by itself. The caller would still need exact held
+// disposition plus durable cleanup receipt; this code has no delete effect.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureCleanupAck{
+    record:ApplyRecord,
+    parent:FullId,
+    original:FullId,
+    published:FullId,
+    archive:FullId,
+    baseline_raw:String,
+}
+#[derive(Clone,Copy)]
+struct FixtureCleanupObservation<'a>{
+    raw_ack:Option<&'a [u8]>,
+    pending_absent:bool,
+    candidate:&'a str,
+    revision:u64,
+    authority:bool,
+    parent:Option<FullId>,
+    original:Option<FullId>,
+    published:Option<FullId>,
+    archive:Option<FullId>,
+    all_ordinary_single_link:bool,
+    baseline_raw:&'a str,
+    facts:&'a LocalFacts,
+}
+fn fixture_cleanup_eligible(expected:&FixtureCleanupAck,o:&FixtureCleanupObservation<'_>)->bool{
+    let r=&expected.record;
+    if !r.valid()||!r.committed||!o.authority||o.revision!=r.intent.revision||!o.pending_absent||
+        !o.all_ordinary_single_link||o.parent!=Some(expected.parent)||o.original!=Some(expected.original)||
+        o.published!=Some(expected.published)||o.archive!=Some(expected.archive)||
+        o.baseline_raw.as_bytes()!=expected.baseline_raw.as_bytes(){return false}
+    let Some(raw)=o.raw_ack else{return false};
+    let Ok(frozen)=serde_json::to_vec(expected) else{return false};
+    if raw!=frozen.as_slice(){return false}
+    let Ok(decoded)=serde_json::from_slice::<FixtureCleanupAck>(raw) else{return false};
+    if decoded!=*expected{return false}
+    let ids=[expected.original,expected.published,expected.archive];
+    if ids.iter().any(|id|id.0!=expected.parent.0||id.1==[0;16])||
+        ids[0]==ids[1]||ids[0]==ids[2]||ids[1]==ids[2]{return false}
+    let Some(stage)=r.stage.as_ref() else{return false};
+    let Ok(base)=serde_json::from_str::<LocalExact>(&expected.baseline_raw) else{return false};
+    if base!=*stage{return false}
+    let leaf=format!(".cloudsync-localapply-quarantine-{}.tmp",r.intent.id);
+    let exact_name=match r.intent.relative.rsplit_once('/'){
+        Some((parent,_))=>format!("{parent}/{leaf}"),None=>leaf
+    };
+    if o.candidate!=exact_name||!reserved(o.candidate){return false}
+    decide(r,o.facts,o.revision,o.authority,RunKind::Recovery)==Step::RemoveVerifiedQuarantine
+}
+#[test]
+fn acknowledged_quarantine_cleanup_eligibility_rejects_unknown_and_hidden()->Result<()>{
+    let local=|id:u64,digest:char|LocalExact{
+        file_id:format!("00000001:{id:016x}"),acl:"a".repeat(64),
+        content:LocalBytes{size:3,digest:digest.to_string().repeat(64)}};
+    let old=local(1,'b');let new=local(2,'c');let history=local(3,'b');
+    let intent=LocalIntent{id:"7".repeat(64),binding:"a".repeat(64),relative:"Team/file.txt".into(),revision:7,
+        parent_id:"00000001:0000000000000009".into(),expected:Expected::File(old.clone()),desired:Desired::File(new.content.clone()),remove_approved:false};
+    let record=ApplyRecord{intent,epoch:4,stage_file_id:Some(new.file_id.clone()),stage_acl:Some(new.acl.clone()),
+        archive_file_id:Some(history.file_id.clone()),stage:Some(new.clone()),archive:Some(history.clone()),committed:true};
+    ensure!(record.valid(),"invalid test acknowledged record");
+    let ack=FixtureCleanupAck{record,parent:(1,[9;16]),original:(1,[1;16]),published:(1,[2;16]),archive:(1,[3;16]),
+        baseline_raw:serde_json::to_string(&new)?};
+    let raw=serde_json::to_vec(&ack)?;
+    let name=format!("Team/.cloudsync-localapply-quarantine-{}.tmp",ack.record.intent.id);
+    let facts=LocalFacts{active:LocalObservation::Exact(new.clone()),staged:LocalObservation::Missing,
+        held:LocalObservation::Exact(old.clone()),history:HistoryObservation::VerifiedPrivate(history.clone())};
+    let observation=FixtureCleanupObservation{raw_ack:Some(&raw),pending_absent:true,candidate:&name,revision:7,authority:true,
+        parent:Some(ack.parent),original:Some(ack.original),published:Some(ack.published),archive:Some(ack.archive),
+        all_ordinary_single_link:true,baseline_raw:&ack.baseline_raw,facts:&facts};
+    assert!(fixture_cleanup_eligible(&ack,&observation));
+    // Same name + bytes but another native identity, ACL or legacy key is
+    // never cleanup-eligible. Unknown/blocked and missing objects also HOLD.
+    let wrong_native=FixtureCleanupObservation{original:Some((1,[8;16])),..observation};
+    assert!(!fixture_cleanup_eligible(&ack,&wrong_native));
+    let mut changed_acl=old.clone();changed_acl.acl="d".repeat(64);
+    let wrong_acl=LocalFacts{held:LocalObservation::Exact(changed_acl),..facts.clone()};
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{facts:&wrong_acl,..observation}));
+    let wrong_key=LocalFacts{held:LocalObservation::Exact(local(8,'b')),..facts.clone()};
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{facts:&wrong_key,..observation}));
+    let wrong_digest=LocalFacts{held:LocalObservation::Exact(local(1,'d')),..facts.clone()};
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{facts:&wrong_digest,..observation}));
+    for held in [LocalObservation::Blocked,LocalObservation::Missing]{
+        let unknown=LocalFacts{held,..facts.clone()};
+        assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{facts:&unknown,..observation}));
+    }
+    let late_stage=LocalFacts{staged:LocalObservation::Exact(local(8,'c')),..facts.clone()};
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{facts:&late_stage,..observation}));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{raw_ack:None,..observation}));
+    let mut extra=raw.clone();extra.push(b' ');
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{raw_ack:Some(&extra),..observation}));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{pending_absent:false,..observation}));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{revision:8,..observation}));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{authority:false,..observation}));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{all_ordinary_single_link:false,..observation}));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{parent:Some((1,[8;16])),..observation}));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{published:Some((1,[8;16])),..observation}));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{archive:Some((1,[8;16])),..observation}));
+    let raw_alternate=serde_json::to_string_pretty(&new)?;
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{baseline_raw:&raw_alternate,..observation}));
+    let hidden="Team/.ordinary-user-hidden";
+    assert!(!reserved(hidden));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{candidate:hidden,..observation}));
+    let different=format!("Team/.cloudsync-localapply-quarantine-{}.tmp","8".repeat(64));
+    assert!(reserved(&different));
+    assert!(!fixture_cleanup_eligible(&ack,&FixtureCleanupObservation{candidate:&different,..observation}));
+    // Eligibility only, with no filesystem operation whatsoever.
+    Ok(())
+}
