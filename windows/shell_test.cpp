@@ -79,7 +79,10 @@ int wmain(int argc,wchar_t** argv){
             PWSTR icon=nullptr;check(commands[i]->GetIcon(file.Get(),&icon));require(icon!=nullptr,"missing command icon");std::wstring location(icon);CoTaskMemFree(icon);auto comma=location.rfind(L',');require(comma!=std::wstring::npos&&(location.substr(comma)==L",-"+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(211+i)),"wrong themed command icon resource ID");for(int base:{201,211}){HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-static_cast<int>(base+i),&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"themed command icon resource cannot be loaded");}
         }
         auto expectState=[](ComPtr<IExplorerCommand>& cmd,IShellItemArray* target,EXPCMDSTATE expected,const char* message){
-            EXPCMDSTATE state{};check(cmd->GetState(target,TRUE,&state));
+            EXPCMDSTATE state=ECS_ENABLED;
+            require(cmd->GetState(target,FALSE,&state)==E_PENDING&&state==ECS_HIDDEN,"fast command query must defer without enabling a verb");
+            require(cmd->GetState(target,FALSE,nullptr)==E_POINTER,"fast command query must validate its output pointer");
+            check(cmd->GetState(target,TRUE,&state));
             if(state!=expected)throw std::runtime_error(message);
         };
         // Existing workspace commands keep their behaviour.

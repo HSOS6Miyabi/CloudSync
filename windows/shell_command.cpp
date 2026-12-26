@@ -281,8 +281,11 @@ public:
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*,LPWSTR* out) override{try{return duplicate(desktop().wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);}catch(...){return E_FAIL;}}
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*,LPWSTR* out) override{if(action!=historyAction){if(out)*out=nullptr;return E_NOTIMPL;}if(!out)return E_POINTER;*out=nullptr;try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy",out);}catch(...){return E_OUTOFMEMORY;}}
     HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{if(!out)return E_POINTER;*out=ids[action];return S_OK;}
-    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL,EXPCMDSTATE* out) override{
+    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL fOkToBeSlow,EXPCMDSTATE* out) override{
         if(!out)return E_POINTER;*out=ECS_HIDDEN;
+        // The shell may ask on its UI thread. Workspace/volume lookups can block;
+        // defer them until the shell permits the slower query.
+        if(!fOkToBeSlow)return E_PENDING;
         try{
             std::wstring p;if(FAILED(selection(items,p)))return S_OK;
             // Mount detection can query a volume. Only evaluate it for verbs
