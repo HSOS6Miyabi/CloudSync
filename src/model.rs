@@ -653,7 +653,7 @@ impl ScopedUploadStage {
             Some(key)
         };
         w.verify()?;
-        let mut opts=OpenOptions::new();
+        let mut opts=fs::OpenOptions::new();
         opts.read(read).write(true).create_new(create_new);
         #[cfg(windows)] {
             use std::os::windows::fs::OpenOptionsExt;
