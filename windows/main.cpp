@@ -1649,6 +1649,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     AgentLineFramer pending;
     std::optional<std::chrono::steady_clock::time_point> exitObserved;
     std::wstring log;
+    // Private smoke-only counters: never display raw agent error content.
+    bool smokeResumeDiagnosticArmed=false;
+    unsigned smokeResumeErrorMask=0,smokeResumeErrorLines=0;
     struct Activity{std::wstring path,action;uint64_t size,time;std::shared_ptr<bool> filenameExpanded=std::make_shared<bool>(false);};
     std::deque<Activity> events;
     std::deque<std::shared_ptr<bool>> renderedRecent;
@@ -3849,6 +3852,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         log_wps_child_line(line);
         if(line.starts_with("SYNC ERROR")){
+            if(smoke&&smokeResumeDiagnosticArmed&&line.starts_with("SYNC ERROR:")){
+                auto has=[&](std::string_view fixed){return line.find(fixed)!=std::string::npos;};
+                unsigned kind=0;
+                if(has("HTTP status client error (409 Conflict)"))kind|=1u;
+                if(has("HTTP status client error (401 Unauthorized)")||has("HTTP status client error (403 Forbidden)"))kind|=2u;
+                if(has("managed directory must be owned by current user"))kind|=4u;
+                if(has("unsupported owner or ACL"))kind|=8u;
+                if(has("(os error 32)")||has("(os error 33)"))kind|=16u;
+                if(has("(os error 5)"))kind|=32u;
+                if(has("error sending request for url"))kind|=64u;
+                if(has("HTTP status server error (500 Internal Server Error)")||has("HTTP status server error (503 Service Unavailable)"))kind|=128u;
+                smokeResumeErrorMask|=(kind?kind:256u);
+                if(smokeResumeErrorLines<255u)++smokeResumeErrorLines;
+            }
             clear_protected_missing_pass();
             clear_current_transfers();
             auto errorState=pendingSyncErrorState;pendingSyncErrorState=state_error;pendingMoveReason=false; bool identityRejected=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SSH host key verification failed"||line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SFTP reconnect host identity changed; explicit revalidation is required"); if(identityRejected){sftpIdentityHoldChild=child;errorState=state_permanent_error;}
@@ -9118,10 +9135,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(!pause_action_enabled())throw std::runtime_error("Resume disabled after paused reconnect");
                     if(pending!=37)throw std::runtime_error("Queued refresh changed during paused reconnect");
                     if(fs::exists(remoteProof))throw std::runtime_error("Paused reconnect published the local edit");}
+                    smokeResumeErrorMask=0;smokeResumeErrorLines=0;smokeResumeDiagnosticArmed=true;
                     resume();
                     for(int i=0;i<300&&(paused||!fs::is_regular_file(remoteProof)||fs::exists(clientState/L"sync.request"));++i){
                         co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
                     }
+                    smokeResumeDiagnosticArmed=false;
                     {std::ifstream input(remoteProof,std::ios::binary);std::string proof;input>>proof;
                     const bool childAlive=bool(child),pausedAck=paused,queuedBytes=proof=="queued";
                     const bool syncMarker=fs::exists(clientState/L"sync.request"),pauseMarker=fs::exists(clientState/L"pause.request");
@@ -9142,7 +9161,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         throw std::runtime_error(std::string("Resume failed to publish queued change")+
                             " child="+bit(childAlive)+" paused="+bit(pausedAck)+" queued_bytes="+bit(queuedBytes)+
                             " sync_marker="+bit(syncMarker)+" pause_marker="+bit(pauseMarker)+
-                            " status="+status()+" transition="+transition);
+                            " status="+status()+" transition="+transition+
+                            " sync_error_lines="+std::to_string(smokeResumeErrorLines)+
+                            " http_conflict="+bit((smokeResumeErrorMask&1u)!=0)+
+                            " auth="+bit((smokeResumeErrorMask&2u)!=0)+
+                            " owner="+bit((smokeResumeErrorMask&4u)!=0)+
+                            " acl="+bit((smokeResumeErrorMask&8u)!=0)+
+                            " share_lock="+bit((smokeResumeErrorMask&16u)!=0)+
+                            " access_denied="+bit((smokeResumeErrorMask&32u)!=0)+
+                            " transport="+bit((smokeResumeErrorMask&64u)!=0)+
+                            " http_server="+bit((smokeResumeErrorMask&128u)!=0)+
+                            " unclassified="+bit((smokeResumeErrorMask&256u)!=0));
                     }}
                     trace("smoke: paused reconnect kept pending refresh until verified resume");
                 }
