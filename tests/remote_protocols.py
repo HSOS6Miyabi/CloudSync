@@ -104,32 +104,25 @@ def exercise(directory, backend, options, read, head=None):
         assert "large.bin" in {row[0] for row in baseline}
         large.unlink()
         removed.add("large.bin")
-    if os.name == "nt":
-        run(*args, "--delete-remote")
-        assert read("direct/files/sample") is None
+    # This exact matrix contains remote providers only, not Windows Local.
+    # remote_store::direct_prepare_delete qualifies only Windows Local today;
+    # all five remote backends must refuse on every OS. New providers need an
+    # explicit test contract rather than inheriting an assumed capability.
+    assert backend in {"ftp", "ftps", "sftp", "s3", "webdav"}
+    refusal = "Direct identity-bound delete unavailable for this backend; preserve object and pending baseline"
+    for _ in range(2):
+        result = subprocess.run([str(a) for a in (*args, "--delete-remote")],
+                                env=ENV, capture_output=True, text=True, timeout=180)
+        assert result.returncode == 1
+        assert ("Error: " + refusal) in result.stderr.splitlines()
+        assert read("direct/files/sample") == b"version two"
         if large is not None:
-            assert read("direct/files/large.bin") is None
+            assert read("direct/files/large.bin") == payload
+            assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
         after, pending = direct_state()
-        assert not pending and removed.isdisjoint(row[0] for row in after)
-    else:
-        # POSIX/provider identity-bound deletion is not yet qualified. A generic
-        # nonzero status is insufficient: require the exact refusal, unchanged
-        # remote bytes and baseline, and durable pending rows across reopen.
-        assert os.name == "posix"
-        refusal = "Direct identity-bound delete unavailable for this backend; preserve object and pending baseline"
-        for _ in range(2):
-            result = subprocess.run([str(a) for a in (*args, "--delete-remote")],
-                                    env=ENV, capture_output=True, text=True, timeout=180)
-            assert result.returncode == 1
-            assert ("Error: " + refusal) in result.stderr.splitlines()
-            assert read("direct/files/sample") == b"version two"
-            if large is not None:
-                assert read("direct/files/large.bin") == payload
-                assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
-            after, pending = direct_state()
-            assert after == baseline
-            assert removed == {row[0] for row in pending}
-        print("EXPECTED HOLD: identity-bound remote deletion is not qualified on POSIX", backend, flush=True)
+        assert after == baseline
+        assert removed == {row[0] for row in pending}
+    print("EXPECTED HOLD: identity-bound remote deletion is not qualified for this remote provider", backend, flush=True)
     f.write_bytes(b"restic payload")
     base = (EXE, "restic", "--storage", config("repository"))
     run(*base, "init")
