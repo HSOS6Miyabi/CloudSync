@@ -1,0 +1,43 @@
+name: Restic hosted registration witness
+on:
+  workflow_dispatch:
+    inputs:
+      run_owned_witness:
+        description: 'Run one native read-only registration observation on a disposable hosted synthetic Restic fixture'
+        type: boolean
+        required: false
+        default: false
+permissions:
+  contents: read
+jobs:
+  owned-restic-registration-witness:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_owned_witness == true }}
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Run exact owned synthetic Restic witness
+        shell: pwsh
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+          CLOUDSYNC_HOSTED_REGISTRATION_WITNESS: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') { throw 'Only explicit disposable hosted manual execution is allowed' }
+          $os = Get-CimInstance Win32_OperatingSystem
+          if ([int]$os.BuildNumber -lt 22000 -or $os.ProductType -ne 1) { throw 'Windows 11 client required' }
+          $evidence = Join-Path $env:RUNNER_TEMP ('restic-registration-witness-'+[Guid]::NewGuid().ToString('N')+'.log')
+          if (Test-Path -LiteralPath $evidence) { throw 'Evidence must be new' }
+          # Preserve the genuine cargo/test exit, including strict detach RED.
+          # The test retains its synthetic fixture; the runner owns teardown.
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --lib --features owned-hosted-registration-witness restic_workspace::tests::restic_workspace_hydration_and_backup -- --exact --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $evidence
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { exit $code }
+          if (!(Select-String -LiteralPath $evidence -Pattern 'test result: ok\. 1 passed; 0 failed; 0 ignored;' -Quiet)) { throw 'Exact single native test result missing' }
+          if (!(Select-String -LiteralPath $evidence -SimpleMatch 'HOSTED_REGISTRATION_WITNESS lookup_by_id=available' -Quiet) -and !(Select-String -LiteralPath $evidence -SimpleMatch 'HOSTED_REGISTRATION_WITNESS folder_lookup=available' -Quiet)) { throw 'Read-only native witness unavailable' }
