@@ -259,7 +259,41 @@ def exercise(directory, backend, options, read, head=None):
     (restic_source / "sample").write_bytes(b"restic payload")
     base = (EXE, "restic", "--storage", config("repository"))
     run(*base, "init")
-    run(*base, "backup", "--root", restic_source, "--state", directory / "restic-state", "--label", "integration")
+    restic_state = directory / "restic-state"
+    if backend == "ftps":
+        # The repository was just created in this owned loopback fixture.
+        # TLS backup deliberately refuses an unbound state, so perform its
+        # normal explicit first-time binding, never legacy revalidation.
+        assert not os.path.lexists(restic_state)
+        def profile(*args):
+            result = subprocess.run([str(a) for a in (*base, *args)], env=ENV,
+                                    check=True, timeout=180, stdout=subprocess.PIPE)
+            value = json.loads(result.stdout)
+            assert isinstance(value, dict) and set(value) == {"repository", "destination", "trust"}
+            def hex64(v):
+                return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+            assert hex64(value["repository"]) and hex64(value["destination"])
+            trust = value["trust"]
+            assert isinstance(trust, str) and trust.startswith("cs-trust-v1:") and hex64(trust.removeprefix("cs-trust-v1:"))
+            return value
+        observed = profile("backup-profile-inspect")
+        bound = profile("bind-backup-profile", "--root", restic_source, "--state", restic_state,
+                        "--expected-repository", observed["repository"])
+        assert bound == observed
+        marker = restic_state / "restic-backup-trust.v1"
+        expected_marker = ("version=1\ndestination={destination}\nrepository={repository}\ntrust={trust}\n"
+                           .format(**observed).encode("ascii"))
+        def verify_marker():
+            meta = marker.lstat()
+            assert stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+            assert not getattr(meta, "st_file_attributes", 0) & 0x400
+            assert meta.st_size == len(expected_marker)
+            assert marker.read_bytes() == expected_marker
+        verify_marker()
+        print("FTPS BACKUP PROFILE BOUND: exact authenticated repository and TLS trust", flush=True)
+    run(*base, "backup", "--root", restic_source, "--state", restic_state, "--label", "integration")
+    if backend == "ftps":
+        verify_marker()
     for _ in range(3 if backend in ("ftp", "ftps") else 1):
         run(*base, "check", "--read-data")
     output = directory / "export"
@@ -292,7 +326,6 @@ def test(directory, backend):
         f = root / path
         return f.read_bytes() if f.is_file() else None
     opts = {"user": USER, "password": PASSWORD}
-    ca = None
     if backend == "s3":
         args = [str(Path(sys.executable).parent / "moto_server"), "-H", "127.0.0.1", "-p", str(p)]
         opts = {"endpoint": f"http://{address}", "enable_virtual_host_style": "false",
@@ -349,56 +382,51 @@ FTPServer(("127.0.0.1", int(sys.argv[2])), handler).serve_forever()
                 "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", csr)
             run("openssl", "x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key,
                 "-CAcreateserial", "-days", "1", "-extfile", extensions, "-out", cert)
-            ca = Path("/usr/local/share/ca-certificates/cloudsync-ci-ftps.crt")
-            run("sudo", "cp", ca_cert, ca)
-            run("sudo", "update-ca-certificates")
+            # Use the exact fresh CA through the ordinary native FTPS
+            # connector; never install it into the runner's global trust store.
+            opts["tls_ca_file"] = str(ca_cert.resolve())
             args.extend((cert, key))
-    try:
-        with serve(directory, args, p):
-            if backend == "s3":
-                client = boto3.client("s3", endpoint_url=opts["endpoint"], region_name="us-east-1",
-                                      aws_access_key_id="test", aws_secret_access_key="test")
-                client.create_bucket(Bucket=opts["bucket"])
-                def read(path):
-                    try:
-                        with contextlib.closing(client.get_object(Bucket=opts["bucket"], Key=path)["Body"]) as body:
-                            return body.read()
-                    except ClientError as e:
-                        if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
-                            return None
-                        raise
-                def head(path):
-                    return client.head_object(Bucket=opts["bucket"], Key=path)
-                exercise(directory, backend, opts, read, head)
-                # Check real virtual-host requests through a local DNS alias.
-                # The runner is isolated; restore its hosts file after the test.
-                host = "s3.cloudsync.test"
-                bucket_host = opts["bucket"] + "." + host
-                hosts = Path("/etc/hosts")
-                original = hosts.read_bytes()
-                if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
-                    subprocess.run(["sudo", "tee", "-a", str(hosts)],
-                                   input=f"\n127.0.0.1 {host} {bucket_host}\n".encode(),
+    with serve(directory, args, p):
+        if backend == "s3":
+            client = boto3.client("s3", endpoint_url=opts["endpoint"], region_name="us-east-1",
+                                  aws_access_key_id="test", aws_secret_access_key="test")
+            client.create_bucket(Bucket=opts["bucket"])
+            def read(path):
+                try:
+                    with contextlib.closing(client.get_object(Bucket=opts["bucket"], Key=path)["Body"]) as body:
+                        return body.read()
+                except ClientError as e:
+                    if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
+                        return None
+                    raise
+            def head(path):
+                return client.head_object(Bucket=opts["bucket"], Key=path)
+            exercise(directory, backend, opts, read, head)
+            # Check real virtual-host requests through a local DNS alias.
+            # The runner is isolated; restore its hosts file after the test.
+            host = "s3.cloudsync.test"
+            bucket_host = opts["bucket"] + "." + host
+            hosts = Path("/etc/hosts")
+            original = hosts.read_bytes()
+            if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                subprocess.run(["sudo", "tee", "-a", str(hosts)],
+                               input=f"\n127.0.0.1 {host} {bucket_host}\n".encode(),
+                               stdout=subprocess.DEVNULL, check=True)
+                try:
+                    env = dict(ENV)
+                    bypass = ",".join(filter(None, [env.get("NO_PROXY", ""), host, bucket_host]))
+                    env.update(NO_PROXY=bypass, no_proxy=bypass)
+                    virtual = directory / "virtual.json"
+                    virtual.write_text(json.dumps({"backend": "s3", "options": dict(
+                        opts, endpoint=f"http://{host}:{p}", enable_virtual_host_style="true",
+                        root="/virtual")}))
+                    subprocess.run([EXE, "storage-test", "--storage", str(virtual), "--write"],
+                                   env=env, check=True, timeout=180)
+                finally:
+                    subprocess.run(["sudo", "tee", str(hosts)], input=original,
                                    stdout=subprocess.DEVNULL, check=True)
-                    try:
-                        env = dict(ENV)
-                        bypass = ",".join(filter(None, [env.get("NO_PROXY", ""), host, bucket_host]))
-                        env.update(NO_PROXY=bypass, no_proxy=bypass)
-                        virtual = directory / "virtual.json"
-                        virtual.write_text(json.dumps({"backend": "s3", "options": dict(
-                            opts, endpoint=f"http://{host}:{p}", enable_virtual_host_style="true",
-                            root="/virtual")}))
-                        subprocess.run([EXE, "storage-test", "--storage", str(virtual), "--write"],
-                                       env=env, check=True, timeout=180)
-                    finally:
-                        subprocess.run(["sudo", "tee", str(hosts)], input=original,
-                                       stdout=subprocess.DEVNULL, check=True)
-            else:
-                exercise(directory, backend, opts, read)
-    finally:
-        if ca:
-            run("sudo", "rm", "-f", ca)
-            run("sudo", "update-ca-certificates")
+        else:
+            exercise(directory, backend, opts, read)
 
 if __name__ == "__main__":
     # The exact allowed backend names become child directory components.
