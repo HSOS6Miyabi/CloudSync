@@ -4793,6 +4793,9 @@ impl WpsSync {
                     }
                 }
             }
+            // The completed pass is settled. Do not start a new advisory read
+            // if the paired desktop stop arrived while that pass was active.
+            if super::startup::desktop_stop_requested()?{return Ok(())}
             if synced {
                 // Seed/refresh the event cursor only after a complete, successful
                 // listing pass. Missing private groups or endpoint errors fall
@@ -4827,13 +4830,16 @@ impl WpsSync {
                 // changes pin state; reconcile while sync is paused only when
                 // new hydration is allowed. Durable pin intent remains pending.
                 if Instant::now() >= next_pin_reconcile {
+                    if super::startup::desktop_stop_requested()?{return Ok(())}
                     next_pin_reconcile = Instant::now() + Duration::from_secs(1);
                     let pin_observation=hydration.refresh(&self.w.state,self.provider.is_some(),|reject|match &self.provider{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
                     if pin_observation.paused != paused { break; }
+                    if super::startup::desktop_stop_requested()?{return Ok(())}
                     if !pin_observation.reject_new_fetch { self.reconcile_pin_states(); }
                 }
                 if let Some(cursor) = event_cursor.as_mut() {
                     if Instant::now() >= next_event_poll && matches!(crate::client::pause_active(&pause), Ok(false)) {
+                        if super::startup::desktop_stop_requested()?{return Ok(())}
                         next_event_poll = Instant::now() + event_poll;
                         match self.client.latest_group_events() {
                             Ok(latest) => {
