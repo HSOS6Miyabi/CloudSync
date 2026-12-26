@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 
+#include "../windows/workspace_profile_cleanup.h"
 #include "../windows/workspace_name_reuse.h"
 #include "../windows/workspace_name_syntax.h"
 
@@ -22,6 +23,12 @@ using workspace_reuse::State;
 constexpr wchar_t kDisplayName[] = L"WorkspaceDisplayNameV1";
 constexpr wchar_t kRetired[] = L"WorkspaceRetiredV1";
 constexpr wchar_t kPending[] = L"WorkspaceRetirementPendingV1";
+constexpr wchar_t kRecovery[] = L"WorkspaceRetirementRecoveryV1";
+constexpr wchar_t kRegisteredRoot[] = L"RegisteredRoot";
+constexpr wchar_t kRegisteredState[] = L"RegisteredState";
+constexpr wchar_t kPendingDirect[] = L"SetupWizardPendingDirect";
+constexpr wchar_t kPendingWps[] = L"SetupWizardPendingWps";
+constexpr wchar_t kFirstPass[] = L"SetupWizardDirectFirstPass";
 constexpr wchar_t kCredentialMarker[] = L"CredentialFixtureMarker";
 constexpr wchar_t kMetadataMarker[] = L"MetadataFixtureMarker";
 
@@ -61,6 +68,26 @@ void set_string(HKEY parent, std::wstring const& id, wchar_t const* name, std::w
     require(status == ERROR_SUCCESS, "cannot write fixture profile value");
 }
 
+void set_dword(HKEY parent, std::wstring const& id, wchar_t const* name, DWORD value) {
+    HKEY raw{};
+    auto status = RegCreateKeyExW(parent, id.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
+                                  KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &raw, nullptr);
+    require(status == ERROR_SUCCESS, "cannot create fixture profile key");
+    Key key(raw);
+    status = RegSetValueExW(key.get(), name, 0, REG_DWORD,
+                            reinterpret_cast<BYTE const*>(&value), sizeof(value));
+    require(status == ERROR_SUCCESS, "cannot write fixture DWORD value");
+}
+
+void delete_value(HKEY parent, std::wstring const& id, wchar_t const* name) {
+    HKEY raw{};
+    auto status = RegOpenKeyExW(parent, id.c_str(), 0, KEY_SET_VALUE, &raw);
+    require(status == ERROR_SUCCESS, "cannot open fixture profile to delete value");
+    Key key(raw);
+    status = RegDeleteValueW(key.get(), name);
+    require(status == ERROR_SUCCESS, "cannot delete fixture profile value");
+}
+
 Key open_profile(HKEY parent, std::wstring const& id) {
     HKEY raw{};
     auto status = RegOpenKeyExW(parent, id.c_str(), 0, KEY_READ, &raw);
@@ -81,6 +108,39 @@ std::wstring get_string(HKEY key, wchar_t const* name) {
     status = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(buffer.data()), &bytes);
     require(status == ERROR_SUCCESS && type == REG_SZ, "cannot read fixture REG_SZ value");
     return std::wstring(buffer.data());
+}
+
+struct RegistryValue {
+    DWORD type{};
+    std::vector<BYTE> bytes;
+    bool operator==(RegistryValue const& other) const {
+        return type == other.type && bytes == other.bytes;
+    }
+};
+
+using ValueSnapshot = std::map<std::wstring, RegistryValue>;
+
+ValueSnapshot snapshot_values(HKEY key) {
+    DWORD count = 0, max_name = 0, max_data = 0;
+    require(RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                             &count, &max_name, &max_data, nullptr, nullptr) == ERROR_SUCCESS,
+            "cannot inspect fixture value snapshot");
+    ValueSnapshot result;
+    std::vector<wchar_t> name(static_cast<size_t>(max_name) + 1, L'\0');
+    std::vector<BYTE> data(max_data ? max_data : 1);
+    for (DWORD i = 0; i < count; ++i) {
+        DWORD name_chars = static_cast<DWORD>(name.size());
+        DWORD type = 0;
+        DWORD bytes = max_data;
+        auto status = RegEnumValueW(key, i, name.data(), &name_chars, nullptr, &type,
+                                    data.data(), &bytes);
+        require(status == ERROR_SUCCESS, "cannot enumerate fixture value snapshot");
+        RegistryValue value;
+        value.type = type;
+        value.bytes.assign(data.begin(), data.begin() + bytes);
+        result.emplace(std::wstring(name.data(), name_chars), std::move(value));
+    }
+    return result;
 }
 
 DWORD value_count(HKEY key) {
@@ -262,6 +322,174 @@ void test_rejections() {
     }
 }
 
+void populate_cleanup_profile(HKEY parent, std::wstring const& id) {
+    set_string(parent, id, L"Server", L"https://example.invalid");
+    set_string(parent, id, L"StorageConfig", L"fixture-storage");
+    set_string(parent, id, L"SetupWizardCompleted", L"1");
+    set_string(parent, id, L"Interval", L"30");
+    set_string(parent, id, L"NotifyComplete", L"1");
+    set_string(parent, id, L"Mode", L"3");
+
+    set_string(parent, id, L"Root", L"C:\\fixture-root");
+    set_string(parent, id, L"State", L"fixture-state");
+    set_string(parent, id, kRetired, L"1");
+    set_string(parent, id, kDisplayName, L"retired-fixture");
+    set_string(parent, id, L"Autostart", L"0");
+    set_string(parent, id, kRegisteredRoot, L"");
+    set_string(parent, id, kRegisteredState, L"");
+    set_string(parent, id, kMetadataMarker, L"keep-metadata");
+    set_string(parent, id, kCredentialMarker, L"keep-marker");
+    set_string(parent, id, L"Token", L"synthetic-token-fixture");
+    set_string(parent, id, L"RepositoryPassword", L"synthetic-password-fixture");
+    set_string(parent, id, kFirstPass, L"1");
+}
+
+void require_cleanup_retained_values(HKEY key) {
+    require(get_string(key, L"Root") == L"C:\\fixture-root" &&
+            get_string(key, L"State") == L"fixture-state" &&
+            get_string(key, kRetired) == L"1" &&
+            get_string(key, kDisplayName) == L"retired-fixture" &&
+            get_string(key, L"Autostart") == L"0" &&
+            get_string(key, kRegisteredRoot).empty() &&
+            get_string(key, kRegisteredState).empty() &&
+            get_string(key, kMetadataMarker) == L"keep-metadata" &&
+            get_string(key, kCredentialMarker) == L"keep-marker" &&
+            get_string(key, L"Token") == L"synthetic-token-fixture" &&
+            get_string(key, L"RepositoryPassword") == L"synthetic-password-fixture" &&
+            get_string(key, kFirstPass) == L"1",
+            "cleanup changed a retained profile setting or credential");
+}
+
+template<class Query>
+void expect_cleanup_rejected(HKEY parent, std::wstring const& id, Query const& query,
+                             char const* message) {
+    auto key = open_profile(parent, id);
+    auto before = snapshot_values(key.get());
+    bool threw = false;
+    try { (void)workspace_cleanup::clear_settings(parent, id, query); }
+    catch (...) { threw = true; }
+    require(threw, message);
+    require(snapshot_values(key.get()) == before, "cleanup refusal changed original registry values");
+}
+
+template<class Mutator>
+void cleanup_refusal_case(std::wstring const& id, State backend_state, Mutator mutate,
+                          char const* message) {
+    Fixture fixture;
+    populate_cleanup_profile(fixture.parent(), id);
+    mutate(fixture.parent(), id);
+    auto query = [backend_state](std::wstring const&) { return backend_state; };
+    expect_cleanup_rejected(fixture.parent(), id, query, message);
+}
+
+void test_cleanup_success_and_idempotence() {
+    Fixture fixture;
+    auto const id = std::wstring(L"cleanup-target");
+    populate_cleanup_profile(fixture.parent(), id);
+    set_string(fixture.parent(), L"cleanup-sibling", kDisplayName, L"unrelated sibling");
+    set_string(fixture.parent(), L"cleanup-sibling", L"Token", L"sibling-token");
+    QueryMap states{{id, State::retired}, {L"cleanup-sibling", State::active}};
+    auto query = make_query(states);
+
+    // Match the desktop's managed storage reference type, using dummy bytes.
+    constexpr auto storage = L"CLOUDSYNC_UI_STORAGE_0123456789ABCDEF0123456789ABCDEF";
+    HKEY raw{};
+    require(RegOpenKeyExW(fixture.parent(), id.c_str(), 0, KEY_SET_VALUE | KEY_QUERY_VALUE,
+                          &raw) == ERROR_SUCCESS, "cannot open cleanup fixture");
+    Key target(raw);
+    constexpr BYTE fixtureBytes[] = {0x42, 0, 0xa5, 0x43};
+    require(RegSetValueExW(raw, storage, 0, REG_BINARY, fixtureBytes, sizeof(fixtureBytes)) == ERROR_SUCCESS,
+            "cannot write synthetic storage reference");
+    auto expected = snapshot_values(raw);
+    for (auto name : {L"Server", L"StorageConfig", L"SetupWizardCompleted", L"Interval",
+                      L"NotifyComplete", L"Mode"}) expected.erase(name);
+    auto removed = workspace_cleanup::clear_settings(fixture.parent(), id, query);
+    require(removed == 6, "cleanup did not report the six removed settings");
+    auto profile = open_profile(fixture.parent(), id);
+    for (auto name : {L"Server", L"StorageConfig", L"SetupWizardCompleted", L"Interval",
+                      L"NotifyComplete", L"Mode"}) {
+        require(!has_value(profile.get(), name), "cleanup left a requested setting behind");
+    }
+    require_cleanup_retained_values(profile.get());
+    require(snapshot_values(profile.get()) == expected, "cleanup changed retained settings or storage reference");
+    profile = Key{};
+
+    require(workspace_cleanup::clear_settings(fixture.parent(), id, query) == 0,
+            "second cleanup was not idempotent");
+    auto sibling = open_profile(fixture.parent(), L"cleanup-sibling");
+    require(value_count(sibling.get()) == 2 &&
+            get_string(sibling.get(), kDisplayName) == L"unrelated sibling" &&
+            get_string(sibling.get(), L"Token") == L"sibling-token" &&
+            subkey_count(fixture.parent()) == 2,
+            "cleanup changed an unrelated sibling profile");
+}
+
+void test_cleanup_refusals_preserve_values() {
+    cleanup_refusal_case(L"cleanup-bad-type", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_dword(parent, id, L"Mode", 3);
+                         }, "unexpected value type allowed a partial cleanup");
+    cleanup_refusal_case(L"cleanup-managed", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_string(parent, id, L"ManagedLocalManualV1", L"1");
+                         }, "managed manual configuration was cleared");
+    cleanup_refusal_case(L"cleanup-active", State::active,
+                         [](HKEY, std::wstring const&) {}, "active backend profile was cleared");
+    cleanup_refusal_case(L"cleanup-unknown", State::unknown,
+                         [](HKEY, std::wstring const&) {}, "unknown backend profile was cleared");
+    cleanup_refusal_case(L"cleanup-unregistered", State::unregistered,
+                         [](HKEY, std::wstring const&) {}, "unregistered backend profile was cleared");
+    cleanup_refusal_case(L"cleanup-pending", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_string(parent, id, kPending, L"1");
+                         }, "pending retirement profile was cleared");
+    cleanup_refusal_case(L"cleanup-recovery", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_string(parent, id, kRecovery, L"1");
+                         }, "retirement recovery profile was cleared");
+    cleanup_refusal_case(L"cleanup-bad-marker", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_dword(parent, id, kRetired, 1);
+                         }, "non-REG_SZ retirement marker was accepted");
+    cleanup_refusal_case(L"cleanup-zero-marker", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_string(parent, id, kRetired, L"0");
+                         }, "non-retired marker value was accepted");
+    cleanup_refusal_case(L"cleanup-no-marker", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             delete_value(parent, id, kRetired);
+                         }, "profile without retirement marker was cleared");
+    cleanup_refusal_case(L"cleanup-registered-root", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_string(parent, id, kRegisteredRoot, L"C:\\registered");
+                         }, "registered root was cleared");
+    cleanup_refusal_case(L"cleanup-registered-state", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_string(parent, id, kRegisteredState, L"registered-state");
+                         }, "registered state was cleared");
+    cleanup_refusal_case(L"cleanup-pending-direct", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_string(parent, id, kPendingDirect, L"1");
+                         }, "direct setup pending profile was cleared");
+    cleanup_refusal_case(L"cleanup-pending-wps", State::retired,
+                         [](HKEY parent, std::wstring const& id) {
+                             set_string(parent, id, kPendingWps, L"1");
+                         }, "WPS setup pending profile was cleared");
+    cleanup_refusal_case(L"default", State::retired,
+                         [](HKEY, std::wstring const&) {}, "default profile was cleared");
+    cleanup_refusal_case(L"invalid profile", State::retired,
+                         [](HKEY, std::wstring const&) {}, "syntactically invalid profile was cleared");
+
+    Fixture fixture;
+    auto const id = std::wstring(L"cleanup-query-throws");
+    populate_cleanup_profile(fixture.parent(), id);
+    auto throwing_query = [](std::wstring const&) -> State {
+        throw std::runtime_error("fixture backend lookup failed");
+    };
+    expect_cleanup_rejected(fixture.parent(), id, throwing_query,
+                            "backend query failure allowed settings cleanup");
+}
+
 void test_64_character_display_name() {
     Fixture fixture;
     std::wstring old_id(64, L'x');
@@ -277,8 +505,10 @@ int main() {
     try {
         test_reuse_twice_and_metadata();
         test_rejections();
+        test_cleanup_success_and_idempotence();
+        test_cleanup_refusals_preserve_values();
         test_64_character_display_name();
-        std::cout << "PASS: workspace name reuse registry contract\n";
+        std::cout << "PASS: workspace name reuse and cleanup registry contract\n";
         return 0;
     } catch (std::exception const& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

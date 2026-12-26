@@ -4,7 +4,7 @@
 # local sync root. Do not stop any existing processes to change the outcome.
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [Parameter(Mandatory)][ValidateSet('busy','idle','reuse')][string]$Expected,
+    [Parameter(Mandatory)][ValidateSet('busy','idle','reuse','cleanup')][string]$Expected,
     [ValidateSet('en-US','zh-CN')][string]$Language='zh-CN'
 )
 Set-StrictMode -Version Latest
@@ -45,9 +45,13 @@ try {
         if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result -Tail 1 }
         throw "UI test failed ($($process.ExitCode))"
     }
-    if ($Expected -eq 'reuse') {
-        $marker='smoke: replacement wizard opened with independent identity'
-        if ((Get-Content -LiteralPath $trace) -cnotcontains $marker) { throw 'Missing replacement wizard outcome' }
+    if ($Expected -in 'reuse','cleanup') {
+        $marker=if ($Expected -eq 'cleanup') {
+            'smoke: cancelled then cleared retired settings without changing replacement'
+        } else {
+            'smoke: replacement wizard opened with independent identity'
+        }
+        if ((Get-Content -LiteralPath $trace) -cnotcontains $marker) { throw "Missing $Expected outcome" }
         Write-Output "PASS $Language $marker"
         return
     }

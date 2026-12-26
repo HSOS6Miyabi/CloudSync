@@ -88,6 +88,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "sftp_identity_notice.h"
 #include "workspace_name_syntax.h"
 #include "workspace_name_reuse.h"
+#include "workspace_profile_cleanup.h"
 #include "workspace_reconnect_guard.h"
 #include "workspace_fresh_layout.h"
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
@@ -131,6 +132,7 @@ std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
 std::wstring smokeRetiredName;
+bool smokeCleanup=false;
 std::atomic_bool smokePassed{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
 std::wstring shellMountPath,shellPinPath;
@@ -9026,17 +9028,142 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         refresh_chooser_actions(state);
     }
-    winrt::fire_and_forget populate_workspace_chooser(ListBox list,ListBox pending,TextBlock status){
-        auto lifetime=get_strong();winrt::apartment_context ui;std::vector<std::wstring> candidates,marked;bool incomplete=false;
+    static void clear_retired_settings(std::wstring const& id){
+        workspace_cleanup::check(id!=L"default"&&workspace_name_ui::valid_syntax(id));
+        RetirementGuard guard;
+        workspace_cleanup::check(guard.acquire(id));
+        // The old window may still be finishing its shutdown after removal.
+        // Do not race any writes from that instance.
+        struct ProfileInstance{
+            HANDLE handle;
+            ~ProfileInstance(){if(handle)CloseHandle(handle);}
+        } instance{CreateMutexW(nullptr,FALSE,(L"Local\\CloudSync.Desktop.Profile."+id).c_str())};
+        workspace_cleanup::check(instance.handle&&GetLastError()!=ERROR_ALREADY_EXISTS);
+        workspace_reuse::Key profiles;
+        workspace_cleanup::check(RegOpenKeyExW(HKEY_CURRENT_USER,(baseSettings+L"\\Profiles").c_str(),
+            0,KEY_READ,&profiles.handle)==ERROR_SUCCESS);
+        workspace_cleanup::clear_settings(profiles.handle,id,[](std::wstring const& target){
+            return query_workspace_retirement(target)==WorkspaceRetireStatus::retired?
+                workspace_reuse::State::retired:workspace_reuse::State::unknown;
+        });
+    }
+    winrt::fire_and_forget confirm_retired_settings(std::wstring id,Button action,TextBlock feedback,std::shared_ptr<ChooserState> chooser){
+        if(chooser->busy||chooser->closed.load()||quitting||!action.IsEnabled())co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        chooser->busy=true;refresh_chooser_actions(chooser);action.IsEnabled(false);
+        bool approved=false,completed=false;
+        try{
+            auto content=settings.Content().as<FrameworkElement>();ContentDialog dialog;
+            dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());
+            dialog.Title(box_value(hstring(ui::chinese()?L"清除已移除工作区的设置？":L"Clear settings for this removed workspace?")));
+            auto heading=workspace_label(id)+L"\nID: "+id+L"\n\n";
+            dialog.Content(text(hstring(heading+(ui::chinese()?
+                L"永久清除这份旧配置的连接参数、存储配置路径、向导和通知偏好。保留登录凭据、存储配置文件、本地与云端文件、索引和目录绑定。不会影响同名的新工作区。":
+                L"Permanently clear this old profile’s connection settings, storage configuration path, setup and notification preferences. Credentials, storage configuration files, local and remote files, the index and folder bindings stay intact. New workspaces with the same name are unaffected."))));
+            dialog.PrimaryButtonText(hstring(ui::chinese()?L"清除设置":L"Clear settings"));
+            dialog.CloseButtonText(ui::htr(L"Cancel"));dialog.DefaultButton(ContentDialogButton::Close);
+            if(smokeCleanup)smokeRetireDialog=dialog;
+            approved=co_await dialog.ShowAsync()==ContentDialogResult::Primary;
+        }catch(...){}
+        if(smokeCleanup)smokeRetireDialog=nullptr;
+        if(approved&&!chooser->closed.load()&&!quitting){
+            co_await winrt::resume_background();
+            try{clear_retired_settings(id);completed=true;}catch(...){}
+            co_await ui;
+        }
+        chooser->busy=false;
+        if(chooser->closed.load()||quitting)co_return;
+        action.IsEnabled(!completed);refresh_chooser_actions(chooser);
+        if(completed){
+            action.Visibility(Visibility::Collapsed);
+            feedback.Text(hstring(ui::chinese()?L"已清除旧工作区设置。登录凭据和文件已保留。":L"Old settings cleared. Credentials and files were kept."));
+        }else if(approved){
+            feedback.Text(hstring(ui::chinese()?L"清理未完成。请确认原窗口已关闭且没有待处理的恢复任务，再重试。":L"Cleanup incomplete. Check that the old window is closed and no recovery is pending, then retry."));
+        }else feedback.Text(hstring(ui::chinese()?L"已取消，设置未更改。":L"Cancelled. Settings were kept."));
+    }
+    winrt::fire_and_forget smoke_cleanup_chooser(Expander section,StackPanel retired,std::shared_ptr<ChooserState> chooser){
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        bool passed=false;
+        try{
+            if(smokeDirectory.empty()||!smokeRetiredName.starts_with(L"smoke-")||!profileId.starts_with(L"ws-"))
+                throw std::runtime_error("Cleanup test not isolated");
+            using namespace Microsoft::UI::Xaml::Automation;
+            auto invoke=[](Button const& control){
+                auto peer=Peers::FrameworkElementAutomationPeer::CreatePeerForElement(control);
+                if(!peer)throw std::runtime_error("Missing control peer");
+                peer.GetPattern(Peers::PatternInterface::Invoke).as<Provider::IInvokeProvider>().Invoke();
+            };
+            auto find=[](auto&& self,DependencyObject const& node,std::wstring_view name)->Button{
+                if(auto b=node.try_as<Button>();b&&std::wstring_view(b.Name())==name)return b;
+                for(int i=0;i<VisualTreeHelper::GetChildrenCount(node);++i){
+                    auto found=self(self,VisualTreeHelper::GetChild(node,i),name);if(found)return found;
+                }
+                return nullptr;
+            };
+            for(int i=0;i<100&&retired.Children().Size()<2;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+            if(retired.Children().Size()!=2)throw std::runtime_error("Expected one retired profile");
+            section.IsExpanded(true);
+            auto action=retired.Children().GetAt(1).as<Button>();
+            workspace_reuse::Key profiles;
+            workspace_cleanup::check(RegOpenKeyExW(HKEY_CURRENT_USER,(baseSettings+L"\\Profiles").c_str(),0,KEY_READ,&profiles.handle)==ERROR_SUCCESS);
+            for(int attempt=0;attempt<2;++attempt){
+                co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
+                if(!action.IsEnabled()||action.ActualWidth()<=0)throw std::runtime_error("Cleanup action unavailable");
+                invoke(action);
+                Button confirm{nullptr};
+                for(int i=0;i<100&&!confirm;++i){
+                    co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
+                    if(smokeRetireDialog&&smokeRetireDialog.ActualWidth()>0)
+                        confirm=find(find,smokeRetireDialog,attempt?L"PrimaryButton":L"CloseButton");
+                }
+                if(!confirm||!confirm.IsEnabled())throw std::runtime_error("Missing cleanup confirmation");
+                invoke(confirm);
+                for(int i=0;i<200&&chooser->busy;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                if(chooser->busy||workspace_cleanup::has_settings(profiles.handle,smokeRetiredName)!=(attempt==0)||
+                   !profile_retired_marker(smokeRetiredName)||workspace_label(profileId)!=smokeRetiredName||
+                   load_setting(L"Server")!=L"replacement.invalid"||query_workspace_retirement(profileId)!=WorkspaceRetireStatus::unregistered||
+                   query_workspace_retirement(smokeRetiredName)!=WorkspaceRetireStatus::retired||
+                   !fs::is_regular_file(smokeDirectory/L"original-index"/L"fixture.json"))
+                    throw std::runtime_error("Cleanup outcome or isolation failed");
+            }
+            trace("smoke: cancelled then cleared retired settings without changing replacement");
+            passed=true;
+        }catch(std::exception const& e){trace(std::string("cleanup smoke: ")+e.what());}
+        catch(...){trace("cleanup smoke: UI error");}
+        wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);
+        if(n&&n<32768){std::ofstream out(fs::path(path),std::ios::trunc);out<<(passed?"PASS: retired settings cleanup":"FAIL: retired settings cleanup")<<"\n";}
+        smokePassed=passed;settings.Close();
+    }
+    winrt::fire_and_forget populate_workspace_chooser(ListBox list,ListBox pending,TextBlock status,Expander cleanup,
+            StackPanel retired,TextBlock feedback,std::shared_ptr<ChooserState> chooser){
+        auto lifetime=get_strong();winrt::apartment_context ui;std::vector<std::wstring> candidates,marked,removed;bool incomplete=false;
         co_await winrt::resume_background();
         try{
+            workspace_reuse::Key profiles;
+            auto canRead=RegOpenKeyExW(HKEY_CURRENT_USER,(baseSettings+L"\\Profiles").c_str(),0,KEY_READ,&profiles.handle)==ERROR_SUCCESS;
             for(auto const& id:registered_profile_names_for_preflight()){
-                try{if(profile_retirement_pending(id))marked.push_back(id);else if(!profile_retired_marker(id))candidates.push_back(id);}
+                try{
+                    if(profile_retirement_pending(id))marked.push_back(id);
+                    else if(!profile_retired_marker(id))candidates.push_back(id);
+                    else if(canRead&&workspace_cleanup::has_settings(profiles.handle,id))removed.push_back(id);
+                }
                 catch(...){incomplete=true;}
             }
         }catch(...){incomplete=true;}
         co_await ui;if(quitting)co_return;
         for(auto const& id:candidates){ListBoxItem item;item.Content(box_value(hstring(workspace_label(id))));item.Tag(box_value(hstring(id)));item.MinHeight(44);list.Items().Append(item);}
+        for(auto const& id:removed){
+            auto caption=workspace_label(id);
+            if(caption!=id)caption+=L" ["+id+L"]";
+            auto action=button(hstring((ui::chinese()?L"清除设置 · ":L"Clear settings · ")+caption));
+            Automation::AutomationProperties::SetAutomationId(action,hstring(L"ClearRemovedSettings-"+id));
+            auto weakApp=get_weak();
+            action.Click([weakApp,id,feedback,chooser](auto const& sender,auto&&){
+                if(auto self=weakApp.get())self->confirm_retired_settings(id,sender.template as<Button>(),feedback,chooser);
+            });
+            retired.Children().Append(action);
+        }
+        if(!removed.empty())cleanup.Visibility(Visibility::Visible);
         // Normal names are displayed from local metadata only. Exact paired CLI
         // status is checked lazily on selection; a backend-only tombstone still
         // blocks open_profile and is routed to pending review, never ordinary startup.
@@ -9072,7 +9199,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto add=button(hstring(ui::chinese()?L"创建新工作区":L"Create new workspace"));Automation::AutomationProperties::SetAutomationId(add,L"WorkspaceChooserCreate");add.IsEnabled(false);
         chooser->name=winrt::make_weak(name);chooser->add=winrt::make_weak(add);name.TextChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
         add.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto name=chooser->name.get())self->perform_chooser_action(ChooserAction::create,std::wstring(name.Text()),chooser);}catch(...){}});body.Children().Append(add);
-        auto scroll=ScrollViewer();scroll.Content(body);settings.Content(scroll);settings.Activate();populate_workspace_chooser(list,pending,status);
+        Expander cleanup;cleanup.Header(box_value(hstring(ui::chinese()?L"已移除工作区的设置":L"Removed workspace settings")));
+        cleanup.HorizontalAlignment(HorizontalAlignment::Stretch);cleanup.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        StackPanel retired;retired.Spacing(8);
+        auto feedback=raw_text(hstring(ui::chinese()?L"仅列出仍有设置的已移除命名工作区。清除前会再次核对状态。":L"Only removed named workspaces with saved settings are listed. Status is checked before clearing."));
+        feedback.TextWrapping(TextWrapping::Wrap);retired.Children().Append(feedback);
+        cleanup.Content(retired);cleanup.Visibility(Visibility::Collapsed);body.Children().Append(cleanup);
+        auto scroll=ScrollViewer();scroll.Content(body);settings.Content(scroll);settings.Activate();
+        populate_workspace_chooser(list,pending,status,cleanup,retired,feedback,chooser);
+        if(smokeCleanup)smoke_cleanup_chooser(cleanup,retired,chooser);
     }
     winrt::fire_and_forget finish_pending_keep_local(Button finish,Button back,TextBlock status){
         if(workspaceRetireBusy||workspaceRetireProbeBusy||quitting)co_return;
@@ -9272,6 +9407,10 @@ struct SmokeIsolation {
         save_setting(L"StorageConfig",(oldState/L"fixture.json").wstring());
         smokeRetiredName=profileId;
         choose_profile(reserve_replacement_workspace(smokeRetiredName));
+        if(smokeCleanup){
+            std::ofstream(oldState/L"fixture.json")<<"{}";
+            save_setting(L"Server",L"replacement.invalid");
+        }
         trace("smoke: seeded retired workspace and reserved independent replacement");
     }
     ~SmokeIsolation(){
@@ -9311,11 +9450,13 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             if(args.size()!=1)return 64;
             isolation.initialize();
             wchar_t census[16]{};
-            if(GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16)==5&&std::wstring_view(census)==L"reuse"){
+            auto length=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
+            smokeCleanup=length==7&&std::wstring_view(census)==L"cleanup";
+            if(smokeCleanup||(length==5&&std::wstring_view(census)==L"reuse")){
                 try{isolation.seed_retired_workspace();}catch(...){trace("smoke: replacement fixture failed");return 1;}
             }
         }
-        workspaceChooserRequested=has(L"--workspace-chooser");workspaceBackgroundRequested=has(L"--background");workspacePendingRecoveryRequested=has(L"--workspace-retired-recovery");if(workspacePendingRecoveryRequested&&(args.size()!=3||args[0]!=L"--profile"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--workspace-retired-recovery"))return 1;
+        workspaceChooserRequested=smokeCleanup||has(L"--workspace-chooser");workspaceBackgroundRequested=has(L"--background");workspacePendingRecoveryRequested=has(L"--workspace-retired-recovery");if(workspacePendingRecoveryRequested&&(args.size()!=3||args[0]!=L"--profile"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--workspace-retired-recovery"))return 1;
         newWorkspaceNameRequested=has(L"--fresh-workspace-name");if(newWorkspaceNameRequested&&(args.size()!=3||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-name"))return 1;
         freshWorkspaceSetupRequested=has(L"--fresh-workspace-root")||has(L"--fresh-workspace-index");
         if(freshWorkspaceSetupRequested&&(args.size()!=6||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-root"||args[4]!=L"--fresh-workspace-index"))return 1;
@@ -9522,7 +9663,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         return 1;
     }
     HANDLE presence=CreateMutexW(nullptr,FALSE,L"Local\\CloudSync.Desktop");
-    auto mutexName=workspaceChooserRequested?std::wstring(L"Local\\CloudSync.Desktop.WorkspaceChooser"):workspacePendingRecoveryRequested?L"Local\\CloudSync.Desktop.PendingRecovery."+profileId:L"Local\\CloudSync.Desktop.Profile."+profileId;HANDLE instance=CreateMutexW(nullptr,TRUE,mutexName.c_str());
+    auto mutexName=smokeCleanup?L"Local\\CloudSync.Desktop.SmokeChooser."+profileId:workspaceChooserRequested?std::wstring(L"Local\\CloudSync.Desktop.WorkspaceChooser"):workspacePendingRecoveryRequested?L"Local\\CloudSync.Desktop.PendingRecovery."+profileId:L"Local\\CloudSync.Desktop.Profile."+profileId;HANDLE instance=CreateMutexW(nullptr,TRUE,mutexName.c_str());
     if(!instance){if(presence)CloseHandle(presence);return 1;}
     if(GetLastError()==ERROR_ALREADY_EXISTS){
         if(workspacePendingRecoveryRequested){auto title=pending_window_title();if(auto window=FindWindowW(nullptr,title.c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}else if(workspaceChooserRequested){auto window=FindWindowW(nullptr,L"CloudSync 工作区");if(!window)window=FindWindowW(nullptr,L"CloudSync workspaces");if(window){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}

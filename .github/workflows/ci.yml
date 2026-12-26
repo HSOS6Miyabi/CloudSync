@@ -170,6 +170,9 @@ jobs:
       - name: Verify the replacement wizard opens with an independent identity after retirement
         shell: pwsh
         run: pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected reuse -Language zh-CN
+      - name: Verify the chooser clears retired settings without changing the replacement
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected cleanup -Language en-US
       - name: Verify workspace removal and retired profile admission on an idle machine
         shell: pwsh
         run: |
