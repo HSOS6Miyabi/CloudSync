@@ -1768,6 +1768,81 @@ mod windows_cloud {
     }
 
     #[test]
+    fn uninstall_preflights_offline_files_before_any_detach() {
+        if !live() { return; }
+        // Never point the registry at the signed-in desktop. Run this single
+        // case in a child with an empty, private LocalAppData.
+        let app = std::env::current_dir().unwrap().join("uninstall-test-app");
+        if std::env::var_os("CS_UNINSTALL_FIXTURE_CHILD").is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().canonicalize().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","windows_cloud::uninstall_preflights_offline_files_before_any_detach",
+                       "--nocapture","--test-threads=1"])
+                .current_dir(&dir)
+                .env("CS_UNINSTALL_FIXTURE_CHILD","1")
+                .env("LOCALAPPDATA",dir.join("uninstall-test-app"))
+                .env_remove("CLOUDSYNC_WPS_COOKIE")
+                .status().unwrap();
+            assert!(status.success(), "isolated uninstall test failed");
+            assert_eq!(fs::read(dir.join("uninstall-test-app/verified")).unwrap(),b"ok");
+            return;
+        }
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        assert_eq!(local.file_name().unwrap(),"uninstall-test-app");
+        fs::create_dir(&app).unwrap();
+        assert_eq!(local.canonicalize().unwrap(),app.canonicalize().unwrap());
+        let registry = cloudsync::workspaces::Registry::user().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        for profile in ["first","second"] {
+            let (root,state) = new_root(&temp,profile);
+            registry.register(profile,&root,&state,"wps",true).unwrap();
+        }
+        let records = registry.list().unwrap();
+        assert_eq!(records.len(),2);
+        let last = &records[1];
+        let _cleanup = Cleanup { root:last.root.clone() };
+        let mock = MockWps::start();
+        let a = data(14,6112);
+        let b = data(17,8999);
+        mock.add_file(0,"a-resident.txt",&a);
+        mock.add_file(0,"z-offline.txt",&b);
+        let cfg = config(&mock,true);
+        let mut sync = WpsSync::open(&last.root,&last.state,&cfg).unwrap();
+        sync.sync(true).unwrap();
+        let resident = last.root.join("Team/a-resident.txt");
+        let offline = last.root.join("Team/z-offline.txt");
+        assert_eq!(fs::read(&resident).unwrap(),a);
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&offline).unwrap(),Some(0));
+        drop(sync);
+        let downloads = mock.blob_requests().len();
+        let saved = || records.iter().map(|r|fs::read(app.join("CloudSync/Workspaces")
+            .join(format!("{}.json",r.profile))).unwrap()).collect::<Vec<_>>();
+        let before = saved();
+        let refused = registry.prepare_uninstall().expect_err("offline uninstall succeeded");
+        assert!(saved()==before,"preflight changed an earlier profile");
+        assert!(cloudsync::cloud::is_placeholder(&resident),"earlier placeholder reverted");
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&offline).unwrap(),Some(0));
+        assert!(cloudsync::cloud::owned_root(&last.root).unwrap());
+        assert_eq!(mock.blob_requests().len(),downloads);
+        assert!(format!("{refused:#}").contains("cannot revert locally"),"{refused:#}");
+        let sync = WpsSync::open(&last.root,&last.state,&cfg).unwrap();
+        assert_eq!(fs::read(&offline).unwrap(),b);
+        drop(sync);
+        let downloads = mock.blob_requests().len();
+        registry.prepare_uninstall().unwrap();
+        assert!(registry.list().unwrap().iter().all(|r|!r.cloud));
+        assert!(!cloudsync::cloud::owned_root(&last.root).unwrap());
+        assert!(!cloudsync::cloud::is_placeholder(&resident));
+        assert!(!cloudsync::cloud::is_placeholder(&offline));
+        assert_eq!(fs::read(&resident).unwrap(),a);
+        assert_eq!(fs::read(&offline).unwrap(),b);
+        assert_eq!(mock.blob_requests().len(),downloads);
+        assert!(mock.errors().is_empty());
+        fs::write(app.join("verified"),b"ok").unwrap();
+    }
+
+    #[test]
     fn wps_detach_plain_unstarted_workspace_does_not_create_metadata() {
         if !live() { return; }
         let mock = MockWps::start();

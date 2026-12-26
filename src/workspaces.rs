@@ -660,9 +660,14 @@ impl Registry{
                 None=>{plain_only.insert(r.profile.clone());}
             }
             if r.mode=="wps"{crate::wps::sync::check_removal_journals(&r.state)?;}
-            if r.mode=="restic"{
-                ensure!(!crate::cloud::owned_root(&r.root)?,
-                    "keep repository files locally and disconnect profile {} before uninstalling",r.profile);
+            if crate::cloud::owned_root(&r.root)?{
+                ensure!(r.mode!="restic"&&!plain_only.contains(&r.profile),
+                    "keep files locally and disconnect profile {} before uninstalling",r.profile);
+                crate::cloud::check_local_revert_tree(&r.root)?;
+            }else{
+                crate::cloud::ensure_retirement_unregistered_root(&r.root)?;
+                crate::cloud::ensure_plain_tree(&r.root)?;
+                plain_only.insert(r.profile.clone());
             }
         }
         for r in records.iter_mut().filter(|r|r.cloud){

@@ -704,9 +704,7 @@ int32_t cs_root_owned(const wchar_t* root){
     if(i->SyncRootIdentityLength!=sizeof(id)||memcmp(i->SyncRootIdentity,id,sizeof(id))!=0)return S_FALSE;
     return S_OK;
 }
-int32_t cs_revert(const wchar_t* path,int allow_hydration){
-    ShellRefresh refresh(path);
-    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+static HRESULT revert_eligibility(HANDLE h,int allow_hydration){
     FILE_ATTRIBUTE_TAG_INFO tag{};
     if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
     auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
@@ -715,6 +713,19 @@ int32_t cs_revert(const wchar_t* path,int allow_hydration){
     if(state&CF_PLACEHOLDER_STATE_SYNC_ROOT)return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
     if(!allow_hydration&&(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)))
         return HRESULT_FROM_WIN32(ERROR_FILE_OFFLINE);
+    return S_OK;
+}
+// Preflight opens metadata only. The mutating path repeats this same check
+// on its exclusive handle because residency may change after a scan.
+int32_t cs_check_local_revert(const wchar_t* path){
+    auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    return revert_eligibility(h,0);
+}
+int32_t cs_revert(const wchar_t* path,int allow_hydration){
+    ShellRefresh refresh(path);
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    auto eligible=revert_eligibility(h,allow_hydration);
+    if(eligible!=S_OK)return eligible;
     auto hr=CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
     if(SUCCEEDED(hr))refresh.changed=true;
     return hr;

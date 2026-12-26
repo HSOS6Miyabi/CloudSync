@@ -46,6 +46,7 @@ extern "C"{
     fn cs_disconnect(p:*mut c_void,terminal:i32)->i32;
     fn cs_unregister(p:*const u16)->i32;
     fn cs_root_owned(p:*const u16)->i32;
+    fn cs_check_local_revert(p:*const u16)->i32;
     fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
     fn cs_create_version(dir:*const u16,name:*const u16,size:i64,modified:u64,id:*const u8,len:u32)->i32;
@@ -734,6 +735,10 @@ pub fn owned_root(root:&Path)->Result<bool>{
 // It then disconnects the provider and reverts the fully local placeholders.
 pub fn hydrate_tree(root:&Path)->Result<()>{walk_cloud_tree(root,true,false)}
 pub fn revert_tree(root:&Path,allow_hydration:bool)->Result<()>{walk_cloud_tree(root,allow_hydration,true)}
+// No downloads, pin changes, or placeholder conversions during preflight.
+pub(crate) fn check_local_revert_tree(root:&Path)->Result<()>{
+    walk_cloud_tree(root,false,false)
+}
 fn walk_cloud_tree(root:&Path,hydrate:bool,revert:bool)->Result<()>{
     use anyhow::Context;
     use std::os::windows::fs::MetadataExt;
@@ -759,6 +764,11 @@ fn walk_cloud_tree(root:&Path,hydrate:bool,revert:bool)->Result<()>{
                     // Complete hydration before attempting to acquire the
                     // exclusive handle used for reverting the placeholder.
                     if hydrate{keep_local(&p).with_context(||format!("hydrate {}",p.display()))?;}
+                }
+                if !hydrate&&!revert{
+                    let status=hr(unsafe{cs_check_local_revert(wide(&p).as_ptr())})
+                        .with_context(||format!("cannot revert locally: {}. Download all files before uninstalling",p.display()))?;
+                    ensure!(status==0,"placeholder changed during preflight: {}",p.display());
                 }
                 if revert{
                     hr(unsafe{cs_revert(wide(&p).as_ptr(),0)})
@@ -811,6 +821,7 @@ pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<(
         ensure!(std::fs::symlink_metadata(&root)?.file_attributes()&SPECIAL_ATTRS==0,"unresolved sync root");
         return finish_machine_terminal_if_plain(&root);
     }
+    let endpoint_is_local_only=endpoint.is_none();
     let mut provider=if let Some(endpoint)=endpoint{
         let token=token.ok_or_else(||anyhow::anyhow!("access token required to download online-only files"))?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
@@ -823,6 +834,7 @@ pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<(
         provider.disconnect()?;
     }
     drop(provider);
+    if endpoint_is_local_only{check_local_revert_tree(&root)?;}
     // Recheck without network access before invoking an API that deletes
     // dehydrated placeholders. No placeholder is left to remove.
     revert_tree(&root,false)?;
