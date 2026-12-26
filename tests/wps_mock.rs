@@ -253,6 +253,8 @@ struct MockState {
     namespace_rename_503_after_apply: bool,
     #[cfg(feature="owned-wps-loopback-fixture")]
     namespace_duplicate_result_after_apply: bool,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    namespace_omit_renamed_listing_once: bool,
 }
 
 impl MockState {
@@ -345,6 +347,8 @@ impl MockState {
             namespace_rename_503_after_apply: false,
             #[cfg(feature="owned-wps-loopback-fixture")]
             namespace_duplicate_result_after_apply: false,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            namespace_omit_renamed_listing_once: false,
         }
     }
 }
@@ -1062,6 +1066,13 @@ fn handle_list_files(st: &mut MockState, req: &HttpRequest, group: i64) -> Resul
         let wrong=st.nodes.get(&203).ok_or("sdk delete wrong-parent fixture missing")?;
         if wrong.group_id!=group||wrong.parent_id==parent{return Err("sdk delete wrong-parent scope invalid".into())}
         return Ok(HttpResponse::json(200,json!({"result":"ok","files":[wrong.listing_json()],"next_offset":-1})));
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if st.namespace_omit_renamed_listing_once&&offset==0&&parent==ROOT_ID&&
+        st.nodes.values().any(|n|n.group_id==group&&n.parent_id==parent&&n.name=="rename-uncertain.txt"){
+        st.namespace_omit_renamed_listing_once=false;
+        let files:Vec<Value>=st.nodes.values().filter(|n|n.group_id==group&&n.parent_id==parent&&n.name!="rename-uncertain.txt").map(Node::listing_json).collect();
+        return Ok(HttpResponse::json(200,json!({"result":"ok","files":files,"next_offset":-1})));
     }
     let files: Vec<Value> = if offset == 0 {
         st.nodes.values().filter(|n| n.group_id == group && n.parent_id == parent).map(|node|{let mut v=node.listing_json();if !node.is_folder&&(st.omit_listing_sha||st.empty_checksum_target.as_deref()==Some(node.name.as_str())||(st.receipt_interrupted_fault&&node.parent_id==ROOT_ID&&node.name=="receipt-interrupted.txt")){v["fsha"]=json!("")}v}).collect()
@@ -4431,17 +4442,23 @@ fn owned_loopback_namespace_arm_failure_sends_no_mutation() {
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_namespace_rename_503_after_apply_holds_move_and_replay() {
-    owned_namespace_ambiguous_rename_holds_move(false);
+    owned_namespace_ambiguous_rename_holds_move(0);
 }
 
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_namespace_duplicate_ack_holds_move_and_replay(){
-    owned_namespace_ambiguous_rename_holds_move(true);
+    owned_namespace_ambiguous_rename_holds_move(1);
 }
 
 #[cfg(feature="owned-wps-loopback-fixture")]
-fn owned_namespace_ambiguous_rename_holds_move(duplicate:bool){
+#[test]
+fn owned_loopback_namespace_metadata_without_live_listing_holds_move(){
+    owned_namespace_ambiguous_rename_holds_move(2);
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn owned_namespace_ambiguous_rename_holds_move(fault:u8){
     let h=Harness::new();
     let mut sync=open_fixed_owned_deletion_fixture(&h);
     sync_ok(&h,&mut sync);
@@ -4452,13 +4469,17 @@ fn owned_namespace_ambiguous_rename_holds_move(duplicate:bool){
     fs::rename(h.root.join(old),h.root.join(target)).unwrap();
     {
         let mut st=state_lock(&h.server.state);
-        if duplicate{st.namespace_duplicate_result_after_apply=true;}
-        else{st.namespace_rename_503_after_apply=true;}
+        match fault{
+            0=>st.namespace_rename_503_after_apply=true,
+            1=>st.namespace_duplicate_result_after_apply=true,
+            2=>st.namespace_omit_renamed_listing_once=true,
+            _=>panic!("unknown owned fixture fault"),
+        }
     }
     sync.sync(false).expect_err("rename response is ambiguous");
     {
         let st=state_lock(&h.server.state);
-        assert!(!st.namespace_duplicate_result_after_apply&&!st.namespace_rename_503_after_apply);
+        assert!(!st.namespace_duplicate_result_after_apply&&!st.namespace_rename_503_after_apply&&!st.namespace_omit_renamed_listing_once);
     }
     assert_eq!(h.server.node(leaf.id).unwrap().name,"rename-uncertain.txt");
     assert_eq!(h.server.node(leaf.id).unwrap().parent_id,ROOT_ID);

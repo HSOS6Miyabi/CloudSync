@@ -2944,7 +2944,14 @@ impl WpsSync {
         for attempt in 0..8 {
             let metadata = self.client.metadata(file_id)?;
             if metadata.id == file_id && metadata.fname == expected_name && metadata.parentid == expected_parent && metadata.groupid == expected_group {
-                return Ok(metadata);
+                // Metadata's legacy WpsFile defaults are not evidence of a
+                // live root child. Corroborate once using the existing complete
+                // terminal listing of exactly the intended parent. An
+                // ambiguous/missing row holds, not a second mutation.
+                let listed=self.client.observe_delete_target(expected_group,expected_parent,file_id,expected_name)?
+                    .context("WPS namespace completion missing from exact parent listing")?;
+                require_namespace_completion(&metadata,&listed)?;
+                return Ok(listed);
             }
             last = Some(metadata);
             if attempt < 7 {
@@ -5245,6 +5252,31 @@ mod wps_recursive_exclusion_safety_tests{
     assert_eq!(fs::read(clean.join("visible")).unwrap(),b"own synthetic bytes");
     assert_eq!(fs::read(root.join("sibling")).unwrap(),b"own sibling");
  }
+}
+
+fn require_namespace_completion(metadata:&WpsFile,listed:&WpsFile)->Result<()> {
+    ensure!(listed.id>0&&listed.groupid>0&&listed.parentid>=0&&listed.fver>0&&
+        listed.ftype=="file"&&!listed.deleted&&!listed.fname.is_empty()&&listed.fsize>=0,
+        "WPS namespace live listing identity invalid");
+    ensure!(metadata.id==listed.id&&metadata.groupid==listed.groupid&&metadata.parentid==listed.parentid&&
+        metadata.fname==listed.fname&&metadata.fver==listed.fver&&!metadata.deleted&&
+        (metadata.ftype.is_empty()||metadata.ftype=="file")&&metadata.fsize==listed.fsize&&
+        (metadata.mtime==0||metadata.mtime==listed.mtime)&&
+        (metadata.fsha.is_empty()||metadata.fsha.eq_ignore_ascii_case(&listed.fsha)),
+        "WPS namespace metadata and exact live listing differ");
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn namespace_completion_requires_live_exact_listing(){
+    let file=WpsFile{id:1,groupid:2,parentid:0,fname:"item".into(),fver:3,ftype:"file".into(),fsize:9,mtime:8,fsha:"abc".into(),..WpsFile::default()};
+    require_namespace_completion(&file,&file).unwrap();
+    let mut wrong=file.clone();wrong.deleted=true;assert!(require_namespace_completion(&file,&wrong).is_err());
+    let mut wrong=file.clone();wrong.parentid=1;assert!(require_namespace_completion(&file,&wrong).is_err());
+    let mut wrong=file.clone();wrong.id=9;assert!(require_namespace_completion(&file,&wrong).is_err());
+    let mut wrong=file.clone();wrong.fver=4;assert!(require_namespace_completion(&file,&wrong).is_err());
+    let mut wrong=file.clone();wrong.ftype="folder".into();assert!(require_namespace_completion(&file,&wrong).is_err());
+    let mut wrong=file.clone();wrong.fsha="different".into();assert!(require_namespace_completion(&file,&wrong).is_err());
 }
 
 fn rename_content_unchanged(base:&Baseline,node:&RemoteNode)->bool{
