@@ -473,6 +473,36 @@ async fn ordinary_native_localized_edit_counts_chunk_requests_and_preserves_hist
 // Two independently enrolled ordinary clients, one known common baseline,
 // distinct concurrent local edits. Use only normal client/server APIs. Initial
 // stale-revision refusal is allowed; bounded normal retry must preserve both.
+// Owned test-only diagnostic. Exact fixed categories only: no response body,
+// dynamic error, URL, path, token or operation identifier is emitted.
+fn two_client_conflict_category(body:&[u8])->&'static str{
+    match body{
+        b"stale revision"=>"stale_revision",
+        b"remote history changed"=>"history_anchor_or_epoch",
+        b"invalid history anchor"|b"invalid history sequence"=>"history_anchor_invalid",
+        b"local server change not yet indexed"=>"local_unindexed",
+        b"operation identifier reused"=>"identifier_reused",
+        b"invalid mutation"|b"invalid mutation path"|b"invalid manifest"|b"invalid upload ID"=>"invalid_mutation",
+        b"upload is being committed"|b"pending operation"=>"pending_operation",
+        b"upload publication candidate retained; resolve before retry"=>"candidate_retained",
+        b"upload stage has no qualified description; retained"|b"upload stage description absent; retain"=>"stage_description",
+        b"upload stage length changed; retain"=>"stage_length",
+        b"upload differs from mutation"=>"upload_mismatch",
+        b"unsupported owner or ACL"=>"owner_or_acl",
+        b"managed directory must be owned by current user"|b"managed ACL not protected"|b"managed directory ACL grants another principal"=>"private_acl",
+        b"ordinary restore ACL cannot be preserved"|b"ordinary restore ACL changed"=>"acl_preservation",
+        b"private child qualification failed"=>"private_child_qualification",
+        b"fresh server history application scope changed"|b"fresh server private history scope changed"|b"fresh server private history stage scope changed"=>"history_scope",
+        b"pending history version metadata differs"=>"history_metadata",
+        b"ordinary upload recovery retained unchanged prior file and pending stage"=>"ordinary_recovery_hold",
+        b"retired version already exists"=>"retired_occupied",
+        b"destination changed"=>"destination_changed",
+        b"published content differs before ordinary acknowledgement"=>"ordinary_ack_content",
+        b"workspace storage quota exceeded"|b"staging storage quota exceeded"=>"storage_quota",
+        b"insufficient free space for independent upload publication"=>"publish_space",
+        _=>"unknown",
+    }
+}
 #[tokio::test]
 async fn ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits() {
     use std::collections::BTreeSet;
@@ -492,10 +522,13 @@ async fn ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits()
         let (stale,other)=(stale_count.clone(),other_count.clone());
         async move{
             let mutation=request.method()==axum::http::Method::POST&&matches!(request.uri().path(),"/v1/upload"|"/v1/commit");
+            let class=if mutation&&request.uri().path()=="/v1/upload"{"upload"}
+                else if mutation&&request.uri().path()=="/v1/commit"{"commit"}else{"other"};
             let response=next.run(request).await;
             if response.status()!=StatusCode::CONFLICT{return response;}
             let (parts,body)=response.into_parts();
             let bytes=axum::body::to_bytes(body,4096).await.expect("bounded own conflict response");
+            eprintln!("OWN_NATIVE_TWO_CLIENT_409 route={} category={}",class,two_client_conflict_category(&bytes));
             if mutation&&bytes.as_ref()==b"stale revision"{stale.fetch_add(1,Ordering::SeqCst);}
             else{other.fetch_add(1,Ordering::SeqCst);}
             axum::response::Response::from_parts(parts,axum::body::Body::from(bytes))
