@@ -28,15 +28,56 @@
 - WPS SDK 位于 `sdk/rust/` 和 `sdk/java/`。Java 已测试构建使用 JDK 17 或以上；Rust 针对 MSVC x64。
 - 构建优先使用独立的新目标目录、经验证的缓存和锁文件；不覆盖当前产物或未知测试根。
 
-在经确认的干净源码树、已配置 Visual Studio/MSVC x64、Windows SDK、WinApp SDK 及离线依赖的 PowerShell 环境中运行（以下是后续复现命令，不是对当前合并树的重新构建凭证）：
+在经确认的干净源码树、已配置 Visual Studio/MSVC x64、Windows SDK、WinApp SDK 及离线依赖的 PowerShell 环境中运行（以下是后续复现命令，不是对当前合并树的重新构建凭证）。先确认构建工具、依赖以及源码目录下的 `windows/.winapp`。实际 f7bb 构建沿用了预先核验的 1,714 份 WinApp SDK 资产；没有在 CMake 配置时下载/恢复它们。Cargo 的 `--offline` 不约束 CMake 或 WinApp CLI。如缺失，请先独立恢复并确认 SDK 版本、来源和资产，再运行配置；勿覆盖其他人正在使用的 checkout。
 
 ```powershell
-cargo build --release --locked --offline --jobs 64 --target x86_64-pc-windows-msvc -p cloudsync -p wps365-sdk --bin cloudsync --bin nwafu-captcha --features cloudsync/webdav-http3,cloudsync/resident-preview-worker --target-dir <新独立Rust输出目录>
-cmake -S windows -B <新独立GUI输出目录> -A x64
-cmake --build <新独立GUI输出目录> --config Release --parallel 8 --target CloudSyncDesktop CloudSyncShell CloudSyncShellHost CloudSyncThumbnail
+$src = (Resolve-Path .).Path
+$buildRoot = Join-Path (Split-Path $src -Parent) ("cloudsync-build-" + (Get-Date -Format yyyyMMdd-HHmmss))
+$rustTarget = Join-Path $buildRoot 'rust'
+$guiTarget = Join-Path $buildRoot 'gui'
+$packageBuild = Join-Path $buildRoot 'package-build'
+$packageOutput = Join-Path $buildRoot 'installer'
+if (Test-Path -LiteralPath $buildRoot) { throw 'Choose a new build root' }
+New-Item -ItemType Directory -Path $buildRoot,$packageBuild | Out-Null
+
+# 在启用 webdav-http3 时，reqwest 0.13.5 要求编译 opt-in。
+# 本版实际构建使用 --cfg reqwest_unstable；保留其他既有 RUSTFLAGS。
+if ($env:RUSTFLAGS -notmatch '\breqwest_unstable\b') {
+    $env:RUSTFLAGS = ("$env:RUSTFLAGS --cfg reqwest_unstable").Trim()
+}
+cargo build --release --locked --offline --jobs 64 --target x86_64-pc-windows-msvc -p cloudsync -p wps365-sdk --bin cloudsync --bin nwafu-captcha --features cloudsync/webdav-http3,cloudsync/resident-preview-worker --target-dir $rustTarget
+if ($LASTEXITCODE -ne 0) { throw 'Rust build failed' }
+
+$winapp = (Get-Command winapp.exe -ErrorAction Stop).Source
+if (!(Test-Path -LiteralPath (Join-Path $src 'windows/.winapp/include/winrt/Microsoft.UI.Xaml.h'))) {
+    throw 'Restore and verify Windows App SDK assets in this isolated source tree first'
+}
+cmake -S (Join-Path $src 'windows') -B $guiTarget -G 'Visual Studio 18 2026' -A x64 "-DWINAPP_CLI=$winapp"
+if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+cmake --build $guiTarget --config Release --target CloudSyncDesktop CloudSyncShell CloudSyncShellHost CloudSyncThumbnail --parallel 8 -- /nr:false
+if ($LASTEXITCODE -ne 0) { throw 'GUI build failed' }
+
+# 在同一 target 下检查两个 Rust 文件，并核对七个 GUI 文件与同源 PE。
+# 不允许 build.ps1 因找不到 helper 自动启动另一个 Cargo 构建。
+$agentPath = Join-Path $rustTarget 'x86_64-pc-windows-msvc/release/cloudsync.exe'
+$captchaPath = Join-Path (Split-Path $agentPath -Parent) 'nwafu-captcha.exe'
+if (!(Test-Path -LiteralPath $agentPath -PathType Leaf) -or !(Test-Path -LiteralPath $captchaPath -PathType Leaf)) {
+    throw 'Agent and captcha helper must come from the same Rust target'
+}
+$guiArtifacts = Join-Path $guiTarget 'Release'
+$guiFiles = @('CloudSyncDesktop.exe','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','Microsoft.WindowsAppRuntime.Bootstrap.dll','WebView2Loader.dll','Microsoft.Web.WebView2.Core.dll')
+foreach ($name in $guiFiles) {
+    if (!(Test-Path -LiteralPath (Join-Path $guiArtifacts $name) -PathType Leaf)) { throw "Missing GUI artifact: $name" }
+}
+
+# 选择已校验的 x64 Windows App Runtime 安装程序及实际 Inno Setup 6.7.4 编译器。
+$runtimeInstaller = (Resolve-Path -LiteralPath (Read-Host 'Verified Windows App Runtime installer path')).Path
+$innoCompiler = (Resolve-Path -LiteralPath (Read-Host 'Verified ISCC.exe path')).Path
+pwsh -File windows/installer/build.ps1 -BuildDirectory $packageBuild -AgentPath $agentPath -GuiArtifactDirectory $guiArtifacts -OutputDirectory $packageOutput -RuntimeInstaller $runtimeInstaller -InnoCompiler $innoCompiler -Architecture x64
+if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
 ```
 
-按 `windows/installer/build.ps1` 的现有参数选择同一提交的 CLI/GUI 产物、合格运行库和 Inno 编译器，创建新独立输出目录；默认普通包不包括 Worker/MSIX。`resident-preview-worker` 编译 feature 不表示 Worker 可执行文件已安装。实际工具链、完整命令与验收记录见交接人提供的本地详细手册。
+按原始哈希和架构验证同一提交的 CLI/GUI、合格运行库、依赖和实际安装包成员。上述参数与 M1 包装器一致，实际 f7bb 出包采用了同源阶段清单及独立编译输入核验；它不会因文档修复而成为新 main 的构建。默认普通包不包括 Worker/MSIX。`resident-preview-worker` 编译 feature 不表示 Worker 可执行文件已安装。实际完整命令与验收记录见本地详细手册。
 
 ### 后续验收原则
 
@@ -44,7 +85,7 @@ cmake --build <新独立GUI输出目录> --config Release --parallel 8 --target 
 
 ## 待办事项（按业务优先级）
 
-1. **真实 WPS365：** 通过正常 UI 登录/续期、明确选择专用非根文件夹，实际上传、与独立下载逐字节比对，秒传开关、恢复、回收站双向删除和还原；不能以 mock 验收代替。保存卡片通用测试可能回落至首目录，后续只读修复候选已独立提交 `99dc780085944ae502474ff9bc0eca95bd451c06`（未编译/未合入本主线）；写测应从明确选择单个目录的向导进行。
+1. **真实 WPS365：** 通过正常 UI 登录/续期、明确选择专用非根文件夹，实际上传、与独立下载逐字节比对，秒传开关、恢复、回收站双向删除和还原；不能以 mock 验收代替。保存卡片通用测试可能回落至首目录，后续只读修复候选已在本机独立提交 `99dc780085944ae502474ff9bc0eca95bd451c06`（本地特有提交，未推送、未编译、未合入本主线；请从本机详细交接获取，洁净 clone 无须此提交）；写测应从明确选择单个目录的向导进行。
 2. **实际全局安装/升级/卸载：** 新的独立干净 Windows、正常 UAC、卸载取消不改变系统、活动根正确阻断，已加载 Explorer DLL 的代际升级、真实根与叶子占位符脱离、隐藏辅助控制台、无强制重启。独立 R4 卸载诊断候选与安装器纯解析 18/18 不能代替 Inno 真正运行。旧根必须确认归属，不能为通过卸载强制移除。
 3. **Explorer：** 实际刷新和同文件状态图标组合（详细/大/中/小视图），排除、失败、冲突；每文件四种预处理器图标的 R4 C++ 静态断言已通过，但真实 WinRT 发布、ID2/多图标注册、进度列、Win11 现代菜单和清除语义仍待实际测试。
 4. **跨设备 PDF/MP4 等缩略图：** 接入可信签名 Worker、真实认证 managed session、目录/版本/renderer 策略与共享发布授权、密钥和撤销生命周期；第二设备冷读只取缩略图，不下载原文件。缺授权默认拒绝。独立 Worker 打包 R6 和认证目录元数据 R3 未编译或合并，现有包不包含 Worker，不宣称跨机验证。
