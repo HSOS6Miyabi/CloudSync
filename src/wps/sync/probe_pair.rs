@@ -148,7 +148,15 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         scoped.options.insert("cloud_files".into(), "false".into());
         let name = format!("probe-{}.txt", uuid::Uuid::new_v4().simple());
         let path = format!("{folder}/{name}");
-        let bytes = format!("CloudSync pair {}\n", uuid::Uuid::new_v4()).into_bytes();
+        let mut bytes = format!("CloudSync pair {}\n", uuid::Uuid::new_v4()).into_bytes();
+        if fod {
+            // Known non-periodic data spans both 4 KiB and 64 KiB boundaries.
+            // Only the synthetic file uploaded below may be read by this probe.
+            let mut data = blake3::Hasher::new();
+            data.update(&bytes);
+            bytes.resize(128 * 1024 + 313, 0);
+            data.finalize_xof().fill(&mut bytes);
+        }
         let hash = blake3::hash(&bytes).to_hex().to_string();
         let set = |pass, receipt, prior, local_hash: &str| {
             EXPECTED.replace(Some(Expected {
@@ -246,6 +254,20 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                         && base.group_id == group && (base.remote_id, base.fver) == receipt,
                     "unverified placeholder"
                 );
+                stage = "stage=pair-ranges";
+                let first = b.client.read_range(group, receipt.0, 0, 256)?;
+                let second = b.client.read_range(group, receipt.0, 64, 64)?;
+                ensure!(
+                    first == bytes[..256] && second == first[64..128],
+                    "overlapping prefix"
+                );
+                for (offset, len) in [(4081usize, 97), (65531, 513), (bytes.len() - 317, 317)] {
+                    let part = b.client.read_range_with_size(
+                        group, receipt.0, offset as u64, len, Some(bytes.len() as u64),
+                    )?;
+                    ensure!(part == bytes[offset..offset + len], "remote range");
+                }
+                ensure!(cloud::placeholder_on_disk_bytes(&file)? == Some(0), "unexpected hydration");
                 stage = "stage=pair-detach";
                 b.detach()?;
                 cloud::ensure_retirement_unregistered_root(&b.w.root)?;
@@ -381,7 +403,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                 "absence"
             );
             empty()?;
-            if fod { println!("WPS PLACEHOLDER DETACH VERIFIED"); }
+            if fod { println!("WPS OVERLAPPING RANGES VERIFIED\nWPS PLACEHOLDER DETACH VERIFIED"); }
             return Ok(());
         }
         bail!("missing revision")
