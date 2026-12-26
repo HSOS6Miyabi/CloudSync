@@ -296,5 +296,7 @@ target_compile_options(CloudSyncExplorerJointProcessorProjectionTest PRIVATE /ut
 # Pure agent-output contracts; opt-in, no product launch, no install, no registration.
 add_executable(CloudSyncAgentLineFramerContractTest EXCLUDE_FROM_ALL agent_line_framer_contract_test.cpp)
 target_compile_options(CloudSyncAgentLineFramerContractTest PRIVATE /utf-8 /W4)
+add_executable(CloudSyncNotificationPayloadTest EXCLUDE_FROM_ALL ../tests/notification_payload.cpp)
+target_compile_options(CloudSyncNotificationPayloadTest PRIVATE /utf-8 /W4)
 add_executable(CloudSyncAgentExitDrainContractTest EXCLUDE_FROM_ALL agent_exit_drain_contract_test.cpp)
 target_compile_options(CloudSyncAgentExitDrainContractTest PRIVATE /utf-8 /W4)
