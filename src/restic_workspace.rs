@@ -698,6 +698,11 @@ mod tests{
         };
         let mounted=Mounted::open(&root,&t.path().join("state"),&cfg,password,"mount-test").unwrap();
         mounted.attach(Some(&snap.id),"workspace").unwrap();
+        #[cfg(feature="owned-hosted-registration-witness")]
+        {
+            eprintln!("HOSTED_REGISTRATION_WITNESS_CHECKPOINT phase=after_attach");
+            cloud::observe_owned_hosted_registration(&witness_root,&witness_id);
+        }
         let p=root.join("file.bin");
         assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
         assert_eq!(fs::read(&p).unwrap(),bytes);
@@ -721,10 +726,12 @@ mod tests{
         let mut mounted=mounted;
         #[cfg(feature="owned-hosted-registration-witness")]
         {
-            // This is a separate observation, not a fallback or detach authority.
+            // These are separate observations, not fallback or detach authority.
+            eprintln!("HOSTED_REGISTRATION_WITNESS_CHECKPOINT phase=before_detach");
             cloud::observe_owned_hosted_registration(&witness_root,&witness_id);
             let detached=mounted.detach();
             if detached.is_err(){
+                eprintln!("HOSTED_REGISTRATION_WITNESS_CHECKPOINT phase=after_detach_failure");
                 cloud::observe_owned_hosted_registration(&witness_root,&witness_id);
             }
             detached.unwrap();
