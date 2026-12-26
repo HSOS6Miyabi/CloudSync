@@ -378,3 +378,54 @@ fn native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range()->Re
  ensure!(m.generation==3&&m.entries.is_empty()&&m.tombstones.len()==2&&fs::read_dir(store_path.join("logical"))?.next().is_none(),"fixture tombstone/original boundary");
  println!("NATIVE_REFERENCE_INVALIDATION_PASS pdf_mp4=2 same_parent_rename=2 parent_directory_version_digest_denied=16 current_tombstones=2 no_revival=2 stale_ranges=0 remote_parent_manifest_only=4");Ok(())
 }
+
+
+// Positive parent relocation is explicit immutable repacking, not accepting
+// a stale old-placement record. Reference-only fixture, no source renderer.
+#[test]
+fn native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin()->Result<()>{
+ ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"synthetic scope required");
+ let b=native_reference_binding()?;let writer=native_reference_codec(&b)?;
+ let specs=vec![("media/owned-pattern.pdf".to_owned(),548,h(b"PDF relocation reference metadata")),("media/owned-pattern.mp4".to_owned(),33020,h(b"MP4 relocation reference metadata"))];
+ let profile_a=ProfileBinding{profile:"relocation-publisher-a".into(),root_identity:"relocation-root-a".into()};let idx_a=native_reference_index(&b,profile_a.clone(),&specs)?;
+ let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;security::local_ntfs(&root)?;let store_path=root.join("repo");let stage=root.join("stage");security::create_private(&stage)?;
+ let id=h(b"isolated two-process reference fixture only v1");let grant=Grant{root:store_path.clone(),binding:b.clone(),repo:id.clone()};let store=LocalManagedRepository::initialize(&store_path,b.clone(),&id,&grant)?;
+ let mut records=Vec::new();let mut pngs=BTreeMap::new();for(i,(path,_,_))in specs.iter().enumerate(){let png=fixture_png(0x8117+(i as u64)*17)?;let t=capture(&idx_a,&profile_a,path)?;records.push(seed_native_reference_preview_for_cold_test(&idx_a,&t,&png,&writer)?);pngs.insert(path.clone(),png);}
+ let builder=PackBuilder::new(stage,immutable_pack::DEFAULT_PREVIEW_SOFT)?;let(packs,entries)=builder.build(Domain::Preview,&records,GroupMode::Directory,&writer)?;
+ let zero=Manifest{generation:0,binding_id:crate::repository_key_codec::pack_binding(&b)?,entries:BTreeMap::new(),packs:BTreeMap::new(),tombstones:BTreeMap::new()};let first=immutable_pack::append_generation(&store,&zero,&packs,entries,&writer)?;
+ ensure!(first.entries.len()==2&&first.entries.values().all(|e|e.identity.encrypted),"fixture encrypted references unavailable");drop(store);drop(writer);
+ let remote=LocalManagedRepository::open(&store_path,b.clone(),&id,&grant)?;let reader=native_reference_codec(&b)?;
+ let profile=ProfileBinding{profile:"relocation-reader-b".into(),root_identity:"relocation-root-b".into()};let old_idx=native_reference_index(&b,profile.clone(),&specs)?;
+ let new_parent=h(b"fixture independently changed containing-folder parent");let mut new_map=BTreeMap::new();let mut new_paths=BTreeMap::new();let mut relocated=Vec::new();let mut historical_ranges=BTreeMap::new();
+ use crate::local_managed_repository::{fixture_reset_preview_access_counts as reset,fixture_preview_access_counts as counts};
+ for(path,_,_)in &specs{
+  let c=old_idx.current(&profile,path).context("old reference")?;let e=first.entries.get(&format!("preview:{}",c.logical_id)).context("old record")?;let p=first.packs.get(&e.pack_id).context("old pack")?;
+  ensure!(c.parent_id!=new_parent&&e.placement.parent_id==c.parent_id,"fixture old parent placement mismatch");
+  historical_ranges.insert(c.logical_id.clone(),remote.read_range(p,e.offset,e.stored_len)?);
+  let mut moved=c.clone();moved.parent_id=new_parent.clone();moved.relative_path=format!("new-parent/{path}");new_paths.insert(path.clone(),moved.relative_path.clone());new_map.insert(moved.relative_path.clone(),moved);
+  // The stored encrypted record is copied and only placement is changed.
+  relocated.push(immutable_pack::copy_committed_live_record(&remote,&first.binding_id,first.generation,&c.logical_id,Domain::Preview,&reader)?.with_placement(Placement{parent_id:new_parent.clone(),temperature:e.placement.temperature})?);
+ }
+ let new_idx=NativeReferenceIndex{shared:old_idx.shared,index:Index(new_map)};
+ for(path,_,_)in &specs{let old=capture(&old_idx,&profile,path)?;let new=capture(&new_idx,&profile,&new_paths[path])?;ensure!(source_identity(&old)?==source_identity(&new)?,"parent relocation changed portable source identity");reset();ensure!(read_preview(&remote,&new_idx,&new,first.generation,&reader).is_err()&&counts()==(0,0),"old manifest readable under new parent before relocation");}
+ let(p,e)=builder.build(Domain::Preview,&relocated,GroupMode::Directory,&reader)?;let second=immutable_pack::relocate_generation(&remote,&first,&p,e,&reader)?;
+ ensure!(second.generation==2&&second.tombstones==first.tombstones&&second.entries.len()==2&&remote.latest_pack()?==2,"relocated manifest/head mismatch");
+ let old_packs=first.entries.values().map(|e|e.pack_id.clone()).collect::<std::collections::BTreeSet<_>>();let new_packs=second.entries.values().map(|e|e.pack_id.clone()).collect::<std::collections::BTreeSet<_>>();ensure!(old_packs.is_disjoint(&new_packs),"relocation must publish new immutable packs");
+ for(path,_,_)in &specs{
+  let old=capture(&old_idx,&profile,path)?;let new=capture(&new_idx,&profile,&new_paths[path])?;let logical=&new.current.logical_id;let key=format!("preview:{logical}");let a=&first.entries[&key];let z=&second.entries[&key];let p=second.packs.get(&z.pack_id).context("relocated pack")?;
+  ensure!(a.identity==z.identity&&a.stored_digest==z.stored_digest&&a.stored_len==z.stored_len&&z.placement.parent_id==new_parent&&p.class.parent_id==new_parent,"relocation changed source identity/revision/ciphertext or placement");
+  let bytes=remote.read_range(p,z.offset,z.stored_len)?;ensure!(bytes==historical_ranges[logical]&&h(&bytes)==z.stored_digest,"relocation changed actual encrypted bytes");
+  reset();ensure!(read_preview(&remote,&new_idx,&new,second.generation,&reader)?.bytes==pngs[path]&&counts().0==0&&counts().1>0,"new parent reference unavailable");
+  reset();ensure!(read_preview_batch(&remote,&new_idx,&[&new],second.generation,&reader)?[logical].bytes==pngs[path]&&counts().0==0&&counts().1>0,"new parent batch unavailable");
+  reset();ensure!(read_preview(&remote,&new_idx,&old,second.generation,&reader).is_err()&&read_preview(&remote,&new_idx,&new,first.generation,&reader).is_err()&&counts()==(0,0),"stale old ticket or manifest touched record range under new authority");
+  reset();ensure!(read_preview(&remote,&old_idx,&old,first.generation,&reader)?.bytes==pngs[path]&&counts().0==0&&counts().1>0,"historical pinned generation lost its reference");
+ }
+ // Pure plans: both generations pinned, then only current pinned. Physical
+ // inventory here is complete only for this owned fixture. Never delete bytes.
+ let pinned=immutable_pack::global_prune_plan(&second.packs,&[second.clone(),first.clone()],true,0,u64::MAX,u64::MAX)?;
+ ensure!(pinned.whole_dead.is_empty()&&pinned.repack.iter().all(|r|!old_packs.contains(&r.pack_id)),"old pinned pack planned dead or relocation credit");
+ let current_only=immutable_pack::global_prune_plan(&second.packs,&[second.clone()],true,0,u64::MAX,u64::MAX)?;
+ ensure!(current_only.whole_dead==old_packs,"released old pin not represented by pure plan");
+ ensure!(old_packs.iter().all(|id|store_path.join("packs").join(id).is_file())&&fs::read_dir(store_path.join("logical"))?.next().is_none(),"planner changed physical pack or original object");
+ println!("NATIVE_REFERENCE_RELOCATION_PASS pdf_mp4=2 encrypted_bytes_preserved=2 new_parent_single_and_batch=4 old_authority_denied=4 historical_refs=2 physical_gc=0");Ok(())
+}
