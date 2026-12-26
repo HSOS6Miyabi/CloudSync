@@ -40,6 +40,7 @@
 #include <string>
 #include "agent_line_framer.h"
 #include "wps_thumbnail_policy.h"
+#include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
 #include "local_build_identity_label.h"
 #include "wps_login_action_grid.h"
@@ -1163,7 +1164,7 @@ ShellSelection lookup_shell_selection(std::wstring const& path){
     return selection;
 }
 // ---- WPS cloud media preview helpers (loopback HTTP, no file content) -----
-struct CloudHttpResponse{DWORD status=0;std::string body;std::wstring contentType,thumbnailSource,error;};
+using ::cloudsync_desktop_cloud_http::cloud_http_get;
 std::string utf8_bytes(std::wstring const& value){
     if(value.empty())return {};
     int n=WideCharToMultiByte(CP_UTF8,0,value.data(),static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
@@ -1323,46 +1324,6 @@ bool parse_cloud_listening_endpoint(std::string const& raw,std::wstring& endpoin
     if(end==pos||end-pos>5)return false;
     auto value=std::stoul(raw.substr(pos,end-pos));if(value<1||value>65535)return false;
     port=static_cast<unsigned short>(value);endpoint=L"http://127.0.0.1:"+std::to_wstring(value);return true;
-}
-CloudHttpResponse cloud_http_get(std::wstring const& pathAndQuery,unsigned short port,std::wstring const& token,size_t maxBytes){
-    CloudHttpResponse out;
-    HINTERNET session=WinHttpOpen(L"CloudSyncDesktop/1.0",WINHTTP_ACCESS_TYPE_NO_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
-    if(!session){out.error=L"cannot initialize the local HTTP client";return out;}
-    WinHttpSetTimeouts(session,5000,5000,20000,20000);
-    HINTERNET connection=nullptr,request=nullptr;
-    auto close=[&](){if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);};
-    connection=WinHttpConnect(session,L"127.0.0.1",port,0);
-    if(!connection){out.error=L"cannot connect to the local cloud media server";close();return out;}
-    request=WinHttpOpenRequest(connection,L"GET",pathAndQuery.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,0);
-    if(!request){out.error=L"cannot create the local cloud media request";close();return out;}
-    std::wstring headers=L"Authorization: Bearer "+token+L"\r\nAccept: application/json, image/*\r\nCache-Control: no-store\r\n";
-    if(!WinHttpSendRequest(request,headers.c_str(),static_cast<DWORD>(headers.size()),WINHTTP_NO_REQUEST_DATA,0,0,0)||!WinHttpReceiveResponse(request,nullptr)){
-        out.error=L"the local cloud media server did not respond";close();return out;
-    }
-    DWORD status=0,statusSize=sizeof(status);
-    if(!WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&status,&statusSize,WINHTTP_NO_HEADER_INDEX)){
-        out.error=L"the local cloud media server returned an invalid response";close();return out;
-    }
-    out.status=status;
-    auto read_header=[&](wchar_t const* name,std::wstring& target){
-        DWORD size=0;WinHttpQueryHeaders(request,WINHTTP_QUERY_CUSTOM,name,nullptr,&size,WINHTTP_NO_HEADER_INDEX);
-        if(GetLastError()!=ERROR_INSUFFICIENT_BUFFER||!size)return;
-        std::wstring value(size/sizeof(wchar_t)+1,L'\0');
-        if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CUSTOM,name,value.data(),&size,WINHTTP_NO_HEADER_INDEX)){
-            while(!value.empty()&&value.back()==L'\0')value.pop_back();target=value;
-        }
-    };
-    read_header(L"Content-Type",out.contentType);read_header(L"x-cloudsync-thumbnail-source",out.thumbnailSource);
-    for(;;){
-        DWORD available=0;
-        if(!WinHttpQueryDataAvailable(request,&available)){out.error=L"the local cloud media response was interrupted";close();return out;}
-        if(!available)break;
-        if(out.body.size()+available>maxBytes){out.error=L"the response is too large to display";close();return out;}
-        std::string chunk(available,'\0');DWORD read=0;
-        if(!WinHttpReadData(request,chunk.data(),available,&read)){out.error=L"the local cloud media response was interrupted";close();return out;}
-        if(!read)break;out.body.append(chunk.data(),read);
-    }
-    close();return out;
 }
 std::vector<std::pair<std::wstring,std::wstring>> format_cloud_properties(Windows::Data::Json::JsonObject const& root){
     std::vector<std::pair<std::wstring,std::wstring>> rows;
@@ -4661,7 +4622,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto snap=cloud_http_get(L"/v1/snapshot",port,token,64*1024*1024);
         if(snap.status==0)return fail(ui::tr(L"The local cloud media server did not respond."));
         if(snap.status==401)return fail(ui::tr(L"The local cloud media server rejected its access token. Reconnect WPS 365."));
-        if(snap.status!=200)return fail(ui::tr(L"Could not read the WPS synchronized index.")+L" (HTTP "+std::to_wstring(snap.status)+L")");
+        if(!snap.has_success_body())return fail(ui::tr(L"Could not read the WPS synchronized index.")+L" (HTTP "+std::to_wstring(snap.status)+L")");
         std::string entry;std::wstring actual=relative;
         if(!json_find_snapshot_entry(snap.body,relative,entry)){
             if(!snapshot_entry_name_ci(snap.body,relative,actual)||!json_find_snapshot_entry(snap.body,actual,entry))
@@ -4678,7 +4639,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         for(char c:sizeText)if(c<'0'||c>'9')return fail(ui::tr(L"The synchronized index entry has an invalid size."));
         auto query=L"path="+widen_text(url_encode(actual))+L"&modified="+widen_text(modifiedText)+L"&size="+widen_text(sizeText)+L"&hash="+widen_text(hash);
         auto thumb=cloud_http_get(L"/v1/thumbnail?"+query+L"&max_edge=256",port,token,8*1024*1024);
-        if(thumb.status==200&&!thumb.body.empty()){
+        if(thumb.has_success_body()){
             result.thumbnailOk=true;result.thumbnail=std::move(thumb.body);
             auto source=lower_copy(trim_copy(thumb.thumbnailSource));
             if(source==L"cloud"){
@@ -4701,7 +4662,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             result.thumbnailNote=ui::tr(L"Thumbnail request failed.")+L" (HTTP "+std::to_wstring(thumb.status)+L") "+ui::tr(L"Thumbnail policy: ")+wps_thumbnail_policy_label(policy)+L".";
         }
         auto props=cloud_http_get(L"/v1/wps/properties?"+query,port,token,4*1024*1024);
-        if(props.status==200&&!props.body.empty()){
+        if(props.has_success_body()){
             try{
                 auto root=Windows::Data::Json::JsonObject::Parse(to_hstring(props.body));
                 result.properties=format_cloud_properties(root);result.propertiesOk=!result.properties.empty();
