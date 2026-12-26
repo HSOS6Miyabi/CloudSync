@@ -422,10 +422,10 @@ impl Action {
 // A verified removal no longer owns the old pathname. Do not clear/write
 // its volatile status: the item is absent, or that name might already belong
 // to a new object. The existing advisory view refresh remains independent.
-fn verified_action_feedback_with(path:&Path,namespace_removal:bool,feedback:Option<cloud::ShellFeedbackState>,
+fn verified_action_feedback_with(path:&Path,refresh_only:bool,feedback:Option<cloud::ShellFeedbackState>,
     publish:impl FnOnce(&Path,cloud::ShellFeedbackState),refresh:impl FnOnce(&Path)){
     if let Some(state)=feedback{
-        if !namespace_removal{publish(path,state);}
+        if !refresh_only{publish(path,state);}
         refresh(path);
     }
 }
@@ -702,9 +702,50 @@ fn ordinary_download_fallback_retains_nonordinary_and_identity_changed()->Result
 /// Publish a planned absent ordinary destination without replacing a late arrival.
 /// The caller must still establish its ordinary workspace/path invariants; this
 /// is a no-clobber leaf publication, not an ancestor lease or an existing-file CAS.
-fn persist_absent_ordinary_download(file:tempfile::NamedTempFile,dest:&Path,path:&str)->Result<()>{
-    file.persist_noclobber(dest).map_err(|e|anyhow!("replace local file {path}: {}",e.error))?;
-    Ok(())
+// Identity is advisory for Explorer only; neither unavailable metadata nor
+// an identity mismatch changes the existing no-clobber download result.
+#[cfg(any(windows,test))]
+fn matched_creation_stage(before:Option<(String,String)>,published:Option<(String,String)>)->Option<String>{
+    let before=before?;
+    if before.0.is_empty()||before.1.is_empty()||published.as_ref()!=Some(&before){return None;}
+    Some(before.0)
+}
+fn verified_creation_baseline(stage:Option<String>,baseline_key:&str)->Option<String>{
+    stage.filter(|id|!id.is_empty()&&id==baseline_key)
+}
+fn verified_creation_current(verified:Option<&str>,current:Option<&str>)->bool{
+    verified.is_some_and(|id|!id.is_empty()&&current==Some(id))
+}
+fn persist_absent_ordinary_download(file:tempfile::NamedTempFile,dest:&Path,path:&str)->Result<Option<String>>{
+    #[cfg(windows)]
+    let before=seed_only_source_identity(file.as_file()).ok();
+    let published=file.persist_noclobber(dest).map_err(|e|anyhow!("replace local file {path}: {}",e.error))?;
+    // NamedTempFile returns its file handle. Observe the actual staged file
+    // identity before and through publication, never an unrelated same-byte
+    // arrival observed later by a pathname readback. Drop as before.
+    #[cfg(windows)]
+    {Ok(matched_creation_stage(before,seed_only_source_identity(&published).ok()))}
+    #[cfg(not(windows))]
+    {drop(published);Ok(None)}
+}
+
+#[test]
+fn absent_download_display_witness_requires_same_stage_full_id_and_baseline(){
+    let key=|legacy:&str,full:&str|Some((legacy.to_owned(),full.to_owned()));
+    assert_eq!(matched_creation_stage(key("a","full-a"),key("a","full-a")),Some("a".into()));
+    assert!(matched_creation_stage(key("a","full-a"),key("b","full-b")).is_none());
+    assert!(matched_creation_stage(key("a","full-a"),key("a","full-b")).is_none());
+    assert!(matched_creation_stage(None,key("a","full-a")).is_none());
+    assert!(matched_creation_stage(key("a","full-a"),None).is_none());
+    assert!(matched_creation_stage(key("","full-a"),key("","full-a")).is_none());
+    assert_eq!(verified_creation_baseline(Some("a".into()),"a"),Some("a".into()));
+    assert!(verified_creation_baseline(Some("a".into()),"same-byte-newcomer").is_none());
+    assert!(verified_creation_baseline(None,"a").is_none());
+    assert!(verified_creation_current(Some("a"),Some("a")));
+    assert!(!verified_creation_current(Some("a"),Some("replacement")));
+    assert!(!verified_creation_current(None,Some("a")));
+    assert!(!verified_creation_current(Some("a"),None));
+    assert!(!verified_creation_current(Some(""),Some("")));
 }
 
 #[cfg(test)]
@@ -728,8 +769,16 @@ fn ordinary_absent_download_never_clobbers_late_arrival()->Result<()>{
     let absent=t.path().join("absent.bin");
     let mut staged=tempfile::NamedTempFile::new_in(t.path())?;
     staged.write_all(b"remote synthetic")?;
-    persist_absent_ordinary_download(staged,&absent,"absent.bin")?;
+    let witness=persist_absent_ordinary_download(staged,&absent,"absent.bin")?;
     assert_eq!(fs::read(&absent)?,b"remote synthetic");
+    #[cfg(windows)]
+    {
+        let actual_key=model::file_key(&absent,&fs::symlink_metadata(&absent)?);
+        assert_eq!(witness.as_deref(),Some(actual_key.as_str()));
+        assert!(!actual_key.is_empty());
+    }
+    #[cfg(not(windows))]
+    assert!(witness.is_none());
     Ok(())
 }
 
@@ -3751,10 +3800,12 @@ impl WpsSync {
     }
 
     fn apply_download(&mut self, path: &str, remote: &BTreeMap<String, RemoteNode>, expected_local: Option<&Entry>) -> Result<()> {
-        self.apply_download_with_progress(path,remote,expected_local,None)
+        let mut ignored_feedback=None;
+        self.apply_download_with_progress(path,remote,expected_local,None,&mut ignored_feedback)
     }
 
-    fn apply_download_with_progress(&mut self,path:&str,remote:&BTreeMap<String,RemoteNode>,expected_local:Option<&Entry>,progress:Option<&TransferProgress>)->Result<()>{
+    fn apply_download_with_progress(&mut self,path:&str,remote:&BTreeMap<String,RemoteNode>,expected_local:Option<&Entry>,progress:Option<&TransferProgress>,created_feedback_id:&mut Option<String>)->Result<()>{
+        *created_feedback_id=None;
         let node = self.resolve_remote_node(remote, path, "file")?;
         let seed_only=self.seed_only_scope.is_some();
         if !seed_only{
@@ -3815,6 +3866,7 @@ impl WpsSync {
         self.ensure_local_unchanged(path, expected_local)?;
         let expected_hash = download.hash.clone();
         let downloaded_size = download.size;
+        let mut created_stage_id=None;
         let mut held_download=if seed_only{
             self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadPublication;
             #[cfg(windows)]
@@ -3824,7 +3876,7 @@ impl WpsSync {
         }else if expected_local.is_none(){
             // Another local writer may create this path after our last inspection.
             // Do not remove or overwrite a newly appeared item, including a placeholder.
-            persist_absent_ordinary_download(download.file,&dest,path)?;
+            created_stage_id=persist_absent_ordinary_download(download.file,&dest,path)?;
             None
         }else{
             // The provider owns placeholder replacement. Never unlink a
@@ -3851,12 +3903,16 @@ impl WpsSync {
         self.remove_baseline_tree(path)?;
         self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
         self.save_baseline(path, &base)?;
+        // This is a presentation receipt only. A same-byte newcomer may have
+        // passed the ordinary path readback; never grant it the old transfer.
+        let verified_created=verified_creation_baseline(created_stage_id,&base.local_file_key);
         self.baseline.insert(path.to_owned(), base);
         if seed_only{
             self.seed_only_download_held=Some(held_download.take().context("saved-seed held download unavailable after baseline")?);
             self.seed_only_download_witness=Some((downloaded_size,expected_hash));
         }
         Self::activity(path, "downloaded", downloaded_size);
+        *created_feedback_id=verified_created;
         Ok(())
     }
 
@@ -4025,7 +4081,7 @@ impl WpsSync {
         Ok(())
     }
 
-    fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,progress:Option<&TransferProgress>,representation_pending:&mut bool) -> Result<()> {
+    fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,progress:Option<&TransferProgress>,representation_pending:&mut bool,created_feedback_id:&mut Option<String>) -> Result<()> {
         self.client.check_bound_sync_session()?;
         let action_path = action.path().to_owned();
         let is_update = matches!(&action, Action::UpdateFile { .. });
@@ -4297,7 +4353,7 @@ impl WpsSync {
             }
             Action::DownloadFile { path } => {
                 let expected = local.get(&path);
-                self.apply_download_with_progress(&path, remote, expected,progress)
+                self.apply_download_with_progress(&path, remote, expected,progress,created_feedback_id)
             }
             Action::CreatePlaceholder { path } => self.apply_create_placeholder(&path, remote),
             Action::UpdatePlaceholder { path } => self.apply_update_placeholder(&path, local, remote),
@@ -4558,17 +4614,11 @@ impl WpsSync {
             let planned_local=local.get(action.path());
             let callback=explorer.begin(&target,planned_local.map(|entry|entry.file_key.as_str()),planned_local.is_none());
             let namespace_removal=action.namespace_removal();
-            // An absent ordinary download may obtain a new native witness
-            // only from its own verified, committed local-file baseline.
-            let new_download_path=(matches!(&action,Action::DownloadFile{..})&&!local.contains_key(action.path()))
-                .then(||action.path().to_owned());
+            let absent_download=matches!(&action,Action::DownloadFile{..})&&!local.contains_key(action.path());
             let mut representation_pending=false;
-            let result=self.apply_action(action, &local, &remote, callback.as_ref(),&mut representation_pending);
-            let verified_new_id=if result.is_ok(){
-                new_download_path.as_ref().and_then(|path|self.baseline.get(path))
-                    .filter(|base|base.kind=="file"&&!base.local_file_key.is_empty())
-                    .map(|base|base.local_file_key.as_str())
-            }else{None};
+            let mut created_feedback_id=None;
+            let result=self.apply_action(action, &local, &remote, callback.as_ref(),&mut representation_pending,&mut created_feedback_id);
+            let verified_new_id=if absent_download&&result.is_ok(){created_feedback_id.as_deref()}else{None};
             explorer.finish(&target,result.is_ok(),verified_new_id);
             // Namespace-only folder changes do not necessarily invoke a
             // Cloud Filter file callback. Refresh the affected view only after
@@ -4578,7 +4628,16 @@ impl WpsSync {
                 if feedback.is_some()&&representation_pending{
                     eprintln!("WPS upload committed; Explorer representation pending.");
                 }
-                verified_action_feedback_with(&target,namespace_removal,feedback,
+                // A newly published absent target also requires the exact
+                // stage→active identity witness before its terminal status.
+                // Otherwise invalidate the view without a path-only clear.
+                let observed_new_id=if absent_download&&verified_new_id.is_some(){
+                    fs::symlink_metadata(&target).ok().filter(|meta|meta.is_file()&&!meta.file_type().is_symlink())
+                        .map(|meta|model::file_key(&target,&meta))
+                }else{None};
+                let refresh_only=namespace_removal||(absent_download&&
+                    !verified_creation_current(verified_new_id,observed_new_id.as_deref()));
+                verified_action_feedback_with(&target,refresh_only,feedback,
                     cloud::shell_feedback_status,cloud::notify_sync_result);
             }
             match result {
