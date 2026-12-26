@@ -477,3 +477,174 @@ fn durable_quarantine_crash_late_active_collision_retains_all()->Result<()>{
     assert_eq!(after,(3,raw,full_raw));
     Ok(())
 }
+
+// Reopen an actual synthetic post-publication state. The prior SQL-only
+// acknowledgement routine is reused, but can be reached only after all
+// physical proofs are held. This is not production recovery or cleanup.
+fn fixture_ack_published(scope:&LocalApplyScope,db:&mut rusqlite::Connection,record:&ApplyRecord,
+    expected_pending:&[u8],before:&str,after:&str,ids:(FullId,FullId,FullId),revision:u64)->Result<()>{
+    let intent=&record.intent;
+    let allow=|_:&str,r:u64|r==7;
+    ensure!(revision==scope.revision()&&revision==intent.revision,"revision changed");
+    let raw:(String,i64,Vec<u8>)=db.query_row("SELECT binding,rev,record FROM fixture_pending WHERE path=?1",
+        [&intent.relative],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    ensure!(raw==(intent.binding.clone(),i64::try_from(revision)?,expected_pending.to_vec()),"unknown pending record");
+    let (stored,stored_ids):(ApplyRecord,(FullId,FullId,FullId))=serde_json::from_slice(expected_pending)?;
+    ensure!(stored==*record&&stored_ids==ids&&record.valid()&&!record.committed,"invalid pending publication receipt");
+    let facts=scope.facts(intent,4096,&allow)?;
+    ensure!(decide(record,&facts,revision,true,RunKind::Recovery)==Step::CommitNew,"post-publish observation ambiguous");
+    let paths=scope.paths_for(intent,&allow)?;
+    let parents=Parents::acquire(&paths.parent)?;
+    let Some(stage)=record.stage.as_ref() else{anyhow::bail!("stage missing")};
+    let Some(history)=record.archive.as_ref() else{anyhow::bail!("history missing")};
+    let Expected::File(old)=&intent.expected else{anyhow::bail!("original missing")};
+    ensure!(serde_json::from_str::<LocalExact>(before)?==*old&&serde_json::from_str::<LocalExact>(after)?==*stage,"raw baseline proof differs");
+    let active=LocalApplyScope::lock_exact(&paths.active,stage,false)?;
+    let held=LocalApplyScope::lock_exact(&paths.held,old,false)?;
+    let archive=LocalApplyScope::lock_exact(&paths.archive,history,true)?;
+    ensure!((full(&held,false)?,full(&active,false)?,full(&archive,false)?)==ids,"post-publish native IDs differ");
+    ensure!(ids.0!=ids.1&&ids.0!=ids.2&&ids.1!=ids.2&&history.content==old.content,
+        "independent original history not qualified");
+    parents.verify()?;scope.check_apply(intent,&paths.parent,&allow)?;
+    ensure!(missing(&paths.stage),"late stage name occupied");
+    // No filesystem publication or cleanup follows SQL acknowledgement.
+    acknowledge_sql_shape(db,&intent.relative,&intent.binding,i64::try_from(revision)?,before,expected_pending,after,false)
+}
+
+#[test]
+fn durable_published_before_ack_crash_exact_recovery_or_hold()->Result<()>{
+    use rusqlite::{params,Connection};
+    for scenario in ["exact","late-same-bytes","late-history-same-bytes","wrong-revision","unknown-pending"]{
+        let tmp=tempfile::TempDir::new()?;
+        let root=tmp.path().join("root");let state=tmp.path().join("state");
+        security::fixture_inherited_workspace(&root)?;fs::create_dir(&state)?;
+        let scope=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,true)?;
+        let root=scope.root().to_path_buf();let active=root.join("file.txt");
+        fs::write(&active,b"old")?;
+        let allow=|_:&str,r:u64|r==7;
+        let LocalObservation::Exact(old)=scope.observe("file.txt",4096,&allow)? else{anyhow::bail!("prior unavailable")};
+        let want=LocalBytes{size:3,digest:blake3::hash(b"new").to_hex().to_string()};
+        let intent=LocalIntent{id:"6".repeat(64),binding:"a".repeat(64),relative:"file.txt".into(),revision:7,
+            parent_id:security::identity(&root,true)?,expected:Expected::File(old.clone()),desired:Desired::File(want.clone()),remove_approved:false};
+        let paths=scope.paths_for(&intent,&allow)?;
+        let dbpath=state.join("test-only-publish-ack.sqlite");
+        let before=serde_json::to_string_pretty(&old)?;
+        let (record,pending,ids,after)={
+            let mut sibling=prepare(&scope,&intent,&allow,4096)?;
+            let db=Connection::open(&dbpath)?;
+            db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+                CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
+                CREATE TABLE fixture_pending(path TEXT PRIMARY KEY,binding TEXT NOT NULL,rev INTEGER NOT NULL,record BLOB NOT NULL) WITHOUT ROWID;")?;
+            db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![&intent.relative,&before])?;
+            let mut record=ApplyRecord{intent:intent.clone(),epoch:1,stage_file_id:Some(security::locked_id(&sibling.stage)?),
+                stage_acl:Some(sibling.acl.clone()),archive_file_id:None,stage:None,archive:None,committed:false};
+            ensure!(record.valid(),"invalid stage reservation");
+            let reserved=serde_json::to_vec(&(&record,sibling.old_id,sibling.stage_id))?;
+            db.execute("INSERT INTO fixture_pending VALUES(?1,?2,7,?3)",params![&intent.relative,&intent.binding,&reserved])?;
+            sibling.stage.write_all(b"new")?;sibling.stage.sync_all()?;
+            let stage=LocalApplyScope::exact_handle(&mut sibling.stage,4096)?;
+            sibling.verify()?;
+            let mut archive=security::open_move_locked(&paths.archive,true)?;
+            security::private_file_locked(&archive)?;
+            let ids=(sibling.old_id,sibling.stage_id,full(&archive,false)?);
+            record.epoch=2;record.stage=Some(stage.clone());record.archive_file_id=Some(security::locked_id(&archive)?);
+            ensure!(record.valid(),"invalid archive reservation");
+            let archive_reserved=serde_json::to_vec(&(&record,ids))?;
+            ensure!(db.execute("UPDATE fixture_pending SET record=?1 WHERE path=?2 AND binding=?3 AND rev=7 AND record=?4",
+                params![&archive_reserved,&intent.relative,&intent.binding,&reserved])?==1,"archive reserve CAS");
+            let history=LocalApplyScope::copy_exact(&mut sibling.old,&mut archive,&old.content)?;
+            security::private_file_locked(&archive)?;
+            record.epoch=3;record.archive=Some(history.clone());
+            ensure!(record.valid()&&!record.committed,"invalid publication intent");
+            let pending=serde_json::to_vec(&(&record,ids))?;
+            ensure!(db.execute("UPDATE fixture_pending SET record=?1 WHERE path=?2 AND binding=?3 AND rev=7 AND record=?4",
+                params![&pending,&intent.relative,&intent.binding,&archive_reserved])?==1,"verified pending CAS");
+            let checked:Vec<u8>=db.query_row("SELECT record FROM fixture_pending WHERE path=?1",[&intent.relative],|r|r.get(0))?;
+            assert_eq!(checked,pending);
+            scope.check_apply(&intent,&paths.parent,&allow)?;
+            sibling.verify()?;ensure!(missing(&paths.held),"unexpected quarantine");
+            assert_eq!(LocalApplyScope::exact_handle(&mut sibling.old,4096)?,old);
+            assert_eq!(LocalApplyScope::exact_handle(&mut sibling.stage,4096)?,stage);
+            assert_eq!(LocalApplyScope::exact_handle(&mut archive,4096)?,history);
+            // Two real held no-replace native moves, preserving old data.
+            security::rename_locked(&sibling.old,&paths.held)?;
+            ensure!(missing(&paths.active),"late active; no publish");
+            sibling.verify()?;scope.check_apply(&intent,&paths.parent,&allow)?;
+            security::rename_locked(&sibling.stage,&paths.active)?;
+            sibling.verify()?;
+            assert_eq!(full(&sibling.stage,false)?,ids.1);
+            assert_eq!(LocalApplyScope::exact_handle(&mut sibling.stage,4096)?,stage);
+            // Simulated crash after native publication, before SQLite ack.
+            (record,pending,ids,serde_json::to_string(&stage)?)
+        };
+        drop(scope);
+        let reopen=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,false)?;
+        let mut db=Connection::open(&dbpath)?;
+        db.execute_batch("PRAGMA synchronous=FULL;")?;
+        assert_eq!(db.query_row("SELECT data FROM wps_base WHERE path=?1",[&intent.relative],|r|r.get::<_,String>(0))?,before);
+        assert_eq!(db.query_row("SELECT record FROM fixture_pending WHERE path=?1",[&intent.relative],|r|r.get::<_,Vec<u8>>(0))?,pending);
+        let retained=root.join(".fixture-retained-published");
+        let mut changed_pending=pending.clone();
+        let mut actual_active_id=ids.1;
+        let mut actual_archive_id=ids.2;
+        let retained_archive=paths.archive.with_extension("fixture-retained");
+        if scenario=="late-same-bytes"{
+            // No deletion or overwrite: the original published object remains
+            // at an owned alternate path; newcomer has identical bytes but a
+            // different physical ID and must never be acknowledged.
+            let original=security::open_move_locked(&active,false)?;
+            assert_eq!(full(&original,false)?,ids.1);
+            security::rename_locked(&original,&retained)?;drop(original);
+            let mut new=security::open_move_locked(&active,true)?;
+            new.write_all(b"new")?;new.sync_all()?;
+            actual_active_id=full(&new,false)?;assert_ne!(actual_active_id,ids.1);
+        }else if scenario=="late-history-same-bytes"{
+            // Retain the exact original archive under a distinct test-only
+            // name; replacement same bytes cannot satisfy the original proof.
+            let original=security::open_move_locked(&paths.archive,false)?;
+            security::private_file_locked(&original)?;
+            assert_eq!(full(&original,false)?,ids.2);
+            security::rename_locked(&original,&retained_archive)?;drop(original);
+            let mut newcomer=security::open_move_locked(&paths.archive,true)?;
+            security::private_file_locked(&newcomer)?;
+            newcomer.write_all(b"old")?;newcomer.sync_all()?;
+            actual_archive_id=full(&newcomer,false)?;assert_ne!(actual_archive_id,ids.2);
+        }else if scenario=="unknown-pending"{
+            changed_pending.push(b' ');
+            db.execute("UPDATE fixture_pending SET record=?1 WHERE path=?2",params![&changed_pending,&intent.relative])?;
+        }
+        let rev=if scenario=="wrong-revision"{8}else{7};
+        let result=fixture_ack_published(&reopen,&mut db,&record,&pending,&before,&after,ids,rev);
+        assert_eq!(result.is_ok(),scenario=="exact","{scenario}");
+        let current:String=db.query_row("SELECT data FROM wps_base WHERE path=?1",[&intent.relative],|r|r.get(0))?;
+        let pending_count:i64=db.query_row("SELECT count(*) FROM fixture_pending",[],|r|r.get(0))?;
+        if scenario=="exact"{assert_eq!(current,after);assert_eq!(pending_count,0);}
+        else{
+            assert_eq!(current,before);assert_eq!(pending_count,1);
+            assert_eq!(db.query_row("SELECT record FROM fixture_pending WHERE path=?1",[&intent.relative],|r|r.get::<_,Vec<u8>>(0))?,changed_pending);
+        }
+        // No recovery branch removes data. Verify all native identities and
+        // independent original bytes remain; exact ack consumed SQL only.
+        let mut active_file=security::open_move_locked(&active,false)?;
+        let mut held=security::open_move_locked(&paths.held,false)?;
+        let mut archive=security::private_archive_locked(&paths.archive)?;
+        assert_eq!(full(&active_file,false)?,actual_active_id);
+        assert_eq!(LocalApplyScope::exact_handle(&mut active_file,4096)?.content,want);
+        assert_eq!(full(&held,false)?,ids.0);assert_eq!(LocalApplyScope::exact_handle(&mut held,4096)?,old);
+        assert_eq!(full(&archive,false)?,actual_archive_id);
+        let archive_now=LocalApplyScope::exact_handle(&mut archive,4096)?;
+        assert_eq!(archive_now.content,old.content);
+        if scenario=="late-history-same-bytes"{
+            let mut original=security::private_archive_locked(&retained_archive)?;
+            assert_eq!(full(&original,false)?,ids.2);
+            assert_eq!(LocalApplyScope::exact_handle(&mut original,4096)?,record.archive.clone().context("archive")?);
+        }else{assert_eq!(archive_now,record.archive.clone().context("archive")?);}
+        assert!(missing(&paths.stage));
+        if scenario=="late-same-bytes"{
+            let mut original=security::open_move_locked(&retained,false)?;
+            assert_eq!(full(&original,false)?,ids.1);
+            assert_eq!(LocalApplyScope::exact_handle(&mut original,4096)?,record.stage.clone().context("stage")?);
+        }
+    }
+    Ok(())
+}
