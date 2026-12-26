@@ -56,6 +56,23 @@ int main(){
         require(extract_attempt(false,true,0,dispose)==ExtractAttempt::failed&&disposed==std::vector<int>({2,3}));
         require(extract_attempt(false,false,0,dispose)==ExtractAttempt::failed&&disposed==std::vector<int>({2,3}));
     }
+    // A single provider can try several initialization APIs or retry Extract.
+    // Each boundary shares the same sticky observation, not a fresh fence.
+    {
+        using cloudsync::shell_thumbnail_dispatch::LocalAttemptFence;
+        int checks=0,calls=0;
+        bool resident=true;
+        auto observe=[&]{++checks;return resident;};
+        LocalAttemptFence local(true);
+        auto boundary=[&]{if(local.allow(observe)){++calls;return true;}return false;};
+        require(boundary()&&boundary()&&checks==2&&calls==2);
+        resident=false;
+        require(!boundary()&&checks==3&&calls==2);
+        resident=true;
+        require(!boundary()&&checks==3&&calls==2);
+        LocalAttemptFence legacy(false);
+        require(legacy.allow(observe)&&legacy.allow(observe)&&checks==3);
+    }
     require(wps_policy_from_options(L"",L"")==L"local_first");
     require(wps_policy_from_options(L"  \t",L"\r\n")==::cloudsync_desktop_thumbnail_policy::desktop_default);
     require(wps_policy_from_options(L"cloud_first",L"false")==L"cloud_first");
@@ -65,5 +82,5 @@ int main(){
     require(wps_policy_from_options(L"",L"off")==L"local");
     require(wps_policy_from_options(L"invalid",L"true")==L"invalid");
     require(wps_policy_from_options(L"",L"invalid")==L"invalid");
-    std::cout<<"THUMBNAIL_LOCAL_PRIORITY_CONTRACT_PASS dispatch_cases=8 residency_fence_cases=6 extraction_dispose_cases=6 policy_cases=9\n";
+    std::cout<<"THUMBNAIL_LOCAL_PRIORITY_CONTRACT_PASS dispatch_cases=8 residency_fence_cases=6 extraction_dispose_cases=6 inner_fence_cases=4 policy_cases=9\n";
 }

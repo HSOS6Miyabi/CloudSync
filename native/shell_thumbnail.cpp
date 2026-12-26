@@ -735,11 +735,13 @@ bool clsid_from_string(const std::wstring& text, CLSID& out) {
 // Run one previously registered IThumbnailProvider. The shell was using this
 // handler before CloudSync was installed, so non-cloud files keep their normal
 // thumbnails.
-bool try_previous_provider(const CLSID& clsid, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
-    if (IsEqualCLSID(clsid, kThumbnailClsid)) return false;
+template<class Allow>
+bool try_previous_provider(const CLSID& clsid, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha, Allow allow) {
+    if (IsEqualCLSID(clsid, kThumbnailClsid)||!allow()) return false;
     ComPtr<IThumbnailProvider> provider;
     if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider)))) return false;
     auto get = [&]() -> bool {
+        if(!allow())return false;
         HBITMAP bitmap = nullptr;
         WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
         if (SUCCEEDED(provider->GetThumbnail(cx, &bitmap, &alpha)) && bitmap) {
@@ -753,20 +755,20 @@ bool try_previous_provider(const CLSID& clsid, const std::wstring& path, UINT cx
     ComPtr<IInitializeWithItem> with_item;
     if (SUCCEEDED(provider.As(&with_item))) {
         ComPtr<IShellItem> item;
-        if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) && SUCCEEDED(with_item->Initialize(item.Get(), STGM_READ))) {
+        if (allow() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) && allow() && SUCCEEDED(with_item->Initialize(item.Get(), STGM_READ))) {
             if (get()) return true;
         }
     }
     ComPtr<IInitializeWithStream> with_stream;
     if (SUCCEEDED(provider.As(&with_stream))) {
         ComPtr<IStream> stream;
-        if (SUCCEEDED(SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream)) && SUCCEEDED(with_stream->Initialize(stream.Get(), STGM_READ))) {
+        if (allow() && SUCCEEDED(SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream)) && allow() && SUCCEEDED(with_stream->Initialize(stream.Get(), STGM_READ))) {
             if (get()) return true;
         }
     }
     ComPtr<IInitializeWithFile> with_file;
     if (SUCCEEDED(provider.As(&with_file))) {
-        if (SUCCEEDED(with_file->Initialize(path.c_str(), STGM_READ)) && get()) return true;
+        if (allow() && SUCCEEDED(with_file->Initialize(path.c_str(), STGM_READ)) && get()) return true;
     }
     return false;
 }
@@ -774,19 +776,22 @@ bool try_previous_provider(const CLSID& clsid, const std::wstring& path, UINT cx
 // Office installs IExtractImage handlers (registered under BB2E617C...) rather
 // than IThumbnailProvider handlers. Try them for local Office documents so the
 // previous Explorer thumbnails keep working outside the WPS workspace.
-bool try_extract_image(const std::wstring& clsid_text, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
+template<class Allow>
+bool try_extract_image(const std::wstring& clsid_text, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha, Allow allow) {
     (void)path;
     CLSID clsid{};
-    if (!clsid_from_string(clsid_text, clsid) || IsEqualCLSID(clsid, kThumbnailClsid)) return false;
+    if (!clsid_from_string(clsid_text, clsid) || IsEqualCLSID(clsid, kThumbnailClsid)||!allow()) return false;
     ComPtr<IExtractImage> extractor;
     if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&extractor)))) return false;
     SIZE size{static_cast<LONG>(cx), static_cast<LONG>(cx)};
     DWORD priority = 0;
     DWORD flags = IEIFLAG_ASPECT | IEIFLAG_QUALITY;
     wchar_t location[32768]{};
+    if(!allow())return false;
     HRESULT hr = extractor->GetLocation(location, 32768, &priority, &size, 32, &flags);
     if (FAILED(hr)) return false;
     for (int attempt = 0; attempt < 8; ++attempt) {
+        if(!allow())return false;
         HBITMAP bitmap = nullptr;
         hr = extractor->Extract(&bitmap);
         using cloudsync::shell_thumbnail_dispatch::ExtractAttempt;
@@ -883,13 +888,14 @@ bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, 
         if(!clsid_from_string(text,clsid)||IsEqualCLSID(clsid,kThumbnailClsid))return {};
         return clsid;
     };
+    auto allow=[&](){return fence.allow(observe_resident);};
     auto attempt=[&](const CLSID& clsid){
-        return fence.attempt(observe_resident,[&](){return try_previous_provider(clsid,path,cx,out_bitmap,out_alpha);});
+        return try_previous_provider(clsid,path,cx,out_bitmap,out_alpha,allow);
     };
     auto same=[](const CLSID& a,const CLSID& b){return IsEqualCLSID(a,b)!=FALSE;};
     auto resident=[&](){return fence.still_resident(observe_resident);};
     if(cloudsync::shell_thumbnail_dispatch::try_saved_handlers(saved_clsid(original),saved_clsid(fallback),attempt,same,resident))return true;
-    if (!extractor.empty() && fence.attempt(observe_resident,[&](){return try_extract_image(extractor, path, cx, out_bitmap, out_alpha);})) return true;
+    if (!extractor.empty() && try_extract_image(extractor, path, cx, out_bitmap, out_alpha,allow)) return true;
     return false;
 }
 

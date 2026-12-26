@@ -23,8 +23,11 @@ public:
         if(!observe())blocked_=true;
         return !blocked_;
     }
+    template<class Observe> bool allow(Observe observe){
+        return !initially_resident_||still_resident(observe);
+    }
     template<class Observe,class Attempt> bool attempt(Observe observe,Attempt perform){
-        return (!initially_resident_||still_resident(observe))&&perform();
+        return allow(observe)&&perform();
     }
 };
 // Preserve the existing fallback when no saved original is usable. The new
