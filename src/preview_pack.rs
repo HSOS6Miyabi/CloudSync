@@ -316,10 +316,15 @@ pub struct PublishedPreview{pub manifest:Manifest,pub still_current:bool}
  }
  pub(crate) fn read_preview_with_worker_reference(store:&impl PackStore,index:&impl AuthorizedPreviewIndex,ticket:&PreviewTicket,
  generation:u64,codec:&impl RecordCodec,worker_reference:Option<[u8;32]>)->Result<Preview>{
+  Ok(read_preview_with_manifest_receipt(store,index,ticket,generation,codec,worker_reference)?.0)
+ }
+ pub(crate) fn read_preview_with_manifest_receipt(store:&impl PackStore,index:&impl AuthorizedPreviewIndex,ticket:&PreviewTicket,
+ generation:u64,codec:&impl RecordCodec,worker_reference:Option<[u8;32]>)->Result<(Preview,[u8;32])>{
   let c=&ticket.current;recheck_worker(index,ticket,worker_reference)?;
   ensure!(store.permits(&c.binding_id,&c.directory_id)&&codec.authenticated(Domain::Preview,c.key_version),"preview key or scope unavailable");
   let guarded=Guard{store,index,ticket,worker_reference,local_reference:None};let verified=immutable_pack::verify_manifest(&guarded,&c.binding_id,generation,codec)?;
-  read_preview_verified(store,index,ticket,&verified,worker_reference)
+  let digest=verified.sealed_digest();
+  Ok((read_preview_verified(store,index,ticket,&verified,worker_reference)?,digest))
  }
 // Test-only encrypted reference record; never attest renderer provenance.
 #[cfg(all(test,windows))]

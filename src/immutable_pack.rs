@@ -227,8 +227,11 @@ fn verify_prior(store:&impl PackStore,old:&Manifest,codec:&impl RecordCodec)->Re
 fn commit(store:&impl PackStore,expected:u64,next:&Manifest,codec:&impl RecordCodec)->Result<()>{
  ensure!(codec.authenticated_manifest()&&store.permits_binding(&next.binding_id),"missing authenticated manifest codec or root access");validate_manifest(next)?;let sealed=codec.seal_manifest(next)?;ensure!(sealed.len()<=MAX_MANIFEST_STORED,"sealed manifest exceeds bound");store.publish_manifest(expected,&sealed)
 }
+fn load_manifest_with_sealed(store:&impl PackStore,binding_id:&str,generation:u64,codec:&impl RecordCodec)->Result<(Manifest,Vec<u8>)>{
+ ensure!(opaque(binding_id)&&codec.authenticated_manifest()&&store.permits_binding(binding_id),"missing authenticated manifest codec or binding");let sealed=store.read_manifest(generation)?;ensure!(sealed.len()<=MAX_MANIFEST_STORED,"manifest exceeds bound");let m=codec.open_manifest(&sealed,generation)?;ensure!(m.binding_id==binding_id&&m.generation==generation,"manifest identity mismatch");validate_manifest(&m)?;Ok((m,sealed))
+}
 pub fn load_manifest(store:&impl PackStore,binding_id:&str,generation:u64,codec:&impl RecordCodec)->Result<Manifest>{
- ensure!(opaque(binding_id)&&codec.authenticated_manifest()&&store.permits_binding(binding_id),"missing authenticated manifest codec or binding");let sealed=store.read_manifest(generation)?;ensure!(sealed.len()<=MAX_MANIFEST_STORED,"manifest exceeds bound");let m=codec.open_manifest(&sealed,generation)?;ensure!(m.binding_id==binding_id&&m.generation==generation,"manifest identity mismatch");validate_manifest(&m)?;Ok(m)
+ Ok(load_manifest_with_sealed(store,binding_id,generation,codec)?.0)
 }
 /// Read only via authenticated committed manifest and current directory authorization.
 pub fn read_committed_record(store:&impl PackStore,binding_id:&str,generation:u64,id:&str,domain:Domain,codec:&impl RecordCodec)->Result<Vec<u8>>{
@@ -601,12 +604,15 @@ impl PackStore for FaultStore<'_>{
  /// An authenticated, validated immutable generation, tied to the exact codec
  /// that verified it. Cannot be constructed from untrusted plain Manifest.
  /// Holding a snapshot is not authority: each record rechecks live permissions.
- pub(crate) struct VerifiedManifest<'a,C:RecordCodec>{value:Manifest,codec:&'a C}
+ pub(crate) struct VerifiedManifest<'a,C:RecordCodec>{value:Manifest,sealed_digest:[u8;32],codec:&'a C}
  pub(crate) fn verify_manifest<'a,C:RecordCodec>(store:&impl PackStore,binding_id:&str,generation:u64,codec:&'a C)->Result<VerifiedManifest<'a,C>>{
-  Ok(VerifiedManifest{value:load_manifest(store,binding_id,generation,codec)?,codec})
+  let (value,sealed)=load_manifest_with_sealed(store,binding_id,generation,codec)?;
+  Ok(VerifiedManifest{value,sealed_digest:*blake3::hash(&sealed).as_bytes(),codec})
  }
  impl<C:RecordCodec> VerifiedManifest<'_,C>{
   pub(crate) fn manifest(&self)->&Manifest{&self.value}
+  // Digest of the same sealed bytes authenticated above; never a second read.
+  pub(crate) fn sealed_digest(&self)->[u8;32]{self.sealed_digest}
   pub(crate) fn authenticated(&self,d:Domain,v:u32)->bool{self.codec.authenticated_manifest()&&self.codec.authenticated(d,v)}
   pub(crate) fn read_record(&self,store:&impl PackStore,id:&str,domain:Domain)->Result<Vec<u8>>{
    ensure!(self.codec.authenticated_manifest()&&store.permits_binding(&self.value.binding_id),"verified manifest scope changed");
@@ -617,22 +623,38 @@ impl PackStore for FaultStore<'_>{
  }
 
  #[cfg(test)]#[test]fn typed_manifest_snapshot_does_not_grant_record_permission(){
-  use std::cell::Cell;
-  struct Revocable<'a>{inner:&'a Local,allowed:Cell<bool>,reads:Cell<usize>}
+  use std::cell::{Cell,RefCell};
+  struct Revocable<'a>{inner:&'a Local,allowed:Cell<bool>,reads:Cell<usize>,alternate_manifest:RefCell<Option<Vec<u8>>>}
   impl PackStore for Revocable<'_>{
    fn permits(&self,b:&str,d:&str)->bool{self.allowed.get()&&self.inner.permits(b,d)}
    fn permits_binding(&self,b:&str)->bool{self.allowed.get()&&self.inner.permits_binding(b)}
    fn may_rebuild_index(&self,c:&PackClass)->bool{self.allowed.get()&&self.inner.may_rebuild_index(c)}
    fn create_immutable(&self,_:&PackInfo,_:&Path)->Result<()>{anyhow::bail!("readonly")}
    fn publish_manifest(&self,_:u64,_:&[u8])->Result<()>{anyhow::bail!("readonly")}
-   fn read_manifest(&self,g:u64)->Result<Vec<u8>>{self.inner.read_manifest(g)}
+   fn read_manifest(&self,g:u64)->Result<Vec<u8>>{if let Some(bytes)=self.alternate_manifest.borrow().as_ref(){Ok(bytes.clone())}else{self.inner.read_manifest(g)}}
    fn read_range(&self,p:&PackInfo,o:u64,n:u64)->Result<Vec<u8>>{self.reads.set(self.reads.get()+1);self.inner.read_range(p,o,n)}
   }
   let d=fixture("typed-snapshot");let stage=d.join("stage");fs::create_dir(&stage).unwrap();let store=Local::open(d.join("remote")).unwrap();let c=TestCodec::new(true).unwrap();
   let id=hash(b"snapshot record");let p=prepare(id.clone(),hash(b"snapshot source"),1,1,Domain::Preview,Format::Raw,true,Some(1),b"synthetic bytes",&c).unwrap();
   let (packs,entries)=PackBuilder::new(stage,DEFAULT_PREVIEW_SOFT).unwrap().build(Domain::Preview,&[p],GroupMode::Directory,&c).unwrap();let m=Manifest{generation:0,binding_id:hash(b"binding"),entries:BTreeMap::new(),packs:BTreeMap::new(),tombstones:BTreeMap::new()};
   append_generation(&store,&m,&packs,entries,&c).unwrap();
-  let s=Revocable{inner:&store,allowed:Cell::new(true),reads:Cell::new(0)};let snapshot=verify_manifest(&s,&hash(b"binding"),1,&c).unwrap();assert_eq!(snapshot.read_record(&s,&id,Domain::Preview).unwrap(),b"synthetic bytes");
+  let s=Revocable{inner:&store,allowed:Cell::new(true),reads:Cell::new(0),alternate_manifest:RefCell::new(None)};let snapshot=verify_manifest(&s,&hash(b"binding"),1,&c).unwrap();assert_eq!(snapshot.read_record(&s,&id,Domain::Preview).unwrap(),b"synthetic bytes");
+  let first=store.read_manifest(1).unwrap();
+  assert_eq!(snapshot.sealed_digest(),*blake3::hash(&first).as_bytes());
+  // Independently reseal the same authenticated generation into in-memory
+  // synthetic bytes; no repository file is replaced by this fixture.
+  // TestCodec uses rclone crypt's 8-byte magic + 24-byte nonce header.
+  // Select a different nonce deterministically for these synthetic bytes.
+  let mut nonce:[u8;24]=first[8..32].try_into().unwrap();nonce[0]^=1;
+  let plain=serde_json::to_vec(snapshot.manifest()).unwrap();
+  let mut alternate=Vec::new();c.manifest.encrypt_with_nonce(&plain[..],&mut alternate,nonce).unwrap();
+  assert_ne!(alternate,first);
+  s.alternate_manifest.replace(Some(alternate.clone()));
+  let resealed=verify_manifest(&s,&hash(b"binding"),1,&c).unwrap();
+  assert_eq!(resealed.manifest(),snapshot.manifest());
+  assert_eq!(resealed.sealed_digest(),*blake3::hash(&alternate).as_bytes());
+  assert_ne!(resealed.sealed_digest(),snapshot.sealed_digest());
+  s.alternate_manifest.replace(None);
   s.allowed.set(false);s.reads.set(0);assert!(snapshot.read_record(&s,&id,Domain::Preview).is_err());assert_eq!(s.reads.get(),0);
  }
 

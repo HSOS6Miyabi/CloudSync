@@ -1022,7 +1022,7 @@ impl<A:Authority,W:AuthenticatedManagedPreviewWitness> crate::preview_pack::Auth
 // authenticated witness/key/catalog authority; no configuration or UI path
 // attaches this by default. Keep original bytes opener out of this interface.
 pub(crate) struct ManagedThumbnailHttpRead{
- ticket:crate::preview_pack::PreviewTicket,generation:u64,reference:Option<[u8;32]>,
+ ticket:crate::preview_pack::PreviewTicket,generation:u64,manifest_digest:[u8;32],reference:Option<[u8;32]>,
  scope:ManagedPreviewScope,catalog_generation:u64,request:crate::desktop_preview::Request,preview:crate::desktop_preview::Preview,
 }
 pub(crate) trait ManagedThumbnailHttpSource:Send+Sync{
@@ -1126,9 +1126,9 @@ impl<A:Authority+Send,W:AuthenticatedManagedPreviewWitness+Send> ManagedThumbnai
   ensure!(ticket.request()==*q,"Managed thumbnail version/edge mismatch");
   let reference=crate::preview_pack::worker_reference(&index,&ticket)?;
   let generation=repo.latest_pack()?;ensure!(generation>0,"Managed thumbnail pack unavailable");
-  let preview=crate::preview_pack::read_preview_with_worker_reference(&repo,&index,&ticket,generation,&p.codec,reference)?;
+  let (preview,manifest_digest)=crate::preview_pack::read_preview_with_manifest_receipt(&repo,&index,&ticket,generation,&p.codec,reference)?;
   self.check_workspace(w)?;
-  Ok(ManagedThumbnailHttpRead{ticket,generation,reference,scope:self.scope.clone(),catalog_generation:index.catalog_generation,request:q.clone(),preview})
+  Ok(ManagedThumbnailHttpRead{ticket,generation,manifest_digest,reference,scope:self.scope.clone(),catalog_generation:index.catalog_generation,request:q.clone(),preview})
  }
  fn finish(&self,w:&crate::model::Workspace,read:ManagedThumbnailHttpRead)->Result<crate::desktop_preview::Preview>{
   self.check_workspace(w)?;
@@ -1141,6 +1141,7 @@ impl<A:Authority+Send,W:AuthenticatedManagedPreviewWitness+Send> ManagedThumbnai
   // manifest with the current owner key, not a stale cached authentication.
   let verified=crate::immutable_pack::verify_manifest(&repo,&repo.pack_binding()?,read.generation,&p.codec)?;
   ensure!(verified.authenticated(crate::immutable_pack::Domain::Preview,self.scope.key_version),"Managed thumbnail key changed");
+  ensure!(verified.sealed_digest()==read.manifest_digest,"Managed thumbnail sealed manifest identity changed");
   // Validate encoded content before the last authenticated owner observation.
   let dims=crate::desktop_preview::validate_image(&read.preview.bytes,&read.preview.mime,read.request.max_edge)
       .map_err(|_|anyhow::anyhow!("Managed thumbnail encoded image invalid"))?;
@@ -1405,7 +1406,7 @@ pub(crate) mod managed_preview_auth_adapter_tests{
      let actual=self.inner.read(w,req);
      self.original.fetch_add(FIXTURE_ORIGINAL_ACCESS_ATTEMPTS.with(|v|v.get()),Ordering::SeqCst);
      self.ranges.fetch_add(FIXTURE_PREVIEW_RANGE_ATTEMPTS.with(|v|v.get()),Ordering::SeqCst);
-     let read=actual?;
+     let mut read=actual?;
      match self.race.swap(0,Ordering::SeqCst){
       1=>{*self.grant.lock().unwrap()=None;}
       2=>{
@@ -1414,6 +1415,9 @@ pub(crate) mod managed_preview_auth_adapter_tests{
        let head=repo.latest_pack()?;let old=immutable_pack::load_manifest(&repo,&repo.pack_binding()?,head,&p.codec)?;
        immutable_pack::append_generation(&repo,&old,&[],Vec::new(),&p.codec)?;
       }
+      // Inject a distinct receipt for the same generation without rewriting
+      // any fixture's immutable manifest or pack.
+      3=>{read.manifest_digest[0]^=1;}
       _=>{}
      }
      Ok(read)
@@ -1476,6 +1480,9 @@ pub(crate) mod managed_preview_auth_adapter_tests{
      *grant_state.lock().unwrap()=Some(grant_b.clone());
      source.race.store(2,Ordering::SeqCst);
      ensure!(!http.get(&url).query(&query).bearer_auth(token).send().await?.status().is_success(),"late pack head change accepted");
+     source.race.store(3,Ordering::SeqCst);
+     let wrong_receipt=http.get(&url).query(&query).bearer_auth(token).send().await?;
+     ensure!(wrong_receipt.status().as_u16()==404&&wrong_receipt.headers().get("x-cloudsync-thumbnail-source").is_none(),"different same-generation manifest receipt accepted");
      let good=http.get(&url).query(&query).bearer_auth(token).send().await?.error_for_status()?;
      ensure!(good.bytes().await?.as_ref()==png.as_slice(),"fresh current pack result differs");
      ensure!(source.original.load(Ordering::SeqCst)==0&&source.ranges.load(Ordering::SeqCst)>0&&
