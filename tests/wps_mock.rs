@@ -251,6 +251,8 @@ struct MockState {
     sdk_delete_503_once: bool,
     #[cfg(feature="owned-wps-loopback-fixture")]
     namespace_rename_503_after_apply: bool,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    namespace_duplicate_result_after_apply: bool,
 }
 
 impl MockState {
@@ -341,6 +343,8 @@ impl MockState {
             sdk_delete_503_once: false,
             #[cfg(feature="owned-wps-loopback-fixture")]
             namespace_rename_503_after_apply: false,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            namespace_duplicate_result_after_apply: false,
         }
     }
 }
@@ -1415,6 +1419,13 @@ fn handle_rename(st: &mut MockState, req: &HttpRequest, group: i64, file_id: i64
     if st.namespace_rename_503_after_apply {
         st.namespace_rename_503_after_apply=false;
         return Ok(HttpResponse::json(503,json!({"result":"serviceUnavailable"})));
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if st.namespace_duplicate_result_after_apply {
+        st.namespace_duplicate_result_after_apply=false;
+        let mut response=HttpResponse::ok();
+        response.body=br#"{"result":"fileTaskDuplicated","result":"ok"}"#.to_vec();
+        return Ok(response);
     }
     Ok(HttpResponse::ok())
 }
@@ -4420,6 +4431,17 @@ fn owned_loopback_namespace_arm_failure_sends_no_mutation() {
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_namespace_rename_503_after_apply_holds_move_and_replay() {
+    owned_namespace_ambiguous_rename_holds_move(false);
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_namespace_duplicate_ack_holds_move_and_replay(){
+    owned_namespace_ambiguous_rename_holds_move(true);
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn owned_namespace_ambiguous_rename_holds_move(duplicate:bool){
     let h=Harness::new();
     let mut sync=open_fixed_owned_deletion_fixture(&h);
     sync_ok(&h,&mut sync);
@@ -4428,8 +4450,16 @@ fn owned_loopback_namespace_rename_503_after_apply_holds_move_and_replay() {
     let prior=owned_fixture_baseline_raw(&h,old);
     let leaf=h.server.child(ROOT_ID,"hello.txt").unwrap();
     fs::rename(h.root.join(old),h.root.join(target)).unwrap();
-    state_lock(&h.server.state).namespace_rename_503_after_apply=true;
+    {
+        let mut st=state_lock(&h.server.state);
+        if duplicate{st.namespace_duplicate_result_after_apply=true;}
+        else{st.namespace_rename_503_after_apply=true;}
+    }
     sync.sync(false).expect_err("rename response is ambiguous");
+    {
+        let st=state_lock(&h.server.state);
+        assert!(!st.namespace_duplicate_result_after_apply&&!st.namespace_rename_503_after_apply);
+    }
     assert_eq!(h.server.node(leaf.id).unwrap().name,"rename-uncertain.txt");
     assert_eq!(h.server.node(leaf.id).unwrap().parent_id,ROOT_ID);
     assert_eq!(h.server.rename_requests().len(),1);

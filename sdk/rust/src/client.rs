@@ -3318,6 +3318,38 @@ impl WpsClient {
         self.namespace_mutation_once(Method::POST,format!("/api/v3/groups/{group}/files/batch/move"),json!({"fileids":[id],"target_groupid":target_group,"target_parentid":parent}))
     }
 
+    // OpenAPI ApiResult documents result/msg and permits additional fields.
+    // Reject ambiguous last-wins top-level objects on this host-only route;
+    // legacy generic API response handling is unchanged.
+    fn validate_namespace_ack(bytes:&[u8])->Result<()> {
+        struct UniqueEnvelope(serde_json::Map<String,Value>);
+        impl<'de> Deserialize<'de> for UniqueEnvelope{
+            fn deserialize<D:serde::Deserializer<'de>>(deserializer:D)->std::result::Result<Self,D::Error>{
+                struct Unique;
+                impl<'de> serde::de::Visitor<'de> for Unique{
+                    type Value=UniqueEnvelope;
+                    fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("unique WPS response object")}
+                    fn visit_map<A:serde::de::MapAccess<'de>>(self,mut access:A)->std::result::Result<Self::Value,A::Error>{
+                        let mut map=serde_json::Map::new();
+                        while let Some((key,value))=access.next_entry::<String,Value>()?{
+                            if map.insert(key,value).is_some(){return Err(serde::de::Error::custom("duplicate WPS response field"));}
+                        }
+                        Ok(UniqueEnvelope(map))
+                    }
+                }
+                deserializer.deserialize_map(Unique)
+            }
+        }
+        let UniqueEnvelope(value)=serde_json::from_slice(bytes).map_err(|_|anyhow!("WPS namespace acknowledgement invalid or ambiguous"))?;
+        ensure!(value.get("result").and_then(Value::as_str)==Some("ok"),"WPS namespace acknowledgement unverified");
+        if let Some(v)=value.get("msg"){ensure!(v.is_string(),"WPS namespace acknowledgement message malformed");}
+        for key in ["failed","failures","failed_files","failed_list"]{
+            if let Some(v)=value.get(key){ensure!(v.as_array().is_some_and(Vec::is_empty),"WPS namespace acknowledgement failure or malformed list");}
+        }
+        if let Some(v)=value.get("failed_count"){ensure!(json_i64(v)==Some(0),"WPS namespace acknowledgement failure count unverified");}
+        Ok(())
+    }
+
     fn namespace_mutation_once(&self, method:Method, path:String, body:Value)->Result<()> {
         self.ordinary_control_origin()?;
         self.ensure_fresh()?;
@@ -3336,13 +3368,7 @@ impl WpsClient {
         let size=lens.next().map(|v|v.to_str().ok().and_then(|v|v.parse::<u64>().ok()).context("WPS namespace acknowledgement length invalid")).transpose()?;
         ensure!(lens.next().is_none(),"WPS namespace acknowledgement length ambiguous");
         let bytes=read_seed_only_metadata_body(response,size)?;
-        let value:Value=serde_json::from_slice(&bytes).map_err(|_|anyhow!("WPS namespace acknowledgement invalid"))?;
-        ensure!(value.is_object()&&value.get("result").and_then(Value::as_str)==Some("ok"),"WPS namespace acknowledgement unverified");
-        for key in ["failed","failures","failed_files","failed_list"]{
-            if let Some(v)=value.get(key){ensure!(v.as_array().is_some_and(Vec::is_empty),"WPS namespace acknowledgement failure or malformed list");}
-        }
-        if let Some(v)=value.get("failed_count"){ensure!(json_i64(v)==Some(0),"WPS namespace acknowledgement failure count unverified");}
-        Ok(())
+        Self::validate_namespace_ack(&bytes)
     }
 
     pub fn delete_node(&self, group_id: i64, file_id: i64) -> Result<()> {
@@ -4342,6 +4368,27 @@ pub fn parse_folders(value: &str) -> Result<Vec<(i64, i64)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_namespace_ack_rejects_duplicate_result_and_pending_envelope(){
+        for body in [r#"{"result":"ok"}"#,r#"{"result":"ok","msg":"accepted","extra":{"value":1},"failed":[],"failed_count":0}"#]{
+            assert!(super::WpsClient::validate_namespace_ack(body.as_bytes()).is_ok(),"{body}");
+        }
+        for body in [
+            r#"{"result":"fileTaskDuplicated","result":"ok"}"#,
+            r#"{"result":"ok","result":"ok"}"#,
+            r#"{"result":"ok","failed":[1],"failed":[]}"#,
+            r#"{"result":"ok","msg":null}"#,
+            r#"{"result":"ok","msg":"a","msg":"b"}"#,
+            r#"{"result":"ok","extra":1,"extra":2}"#,
+            r#"{"result":"fileTaskDuplicated"}"#,
+            r#"{"result":"ok","failed":null}"#,
+            r#"{"result":"ok","failed_count":1}"#,
+            r#"{}"#,r#"[]"#,
+        ]{
+            assert!(super::WpsClient::validate_namespace_ack(body.as_bytes()).is_err(),"{body}");
+        }
+    }
+
     #[cfg(feature="owned-wps-loopback-fixture")]
     #[test]
     fn owned_loopback_fixture_refresh_and_expiry_refuse_before_request(){
