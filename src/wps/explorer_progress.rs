@@ -57,9 +57,39 @@ pub(super) fn failure_state(error:&anyhow::Error)->&'static str{
     }
     "retry"
 }
+/// Keep typed diagnostic publication and view invalidation independent.
+/// A failed advisory property write must not prevent the item/parent refresh
+/// request; neither action is evidence of a successful synchronization.
+fn terminal_feedback_with(path:&Path,state:cloud::ShellSyncState,
+    publish:impl FnOnce(&Path,cloud::ShellSyncState),refresh:impl FnOnce(&Path)){
+    use cloud::ShellSyncState::*;
+    if !matches!(state,Conflict|PermanentError){return;}
+    publish(path,state);
+    refresh(path);
+}
+pub(super) fn terminal_feedback(path:&Path,state:cloud::ShellSyncState){
+    terminal_feedback_with(path,state,cloud::shell_sync_status,cloud::notify_sync_result);
+}
 #[cfg(test)]
 mod failure_tests{
-    use super::failure_state;
+    use super::{failure_state,terminal_feedback_with};
+    #[test]
+    fn terminal_diagnostic_and_refresh_remain_independent(){
+        use crate::cloud::ShellSyncState::*;
+        use std::{cell::RefCell,path::Path};
+        let path=Path::new("synthetic-row");
+        for state in [PermanentError,Conflict,Clear,Excluded]{
+            let calls=RefCell::new(Vec::new());
+            // The real advisory status wrapper has no success return value:
+            // even an unconfirmed property publication must still refresh.
+            terminal_feedback_with(path,state,
+                |p,s|{assert_eq!(p,path);assert_eq!(s,state);calls.borrow_mut().push("status");},
+                |p|{assert_eq!(p,path);calls.borrow_mut().push("refresh");});
+            if matches!(state,PermanentError|Conflict){
+                assert_eq!(*calls.borrow(),vec!["status","refresh"]);
+            }else{assert!(calls.borrow().is_empty());}
+        }
+    }
     use wps365_sdk::client::ApiError;
     #[test]fn only_explicit_permission_denial_is_permanent(){
         for (status,result,expected) in [

@@ -3444,7 +3444,7 @@ impl WpsSync {
         if dest.exists(){let current=self.w.inspect(&copy,None,true)?;ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())}
         ensure!(!remote.contains_key(&copy),"upload conflict destination exists remotely; retain history");let mut t=tempfile::NamedTempFile::new_in(dest.parent().context("retained upload parent")?)?;self.read_upload_revision(r,&mut t)?;t.as_file().sync_all()?;
         #[cfg(windows)] crate::managed_local_security::private_file(t.path())?;
-        t.persist_noclobber(&dest).map_err(|e|anyhow!("publish retained upload conflict: {}",e.error))?;let after=self.w.inspect(&copy,None,true)?;ensure!(after.kind=="file"&&after.hash==r.hash&&after.size==r.size,"retained upload verification failed");Self::activity(&copy,"conflict",r.size);if self.provider.is_some(){cloud::shell_sync_status(&dest,cloud::ShellSyncState::Conflict);}Ok(())
+        t.persist_noclobber(&dest).map_err(|e|anyhow!("publish retained upload conflict: {}",e.error))?;let after=self.w.inspect(&copy,None,true)?;ensure!(after.kind=="file"&&after.hash==r.hash&&after.size==r.size,"retained upload verification failed");Self::activity(&copy,"conflict",r.size);if self.provider.is_some(){super::explorer_progress::terminal_feedback(&dest,cloud::ShellSyncState::Conflict);}Ok(())
     }
 
     // Seed-only acceptance cannot adopt an existing same-name object after a
@@ -3907,7 +3907,7 @@ impl WpsSync {
             let target = self.w.path(&conflict)?;
             move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
             Self::activity(&conflict, "conflict", le.size);
-            if self.provider.is_some(){cloud::shell_sync_status(&target,cloud::ShellSyncState::Conflict);}
+            if self.provider.is_some(){super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);}
             let downloaded_size = download.size;
             let expected_hash = download.hash.clone();
             persist_wps_canonical_conflict(download.file,&original,path)?;
@@ -3928,7 +3928,7 @@ impl WpsSync {
             let target = self.w.path(&conflict)?;
             move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
             Self::activity(&conflict, "conflict", le.size);
-            if self.provider.is_some(){cloud::shell_sync_status(&target,cloud::ShellSyncState::Conflict);}
+            if self.provider.is_some(){super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);}
             self.remove_baseline_tree(path)?;
             self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
             if re.kind == "dir" {
@@ -4493,7 +4493,7 @@ impl WpsSync {
             match result {
                 Ok(()) => {}
                 Err(error) => {
-                    if self.provider.is_some()&&super::explorer_progress::failure_state(&error)=="permanent-error"{cloud::shell_sync_status(&target,cloud::ShellSyncState::PermanentError);}
+                    if self.provider.is_some()&&super::explorer_progress::failure_state(&error)=="permanent-error"{super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::PermanentError);}
                     failed = Some(error.context(format!("WPS sync action {label}")));
                     break;
                 }
