@@ -374,6 +374,70 @@ impl<A:Authority> PackStore for LocalManagedRepository<'_,A>{
   pub fn file_by_path(&self,path:&str)->Option<CatalogFileInfo>{self.files().into_iter().find(|f|f.path.to_lowercase()==path.to_lowercase())}
   pub fn dir_by_path(&self,path:&str)->Option<CatalogDirectoryInfo>{self.directories().into_iter().find(|d|d.path.to_lowercase()==path.to_lowercase())}
  }
+
+// Read-only metadata projection of an authenticated *current* catalog item.
+// This is deliberately not a preview ticket, a write grant, or a new wire schema.
+// The legacy authenticated catalog does not persist source time or renderer policy.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct AuthenticatedRendererPolicyMetadata {
+    generation:u64, revision:u64, digest:String, renderer_version:u32, key_version:u32,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct AuthenticatedCatalogPreviewMetadata {
+    catalog_generation:u64, repo_id:String, binding_id:String, logical_id:String,
+    content_version:String, relative_path:String, directory_id:String, parent_id:String,
+    size:u64, digest:String,
+    source_modified_ns:Option<u64>,
+    renderer_policy:Option<AuthenticatedRendererPolicyMetadata>,
+}
+impl AuthenticatedCatalogPreviewMetadata {
+    pub(crate) fn generation(&self)->u64{self.catalog_generation}
+    pub(crate) fn logical_id(&self)->&str{&self.logical_id}
+    pub(crate) fn content_version(&self)->&str{&self.content_version}
+    pub(crate) fn path(&self)->&str{&self.relative_path}
+    pub(crate) fn directory_id(&self)->&str{&self.directory_id}
+    pub(crate) fn parent_id(&self)->&str{&self.parent_id}
+    pub(crate) fn size(&self)->u64{self.size}
+    pub(crate) fn digest(&self)->&str{&self.digest}
+    pub(crate) fn source_modified_ns(&self)->Option<u64>{self.source_modified_ns}
+    pub(crate) fn renderer_policy(&self)->Option<&AuthenticatedRendererPolicyMetadata>{self.renderer_policy.as_ref()}
+}
+impl<A:Authority> LocalManagedRepository<'_,A>{
+    /// Project exact item identity only from the already authenticated catalog.
+    /// Missing old fields stay None; no caller can fill them through this API.
+    pub(crate) fn current_preview_catalog_metadata(&self,key:&CatalogKey,expected:u64,path:&str)->Result<Option<AuthenticatedCatalogPreviewMetadata>> {
+        ensure!(expected>0&&valid_path(path),"invalid catalog metadata observation");
+        ensure!(self.catalog_latest(key)?==expected,"catalog metadata generation changed");
+        let catalog=self.read_catalog(expected,key)?;
+        let projection=(|| -> Result<Option<AuthenticatedCatalogPreviewMetadata>> {
+            if catalog.version!=2{return Ok(None)}
+            let Some((id,file))=catalog.files.iter().find(|(_,x)|x.path==path) else{return Ok(None)};
+            let Some((dir,_))=path.rsplit_once('/') else{return Ok(None)};
+            let Some((parent,_))=dir.rsplit_once('/') else{return Ok(None)};
+            let Some((directory_id,_))=catalog.dirs.iter().find(|(_,x)|x.path==dir) else{return Ok(None)};
+            let Some((parent_id,_))=catalog.dirs.iter().find(|(_,x)|x.path==parent) else{return Ok(None)};
+            if id==directory_id||id==parent_id||directory_id==parent_id||
+                catalog.directory_deleted(directory_id)||catalog.directory_deleted(parent_id)||
+                !self.path_granted(id,path)||!self.authority.directory(&self.marker.binding,directory_id,dir)||
+                !self.authority.directory(&self.marker.binding,parent_id,parent){return Ok(None)}
+            Ok(Some(AuthenticatedCatalogPreviewMetadata{catalog_generation:expected,
+                repo_id:self.marker.repo_id.clone(),binding_id:self.pack_binding()?,logical_id:id.clone(),
+                content_version:file.anchor.proposal_id.clone(),relative_path:path.into(),
+                directory_id:directory_id.clone(),parent_id:parent_id.clone(),size:file.anchor.logical_size,
+                digest:file.anchor.logical_digest.clone(),source_modified_ns:None,renderer_policy:None}))
+        })()?;
+        self.catalog_guard(key)?;
+        ensure!(self.catalog_latest(key)?==expected,"catalog metadata observation changed");
+        if let Some(item)=&projection{
+            let (dir,_)=item.path().rsplit_once('/').context("catalog metadata directory")?;
+            let (parent,_)=dir.rsplit_once('/').context("catalog metadata parent")?;
+            ensure!(self.path_granted(item.logical_id(),path)&&
+                self.authority.directory(&self.marker.binding,item.directory_id(),dir)&&
+                self.authority.directory(&self.marker.binding,item.parent_id(),parent),"catalog metadata authority changed");
+        }
+        Ok(projection)
+    }
+}
  impl<A:Authority> LocalManagedRepository<'_,A>{
   /// An explicit new profile creates an authenticated empty genesis. An already
   /// initialized repository must open and authenticate its current generation.
@@ -822,7 +886,7 @@ pub(crate) struct ManagedPreviewScope{
  pub active_policy_generation:u64,pub active_policy_revision:u64,pub key_version:u32,
 }
 impl ManagedPreviewScope{
- fn valid(&self)->bool{
+ pub(crate) fn valid(&self)->bool{
   !self.profile.profile.is_empty()&&!self.profile.root_identity.is_empty()&&
   opaque(&self.owner_session)&&opaque(&self.owner_epoch)&&self.owner_generation>0&&
   self.active_policy_generation>0&&self.active_policy_revision>0&&self.key_version>0
@@ -971,19 +1035,29 @@ pub(crate) trait ManagedThumbnailHttpSource:Send+Sync{
 // keep only a deny-on-revocation source. Drop/logout never switches to another
 // thumbnail source. In-flight operations retain their own reference until the
 // observed final check; this is not an atomic backend lease.
+type ThumbnailSlot=std::sync::Mutex<Option<std::sync::Arc<dyn ManagedThumbnailHttpSource>>>;
 pub(crate) struct ManagedThumbnailOwnerLifetime{
- source:std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn ManagedThumbnailHttpSource>>>>,
+ source:std::sync::Arc<ThumbnailSlot>,
+}
+pub(crate) struct ManagedThumbnailLogout(std::sync::Weak<ThumbnailSlot>);
+impl ManagedThumbnailLogout{
+ pub(crate) fn revoke(&self){
+  if let Some(source)=self.0.upgrade(){
+   let mut slot=source.lock().unwrap_or_else(|poison|poison.into_inner());
+   let retired=slot.take();drop(slot);drop(retired);
+  }
+ }
 }
 impl ManagedThumbnailOwnerLifetime{
- pub(crate) fn revoke(&self){
-  let mut slot=self.source.lock().unwrap_or_else(|poison|poison.into_inner());
-  let retired=slot.take();drop(slot);drop(retired);
+ pub(crate) fn logout_handle(&self)->ManagedThumbnailLogout{
+  ManagedThumbnailLogout(std::sync::Arc::downgrade(&self.source))
  }
+ pub(crate) fn revoke(&self){self.logout_handle().revoke();}
 }
 impl Drop for ManagedThumbnailOwnerLifetime{fn drop(&mut self){self.revoke();}}
 struct RevocableManagedThumbnailSource{
  profile:crate::desktop_preview::ProfileBinding,
- source:std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn ManagedThumbnailHttpSource>>>>,
+ source:std::sync::Arc<ThumbnailSlot>,
 }
 impl RevocableManagedThumbnailSource{
  fn current(&self)->Result<std::sync::Arc<dyn ManagedThumbnailHttpSource>>{
@@ -1303,7 +1377,11 @@ pub(crate) mod managed_preview_auth_adapter_tests{
       let url=format!("{endpoint}/v1/thumbnail");
       let positive=http.get(&url).query(&query).bearer_auth(token).send().await?.error_for_status()?;
       ensure!(positive.headers().get("x-cloudsync-thumbnail-source").and_then(|v|v.to_str().ok())==Some("managed")&&positive.bytes().await?.as_ref()==png.as_slice(),"lifecycle positive packed reference differs");
-      drop(lifetime); // exact owner object retires, including existing router clones
+      let logout=lifetime.logout_handle();
+      logout.revoke();logout.revoke();
+      ensure!(source.check_workspace(&server.w).is_err(),"live host ignored logout");
+      drop(lifetime);
+      logout.revoke();
       ensure!(source.check_workspace(&server.w).is_err()&&source.finish(&server.w,pending).is_err()&&source.read(&server.w,&request).is_err(),"revoked lifecycle allowed stale source operation");
       let denied=http.get(&url).query(&query).bearer_auth(token).send().await?;
       ensure!(denied.status().as_u16()==404&&denied.headers().get("x-cloudsync-thumbnail-source").is_none(),"revoked route returned or fell back to another source");
@@ -1855,4 +1933,310 @@ pub(crate) fn fixture_reset_preview_access_counts(){
 #[cfg(all(test,windows))]
 pub(crate) fn fixture_preview_access_counts()->(usize,usize){
  (FIXTURE_ORIGINAL_ACCESS_ATTEMPTS.with(|v|v.get()),FIXTURE_PREVIEW_RANGE_ATTEMPTS.with(|v|v.get()))
+}
+
+// Detached current-item processor observation. Metadata only; no hydration,
+// original content read or glyph dispatch. Requires a separately authenticated
+// durable per-path activation pointer, never synthesized from global settings.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ProcessorCompressionObserved{Raw,Gzip,Zstd}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct ProcessorCurrentOutcome{
+ pub catalog_generation:u64,pub catalog_digest:String,pub logical_id:String,
+ pub path:String,pub proposal_id:String,pub manifest_digest:String,
+ pub source_digest:String,pub source_size:u64,pub record_policy_revision:u64,
+ pub content_encrypted:bool,pub compression:ProcessorCompressionObserved,
+ // The stream manifest does not prove the separate preview worker state.
+ // Name/pack are not inferred from wire extensions or desired configuration.
+ pub name_encryption:Option<bool>,pub packed:Option<bool>,pub preview_ready:Option<bool>
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProcessorActivationPointer{
+ schema:u32,binding:Binding,repo_id:String,owner_scope:String,owner_epoch:String,
+ control_generation:u64,catalog_generation:u64,catalog_digest:String,
+ policy_revision:u64,policy_digest:String,policy_bytes:u64
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct ProcessorConfigWitness{
+ pub current:ProcessorCurrentOutcome,pub config:crate::processor_policy::Effective,
+ pub policy_revision:u64,pub policy_digest:String,pub control_generation:u64,
+ pub owner_scope:String,pub owner_epoch:String,
+ pub record_matches_active_revision:bool
+}
+// An actual owner must retrieve the latest authenticated durable activation
+// pointer and its policy body from a qualified fresh owner control store. This
+// trait is not implemented by legacy ManagedSession; absence is a HOLD.
+pub(crate) trait DurableProcessorActivationOwner{
+ fn current_activation(&self)->Option<ProcessorActivationPointer>;
+ fn sealed_activation(&self,expected:&ProcessorActivationPointer)->Option<Vec<u8>>;
+ fn canonical_policy_body(&self,expected:&ProcessorActivationPointer)->Option<Vec<u8>>;
+}
+impl<A:Authority> LocalManagedRepository<'_,A>{
+ fn processor_observed_compression(layout:&crate::logical_object::Layout)->Result<ProcessorCompressionObserved>{
+  use crate::logical_object::{Layout,StreamMode}; use ProcessorCompressionObserved::*;
+  Ok(match layout{
+   Layout::CompatibleSingle|Layout::CompatiblePair{actual_mode:0}|Layout::LegacySingle{mode:StreamMode::Raw}=>Raw,
+   Layout::CompatiblePair{actual_mode:2}|Layout::LegacySingle{mode:StreamMode::Gzip}=>Gzip,
+   Layout::CompatiblePair{actual_mode:4}|Layout::LegacySingle{mode:StreamMode::Zstd}=>Zstd,
+   _=>anyhow::bail!("unsupported recorded processor mode")
+  })
+ }
+ pub(crate) fn current_processor_outcome(&self,id:&str,path:&str,mk:&impl ManifestCodec,key:&CatalogKey)->Result<ProcessorCurrentOutcome>{
+  self.catalog_guard(key)?;
+  ensure!(opaque(id)&&valid_path(path)&&self.path_granted(id,path)&&mk.authenticated(),"processor current item not authorized");
+  let g=self.catalog_latest(key)?;ensure!(g>0,"current catalog missing");
+  let c=self.read_catalog(g,key)?;let live=c.files.get(id).context("no current file")?;
+  ensure!(live.path==path&&live_valid(id,live),"current processor path mismatch");
+  let a=&live.anchor;
+  // Exact existing immutable namespace, never create or read immutable body.
+  // max_object is unused by metadata-only generation read.
+  let object=self.logical_access(id,&a.storage_id,&a.origin_path,path,false,1,false)?;
+  ensure!(object.latest_generation()?==1,"processor immutable proposal generation changed");
+  let m=mk.open(&object.read_generation(1,48*1024+1024)?,1)?;
+  ensure!(m.generation==1&&m.record.version==1&&m.record.logical_path==a.origin_path&&
+      m.record.binding==self.marker.binding&&m.record.logical_size==a.logical_size&&
+      m.record.logical_digest==a.logical_digest&&digest_manifest(&m)?==a.manifest_digest&&
+      crate::logical_object::recorded_content_key_version_valid(&m.record),"processor catalog anchor mismatch");
+  // The pointer binds canonical authenticated catalog bytes as the current
+  // generation. Its digest is not a pathname or a caller-controlled timestamp.
+  let catalog_digest=blake3::hash(&serde_json::to_vec(&c)?).to_hex().to_string();
+  let outcome=ProcessorCurrentOutcome{catalog_generation:g,catalog_digest,logical_id:id.into(),path:path.into(),
+      proposal_id:a.proposal_id.clone(),manifest_digest:a.manifest_digest.clone(),source_digest:a.logical_digest.clone(),
+      source_size:a.logical_size,record_policy_revision:m.record.policy_revision,content_encrypted:m.record.content_crypt,
+      compression:Self::processor_observed_compression(&m.record.layout)?,
+      name_encryption:None,packed:None,preview_ready:None};
+  object.check()?;self.catalog_guard(key)?;
+  ensure!(self.catalog_latest(key)?==g&&self.path_granted(id,path),"processor current source stale");
+  Ok(outcome)
+ }
+ pub(crate) fn current_processor_config(&self,id:&str,path:&str,mk:&impl ManifestCodec,key:&CatalogKey,
+     owner:&impl DurableProcessorActivationOwner,key_ready:bool)->Result<ProcessorConfigWitness>{
+  use crate::processor_policy::{Policy,ManagedWriteRecipe};
+  let current=self.current_processor_outcome(id,path,mk,key)?;
+  let p=owner.current_activation().context("durable processor activation unavailable")?;
+  ensure!(p.schema==1&&p.binding==self.marker.binding&&p.repo_id==self.marker.repo_id&&
+    opaque(&p.owner_scope)&&opaque(&p.owner_epoch)&&p.control_generation>0&&
+    p.catalog_generation==current.catalog_generation&&p.catalog_digest==current.catalog_digest&&
+    p.policy_revision>0&&p.policy_revision<u64::MAX&&opaque(&p.policy_digest)&&
+    p.policy_bytes>0&&p.policy_bytes<=1024*1024,"processor activation floor stale");
+  let wire=owner.sealed_activation(&p).context("processor activation wire missing")?;
+  let observed:ProcessorActivationPointer=key.open("processor-activation-v1",&p.control_generation.to_string(),&wire)?;
+  ensure!(observed==p,"processor activation pointer mismatch");
+  let body=owner.canonical_policy_body(&p).context("processor policy body missing")?;
+  ensure!(body.len() as u64==p.policy_bytes&&blake3::hash(&body).to_hex().as_str()==p.policy_digest,"processor policy body digest");
+  let policy:Policy=serde_json::from_slice(&body)?;
+  ensure!(policy.binding()==&self.marker.binding&&policy.revision()==p.policy_revision&&
+      serde_json::to_vec(&policy)?==body&&ManagedWriteRecipe::policy_digest(&policy)?==p.policy_digest,"processor policy identity");
+  let config=policy.resolve(&self.marker.binding,path,self.path_granted(id,path),key_ready)?;
+  // Desired current revision may have changed since this immutable version was
+  // produced. A true revision match is not evidence of compress success.
+  let matches=p.policy_revision.checked_add(1)==Some(current.record_policy_revision);
+  ensure!(owner.current_activation()==Some(p.clone())&&
+      self.current_processor_outcome(id,path,mk,key)?==current,"processor owner or item changed");
+  Ok(ProcessorConfigWitness{current,config,policy_revision:p.policy_revision,policy_digest:p.policy_digest,
+      control_generation:p.control_generation,owner_scope:p.owner_scope,owner_epoch:p.owner_epoch,record_matches_active_revision:matches})
+ }
+}
+
+// Real read-only adapter for a separately provisioned *fresh* private owner
+// control directory and LocalProcessorPolicyStore. No constructor for an
+// arbitrary UI path, no directory creation, no writer or legacy migration.
+// The authenticated owner must independently know the exact durable floor.
+#[cfg(windows)]
+pub(crate) trait ProcessorControlGrant{
+ fn current_floor(&self)->Option<ProcessorActivationPointer>;
+ fn permits_control(&self,dir:&Path,physical:&str,expected:&ProcessorActivationPointer)->bool;
+}
+#[cfg(windows)]
+pub(crate) struct ProcessorControlReader<'a,G:ProcessorControlGrant>{
+ dir:PathBuf,physical:String,key:&'a CatalogKey,
+ policy:&'a crate::processor_policy::LocalProcessorPolicyStore,grant:&'a G
+}
+#[cfg(windows)]
+impl<'a,G:ProcessorControlGrant> ProcessorControlReader<'a,G>{
+ pub(crate) fn open(dir:PathBuf,key:&'a CatalogKey,
+    policy:&'a crate::processor_policy::LocalProcessorPolicyStore,grant:&'a G)->Result<Self>{
+  // The caller proves lexical canonical path and ancestor identity through
+  // the same qualified owner; reject aliases instead of normalizing to them.
+  ordinary(&dir,true)?;ensure!(dir.canonicalize()?==dir,"processor control not canonical");
+  crate::managed_local_security::private_dir(&dir)?;
+  let physical=id(&dir)?;
+  let reader=Self{dir,physical,key,policy,grant};
+  let p=reader.current_activation().context("processor control floor unavailable")?;
+  ensure!(reader.guard(&p).is_ok(),"processor control grant unavailable");Ok(reader)
+ }
+ fn guard(&self,p:&ProcessorActivationPointer)->Result<()>{
+  let expected=self.grant.current_floor().context("processor owner revoked")?;
+  ensure!(expected==*p&&p.schema==1&&p.control_generation>0&&p.binding==self.key.binding&&
+     p.repo_id==self.key.repo_id&&opaque(&p.owner_scope)&&opaque(&p.owner_epoch)&&
+     self.grant.permits_control(&self.dir,&self.physical,p),"processor control owner mismatch");
+  ordinary(&self.dir,true)?;crate::managed_local_security::private_dir(&self.dir)?;
+  ensure!(self.dir.canonicalize()?==self.dir&&id(&self.dir)?==self.physical&&
+     latest(&self.dir)?==p.control_generation,"processor control floor changed");Ok(())
+ }
+}
+#[cfg(windows)]
+impl<G:ProcessorControlGrant> DurableProcessorActivationOwner for ProcessorControlReader<'_,G>{
+ fn current_activation(&self)->Option<ProcessorActivationPointer>{
+  let p=self.grant.current_floor()?;self.guard(&p).ok()?;
+  let wire=read_bytes(&gen(&self.dir,p.control_generation),CATALOG_MAX+65536).ok()?;
+  let observed:ProcessorActivationPointer=self.key.open("processor-activation-v1",&p.control_generation.to_string(),&wire).ok()?;
+  if observed!=p{return None}
+  self.guard(&p).ok()?;Some(p)
+ }
+ fn sealed_activation(&self,p:&ProcessorActivationPointer)->Option<Vec<u8>>{
+  self.guard(p).ok()?;
+  let wire=read_bytes(&gen(&self.dir,p.control_generation),CATALOG_MAX+65536).ok()?;
+  self.guard(p).ok()?;Some(wire)
+ }
+ fn canonical_policy_body(&self,p:&ProcessorActivationPointer)->Option<Vec<u8>>{
+  self.guard(p).ok()?;
+  let body=serde_json::to_vec(&self.policy.load().ok()?).ok()?;
+  if body.len() as u64!=p.policy_bytes||body.len()>1024*1024{return None}
+  self.guard(p).ok()?;Some(body)
+ }
+}
+#[cfg(all(test,windows))]
+mod processor_observation_control_fixture{
+ use super::*;
+ use std::cell::Cell;
+ use crate::{managed_local_security as security,repository_key_codec::KeySuite,
+   processor_policy::{Policy,Effective,Patch,Rule,Kind,Compression,LocalProcessorPolicyStore,ManagedWriteRecipe},
+   logical_object::{Layout,StreamMode,PlainNaming},streaming_object::prepare_stream};
+ use wps365_sdk::transform::ExpectedLogical;
+ struct Own{b:Binding,repo:String,path:PathBuf,enabled:Cell<bool>}
+ impl Authority for Own{
+  fn root(&self,b:&Binding,r:&str,p:&Path)->bool{self.enabled.get()&&b==&self.b&&r==self.repo&&p==self.path&&
+     if p.exists(){security::private_dir(p).is_ok()}else{security::local_ntfs(p).is_ok()}}
+  fn local_atomic(&self,p:&Path)->bool{self.enabled.get()&&p==self.path&&security::local_ntfs(p).is_ok()}
+  fn create_repository_root(&self,p:&Path)->Result<()>{ensure!(p==self.path&&!p.exists(),"fixture root mismatch");security::create_private(p)}
+  fn object(&self,b:&Binding,id:&str,path:&str)->bool{self.enabled.get()&&b==&self.b&&opaque(id)&&valid_path(path)}
+  fn catalog(&self,b:&Binding)->bool{self.enabled.get()&&b==&self.b}
+ }
+ struct Control<'a>{dir:PathBuf,physical:String,key:&'a CatalogKey,policy:&'a LocalProcessorPolicyStore,live:Cell<bool>}
+ impl Control<'_>{
+  fn guard(&self)->Result<()>{ensure!(self.live.get(),"fixture revoked");security::private_dir(&self.dir)?;
+     ensure!(id(&self.dir)?==self.physical,"fixture control moved");Ok(())}
+ }
+ impl DurableProcessorActivationOwner for Control<'_>{
+  fn current_activation(&self)->Option<ProcessorActivationPointer>{
+   self.guard().ok()?;let n=latest(&self.dir).ok()?;if n==0{return None}
+   let w=read_bytes(&gen(&self.dir,n),CATALOG_MAX+65536).ok()?;
+   let p:ProcessorActivationPointer=self.key.open("processor-activation-v1",&n.to_string(),&w).ok()?;
+   if p.control_generation!=n{return None}
+   self.guard().ok()?;Some(p)
+  }
+  fn sealed_activation(&self,p:&ProcessorActivationPointer)->Option<Vec<u8>>{
+   if self.current_activation().as_ref()!=Some(p){return None}
+   read_bytes(&gen(&self.dir,p.control_generation),CATALOG_MAX+65536).ok()
+  }
+  fn canonical_policy_body(&self,p:&ProcessorActivationPointer)->Option<Vec<u8>>{
+   if self.current_activation().as_ref()!=Some(p){return None}
+   let policy=self.policy.load().ok()?;
+   serde_json::to_vec(&policy).ok()
+  }
+ }
+ #[test]
+ fn current_processor_metadata_and_durable_policy_not_global_or_actual_success()->Result<()>{
+  processor_observation_fixture(1,false)
+ }
+ #[test]
+ fn current_processor_glyphs_require_live_activation_and_matching_record_revision()->Result<()>{
+  processor_observation_fixture(2,true)
+ }
+ fn processor_observation_fixture(record_revision:u64,expect_revision_match:bool)->Result<()>{
+  // Fixture root only: never a real registration or live profile.
+  let t=tempfile::tempdir()?;let root=t.path().canonicalize()?;security::local_ntfs(&root)?;
+  let repo_path=root.join("repo");let stage=root.join("stage");let control=root.join("control");let policy_path=root.join("policy");
+  for p in [&stage,&control,&policy_path]{security::create_private(p)?;}
+  let ri=blake3::hash(b"synthetic processor observation").to_hex().to_string();
+  let b=Binding::new("managed-local",&ri,&ri).map_err(|_|anyhow::anyhow!("fixture binding"))?;
+  let a=Own{b:b.clone(),repo:ri.clone(),path:repo_path.clone(),enabled:Cell::new(true)};
+  let repo=LocalManagedRepository::initialize(&repo_path,b.clone(),&ri,&a)?;
+  let pp=PublicParameters{scheme:1,salt:[49;32],key_version:1};
+  let key=CatalogKey::new("synthetic processor fixture only",&pp,&b,&ri)?;
+  let mk=KeySuite::new("synthetic processor fixture only",&pp,&b)?;
+  let limits=Limits{max_logical:1024,max_stored:4096,max_metadata:4096};
+  let path="docs/fixture.bin";let logical="b".repeat(64);let proposal="c".repeat(64);
+  let bytes=b"abc";let expected=ExpectedLogical{len:3,blake3:*blake3::hash(bytes).as_bytes()};
+  let prep=prepare_stream(b.clone(),path,std::io::Cursor::new(bytes),expected,StreamMode::Raw,
+      PlainNaming::RcloneNoSuffix,false,None,None,record_revision,limits,&stage)?;
+  assert!(matches!(repo.put_catalog(0,&logical,path,&proposal,&prep,None,&mk,&key,limits,&stage)?,
+      PutOutcome::Committed{catalog_generation:1,..}));
+  let actual=repo.current_processor_outcome(&logical,path,&mk,&key)?;
+  assert_eq!(actual.compression,ProcessorCompressionObserved::Raw);
+  assert!(!actual.content_encrypted);assert_eq!(actual.preview_ready,None);assert_eq!(actual.packed,None);
+  assert_eq!(LocalManagedRepository::<Own>::processor_observed_compression(&Layout::CompatiblePair{actual_mode:0})?,ProcessorCompressionObserved::Raw);
+  assert_eq!(LocalManagedRepository::<Own>::processor_observed_compression(&Layout::CompatiblePair{actual_mode:2})?,ProcessorCompressionObserved::Gzip);
+  assert_eq!(LocalManagedRepository::<Own>::processor_observed_compression(&Layout::CompatiblePair{actual_mode:4})?,ProcessorCompressionObserved::Zstd);
+  assert!(LocalManagedRepository::<Own>::processor_observed_compression(&Layout::CompatiblePair{actual_mode:99}).is_err());
+  let store=LocalProcessorPolicyStore::open(policy_path,b.clone(),Effective::default())?;
+  let owner=Control{physical:id(&control)?,dir:control,key:&key,policy:&store,live:Cell::new(true)};
+  assert!(repo.current_processor_config(&logical,path,&mk,&key,&owner,true).is_err());
+  let desired=Policy::new(b.clone(),Effective::default(),vec![Rule{kind:Kind::File,path:path.into(),
+      patch:Patch{compress:Some(Compression::Zstd),..Patch::default()}}])?;
+  let active=store.apply(0,Some(desired),true)?.context("fixture policy absent")?;
+  assert_eq!(active.revision(),1);
+  assert!(repo.current_processor_glyphs(&logical,path,&mk,&key,&owner,true).is_none());
+  // Saving desired per-file policy is NOT activation.
+  assert!(repo.current_processor_config(&logical,path,&mk,&key,&owner,true).is_err());
+  let body=serde_json::to_vec(&active)?;
+  let p=ProcessorActivationPointer{schema:1,binding:b.clone(),repo_id:ri,owner_scope:"d".repeat(64),
+      owner_epoch:"e".repeat(64),control_generation:1,catalog_generation:actual.catalog_generation,
+      catalog_digest:actual.catalog_digest.clone(),policy_revision:1,policy_digest:ManagedWriteRecipe::policy_digest(&active)?,
+      policy_bytes:body.len() as u64};
+  let sealed=key.seal("processor-activation-v1","1",&p)?;
+  publish(&owner.dir,0,&sealed,CATALOG_MAX+65536,||owner.guard())?;
+  struct Grant{p:ProcessorActivationPointer,dir:PathBuf,physical:String,live:Cell<bool>}
+  impl ProcessorControlGrant for Grant{
+   fn current_floor(&self)->Option<ProcessorActivationPointer>{self.live.get().then(||self.p.clone())}
+   fn permits_control(&self,dir:&Path,physical:&str,p:&ProcessorActivationPointer)->bool{
+    self.live.get()&&dir==self.dir&&physical==self.physical&&p==&self.p
+   }
+  }
+  let grant=Grant{p:p.clone(),dir:owner.dir.clone(),physical:owner.physical.clone(),live:Cell::new(true)};
+  let reader=ProcessorControlReader::open(owner.dir.clone(),&key,&store,&grant)?;
+  let observed=repo.current_processor_config(&logical,path,&mk,&key,&reader,true)?;
+  assert_eq!(observed.config.compress,Compression::Zstd);
+  assert_eq!(observed.current.compression,ProcessorCompressionObserved::Raw);
+  assert_eq!(observed.record_matches_active_revision,expect_revision_match);
+  let glyphs=repo.current_processor_glyphs(&logical,path,&mk,&key,&reader,true);
+  if expect_revision_match{
+   // Enabled Zstd policy and effective encrypted self-hosted preview. The
+   // actual immutable record is Raw; do not say compression succeeded.
+   let ids=glyphs.context("qualified current config glyphs absent")?.into_iter().map(|g|(g.property_id,g.resource_id)).collect::<Vec<_>>();
+   assert_eq!(ids,vec![(4,242),(6,244)]);
+  }else{assert!(glyphs.is_none());}
+  assert!(repo.current_processor_glyphs(&logical,path,&mk,&key,&reader,false).is_none());
+  assert!(repo.current_processor_glyphs(&logical,"docs/other.bin",&mk,&key,&reader,true).is_none());
+  assert!(repo.current_processor_config(&logical,"docs/other.bin",&mk,&key,&owner,true).is_err());
+  grant.live.set(false);assert!(repo.current_processor_config(&logical,path,&mk,&key,&reader,true).is_err());
+  assert!(repo.current_processor_glyphs(&logical,path,&mk,&key,&reader,true).is_none());
+  owner.live.set(false);assert!(repo.current_processor_config(&logical,path,&mk,&key,&owner,true).is_err());
+  owner.live.set(true);grant.live.set(true);
+  let newer=Policy::new(b.clone(),Effective::default(),vec![])?;
+  assert!(store.apply(1,Some(newer),true)?.is_some());
+  assert!(repo.current_processor_config(&logical,path,&mk,&key,&reader,true).is_err());
+  assert!(repo.current_processor_config(&logical,path,&mk,&key,&owner,true).is_err());
+  a.enabled.set(false);assert!(repo.current_processor_outcome(&logical,path,&mk,&key).is_err());
+  Ok(())
+ }
+}
+impl<A:Authority> LocalManagedRepository<'_,A>{
+ /// Current per-item policy badge mapping, only after the real metadata reader
+ /// positively binds activation, current catalog/record and exact path grant.
+ /// None means no display authorization; never clear or publish a stale vector.
+ /// There is deliberately no WinRT/Explorer caller until owner+queue qualification.
+ pub(crate) fn current_processor_glyphs(&self,id:&str,path:&str,mk:&impl ManifestCodec,key:&CatalogKey,
+    owner:&impl DurableProcessorActivationOwner,key_ready:bool)->Option<Vec<crate::explorer_processor_policy_vector::ProcessorGlyph>>{
+  Some(self.current_processor_policy_state(id,path,mk,key,owner,key_ready)?.glyphs())
+ }
+ /// Product-side typed status interface for a future single joint root queue.
+ /// It does not accept a mask from UI and cannot synthesize an active pointer.
+ pub(crate) fn current_processor_policy_state(&self,id:&str,path:&str,mk:&impl ManifestCodec,key:&CatalogKey,
+    owner:&impl DurableProcessorActivationOwner,key_ready:bool)->Option<crate::explorer_processor_policy_vector::VerifiedPolicyGlyphState>{
+  let witness=self.current_processor_config(id,path,mk,key,owner,key_ready).ok()?;
+  crate::explorer_processor_policy_vector::verified_policy_state(witness,&self.marker.binding,key_ready)
+ }
 }

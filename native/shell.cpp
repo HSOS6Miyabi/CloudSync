@@ -175,6 +175,7 @@ std::wstring icon(){
 }
 }
 #include "shell_selection_scope.inc"
+#include "shell_processor_glyph_map.inc"
 namespace {
 // Installer contract: exact protected machine owner and only three
 // allow principals. Users may browse parent, create own SID child, and

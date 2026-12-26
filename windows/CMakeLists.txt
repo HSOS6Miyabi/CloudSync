@@ -283,6 +283,8 @@ target_link_libraries(CloudSyncIpcTest PRIVATE advapi32 bcrypt)
 # Standalone constexpr contract: opt-in only; no Windows/Explorer registration.
 add_executable(CloudSyncExplorerItemStatusContractTest EXCLUDE_FROM_ALL explorer_item_status_contract_test.cpp)
 target_compile_options(CloudSyncExplorerItemStatusContractTest PRIVATE /utf-8 /W4)
+add_executable(CloudSyncExplorerJointProcessorProjectionTest EXCLUDE_FROM_ALL explorer_joint_processor_projection_test.cpp)
+target_compile_options(CloudSyncExplorerJointProcessorProjectionTest PRIVATE /utf-8 /W4)
 # Pure agent-output contracts; opt-in, no product launch, no install, no registration.
 add_executable(CloudSyncAgentLineFramerContractTest EXCLUDE_FROM_ALL agent_line_framer_contract_test.cpp)
 target_compile_options(CloudSyncAgentLineFramerContractTest PRIVATE /utf-8 /W4)

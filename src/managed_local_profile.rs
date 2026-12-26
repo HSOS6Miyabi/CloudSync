@@ -120,7 +120,7 @@ impl Keys{
  }
  /// A desktop process can retain derived keys for its one authorized profile,
  /// avoiding re-running scrypt per file. Raw master input is dropped at open.
- pub struct ManagedSession{state:PathBuf,profile:Profile,keys:Keys,authority:ProfileAuthority}
+ pub struct ManagedSession{preview_session_id:String,state:PathBuf,profile:Profile,keys:Keys,authority:ProfileAuthority}
  impl ManagedSession{
   pub fn open(state:&Path)->Result<Self>{
    let master=secret()?;
@@ -134,7 +134,7 @@ impl Keys{
    let a=profile_authority(p.workspace.clone(),p.repository.clone(),&p.public,Some((state.clone(),p.state_id.clone())),false)?;
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&a)?;
    let g=object.catalog_latest(&k.catalog)?;ensure!(g>0,"repository has no authenticated genesis");object.read_catalog(g,&k.catalog)?;drop(object);
-   Ok(Self{state,profile:p,keys:k,authority:a})
+   Ok(Self{preview_session_id:random_id()?,state,profile:p,keys:k,authority:a})
   }
 
  // Active managed profile v1 has immutable global defaults and no activated
@@ -370,7 +370,7 @@ mod historical_content_key_availability_tests {
 // NOT a portable item witness, active preview policy, HTTP grant, or startup
 // attachment. Only a live authenticated ManagedSession can construct this.
 #[derive(PartialEq,Eq)]
-pub(crate) struct ManagedPreviewSessionFacts {
+pub(crate) struct ManagedPreviewSessionFacts { session_id:String,
  binding:Binding,repo_id:String,workspace_id:String,repository_id:String,state_id:String,
  catalog_generation:u64,key_version:u32,
 }
@@ -393,7 +393,7 @@ impl ManagedSession {
   let (state_after,current_after)=existing_profile(&self.state)?;
   ensure!(state_after==state&&current_after==current&&r.catalog_latest(&self.keys.catalog)?==g,
     "managed preview session observation changed");
-  Ok(ManagedPreviewSessionFacts{binding:p.public.binding.clone(),repo_id:p.public.repo_id.clone(),
+  Ok(ManagedPreviewSessionFacts{session_id:self.preview_session_id.clone(),binding:p.public.binding.clone(),repo_id:p.public.repo_id.clone(),
      workspace_id:p.workspace_id.clone(),repository_id:p.repository_id.clone(),state_id:p.state_id.clone(),
      catalog_generation:g,key_version:p.public.parameters.key_version})
  }
@@ -410,11 +410,150 @@ impl ManagedPreviewSessionBoundary<'_>{
   Ok(&self.facts)
  }
 }
+
+// Optional *local observation* of the same content, never a remotely
+// authenticated source modification timestamp or a renderer-policy grant.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct ManagedPreviewCatalogObservation {
+    item:crate::local_managed_repository::AuthenticatedCatalogPreviewMetadata,
+    local_content_verified_modified_ns:Option<u64>,
+}
+impl ManagedPreviewCatalogObservation {
+    pub(crate) fn item(&self)->&crate::local_managed_repository::AuthenticatedCatalogPreviewMetadata{&self.item}
+    pub(crate) fn local_content_verified_modified_ns(&self)->Option<u64>{self.local_content_verified_modified_ns}
+}
+const PREVIEW_METADATA_LOCAL_READ_LIMIT:u64=64*1024*1024;
+fn observe_local_preview_modified(a:&ProfileAuthority,item:&crate::local_managed_repository::AuthenticatedCatalogPreviewMetadata)->Result<u64>{
+    use std::time::UNIX_EPOCH;
+    ensure!(item.size()<=PREVIEW_METADATA_LOCAL_READ_LIMIT,"preview metadata local observation limit");
+    a.work_ok()?;let path=workspace_target(a,item.path(),false)?;
+    let mut lease=security::open_preview_metadata_read(&a.workspace,&path)?;
+    let before=lease.file().metadata()?;ensure!(before.len()==item.size(),"preview local size differs from catalog");
+    let modified=before.modified()?;let mut n=0u64;let mut hash=blake3::Hasher::new();let mut buffer=[0u8;65536];
+    loop{let k=lease.file().read(&mut buffer)?;if k==0{break}n=n.checked_add(k as u64).context("preview local length overflow")?;ensure!(n<=item.size(),"preview local size changed");hash.update(&buffer[..k]);}
+    let after=lease.file().metadata()?;lease.verify()?;a.work_ok()?;
+    ensure!(after.len()==before.len()&&after.modified()?==modified&&n==item.size()&&hash.finalize().to_hex().as_str().eq_ignore_ascii_case(item.digest()),"preview local content differs from catalog");
+    let ns=modified.duration_since(UNIX_EPOCH)?.as_nanos();ensure!(ns<=u64::MAX as u128,"preview local timestamp range");Ok(ns as u64)
+}
+impl ManagedSession {
+    /// A future trusted owner may read current catalog identity and optionally
+    /// request a bounded local-content observation. Neither is a preview grant.
+    /// Old catalog source time and active renderer policy remain explicitly None.
+    pub(crate) fn observe_preview_catalog_metadata(&self,path:&str,observe_local:bool)->Result<Option<ManagedPreviewCatalogObservation>>{
+        ensure!(valid_path(path)&&!reserved_index(path),"invalid preview metadata path");
+        let facts=self.current_preview_session_facts()?;let p=&self.profile;
+        let repo=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
+        let Some(item)=repo.current_preview_catalog_metadata(&self.keys.catalog,facts.catalog_generation,path)? else{
+            ensure!(self.current_preview_session_facts()?==facts,"preview metadata session changed");return Ok(None)
+        };
+        let local_content_verified_modified_ns=if observe_local{observe_local_preview_modified(&self.authority,&item).ok()}else{None};
+        ensure!(self.current_preview_session_facts()?==facts&&repo.current_preview_catalog_metadata(&self.keys.catalog,facts.catalog_generation,path)?.as_ref()==Some(&item),"preview metadata session/catalog changed");
+        Ok(Some(ManagedPreviewCatalogObservation{item,local_content_verified_modified_ns}))
+    }
+}
 // Intentionally deny both item/native worker witnesses. Catalog records lack
 // source modified time and no active renderer policy or shared publication grant
 // exists here. A future separately authenticated owner must implement those
 // observations; this boundary is never sufficient to attach a server by itself.
 impl crate::local_managed_repository::AuthenticatedManagedPreviewWitness for ManagedPreviewSessionBoundary<'_>{}
+
+// Typed future host composition, not a request/env/path-selected grant.
+// A real authenticated managed owner must implement current_scope AND item
+// and worker observations; the local session facts above never suffice.
+impl ManagedPreviewSessionFacts{
+ // Only non-secret immutable session facts; scope owner still needs an
+ // independent current item/version, policy and shared publication grant.
+ // Correlates an independently authorized owner with a single authenticated open.
+ pub(crate) fn owner_session_id(&self)->&str{&self.session_id}
+ pub(crate) fn http_repository_binding(&self)->(&Binding,&str){(&self.binding,&self.repo_id)}
+ pub(crate) fn http_local_root_identity(&self)->&str{&self.workspace_id}
+ pub(crate) fn http_catalog_generation(&self)->u64{self.catalog_generation}
+ pub(crate) fn http_key_version(&self)->u32{self.key_version}
+}
+pub(crate) trait ManagedPreviewHttpSessionAuthority:
+    crate::local_managed_repository::AuthenticatedManagedPreviewWitness+Send+'static{
+ fn current_scope(&self,_facts:&ManagedPreviewSessionFacts)->Option<crate::local_managed_repository::ManagedPreviewScope>{None}
+}
+struct SessionBoundHttpWitness<W:ManagedPreviewHttpSessionAuthority>{
+ state:PathBuf,profile:Profile,facts:ManagedPreviewSessionFacts,
+ scope:crate::local_managed_repository::ManagedPreviewScope,owner:W,retired:std::cell::Cell<bool>,
+}
+fn matching_preview_scope(facts:&ManagedPreviewSessionFacts,scope:&crate::local_managed_repository::ManagedPreviewScope)->bool{
+ scope.valid()&&scope.owner_session==facts.session_id&&scope.profile.root_identity==facts.workspace_id&&
+ scope.key_version==facts.key_version
+}
+impl<W:ManagedPreviewHttpSessionAuthority> SessionBoundHttpWitness<W>{
+ fn current(&self)->bool{
+  // Once a logout or scope change has been observed, restoring the old
+  // profile or owner record must not resurrect this attachment.
+  if self.retired.get(){return false}
+  let live=existing_profile(&self.state).is_ok_and(|(state,profile)|
+   state==self.state&&profile==self.profile&&matching_preview_scope(&self.facts,&self.scope)&&
+   self.owner.current_scope(&self.facts).as_ref()==Some(&self.scope));
+  if !live{self.retired.set(true)}
+  live
+ }
+ fn matches(&self,w:&crate::local_managed_repository::ManagedPreviewWitness,path:&str)->bool{
+  w.scope==self.scope&&w.repo_id==self.facts.repo_id&&w.catalog_generation==self.facts.catalog_generation&&
+     w.current.relative_path==path&&w.current.profile==self.scope.profile&&self.current()
+ }
+}
+impl<W:ManagedPreviewHttpSessionAuthority> crate::local_managed_repository::AuthenticatedManagedPreviewWitness for SessionBoundHttpWitness<W>{
+ fn current_witness(&self,scope:&crate::local_managed_repository::ManagedPreviewScope,path:&str)->Option<crate::local_managed_repository::ManagedPreviewWitness>{
+  if scope!=&self.scope||!crate::desktop_preview::valid_path(path)||!self.current(){return None}
+  let w=self.owner.current_witness(scope,path)?;
+  self.matches(&w,path).then_some(w)
+ }
+ fn current_native_worker_grant(&self,w:&crate::local_managed_repository::ManagedPreviewWitness)->Option<crate::local_managed_repository::ManagedNativePreviewWorkerGrant>{
+  if !self.matches(w,&w.current.relative_path){return None}
+  let g=self.owner.current_native_worker_grant(w)?;
+  (g.witness==*w&&self.matches(w,&w.current.relative_path)).then_some(g)
+ }
+}
+/// Non-clone host lease retains revocation capability through the server run.
+/// A cancelled run, startup failure or Drop revokes all router clones. In-flight
+/// blocking reads can retain key material until their observed final check,
+/// which is not atomic backend revocation or immediate memory erasure.
+pub(crate) struct ManagedPreviewHttpHost{
+ server:crate::server::Server,lifetime:crate::local_managed_repository::ManagedThumbnailOwnerLifetime,
+}
+impl ManagedPreviewHttpHost{
+ // Retain before moving the host into run. Logout never retains derived keys.
+ pub(crate) fn logout_handle(&self)->crate::local_managed_repository::ManagedThumbnailLogout{
+  self.lifetime.logout_handle()
+ }
+ pub(crate) fn revoke(&self){self.lifetime.revoke();}
+ pub(crate) async fn run(self,options:crate::listener::ListenOptions,interval:std::time::Duration)->Result<()>{
+  let Self{server,lifetime}=self;
+  let result=server.run(options,interval).await;
+  lifetime.revoke();result
+ }
+}
+impl ManagedSession{
+ /// Consumes derived keys exactly once; no new master input, cloning, env
+ /// lookup, raw key export or implicit fallback. A changed catalog generation
+ /// remains denied until a newly authenticated attachment is made.
+ pub(crate) fn into_authorized_thumbnail_host<W:ManagedPreviewHttpSessionAuthority>(
+   self,server:crate::server::Server,owner:W)->Result<ManagedPreviewHttpHost>{
+  use crate::local_managed_repository::ManagedThumbnailHttpOwner;
+  let facts=self.current_preview_session_facts()?;
+  let scope=owner.current_scope(&facts).context("managed thumbnail owner has no active scope")?;
+  ensure!(matching_preview_scope(&facts,&scope)&&server.w.root==self.profile.workspace,
+    "managed thumbnail authenticated scope or server workspace mismatch");
+  server.w.verify()?;
+  let witness=SessionBoundHttpWitness{state:self.state,profile:self.profile,
+    facts,scope:scope.clone(),owner,retired:std::cell::Cell::new(false)};
+  ensure!(witness.current(),"managed thumbnail owner scope revoked");
+  let Keys{catalog,manifest,content,binding,parameters}=self.keys;
+  ensure!(binding==witness.profile.public.binding&&parameters==witness.profile.public.parameters,
+    "managed thumbnail key binding changed");
+  drop(content); // HTTP preview need not keep the separate logical content key.
+  let repo=witness.profile.repository.clone();let repo_id=witness.profile.public.repo_id.clone();
+  let typed=ManagedThumbnailHttpOwner::new(&server.w,repo,binding,repo_id,scope,self.authority,witness,catalog,manifest)?;
+  let (server,lifetime)=server.with_live_managed_thumbnail_owner(typed)?;
+  Ok(ManagedPreviewHttpHost{server,lifetime})
+ }
+}
 
 #[cfg(all(test,windows))]
 mod managed_preview_session_boundary_tests{
@@ -449,6 +588,8 @@ mod managed_preview_session_boundary_tests{
   let session=ManagedSession::open_owned_master(&state,Zeroizing::new(master.into()))?;
   let boundary=session.preview_session_boundary()?;
   let facts=boundary.checked_facts()?;
+  let reopened=ManagedSession::open_owned_master(&state,Zeroizing::new(master.into()))?;
+  assert_ne!(facts.owner_session_id(),reopened.current_preview_session_facts()?.owner_session_id());
   assert_eq!(facts.repo_id,profile.public.repo_id);
   assert_eq!(facts.workspace_id,profile.workspace_id);
   assert_eq!(facts.repository_id,profile.repository_id);
@@ -522,7 +663,7 @@ impl ManagedSession{
   use crate::preview_pack::{self,AuthorizedPreviewIndex,PreviewWorkerAuthority as A};
   use crate::immutable_pack::{RecordCodec,Domain};
   let facts=self.current_preview_session_facts()?;
-  ensure!(scope.profile.root_identity==facts.workspace_id&&scope.key_version==facts.key_version&&
+  ensure!(matching_preview_scope(&facts,scope)&&
     crate::desktop_preview::valid_path(path),"managed publication session scope mismatch");
   let p=&self.profile;let repo=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
   let idx=crate::local_managed_repository::ManagedPreviewIndex::new(&repo,&self.keys.catalog,scope.clone(),owner)?;
@@ -586,6 +727,44 @@ mod managed_preview_publisher_tests{
  }
  fn number(v:&serde_json::Value,k:&str)->Result<u64>{v.get(k).and_then(|x|x.as_u64()).context("fixture numeric receipt")}
  fn text(v:&serde_json::Value,k:&str)->Result<String>{Ok(v.get(k).and_then(|x|x.as_str()).context("fixture string receipt")?.to_owned())}
+
+ #[test]
+ fn authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation()->Result<()>{
+  ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"fixture safety policy");
+  let temp=security::existing_dir(&std::env::temp_dir())?;security::private_dir(&temp)?;
+  let t=tempfile::Builder::new().prefix("preview-meta-").tempdir_in(&temp)?;let base=t.path().canonicalize()?;
+  let workspace=security::new_path(&base.join("workspace"))?;security::create_private(&workspace)?;
+  let repo_path=security::new_path(&base.join("repo"))?;let state=security::new_path(&base.join("state"))?;
+  validate_locations(&workspace,&repo_path,&state)?;
+  let id=random_id()?;let pubp=PublicProfile{schema:1,mode:"managed_local_v1".into(),binding:Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("fixture binding"))?,repo_id:id,parameters:PublicParameters::generate(1)?,compression:Compression::Raw,content_crypt:true};
+  let master="synthetic preview catalog metadata fixture only";let k=keys(&pubp,master)?;let a=profile_authority(workspace.clone(),repo_path.clone(),&pubp,None,true)?;
+  let repo=LocalManagedRepository::initialize(&repo_path,pubp.binding.clone(),&pubp.repo_id,&a)?;let genesis=repo.initialize_catalog(&k.catalog)?;write_new(&public_path(&repo_path),&pubp)?;
+  let profile=new_profile_state(&state,workspace.clone(),repo_path.clone(),pubp.clone())?;drop(repo);drop(k);
+  let session=ManagedSession::open_owned_master(&state,Zeroizing::new(master.into()))?;
+  let parent=session.execute(Action::MakeDirectory{path:"Projects".into(),expected:genesis.generation()})?;
+  let dir=session.execute(Action::MakeDirectory{path:"Projects/Docs".into(),expected:number(&parent,"generation")?})?;
+  security::create_private(&workspace.join("Projects"))?;security::create_private(&workspace.join("Projects/Docs"))?;
+  let relative="Projects/Docs/fixture.pdf";let source=workspace.join(relative);let raw=b"synthetic metadata bytes only, never rendered";
+  let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;f.write_all(raw)?;f.sync_all()?;drop(f);
+  let put=session.execute(Action::Put{path:relative.into(),expected:number(&dir,"generation")?})?;assert_eq!(text(&put,"status")?,"committed");let generation=number(&put,"generation")?;
+  let before_list=session.execute(Action::List)?;
+  let repo=LocalManagedRepository::open(&repo_path,pubp.binding.clone(),&pubp.repo_id,&session.authority)?;
+  let prior_json=serde_json::to_vec(&repo.read_catalog(generation,&session.keys.catalog)?)?;assert_eq!(repo.latest_pack()?,0);
+  let meta=session.observe_preview_catalog_metadata(relative,false)?.context("authenticated item metadata")?;
+  let item=meta.item();assert_eq!(item.generation(),generation);assert_eq!(item.path(),relative);assert_eq!(item.logical_id(),text(&put,"id")?);assert_eq!(item.content_version(),text(&put,"proposal")?);
+  assert_eq!(item.directory_id(),text(&dir,"id")?);assert_eq!(item.parent_id(),text(&parent,"id")?);assert_eq!(item.size(),raw.len() as u64);assert_eq!(item.digest(),blake3::hash(raw).to_hex().as_str());
+  assert!(item.source_modified_ns().is_none()&&item.renderer_policy().is_none()&&meta.local_content_verified_modified_ns().is_none());
+  let local=session.observe_preview_catalog_metadata(relative,true)?.context("local optional item")?;assert_eq!(local.item(),item);assert!(local.local_content_verified_modified_ns().is_some());assert!(local.item().source_modified_ns().is_none()&&local.item().renderer_policy().is_none());
+  let scope=ManagedPreviewScope{profile:ProfileBinding{profile:"metadata-fixture".into(),root_identity:profile.workspace_id},owner_session:"1".repeat(64),owner_epoch:"2".repeat(64),owner_generation:1,active_policy_generation:1,active_policy_revision:1,key_version:1};
+  use crate::local_managed_repository::AuthenticatedManagedPreviewWitness;let boundary=session.preview_session_boundary()?;assert!(boundary.current_witness(&scope,relative).is_none());
+  assert!(session.observe_preview_catalog_metadata("Projects/Docs/missing.pdf",true)?.is_none());assert!(session.observe_preview_catalog_metadata("projects/docs/fixture.pdf",true)?.is_none());
+  assert!(session.observe_preview_catalog_metadata("../outside.pdf",true).is_err());
+  fs::write(&source,b"different local bytes")?;let mismatch=session.observe_preview_catalog_metadata(relative,true)?.context("catalog remains authenticated")?;assert!(mismatch.local_content_verified_modified_ns().is_none());assert_eq!(mismatch.item(),item);
+  fs::remove_file(&source)?;let absent=session.observe_preview_catalog_metadata(relative,true)?.context("catalog only item")?;assert!(absent.local_content_verified_modified_ns().is_none());assert_eq!(absent.item(),item);
+  assert_eq!(session.execute(Action::List)?,before_list);assert_eq!(serde_json::to_vec(&repo.read_catalog(generation,&session.keys.catalog)?)?,prior_json);assert_eq!(repo.latest_pack()?,0);
+  assert!(repo.current_preview_catalog_metadata(&session.keys.catalog,generation-1,relative).is_err());
+  Ok(())
+ }
  #[test]
  fn managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads()->Result<()>{
   use crate::immutable_pack::Domain;
@@ -617,7 +796,7 @@ mod managed_preview_publisher_tests{
   ensure!(put.get("status").and_then(|v|v.as_str())==Some("committed"),"fixture source catalog commit");
   let generation=number(&put,"generation")?;
   let scope=ManagedPreviewScope{profile:ProfileBinding{profile:"sender-synthetic".into(),root_identity:profile.workspace_id.clone()},
-   owner_session:"1".repeat(64),owner_epoch:"2".repeat(64),owner_generation:1,active_policy_generation:1,active_policy_revision:1,key_version:1};
+   owner_session:session.preview_session_boundary()?.checked_facts()?.owner_session_id().into(),owner_epoch:"2".repeat(64),owner_generation:1,active_policy_generation:1,active_policy_revision:1,key_version:1};
   let current=CurrentPreview{profile:scope.profile.clone(),relative_path:relative.into(),binding_id:crate::repository_key_codec::pack_binding(&pubp.binding)?,
    directory_id:text(&second,"id")?,parent_id:text(&first,"id")?,logical_id:text(&put,"id")?,content_version:text(&put,"proposal")?,
    source:Version{modified:"1".into(),size:raw.len() as u64,hash:blake3::hash(&raw).to_hex().to_string()},policy_revision:1,key_version:1,renderer_version:1,max_edge:64,self_hosted:true};
@@ -653,6 +832,32 @@ mod managed_preview_publisher_tests{
   assert_eq!(original,0);assert!(ranges>0);assert!(!receiver.join("Projects").exists());
   let pixels=image::load_from_memory(&got.bytes)?.to_rgb8();assert!(pixels.pixels().all(|p|p.0==[81,43,121]));
   println!("managed_publication_fixture generation=1 encrypted=1 local_opens=2 cold_original_reads={original} cold_range_reads={ranges} negatives=5 local_surrogate=1");
+  Ok(())
+ }
+}
+
+#[cfg(test)]
+mod managed_preview_http_host_boundary_tests{
+ use super::*;
+ use crate::{desktop_preview::ProfileBinding,local_managed_repository::{ManagedPreviewScope,AuthenticatedManagedPreviewWitness}};
+ struct Denied;
+ impl AuthenticatedManagedPreviewWitness for Denied{}
+ impl ManagedPreviewHttpSessionAuthority for Denied{}
+ #[test]
+ fn session_facts_do_not_imply_http_grant_or_legacy_policy()->Result<()>{
+  let facts=ManagedPreviewSessionFacts{session_id:"2".repeat(64),binding:Binding::new("managed-local","synthetic","synthetic").map_err(|_|anyhow::anyhow!("fixture binding"))?,
+     repo_id:"1".repeat(64),workspace_id:"synthetic-root".into(),repository_id:"synthetic-repo".into(),
+     state_id:"synthetic-state".into(),catalog_generation:1,key_version:1};
+  assert!(Denied.current_scope(&facts).is_none());
+  let mut scope=ManagedPreviewScope{profile:ProfileBinding{profile:"synthetic-profile".into(),root_identity:"synthetic-root".into()},
+     owner_session:"2".repeat(64),owner_epoch:"3".repeat(64),owner_generation:1,
+     active_policy_generation:1,active_policy_revision:1,key_version:1};
+  assert!(matching_preview_scope(&facts,&scope));
+  scope.owner_session="4".repeat(64);assert!(!matching_preview_scope(&facts,&scope));
+  scope.owner_session=facts.owner_session_id().into();
+  scope.active_policy_revision=0;assert!(!matching_preview_scope(&facts,&scope));
+  scope.active_policy_revision=1;scope.profile.root_identity="foreign-root".into();assert!(!matching_preview_scope(&facts,&scope));
+  scope.profile.root_identity="synthetic-root".into();scope.key_version=2;assert!(!matching_preview_scope(&facts,&scope));
   Ok(())
  }
 }

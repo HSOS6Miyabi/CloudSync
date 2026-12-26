@@ -187,10 +187,10 @@ bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar
 bool scope_definition(StorageProviderSyncRootInfo const& info){
     unsigned count=0;
     for(auto const& d:info.StorageProviderItemPropertyDefinitions()){
-        if(d.Id()==scope_property_id){
-            if(d.DisplayNameResource()!=scope_property_name)return false;
-            ++count;
-        }
+        // A scope-only write must never omit properties of a newer schema.
+        if(d.Id()!=scope_property_id)return false;
+        if(d.DisplayNameResource()!=scope_property_name)return false;
+        ++count;
     }
     return count==1;
 }
@@ -300,6 +300,8 @@ extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wc
         property.IconResource(icons.module+(exclude?L",-231":L",-202"));
         auto properties=winrt::single_threaded_vector<StorageProviderItemProperty>();properties.Append(property);
         if(!verify())return S_FALSE;
+        auto latest=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
+        if(!same_owned_registration(latest,root)||!scope_definition(latest)||!verify())return S_FALSE;
         attempted=true;
         StorageProviderItemProperties::SetAsync(item,properties).get();
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);

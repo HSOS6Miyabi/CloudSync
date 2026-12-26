@@ -45,5 +45,6 @@ fn main(){
     println!("cargo:rerun-if-changed=native/hydration_admission.h");
     println!("cargo:rerun-if-changed=native/shell.cpp");
     println!("cargo:rerun-if-changed=native/shell_selection_scope.inc");
+    println!("cargo:rerun-if-changed=native/shell_processor_glyph_map.inc");
     println!("cargo:rerun-if-changed=native/signature.cpp");
 }

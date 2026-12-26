@@ -82,6 +82,41 @@
   // source is locked against writers, deletes and renames until the handle
   // itself is relocated. No security descriptor is modified.
   fn locked_path_matches(f:&File,p:&Path)->Result<()>{use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;let parent=p.parent().context("locked parent")?;ordinary(parent,true)?;let expected=parent.canonicalize()?.join(p.file_name().context("locked leaf")?);let expected=expected.as_os_str().encode_wide().collect::<Vec<_>>();let mut actual=vec![0u16;32768];let n=unsafe{GetFinalPathNameByHandleW(f.as_raw_handle() as _,actual.as_mut_ptr(),actual.len() as u32,0)} as usize;ensure!(n>0&&n<actual.len(),"locked path unavailable");let fold=|c:u16|if (65..=90).contains(&c){c+32}else{c};ensure!(n==expected.len()&&actual[..n].iter().copied().map(fold).eq(expected.into_iter().map(fold)),"locked path identity changed");Ok(())}
+
+  // This read-only observation lease is deliberately separate from the
+  // move/delete helpers. It excludes placeholders and holds ordinary parent
+  // directories plus the exact file against rename/delete/write while hashing.
+  const PREVIEW_OFFLINE_OR_RECALL:u32=0x1000|0x40000|0x400000;
+  pub(crate) struct PreviewMetadataReadLease {file:File,path:PathBuf,id:String,ancestors:Vec<(PathBuf,File,String)>}
+  fn preview_directory_handle_id(f:&File)->Result<String>{unsafe{
+   let mut i:BY_HANDLE_FILE_INFORMATION=std::mem::zeroed();
+   ensure!(GetFileInformationByHandle(f.as_raw_handle() as _,&mut i)!=0&&i.dwFileAttributes&0x410==0x10,"unsafe preview ancestor handle");
+   Ok(format!("{:08x}:{:08x}{:08x}",i.dwVolumeSerialNumber,i.nFileIndexHigh,i.nFileIndexLow))
+  }}
+  impl PreviewMetadataReadLease {
+   pub(crate) fn file(&mut self)->&mut File{&mut self.file}
+   pub(crate) fn verify(&self)->Result<()> {
+    for (p,f,id) in &self.ancestors{ensure!(preview_directory_handle_id(f)?==*id&&identity(p,true)?==*id,"preview ancestor changed");}
+    let m=self.file.metadata()?;
+    ensure!(m.is_file()&&m.file_attributes()&(0x400|PREVIEW_OFFLINE_OR_RECALL)==0&&locked_id(&self.file)?==self.id&&identity(&self.path,false)?==self.id,"preview source identity/residency changed");
+    locked_path_matches(&self.file,&self.path)
+   }
+  }
+  pub(crate) fn open_preview_metadata_read(root:&Path,p:&Path)->Result<PreviewMetadataReadLease>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY,FILE_SHARE_READ,FILE_SHARE_WRITE};
+   ensure!(p!=root&&p.starts_with(root)&&root.canonicalize()?==root,"preview source outside canonical workspace");
+   local_ntfs(root)?;let mut parents:Vec<_>=p.parent().context("preview parent")?.ancestors().take_while(|x|x.starts_with(root)).collect();
+   ensure!(parents.last().copied()==Some(root),"preview workspace ancestor unavailable");parents.reverse();let mut ancestors=Vec::new();
+   for d in parents{
+    ordinary(d,true)?;let expected=identity(d,true)?;
+    let f=fs::OpenOptions::new().read(true).access_mode(FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(d)?;
+    ensure!(preview_directory_handle_id(&f)?==expected&&identity(d,true)?==expected,"preview ancestor acquisition changed");ancestors.push((d.to_path_buf(),f,expected));
+   }
+   let m=ordinary(p,false)?;ensure!(m.file_attributes()&PREVIEW_OFFLINE_OR_RECALL==0,"preview source not fully local");
+   let expected=identity(p,false)?;
+   let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+   let lease=PreviewMetadataReadLease{file,path:p.to_path_buf(),id:expected,ancestors};lease.verify()?;Ok(lease)
+  }
   pub fn open_move_locked(p:&Path,create:bool)->Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE};
    if !create{ordinary(p,false)?;}else{ordinary(p.parent().context("stage parent")?,true)?;}
