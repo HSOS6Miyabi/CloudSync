@@ -62,10 +62,10 @@ int wmain(int argc,wchar_t** argv){
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}}
         };
         const wchar_t* expectedTitles[]={
-            L"Exclude from synchronization",L"Include in synchronization",L"File version history",
+            L"Exclude from synchronization",L"Remove manual sync exclusion",L"File version history",
             L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access"
         };
-        const wchar_t* expectedTitlesZh[]={L"排除同步",L"包含在同步中",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问"};
+        const wchar_t* expectedTitlesZh[]={L"排除同步",L"移除手工同步排除",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问"};
         auto file=items(canonicalRoot/L"file.txt"),folder=items(canonicalRoot/L"folder"),rootFolder=items(canonicalRoot),outside=items(fs::canonical(root/L"outside.txt"));
         ComPtr<IShellItem> selected;check(file->GetItemAt(0,&selected));
         PWSTR selectedPath=nullptr;check(selected->GetDisplayName(SIGDN_FILESYSPATH,&selectedPath));
