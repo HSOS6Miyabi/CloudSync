@@ -1,5 +1,7 @@
 # CloudSync
 
+Licensed under [MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`). Components with separate license notices retain their stated terms.
+
 Native file synchronization for ordinary filesystem directories.
 
 - Rust server and synchronization agent, with a separate SQLite index.

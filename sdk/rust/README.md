@@ -435,4 +435,4 @@ cargo test --test wps_mock
 
 ## License
 
-MIT (same as CloudSync).
+[MITNC-1.0](../../LICENSE) (same as CloudSync).
