@@ -370,10 +370,61 @@ fn local_version_metadata(w:&crate::model::Workspace,v:&Version,before:&Entry,de
     Current
 }
 
-async fn local_preview_metadata(server:&Server,v:&Version,before:&Entry)->LocalPreviewMetadata{
+// Local thumbnail-only observation. Unlike an indexed document page, a
+// thumbnail may need a fresh content decode: a provider placeholder must be
+// demonstrably clean and resident. Retain its exact returned provider Entry
+// separately from the local indexed version (whose local revision/ID may differ).
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum LocalThumbnailObservation{
+    Ordinary,
+    CleanPlaceholder{identity:Entry,file_key:String},
+}
+fn clean_placeholder_thumbnail_observation(before:&Entry,identity:Option<Entry>,physical_key:&str,physical_size:u64,resident:bool)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
+    use LocalPreviewMetadata::*;
+    if !resident||physical_key.is_empty()||before.file_key.is_empty(){return Err(Unverified)}
+    if before.kind!="file"||before.file_key!=physical_key||before.size!=physical_size{return Err(Changed)}
+    let Some(identity)=identity else{return Err(Unverified)};
+    if identity.kind!="file"||identity.size!=before.size||identity.hash!=before.hash||identity.modified!=before.modified{return Err(Changed)}
+    Ok(LocalThumbnailObservation::CleanPlaceholder{identity,file_key:physical_key.to_owned()})
+}
+fn local_thumbnail_observation(w:&crate::model::Workspace,v:&Version,before:&Entry)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
+    use LocalPreviewMetadata::*;
+    match ordinary_preview_metadata(w,v,before){
+        Current=>return Ok(LocalThumbnailObservation::Ordinary),
+        CloudPlaceholder=>{},
+        error=>return Err(error),
+    }
+    // Metadata only: never open a data stream or use a generic file scan for
+    // this check. Dirty/unknown provider identities do not qualify for decode.
+    let path=w.path(&v.path).map_err(|_|Unverified)?;
+    let metadata=std::fs::symlink_metadata(&path).map_err(|e|if e.kind()==std::io::ErrorKind::NotFound{Changed}else{Unverified})?;
+    if metadata.file_type().is_symlink()||metadata.is_dir()||!crate::cloud::is_placeholder(&path){return Err(Changed)}
+    let key=crate::model::file_key(&path,&metadata);
+    // An empty comparison name deliberately disables the sync scanner's
+    // same-length namespace-only rename exception. Decode only state-clean
+    // provider identities; the requested path itself remains checked above.
+    let identity=crate::cloud::placeholder_at(&path,"").map_err(|_|Unverified)?;
+    let observation=clean_placeholder_thumbnail_observation(before,identity,&key,metadata.len(),crate::cloud::local_thumbnail_available(&path).unwrap_or(false))?;
+    // Reobserve identity and physical object around the residency query. This
+    // is a bounded observation, not an atomic CF lease or an original data read.
+    let fresh=std::fs::symlink_metadata(&path).map_err(|e|if e.kind()==std::io::ErrorKind::NotFound{Changed}else{Unverified})?;
+    if fresh.file_type().is_symlink()||fresh.is_dir()||!crate::cloud::is_placeholder(&path){return Err(Changed)}
+    let fresh_key=crate::model::file_key(&path,&fresh);
+    let fresh_identity=crate::cloud::placeholder_at(&path,"").map_err(|_|Unverified)?;
+    let fresh_observation=clean_placeholder_thumbnail_observation(before,fresh_identity,&fresh_key,fresh.len(),crate::cloud::local_thumbnail_available(&path).unwrap_or(false))?;
+    recheck_thumbnail_observation(&observation,Ok(fresh_observation))?;
+    Ok(observation)
+}
+fn recheck_thumbnail_observation(initial:&LocalThumbnailObservation,current:Result<LocalThumbnailObservation,LocalPreviewMetadata>)->Result<(),LocalPreviewMetadata>{
+    if &current?==initial{Ok(())}else{Err(LocalPreviewMetadata::Changed)}
+}
+async fn local_preview_metadata(server:&Server,v:&Version,before:&Entry)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
     let w=server.w.clone();let v=v.clone();let before=before.clone();
-    tokio::task::spawn_blocking(move||ordinary_preview_metadata(&w,&v,&before))
-        .await.unwrap_or(LocalPreviewMetadata::Unverified)
+    tokio::task::spawn_blocking(move||local_thumbnail_observation(&w,&v,&before))
+        .await.unwrap_or(Err(LocalPreviewMetadata::Unverified))
+}
+fn thumbnail_observation_error(error:LocalPreviewMetadata)->Response{
+    if error==LocalPreviewMetadata::Changed{stale()}else{unavailable()}
 }
 
 async fn local_document_metadata(server:&Server,v:&Version,before:&Entry)->LocalPreviewMetadata{
@@ -386,14 +437,11 @@ async fn local_document_metadata(server:&Server,v:&Version,before:&Entry)->Local
 pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry, max_edge: u32) -> Response {
     let Some(indexer) = &server.document_indexer else { return unavailable() };
     let Some(workspace) = server.w.root.to_str() else { return unavailable() };
-    // Retain the caller's CF gate and recheck residency before decoding.
-    // If a request began as an ordinary file, a later CF transition cannot
-    // relax its current-version check.
-    let ordinary=match local_preview_metadata(server,v,before).await{
-        LocalPreviewMetadata::Current=>true,
-        LocalPreviewMetadata::CloudPlaceholder=>false,
-        LocalPreviewMetadata::Changed=>return stale(),
-        LocalPreviewMetadata::Unverified=>return unavailable(),
+    // Require the same physical and provider identity for every local thumbnail
+    // observation. Do not let an ordinary/CF transition relax the check.
+    let initial=match local_preview_metadata(server,v,before).await{
+        Ok(value)=>value,
+        Err(error)=>return thumbnail_observation_error(error),
     };
     // The existing sidecar protocol has no authenticated capability for the
     // optional max_edge request field. Preserve the legacy exact request shape
@@ -414,12 +462,8 @@ pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry
     };
     let bytes = response.bytes;
     if !version_is_current(server, v, before).await { return stale() }
-    if ordinary{
-        match local_preview_metadata(server,v,before).await{
-            LocalPreviewMetadata::Current=>{},
-            LocalPreviewMetadata::Changed|LocalPreviewMetadata::CloudPlaceholder=>return stale(),
-            LocalPreviewMetadata::Unverified=>return unavailable(),
-        }
+    if let Err(error)=recheck_thumbnail_observation(&initial,local_preview_metadata(server,v,before).await){
+        return thumbnail_observation_error(error);
     }
     // No decoded image work on Tokio router threads. Reject overload instead of
     // allowing an unbounded waiting queue. Retain the permit until work really ends.
@@ -431,12 +475,8 @@ pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry
     }).await;
     let Ok(Ok((mime, bytes))) = result else { return unavailable() };
     if !version_is_current(server, v, before).await { return stale() }
-    if ordinary{
-        match local_preview_metadata(server,v,before).await{
-            LocalPreviewMetadata::Current=>{},
-            LocalPreviewMetadata::Changed|LocalPreviewMetadata::CloudPlaceholder=>return stale(),
-            LocalPreviewMetadata::Unverified=>return unavailable(),
-        }
+    if let Err(error)=recheck_thumbnail_observation(&initial,local_preview_metadata(server,v,before).await){
+        return thumbnail_observation_error(error);
     }
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, no-store"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], Body::from(bytes)).into_response()
@@ -464,6 +504,36 @@ mod tests {
             assert_eq!(preview_residency(kind,false),kind);
         }
     }
+    #[test]
+    fn resident_placeholder_thumbnail_requires_same_clean_identity_and_observation(){
+        use LocalPreviewMetadata::*;
+        let before=Entry{kind:"file".into(),hash:"a".repeat(64),size:12,modified:8,revision:4,object_id:"local-index-id".into(),file_key:"owned-physical-id".into()};
+        // The provider object/revision is independently retained, not renamed
+        // to the local index's potentially different object/revision.
+        let provider=Entry{object_id:"provider-object-id".into(),revision:9,file_key:String::new(),..before.clone()};
+        let observe=|identity:Option<Entry>,key:&str,size:u64,resident:bool|clean_placeholder_thumbnail_observation(&before,identity,key,size,resident);
+        let initial=observe(Some(provider.clone()),"owned-physical-id",12,true).unwrap();
+        assert_eq!(recheck_thumbnail_observation(&initial,observe(Some(provider.clone()),"owned-physical-id",12,true)),Ok(()));
+        assert_eq!(observe(None,"owned-physical-id",12,true),Err(Unverified)); // dirty/unknown provider
+        assert_eq!(observe(Some(provider.clone()),"owned-physical-id",12,false),Err(Unverified)); // not fully resident
+        assert_eq!(observe(Some(provider.clone()),"",12,true),Err(Unverified));
+        assert_eq!(observe(Some(provider.clone()),"replaced-physical-id",12,true),Err(Changed));
+        assert_eq!(observe(Some(provider.clone()),"owned-physical-id",13,true),Err(Changed));
+        let mut stale=provider.clone();stale.hash="b".repeat(64);
+        assert_eq!(observe(Some(stale),"owned-physical-id",12,true),Err(Changed));
+        let mut stale=provider.clone();stale.modified+=1;assert_eq!(observe(Some(stale),"owned-physical-id",12,true),Err(Changed));
+        let mut stale=provider.clone();stale.revision+=1;
+        assert_eq!(recheck_thumbnail_observation(&initial,observe(Some(stale),"owned-physical-id",12,true)),Err(Changed));
+        let mut stale=provider.clone();stale.object_id="other-provider-id".into();
+        assert_eq!(recheck_thumbnail_observation(&initial,observe(Some(stale),"owned-physical-id",12,true)),Err(Changed));
+        assert_eq!(recheck_thumbnail_observation(&initial,Ok(LocalThumbnailObservation::Ordinary)),Err(Changed));
+        assert_eq!(recheck_thumbnail_observation(&LocalThumbnailObservation::Ordinary,Ok(initial.clone())),Err(Changed));
+        assert_eq!(recheck_thumbnail_observation(&initial,Err(Unverified)),Err(Unverified));
+        assert_eq!(recheck_thumbnail_observation(&initial,Err(Changed)),Err(Changed));
+        let mut no_physical=before.clone();no_physical.file_key.clear();
+        assert_eq!(clean_placeholder_thumbnail_observation(&no_physical,Some(provider),"owned-physical-id",12,true),Err(Unverified));
+    }
+
     #[cfg(any(windows,unix))]
     #[test]
     fn ordinary_preview_metadata_detects_identity_change_before_observer_update(){
