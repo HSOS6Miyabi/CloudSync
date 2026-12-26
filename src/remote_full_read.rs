@@ -101,6 +101,7 @@ mod tests {
     }
 
     fn fixture(scenario: Scenario) {
+        crate::remote_store::initialize_tls();
         let payload = if scenario == Scenario::Empty {
             Vec::new()
         } else {
@@ -175,7 +176,9 @@ mod tests {
                 ].into_iter().map(|(k,v)|(k.into(),v))).unwrap()
             };
             let client=reqwest013::Client::builder().no_proxy().redirect(reqwest013::redirect::Policy::none())
-                .retry(reqwest013::retry::never()).http1_only().build().unwrap();
+                .retry(reqwest013::retry::never())
+                .connect_timeout(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(20))
+                .http1_only().build().unwrap();
             let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client));
             let op=op.with_context(opendal::OperationContext::new().with_http_transport(transport));
             let mut out=Vec::new();
