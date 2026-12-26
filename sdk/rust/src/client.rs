@@ -1904,18 +1904,31 @@ impl WpsClient {
     }
     fn from_config_policy<C: WpsConfig + ?Sized>(config:&C,state_dir:Option<&Path>,seed_only_ephemeral:bool,
             seed_reader:impl FnOnce(&str)->Result<String>)->Result<Self>{
-        Self::from_config_policy_with_login(config,state_dir,seed_only_ephemeral,seed_reader,|email,nwafu|{
+        Self::from_config_policy_with_login(config,state_dir,seed_only_ephemeral,seed_reader,Self::initial_login)
+    }
+    fn initial_login(email:Option<&WpsEmailLoginRequest>,nwafu:Option<&NwafuLoginRequest>)->Result<String>{
             if let Some(request)=email{
                 Ok(wps_email::login(request).context("initial WPS native email/password login failed")?.cookie)
             }else{
                 let request=nwafu.context("WPS storage requires credentials.cookie (environment variable name), options.cookie, wps_email/wps_password, or NWAFU credentials")?;
                 Ok(nwafu::login(request).context("initial NWAFU direct login failed")?.cookie)
             }
-        })
+    }
+    /// Reuse a matching cached login, but allow no session writes before
+    /// the caller verifies the account and the selected synchronization roots.
+    pub fn from_config_checked<C:WpsConfig+?Sized>(config:&C,state_dir:&Path,
+        check:impl FnOnce(&Self)->Result<()>)->Result<Self>{
+        Self::open_with_session_check(config,Some(state_dir),false,|_|unreachable!(),Self::initial_login,check)
     }
     fn from_config_policy_with_login<C:WpsConfig+?Sized>(config:&C,state_dir:Option<&Path>,seed_only_ephemeral:bool,
         seed_reader:impl FnOnce(&str)->Result<String>,
         initial_login:impl FnOnce(Option<&WpsEmailLoginRequest>,Option<&NwafuLoginRequest>)->Result<String>)->Result<Self>{
+        Self::open_with_session_check(config,state_dir,seed_only_ephemeral,seed_reader,initial_login,|_|Ok(()))
+    }
+    fn open_with_session_check<C:WpsConfig+?Sized>(config:&C,state_dir:Option<&Path>,seed_only_ephemeral:bool,
+        seed_reader:impl FnOnce(&str)->Result<String>,
+        initial_login:impl FnOnce(Option<&WpsEmailLoginRequest>,Option<&NwafuLoginRequest>)->Result<String>,
+        check:impl FnOnce(&Self)->Result<()>)->Result<Self>{
         ensure!(config.backend() == "wps", "WPS client requires backend 'wps'");
         // Parse before credential resolution or request. Saved-seed mode always
         // suppresses rapid regardless of the ordinary configuration preference.
@@ -1975,7 +1988,7 @@ impl WpsClient {
         let http = builder.build()
             .context("build WPS HTTP client")?;
         let transform=if seed_only_ephemeral{None}else{resolve_transform(config).context("initialize WPS transparent transform pipeline")?};
-        let client = Self {
+        let mut client = Self {
             http,
             #[cfg(feature="owned-wps-loopback-fixture")]
             owned_fixture_listener:None,
@@ -1985,7 +1998,7 @@ impl WpsClient {
             user_agent: DEFAULT_UA.into(),
             cookie: Mutex::new(active_cookie),
             source_hash,
-            state_path,
+            state_path:None,
             seed_only_ephemeral,
             enable_rapid_upload,
             seed_only_storage_hosts:Vec::new(),
@@ -2001,7 +2014,9 @@ impl WpsClient {
             last_refresh_failed: AtomicBool::new(false),
             refresh_serial: AtomicU64::new(0),
         };
-        if fresh_login {
+        check(&client)?;
+        client.state_path=state_path;
+        if fresh_login || client.refresh_serial.load(Ordering::Relaxed)!=0 {
             client.save_session(&client.cookie_header())?;
         }
         Ok(client)
@@ -5527,6 +5542,30 @@ mod tests {
             Err(error)=>error,Ok(_)=>panic!("unsupported endpoint was not rejected"),
         };
         assert_eq!(error.to_string(),"WPS rapid lookup endpoint unavailable");
+    }
+    #[test]
+    fn checked_client_defers_synthetic_login_persistence_until_binding_is_accepted(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("wps-session.json");
+        let original=br#"{"source_hash":"other","cookie":"synthetic-prior"}"#;
+        fs::write(&path,original).unwrap();
+        let config=crate::Config::wps().with_option("wps_email","synthetic@example.test")
+            .with_option("wps_password","synthetic");
+        let open=|accept:bool|WpsClient::open_with_session_check(&config,Some(dir.path()),false,
+            |_|panic!("unexpected seed"),|_,_|Ok("synthetic-replacement".into()),|client|{
+                assert!(client.state_path.is_none());
+                client.save_session("not-yet-verified")?;
+                assert_eq!(fs::read(&path)?,original);
+                ensure!(accept,"fixture binding rejected");
+                Ok(())
+            });
+        assert!(open(false).is_err());
+        assert_eq!(fs::read(&path).unwrap(),original);
+        let client=open(true).unwrap();
+        assert_eq!(client.state_path.as_ref(),Some(&path));
+        let stored:SessionFile=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored.cookie,"synthetic-replacement");
+        assert_eq!(stored.source_hash,client.source_hash);
     }
     #[test]
     fn legacy_explicit_state_dir_persists_and_reuses_same_fake_json_shape(){

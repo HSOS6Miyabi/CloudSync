@@ -105,6 +105,7 @@ struct State {
     next_token: u64,
     clock: i64,
     force_200: bool,
+    login_userid: i64,
     download_url_requests: u32,
     blob_requests: Vec<BlobRequest>,
     pending: BTreeMap<String, PendingUpload>,
@@ -125,6 +126,7 @@ struct State {
     blob_full_206: bool,
     blob_truncate: bool,
     blob_corrupt: bool,
+    bump_revision_on_blob: Option<i64>,
     blob_response_delay_ms: u64,
     upload_response_delay_ms: u64,
     upload_read_delay_ms: u64,
@@ -141,6 +143,7 @@ impl State {
             next_token: 0,
             clock: 1_700_000_000,
             force_200: false,
+            login_userid: 1662033382i64,
             download_url_requests: 0,
             blob_requests: Vec::new(),
             pending: BTreeMap::new(),
@@ -161,6 +164,7 @@ impl State {
             blob_full_206: false,
             blob_truncate: false,
             blob_corrupt: false,
+            bump_revision_on_blob: None,
             blob_response_delay_ms: 0,
             upload_response_delay_ms: 0,
             upload_read_delay_ms: 0,
@@ -291,6 +295,9 @@ impl MockWps {
     }
     fn set_force_200(&self, value: bool) {
         lock(&self.state).force_200 = value;
+    }
+    fn set_login_userid(&self, value: i64) {
+        lock(&self.state).login_userid = value;
     }
     fn advance_clock(&self, clock: i64) {
         let mut st = lock(&self.state);
@@ -517,7 +524,15 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()
     let Some(request) = read_request(&mut stream,upload_delay)? else { return Ok(()) };
     let response = handle(state, &request);
     if request.path.starts_with("/blob/") {
-        let delay = lock(state).blob_response_delay_ms;
+        // Deterministically race the selected revision after constructing
+        // the bytes but before allowing the client to receive them.
+        let delay = {
+            let mut st=lock(state);
+            if let Some(id)=st.bump_revision_on_blob.take() {
+                st.nodes.get_mut(&id).unwrap().fver+=1;
+            }
+            st.blob_response_delay_ms
+        };
         if delay > 0 {
             thread::sleep(Duration::from_millis(delay));
         }
@@ -614,7 +629,7 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
     }
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (req.method.as_str(), parts.as_slice()) {
-        ("GET", ["api", "v3", "islogin"]) => HttpResponse::json(200, json!({"result": "ok", "userid": 1662033382i64, "companyid": 0, "is_company_account": false, "is_plus": false, "loginmode": "normal"})),
+        ("GET", ["api", "v3", "islogin"]) => HttpResponse::json(200, json!({"result": "ok", "userid": st.login_userid, "companyid": 0, "is_company_account": false, "is_plus": false, "loginmode": "normal"})),
         ("POST", ["passport", "secure", "api", "grant_token"]) => HttpResponse::json(200, json!({"result": "ok"})).with_header("Set-Cookie", "wps_sid=rotated; Path=/; Max-Age=3600"),
         ("GET", ["api", "v3", "groups"]) => HttpResponse::json(200, json!({"result": "ok", "groups": [{"id": GROUP, "name": "Team"}]})),
         ("GET", ["api", "v3", "events", "status_info"]) => {
@@ -1641,6 +1656,19 @@ mod windows_cloud {
         }
         assert_eq!(fs::read(&report_path).unwrap(), report_v3);
 
+        // A same-size replacement must not populate a stale offline placeholder.
+        let stale_id=mock.add_file(0,"stale.txt",&data(19,800));
+        sync.sync(true).unwrap();
+        let stale_path=team.join("stale.txt");
+        let newer=data(20,800);
+        mock.fixture_update(stale_id,&newer);
+        let requests=mock.blob_requests().len();
+        assert!(fs::read(&stale_path).is_err());
+        assert_eq!(mock.blob_requests().len(),requests);
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&stale_path).unwrap(),Some(0));
+        sync.sync(true).unwrap();
+        assert_eq!(fs::read(&stale_path).unwrap(),newer);
+
         // Conflict on a locally edited placeholder: canonical remote stays at
         // the original path; the local edit is preserved as a conflict copy
         // and uploaded on the following pass. Nothing loops afterwards.
@@ -1649,10 +1677,9 @@ mod windows_cloud {
         sync.sync(true).unwrap();
         let conflict_path = team.join("conflict.txt");
         assert!(cloudsync::cloud::is_placeholder(&conflict_path));
-        // Keep the same length as the placeholder identity: writing to an
-        // offline placeholder hydrates it before the agent has seen this remote
-        // revision, and the strict range callback requires the signed URL's
-        // total to match the identity size.
+        // The editor must have read the original version before an independent
+        // remote writer commits. The next pass must retain both sets of bytes.
+        assert_eq!(fs::read(&conflict_path).unwrap(),conflict_base);
         let remote_edit = data(10, 800);
         let local_edit = data(11, 777);
         mock.fixture_update(conflict_id, &remote_edit);
@@ -1738,6 +1765,34 @@ mod windows_cloud {
             .unwrap();
         assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
         assert!(String::from_utf8_lossy(&again.stdout).contains("DETACH OK"));
+    }
+
+    #[test]
+    fn resident_wps_detach_needs_no_online_session_or_new_download() {
+        if !live() { return; }
+        let mock = MockWps::start();
+        let content = data(77, 6831);
+        mock.add_file(0, "resident.txt", &content);
+        let temp = tempfile::tempdir().unwrap();
+        let (root, state) = new_root(&temp, "wps-fod-resident-detach");
+        let _cleanup = Cleanup { root: root.clone() };
+        let cfg = config(&mock, true);
+        let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+        sync.sync(true).unwrap();
+        let file = root.join("Team").join("resident.txt");
+        assert_eq!(fs::read(&file).unwrap(), content);
+        assert!(cloudsync::cloud::is_placeholder(&file));
+        drop(sync);
+        let downloads = mock.blob_requests().len();
+        let mut offline = cfg.clone();
+        offline.options.remove("cookie");
+        offline.credentials.clear();
+        cloudsync::wps::detach(&root, &state, &offline).unwrap();
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert!(!cloudsync::cloud::is_placeholder(&file));
+        assert_eq!(fs::read(&file).unwrap(), content);
+        assert_eq!(mock.blob_requests().len(), downloads);
+        assert!(mock.errors().is_empty());
     }
 
     #[test]
@@ -1834,17 +1889,65 @@ mod windows_cloud {
         let before = fs::read(&registration).unwrap();
         let untracked = root.join("not-yet-synced.txt");
         fs::write(&untracked, b"before failure").unwrap();
-        mock.set_force_200(true);
-        mock.set_blob_behavior(false, true, false);
         let detach = || invoke(&[
             command, desktop, profile, std::ffi::OsStr::new("--root"), root.as_os_str(),
             std::ffi::OsStr::new("--state"), state.as_os_str(),
             std::ffi::OsStr::new("--storage"), config_path.as_os_str(),
         ]);
+
+        // Account identity is checked before detach hydrates any content.
+        mock.set_login_userid(1662033383i64);
+        let wrong_account = detach();
+        assert!(!wrong_account.status.success(), "changed WPS account was accepted");
+        assert!(cloudsync::cloud::owned_root(&root).unwrap());
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
+        assert!(mock.blob_requests().is_empty(), "account preflight must not request blobs");
+        assert_eq!(fs::read(&registration).unwrap(), before);
+        mock.set_login_userid(1662033382i64);
+
+        // A changed WPS scope is also rejected before hydration.
+        let mut folders_cfg = cfg.clone();
+        folders_cfg.options.insert("scope".into(), "folders".into());
+        folders_cfg.options.insert("folders".into(), format!("{GROUP}:0"));
+        fs::write(&config_path, serde_json::to_vec(&folders_cfg).unwrap()).unwrap();
+        let wrong_scope = detach();
+        assert!(!wrong_scope.status.success(), "changed WPS scope was accepted");
+        assert!(cloudsync::cloud::owned_root(&root).unwrap());
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
+        assert!(mock.blob_requests().is_empty(), "scope preflight must not request blobs");
+        assert_eq!(fs::read(&registration).unwrap(), before);
+        fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        // Same-size remote content with a new revision must leave the claim
+        // intact. Restore the complete original mock row so the valid detach
+        // that follows still sees the registered revision.
+        let original_node = lock(&mock.state).nodes.values().find(|node| node.name == "preflight.txt").unwrap().clone();
+        let replacement = data(23, content.len());
+        mock.fixture_update(original_node.id, &replacement);
+        let wrong_revision = detach();
+        assert!(!wrong_revision.status.success(), "changed remote revision was accepted");
+        assert!(cloudsync::cloud::owned_root(&root).unwrap());
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
+        assert!(mock.blob_requests().is_empty(), "revision preflight must not request blobs");
+        assert_eq!(fs::read(&registration).unwrap(), before);
+        lock(&mock.state).nodes.insert(original_node.id, original_node.clone());
+        lock(&mock.state).bump_revision_on_blob=Some(original_node.id);
+        let raced=detach();
+        assert!(!raced.status.success(), "version changed during range fetch");
+        assert!(cloudsync::cloud::owned_root(&root).unwrap());
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(),Some(0));
+        assert_eq!(fs::read(&registration).unwrap(),before);
+        assert!(lock(&mock.state).bump_revision_on_blob.is_none());
+        let before_short=mock.blob_requests().len();
+        assert!(before_short>0);
+        lock(&mock.state).nodes.insert(original_node.id,original_node);
+
+        mock.set_force_200(true);
+        mock.set_blob_behavior(false, true, false);
         let failed = detach();
         assert!(!failed.status.success());
         assert!(!String::from_utf8_lossy(&failed.stdout).contains("DETACH OK"));
-        assert!(!mock.blob_requests().is_empty(), "failure must be during hydration");
+        assert!(mock.blob_requests().len()>before_short, "failure must be during hydration");
         assert!(cloudsync::cloud::owned_root(&root).unwrap());
         assert!(cloudsync::cloud::is_placeholder(&file));
         assert_eq!(fs::read(&registration).unwrap(), before);

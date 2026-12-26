@@ -962,10 +962,12 @@ extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,da
 }
 
 /// State shared with Cloud Filter callbacks for a WPS-backed sync root.
-/// The callback only needs the shared HTTP/session client; it never takes the
-/// synchronization database lock, so reading a placeholder can proceed while
-/// the agent is scanning or planning.
-pub struct WpsReadContext{client:Arc<WpsClient>}
+/// Connected reads reuse the agent's client. A standalone detach checks
+/// the existing index once when the first missing range is requested.
+pub struct WpsReadContext {
+    open: Box<dyn Fn()->Result<Arc<WpsClient>> + Send + Sync>,
+    client: std::sync::OnceLock<Option<Arc<WpsClient>>>,
+}
 /// Online-only Cloud Filter projection of WPS cloud files.
 pub struct WpsCloud{ptr:*mut c_void,_context:Option<Box<WpsReadContext>>,
     scope:Option<selection_scope::ScopeQueue>,scope_root:Option<(u64,u64)>,_machine_witness:Option<MachineWitness>}
@@ -997,9 +999,17 @@ impl WpsCloud{
         Self::start_with_pause_hydration(root,client,false)
     }
     pub fn start_with_pause_hydration(root:&Path,client:Arc<WpsClient>,reject_initial:bool)->Result<Self>{
+        Self::connect_reader(root,move||Ok(client.clone()),reject_initial)
+    }
+    /// Fully resident files can be detached offline. Only the first fetch
+    /// needs to open the client and qualify the original account and scope.
+    pub(crate) fn start_for_detach(root:&Path,open:impl Fn()->Result<Arc<WpsClient>>+Send+Sync+'static)->Result<Self>{
+        Self::connect_reader(root,open,false)
+    }
+    fn connect_reader(root:&Path,open:impl Fn()->Result<Arc<WpsClient>>+Send+Sync+'static,reject_initial:bool)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
-        let mut context=Box::new(WpsReadContext{client});let mut ptr=std::ptr::null_mut();
+        let mut context=Box::new(WpsReadContext{open:Box::new(open),client:Default::default()});let mut ptr=std::ptr::null_mut();
         let machine_witness=arm_machine_witness(root)?;
         hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,&mut ptr)})?;
         let (scope,scope_root)=start_selection_scope(root);
@@ -1222,7 +1232,22 @@ extern "C" fn wps_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:
         ensure!(end<=identity.size,"WPS range out of bounds");
         if len==0{return Ok(());}
         let context=unsafe{&*(ctx as *const WpsReadContext)};
-        let bytes=context.client.read_range_with_size(identity.group_id,identity.file_id,start,len as usize,Some(identity.size))?;
+        let client=context.client.get_or_init(||(context.open)().ok()).as_ref()
+            .context("WPS account or synchronization scope unavailable")?;
+        // Storage tickets target the current object, including same-size replacements.
+        let verify_revision=||->Result<()>{
+            let file=client.metadata(identity.file_id)?;
+            ensure!(!file.deleted && file.ftype.eq_ignore_ascii_case("file")
+                && file.groupid==identity.group_id && file.id==identity.file_id
+                && file.fver>0 && file.fver==identity.fver
+                && u64::try_from(file.fsize).ok()==Some(identity.size)
+                && (identity.fsha.is_empty()||file.fsha.eq_ignore_ascii_case(&identity.fsha)),
+                "WPS placeholder revision changed");
+            Ok(())
+        };
+        verify_revision()?;
+        let bytes=client.read_range_with_size(identity.group_id,identity.file_id,start,len as usize,Some(identity.size))?;
+        verify_revision()?;
         ensure!(bytes.len()==len as usize,"WPS range length mismatch");
         unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
         Ok(())

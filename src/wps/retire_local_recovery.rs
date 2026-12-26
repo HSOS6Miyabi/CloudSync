@@ -201,19 +201,8 @@ fn local_census(root:&Path,cloud_root:bool)->Result<(Vec<String>,usize)>{
 pub(super) fn bound_keep_local_client(record:&crate::workspaces::Registration,config:&Config)->Result<Arc<WpsClient>>{
     ensure!(record.is_retired()&&record.cleanup_pending()&&record.cloud&&record.mode=="wps"&&config.backend=="wps",
         "only retired pending WPS qualifies");
-    let db_path=record.state.join("wps-sync.db");verify_history_local_path(&db_path,false)?;
-    let db=Connection::open_with_flags(&db_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    db.busy_timeout(Duration::from_secs(3))?;
-    let binding:String=db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
-    let transform:Option<String>=db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'",[],|r|r.get(0)).optional()?;
-    ensure!(transform.as_deref()==Some("off"),"original transform provenance unavailable");
-    let options=Options::from_config(config)?;
-    let client=WpsClient::from_config(config,Some(&record.state))?;
-    ensure!(options.cloud_files&&client.transform_fingerprint().is_none(),"original Files-On-Demand selection unavailable");
-    let info=client.authenticate().context("WPS current account unavailable")?;
-    let spaces=client.list_spaces()?;let roots=resolve_roots(config,&options,&spaces,&client)?;
-    ensure!(!roots.is_empty()&&scope_binding(&info,&options,&roots)?==binding,"WPS account or selection binding differs");
-    Ok(Arc::new(client))
+    ensure!(Options::from_config(config)?.cloud_files,"original Files-On-Demand selection unavailable");
+    open_detach_client(&record.state,config)
 }
 pub(super) fn recover_known(record:&crate::workspaces::Registration,config:&Config,target:&crate::workspaces::RecoveryTarget)->Result<RecoveryReport>{
     let recovery=target.path();
@@ -227,13 +216,12 @@ pub(super) fn recover_known(record:&crate::workspaces::Registration,config:&Conf
     let transform:Option<String>=db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'",[],|r|r.get(0)).optional()?;
     ensure!(transform.as_deref()==Some("off"),"original transform provenance unavailable; retain local files");
     let options=Options::from_config(config)?;
-    let client=WpsClient::from_config(config,Some(&record.state))?;
-    ensure!(options.cloud_files==record.cloud&&client.transform_fingerprint().is_none()&&client.ordinary_commit_metadata_supported(),
-        "ordinary provider evidence unavailable; retain local files");
-    let info=client.authenticate().context("WPS current account unavailable")?;
-    let spaces=client.list_spaces()?;
-    let roots=resolve_roots(config,&options,&spaces,&client)?;
-    ensure!(!roots.is_empty()&&scope_binding(&info,&options,&roots)?==binding,"WPS account or selection binding differs");
+    ensure!(options.cloud_files==record.cloud,"original Files-On-Demand selection differs");
+    let client=WpsClient::from_config_checked(config,&record.state,|client|{
+        ensure!(!client.transform_active()&&client.ordinary_commit_metadata_supported(),
+            "ordinary provider evidence unavailable; retain local files");
+        verify_detach_account(config,&options,client,&binding)
+    })?;
     let rules=Rules::read(&record.state)?;
     let shield=LocalRecycleShield::load(&db)?;
     let mut session=RecoverySession::create(&record.root,recovery,target.parent_id(),record.cloud)?;

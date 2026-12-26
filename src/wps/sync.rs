@@ -4736,13 +4736,41 @@ pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
         if !cloud::owned_root(&root)? {
             return cloud::finish_machine_terminal_if_plain(&root);
         }
-        let client = Arc::new(WpsClient::from_config(config, Some(state))?);
-        detach_with_bound_client(&root,client)
+        let state=state.canonicalize().context("open WPS detach index")?;
+        let config=config.clone();
+        let provider=WpsCloud::start_for_detach(&root,move||open_detach_client(&state,&config))
+            .context("connect WPS Files On-Demand provider for detach")?;
+        detach_with_provider(&root,provider)
     }
 }
 #[cfg(windows)]
-fn detach_with_bound_client(root:&Path,client:Arc<WpsClient>)->Result<()>{
-    let mut provider = WpsCloud::start(root, client).context("connect WPS Files On-Demand provider for detach")?;
+fn open_detach_client(state:&Path,config:&Config)->Result<Arc<WpsClient>>{
+    let path=state.join("wps-sync.db");
+    verify_history_local_path(&path,false)?;
+    let db=Connection::open_with_flags(&path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(3))?;
+    let binding:String=db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
+    let transform:String=db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'",[],|r|r.get(0))?;
+    drop(db);
+    ensure!(transform=="off","WPS placeholder transform differs");
+    let options=Options::from_config(config)?;
+    let client=WpsClient::from_config_checked(config,state,|client|{
+        ensure!(!client.transform_active(),"WPS detach requires untransformed placeholders");
+        verify_detach_account(config,&options,client,&binding)
+    })?;
+    Ok(Arc::new(client))
+}
+#[cfg(windows)]
+fn verify_detach_account(config:&Config,options:&Options,client:&WpsClient,binding:&str)->Result<()>{
+    let info=client.login_info()?;
+    let spaces=client.list_spaces()?;
+    let roots=resolve_roots(config,options,&spaces,client)?;
+    ensure!(info.userid>0 && !roots.is_empty() && scope_binding(&info,options,&roots)?==binding,
+        "WPS detach account or selection differs from original index");
+    Ok(())
+}
+#[cfg(windows)]
+fn detach_with_provider(root:&Path,mut provider:WpsCloud)->Result<()>{
     let hydrated = cloud::hydrate_tree(root);
     let disconnected = provider.disconnect();
     drop(provider);
@@ -4762,7 +4790,7 @@ pub fn finish_retired_wps_keep_local(record:&crate::workspaces::Registration,con
         return cloud::finish_machine_terminal_if_plain(&record.root)
     }
     let client=retire_local_recovery::bound_keep_local_client(record,config)?;
-    detach_with_bound_client(&record.root,client)
+    detach_with_provider(&record.root,WpsCloud::start(&record.root,client)?)
 }
 
 fn resolve_roots(config: &Config, options: &Options, spaces: &[WpsSpace], client: &WpsClient) -> Result<Vec<Root>> {
