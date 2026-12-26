@@ -76,10 +76,26 @@ fn managed_native_pdf_mp4_multi_item_thumbnail_http_exact_grant()->Result<()> {
   encoded.push(preview_pack::seed_native_reference_preview_for_cold_test(&index,&ticket,&png,&codec)?);
   expected.insert(path.to_owned(),(png,dims));
  }
- let (packs,entries)=PackBuilder::new(stage,immutable_pack::DEFAULT_PREVIEW_SOFT)?.build(Domain::Preview,&encoded,GroupMode::Directory,&codec)?;
+ let builder=PackBuilder::new(stage.clone(),immutable_pack::DEFAULT_PREVIEW_SOFT)?;
+ ensure!(fs::read_dir(&stage)?.next().is_none(),"fixture staging not empty");
+ let mixed=builder.build(Domain::Preview,&encoded,GroupMode::Directory,&codec).err().context("different directory classes were accepted together")?;
+ ensure!(mixed.to_string()=="pack authorization/policy/key/domain/placement boundary mismatch"&&fs::read_dir(&stage)?.next().is_none(),"wrong mixed-class refusal or unexpected stage");
+ // The two different authenticated directory/parent classes must be built
+ // independently, then publish both immutable stages in the same manifest CAS.
+ let mut packs=Vec::new();let mut entries=Vec::new();
+ for record in &encoded{
+  let (p,e)=builder.build(Domain::Preview,std::slice::from_ref(record),GroupMode::Directory,&codec)?;
+  ensure!(p.len()==1&&e.len()==1,"unexpected per-directory pack shape");
+  packs.extend(p);entries.extend(e);
+ }
  let zero=Manifest{generation:0,binding_id:repo.pack_binding()?,entries:BTreeMap::new(),packs:BTreeMap::new(),tombstones:BTreeMap::new()};
  let manifest=immutable_pack::append_generation(&repo,&zero,&packs,entries,&codec)?;
- ensure!(manifest.generation==1&&manifest.entries.len()==2&&manifest.entries.values().all(|e|e.identity.encrypted),"reference manifest incomplete");
+ ensure!(manifest.generation==1&&manifest.entries.len()==2&&manifest.packs.len()==2&&manifest.entries.values().all(|e|e.identity.encrypted),"reference manifest incomplete");
+ ensure!(manifest.entries.values().map(|e|&e.pack_id).collect::<std::collections::BTreeSet<_>>().len()==2,"directory classes share a pack");
+ for w in witnesses.values(){
+  let e=manifest.entries.get(&format!("preview:{}",w.current.logical_id)).context("exact item reference")?;
+  ensure!(e.identity.directory_id==w.current.directory_id&&e.placement.parent_id==w.current.parent_id,"reference class placement mismatch");
+ }
  ensure!(fs::read_dir(repo_path.join("logical"))?.next().is_none(),"fixture original present");
  drop(index);drop(a);drop(repo);drop(key);drop(codec);drop(encoded);
  let mut b_scope=scope;b_scope.profile=ProfileBinding{profile:"multi-item-fixture-b".into(),root_identity:"multi-item-root-b".into()};b_scope.owner_session=h("session b");
@@ -159,7 +175,7 @@ fn managed_native_pdf_mp4_multi_item_thumbnail_http_exact_grant()->Result<()> {
    ensure!(source.ranges.load(Ordering::SeqCst)==before&&before>0&&source.original.load(Ordering::SeqCst)==0,"revoked or original access");
    for path in witnesses.keys(){ensure!(!server.w.path(path)?.exists(),"fixture original present");}
    ensure!(fs::read_dir(repo_path.join("logical"))?.next().is_none(),"repository original present");
-   println!("MANAGED_REFERENCE_MULTI_ITEM_HTTP_PASS pdf_mp4=2 exact_positive=6 wrong_token=1 wrong_metadata=1 wrong_grant=3 owner_scope_denied=2 denied_ranges=0 original_access=0 worker=0");
+   println!("MANAGED_REFERENCE_MULTI_ITEM_HTTP_PASS pdf_mp4=2 mixed_class_denied=1 distinct_packs=2 exact_positive=6 wrong_token=1 wrong_metadata=1 wrong_grant=3 owner_scope_denied=2 denied_ranges=0 original_access=0 worker=0");
    Ok(())
   }.await;
   let _=stop.send(());task.await??;outcome
