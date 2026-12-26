@@ -726,6 +726,7 @@ public:
         if(step_==Step::Configure){test_message_.clear();step_=Step::Folder;render(true);return;}
         if(step_==Step::Folder){if(!on_demand_available())on_demand_=false;
             if(mode_==Mode::Wps&&host_.remember_wps_selection)host_.remember_wps_selection(storage_config_,local_folder_,state_folder_);
+            if(mode_==Mode::Wps&&!wpsDeletionEdited_)read_wps_deletion();
             step_=Step::Safety;test_message_.clear();render(true);return;}
         if(step_==Step::Safety){test_message_.clear();step_=Step::Review;render(true);return;}
         if(step_==Step::Review)start_connect();
@@ -835,6 +836,7 @@ public:
     }
     void read_wps_deletion(){
         wpsDeletion_.reset();
+        delete_propagation_=false;
         wpsDeletionEdited_=false;
         wpsDeletionPath_=storage_config_;
         if(storage_config_.empty())return;
@@ -860,9 +862,9 @@ public:
         if(!active_||path.empty()||testing_||connecting_||connected_)return;
         bool different=storage_config_!=path;
         storage_config_=path;
-        if(mode_==Mode::Wps&&different)read_wps_deletion();
+        if(mode_==Mode::Wps&&(different||!wpsDeletionEdited_))read_wps_deletion();
         invalidate_direct_choice_if_binding_changed();test_passed_=false;test_message_.clear();error_.clear();status_.clear();status_kind_=0;
-        if(step_==Step::Configure||step_==Step::Review)render();
+        if(step_==Step::Configure||step_==Step::Review||(mode_==Mode::Wps&&step_==Step::Safety))render();
     }
     void external_error(std::wstring const& message){
         if(!active_)return;
@@ -1514,7 +1516,10 @@ private:
         summaryBorder.Child(rows);body_.Children().Append(summaryBorder);
         reviewBlock_=text(hstring(review_text_),12);reviewBlock_.Visibility(Visibility::Collapsed);body_.Children().Append(reviewBlock_);
         bool risky=deletionUnknown||preserveMixed||mode_==Mode::Server||((mode_==Mode::Direct||mode_==Mode::Wps)&&effectiveDelete);
-        auto warning=text(deletionUnknown?wps_ui::legacy_deletion_hold:preserveMixed?wps_ui::legacy_deletion_preserved:risky?L"Deletion warning: deletions propagate as shown above. Keep a backup before the first sync.":L"Deletion protection is on: deleting a file on one side keeps its counterpart on the other side.",13);
+        auto protectedMessage=mode_==Mode::Wps
+            ?(ui::chinese()?L"两个方向的删除传播均已关闭。":L"Deletion propagation is off in both directions.")
+            :L"Deletion protection is on: deleting a file on one side keeps its counterpart on the other side.";
+        auto warning=text(deletionUnknown?wps_ui::legacy_deletion_hold:preserveMixed?wps_ui::legacy_deletion_preserved:risky?L"Deletion warning: deletions propagate as shown above. Keep a backup before the first sync.":protectedMessage,13);
         warning.Foreground(risky?warning_brush(theme_):success_brush(theme_));body_.Children().Append(warning);
         auto testRow=StackPanel();testRow.Orientation(Orientation::Vertical);testRow.Spacing(8);
         testBtn_=action_button(L"Test access",L"WizardTestAccess");testBtn_.IsEnabled(!testing_&&!connecting_);
