@@ -175,14 +175,42 @@ bool installed_scope_icons(ScopeIcons& icons){
        !FindResourceW(image.value,MAKEINTRESOURCEW(202),MAKEINTRESOURCEW(14)))return false;
     icons.module=desktop.wstring();return true;
 }
-bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root){
-    if(!info||info.ProviderId()!=provider||info.Id()!=root_id(root)||!info.Path()||
-       !same_path(info.Path().Path().c_str(),shell_path(root)))return false;
+bool matching_registration_fields(StorageProviderSyncRootInfo const& info,const wchar_t* root,const char** stage){
+    // Only reconnect requests diagnostics. Keep identity data out of logs.
+    if(stage)*stage="registration object";
+    if(!info)return false;
+    if(stage)*stage="root ID";
+    if(info.Id()!=root_id(root))return false;
+    if(stage)*stage="folder object";
+    if(!info.Path())return false;
+    if(stage)*stage="folder path";
+    if(!same_path(info.Path().Path().c_str(),shell_path(root)))return false;
+    if(stage)*stage="context object";
     if(!info.Context())return false;
     winrt::com_array<uint8_t> context;
+    if(stage)*stage="context read";
     CryptographicBuffer::CopyToByteArray(info.Context(),context);
     constexpr char own[]="CloudSync.Native";
-    return context.size()==sizeof own&&memcmp(context.data(),own,sizeof own)==0;
+    if(stage)*stage="context length";
+    if(context.size()!=sizeof own)return false;
+    if(stage)*stage="context contents";
+    return memcmp(context.data(),own,sizeof own)==0;
+}
+bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root){
+    // Publishing Explorer properties still requires a positive provider GUID.
+    return info&&info.ProviderId()==provider&&matching_registration_fields(info,root,nullptr);
+}
+bool same_lifecycle_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root,const char** stage=nullptr){
+    if(!matching_registration_fields(info,root,stage))return false;
+    if(stage)*stage="provider ID";
+    const auto current=info.ProviderId();
+    if(current==provider)return true;
+    // Some Windows builds return GUID_NULL for a registered desktop provider.
+    // Require exact Cloud Filter file ID and identity in addition to the
+    // SID-specific registry mapping, WinRT ID, folder path and context above.
+    if(current!=winrt::guid{})return false;
+    if(stage)*stage="Cloud Filter identity";
+    return cs_root_owned(root)==S_OK;
 }
 bool scope_definition(StorageProviderSyncRootInfo const& info){
     unsigned count=0;

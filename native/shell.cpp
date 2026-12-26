@@ -26,6 +26,7 @@
 #include <thread>
 #include <mutex>
 
+extern "C" int32_t cs_root_owned(const wchar_t*);
 namespace {
 using namespace winrt;
 using namespace Windows::Storage;
@@ -468,11 +469,18 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
             // The established root is never migrated or re-registered by this
             // new path. If supported identity readback is unavailable, preserve
             // the prior registration and leave custom feedback unqualified.
+            const char* stage="lookup";
             try{
                 auto current=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
-                if(same_owned_registration(current,root))return S_OK;
+                if(same_lifecycle_registration(current,root,&stage))return S_OK;
+                std::fprintf(stderr,"CloudSync Explorer existing WinRT registration mismatch (%s)\n",stage);
                 return E_ACCESSDENIED;
-            }catch(...){return winrt::to_hresult();}
+            }catch(...){
+                const auto hr=winrt::to_hresult();
+                std::fprintf(stderr,"CloudSync Explorer existing WinRT registration error (%s): 0x%08lx\n",
+                             stage,static_cast<unsigned long>(hr.value));
+                return hr;
+            }
         }
         operation="open storage folder";
         auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
@@ -529,6 +537,12 @@ extern "C" int32_t cs_shell_unregister(const wchar_t* root){
             try{
                 Apartment apartment;
                 for(int attempt=0;attempt<3;++attempt){
+                    operation="verify sync root before removal";
+                    if(!registry_root(id,root)){result=S_OK;return;}
+                    auto current=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+                    if(!same_lifecycle_registration(current,root)||cs_root_owned(root)!=S_OK){
+                        result=E_ACCESSDENIED;return;
+                    }
                     operation="unregister sync root";
                     try{StorageProviderSyncRootManager::Unregister(id);}
                     catch(hresult_error const& e){shell_error(operation,e);}
