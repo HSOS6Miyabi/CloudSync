@@ -3311,14 +3311,31 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             settings_message(ui::chinese()?L"无法确认工作区仍处于活动状态，未启动移除。请重新检查工作区。":L"Cannot confirm this workspace is still active. Removal did not start. Check the workspace again.",2);
             co_return;
         }
+        // The ordinary owned smoke fixture only: report fixed observations,
+        // without extra probes, a new action, or any response content.
+        const bool retireTrace=smoke&&!recover&&!smokeDirectory.empty()&&id.starts_with(L"smoke-");
+        auto traceRetire=[retireTrace](char const* label) noexcept{if(retireTrace)try{trace(std::string("smoke: retirement ")+label);}catch(...){}};
+        auto retireStatusLabel=[](WorkspaceRetireStatus status) noexcept->char const*{
+            switch(status){
+            case WorkspaceRetireStatus::active:return "active";
+            case WorkspaceRetireStatus::retired:return "retired";
+            case WorkspaceRetireStatus::retired_pending:return "retired_pending";
+            case WorkspaceRetireStatus::unregistered:return "unregistered";
+            default:return "unknown";
+            }
+        };
+        traceRetire("preflight=ready");
         workspaceRecoveryAttempt=recover;
         try{save_setting(L"WorkspaceRetirementPendingV1",L"2");if(recover)save_setting(L"WorkspaceRetirementRecoveryV1",L"1");}
         catch(...){
+            traceRetire("intent_save=failed");
             workspaceRetirementUncertain=true;workspaceRetirementTerminal=true;if(connect)connect.IsEnabled(false);if(apply)apply.IsEnabled(false);
             workspaceRetireButton.Content(box_value(hstring(ui::chinese()?L"复核移除状态":L"Recheck removal status")));
             settings_message(ui::chinese()?L"无法保存移除记录，未开始移除。请复核状态。":L"Could not save removal intent; no removal started. Recheck status.",2);co_return;
         }
+        traceRetire("intent_save=ok");
         if(!flush_direct_setup_settings()){
+            traceRetire("intent_flush=failed");
             workspaceRetirementUncertain=true;workspaceRetirementTerminal=true;
             if(connect)connect.IsEnabled(false);if(apply)apply.IsEnabled(false);
             workspaceRetireButton.Content(box_value(hstring(ui::chinese()?L"复核移除状态":L"Recheck removal status")));
@@ -3326,9 +3343,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             settings_message(ui::chinese()?L"无法保存移除记录，未启动移除。请复核状态后再操作。":L"Could not persist the removal record; removal did not start. Recheck status before proceeding.",2);
             co_return;
         }
+        traceRetire("intent_flush=ok");
         workspaceRetireBusy=true;workspaceRetirementUncertain=true;workspaceRetirementTerminal=false;workspaceRetireButton.IsEnabled(false);if(connect)connect.IsEnabled(false);if(apply)apply.IsEnabled(false);bool confirmed=false,pendingConfirmed=false,terminal=true;std::wstring recoveryMessage;if(recover)settings_message(ui::chinese()?L"正在核验远端元数据并处理本地恢复；请等待，不要重新连接。":L"Verifying remote metadata and preparing local recovery. Wait; do not reconnect.",0);
         co_await winrt::resume_background();
         auto ipcQuiesce=desktop_ipc::quiesce_for_retirement();auto preRetireStatus=WorkspaceRetireStatus::unknown;
+        bool ordinaryCommandReturned=false,responseNonempty=false,responseParsed=false,responseQualified=false,postReadbackObserved=false,caught=false;
+        WorkspaceRetireStatus postReadbackStatus=WorkspaceRetireStatus::unknown;
         try{
             preRetireStatus=query_workspace_retirement(id);
             if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::ready&&preRetireStatus==WorkspaceRetireStatus::active){
@@ -3352,11 +3372,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         pendingConfirmed=cloudPartial;confirmed=true;
                     }
                 }else if(!recover){
-                    auto response=retirement_command(L"workspace-retire"+arguments,true,{},retirementGuard.handle);terminal=response.terminal;auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));
-                confirmed=response.terminal&&result.Size()==5&&result.GetNamedNumber(L"schema")==1&&std::wstring(result.GetNamedString(L"profile"))==id&&result.GetNamedString(L"status")==L"retired"&&result.GetNamedBoolean(L"local_files_preserved")&&!result.GetNamedBoolean(L"remote_mutations")&&query_workspace_retirement(id)==WorkspaceRetireStatus::retired;}
+                    auto response=retirement_command(L"workspace-retire"+arguments,true,{},retirementGuard.handle);terminal=response.terminal;
+                    ordinaryCommandReturned=true;responseNonempty=!response.output.empty();
+                    auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));responseParsed=true;
+                    responseQualified=response.terminal&&result.Size()==5&&result.GetNamedNumber(L"schema")==1&&std::wstring(result.GetNamedString(L"profile"))==id&&result.GetNamedString(L"status")==L"retired"&&result.GetNamedBoolean(L"local_files_preserved")&&!result.GetNamedBoolean(L"remote_mutations");
+                    if(responseQualified){postReadbackStatus=query_workspace_retirement(id);postReadbackObserved=true;confirmed=postReadbackStatus==WorkspaceRetireStatus::retired;}}
             }
-        }catch(...){}
+        }catch(...){caught=true;}
         co_await ui;workspaceRetireBusy=false;workspaceRetirementTerminal=terminal;
+        if(retireTrace)try{
+            auto bit=[](bool v) noexcept{return v?"1":"0";};
+            auto ipc=ipcQuiesce==desktop_ipc::retirement_quiesce_result::ready?"ready":ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy?"busy":"uncertain";
+            trace(std::string("smoke: retirement outcome ipc=")+ipc+" pre_status="+retireStatusLabel(preRetireStatus)+
+                " command_returned="+bit(ordinaryCommandReturned)+" terminal="+bit(terminal)+" output_nonempty="+bit(responseNonempty)+
+                " parsed="+bit(responseParsed)+" qualified="+bit(responseQualified)+" post_status="+
+                (postReadbackObserved?retireStatusLabel(postReadbackStatus):"not_observed")+" confirmed="+bit(confirmed)+" caught="+bit(caught));
+        }catch(...){}
         if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy&&preRetireStatus==WorkspaceRetireStatus::active&&guarded_pending_value(id)){
             auto clear=RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementPendingV1");
             if((clear==ERROR_SUCCESS||clear==ERROR_FILE_NOT_FOUND)&&flush_direct_setup_settings()){
