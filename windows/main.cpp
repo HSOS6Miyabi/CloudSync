@@ -1565,6 +1565,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     enum class PauseTransition{Idle,Pausing,Resuming};PauseTransition pauseTransition=PauseTransition::Idle;
     bool openingPause=false;
     Button connect{nullptr},disconnect{nullptr},apply{nullptr},detachButton{nullptr},checkUpdateButton{nullptr},installUpdateButton{nullptr};
+    ContentDialog smokeRetireDialog{nullptr};
+    bool smokeRetireBusyObserved=false;
     Button quitInstance{nullptr},workspaceRetireButton{nullptr},settingsErrorDetails{nullptr};bool workspaceRetireProbeBusy=false,workspaceRetireBusy=false,workspaceRetiredConfirmed=false,workspaceRetirementUncertain=false,workspaceRetirementTerminal=false,workspaceRecoveryAvailable=false,workspaceRecoveryAttempt=false,workspaceCloudRecoveryAvailable=false,freshRecoveryBusy=false;
     UIElement onDemandCard{nullptr},advancedCard{nullptr},detachCard{nullptr};
     TextBlock status{nullptr},detail{nullptr},accountLabel{nullptr},summary{nullptr},settingsStatus{nullptr},settingsSyncStatus{nullptr},panelOperationStatus{nullptr},empty{nullptr},updateStatus{nullptr};
@@ -3101,6 +3103,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         workspaceRetiredConfirmed=true;workspaceRetirementUncertain=false;
         try{save_setting(L"Autostart",L"0");save_setting(L"WorkspaceRetiredV1",L"1");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementPendingV1");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementRecoveryV1");}catch(...){}
         workspaceRetireButton.Visibility(Visibility::Collapsed);if(connect)connect.IsEnabled(false);if(apply)apply.IsEnabled(false);
+        // The chooser is a separate process outside the volatile smoke registry.
+        if(smoke)return;
         try{open_workspace_chooser_process();quit();}catch(...){settings_message(workspaceRecoveryAttempt?(ui::chinese()?L"工作区已移除。请检查恢复结果；重新启动可打开工作区选择器。":L"Workspace removed. Review recovery results; restart to open the workspace chooser."):(ui::chinese()?L"工作区已移除，文件保留。请重新启动 CloudSync 打开工作区选择器。":L"Workspace removed; files kept. Restart CloudSync to open the workspace chooser."),1);}
     }
     winrt::fire_and_forget refresh_workspace_retire_action(bool explicitReadback=false){
@@ -3173,9 +3177,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 dialog.Content(text(hstring(ui::chinese()?L"两种方式均停止同步，保留远端文件和原工作区名称。保留本地文件不移动任何文件；移至恢复目录仅移动已核实的本地副本，未同步、未跟踪、已更改或无法核实的文件保留原处。移动前需联网核对远端元数据，不下载文件正文。移动不释放磁盘空间，不是永久删除，也不使用回收站。":L"Both choices stop synchronization, keep remote files and reserve the workspace name. Keep local files moves nothing. Move to recovery relocates only verified local copies; unsynced, untracked, changed or unverified files remain in place. The move requires network access to verify remote metadata, but does not download file contents. Moving does not free disk space, permanently delete files or use the Recycle Bin.")));
             }
         }
-        try{auto choice=co_await dialog.ShowAsync();if(choice==ContentDialogResult::Secondary&&step==Step::retire&&ordinary_wps_recovery_ready(storedConfig))recover=true;
+        if(smoke)smokeRetireDialog=dialog;
+        try{auto choice=co_await dialog.ShowAsync();if(smoke)smokeRetireDialog=nullptr;
+            if(choice==ContentDialogResult::Secondary&&step==Step::retire&&ordinary_wps_recovery_ready(storedConfig))recover=true;
             else if(choice==ContentDialogResult::Secondary&&step==Step::keep&&workspaceCloudRecoveryAvailable&&registered_wps_recovery_ready(storedConfig)){recover=true;cloudPartial=true;step=Step::retire;}
-            else if(choice!=ContentDialogResult::Primary)co_return;}catch(...){co_return;}
+            else if(choice!=ContentDialogResult::Primary)co_return;}catch(...){if(smoke)smokeRetireDialog=nullptr;co_return;}
         if(!bindingUnchanged())co_return;
         if(step==Step::stop){safe([this]{stop_agent(false);});co_return;}
         if(step==Step::keep){safe([this]{start_detach();});co_return;}
@@ -3208,6 +3214,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         co_await ui;
         workspaceRetireProbeBusy=false;
         if(!canStartRemoval())co_return;
+        if(smoke)smokeRetireBusyObserved=preflight==RetirementPreflight::busy;
         if(preflight==RetirementPreflight::busy||preflight==RetirementPreflight::unavailable){
             if(preflight==RetirementPreflight::busy)
                 settings_message(ui::chinese()?L"尚未移除工作区。请先断开其他同步任务、卸载云盘并退出旧版 CloudSync，再重试。":L"Workspace not removed. Disconnect other sync tasks, unmount cloud drives and exit older CloudSync instances before retrying.",2);
@@ -8774,6 +8781,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Safety||!toggleOn(setupWizard->delete_toggle())||setupWizard->delete_toggle().IsEnabled()||!setupWizard->conflict_keep_both())
                     throw std::runtime_error("wizard Server Safety step did not show fixed mirror deletion plus keep-both");
+                wchar_t census[16]{};
+                auto censusLength=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
+                bool testBusy=censusLength==4&&std::wstring_view(census)==L"busy";
+                bool testIdle=censusLength==4&&std::wstring_view(census)==L"idle";
+                if(testBusy||testIdle)setupWizard->on_demand_toggle().IsOn(false);
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Review)throw std::runtime_error("wizard Server flow did not reach Review");
                 if(std::wstring(setupWizard->review_block().Text()).find(ui::tr(L"On (fixed for CloudSync Server) — deleting a tracked file on one side propagates to an unchanged counterpart. If the other side changed, CloudSync reconciles the conflict and may preserve a conflicting file copy instead. Windows Recycle Bin recovery is not guaranteed; keep backups before the first sync."))==std::wstring::npos||
@@ -8806,6 +8818,64 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(child){stop_agent(false);for(int i=0;i<160&&child;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}}
                 if(child)throw std::runtime_error("wizard smoke synchronization agent did not stop");
                 if(smokeServer.process){TerminateProcess(smokeServer.process,0);WaitForSingleObject(smokeServer.process,3000);CloseHandle(smokeServer.process);smokeServer.process=nullptr;}
+                if(testBusy||testIdle){
+                    trace("smoke: verify active workspace before removal");
+                    if(!smoke||smokeDirectory.empty()||!profileId.starts_with(L"smoke-")||
+                       !registered_root().empty()||!fs::equivalent(clientRoot,fs::path(load_setting(L"Root")))||
+                       !fs::equivalent(clientState,fs::path(load_setting(L"State")))||
+                       query_workspace_retirement(profileId)!=WorkspaceRetireStatus::active)
+                        throw std::runtime_error("Expected isolated active ordinary wizard workspace");
+                    auto readProof=[](fs::path const& path){
+                        auto size=fs::file_size(path);
+                        if(!size||size>16*1024*1024)throw std::runtime_error("Unexpected retirement proof size");
+                        std::string bytes(static_cast<size_t>(size),'\0');
+                        std::ifstream input(path,std::ios::binary);
+                        if(!input.read(bytes.data(),static_cast<std::streamsize>(size))||input.peek()!=std::char_traits<char>::eof())
+                            throw std::runtime_error("Cannot read retirement proof");
+                        return bytes;
+                    };
+                    auto indexFile=clientState/L"index.db";
+                    auto indexBefore=readProof(indexFile);
+                    auto sentinel=clientRoot/L"retirement-unsynced.txt";
+                    if(fs::exists(sentinel))throw std::runtime_error("Unexpected retirement fixture");
+                    {std::ofstream out(sentinel,std::ios::binary);out<<"kept";if(!out)throw std::runtime_error("Cannot create retirement proof");}
+                    navigation.SelectedIndex(1);
+                    for(int i=0;i<120&&(workspaceRetireProbeBusy||workspaceRetireButton.Visibility()!=Visibility::Visible||
+                        workspaceRetireButton.ActualWidth()<=0);++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                    if(workspaceRetireProbeBusy||selected_workspace_id()!=profileId||!workspaceRetireButton.IsEnabled()||
+                        workspaceRetireButton.Visibility()!=Visibility::Visible)throw std::runtime_error("Active workspace cannot open removal");
+                    auto findNamed=[](auto&& self,DependencyObject const& node,std::wstring_view name)->Button{
+                        if(auto b=node.try_as<Button>();b&&std::wstring_view(b.Name())==name)return b;
+                        for(int i=0;i<VisualTreeHelper::GetChildrenCount(node);++i){
+                            auto match=self(self,VisualTreeHelper::GetChild(node,i),name);if(match)return match;
+                        }
+                        return nullptr;
+                    };
+                    for(int attempt=0;attempt<2;++attempt){
+                        trace(attempt?"smoke: confirm workspace removal":"smoke: cancel workspace removal");
+                        invoke(workspaceRetireButton);
+                        Button action{nullptr};
+                        for(int i=0;i<100&&!action;++i){
+                            co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
+                            if(smokeRetireDialog&&smokeRetireDialog.ActualWidth()>0)
+                                action=findNamed(findNamed,smokeRetireDialog,attempt?L"PrimaryButton":L"CloseButton");
+                        }
+                        if(!action||!action.IsEnabled()||action.Visibility()!=Visibility::Visible)
+                            throw std::runtime_error("Workspace removal dialog button absent");
+                        invoke(action);
+                        for(int i=0;i<300&&(smokeRetireDialog||workspaceRetireProbeBusy||workspaceRetireBusy);++i){
+                            co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
+                        }
+                        bool retired=attempt&&testIdle;
+                        if(readProof(sentinel)!="kept"||readProof(indexFile)!=indexBefore||smokeRetireDialog||workspaceRetireProbeBusy||
+                           workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed!=retired||
+                           smokeRetireBusyObserved!=(attempt&&testBusy)||profile_retirement_pending(profileId)||
+                           profile_retired_marker(profileId)!=retired||query_workspace_retirement(profileId)!=
+                              (retired?WorkspaceRetireStatus::retired:WorkspaceRetireStatus::active))
+                            throw std::runtime_error("Workspace removal state or file preservation failed");
+                    }
+                    trace(testBusy?"smoke: removal cancelled then blocked, files kept, index unchanged":"smoke: removal cancelled then retired, files kept, index unchanged");
+                }
                 trace("wizard smoke: completed");
             }
             report("PASS: settings navigation, disconnect persistence, pending detach, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar overlay, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");

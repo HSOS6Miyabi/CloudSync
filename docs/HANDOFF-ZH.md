@@ -20,6 +20,19 @@
 - 实测 sync-placeholder 和 sync-revision 均通过，前者分离后 B 端内容与 A 端备份 SHA-256 一致，后者确认同一文件 ID 版本递增后再删除。仅覆盖同机两套工作区及常规删除成功路径。超时、重启和结算失败由隔离回环覆盖。
 - 在 PowerShell 7.4+ 运行 `pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli <cloudsync.exe 路径>`。脚本使用独立本地 Direct 目录，保留测试现场。退出 77 表示机器繁忙且登记及文件核验未变，本机已观察到此结果。只有退出 0 才表示完成 CLI 退役和拒绝重连验收，不能据此认定桌面界面已通过。
 
+### 桌面移除确认框验收
+
+在 Windows 上使用 PowerShell 7.4 或更新版本运行，桌面程序与配套代理需位于同一目录。测试使用独立临时配置，连接本机临时服务器后断开，在未同步文件存在时先取消，再次点击移除并确认。日志保留在脚本输出的 Evidence 目录。
+
+```powershell
+pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable <CloudSyncDesktop.exe路径> -Expected busy -Language zh-CN
+pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable <CloudSyncDesktop.exe路径> -Expected idle -Language en-US
+```
+
+- 按实际机器状态选择一条命令。参数只指定期望结果，测试使用真实进程检查。busy 要求检测到阻塞进程，已在旧后台运行时分别用中文和英文界面通过。两次操作后均核对未同步文件内容、索引数据库原始字节、工作区活动状态及无待处理和退役标记。
+- idle 要求无阻塞进程，确认后必须收到退役结果，界面和代理均报告已退役，未同步文件和索引数据库内容不变。已接入 Windows x64 和 ARM64 的 desktop CI 任务，此分支尚未在空闲机器验证。隔离测试不会启动外部工作区选择器，真实重新启动与旧名称拒绝重连另行验收。
+- 测试使用普通本机回环工作区，按需文件下载和反注册由其他测试覆盖。不要通过终止现有进程或跳过进程检查改变结果。
+
 ### 7ecd22c 及回归测试
 
 - 实测 Windows Cloud Filter 离线拒绝分离、在线下载并反注册、重试分离、拒绝对子目录误操作。Explorer 原登记已核实存在，分离后其对应注册项消失。WinRT 在本机返回全零 ProviderId 时，必须同时满足 SID 映射、根 ID、目录路径、原始注册上下文和 Cloud Filter 文件身份检查。自定义状态写入仍要求完整提供程序 GUID。

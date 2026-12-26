@@ -144,9 +144,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
           if (-not $?) { exit 1 }
+      - run: cargo build --release --target ${{ matrix.target }}
+      - shell: pwsh
+        run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
       - name: Launch WinUI 3 and validate the settings and activity center
         shell: pwsh
         run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots
+      - name: Verify workspace removal and retired profile admission on an idle machine
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected idle -Language en-US
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload rendered Windows screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -154,15 +164,12 @@ jobs:
           name: cloudsync-ui-screenshots-${{ matrix.arch }}
           path: dist/ui-screenshots/*.png
           if-no-files-found: error
-      - run: cargo build --release --target ${{ matrix.target }}
       - if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
           name: cloudsync-core-windows-latest
           path: target/${{ matrix.target }}/release/cloudsync.exe
           if-no-files-found: error
-      - shell: pwsh
-        run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
       - name: Build offline Windows installer
         shell: pwsh
         env:
