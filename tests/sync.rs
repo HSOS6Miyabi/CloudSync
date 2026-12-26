@@ -3,13 +3,62 @@ use std::{fs,path::Path,sync::mpsc};
 const TOKEN:&str="native-integration-token";
 fn put(root:&Path,p:&str,b:&[u8]){let f=root.join(p);fs::create_dir_all(f.parent().unwrap()).unwrap();fs::write(f,b).unwrap();}
 fn get(root:&Path,p:&str)->Vec<u8>{fs::read(root.join(p)).unwrap()}
+/// Owned test-only observation of an existing native commit error. Never emit
+/// the body, endpoint, path, token, operation ID, or arbitrary error text.
+fn commit_409_category(body:&[u8])->&'static str{
+    match body{
+        b"unsupported owner or ACL"=>"owner_or_acl",
+        b"managed directory must be owned by current user"=>"managed_owner",
+        b"managed ACL not protected"=>"managed_acl_not_protected",
+        b"managed directory ACL grants another principal"=>"managed_acl_scope",
+        b"ordinary restore ACL cannot be preserved"|b"ordinary restore ACL changed"=>"acl_preservation",
+        b"invalid mutation path"|b"invalid mutation"|b"invalid upload ID"=>"invalid_mutation",
+        b"invalid history anchor"|b"invalid history sequence"=>"history_anchor_invalid",
+        b"remote history changed"=>"history_anchor_rejected_or_epoch_changed",
+        b"stale revision"=>"stale_revision",
+        b"local server change not yet indexed"=>"local_unindexed",
+        b"upload differs from mutation"=>"upload_mismatch",
+        b"upload publication candidate retained; resolve before retry"=>"candidate_retained",
+        b"staging storage quota exceeded"=>"staging_quota",
+        b"insufficient free space for independent upload publication"=>"publish_space",
+        b"pending operation"=>"pending_operation",
+        b"retired version already exists"=>"retired_occupied",
+        b"destination changed"=>"destination_changed",
+        b"published content differs before ordinary acknowledgement"=>"ordinary_ack_content",
+        b"ordinary upload recovery retained unchanged prior file and pending stage"=>"ordinary_recovery_hold",
+        _=>"unknown",
+    }
+}
+async fn owned_commit_409_observer(axum::extract::State(failed):axum::extract::State<std::sync::Arc<std::sync::atomic::AtomicBool>>,req:axum::extract::Request,next:axum::middleware::Next)->axum::response::Response{
+    let selected=req.method()==axum::http::Method::POST
+        &&req.uri().path_and_query().is_some_and(|path|path.as_str()=="/v1/commit");
+    let response=next.run(req).await;
+    if !selected||response.status()!=axum::http::StatusCode::CONFLICT{return response;}
+    let(parts,body)=response.into_parts();
+    // A body larger than this fixed limit is an explicit fixture failure.
+    let bytes=match axum::body::to_bytes(body,4096).await{
+        Ok(bytes)=>bytes,
+        Err(_)=>{failed.store(true,std::sync::atomic::Ordering::SeqCst);panic!("owned commit diagnostic response exceeded bound or failed to read")},
+    };
+    eprintln!("OWN_EXPLORER_COMMIT_409 category={}",commit_409_category(&bytes));
+    axum::response::Response::from_parts(parts,axum::body::Body::from(bytes))
+}
 fn fixture()->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
+    fixture_with_commit_409_observer(None)
+}
+fn fixture_with_commit_409_observer(observe_commit_409:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
     let t=tempfile::tempdir().unwrap();let root=t.path().join("server");fs::create_dir(&root).unwrap();
     let s=Server::open(&root,&t.path().join("state"),TOKEN.into()).unwrap();let x=s.clone();
     let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
     std::thread::spawn(move||{tokio::runtime::Runtime::new().unwrap().block_on(async{
         let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();tx.send(format!("http://{}",l.local_addr().unwrap())).unwrap();
-        axum::serve(l,x.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        let router=x.router();
+        // Outer test-only layer includes authentication/history-anchor
+        // responses as well as commit handler errors.
+        let router=if let Some(failed)=observe_commit_409{
+            router.layer(axum::middleware::from_fn_with_state(failed,owned_commit_409_observer))
+        }else{router};
+        axum::serve(l,router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
     });});
     let url=rx.recv().unwrap();(t,s,url,stop)
 }
@@ -77,7 +126,8 @@ fn assert_native_fixture_detached(root:&Path){
 #[test]
 fn cloud_filter_hydration(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(mut t,s,url,stop)=fixture();let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
+    let diagnostic_failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let(mut t,s,url,stop)=fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     t.disable_cleanup(true);
     let mut c=Client::open(&path,&t.path().join("cloud-index"),url,TOKEN.into(),true).unwrap();
@@ -91,6 +141,7 @@ fn cloud_filter_hydration(){
     fs::remove_file(s.w.root.join("remote.txt")).unwrap();s.refresh(true).unwrap();c.sync_once(true).unwrap();assert!(!path.join("remote.txt").exists());
     drop(c);cloudsync::cloud::detach(&path,None,None).unwrap();
     assert_native_fixture_detached(&path);let _=stop.send(());
+    assert!(!diagnostic_failed.load(std::sync::atomic::Ordering::SeqCst),"owned commit diagnostic bound failed");
 }
 
 #[test]
@@ -368,7 +419,8 @@ fn excluded_descendant_blocks_parent_deletion(){
 #[test]
 fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(mut t,s,url,stop)=fixture();let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
+    let diagnostic_failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let(mut t,s,url,stop)=fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
     fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
     put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);put(&s.w.root,"unchanged.bin",b"same");s.refresh(true).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
@@ -394,6 +446,7 @@ fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     assert_eq!(get(&root,"unchanged.bin"),b"same");
     drop(c);cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
     assert_native_fixture_detached(&root);let _=stop.send(());
+    assert!(!diagnostic_failed.load(std::sync::atomic::Ordering::SeqCst),"owned commit diagnostic bound failed");
 }
 #[cfg(windows)]
 #[test]
