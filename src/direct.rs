@@ -1170,7 +1170,38 @@ mod tests{
                 for (from,to,_,_) in moves{
                     assert!(!root.join(to).exists());fs::rename(root.join(from),root.join(to)).unwrap();
                 }
+                // The qualified Local held-delete lease is Windows-only. A
+                // stable selected-source deletion on other platforms must hold.
+                // Earlier sorted selected-target publications may still commit;
+                // compare every prior acknowledged row, not a false full rollback.
+                let old_rows=local_delete_baseline_rows(&d);
                 for _ in 0..2{
+                    if !cfg!(windows)&&stable_scope&&delete_remote{
+                        let error=d.sync(true).unwrap_err();
+                        assert!(format!("{error:#}").contains("Direct identity-bound delete unavailable for this backend"));
+                        let after=local_delete_baseline_rows(&d);
+                        for row in &old_rows{assert!(after.contains(row),"prior acknowledged row changed");}
+                        let indexed=remote_index_paths(&remote);
+                        for (from,to,data,into_selected) in moves{
+                            assert_eq!(fs::read(root.join(to)).unwrap(),data);assert!(!root.join(from).exists());
+                            let from_remote=remote.join("files").join(from);let to_remote=remote.join("files").join(to);
+                            assert_eq!(fs::read(from_remote).unwrap(),data);assert!(indexed.contains(&from.to_owned()));
+                            if into_selected{
+                                if to_remote.exists(){assert_eq!(fs::read(to_remote).unwrap(),data);}
+                                assert!(d.protected_missing(from).unwrap());
+                            }else{
+                                assert!(!to_remote.exists());assert!(!d.protected_missing(from).unwrap());
+                            }
+                        }
+                        // active/new-selected sorts before the first blocked
+                        // deletion (active/old-selected), so it must be published.
+                        assert_eq!(fs::read(remote.join("files/active/new-selected.txt")).unwrap(),b"cross-in");
+                        assert!(d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM client_pending WHERE path='active/old-selected.txt')",[],|r|r.get::<_,bool>(0)).unwrap());
+                        assert!(pending_count(&d)>0);
+                        assert_eq!(fs::read(remote.join("files/neighbor.txt")).unwrap(),b"unrelated own bytes");
+                        assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+                        continue;
+                    }
                     d.sync(true).unwrap();
                     for (from,to,data,into_selected) in moves{
                         assert_eq!(fs::read(root.join(to)).unwrap(),data);
