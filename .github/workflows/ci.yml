@@ -80,6 +80,10 @@ jobs:
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing' || '' }}
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::history_private_stage_actual_caller_tests::history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages' || '' }}
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::retire_local_recovery::tests::exact_ordinary_recovery_moves_only_qualified_file_without_overwriting' || '' }}
+          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes' || '' }}
+          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement' || '' }}
+          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention' || '' }}
+          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber' || '' }}
       - name: Verify owned fixtures with explicit USN-off
         if: always() && !cancelled()
         shell: pwsh
@@ -158,6 +162,32 @@ jobs:
             if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
               $failed = $true
               Write-Warning "Required exact owned WPS private fixture failed or was not executed: $test"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Verify exact owned preview plaintext and WPS upload archive
+        if: always() && !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') { throw 'Disposable hosted Windows required' }
+          $target = @()
+          if ($env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
+          elseif ($env:RUNNER_ARCH -cne 'X64') { throw 'Unexpected hosted fixture architecture' }
+          $tests = @(
+            'preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes',
+            'preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement',
+            'preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention',
+            'managed_local_security::platform::wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber'
+          )
+          $failed = $false
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($test in $tests) {
+            $output = @(cargo test --locked @target --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $code = $LASTEXITCODE
+            $output | Write-Output
+            if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+              $failed = $true
+              Write-Warning "Required exact owned preview/archive fixture failed or was not executed: $test"
             }
           }
           if ($failed) { exit 1 }
@@ -391,6 +421,10 @@ jobs:
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing' || '' }}
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::history_private_stage_actual_caller_tests::history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages' || '' }}
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::retire_local_recovery::tests::exact_ordinary_recovery_moves_only_qualified_file_without_overwriting' || '' }}
+          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes' || '' }}
+          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement' || '' }}
+          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention' || '' }}
+          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber' || '' }}
       - name: Verify owned fixtures with explicit USN-off
         if: always() && !cancelled()
         shell: pwsh
@@ -467,6 +501,32 @@ jobs:
             if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
               $failed = $true
               Write-Warning "Required exact owned WPS private fixture failed or was not executed: $test"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Verify exact owned preview plaintext and WPS upload archive
+        if: always() && !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') { throw 'Disposable hosted Windows required' }
+          $target = @()
+          if ($env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
+          elseif ($env:RUNNER_ARCH -cne 'X64') { throw 'Unexpected hosted fixture architecture' }
+          $tests = @(
+            'preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes',
+            'preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement',
+            'preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention',
+            'managed_local_security::platform::wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber'
+          )
+          $failed = $false
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($test in $tests) {
+            $output = @(cargo test --locked @target --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $code = $LASTEXITCODE
+            $output | Write-Output
+            if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+              $failed = $true
+              Write-Warning "Required exact owned preview/archive fixture failed or was not executed: $test"
             }
           }
           if ($failed) { exit 1 }
