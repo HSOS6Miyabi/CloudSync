@@ -1995,8 +1995,8 @@ fn owned_server_upload_stage_acl_witness()->Result<()>{
     }
     println!("OWN_SERVER_STAGE_ACL publication_prepared={} business_acceptance=false",result.is_ok());
     if result.is_ok(){ensure!(rows.len()==3&&fs::read(&candidate)?==payload,"successful prepare missing exact candidate evidence");}
-    else if rows.len()==1{ensure!(!candidate.exists(),"source refusal unexpectedly created publication candidate");}
-    ensure!(fs::read(&original)?==payload&&fs::read(&description)?==info&&!root.join("new.bin").exists(),"diagnostic changed original or live target");
+    else if rows.len()==1{ensure!(fs::symlink_metadata(&candidate).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"source refusal candidate absence not qualified");}
+    ensure!(fs::read(&original)?==payload&&fs::read(&description)?==info&&fs::symlink_metadata(root.join("new.bin")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"diagnostic original changed or live target absence unqualified");
     let db=server.db.lock().unwrap();ensure!(db.seq()?==seq&&db.pending()?.is_none()&&db.receipt(&m)?.is_none(),"diagnostic reached publication journal");
     Ok(())
 }
