@@ -156,3 +156,122 @@ fn inherited_held_same_parent_reserved_sibling_only()->Result<()>{
     assert_eq!(fs::read(&active)?,b"old");
     Ok(())
 }
+
+// This SQL shape probe deliberately does NOT acknowledge an actual publish:
+// the active file remains untouched. It proves exact bytes and atomicity of
+// candidate rows inside a disposable database, not filesystem/DB atomicity.
+fn acknowledge_sql_shape(db:&mut rusqlite::Connection,path:&str,binding:&str,revision:i64,
+    before:&str,pending:&[u8],after:&str,rollback_probe:bool)->Result<()>{
+    use rusqlite::{params,TransactionBehavior};
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(tx.execute("UPDATE wps_base SET data=?1 WHERE path=?2 AND CAST(data AS BLOB)=?3        AND EXISTS(SELECT 1 FROM fixture_pending WHERE path=?2 AND binding=?4 AND rev=?5 AND record=?6)",
+        params![after,path,before.as_bytes(),binding,revision,pending])?==1,"raw baseline/pending CAS rejected");
+    if rollback_probe {anyhow::bail!("synthetic interruption after baseline statement")}
+    ensure!(tx.execute("DELETE FROM fixture_pending WHERE path=?1 AND binding=?2 AND rev=?3 AND record=?4",
+        params![path,binding,revision,pending])?==1,"exact pending acknowledgement rejected");
+    let actual:String=tx.query_row("SELECT data FROM wps_base WHERE path=?1",[path],|r|r.get(0))?;
+    ensure!(actual.as_bytes()==after.as_bytes(),"raw acknowledgement readback mismatch");
+    let count:i64=tx.query_row("SELECT count(*) FROM fixture_pending WHERE path=?1",[path],|r|r.get(0))?;
+    ensure!(count==0,"pending acknowledgement retained");
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn held_sibling_pending_raw_ack_sql_rollback_not_publish()->Result<()>{
+    use rusqlite::{params,Connection};
+    let tmp=tempfile::TempDir::new()?;
+    let root=tmp.path().join("root");
+    let state=tmp.path().join("state");
+    security::fixture_inherited_workspace(&root)?;
+    fs::create_dir(&state)?;
+    let scope=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,true)?;
+    let root=scope.root().to_path_buf();
+    let active=root.join("file.txt");
+    fs::write(&active,b"old")?;
+    let allow=|_:&str,r:u64|r==7;
+    let LocalObservation::Exact(old)=scope.observe("file.txt",4096,&allow)? else{anyhow::bail!("fixture prior unqualified")};
+    let want=LocalBytes{size:3,digest:blake3::hash(b"new").to_hex().to_string()};
+    let intent=LocalIntent{id:"3".repeat(64),binding:"a".repeat(64),relative:"file.txt".into(),revision:7,
+        parent_id:security::identity(&root,true)?,expected:Expected::File(old.clone()),desired:Desired::File(want.clone()),remove_approved:false};
+    let paths=scope.paths_for(&intent,&allow)?;
+    let stage_name=paths.stage.file_name().and_then(|x|x.to_str()).context("stage name")?;
+    let held_name=paths.held.file_name().and_then(|x|x.to_str()).context("quarantine name")?;
+    assert!(reserved(stage_name)&&reserved(held_name));
+    assert!(reserved(&stage_name.to_ascii_uppercase()));
+    let ordinary_near_name=format!(".cloudsync-localapply-stage-{}.tmp","3".repeat(63));
+    assert!(!reserved(&ordinary_near_name));
+    fs::write(root.join(&ordinary_near_name),b"ordinary sibling")?;
+    let dbpath=state.join("test-only-raw-ack.sqlite");
+    let before=serde_json::to_string_pretty(&old)?;
+    {
+        let db=Connection::open(&dbpath)?;
+        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+            CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE fixture_pending(path TEXT PRIMARY KEY,binding TEXT NOT NULL,rev INTEGER NOT NULL,record BLOB NOT NULL) WITHOUT ROWID;")?;
+        db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![intent.relative,before])?;
+    }
+    let mut stage=prepare(&scope,&intent,&allow,4096)?;
+    // A mainline caller would require a durable reservation before writing any
+    // user payload; a later unknown reserved sibling blocks publication.
+    // This is a private test fixture recording the actual held stage metadata
+    // separately from the (never invoked) publication step.
+    let pending=serde_json::to_vec(&serde_json::json!({
+        "scope":&intent.binding,"revision":intent.revision,"path":&intent.relative,
+        "stage":stage_name,"old":stage.old_id,"new":stage.stage_id,"acl":&stage.acl
+    }))?;
+    {
+        let db=Connection::open(&dbpath)?;
+        db.execute_batch("PRAGMA synchronous=FULL;")?;
+        db.execute("INSERT INTO fixture_pending VALUES(?1,?2,?3,?4)",
+            params![intent.relative,intent.binding,7i64,&pending])?;
+    }
+    // A late unknown reserved sibling is not the staged object. The actual
+    // file is retained; only the separate SQL shape probe runs below.
+    fs::write(root.join(held_name),b"unknown reserved sibling")?;
+    assert!(reserved(held_name));
+    stage.stage.write_all(b"new")?;
+    stage.stage.sync_all()?;
+    let exact=LocalApplyScope::exact_handle(&mut stage.stage,4096)?;
+    stage.verify()?;
+    assert_eq!(exact.content,want);
+    let after=serde_json::to_string(&exact)?;
+    let same_semantics_different_raw=serde_json::to_string(&old)?;
+    assert_ne!(same_semantics_different_raw,before);
+    let altered_pending=[pending.as_slice(),b" "].concat();
+    let check_unchanged=|db:&Connection|->Result<()>{
+        let row:(String,Vec<u8>)=db.query_row("SELECT b.data,p.record FROM wps_base b JOIN fixture_pending p USING(path)",
+            [],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        assert_eq!(row,(before.clone(),pending.clone()));Ok(())
+    };
+    {
+        let mut db=Connection::open(&dbpath)?;
+        db.execute_batch("PRAGMA synchronous=FULL;")?;
+        assert!(acknowledge_sql_shape(&mut db,&intent.relative,&intent.binding,7,&same_semantics_different_raw,&pending,&after,false).is_err());
+        assert!(acknowledge_sql_shape(&mut db,&intent.relative,&intent.binding,7,&before,&altered_pending,&after,false).is_err());
+        assert!(acknowledge_sql_shape(&mut db,&intent.relative,&intent.binding,8,&before,&pending,&after,false).is_err());
+        check_unchanged(&db)?;
+        assert!(acknowledge_sql_shape(&mut db,&intent.relative,&intent.binding,7,&before,&pending,&after,true).is_err());
+    }
+    {
+        let mut db=Connection::open(&dbpath)?;
+        db.execute_batch("PRAGMA synchronous=FULL;")?;
+        check_unchanged(&db)?;
+        // Synthetic SQL acknowledgement of an isolated witness, not a real
+        // active-path publication. Never use this as filesystem authority.
+        acknowledge_sql_shape(&mut db,&intent.relative,&intent.binding,7,&before,&pending,&after,false)?;
+        assert!(acknowledge_sql_shape(&mut db,&intent.relative,&intent.binding,7,&before,&pending,&after,false).is_err());
+    }
+    let db=Connection::open(&dbpath)?;
+    let saved:String=db.query_row("SELECT data FROM wps_base WHERE path=?1",[&intent.relative],|r|r.get(0))?;
+    let count:i64=db.query_row("SELECT count(*) FROM fixture_pending",[],|r|r.get(0))?;
+    assert_eq!(saved,after);assert_eq!(count,0);
+    stage.verify()?;
+    assert_eq!(LocalApplyScope::exact_handle(&mut stage.old,4096)?,old);
+    drop(stage);
+    assert_eq!(fs::read(active)?,b"old");
+    assert_eq!(fs::read(paths.stage)?,b"new");
+    assert_eq!(fs::read(root.join(held_name))?,b"unknown reserved sibling");
+    assert_eq!(fs::read(root.join(ordinary_near_name))?,b"ordinary sibling");
+    Ok(())
+}
