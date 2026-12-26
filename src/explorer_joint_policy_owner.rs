@@ -135,11 +135,15 @@ fn decode(raw:&[u8])->Result<FullVector>{
  ensure!(v.valid()&&serde_json::to_vec(&v)?==raw,"joint vector invalid");Ok(v)
 }
 fn row(c:&Connection,key:ItemKey)->Result<Option<Row>>{
- let v:Option<(Vec<u8>,i64,Vec<u8>,Option<Vec<u8>>,bool)>=c.query_row(
- "SELECT witness,generation,desired,ack,attempt FROM explorer_joint_policy_item_v1 WHERE root=?1 AND item=?2",
- params![key.root.as_slice(),key.item.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
- let Some((w,g,d,a,attempt))=v else{return Ok(None)};
+ let v:Option<(Vec<u8>,i64,Vec<u8>,Option<Vec<u8>>,bool,Option<Vec<u8>>)>=c.query_row(
+ "SELECT witness,generation,desired,ack,attempt,receipt FROM explorer_joint_policy_item_v1 WHERE root=?1 AND item=?2",
+ params![key.root.as_slice(),key.item.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+ let Some((w,g,d,a,attempt,receipt))=v else{return Ok(None)};
  ensure!(w.as_slice()==key.physical,"joint witness changed; retain");
+ // A persisted ACK is neither absent nor valid without its matching
+ // nonzero receipt. Reject inconsistent rows without writing or replaying.
+ ensure!(a.is_some()==receipt.is_some()&&receipt.as_ref().is_none_or(|r|r.len()==32&&r.iter().any(|v|*v!=0)),
+  "joint acknowledgement receipt missing or invalid; retain");
  let desired=decode(&d)?;let ack=a.as_deref().map(decode).transpose()?;
  ensure!(desired.item.key==key&&ack.is_none_or(|v|desired.same_identity(v)),"joint row identity");
  Ok(Some(Row{desired,generation:g,ack,attempt}))
@@ -306,6 +310,33 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   assert!(!acknowledge(&mut q,&switched,Some(p),j,[23;32],&Proof(true))?);
   assert!(row(&q.c,i.key)?.unwrap().attempt);
   assert!(acknowledge(&mut q,&owner,Some(p),j,[23;32],&Proof(true))?);Ok(())
+ }
+ #[test]fn inconsistent_ack_receipt_rows_never_become_no_change_or_replay()->Result<()>{
+  let d=tempfile::tempdir()?;let(i,p)=fixture();
+  let owner=Owner(Cell::new(Some(i)),Cell::new(Some(p)),d.path().join("joint.db"),Cell::new(true));
+  let mut q=JointQueue::initialize_fresh(&owner.2,&owner)?;
+  let Decision::Ready(j)=observe(&mut q,&owner,Some(p))?else{panic!("ready")};
+  assert!(begin_attempt(&mut q,&owner,Some(p),j)?);
+  assert!(acknowledge(&mut q,&owner,Some(p),j,[15;32],&Proof(true))?);
+  assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::NoChange);
+  // Deliberately inconsistent rows in this disposable test-only database.
+  let good_ack=serde_json::to_vec(&j.vector)?;
+  let receipt=vec![15u8;32];
+  let snapshot=|q:&JointQueue|->Result<(Vec<u8>,Option<Vec<u8>>,bool,Option<Vec<u8>>,i64)>{
+   Ok(q.c.query_row("SELECT desired,ack,attempt,receipt,generation FROM explorer_joint_policy_item_v1",[],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?)
+  };
+  for (ack,bad_receipt) in [(Some(good_ack.clone()),None),(Some(good_ack.clone()),Some(vec![0u8;32])),(None,Some(receipt.clone()))]{
+   q.c.execute("UPDATE explorer_joint_policy_item_v1 SET ack=?1,receipt=?2",params![ack,bad_receipt])?;
+   let before=snapshot(&q)?;
+   assert!(observe(&mut q,&owner,Some(p)).is_err());
+   assert!(begin_attempt(&mut q,&owner,Some(p),j).is_err());
+   assert!(acknowledge(&mut q,&owner,Some(p),j,[15;32],&Proof(true)).is_err());
+   assert_eq!(snapshot(&q)?,before);
+  }
+  q.c.execute("UPDATE explorer_joint_policy_item_v1 SET ack=?1,receipt=?2",params![good_ack,receipt])?;
+  assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::NoChange);
+  Ok(())
  }
  #[test]fn joint_vector_assets_order_and_late_receipt_never_regress()->Result<()>{
   let d=tempfile::tempdir()?;let(i,p)=fixture();
