@@ -797,8 +797,18 @@ impl Server{
         let _=fs::remove_file(target);self.notice.send_replace(db.seq()?);Ok(e.wire())
     }
     fn commit_mutation(&self,m:Mutation)->Result<Entry>{
+        #[cfg(feature="owned-explorer-recovery-diagnostic")]
+        {self.commit_mutation_inner(m,None)}
+        #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+        {self.commit_mutation_inner(m)}
+    }
+    fn commit_mutation_inner(&self,m:Mutation,#[cfg(feature="owned-explorer-recovery-diagnostic")] probe:Option<&OwnedRecoveryPhaseProbe>)->Result<Entry>{
         let _upload=self.upload_lock(&m.id)?.write().unwrap();
-        let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
+        let mut db=self.db.lock().unwrap();
+        #[cfg(feature="owned-explorer-recovery-diagnostic")]
+        db.recover_with_probe(&self.w,probe)?;
+        #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+        db.recover(&self.w)?;
         if let Some(e)=db.receipt(&m)?{return Ok(e);}
         let old=self.validate_mutation(&m,&db)?;
         crate::storage::check_live(&db,&self.storage,old.size,m.entry.size)?;
@@ -950,7 +960,38 @@ async fn put_chunk(State(s):State<Server>,Query(q):Query<PutChunk>,headers:Heade
     let compressed=headers.get("x-cloudsync-encoding").is_some_and(|v|v=="zstd");
     blocking(move||s.accept_chunk(&q.id,q.index,&body,compressed)).await?;Ok(StatusCode::NO_CONTENT)
 }
-async fn commit(State(s):State<Server>,Json(m):Json<Mutation>)->Api<Json<Entry>>{
+// Internal request extension, created only by the owned integration middleware.
+// No HTTP input/header constructs a probe.
+#[cfg(all(feature="owned-explorer-recovery-diagnostic",not(all(windows,debug_assertions))))]
+compile_error!("owned Explorer recovery diagnostics require Windows Debug");
+#[cfg(feature="owned-explorer-recovery-diagnostic")]
+#[doc(hidden)]
+#[derive(Clone,Default)]
+pub struct OwnedRecoveryPhaseProbe(Arc<Mutex<Option<crate::model::RecoveryApplyPhase>>>);
+#[cfg(feature="owned-explorer-recovery-diagnostic")]
+impl OwnedRecoveryPhaseProbe{
+    pub(crate) fn record(&self,phase:crate::model::RecoveryApplyPhase){
+        if let Ok(mut slot)=self.0.lock(){*slot=Some(phase);}
+    }
+    pub fn held_phase(&self)->&'static str{
+        self.0.lock().ok().and_then(|slot|*slot).map_or("unknown",|phase|phase.label())
+    }
+}
+#[cfg(all(test,feature="owned-explorer-recovery-diagnostic"))]
+#[test]
+fn owned_recovery_phase_probe_is_request_local(){
+    use crate::model::RecoveryApplyPhase as P;
+    let first=OwnedRecoveryPhaseProbe::default();
+    let second=OwnedRecoveryPhaseProbe::default();
+    let clone=first.clone();
+    assert_eq!(first.held_phase(),"unknown");
+    clone.record(P::VerifyNewStage);
+    assert_eq!(first.held_phase(),"verify_new_stage");
+    assert_eq!(second.held_phase(),"unknown");
+}
+async fn commit(State(s):State<Server>,
+    #[cfg(feature="owned-explorer-recovery-diagnostic")] probe:Option<axum::Extension<OwnedRecoveryPhaseProbe>>,
+    Json(m):Json<Mutation>)->Api<Json<Entry>>{
     let guard=s.writes.clone().lock_owned().await;
     if !valid_path(&m.path){return Err(bad("invalid mutation path"));}
     let p=format!("/{}",m.path.split('/').map(url_component).collect::<Vec<_>>().join("/"));
@@ -960,7 +1001,13 @@ async fn commit(State(s):State<Server>,Json(m):Json<Mutation>)->Api<Json<Entry>>
     if s.dav_locks.check(&p,None,true,!m.entry.exists(),vec![]).await.is_err(){
         return Err(ApiError(StatusCode::LOCKED,"resource locked by WebDAV".into()));
     }
-    blocking(move||{let _guard=guard;s.commit_mutation(m)}).await.map(Json)
+    blocking(move||{
+        let _guard=guard;
+        #[cfg(feature="owned-explorer-recovery-diagnostic")]
+        {s.commit_mutation_inner(m,probe.as_ref().map(|v|&v.0))}
+        #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+        {s.commit_mutation(m)}
+    }).await.map(Json)
 }
 async fn move_entry(State(s):State<Server>,Json(m):Json<crate::moves::MoveRequest>)->Api<Json<crate::moves::MoveReceipt>>{
     let guard=s.writes.clone().lock_owned().await;

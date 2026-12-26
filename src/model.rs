@@ -849,20 +849,63 @@ impl Workspace{
 }
 #[derive(Clone,Serialize,Deserialize,Debug)]
 pub struct Apply { pub path:String,pub old:Entry,pub new:Entry,pub stage:String,pub backup:String }
+#[cfg(feature="owned-explorer-recovery-diagnostic")]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum RecoveryApplyPhase{ResolvePath,InspectBefore,VerifyVisibleHistory,SyncVisibleParent,DestinationCheck,VerifyNewStage,RemoveOldDir,HistoryIdentity,HistoryCopy,HistoryVerify,OldRename,SyncBackupDirectory,VerifyBackup,CreateNewDir,LinkNewFile,UnsupportedEntry,SyncParent}
+#[cfg(feature="owned-explorer-recovery-diagnostic")]
+impl RecoveryApplyPhase{
+    pub(crate) fn label(self)->&'static str{
+        match self{
+            Self::ResolvePath => "resolve_path",
+            Self::InspectBefore => "inspect_before",
+            Self::VerifyVisibleHistory => "verify_visible_history",
+            Self::SyncVisibleParent => "sync_visible_parent",
+            Self::DestinationCheck => "destination_check",
+            Self::VerifyNewStage => "verify_new_stage",
+            Self::RemoveOldDir => "remove_old_dir",
+            Self::HistoryIdentity => "history_identity",
+            Self::HistoryCopy => "history_copy",
+            Self::HistoryVerify => "history_verify",
+            Self::OldRename => "old_rename",
+            Self::SyncBackupDirectory => "sync_backup_directory",
+            Self::VerifyBackup => "verify_backup",
+            Self::CreateNewDir => "create_new_dir",
+            Self::LinkNewFile => "link_new_file",
+            Self::UnsupportedEntry => "unsupported_entry",
+            Self::SyncParent => "sync_parent",
+        }
+    }
+}
 impl Workspace {
     pub fn apply(&self,a:&Apply)->Result<()>{
-        self.apply_inner(a,false)
+        #[cfg(feature="owned-explorer-recovery-diagnostic")]
+        {self.apply_inner(a,false,None)}
+        #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+        {self.apply_inner(a,false)}
     }
     // Fresh server file replacement only. Recovery and ordinary callers still
     // enter apply() and cannot opt in to a new archive stage creator.
     #[cfg(windows)]
     pub(crate) fn apply_fresh_server_upload(&self,a:&Apply,mutation_id:&str)->Result<()>{
         ensure!(valid_hash(mutation_id)&&a.stage==format!("publish-{mutation_id}")&&a.old.kind=="file"&&a.new.kind=="file"&&crate::storage::independent_history_id(&a.backup).is_some(),"fresh server history application scope changed");
-        self.apply_inner(a,true)
+        #[cfg(feature="owned-explorer-recovery-diagnostic")]
+        {self.apply_inner(a,true,None)}
+        #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+        {self.apply_inner(a,true)}
     }
-    fn apply_inner(&self,a:&Apply,server_private_history:bool)->Result<()>{
+    #[cfg(feature="owned-explorer-recovery-diagnostic")]
+    pub(crate) fn apply_with_phase(&self,a:&Apply,phase:&std::cell::Cell<RecoveryApplyPhase>)->Result<()>{
+        self.apply_inner(a,false,Some(phase))
+    }
+    fn apply_inner(&self,a:&Apply,server_private_history:bool,#[cfg(feature="owned-explorer-recovery-diagnostic")] phase:Option<&std::cell::Cell<RecoveryApplyPhase>>)->Result<()>{
         #[cfg(not(windows))] let _=server_private_history;
+        macro_rules! step{($stage:ident)=>{
+            #[cfg(feature="owned-explorer-recovery-diagnostic")]
+            if let Some(phase)=phase{phase.set(RecoveryApplyPhase::$stage);}
+        }}
+        step!(ResolvePath);
         let p=self.path(&a.path)?;
+        step!(InspectBefore);
         let before=self.inspect(&a.path,None,true)?;
         let backup=self.work.join(&a.backup);
         let stage=self.work.join(&a.stage);
@@ -870,18 +913,22 @@ impl Workspace {
         let history=history.filter(|_|a.old.kind=="file"&&!a.old.same(&a.new));
         if before.same(&a.new){
             // Never manufacture missing history after new bytes are already visible.
-            if let Some(path)=&history{self.verify_prepared_history(path,&a.old)?;}
+            if let Some(path)=&history{step!(VerifyVisibleHistory);self.verify_prepared_history(path,&a.old)?;}
+            step!(SyncVisibleParent);
             return sync_dir(p.parent().unwrap())
         }
+        step!(DestinationCheck);
         ensure!(before.same(&a.old)||(!before.exists()&&(backup.exists()||a.old.kind=="dir")),"destination changed");
-        if a.new.kind=="file"{verify_file(&stage,&a.new)?;}
-        if before.kind=="dir"{ensure!(a.new.kind!="dir","directory conflict");fs::remove_dir(&p)?;}
+        if a.new.kind=="file"{step!(VerifyNewStage);verify_file(&stage,&a.new)?;}
+        if before.kind=="dir"{step!(RemoveOldDir);ensure!(a.new.kind!="dir","directory conflict");fs::remove_dir(&p)?;}
         if let Some(path)=&history{
             // The pending Apply already binds this deterministic history ID.
             // Verify/copy the old bytes before any original pathname mutation.
+            step!(HistoryIdentity);
             ensure!(!a.old.file_key.is_empty(),"history source identity was not journaled");
             if before.kind=="file"{
                 ensure!(!backup.exists(),"retired version already exists");
+                step!(HistoryCopy);
                 #[cfg(windows)]
                 if server_private_history{
                     // Only the existing visible old object can enter the new
@@ -891,19 +938,24 @@ impl Workspace {
                 #[cfg(not(windows))]
                 self.independent_history_copy(&p,path,&a.old,true,true)?;
             }else if !before.exists()&&backup.is_file(){
+                step!(HistoryCopy);
                 self.independent_history_copy(&backup,path,&a.old,true,true)?;
             }else{bail!("cannot establish original version for history");}
+            step!(HistoryVerify);
             self.verify_prepared_history(path,&a.old)?;
         }
         if before.kind=="file"{
+            step!(OldRename);
             ensure!(!backup.exists(),"retired version already exists");
-            fs::rename(&p,&backup)?;sync_dir(&self.work)?;
+            fs::rename(&p,&backup)?;step!(SyncBackupDirectory);sync_dir(&self.work)?;
+            step!(VerifyBackup);
             verify_file(&backup,&a.old).context("retired transaction original retained; recovery required")?;
         }
-        if !before.exists()&&backup.exists()&&a.old.kind=="file"{verify_file(&backup,&a.old)?;}
-        if a.new.kind=="dir"{fs::create_dir(&p)?;}
-        else if a.new.kind=="file"{fs::hard_link(&stage,&p)?;}
-        else if a.new.exists(){bail!("unsupported entry");}
+        if !before.exists()&&backup.exists()&&a.old.kind=="file"{step!(VerifyBackup);verify_file(&backup,&a.old)?;}
+        if a.new.kind=="dir"{step!(CreateNewDir);fs::create_dir(&p)?;}
+        else if a.new.kind=="file"{step!(LinkNewFile);fs::hard_link(&stage,&p)?;}
+        else if a.new.exists(){step!(UnsupportedEntry);bail!("unsupported entry");}
+        step!(SyncParent);
         sync_dir(p.parent().unwrap())?;Ok(())
     }
 }
@@ -964,7 +1016,14 @@ mod independent_history_tests{
         let h=crate::storage::independent_history_id(&backup).unwrap();let occupied=w.work.join(format!("retired-{h}"));
         fs::write(&occupied,b"unrelated fixture").unwrap();
         let a=Apply{path:"sample".into(),old,new,stage:stage_name,backup:backup.clone()};
+        #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
         assert!(w.apply(&a).is_err());
+        #[cfg(feature="owned-explorer-recovery-diagnostic")]
+        {
+            let phase=std::cell::Cell::new(RecoveryApplyPhase::ResolvePath);
+            assert!(w.apply_with_phase(&a,&phase).is_err());
+            assert_eq!(phase.get(),RecoveryApplyPhase::HistoryCopy);
+        }
         assert_eq!(fs::read(&source).unwrap(),b"old synthetic bytes");
         assert_eq!(file_key(&source,&fs::metadata(&source).unwrap()),id);
         assert_eq!(fs::read(&stage).unwrap(),replacement);
