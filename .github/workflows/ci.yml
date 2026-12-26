@@ -34,7 +34,39 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --all-targets
+      # These four fixtures require explicit own-scope USN-off. Run them separately
+      # below; they remain required coverage, including when the other tests fail.
+      - name: Core tests except separately gated own preview fixtures
+        run: >-
+          cargo test --all-targets --
+          --skip immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim
+          --skip immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback
+          --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
+          --skip remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback
+      - name: Verify four own preview fixtures with explicit USN-off
+        if: always() && !cancelled()
+        shell: pwsh
+        env:
+          CLOUDSYNC_USN_ACCESS: 'off'
+        run: |
+          $tests = @(
+            'immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim',
+            'immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback',
+            'remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate',
+            'remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback'
+          )
+          $failed = $false
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($test in $tests) {
+            $output = @(cargo test --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $code = $LASTEXITCODE
+            $output | Write-Output
+            if ($code -ne 0 -or !($output -match '^running 1 test$') -or !($output -match '^test result: ok\. 1 passed; 0 failed;')) {
+              $failed = $true
+              Write-Warning "Required exact preview fixture failed or was not executed: $test"
+            }
+          }
+          if ($failed) { exit 1 }
       - name: Verify standalone WPS SDK state and one-attempt deletion
         if: runner.os == 'Windows'
         run: |
@@ -131,7 +163,39 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-pc-windows-msvc-tests
-      - run: cargo test --target aarch64-pc-windows-msvc --all-targets
+      # These four fixtures require explicit own-scope USN-off. Run them separately
+      # below; they remain required coverage, including when the other tests fail.
+      - name: Core tests except separately gated own preview fixtures
+        run: >-
+          cargo test --target aarch64-pc-windows-msvc --all-targets --
+          --skip immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim
+          --skip immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback
+          --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
+          --skip remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback
+      - name: Verify four own preview fixtures with explicit USN-off
+        if: always() && !cancelled()
+        shell: pwsh
+        env:
+          CLOUDSYNC_USN_ACCESS: 'off'
+        run: |
+          $tests = @(
+            'immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim',
+            'immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback',
+            'remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate',
+            'remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback'
+          )
+          $failed = $false
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($test in $tests) {
+            $output = @(cargo test --target aarch64-pc-windows-msvc --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $code = $LASTEXITCODE
+            $output | Write-Output
+            if ($code -ne 0 -or !($output -match '^running 1 test$') -or !($output -match '^test result: ok\. 1 passed; 0 failed;')) {
+              $failed = $true
+              Write-Warning "Required exact preview fixture failed or was not executed: $test"
+            }
+          }
+          if ($failed) { exit 1 }
       - run: cargo test --target aarch64-pc-windows-msvc --test sync cloud_filter -- --nocapture
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
