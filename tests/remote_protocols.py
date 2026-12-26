@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,7 @@ def exercise(directory, backend, options, read, head=None):
     run(*args, "--initialize", "--delete-remote")
     assert read("direct/files/sample") == b"version one"
     assert read("direct/files/skip.tmp") is None
+    large = None
     if backend == "s3":
         # A 12 MiB object must use three S3 parts with the 5 MiB setting.
         # Validate the object contents and the server's multipart ETag.
@@ -81,13 +83,53 @@ def exercise(directory, backend, options, read, head=None):
         run(*args, "--delete-remote")
         assert read("direct/files/large.bin") == payload
         assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
-        large.unlink()
     f.write_bytes(b"version two")
     run(*args, "--delete-remote")
     assert read("direct/files/sample") == b"version two"
+    # Keep multipart data present until the positive update completes; otherwise
+    # an unsupported POSIX deletion would hide the ordinary update coverage.
+    def direct_state():
+        uri = (directory / "state" / "direct.db").resolve().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+            baseline = db.execute("SELECT path,shard,entry,stamp FROM direct_files ORDER BY path").fetchall()
+            pending = db.execute("SELECT path FROM client_pending ORDER BY path").fetchall()
+        return baseline, pending
+
+    baseline, pending = direct_state()
+    removed = {"sample"}
+    assert not pending
+    assert "sample" in {row[0] for row in baseline}
     f.unlink()
-    run(*args, "--delete-remote")
-    assert read("direct/files/sample") is None
+    if large is not None:
+        assert "large.bin" in {row[0] for row in baseline}
+        large.unlink()
+        removed.add("large.bin")
+    if os.name == "nt":
+        run(*args, "--delete-remote")
+        assert read("direct/files/sample") is None
+        if large is not None:
+            assert read("direct/files/large.bin") is None
+        after, pending = direct_state()
+        assert not pending and removed.isdisjoint(row[0] for row in after)
+    else:
+        # POSIX/provider identity-bound deletion is not yet qualified. A generic
+        # nonzero status is insufficient: require the exact refusal, unchanged
+        # remote bytes and baseline, and durable pending rows across reopen.
+        assert os.name == "posix"
+        refusal = "Direct identity-bound delete unavailable for this backend; preserve object and pending baseline"
+        for _ in range(2):
+            result = subprocess.run([str(a) for a in (*args, "--delete-remote")],
+                                    env=ENV, capture_output=True, text=True, timeout=180)
+            assert result.returncode == 1
+            assert ("Error: " + refusal) in result.stderr.splitlines()
+            assert read("direct/files/sample") == b"version two"
+            if large is not None:
+                assert read("direct/files/large.bin") == payload
+                assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
+            after, pending = direct_state()
+            assert after == baseline
+            assert removed == {row[0] for row in pending}
+        print("EXPECTED HOLD: identity-bound remote deletion is not qualified on POSIX", backend, flush=True)
     f.write_bytes(b"restic payload")
     base = (EXE, "restic", "--storage", config("repository"))
     run(*base, "init")
