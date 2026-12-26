@@ -151,6 +151,9 @@ public:
         require(rc==ERROR_SUCCESS,"fixture isolated key creation failed");
         if(disposition!=REG_CREATED_NEW_KEY){RegCloseKey(candidate);throw std::runtime_error("fixture isolated registry key already exists");}
         held_=candidate;owned_=true;
+        // Exact own name only, before marker/override or product use, so an
+        // independent runner can verify this one key and corresponding temp leaf.
+        std::cout<<"THUMBNAIL_ISOLATED_HKCU_SCOPE key="<<utf8(name_)<<std::endl;
         require(RegSetValueExW(held_,marker_name,0,REG_SZ,reinterpret_cast<const BYTE*>(marker_.c_str()),static_cast<DWORD>((marker_.size()+1)*sizeof(wchar_t)))==ERROR_SUCCESS,"fixture registry ownership marker failed");
         require(marker_matches(held_)&&no_children(held_),"fixture registry key not fresh");
         require(RegOverridePredefKey(HKEY_CURRENT_USER,held_)==ERROR_SUCCESS,"fixture HKCU override failed");overridden_=true;
