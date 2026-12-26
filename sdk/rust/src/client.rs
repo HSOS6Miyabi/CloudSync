@@ -2845,7 +2845,7 @@ impl WpsClient {
         self.download_to_with_progress(group_id,file_id,work,None)
     }
     pub fn download_to_with_progress(&self, group_id:i64,file_id:i64,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
-        let stored = self.download_stored(group_id, file_id, work, progress,None)?;
+        let stored = self.download_stored(group_id, file_id, work, progress,None,None)?;
         let Some(transform) = &self.transform else { return Ok(stored) };
         let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
         {
@@ -2860,14 +2860,21 @@ impl WpsClient {
         Ok(Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 })
     }
 
+    /// Host-only display denominator for a known ordinary remote listing.
+    /// It is not framing, a download limit, or successful publication evidence.
+    #[doc(hidden)]
+    pub fn download_ordinary_with_listing_progress(&self,group_id:i64,file_id:i64,work:&Path,listing_size:u64,progress:Option<&TransferProgress>)->Result<Download>{
+        ensure!(!self.seed_only_ephemeral&&self.transform.is_none(),"ordinary listing progress requires an untransformed download");
+        self.download_stored(group_id,file_id,work,progress,None,Some(listing_size))
+    }
     /// Exact bounded complete ordinary download for the qualified test only.
     pub fn download_seed_only_exact(&self,group_id:i64,file_id:i64,work:&Path,expected_size:u64,progress:Option<&TransferProgress>)->Result<Download>{
         ensure!(self.seed_only_ephemeral&&self.transform.is_none()&&expected_size<=SEED_ONLY_MAX_TRANSFER_BYTES,
             "saved-seed exact download size or policy unavailable");
-        self.download_stored(group_id,file_id,work,progress,Some(expected_size))
+        self.download_stored(group_id,file_id,work,progress,Some(expected_size),None)
     }
     /// Download the raw stored object (ciphertext when transforms are on).
-    fn download_stored(&self, group_id: i64, file_id: i64, work: &Path, progress:Option<&TransferProgress>,seed_expected:Option<u64>) -> Result<Download> {
+    fn download_stored(&self, group_id: i64, file_id: i64, work: &Path, progress:Option<&TransferProgress>,seed_expected:Option<u64>,listing_progress_size:Option<u64>) -> Result<Download> {
         require_group_file(group_id,file_id)?;
         self.ensure_fresh()?;
         ensure!(!self.seed_only_ephemeral||seed_expected.is_some_and(|n|n<=SEED_ONLY_MAX_TRANSFER_BYTES),"saved-seed download requires exact bounded size");
@@ -2914,6 +2921,11 @@ impl WpsClient {
                     seed_only_dynamic_check(!response.headers().contains_key(CONTENT_LENGTH)||expected_len==Some(expected),SeedOnlyStorageFault::BytesUnverified)?;
                 }else{ensure!(!response.headers().contains_key(CONTENT_LENGTH)||expected_len==Some(expected),"saved-seed download advertised length mismatch");}
             }
+            // Only if framing omits Content-Length may the ordinary host
+            // supply its listing size for presentation. A present malformed
+            // header is not absence. The actual read/validation logic below
+            // continues using expected_len and seed_expected, unchanged.
+            let display_total=expected_len.or_else(||if response.headers().contains_key(CONTENT_LENGTH){None}else{listing_progress_size});
             let mut tmp = tempfile::NamedTempFile::new_in(work)?;
             let mut response = response;
             let mut blake = blake3::Hasher::new();
@@ -2921,7 +2933,7 @@ impl WpsClient {
             let mut size = 0u64;
             let mut buffer = vec![0u8; download_scratch_len(seed_expected.or(expected_len))];
             let mut last=Instant::now();
-            if let (Some(cb),Some(total))=(progress,expected_len){cb(0,total);}
+            if let (Some(cb),Some(total))=(progress,display_total){cb(0,total);}
             let transfer: Result<()> = (|| {
                 loop {
                     let limit=if let Some(expected)=seed_expected{
@@ -2938,7 +2950,7 @@ impl WpsClient {
                     sha1.update(&buffer[..count]);
                     tmp.write_all(&buffer[..count])?;
                     size=next;
-                    if let (Some(cb),Some(total))=(progress,expected_len){
+                    if let (Some(cb),Some(total))=(progress,display_total){
                         if size>=total||last.elapsed()>=Duration::from_millis(250){
                             cb(size.min(total),total);last=Instant::now();
                         }

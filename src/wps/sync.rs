@@ -3859,7 +3859,8 @@ impl WpsSync {
         let download=if seed_only{
             self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadRequest;self.seed_only_diag_revision=SeedOnlyRevisionObservation::ExistingConfirmed;
             self.client.download_seed_only_exact(node.group_id,node.id,&self.w.work,node.size,progress)?
-        }else{self.client.download_to_with_progress(node.group_id,node.id,&self.w.work,progress)?};
+        }else if !self.client.transform_active()&&Self::placeholder_eligible(path){self.client.download_ordinary_with_listing_progress(node.group_id,node.id,&self.w.work,node.size,progress)?}
+        else{self.client.download_to_with_progress(node.group_id,node.id,&self.w.work,progress)?};
         // WPS listing size/sha1 describe the real bytes for regular files.
         // Converted `.pof` exports may legitimately differ, so they keep only
         // the streamed download's own BLAKE3/size verification below.

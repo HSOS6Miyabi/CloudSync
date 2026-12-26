@@ -204,6 +204,7 @@ struct MockState {
     known_header_selector_fixture:bool,
     contradictory_selector_fixture:bool,
     upload_read_delay_ms:u64,
+    chunked_blob_fixture:Option<(i64,bool)>, // exact owned blob id, optionally short
     omit_listing_sha:bool, verification_blob_unavailable:bool, receipt_interrupted_fault:bool, receipt_failed_blobs:Vec<i64>,
     omit_commit_identity_once:Option<String>,
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -299,6 +300,7 @@ impl MockState {
             known_header_selector_fixture:false,
             contradictory_selector_fixture:false,
             upload_read_delay_ms:0,
+            chunked_blob_fixture:None,
             omit_listing_sha:false, verification_blob_unavailable:false, receipt_interrupted_fault:false, receipt_failed_blobs:Vec::new(),
             omit_commit_identity_once:None,
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -630,6 +632,7 @@ impl HttpRequest {
 
 struct HttpResponse {
     disconnect_before_response: bool,
+    chunked:bool,
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -639,6 +642,7 @@ impl HttpResponse {
     fn json(status: u16, value: Value) -> Self {
         Self {
             disconnect_before_response:false,
+            chunked:false,
             status,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: value.to_string().into_bytes(),
@@ -772,12 +776,16 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
     };
     let mut out = Vec::new();
     out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", response.status, reason).as_bytes());
-    out.extend_from_slice(format!("Content-Length: {}\r\nConnection: close\r\n", response.body.len()).as_bytes());
+    if response.chunked{out.extend_from_slice(b"Transfer-Encoding: chunked\r\nConnection: close\r\n");}
+    else{out.extend_from_slice(format!("Content-Length: {}\r\nConnection: close\r\n", response.body.len()).as_bytes());}
     for (name, value) in &response.headers {
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(&response.body);
+    if response.chunked{
+        for part in response.body.chunks(7){out.extend_from_slice(format!("{:x}\r\n",part.len()).as_bytes());out.extend_from_slice(part);out.extend_from_slice(b"\r\n");}
+        out.extend_from_slice(b"0\r\n\r\n");
+    }else{out.extend_from_slice(&response.body);}
     stream.write_all(&out)?;
     stream.flush()
 }
@@ -1105,11 +1113,15 @@ fn handle_blob(st: &mut MockState, file_id: i64) -> Result<HttpResponse, String>
     }
     if st.receipt_interrupted_fault&&node.parent_id==ROOT_ID&&node.name=="receipt-interrupted.txt"{st.receipt_failed_blobs.push(file_id);return Ok(HttpResponse::json(503,json!({"result":"temporarily unavailable"})))}
     st.blob_downloads.push(file_id);
+    let fixture=st.chunked_blob_fixture.filter(|(id,_)|*id==file_id);
+    let mut body=node.content.clone();
+    if fixture.is_some_and(|(_,short)|short){body.pop();}
     Ok(HttpResponse {
         disconnect_before_response:false,
+        chunked:fixture.is_some(),
         status: 200,
         headers: vec![("Content-Type".into(), "application/octet-stream".into())],
-        body: node.content.clone(),
+        body,
     })
 }
 
@@ -4699,4 +4711,48 @@ fn owned_loopback_host_rapid_disabled_cached_upload_settles_ordinary_baseline(){
     assert_eq!(base[&path]["hash"],blake3::hash(RAPID_FIXTURE_BYTES).to_hex().to_string());
     sync_ok(&h,&mut sync);
     assert_eq!(h.server.commits().len(),1);
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_ordinary_chunked_listing_progress_and_size_rejection(){
+    let h=Harness::empty();
+    let bytes=b"owned ordinary chunked progress body";
+    let id=h.server.fixture_add_file(ROOT_ID,"chunked.bin",bytes);
+    {let mut st=state_lock(&h.server.state);st.current_kso=Some("fixture-fixed".into());st.chunked_blob_fixture=Some((id,false));}
+    let client=WpsClient::from_owned_loopback_fixture(&h.server.fixture_listener).unwrap();
+    let work=tempfile::tempdir().unwrap();
+    let observations=Arc::new(Mutex::new(Vec::<(u64,u64)>::new()));
+    let callback:wps365_sdk::client::TransferProgress={let captured=observations.clone();Arc::new(move|done,total|captured.lock().unwrap().push((done,total)))};
+    let size=bytes.len() as u64;
+    // Legacy SDK method retains its existing no-Content-Length callback behavior.
+    let legacy=client.download_to_with_progress(GROUP_ID,id,work.path(),Some(&callback)).unwrap();
+    assert_eq!(legacy.stored_size,size);assert!(observations.lock().unwrap().is_empty());
+    // The same callback reused by fresh transfer attempts must start from zero.
+    // Owned client permits one HTTP attempt per call; no retry gate is relaxed.
+    for _ in 0..2{
+        let prior=observations.lock().unwrap().len();
+        let download=client.download_ordinary_with_listing_progress(GROUP_ID,id,work.path(),size,Some(&callback)).unwrap();
+        assert_eq!(download.stored_size,size);
+        assert_eq!(fs::read(download.file.path()).unwrap(),bytes);
+        assert_eq!(download.hash,blake3::hash(bytes).to_hex().to_string());
+        let current=observations.lock().unwrap();let actual=&current[prior..];
+        assert_eq!(actual.first(),Some(&(0,size)));assert_eq!(actual.last(),Some(&(size,size)));
+        assert!(actual.iter().all(|(d,t)|*t==size&&*d<=size));
+    }
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::OrdinaryNoRapid).unwrap();
+    sync_ok(&h,&mut sync);
+    assert_eq!(h.read_local("Root/chunked.bin"),bytes);
+    let original=baseline_rows(&h.state);
+    assert_eq!(original["Root/chunked.bin"]["hash"],blake3::hash(bytes).to_hex().to_string());
+    let short_id=h.server.fixture_add_file(ROOT_ID,"short.bin",bytes);
+    {state_lock(&h.server.state).chunked_blob_fixture=Some((short_id,true));}
+    let error=sync.sync(false).unwrap_err();
+    assert!(format!("{error:#}").contains("downloaded file size mismatch for Root/short.bin"));
+    assert!(!h.root.join("Root/short.bin").exists());
+    assert_eq!(baseline_rows(&h.state),original);
+    assert_eq!(h.read_local("Root/chunked.bin"),bytes);
+    assert!(h.server.mutations().is_empty());
+    assert!(h.server.protocol_errors().is_empty());
+    println!("OWNED_WPS_CHUNKED_PROGRESS_PASS new_size_progress=2 fresh_start_reset=2 legacy_unchanged=1 exact_host_download=1 short_body_denied=1 no_baseline_change=1");
 }
