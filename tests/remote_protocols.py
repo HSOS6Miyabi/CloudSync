@@ -83,9 +83,17 @@ def exercise(directory, backend, options, read, head=None):
         run(*args, "--delete-remote")
         assert read("direct/files/large.bin") == payload
         assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
-    f.write_bytes(b"version two")
-    run(*args, "--delete-remote")
-    assert read("direct/files/sample") == b"version two"
+    # The POSIX SFTP backend can create ordinary files but cannot authorize an
+    # existing-target replacement without a verified native extension. Keep
+    # its known v1 while testing delete; other backends retain positive v2.
+    sftp_posix_hold = backend == "sftp"
+    if sftp_posix_hold:
+        assert os.name == "posix", "SFTP native replacement needs a separate qualified fixture"
+    else:
+        f.write_bytes(b"version two")
+        run(*args, "--delete-remote")
+        assert read("direct/files/sample") == b"version two"
+    prior_bytes = b"version one" if sftp_posix_hold else b"version two"
     # Keep multipart data present until the positive update completes; otherwise
     # an unsupported POSIX deletion would hide the ordinary update coverage.
     def direct_state():
@@ -130,7 +138,7 @@ def exercise(directory, backend, options, read, head=None):
             print("REFUSAL_DIAGNOSTIC", json.dumps({"stdout": stream_flags(result.stdout),
                                                     "stderr": stream_flags(result.stderr)}, sort_keys=True), flush=True)
         assert ("Error: " + refusal) in result.stderr.splitlines()
-        assert read("direct/files/sample") == b"version two"
+        assert read("direct/files/sample") == prior_bytes
         if large is not None:
             assert read("direct/files/large.bin") == payload
             assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
@@ -138,10 +146,59 @@ def exercise(directory, backend, options, read, head=None):
         assert after == baseline
         assert removed == {row[0] for row in pending}
     print("EXPECTED HOLD: identity-bound remote deletion is not qualified for this remote provider", backend, flush=True)
-    f.write_bytes(b"restic payload")
+    if sftp_posix_hold:
+        # A known refused deletion never changed the remote v1. Re-observe
+        # the original bytes locally, clearing only that pending absence.
+        f.write_bytes(prior_bytes)
+        run(*args, "--delete-remote")
+        assert read("direct/files/sample") == prior_bytes
+        assert direct_state() == (baseline, [])
+        # Now attempt a distinct intended replacement exactly once. It must
+        # not silently publish via ordinary rename on an unqualified backend.
+        f.write_bytes(b"version two")
+        result = subprocess.run([str(a) for a in (*args, "--delete-remote")],
+                                env=ENV, capture_output=True, text=True, timeout=180)
+        lines = result.stderr.splitlines()
+        assert result.returncode == 1
+        assert "Error: owned replacement pending; existing and candidate bytes retained" in lines
+        assert "Caused by:" in lines
+        assert "    SFTP provider replacement requires verified native extension; old target and stage preserved" in lines
+        assert f.read_bytes() == b"version two"
+        assert read("direct/files/sample") == prior_bytes
+        assert direct_state() == (baseline, [("sample",)])
+        uri = (directory / "state" / "direct.db").resolve().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+            jobs = db.execute("SELECT id,target,archive,old_hash,old_size,new_hash,new_size,committed FROM direct_history_jobs WHERE target='files/sample' ORDER BY id").fetchall()
+            observed = db.execute("SELECT entry FROM client_entries WHERE scope=2 AND path='sample'").fetchone()
+        assert len(jobs) == 1 and observed is not None
+        job_id, target, archive, old_hash, old_size, new_hash, new_size, committed = jobs[0]
+        assert len(job_id) == 32 and all(c in "0123456789abcdef" for c in job_id)
+        assert target == "files/sample" and archive == f".cloudsync-direct/history/{job_id}.bin"
+        old_entry = json.loads(next(row[2] for row in baseline if row[0] == "sample"))
+        new_entry = json.loads(observed[0])
+        assert old_entry["kind"] == new_entry["kind"] == "file"
+        assert (old_hash, old_size) == (old_entry["hash"], len(prior_bytes))
+        assert (new_hash, new_size) == (new_entry["hash"], len(b"version two"))
+        assert old_hash != new_hash and committed == 0
+        assert all(len(h) == 64 and all(c in "0123456789abcdef" for c in h) for h in (old_hash, new_hash))
+        assert new_entry["size"] == new_size and old_entry["size"] == old_size
+        stage = directory / "remote" / "direct" / "files" / f".cloudsync-upload-{job_id}"
+        assert stage.is_file() and not stage.is_symlink()
+        assert read(f"direct/files/.cloudsync-upload-{job_id}") == b"version two"
+        assert not os.path.lexists(directory / "remote" / "direct" / archive)
+        print("EXPECTED HOLD: SFTP POSIX replacement unqualified; old, staged new and pending retained", flush=True)
+        # No Direct replay after the staged replacement. Restic below is a
+        # separate repository/state, still required to round-trip its bytes.
+    restic_source = source
+    if sftp_posix_hold:
+        # Keep the exact local v2 witness unchanged even during the separate
+        # Restic positive round-trip. Only the newly owned Restic root changes.
+        restic_source = directory / "restic-source"
+        restic_source.mkdir()
+    (restic_source / "sample").write_bytes(b"restic payload")
     base = (EXE, "restic", "--storage", config("repository"))
     run(*base, "init")
-    run(*base, "backup", "--root", source, "--state", directory / "restic-state", "--label", "integration")
+    run(*base, "backup", "--root", restic_source, "--state", directory / "restic-state", "--label", "integration")
     for _ in range(3 if backend in ("ftp", "ftps") else 1):
         run(*base, "check", "--read-data")
     output = directory / "export"
@@ -150,7 +207,14 @@ def exercise(directory, backend, options, read, head=None):
     subprocess.run(["cargo", "test", "--locked", "--release", "--test", "storage_mutex", "--", "--nocapture"],
                    env=dict(ENV, CLOUDSYNC_MUTEX_TEST_CONFIG=str(config("mutex"))),
                    check=True, timeout=600)
-    print("PASS", backend, flush=True)
+    if sftp_posix_hold:
+        assert f.read_bytes() == b"version two"
+        assert read("direct/files/sample") == prior_bytes
+        assert read(f"direct/files/.cloudsync-upload-{job_id}") == b"version two"
+        assert direct_state() == (baseline, [("sample",)])
+        print("SFTP FIXTURE COMPLETE: initial create/readback, deletion HOLD, replacement HOLD, separate Restic/mutex checks; native replacement not qualified", flush=True)
+    else:
+        print("PASS", backend, flush=True)
 
 def test(directory, backend):
     p = port()
