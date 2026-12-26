@@ -618,6 +618,22 @@ impl Index{
                 }
                 if current.same(&p.apply.new){return Err(err);}
                 if !current.exists()&&p.apply.old.exists(){return Err(err);}
+                // A failed native upload with the previous file still visible
+                // is not evidence of a competing write. A legacy upload has
+                // no separate publish-candidate shield: clearing its journal
+                // could expose its only complete staged bytes to expiry.
+                // Preserve this exact upload pending record on the pre-apply
+                // failure; do not turn an unchanged old file into success.
+                if restore.is_none()&&p.apply.old.kind=="file"&&p.apply.new.kind=="file"&&current.same(&p.apply.old)
+                    &&!p.apply.old.file_key.is_empty()&&current.file_key==p.apply.old.file_key{
+                    if let Some(m)=&p.mutation{
+                        if valid_hash(&m.id)&&m.path==p.apply.path&&m.basis==p.apply.old.revision
+                            &&m.entry.same(&p.apply.new)&&self.epoch().is_ok_and(|epoch|epoch==m.epoch)
+                            &&(p.apply.stage==format!("upload-{}",m.id)||p.apply.stage==format!("publish-{}",m.id)){
+                            return Err(err.context("ordinary upload recovery retained unchanged prior file and pending stage"));
+                        }
+                    }
+                }
                 // A missing/unqualified new independent publish marker cannot
                 // establish the evidence shield after clearing the pending row.
                 // Preserve the journal and original upload rather than expiry.

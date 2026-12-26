@@ -1707,3 +1707,89 @@ fn ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write()->Res
     drop(server);t.disable_cleanup(false);
     Ok(())
 }
+
+// Exact own synthetic recovery fault. A fully staged ordinary upload must
+// remain pending if the old file is still visible and apply was refused
+// before replacing it. Legacy uploads and current independent publications
+// both use the durable pending record; no permission/ACL exception is needed.
+#[cfg(test)]
+#[test]
+fn ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry()->Result<()> {
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    for independent in [false,true] {
+        let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+        let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+        let live=root.join("file.bin");let neighbor=root.join("neighbor.bin");
+        fs::write(&live,b"exact prior ordinary bytes")?;fs::write(&neighbor,b"neighbor preserved")?;
+        let server=Server::open(&root,&state,"owned-recovery-fixture".into())?;
+        let desired=b"verified staged replacement";
+        let manifest=manifest(&desired[..])?;
+        let (old,epoch,seq)={
+            let db=server.db.lock().unwrap();
+            (db.entry("file.bin")?,db.epoch()?,db.seq()?)
+        };
+        let mutation=Mutation{id:digest(b"owned preapply failure"),path:"file.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
+        let u=Upload{mutation:mutation.clone(),manifest};
+        let missing=server.prepare_upload(u.clone())?;
+        for i in missing.missing{
+            let c=&u.manifest.chunks[i];
+            server.accept_chunk(&mutation.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false)?;
+        }
+        let original=server.upload_path(&mutation.id)?;let info=server.upload_info(&mutation.id)?;
+        verify_manifest(&original,&u.manifest)?;
+        let info_raw=fs::read(&info)?;
+        let original_id=file_key(&original,&fs::metadata(&original)?);
+        assert!(!original_id.is_empty());
+        let stage_name=if independent{
+            let path=server.upload_publish_path(&mutation.id)?;
+            let mut file=OpenOptions::new().create_new(true).write(true).open(&path)?;
+            std::io::Write::write_all(&mut file,desired)?;file.sync_all()?;drop(file);
+            format!("publish-{}",mutation.id)
+        }else{format!("upload-{}",mutation.id)};
+        let backup_name=format!("retired-{}",new_id());
+        let backup=server.w.work.join(&backup_name);
+        let mut blocker=OpenOptions::new().create_new(true).write(true).open(&backup)?;
+        std::io::Write::write_all(&mut blocker,b"unqualified occupied backup fixture")?;
+        blocker.sync_all()?;drop(blocker);
+        let p=Pending{apply:Apply{path:mutation.path.clone(),old:old.clone(),new:mutation.entry.clone(),stage:stage_name.clone(),backup:backup_name},mutation:Some(mutation.clone())};
+        let pending_raw=serde_json::to_vec(&p)?;
+        let stage=server.w.work.join(&stage_name);
+        let check_files=||->Result<()> {
+            assert_eq!(fs::read(&live)?,b"exact prior ordinary bytes");
+            assert_eq!(fs::read(&neighbor)?,b"neighbor preserved");
+            assert_eq!(fs::read(&original)?,desired);
+            assert_eq!(file_key(&original,&fs::metadata(&original)?),original_id);
+            assert_eq!(fs::read(&stage)?,desired);
+            assert_eq!(fs::read(&info)?,info_raw);
+            assert_eq!(fs::read(&backup)?,b"unqualified occupied backup fixture");
+            Ok(())
+        };
+        {
+            let mut db=server.db.lock().unwrap();
+            db.prepare(&p)?;
+            let err=db.recover(&server.w).unwrap_err();
+            assert!(format!("{err:#}").contains("retired version already exists"));
+            assert!(format!("{err:#}").contains("ordinary upload recovery retained unchanged prior file"));
+            assert_eq!(serde_json::to_vec(&db.pending()?.unwrap())?,pending_raw);
+            assert_eq!(db.entry("file.bin")?,old);
+            assert_eq!(db.seq()?,seq);assert!(db.receipt(&mutation)?.is_none());
+        }
+        check_files()?;
+        server.cleanup_expired_upload(&mutation.id,0)?;
+        check_files()?;
+        drop(server);
+        let err=match Server::open(&root,&state,"owned-recovery-fixture".into()){
+            Ok(_)=>panic!("unresolved upload must not reopen as successful"),
+            Err(e)=>e
+        };
+        assert!(format!("{err:#}").contains("ordinary upload recovery retained unchanged prior file"));
+        check_files()?;
+        let w=Workspace::open(&root,&state)?;
+        let db=Index::open(&w.state.join("index.db"),&w.root)?;
+        assert_eq!(serde_json::to_vec(&db.pending()?.unwrap())?,pending_raw);
+        assert_eq!(db.entry("file.bin")?,old);assert_eq!(db.seq()?,seq);assert!(db.receipt(&mutation)?.is_none());
+        drop(db);drop(w);t.disable_cleanup(false);
+    }
+    Ok(())
+}
