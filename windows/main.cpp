@@ -6234,8 +6234,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(std::wstring(json.GetNamedString(L"backend"))==L"wps"){
                 auto options=storage_map(json,L"options");
                 value.wps_conflict_keep_both=!(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest");
-                value.wps_delete=!(options.contains(L"delete_remote")&&options.at(L"delete_remote")==L"false")&&
-                                 !(options.contains(L"delete_local")&&options.at(L"delete_local")==L"false");
+                value.wps_delete=wps_ui::LegacyDeletion::read(options).both();
                 value.wps_cloud_on=setup_ui::wps_cloud_config(options).value_or(false);
             }
         }catch(...){}
@@ -6293,8 +6292,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             value.mode_index=3;value.resume_wps=true;value.storage_config=path.wstring();
             value.root=std::move(pendingRoot);value.state=std::move(pendingState);
             value.wps_conflict_keep_both=!(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest");
-            value.wps_delete=!(options.contains(L"delete_remote")&&options.at(L"delete_remote")==L"false")&&
-                             !(options.contains(L"delete_local")&&options.at(L"delete_local")==L"false");
+            value.wps_delete=wps_ui::LegacyDeletion::read(options).both();
             value.wps_cloud_on=setup_ui::wps_cloud_config(options).value_or(false);
         }catch(...){}
     }
@@ -8067,6 +8065,45 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     return std::wstring{};
                 };
                 bool wasFolders=toggle_checked(setup->scopeFolders);
+                {
+                    auto readDeletion=[](StorageMap const& values){return wps_ui::LegacyDeletion::read(values);};
+                    auto offModes=readDeletion({{L"delete_local_mode",L"off"},{L"delete_remote_mode",L"off"}});
+                    if(offModes.unsupported||offModes.both()||offModes.asymmetrical()||offModes.local_enabled()!=std::optional<bool>(false)||offModes.remote_enabled()!=std::optional<bool>(false))
+                        throw std::runtime_error("Exact WPS deletion off modes were not accepted");
+                    StorageMap mixedValues{{L"delete_remote_mode",L"off"},{L"delete_local",L"false"},{L"keep",L"sentinel"}};
+                    auto mixed=readDeletion(mixedValues);
+                    if(mixed.unsupported||mixed.both()||mixed.asymmetrical()||mixed.local_enabled()!=std::optional<bool>(false)||mixed.remote_enabled()!=std::optional<bool>(false))
+                        throw std::runtime_error("Exact WPS mode plus legacy off was not accepted");
+                    StorageJson copied=storage_object({{L"keep",L"sentinel"}});mixed.copy_to(copied);
+                    StorageJson copiedConfig;copiedConfig.Insert(L"options",copied);
+                    if(storage_map(copiedConfig,L"options")!=mixedValues)
+                        throw std::runtime_error("WPS deletion copy did not preserve original policy keys");
+                    for(bool on:{true,false}){
+                        auto changed=mixedValues;
+                        wps_ui::LegacyDeletion::replace_both(changed,on);
+                        auto result=readDeletion(changed);
+                        if(result.unsupported||result.both()!=on||result.asymmetrical()||changed.size()!=3||changed.at(L"keep")!=L"sentinel")
+                            throw std::runtime_error("WPS deletion edit left stale modes");
+                    }
+                    trace("smoke: WPS deletion modes preserved and replaced");
+                    auto asymmetric=readDeletion({{L"delete_remote_mode",L"off"},{L"delete_local",L"true"}});
+                    if(asymmetric.unsupported||asymmetric.both()||!asymmetric.asymmetrical())
+                        throw std::runtime_error("WPS mode and legacy on direction did not remain asymmetrical");
+                    auto rejected=[&](StorageMap const& values){return readDeletion(values).unsupported;};
+                    if(!rejected({{L"delete_local_mode",L"off"}})||
+                       !rejected({{L"delete_local_mode",L"off"},{L"delete_local",L"false"},{L"delete_remote",L"false"}})||
+                       !rejected({{L"delete_local_mode",L"on"},{L"delete_remote_mode",L"off"}})||
+                       !rejected({{L"delete_local_mode",L" off"},{L"delete_remote_mode",L"off"}})||
+                       !rejected({{L"delete_local_mode",L"OFF"},{L"delete_remote_mode",L"off"}}))
+                        throw std::runtime_error("Unsupported, duplicate, active, or non-exact WPS deletion mode was accepted");
+                    auto legacyDefault=readDeletion(StorageMap{});
+                    auto legacyFalse=readDeletion({{L"delete_remote",L"false"},{L"delete_local",L"0"}});
+                    auto legacyNo=readDeletion({{L"delete_remote",L"no"},{L"delete_local",L"\u3000off\u00a0"}});
+                    if(legacyDefault.unsupported||!legacyDefault.both()||legacyDefault.asymmetrical()||
+                       legacyFalse.unsupported||legacyFalse.both()||legacyFalse.asymmetrical()||
+                       legacyNo.unsupported||legacyNo.both()||legacyNo.asymmetrical())
+                        throw std::runtime_error("Legacy WPS deletion defaults or values changed");
+                }
                 if(setup->deleteBoth.IsOn())throw std::runtime_error("Fresh WPS deletion toggle is not off");
                 setup->scopeFolders.IsChecked(true);update_wps_review(setup);
                 auto selectedScope=findReviewValue(L"Scope");

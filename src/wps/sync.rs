@@ -5509,6 +5509,28 @@ mod wps_recycle_capability_v1_tests{
         let serialized=serde_json::to_value(old).unwrap();
         assert!(serialized.get("recycle_restore_exact").is_none());
     }
+    #[test]
+    fn exact_off_changes_only_its_direction_and_padded_off_is_rejected(){
+        let make=|options:BTreeMap<String,String>|Config{backend:"wps".into(),options,credentials:BTreeMap::new()};
+        let mut local_off=BTreeMap::new();
+        local_off.insert("delete_local_mode".into(),"off".into());
+        local_off.insert("delete_remote".into(),"false".into());
+        let parsed=Options::from_config(&make(local_off)).unwrap();
+        assert!(!parsed.delete_local&&!parsed.delete_remote);
+
+        let mut remote_off=BTreeMap::new();
+        remote_off.insert("delete_remote_mode".into(),"off".into());
+        remote_off.insert("delete_local".into(),"true".into());
+        let parsed=Options::from_config(&make(remote_off)).unwrap();
+        assert!(!parsed.delete_remote&&parsed.delete_local);
+
+        for padded in [" off","off "]{
+            let mut options=BTreeMap::new();
+            options.insert("delete_local_mode".into(),padded.into());
+            options.insert("delete_remote".into(),"true".into());
+            assert!(Options::from_config(&make(options)).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

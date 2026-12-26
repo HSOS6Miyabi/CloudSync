@@ -201,9 +201,9 @@ inline std::wstring space_label(InspectFolder const& folder){
     return folder.name;
 }
 
-// Only preserve existing legacy deletion fields. New modes remain unsupported.
+// Preserve raw policy keys. Only exact off is supported as a versioned mode.
 struct LegacyDeletion {
-    std::optional<std::wstring> remote,local;
+    std::optional<std::wstring> remote,local,remoteMode,localMode;
     bool unsupported=false;
     // Match the engine's trim and ASCII case folding, but preserve raw text.
     static std::optional<bool> parse(std::optional<std::wstring> const& value){
@@ -231,19 +231,40 @@ struct LegacyDeletion {
         LegacyDeletion d;
         if(auto i=o.find(L"delete_remote");i!=o.end())d.remote=i->second;
         if(auto i=o.find(L"delete_local");i!=o.end())d.local=i->second;
-        d.unsupported=o.contains(L"delete_remote_mode")||o.contains(L"delete_local_mode")||!parse(d.remote).has_value()||!parse(d.local).has_value();
+        if(auto i=o.find(L"delete_remote_mode");i!=o.end())d.remoteMode=i->second;
+        if(auto i=o.find(L"delete_local_mode");i!=o.end())d.localMode=i->second;
+        const bool missingDirection=(d.remoteMode||d.localMode)&&
+            ((!d.remoteMode&&!d.remote)||(!d.localMode&&!d.local));
+        d.unsupported=missingDirection||!d.remote_enabled().has_value()||!d.local_enabled().has_value();
         return d;
     }
     bool operator==(LegacyDeletion const&) const=default;
-    bool both() const{return parse(remote).value_or(false)&&parse(local).value_or(false);}
-    bool asymmetrical() const{return parse(remote)!=parse(local);}
+    static std::optional<bool> effective(std::optional<std::wstring> const& legacy,std::optional<std::wstring> const& mode){
+        if(!mode)return parse(legacy);
+        if(legacy||*mode!=L"off")return std::nullopt;
+        return false;
+    }
+    std::optional<bool> remote_enabled() const{return effective(remote,remoteMode);}
+    std::optional<bool> local_enabled() const{return effective(local,localMode);}
+    bool both() const{return !unsupported&&remote_enabled().value_or(false)&&local_enabled().value_or(false);}
+    bool asymmetrical() const{return !unsupported&&remote_enabled()!=local_enabled();}
     bool edited_after_toggle(bool now) const noexcept {
         return cloudsync::wps_deletion_intent::edited_after_toggle(!unsupported,asymmetrical(),both(),now);
     }
     bool explicit_off_available(bool edited,bool on) const noexcept {
         return cloudsync::wps_deletion_intent::explicit_off_available(!unsupported,asymmetrical(),edited,on);
     }
+    static void replace_both(StorageMap& options,bool enabled){
+        // Never write a legacy flag alongside the versioned mode for that direction.
+        options.erase(L"delete_remote_mode");
+        options.erase(L"delete_local_mode");
+        options[L"delete_remote"]=enabled?L"true":L"false";
+        options[L"delete_local"]=enabled?L"true":L"false";
+    }
     void copy_to(StorageJson& options) const{
+        if(unsupported)throw std::runtime_error("Unsupported WPS deletion policy");
+        if(remoteMode)options.Insert(L"delete_remote_mode",StorageValue::CreateStringValue(hstring(*remoteMode)));
+        if(localMode)options.Insert(L"delete_local_mode",StorageValue::CreateStringValue(hstring(*localMode)));
         if(remote)options.Insert(L"delete_remote",StorageValue::CreateStringValue(hstring(*remote)));
         if(local)options.Insert(L"delete_local",StorageValue::CreateStringValue(hstring(*local)));
     }
@@ -252,7 +273,7 @@ inline constexpr wchar_t legacy_deletion_hold[]=L"WPS deletion settings are not 
 inline constexpr wchar_t legacy_deletion_changed[]=L"WPS deletion settings changed since they were opened. Reopen the configuration and review it before continuing.";
 inline constexpr wchar_t legacy_deletion_preserved[]=L"The saved deletion directions are different and will be kept unchanged unless you change the deletion setting.";
 inline std::wstring legacy_deletion_preserved_detail(LegacyDeletion const& d){
-    const auto remote=LegacyDeletion::parse(d.remote),local=LegacyDeletion::parse(d.local);
+    const auto remote=d.remote_enabled(),local=d.local_enabled();
     if(d.unsupported||!remote||!local)return ui::tr(legacy_deletion_hold);
     auto note=ui::tr(legacy_deletion_preserved);
     if(*remote&&!*local)note+=ui::chinese()?L" 本地删除→WPS 删除：开启；WPS 删除→本地删除：关闭。":L" Local deletion → WPS deletion: On; WPS deletion → local deletion: Off.";
@@ -261,7 +282,7 @@ inline std::wstring legacy_deletion_preserved_detail(LegacyDeletion const& d){
 }
 
 inline cloudsync::wps_deletion_display::Summary saved_deletion_summary(LegacyDeletion const& deletion){
-    const auto remote=LegacyDeletion::parse(deletion.remote),local=LegacyDeletion::parse(deletion.local);
+    const auto remote=deletion.remote_enabled(),local=deletion.local_enabled();
     return cloudsync::wps_deletion_display::describe(!deletion.unsupported&&remote.has_value()&&local.has_value(),
         remote.value_or(false),local.value_or(false),ui::chinese());
 }

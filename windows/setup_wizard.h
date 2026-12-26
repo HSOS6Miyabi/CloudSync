@@ -1610,10 +1610,7 @@ private:
             if(!wpsDeletion_||wpsDeletionPath_!=storage_config_||disk!=*wpsDeletion_){
                 error=ui::tr(wps_ui::legacy_deletion_changed);return L"apply-failed";
             }
-            if(wpsDeletionEdited_){
-                options[L"delete_remote"]=delete_propagation_?L"true":L"false";
-                options[L"delete_local"]=delete_propagation_?L"true":L"false";
-            }
+            if(wpsDeletionEdited_)wps_ui::LegacyDeletion::replace_both(options,delete_propagation_);
             options[L"conflict_policy"]=conflict_keep_both_?L"copy":L"latest";
             options[L"cloud_files"]=(on_demand_available()&&on_demand_)?L"true":L"false";
             StorageJson next;next.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));
