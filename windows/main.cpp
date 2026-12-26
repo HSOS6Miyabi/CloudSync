@@ -129,6 +129,7 @@ void trace(std::string const& stage) noexcept{
 std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
+std::atomic_bool smokePassed{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
 std::wstring shellMountPath,shellPinPath;
 bool shellOpenRequested=false,managedLocalSetupRequested=false,workspaceChooserRequested=false,workspaceBackgroundRequested=false,workspacePendingRecoveryRequested=false,freshWorkspaceSetupRequested=false,newWorkspaceNameRequested=false;std::wstring freshWorkspaceRoot,freshWorkspaceIndex;
@@ -7736,20 +7737,33 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(layout.ActualWidth()<=0||layout.ActualHeight()<=0)throw std::runtime_error("activity center not laid out");
             auto panelGrid=layout.as<Grid>();auto panelColumn=panelBodyScroll.Content().as<StackPanel>();if(panelGrid.RowDefinitions().Size()!=3||panelGrid.RowDefinitions().GetAt(1).Height().GridUnitType!=GridUnitType::Star||Grid::GetRow(panelBodyScroll)!=1||panelColumn.Children().Size()!=4||!panelBodyScroll.IsTabStop()||panelBodyScroll.HorizontalScrollMode()!=ScrollMode::Disabled||panelColumn.Children().GetAt(3)!=recent)throw std::runtime_error("activity/status body is not one accessible scroll");
             {
-                UINT dpi=GetDpiForWindow(hwnd(panel));if(!dpi)dpi=96;
-                RECT bounds{},work{};MONITORINFO monitor{sizeof(monitor)};
-                if(!GetWindowRect(hwnd(panel),&bounds)||!GetMonitorInfoW(MonitorFromWindow(hwnd(panel),MONITOR_DEFAULTTONEAREST),&monitor))
-                    throw std::runtime_error("tray panel bounds are unavailable");
-                work=monitor.rcWork;auto workWidth=static_cast<int>(work.right-work.left),workHeight=static_cast<int>(work.bottom-work.top);
-                const int expectedWidth=std::min(MulDiv(360,dpi,96),workWidth);
-                const int heightLimit=std::min(MulDiv(540,dpi,96),workHeight);
-                const auto actualHeight=bounds.bottom-bounds.top;
-                const auto visibleDip=panelHeaderContent.ActualHeight()+panelBodyScroll.ActualHeight()+panelFooterScroll.ActualHeight();
-                if(bounds.right-bounds.left!=expectedWidth||actualHeight<=0||actualHeight>heightLimit||
-                   bounds.left<work.left||bounds.right>work.right||bounds.top<work.top||bounds.bottom>work.bottom||
-                   panelBodyScroll.ActualHeight()<=0||panelFooterScroll.ActualHeight()<=0||
-                   visibleDip*dpi/96.0>actualHeight+3)
-                    throw std::runtime_error("measured tray panel content is outside compact work-area bounds");
+                // MoveAndResize and XAML layout complete on different dispatch turns.
+                // Recheck the same bounds without forcing a resize or relaxing limits.
+                for(int attempt=0;;++attempt){
+                    UINT dpi=GetDpiForWindow(hwnd(panel));if(!dpi)dpi=96;
+                    RECT bounds{},work{};MONITORINFO monitor{sizeof(monitor)};
+                    if(!GetWindowRect(hwnd(panel),&bounds)||!GetMonitorInfoW(MonitorFromWindow(hwnd(panel),MONITOR_DEFAULTTONEAREST),&monitor))
+                        throw std::runtime_error("tray panel bounds are unavailable");
+                    work=monitor.rcWork;auto workWidth=static_cast<int>(work.right-work.left),workHeight=static_cast<int>(work.bottom-work.top);
+                    const int expectedWidth=std::min(MulDiv(360,dpi,96),workWidth);
+                    const int heightLimit=std::min(MulDiv(540,dpi,96),workHeight);
+                    const auto actualHeight=bounds.bottom-bounds.top;
+                    const auto visibleDip=panelHeaderContent.ActualHeight()+panelBodyScroll.ActualHeight()+panelFooterScroll.ActualHeight();
+                    bool outsideBounds=bounds.right-bounds.left!=expectedWidth||actualHeight<=0||actualHeight>heightLimit||
+                       bounds.left<work.left||bounds.right>work.right||bounds.top<work.top||bounds.bottom>work.bottom||
+                       panelBodyScroll.ActualHeight()<=0||panelFooterScroll.ActualHeight()<=0||
+                       visibleDip*dpi/96.0>actualHeight+3;
+                    if(!outsideBounds)break;
+                    if(attempt==0||attempt==30){
+                        trace("smoke: tray attempt="+std::to_string(attempt)+" dpi="+std::to_string(dpi)+
+                              " width="+std::to_string(bounds.right-bounds.left)+"/"+std::to_string(expectedWidth)+
+                              " height="+std::to_string(actualHeight)+"/"+std::to_string(heightLimit)+
+                              " contentDip="+std::to_string(visibleDip)+" bodyDip="+std::to_string(panelBodyScroll.ActualHeight())+
+                              " footerDip="+std::to_string(panelFooterScroll.ActualHeight()));
+                    }
+                    if(attempt==30)throw std::runtime_error("measured tray panel content is outside compact work-area bounds");
+                    co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
+                }
                 if(status.FontSize()>15.1||detail.FontSize()<11.9||detail.MaxLines()!=2||detail.TextWrapping()!=TextWrapping::Wrap)
                     throw std::runtime_error("tray panel status block is not compact");
                 auto statusTip=ToolTipService::GetToolTip(detail);
@@ -8575,6 +8589,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto buttonText=[](Button const& target){if(auto label=target.Content().try_as<TextBlock>())return std::wstring(label.Text());return std::wstring{};};
                 show_settings(0);co_await winrt::resume_after(std::chrono::milliseconds(300));co_await ui;
                 auto rootElement=settings.Content().as<DependencyObject>();
+                // The navigation frame may still be swapping its page after a language rebuild.
+                for(int i=0;i<40&&(!findById(findById,rootElement,L"GetStartedButton").try_as<Button>()||
+                    !findById(findById,rootElement,L"SetupWizardButton").try_as<Button>());++i){
+                    co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
+                    rootElement=settings.Content().as<DependencyObject>();
+                }
                 auto wizardEntry=findById(findById,rootElement,L"SetupWizardButton").try_as<Button>();
                 if(!wizardEntry)throw std::runtime_error("Help & settings has no Setup wizard button");
                 if(!findById(findById,rootElement,L"GetStartedButton").try_as<Button>())throw std::runtime_error("Sync and backup page has no Get started entry");
@@ -8752,6 +8772,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 trace("wizard smoke: completed");
             }
             report("PASS: settings navigation, disconnect persistence, pending detach, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar overlay, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
+            smokePassed=true;
         }catch(hresult_error const& e){report("FAIL: "+to_string(e.message()));}
         catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
         quit();
@@ -9295,5 +9316,5 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         MddBootstrapShutdown();
     }catch(hresult_error const& e){trace("main HRESULT: "+to_string(e.message()));if(!smoke)MessageBoxW(nullptr,e.message().c_str(),L"CloudSync Desktop",MB_ICONERROR);result=1;}
     catch(std::exception const& e){trace(std::string("main error: ")+e.what());if(!smoke)MessageBoxA(nullptr,e.what(),"CloudSync Desktop",MB_ICONERROR);result=1;}
-    ReleaseMutex(instance);CloseHandle(instance);if(presence)CloseHandle(presence);return result;
+    ReleaseMutex(instance);CloseHandle(instance);if(presence)CloseHandle(presence);return smoke&&!smokePassed?1:result;
 }
