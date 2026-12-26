@@ -74,7 +74,10 @@ fn name_hash(s: &OsStr) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 fn absent_or_unknown(p: &Path) -> Slot {
-    let v = unsafe { GetFileAttributesW(wide(p).as_ptr()) };
+    // Keep the allocation alive until GetLastError is captured. HeapFree
+    // between calls could otherwise change the missing-file evidence.
+    let path = wide(p);
+    let v = unsafe { GetFileAttributesW(path.as_ptr()) };
     if v != u32::MAX {
         return Slot::OccupiedUnknown;
     }
@@ -789,6 +792,7 @@ mod tests {
     struct Journal {
         state: Option<(GapIntent, Phase)>,
         fail: Option<Phase>,
+        exit_before: Option<Phase>,
         logs: PathBuf,
     }
     impl Journal {
@@ -816,6 +820,10 @@ mod tests {
                 self.state == Some((i, a)) && self.fail != Some(b),
                 "fixture phase stop"
             );
+            if self.exit_before == Some(b) {
+                // No stack unwinding. run_live still owns both exclusive handles.
+                std::process::exit(83);
+            }
             self.persist(i, b)?;
             self.state = Some((i, b));
             Ok(())
@@ -831,8 +839,23 @@ mod tests {
         let recovery = recovery_dir.join("old.bin");
         make(&target, b"original synthetic contents")?;
         make(&stage, b"remote synthetic contents")?;
+        bind_case(name, target, stage, recovery, None)
+    }
+    fn bind_case(
+        name: &str,
+        target: PathBuf,
+        stage: PathBuf,
+        recovery: PathBuf,
+        pins: Option<(String, String)>,
+    ) -> Result<(HeldNative, GapIntent)> {
         let old = sec::open_move_locked(&target, false)?;
         let new = sec::open_move_locked(&stage, false)?;
+        if let Some((a, b)) = pins {
+            ensure!(
+                id_text(full_id(&old)?) == a && id_text(full_id(&new)?) == b,
+                "child refused replaced fixture"
+            );
+        }
         let h = HeldNative::bind(&target, &stage, &recovery, old, new, 128, 128)?;
         let target = h.parents.location(&h.target)?;
         let st = h.parents.location(&h.temp)?;
@@ -927,6 +950,7 @@ mod tests {
             let mut j = Journal {
                 state: None,
                 fail,
+                exit_before: None,
                 logs: phase_dir,
             };
             let result = gap::run_live(GapPolicy::ExplicitAcceptNonAtomicGap, i, &mut b, &mut j);
@@ -1025,6 +1049,179 @@ mod tests {
             full_id(&root_lease)? == root_id && final_path(&root_lease)? == root,
             "fixture root changed"
         );
+        Ok(())
+    }
+
+    // Parent retains independent intent. Only child performs moves.
+    // Synthetic receipts exercise process loss, not SQLite durability.
+    #[test]
+    #[ignore = "requires fresh independently pinned private NTFS fixture"]
+    fn direct_gap_native_process_exit_reopen() -> Result<()> {
+        const CHILD: &str = "CLOUDSYNC_GAP_CRASH_CHILD";
+        const OLD: &str = "CLOUDSYNC_GAP_CRASH_OLD_ID";
+        const NEW: &str = "CLOUDSYNC_GAP_CRASH_NEW_ID";
+        const INTENT: &str = "CLOUDSYNC_GAP_CRASH_INTENT";
+        let child = std::env::var_os(CHILD);
+        let (root, lease, id) = test_scope(child.is_none())?;
+        let cases = [
+            (
+                "archive-exit",
+                Phase::Archived,
+                Phase::ArchiveMayHaveMoved,
+                gap::View::ArchivedGap,
+            ),
+            (
+                "publish-exit",
+                Phase::Published,
+                Phase::PublishMayHaveMoved,
+                gap::View::PublishedAndRetained,
+            ),
+        ];
+        let pin = |i: GapIntent| {
+            blake3::hash(format!("{i:?}").as_bytes())
+                .to_hex()
+                .to_string()
+        };
+        for (name, stop, phase, view) in cases {
+            let case = root.join(name);
+            let target = case.join("target.bin");
+            let stage = case.join("stage.bin");
+            let recovery = case.join("recovery").join("old.bin");
+            let logs = case.join("receipts");
+            if let Some(selected) = &child {
+                if selected.as_os_str() != OsStr::new(name) {
+                    continue;
+                }
+                let anchors = Anchors::open(&[
+                    &checked_leaf(&target)?,
+                    &checked_leaf(&stage)?,
+                    &checked_leaf(&recovery)?,
+                    &checked_leaf(&logs.join("Prepared.bin"))?,
+                ])?;
+                sec::private_dir(&logs)?;
+                let (h, i) = bind_case(
+                    name,
+                    target,
+                    stage,
+                    recovery,
+                    Some((std::env::var(OLD)?, std::env::var(NEW)?)),
+                )?;
+                ensure!(pin(i) == std::env::var(INTENT)?, "child intent changed");
+                anchors.verify()?;
+                let mut backend = NativeGap {
+                    held: Some(h),
+                    current: || Ok(true),
+                    recreate_before_publish: false,
+                    competitor: None,
+                    competitor_marker: None,
+                };
+                let mut journal = Journal {
+                    state: None,
+                    fail: None,
+                    exit_before: Some(stop),
+                    logs,
+                };
+                gap::run_live(
+                    GapPolicy::ExplicitAcceptNonAtomicGap,
+                    i,
+                    &mut backend,
+                    &mut journal,
+                )?;
+                anyhow::bail!("child missed process exit");
+            }
+            let (held, i) = prepare(&root, name)?;
+            sec::create_private(&logs)?;
+            let log_anchor = Anchors::open(&[&logs.join("Prepared.bin")])?;
+            let HeldNative {
+                parents,
+                old_acl,
+                stage_acl,
+                old,
+                stage: new,
+                ..
+            } = held;
+            drop((old, new));
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "direct_gap_native::tests::direct_gap_native_process_exit_reopen",
+                ])
+                .env(CHILD, name)
+                .env(OLD, id_text(i.original.id))
+                .env(NEW, id_text(i.staged.id))
+                .env(INTENT, pin(i))
+                .status()?;
+            ensure!(
+                status.code() == Some(83),
+                "unexpected child status {status}"
+            );
+            parents.verify()?;
+            log_anchor.verify()?;
+            ensure!(
+                full_id(&lease)? == id && final_path(&lease)? == root,
+                "root changed"
+            );
+            let mut stopped = false;
+            for p in [
+                Phase::Prepared,
+                Phase::ArchiveMayHaveMoved,
+                Phase::Archived,
+                Phase::PublishMayHaveMoved,
+                Phase::Published,
+            ] {
+                let marker = logs.join(format!("{p:?}.bin"));
+                stopped |= p == stop;
+                if stopped {
+                    ensure!(
+                        absent_or_unknown(&marker) == Slot::Absent,
+                        "unexpected receipt"
+                    );
+                    continue;
+                }
+                let expected = format!("{p:?} {:?}", i.operation);
+                let mut receipt = sec::private_archive_locked(&marker)?;
+                ensure!(
+                    receipt.metadata()?.len() == expected.len() as u64,
+                    "receipt length"
+                );
+                let mut bytes = vec![0; expected.len()];
+                std::io::Read::read_exact(&mut receipt, &mut bytes)?;
+                ensure!(bytes == expected.as_bytes(), "receipt changed");
+            }
+            let old = sec::open_move_locked(&recovery, false)?;
+            let new = sec::open_move_locked(
+                if stop == Phase::Archived {
+                    &stage
+                } else {
+                    &target
+                },
+                false,
+            )?;
+            ensure!(
+                full_id(&old)? == i.original.id && full_id(&new)? == i.staged.id,
+                "replaced fixture after exit"
+            );
+            let reopened = HeldNative {
+                old,
+                stage: new,
+                target,
+                temp: stage,
+                recovery,
+                parents,
+                old_object: i.original,
+                new_object: i.staged,
+                old_acl,
+                stage_acl,
+            };
+            let before = reopened.snapshot(i)?;
+            ensure!(
+                gap::restart(i, phase, before) == (gap::Restart::Hold { phase, view }),
+                "wrong restart disposition"
+            );
+            ensure!(reopened.snapshot(i)? == before, "restart changed fixture");
+        }
+        ensure!(child.is_none(), "unknown child case");
         Ok(())
     }
 }
