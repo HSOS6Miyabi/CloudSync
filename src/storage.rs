@@ -417,10 +417,105 @@ fn history_missing_requires_second_name_probe_and_workspace_identity(){
         assert!(result.is_err());assert_eq!(calls.get(),fail_at);assert_eq!(probed.get(),fail_at==2);
     }
 }
+// The total is charged from history.size, while each successful removal
+// subtracts Entry.size. A malformed or legacy inconsistent row would make
+// the retention budget drift and could over-prune later valid versions.
+// Qualify the whole exact accounting table before touching even its first row.
+fn verify_history_size_accounting(db:&Connection)->Result<()>{
+    let shadow:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='history' COLLATE NOCASE)",[],|r|r.get(0))?;
+    ensure!(!shadow,"history size accounting unavailable; retain all history");
+    // Stream the same Entry decoder used by pruning, without accumulating
+    // rows, so malformed/duplicate fields also fail before any removal.
+    let mut q=db.prepare("SELECT entry,size FROM main.history")?;
+    let mut rows=q.query([])?;
+    while let Some(row)=rows.next()?{
+        let raw:String=row.get(0).context("history size accounting unavailable; retain all history")?;
+        let size:i64=row.get(1).context("history size accounting unavailable; retain all history")?;
+        let entry:Entry=serde_json::from_str(&raw).context("history size accounting unavailable; retain all history")?;
+        ensure!(size>=0&&entry.size==size as u64,"history size accounting differs; retain all history");
+    }
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn history_size_accounting_refuses_malformed_and_mismatched_legacy_rows()->Result<()>{
+    use rusqlite::types::Value;
+    let db=Connection::open_in_memory()?;db.execute_batch(HISTORY_TABLE_SQL)?;
+    let valid=serde_json::to_string(&Entry{kind:"file".into(),hash:digest(b"old"),size:3,..Default::default()})?;
+    let alternative=|size:&str|valid.replacen(r#""size":3"#,&format!(r#""size":{size}"#),1);
+    for (raw,size) in [
+        (valid.clone(),Value::Integer(5)),
+        (alternative("4"),Value::Integer(3)),
+        ("malformed".into(),Value::Integer(3)),
+        (alternative("3.0"),Value::Integer(3)),
+        (alternative(r#""3""#),Value::Integer(3)),
+        (alternative("true"),Value::Integer(1)),
+        (valid.replacen(r#""size":3,"#,"",1),Value::Integer(0)),
+        (alternative("-1"),Value::Integer(-1)),
+        (alternative("9223372036854775808"),Value::Integer(i64::MAX)),
+        (alternative(r#"3,"size":3"#),Value::Integer(3)),
+        (valid.clone(),Value::Text("unknown".into())),
+    ]{
+        db.execute("INSERT INTO history VALUES('owned','item.bin',?1,1,?2)",params![raw,&size])?;
+        ensure!(verify_history_size_accounting(&db).is_err(),"unqualified history accounting accepted");
+        let actual:(String,Value)=db.query_row("SELECT entry,size FROM history WHERE id='owned'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        ensure!(actual==(raw,size),"accounting check edited legacy row");
+        db.execute("DELETE FROM history WHERE id='owned'",[])?;
+    }
+    verify_history_size_accounting(&db)?;
+    for (id,raw,size) in [("one",valid.clone(),3),("zero",alternative("0"),0),("max",alternative("9223372036854775807"),i64::MAX)]{
+        db.execute("INSERT INTO history VALUES(?1,'item.bin',?2,1,?3)",params![id,raw,size])?;
+    }
+    verify_history_size_accounting(&db)?;
+    db.execute_batch("CREATE TEMP TABLE history(size INTEGER)")?;
+    ensure!(verify_history_size_accounting(&db).is_err(),"shadowed accounting table accepted");
+    Ok(())
+}
+#[cfg(all(test,any(windows,unix)))]
+#[test]
+fn history_prune_size_mismatch_retains_all_owned_files_before_valid_prune()->Result<()>{
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&state)?;let db=Index::open(&w.state.join("index.db"),&w.root)?;
+    let neighbor=root.join("neighbor");fs::write(&neighbor,b"owned neighbor")?;
+    let first="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";let second="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let a=w.work.join(format!("retired-{first}"));let b=w.work.join(format!("retired-{second}"));
+    let ea=manifest(&b"old"[..])?.entry();let eb=manifest(&b"keep"[..])?.entry();
+    fs::write(&a,b"old")?;fs::write(&b,b"keep")?;
+    let aid=file_key(&a,&fs::symlink_metadata(&a)?);let bid=file_key(&b,&fs::symlink_metadata(&b)?);
+    ensure!(!aid.is_empty()&&!bid.is_empty()&&aid!=bid,"fixture history identity unavailable");
+    record_version(&db.db,first,"first.bin",&ea)?;record_version(&db.db,second,"second.bin",&eb)?;
+    let current=now() as i64;
+    db.db.execute("UPDATE history SET created=?1 WHERE id=?2",params![current.saturating_sub(1),first])?;
+    db.db.execute("UPDATE history SET created=?1 WHERE id=?2",params![current,second])?;
+    let row=|id:&str|->Result<(String,String,i64,i64)>{Ok(db.db.query_row(
+        "SELECT path,entry,created,size FROM history WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?)};
+    let original_a=row(first)?;let original_b=row(second)?;
+    let policy=Policy{history_days:36500,history_bytes:4,..Default::default()};
+    // The later inconsistent row would distort the budget after removing
+    // the older valid archive; reject the entire pass instead.
+    for (raw,size) in [(original_b.1.clone(),9i64),("malformed".into(),4i64),(original_b.1.clone(),1i64)]{
+        db.db.execute("UPDATE history SET entry=?1,size=?2 WHERE id=?3",params![raw,size,second])?;
+        let bad=row(second)?;
+        ensure!(prune_history(&w,&db,&policy).is_err(),"inconsistent history was pruned");
+        ensure!(row(first)?==original_a&&row(second)?==bad,"failed accounting pass edited metadata");
+        ensure!(fs::read(&a)?==b"old"&&fs::read(&b)?==b"keep"&&file_key(&a,&fs::symlink_metadata(&a)?)==aid&&file_key(&b,&fs::symlink_metadata(&b)?)==bid,"failed accounting pass changed history bytes or identity");
+    }
+    // Restore only the disposable fixture row, then exercise the unchanged
+    // valid budget: remove the older 3 bytes and retain exactly the newer 4.
+    db.db.execute("UPDATE history SET entry=?1,size=?2 WHERE id=?3",params![&original_b.1,original_b.3,second])?;
+    ensure!(prune_history(&w,&db,&policy)?==1,"valid history budget did not prune exactly one");
+    ensure!(fs::symlink_metadata(&a).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"old fixture archive not removed");
+    let count:i64=db.db.query_row("SELECT COUNT(*) FROM history",[],|r|r.get(0))?;
+    ensure!(count==1&&row(second)?==original_b&&fs::read(&b)?==b"keep"&&file_key(&b,&fs::symlink_metadata(&b)?)==bid&&usage(&w,&db)?.history_bytes==4&&fs::read(&neighbor)?==b"owned neighbor","valid budget changed retained history or neighbor");
+    ensure!(prune_history(&w,&db,&policy)?==0,"valid settled budget was pruned again");
+    drop(db);drop(w);t.disable_cleanup(false);Ok(())
+}
 // Do not prune an unverified retired file: a still-open writer may have
 // changed it after the original namespace operation.
 pub fn prune_history(w:&Workspace,db:&Index,policy:&Policy)->Result<usize>{
     w.verify()?;
+    verify_history_size_accounting(&db.db)?;
     let original_pins=crate::index::original_history_retention_enabled(&db.db)?;
     let mut total:u64=db.db.query_row("SELECT COALESCE(SUM(size),0) FROM history",[],|r|r.get(0))?;
     let cutoff=now().saturating_sub(policy.history_days.saturating_mul(86400));let mut removed=0;
