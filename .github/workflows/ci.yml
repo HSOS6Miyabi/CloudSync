@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # These preview fixtures and the Windows-only Direct guard require explicit own-scope USN-off. Run them separately
+      # The preview fixtures and Windows-only fixture guards require explicit own-scope USN-off. Run them separately
       # below; they remain required coverage, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
         run: >-
@@ -44,6 +44,17 @@ jobs:
           --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
           --skip remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback
           ${{ runner.os == 'Windows' && '--skip direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree' || '' }}
+          ${{ runner.os == 'Windows' && '--skip index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete' || '' }}
+          ${{ runner.os == 'Windows' && '--skip local_managed_repository::managed_preview_auth_adapter_tests::authenticated_local_catalog_preview_adapter_refuses_stale_scope_and_missing_pack' || '' }}
+          ${{ runner.os == 'Windows' && '--skip local_managed_repository::managed_preview_auth_adapter_tests::managed_native_pdf_reference_cold_read_has_zero_original_access' || '' }}
+          ${{ runner.os == 'Windows' && '--skip local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access' || '' }}
+          ${{ runner.os == 'Windows' && '--skip local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route' || '' }}
+          ${{ runner.os == 'Windows' && '--skip managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation' || '' }}
+          ${{ runner.os == 'Windows' && '--skip managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads' || '' }}
+          ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body' || '' }}
+          ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range' || '' }}
+          ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin' || '' }}
+          ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget' || '' }}
       - name: Verify owned preview and Windows Direct fixtures with explicit USN-off
         if: always() && !cancelled()
         shell: pwsh
@@ -56,7 +67,22 @@ jobs:
             'remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate',
             'remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback'
           )
-          if ($env:RUNNER_OS -eq 'Windows') { $tests += 'direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree' }
+          if ($env:RUNNER_OS -eq 'Windows') {
+            $tests += @(
+              'direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree',
+              'index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete',
+              'local_managed_repository::managed_preview_auth_adapter_tests::authenticated_local_catalog_preview_adapter_refuses_stale_scope_and_missing_pack',
+              'local_managed_repository::managed_preview_auth_adapter_tests::managed_native_pdf_reference_cold_read_has_zero_original_access',
+              'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access',
+              'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route',
+              'managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation',
+              'managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads',
+              'preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body',
+              'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range',
+              'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin',
+              'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget'
+            )
+          }
           $failed = $false
           $PSNativeCommandUseErrorActionPreference = $false
           foreach ($test in $tests) {
@@ -165,7 +191,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-pc-windows-msvc-tests
-      # These preview fixtures and the Windows-only Direct guard require explicit own-scope USN-off. Run them separately
+      # The preview fixtures and Windows-only fixture guards require explicit own-scope USN-off. Run them separately
       # below; they remain required coverage, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
         run: >-
@@ -175,6 +201,17 @@ jobs:
           --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
           --skip remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback
           --skip direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree
+          --skip index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete
+          --skip local_managed_repository::managed_preview_auth_adapter_tests::authenticated_local_catalog_preview_adapter_refuses_stale_scope_and_missing_pack
+          --skip local_managed_repository::managed_preview_auth_adapter_tests::managed_native_pdf_reference_cold_read_has_zero_original_access
+          --skip local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access
+          --skip local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route
+          --skip managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation
+          --skip managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads
+          --skip preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body
+          --skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range
+          --skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin
+          --skip preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget
       - name: Verify owned preview and Windows Direct fixtures with explicit USN-off
         if: always() && !cancelled()
         shell: pwsh
@@ -187,7 +224,20 @@ jobs:
             'remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate',
             'remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback'
           )
-          $tests += 'direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree'
+          $tests += @(
+              'direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree',
+              'index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete',
+              'local_managed_repository::managed_preview_auth_adapter_tests::authenticated_local_catalog_preview_adapter_refuses_stale_scope_and_missing_pack',
+              'local_managed_repository::managed_preview_auth_adapter_tests::managed_native_pdf_reference_cold_read_has_zero_original_access',
+              'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access',
+              'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route',
+              'managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation',
+              'managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads',
+              'preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body',
+              'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range',
+              'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin',
+              'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget'
+          )
           $failed = $false
           $PSNativeCommandUseErrorActionPreference = $false
           foreach ($test in $tests) {
