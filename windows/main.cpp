@@ -2970,6 +2970,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
     }
 #endif
+    struct ReconnectBindingError : std::runtime_error {
+        ReconnectBindingError():std::runtime_error(to_string(hstring(ui::chinese()?
+            L"无法核实工作区与索引的绑定。请恢复原目录和索引，或为新工作区选择两个独立目录。":
+            L"Cannot verify the workspace and index. Restore the original folders or choose two independent folders for a new workspace."))){}
+    };
     void launch(){
         if(freshRecoveryBusy)throw std::runtime_error(to_string(hstring(fresh_recovery_wait_message())));
         if(workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed||profile_retired_marker(profileId)||profile_retirement_pending(profileId))throw std::runtime_error("Workspace removal is active, uncertain or complete");
@@ -3004,6 +3009,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
         auto validated=validate_persist();auto secs=validated.interval;
+        // Do not create an index or clear a stop/detach marker in a replacement
+        // directory. The agent repeats this check under the registration lock.
+        auto binding=retirement_command(L"workspace-check-reconnect --profile "+quote(profileId)+
+            L" --root "+quote(folder)+L" --state "+quote(db),false);
+        if(!binding.terminal||binding.output!="workspace-reconnect-ok-v1")throw ReconnectBindingError();
         activeRoot=fs::canonical(folder);
         if(setup_ui::exact_internal_index_path(folder,db)){
             // The exclusive agent creates, hides, marks and locks this
@@ -8980,6 +8990,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     };
                     auto indexFile=clientState/L"index.db";
                     auto indexBefore=readProof(indexFile);
+                    auto alternate=tempRoot/L"replacement-root";
+                    auto marker=clientState/L"stop.request";
+                    if(!fs::create_directory(alternate)||fs::exists(marker))throw std::runtime_error("Unexpected reconnect fixture");
+                    {std::ofstream proof(marker,std::ios::binary);proof<<"keep";if(!proof)throw std::runtime_error("Cannot create reconnect marker");}
+                    auto markerBefore=readProof(marker);
+                    root.Text(hstring(alternate.wstring()));state.Text(hstring(clientState.wstring()));
+                    bool blocked=false;
+                    try{launch();}catch(ReconnectBindingError const&){blocked=true;}
+                    root.Text(hstring(clientRoot.wstring()));state.Text(hstring(clientState.wstring()));
+                    if(!blocked||child||!fs::is_empty(alternate)||readProof(marker)!=markerBefore||
+                       readProof(indexFile)!=indexBefore||!fs::equivalent(clientRoot,fs::path(load_setting(L"Root"))))
+                        throw std::runtime_error("Unsafe replacement root was admitted or saved");
+                    fs::remove(marker);
+                    trace("smoke: reconnect rejected replacement before saving settings or clearing stop marker");
                     auto sentinel=clientRoot/L"retirement-unsynced.txt";
                     if(fs::exists(sentinel))throw std::runtime_error("Unexpected retirement fixture");
                     {std::ofstream out(sentinel,std::ios::binary);out<<"kept";if(!out)throw std::runtime_error("Cannot create retirement proof");}

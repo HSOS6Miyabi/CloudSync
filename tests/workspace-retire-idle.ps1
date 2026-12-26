@@ -101,6 +101,26 @@ try {
             $peerFile = $digest
             $record = $original
         }
+        # Same-profile retries must not adopt an empty directory, including
+        # when the retained index itself has moved. No cleanup before checks.
+        $alternateRoot = Join-Path $scope 'alternate-root'
+        foreach ($candidate in $root,$alternateRoot) {
+            $null = New-Item -ItemType Directory -Path $candidate
+            $check = Invoke-FixtureCli @('workspace-check-reconnect','--profile',$id,
+                '--root',$candidate,'--state',$movedState)
+            if ($check.Code -eq 0 -or !$check.Err.Contains('workspace or index identity changed')) { throw 'reconnect preflight' }
+            $retry = Invoke-FixtureCli @('direct','--desktop-profile',$id,'--root',$candidate,
+                '--state',$movedState,'--storage',$config,'--once','--delete-remote')
+            if ($retry.Code -eq 0 -or $retry.Err -notmatch 'DIRECT-STARTUP 1 index INDEX_UNVERIFIED' -or
+                !$retry.Err.Contains('workspace or index identity changed')) { throw 'reconnect registration' }
+            if (@(Get-ChildItem -LiteralPath $candidate -Force).Count -ne 0) { throw 'replacement changed' }
+            Assert-FixtureStatus 'active'
+            Assert-FixturePreserved
+        }
+        $check = Invoke-FixtureCli @('workspace-check-reconnect','--profile',$id,
+            '--root',$movedRoot,'--state',$movedState)
+        if ($check.Code -ne 0 -or $check.Out -cne 'workspace-reconnect-ok-v1') { throw 'moved pair refused' }
+        Assert-FixturePreserved
         $childRoot = Join-Path $movedRoot 'subfolder'
         $freshRoot = Join-Path $scope 'unrelated'
         foreach ($dir in $childRoot,$freshRoot) { $null = New-Item -ItemType Directory -Path $dir }
@@ -117,7 +137,7 @@ try {
             Assert-FixtureStatus 'active'
             Assert-FixturePreserved
         }
-        Write-Output 'PASS renamed workspace and index descendants refused before initialization; original files unchanged'
+        Write-Output 'PASS original pair identified after moves, replacement roots and overlapping descendants refused, files unchanged'
         exit 0
     }
 

@@ -169,6 +169,7 @@ impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
         if !state.join("direct.db").try_exists()?{crate::workspaces::Registry::user()?.check_direct_fresh(profile,root,state)?;}
+        crate::workspaces::Registry::user()?.check_reconnect(profile,root,state)?;
         DirectIndexPreflight::inspect(root,state,initialize,true)
     }
     pub fn open(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool)->Result<Self>{

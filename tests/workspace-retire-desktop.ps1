@@ -61,6 +61,9 @@ try {
     if ((Get-Content -LiteralPath $trace) -cnotcontains 'smoke: paused reconnect kept pending refresh until verified resume') {
         throw 'Missing paused reconnect and resume proof'
     }
+    if ((Get-Content -LiteralPath $trace) -cnotcontains 'smoke: reconnect rejected replacement before saving settings or clearing stop marker') {
+        throw 'Missing reconnect binding and stop marker proof'
+    }
     $outcome=if ($Expected -eq 'busy') {'blocked'} else {'retired'}
     $marker="smoke: removal cancelled then $outcome, files kept, index unchanged"
     if (!(Select-String -LiteralPath $trace -SimpleMatch $marker)) { throw 'Missing removal outcome' }

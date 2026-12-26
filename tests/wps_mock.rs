@@ -1777,6 +1777,85 @@ fn desktop_first_use_wps_loopback_uploads_real_bytes() {
     let errors=h.server.protocol_errors();assert!(errors.is_empty(),"synthetic protocol errors: {errors:#?}");
     assert!(index.is_dir());
 }
+
+/// A desktop-profile CLI registration must remain bound to the original
+/// workspace directory identity across disconnects. Replacing that directory
+/// at the same path must fail at startup before the ordinary WPS sync can
+/// interpret the replacement as local deletions.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn wps_desktop_cli_rejects_replaced_registered_root_without_remote_delete() {
+    use std::process::{Command, Stdio};
+
+    let h = Harness::new();
+    let suffix: String = h.temp.path().file_name().unwrap().to_string_lossy()
+        .chars().filter(|ch| ch.is_ascii_alphanumeric()).map(|ch| ch.to_ascii_lowercase()).collect();
+    let profile = format!("wps-root-binding-{suffix}");
+    assert!(profile.len() <= 64 && profile.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    let local_app_data = h.temp.path().join("isolated-localappdata");
+    fs::create_dir_all(&local_app_data).unwrap();
+    let storage = h.temp.path().join("desktop-root-binding-storage.json");
+    fs::write(&storage, serde_json::to_vec(&h.config).unwrap()).unwrap();
+    let registration = local_app_data.join("CloudSync").join("Workspaces").join(format!("{profile}.json"));
+    let exe = env!("CARGO_BIN_EXE_cloudsync");
+    let run = || {
+        Command::new(exe)
+            .args(["--desktop-profile", &profile, "wps", "--root"])
+            .arg(&h.root)
+            .arg("--state").arg(&h.state)
+            .arg("--storage").arg(&storage)
+            .args(["--once"])
+            .env("LOCALAPPDATA", &local_app_data)
+            .env_remove("CLOUDSYNC_WPS_COOKIE")
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap()
+    };
+
+    let first = run();
+    assert!(first.status.success(), "first desktop-profile sync failed: {}", String::from_utf8_lossy(&first.stderr));
+    assert_eq!(local_files(&h.root), initial_remote_files());
+    // A second scan records the local file ID for a freshly downloaded directory.
+    assert!(run().status.success(), "ordinary reconnect must settle directory IDs");
+    let original_registration = fs::read(&registration).expect("first sync publishes desktop registration");
+    let registration_json: Value = serde_json::from_slice(&original_registration).unwrap();
+    assert_eq!(registration_json["profile"], profile);
+    assert_eq!(registration_json["root"], json!(h.root.canonicalize().unwrap()));
+    assert_eq!(registration_json["state"], json!(h.state.canonicalize().unwrap()));
+    let original_files = local_files(&h.root);
+    let original_remote = h.server.remote_tree(ROOT_ID, "Root");
+    let original_baseline = baseline_rows(&h.state);
+    let original_mutations = h.server.mutations();
+    let original_deletes = h.server.delete_requests();
+
+    let moved_root = h.temp.path().join("workspace-original");
+    fs::rename(&h.root, &moved_root).expect("move the original registered workspace aside");
+    fs::create_dir(&h.root).expect("make an empty replacement at the registered path");
+    assert!(local_files(&h.root).is_empty());
+    assert_eq!(local_files(&moved_root), original_files);
+
+    let refused = run();
+    assert!(!refused.status.success(), "desktop CLI accepted a replacement root at the same path, {} delete requests",h.server.delete_requests().len());
+    assert!(fs::read(&registration).unwrap() == original_registration, "failed reconnect must preserve the original registration");
+    assert_eq!(fs::read_dir(&h.root).unwrap().count(), 0, "reconnect created metadata in replacement");
+    assert_eq!(local_files(&moved_root), original_files, "failed reconnect must preserve original workspace bytes");
+    assert!(local_files(&h.root).is_empty(), "failed reconnect must not populate or alter the replacement root");
+    assert_eq!(h.server.delete_requests(), original_deletes, "reconnect must be refused before any remote delete");
+    assert_eq!(h.server.mutations(), original_mutations, "reconnect must not mutate the remote tree");
+    assert_eq!(h.server.remote_tree(ROOT_ID, "Root"), original_remote);
+    assert_eq!(baseline_rows(&h.state), original_baseline);
+
+    fs::remove_dir(&h.root).expect("remove only the empty replacement directory");
+    fs::rename(&moved_root, &h.root).expect("restore the original workspace directory identity");
+    let restored = run();
+    assert!(restored.status.success(), "reconnect after restoring the registered root failed: {}", String::from_utf8_lossy(&restored.stderr));
+    assert_eq!(fs::read(&registration).unwrap(), original_registration, "restored reconnect must retain the original registration");
+    assert_eq!(local_files(&h.root), original_files);
+    assert_eq!(baseline_rows(&h.state), original_baseline);
+    assert_eq!(h.server.delete_requests(), original_deletes);
+    assert_eq!(h.server.mutations(), original_mutations);
+    assert_eq!(h.server.remote_tree(ROOT_ID, "Root"), original_remote);
+    assert!(h.server.protocol_errors().is_empty(), "synthetic protocol errors: {:?}", h.server.protocol_errors());
+}
+
 // The startup error envelope must report only fixed safe diagnostics and
 // preserve the exact folder/group authorization checks. Real CLI, synthetic
 // loopback account and existing ordinary file metadata, no user profile.

@@ -47,6 +47,9 @@ enum Command{
     /// Report only machine witness/Shell/process census; never detach another user.
     #[cfg(windows)]
     MachineUninstallCensus,
+    /// Validate a desktop directory pair before saving settings or clearing markers.
+    #[cfg(windows)]
+    WorkspaceCheckReconnect{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
     /// Query local workspace retirement without loading credentials.
     #[cfg(windows)]
     WorkspaceRetirementStatus{#[arg(long)]profile:String},
@@ -278,6 +281,11 @@ fn run()->Result<()>{
         return cloudsync::direct_selection::serve(profile)
     }
     #[cfg(windows)]
+    if let Command::WorkspaceCheckReconnect{profile,root,state}=&a.command{
+        cloudsync::workspaces::Registry::user()?.check_reconnect(profile,root,state)?;
+        print!("workspace-reconnect-ok-v1");return Ok(())
+    }
+    #[cfg(windows)]
     if let Command::WorkspaceRetirementStatus{profile}=&a.command{
         let status=cloudsync::workspaces::Registry::user()?.retirement_status(profile)?;
         println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":status}));return Ok(())
@@ -377,7 +385,7 @@ fn run()->Result<()>{
         #[cfg(windows)]
         Command::MachineUninstallCensus=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
-        Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
+        Command::WorkspaceCheckReconnect{..}|Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
         Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(debug_assertions)]

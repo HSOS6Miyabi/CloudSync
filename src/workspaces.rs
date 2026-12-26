@@ -295,10 +295,9 @@ impl Registry{
         }
         Ok(retained)
     }
-    pub fn retirement_status(&self,profile:&str)->Result<&'static str>{
-        ensure!(valid_profile(profile),"invalid desktop profile");
+    fn read_registry_snapshot(&self)->Result<Vec<Registration>>{
         match fs::symlink_metadata(&self.directory){
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok("unregistered"),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Vec::new()),
             Err(e)=>return Err(e.into()),
             Ok(m)=>{
                 ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid registry directory");
@@ -309,7 +308,7 @@ impl Registry{
         match fs::symlink_metadata(&path){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
                 ensure!(fs::read_dir(&self.directory)?.next().transpose()?.is_none(),"unqualified registry; retained");
-                return Ok("unregistered")
+                return Ok(Vec::new())
             }
             Err(e)=>return Err(e.into()),
             Ok(m)=>{
@@ -327,7 +326,38 @@ impl Registry{
         let meta=lock.metadata()?;ensure!(meta.is_file()&&meta.len()==0,"invalid opened registry lock");
         #[cfg(windows)] Self::qualify_lock_handle(&lock)?;
         Self::wait_registry_lock(&lock,true)?;
-        Ok(match self.list_unlocked()?.into_iter().find(|r|r.profile==profile){
+        self.list_unlocked()
+    }
+    /// Desktop preflight. Never create a registry, index, lock or marker.
+    pub fn check_reconnect(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let records=self.read_registry_snapshot()?;
+        let root=root.canonicalize()?;
+        Self::check_pair(&records,profile,&root,state)
+    }
+    fn check_pair(records:&[Registration],profile:&str,root:&Path,state:&Path)->Result<()>{
+        check_unclaimed(records,Some(profile),root)?;
+        check_unclaimed(records,Some(profile),state)?;
+        let Some(old)=records.iter().find(|r|r.profile==profile) else{return Ok(())};
+        ensure!(!old.retired,"workspace is retired; original binding and index are retained");
+        let same_root=identity(root)?==old.root_id;
+        let same_state=match fs::symlink_metadata(state){
+            Ok(_)=>identity(&state.canonicalize()?)?==old.state_id,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+            Err(e)=>return Err(e.into()),
+        };
+        // Moving either directory preserves its identity. A fresh pair must
+        // not take over an old path or reuse just one half of a binding.
+        if same_root&&same_state{return Ok(())}
+        ensure!(!old.cloud&&!same_root&&!same_state,
+            "workspace or index identity changed; reconnect the original directory pair");
+        let prior=std::slice::from_ref(old);
+        check_unclaimed(prior,None,root)?;
+        check_unclaimed(prior,None,state)
+    }
+    pub fn retirement_status(&self,profile:&str)->Result<&'static str>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        Ok(match self.read_registry_snapshot()?.into_iter().find(|r|r.profile==profile){
             Some(r) if r.retired&&r.cleanup_pending=>"retired_pending",
             Some(r) if r.retired=>"retired",Some(_)=>"active",None=>"unregistered",
         })
@@ -531,12 +561,11 @@ impl Registry{
                     &&identity(&state.canonicalize()?)?==old.state_id,"detach existing online-only workspace first");
             }
         }
-        check_unclaimed(&records,Some(profile),&root)?;
-        check_unclaimed(&records,Some(profile),state)?;
+        Self::check_pair(&records,profile,&root,state)?;
         let (state,internal)=crate::model::prepare_state_directory(&root,state,true)?;
         ensure!(internal||!overlap(&root,&state),"workspace and index must be disjoint except reserved .cloudsync-work/index");
         let root_id=identity(&root)?;let state_id=identity(&state)?;
-        check_unclaimed(&records,Some(profile),&state)?;
+        Self::check_pair(&records,profile,&root,&state)?;
         if let Some(old)=prior.filter(|old|old.cloud){
             ensure!(old.root_id==root_id&&old.state_id==state_id,"workspace or index changed during registration");
         }

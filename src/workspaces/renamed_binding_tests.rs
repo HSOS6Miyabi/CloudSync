@@ -115,3 +115,72 @@ fn retired_renamed_bindings_reject_reuse_but_leave_siblings_available() {
         "sibling"
     );
 }
+
+#[test]
+fn reconnect_checks_both_identities_before_creating_or_saving() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let reg = Registry { directory: t.path().join("registry") };
+    let root = t.path().join("files");
+    let state = t.path().join("index");
+    fs::create_dir(&root)?;
+    reg.check_reconnect("one", &root, &state)?;
+    assert!(!reg.directory.exists() && !state.exists());
+    reg.register("one", &root, &state, "wps", false)?;
+    let record = reg.directory.join("one.json");
+    let before = fs::read(&record)?;
+    let moved_root = t.path().join("original");
+    let moved_index = t.path().join("original-index");
+    fs::write(state.join("stop.request"), b"stop")?;
+    fs::rename(&root, &moved_root)?;
+    fs::rename(&state, &moved_index)?;
+    fs::create_dir(&root)?;
+    let other = t.path().join("different");
+    let unused = t.path().join("unused");
+    fs::create_dir(&other)?;
+    let refused = |r: &Path, s: &Path| -> Result<()> {
+        assert!(reg.check_reconnect("one", r, s).is_err());
+        assert!(reg.register("one", r, s, "wps", false).is_err());
+        assert_eq!(fs::read(&record)?, before);
+        assert_eq!(fs::read(moved_index.join("stop.request"))?, b"stop");
+        Ok(())
+    };
+    refused(&root, &moved_index)?;
+    refused(&other, &moved_index)?;
+    refused(&moved_root, &state)?;
+    refused(&root, &state)?;
+    assert!(!state.exists());
+    fs::create_dir(&state)?;
+    refused(&root, &state)?;
+    refused(&moved_root, &state)?;
+    refused(&moved_index, &moved_root)?;
+    refused(&root, &unused)?;
+    assert!(!unused.exists());
+    reg.check_reconnect("one", &moved_root, &moved_index)?;
+    reg.register("one", &moved_root, &moved_index, "wps", false)?;
+    reg.check_reconnect("one", &other, &unused)?;
+    assert!(!unused.exists());
+    reg.register("one", &other, &unused, "wps", false)?;
+    assert_eq!(reg.list()?[0].state, unused.canonicalize()?);
+    Ok(())
+}
+
+#[test]
+fn reconnect_never_recreates_a_missing_internal_index() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let reg = Registry { directory: t.path().join("registry") };
+    let root = t.path().join("files");
+    let state = root.join(crate::model::WORK).join("index");
+    fs::create_dir(&root)?;
+    reg.register("one", &root, &state, "native", false)?;
+    let before = fs::read(reg.directory.join("one.json"))?;
+    let saved = t.path().join("saved");
+    fs::rename(&state, &saved)?;
+    assert!(reg.check_reconnect("one", &root, &state).is_err());
+    assert!(reg.register("one", &root, &state, "native", false).is_err());
+    assert!(!state.exists());
+    assert_eq!(fs::read(reg.directory.join("one.json"))?, before);
+    fs::rename(&saved, &state)?;
+    reg.check_reconnect("one", &root, &state)?;
+    reg.register("one", &root, &state, "native", false)?;
+    Ok(())
+}
