@@ -192,6 +192,31 @@ begin
   Result := True;
 end;
 
+{ Inno may reboot unattended /VERYSILENT when a deferred file deletion or
+  runtime restart is necessary. Never enter any silent maintenance unless
+  the caller explicitly disabled setup/uninstall restart. Interactive
+  restart prompts remain normal; locked owned files may wait for restart. }
+function SilentMaintenanceMayProceed(Silent: Boolean): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  if not Silent then exit;
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/NORESTART') = 0 then
+    begin
+      Result := True;
+      exit;
+    end;
+  Log('Silent CloudSync maintenance requires /NORESTART; no machine changes were started.');
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := SilentMaintenanceMayProceed(WizardSilent);
+end;
+
 procedure DeinitializeSetup();
 begin
   ReleaseAdmission();
@@ -361,12 +386,13 @@ begin
   end;
 end;
 
-function InitializeUninstall(): Boolean;
+function PrepareConfirmedMachineRemoval(): Boolean;
 var
   Prior: String;
   ExitCode: Integer;
 begin
   Result := False;
+  if MachineRemovalStarted then exit; { Never replay a mutation phase. }
   MachineExisting := True;
   if not VerifyMachineFile('Initialize-MachineRegistration.ps1', '{#MachineProvisionHash}') or
      not VerifyMachineFile('register-shell-machine.ps1', '{#MachineRegistrationHash}') or
@@ -409,8 +435,27 @@ begin
   Result := True;
 end;
 
+{ Inno 6.7.4 invokes InitializeUninstall BEFORE the standard confirmation
+  and mutex cancellation prompts. Keep this startup callback non-mutating.
+  usUninstall follows that confirmation and app mutex check and immediately
+  precedes PerformUninstall. Abort is fatal in usUninstall per Inno docs. }
+function InitializeUninstall(): Boolean;
+begin
+  Result := SilentMaintenanceMayProceed(UninstallSilent);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    { Same exact file/ownership/exclusive/census/COM preflight and removal.
+      There is no direct owned-root unregister or cross-user data operation. }
+    if not PrepareConfirmedMachineRemoval() then
+    begin
+      Log('Confirmed machine removal could not proceed safely; file removal aborted.');
+      Abort;
+    end;
+  end;
   if (CurUninstallStep = usPostUninstall) and MachineRemovalStarted then
   begin
     ReleaseAdmission();
