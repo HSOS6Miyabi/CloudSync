@@ -23,6 +23,27 @@ int main(){
     verify({},2,false,2,{2},0,true);    // Preserve old delegation when no original (other provider path).
     verify(1,{},true,0,{1},0,false);
     verify({},{},true,0,{},0,false);
+    // The existing first/second saved-handler ordering still applies, but any
+    // local decoder after an unavailable observation must not run.
+    {
+        using cloudsync::shell_thumbnail_dispatch::LocalAttemptFence;
+        LocalAttemptFence local(true);
+        int checks=0,attempts=0;
+        bool resident=true;
+        auto observe=[&]{++checks;return resident;};
+        auto fail=[&]{++attempts;return false;};
+        require(!local.attempt(observe,fail)&&checks==1&&attempts==1);
+        resident=false;
+        require(!local.attempt(observe,fail)&&checks==2&&attempts==1);
+        resident=true; // No re-admission of the same chain after losing proof.
+        require(!local.attempt(observe,fail)&&checks==2&&attempts==1);
+        LocalAttemptFence fresh(true);
+        auto succeed=[&]{++attempts;return true;};
+        require(fresh.attempt(observe,succeed)&&checks==3&&attempts==2);
+        LocalAttemptFence legacy(false);
+        require(!legacy.still_resident(observe)&&checks==3);
+        require(legacy.attempt(observe,succeed)&&checks==3&&attempts==3);
+    }
     require(wps_policy_from_options(L"",L"")==L"local_first");
     require(wps_policy_from_options(L"  \t",L"\r\n")==::cloudsync_desktop_thumbnail_policy::desktop_default);
     require(wps_policy_from_options(L"cloud_first",L"false")==L"cloud_first");
@@ -32,5 +53,5 @@ int main(){
     require(wps_policy_from_options(L"",L"off")==L"local");
     require(wps_policy_from_options(L"invalid",L"true")==L"invalid");
     require(wps_policy_from_options(L"",L"invalid")==L"invalid");
-    std::cout<<"THUMBNAIL_LOCAL_PRIORITY_CONTRACT_PASS dispatch_cases=8 policy_cases=9\n";
+    std::cout<<"THUMBNAIL_LOCAL_PRIORITY_CONTRACT_PASS dispatch_cases=8 residency_fence_cases=6 policy_cases=9\n";
 }

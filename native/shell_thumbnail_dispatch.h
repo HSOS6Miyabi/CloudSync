@@ -2,6 +2,22 @@
 #include <optional>
 
 namespace cloudsync::shell_thumbnail_dispatch {
+// A local-first attempt is allowed only while fresh metadata continues to
+// describe a resident item. Once that observation is lost, do not resume the
+// same local chain. Old delegation for other providers is unchanged.
+class LocalAttemptFence {
+    bool initially_resident_,blocked_=false;
+public:
+    explicit LocalAttemptFence(bool initially_resident):initially_resident_(initially_resident){}
+    template<class Observe> bool still_resident(Observe observe){
+        if(!initially_resident_||blocked_)return false;
+        if(!observe())blocked_=true;
+        return !blocked_;
+    }
+    template<class Observe,class Attempt> bool attempt(Observe observe,Attempt perform){
+        return (!initially_resident_||still_resident(observe))&&perform();
+    }
+};
 // Preserve the existing fallback when no saved original is usable. The new
 // second attempt after a valid original fails requires a distinct saved
 // fallback and a fresh local-residency observation. No handler discovery here.

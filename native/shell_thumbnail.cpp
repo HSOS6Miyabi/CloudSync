@@ -862,10 +862,15 @@ bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, 
     auto read_clsid = [&](const wchar_t* name) {
         return read_reg_string(HKEY_CURRENT_USER, std::wstring(kThumbSettings) + L"\\" + name, ext.c_str());
     };
+    cloudsync::shell_thumbnail_dispatch::LocalAttemptFence fence(initially_resident);
+    auto observe_resident=[&](){
+        const DWORD attributes=GetFileAttributesW(path.c_str());
+        return attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&FILE_ATTRIBUTE_DIRECTORY)&&!needs_recall(path,attributes);
+    };
     // Built-in WIC decoding avoids readback of a stale cloud thumbnail for
     // common local image formats. Keep the prior provider for other formats.
     if (is_image_ext(ext)) {
-        if (SUCCEEDED(decode_file_to_hbitmap(path, cx, out_bitmap, out_alpha)) && *out_bitmap) return true;
+        if (fence.attempt(observe_resident,[&](){return SUCCEEDED(decode_file_to_hbitmap(path, cx, out_bitmap, out_alpha)) && *out_bitmap;})) return true;
     }
     auto original = read_clsid(L"Original");
     auto fallback = read_clsid(L"Fallback");
@@ -875,17 +880,13 @@ bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, 
         if(!clsid_from_string(text,clsid)||IsEqualCLSID(clsid,kThumbnailClsid))return {};
         return clsid;
     };
-    auto attempt=[&](const CLSID& clsid){return try_previous_provider(clsid,path,cx,out_bitmap,out_alpha);};
-    auto same=[](const CLSID& a,const CLSID& b){return IsEqualCLSID(a,b)!=FALSE;};
-    auto resident=[&](){
-        // Original handler may have changed availability. Do not add a
-        // fallback handler attempt on an offline/unknown/recalled file.
-        if(!initially_resident)return false;
-        const DWORD attributes=GetFileAttributesW(path.c_str());
-        return attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&FILE_ATTRIBUTE_DIRECTORY)&&!needs_recall(path,attributes);
+    auto attempt=[&](const CLSID& clsid){
+        return fence.attempt(observe_resident,[&](){return try_previous_provider(clsid,path,cx,out_bitmap,out_alpha);});
     };
+    auto same=[](const CLSID& a,const CLSID& b){return IsEqualCLSID(a,b)!=FALSE;};
+    auto resident=[&](){return fence.still_resident(observe_resident);};
     if(cloudsync::shell_thumbnail_dispatch::try_saved_handlers(saved_clsid(original),saved_clsid(fallback),attempt,same,resident))return true;
-    if (!extractor.empty() && try_extract_image(extractor, path, cx, out_bitmap, out_alpha)) return true;
+    if (!extractor.empty() && fence.attempt(observe_resident,[&](){return try_extract_image(extractor, path, cx, out_bitmap, out_alpha);})) return true;
     return false;
 }
 
