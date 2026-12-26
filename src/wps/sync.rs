@@ -483,6 +483,9 @@ impl SeedOnlyScope{
     }
     fn selection(options:&Options)->Result<(i64,i64)>{
         let selected=super::parse_folders(&options.folders)?;
+        // This opt-in test has an exact one-target contract; the public legacy
+        // parser may still deduplicate and ignore empty comma components.
+        ensure!(!options.folders.contains(','),"saved-seed test requires one explicit raw folder selection");
         ensure!(!options.cloud_files&&!options.delete_local&&!options.delete_remote&&options.scope=="folders"&&
             selected.len()==1&&selected[0].0>0&&selected[0].1>0,
             "saved-seed test requires one selected ordinary WPS folder with both deletion flags off");
@@ -541,6 +544,26 @@ fn saved_seed_only_scope_refuses_unknown_or_wrong_identity_without_mutation(){
     let mut wrong=f.clone();wrong.fname="unknown".into();assert!(known.check_remote(7,8,&[wrong]).is_err());
     let mut wrong=f.clone();wrong.parentid+=1;assert!(known.check_remote(7,8,&[wrong]).is_err());
     assert!(known.check_remote(7,8,&[f.clone(),f]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn saved_seed_only_admission_requires_single_raw_nonroot_ordinary_target(){
+    let config=|scope:&str,folders:&str,local:&str,remote:&str,cloud:&str|Config{
+        backend:"wps".into(),credentials:BTreeMap::new(),
+        options:BTreeMap::from([("scope".into(),scope.into()),("folders".into(),folders.into()),
+            ("delete_local".into(),local.into()),("delete_remote".into(),remote.into()),("cloud_files".into(),cloud.into())]),
+    };
+    let test=|scope,folders,local,remote,cloud|Options::from_config(&config(scope,folders,local,remote,cloud)).and_then(|o|SeedOnlyScope::selection(&o));
+    assert_eq!(test("folders","7:8","false","false","false").unwrap(),(7,8));
+    for folders in ["7:0","7:8,7:8","7:8,7:9","7:8,","7:8,,",",7:8",""]{
+        assert!(test("folders",folders,"false","false","false").is_err(),"{folders}");
+    }
+    assert!(test("drive","7:8","false","false","false").is_err());
+    assert!(test("folders","7:8","true","false","false").is_err());
+    assert!(test("folders","7:8","false","true","false").is_err());
+    assert!(test("folders","7:8","false","false","true").is_err());
+    assert_eq!(super::parse_folders("7:8,7:8,").unwrap(),vec![(7,8)],"legacy parser unchanged");
 }
 
 #[cfg(test)]
