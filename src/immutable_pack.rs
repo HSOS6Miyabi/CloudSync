@@ -338,14 +338,32 @@ pub fn global_prune_plan(all:&BTreeMap<String,PackInfo>,pinned:&[Manifest],pins_
  // Validate each live referenced descriptor once per pinned manifest, rather
  // than scanning all live entries for every (also obsolete) descriptor.
  let mut generations:BTreeMap<u64,&Manifest>=BTreeMap::new();
+ let mut pinned_binding:Option<&str>=None;
  for m in pinned{
-  validate_manifest(m)?;ensure!(root.is_none_or(|b|b==m.binding_id),"pinned manifest binding mismatch");
+  validate_manifest(m)?;ensure!(root.is_none_or(|b|b==m.binding_id)&&pinned_binding.is_none_or(|b|b==m.binding_id),"pinned manifest binding mismatch");
+  pinned_binding=Some(&m.binding_id);
   ensure!(m.generation>0||(m.entries.is_empty()&&m.packs.is_empty()&&m.tombstones.is_empty()),"nonempty generation zero");
   if let Some(prior)=generations.insert(m.generation,m){ensure!(prior==m,"conflicting pinned manifest generation");}
   let live_packs:BTreeSet<&str>=m.entries.values().map(|e|e.pack_id.as_str()).collect();
   for id in live_packs{
    let p=m.packs.get(id).context("unknown pinned pack")?;
    ensure!(all.get(id)==Some(p),"pinned pack descriptor differs from inventory");
+  }
+ }
+ // A physical immutable span must describe the exact same recorded bytes,
+ // logical identity and placement in every observed generation. Deduplicating
+ // offsets alone would hide contradictory pin evidence. Tombstones observed
+ // in older pins must remain exact in every later pin; append/delete/trim
+ // never permit a deleted logical ID to revive or lose its tombstone.
+ // This consistency check does not authenticate pins or establish a current
+ // head, complete inventory, reader lease, or deletion authority.
+ let mut immutable_spans:BTreeMap<(&str,u64,u64),&Entry>=BTreeMap::new();
+ let mut observed_tombstones:BTreeMap<&str,&Tombstone>=BTreeMap::new();
+ for m in generations.values(){
+  for (key,prior) in &observed_tombstones{ensure!(m.tombstones.get(*key)==Some(*prior),"pinned tombstone changed or disappeared");}
+  for (key,tombstone) in &m.tombstones{observed_tombstones.entry(key.as_str()).or_insert(tombstone);}
+  for e in m.entries.values(){
+   if let Some(prior)=immutable_spans.insert((e.pack_id.as_str(),e.offset,e.stored_len),e){ensure!(prior==e,"conflicting pinned immutable record span");}
   }
  }
  // Current-only relocation cannot reclaim packs retained by older immutable
@@ -491,6 +509,33 @@ impl PackStore for FaultStore<'_>{
  let p=global_prune_plan(&all,&[pinned.clone()],true,5,150,250).unwrap();assert_eq!(p.whole_dead.len(),1);assert_eq!(p.repack.len(),1);assert_eq!(p.repack[0].dead,900);assert_eq!(p.remaining_dead,200);assert_eq!(p.remaining_payload,2100);
  let no=global_prune_plan(&all,&[pinned.clone()],true,5,149,249).unwrap();assert!(no.repack.is_empty());
  let unknown=global_prune_plan(&all,&[pinned],false,5,u64::MAX,u64::MAX).unwrap();assert!(unknown.whole_dead.is_empty()&&unknown.repack.is_empty());
+}
+
+#[test]fn preview_gc_plan_denies_conflicting_immutable_spans_and_tombstone_history(){
+ let binding=hash(b"preview-gc-fixture-binding");let directory=hash(b"preview-gc-fixture-dir");let parent=hash(b"preview-gc-fixture-parent");let pid=hash(b"owned-encrypted-preview-pack");let orphan=hash(b"owned-unreferenced-pack");
+ let class=PackClass{domain:Domain::Preview,binding_id:binding.clone(),parent_id:parent.clone(),directory_id:Some(directory.clone()),policy_revision:1,key_version:Some(1),encrypted:true,temperature:1};
+ let pack=PackInfo{domain:Domain::Preview,class:class.clone(),id:pid.clone(),len:1050,payload_len:1000};let unused=PackInfo{id:orphan.clone(),..pack.clone()};let all=BTreeMap::from([(pid.clone(),pack),(orphan.clone(),unused)]);
+ let pdf=hash(b"synthetic-pdf-logical-id");let mp4=hash(b"synthetic-mp4-logical-id");let mut entries=BTreeMap::new();
+ for (id,offset) in [(&pdf,0),(&mp4,100)]{
+  let identity=Identity{logical_id:id.clone(),source_version:hash(id.as_bytes()),logical_revision:1,binding_id:binding.clone(),directory_id:directory.clone(),policy_revision:1,domain:Domain::Preview,format:Format::Raw,encrypted:true,key_version:Some(1),plain_len:40,plain_digest:hash(b"reference-png")};
+  entries.insert(record_key(id,Domain::Preview),Entry{identity,placement:Placement{parent_id:parent.clone(),temperature:1},pack_id:pid.clone(),offset,stored_len:100,stored_digest:hash(id.as_bytes())});
+ }
+ let first=Manifest{generation:1,binding_id:binding.clone(),entries,packs:all.clone(),tombstones:BTreeMap::new()};let second=Manifest{generation:2,..first.clone()};let pdf_key=record_key(&pdf,Domain::Preview);
+ let normal=global_prune_plan(&all,&[second.clone(),first.clone(),second.clone()],true,0,u64::MAX,u64::MAX).unwrap();assert_eq!(normal.whole_dead,BTreeSet::from([orphan]));assert!(normal.repack.is_empty());
+ let mut wrong=second.clone();let mut altered=wrong.entries.remove(&pdf_key).unwrap();let another=hash(b"different-logical-id");altered.identity.logical_id=another.clone();wrong.entries.insert(record_key(&another,Domain::Preview),altered);validate_manifest(&wrong).unwrap();
+ assert_eq!(global_prune_plan(&all,&[first.clone(),wrong],true,0,u64::MAX,u64::MAX).unwrap_err().to_string(),"conflicting pinned immutable record span");
+ for mode in 0..3{let mut wrong=second.clone();let e=wrong.entries.get_mut(&pdf_key).unwrap();match mode{0=>e.stored_digest=hash(b"different-stored-bytes"),1=>e.identity.source_version=hash(b"different-content-version"),_=>e.identity.logical_revision+=1}validate_manifest(&wrong).unwrap();
+  assert_eq!(global_prune_plan(&all,&[wrong,first.clone()],true,0,u64::MAX,u64::MAX).unwrap_err().to_string(),"conflicting pinned immutable record span");}
+ let mut deleted=second.clone();let removed=deleted.entries.remove(&pdf_key).unwrap();deleted.tombstones.insert(pdf_key.clone(),Tombstone{logical_revision:2,source_version:removed.identity.source_version.clone()});let retained=Manifest{generation:3,..deleted.clone()};
+ assert!(global_prune_plan(&all,&[retained.clone(),first.clone(),deleted.clone()],true,0,u64::MAX,u64::MAX).is_ok());
+ for mode in 0..4{let mut stale=retained.clone();match mode{0=>{stale.tombstones.remove(&pdf_key);},1=>{stale.tombstones.remove(&pdf_key);stale.entries.insert(pdf_key.clone(),removed.clone());},2=>stale.tombstones.get_mut(&pdf_key).unwrap().logical_revision+=1,_=>stale.tombstones.get_mut(&pdf_key).unwrap().source_version=hash(b"changed-tombstone-version")}
+  validate_manifest(&stale).unwrap();assert_eq!(global_prune_plan(&all,&[stale.clone(),deleted.clone()],true,0,u64::MAX,u64::MAX).unwrap_err().to_string(),"pinned tombstone changed or disappeared");
+  let incomplete=global_prune_plan(&all,&[stale,deleted.clone()],false,0,u64::MAX,u64::MAX).unwrap();assert!(incomplete.whole_dead.is_empty()&&incomplete.repack.is_empty());
+ }
+ // Even an empty physical inventory cannot make mixed-root pin evidence valid.
+ let empty=Manifest{generation:1,binding_id:binding,entries:BTreeMap::new(),packs:BTreeMap::new(),tombstones:BTreeMap::new()};let foreign=Manifest{generation:2,binding_id:hash(b"different-root"),..empty.clone()};
+ assert_eq!(global_prune_plan(&BTreeMap::new(),&[empty,foreign],true,0,u64::MAX,u64::MAX).unwrap_err().to_string(),"pinned manifest binding mismatch");
+ println!("PREVIEW_GC_PIN_CONSISTENCY_PASS span_conflicts=4 tombstone_conflicts=4 mixed_root=1 incomplete_pins_no_plan=4");
 }
 
 #[test]fn global_prune_keeps_retained_generation_bytes_out_of_repack_credit(){
