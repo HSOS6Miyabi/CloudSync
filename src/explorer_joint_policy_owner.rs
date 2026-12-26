@@ -266,9 +266,10 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   let conflict=FullVector{item:i,policy:p};
   let failure=FullVector{item:JointItem{badge:PositiveBadge::Failure{cause:[21;32]},..i},policy:p};
   // Preserve the existing serialized positive variants exactly.
+  let conflict_cause=[9u8;32];let failure_cause=[21u8;32];
   for (wire,badge) in [
-   (serde_json::json!({"Conflict":{"cause":[9u8;32]}}),i.badge),
-   (serde_json::json!({"Failure":{"cause":[21u8;32]}}),failure.item.badge),
+   (serde_json::json!({"Conflict":{"cause":conflict_cause}}),i.badge),
+   (serde_json::json!({"Failure":{"cause":failure_cause}}),failure.item.badge),
   ]{
    assert_eq!(serde_json::from_value::<PositiveBadge>(wire.clone()).unwrap(),badge);
    assert_eq!(serde_json::to_value(badge).unwrap(),wire);
