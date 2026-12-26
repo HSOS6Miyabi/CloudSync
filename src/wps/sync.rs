@@ -3901,13 +3901,10 @@ impl WpsSync {
             let current=held.entry(&dest,&expected_hash,downloaded_size)?;
             ensure!(current.file_key==local.file_key&&current.modified==local.modified,"saved-seed held download baseline identity changed");
         }
-        self.remove_baseline_tree(path)?;
-        self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
-        self.save_baseline(path, &base)?;
         // This is a presentation receipt only. A same-byte newcomer may have
         // passed the ordinary path readback; never grant it the old transfer.
         let verified_created=verified_creation_baseline(created_stage_id,&base.local_file_key);
-        self.baseline.insert(path.to_owned(), base);
+        replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,base)?;
         if seed_only{
             self.seed_only_download_held=Some(held_download.take().context("saved-seed held download unavailable after baseline")?);
             self.seed_only_download_witness=Some((downloaded_size,expected_hash));
@@ -3934,10 +3931,7 @@ impl WpsSync {
             Ok(()) => {
                 let mut base = Baseline::from_parts(&identity.entry(), &node.as_file(), node.parent_id);
                 base.local_file_key = model::file_key(&dest, &fs::symlink_metadata(&dest)?);
-                self.remove_baseline_tree(path)?;
-                self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
-                self.save_baseline(path, &base)?;
-                self.baseline.insert(path.to_owned(), base);
+                replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,base)?;
                 Self::activity(path, "downloaded", node.size);
                 Ok(())
             }
@@ -3973,10 +3967,7 @@ impl WpsSync {
                 let mut updated = Baseline::from_parts(&synthetic, &node.as_file(), node.parent_id);
                 updated.local_file_key = le.file_key.clone();
                 if !base.fsha.is_empty()&&!node.fsha.is_empty()&&base.remote_size==node.size&&base.fsha.eq_ignore_ascii_case(&node.fsha){updated.upload_revision=base.upload_revision.clone();}
-                self.remove_baseline_tree(path)?;
-                self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
-                self.save_baseline(path, &updated)?;
-                self.baseline.insert(path.to_owned(), updated);
+                replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,updated)?;
                 Self::activity(path, "downloaded", node.size);
                 Ok(())
             }
@@ -4345,10 +4336,7 @@ impl WpsSync {
                     self.verify_seed_only_upload_archive(revision)?;
                 }
                 if let Some(held)=ordinary_commit_hold.as_mut(){held.verify()?;}
-                self.remove_baseline_tree(&path)?;
-                self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
-                self.save_baseline(&path, &base)?;
-                self.baseline.insert(path.clone(), base);
+                replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,&path,base)?;
                 Self::activity(&path, "uploaded", actual_size);
                 Ok(())
             }
@@ -5586,6 +5574,57 @@ fn matches_base_remote(base: &Baseline, node: &RemoteNode) -> bool {
         && base.remote_mtime == node.mtime
         && base.remote_size == node.size
         && base.fsha == node.fsha
+}
+
+/// Settle an already verified transfer's baseline as one SQLite transaction.
+/// This is not a filesystem compare-and-swap or remote mutation receipt.
+/// Retain the prior raw baseline and in-memory projection on SQL failure.
+fn replace_baseline_tree_atomic(db:&mut Connection,baseline:&mut BTreeMap<String,Baseline>,path:&str,value:Baseline)->Result<()> {
+    let data=serde_json::to_string(&value)?;
+    let tx=db.transaction()?;
+    tx.execute("DELETE FROM wps_base WHERE path=?1 OR path LIKE ?2 ESCAPE '\\'",params![path,format!("{}/%",escape_like(path))])?;
+    tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",params![path,data])?;
+    tx.commit()?;
+    baseline.retain(|key,_| key!=path&&!is_descendant(key,path));
+    baseline.insert(path.to_owned(),value);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn paired_baseline_replace_rolls_back_raw_and_memory_on_insert_failure()->Result<()> {
+    let mut db=Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;")?;
+    let mut baseline=BTreeMap::new();
+    for (path,id) in [("root/target",2),("root/target/child",3),("root/target-other",4),("root/target-other/child",5)] {
+        let base=Baseline::dir(1,id,1,path,10,1);
+        let raw=serde_json::to_string(&base)?;
+        db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![path,raw])?;
+        baseline.insert(path.to_owned(),base);
+    }
+    fn raw_rows(db:&Connection)->Result<BTreeMap<String,String>> {
+        let mut q=db.prepare("SELECT path,data FROM wps_base ORDER BY path")?;
+        let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<BTreeMap<_,_>>>()?)
+    }
+    fn memory_rows(baseline:&BTreeMap<String,Baseline>)->Result<BTreeMap<String,String>> {
+        baseline.iter().map(|(path,base)|Ok((path.clone(),serde_json::to_string(base)?))).collect()
+    }
+    let before=raw_rows(&db)?;
+    assert_eq!(memory_rows(&baseline)?,before);
+    let next=Baseline::dir(1,2,1,"target",11,2);
+    db.execute_batch("CREATE TRIGGER refuse_replacement BEFORE INSERT ON wps_base WHEN NEW.path='root/target' BEGIN SELECT RAISE(ABORT,'synthetic insert refusal'); END;")?;
+    assert!(replace_baseline_tree_atomic(&mut db,&mut baseline,"root/target",next.clone()).is_err());
+    assert_eq!(raw_rows(&db)?,before);
+    assert_eq!(memory_rows(&baseline)?,before);
+    db.execute_batch("DROP TRIGGER refuse_replacement;")?;
+    replace_baseline_tree_atomic(&mut db,&mut baseline,"root/target",next.clone())?;
+    let mut expected=before;
+    expected.remove("root/target/child");
+    expected.insert("root/target".into(),serde_json::to_string(&next)?);
+    assert_eq!(raw_rows(&db)?,expected);
+    assert_eq!(memory_rows(&baseline)?,expected);
+    Ok(())
 }
 
 fn is_descendant(path: &str, prefix: &str) -> bool {
