@@ -106,12 +106,85 @@ pub fn prepare_scoped(id:String,source_version:String,logical_revision:u64,revis
  ensure!(if encrypted{key_version.is_some_and(|v|v!=0&&codec.authenticated(domain,v))}else{key_version.is_none()},"missing domain key/version");
  // Previews arrive encoded by the renderer; no unnecessary recompression.
  let requested=if domain==Domain::Preview{Format::Raw}else{desired};
+ // Raw would only copy the already encoded bytes into an unused Vec.
+ // Keep the original borrowed slice; the seal and all identity checks are unchanged.
+ let compressed=if requested==Format::Raw{None}else{Some(processor(requested)?.encode_bytes(plain)?)};
+ let(format,actual)=match compressed.as_deref(){
+  Some(data) if (data.len() as u128)*10<(plain.len() as u128)*9=>(requested,data),
+  _=>(Format::Raw,plain),
+ };
+ let identity=Identity{logical_id:id,source_version,logical_revision,binding_id,directory_id,policy_revision:revision,domain,format,encrypted,key_version,plain_len:plain.len() as u64,plain_digest:hash(plain)};
+ let mut bytes=vec![1];bytes.extend(codec.seal(&identity,actual)?);ensure!(bytes.len()<=MAX_RECORD+MIB,"sealed record too large");Ok(Encoded{identity,placement,bytes})
+}
+#[cfg(test)]
+mod raw_copy_equivalence_tests{
+ use super::*;
+ use std::cell::RefCell;
+ // Exact pre-change selection/validation oracle. Only the test name differs.
+fn prepare_scoped_before_raw_copy_reduction(id:String,source_version:String,logical_revision:u64,revision:u64,binding_id:String,directory_id:String,placement:Placement,domain:Domain,desired:Format,encrypted:bool,key_version:Option<u32>,plain:&[u8],codec:&impl RecordCodec)->Result<Encoded>{
+ ensure!(opaque(&id)&&opaque(&source_version)&&opaque(&binding_id)&&opaque(&directory_id)&&opaque(&placement.parent_id)&&logical_revision>0&&plain.len()<=MAX_RECORD,"invalid record identity/size");
+ ensure!(domain!=Domain::Preview||encrypted,"preview must be encrypted");
+ ensure!(if encrypted{key_version.is_some_and(|v|v!=0&&codec.authenticated(domain,v))}else{key_version.is_none()},"missing domain key/version");
+ // Previews arrive encoded by the renderer; no unnecessary recompression.
+ let requested=if domain==Domain::Preview{Format::Raw}else{desired};
  let compressed=processor(requested)?.encode_bytes(plain)?;
  let format=if requested!=Format::Raw&&(compressed.len() as u128)*10<(plain.len() as u128)*9{requested}else{Format::Raw};
  let actual=if format==Format::Raw{plain}else{&compressed};
  let identity=Identity{logical_id:id,source_version,logical_revision,binding_id,directory_id,policy_revision:revision,domain,format,encrypted,key_version,plain_len:plain.len() as u64,plain_digest:hash(plain)};
  let mut bytes=vec![1];bytes.extend(codec.seal(&identity,actual)?);ensure!(bytes.len()<=MAX_RECORD+MIB,"sealed record too large");Ok(Encoded{identity,placement,bytes})
 }
+ #[derive(Default)]
+ struct SealWitness{calls:RefCell<Vec<(Identity,Vec<u8>)>>}
+ // Deterministic test-only observation at the real seal input boundary. The
+ // returned digest is not ciphertext and cannot be opened or published.
+ impl RecordCodec for SealWitness{
+  fn authenticated(&self,_:Domain,key:u32)->bool{key==1}
+  fn seal(&self,i:&Identity,b:&[u8])->Result<Vec<u8>>{
+   self.calls.borrow_mut().push((i.clone(),b.to_vec()));
+   let mut digest=blake3::Hasher::new();digest.update(&serde_json::to_vec(i)?);digest.update(b);Ok(digest.finalize().as_bytes().to_vec())
+  }
+  fn open(&self,_:&Identity,_:&[u8])->Result<Vec<u8>>{anyhow::bail!("witness cannot open")}
+  fn seal_footer(&self,_:&PackClass,_:&[u8])->Result<Vec<u8>>{anyhow::bail!("witness cannot publish")}
+  fn open_footer(&self,_:&PackClass,_:&[u8])->Result<Vec<u8>>{anyhow::bail!("witness cannot open")}
+  fn seal_manifest(&self,_:&Manifest)->Result<Vec<u8>>{anyhow::bail!("witness cannot publish")}
+  fn open_manifest(&self,_:&[u8],_:u64)->Result<Manifest>{anyhow::bail!("witness cannot open")}
+ }
+ #[test]
+ fn raw_pack_prepare_preserves_record_identity_and_seal_input()->Result<()>{
+  let long=vec![0x41;65536];let short=b"x".as_slice();
+  let cases=[
+   (Domain::Preview,Format::Raw,true,Some(1),long.as_slice(),Format::Raw),
+   (Domain::Preview,Format::Gzip,true,Some(1),long.as_slice(),Format::Raw),
+   (Domain::Preview,Format::Zstd,true,Some(1),long.as_slice(),Format::Raw),
+   (Domain::Preview,Format::Raw,true,Some(1),&[][..],Format::Raw),
+   (Domain::Data,Format::Raw,false,None,long.as_slice(),Format::Raw),
+   (Domain::Data,Format::Raw,true,Some(1),long.as_slice(),Format::Raw),
+   (Domain::Data,Format::Gzip,true,Some(1),long.as_slice(),Format::Gzip),
+   (Domain::Data,Format::Zstd,true,Some(1),long.as_slice(),Format::Zstd),
+   (Domain::Data,Format::Gzip,false,None,short,Format::Raw),
+   (Domain::Data,Format::Zstd,false,None,short,Format::Raw),
+  ];
+  let placement=Placement{parent_id:hash(b"parent"),temperature:1};
+  let old=SealWitness::default();let current=SealWitness::default();
+  for (domain,desired,encrypted,key_version,plain,expected_format) in cases{
+   let expected=prepare_scoped_before_raw_copy_reduction(hash(b"item"),hash(b"source"),1,2,hash(b"binding"),hash(b"directory"),placement.clone(),domain,desired,encrypted,key_version,plain,&old)?;
+   let actual=prepare_scoped(hash(b"item"),hash(b"source"),1,2,hash(b"binding"),hash(b"directory"),placement.clone(),domain,desired,encrypted,key_version,plain,&current)?;
+   assert_eq!(actual.identity,expected.identity);assert_eq!(actual.identity.format,expected_format);
+   assert_eq!(actual.placement,expected.placement);assert_eq!(actual.bytes,expected.bytes);
+   let e=old.calls.borrow_mut().pop().expect("reference seal call");let a=current.calls.borrow_mut().pop().expect("current seal call");
+   assert_eq!(a,e);assert!(old.calls.borrow().is_empty()&&current.calls.borrow().is_empty());
+   if expected_format==Format::Raw{assert_eq!(a.1,plain);}
+  }
+  for (domain,encrypted,key) in [(Domain::Preview,false,None),(Domain::Preview,true,None),(Domain::Preview,true,Some(2)),(Domain::Data,false,Some(1)),(Domain::Data,true,Some(0))]{
+   let old_result=prepare_scoped_before_raw_copy_reduction(hash(b"item"),hash(b"source"),1,2,hash(b"binding"),hash(b"directory"),placement.clone(),domain,Format::Raw,encrypted,key,short,&old);
+   let new_result=prepare_scoped(hash(b"item"),hash(b"source"),1,2,hash(b"binding"),hash(b"directory"),placement.clone(),domain,Format::Raw,encrypted,key,short,&current);
+   assert_eq!(new_result.err().expect("current rejects").to_string(),old_result.err().expect("reference rejects").to_string());
+   assert!(old.calls.borrow().is_empty()&&current.calls.borrow().is_empty());
+  }
+  Ok(())
+ }
+}
+
 pub struct Stage{info:PackInfo,path:PathBuf}
 impl Stage{pub fn info(&self)->&PackInfo{&self.info}}
 pub struct PackBuilder{target:usize,hard:usize,dir:PathBuf,directory_data_small_test:bool}
