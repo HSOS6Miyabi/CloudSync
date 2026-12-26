@@ -1,7 +1,7 @@
 #ifndef CLOUDSYNC_CENSUS_TEST_ARM
 #error Explicit standalone parser-test opt-in required; no installation, registry or product process
 #endif
-#if CLOUDSYNC_CENSUS_TEST_ARM != 1
+#if Str(CLOUDSYNC_CENSUS_TEST_ARM) != "1"
 #error CLOUDSYNC_CENSUS_TEST_ARM must equal 1
 #endif
 [Setup]

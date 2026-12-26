@@ -1,0 +1,1 @@
+<msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="__TRUSTED_PUBLISHER_XML_ESCAPED__" packageName="CloudSync.MachineShell" applicationId="CloudSyncShell"/>
