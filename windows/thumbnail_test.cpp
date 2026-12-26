@@ -107,6 +107,12 @@ class IsolatedCurrentUser {
     HKEY held_{};bool owned_=false,overridden_=false;
     std::wstring name_,marker_,profile_;
     static constexpr const wchar_t* marker_name=L"FixtureOwnerMarker";
+    static void require_registry_status(LSTATUS rc,const char* stage){
+        if(rc!=ERROR_SUCCESS)throw std::runtime_error(std::string(stage)+" win32_lstatus="+std::to_string(rc));
+    }
+    static void report_registry_status(LSTATUS rc,const char* stage){
+        std::cerr<<"fixture registry "<<stage<<" win32_lstatus="<<rc<<"\n";
+    }
     bool marker_matches(HKEY key) const{
         wchar_t value[64]{};DWORD type=0,bytes=sizeof(value);
         return RegQueryValueExW(key,marker_name,nullptr,&type,reinterpret_cast<BYTE*>(value),&bytes)==ERROR_SUCCESS&&
@@ -133,7 +139,8 @@ class IsolatedCurrentUser {
     }
     bool undo(){
         if(!overridden_)return true;
-        if(RegOverridePredefKey(HKEY_CURRENT_USER,nullptr)!=ERROR_SUCCESS)return false;
+        auto rc=RegOverridePredefKey(HKEY_CURRENT_USER,nullptr);
+        if(rc!=ERROR_SUCCESS){report_registry_status(rc,"undo override");return false;}
         overridden_=false;return true;
     }
     bool no_children(HKEY key) const{
@@ -145,40 +152,43 @@ public:
     void begin(const std::wstring& id,const std::wstring& profile){
         name_=L"CloudSyncThumbnailTest-Isolated-"+id;marker_=unique_fixture_id();profile_=profile;
         // Disable cached predefined handles before any in-process HKCU use.
-        require(RegDisablePredefinedCacheEx()==ERROR_SUCCESS,"fixture predefined-key cache unavailable");
+        require_registry_status(RegDisablePredefinedCacheEx(),"fixture predefined-key cache unavailable");
         DWORD disposition=0;HKEY candidate{};
         auto rc=RegCreateKeyExW(HKEY_CURRENT_USER,name_.c_str(),0,nullptr,0,KEY_ALL_ACCESS,nullptr,&candidate,&disposition);
-        require(rc==ERROR_SUCCESS,"fixture isolated key creation failed");
+        require_registry_status(rc,"fixture isolated key creation failed");
         if(disposition!=REG_CREATED_NEW_KEY){RegCloseKey(candidate);throw std::runtime_error("fixture isolated registry key already exists");}
         held_=candidate;owned_=true;
         // Exact own name only, before marker/override or product use, so an
         // independent runner can verify this one key and corresponding temp leaf.
         std::cout<<"THUMBNAIL_ISOLATED_HKCU_SCOPE key="<<utf8(name_)<<std::endl;
-        require(RegSetValueExW(held_,marker_name,0,REG_SZ,reinterpret_cast<const BYTE*>(marker_.c_str()),static_cast<DWORD>((marker_.size()+1)*sizeof(wchar_t)))==ERROR_SUCCESS,"fixture registry ownership marker failed");
+        require_registry_status(RegSetValueExW(held_,marker_name,0,REG_SZ,reinterpret_cast<const BYTE*>(marker_.c_str()),static_cast<DWORD>((marker_.size()+1)*sizeof(wchar_t))),"fixture registry ownership marker failed");
         require(marker_matches(held_)&&no_children(held_),"fixture registry key not fresh");
-        require(RegOverridePredefKey(HKEY_CURRENT_USER,held_)==ERROR_SUCCESS,"fixture HKCU override failed");overridden_=true;
+        require_registry_status(RegOverridePredefKey(HKEY_CURRENT_USER,held_),"fixture HKCU override failed");overridden_=true;
         require(marker_matches(HKEY_CURRENT_USER)&&known_tree(HKEY_CURRENT_USER,0),"fixture HKCU override not observed");
     }
     bool cleanup(){
         if(!undo())return false; // no real-HKCU path deletion while override uncertain
         if(!owned_)return true;
-        HKEY reopened{};if(RegOpenKeyExW(HKEY_CURRENT_USER,name_.c_str(),0,KEY_READ|KEY_WRITE,&reopened)!=ERROR_SUCCESS)return false;
+        HKEY reopened{};auto open_rc=RegOpenKeyExW(HKEY_CURRENT_USER,name_.c_str(),0,KEY_READ|KEY_WRITE,&reopened);
+        if(open_rc!=ERROR_SUCCESS){report_registry_status(open_rc,"cleanup reopen");return false;}
         bool ok=marker_matches(held_)&&marker_matches(reopened)&&known_tree(held_,0)&&known_tree(reopened,0);
         // Non-recursive removal, deepest first, only exact known branches. A
         // new unexpected child prevents deletion, not an invitation to erase it.
         const std::wstring levels[]={L"Software\\CloudSync\\Desktop\\Profiles\\"+profile_,L"Software\\CloudSync\\Desktop\\Profiles",L"Software\\CloudSync\\Desktop",L"Software\\CloudSync",L"Software"};
         for(auto const& path:levels){
             if(!ok||!known_tree(held_,0)||!known_tree(reopened,0)){ok=false;break;}
-            auto rc=RegDeleteKeyW(held_,path.c_str());if(rc!=ERROR_SUCCESS&&rc!=ERROR_FILE_NOT_FOUND&&rc!=ERROR_PATH_NOT_FOUND){ok=false;break;}
+            auto rc=RegDeleteKeyW(held_,path.c_str());if(rc!=ERROR_SUCCESS&&rc!=ERROR_FILE_NOT_FOUND&&rc!=ERROR_PATH_NOT_FOUND){report_registry_status(rc,"cleanup known branch");ok=false;break;}
         }
         ok=ok&&marker_matches(held_)&&marker_matches(reopened)&&known_tree(held_,0)&&known_tree(reopened,0)&&no_children(held_)&&no_children(reopened);
         RegCloseKey(reopened);
         if(!ok)return false;
-        if(RegDeleteKeyW(HKEY_CURRENT_USER,name_.c_str())!=ERROR_SUCCESS)return false;
+        auto delete_rc=RegDeleteKeyW(HKEY_CURRENT_USER,name_.c_str());
+        if(delete_rc!=ERROR_SUCCESS){report_registry_status(delete_rc,"cleanup owned root");return false;}
         RegCloseKey(held_);held_=nullptr;owned_=false;
         HKEY after{};auto rc=RegOpenKeyExW(HKEY_CURRENT_USER,name_.c_str(),0,KEY_READ,&after);
         if(rc==ERROR_SUCCESS){RegCloseKey(after);return false;}
-        return rc==ERROR_FILE_NOT_FOUND||rc==ERROR_PATH_NOT_FOUND;
+        if(rc!=ERROR_FILE_NOT_FOUND&&rc!=ERROR_PATH_NOT_FOUND){report_registry_status(rc,"cleanup absence check");return false;}
+        return true;
     }
 };
 
