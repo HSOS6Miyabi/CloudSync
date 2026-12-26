@@ -90,6 +90,10 @@ pub struct ClientState{pub epoch:String,pub seq:u64,pub base:Entries,pub remote:
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Activity{pub path:String,pub action:String,pub size:u64,pub time:u64}
 pub struct Index{pub db:Connection}
+#[cfg(all(windows,test))]
+std::thread_local! {
+    static TEST_ORDINARY_PUBLISH_PRECOMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 fn json<T:Serialize>(x:&T)->Result<String>{Ok(serde_json::to_string(x)?)}
 fn meta(c:&Connection,k:&str)->Result<Option<String>>{Ok(c.prepare_cached("SELECT value FROM meta WHERE key=?1")?.query_row([k],|r|r.get(0)).optional()?)}
 fn set(c:&Connection,k:&str,v:&str)->Result<()>{c.prepare_cached("INSERT INTO meta VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")?.execute(params![k,v])?;Ok(())}
@@ -527,13 +531,37 @@ impl Index{
             ensure!(m.entry.same(&p.apply.new)&&e.valid()&&e.same(&p.apply.new),
                 "published content differs before ordinary acknowledgement");
         }
+        // Exact R2 ordinary upload candidate only. The read-share-only live
+        // handle prevents a Windows writer (or leaf delete/rename) from
+        // invalidating the earlier Entry before the receipt commits. On error
+        // the transaction rolls back; pending and original upload survive.
+        // Do not pretend Unix advisory sharing excludes external writers.
+        #[cfg(windows)]
+        let _ordinary_publish_lease=if q.is_none()&&p.apply.new.kind=="file"&&
+            p.mutation.as_ref().is_some_and(|m|p.apply.stage==format!("publish-{}",m.id)){
+            Some(w.hold_ordinary_publish_readback(&p.apply.path,&p.apply.new,&e)
+                .context("published content differs before ordinary acknowledgement")?)
+        }else{None};
         crate::storage::record(&t,p,w)?;
         let e=if p.mutation.is_some(){update(&t,&p.apply.path,e)?}else{e};
         if let Some(m)=&p.mutation{
             let body=match tagged{Some(v)=>v,None=>json(m)?};
             t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,body,json(&e.wire())?])?;
         }
-        t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;Ok(e)
+        t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;
+        #[cfg(all(windows,test))]
+        if _ordinary_publish_lease.is_some()&&TEST_ORDINARY_PUBLISH_PRECOMMIT.with(|armed|armed.replace(false)){
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+            // Real receipt transaction still open, live lease must deny writer.
+            assert!(std::fs::OpenOptions::new().write(true)
+                .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+                .open(w.path(&p.apply.path)?).is_err());
+        }
+        t.commit()?;
+        #[cfg(windows)]
+        drop(_ordinary_publish_lease);
+        Ok(e)
     }
     pub fn subtree_entries(&self,root:&str)->Result<Entries>{
         ensure!(valid_path(root),"invalid subtree path");
@@ -589,6 +617,19 @@ impl Index{
                 }
                 if current.same(&p.apply.new){return Err(err);}
                 if !current.exists()&&p.apply.old.exists(){return Err(err);}
+                // A missing/unqualified new independent publish marker cannot
+                // establish the evidence shield after clearing the pending row.
+                // Preserve the journal and original upload rather than expiry.
+                if let Some(m)=&p.mutation{
+                    if p.apply.stage==format!("publish-{}",m.id){
+                        let candidate=std::fs::symlink_metadata(w.work.join(&p.apply.stage));
+                        let ordinary=candidate.is_ok_and(|v|{
+                            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if v.file_attributes()&0x400!=0{return false;}}
+                            v.is_file()&&!v.file_type().is_symlink()
+                        });
+                        if !ordinary{return Err(err);}
+                    }
+                }
                 // A competing writer owns the current path. Retain the stage and
                 // retired version, and index the observed state without a receipt.
                 let t=self.db.transaction()?;
@@ -728,6 +769,79 @@ mod indexed_observation_tests{
         assert_eq!(db.move_receipt(&m).unwrap().unwrap().seq,db.seq().unwrap());
         assert!(db.pending_move().unwrap().is_none());
     }
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_finish_revalidates_stale_observation_and_holds_live_writer_exclusion(){
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+        for stale in [true,false]{
+            let t=tempfile::tempdir().unwrap();
+            let root=t.path().join("files");let state=t.path().join("state");
+            std::fs::create_dir(&root).unwrap();
+            let w=Workspace::open(&root,&state).unwrap();
+            let live=root.join("file");std::fs::write(&live,b"before").unwrap();
+            let index=state.join("index.db");let mut db=Index::open(&index,&w.root).unwrap();
+            db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+            let old=db.entry("file").unwrap();let seq=db.seq().unwrap();let epoch=db.epoch().unwrap();
+            let new=manifest(&b"wanted"[..]).unwrap().entry();
+            let m=Mutation{id:digest(b"ordinary stale observation synthetic"),path:"file".into(),
+                epoch:epoch.clone(),basis:old.revision,entry:new.clone()};
+            let pending=Pending{apply:Apply{path:"file".into(),old:old.clone(),new:new.clone(),
+                stage:format!("publish-{}",m.id),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
+            let original=w.work.join(format!("upload-{}",m.id));
+            let publish=w.work.join(&pending.apply.stage);let backup=w.work.join(&pending.apply.backup);
+            let history_id=crate::storage::independent_history_id(&pending.apply.backup).unwrap();
+            std::fs::write(&original,b"wanted").unwrap();
+            let original_id=file_key(&original,&std::fs::metadata(&original).unwrap());
+            assert!(!original_id.is_empty());
+            w.independent_history_copy(&original,&publish,&new.wire(),false,false).unwrap();
+            db.prepare(&pending).unwrap();w.apply(&pending.apply).unwrap();
+            let observed=w.inspect("file",None,true).unwrap();assert!(observed.same(&new));
+            assert!(!observed.file_key.is_empty());
+            // Same-size edit after successful inspect, or an open writable
+            // handle that allows reads but denies the new read-only lease.
+            let writer=if stale{std::fs::write(&live,b"edited").unwrap();None}
+                else{Some(std::fs::OpenOptions::new().write(true)
+                    .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&live).unwrap())};
+            let err=db.finish(&pending,observed.clone(),&w).unwrap_err();
+            assert!(err.to_string().contains("ordinary acknowledgement"));
+            assert_eq!(json(&db.pending().unwrap().unwrap()).unwrap(),json(&pending).unwrap());
+            assert!(db.receipt(&m).unwrap().is_none());assert_eq!(db.seq().unwrap(),seq);
+            assert_eq!(db.entry("file").unwrap(),old);
+            assert_eq!(std::fs::read(&original).unwrap(),b"wanted");
+            assert_eq!(file_key(&original,&std::fs::metadata(&original).unwrap()),original_id);
+            assert_eq!(std::fs::read(&backup).unwrap(),b"before");
+            drop(writer);
+            if stale{
+                drop(db);drop(w);
+                let w=Workspace::open(&root,&state).unwrap();
+                let mut db=Index::open(&index,&w.root).unwrap();
+                db.recover(&w).unwrap();
+                assert!(db.pending().unwrap().is_none());assert!(db.receipt(&m).unwrap().is_none());
+                assert_eq!(db.seq().unwrap(),seq+1);
+                assert_eq!(std::fs::read(&live).unwrap(),b"edited");
+                assert_eq!(std::fs::read(&publish).unwrap(),b"edited");
+                assert_eq!(std::fs::read(&original).unwrap(),b"wanted");
+                assert!(crate::storage::version(&db,&history_id).is_err());
+            }else{
+                let fresh=w.inspect("file",None,true).unwrap();
+                let lease=w.hold_ordinary_publish_readback("file",&new,&fresh).unwrap();
+                assert!(std::fs::OpenOptions::new().write(true)
+                    .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&live).is_err());
+                drop(lease);
+                TEST_ORDINARY_PUBLISH_PRECOMMIT.with(|armed|assert!(!armed.replace(true)));
+                let ack=db.finish(&pending,fresh,&w).unwrap();
+                TEST_ORDINARY_PUBLISH_PRECOMMIT.with(|armed|assert!(!armed.get(),"real precommit hook did not execute"));
+                // Commit has completed and explicitly dropped the lease.
+                let writer=std::fs::OpenOptions::new().write(true)
+                    .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&live).unwrap();
+                drop(writer);
+                assert!(ack.same(&new));assert!(db.receipt(&m).unwrap().is_some());
+                assert!(db.pending().unwrap().is_none());
+                assert_eq!(std::fs::read(&live).unwrap(),b"wanted");
+            }
+        }
+    }
     #[cfg(any(windows,unix))]
     #[test]
     fn ordinary_finish_rejects_post_apply_changed_content_and_recovers_without_receipt(){
@@ -744,14 +858,18 @@ mod indexed_observation_tests{
             let m=Mutation{id:digest(b"ordinary synthetic publication"),path:"file".into(),
                 epoch:epoch.clone(),basis:old.revision,entry:new.clone()};
             let pending=Pending{apply:Apply{path:"file".into(),old:old.clone(),new:new.clone(),
-                stage:format!("upload-{}",m.id),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
-            let stage=w.work.join(&pending.apply.stage);
+                stage:format!("publish-{}",m.id),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
+            let stage=w.work.join(format!("upload-{}",m.id));let publish=w.work.join(&pending.apply.stage);
             let backup=w.work.join(&pending.apply.backup);
             let history_id=crate::storage::independent_history_id(&pending.apply.backup).unwrap();
             let history=w.work.join(format!("retired-{history_id}"));
             std::fs::write(&stage,b"wanted").unwrap();
             std::fs::OpenOptions::new().write(true).open(&stage).unwrap().sync_all().unwrap();
+            let original_id=file_key(&stage,&std::fs::metadata(&stage).unwrap());assert!(!original_id.is_empty());
+            w.independent_history_copy(&stage,&publish,&new.wire(),false,false).unwrap();
+            assert_ne!(file_key(&publish,&std::fs::metadata(&publish).unwrap()),original_id);
             db.prepare(&pending).unwrap();w.apply(&pending.apply).unwrap();
+            assert_ne!(file_key(&live,&std::fs::metadata(&live).unwrap()),original_id);
             assert_eq!(std::fs::read(&live).unwrap(),b"wanted");
             assert_eq!(std::fs::read(&backup).unwrap(),b"before");
             assert_eq!(std::fs::read(&history).unwrap(),b"before");
@@ -759,7 +877,7 @@ mod indexed_observation_tests{
             let observed=w.inspect("file",None,true).unwrap();
             if changed{
                 assert!(!observed.same(&new));assert_eq!(observed.size,new.size);
-                assert_eq!(std::fs::read(&stage).unwrap(),b"edited"); // extant hard link
+                assert_eq!(std::fs::read(&stage).unwrap(),b"wanted");assert_eq!(std::fs::read(&publish).unwrap(),b"edited"); // only publish candidate aliases live
                 let err=db.finish(&pending,observed.clone(),&w).unwrap_err();
                 assert!(err.to_string().contains("ordinary acknowledgement"));
                 assert_eq!(json(&db.pending().unwrap().unwrap()).unwrap(),json(&pending).unwrap());
@@ -774,7 +892,7 @@ mod indexed_observation_tests{
                 assert_eq!(db.seq().unwrap(),seq+1);assert_eq!(db.epoch().unwrap(),epoch);
                 assert!(db.entry("file").unwrap().same(&observed));
                 assert_eq!(std::fs::read(&live).unwrap(),b"edited");
-                assert_eq!(std::fs::read(&stage).unwrap(),b"edited");
+                assert_eq!(std::fs::read(&stage).unwrap(),b"wanted");assert_eq!(std::fs::read(&publish).unwrap(),b"edited");assert_eq!(file_key(&stage,&std::fs::metadata(&stage).unwrap()),original_id);
                 assert_eq!(std::fs::read(&backup).unwrap(),b"before");
                 assert_eq!(std::fs::read(&history).unwrap(),b"before");
             }else{

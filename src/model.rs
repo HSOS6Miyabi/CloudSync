@@ -607,6 +607,24 @@ pub(crate) fn open_verified_history_download(path:&Path,e:&Entry)->Result<File>{
 struct HistoryCopyDirectory(PathBuf);
 impl Drop for HistoryCopyDirectory{fn drop(&mut self){let _=fs::remove_dir(&self.0);}}
 impl Workspace{
+    // Windows ordinary direct publish: a caller's earlier inspect() is not a
+    // durable content observation. Deny writes and deletes to this exact leaf
+    // from revalidation through the SQLite receipt transaction.
+    #[cfg(windows)]
+    pub(crate) fn hold_ordinary_publish_readback(&self,name:&str,expected:&Entry,observed:&Entry)->Result<File>{
+        self.verify()?;
+        ensure!(expected.kind=="file"&&observed.same(expected)&&!observed.file_key.is_empty(),
+            "ordinary publication readback identity unavailable");
+        let path=self.path(name)?;
+        let mut f=open_history_read(&path)?;
+        let (key,_)=history_handle_key(&f)?;
+        let metadata=f.metadata()?;
+        ensure!(key==observed.file_key&&mtime(&metadata)==observed.modified,
+            "ordinary publication readback identity or metadata changed");
+        history_verify_handle(&mut f,&path,expected,&key,metadata.modified()?)?;
+        self.verify()?;
+        Ok(f)
+    }
     pub(crate) fn verify_prepared_history(&self,target:&Path,e:&Entry)->Result<()>{
         self.verify()?;ensure!(e.kind=="file"&&e.valid()&&!e.file_key.is_empty(),"history source identity was not journaled");
         let mut f=open_history_read(target)?;let (id,links)=history_handle_key(&f)?;
@@ -658,7 +676,10 @@ impl Workspace{
         }
         #[cfg(unix)] if !private{use std::os::unix::fs::{MetadataExt,PermissionsExt};let mode=from.metadata()?.mode()&0o777;stage.as_file().set_permissions(fs::Permissions::from_mode(mode))?;let sm=stage.as_file().metadata()?;let fm=from.metadata()?;ensure!(sm.uid()==fm.uid()&&sm.gid()==fm.gid()&&(sm.mode()&0o777)==mode,"ordinary restore owner or mode cannot be preserved");}
         from.seek(SeekFrom::Start(0))?;
-        ensure!(std::io::copy(&mut from,stage.as_file_mut())?==e.size,"short history copy");
+        // The reserved copy must never write beyond the verified length,
+        // even if a non-mandatory-share platform observes a growing source.
+        ensure!(std::io::copy(&mut (&mut from).take(e.size),stage.as_file_mut())?==e.size,"short history copy");
+        let mut excess=[0u8;1];ensure!(from.read(&mut excess)?==0,"history source grew during copy");
         stage.as_file().sync_all()?;
         let stamp=stage.as_file().metadata()?.modified()?;let stage_path=stage.path().to_path_buf();
         history_verify_handle(stage.as_file_mut(),&stage_path,e,&new_id,stamp)?;
