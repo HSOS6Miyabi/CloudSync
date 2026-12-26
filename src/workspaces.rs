@@ -89,6 +89,30 @@ fn overlap(a:&Path,b:&Path)->bool{
     #[cfg(not(windows))]
     {a.starts_with(b)||b.starts_with(a)}
 }
+// A rename changes the canonical path but preserves the directory identity.
+// Check ancestors too, so a new profile cannot adopt a subtree of a moved
+// workspace or index. A proposed index can have a not-yet-created suffix.
+fn check_unclaimed(records:&[Registration],except:Option<&str>,path:&Path)->Result<()>{
+    let other=||records.iter().filter(|r|Some(r.profile.as_str())!=except);
+    if other().next().is_none(){return Ok(())}
+    let path=crate::model::proposed_path(path)?;
+    for old in other(){
+        ensure!(!overlap(&path,&old.root)&&!overlap(&path,&old.state),
+            "workspace or index overlaps desktop profile {}",old.profile);
+    }
+    let mut existing=false;
+    for ancestor in path.ancestors(){
+        if !existing&&!ancestor.try_exists()?{continue}
+        existing=true;
+        let id=identity(ancestor)?;
+        for old in other(){
+            ensure!(id!=old.root_id&&id!=old.state_id,
+                "workspace or index overlaps desktop profile {}",old.profile);
+        }
+    }
+    ensure!(existing,"workspace parent unavailable");
+    Ok(())
+}
 impl Registry{
     pub fn user()->Result<Self>{
         let directory=std::env::var_os("LOCALAPPDATA").context("desktop workspace directory unavailable")?;
@@ -340,7 +364,7 @@ impl Registry{
         let mut random=[0u8;16];getrandom::fill(&mut random)?;
         let leaf=format!("CloudSync-Recovery-{}",random.iter().map(|c|format!("{c:02x}")).collect::<String>());
         let target=parent.join(leaf);
-        for old in &records{ensure!(!overlap(&target,&old.root)&&!overlap(&target,&old.state),"choose recovery folder outside every workspace and index");}
+        check_unclaimed(&records,None,&target).context("choose recovery folder outside every workspace and index")?;
         ensure!(!target.try_exists()?,"recovery scope collision");
         Ok(RecoveryTarget{path:target,parent_id})
     }
@@ -370,9 +394,7 @@ impl Registry{
         crate::managed_local_security::local_ntfs(&parent)?;
         let root_id=identity(&record.root)?;let parent_id=identity(&parent)?;
         ensure!(parent_id==recovery_target.parent_id()&&root_id.split_once(':').is_some_and(|(v,_)|!v.is_empty()&&parent_id.split_once(':').is_some_and(|(p,_)|p==v)),"recovery parent physical identity or volume changed");
-        for old in &records{
-            ensure!(!overlap(&target,&old.root)&&!overlap(&target,&old.state),"choose recovery folder outside every workspace and index");
-        }
+        check_unclaimed(&records,None,&target).context("choose recovery folder outside every workspace and index")?;
         ensure!(!target.try_exists()?,"recovery scope collision");
         match action(record,recovery_target){
             Ok(report)=>Ok(report),
@@ -437,47 +459,48 @@ impl Registry{
         let m=lock.metadata()?;ensure!(m.is_file(),"invalid opened registry lock");
         #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid opened registry lock");}
         fs2::FileExt::try_lock_exclusive(&lock).context("workspace registry is busy")?;
-        self.reject_missing_direct_binding_unlocked(profile,root,state)
+        self.reject_missing_direct_binding_unlocked(profile,root,state)?;
+        let records=self.list_unlocked()?;
+        ensure!(!records.iter().any(|r|r.profile==profile&&r.retired),"workspace is retired");
+        check_unclaimed(&records,Some(profile),root)?;
+        check_unclaimed(&records,Some(profile),state)
     }
     /// Hold the existing registry serialization and check all bindings before
     /// a genuine Direct connection. Do not publish a registration on failure.
     pub fn begin_direct_registration(self,profile:&str,root:&Path,state:&Path)->Result<PendingDirectRegistration>{
         ensure!(valid_profile(profile),"invalid desktop profile");
         let lock=self.lock()?;
-        let root=root.canonicalize()?;
-        if !state.join("direct.db").try_exists()?{self.reject_missing_direct_binding_unlocked(profile,&root,state)?;}
-        let (state,internal)=crate::model::prepare_state_directory(&root,state,true)?;
-        ensure!(internal||!overlap(&root,&state),"workspace and index must be disjoint except reserved .cloudsync-work/index");
-        let root_id=identity(&root)?;let state_id=identity(&state)?;
-        for old in self.list_unlocked()?{
-            if old.profile==profile{
-                ensure!(!old.retired,"workspace is retired; original binding and index are retained");
-                ensure!(!old.cloud,"detach existing online-only workspace first");
-                continue;
-            }
-            for a in [&root,&state]{for b in [&old.root,&old.state]{ensure!(!overlap(a,b),"workspace or index overlaps desktop profile {}",old.profile);}}
-        }
-        let record=Registration{profile:profile.into(),root,state,mode:"direct".into(),cloud:false,root_id,state_id,retired:false,cleanup_pending:false};
+        let record=self.prepare_registration(profile,root,state,"direct",false)?;
         Ok(PendingDirectRegistration{registry:self,record,_lock:lock})
     }
     pub fn register(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<()>{
         ensure!(valid_profile(profile)&&matches!(mode,"native"|"direct"|"restic"|"wps"),"invalid desktop profile");
         let _lock=self.lock()?;
+        self.save(&self.prepare_registration(profile,root,state,mode,cloud)?)
+    }
+    // Called under the registry lock by both ordinary and staged registration.
+    fn prepare_registration(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<Registration>{
         let root=root.canonicalize()?;
         if mode=="direct"&&!state.join("direct.db").try_exists()?{self.reject_missing_direct_binding_unlocked(profile,&root,state)?;}
+        let records=self.list_unlocked()?;
+        let prior=records.iter().find(|old|old.profile==profile);
+        if let Some(old)=prior{
+            ensure!(!old.retired,"workspace is retired; original binding and index are retained");
+            if old.cloud{
+                ensure!(cloud&&old.mode==mode&&identity(&root)?==old.root_id
+                    &&identity(&state.canonicalize()?)?==old.state_id,"detach existing online-only workspace first");
+            }
+        }
+        check_unclaimed(&records,Some(profile),&root)?;
+        check_unclaimed(&records,Some(profile),state)?;
         let (state,internal)=crate::model::prepare_state_directory(&root,state,true)?;
         ensure!(internal||!overlap(&root,&state),"workspace and index must be disjoint except reserved .cloudsync-work/index");
         let root_id=identity(&root)?;let state_id=identity(&state)?;
-        for old in self.list_unlocked()?{
-            if old.profile==profile{
-                ensure!(!old.retired,"workspace is retired; original binding and index are retained");
-                if old.cloud{ensure!(old.root_id==root_id&&old.state_id==state_id&&old.mode==mode&&cloud,"detach existing online-only workspace first");}
-                continue
-            }
-            for a in [&root,&state]{for b in [&old.root,&old.state]{ensure!(!overlap(a,b),"workspace or index overlaps desktop profile {}",old.profile);}}
+        check_unclaimed(&records,Some(profile),&state)?;
+        if let Some(old)=prior.filter(|old|old.cloud){
+            ensure!(old.root_id==root_id&&old.state_id==state_id,"workspace or index changed during registration");
         }
-        let record=Registration{profile:profile.into(),root,state,mode:mode.into(),cloud,root_id,state_id,retired:false,cleanup_pending:false};
-        self.save(&record)
+        Ok(Registration{profile:profile.into(),root,state,mode:mode.into(),cloud,root_id,state_id,retired:false,cleanup_pending:false})
     }
     fn save(&self,r:&Registration)->Result<()>{
         let mut tmp=tempfile::NamedTempFile::new_in(&self.directory)?;
@@ -494,14 +517,11 @@ impl Registry{
         let root=root.canonicalize().context("open desktop detach root")?;
         let state=state.map(Path::canonicalize).transpose().context("open desktop detach index")?;
         let _lock=self.retirement_registry_lock()?;
-        for record in self.list_unlocked()?{
-            if record.profile!=profile{
-                for path in std::iter::once(&root).chain(state.iter()){
-                    ensure!(!overlap(path,&record.root)&&!overlap(path,&record.state),
-                        "detach target overlaps another desktop workspace");
-                }
-                continue;
-            }
+        let records=self.list_unlocked()?;
+        for path in std::iter::once(&root).chain(state.iter()){
+            check_unclaimed(&records,Some(profile),path).context("detach target overlaps another desktop workspace")?;
+        }
+        for record in records.iter().filter(|r|r.profile==profile){
             ensure!(!record.retired&&record.mode==mode&&record.root==root
                 &&state.as_ref().is_none_or(|p|p==&record.state)
                 &&identity(&root)?==record.root_id&&identity(&record.state)?==record.state_id,
@@ -761,6 +781,9 @@ mod retirement_tests{
         assert!(reopened.admit_desktop_auxiliary("fixture").is_err());
         assert!(reopened.select(&root.join("local")).is_err());
         assert!(reopened.register("fixture",&root,&state,"direct",false).is_err());
+        let unused=t.path().join("unused-index");
+        assert!(reopened.register("fixture",&peer,&unused,"native",false).is_err());
+        assert!(!unused.try_exists().unwrap());
         assert!(reopened.register("another",&root,&state,"native",false).is_err());
         assert!(reopened.list().unwrap()[0].is_retired());
         assert_eq!(fs::read(root.join("local")).unwrap(),b"local");
@@ -872,3 +895,6 @@ mod retirement_cloud_pending_tests{
         assert_eq!(fs::read(root.join("ordinary")).unwrap(),b"retained");
     }
 }
+
+#[cfg(test)]
+mod renamed_binding_tests;

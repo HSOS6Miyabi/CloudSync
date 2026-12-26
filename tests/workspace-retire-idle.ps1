@@ -2,7 +2,7 @@
 # pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli target/release/cloudsync.exe
 # Exit 77 means the production idle gate blocked the test. Retain the private
 # synthetic fixture for inspection on all outcomes. Never stop another process.
-param([Parameter(Mandatory)][string]$Cli)
+param([Parameter(Mandatory)][string]$Cli, [switch]$VerifyRenameOnly)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -86,6 +86,40 @@ try {
     if ((Get-Item -LiteralPath $index).Length -le 0) { throw 'index' }
     $hashes = @{ $localFile = $digest; $peerFile = $digest; $index = (Get-FileHash -LiteralPath $index).Hash }
     Assert-FixturePreserved
+
+    if ($VerifyRenameOnly) {
+        # Separate fixture mode. Renaming an idle synthetic tree is independent
+        # of the machine-wide retirement gate and does not count as retirement.
+        $stage = 'renamed-binding'
+        $movedRoot = Join-Path $scope 'moved-root'
+        $movedState = Join-Path $scope 'moved-index'
+        [IO.Directory]::Move($root, $movedRoot)
+        [IO.Directory]::Move($state, $movedState)
+        $hashes = @{
+            (Join-Path $movedRoot 'proof.txt') = $digest
+            (Join-Path $movedState 'direct.db') = $hashes[$index]
+            $peerFile = $digest
+            $record = $original
+        }
+        $childRoot = Join-Path $movedRoot 'subfolder'
+        $freshRoot = Join-Path $scope 'unrelated'
+        foreach ($dir in $childRoot,$freshRoot) { $null = New-Item -ItemType Directory -Path $dir }
+        $newIndex = Join-Path $scope 'new-index'
+        $insideIndex = Join-Path $movedState 'unexpected'
+        $other = 'other-' + [guid]::NewGuid().ToString('N')
+        foreach ($pair in @(@($childRoot,$newIndex),@($freshRoot,$insideIndex))) {
+            $attempt = Invoke-FixtureCli @('direct','--desktop-profile',$other,'--root',$pair[0],
+                '--state',$pair[1],'--storage',$config,'--once','--initialize')
+            if ($attempt.Code -eq 0 -or $attempt.Err -notmatch 'DIRECT-STARTUP 1 index INDEX_UNVERIFIED' -or
+                !$attempt.Err.Contains("overlaps desktop profile $id")) { throw 'wrong refusal' }
+            if ((Test-Path -LiteralPath $pair[1]) -or
+                (Test-Path -LiteralPath (Join-Path $app "CloudSync/Workspaces/$other.json"))) { throw 'created state' }
+            Assert-FixtureStatus 'active'
+            Assert-FixturePreserved
+        }
+        Write-Output 'PASS renamed workspace and index descendants refused before initialization; original files unchanged'
+        exit 0
+    }
 
     $stage = 'retire'
     $retire = Invoke-FixtureCli @('workspace-retire','--profile',$id,'--root',$root,'--state',$state)

@@ -31,7 +31,7 @@ fn make_directory(p:&Path)->Result<()>{
         Err(e)=>Err(e.into()),
     }
 }
-fn proposed_path(p:&Path)->Result<PathBuf>{
+pub(crate) fn proposed_path(p:&Path)->Result<PathBuf>{
     let absolute=std::path::absolute(p)?;
     let mut ancestor=absolute.as_path();
     let mut suffix=Vec::new();
