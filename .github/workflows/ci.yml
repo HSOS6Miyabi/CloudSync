@@ -40,6 +40,10 @@ jobs:
         run: >-
           cargo test --all-targets --
           --skip history_restore_stage_quota_failure_preserves_live_history_and_retry_identity
+          ${{ runner.os == 'Windows' && '--skip complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen' || '' }}
+          ${{ runner.os == 'Windows' && '--skip durable_commit_with_unreceived_loopback_reply_retries_without_second_publication' || '' }}
+          ${{ runner.os == 'Windows' && '--skip ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history' || '' }}
+          ${{ runner.os == 'Windows' && '--skip ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits' || '' }}
           --skip immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim
           --skip immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback
           --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
@@ -179,6 +183,23 @@ jobs:
         if: always() && !cancelled()
         shell: pwsh
         run: ./tests/hosted-storage-quota-fixture.ps1
+      - name: Verify four exact owned native transport fixtures
+        if: always() && !cancelled() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cases = @(
+            'complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen',
+            'durable_commit_with_unreceived_loopback_reply_retries_without_second_publication',
+            'ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history',
+            'ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits'
+          )
+          $failed = $false
+          foreach($fixture in $cases) {
+            try { ./tests/hosted-storage-quota-fixture.ps1 -Fixture $fixture }
+            catch { $failed = $true; Write-Warning "Exact owned native transport fixture failed: $fixture" }
+          }
+          if($failed) { throw 'Required owned native transport fixture failed' }
       - name: Verify exact owned storage history fixture with explicit USN-off
         if: always() && !cancelled() && runner.os == 'Windows'
         shell: pwsh
@@ -296,6 +317,10 @@ jobs:
         run: >-
           cargo test --target aarch64-pc-windows-msvc --all-targets --
           --skip history_restore_stage_quota_failure_preserves_live_history_and_retry_identity
+          --skip complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen
+          --skip durable_commit_with_unreceived_loopback_reply_retries_without_second_publication
+          --skip ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history
+          --skip ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits
           --skip immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim
           --skip immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback
           --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
@@ -433,6 +458,23 @@ jobs:
         if: always() && !cancelled()
         shell: pwsh
         run: ./tests/hosted-storage-quota-fixture.ps1 -Target aarch64-pc-windows-msvc
+      - name: Verify four exact owned native transport fixtures
+        if: always() && !cancelled() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cases = @(
+            'complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen',
+            'durable_commit_with_unreceived_loopback_reply_retries_without_second_publication',
+            'ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history',
+            'ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits'
+          )
+          $failed = $false
+          foreach($fixture in $cases) {
+            try { ./tests/hosted-storage-quota-fixture.ps1 -Target aarch64-pc-windows-msvc -Fixture $fixture }
+            catch { $failed = $true; Write-Warning "Exact owned native transport fixture failed: $fixture" }
+          }
+          if($failed) { throw 'Required owned native transport fixture failed' }
       - name: Verify exact owned storage history fixture with explicit USN-off
         if: always() && !cancelled() && runner.os == 'Windows'
         shell: pwsh

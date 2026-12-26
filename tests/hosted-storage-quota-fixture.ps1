@@ -1,6 +1,9 @@
-param([ValidateSet('','aarch64-pc-windows-msvc')][string]$Target='')
+param([ValidateSet('','aarch64-pc-windows-msvc')][string]$Target='',
+      [ValidateSet('history_restore_stage_quota_failure_preserves_live_history_and_retry_identity','complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen','durable_commit_with_unreceived_loopback_reply_retries_without_second_publication','ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history','ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits')][string]$Fixture='history_restore_stage_quota_failure_preserves_live_history_and_retry_identity')
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Requires genuine disposable GitHub-hosted runner' }
+$nativeTransport = $Fixture -cne 'history_restore_stage_quota_failure_preserves_live_history_and_retry_identity'
+if($nativeTransport -and !$IsWindows) { throw 'Native transport fixture requires Windows' }
 if([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or ![IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP)) { throw 'Runner TEMP is not a fully qualified local path' }
 $base=[IO.Path]::GetFullPath($env:RUNNER_TEMP)
 function Assert-OrdinaryAncestors([string]$Path) {
@@ -10,7 +13,8 @@ function Assert-OrdinaryAncestors([string]$Path) {
     }
 }
 Assert-OrdinaryAncestors $base
-$parent=Join-Path $base ('cs-quota-restore-'+[guid]::NewGuid().ToString('N'))
+$prefix=if($nativeTransport){'cs-native-transport-'}else{'cs-quota-restore-'}
+$parent=Join-Path $base ($prefix+[guid]::NewGuid().ToString('N'))
 if(Test-Path -LiteralPath $parent) { throw 'Private fixture parent already exists' }
 if($IsWindows) {
     if([IO.Path]::GetPathRoot($base) -cne 'D:\') { throw 'Fixture requires genuine hosted D: TEMP; no alternate path' }
@@ -42,10 +46,11 @@ if($IsWindows) {
 } else { throw 'Unsupported disposable runner OS' }
 Assert-OrdinaryAncestors $parent
 if(@(Get-ChildItem -LiteralPath $parent -Force).Count) { throw 'Fixture parent not empty' }
-$test='history_restore_stage_quota_failure_preserves_live_history_and_retry_identity'
+$test=$Fixture
+$binary=if($nativeTransport){'native_transport_receipt_candidate'}else{'storage'}
 $cargoArgs=@('test','--locked')
 if($Target) { $cargoArgs+=@('--target',$Target) }
-$cargoArgs+=@('--test','storage',$test,'--','--exact','--nocapture','--test-threads=1')
+$cargoArgs+=@('--test',$binary,$test,'--','--exact','--nocapture','--test-threads=1')
 $old=$env:CLOUDSYNC_DEFENSIVE_LOCAL_TEST_PARENT
 try {
     $env:CLOUDSYNC_DEFENSIVE_LOCAL_TEST_PARENT=$parent
@@ -53,6 +58,6 @@ try {
     $output=@(& cargo @cargoArgs 2>&1|ForEach-Object {$_.ToString()})
     $code=$LASTEXITCODE
     $output|Write-Output
-    if($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or @($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) { throw 'Required exact owned storage quota fixture failed or was not executed' }
+    if($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or @($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) { throw 'Required exact owned defensive fixture failed or was not executed' }
 } finally { $env:CLOUDSYNC_DEFENSIVE_LOCAL_TEST_PARENT=$old }
 # No recursive deletion: the genuine disposable runner owns its lifecycle.
