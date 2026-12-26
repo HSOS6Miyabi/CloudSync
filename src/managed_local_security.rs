@@ -240,6 +240,11 @@
    use windows_sys::Win32::{Foundation::GENERIC_WRITE,Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH}};
    create_wps_private_child(p,GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
   }
+  pub(crate) fn create_wps_saved_archive_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
+   // Preserve the existing saved-seed move-stage rights and exclusive share.
+   create_wps_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT)
+  }
   #[cfg(test)]
   #[test]
   fn wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing()->Result<()>{
@@ -269,10 +274,15 @@
    let expected=group_dacl(&ordinary_child)?;
    for (name,create) in [
     ("history",create_wps_history_child as fn(&Path)->std::io::Result<File>),
-    ("journal",create_wps_recovery_journal as fn(&Path)->std::io::Result<File>)
+    ("journal",create_wps_recovery_journal as fn(&Path)->std::io::Result<File>),
+    ("archive",create_wps_saved_archive_child as fn(&Path)->std::io::Result<File>)
    ]{
     let p=parent.join(name);
     let mut file=create(&p)?;private_file_locked(&file)?;assert_eq!(file.metadata()?.len(),0);
+    if name=="archive"{
+     ensure!(fs::OpenOptions::new().read(true).open(&p).is_err(),"saved archive lost exclusive share");
+     ensure!(fs::OpenOptions::new().write(true).open(&p).is_err(),"saved archive lost exclusive write exclusion");
+    }
     let id=locked_id(&file)?;file.write_all(b"synthetic owned child")?;file.sync_all()?;drop(file);
     ensure!(group_dacl(&p)?==expected,"new child changed inherited group or DACL");
     private_file(&p)?;ensure!(identity(&p,false)?==id,"synthetic child identity changed");

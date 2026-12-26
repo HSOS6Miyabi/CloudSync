@@ -1214,7 +1214,7 @@ fn seed_only_publish_held_archive(input:&mut fs::File,expected:&Path,hash:&str,s
     ensure!(fs::symlink_metadata(expected).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
         "saved-seed archive target not known absent");
     let stage_path=dir.join(format!(".cloudsync-archive-{}",crate::model::new_id()));
-    let mut file=crate::managed_local_security::open_move_locked(&stage_path,true)?;
+    let mut file=crate::managed_local_security::create_wps_saved_archive_child(&stage_path)?;
     let prepared=(||->Result<String>{
         crate::managed_local_security::private_file_locked(&file)?;
         let (_,id)=seed_only_source_identity(&file)?;
@@ -1250,6 +1250,11 @@ fn saved_seed_only_archive_holds_private_parent_and_final_identity()->Result<()>
     let data=b"synthetic archived source";let hash=blake3::hash(data).to_hex().to_string();let size=data.len() as u64;
     let mut input=tempfile::NamedTempFile::new_in(&root)?;input.write_all(data)?;input.as_file().sync_all()?;
     let dest=dir.join("owned.revision");
+    let rejected=dir.join("rejected.revision");
+    assert!(seed_only_publish_held_archive(input.as_file_mut(),&rejected,&"0".repeat(64),size).is_err());
+    assert!(fs::symlink_metadata(&rejected).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+    assert!(fs::read_dir(&dir)?.next().is_none(),"qualified unpublished stage must be cleaned");
+    assert_eq!(input.as_file_mut().stream_position()?,0);
     let mut held=seed_only_publish_held_archive(input.as_file_mut(),&dest,&hash,size)?;
     assert_eq!(input.as_file_mut().stream_position()?,0);
     held.verify(&dest,&hash,size)?;
@@ -1259,8 +1264,16 @@ fn saved_seed_only_archive_holds_private_parent_and_final_identity()->Result<()>
     assert!(fs::OpenOptions::new().write(true).open(&dest).is_err());
     assert!(fs::remove_file(&dest).is_err());
     assert!(seed_only_publish_held_archive(input.as_file_mut(),&dest,&hash,size).is_err());
-    held.verify(&dest,&hash,size)?;drop(held);
+    held.verify(&dest,&hash,size)?;
+    let physical=seed_only_source_identity(&held.file)?.1;
+    let acl=crate::managed_local_security::acl_fingerprint_handle(&held.file)?;
+    drop(held);
+    let archive=crate::managed_local_security::private_archive_locked(&dest)?;
+    assert_eq!(seed_only_source_identity(&archive)?.1,physical);
+    assert_eq!(crate::managed_local_security::acl_fingerprint_handle(&archive)?,acl);
+    drop(archive);
     assert_eq!(fs::read(&dest)?,data);
+    assert_eq!(fs::read_dir(&dir)?.count(),1,"only the verified new archive may remain");
     input.as_file_mut().seek(SeekFrom::Start(0))?;let got=crate::ordinary_file::copy_checked(input.as_file_mut(),&mut std::io::sink(),size)?;
     assert_eq!(got.digest,hash);Ok(())
 }
