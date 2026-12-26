@@ -55,6 +55,20 @@ extern "C"{
 }
 #[derive(Serialize,Deserialize)]
 struct Identity{provider:String,path:String,entry:Entry}
+#[cfg(all(test,feature="owned-hosted-registration-witness"))]
+pub(crate) fn observe_owned_hosted_registration(root:&Path,original_id:&str){
+    // Called only by the synthetic Restic test, with its original physical ID.
+    if !["GITHUB_ACTIONS","RUNNER_ENVIRONMENT","CLOUDSYNC_CFAPI_TEST","CLOUDSYNC_HOSTED_REGISTRATION_WITNESS"]
+        .iter().zip(["true","github-hosted","1","1"]).all(|(&key,value)|std::env::var(key).as_deref()==Ok(value)){
+        eprintln!("HOSTED_REGISTRATION_WITNESS gate=refused");return;
+    }
+    if root.canonicalize().ok().as_deref()!=Some(root)||
+        file_id(root).ok().as_deref()!=Some(original_id){
+        eprintln!("HOSTED_REGISTRATION_WITNESS physical_root=unqualified");return;
+    }
+    extern "C"{fn cs_observe_owned_hosted_registration(root:*const u16);}
+    unsafe{cs_observe_owned_hosted_registration(wide(root).as_ptr());}
+}
 fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
 fn hr(v:i32)->Result<i32>{ensure!(v>=0,"Cloud Filter HRESULT 0x{:08X}",v as u32);Ok(v)}
 pub fn expose_placeholders()->Result<()>{hr(unsafe{cs_expose_placeholders()})?;Ok(())}

@@ -674,6 +674,10 @@ mod tests{
     use super::*;
     #[test]
     fn restic_workspace_hydration_and_backup(){
+        #[cfg(feature="owned-hosted-registration-witness")]
+        assert!(["GITHUB_ACTIONS","RUNNER_ENVIRONMENT","CLOUDSYNC_CFAPI_TEST","CLOUDSYNC_HOSTED_REGISTRATION_WITNESS"]
+            .iter().zip(["true","github-hosted","1","1"]).all(|(&key,value)|std::env::var(key).as_deref()==Ok(value)),
+            "Hosted registration witness requires explicit disposable hosted fixture opt-in");
         if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return}
         let mut t=tempfile::tempdir().unwrap();
         let source=t.path().join("source");let root=t.path().join("workspace");fs::create_dir(&source).unwrap();fs::create_dir(&root).unwrap();
@@ -686,6 +690,12 @@ mod tests{
         // fails. Retain this opt-in native fixture even on success; its
         // disposable runner owns the evidence and eventual environment cleanup.
         t.disable_cleanup(true);
+        #[cfg(feature="owned-hosted-registration-witness")]
+        let (witness_root,witness_id)={
+            let canonical=root.canonicalize().unwrap();
+            let id=cloud::file_id(&canonical).unwrap();
+            (canonical,id)
+        };
         let mounted=Mounted::open(&root,&t.path().join("state"),&cfg,password,"mount-test").unwrap();
         mounted.attach(Some(&snap.id),"workspace").unwrap();
         let p=root.join("file.bin");
@@ -709,6 +719,17 @@ mod tests{
         assert_eq!(fs::read(&p).unwrap(),bytes);
         eprintln!("Detach repository workspace");
         let mut mounted=mounted;
+        #[cfg(feature="owned-hosted-registration-witness")]
+        {
+            // This is a separate observation, not a fallback or detach authority.
+            cloud::observe_owned_hosted_registration(&witness_root,&witness_id);
+            let detached=mounted.detach();
+            if detached.is_err(){
+                cloud::observe_owned_hosted_registration(&witness_root,&witness_id);
+            }
+            detached.unwrap();
+        }
+        #[cfg(not(feature="owned-hosted-registration-witness"))]
         mounted.detach().unwrap();
         assert!(mounted.head().unwrap().is_none());
         let binding:Option<String>=mounted.db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional().unwrap();

@@ -560,6 +560,54 @@ extern "C" int32_t cs_shell_registered(const wchar_t* root){
     try{return registry_root(root_id(root),root)?S_OK:S_FALSE;}
     catch(...){return winrt::to_hresult();}
 }
+#ifdef CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS
+// Debug synthetic-test-only observer. Never used as registration authority.
+extern "C" void cs_observe_owned_hosted_registration(const wchar_t* root){
+    const char* stage="apartment";
+    try{
+        Apartment apartment;
+        stage="own scope";
+        const auto id=root_id(root);
+        if(!registry_root(id,root)||cs_root_owned(root)!=S_OK){
+            std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS own_scope=unqualified\n");return;
+        }
+        stage="lookup by ID";
+        try{
+            (void)StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+            std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS lookup_by_id=available\n");return;
+        }catch(hresult_error const& e){
+            if(e.code().value!=HRESULT_FROM_WIN32(ERROR_NOT_FOUND))throw;
+            std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS lookup_by_id=not_found\n");
+        }
+        stage="exact folder";
+        auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
+        if(!folder||!same_path(folder.Path().c_str(),shell_path(root))){
+            std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS folder=unqualified\n");return;
+        }
+        stage="lookup by folder";
+        auto current=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+        if(!current){std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS folder_lookup=empty\n");return;}
+        stage="fields";
+        const bool idMatch=current.Id()==id;
+        const auto currentFolder=current.Path();
+        const bool pathMatch=currentFolder&&same_path(currentFolder.Path().c_str(),shell_path(root));
+        const auto contextObject=current.Context();
+        winrt::com_array<uint8_t> context;
+        if(contextObject)CryptographicBuffer::CopyToByteArray(contextObject,context);
+        constexpr char own[]="CloudSync.Native";
+        const bool contextMatch=context.size()==sizeof own&&memcmp(context.data(),own,sizeof own)==0;
+        const auto guid=current.ProviderId();
+        const bool providerMatch=guid==provider,providerNull=guid==winrt::guid{};
+        const bool registryMatch=registry_root(id,root),cfMatch=cs_root_owned(root)==S_OK;
+        std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS folder_lookup=available id=%d path=%d context=%d provider=%d provider_null=%d registry=%d cf=%d\n",
+                     int(idMatch),int(pathMatch),int(contextMatch),int(providerMatch),int(providerNull),int(registryMatch),int(cfMatch));
+    }catch(hresult_error const& e){
+        std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS stage=%s hresult=0x%08lx\n",stage,static_cast<unsigned long>(e.code().value));
+    }catch(...){
+        std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS stage=%s unavailable\n",stage);
+    }
+}
+#endif
 extern "C" int32_t cs_shell_unregister(const wchar_t* root){
     try{
         auto id=root_id(root);

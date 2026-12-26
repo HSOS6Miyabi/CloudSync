@@ -35,6 +35,8 @@ compile_error!("owned WPS recycle fixture requires an explicit Windows debug tes
 mod wps_shell_recycle_leaf_fixture;
 #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
 mod wps_local_recycle_host_adapter;
+#[cfg(all(feature="owned-hosted-registration-witness",not(all(windows,debug_assertions))))]
+compile_error!("owned hosted registration witness requires an explicit Windows debug test build");
 mod local_apply_contract;
 #[cfg(windows)]
 mod local_apply_executor;

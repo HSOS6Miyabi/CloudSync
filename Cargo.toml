@@ -13,6 +13,8 @@ resolver = "2"
 webdav-http3 = ["reqwest013/http3"]
 resident-preview-worker = []
 owned-wps-recycle-fixture = []
+# Debug-only hosted synthetic Restic registration observation, never ship.
+owned-hosted-registration-witness = []
 # Debug-only test integration; never enable for a distributable binary.
 owned-wps-loopback-fixture = ["wps365-sdk/owned-wps-loopback-fixture"]
 

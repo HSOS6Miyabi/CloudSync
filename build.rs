@@ -34,6 +34,9 @@ fn main(){
             println!("cargo:rerun-if-changed=native/wps_shell_recycle_leaf_candidate.cpp");
             println!("cargo:rerun-if-changed=native/wps_shell_restore_owned_fixture.h");
         }
+        if std::env::var_os("CARGO_FEATURE_OWNED_HOSTED_REGISTRATION_WITNESS").is_some(){
+            build.define("CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS",None);
+        }
         build.compile("cloudsync_cf");
         println!("cargo:rustc-link-lib=windowsapp");
         println!("cargo:rustc-link-lib=CldApi");
