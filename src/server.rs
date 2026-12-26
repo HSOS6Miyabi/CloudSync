@@ -1873,3 +1873,78 @@ fn expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry()->Res
     drop(server);t.disable_cleanup(false);
     Ok(())
 }
+// Exact owned crash boundary after the receipt transaction and before the
+// post-commit filesystem cleanup. Retained candidates are evidence, not
+// permission to reclaim or replay them after reopening.
+#[cfg(test)]
+#[test]
+fn committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk()->Result<()>{
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let live=root.join("new.bin");let neighbor=root.join("neighbor.bin");
+    fs::write(&neighbor,b"unrelated neighbor")?;
+    let server=Server::open(&root,&state,"owned-receipt-window-fixture".into())?;
+    let data=b"exact committed original upload";
+    let manifest=manifest(&data[..])?;
+    let (old,epoch,seq)={
+        let db=server.db.lock().unwrap();
+        (db.entry("new.bin")?,db.epoch()?,db.seq()?)
+    };
+    assert!(!old.exists());
+    let mutation=Mutation{id:digest(b"owned receipt cleanup window"),path:"new.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
+    let u=Upload{mutation:mutation.clone(),manifest};
+    let missing=server.prepare_upload(u.clone())?;
+    for i in missing.missing{
+        let c=&u.manifest.chunks[i];
+        server.accept_chunk(&mutation.id,i,&data[c.offset as usize..c.offset as usize+c.len as usize],false)?;
+    }
+    let original=server.upload_path(&mutation.id)?;let info=server.upload_info(&mutation.id)?;
+    let candidate=server.upload_publish_path(&mutation.id)?;
+    let info_raw=fs::read(&info)?;
+    let original_id=file_key(&original,&fs::metadata(&original)?);
+    assert!(!original_id.is_empty());
+    let ack={
+        let _upload=server.upload_lock(&mutation.id)?.write().unwrap();
+        let mut db=server.db.lock().unwrap();
+        // Use the exact production independent publication, prepare, apply
+        // and finish methods. Stop deliberately before commit's cleanup.
+        let stage=server.prepare_independent_upload_publish(&u)?;
+        let p=Pending{apply:Apply{path:mutation.path.clone(),old,new:mutation.entry.clone(),
+            stage,backup:format!("retired-{}",new_id())},mutation:Some(mutation.clone())};
+        db.prepare(&p)?;server.w.apply(&p.apply)?;
+        db.finish(&p,server.w.inspect(&mutation.path,None,true)?,&server.w)?;
+        assert!(db.pending()?.is_none());assert_eq!(db.seq()?,seq+1);
+        db.receipt(&mutation)?.context("owned receipt not committed")?
+    };
+    let candidate_id=file_key(&candidate,&fs::metadata(&candidate)?);
+    assert!(!candidate_id.is_empty()&&candidate_id!=original_id);
+    let check_files=||->Result<()> {
+        assert_eq!(fs::read(&live)?,data);assert_eq!(fs::read(&original)?,data);
+        assert_eq!(fs::read(&candidate)?,data);assert_eq!(fs::read(&info)?,info_raw);
+        assert_eq!(file_key(&original,&fs::metadata(&original)?),original_id);
+        assert_eq!(file_key(&candidate,&fs::metadata(&candidate)?),candidate_id);
+        assert_eq!(file_key(&live,&fs::metadata(&live)?),candidate_id);
+        assert_eq!(fs::read(&neighbor)?,b"unrelated neighbor");
+        Ok(())
+    };
+    check_files()?;
+    drop(server);
+    let server=Server::open(&root,&state,"owned-receipt-window-fixture".into())?;
+    check_files()?;
+    assert_eq!(server.prepare_upload(u.clone())?.committed,Some(ack.clone()));
+    assert_eq!(server.commit_mutation(mutation.clone())?,ack);
+    assert!(server.accept_chunk(&mutation.id,0,data,false).is_err());
+    server.cleanup_expired_upload(&mutation.id,0)?;
+    check_files()?;
+    {
+        let db=server.db.lock().unwrap();
+        assert!(db.pending()?.is_none());
+        assert_eq!(db.receipt(&mutation)?,Some(ack));
+        assert_eq!(db.seq()?,seq+1);
+        assert!(crate::storage::list(&db,None,None,16)?.is_empty());
+    }
+    drop(server);t.disable_cleanup(false);
+    Ok(())
+}
