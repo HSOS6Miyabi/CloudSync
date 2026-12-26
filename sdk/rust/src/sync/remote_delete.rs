@@ -59,13 +59,12 @@ impl Intent {
     }
 
     fn check_local(&self, sync: &Syncer) -> Result<()> {
+        sync.root_lease.verify(&sync.root)?;
         ensure!(
             self.root == digest(sync.root.as_os_str().as_encoded_bytes())
                 && self.transform == sync.client.transform_fingerprint()
                 && self.baseline.group_id == sync.scope.group_id
-                && sync.baseline.get(&self.path) == Some(&self.baseline)
-                && sync.root.canonicalize()? == sync.root
-                && sync.root.is_dir(),
+                && sync.baseline.get(&self.path) == Some(&self.baseline),
             "WPS SDK delete binding changed"
         );
         let mut path = sync.root.clone();

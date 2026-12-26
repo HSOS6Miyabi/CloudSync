@@ -5114,6 +5114,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "winapi-util",
  "xxhash-rust",
  "zeroize",
  "zstd",

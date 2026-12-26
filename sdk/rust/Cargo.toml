@@ -41,6 +41,9 @@ zeroize = "1"
 mime_guess = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [[bin]]
 name = "nwafu-captcha"
 path = "src/bin/nwafu_captcha.rs"

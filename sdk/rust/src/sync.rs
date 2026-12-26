@@ -54,6 +54,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 mod remote_delete;
+mod root_lease;
 #[cfg(all(test, feature = "owned-wps-loopback-fixture"))]
 mod baseline_tests;
 
@@ -357,6 +358,7 @@ pub struct Syncer {
     globs: GlobSet,
     db: Connection,
     _state_lock: fs::File,
+    root_lease: root_lease::RootLease,
     baseline: BTreeMap<String, Baseline>,
     /// Paths whose local side was renamed to a conflict copy and which must be
     /// restored from the cloud on the next planning round.
@@ -372,9 +374,13 @@ impl Syncer {
     /// local action.
     pub fn open(root: &Path, state: &Path, client: Arc<WpsClient>, scope: SyncScope, options: SyncOptions) -> Result<Self> {
         ensure!(scope.group_id > 0 && scope.folder_id >= 0, "invalid WPS sync scope");
-        fs::create_dir_all(root).context("create WPS sync root")?;
+        if !root.try_exists()? {
+            ensure!(!state.join("wps-sdk-sync.db").try_exists()?,
+                    "WPS SDK local root identity unavailable; restore the original local directory");
+            fs::create_dir_all(root).context("create WPS sync root")?;
+        }
         let root = root.canonicalize().context("open WPS sync root")?;
-        ensure!(root.is_dir(), "WPS sync root must be a directory");
+        let root_lease = root_lease::RootLease::open(&root)?;
         fs::create_dir_all(state).context("create WPS sync state directory")?;
         let state = state.canonicalize()?;
         ensure!(!state.starts_with(&root), "WPS sync state must be outside the synchronized root");
@@ -422,12 +428,6 @@ impl Syncer {
         } else {
             db.execute("INSERT INTO sync_meta VALUES('binding', ?1)", [&binding])?;
         }
-        // Reusing a populated state with an empty, different local root
-        // would make every previously synced file look locally deleted.
-        let root_key = digest(root.as_os_str().as_encoded_bytes());
-        db.execute("INSERT OR IGNORE INTO sync_meta(key,value) VALUES('local_root_v1',?1)", [&root_key])?;
-        let stored: String = db.query_row("SELECT value FROM sync_meta WHERE key='local_root_v1'", [], |r| r.get(0))?;
-        ensure!(stored == root_key, "WPS SDK sync state belongs to a different local root");
         let mut baseline = BTreeMap::new();
         {
             let mut query = db.prepare("SELECT path, data FROM sync_base ORDER BY path")?;
@@ -446,7 +446,8 @@ impl Syncer {
                 pending_restore.insert(row?);
             }
         }
-        Ok(Self { _state_lock: state_lock, root, state, work, client, scope, options, globs, db, baseline, pending_restore })
+        root_lease.bind(&db, &root, &baseline)?;
+        Ok(Self { root_lease, _state_lock: state_lock, root, state, work, client, scope, options, globs, db, baseline, pending_restore })
     }
 
     /// The local sync root (canonical absolute path).
@@ -474,8 +475,10 @@ impl Syncer {
     pub fn sync_once(&mut self) -> Result<SyncReport> {
         let mut report = SyncReport::default();
         for _ in 0..MAX_PLAN_ROUNDS {
+            self.root_lease.verify(&self.root)?;
             let local = self.scan_local()?;
             let remote = self.scan_remote()?;
+            self.root_lease.verify(&self.root)?;
             let pending = self.reconcile_delete(&remote)?;
             let mut plan = plan_actions(&local, &remote, &self.baseline, &self.options, &self.pending_restore)?;
             if let Some(path) = &pending { remote_delete::hold(&mut plan, path); }
@@ -680,6 +683,7 @@ impl Syncer {
         actions.sort_by_key(Action::sort_key);
         let mut created_dirs: BTreeMap<String, (i64, i64)> = BTreeMap::new();
         for action in actions {
+            self.root_lease.verify(&self.root)?;
             match action {
                 Action::RememberDir { path } => {
                     let node = remote.get(&path).with_context(|| format!("remote directory disappeared before baseline update: {path}"))?;

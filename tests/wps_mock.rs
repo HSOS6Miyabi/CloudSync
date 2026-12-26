@@ -3498,6 +3498,73 @@ fn sdk_syncer_commit_rollback_reopens_without_repeating_remote_delete(){
 
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
+fn sdk_syncer_refuses_replaced_directory_at_same_path(){
+    let h=Harness::new();
+    let mut sync=open_owned_sdk_syncer(&h);
+    sync.sync_once().unwrap();
+    let before=owned_sdk_baseline_raw(&h,"hello.txt");
+    let original=h.root.join("hello.txt");
+    let bytes=fs::read(&original).unwrap();
+    let saved=h.temp.path().join("moved-workspace");
+    #[cfg(windows)]
+    assert!(fs::rename(&h.root,&saved).is_err(),"live sync must retain the root");
+    #[cfg(unix)]
+    {
+        fs::rename(&h.root,&saved).unwrap();
+        fs::create_dir(&h.root).unwrap();
+        assert!(sync.sync_once().is_err());
+        assert!(h.server.delete_requests().is_empty());
+        fs::remove_dir(&h.root).unwrap();
+        fs::rename(&saved,&h.root).unwrap();
+    }
+    drop(sync);
+    fs::rename(&h.root,&saved).unwrap();
+    let client=Arc::new(WpsClient::from_owned_loopback_fixture(&h.server.fixture_listener).unwrap());
+    let missing=wps365_sdk::Syncer::open(&h.root,&h.state,client,wps365_sdk::SyncScope::folder(GROUP_ID,ROOT_ID),wps365_sdk::SyncOptions::default());
+    assert!(missing.err().unwrap().to_string().contains("local root identity"));
+    assert!(!h.root.exists(),"a missing root must not be recreated");
+    fs::create_dir(&h.root).unwrap();
+    let client=Arc::new(WpsClient::from_owned_loopback_fixture(&h.server.fixture_listener).unwrap());
+    let result=wps365_sdk::Syncer::open(&h.root,&h.state,client,wps365_sdk::SyncScope::folder(GROUP_ID,ROOT_ID),wps365_sdk::SyncOptions::default());
+    if let Ok(mut wrong)=result{
+        let _=wrong.sync_once();
+        panic!("replacement accepted, remote delete requests: {}",h.server.delete_requests().len());
+    }
+    assert!(result.err().unwrap().to_string().contains("local root identity"));
+    assert_eq!(fs::read(saved.join("hello.txt")).unwrap(),bytes);
+    assert!(h.server.delete_requests().is_empty());
+    assert_eq!(owned_sdk_baseline_raw(&h,"hello.txt"),before);
+    fs::remove_dir(&h.root).unwrap();
+    fs::rename(&saved,&h.root).unwrap();
+    assert!(!open_owned_sdk_syncer(&h).sync_once().unwrap().changed());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn sdk_syncer_legacy_index_does_not_adopt_empty_replacement(){
+    let h=Harness::new();
+    let mut sync=open_owned_sdk_syncer(&h);
+    sync.sync_once().unwrap();
+    drop(sync);
+    let db=rusqlite::Connection::open(h.state.join("wps-sdk-sync.db")).unwrap();
+    assert_eq!(db.execute("DELETE FROM sync_meta WHERE key='local_root_id_v1'",[]).unwrap(),1);
+    let saved=h.temp.path().join("old-root");
+    fs::rename(&h.root,&saved).unwrap();
+    fs::create_dir(&h.root).unwrap();
+    let client=Arc::new(WpsClient::from_owned_loopback_fixture(&h.server.fixture_listener).unwrap());
+    let result=wps365_sdk::Syncer::open(&h.root,&h.state,client,wps365_sdk::SyncScope::folder(GROUP_ID,ROOT_ID),wps365_sdk::SyncOptions::default());
+    assert!(result.err().unwrap().to_string().contains("no tracked items"));
+    let count=||db.query_row("SELECT count(*) FROM sync_meta WHERE key='local_root_id_v1'",[],|r|r.get::<_,i64>(0)).unwrap();
+    assert_eq!(count(),0);
+    fs::remove_dir(&h.root).unwrap();
+    fs::rename(&saved,&h.root).unwrap();
+    assert!(!open_owned_sdk_syncer(&h).sync_once().unwrap().changed());
+    assert_eq!(count(),1);
+    assert!(h.server.delete_requests().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
 fn sdk_syncer_rejects_second_writer_and_different_local_root(){
     let h=Harness::new();
     let mut sync=open_owned_sdk_syncer(&h);
@@ -3509,6 +3576,7 @@ fn sdk_syncer_rejects_second_writer_and_different_local_root(){
     assert!(open(&h.root).err().unwrap().to_string().contains("already in use"));
     drop(sync);
     let empty=h.temp.path().join("another-local-root");
+    fs::create_dir(&empty).unwrap();
     assert!(open(&empty).err().unwrap().to_string().contains("different local root"));
     assert!(h.server.delete_requests().is_empty());
     assert!(!open(&h.root).unwrap().sync_once().unwrap().changed());

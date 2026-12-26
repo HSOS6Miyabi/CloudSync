@@ -8,7 +8,9 @@ fn baseline_tracks_only_committed_changes_on_the_same_syncer() -> Result<()> {
         "CREATE TABLE sync_base(path TEXT PRIMARY KEY, data TEXT NOT NULL) WITHOUT ROWID;
          CREATE TABLE sync_pending(path TEXT PRIMARY KEY) WITHOUT ROWID;",
     )?;
+    let temp = tempfile::tempdir()?;
     let mut syncer = Syncer {
+        root_lease: root_lease::RootLease::open(&temp.path().canonicalize()?)?,
         root: PathBuf::new(),
         state: PathBuf::new(),
         work: PathBuf::new(),
