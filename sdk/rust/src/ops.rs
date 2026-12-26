@@ -315,6 +315,37 @@ fn verify_connection_test_metadata(meta:&CommitMetadataObservation,observation:&
     Ok(())
 }
 
+/// Normal saved-card verification never selects an inferred upload target or
+/// lists an arbitrary first directory. It proves sign-in and space listing,
+/// not file content permission or a successful write.
+#[doc(hidden)]
+pub fn saved_card_readonly_connection_test<C: WpsConfig + ?Sized>(config:&C)->Result<()>{
+    let client=client_for(config).map_err(|_|anyhow!("WPS saved-card setup could not be verified"))?;
+    // list_spaces starts by checking islogin itself and then chooses the
+    // documented personal or enterprise listing. Do not repeat islogin here.
+    saved_card_space_listing_once(||client.list_spaces())?;
+    println!("WPS saved-card read-only verification passed");
+    Ok(())
+}
+fn saved_card_space_listing_once<T>(list:impl FnOnce()->Result<Vec<T>>)->Result<()>{
+    let spaces=list().map_err(|_|anyhow!("WPS saved-card sign-in or space listing could not be verified"))?;
+    ensure!(!spaces.is_empty(),"WPS account returned no accessible spaces");
+    Ok(())
+}
+#[cfg(test)]
+mod saved_card_listing_tests{
+    use super::*;
+    #[test]
+    fn saved_card_uses_one_listing_operation_and_redacts_errors(){
+        let mut count=0;
+        saved_card_space_listing_once(||{count+=1;Ok(vec![()])}).unwrap();
+        assert_eq!(count,1);
+        let error=saved_card_space_listing_once(||Err::<Vec<()>,_>(anyhow!("synthetic provider detail"))).unwrap_err();
+        assert_eq!(error.to_string(),"WPS saved-card sign-in or space listing could not be verified");
+        assert!(saved_card_space_listing_once(||Ok(Vec::<()>::new())).is_err());
+    }
+}
+
 /// Verify sign-in and listing. With `write`, upload and read back one uniquely
 /// named temporary file, then delete it. A cleanup failure is reported explicitly
 /// with the temporary item name; it is never silently treated as success.

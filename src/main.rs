@@ -24,7 +24,7 @@ enum Command{
     #[cfg(windows)]
     DirectSelection{#[arg(long)]profile:String},
     /// Check a storage destination without initializing a workspace.
-    StorageTest{#[arg(long)]storage:PathBuf,#[arg(long)]write:bool},
+    StorageTest{#[arg(long)]storage:PathBuf,#[arg(long)]write:bool,#[arg(long,hide=true)]saved_card_mode:Option<String>},
     /// Remove an abandoned storage mutex after every destination client stops.
     StorageUnlock{#[arg(long)]storage:PathBuf,#[arg(long,default_value=".cloudsync-direct/write.lock")]path:String,#[arg(long)]all_clients_stopped:bool},
     /// Locate the workspace containing a Shell selection.
@@ -215,12 +215,52 @@ fn main()->Result<()>{
     let result=std::thread::Builder::new().name("cloudsync-main".into()).stack_size(stack_size).spawn(run)?.join();
     match result{Ok(r)=>r,Err(_)=>Err(anyhow::anyhow!("main thread panicked"))}
 }
+/// GUI saved-card admission only; standalone storage-test callers retain the
+/// prior contract when this optional marker is absent.
+fn saved_card_test_guard(backend:&str,write:bool,mode:Option<&str>)->Result<bool>{
+    match mode{
+        None=>Ok(false),
+        Some("wps")=>{
+            ensure!(backend=="wps"&&!write,"Saved WPS card requires read-only WPS verification");
+            Ok(true)
+        }
+        Some("other")=>{
+            ensure!(backend!="wps"&&write,"Saved storage card does not authorize WPS writes");
+            Ok(false)
+        }
+        _=>anyhow::bail!("Unknown saved storage card mode"),
+    }
+}
+#[cfg(test)]
+mod saved_card_test_guard_tests{
+    use super::saved_card_test_guard;
+    #[test]
+    fn saved_wps_card_is_readonly_and_backend_bound(){
+        assert_eq!(saved_card_test_guard("wps",false,Some("wps")).unwrap(),true);
+        assert!(saved_card_test_guard("wps",true,Some("wps")).is_err());
+        assert!(saved_card_test_guard("wps",true,Some("other")).is_err());
+        assert!(saved_card_test_guard("local",false,Some("wps")).is_err());
+        assert!(saved_card_test_guard("wps",false,Some("invalid")).is_err());
+        assert_eq!(saved_card_test_guard("local",true,Some("other")).unwrap(),false);
+        assert_eq!(saved_card_test_guard("wps",true,None).unwrap(),false);
+        assert_eq!(saved_card_test_guard("wps",false,None).unwrap(),false);
+    }
+}
 fn run()->Result<()>{
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
     #[cfg(windows)]
     let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus){None}
         else{cloudsync::cloud::machine_runtime_admission()?};
+    // Saved WPS card is a read-only probe. Do not initialize workspace
+    // placeholder exposure or registration merely to read account/space metadata.
+    if let Command::StorageTest{storage,write,saved_card_mode:Some(mode)}=&a.command{
+        if mode=="wps"{
+            let config=cloudsync::remote_store::Config::read(storage)?;
+            ensure!(saved_card_test_guard(&config.backend,*write,Some(mode.as_str()))?,"WPS saved-card admission unavailable");
+            return cloudsync::wps::ops::saved_card_readonly_connection_test(&config);
+        }
+    }
     if matches!(&a.command,Command::PauseHydrationCapabilities){
         println!("{{\"pause_hydration\":{}}}",cfg!(windows));return Ok(());
     }
@@ -323,8 +363,11 @@ fn run()->Result<()>{
         Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
         Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
-        Command::StorageTest{storage,write}=>{
+        Command::StorageTest{storage,write,saved_card_mode}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;
+            if saved_card_test_guard(&config.backend,write,saved_card_mode.as_deref())?{
+                return cloudsync::wps::ops::saved_card_readonly_connection_test(&config);
+            }
             if config.backend=="wps"{
                 cloudsync::wps::ops::connection_test(&config,write)?;
                 return Ok(());

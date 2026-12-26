@@ -6572,21 +6572,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto selectedMode=mode();
         if(config.empty()){settings_message(selectedMode==3?L"Set up WPS 365 and save the configuration before testing.":L"Configure a storage destination first.",2);co_return;}
         set_storage_test_busy(true);
-        settings_message(selectedMode==3?L"Testing WPS 365 access — creates one temporary test file, reads it back for verification and attempts cleanup. If cleanup fails, the file may remain.":L"Testing storage access — creates one temporary test object, reads it back for verification and attempts cleanup. If cleanup fails, the object may remain.",0);
+        settings_message(selectedMode==3?(ui::chinese()?L"正在验证 WPS 登录和空间列表，不写入文件。":L"Verifying WPS sign-in and space listing without writing files."):L"Testing storage access — creates one temporary test object, reads it back for verification and attempts cleanup. If cleanup fails, the object may remain.",0);
         std::string error,testOutput;
         co_await winrt::resume_background();
-        try{require_known_profile_mode();testOutput=run_agent(L"storage-test --storage "+quote(config)+L" --write",L"",config);}
+        try{require_known_profile_mode();testOutput=run_agent(L"storage-test --storage "+quote(config)+(selectedMode==3?L" --saved-card-mode wps":L" --write --saved-card-mode other"),L"",config);}
         catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
         co_await ui;set_storage_test_busy(false);
         if(!quitting){
             refresh_wps_card();
             if(error.empty()){
-                auto message=ui::tr(selectedMode==3?L"WPS 365 test passed: sign-in, listing, upload, read-back and deletion verified.":L"Storage test passed: connection, listing, write, read-back and deletion verified.");
+                std::wstring message=selectedMode==3?(ui::chinese()?L"WPS 登录和空间列表验证通过。未写入任何文件。如需写入测试，请打开 WPS 设置并明确选择单个已验证文件夹。":L"WPS sign-in and space listing verified. No files were written. For a write test, open WPS setup and select exactly one verified folder."):ui::tr(L"Storage test passed: connection, listing, write, read-back and deletion verified.");
                 // Connection testing reports its own actual response protocol,
                 // without changing any concurrently active sync-agent state.
                 std::istringstream stream(testOutput);std::string line;std::optional<WebdavObservation> last;
                 while(std::getline(stream,line)){if(!line.empty()&&line.back()=='\r')line.pop_back();if(auto observed=parse_webdav_observation(line))last=std::move(observed);}
-                if(last)message+=L"\n"+webdav_protocol_text(last->actual,last->fallback);if(selectedMode==3)message+=L"\n"+wps_test_transfer_text(testOutput);
+                if(last&&selectedMode!=3)message+=L"\n"+webdav_protocol_text(last->actual,last->fallback);
                 settings_message(message,1);
             }
             else{
@@ -6960,7 +6960,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto cleanupCheck=button(hstring(ui::chinese()?L"检查专用测试进程是否已退出":L"Check dedicated test child cleanup"));Automation::AutomationProperties::SetAutomationId(cleanupCheck,L"WpsSeedOnlyCleanupCheck");cleanupCheck.Click([this](auto&&,auto&&){safe([this]{seed_only_check_retained_cleanup();});});wpsActions.Children().Append(cleanupCheck);
 #endif
         auto wpsHistoryButton=button(L"File version history");wpsHistoryButton.HorizontalAlignment(HorizontalAlignment::Stretch);wpsHistoryButton.Click([this](auto&&,auto&&){choose_history_source(3);});wpsActions.Children().Append(wpsHistoryButton);wps.Children().Append(wpsActions);
-        wpsTestNote=subdued(L"Tests WPS 365 sign-in, listing, upload, read-back and deletion by writing one uniquely named temporary test file in the configured scope (prefers a team space) and removing it. It does not verify or change your synchronized files.");wps.Children().Append(wpsTestNote);
+        wpsTestNote=subdued(ui::chinese()?L"仅验证 WPS 登录和空间列表权限，不写入文件。如需写入测试，请进入 WPS 设置并明确选择单个已验证文件夹。":L"Verifies WPS sign-in and space listing without writing files. For a write test, open WPS setup and select exactly one verified folder.");wps.Children().Append(wpsTestNote);
         wps.Children().Append(subdued(L"Dot-prefixed or hidden local files are skipped. Files On-Demand requires an NTFS local folder and Windows Cloud Filter; online-only files may hydrate when opened, while files you create or edit locally remain ordinary files. File renames and moves are optimized; folder renames are applied as remove and recreate."));
         wpsConnectionHint=subdued(L"WPS 365 is connected. Disconnect before changing WPS 365 settings.");wpsConnectionHint.TextWrapping(TextWrapping::Wrap);wpsConnectionHint.Visibility(Visibility::Collapsed);wps.Children().Append(wpsConnectionHint);
         wpsCard=setting_card(L"WPS 365",L"Choose a scope, local folder and check interval.",wps);
