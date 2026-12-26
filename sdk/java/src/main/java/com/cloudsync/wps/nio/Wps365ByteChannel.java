@@ -36,6 +36,23 @@ final class Wps365ByteChannel implements SeekableByteChannel {
     Wps365ByteChannel(Wps365FileSystemProvider provider, Wps365Path path,
                       Wps365FileSystemProvider.Resolved parent, WpsFile existing, byte[] initial,
                       boolean readable, boolean writable, boolean append, boolean modified, boolean deleteOnClose) {
+        this(provider, path, parent, existing, initial, readable, writable, append, modified, deleteOnClose, false);
+    }
+
+    // Only the provider's freshly downloaded, checked array (or newly created
+    // empty array) is transferred here. Other internal callers retain the
+    // original defensive-copy constructor contract.
+    static Wps365ByteChannel fromOwnedInitial(Wps365FileSystemProvider provider, Wps365Path path,
+                      Wps365FileSystemProvider.Resolved parent, WpsFile existing, byte[] initial,
+                      boolean readable, boolean writable, boolean append, boolean modified, boolean deleteOnClose) {
+        return new Wps365ByteChannel(provider, path, parent, existing, initial,
+                readable, writable, append, modified, deleteOnClose, true);
+    }
+
+    private Wps365ByteChannel(Wps365FileSystemProvider provider, Wps365Path path,
+                      Wps365FileSystemProvider.Resolved parent, WpsFile existing, byte[] initial,
+                      boolean readable, boolean writable, boolean append, boolean modified, boolean deleteOnClose,
+                      boolean takeOwnership) {
         this.provider = provider;
         this.path = path;
         this.parent = parent;
@@ -43,7 +60,7 @@ final class Wps365ByteChannel implements SeekableByteChannel {
         this.readable = readable;
         this.writable = writable;
         this.deleteOnClose = deleteOnClose;
-        this.buf = Arrays.copyOf(initial, Math.max(initial.length, 32));
+        this.buf = takeOwnership && initial.length >= 32 ? initial : Arrays.copyOf(initial, Math.max(initial.length, 32));
         this.size = initial.length;
         this.pos = append ? size : 0;
         this.modified = modified;

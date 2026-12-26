@@ -115,6 +115,7 @@ final class MockWpsServer implements AutoCloseable {
     final AtomicInteger storageRequestsWithCookie = new AtomicInteger();
     final AtomicInteger storageRequests = new AtomicInteger();
     final AtomicInteger rapidLookups = new AtomicInteger();
+    final AtomicInteger rapidContextTickets = new AtomicInteger();
     final AtomicInteger rapidHits = new AtomicInteger();
     volatile int rapidLookupFault; // owned synthetic only: status, or malformed identity/disagreeing miss
     final AtomicInteger blockMerges = new AtomicInteger();
@@ -1352,6 +1353,7 @@ final class MockWpsServer implements AutoCloseable {
 
     private void handleCreateUpload(HttpExchange ex, byte[] body) throws IOException {
         Map<String, Object> b = Json.parseObject(new String(body, StandardCharsets.UTF_8));
+        if (b.containsKey("with_rapid") || b.containsKey("md5")) rapidContextTickets.incrementAndGet();
         String name = Json.string(b, "name");
         long fileId = Json.longValue(b, "file_id");
         String token = "t" + tokenSeq.incrementAndGet();

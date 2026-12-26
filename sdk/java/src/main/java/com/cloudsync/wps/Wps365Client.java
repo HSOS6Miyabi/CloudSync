@@ -82,14 +82,21 @@ public final class Wps365Client {
     private final WpsEmailCredentials wpsEmailCredentials;
     private final WpsEmailLoginClient wpsEmailLoginClient;
     private final boolean autoRelogin;
+    private final boolean enableRapidUpload;
     private volatile long lastCredentialLoginMillis;
 
     private record StorageResponse(int status, HttpHeaders headers, byte[] body) {}
 
     /** Create a client, loading a matching rotated session file when configured. */
     public Wps365Client(Wps365Config config) {
+        this(config, true);
+    }
+
+    /** Select whether automatic upload attempts the WPS rapid lookup; the default constructor remains enabled. */
+    public Wps365Client(Wps365Config config, boolean enableRapidUpload) {
         if (config == null) throw new IllegalArgumentException("config is required");
         this.config = config;
+        this.enableRapidUpload = enableRapidUpload;
         // Stable session key: cookie mode keys by the configured cookie;
         // credential-only modes key by the account identity + account base
         // (email preferred over NWAFU, matching login precedence). Rotated or
@@ -1184,7 +1191,7 @@ public final class Wps365Client {
         if (existing != null) {
             verifyUnchanged(existing, "before upload");
         } else {
-            Optional<WpsRapidUpload> rapid = strictUploadRapidLookup(size, digests.md5(), digests.sha1(), digests.sha256());
+            Optional<WpsRapidUpload> rapid = enableRapidUpload ? strictUploadRapidLookup(size, digests.md5(), digests.sha1(), digests.sha256()) : Optional.empty();
             if (rapid.isPresent()) {
                 // Some deployments expect the rapid-capable ticket context before accepting commit.
                 createUploadTicket(groupId, parentId, name, size, digests, null, true);
@@ -1204,7 +1211,7 @@ public final class Wps365Client {
                 return blockUpload(groupId, parentId, name, source, content, size, digests, null);
             }
         }
-        Map<String, Object> ticket = createUploadTicket(groupId, parentId, name, size, digests, existing, existing == null);
+        Map<String, Object> ticket = createUploadTicket(groupId, parentId, name, size, digests, existing, existing == null && enableRapidUpload);
         byte[] bytes;
         try {
             bytes = source == null ? content : Files.readAllBytes(source);
@@ -1218,7 +1225,7 @@ public final class Wps365Client {
         long size=held.size();Checksums.Digests digests=held.digests();
         if(existing!=null)verifyUnchanged(existing,"before upload");
         else{
-            Optional<WpsRapidUpload> rapid=strictUploadRapidLookup(size,digests.md5(),digests.sha1(),digests.sha256());
+            Optional<WpsRapidUpload> rapid=enableRapidUpload?strictUploadRapidLookup(size,digests.md5(),digests.sha1(),digests.sha256()):Optional.empty();
             if(rapid.isPresent()){
                 createUploadTicket(groupId,parentId,name,size,digests,null,true);
                 held.recheck();
@@ -1231,7 +1238,7 @@ public final class Wps365Client {
             if(size>=config.blockThresholdBytes())
                 return blockUpload(groupId,parentId,name,null,null,size,digests,held);
         }
-        Map<String,Object> ticket=createUploadTicket(groupId,parentId,name,size,digests,existing,existing==null);
+        Map<String,Object> ticket=createUploadTicket(groupId,parentId,name,size,digests,existing,existing==null&&enableRapidUpload);
         return uploadViaTicket(ticket,groupId,parentId,name,size,digests,null,held,existing);
     }
 

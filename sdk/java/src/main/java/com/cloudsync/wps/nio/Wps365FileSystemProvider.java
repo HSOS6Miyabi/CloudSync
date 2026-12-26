@@ -598,7 +598,7 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
             if (target == null) throw new NoSuchFileException(abs.toString());
             if (target.directory) throw new FileSystemException(abs.toString(), null, "Is a directory");
             byte[] data = downloadChecked(target, abs);
-            return new Wps365ByteChannel(this, abs, null, target.node, data, true, false, false, false, deleteOnClose);
+            return Wps365ByteChannel.fromOwnedInitial(this, abs, null, target.node, data, true, false, false, false, deleteOnClose);
         }
         if (abs.getNameCount() == 0) throw new FileSystemException(abs.toString(), null, "Cannot open the filesystem root as a file");
         Resolved parent = resolveParent(abs,target==null||deleteOnClose);
@@ -613,7 +613,7 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
             initial = downloadChecked(target, abs);
         }
         boolean modified = target == null || truncate;
-        return new Wps365ByteChannel(this, abs, parent, target == null ? null : target.node, initial,
+        return Wps365ByteChannel.fromOwnedInitial(this, abs, parent, target == null ? null : target.node, initial,
                 read, write, append, modified, deleteOnClose);
     }
 
