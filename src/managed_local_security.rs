@@ -254,6 +254,17 @@
    // Preserve the existing saved-seed move-stage rights and exclusive share.
    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT)
   }
+  // Only the fresh ordinary server history path calls this wrapper. The
+  // stage parent is an exact newly-created private history-copy directory;
+  // preserve native tempfile access/share/attributes, without DELETE access.
+  pub(crate) fn create_server_private_history_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_TEMPORARY};
+   let prefix="history-copy-";
+   let valid_parent=p.parent().and_then(Path::file_name).and_then(|s|s.to_str()).and_then(|s|s.strip_prefix(prefix)).is_some_and(|id|id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')));
+   let valid_leaf=p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(prefix)&&s.len()>prefix.len());
+   if !valid_parent||!valid_leaf{return Err(std::io::Error::other("server private history stage name refused"));}
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_TEMPORARY)
+  }
   pub(crate) fn create_wps_upload_archive_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_TEMPORARY};
    // Match tempfile 3.27 named Windows staging: read/write, sharing all,
