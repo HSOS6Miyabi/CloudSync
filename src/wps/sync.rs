@@ -2403,6 +2403,9 @@ impl WpsSync {
         if reporting&&roots.iter().any(|r|r.display.eq_ignore_ascii_case(model::WORK)){return Err(startup::explicit(Stage::Scope,Code::ReservedRoot))}
         ensure!(roots.iter().all(|r|!r.display.eq_ignore_ascii_case(model::WORK)),
             "a selected WPS root uses the reserved local metadata name .cloudsync-work; remote object has not been changed");
+        // Preserve the established display mapping, but qualify its final
+        // namespace before index writes or any local/provider projection.
+        prepare_active_root_displays(&mut roots)?;
         // Stable identity binding: account + numeric selected roots. Display
         // names and cookies are deliberately excluded.
         enter(Stage::Binding)?;
@@ -2475,17 +2478,6 @@ impl WpsSync {
                 let (path, data) = row?;
                 let item: Baseline = serde_json::from_str(&data).with_context(|| format!("decode WPS baseline {path}"))?;
                 baseline.insert(path, item);
-            }
-        }
-        // Root display labels are pinned only by ID. Keep names in memory for
-        // presentation; duplicate/colliding names are disambiguated by ID.
-        let mut used = HashSet::new();
-        for root_item in roots.iter_mut() {
-            let base = root_item.display.clone();
-            let mut suffix = if root_item.folder_id != 0 { root_item.folder_id } else { root_item.group_id };
-            while !used.insert(root_item.display.to_lowercase()) {
-                root_item.display = format!("{base} ({suffix})");
-                suffix = suffix.wrapping_add(1);
             }
         }
         enter(Stage::CloudProvider)?;
@@ -5301,6 +5293,72 @@ pub fn finish_retired_wps_keep_local(record:&crate::workspaces::Registration,con
     }
     let client=retire_local_recovery::bound_keep_local_client(record,config)?;
     detach_with_provider(&record.root,WpsCloud::start(&record.root,client)?)
+}
+
+/// For active sync only, preserve the established root label/order mapping.
+/// Numeric binding does not include display names; never silently remap an
+/// existing label to accommodate an otherwise ambiguous final namespace.
+fn prepare_active_root_displays(roots:&mut [Root])->Result<()> {
+    let mut identities=HashSet::new();
+    for root in roots.iter(){
+        ensure!(identities.insert((root.group_id,root.folder_id)),"WPS selection contains the same root identity more than once; select distinct roots");
+    }
+    // Exactly the previous display disambiguation loop and input order.
+    let mut used = HashSet::new();
+    for root_item in roots.iter_mut() {
+        let base = root_item.display.clone();
+        let mut suffix = if root_item.folder_id != 0 { root_item.folder_id } else { root_item.group_id };
+        while !used.insert(root_item.display.to_lowercase()) {
+            root_item.display = format!("{base} ({suffix})");
+            suffix = suffix.wrapping_add(1);
+        }
+    }
+    validate_final_root_displays(roots)
+}
+fn validate_final_root_displays(roots:&[Root])->Result<()> {
+    let mut exact=HashSet::new();
+    for root in roots{
+        ensure!(exact.insert(root.display.as_str()),"WPS selected roots share a final local display path; select distinct roots");
+    }
+    #[cfg(windows)]{
+        use std::cmp::Ordering;
+        use windows_sys::Win32::Globalization::{CompareStringOrdinal,CSTR_EQUAL,CSTR_GREATER_THAN,CSTR_LESS_THAN};
+        let mut labels=roots.iter().map(|r|r.display.encode_utf16().collect::<Vec<_>>()).collect::<Vec<_>>();
+        // Current sanitized labels are bounded and nonempty. Do not ask a
+        // locale or a guessed Unicode normalization to determine equality.
+        ensure!(labels.iter().all(|s|!s.is_empty()&&s.len()<=i32::MAX as usize),"WPS final root label unavailable");
+        let compare=|a:&[u16],b:&[u16]|unsafe{CompareStringOrdinal(a.as_ptr(),a.len() as i32,b.as_ptr(),b.len() as i32,1)};
+        let mut unavailable=false;
+        labels.sort_unstable_by(|a,b|match compare(a,b){
+            CSTR_LESS_THAN=>Ordering::Less,CSTR_GREATER_THAN=>Ordering::Greater,CSTR_EQUAL=>Ordering::Equal,
+            _=>{unavailable=true;a.cmp(b)},
+        });
+        ensure!(!unavailable,"WPS Windows root label comparison unavailable");
+        for pair in labels.windows(2){
+            // Conservatively refuse OS ordinal case-equivalence, even on a
+            // case-sensitive directory. No claim of volume-specific alias proof.
+            ensure!(compare(&pair[0],&pair[1])==CSTR_LESS_THAN,"WPS selected roots share an ambiguous Windows local display path; select distinct roots");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn active_root_display_mapping_preserves_existing_suffixes_and_refuses_ambiguous_final_labels()->Result<()> {
+    let root=|name:&str,group_id:i64,folder_id:i64|Root{display:safe_segment(name,folder_id),group_id,folder_id};
+    let mut roots=vec![root("Docs",1,2),root("docs",1,3),root("docs (3)",1,4),root("A?",2,5),root("A*",2,6),root("羊",3,7),root("青",3,8)];
+    let identities=roots.iter().map(|r|(r.group_id,r.folder_id)).collect::<Vec<_>>();
+    prepare_active_root_displays(&mut roots)?;
+    assert_eq!(roots.iter().map(|r|r.display.as_str()).collect::<Vec<_>>(),vec!["Docs","docs (3)","docs (3) (4)","A_","A_ (6)","羊","青"]);
+    assert_eq!(roots.iter().map(|r|(r.group_id,r.folder_id)).collect::<Vec<_>>(),identities);
+    let mut repeated=vec![root("first",1,2),root("second",1,2)];
+    assert!(prepare_active_root_displays(&mut repeated).is_err());
+    assert!(validate_final_root_displays(&[root("same",1,2),root("same",1,3)]).is_err());
+    #[cfg(windows)]
+    assert!(validate_final_root_displays(&[root("Case",1,2),root("case",1,3)]).is_err());
+    assert!(validate_final_root_displays(&[root("Case",1,2),root("Case2",1,3)]).is_ok());
+    Ok(())
 }
 
 fn resolve_roots(config: &Config, options: &Options, spaces: &[WpsSpace], client: &WpsClient) -> Result<Vec<Root>> {
