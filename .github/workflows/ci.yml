@@ -204,6 +204,8 @@ jobs:
         run: |
           pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected idle -Language en-US
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyUnstarted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload rendered Windows screenshots

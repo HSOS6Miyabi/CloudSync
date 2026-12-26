@@ -113,6 +113,12 @@ fn check_unclaimed(records:&[Registration],except:Option<&str>,path:&Path)->Resu
     ensure!(existing,"workspace parent unavailable");
     Ok(())
 }
+#[cfg(windows)]
+pub(crate) struct DetachLocks {
+    held: Vec<File>,
+    pub(crate) unstarted: bool,
+}
+
 impl Registry{
     pub fn user()->Result<Self>{
         let directory=std::env::var_os("LOCALAPPDATA").context("desktop workspace directory unavailable")?;
@@ -253,17 +259,21 @@ impl Registry{
     // have no lock files at all. Only permit a read-only plain-tree check
     // in that case, never start a provider or revert a placeholder.
     #[cfg(windows)]
-    pub(crate) fn lock_detach_pair(root:&Path,state:&Path)->Result<Option<Vec<File>>>{
+    pub(crate) fn lock_detach_pair(root:&Path,state:&Path)->Result<DetachLocks>{
         for path in [root.join(crate::model::WORK).join("instance.lock"),state.join("instance.lock")]{
             match fs::symlink_metadata(path){
-                Ok(_)=>return Self::lock_existing_pair(root,state).map(Some),
+                Ok(_)=>return Ok(DetachLocks{held:Self::lock_existing_pair(root,state)?,unstarted:false}),
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
                 Err(e)=>return Err(e.into()),
             }
         }
+        let held=crate::model::hold_unstarted_layout(root,state)?;
         crate::cloud::ensure_retirement_unregistered_root(root)?;
         crate::cloud::ensure_plain_tree(root)?;
-        Ok(None)
+        // Scanning a large ordinary tree can take time. Recheck that no
+        // instance or database appeared while the scan was in progress.
+        crate::model::hold_unstarted_layout(root,state)?;
+        Ok(DetachLocks{held,unstarted:true})
     }
     // Lock the same existing files as Workspace::open without creating a
     // missing index or accepting a renamed/replaced lock during maintenance.
@@ -385,11 +395,18 @@ impl Registry{
     }
     #[cfg(windows)]
     fn qualify_preserved_tree(record:&Registration)->Result<Vec<File>>{
-        let held=Self::existing_workspace_locks(record)?;
         crate::cloud::expose_placeholders()?;
-        crate::cloud::ensure_retirement_unregistered_root(&record.root)?;
-        crate::cloud::ensure_plain_tree(&record.root)?;
-        Ok(held)
+        let locks=Self::lock_detach_pair(&record.root,&record.state)?;
+        if locks.unstarted{
+            // Direct publishes its registration only after successful open.
+            ensure!(matches!(record.mode.as_str(),"native"|"wps"|"restic"),
+                "registered workspace has lost its instance locks");
+        }else{
+            crate::cloud::ensure_retirement_unregistered_root(&record.root)?;
+            crate::cloud::ensure_plain_tree(&record.root)?;
+        }
+        if record.mode=="wps"{crate::wps::sync::check_removal_journals(&record.state)?;}
+        Ok(locks.held)
     }
     #[cfg(windows)]
     pub fn retire_preserve(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
@@ -674,6 +691,7 @@ impl Registry{
         let mut records=self.list_unlocked()?;
         let mut leases=Vec::new();
         let mut plain_only=std::collections::HashSet::new();
+        let mut unstarted=std::collections::HashSet::new();
         // Preflight all profiles before changing the first one. Retained
         // locks also cover independent CLI writers without a desktop profile.
         for r in &records{
@@ -684,10 +702,13 @@ impl Registry{
                 "workspace or index unavailable: {}",r.profile);
             leases.push(self.profile_lock_under_registry(&r.profile,false,true)?);
             leases.push(self.profile_lock_under_registry(&r.profile,true,true)?);
-            match Self::lock_detach_pair(&r.root,&r.state)?{
-                Some(pair)=>leases.extend(pair),
-                None=>{plain_only.insert(r.profile.clone());}
+            let pair=Self::lock_detach_pair(&r.root,&r.state)?;
+            if pair.unstarted{
+                ensure!(r.mode!="direct","Direct workspace has lost its instance locks");
+                unstarted.insert(r.profile.clone());
+                plain_only.insert(r.profile.clone());
             }
+            leases.extend(pair.held);
             if r.mode=="wps"{crate::wps::sync::check_removal_journals(&r.state)?;}
             if crate::cloud::owned_root(&r.root)?{
                 ensure!(r.mode!="restic"&&!plain_only.contains(&r.profile),
@@ -699,6 +720,11 @@ impl Registry{
                 plain_only.insert(r.profile.clone());
             }
         }
+        // No instance lock exists for these records. An independent CLI can
+        // create one while other profiles are being checked.
+        for r in records.iter().filter(|r|unstarted.contains(&r.profile)){
+            crate::model::hold_unstarted_layout(&r.root,&r.state)?;
+        }
         for r in records.iter_mut().filter(|r|r.cloud){
             ensure!(identity(&r.root)?==r.root_id&&identity(&r.state)?==r.state_id,
                 "workspace or index changed during uninstall");
@@ -707,6 +733,9 @@ impl Registry{
                 crate::cloud::ensure_plain_tree(&r.root)?;
             }else{
                 crate::cloud::detach(&r.root,None,None)?;
+            }
+            if unstarted.contains(&r.profile){
+                crate::model::hold_unstarted_layout(&r.root,&r.state)?;
             }
             r.cloud=false;self.save(r)?;
         }
@@ -1096,3 +1125,6 @@ mod retirement_cloud_pending_tests{
 
 #[cfg(test)]
 mod renamed_binding_tests;
+
+#[cfg(all(test,windows))]
+mod unstarted_retirement_tests;

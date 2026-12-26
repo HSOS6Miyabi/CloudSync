@@ -72,6 +72,47 @@ fn internal_marker(state:&Path,allow_create:bool)->Result<()>{
     Ok(())
 }
 
+/// No instance locks is only a valid first-open state if the metadata still
+/// has exactly the shape produced by prepare_state_directory. In particular,
+/// never infer a fresh workspace just because both lock files disappeared.
+#[cfg(windows)]
+pub(crate) fn hold_unstarted_layout(root:&Path,state:&Path)->Result<Vec<File>>{
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
+    let work=root.join(WORK);
+    let internal=state==work.join(INTERNAL_INDEX);
+    let mut held=vec![ordinary_directory_lease(root)?,ordinary_directory_lease(state)?];
+    ensure!(root.canonicalize()?==root&&state.canonicalize()?==state&&root!=state
+        &&!root.starts_with(state)&&(internal||!state.starts_with(root)),
+        "unverified workspace or index layout");
+    match fs::symlink_metadata(&work){
+        Ok(_)=>{
+            held.push(ordinary_directory_lease(&work)?);
+            for entry in fs::read_dir(&work)?{
+                ensure!(internal&&entry?.path()==state,"workspace metadata exists without instance locks");
+            }
+        }
+        Err(e) if !internal&&e.kind()==std::io::ErrorKind::NotFound=>{}
+        Err(e)=>return Err(e.into()),
+    }
+    if internal{
+        let marker=state.join(INTERNAL_MARKER);
+        let mut file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&marker)?;
+        ordinary_handle_identity(&file,false)?;
+        let mut bytes=[0u8;INTERNAL_MARKER_CONTENT.len()];
+        ensure!(file.metadata()?.len()==bytes.len() as u64,"invalid internal index owner marker");
+        file.read_exact(&mut bytes)?;
+        ensure!(bytes.as_slice()==INTERNAL_MARKER_CONTENT,"invalid internal index owner marker");
+        held.push(file);
+    }
+    for entry in fs::read_dir(state)?{
+        ensure!(internal&&entry?.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER),
+            "index metadata exists without instance locks");
+    }
+    Ok(held)
+}
+
 /// The only supported overlapping index path is the already-reserved
 /// root/.cloudsync-work/index. Verify intent, canonical location and ownership
 /// before opening state, and keep all existing external indexes untouched.
@@ -205,7 +246,7 @@ impl Workspace {
             ensure!(path.is_absolute(),"saved-seed test requires absolute existing workspace paths");
             let ancestors=path.ancestors().filter(|p|p.is_absolute()).collect::<Vec<_>>();
             ensure!(!ancestors.is_empty()&&ancestors.len()<=64,"saved-seed test ancestor bound");
-            for ancestor in ancestors.into_iter().rev(){preflight.push(wps_session_directory_lease(ancestor)?);}
+            for ancestor in ancestors.into_iter().rev(){preflight.push(ordinary_directory_lease(ancestor)?);}
             crate::managed_local_security::local_ntfs(path)?;
         }
         crate::managed_local_security::private_dir(state)?;
@@ -220,7 +261,7 @@ impl Workspace {
                 Ok(_)=>{
                     let f=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_READ_DATA).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
                         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
-                    let _=wps_session_handle_identity(&f,false)?;
+                    let _=ordinary_handle_identity(&f,false)?;
                     preflight.push(f);
                 }
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{}
@@ -246,8 +287,8 @@ impl Workspace {
             let ancestors=path.ancestors().filter(|p|p.is_absolute()).collect::<Vec<_>>();
             ensure!(!ancestors.is_empty()&&ancestors.len()<=64,"WPS session state ancestor bound");
             for ancestor in ancestors.into_iter().rev(){
-                let lease=wps_session_directory_lease(ancestor)?;
-                if ancestor==path{leaf_ids.push(wps_session_handle_identity(&lease,true)?);}
+                let lease=ordinary_directory_lease(ancestor)?;
+                if ancestor==path{leaf_ids.push(ordinary_handle_identity(&lease,true)?);}
                 leases.push(lease);
             }
         }
@@ -817,25 +858,25 @@ pub(crate) struct WpsSessionCacheOwner{
     state_lock:File,
 }
 #[cfg(windows)]
-fn wps_session_handle_identity(file:&File,directory:bool)->Result<String>{
+fn ordinary_handle_identity(file:&File,directory:bool)->Result<String>{
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
     let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
     ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}!=0 &&
         info.dwFileAttributes&0x400==0 && ((info.dwFileAttributes&0x10)!=0)==directory &&
         (directory||info.nNumberOfLinks==1)&&info.dwVolumeSerialNumber!=0&&
-        (info.nFileIndexHigh!=0||info.nFileIndexLow!=0),"WPS session ordinary handle identity unavailable");
+        (info.nFileIndexHigh!=0||info.nFileIndexLow!=0),"ordinary handle identity unavailable");
     Ok(format!("{:08x}:{:08x}{:08x}",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow))
 }
 #[cfg(windows)]
-pub(crate) fn wps_session_directory_lease(path:&Path)->Result<File>{
+pub(crate) fn ordinary_directory_lease(path:&Path)->Result<File>{
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
     // Attribute-only handles do not enforce the no-delete share mode.
     let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY)
         .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-    let _=wps_session_handle_identity(&file,true)?;
+    let _=ordinary_handle_identity(&file,true)?;
     Ok(file)
 }
 #[cfg(windows)]
@@ -844,7 +885,7 @@ fn wps_session_lock_name_lease(path:&Path,original:&File)->Result<File>{
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_DATA,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
     let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_READ_DATA)
         .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-    ensure!(wps_session_handle_identity(&file,false)?==wps_session_handle_identity(original,false)?,
+    ensure!(ordinary_handle_identity(&file,false)?==ordinary_handle_identity(original,false)?,
         "WPS session exclusive lock identity changed");Ok(file)
 }
 #[cfg(windows)]
@@ -852,7 +893,7 @@ impl WpsSessionCacheOwner{
     pub(crate) fn verify(&self)->Result<()>{
         self.workspace.verify()?;
         ensure!(!self.leases.is_empty(),"WPS session ancestor lease unavailable");
-        for lease in &self.leases{let _=wps_session_handle_identity(lease,true)?;}
+        for lease in &self.leases{let _=ordinary_handle_identity(lease,true)?;}
         for path in [&self.workspace.root,&self.workspace.work,&self.workspace.state]{
             crate::managed_local_security::local_ntfs(path)?;
         }
@@ -862,8 +903,8 @@ impl WpsSessionCacheOwner{
             "WPS session state owner changed");
         crate::managed_local_security::private_dir(&self.workspace.state)?;
         let locks=self.workspace._locks.as_ref().context("WPS session exclusive state lock absent")?;
-        ensure!(wps_session_handle_identity(&self.work_lock,false)?==wps_session_handle_identity(&locks.0,false)?&&
-            wps_session_handle_identity(&self.state_lock,false)?==wps_session_handle_identity(&locks.1,false)?,
+        ensure!(ordinary_handle_identity(&self.work_lock,false)?==ordinary_handle_identity(&locks.0,false)?&&
+            ordinary_handle_identity(&self.state_lock,false)?==ordinary_handle_identity(&locks.1,false)?,
             "WPS session exclusive work or state lock changed");
         Ok(())
     }
@@ -873,8 +914,8 @@ impl WpsSessionCacheOwner{
     pub(crate) fn hold_seed_only_child_directory(&self,path:&Path)->Result<File>{
         self.verify()?;
         ensure!(path.parent()==Some(self.workspace.root.as_path()),"saved-seed publication parent outside qualified root");
-        let lease=wps_session_directory_lease(path)?;
-        ensure!(wps_session_handle_identity(&lease,true)?==crate::managed_local_security::identity(path,true)?,
+        let lease=ordinary_directory_lease(path)?;
+        ensure!(ordinary_handle_identity(&lease,true)?==crate::managed_local_security::identity(path,true)?,
             "saved-seed publication parent changed");
         Ok(lease)
     }

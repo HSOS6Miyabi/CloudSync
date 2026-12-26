@@ -1869,6 +1869,28 @@ mod windows_cloud {
     }
 
     #[test]
+    fn wps_detach_cannot_treat_a_lockless_existing_index_as_unstarted() {
+        if !live() { return; }
+        let mock = MockWps::start();
+        let temp = tempfile::tempdir().unwrap();
+        let (root,state) = new_root(&temp,"lockless-history");
+        fs::create_dir(&state).unwrap();
+        let db_path = state.join("wps-sync.db");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            INSERT INTO wps_meta VALUES('binding','existing-workspace')").unwrap();
+        drop(db);
+        let before = fs::read(&db_path).unwrap();
+        let cfg = config(&mock, true);
+        assert!(cloudsync::wps::detach(&root,&state,&cfg).is_err(),
+            "missing both locks must not be treated as a first launch when an index exists");
+        assert_eq!(fs::read(&db_path).unwrap(),before);
+        assert!(!root.join(cloudsync::model::WORK).exists());
+        assert!(!state.join("instance.lock").exists());
+        assert!(mock.blob_requests().is_empty());
+    }
+
+    #[test]
     fn wps_detach_plain_unstarted_workspace_does_not_create_metadata() {
         if !live() { return; }
         let mock = MockWps::start();

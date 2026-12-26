@@ -760,7 +760,7 @@ fn seed_only_verify_parent(file:&fs::File,path:&Path,private:bool)->Result<()>{
 #[cfg(windows)]
 fn seed_only_hold_archive_parent(path:&Path)->Result<fs::File>{
     crate::managed_local_security::private_dir(path)?;
-    let file=crate::model::wps_session_directory_lease(path)?;
+    let file=crate::model::ordinary_directory_lease(path)?;
     seed_only_verify_parent(&file,path,true)?;Ok(file)
 }
 struct SeedOnlyHeldOriginal{file:fs::File,_parent:fs::File,path:PathBuf,entry:Entry,physical:String}
@@ -1224,7 +1224,7 @@ fn recovery_full_id(file:&fs::File)->Result<String>{
 }
 #[cfg(windows)]
 fn recovery_directory(path:&Path,private:bool)->Result<fs::File>{
- let file=crate::model::wps_session_directory_lease(path)?;
+ let file=crate::model::ordinary_directory_lease(path)?;
  seed_only_verify_parent(&file,path,private)?;Ok(file)
 }
 #[cfg(windows)]
@@ -4800,7 +4800,7 @@ pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
         // exclusive locks through hydration, reversion and unregistration.
         let locks=crate::workspaces::Registry::lock_detach_pair(&root,&state)?;
         check_removal_journals(&state)?;
-        if locks.is_none() || !cloud::owned_root(&root)? {
+        if locks.unstarted || !cloud::owned_root(&root)? {
             return cloud::finish_machine_terminal_if_plain(&root);
         }
         let config=config.clone();
