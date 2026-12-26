@@ -103,6 +103,7 @@ try {
         Assert ((Get-Value $hklm "Software\Classes\CLSID\$clsid" 'DisableProcessIsolation') -eq 1) 'HKLM DisableProcessIsolation missing'
         Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Fallback' '.jpg') -ieq '{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}') 'default image thumbnail provider was not preserved'
         Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\ExtractImage' '.pptx') -ieq $extractExpected) 'effective .pptx extractor was not preserved'
+        Assert ((Get-Value $hkcr $pptxExtract) -ieq $extractExpected) 'registration changed the native .pptx extractor'
         Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Original' '.bmp') -eq $bmpExpected) 'pre-existing .bmp thumbnail handler was not preserved'
         Assert ((Get-Value $hkcu $bmpIface) -eq $clsid) '.bmp handler was not overridden'
         Assert ((Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a41}') 'existing Exclude context verb was not registered'
@@ -111,6 +112,7 @@ try {
         Assert ((Get-Value $hkcu "Software\Classes\.jpg\ShellEx\$iface") -eq $clsid) 'repeat registration lost the thumbnail handler'
         Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Original' '.bmp') -eq $bmpExpected) 'repeat registration overwrote the saved previous handler'
         Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\ExtractImage' '.pptx') -ieq $extractExpected) 'repeat registration overwrote the saved .pptx extractor'
+        Assert ((Get-Value $hkcr $pptxExtract) -ieq $extractExpected) 'repeat registration changed the native .pptx extractor'
         Assert ((Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a41}') 'repeat registration lost context verbs'
         Run-Register -Remove
         $registerAttempted = $false
