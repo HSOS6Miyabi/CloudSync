@@ -9092,13 +9092,22 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 if(probe){
                     if(!name.starts_with(L"CloudSync-")||name.size()>80||
                        name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")!=std::wstring::npos||
-                       (args[4]!=L"check"&&args[4]!=L"write-direct"&&args[4]!=L"write-rapid"&&args[4]!=L"sync-pair"&&args[4]!=L"sync-revision"))return 64;
+                       (args[4]!=L"check"&&args[4]!=L"write-direct"&&args[4]!=L"write-rapid"&&args[4]!=L"sync-pair"&&args[4]!=L"sync-revision"&&args[4]!=L"sync-placeholder"))return 64;
                     auto report=[](std::string const& text){
                         DWORD written{};
                         WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),text.data(),static_cast<DWORD>(text.size()),&written,nullptr);
                     };
                     try{
-                        auto output=run_agent(L"wps-probe-folder --storage "+quote(config)+L" --folder "+quote(name)+L" --mode "+args[4],L"",config);
+                        const bool placeholder=args[4]==L"sync-placeholder";
+                        // This debug-only invocation exits immediately after the child. Do not
+                        // let an inherited opt-in alter an ordinary pair or revision probe.
+                        if(!SetEnvironmentVariableW(L"CS_OWNED_WPS_PAIR_FOD",placeholder?L"verify-placeholder-detach-v1":nullptr)
+                            &&(placeholder||GetLastError()!=ERROR_ENVVAR_NOT_FOUND))return 66;
+                        auto output=run_agent(L"wps-probe-folder --storage "+quote(config)+L" --folder "+quote(name)+L" --mode "+(placeholder?std::wstring(L"sync-pair"):args[4]),L"",config);
+                        if(placeholder){
+                            if(output.find("WPS PLACEHOLDER DETACH VERIFIED")==std::string::npos)return 66;
+                            report("sync-placeholder verified");return 0;
+                        }
                         if(output.find("WPS PROBE EMPTY")!=std::string::npos)report("empty");
                         else if(output.find("WPS REVISION VERIFIED")!=std::string::npos)report("sync-revision verified");
                         else if(output.find("WPS PAIR VERIFIED")!=std::string::npos)report("sync-pair verified");
@@ -9108,7 +9117,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                         return 0;
                     }catch(std::exception const& e){
                         std::string line=e.what();
-                        if(args[4]==L"sync-pair"||args[4]==L"sync-revision"){
+                        if(args[4]==L"sync-pair"||args[4]==L"sync-revision"||args[4]==L"sync-placeholder"){
                             auto pos=line.find("stage=pair-");
                             if(pos!=std::string::npos){
                                 auto stage=line.substr(pos+6,48);

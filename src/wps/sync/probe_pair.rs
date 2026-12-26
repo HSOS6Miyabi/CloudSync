@@ -9,6 +9,7 @@ enum Pass {
     Empty,
     Upload,
     Download,
+    Placeholder,
     Reopen,
     Update,
     Pull,
@@ -29,6 +30,10 @@ impl Drop for Reset {
 }
 pub(super) fn active() -> bool {
     EXPECTED.with_borrow(Option::is_some)
+}
+
+pub(super) fn placeholder_pass() -> bool {
+    EXPECTED.with_borrow(|e| e.as_ref().is_some_and(|v| v.pass == Pass::Placeholder))
 }
 
 pub(super) fn check_snapshot(
@@ -78,7 +83,8 @@ pub(super) fn check_plan(actions: &[Action]) -> Result<()> {
         ensure!(
             match (e.pass, actions) {
                 (Pass::Empty | Pass::Reopen, []) => true,
-                (Pass::Upload, [Action::UploadNew { path }])
+                (Pass::Placeholder, [Action::CreatePlaceholder { path }])
+                | (Pass::Upload, [Action::UploadNew { path }])
                 | (Pass::Update, [Action::UpdateFile { path }])
                 | (Pass::Download | Pass::Pull, [Action::DownloadFile { path }]) => path == &e.path,
                 _ => false,
@@ -118,7 +124,14 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         };
         empty()?;
         stage = "stage=pair-workspace";
-        let temp = tempfile::tempdir()?;
+        let fod = match std::env::var_os("CS_OWNED_WPS_PAIR_FOD") {
+            None => false,
+            Some(v) if cfg!(windows) && !revise && v == "verify-placeholder-detach-v1" => true,
+            _ => bail!("unexpected placeholder request"),
+        };
+        let mut temp = tempfile::tempdir()?;
+        // Never recursively clean up an uncertain or still-registered Cloud Filter root.
+        temp.disable_cleanup(fod);
         for dir in ["A", "A-state", "B", "B-state"] {
             fs::create_dir(temp.path().join(dir))?;
         }
@@ -150,6 +163,11 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         let open = |side: &str| -> Result<WpsSync> {
             let root = temp.path().join(side);
             let state = temp.path().join(format!("{side}-state"));
+            let use_cloud = fod && side == "B";
+            let mut scoped = scoped.clone();
+            if use_cloud {
+                scoped.options.insert("cloud_files".into(), "true".into());
+            }
             let client = WpsClient::from_config(config, None)?;
             let sync = WpsSync::open_staged_inner(
                 &root,
@@ -167,7 +185,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                     && sync.roots[0].folder_id == parent
                     && !sync.options.delete_local
                     && !sync.options.delete_remote
-                    && sync.provider.is_none(),
+                    && sync.provider.is_some() == use_cloud,
                 "root"
             );
             Ok(sync)
@@ -205,10 +223,38 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         let receipt = verify(&a, &bytes)?;
         drop(a);
         stage = "stage=pair-download";
-        set(Pass::Download, Some(receipt), None, &hash);
+        set(if fod { Pass::Placeholder } else { Pass::Download }, Some(receipt), None, &hash);
         let mut b = open("B")?;
         b.sync(true)?;
-        ensure!(verify(&b, &bytes)? == receipt, "receipt");
+        if fod {
+            #[cfg(windows)]
+            {
+                stage = "stage=pair-placeholder";
+                let file = b.w.path(&path)?;
+                let base = b.baseline.get(&path).context("file baseline")?;
+                let id = cloud::wps_placeholder_at(&file, &path)?.context("placeholder")?;
+                ensure!(
+                    cloud::owned_root(&b.w.root)? && cloud::is_placeholder(&file)
+                        && cloud::placeholder_on_disk_bytes(&file)? == Some(0)
+                        && id.provider == WpsIdentity::PROVIDER && id.path == path
+                        && id.group_id == group && (id.file_id, id.fver) == receipt
+                        && id.size == bytes.len() as u64 && id.remote_mtime == base.remote_mtime
+                        && id.fsha == base.fsha && base.hash == id.hash()
+                        && b.baseline.len() == 1 && base.kind == "file"
+                        && base.size == id.size && base.remote_size == id.size
+                        && base.remote_name == name && base.parent_id == parent
+                        && base.group_id == group && (base.remote_id, base.fver) == receipt,
+                    "unverified placeholder"
+                );
+                stage = "stage=pair-detach";
+                b.detach()?;
+                cloud::ensure_retirement_unregistered_root(&b.w.root)?;
+                cloud::ensure_plain_tree(&b.w.root)?;
+                ensure!(!cloud::is_placeholder(&file) && fs::read(&file)? == bytes, "local bytes");
+            }
+        } else {
+            ensure!(verify(&b, &bytes)? == receipt, "receipt");
+        }
         drop(b);
         stage = "stage=pair-reopen";
         set(
@@ -335,6 +381,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                 "absence"
             );
             empty()?;
+            if fod { println!("WPS PLACEHOLDER DETACH VERIFIED"); }
             return Ok(());
         }
         bail!("missing revision")

@@ -2020,7 +2020,7 @@ impl WpsSync {
         enter(Stage::SignIn);
         #[cfg(debug_assertions)]
         let info = if probe_pair::active() {
-            ensure!(!client.transform_active() && !options.cloud_files && !cloud::owned_root(&w.root)?, "probe workspace");
+            ensure!(!client.transform_active() && options.cloud_files == probe_pair::placeholder_pass() && !cloud::owned_root(&w.root)?, "probe workspace");
             client.login_info()?
         } else { client.authenticate().context("sign in to WPS")? };
         #[cfg(not(debug_assertions))]
