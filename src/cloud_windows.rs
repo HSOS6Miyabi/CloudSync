@@ -529,8 +529,14 @@ pub fn machine_runtime_admission()->Result<Option<std::fs::File>>{
     Ok(Some(machine_witness::acquire_admission(&base)?))
 }
 pub(crate) fn finish_machine_terminal_if_plain(root:&Path)->Result<()>{
-    if let Some(witness)=begin_machine_terminal(root,false)?{witness.finish_terminal(strict_machine_absence)?;}
-    Ok(())
+    finish_detach(root,begin_machine_terminal(root,false)?)
+}
+// Legacy installs have no witness, but need the same proof of absence.
+fn finish_detach(root:&Path,witness:Option<MachineWitness>)->Result<()>{
+    match witness{
+        Some(witness)=>witness.finish_terminal(strict_machine_absence),
+        None=>strict_machine_absence(root),
+    }
 }
 pub(crate) fn ensure_retirement_unregistered_root(root:&Path)->Result<()>{
     ensure!(hr(unsafe{cs_sync_root_definitely_absent(wide(root).as_ptr())})?==0
@@ -538,8 +544,7 @@ pub(crate) fn ensure_retirement_unregistered_root(root:&Path)->Result<()>{
     Ok(())
 }
 fn strict_machine_absence(root:&Path)->Result<()>{
-    ensure!(hr(unsafe{cs_sync_root_definitely_absent(wide(root).as_ptr())})?==0
-        &&!explorer_registered(root)?,"Cloud Filter or Explorer registration remains or is unknown");
+    ensure_retirement_unregistered_root(root)?;
     ensure_plain_tree(root)
 }
 fn arm_machine_witness(root:&Path)->Result<Option<MachineWitness>>{
@@ -720,10 +725,7 @@ impl Drop for Provider{
 pub fn unregister(root:&Path)->Result<()>{
     let witness=begin_machine_terminal(root,true)?;
     hr(unsafe{cs_unregister(wide(root).as_ptr())})?;
-    ensure!(!owned_root(root)?,"CloudSync sync root remains registered");
-    ensure_plain_tree(root)?;
-    if let Some(witness)=witness{witness.finish_terminal(strict_machine_absence)?;}
-    Ok(())
+    finish_detach(root,witness)
 }
 pub fn owned_root(root:&Path)->Result<bool>{
     Ok(hr(unsafe{cs_root_owned(wide(root).as_ptr())})?==0)
@@ -807,13 +809,7 @@ pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<(
     if !owned_root(&root)?{
         use std::os::windows::fs::MetadataExt;
         ensure!(std::fs::symlink_metadata(&root)?.file_attributes()&SPECIAL_ATTRS==0,"unresolved sync root");
-        ensure_plain_tree(&root)?;
-        // Only a machine-qualified exact leftover marker may be completed;
-        // foreign/enclosing/Shell-only registrations cannot be guessed away.
-        if let Some(witness)=begin_machine_terminal(&root,false)?{
-            witness.finish_terminal(strict_machine_absence)?;
-        }
-        return Ok(());
+        return finish_machine_terminal_if_plain(&root);
     }
     let mut provider=if let Some(endpoint)=endpoint{
         let token=token.ok_or_else(||anyhow::anyhow!("access token required to download online-only files"))?;

@@ -482,7 +482,14 @@ impl Registry{
     }
     pub fn detached(&self,profile:&str)->Result<()>{
         let _lock=self.lock()?;
-        if let Some(mut r)=self.list_unlocked()?.into_iter().find(|r|r.profile==profile){ensure!(!r.retired,"workspace is retired");r.cloud=false;self.save(&r)?;}
+        if let Some(mut r)=self.list_unlocked()?.into_iter().find(|r|r.profile==profile){ensure!(!r.retired,"workspace is retired");
+            if r.cloud{
+                ensure!(identity(&r.root)?==r.root_id&&identity(&r.state)?==r.state_id,"workspace or index changed during detach");
+                #[cfg(windows)]
+                crate::cloud::ensure_retirement_unregistered_root(&r.root)?;
+                r.cloud=false;self.save(&r)?;
+            }
+        }
         Ok(())
     }
     pub fn select(&self,path:&Path)->Result<Selection>{
@@ -689,6 +696,19 @@ mod retirement_tests{
         assert_eq!(fs::read(root.join("local")).unwrap(),b"local");
         assert_eq!(fs::read(state.join("direct.db")).unwrap(),b"index-fixture");
         assert_eq!(fs::read(peer.join("remote")).unwrap(),b"remote");
+    }
+    #[test]
+    fn detach_rejects_replacement_root_without_clearing_cloud_binding(){
+        let t=tempfile::tempdir().unwrap();
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        reg.register("fixture",&root,&state,"wps",true).unwrap();
+        let record=reg.directory.join("fixture.json");let raw=fs::read(&record).unwrap();
+        fs::rename(&root,t.path().join("original")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(reg.detached("fixture").is_err());
+        assert_eq!(fs::read(&record).unwrap(),raw);
     }
     #[test]
     fn retirement_legacy_record_and_cloud_hold(){

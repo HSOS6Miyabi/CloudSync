@@ -4701,9 +4701,7 @@ pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
         let root = root.canonicalize().context("open WPS sync root")?;
         ensure!(root.is_dir(), "WPS sync root must be a directory");
         if !cloud::owned_root(&root)? {
-            cloud::ensure_plain_tree(&root)?;
-            cloud::finish_machine_terminal_if_plain(&root)?;
-            return Ok(());
+            return cloud::finish_machine_terminal_if_plain(&root);
         }
         let client = Arc::new(WpsClient::from_config(config, Some(state))?);
         detach_with_bound_client(&root,client)
@@ -4728,8 +4726,6 @@ pub fn finish_retired_wps_keep_local(record:&crate::workspaces::Registration,con
     if !cloud::owned_root(&record.root)?{
         // Explicit completion of an already-detached exact root needs no
         // network or guessed account; strictly verify both registrations.
-        cloud::ensure_retirement_unregistered_root(&record.root)?;
-        cloud::ensure_plain_tree(&record.root)?;
         return cloud::finish_machine_terminal_if_plain(&record.root)
     }
     let client=retire_local_recovery::bound_keep_local_client(record,config)?;

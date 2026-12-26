@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <sddl.h>
 #ifdef CLOUDSYNC_WPS_PENDING_RECOVERY_ONLY
 #error Historical owner-specific pending recovery was retired; no generic replacement authority.
 #endif
@@ -37,6 +38,7 @@
 #include <fstream>
 #include <string>
 #include "agent_line_framer.h"
+#include "agent_exit_drain_contract.h"
 #include "local_build_identity_label.h"
 #include "wps_login_action_grid.h"
 #include "machine_install_admission.h"
@@ -279,10 +281,60 @@ std::string run_agent(std::wstring arguments,std::wstring password={},std::wstri
     CloseHandle(reader);WaitForSingleObject(pi.hProcess,INFINITE);DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);
     if(code)throw std::runtime_error(out.empty()?"CloudSync command failed":out);if(truncated)throw std::runtime_error("Command result exceeds the display limit");return out;
 }
+// Startup checks pending by presence. Keep version in the same value so a
+// subsequent legacy intent cannot accidentally reuse evidence from V2.
+struct RetirementGuard {
+    HANDLE handle=nullptr;
+    RetirementGuard()=default;
+    RetirementGuard(RetirementGuard const&)=delete;
+    RetirementGuard& operator=(RetirementGuard const&)=delete;
+    ~RetirementGuard(){if(handle)CloseHandle(handle);}
+    bool acquire(std::wstring const& id) noexcept {
+        try{
+            if(handle||!workspace_name_ui::valid_syntax(id)||id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")!=std::wstring::npos)return false;
+            HANDLE token{};
+            if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token))return false;
+            alignas(TOKEN_USER) BYTE storage[sizeof(TOKEN_USER)+SECURITY_MAX_SID_SIZE]{};
+            DWORD bytes{};
+            auto ok=GetTokenInformation(token,TokenUser,storage,sizeof(storage),&bytes);
+            CloseHandle(token);
+            LPWSTR sid{};
+            if(!ok||!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(storage)->User.Sid,&sid))return false;
+            struct SidText{LPWSTR p;~SidText(){LocalFree(p);}} cleanup{sid};
+            auto name=std::wstring(L"Global\\CloudSync.Retirement.V2.")+sid+L"."+id;
+            SetLastError(ERROR_SUCCESS);
+            auto eventHandle=CreateEventW(nullptr,TRUE,FALSE,name.c_str());
+            if(!eventHandle)return false;
+            if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(eventHandle);return false;}
+            handle=eventHandle;
+            return true;
+        }catch(...){return false;}
+    }
+};
+bool guarded_pending_value(std::wstring const& id){
+    HKEY key{};
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_QUERY_VALUE,&key)!=ERROR_SUCCESS)return false;
+    wchar_t value[2]{};DWORD type{},bytes=sizeof(value);
+    auto result=RegQueryValueExW(key,L"WorkspaceRetirementPendingV1",nullptr,&type,reinterpret_cast<BYTE*>(value),&bytes);
+    RegCloseKey(key);
+    return result==ERROR_SUCCESS&&type==REG_SZ&&bytes==sizeof(value)&&value[0]==L'2'&&value[1]==0;
+}
+bool review_interrupted_removal(std::wstring const& id){
+    RetirementGuard guard;
+    if(!guard.acquire(id)||profile_retired_marker(id)||!guarded_pending_value(id)||query_workspace_retirement(id)!=WorkspaceRetireStatus::active)return false;
+    HKEY key{};
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_QUERY_VALUE|KEY_SET_VALUE,&key)!=ERROR_SUCCESS)return false;
+    struct CloseKey{HKEY key;~CloseKey(){RegCloseKey(key);}} closeKey{key};
+    constexpr wchar_t off[]=L"0";
+    if(RegSetValueExW(key,L"Autostart",0,REG_SZ,reinterpret_cast<const BYTE*>(off),sizeof(off))!=ERROR_SUCCESS||RegFlushKey(key)!=ERROR_SUCCESS)return false;
+    auto removed=RegDeleteValueW(key,L"WorkspaceRetirementRecoveryV1");
+    if(removed!=ERROR_SUCCESS&&removed!=ERROR_FILE_NOT_FOUND)return false;
+    return guarded_pending_value(id)&&RegDeleteValueW(key,L"WorkspaceRetirementPendingV1")==ERROR_SUCCESS&&RegFlushKey(key)==ERROR_SUCCESS;
+}
 struct RetirementCommandResult{std::string output;bool terminal=false;};
 // Local-only metadata process, no provider environment or credentials. A
 // read-only deadline is UNKNOWN; mutation retains the child to natural exit.
-RetirementCommandResult retirement_command(std::wstring const& arguments,bool mutation,std::wstring const& recoveryCredential={}) noexcept {
+RetirementCommandResult retirement_command(std::wstring const& arguments,bool mutation,std::wstring const& recoveryCredential={},HANDLE lifetimeGuard=nullptr) noexcept {
     struct Guard{HANDLE value=nullptr;~Guard(){if(value)CloseHandle(value);}};
     RetirementCommandResult result;
     try{
@@ -311,8 +363,12 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
         SIZE_T need=0;InitializeProcThreadAttributeList(nullptr,1,0,&need);if(!need){result.terminal=true;return result;}
         std::vector<unsigned char> buffer(need);startup.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
         if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&need)){result.terminal=true;return result;}
-        struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attributes{startup.lpAttributeList};HANDLE inherited[]={writer.value};
-        if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof(inherited),nullptr,nullptr)){result.terminal=true;return result;}
+        struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attributes{startup.lpAttributeList};
+        // The event fences readback even before the child executes its first instruction.
+        Guard childGuard;
+        if(mutation&&(!lifetimeGuard||!DuplicateHandle(GetCurrentProcess(),lifetimeGuard,GetCurrentProcess(),&childGuard.value,0,TRUE,DUPLICATE_SAME_ACCESS))){result.terminal=true;return result;}
+        HANDLE inherited[]={writer.value,childGuard.value};
+        if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,mutation?sizeof(inherited):sizeof(HANDLE),nullptr,nullptr)){result.terminal=true;return result;}
         PROCESS_INFORMATION info{};auto command=quote(exe.wstring())+L" "+arguments;result.output.reserve(4096);
         if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),exe.parent_path().c_str(),&startup.StartupInfo,&info)){result.terminal=true;return result;}
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));process.value=info.hProcess;thread.value=info.hThread;CloseHandle(writer.value);writer.value=nullptr;auto deadline=GetTickCount64()+(!recoveryCredential.empty()?300000:(mutation?20000:3500));bool bad=false,pipeFailed=false;
@@ -1543,9 +1599,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool updateBusy=false;
     uint64_t nextUpdateCheck=0;
     bool recentDirty=false,activeCloud=false,detaching=false,detachOnly=false,detachSucceeded=false;
+    bool agentStopPending=false;
+    bool connection_transition() const noexcept {
+        return agentStopPending||restart||quitting||detaching||detachOnly||detachSucceeded;
+    }
+    void refresh_connected_actions(){
+        const bool enabled=!connection_transition();
+        connect.IsEnabled(false);disconnect.IsEnabled(enabled);apply.IsEnabled(enabled);
+        detachButton.IsEnabled(enabled&&activeCloud);
+    }
     fs::path activeState,activeRoot;
     std::wstring activeEndpoint;
     AgentLineFramer pending;
+    std::optional<std::chrono::steady_clock::time_point> exitObserved;
     std::wstring log;
     struct Activity{std::wstring path,action;uint64_t size,time;std::shared_ptr<bool> filenameExpanded=std::make_shared<bool>(false);};
     std::deque<Activity> events;
@@ -2897,6 +2963,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(sendHydration)cmd+=L" --pause-hydration "+policy;pauseHydrationActual.reset();
         auto capacityScope=capture_capacity_connection(selectedMode,activeRoot.wstring(),config);
         spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config);connectedWorkspaceMode=selectedMode;if(selectedMode==3)wpsDiagnosticChild=child;
+        if(load_setting(L"ManualDisconnectV1")==L"1"){try{save_setting(L"ManualDisconnectV1",L"0");}catch(...){add_log(L"Automatic reconnect remains disabled.");}}
         reset_capacity_connection(std::move(capacityScope),true);
         activeConfig=selectedMode==3?config:std::wstring{};
         clear_webdav_protocol();clear_retained_remote_directories();
@@ -2916,11 +2983,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         pauseTransition=persisted_pause_requested()?PauseTransition::Pausing:PauseTransition::Idle;
         settings_message(L"",0);update_status(L"Connecting",pauseTransition==PauseTransition::Pausing?L"The saved pause remains in effect until resumed or its duration ends.":L"Checking local and remote files.",true,1);add_log(L"Synchronization agent started.");
     }
+    void hold_automatic_connection(){
+        save_setting(L"ManualDisconnectV1",L"1");
+        if(!flush_direct_setup_settings())throw std::runtime_error("Cannot persist manual disconnect");
+    }
     void start_detach(){
+        if(connection_transition())return;
         if(freshRecoveryBusy)throw std::runtime_error(to_string(hstring(fresh_recovery_wait_message())));
         if(detaching)return;
         if(child){
             if(!activeCloud)throw std::runtime_error("Disconnect the current connection before detaching the previous Files On-Demand workspace.");
+            hold_automatic_connection();
             request(L"detach.request");detaching=true;detachOnly=false;
         }else{
             auto previous=registered_root();
@@ -2929,6 +3002,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             std::wstring secret(token.Password());
             auto endpoint=registered_endpoint();
             std::wstring cmd=quote(exe.wstring());
+            hold_automatic_connection();
             auto registeredMode=load_setting(L"RegisteredMode",L"0");
             if(registeredMode==L"2"){
                 cmd+=L" restic --storage "+quote(endpoint)+L" detach-workspace --root "+quote(previous)+L" --state "+quote(load_setting(L"RegisteredState",load_setting(L"State")))+L" --label "+quote(load_setting(L"RegisteredLabel",load_setting(L"RepositoryLabel")));
@@ -3025,7 +3099,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #endif
         if(!workspaceRetireButton||workspaceRetireProbeBusy||workspaceRetireBusy||quitting)co_return;
         if(workspaceRetirementUncertain&&!explicitReadback)co_return;
-        auto lifetime=get_strong();winrt::apartment_context ui;auto id=profileId;workspaceRetireProbeBusy=true;
+        auto lifetime=get_strong();winrt::apartment_context ui;auto id=profileId;RetirementGuard readbackGuard;
+        if(workspaceRetirementUncertain&&!readbackGuard.acquire(id)){settings_message(ui::chinese()?L"工作区正忙，请稍后复核。":L"Workspace busy. Recheck later.",2);co_return;}
+        workspaceRetireProbeBusy=true;
         co_await winrt::resume_background();auto status=query_workspace_retirement(id);auto recovery=status==WorkspaceRetireStatus::active&&query_workspace_recovery_capability();auto cloudRecovery=recovery&&query_workspace_capability(L"workspace_remove_local_cloud_partial_v1");co_await ui;
         workspaceRetireProbeBusy=false;if(quitting||id!=profileId||!workspaceRetireButton)co_return;workspaceRecoveryAvailable=recovery;workspaceCloudRecoveryAvailable=cloudRecovery;
         if(workspaceRetirementUncertain){
@@ -3041,6 +3117,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 finish_workspace_retire_confirmed();co_return;
             }
             if(status!=WorkspaceRetireStatus::active||!workspaceRetirementTerminal){settings_message(ui::chinese()?L"仍无法确认移除状态，当前工作区保持停用。":L"Removal status remains uncertain; workspace stays inactive.",2);co_return;}
+            try{if(!readbackGuard.handle||profile_retired_marker(id)||(profile_retirement_pending(id)&&!guarded_pending_value(id)))co_return;}catch(...){co_return;}
             bool failedPriorIpc=false;if(!desktop_ipc::resume_after_active_readback(&failedPriorIpc)){settings_message(ui::chinese()?L"工作区尚未移除，但原本地通信进程仍未确认结束。请等待后复核，不要重试移除。":L"Workspace is not removed, but the previous desktop IPC is not confirmed stopped. Wait and recheck; do not retry removal.",2);co_return;}
             auto clear=RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementPendingV1");
             if((clear!=ERROR_SUCCESS&&clear!=ERROR_FILE_NOT_FOUND)||!flush_direct_setup_settings()){settings_message(L"Cannot clear verified removal hold",2);co_return;}
@@ -3098,8 +3175,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(id!=profileId||selected_workspace_id()!=id||child||cloudServer||quitting||workspaceRetireBusy||(!cloudPartial&&!registered_root().empty())||storedConfig!=load_setting(L"StorageConfig")||savedRoot!=load_setting(L"Root")||savedIndex!=load_setting(L"State")||!(cloudPartial?(workspaceCloudRecoveryAvailable&&registered_wps_recovery_ready(storedConfig)):ordinary_wps_recovery_ready(storedConfig)))co_return;
             try{auto c=read_storage_json(fs::path(storedConfig));auto refer=storage_map(c,L"credentials");if(c.GetNamedString(L"backend")!=L"wps"||refer.size()!=1||!refer.contains(L"cookie")||!managed_storage_secret(refer.at(L"cookie")))co_return;recoveryCredential=refer.at(L"cookie");}catch(...){co_return;}
         }
+        RetirementGuard retirementGuard;
+        try{if(!retirementGuard.acquire(id)||profile_retirement_pending(id)||profile_retired_marker(id))throw std::runtime_error("Removal fenced");}
+        catch(...){settings_message(ui::chinese()?L"无法独占此工作区，未启动移除。":L"Cannot reserve this workspace. Removal did not start.",2);co_return;}
         workspaceRecoveryAttempt=recover;
-        try{save_setting(L"WorkspaceRetirementPendingV1",L"1");if(recover)save_setting(L"WorkspaceRetirementRecoveryV1",L"1");}
+        try{save_setting(L"WorkspaceRetirementPendingV1",L"2");if(recover)save_setting(L"WorkspaceRetirementRecoveryV1",L"1");}
         catch(...){
             workspaceRetirementUncertain=true;workspaceRetirementTerminal=true;if(connect)connect.IsEnabled(false);if(apply)apply.IsEnabled(false);
             workspaceRetireButton.Content(box_value(hstring(ui::chinese()?L"复核移除状态":L"Recheck removal status")));
@@ -3121,7 +3201,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::ready&&preRetireStatus==WorkspaceRetireStatus::active){
                 auto arguments=L" --profile "+quote(id)+L" --root "+quote(savedRoot)+L" --state "+quote(savedIndex);
                 if(recover&&query_workspace_recovery_capability()&&(!cloudPartial||query_workspace_capability(L"workspace_remove_local_cloud_partial_v1"))){
-                    auto response=retirement_command(L"workspace-remove-local"+arguments+L" --storage "+quote(storedConfig)+L" --recovery-parent "+quote(recoveryParent),true,recoveryCredential);terminal=response.terminal;
+                    auto response=retirement_command(L"workspace-remove-local"+arguments+L" --storage "+quote(storedConfig)+L" --recovery-parent "+quote(recoveryParent),true,recoveryCredential,retirementGuard.handle);terminal=response.terminal;
                     auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));auto status=result.GetNamedString(L"status");
                     bool resultConfirmed=response.terminal&&result.Size()>=9&&result.Size()<=13&&result.GetNamedNumber(L"schema")==1&&std::wstring(result.GetNamedString(L"profile"))==id&&
                         ((!cloudPartial&&(status==L"retired_recovered"||status==L"retired_partial"||status==L"retired_cleanup_unverified"))||(cloudPartial&&status==L"retired_pending"&&result.GetNamedBoolean(L"remaining_cloud_registration")))&&!result.GetNamedBoolean(L"remote_mutations")&&!result.GetNamedBoolean(L"disk_space_freed")&&query_workspace_retirement(id)==(cloudPartial?WorkspaceRetireStatus::retired_pending:WorkspaceRetireStatus::retired);
@@ -3139,12 +3219,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         pendingConfirmed=cloudPartial;confirmed=true;
                     }
                 }else if(!recover){
-                    auto response=retirement_command(L"workspace-retire"+arguments,true);terminal=response.terminal;auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));
+                    auto response=retirement_command(L"workspace-retire"+arguments,true,{},retirementGuard.handle);terminal=response.terminal;auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));
                 confirmed=response.terminal&&result.Size()==5&&result.GetNamedNumber(L"schema")==1&&std::wstring(result.GetNamedString(L"profile"))==id&&result.GetNamedString(L"status")==L"retired"&&result.GetNamedBoolean(L"local_files_preserved")&&!result.GetNamedBoolean(L"remote_mutations")&&query_workspace_retirement(id)==WorkspaceRetireStatus::retired;}
             }
         }catch(...){}
         co_await ui;workspaceRetireBusy=false;workspaceRetirementTerminal=terminal;
-        if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy&&preRetireStatus==WorkspaceRetireStatus::active){
+        if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy&&preRetireStatus==WorkspaceRetireStatus::active&&guarded_pending_value(id)){
             auto clear=RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementPendingV1");
             if((clear==ERROR_SUCCESS||clear==ERROR_FILE_NOT_FOUND)&&flush_direct_setup_settings()){
                 workspaceRetirementUncertain=false;workspaceRecoveryAttempt=false;RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementRecoveryV1");workspaceRetireButton.IsEnabled(true);if(connect)connect.IsEnabled(true);if(apply)apply.IsEnabled(true);
@@ -3156,11 +3236,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(pendingConfirmed)finish_workspace_retire_pending();else finish_workspace_retire_confirmed();
     }
     void stop_agent(bool reconnect){
-        if(detaching)throw std::runtime_error("Wait for local file restoration to finish.");
+        if(agentStopPending){
+            // Cancelling a wizard reconnect can still suppress the queued launch.
+            if(!reconnect){restart=false;clear_connected_setup_success();}
+            return;
+        }
+        if(connection_transition())throw std::runtime_error("Wait for the current connection change to finish.");
         if(!child){if(reconnect)safe([this]{launch();},true);return;}
         request_agent_stop();
+        agentStopPending=true;restart=reconnect;
+        refresh_connected_actions();
         reset_capacity_connection({});
-        restart=reconnect;request_cloud_media_stop();disconnect.IsEnabled(false);apply.IsEnabled(false);update_status(L"Disconnecting",L"Finishing the current synchronization pass.",true,1);
+        request_cloud_media_stop();update_status(L"Disconnecting",L"Finishing the current synchronization pass.",true,1);
         if(!reconnect)clear_connected_setup_success();
     }
     void refresh_quit_instance() noexcept {
@@ -3177,7 +3264,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
         if(seed_only_ui_blocking()){settings_message(L"Dedicated WPS test is active or its cleanup is uncertain. Wait for terminal proof.",2);return;}
 #endif
-        if(child&&!detaching)request_agent_stop();
+        if(child&&!connection_transition())request_agent_stop();
         quitting=true;refresh_quit_instance();restart=false;hide_panel();settings.AppWindow().Hide();settingsVisible=false;
         cloudPreviewRequest++;
         if(cloudServer)request_cloud_media_stop();
@@ -3486,13 +3573,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(line=="DETACH START"){update_status(L"Keeping files on this device",L"Restoring online-only files.",true,1);return;}
         if(line=="DETACH OK"){
-            detachSucceeded=true;detaching=false;activeCloud=false;
-            save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);
-            add_log(L"Files restored locally. CloudSync disconnected.");
-            update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);return;
+            // The worker still has to persist the detached registration before exiting.
+            if(detaching||detachOnly)detachSucceeded=true;
+            return;
         }
         if(line.starts_with("DETACH ERROR")){
-            detaching=false;apply.IsEnabled(true);detachButton.IsEnabled(true);disconnect.IsEnabled(child&&!detachOnly);
+            detachSucceeded=false;detaching=false;if(child)refresh_connected_actions();
             log_wps_child_line(line,true);update_status(L"Could not restore all files",L"Check your connection and free disk space, then try again.",false,2);
             if(quitting&&child&&!detachOnly)request(L"stop.request");
             return;
@@ -3677,14 +3763,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(recentDirty){recentDirty=false;render_recent();}
         if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){
-            DWORD code=0;GetExitCodeProcess(child,&code);CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
+            auto now=std::chrono::steady_clock::now();
+            if(!exitObserved)exitObserved=now;
+            DWORD left=0;
+            const auto pipeState=PeekNamedPipe(pipe,nullptr,0,nullptr,&left,nullptr)
+                ?(left?AgentPipeObservation::Buffered:AgentPipeObservation::EmptyOpen)
+                :(GetLastError()==ERROR_BROKEN_PIPE?AgentPipeObservation::ConfirmedEof:AgentPipeObservation::ReadError);
+            auto evidence=pending.evidence();
+            auto drain=decide_agent_exit_drain(true,pipeState,std::chrono::duration_cast<std::chrono::milliseconds>(now-*exitObserved),
+                evidence.incomplete_row||evidence.discarding_record||evidence.dropped_record_seen,evidence.callback_failed_seen);
+            if(drain==AgentDrainDecision::Await)return;
+            exitObserved.reset();agentStopPending=false;
+            DWORD code=1;
+            if(!GetExitCodeProcess(child,&code)||(drain!=AgentDrainDecision::Drained&&(detaching||detachOnly||detachSucceeded)))code=1;
+            if((detaching||detachOnly)&&!detachSucceeded)code=1;
+            CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
             clear_protected_missing_pass();
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
             reset_capacity_connection({});
             if(cloudServer){request_cloud_media_stop();stop_cloud_media_server_now();}
             update_cloud_preview_controls();apply_cloud_preview_result();
-            bool completedDetach=detachSucceeded||(!code&&detachOnly);
-            if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
+            bool completedDetach=detachSucceeded&&!code;
+            if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredState",L"");save_setting(L"RegisteredLabel",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
             detaching=false;detachOnly=false;detachSucceeded=false;activeCloud=false;connectedWorkspaceMode=-1;pauseHydrationActual.reset();render_pause_hydration();
             connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty());update_mode_cards();refresh_wps_card();paused=false;pauseTransition=PauseTransition::Idle;
             auto exitDetail=startup_detail();
@@ -3692,7 +3792,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(!exitDetail.empty())exitDetail+=L"\n";
                 exitDetail+=directFirstUseFailure;
             }
-            if(completedDetach)update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);
+            if(completedDetach){add_log(L"Files restored locally. CloudSync disconnected.");update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);}
             else update_status(code?L"CloudSync needs attention":L"Not connected",hstring(code?(exitDetail.empty()?ui::tr(L"Review the activity log in settings."):exitDetail):ui::tr(L"Connect to start synchronizing this workspace.")),false,code?2:3);
             add_log(L"Agent exited with code "+std::to_wstring(code));
             refresh_workspace_retire_action();
@@ -6286,6 +6386,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     setup_ui::ConnectResult wizard_connect(setup_ui::Final const& final,std::wstring& error){
         wizardReturnWorkspace.clear(); // Only a pre-Connect Cancel returns to the workspace CTA.
         try{
+            if(connection_transition())throw std::runtime_error("Wait for the current connection change to finish.");
             require_known_profile_mode();
             if(final.mode_index<0||final.mode_index>3||setup_ui::settings_mode_index(final.mode)!=final.mode_index)throw hresult_error(E_FAIL,hstring(unsupported_profile_mode_message()));
             trace("wizard_connect: begin");
@@ -6794,7 +6895,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));timer.Tick([this](auto&&,auto&&){poll();});timer.Start();
         if(child){
             render_sync_summary();if(!oldAccount.empty())accountLabel.Text(hstring(oldAccount));
-            connect.IsEnabled(false);disconnect.IsEnabled(true);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty()||activeCloud);
+            refresh_connected_actions();
             update_mode_cards();refresh_wps_card();
             update_status(hstring(panelStatusTitle),hstring(panelStatusDetail),wasBusy,panelStatusState);
         }else{
@@ -7106,8 +7207,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(shownGuided!=workspaceConnectGuided)return; // Never perform the other action from a stale label.
             if(shownGuided)safe([this]{open_setup_wizard(true);});
             else safe([this]{launch();},true);
-        });disconnect.Click([this](auto&&,auto&&){safe([this]{stop_agent(false);});});settingsPauseButton.Click([this](auto&&,auto&&){safe([this]{pause_or_resume();});});refresh_pause_actions();
+        });disconnect.Click([this](auto&&,auto&&){safe([this]{if(child&&!connection_transition()){hold_automatic_connection();stop_agent(false);}});});settingsPauseButton.Click([this](auto&&,auto&&){safe([this]{pause_or_resume();});});refresh_pause_actions();
         apply.Click([this](auto&&,auto&&){
+            if(connection_transition())return;
             try{if(navigation.SelectedIndex()==1&&selected_workspace_id()!=profileId)throw std::runtime_error("Select the current workspace before saving its settings.");persist();if(child)stop_agent(true);else settings_message(L"Settings saved",1);}
             catch(hresult_error const& e){auto message=std::wstring(e.message());add_log(message);settings_message(message,2);}
             catch(std::exception const& e){auto message=to_hstring(e.what());add_log(message.c_str());settings_message(std::wstring(message),2);}
@@ -7601,6 +7703,25 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(status.FontSize()>15.1||detail.FontSize()<11.9||detail.MaxLines()!=2||detail.TextWrapping()!=TextWrapping::Wrap)
                     throw std::runtime_error("tray panel status block is not compact");
                 auto statusTip=ToolTipService::GetToolTip(detail);
+                {
+                    hold_automatic_connection();
+                    if(load_setting(L"ManualDisconnectV1")!=L"1")throw std::runtime_error("manual disconnect did not persist");
+                    save_setting(L"ManualDisconnectV1",L"0");
+                    auto prior=load_setting(L"RegisteredRoot");
+                    save_setting(L"RegisteredRoot",L"pending-detach-fixture");
+                    detaching=true;handle_line("DETACH OK");
+                    if(!detachSucceeded||!detaching||load_setting(L"RegisteredRoot")!=L"pending-detach-fixture")
+                        throw std::runtime_error("premature detach confirmation");
+                    detachSucceeded=detaching=false;save_setting(L"RegisteredRoot",prior);
+                    const bool wasCloud=activeCloud,canDetach=detachButton.IsEnabled();
+                    activeCloud=true;agentStopPending=true;
+                    refresh_connected_actions();
+                    stop_agent(true);
+                    if(restart||disconnect.IsEnabled()||apply.IsEnabled()||detachButton.IsEnabled())
+                        throw std::runtime_error("pending disconnect allowed reconnect or detach");
+                    agentStopPending=false;activeCloud=wasCloud;
+                    connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(canDetach);
+                }
                 if(!statusTip||unbox_value<hstring>(statusTip).empty())throw std::runtime_error("tray panel status detail has no full-text tooltip"); if(!panelSyncButton||!panelSyncLabel||std::wstring(panelSyncLabel.Text())!=ui::tr(L"Connect"))throw std::runtime_error("disconnected tray action must say Connect");
             }
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -8580,7 +8701,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(smokeServer.process){TerminateProcess(smokeServer.process,0);WaitForSingleObject(smokeServer.process,3000);CloseHandle(smokeServer.process);smokeServer.process=nullptr;}
                 trace("wizard smoke: completed");
             }
-            report("PASS: settings navigation, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar overlay, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
+            report("PASS: settings navigation, disconnect persistence, pending detach, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar overlay, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
         }catch(hresult_error const& e){report("FAIL: "+to_string(e.message()));}
         catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
         quit();
@@ -8605,7 +8726,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(state->busy||state->closed.load()||quitting||!workspace_name_ui::valid_syntax(id))co_return;
         if(action==ChooserAction::create&&id==L"default")co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;state->busy=true;refresh_chooser_actions(state);
-        bool done=false;auto result=WorkspaceRetireStatus::unknown;
+        bool done=false,restored=false;auto result=WorkspaceRetireStatus::unknown;
         co_await winrt::resume_background();
         try{
             result=query_workspace_retirement(id); if(state->closed.load())throw std::runtime_error("Workspace chooser closed");
@@ -8613,11 +8734,24 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(result==WorkspaceRetireStatus::unregistered&&strictly_absent_workspace_name(id)){open_new_named_workspace(id);done=true;}
             }else if(action==ChooserAction::review){
                 if(result==WorkspaceRetireStatus::retired_pending){open_pending_workspace_profile(id);done=true;}
+                else if(result==WorkspaceRetireStatus::active)restored=review_interrupted_removal(id);
             }else if(result==WorkspaceRetireStatus::retired_pending){open_pending_workspace_profile(id);done=true;}
             else if(result==WorkspaceRetireStatus::active||result==WorkspaceRetireStatus::unregistered){open_profile(id);done=true;}
         }catch(...){}
         co_await ui;if(state->closed.load()||quitting)co_return;state->busy=false;
-        if(auto status=state->status.get())if(!done){
+        if(restored){
+            if(auto pending=state->pending.get()){
+                auto items=pending.Items();
+                for(uint32_t i=0;i<items.Size();++i){
+                    auto item=items.GetAt(i).try_as<ListBoxItem>();
+                    if(item&&item.Tag()&&std::wstring(unbox_value<hstring>(item.Tag()))==id){items.RemoveAt(i);break;}
+                }
+            }
+            if(auto list=state->list.get()){
+                ListBoxItem item;item.Content(box_value(hstring(id)));item.Tag(box_value(hstring(id)));item.MinHeight(44);list.Items().Append(item);
+            }
+            if(auto status=state->status.get())status.Text(hstring(ui::chinese()?L"已确认工作区未移除。自动启动已关闭，可手动打开。":L"Removal did not commit. Automatic startup is off. You can open the workspace manually."));
+        }else if(auto status=state->status.get())if(!done){
             if(action==ChooserAction::create)status.Text(hstring(ui::chinese()?L"名称不可用或尚未确认注册状态，请选择不同名称。":L"Name unavailable or registration state unconfirmed; choose a different name."));
             else if(result==WorkspaceRetireStatus::retired)status.Text(hstring(ui::chinese()?L"该工作区已移除，不会重新打开。":L"This workspace was removed and will not reopen."));
             else status.Text(hstring(ui::chinese()?L"无法确认工作区操作；保持停用，不会自动连接。":L"Workspace action could not be confirmed; it stays inactive without automatic connection."));
@@ -8642,9 +8776,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // Only durable pending markers need background status probes. Render
         // each result incrementally; ordinary profiles do not spawn CLI probes.
         for(auto const& id:marked){
-            co_await winrt::resume_background();auto state=query_workspace_retirement(id);co_await ui;if(quitting)co_return;
+            co_await winrt::resume_background();auto state=query_workspace_retirement(id);bool reviewable=state==WorkspaceRetireStatus::active&&guarded_pending_value(id);co_await ui;if(quitting)co_return;
             if(state==WorkspaceRetireStatus::retired_pending){
                 ListBoxItem item;item.Content(box_value(hstring(id+(ui::chinese()?L" · 仍有按需文件待处理":L" · remaining on-demand files pending"))));item.Tag(box_value(hstring(id)));item.MinHeight(44);pending.Items().Append(item);
+             }else if(reviewable){
+                ListBoxItem item;item.Content(box_value(hstring(id+(ui::chinese()?L" · 复核未完成的移除（不连接）":L" · recheck interrupted removal without connecting"))));item.Tag(box_value(hstring(id)));item.MinHeight(44);pending.Items().Append(item);
             }else if(state!=WorkspaceRetireStatus::retired){
                 ListBoxItem item;item.Content(box_value(hstring(id+(ui::chinese()?L" · 移除状态待复核，不连接":L" · removal status unconfirmed; inactive"))));item.IsEnabled(false);item.MinHeight(44);pending.Items().Append(item);
             }
@@ -8661,7 +8797,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         open.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto list=chooser->list.get())if(auto item=list.SelectedItem().try_as<ListBoxItem>())self->perform_chooser_action(ChooserAction::open,std::wstring(unbox_value<hstring>(item.Tag())),chooser);}catch(...){}});body.Children().Append(open);
         body.Children().Append(text(hstring(ui::chinese()?L"待处理工作区（不连接）":L"Pending workspaces (not connected)"),16,true));
         ListBox pending;pending.MaxHeight(140);Automation::AutomationProperties::SetAutomationId(pending,L"WorkspaceChooserPendingList");body.Children().Append(pending);
-        auto review=button(hstring(ui::chinese()?L"查看待处理工作区":L"Review pending workspace"));Automation::AutomationProperties::SetAutomationId(review,L"WorkspaceChooserPendingReview");review.IsEnabled(false);
+        auto review=button(hstring(ui::chinese()?L"复核待处理工作区":L"Recheck pending workspace"));Automation::AutomationProperties::SetAutomationId(review,L"WorkspaceChooserPendingReview");review.IsEnabled(false);
         chooser->pending=winrt::make_weak(pending);chooser->review=winrt::make_weak(review);pending.SelectionChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
         review.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto pending=chooser->pending.get())if(auto item=pending.SelectedItem().try_as<ListBoxItem>();item&&item.Tag())self->perform_chooser_action(ChooserAction::review,std::wstring(unbox_value<hstring>(item.Tag())),chooser);}catch(...){}});body.Children().Append(review);
         TextBox name;name.Header(box_value(ui::htr(L"Workspace name")));Automation::AutomationProperties::SetAutomationId(name,L"WorkspaceChooserNewName");body.Children().Append(name);
@@ -8679,12 +8815,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         dialog.PrimaryButtonText(hstring(ui::chinese()?L"确认下载并保留":L"Confirm download and keep"));dialog.CloseButtonText(ui::htr(L"Cancel"));
         workspaceRetireProbeBusy=true;finish.IsEnabled(false);try{if(co_await dialog.ShowAsync()!=ContentDialogResult::Primary){workspaceRetireProbeBusy=false;finish.IsEnabled(true);co_return;}}catch(...){workspaceRetireProbeBusy=false;finish.IsEnabled(true);co_return;}workspaceRetireProbeBusy=false;
         if(id!=profileId||r!=load_setting(L"Root")||s!=load_setting(L"State")||config!=load_setting(L"StorageConfig")||!registered_wps_recovery_ready(config)){status.Text(hstring(ui::chinese()?L"原配置或目录发生变化，未开始下载。请返回重新核对。":L"Original configuration or paths changed; no download started. Return and review again."));co_return;}
+        RetirementGuard retirementGuard;if(!retirementGuard.acquire(id)){status.Text(hstring(ui::chinese()?L"工作区正忙。":L"Workspace busy."));co_return;}
         std::wstring reference;try{auto c=read_storage_json(fs::path(config));auto refs=storage_map(c,L"credentials");if(refs.size()!=1||!refs.contains(L"cookie")||!managed_storage_secret(refs.at(L"cookie")))co_return;reference=refs.at(L"cookie");save_setting(L"Autostart",L"0");save_setting(L"WorkspaceRetirementPendingV1",L"1");if(!flush_direct_setup_settings()){status.Text(hstring(ui::chinese()?L"无法保存待处理记录，未开始下载。":L"Could not persist pending intent; no download started."));co_return;}}catch(...){status.Text(hstring(ui::chinese()?L"原配置或待处理记录无法确认，未开始下载。":L"Original configuration or pending intent could not be verified; no download started."));co_return;}
         workspaceRetireBusy=true;finish.IsEnabled(false);back.IsEnabled(false);status.Text(hstring(ui::chinese()?L"正在处理剩余文件，请等待自然结束。":L"Processing remaining files; wait for natural completion."));
         bool terminal=true,confirmed=false;auto finalState=WorkspaceRetireStatus::unknown;
         co_await winrt::resume_background();
         auto ipcQuiesce=desktop_ipc::quiesce_for_retirement();try{if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::ready&&query_workspace_retirement(id)==WorkspaceRetireStatus::retired_pending&&query_workspace_capability(L"workspace_finish_retired_keep_local_v1")){
-            auto response=retirement_command(L"workspace-finish-retired-keep-local --profile "+quote(id)+L" --root "+quote(r)+L" --state "+quote(s)+L" --storage "+quote(config),true,reference);terminal=response.terminal;
+            auto response=retirement_command(L"workspace-finish-retired-keep-local --profile "+quote(id)+L" --root "+quote(r)+L" --state "+quote(s)+L" --storage "+quote(config),true,reference,retirementGuard.handle);terminal=response.terminal;
             if(terminal){finalState=query_workspace_retirement(id);try{auto out=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));confirmed=out.Size()==5&&out.GetNamedNumber(L"schema")==1&&std::wstring(out.GetNamedString(L"profile"))==id&&out.GetNamedString(L"status")==L"retired"&&out.GetNamedBoolean(L"local_files_preserved")&&!out.GetNamedBoolean(L"remote_mutations")&&finalState==WorkspaceRetireStatus::retired;}catch(...){}}
         }}catch(...){}
         co_await ui;
@@ -8800,6 +8937,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // An explicitly skipped or still unfinished setup must never silently
         // connect merely because the first attempt persisted its form fields.
         if(load_setting(L"SetupWizardCompleted").empty()&&!load_setting(L"SetupWizardPendingWps").empty()){show_settings(1);return;}
+        if(load_setting(L"ManualDisconnectV1")==L"1"){if(!workspaceBackgroundRequested)show_settings(0);if(!historySelection.empty())show_history(historySelection);return;}
         bool wpsAuto=false;
         if(mode()==3){std::error_code ec;wpsAuto=fs::is_regular_file(fs::path(std::wstring(storageConfig.Text())),ec)&&!ec;}
         if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||(mode()==3&&wpsAuto)))safe([this]{launch();},true);

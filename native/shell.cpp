@@ -138,7 +138,7 @@ bool registry_root(const std::wstring& id,const wchar_t* root){
     auto status=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),sid.c_str(),RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,nullptr,&bytes);
     if(status==ERROR_FILE_NOT_FOUND||status==ERROR_PATH_NOT_FOUND)return false;
     if(status!=ERROR_SUCCESS)throw_hresult(HRESULT_FROM_WIN32(status));
-    if(bytes>65536)return false;
+    if(bytes>65536||bytes<sizeof(wchar_t)||bytes%sizeof(wchar_t))throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
     std::vector<wchar_t> value(bytes/sizeof(wchar_t)+1);
     status=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),sid.c_str(),RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,value.data(),&bytes);
     if(status!=ERROR_SUCCESS)throw_hresult(HRESULT_FROM_WIN32(status));
