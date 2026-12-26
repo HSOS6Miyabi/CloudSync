@@ -2002,8 +2002,14 @@ fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Res
         let mut leaf=OpenOptions::new().write(true).create_new(true).open(&stage)?;
         std::io::Write::write_all(&mut leaf,payload)?;leaf.sync_all()?;drop(leaf);
         let old_id=file_key(&stage,&fs::symlink_metadata(&stage)?);
+        let observed=OpenOptions::new().read(true).open(&stage)?;
+        let legacy_owner=secure::fixture_server_owner_matches_user(&observed);
+        let held_rejection=secure::acl_fingerprint_handle(&observed).err().context("legacy stage unexpectedly qualified")?;
+        ensure!(ordinary_owner_matches_user!=Some(false)||legacy_owner==Some(false),"legacy owner mismatch not reproduced");
+        drop(observed);
         let _upload=server.upload_lock(&m.id)?.write().unwrap();let _db=server.db.lock().unwrap();
-        ensure!(server.prepare_independent_upload_publish(&legacy).is_err(),"existing unqualified upload owner accepted");
+        let refusal=server.prepare_independent_upload_publish(&legacy).err().context("existing unqualified upload owner accepted")?;
+        ensure!(refusal.to_string()==held_rejection.to_string(),"legacy refusal did not reproduce held ACL qualification failure");
         ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound)&&fs::read(&stage)?==payload&&file_key(&stage,&fs::symlink_metadata(&stage)?)==old_id,"unqualified existing stage changed");
         legacy_refusal_exercised=true;
     }
