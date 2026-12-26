@@ -5018,11 +5018,7 @@ impl wps365_sdk::HistoryPrivateStage for HistoryPrivateStageOwner<'_>{
         let mut builder=tempfile::Builder::new();
         builder.prefix("history-stage-").disable_cleanup(true);
         #[cfg(windows)] let file={
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE};
-            builder.make_in(&self.path,|p|fs::OpenOptions::new().read(true).write(true).create_new(true)
-                .access_mode(FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE)
-                .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p))?
+            builder.make_in(&self.path,crate::managed_local_security::create_wps_history_child)?
         };
         #[cfg(not(windows))] let file=builder.tempfile_in(&self.path)?;
         self.verify(&file)?;

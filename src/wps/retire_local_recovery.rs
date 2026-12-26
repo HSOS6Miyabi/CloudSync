@@ -4,7 +4,7 @@ use super::*;
 use std::{fs::{File,OpenOptions},io::{Read,Write},os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle}};
 use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO,
     FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,
-    FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_WRITE_THROUGH};
+    FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
 use crate::managed_local_security as security;
 use sha1::{Sha1,Digest as _};
 const MAX_ITEMS:usize=100_000;
@@ -124,8 +124,7 @@ impl RecoverySession{
         checked?;
         let recovery_lease=dir_lease(recovery,false)?;
         ensure!(identity(&recovery_lease)?.volume==root_volume,"recovery volume changed");
-        let journal=OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH).open(recovery.join("recovery.jsonl"))?;
+        let journal=security::create_wps_recovery_journal(&recovery.join("recovery.jsonl"))?;
         let checked=security::private_file_locked(&journal);
         #[cfg(test)] eprintln!("WPS_RECOVERY_OWNER_STAGE created-journal-qualified={}",checked.is_ok());
         checked?;
