@@ -8,6 +8,7 @@ use windows_sys::Win32::{Foundation::HANDLE,Storage::FileSystem::{
  FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_FLAG_BACKUP_SEMANTICS,
 }};
 use crate::managed_local_security as secure;
+use crate::immutable_pack::ObservedPreviewAuthority;
 use sha2::{Digest,Sha256};
 
 unsafe extern "C"{
@@ -212,7 +213,7 @@ pub(crate) trait TrustedNativeWorkerProvision{
  fn approved_native_worker(&self)->Option<OwnerNativeWorkerInstall>{None}
 }
 pub(crate) struct NativeRenderer<'a>{
- owner:&'a dyn TrustedNativeWorkerProvision,reference:NativeWorkerInstallReference,ancestors:Vec<NativeInstallAncestor>,
+ owner:&'a dyn TrustedNativeWorkerProvision,reference:NativeWorkerInstallReference,ancestors:Vec<NativeInstallAncestor>,authority:ObservedPreviewAuthority,
  executable:Mutex<File>,identity:HandleIdentity,sha256:[u8;32],sid:Vec<u8>,
  deadline_ms:u32,memory_limit:u64,max_source_bytes:u64,max_decoded_bytes:u64,
 }
@@ -249,13 +250,21 @@ impl<'a> NativeRenderer<'a>{
   reference.verify_path(&identity)?;
   verify_install_ancestors(&ancestors,&reference.install_root)?;
   ensure!(owner.current_native_worker_reference().as_ref()==Some(&reference),"native worker owner reference changed");
-  Ok(Self{owner,reference,ancestors,executable:Mutex::new(executable),identity,sha256:p.sha256,sid:p.approved_sid,
+  Ok(Self{owner,reference,ancestors,authority:ObservedPreviewAuthority::default(),executable:Mutex::new(executable),identity,sha256:p.sha256,sid:p.approved_sid,
    deadline_ms:p.deadline_ms,memory_limit:p.memory_limit,max_source_bytes:p.max_source_bytes,max_decoded_bytes:p.max_decoded_bytes})
  }
  fn verify_current_reference(&self)->Result<()>{
-  ensure!(self.owner.current_native_worker_reference().as_ref()==Some(&self.reference),"native worker package approval revoked or changed");
-  verify_install_ancestors(&self.ancestors,&self.reference.install_root)?;
-  self.reference.verify_path(&self.identity)
+  self.authority.check_result(||{
+   ensure!(self.owner.current_native_worker_reference().as_ref()==Some(&self.reference),"native worker package approval revoked or changed");
+   verify_install_ancestors(&self.ancestors,&self.reference.install_root)?;
+   self.reference.verify_path(&self.identity)
+  },||anyhow::anyhow!("native worker installation lease retired"))
+ }
+ fn verify_executable_digest(&self,exe:&File)->Result<()>{
+  self.authority.check_result(||{
+   ensure!(installed_digest(exe,&self.identity)?==self.sha256,"native worker executable digest changed");
+   Ok(())
+  },||anyhow::anyhow!("native worker installation lease retired"))
  }
 }
 impl TrustedRenderer for NativeRenderer<'_>{
@@ -269,7 +278,7 @@ impl TrustedRenderer for NativeRenderer<'_>{
   ensure!(input.identity.len>0&&input.identity.len<=self.max_source_bytes&&
    (desktop_preview::MIN_EDGE..=desktop_preview::MAX_EDGE).contains(&max_edge),"native preview exceeds owner budget");
   let exe=self.executable.lock().map_err(|_|anyhow::anyhow!("native renderer lease unavailable"))?;
-  ensure!(installed_digest(&exe,&self.identity)?==self.sha256,"native worker executable digest changed");
+  self.verify_executable_digest(&exe)?;
   let mut bytes=vec![0u8;desktop_preview::MAX_PREVIEW_BYTES];let mut n=0u32;let mut cleanup=0u32;let mut phase=0u32;let mut child_state=0u32;let mut collect_subphase=0u32;let mut exit_known=0u32;let mut exit_code=0u32;let mut wire_bytes=0u32;let mut job_api_error=0u32;let mut job_active_known=0u32;let mut job_active_count=0u32;
   let stage_handle=input.reader()?.as_raw_handle() as HANDLE;
   let sid_len=u32::try_from(self.sid.len())?;
@@ -283,7 +292,7 @@ impl TrustedRenderer for NativeRenderer<'_>{
   input.cleanup.set(cleanup==1);
   ensure!(cleanup==1,"native renderer child cleanup unconfirmed; private stage retained (kind={},phase={},child_state={},hr=0x{:08x},output_bytes={},cleanup={},collect_subphase={},worker_exit_known={},worker_exit_code=0x{:08x},reply_wire_bytes={},job_api_error={},job_active_known={},job_active_count={})",kind,phase,child_state,hr as u32,n,cleanup,collect_subphase,exit_known,exit_code,wire_bytes,job_api_error,job_active_known,job_active_count);
   ensure!(hr==0&&n>0&&(n as usize)<=bytes.len()&&phase==22&&child_state==2,"native renderer failed (kind={},phase={},child_state={},hr=0x{:08x},output_bytes={},cleanup={},collect_subphase={},worker_exit_known={},worker_exit_code=0x{:08x},reply_wire_bytes={},job_api_error={},job_active_known={},job_active_count={})",kind,phase,child_state,hr as u32,n,cleanup,collect_subphase,exit_known,exit_code,wire_bytes,job_api_error,job_active_known,job_active_count);
-  ensure!(installed_digest(&exe,&self.identity)?==self.sha256,"native worker executable digest changed");
+  self.verify_executable_digest(&exe)?;
   self.verify_current_reference()?;
   bytes.truncate(n as usize);
   input.verify()?;

@@ -10,14 +10,21 @@ impl ObservedPreviewAuthority {
     /// lease. Clones (including in-flight request gates) share the same fence.
     /// Only a newly admitted lease may create a new fence.
     pub(crate) fn check(&self, observe: impl FnOnce()->bool)->bool {
-        if self.0.load(Ordering::SeqCst) { return false; }
-        if !observe() {
+        self.check_result(||if observe(){Ok(())}else{Err(())},||()).is_ok()
+    }
+
+    /// Preserve the original error of the first failed observation; observed
+    /// retirement is then permanent without another provider/filesystem probe.
+    pub(crate) fn check_result<E>(&self, observe: impl FnOnce()->Result<(),E>,
+                                  retired: impl FnOnce()->E)->Result<(),E> {
+        if self.0.load(Ordering::SeqCst) { return Err(retired()); }
+        if let Err(error)=observe() {
             self.0.store(true,Ordering::SeqCst);
-            return false;
+            return Err(error);
         }
         // Do not admit a success if another observation retired this lease
         // while the current provider observation was in progress.
-        !self.0.load(Ordering::SeqCst)
+        if self.0.load(Ordering::SeqCst) { Err(retired()) } else { Ok(()) }
     }
 }
 
@@ -38,6 +45,13 @@ mod tests {
         assert!(!fence.check(||false));
         assert!(!fence.check(||panic!("retired fence must not re-observe")));
         assert!(ObservedPreviewAuthority::default().check(||true));
+    }
+    #[test]
+    fn preserve_first_failure_but_no_reprobe_after_retirement() {
+        let fence=ObservedPreviewAuthority::default();
+        assert_eq!(fence.check_result(||Err("owner revoked"),||"retired"),Err("owner revoked"));
+        assert_eq!(fence.check_result(||panic!("retired lease reprobed"),||"retired"),Err("retired"));
+        assert_eq!(ObservedPreviewAuthority::default().check_result(||Ok(()),||"retired"),Ok(()));
     }
     #[test]
     fn asynchronous_request_gates_share_retirement() {
