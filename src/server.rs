@@ -678,8 +678,11 @@ impl Server{
         // upload even after competing-writer recovery clears the pending row.
         if self.require_no_upload_publish_candidate(id).is_err(){return Ok(());}
         let info=self.upload_info(id)?;let data=self.upload_path(id)?;
-        if crate::storage::old_enough(&info,seconds)&&expired_upload_cleanup(
-            data.try_exists(),||crate::storage::old_enough(&data,seconds),
+        // Name absence must be qualified without following links. An existing
+        // unsupported stage object is not an absent upload, regardless of age.
+        if matches!(committed_stage_presence(&self.w,&info),Ok(true))
+            &&crate::storage::old_enough(&info,seconds)&&expired_upload_cleanup(
+            committed_stage_presence(&self.w,&data),||crate::storage::old_enough(&data,seconds),
             ||fs::remove_file(&data),||fs::remove_file(&info)){
             self.upload_manifests.lock().unwrap().remove(id);
         }
@@ -1791,5 +1794,82 @@ fn ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_e
         assert_eq!(db.entry("file.bin")?,old);assert_eq!(db.seq()?,seq);assert!(db.receipt(&mutation)?.is_none());
         drop(db);drop(w);t.disable_cleanup(false);
     }
+    Ok(())
+}
+// An expired description cannot establish absence through a link or an
+// unsupported namespace object. Ordinary present/missing cleanup stays the
+// same. This is not an atomic unlink or durable physical-identity proof.
+#[cfg(test)]
+#[test]
+fn expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry()->Result<()>{
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    fs::write(root.join("neighbor.bin"),b"owned unrelated content")?;
+    let server=Server::open(&root,&state,"owned-expiry-qualification-fixture".into())?;
+    let make=|name:&str|->Result<Upload>{
+        let manifest=manifest(&b"owned upload bytes"[..])?;
+        let db=server.db.lock().unwrap();
+        Ok(Upload{mutation:Mutation{id:digest(name.as_bytes()),path:format!("{name}.bin"),
+            epoch:db.epoch()?,basis:0,entry:manifest.entry()},manifest})
+    };
+    // Ordinary actual stage + descriptor are eligible, as before.
+    let u=make("normal")?;
+    let missing=server.prepare_upload(u.clone())?;
+    assert_eq!(missing.missing,vec![0]);
+    server.accept_chunk(&u.mutation.id,0,b"owned upload bytes",false)?;
+    let stage=server.upload_path(&u.mutation.id)?;let info=server.upload_info(&u.mutation.id)?;
+    assert!(crate::storage::old_enough(&stage,0)&&crate::storage::old_enough(&info,0));
+    server.cleanup_expired_upload(&u.mutation.id,0)?;
+    assert!(matches!(fs::symlink_metadata(&stage),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+    // A positively missing stage is still eligible to clear its descriptor.
+    let u=make("absent")?;
+    let stage=server.upload_path(&u.mutation.id)?;let info=server.upload_info(&u.mutation.id)?;
+    publish_upload_description(&server.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
+    assert!(crate::storage::old_enough(&info,0));
+    assert!(matches!(committed_stage_presence(&server.w,&stage),Ok(false)));
+    server.cleanup_expired_upload(&u.mutation.id,0)?;
+    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+    // An unsupported object at the stage name must preserve its descriptor.
+    let u=make("unknown-stage")?;
+    let stage=server.upload_path(&u.mutation.id)?;let info=server.upload_info(&u.mutation.id)?;
+    publish_upload_description(&server.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
+    fs::create_dir(&stage)?;fs::write(stage.join("sentinel"),b"owned unknown stage entry")?;
+    let info_raw=fs::read(&info)?;
+    assert!(crate::storage::old_enough(&info,0)&&committed_stage_presence(&server.w,&stage).is_err());
+    server.cleanup_expired_upload(&u.mutation.id,0)?;
+    assert_eq!(fs::read(&info)?,info_raw);
+    assert_eq!(fs::read(stage.join("sentinel"))?,b"owned unknown stage entry");
+    // An unsupported description object must not authorize data deletion.
+    let u=make("unknown-info")?;
+    let stage=server.upload_path(&u.mutation.id)?;let info=server.upload_info(&u.mutation.id)?;
+    fs::create_dir(&info)?;fs::write(info.join("sentinel"),b"owned unknown description entry")?;
+    fs::write(&stage,b"owned unrelated stage bytes")?;
+    assert!(committed_stage_presence(&server.w,&info).is_err());
+    server.cleanup_expired_upload(&u.mutation.id,0)?;
+    assert_eq!(fs::read(&stage)?,b"owned unrelated stage bytes");
+    assert_eq!(fs::read(info.join("sentinel"))?,b"owned unknown description entry");
+    #[cfg(unix)] {
+        // A normal private dangling symlink fixture never names any external
+        // path or existing file. Its name exists but referent does not.
+        let u=make("dangling")?;
+        let stage=server.upload_path(&u.mutation.id)?;let info=server.upload_info(&u.mutation.id)?;
+        publish_upload_description(&server.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
+        let missing=t.path().join("never-created-owned-target");
+        assert!(matches!(fs::symlink_metadata(&missing),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+        std::os::unix::fs::symlink(&missing,&stage)?;
+        let info_raw=fs::read(&info)?;
+        assert!(crate::storage::old_enough(&info,0));
+        assert!(committed_stage_presence(&server.w,&stage).is_err());
+        server.cleanup_expired_upload(&u.mutation.id,0)?;
+        assert!(fs::symlink_metadata(&stage)?.file_type().is_symlink());
+        assert_eq!(fs::read_link(&stage)?,missing);
+        assert_eq!(fs::read(&info)?,info_raw);
+    }
+    assert_eq!(fs::read(root.join("neighbor.bin"))?,b"owned unrelated content");
+    assert!(server.db.lock().unwrap().pending()?.is_none());
+    drop(server);t.disable_cleanup(false);
     Ok(())
 }
