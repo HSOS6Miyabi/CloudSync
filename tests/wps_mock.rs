@@ -4379,6 +4379,44 @@ fn owned_loopback_leaf_delete_requires_durable_intent_before_post() {
 }
 
 
+// Characterize the current ordinary remote->local rename recovery, not a
+// durable local move journal. A failed SQLite settle must retain the old raw
+// row in that pass. On restart the equal-byte destination can be reobserved
+// through the existing conflict/adoption path, without mutating the provider.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_remote_rename_sql_failure_reobserves_equal_bytes_without_remote_mutation(){
+    let mut h=Harness::new();h.temp.disable_cleanup(true);
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let mut sync=WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).unwrap();
+    sync_ok(&h,&mut sync);
+    let old="Root/hello.txt";let new="Root/hello-remote-moved.txt";
+    let raw=owned_fixture_baseline_raw(&h,old);
+    let before=fs::read(h.root.join(old)).unwrap();
+    let blob_count=h.server.blob_downloads().len();
+    let mutation_count=h.server.mutations().len();
+    let db=rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute_batch("CREATE TRIGGER fixture_refuse_local_rename_settlement BEFORE INSERT ON wps_base WHEN NEW.path='Root/hello-remote-moved.txt' BEGIN SELECT RAISE(ABORT,'synthetic local rename settlement refusal'); END;").unwrap();
+    h.server.fixture_rename(201,"hello-remote-moved.txt");
+    let error=sync.sync(false).expect_err("synthetic settlement failure must not report success");
+    assert!(format!("{error:#}").contains("synthetic local rename settlement refusal"));
+    assert!(!h.root.join(old).exists());assert_eq!(fs::read(h.root.join(new)).unwrap(),before);
+    assert_eq!(owned_fixture_baseline_raw(&h,old),raw);
+    assert!(!baseline_rows(&h.state).contains_key(new));
+    assert_eq!(h.server.mutations().len(),mutation_count);
+    assert_eq!(h.server.blob_downloads().len(),blob_count);
+    drop(sync);
+    db.execute_batch("DROP TRIGGER fixture_refuse_local_rename_settlement;").unwrap();drop(db);
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let mut restarted=WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).unwrap();
+    sync_ok(&h,&mut restarted);
+    assert!(!h.root.join(old).exists());assert_eq!(fs::read(h.root.join(new)).unwrap(),before);
+    let rows=baseline_rows(&h.state);assert!(!rows.contains_key(old));assert_eq!(rows[new]["remote_id"],201);
+    assert_eq!(h.server.mutations().len(),mutation_count);
+    assert!(h.server.blob_downloads().len()>blob_count,"restart re-observes bytes; not a replay-free durable local rename receipt");
+    drop(restarted);h.temp.disable_cleanup(false);
+}
+
 // A failed local transaction after actual rename+move must not replay either
 // submission, even if the destination metadata was already observed.
 #[cfg(feature="owned-wps-loopback-fixture")]
