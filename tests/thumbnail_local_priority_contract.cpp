@@ -1,0 +1,36 @@
+#include "../native/shell_thumbnail_dispatch.h"
+#include "../windows/wps_thumbnail_policy.h"
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+using cloudsync::shell_thumbnail_dispatch::try_saved_handlers;
+using cloudsync::wps_thumbnail_policy::wps_policy_from_options;
+static void require(bool value){if(!value)throw std::runtime_error("thumbnail local ordering contract failed");}
+int main(){
+    using Opt=std::optional<int>;
+    const auto same=[](int a,int b){return a==b;};
+    auto verify=[&](Opt original,Opt fallback,bool still_resident,int succeeds,std::vector<int> expected,int rechecks,bool success){
+        std::vector<int> actual;int observed=0;
+        bool found=try_saved_handlers(original,fallback,[&](int id){actual.push_back(id);return id==succeeds;},same,[&]{++observed;return still_resident;});
+        require(actual==expected&&observed==rechecks&&found==success);
+    };
+    verify(1,2,true,1,{1},0,true);       // Original wins; no fallback or extra read.
+    verify(1,2,true,2,{1,2},1,true);    // Distinct machine fallback after local failure.
+    verify(1,2,true,0,{1,2},1,false);   // Both unavailable; caller may continue existing flow.
+    verify(1,1,true,0,{1},0,false);     // Never repeat identical CLSID.
+    verify(1,2,false,2,{1},1,false);    // Unhydrated/changed resident observation: no new attempt.
+    verify({},2,false,2,{2},0,true);    // Preserve old delegation when no original (other provider path).
+    verify(1,{},true,0,{1},0,false);
+    verify({},{},true,0,{},0,false);
+    require(wps_policy_from_options(L"",L"")==L"local_first");
+    require(wps_policy_from_options(L"  \t",L"\r\n")==cloudsync::wps_thumbnail_policy::desktop_default);
+    require(wps_policy_from_options(L"cloud_first",L"false")==L"cloud_first");
+    require(wps_policy_from_options(L" LOCAL_ONLY ",L"true")==L"local");
+    require(wps_policy_from_options(L"Prefer_Local",L"true")==L"local_first");
+    require(wps_policy_from_options(L"",L"true")==L"cloud_first");
+    require(wps_policy_from_options(L"",L"off")==L"local");
+    require(wps_policy_from_options(L"invalid",L"true")==L"invalid");
+    require(wps_policy_from_options(L"",L"invalid")==L"invalid");
+    std::cout<<"THUMBNAIL_LOCAL_PRIORITY_CONTRACT_PASS dispatch_cases=8 policy_cases=9\n";
+}

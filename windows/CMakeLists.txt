@@ -279,6 +279,7 @@ target_link_libraries(CloudSyncManagedMasterBindingTest PRIVATE Crypt32)
 
 add_library(CloudSyncThumbnail SHARED ../native/shell_thumbnail.cpp shell_thumbnail.def)
 add_executable(CloudSyncThumbnailTest thumbnail_test.cpp)
+add_executable(CloudSyncThumbnailLocalPriorityContractTest EXCLUDE_FROM_ALL ../tests/thumbnail_local_priority_contract.cpp)
 foreach(target CloudSyncThumbnail CloudSyncThumbnailTest)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(${target} PRIVATE /utf-8 /W4)

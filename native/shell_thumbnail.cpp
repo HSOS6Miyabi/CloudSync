@@ -47,6 +47,7 @@
 #include <new>
 #include <string>
 #include <vector>
+#include "shell_thumbnail_dispatch.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -828,7 +829,7 @@ bool needs_recall(const std::wstring& path,DWORD attributes){
     CloseHandle(h);
     return !resident;
 }
-bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
+bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha, bool initially_resident) {
     auto ext = ext_key(path);
     auto read_clsid = [&](const wchar_t* name) {
         return read_reg_string(HKEY_CURRENT_USER, std::wstring(kThumbSettings) + L"\\" + name, ext.c_str());
@@ -841,12 +842,21 @@ bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, 
     auto original = read_clsid(L"Original");
     auto fallback = read_clsid(L"Fallback");
     auto extractor = read_clsid(L"ExtractImage");
-    CLSID clsid{};
-    if (clsid_from_string(original, clsid) && !IsEqualCLSID(clsid, kThumbnailClsid)) {
-        if (try_previous_provider(clsid, path, cx, out_bitmap, out_alpha)) return true;
-    } else if (clsid_from_string(fallback, clsid) && !IsEqualCLSID(clsid, kThumbnailClsid)) {
-        if (try_previous_provider(clsid, path, cx, out_bitmap, out_alpha)) return true;
-    }
+    auto saved_clsid=[](const std::wstring& text)->std::optional<CLSID>{
+        CLSID clsid{};
+        if(!clsid_from_string(text,clsid)||IsEqualCLSID(clsid,kThumbnailClsid))return {};
+        return clsid;
+    };
+    auto attempt=[&](const CLSID& clsid){return try_previous_provider(clsid,path,cx,out_bitmap,out_alpha);};
+    auto same=[](const CLSID& a,const CLSID& b){return IsEqualCLSID(a,b)!=FALSE;};
+    auto resident=[&](){
+        // Original handler may have changed availability. Do not add a
+        // fallback handler attempt on an offline/unknown/recalled file.
+        if(!initially_resident)return false;
+        const DWORD attributes=GetFileAttributesW(path.c_str());
+        return attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&FILE_ATTRIBUTE_DIRECTORY)&&!needs_recall(path,attributes);
+    };
+    if(cloudsync::shell_thumbnail_dispatch::try_saved_handlers(saved_clsid(original),saved_clsid(fallback),attempt,same,resident))return true;
     if (!extractor.empty() && try_extract_image(extractor, path, cx, out_bitmap, out_alpha)) return true;
     return false;
 }
@@ -954,7 +964,7 @@ public:
             const bool recall=needs_recall(file,attributes);
             // No endpoint lookup (including its protected token) is needed
             // when the actual on-disk image/document already has a thumbnail.
-            if(!recall&&try_local_fallback(file,cx,out_bitmap,out_alpha))return S_OK;
+            if(!recall&&try_local_fallback(file,cx,out_bitmap,out_alpha,true))return S_OK;
 
             CloudEndpoint endpoint;
             bool cloud_scoped = false;
@@ -979,7 +989,7 @@ public:
             }
             // Local inputs already tried above. Unavailable files belonging
             // to other providers retain the existing delegation behavior.
-            if(recall&&!cloud_scoped&&try_local_fallback(file,cx,out_bitmap,out_alpha))return S_OK;
+            if(recall&&!cloud_scoped&&try_local_fallback(file,cx,out_bitmap,out_alpha,false))return S_OK;
             diag(L"thumbnail unavailable");
             return E_FAIL;
         } catch (...) {

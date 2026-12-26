@@ -39,6 +39,7 @@
 #include <fstream>
 #include <string>
 #include "agent_line_framer.h"
+#include "wps_thumbnail_policy.h"
 #include "agent_exit_drain_contract.h"
 #include "local_build_identity_label.h"
 #include "wps_login_action_grid.h"
@@ -285,7 +286,7 @@ std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring co
     }
     if(candidate)append_wps_candidate_environment(entries,*candidate);
     entries.push_back(L"CLOUDSYNC_TOKEN="+token);entries.push_back(L"RESTIC_PASSWORD="+password);entries.push_back(L"CLOUDSYNC_DESKTOP_PROFILE="+profileId);
-    if(!wpsStorage.empty()){entries.push_back(L"CLOUDSYNC_WPS_STORAGE="+wpsStorage);entries.push_back(L"CLOUDSYNC_WPS_THUMBNAIL_POLICY=cloud_first");}
+    if(!wpsStorage.empty()){entries.push_back(L"CLOUDSYNC_WPS_STORAGE="+wpsStorage);entries.push_back(L"CLOUDSYNC_WPS_THUMBNAIL_POLICY="+std::wstring(cloudsync::wps_thumbnail_policy::desktop_default));}
     std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> out;for(auto const& s:entries){out.insert(out.end(),s.begin(),s.end());out.push_back(0);}out.push_back(0);
     for(auto& entry:entries)SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));
@@ -1261,45 +1262,8 @@ std::wstring normalize_cloud_file_path(std::wstring raw,fs::path const& root){
     }
     return out;
 }
-// Mirror SDK aliases and Unicode whitespace. When neither explicit option
-// exists, show the existing Desktop media child's cloud_first default.
-// The running child policy report is authoritative.
-struct WpsPolicyAlias{const wchar_t* value;const wchar_t* canonical;};
-constexpr WpsPolicyAlias wps_policy_aliases[]={
-    {L"local",L"local"},{L"local_only",L"local"},
-    {L"cloud",L"cloud_first"},{L"cloud_first",L"cloud_first"},
-    {L"prefer_cloud",L"cloud_first"},{L"cloud_preferred",L"cloud_first"},
-    {L"local_first",L"local_first"},{L"prefer_local",L"local_first"},{L"local_preferred",L"local_first"}
-};
-constexpr WpsPolicyAlias wps_preferred_aliases[]={
-    {L"true",L"cloud_first"},{L"1",L"cloud_first"},{L"yes",L"cloud_first"},{L"on",L"cloud_first"},
-    {L"false",L"local"},{L"0",L"local"},{L"no",L"local"},{L"off",L"local"}
-};
-bool wps_policy_space(wchar_t c){
-    return (c>=0x0009&&c<=0x000d)||c==0x0020||c==0x0085||c==0x00a0||c==0x1680||
-           (c>=0x2000&&c<=0x200a)||c==0x2028||c==0x2029||c==0x202f||c==0x205f||c==0x3000;
-}
-std::wstring wps_policy_normalized(std::wstring value){
-    size_t first=0,last=value.size();
-    while(first<last&&wps_policy_space(value[first]))++first;
-    while(last>first&&wps_policy_space(value[last-1]))--last;
-    value=value.substr(first,last-first);
-    for(auto& c:value)if(c>=L'A'&&c<=L'Z')c=static_cast<wchar_t>(c+(L'a'-L'A'));
-    return value;
-}
-std::wstring wps_policy_from_options(std::wstring policy,std::wstring preferred){
-    policy=wps_policy_normalized(std::move(policy));
-    if(!policy.empty()){
-        for(auto const& alias:wps_policy_aliases)if(policy==alias.value)return alias.canonical;
-        return L"invalid";
-    }
-    preferred=wps_policy_normalized(std::move(preferred));
-    if(!preferred.empty()){
-        for(auto const& alias:wps_preferred_aliases)if(preferred==alias.value)return alias.canonical;
-        return L"invalid";
-    }
-    return L"cloud_first";
-}
+// Shared pure policy resolver matches the actual Desktop child default.
+using cloudsync::wps_thumbnail_policy::wps_policy_from_options;
 std::wstring wps_thumbnail_policy(std::wstring const& config){
     try{
         auto json=read_storage_json(fs::path(config));
