@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc,Mutex};
+use std::path::PathBuf;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -44,11 +45,15 @@ fn png(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
+// Only test-owned paths may be queued here. The signed mock responds
+// after the selected mutation, deterministically within the network await.
+enum MediaRace{Baseline(PathBuf),ReplacePhysical(PathBuf)}
 #[derive(Clone, Default)]
 struct WpsCounters {
     thumbnail: Arc<AtomicUsize>,
     signed: Arc<AtomicUsize>,
     metadata: Arc<AtomicUsize>,
+    race:Arc<Mutex<Option<MediaRace>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +94,23 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
                 let bytes = wps_thumb.clone();
                 async move {
                     c.signed.fetch_add(1, Ordering::SeqCst);
+                    match c.race.lock().unwrap().take(){
+                        Some(MediaRace::Baseline(db))=>{
+                            let conn=rusqlite::Connection::open(db).unwrap();
+                            let raw:String=conn.query_row("SELECT data FROM wps_base WHERE path='photo.jpg'",[],|r|r.get(0)).unwrap();
+                            let mut row:Value=serde_json::from_str(&raw).unwrap();
+                            row["fver"]=json!(row["fver"].as_i64().unwrap()+1);
+                            conn.execute("UPDATE wps_base SET data=?1 WHERE path='photo.jpg'",[row.to_string()]).unwrap();
+                        }
+                        Some(MediaRace::ReplacePhysical(path))=>{
+                            use std::io::Write;
+                            let old=path.with_extension("held-old");
+                            assert!(!old.exists());std::fs::rename(&path,&old).unwrap();
+                            let mut new=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+                            new.write_all(b"local photo bytes").unwrap();
+                        }
+                        None=>{}
+                    }
                     ([(header::CONTENT_TYPE, "image/jpeg")], bytes)
                 }
             }
@@ -195,6 +217,24 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
     assert_eq!(local_calls.load(Ordering::SeqCst), 0, "cloud success must not touch local indexer");
     assert!(counters.thumbnail.load(Ordering::SeqCst) > before);
     assert!(counters.signed.load(Ordering::SeqCst) > 0);
+
+    // The exact same provider file ID/local content can acquire a different
+    // WPS revision in the live baseline while the signed media response is
+    // pending. Also exercise a same-content local file object replacement.
+    // The outdated request must not release cloud OR local fallback bytes.
+    for baseline_race in [true,false]{
+        let (app,dir,photo,_,local_calls)=fixture_with_entries("cloud_first",LocalMode::Png,&wps_base).await;
+        let race=if baseline_race{MediaRace::Baseline(dir.path().join("state/wps-sync.db"))}
+            else{MediaRace::ReplacePhysical(dir.path().join("files/photo.jpg"))};
+        let calls_before=(counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst));
+        assert!(counters.race.lock().unwrap().replace(race).is_none());
+        let (status,source,_)=fetch(&app,&format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64",photo.modified,photo.size,photo.hash)).await;
+        assert_eq!(status,StatusCode::CONFLICT);
+        assert_eq!(source,None);
+        assert_eq!(local_calls.load(Ordering::SeqCst),0);
+        assert!(counters.race.lock().unwrap().is_none(),"race hook must actually run");
+        assert_eq!((counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst)),(calls_before.0+1,calls_before.1+1,calls_before.2));
+    }
 
     // ---- cloud_first: cloud failure -> automatic local fallback.
     let before = counters.thumbnail.load(Ordering::SeqCst);

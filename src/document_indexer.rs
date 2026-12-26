@@ -300,6 +300,12 @@ pub(crate) async fn version_is_current(server: &Server, v: &Version, before: &En
     entry(server, v).await.is_some_and(|e| e.hash == before.hash)
 }
 
+/// The WPS media fetch additionally binds the captured physical index
+/// identity. Existing ordinary document/local preview semantics stay intact.
+pub(crate) async fn version_and_identity_are_current(server:&Server,v:&Version,before:&Entry)->bool{
+    entry(server,v).await.as_ref()==Some(before)
+}
+
 // Metadata-only defense for ordinary local previews while filesystem
 // observation may lag. It does NOT attest the indexer's source hash,
 // nor detect in-place same-metadata edits/ABA. Do not hydrate a placeholder

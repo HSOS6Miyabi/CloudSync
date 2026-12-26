@@ -27,7 +27,7 @@
 //! to read encrypted/compressed content; those cases simply produce a 404/503
 //! from the local source so `local_first` can fall through to the cloud.
 
-use crate::document_indexer::{local_thumbnail, resolve_thumbnail, version_is_current, Thumbnail, Version};
+use crate::document_indexer::{local_thumbnail, resolve_thumbnail, version_is_current, version_and_identity_are_current, Thumbnail, Version};
 use crate::model::Entry;
 use crate::remote_store::Config as StorageConfig;
 use crate::server::Server;
@@ -46,6 +46,10 @@ use wps365_sdk::cloud_media::{
     CloudFileProperties, CloudMedia, CloudMediaOptions, ThumbnailPolicy, ThumbnailSource,
     DEFAULT_CLOUD_THUMBNAIL_MAX_EDGE, MAX_CLOUD_THUMBNAIL_MAX_EDGE, MIN_CLOUD_THUMBNAIL_MAX_EDGE,
 };
+
+#[path="media_revision.rs"] mod media_revision;
+pub(crate) use media_revision::WpsMapping;
+use media_revision::same_file_key;
 
 const THUMBNAIL_SOURCE_HEADER: &str = "x-cloudsync-thumbnail-source";
 
@@ -73,13 +77,10 @@ struct BaselineRow {
     remote_size: u64,
     #[serde(default)]
     fsha: String,
-}
-
-/// A validated cloud file mapping taken from the synced baseline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WpsMapping {
-    pub(crate) group_id: i64,
-    pub(crate) file_id: i64,
+    #[serde(default)]
+    local_file_key: String,
+    #[serde(default)]
+    local_mtime: u64,
 }
 
 impl BaselineRow {
@@ -96,8 +97,39 @@ impl BaselineRow {
             && self.fsha.len() <= 512
             && WpsIdentity::synthetic_hash(self.group_id, self.remote_id, self.fver, self.remote_size, &self.fsha)
                 == entry.hash;
-        (downloaded || placeholder).then_some(WpsMapping { group_id: self.group_id, file_id: self.remote_id })
+        (downloaded || placeholder).then(||WpsMapping {
+            group_id:self.group_id,file_id:self.remote_id,fver:self.fver,
+            remote_size:self.remote_size,fsha:self.fsha.clone(),baseline_hash:self.hash.clone(),
+            baseline_size:self.size,baseline_file_key:self.local_file_key.clone(),baseline_mtime:self.local_mtime,
+        })
     }
+}
+
+/// Verify the indexed local file object's metadata without opening its data.
+/// Clean WPS Cloud Filter identities are checked as provider revisions, not as
+/// plaintext hashes or ordinary timestamps. This is still an observation,
+/// not a vendor-side version lease or proof of unobserved remote changes.
+fn physical_mapping_is_current(path:&Path,relative:&str,entry:&Entry,mapping:&WpsMapping)->bool{
+    let Ok(m)=std::fs::symlink_metadata(path) else{return false};
+    if entry.kind!="file"||m.file_type().is_symlink()||m.is_dir(){return false}
+    if !same_file_key(&entry.file_key,&crate::model::file_key(path,&m)){return false}
+    let current=if crate::cloud::is_placeholder(path){
+        crate::cloud::wps_placeholder_at(path,relative).ok().flatten().is_some_and(|id|
+            id.group_id==mapping.group_id&&id.file_id==mapping.file_id&&id.fver==mapping.fver&&
+            id.size==mapping.remote_size&&id.fsha==mapping.fsha&&id.hash()==entry.hash&&
+            id.size==entry.size&&id.modified_nanos()==entry.modified)
+    }else{
+        #[cfg(windows)]
+        let reparse={use std::os::windows::fs::MetadataExt;m.file_attributes()&0x400!=0};
+        #[cfg(not(windows))]
+        let reparse=false;
+        let modified=m.modified().ok().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|v|v.as_nanos().min(u64::MAX as u128) as u64);
+        !reparse&&m.is_file()&&m.len()==entry.size&&modified==Some(entry.modified)
+    };
+    current&&std::fs::symlink_metadata(path).ok().is_some_and(|after|
+        !after.file_type().is_symlink()&&!after.is_dir()&&after.len()==m.len()&&
+        after.modified().ok()==m.modified().ok()&&same_file_key(&entry.file_key,&crate::model::file_key(path,&after)))
 }
 
 /// Cloud thumbnail/properties service attached to the HTTP [`Server`].
@@ -290,13 +322,27 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
                 local_response = Some(response);
             }
             ThumbnailSource::Cloud => {
-                let (Some(service), Some(mapping)) = (service.as_ref(), mapping) else { continue };
+                let (Some(service), Some(mapping)) = (service.as_ref(), mapping.as_ref()) else { continue };
+                if !version_and_identity_are_current(&server,&version,&before).await{return stale();}
                 let service = service.clone();
+                let mapping=(*mapping).clone();
                 let file_id = mapping.file_id;
-                let outcome = tokio::task::spawn_blocking(move || service.fetch_thumbnail(file_id, max_edge)).await;
+                let workspace=server.w.clone();let relative=version.path.clone();let expected_entry=before.clone();
+                let outcome = tokio::task::spawn_blocking(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
+                    let current=||{
+                        workspace.path(&relative).ok().is_some_and(|path|
+                            physical_mapping_is_current(&path,&relative,&expected_entry,&mapping))&&
+                        service.lookup(&relative,&expected_entry).as_ref()==Some(&mapping)
+                    };
+                    if !current(){return Ok(None)}
+                    let thumbnail=service.fetch_thumbnail(file_id,max_edge);
+                    if !current(){return Ok(None)}
+                    thumbnail.map(Some)
+                }).await;
                 match outcome {
-                    Ok(Ok(thumb)) => {
-                        if !version_is_current(&server, &version, &before).await {
+                    Ok(Ok(None))=>return stale(),
+                    Ok(Ok(Some(thumb))) => {
+                        if !version_and_identity_are_current(&server, &version, &before).await {
                             return stale();
                         }
                         let mime = thumb.content_type();
@@ -425,8 +471,25 @@ mod tests {
         assert_eq!(service.policy(), ThumbnailPolicy::Local);
 
         let e = entry(&downloaded_hash, 123);
-        assert_eq!(service.lookup("photo.jpg", &e), Some(WpsMapping { group_id: 7, file_id: 8 }));
-        assert_eq!(service.lookup("placeholder.png", &entry(&placeholder_hash, 456)), Some(WpsMapping { group_id: 7, file_id: 9 }));
+        let before=service.lookup("photo.jpg",&e).unwrap();
+        assert_eq!((before.group_id,before.file_id,before.fver,before.remote_size),(7,8,2,200));
+        let placeholder=service.lookup("placeholder.png",&entry(&placeholder_hash,456)).unwrap();
+        assert_eq!((placeholder.group_id,placeholder.file_id,placeholder.fver,placeholder.remote_size),(7,9,3,456));
+        // Mutate only the owned fixture baseline between two observations
+        // while local content identity and provider file ID remain unchanged.
+        let db=Connection::open(state.join("wps-sync.db")).unwrap();
+        for field in ["fver","remote_size","fsha","local_file_key","local_mtime"] {
+            let mut next=downloaded.clone();
+            next[field]=match field{"fver"=>serde_json::json!(3),"remote_size"=>serde_json::json!(201),
+                "local_mtime"=>serde_json::json!(2),_=>serde_json::json!("changed")};
+            db.execute("UPDATE wps_base SET data=?1 WHERE path='photo.jpg'",[next.to_string()]).unwrap();
+            let observed=service.lookup("photo.jpg",&e).unwrap();
+            assert_eq!((observed.group_id,observed.file_id),(before.group_id,before.file_id));
+            assert_ne!(observed,before,"changed baseline {field}");
+        }
+        db.execute("UPDATE wps_base SET data=?1 WHERE path='photo.jpg'",[downloaded.to_string()]).unwrap();
+        assert_eq!(service.lookup("photo.jpg",&e),Some(before));
+        drop(db);
         assert_eq!(service.lookup("edited.jpg", &e), None, "local content no longer matches the baseline");
         assert_eq!(service.lookup("photo.jpg", &entry(&downloaded_hash, 124)), None, "size mismatch");
         assert_eq!(service.lookup("placeholder.png", &entry(&placeholder_hash, 455)), None, "placeholder size mismatch");
@@ -439,6 +502,28 @@ mod tests {
         // Missing baseline file: only the local source, no error.
         let missing = WpsMediaService::open(&storage, &dir.path().join("empty-state")).unwrap();
         assert_eq!(missing.lookup("photo.jpg", &e), None);
+    }
+
+    #[test]
+    fn local_physical_media_identity_rejects_same_content_replacement(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("owned.pdf");
+        std::fs::write(&path,b"synthetic media fixture").unwrap();
+        let m=std::fs::symlink_metadata(&path).unwrap();
+        let e=Entry{kind:"file".into(),size:m.len(),hash:"a".repeat(64),
+            modified:m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().min(u64::MAX as u128) as u64,
+            file_key:crate::model::file_key(&path,&m),..Entry::default()};
+        let map=WpsMapping{group_id:1,file_id:2,fver:3,remote_size:123,fsha:"synthetic".into(),baseline_hash:e.hash.clone(),
+            baseline_size:e.size,baseline_file_key:e.file_key.clone(),baseline_mtime:e.modified};
+        assert!(!e.file_key.is_empty());assert!(physical_mapping_is_current(&path,"owned.pdf",&e,&map));
+        std::fs::rename(&path,dir.path().join("held-old.pdf")).unwrap();
+        std::fs::write(&path,b"synthetic media fixture").unwrap();
+        let fresh=std::fs::symlink_metadata(&path).unwrap();
+        let fresh_id=crate::model::file_key(&path,&fresh);
+        assert_ne!(fresh_id,e.file_key);
+        let mut old_id=e.clone();
+        old_id.modified=fresh.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().min(u64::MAX as u128) as u64;
+        assert_eq!(fresh.len(),old_id.size);
+        assert!(!physical_mapping_is_current(&path,"owned.pdf",&old_id,&map));
     }
 
     #[test]
