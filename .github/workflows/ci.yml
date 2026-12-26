@@ -39,6 +39,7 @@ jobs:
       - name: Core tests except separately gated owned fixtures
         run: >-
           cargo test --all-targets --
+          --skip history_restore_stage_quota_failure_preserves_live_history_and_retry_identity
           --skip immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim
           --skip immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback
           --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
@@ -174,6 +175,10 @@ jobs:
             throw 'Owned diagnostic did not finish exactly one naturally passing test'
           }
           Write-Output 'OWN_OWNER_DIAGNOSTIC_COLLECTION_COMPLETE business_acceptance=false'
+      - name: Verify exact owned storage quota restore fixture
+        if: always() && !cancelled()
+        shell: pwsh
+        run: ./tests/hosted-storage-quota-fixture.ps1
       - name: Verify exact owned storage history fixture with explicit USN-off
         if: always() && !cancelled() && runner.os == 'Windows'
         shell: pwsh
@@ -290,6 +295,7 @@ jobs:
       - name: Core tests except separately gated owned fixtures
         run: >-
           cargo test --target aarch64-pc-windows-msvc --all-targets --
+          --skip history_restore_stage_quota_failure_preserves_live_history_and_retry_identity
           --skip immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim
           --skip immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback
           --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
@@ -423,6 +429,10 @@ jobs:
             throw 'Owned diagnostic did not finish exactly one naturally passing test'
           }
           Write-Output 'OWN_OWNER_DIAGNOSTIC_COLLECTION_COMPLETE business_acceptance=false'
+      - name: Verify exact owned storage quota restore fixture
+        if: always() && !cancelled()
+        shell: pwsh
+        run: ./tests/hosted-storage-quota-fixture.ps1 -Target aarch64-pc-windows-msvc
       - name: Verify exact owned storage history fixture with explicit USN-off
         if: always() && !cancelled() && runner.os == 'Windows'
         shell: pwsh
