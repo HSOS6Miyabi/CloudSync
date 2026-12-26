@@ -1,0 +1,114 @@
+#include <windows.h>
+#include <objbase.h>
+#include <winrt/Windows.Foundation.h>
+#include "../windows/desktop_notifications.h"
+
+#include <cstdio>
+#include <iostream>
+
+namespace {
+constexpr wchar_t host_class[] = L"CloudSync.NotificationHost";
+
+struct Host {
+    HWND window = CreateWindowExW(0, host_class, L"", WS_POPUP, 0, 0, 0, 0,
+                                  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    LPARAM token;
+    std::wstring key;
+
+    explicit Host(LPARAM value) : token(value) {
+        wchar_t hex[17]{};
+        swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(token));
+        key = hex;
+        if (window && !SetPropW(window, cs_notice::owner_property, reinterpret_cast<HANDLE>(token)))
+            close();
+    }
+
+    void close() {
+        if (window) {
+            RemovePropW(window, cs_notice::owner_property);
+            DestroyWindow(window);
+            window = nullptr;
+        }
+    }
+
+    ~Host() { close(); }
+};
+
+// The child only dispatches. Once it exits, every PostMessage has completed
+// and we can inspect the parent's queue without guessing a delivery delay.
+bool check(std::wstring const& argument, Host const* target = nullptr,
+           cs_notice::Action action = cs_notice::Action::activity) {
+    wchar_t path[32768]{};
+    DWORD length = GetModuleFileNameW(nullptr, path, 32768);
+    if (!length || length >= 32768) return false;
+    std::wstring command = std::wstring(L"\"") + path + L"\" --dispatch " + argument;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                        &startup, &child)) return false;
+    CloseHandle(child.hThread);
+    DWORD code = 1;
+    if (WaitForSingleObject(child.hProcess, 10000) == WAIT_OBJECT_0) {
+        GetExitCodeProcess(child.hProcess, &code);
+    } else {
+        TerminateProcess(child.hProcess, 1);
+        WaitForSingleObject(child.hProcess, 2000);
+    }
+    CloseHandle(child.hProcess);
+    if (code != 0) return false;
+
+    MSG msg{};
+    auto next = [&] {
+        return PeekMessageW(&msg, nullptr, cs_notice::action_message,
+                            cs_notice::action_message, PM_REMOVE);
+    };
+    if (!target) return !next();
+    return next() && msg.hwnd == target->window && msg.wParam == static_cast<WPARAM>(action)
+           && msg.lParam == target->token && !next();
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wstring(argv[1]) == L"--dispatch") {
+        cs_notice::dispatch(argv[2]);
+        return 0;
+    }
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = host_class;
+    GUID id{};
+    if (!RegisterClassW(&wc) || FAILED(CoCreateGuid(&id))) {
+        std::cerr << "notification_routing: test setup failed\n";
+        return 1;
+    }
+
+    // Same low 32 bits expose accidental truncation during routing.
+    LPARAM token{};
+    static_assert(sizeof(token) == sizeof(id.Data4));
+    std::memcpy(&token, id.Data4, sizeof(token));
+    Host first(token | 1);
+    Host second(first.token ^ (LPARAM{1} << 40));
+    if (!first.window || !second.window) {
+        std::cerr << "notification_routing: could not create hidden hosts\n";
+        return 1;
+    }
+    if (!check(first.key + L".activity", &first, cs_notice::Action::activity) ||
+        !check(second.key + L".folder", &second, cs_notice::Action::folder)) {
+        std::cerr << "notification_routing: missing, duplicate or misdirected action\n";
+        return 1;
+    }
+    if (!check(first.key + L".delete")) {
+        std::cerr << "notification_routing: invalid action check failed\n";
+        return 1;
+    }
+    first.close();
+    if (!check(first.key + L".folder") ||
+        !check(second.key + L".activity", &second, cs_notice::Action::activity)) {
+        std::cerr << "notification_routing: stale target or surviving host check failed\n";
+        return 1;
+    }
+    return 0;
+}

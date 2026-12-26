@@ -9051,6 +9051,16 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
 #endif
         auto has=[&](std::wstring const& v){return std::find(args.begin(),args.end(),v)!=args.end();};
         auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};
+        if(std::any_of(args.begin(),args.end(),[](auto const& arg){return arg.starts_with(cs_notice::activation_switch);})){
+            // Notification activation is a short-lived relay, before any
+            // profile choice, instance forwarding or automatic connection.
+            if(args.size()!=1||args.front()!=cs_notice::activation_switch)return 1;
+            try{
+                check_hresult(MddBootstrapInitialize2(0x00010008,L"",PACKAGE_VERSION{},0x0010));
+                struct Runtime{~Runtime(){MddBootstrapShutdown();}} runtime;
+                return cs_notice::handle_activation_launch()?0:1;
+            }catch(...){return 1;}
+        }
         smoke=has(L"--smoke-test");
         if(smoke){
             if(args.size()!=1)return 64;

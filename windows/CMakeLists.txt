@@ -300,3 +300,17 @@ add_executable(CloudSyncNotificationPayloadTest EXCLUDE_FROM_ALL ../tests/notifi
 target_compile_options(CloudSyncNotificationPayloadTest PRIVATE /utf-8 /W4)
 add_executable(CloudSyncAgentExitDrainContractTest EXCLUDE_FROM_ALL agent_exit_drain_contract_test.cpp)
 target_compile_options(CloudSyncAgentExitDrainContractTest PRIVATE /utf-8 /W4)
+
+# Opt-in only. LiveTest requires --live or --click and is never packaged.
+foreach(case Routing Live)
+    string(TOLOWER "${case}" source_name)
+    set(test_name "CloudSyncNotification${case}Test")
+    add_executable(${test_name} EXCLUDE_FROM_ALL "../tests/notification_${source_name}.cpp")
+    target_compile_options(${test_name} PRIVATE /utf-8 /W4 /bigobj)
+    target_compile_definitions(${test_name} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(${test_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/include")
+    target_link_directories(${test_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/lib/${APP_ARCH}")
+    target_link_libraries(${test_name} PRIVATE WindowsApp Microsoft.WindowsAppRuntime.Bootstrap ole32 user32)
+endforeach()
+add_custom_command(TARGET CloudSyncNotificationLiveTest POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+    "${BOOTSTRAP_DLL}" "$<TARGET_FILE_DIR:CloudSyncNotificationLiveTest>")

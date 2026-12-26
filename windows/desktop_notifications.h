@@ -1,5 +1,7 @@
 #pragma once
 #include <cstring>
+#include <objbase.h>
+#include <winrt/Microsoft.Windows.AppLifecycle.h>
 #include <winrt/Microsoft.Windows.AppNotifications.h>
 #include "notification_payload.h"
 
@@ -31,6 +33,34 @@ inline void dispatch(std::wstring const& arg) {
         return TRUE;
     },reinterpret_cast<LPARAM>(&request));
 }
+// An unpackaged App SDK COM launch carries no profile or action on the
+// command line. Retrieve activation data only from the SDK. Never open the
+// default workspace if the original host has gone away.
+inline constexpr std::wstring_view activation_switch=L"----AppNotificationActivated:";
+inline void forward_callback(sdk::AppNotificationManager const&,
+                             sdk::AppNotificationActivatedEventArgs const& args) noexcept {
+    try { dispatch(std::wstring(args.Argument())); } catch (...) {}
+}
+inline bool forward_launch_activation() {
+    namespace lifecycle=winrt::Microsoft::Windows::AppLifecycle;
+    auto activation=lifecycle::AppInstance::GetCurrent().GetActivatedEventArgs();
+    if(!activation||activation.Kind()!=lifecycle::ExtendedActivationKind::AppNotification)return false;
+    auto data=activation.Data().try_as<sdk::AppNotificationActivatedEventArgs>();
+    if(!data)return false;
+    dispatch(std::wstring(data.Argument()));
+    return true;
+}
+inline bool handle_activation_launch() {
+    if(!sdk::AppNotificationManager::IsSupported())return false;
+    auto current=sdk::AppNotificationManager::Default();
+    auto callback=current.NotificationInvoked(winrt::auto_revoke,forward_callback);
+    current.Register();
+    struct Registration {
+        sdk::AppNotificationManager manager;
+        ~Registration(){try{manager.Unregister();}catch(...){}}
+    } registration{current};
+    return forward_launch_activation();
+}
 struct Notices {
     sdk::AppNotificationManager manager{nullptr};
     winrt::event_token handler{};
@@ -53,9 +83,7 @@ struct Notices {
         swprintf_s(hex,L"%016llx",static_cast<unsigned long long>(token));
         key=hex;
         auto current=sdk::AppNotificationManager::Default();
-        handler=current.NotificationInvoked([](auto const&,sdk::AppNotificationActivatedEventArgs const& args) noexcept {
-            try{dispatch(std::wstring(args.Argument()));}catch(...){}
-        });
+        handler=current.NotificationInvoked(forward_callback);
         try{current.Register();}
         catch(...){current.NotificationInvoked(handler);token=0;throw;}
         manager=current;
