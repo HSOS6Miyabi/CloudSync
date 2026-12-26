@@ -473,6 +473,37 @@ pub struct LoginInfo {
     pub loginmode: String,
 }
 
+// Required fields, with serde's duplicate-field rejection. Do not use a
+// default-filled public LoginInfo as evidence for a renewed session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+struct SyncAccountIdentity {
+    userid: i64,
+    companyid: i64,
+    is_company_account: bool,
+}
+fn qualified_sync_account(bytes: &[u8]) -> Result<SyncAccountIdentity> {
+    // Keep fields in a single serde struct (including result); duplicate
+    // recognized identity fields must not become last-wins map values.
+    #[derive(Deserialize)]
+    struct Wire {
+        result: String,
+        userid: i64,
+        companyid: i64,
+        is_company_account: bool,
+    }
+    let w: Wire = serde_json::from_slice(bytes).map_err(|_| anyhow!("WPS sync account observation invalid"))?;
+    ensure!(w.result == "ok" && w.userid > 0 &&
+        if w.is_company_account { w.companyid > 0 } else { w.companyid >= 0 },
+        "WPS sync account identity unavailable");
+    Ok(SyncAccountIdentity { userid: w.userid, companyid: w.companyid, is_company_account: w.is_company_account })
+}
+impl SyncAccountIdentity {
+    fn matches(&self, info: &LoginInfo) -> bool {
+        self.userid == info.userid && self.companyid == info.companyid &&
+            self.is_company_account == info.is_company_account
+    }
+}
+
 /// One top-level WPS space that can be synchronized.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WpsSpace {
@@ -1752,6 +1783,10 @@ pub struct WpsClient {
     /// acquiring the lock means another thread already attempted the refresh,
     /// so no duplicate `grant_token` / helper login is performed.
     refresh_serial: AtomicU64,
+    // Opt-in host synchronization invariant. Generic SDK clients keep their
+    // existing login/refresh/cache contract unless they explicitly bind.
+    sync_account: Mutex<Option<SyncAccountIdentity>>,
+    sync_account_unverified: AtomicBool,
 }
 
 impl WpsClient {
@@ -1793,6 +1828,7 @@ impl WpsClient {
             retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock:Mutex::new(()),failures:AtomicU32::new(0),
             nwafu:None,wps_email:None,transform:None,just_logged_in:AtomicBool::new(false),
             last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
+            sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
         })
     }
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -2013,6 +2049,8 @@ impl WpsClient {
             just_logged_in: AtomicBool::new(fresh_login),
             last_refresh_failed: AtomicBool::new(false),
             refresh_serial: AtomicU64::new(0),
+            sync_account: Mutex::new(None),
+            sync_account_unverified: AtomicBool::new(false),
         };
         check(&client)?;
         client.state_path=state_path;
@@ -2071,7 +2109,16 @@ impl WpsClient {
         Ok(())
     }
 
+    /// Host sync preflight for a known failed account witness, before even
+    /// pruning the local baseline. This does not renew or send any request.
+    pub fn check_bound_sync_session(&self)->Result<()>{
+        ensure!(!self.sync_account_unverified.load(Ordering::Acquire),
+            "WPS sync session account no longer verified; stop and reopen the original workspace");
+        Ok(())
+    }
+
     pub(crate) fn ensure_fresh(&self) -> Result<()> {
+        self.check_bound_sync_session()?;
         if self.is_owned_loopback_fixture(){
             let deadline=self.next_refresh.lock().map_err(|_|anyhow!("WPS fixture deadline unavailable"))?;
             ensure!(SystemTime::now()<*deadline,"WPS fixture expired; no request or renewal");
@@ -2093,6 +2140,9 @@ impl WpsClient {
         match self.refresh_session_observed(observed) {
             Ok(()) => Ok(()),
             Err(error) => {
+                if self.sync_account_unverified.load(Ordering::Acquire) {
+                    bail!("WPS sync session account no longer verified; stop and reopen the original workspace");
+                }
                 let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
                 let mut delay = self.retry_delay.lock().map(|v| *v).unwrap_or(DEFAULT_RETRY);
                 delay = (delay * 2).min(MAX_RETRY);
@@ -2131,6 +2181,8 @@ impl WpsClient {
         // never applied concurrently and so stale waiters can skip after the
         // winner updates the cookie generation.
         let _refresh = self.refresh_lock.lock().map_err(|_| anyhow!("WPS refresh lock is poisoned"))?;
+        ensure!(!self.sync_account_unverified.load(Ordering::Acquire),
+            "WPS sync session account no longer verified; stop and reopen the original workspace");
         if self.refresh_serial.load(Ordering::Acquire) != observed {
             return Ok(());
         }
@@ -2152,6 +2204,11 @@ impl WpsClient {
                 Ok(())
             }
             Err(grant_error) => {
+                // A successfully issued but unqualified candidate cookie is
+                // not a failed grant that may be replaced by another login.
+                if self.sync_account_unverified.load(Ordering::Acquire) {
+                    return Err(grant_error);
+                }
                 // Native email/password login is preferred when configured;
                 // otherwise fall back to the pure-HTTP NWAFU flow. One failed
                 // renewal triggers exactly one full login attempt.
@@ -2164,6 +2221,7 @@ impl WpsClient {
                 } else {
                     return Err(grant_error);
                 };
+                self.qualify_sync_session_candidate(&cookie)?;
                 let ttl = ttl_or_default(&cookie);
                 self.set_cookie(cookie.clone());
                 self.save_session(&cookie)?;
@@ -2212,6 +2270,7 @@ impl WpsClient {
         }
         ensure!(!set_cookies.is_empty(), "WPS renewal returned no Set-Cookie headers");
         let (merged, changed) = cookie::merge_set_cookies(&current, &set_cookies);
+        self.qualify_sync_session_candidate(&merged)?;
         let ttl = advertised_ttl_secs(&merged).map(Duration::from_secs).unwrap_or(DEFAULT_RENEWAL).max(MIN_RENEWAL);
         self.set_cookie(merged.clone());
         if changed {
@@ -2225,6 +2284,66 @@ impl WpsClient {
         }
         self.failures.store(0, Ordering::Relaxed);
         Ok(())
+    }
+
+    // A single read-only account observation of the exact candidate cookie.
+    // Never pass candidate cookies through request_json/ensure_fresh: those
+    // select the active cookie and can renew recursively. This GET stays at
+    // the existing configured account endpoint and never follows redirects.
+    fn observe_sync_account(&self, candidate: &str) -> Result<SyncAccountIdentity> {
+        ensure!(!candidate.trim().is_empty(), "WPS sync account cookie unavailable");
+        let url = format!("{}/api/v3/islogin", self.account_base);
+        self.enforce_owned_fixture_url(&url)?;
+        let http = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(15)).build().map_err(|_| anyhow!("WPS sync account request unavailable"))?;
+        let response = http.get(url).header(COOKIE,candidate).header(ACCEPT,"application/json")
+            .header(USER_AGENT,&self.user_agent).header(ORIGIN,"https://365.kdocs.cn")
+            .header(REFERER,"https://365.kdocs.cn/").send().map_err(|_| anyhow!("WPS sync account request failed"))?;
+        ensure!(response.status()==reqwest::StatusCode::OK,"WPS sync account observation unverified");
+        let headers=response.headers().get_all(CONTENT_LENGTH);
+        let mut lengths=headers.iter();
+        let size=lengths.next().map(|v|v.to_str().ok().and_then(|s|s.parse::<u64>().ok())
+            .context("WPS sync account observation length invalid")).transpose()?;
+        ensure!(lengths.next().is_none(),"WPS sync account observation length ambiguous");
+        qualified_sync_account(&read_seed_only_metadata_body(response,size)?)
+    }
+
+    fn qualify_sync_session_candidate(&self, candidate:&str)->Result<()> {
+        let expected=*self.sync_account.lock().map_err(|_|anyhow!("WPS sync account guard unavailable"))?;
+        let Some(expected)=expected else{return Ok(())}; // legacy SDK behavior unchanged
+        ensure!(!self.sync_account_unverified.load(Ordering::Acquire),"WPS sync account already unverified");
+        if self.observe_sync_account(candidate).ok()!=Some(expected) {
+            self.sync_account_unverified.store(true,Ordering::Release);
+            bail!("WPS sync renewed account identity differs or is unavailable");
+        }
+        Ok(())
+    }
+
+    /// Host sync entry only: qualify the effective account before selecting
+    /// roots or binding the index. No candidate renewal cookie may become
+    /// active or enter the old session cache after this witness is established
+    /// unless the same account has been independently observed.
+    pub fn authenticate_for_bound_sync(&self)->Result<LoginInfo>{
+        if self.seed_only_ephemeral||self.is_owned_loopback_fixture(){return self.authenticate()}
+        // Initial sign-in may recover a stale session before any host scope is
+        // bound. Verify the effective cookie under the same renewal lock.
+        let info=self.login_info()?;
+        {
+            let _refresh=self.refresh_lock.lock().map_err(|_|anyhow!("WPS refresh lock is poisoned"))?;
+            ensure!(!self.sync_account_unverified.load(Ordering::Acquire),"WPS sync account already unverified");
+            let identity=self.observe_sync_account(&self.cookie_header())?;
+            ensure!(identity.matches(&info),"WPS sync account changed before workspace binding");
+            let mut guard=self.sync_account.lock().map_err(|_|anyhow!("WPS sync account guard unavailable"))?;
+            ensure!(guard.is_none_or(|v|v==identity),"WPS sync account changed before workspace binding");
+            *guard=Some(identity);
+        }
+        if self.just_logged_in.swap(false,Ordering::Relaxed){return Ok(info)}
+        if self.refresh_session().is_err(){
+            ensure!(!self.sync_account_unverified.load(Ordering::Acquire),"WPS sync renewed account identity differs or is unavailable");
+            if let Ok(mut deadline)=self.next_refresh.lock(){*deadline=SystemTime::now()+DEFAULT_RETRY;}
+        }
+        Ok(info)
     }
 
     /// Validate the cookie and proactively renew it just like the native
@@ -5376,6 +5495,25 @@ mod tests {
         ticket.request.form_data.remove("FiLe");ticket.request.form_data.insert("Policy".into(),"duplicate".into());
         assert!(check_seed_only_upload_ticket(&ticket,"POST").is_err());
     }
+    #[test]
+    fn sync_account_witness_rejects_default_duplicate_or_wrong_identity() {
+        let good=qualified_sync_account(br#"{"result":"ok","userid":5,"companyid":7,"is_company_account":true}"#).unwrap();
+        let mut old=LoginInfo{userid:5,companyid:7,is_company_account:true,..Default::default()};
+        assert!(good.matches(&old));
+        old.userid=6; assert!(!good.matches(&old)); old.userid=5;
+        old.companyid=0; assert!(!good.matches(&old));
+        old.companyid=7; old.is_company_account=false; assert!(!good.matches(&old));
+        for bad in [
+            br#"{"result":"ok","companyid":7,"is_company_account":true}"#.as_slice(),
+            br#"{"result":"ok","userid":0,"companyid":7,"is_company_account":true}"#,
+            br#"{"result":"ok","userid":5,"userid":6,"companyid":7,"is_company_account":true}"#,
+            br#"{"result":"ok","userid":5,"companyid":0,"is_company_account":true}"#,
+            br#"{"result":"ok","userid":5,"companyid":7}"#,
+            br#"{"result":"userNotLogin","userid":5,"companyid":7,"is_company_account":true}"#,
+        ] { assert!(qualified_sync_account(bad).is_err()); }
+        assert!(qualified_sync_account(br#"{"result":"ok","userid":5,"companyid":0,"is_company_account":false}"#).is_ok());
+    }
+
     #[test]
     fn saved_seed_only_metadata_response_is_bounded_and_complete(){
         use std::io::Cursor;

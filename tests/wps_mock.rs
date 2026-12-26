@@ -219,6 +219,7 @@ struct MockState {
     next_token: u64,
     userid: i64,
     companyid: i64,
+    userid_after_grant: Option<i64>,
     rot: u64,
     current_kso: Option<String>,
     requests: Vec<RecordedRequest>,
@@ -302,6 +303,7 @@ impl MockState {
             next_token: 0,
             userid: USER_ID,
             companyid: COMPANY_ID,
+            userid_after_grant: None,
             rot: 0,
             current_kso: None,
             requests: Vec::new(),
@@ -491,6 +493,10 @@ impl MockWps {
 
     fn set_userid(&self, userid: i64) {
         state_lock(&self.state).userid = userid;
+    }
+
+    fn change_userid_on_next_grant(&self, userid: i64) {
+        state_lock(&self.state).userid_after_grant = Some(userid);
     }
 
     // Fixture-side remote edits (what another WPS client would do); these do
@@ -949,6 +955,9 @@ fn handle_islogin(st: &mut MockState) -> Result<HttpResponse, String> {
 }
 
 fn handle_grant_token(st: &mut MockState) -> Result<HttpResponse, String> {
+    if let Some(userid) = st.userid_after_grant.take() {
+        st.userid = userid;
+    }
     st.rot += 1;
     let rot = st.rot;
     let kso = format!("rot{rot}");
@@ -2565,6 +2574,59 @@ fn folder_selection_is_pinned_and_binding_rejects_changes() {
     assert!(other_root.join("Other").is_dir());
     assert!(!other_root.join("Root").exists());
     assert!(h.server.auth_rejections().is_empty());
+}
+
+/// The real host sync entry must never persist or send Drive requests with
+/// a renewed session whose observed account differs from the original one.
+#[test]
+fn bound_sync_account_changed_on_initial_renewal_refuses_before_scope() {
+    let h=Harness::new();
+    h.server.change_userid_on_next_grant(USER_ID + 1);
+    let err=match h.try_open(&h.config) {
+        Ok(_) => panic!("changed account unexpectedly opened a workspace"),
+        Err(e) => e,
+    };
+    assert!(format!("{err:#}").contains("renewed account identity differs"));
+    assert_eq!(h.server.rot(),1);
+    assert_eq!(h.server.cookies_for("/passport/secure/api/grant_token"),vec![INITIAL_COOKIE.to_string()]);
+    assert!(h.server.cookies_for("/api/v3/islogin").iter().any(|v|v==&expected_cookie(1)),
+        "the new cookie must be independently checked before it can be activated");
+    assert!(!h.server.requests().iter().any(|r|is_drive_path(&r.path)));
+    assert!(h.server.mutations().is_empty());
+    assert!(!h.state.join("wps-session.json").exists());
+    assert!(!h.state.join("wps-sync.db").exists());
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+/// Exercise renewal of an already-bound workspace after another same-account
+/// client rotates the fixture session. The next grant returns a new identity;
+/// preserve the prior cache, baseline, local files and refuse all subsequent work.
+#[test]
+fn bound_sync_account_changed_on_later_renewal_retains_workspace() {
+    let h=Harness::new();
+    let mut sync=h.open();
+    sync_ok(&h,&mut sync);
+    let prior=baseline_rows(&h.state);
+    let files=local_files(&h.root);
+    let replay=WpsClient::from_config(&h.config,Some(&h.state)).expect("same-account legacy client");
+    replay.refresh_session().expect("rotate fixture session independently");
+    drop(replay);
+    let old_cache=fs::read(h.state.join("wps-session.json")).expect("prior matching cache");
+    h.server.change_userid_on_next_grant(USER_ID + 1);
+    assert!(sync.sync(false).is_err());
+    assert_eq!(h.server.rot(),3);
+    assert_eq!(fs::read(h.state.join("wps-session.json")).unwrap(),old_cache);
+    assert_eq!(baseline_rows(&h.state),prior);
+    assert_eq!(local_files(&h.root),files);
+    assert!(h.server.mutations().is_empty());
+    assert!(h.server.requests().iter().all(|r|!is_drive_path(&r.path) ||
+        r.cookie.as_deref()!=Some(expected_cookie(3).as_str())));
+    // A second pass is not a second renewal/transfer attempt.
+    let requests=h.server.requests().len();
+    assert!(sync.sync(false).is_err());
+    assert_eq!(h.server.requests().len(),requests);
+    assert_eq!(h.server.rot(),3);
+    assert!(h.server.protocol_errors().is_empty());
 }
 
 /// (6) Cookie refresh is persisted, a stale in-memory session recovers via 401

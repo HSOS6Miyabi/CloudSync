@@ -2065,9 +2065,9 @@ impl WpsSync {
         let info = if probe_pair::active() {
             ensure!(!client.transform_active() && options.cloud_files == probe_pair::placeholder_pass() && !cloud::owned_root(&w.root)?, "probe workspace");
             client.login_info()?
-        } else { client.authenticate().context("sign in to WPS")? };
+        } else { client.authenticate_for_bound_sync().context("sign in to WPS")? };
         #[cfg(not(debug_assertions))]
-        let info = client.authenticate().context("sign in to WPS")?;
+        let info = client.authenticate_for_bound_sync().context("sign in to WPS")?;
         let mut roots=if let Some(scope)=seed_only_scope.as_ref(){
             enter(Stage::Scope);
             let (group,parent)=SeedOnlyScope::selection(&options)?;
@@ -4122,6 +4122,7 @@ impl WpsSync {
 
     fn sync_pass(&mut self) -> Result<()> {
         println!("SYNC START");
+        self.client.check_bound_sync_session()?;
         self.w.verify()?;
         let delete_intent=remote_delete::Intent::load(&self.db)?;
         ensure!(delete_intent.is_none()||self.seed_only_scope.is_none(),"pending WPS deletion requires ordinary reconciliation");
