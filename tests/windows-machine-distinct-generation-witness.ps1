@@ -1,0 +1,86 @@
+#requires -Version 7.4
+# Read-only attended witness. Never installs, elevates, closes Explorer, or removes files.
+[CmdletBinding()]
+param(
+ [Parameter(Mandatory)][switch]$AttendedDisposableMachine,
+ [Parameter(Mandatory)][string]$ExpectedComputerName,
+ [Parameter(Mandatory)][ValidateSet('OldLoaded','NewWithOldActor','AfterCancel','AfterUninstall')][string]$Phase,
+ [Parameter(Mandatory)][string]$OldManifest,
+ [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$OldGeneration,
+ [Parameter(Mandatory)][string]$NewManifest,
+ [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$NewGeneration,
+ [Parameter(Mandatory)][int]$ActorPid,
+ [Parameter(Mandatory)][long]$ActorBirthFileTime
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+if(!$IsWindows -or !$AttendedDisposableMachine -or $env:COMPUTERNAME -cne $ExpectedComputerName -or $OldGeneration -ieq $NewGeneration){throw 'Explicit correct attended disposable machine and distinct generation pair required'}
+$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+try{if(!([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Normal administrator token required; no elevation attempted'}}finally{$identity.Dispose()}
+$localSession=(Get-Process -Id $PID).SessionId
+if($localSession -eq 0){throw 'Interactive session required'}
+$install=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
+$old=$OldGeneration.ToLowerInvariant();$new=$NewGeneration.ToLowerInvariant()
+function Ordinary([string]$path,[bool]$Directory){
+ if(![IO.Path]::IsPathFullyQualified($path) -or [IO.Path]::GetFullPath($path)-cne$path){throw 'Exact absolute path required'}
+ $i=Get-Item -LiteralPath $path -Force
+ if($i.PSIsContainer-ne$Directory){throw 'Wrong input kind'}
+ for($q=$path;$q;$q=[IO.Path]::GetDirectoryName($q)){if([IO.File]::GetAttributes($q)-band[IO.FileAttributes]::ReparsePoint){throw 'Redirected path prohibited'}}
+ return $i
+}
+function Read-Manifest([string]$path,[string]$generation){
+ $i=Ordinary $path $false
+ if($i.Length-lt1 -or $i.Length-gt65536 -or (Get-FileHash -LiteralPath $path).Hash -ine $generation){throw 'Manifest pin mismatch'}
+ $lines=[Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes($path)).Split([char]10)
+ if($lines.Count-lt7 -or $lines.Count-gt70 -or $lines[0]-cne'CS-SHELL-GENERATION-1' -or $lines[1]-cne'arch=x64' -or $lines[-1]-cne''){throw 'Manifest framing/arch mismatch'}
+ $m=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+ for($j=2;$j-lt$lines.Count-1;$j++){$r=$lines[$j].Split([char]9);if($r.Count-ne4 -or $r[1]-cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}\.(dll|exe)$' -or $r[2]-cnotmatch '^[1-9][0-9]{0,8}$' -or $r[3]-cnotmatch '^[0-9a-f]{64}$' -or ($r[0]-cne$r[1] -and $r[0]-cne('crt/'+$r[1])) -or $m.ContainsKey($r[1])){throw 'Invalid generation member'};$m.Add($r[1],@{bytes=[long]$r[2];sha=$r[3]})}
+ foreach($name in 'CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','vcruntime140.dll'){if(!$m.ContainsKey($name)){throw 'Required manifest member absent'}}
+ return $m
+}
+$oldRows=Read-Manifest $OldManifest $old;$newRows=Read-Manifest $NewManifest $new
+if($oldRows['CloudSyncThumbnail.dll'].sha -eq $newRows['CloudSyncThumbnail.dll'].sha){throw 'This witness requires a distinct actual thumbnail provider binary'}
+function Verify-Generation([string]$generation,$rows){
+ $dir=Join-Path $install "shell-generations\$generation";[void](Ordinary $dir $true)
+ $actual=@(Get-ChildItem -LiteralPath $dir -Force)
+ if($actual.Count-ne($rows.Count+1)){throw 'Generation inventory mismatch'}
+ foreach($item in $actual){[void](Ordinary $item.FullName $false);if($item.Name-ceq'shell-generation.manifest'){if((Get-FileHash -LiteralPath $item.FullName).Hash-ine$generation){throw 'Installed manifest changed'};continue};if(!$rows.ContainsKey($item.Name)){throw 'Unknown generation member'};$r=$rows[$item.Name];if($item.Length-ne$r.bytes -or (Get-FileHash -LiteralPath $item.FullName).Hash-ine$r.sha){throw 'Installed member changed'}}
+ return $dir
+}
+$machine=[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
+function Read-Machine([string]$key,[string]$name){$k=$machine.OpenSubKey($key,$false);if(!$k){return $null};try{return $k.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}finally{$k.Dispose()}}
+function Exists-Machine([string]$key){$k=$machine.OpenSubKey($key,$false);if(!$k){return $false};$k.Dispose();return $true}
+try{
+ $marker='Software\CloudSync\MachineInstallV1';$ids=@('41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
+ $com=[ordered]@{};foreach($id in $ids){$key="Software\Classes\CLSID\$id";$com[$id]=[ordered]@{exists=(Exists-Machine $key);path=(Read-Machine "$key\InprocServer32" '')}}
+ $verbs=[ordered]@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive')}
+ $verbState=[ordered]@{};$index=0
+ foreach($verb in $verbs.Keys){$id=$ids[$index++];foreach($kind in $verbs[$verb]){$key="Software\Classes\$kind\shell\CloudSync.$verb";$verbState[$key]=[ordered]@{exists=(Exists-Machine $key);value=(Read-Machine $key 'ExplorerCommandHandler');expected=$id}}}
+ if($Phase-eq'AfterUninstall'){
+  if((Exists-Machine $marker) -or @($com.Values|Where-Object {$_.exists -or $_.path}).Count -or @($verbState.Values|Where-Object {$_.exists -or $_.value}).Count){throw 'Machine marker/COM still present; HOLD'}
+  # A retained old owned loaded DLL may await a natural restart. Do not delete or force.
+  [ordered]@{phase=$Phase;markerAbsent=$true;machineComAbsent=$true;machineVerbsAbsent=$true;oldGenerationDirectoryPresent=(Test-Path -LiteralPath (Join-Path $install "shell-generations\$old"));newGenerationDirectoryPresent=(Test-Path -LiteralPath (Join-Path $install "shell-generations\$new"));notProofOfUserRootRemoval=$true;noMutation=$true}|ConvertTo-Json -Depth 5;return
+ }
+ $current=if($Phase-eq'OldLoaded'){$old}else{$new}
+ $currentRows=if($Phase-eq'OldLoaded'){$oldRows}else{$newRows}
+ $active=Read-Machine $marker 'InstallDirectory';$generation=Read-Machine $marker 'ShellGeneration';$pending=Read-Machine $marker 'PendingGeneration'
+ if($active-ine$install -or $generation-cne$current -or $pending){throw 'Machine ownership state mismatch'}
+ $dir=Verify-Generation $current $currentRows
+ foreach($id in $ids){$name=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};if(!$com[$id].exists -or $com[$id].path-ine(Join-Path $dir $name)){throw 'COM generation mismatch'}}
+ foreach($row in $verbState.Values){if(!$row.exists -or $row.value-ine$row.expected){throw 'Machine verb generation mismatch'}}
+ $core=[ordered]@{}
+ foreach($leaf in 'cloudsync.exe','CloudSyncDesktop.exe','unins000.exe','unins000.dat','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){
+  $file=Ordinary (Join-Path $install $leaf) $false;$core[$leaf]=[ordered]@{bytes=$file.Length;sha=(Get-FileHash -LiteralPath $file.FullName).Hash}
+ }
+ $oldDir=Verify-Generation $old $oldRows
+ $actor=Get-Process -Id $ActorPid -ErrorAction Stop
+ try{
+  if($actor.SessionId-ne$localSession -or $actor.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$ActorBirthFileTime){throw 'Actor identity changed; HOLD'}
+  $actorPath=$actor.Path;$allowed=@((Join-Path $env:WINDIR 'explorer.exe'),(Join-Path $env:WINDIR 'System32\dllhost.exe'))
+  if($allowed -inotcontains $actorPath){throw 'Actor not the exact Windows Explorer or COM surrogate'}
+  # Only return the one matching CloudSync module, never names/paths of unrelated modules.
+  $expectedModule=Join-Path $oldDir 'CloudSyncThumbnail.dll';$matches=@($actor.Modules|Where-Object {$_.FileName-ieq$expectedModule})
+  if($matches.Count-ne1){throw 'Actual old thumbnail module not loaded in same actor; HOLD'}
+  [ordered]@{phase=$Phase;activeGeneration=$current;oldGeneration=$old;newGeneration=$new;actorPid=$ActorPid;actorBirthFileTime=$ActorBirthFileTime;actorKind=$actor.ProcessName;oldLoadedModule=$expectedModule;oldLoadedModuleSha=$oldRows['CloudSyncThumbnail.dll'].sha;oldAndCurrentGenerationRawVerified=$true;machineCom=$com;machineVerbs=$verbState;currentCore=$core;noMutation=$true;notProofOfNewModuleLoad=$true}|ConvertTo-Json -Depth 6
+ }finally{$actor.Dispose()}
+}finally{$machine.Dispose()}
