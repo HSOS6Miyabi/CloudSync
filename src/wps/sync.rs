@@ -31,6 +31,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
 mod recycle_restore;
 
+#[cfg(all(test,windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
+pub(crate) fn audit_fixture_restore(
+    db:&mut Connection,
+    owner:&crate::wps_local_recycle_host_adapter::QualifiedLocalRecycle,
+    remote:&WpsFile,nonce:&str,digest:&str,
+)->Result<()>{
+    recycle_restore::audit_round_trip(db,owner,remote,nonce,digest)
+}
+
+#[cfg(all(test,windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
+pub(crate) fn check_fixture_shield(db:&Connection,path:&str,restored:bool)->Result<()>{
+    let shield=LocalRecycleShield::load(db)?;
+    ensure!(shield.direct.contains(path)&&shield.direct.len()==1,"original path no longer protected");
+    ensure!(recycle_restore::check_history(db)?==restored,"unexpected restore history state");
+    Ok(())
+}
+
 #[cfg(debug_assertions)]
 mod probe_pair;
 #[cfg(debug_assertions)]

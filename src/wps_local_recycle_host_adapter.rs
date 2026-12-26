@@ -1,6 +1,6 @@
 // Detached private Windows host adapter. Never mint this capability from a
 // config value, path name, generic Workspace lock, or user-facing UI state.
-// No constructor/active authority adapter currently exists: production HOLD.
+// Only the ignored synthetic round trip can build one. No production owner.
 #![cfg(windows)]
 use anyhow::{ensure,Context,Result};
 use rusqlite::{Connection,OptionalExtension,TransactionBehavior,params};
@@ -42,8 +42,13 @@ impl Disposition{
 // Only an independently verified owner can eventually construct this. The
 // held parent must be real directory/no-reparse/no-share-delete; source is
 // actual ordinary singleton, denies writers but permits Shell's delete-share.
-// No such owner currently exists: normal WpsSync must never instantiate it.
+// Normal WpsSync must never instantiate it.
+#[cfg(test)]
+pub(crate) mod owned_round_trip;
+
 pub(crate) struct QualifiedLocalRecycle{
+    #[cfg(test)]
+    current_item:Option<(Intent,Vec<u8>,String)>,
     owned_scope:String, logical_path:String, exact_path:PathBuf,
     source:fs::File, _parent:fs::File,
     legacy_key:String,full_volume:u64,full_file_id:[u8;16],hash:String,size:u64,
@@ -95,11 +100,30 @@ impl QualifiedLocalRecycle {
         audit(&self.logical_path, &self.owned_scope, &key, full, &self.hash, self.size)
     }
 }
-fn verify_baseline(tx:&Connection,i:&Intent)->Result<()>{
-    let binding:Option<String>=tx.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0)).optional()?;
-    let data:Option<String>=tx.query_row("SELECT data FROM wps_base WHERE path=?1",[&i.path],|r|r.get(0)).optional()?;
+fn verify_recycle_transaction(tx:&Connection,i:&Intent,allow_create:bool)->Result<()>{
+    // Check both commits under the writer lock. FULL alone still permits
+    // an in-memory database or a rollback journal that cannot survive a crash.
+    let synchronous:i64=tx.query_row("PRAGMA main.synchronous",[],|r|r.get(0))?;
+    let journal:String=tx.query_row("PRAGMA main.journal_mode",[],|r|r.get(0))?;
+    ensure!(tx.path().is_some_and(|p|!p.is_empty())&&matches!(synchronous,2|3)&&
+        matches!(journal.as_str(),"delete"|"truncate"|"persist"|"wal"),
+        "WPS recycle requires file-backed FULL durability and persistent journaling");
+    let interference:bool=tx.query_row("SELECT EXISTS(
+        SELECT 1 FROM temp.sqlite_master WHERE type IN ('table','view','trigger')
+            AND tbl_name COLLATE NOCASE IN ('wps_meta','wps_base','wps_local_recycle_intent_v1')
+        UNION ALL SELECT 1 FROM main.sqlite_master WHERE type='trigger'
+            AND tbl_name COLLATE NOCASE IN ('wps_meta','wps_base','wps_local_recycle_intent_v1'))",[],|r|r.get(0))?;
+    ensure!(!interference,"WPS recycle refuses temporary shadows or triggers");
+    let binding:Option<String>=tx.query_row("SELECT value FROM main.wps_meta WHERE key='binding'",[],|r|r.get(0)).optional()?;
+    let data:Option<String>=tx.query_row("SELECT data FROM main.wps_base WHERE path=?1",[&i.path],|r|r.get(0)).optional()?;
     ensure!(binding.as_deref()==Some(i.scope.as_str())&&data.as_deref()==Some(i.base_data.as_str()),
         "WPS recycle scope or prior exact baseline changed");
+    let existing:Option<(String,String)>=tx.query_row("SELECT type,sql FROM main.sqlite_master WHERE name='wps_local_recycle_intent_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    match existing{
+        None if allow_create=>tx.execute_batch(DDL)?,
+        Some((kind,sql)) if kind=="table"&&sql==DDL=>{},
+        _=>anyhow::bail!("WPS recycle intent schema missing or differs; no repair"),
+    }
     Ok(())
 }
 fn arm(db:&mut Connection,i:&Intent)->Result<()>{
@@ -107,33 +131,28 @@ fn arm(db:&mut Connection,i:&Intent)->Result<()>{
         crate::ordinary_file::valid_digest(&i.hash)&&i.group>0&&i.parent>=0&&i.remote_id>0&&i.remote_ver>0&&
         !i.remote_name.is_empty()&&!i.local_key.is_empty()&&!i.full_key.is_empty()&&
         i.size<=i64::MAX as u64&&i.nonce.len()==32&&i.base_data.len()<=1024*1024,"WPS recycle intent invalid");
-    let synchronous:i64=db.query_row("PRAGMA synchronous",[],|r|r.get(0))?;
-    ensure!(synchronous>=2,"WPS recycle intent requires FULL durability");
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    verify_baseline(&tx,i)?;
-    let existing:Option<(String,String)>=tx.query_row("SELECT type,sql FROM sqlite_master WHERE name='wps_local_recycle_intent_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    match existing{
-        None=>tx.execute_batch(DDL)?,
-        Some((kind,sql))=>ensure!(kind=="table"&&sql==DDL,"WPS recycle intent schema differs; no repair"),
-    }
-    let count:i64=tx.query_row("SELECT COUNT(*) FROM wps_local_recycle_intent_v1",[],|r|r.get(0))?;
+    verify_recycle_transaction(&tx,i,true)?;
+    let count:i64=tx.query_row("SELECT COUNT(*) FROM main.wps_local_recycle_intent_v1",[],|r|r.get(0))?;
     ensure!(count<100000,"WPS recycle journal capacity reached; history retained");
-    let related:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wps_local_recycle_intent_v1 WHERE scope=?1 AND
-        (path=?2 OR (group_id=?3 AND parent_id=?4 AND remote_name=?5) OR (group_id=?3 AND remote_id=?6)))",
-        params![i.scope,i.path,i.group,i.parent,i.remote_name,i.remote_id],|r|r.get(0))?;
+    // The original NTFS object can return under another path or be assigned
+    // a new provider ID. Neither change authorizes a second recycle.
+    let related:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM main.wps_local_recycle_intent_v1
+        WHERE scope<>?1 OR path=?2 OR (group_id=?3 AND parent_id=?4 AND remote_name=?5)
+           OR (group_id=?3 AND remote_id=?6) OR local_key=?7 OR full_key=?8 OR nonce=?9)",
+        params![i.scope,i.path,i.group,i.parent,i.remote_name,i.remote_id,i.local_key,i.full_key,i.nonce],|r|r.get(0))?;
     ensure!(!related,"WPS recycle target already has durable intent; no automatic replay");
-    tx.execute("INSERT INTO wps_local_recycle_intent_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'armed-unknown',NULL)",
+    let affected=tx.execute("INSERT INTO main.wps_local_recycle_intent_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'armed-unknown',NULL)",
         params![i.path,i.scope,i.group,i.parent,i.remote_id,i.remote_ver,i.remote_name,i.base_data,i.local_key,i.full_key,i.hash,i.size,i.nonce])?;
+    ensure!(affected==1,"WPS recycle failed to arm exactly one intent");
     tx.commit()?;Ok(())
 }
 fn record(db:&mut Connection,i:&Intent,status:Disposition,receipt:Option<&str>)->Result<()>{
     ensure!((status==Disposition::Observed)==receipt.is_some(),"WPS recycle observed receipt mismatch");
     if let Some(v)=receipt{ensure!(crate::ordinary_file::valid_digest(v),"WPS recycle receipt digest invalid");}
-    let synchronous:i64=db.query_row("PRAGMA synchronous",[],|r|r.get(0))?;
-    ensure!(synchronous>=2,"WPS recycle result requires FULL durability");
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    verify_baseline(&tx,i)?;
-    let affected=tx.execute("UPDATE wps_local_recycle_intent_v1 SET phase=?1,receipt_digest=?2 WHERE
+    verify_recycle_transaction(&tx,i,false)?;
+    let affected=tx.execute("UPDATE main.wps_local_recycle_intent_v1 SET phase=?1,receipt_digest=?2 WHERE
         path=?3 AND scope=?4 AND nonce=?5 AND phase='armed-unknown' AND base_data=?6 AND local_key=?7 AND full_key=?8
         AND hash=?9 AND size=?10 AND group_id=?11 AND parent_id=?12 AND remote_id=?13 AND remote_ver=?14 AND remote_name=?15",
         params![status.phase(),receipt,i.path,i.scope,i.nonce,i.base_data,i.local_key,i.full_key,i.hash,i.size,
@@ -182,6 +201,13 @@ pub(crate) fn execute_qualified(
     };
     // A lost result transaction leaves prior durable ArmedUnknown, no replay.
     record(db,&i,status,receipt.as_deref())?;
+    // Keep an observed locator only in the test owner's memory until the
+    // single immediate restore. Never reconstruct one from journal data.
+    #[cfg(test)]
+    if let Some(digest)=receipt{
+        pidl.truncate(n as usize);
+        owner.current_item=Some((i,pidl,digest));
+    }
     // Only fixed numeric summary reaches the host. PIDL stays local and is
     // represented in the journal only by its digest; not durable authority.
     Ok(RecycleDispositionReceipt{disposition:status,numeric_schema_verified,
@@ -191,15 +217,56 @@ pub(crate) fn execute_qualified(
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn fixture()->(Connection,Intent){
-        let db=Connection::open_in_memory().unwrap();
+    fn fixture()->(tempfile::TempDir,Connection,Intent){
+        let dir=tempfile::tempdir().unwrap();
+        let db=Connection::open(dir.path().join("intent.sqlite")).unwrap();
         db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL);").unwrap();
         let i=Intent{path:"root/file".into(),scope:"a".repeat(64),group:1,parent:2,remote_id:3,remote_ver:4,
             remote_name:"file".into(),base_data:"old raw".into(),local_key:"1:2".into(),full_key:"full".into(),
             hash:"b".repeat(64),size:5,nonce:"c".repeat(32)};
         db.execute("INSERT INTO wps_meta VALUES('binding',?1)",[&i.scope]).unwrap();
         db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![i.path,i.base_data]).unwrap();
-        (db,i)
+        (dir,db,i)
+    }
+    #[test]
+    fn unsafe_transactions_neither_arm_nor_finalize(){
+        for setup in [
+            "PRAGMA main.journal_mode=MEMORY",
+            "PRAGMA main.journal_mode=OFF",
+            "PRAGMA main.synchronous=NORMAL",
+            "CREATE TEMP TABLE WPS_META AS SELECT * FROM main.wps_meta",
+            "CREATE TEMP VIEW WPS_BASE AS SELECT * FROM main.wps_base",
+            "CREATE TEMP TABLE WPS_LOCAL_RECYCLE_INTENT_V1 AS SELECT * FROM main.wps_local_recycle_intent_v1",
+            "CREATE TRIGGER t AFTER INSERT ON wps_local_recycle_intent_v1 BEGIN DELETE FROM wps_local_recycle_intent_v1; END",
+            "CREATE TEMP TRIGGER t BEFORE UPDATE ON main.wps_local_recycle_intent_v1 BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER t AFTER UPDATE ON wps_meta BEGIN SELECT 1; END",
+            "CREATE TEMP TRIGGER t AFTER UPDATE ON main.wps_base BEGIN SELECT 1; END",
+        ]{
+            for armed in [false,true]{
+                let (_dir,mut db,i)=fixture();
+                if armed{arm(&mut db,&i).unwrap();}else{db.execute_batch(DDL).unwrap();}
+                db.execute_batch(setup).unwrap();
+                if armed{
+                    assert!(record(&mut db,&i,Disposition::NoRequest,None).is_err(),"{setup}");
+                }else{
+                    assert!(arm(&mut db,&i).is_err(),"{setup}");
+                }
+                let phase:Option<String>=db.query_row("SELECT phase FROM main.wps_local_recycle_intent_v1",[],|r|r.get(0)).optional().unwrap();
+                assert_eq!(phase.as_deref(),armed.then_some("armed-unknown"),"{setup}");
+            }
+        }
+    }
+    #[test]
+    fn persistent_journals_allow_unrelated_temp_objects(){
+        for mode in ["DELETE","TRUNCATE","PERSIST","WAL"]{
+            let (_dir,mut db,i)=fixture();
+            let actual:String=db.query_row(&format!("PRAGMA main.journal_mode={mode}"),[],|r|r.get(0)).unwrap();
+            assert!(actual.eq_ignore_ascii_case(mode));
+            db.execute_batch("CREATE TEMP TABLE unrelated(x);
+                CREATE TEMP TRIGGER t AFTER INSERT ON unrelated BEGIN SELECT 1; END").unwrap();
+            arm(&mut db,&i).unwrap();
+            record(&mut db,&i,Disposition::NoRequest,None).unwrap();
+        }
     }
     #[test]
     fn status_diagnostic_rejects_every_unqualified_positive_subset(){
@@ -217,7 +284,7 @@ mod tests{
     #[test]
     fn durable_intent_dispositions_preserve_baseline_and_block_replay(){
         for status in [Disposition::NoRequest,Disposition::Observed,Disposition::Unknown,Disposition::Incident]{
-            let (mut db,i)=fixture();arm(&mut db,&i).unwrap();
+            let (_dir,mut db,i)=fixture();arm(&mut db,&i).unwrap();
             assert!(arm(&mut db,&i).is_err());
             let digest="d".repeat(64);
             record(&mut db,&i,status,(status==Disposition::Observed).then_some(digest.as_str())).unwrap();
@@ -268,8 +335,29 @@ mod tests{
         }
     }
     #[test]
+    fn renamed_or_rebound_original_cannot_arm_under_a_new_provider_id(){
+        let (_dir,mut db,i)=fixture();
+        arm(&mut db,&i).unwrap();
+        let mut other=i.clone();
+        other.path="root/sibling".into();
+        other.remote_name="sibling".into();
+        other.remote_id+=1;
+        other.nonce="e".repeat(32);
+        db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![other.path,other.base_data]).unwrap();
+        other.local_key="1:9".into();
+        assert!(arm(&mut db,&other).is_err()); // full key still belongs to original
+        other.full_key="0000000000000001:09090909090909090909090909090909".into();
+        other.local_key=i.local_key.clone();
+        assert!(arm(&mut db,&other).is_err());
+        other.local_key="1:9".into();
+        other.nonce=i.nonce.clone();
+        assert!(arm(&mut db,&other).is_err());
+        other.nonce="e".repeat(32);
+        arm(&mut db,&other).unwrap(); // independent sibling
+    }
+    #[test]
     fn lost_result_scope_and_same_remote_object_do_not_rearm(){
-        let (mut db,i)=fixture();arm(&mut db,&i).unwrap();
+        let (_dir,mut db,i)=fixture();arm(&mut db,&i).unwrap();
         let mut alias=i.clone();alias.path="root/renamed".into();alias.nonce="e".repeat(32);
         db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![alias.path,alias.base_data]).unwrap();
         assert!(arm(&mut db,&alias).is_err());
@@ -277,6 +365,6 @@ mod tests{
         assert!(record(&mut db,&i,Disposition::NoRequest,None).is_err());
         let phase:String=db.query_row("SELECT phase FROM wps_local_recycle_intent_v1",[],|r|r.get(0)).unwrap();
         assert_eq!(phase,"armed-unknown");
-        // No real database/FFI/Shell call; in-memory does not prove OS durability.
+        // Synthetic SQLite only. No Shell call.
     }
 }

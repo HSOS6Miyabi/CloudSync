@@ -2,7 +2,7 @@
 // local NTFS TEMP and a separately authorized single ignored selector.
 #![cfg(windows)]
 #[cfg(test)]
-mod own_recycle_fixture{
+pub(crate) mod own_recycle_fixture{
     use anyhow::{ensure,Result};
     use std::{fs,io::{Read,Write,Seek,SeekFrom},os::windows::{ffi::OsStrExt,fs::OpenOptionsExt,io::AsRawHandle}};
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO,
@@ -43,15 +43,28 @@ mod own_recycle_fixture{
     #[test]
     #[ignore="requires actual separately authorized private Windows recycle fixture, not normal unit tests"]
     fn native_own_leaf_recycle_item_and_held_original_exact_bytes()->Result<()>{
-        exercise_owned_leaf(false)
+        exercise_owned_leaf(false,false)
     }
     #[test]
     #[ignore="requires separately authorized same-process Shell recycle and restore"]
     fn native_own_leaf_recycle_restore_exact_identity_and_bytes()->Result<()>{
-        exercise_owned_leaf(true)
+        exercise_owned_leaf(true,false)
     }
-    fn exercise_owned_leaf(restore:bool)->Result<()>{
-        let required=if restore{"private-own-restore-v1"}else{"private-own-leaf-v1"};
+    #[test]
+    #[ignore="single-use, private Windows Shell recycle + restore + durable journal"]
+    fn owned_journal_round_trip()->Result<()>{
+        exercise_owned_leaf(true,true)
+    }
+    // The only constructor is below, after exclusive creation, backup, and
+    // arming. No production configuration or external path can supply a leaf.
+    pub(crate) struct FreshLeaf(fs::File,fs::File,std::path::PathBuf);
+    impl FreshLeaf{
+        pub(crate) fn into_parts(self)->(fs::File,fs::File,std::path::PathBuf){
+            (self.0,self.1,self.2)
+        }
+    }
+    fn exercise_owned_leaf(restore:bool,journal:bool)->Result<()>{
+        let required=if journal{"private-own-journal-restore-v1"}else if restore{"private-own-restore-v1"}else{"private-own-leaf-v1"};
         ensure!(std::env::var("CS_WPS_RECYCLE_FIXTURE_ARM").as_deref()==Ok(required),"fixture not armed");
         if restore {
             ensure!(unsafe{cs_restore_fixture_unelevated()}==1,"restore fixture requires unelevated token");
@@ -100,6 +113,13 @@ mod own_recycle_fixture{
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&arm_path)?;
         arm.write_all(&arm_bytes)?;arm.sync_all()?;drop(arm);
         crate::managed_local_security::private_file(&arm_path)?;
+        if journal {
+            let leaf=FreshLeaf(file,_parent,path.clone());
+            crate::wps_local_recycle_host_adapter::owned_round_trip::exercise(leaf,data)?;
+            ensure!(fs::read(&path)?==data&&fs::read(&arm_path)?==arm_bytes&&fs::read(&backup_path)?==data,
+                "restored synthetic leaf, backup or evidence changed");
+            return Ok(())
+        }
         let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut pidl=vec![0u8;65536];let mut len=0;
         let mut diagnostic=[u32::MAX;73];

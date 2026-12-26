@@ -35,6 +35,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
+      - name: Verify local recycle journal guards without invoking the Windows Shell
+        if: runner.os == 'Windows'
+        run: cargo test --locked --features owned-wps-recycle-fixture --lib recycle
       - if: runner.os == 'Windows'
         run: cargo test --test sync cloud_filter -- --nocapture
         env:
