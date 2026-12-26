@@ -2386,6 +2386,9 @@ impl WpsClient {
         let mut auth_retried = false;
         let mut transient_retries = 0u32;
         loop {
+            // A failed account qualification during an auth refresh must
+            // not fall through into the legacy transient-retry branch.
+            self.check_bound_sync_session()?;
             let cookie = self.cookie_header();
             let mut request = self
                 .http
