@@ -83,6 +83,7 @@ using namespace Microsoft::UI::Xaml::Controls;
 using namespace Microsoft::UI::Xaml::Media;
 #include "ui_language.h"
 #include "wps_startup_diagnostic.h"
+#include "wps_startup_stop_guard.h"
 #include "wps_watch_diagnostic.h"
 #include "desktop_ipc.h"
 #include "sftp_capability_status.h"
@@ -1620,6 +1621,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool updateBusy=false;
     uint64_t nextUpdateCheck=0;
     bool recentDirty=false,activeCloud=false,detaching=false,detachOnly=false,detachSucceeded=false;
+    // An unnamed event exists only for its exact freshly launched WPS child.
+    struct StartupStopEvent{
+        HANDLE event=nullptr,child=nullptr;
+        fs::path root,state;
+        void reset() noexcept {if(event)CloseHandle(event);event=nullptr;child=nullptr;root.clear();state.clear();}
+        ~StartupStopEvent(){reset();}
+    } wpsStartupStop;
     bool agentStopPending=false;
     bool connection_transition() const noexcept {
         return agentStopPending||restart||quitting||detaching||detachOnly||detachSucceeded;
@@ -2293,14 +2301,33 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(autostartChanged)startup_setting(autostart.IsOn());savedWorkspaceMode=selectedMode;savedWorkspaceConfigured=!root.Text().empty();render_workspace_overview();}catch(hresult_error const& e){throw std::runtime_error(to_string(hstring(ui::tr(L"Some settings may already have been saved. Review them before retrying. ")+std::wstring(e.message()))));}catch(std::exception const& e){throw std::runtime_error(to_string(hstring(ui::tr(L"Some settings may already have been saved. Review them before retrying. ")+std::wstring(to_hstring(e.what())))));}
     }
-    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={}){
+    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={},HANDLE startupStopChild=nullptr){
         auto env=child_environment(secret,password,storage);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
         if(!CreatePipe(&pipe,&writer,&sa,0))throw std::runtime_error("cannot create activity pipe");
-        SetHandleInformation(pipe,HANDLE_FLAG_INHERIT,0);
+        const bool pipePrivate=SetHandleInformation(pipe,HANDLE_FLAG_INHERIT,0)!=FALSE;
         STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;si.hStdInput=nullptr;
         PROCESS_INFORMATION pi{};
-        BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
+        BOOL ok=FALSE;
+        if(startupStopChild){
+            // Only the pipe writer and the SYNCHRONIZE-only event duplicate
+            // are inherited for this exact targeted launch.
+            STARTUPINFOEXW sx{};sx.StartupInfo=si;sx.StartupInfo.cb=sizeof(sx);
+            SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,1,0,&size);
+            try{
+                if(pipePrivate&&size){
+                    std::vector<unsigned char> storage(size);
+                    sx.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+                    if(InitializeProcThreadAttributeList(sx.lpAttributeList,1,0,&size)){
+                        struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attrs{sx.lpAttributeList};
+                        HANDLE handles[]={writer,startupStopChild};
+                        if(UpdateProcThreadAttribute(sx.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,sizeof(handles),nullptr,nullptr)){
+                            ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),executable_dir().c_str(),&sx.StartupInfo,&pi);
+                        }
+                    }
+                }
+            }catch(...){ok=FALSE;}
+        }else ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));CloseHandle(writer);
         if(!ok){CloseHandle(pipe);pipe=nullptr;throw std::runtime_error("cannot start synchronization agent");}
         pending.reset();child=pi.hProcess;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
@@ -3008,8 +3035,32 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else if(selectedMode==2){cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(validated.remoteCheck);}
         else{cmd+=L" wps"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
         if(sendHydration)cmd+=L" --pause-hydration "+policy;pauseHydrationActual.reset();
+        struct HandleGuard{HANDLE value=nullptr;~HandleGuard(){if(value)CloseHandle(value);}};
+        HandleGuard startupEvent,startupChild;
+        fs::path startupRoot,startupState;
+        if(selectedMode==3&&setup_ui::exact_internal_index_path(folder,db)){
+            const auto attrs=GetFileAttributesW(activeState.c_str());const auto missingError=attrs==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_SUCCESS;
+            if(attrs==INVALID_FILE_ATTRIBUTES&&(missingError==ERROR_FILE_NOT_FOUND||missingError==ERROR_PATH_NOT_FOUND)){
+                bool supported=false;
+                try{auto caps=Windows::Data::Json::JsonObject::Parse(to_hstring(probe_transport_capabilities()));supported=caps.GetNamedBoolean(L"wps_startup_stop_v1",false);}catch(...){}
+                if(supported){
+                    startupEvent.value=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                    if(!startupEvent.value||!DuplicateHandle(GetCurrentProcess(),startupEvent.value,GetCurrentProcess(),&startupChild.value,SYNCHRONIZE,TRUE,0))
+                        throw std::runtime_error("Cannot create private WPS startup cancellation");
+                    startupRoot=activeRoot;startupState=activeState;
+                    cmd+=L" --desktop-startup-stop-handle "+std::to_wstring(reinterpret_cast<std::uintptr_t>(startupChild.value));
+                }
+            }
+        }
         auto capacityScope=capture_capacity_connection(selectedMode,activeRoot.wstring(),config);
-        spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config);connectedWorkspaceMode=selectedMode;if(selectedMode==3)wpsDiagnosticChild=child;
+        wpsStartupStop.reset();
+        spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config,startupChild.value);
+        if(startupChild.value){CloseHandle(startupChild.value);startupChild.value=nullptr;}
+        if(startupEvent.value){
+            wpsStartupStop.event=startupEvent.value;startupEvent.value=nullptr;wpsStartupStop.child=child;
+            wpsStartupStop.root=std::move(startupRoot);wpsStartupStop.state=std::move(startupState);
+        }
+        connectedWorkspaceMode=selectedMode;if(selectedMode==3)wpsDiagnosticChild=child;
         if(load_setting(L"ManualDisconnectV1")==L"1"){try{save_setting(L"ManualDisconnectV1",L"0");}catch(...){add_log(L"Automatic reconnect remains disabled.");}}
         reset_capacity_connection(std::move(capacityScope),true);
         activeConfig=selectedMode==3?config:std::wstring{};
@@ -3326,7 +3377,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(connection_transition())throw std::runtime_error("Wait for the current connection change to finish.");
         if(!child){if(reconnect)safe([this]{launch();},true);return;}
-        request_agent_stop();
+        if(!reconnect&&wpsStartupStop.event){
+            if(!wps_startup_stop_guard::matches(reinterpret_cast<std::uintptr_t>(wpsStartupStop.child),reinterpret_cast<std::uintptr_t>(child),
+                wpsStartupStop.root.native(),wpsStartupStop.state.native(),activeRoot.native(),activeState.native(),
+                connectedWorkspaceMode==3,WaitForSingleObject(child,0)==WAIT_TIMEOUT)||!SetEvent(wpsStartupStop.event))
+                throw std::runtime_error("Cannot signal the original WPS startup process");
+        }else{
+            // Old CLI: no authority to create the internal index from the
+            // desktop. If it is still absent, keep manual-disconnect persisted
+            // and let the user retry once the original agent opens it.
+            if(!reconnect&&connectedWorkspaceMode==3&&activeState==activeRoot/L".cloudsync-work"/L"index"){
+                const auto attrs=GetFileAttributesW(activeState.c_str());const auto error=attrs==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_SUCCESS;
+                if(attrs==INVALID_FILE_ATTRIBUTES&&(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND))
+                    throw std::runtime_error(to_string(hstring(ui::chinese()?L"WPS 同步代理正在打开索引。此版本不能取消启动，请等待后再断开。":L"The WPS agent is still opening its index. This agent cannot cancel startup; wait and disconnect again.")));
+            }
+            request_agent_stop();
+        }
         agentStopPending=true;restart=reconnect;
         refresh_connected_actions();
         reset_capacity_connection({});
@@ -3883,7 +3949,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             DWORD code=1;
             if(!GetExitCodeProcess(child,&code)||(drain!=AgentDrainDecision::Drained&&(detaching||detachOnly||detachSucceeded)))code=1;
             if((detaching||detachOnly)&&!detachSucceeded)code=1;
-            CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
+            wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
             clear_protected_missing_pass();
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
             reset_capacity_connection({});

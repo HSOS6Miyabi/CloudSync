@@ -2345,9 +2345,9 @@ impl WpsSync {
         ensure!(fixture_client.is_none()||!seed_only_ephemeral,"WPS fixture cannot use saved-seed mode");
         use super::startup::{self,Stage,Code};
         let mut phase=Stage::Options;
-        let mut enter=|next:Stage|{phase=next;if reporting{startup::stage(next)}};
+        let mut enter=|next:Stage|->Result<()>{phase=next;startup::desktop_stop_checkpoint()?;if reporting{startup::stage(next)}Ok(())};
         let result=(||->Result<Self>{
-        enter(Stage::Options);
+        enter(Stage::Options)?;
         ensure!(config.backend == "wps", "WPS sync requires backend 'wps'");
         let options = Options::from_config(config)?;
         // Explicit active mode is presently rejected by the parser before
@@ -2361,7 +2361,7 @@ impl WpsSync {
             SeedOnlyScope::selection(&options)?;
             ensure!(root.is_dir()&&state.is_dir(),"saved-seed test requires existing dedicated workspace and state");
         }
-        enter(Stage::Workspace);
+        enter(Stage::Workspace)?;
         #[cfg(windows)]
         let (w,seed_only_owner)=if seed_only_ephemeral{
             let (workspace,owner)=Workspace::open_existing_wps_seed_only(root,state)?;
@@ -2370,14 +2370,14 @@ impl WpsSync {
         }else{(Workspace::open(root,state)?,None)};
         #[cfg(not(windows))]
         let w=Workspace::open(root,state)?;
-        enter(Stage::SessionConfiguration);
+        enter(Stage::SessionConfiguration)?;
         let client = Arc::new(if let Some(client)=fixture_client{client}else if seed_only_ephemeral{
             let scope=seed_only_scope.as_ref().expect("checked saved-seed scope");
             WpsClient::from_config_seed_only_ephemeral_with_storage_policy(config,&w.state,&scope.approved_authorities,scope.allow_provider_signed_storage)?
         }else{WpsClient::from_config(config,Some(&w.state))?});
         let transforms_active = client.transform_active();
         ensure!(!seed_only_ephemeral||!transforms_active,"saved-seed test requires ordinary untransformed bytes");
-        enter(Stage::SignIn);
+        enter(Stage::SignIn)?;
         #[cfg(debug_assertions)]
         let info = if probe_pair::active() {
             ensure!(!client.transform_active() && options.cloud_files == probe_pair::placeholder_pass() && !cloud::owned_root(&w.root)?, "probe workspace");
@@ -2386,14 +2386,14 @@ impl WpsSync {
         #[cfg(not(debug_assertions))]
         let info = client.authenticate_for_bound_sync().context("sign in to WPS")?;
         let mut roots=if let Some(scope)=seed_only_scope.as_ref(){
-            enter(Stage::Scope);
+            enter(Stage::Scope)?;
             let (group,parent)=SeedOnlyScope::selection(&options)?;
             let (root,_)=scope.observe(&client,group,parent)?;
             vec![root]
         }else{
-            enter(Stage::Spaces);
+            enter(Stage::Spaces)?;
             let spaces=client.list_spaces().context("list WPS spaces")?;
-            enter(Stage::Scope);
+            enter(Stage::Scope)?;
             resolve_roots(config,&options,&spaces,&client)?
         };
         if reporting&&roots.is_empty(){return Err(startup::explicit(Stage::Scope,Code::ScopeUnavailable))}
@@ -2403,14 +2403,14 @@ impl WpsSync {
             "a selected WPS root uses the reserved local metadata name .cloudsync-work; remote object has not been changed");
         // Stable identity binding: account + numeric selected roots. Display
         // names and cookies are deliberately excluded.
-        enter(Stage::Binding);
+        enter(Stage::Binding)?;
         let binding = scope_binding(&info, &options, &roots)?;
         if let Some(scope)=seed_only_scope.as_ref(){
             let component=&roots.first().context("saved-seed selected root unavailable")?.display;
             ensure!(scope.expected_scope_digest.as_deref()==Some(scope.digest(&binding,component)?.as_str()),
                 "saved-seed metadata or exact local mapping scope digest changed or absent");
         }
-        enter(Stage::Index);
+        enter(Stage::Index)?;
         let db = Connection::open(w.state.join("wps-sync.db")).context("open WPS sync state")?;
         super::local_replace_guard::require_sync_clear(&db)?;
         db.execute_batch(
@@ -2442,7 +2442,7 @@ impl WpsSync {
         // Transparent compression/encryption changes the bytes stored in WPS.
         // Bind the workspace to the non-secret transform fingerprint so a
         // changed key/mode cannot silently mix plaintext and ciphertext objects.
-        enter(Stage::Transforms);
+        enter(Stage::Transforms)?;
         let transform_fingerprint = client.transform_fingerprint().unwrap_or_else(|| "off".to_owned());
         let previous_transform: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous_transform {
@@ -2463,7 +2463,7 @@ impl WpsSync {
             );
             db.execute("INSERT INTO wps_meta VALUES('transform_fingerprint',?1)", [&transform_fingerprint])?;
         }
-        enter(Stage::Index);
+        enter(Stage::Index)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>=0),confirmed_id INTEGER,confirmed_ver INTEGER); CREATE INDEX IF NOT EXISTS wps_upload_revision_pending ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) WHERE confirmed_id IS NULL; CREATE INDEX IF NOT EXISTS wps_upload_revision_adopt ON wps_upload_revision(path,group_id,parent_id,remote_name,hash,size,confirmed_ver DESC,id);")?;
         let mut baseline = BTreeMap::new();
         {
@@ -2486,7 +2486,7 @@ impl WpsSync {
                 suffix = suffix.wrapping_add(1);
             }
         }
-        enter(Stage::CloudProvider);
+        enter(Stage::CloudProvider)?;
         let mut provider = None;
         if options.cloud_files && transforms_active {
             if reporting{startup::warning(Stage::CloudProvider,Code::CloudProviderUnavailable)}
@@ -4750,6 +4750,7 @@ impl WpsSync {
         let mut event_cursor: Option<BTreeMap<i64, i64>> = None;
         let mut events_warned = false;
         loop {
+            if super::startup::desktop_stop_requested()?{return Ok(())}
             let stop = self.w.state.join("stop.request");
             if stop.exists() {
                 fs::remove_file(&stop)?;
@@ -4817,6 +4818,7 @@ impl WpsSync {
             let mut next_event_poll = Instant::now() + event_poll;
             let mut next_pin_reconcile = Instant::now() + Duration::from_secs(1);
             while Instant::now() < deadline
+                && !super::startup::desktop_stop_requested()?
                 && !self.w.state.join("stop.request").exists()
                 && (paused || !request.exists())
                 && !detach.exists()

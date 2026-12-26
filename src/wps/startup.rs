@@ -187,3 +187,72 @@ mod tests{
         assert_eq!(safe.downcast_ref::<Fault>().unwrap().stage,Stage::Registration);
     }
 }
+
+// Private paired-desktop cooperative stop. Only the explicit WPS watch
+// command installs an inherited, SYNCHRONIZE-only event handle. The child
+// does not signal, close, duplicate or otherwise mutate that handle; its
+// inherited reference is released by normal process exit.
+#[cfg(windows)]
+static DESKTOP_STOP:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+#[derive(Debug)]
+struct DesktopStopRequested;
+impl std::fmt::Display for DesktopStopRequested{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("WPS desktop stop requested")}
+}
+impl std::error::Error for DesktopStopRequested{}
+#[cfg(windows)]
+fn inherited_stop_status(raw:usize)->Result<bool>{
+    use windows_sys::Win32::{Foundation::{GetHandleInformation,HANDLE_FLAG_INHERIT,WAIT_OBJECT_0,WAIT_TIMEOUT},System::Threading::WaitForSingleObject};
+    anyhow::ensure!(raw!=0&&raw!=usize::MAX,"invalid WPS desktop stop event");
+    let handle=raw as windows_sys::Win32::Foundation::HANDLE;
+    let mut flags=0;
+    anyhow::ensure!(unsafe{GetHandleInformation(handle,&mut flags)}!=0&&flags&HANDLE_FLAG_INHERIT!=0,
+        "WPS desktop stop event not inherited");
+    match unsafe{WaitForSingleObject(handle,0)}{
+        WAIT_OBJECT_0=>Ok(true),WAIT_TIMEOUT=>Ok(false),
+        _=>anyhow::bail!("WPS desktop stop event unavailable"),
+    }
+}
+#[doc(hidden)]
+pub fn install_desktop_stop_handle(raw:usize)->Result<()>{
+    #[cfg(windows)] {
+        let _=inherited_stop_status(raw)?;
+        anyhow::ensure!(DESKTOP_STOP.compare_exchange(0,raw,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_ok(),
+            "WPS desktop stop event already set");
+        Ok(())
+    }
+    #[cfg(not(windows))]{let _=raw;anyhow::bail!("WPS desktop stop event unsupported")}
+}
+#[doc(hidden)]
+pub fn desktop_stop_requested()->Result<bool>{
+    #[cfg(windows)]{
+        let raw=DESKTOP_STOP.load(std::sync::atomic::Ordering::Acquire);
+        if raw==0{return Ok(false)} inherited_stop_status(raw)
+    }
+    #[cfg(not(windows))]{Ok(false)}
+}
+#[doc(hidden)]
+pub fn desktop_stop_checkpoint()->Result<()>{
+    if desktop_stop_requested()?{return Err(DesktopStopRequested.into())} Ok(())
+}
+#[doc(hidden)]
+pub fn is_desktop_stop(error:&Error)->bool{error.downcast_ref::<DesktopStopRequested>().is_some()}
+
+#[cfg(all(windows,test))]
+#[test]
+fn desktop_stop_event_distinguishes_inherited_and_signalled_only()->Result<()>{
+    use windows_sys::Win32::{Foundation::{CloseHandle,SetHandleInformation,HANDLE_FLAG_INHERIT},System::Threading::{CreateEventW,SetEvent}};
+    let event=unsafe{CreateEventW(std::ptr::null(),1,0,std::ptr::null())};
+    anyhow::ensure!(!event.is_null(),"owned test event unavailable");
+    struct Event(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for Event{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
+    let _guard=Event(event);
+    assert!(inherited_stop_status(0).is_err());
+    assert!(inherited_stop_status(event as usize).is_err());
+    anyhow::ensure!(unsafe{SetHandleInformation(event,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0,"fixture inherit flag");
+    assert!(!inherited_stop_status(event as usize)?);
+    anyhow::ensure!(unsafe{SetEvent(event)}!=0,"fixture signal failed");
+    assert!(inherited_stop_status(event as usize)?);
+    assert!(inherited_stop_status(event as usize)?); // manual-reset; no consume
+    Ok(())
+}
