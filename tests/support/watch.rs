@@ -56,6 +56,19 @@ impl Watch {
         }
     }
 
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub fn wait_exit(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return status.success();
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
     pub fn stop(&mut self) -> bool {
         if let Ok(Some(status)) = self.child.try_wait() {
             return status.success();

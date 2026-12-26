@@ -34,6 +34,44 @@ fn persistent_restic_trust_gate_never_adopts_legacy_or_changed_ca(){
     assert!(check_bound_trust(false,Some("cs-trust-v1:a"),Some(("cs-trust-v1:a",true))).is_err());
     assert!(check_bound_trust(true,None,None).is_ok());
 }
+fn pending_attach_receipt(db:&rusqlite::Connection)->Result<bool>{
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key IN ('restic_refresh_pending','restic_publish_pending'))",[],|r|r.get(0))?)
+}
+fn clear_detached_metadata(db:&rusqlite::Connection)->Result<()>{
+    db.execute_batch("DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending','restic_publish_pending','restic_binding','restic_ca_trust','restic_availability_deferred','backup_rules','ntfs_usn_cursor');")?;
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn restic_pending_first_attach_and_detach_binding_are_transactional(){
+    let mut db=rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        INSERT INTO meta VALUES('restic_binding','fixture'),('restic_ca_trust','cs-trust-v1:a'),
+        ('restic_availability_deferred','1'),('unrelated','kept');").unwrap();
+    assert!(!pending_attach_receipt(&db).unwrap());
+    // An interrupted first attach does not yet have a restic_head.
+    for key in ["restic_refresh_pending","restic_publish_pending"]{
+        db.execute("INSERT INTO meta VALUES(?1,'receipt')",[key]).unwrap();
+        assert!(pending_attach_receipt(&db).unwrap());
+        let tx=db.transaction().unwrap();
+        clear_detached_metadata(&tx).unwrap();
+        assert!(!pending_attach_receipt(&tx).unwrap());
+        tx.rollback().unwrap();
+        assert!(pending_attach_receipt(&db).unwrap());
+        db.execute("DELETE FROM meta WHERE key=?1",[key]).unwrap();
+    }
+    let read=|db:&rusqlite::Connection,key:&str|db.query_row("SELECT value FROM meta WHERE key=?1",[key],|r|r.get::<_,String>(0)).optional().unwrap();
+    assert_eq!(read(&db,"restic_binding").as_deref(),Some("fixture"));
+    assert_eq!(read(&db,"restic_ca_trust").as_deref(),Some("cs-trust-v1:a"));
+    let tx=db.transaction().unwrap();
+    clear_detached_metadata(&tx).unwrap();
+    tx.commit().unwrap();
+    assert!(!restic_availability_deferred(&db).unwrap());
+    assert_eq!(read(&db,"unrelated").as_deref(),Some("kept"));
+    assert!(read(&db,"restic_binding").is_none());
+    assert!(read(&db,"restic_ca_trust").is_none());
+    check_bound_trust(false,read(&db,"restic_ca_trust").as_deref(),Some(("cs-trust-v1:a",true))).unwrap();
+}
 fn restic_availability_deferred(db:&rusqlite::Connection)->Result<bool>{
     let value:Option<String>=db.query_row("SELECT value FROM meta WHERE key='restic_availability_deferred'",[],|r|r.get(0)).optional()?;
     match value { None=>Ok(false), Some(value)=>{ensure!(value=="1","invalid deferred availability marker");Ok(true)} }
@@ -340,10 +378,11 @@ impl Mounted{
         Ok(true)
     }
     pub fn attach(&self,selected:Option<&str>,source:&str)->Result<()>{
-        // Only an already attached workspace can defer startup recovery.
-        // A first explicit attach still establishes its normal metadata.
-        if self.head()?.is_some()&&crate::client::pause_active(&self.w.state.join("pause.request"))?{
-            ensure!(selected.is_none(),"workspace already attached");
+        // A first attach can be interrupted after staging and before its
+        // first head. Treat durable receipts as recovery, too.
+        if crate::client::pause_active(&self.w.state.join("pause.request"))? &&
+           (self.head()?.is_some()||pending_attach_receipt(&self.db.db)?||restic::publication_pending(&self.w)?) {
+            ensure!(selected.is_none(),"workspace already attached or awaiting recovery");
             self.startup_attach_deferred.store(true,std::sync::atomic::Ordering::Relaxed);
             return Ok(())
         }
@@ -485,6 +524,12 @@ impl Mounted{
         self.detach_with_pause_hydration(reject)
     }
     fn detach_with_pause_hydration(&mut self,reject:bool)->Result<()>{
+        ensure!(!self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed),
+            "Repository startup recovery is pending; resume syncing before detaching");
+        if crate::client::pause_active(&self.w.state.join("pause.request"))? {
+            ensure!(!pending_attach_receipt(&self.db.db)?&&!restic::publication_pending(&self.w)?,
+                "Pending repository recovery is paused; resume syncing before detaching");
+        }
         println!("DETACH START");
         self.provider().set_pause_hydration_reject(reject)?;
         self.resume_published()?;
@@ -501,7 +546,8 @@ impl Mounted{
         cloud::unregister(&self.w.root)?;
         self.store.delete_file(&format!("cloudsync/refs/{}.json",self.db.epoch()?))?;
         let t=self.db.db.unchecked_transaction()?;
-        t.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM restic_excluded;DELETE FROM restic_remove;DELETE FROM backup_ids;DELETE FROM backup_dirty;UPDATE meta SET value='1' WHERE key='backup_full';DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending','restic_publish_pending','restic_binding','backup_rules','ntfs_usn_cursor');")?;
+        t.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM restic_excluded;DELETE FROM restic_remove;DELETE FROM backup_ids;DELETE FROM backup_dirty;UPDATE meta SET value='1' WHERE key='backup_full';" )?;
+        clear_detached_metadata(&t)?;
         t.commit()?;
         println!("DETACH OK");Ok(())
     }
@@ -532,10 +578,13 @@ impl Mounted{
             }
             crate::pause_hydration::announce(observation,&mut paused);
             if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){
+                // Reject a queued detach before retrying recovery. Otherwise a
+                // failed attach can leave the UI waiting and later detach unexpectedly.
+                if detach.try_exists()? {
+                    fs::remove_file(&detach)?;
+                    eprintln!("DETACH ERROR: Repository startup recovery is pending; resume syncing and retry after recovery");
+                }
                 if observation.paused{
-                    // Preserve the old publication/refresh receipts; avoid both
-                    // reshaping stale placeholders and replaying ordinary writes.
-                    if detach.exists(){fs::remove_file(&detach)?;eprintln!("DETACH ERROR: Pending repository recovery is paused; resume syncing before detaching");}
                     let _=rx.recv_timeout(Duration::from_secs(1));continue;
                 }
                 if let Err(error)=self.attach(None,"workspace"){

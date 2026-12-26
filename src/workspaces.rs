@@ -118,15 +118,13 @@ impl Registry{
         let directory=std::env::var_os("LOCALAPPDATA").context("desktop workspace directory unavailable")?;
         Ok(Self{directory:PathBuf::from(directory).join("CloudSync").join("Workspaces")})
     }
-    fn lock(&self)->Result<File>{
-        fs::create_dir_all(&self.directory)?;
-        ensure!(!fs::symlink_metadata(&self.directory)?.file_type().is_symlink(),"invalid registry directory");
-        let p=self.directory.join("registry.lock");
-        if let Ok(m)=fs::symlink_metadata(&p){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid registry lock");}
-        let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p)?;
+    // Background status checks can overlap a new primary agent. Retry only
+    // contention on this short registry operation, never a live profile lease.
+    fn wait_registry_lock(f:&File,shared:bool)->Result<()>{
         let started=std::time::Instant::now();
         loop {
-            match fs2::FileExt::try_lock_exclusive(&f){
+            let result=if shared{fs2::FileExt::try_lock_shared(f)}else{fs2::FileExt::try_lock_exclusive(f)};
+            match result{
                 Ok(())=>break,
                 Err(e) if (e.kind()==std::io::ErrorKind::WouldBlock||e.raw_os_error().is_some_and(|v|Some(v)==fs2::lock_contended_error().raw_os_error()))&&started.elapsed()<std::time::Duration::from_secs(2)=>{
                     std::thread::sleep(std::time::Duration::from_millis(25));
@@ -134,6 +132,15 @@ impl Registry{
                 Err(e)=>return Err(e).context("workspace registry is busy or unavailable; retry"),
             }
         }
+        Ok(())
+    }
+    fn lock(&self)->Result<File>{
+        fs::create_dir_all(&self.directory)?;
+        ensure!(!fs::symlink_metadata(&self.directory)?.file_type().is_symlink(),"invalid registry directory");
+        let p=self.directory.join("registry.lock");
+        if let Ok(m)=fs::symlink_metadata(&p){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid registry lock");}
+        let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p)?;
+        Self::wait_registry_lock(&f,false)?;
         Ok(f)
     }
     fn list_unlocked(&self)->Result<Vec<Registration>>{
@@ -183,7 +190,7 @@ impl Registry{
         let lock=options.open(&path)?;
         let m=lock.metadata()?;ensure!(m.is_file()&&m.len()==0,"invalid opened registry lock");
         #[cfg(windows)] Self::qualify_lock_handle(&lock)?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("workspace registry busy; retry later")?;
+        Self::wait_registry_lock(&lock,false)?;
         Ok(lock)
     }
     fn profile_lock(&self,profile:&str,auxiliary:bool,exclusive:bool)->Result<File>{
@@ -287,7 +294,7 @@ impl Registry{
         let lock=options.open(&path)?;
         let meta=lock.metadata()?;ensure!(meta.is_file()&&meta.len()==0,"invalid opened registry lock");
         #[cfg(windows)] Self::qualify_lock_handle(&lock)?;
-        fs2::FileExt::try_lock_shared(&lock).context("workspace registry is busy; retry status only")?;
+        Self::wait_registry_lock(&lock,true)?;
         Ok(match self.list_unlocked()?.into_iter().find(|r|r.profile==profile){
             Some(r) if r.retired&&r.cleanup_pending=>"retired_pending",
             Some(r) if r.retired=>"retired",Some(_)=>"active",None=>"unregistered",
@@ -717,6 +724,33 @@ mod exclusion_report_tests{
 #[cfg(test)]
 mod retirement_tests{
     use super::*;
+    #[test]
+    fn reconnect_waits_for_registry_but_rejects_a_live_profile()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");
+        let state=t.path().join("index");
+        fs::create_dir(&root)?;
+        reg.register("fixture",&root,&state,"native",false)?;
+        let reader=File::open(reg.directory.join("registry.lock"))?;
+        fs2::FileExt::try_lock_shared(&reader)?;
+        let release=std::thread::spawn(move||{
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(reader);
+        });
+        let lease=reg.admit_desktop_profile("fixture")?;
+        release.join().unwrap();
+        assert!(reg.admit_desktop_profile("fixture").is_err());
+        drop(lease);
+        let writer=reg.lock()?;
+        let release=std::thread::spawn(move||{
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(writer);
+        });
+        assert_eq!(reg.retirement_status("fixture")?,"active");
+        release.join().unwrap();
+        Ok(())
+    }
     #[cfg(windows)]
     #[test]
     fn detached_workspace_preserves_binding_until_both_live_locks_release()->Result<()>{

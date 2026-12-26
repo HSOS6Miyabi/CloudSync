@@ -1859,7 +1859,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         std::wstring tip=workspace_caption()+L" — "+ui::tr(std::wstring(title));wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
     }
     void render_sync_summary(){if(!summary)return;summary.Visibility(syncSummaryKnown?Visibility::Visible:Visibility::Collapsed);if(syncSummaryKnown)summary.Text(hstring((connectedWorkspaceMode==1?ui::tr(L"Indexed: "):std::wstring{})+std::to_wstring(syncSummaryFiles)+ui::tr(std::wstring(syncSummaryFiles==1?L" file · ":L" files · "))+size_text(syncSummaryBytes)));else summary.Text(ui::htr(child?L"Checking files…":L"No workspace connected"));} bool sftp_identity_held() const{return child&&sftpIdentityHoldChild==child;} bool pause_action_enabled() const{
-        return child&&!sftp_identity_held()&&!quitting&&!detaching&&!restart&&panelStatusTitle!=L"Disconnecting"&&pauseTransition==PauseTransition::Idle&&
+        return child&&!sftp_identity_held()&&!connection_transition()&&panelStatusTitle!=L"Disconnecting"&&pauseTransition==PauseTransition::Idle&&
             !(setupWizard&&setupWizard->waiting_for_reconnect()&&(!paused||setupWizard->stopping_connection()));
     }
     wchar_t const* pause_action_key() const{
@@ -3014,7 +3014,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         persist(validated);
         activeCloud=selectedMode==2||(selectedMode==0&&cloud.IsOn())||(selectedMode==3&&wpsCloud);detaching=false;detachOnly=false;detachSucceeded=false;
         if(activeCloud){save_setting(L"RegisteredRoot",activeRoot.wstring());save_setting(L"RegisteredEndpoint",selectedMode==0?endpoint:config);save_setting(L"RegisteredMode",std::to_wstring(selectedMode));save_setting(L"RegisteredLabel",label);save_setting(L"RegisteredState",activeState.wstring());}
-        std::error_code ec;fs::remove(activeState/L"stop.request",ec);fs::remove(activeState/L"detach.request",ec);
+        for(auto marker:{L"stop.request",L"detach.request"}){
+            if(!DeleteFileW((activeState/marker).c_str())){
+                auto error=GetLastError();
+                if(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND)
+                    throw std::runtime_error("Cannot clear a previous disconnect or detach request. Check the workspace index before reconnecting.");
+            }
+        }
         // A queued refresh belongs to the index. The agent consumes it only
         // when it admits a sync pass, including after a paused reconnect.
         const wchar_t* modes[]={L"sse",L"websocket",L"poll"};
@@ -3679,7 +3685,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(line.starts_with("DETACH ERROR")){
             detachSucceeded=false;detaching=false;if(child)refresh_connected_actions();
-            log_wps_child_line(line,true);update_status(L"Could not restore all files",L"Check your connection and free disk space, then try again.",false,2);
+            log_wps_child_line(line,true);
+            if(line.starts_with("DETACH ERROR: Repository startup recovery is pending")||line.starts_with("DETACH ERROR: Pending repository recovery is paused")){
+                update_status(L"Workspace is still connected",paused?
+                    L"Resume syncing and wait for recovery to finish before disconnecting Files On-Demand.":
+                    L"Wait for repository recovery to finish, then disconnect Files On-Demand again.",false,paused?state_paused:state_error);
+            }else update_status(L"Could not restore all files",L"Check your connection and free disk space, then try again.",false,2);
             if(quitting&&child&&!detachOnly)request(L"stop.request");
             return;
         }
@@ -3740,7 +3751,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             return;
         }
-        if(line=="SYNC PAUSED"||line=="SYNC RESUMED")clear_protected_missing_pass();
+        if(line=="SYNC PAUSED"||line=="SYNC RESUMED"){
+            clear_protected_missing_pass();
+            // A detach may be rejected without terminating the provider.
+            // Retain its pause acknowledgement while showing detach progress.
+            if(detaching&&!detachOnly){paused=line=="SYNC PAUSED";pauseTransition=PauseTransition::Idle;return;}
+        }
         if(line=="SYNC PAUSED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=true;pauseTransition=PauseTransition::Idle;update_status(L"Syncing is paused",hstring(paused_hydration_detail()),false,4);if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_paused();return;}
         if(line=="SYNC RESUMED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=false;pauseTransition=PauseTransition::Idle;update_status(L"Syncing files",L"Checking for changes.",true,1);if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_resumed();return;}
         log_wps_child_line(line);
@@ -7857,6 +7873,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     save_setting(L"ManualDisconnectV1",L"0");
                     auto prior=load_setting(L"RegisteredRoot");
                     save_setting(L"RegisteredRoot",L"pending-detach-fixture");
+                    detaching=true;pauseTransition=PauseTransition::Pausing;
+                    handle_line("SYNC PAUSED");
+                    if(!paused||pauseTransition!=PauseTransition::Idle||!detaching)
+                        throw std::runtime_error("detach lost pause acknowledgement");
+                    handle_line("DETACH ERROR: Repository startup recovery is pending; resume syncing and retry after recovery");
+                    if(detaching||!paused||pauseTransition!=PauseTransition::Idle||panelStatusState!=state_paused||panelStatusTitle!=L"Workspace is still connected")
+                        throw std::runtime_error("rejected detach left pause pending");
+                    detaching=true;pauseTransition=PauseTransition::Resuming;
+                    handle_line("SYNC RESUMED");
+                    if(paused||pauseTransition!=PauseTransition::Idle||!detaching)
+                        throw std::runtime_error("detach lost resume acknowledgement");
+                    trace("smoke: detach preserved pause and resume acknowledgements");
                     detaching=true;handle_line("DETACH OK");
                     if(!detachSucceeded||!detaching||load_setting(L"RegisteredRoot")!=L"pending-detach-fixture")
                         throw std::runtime_error("premature detach confirmation");
@@ -8841,17 +8869,24 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("wizard Server URL validation did not show the inline error");
                 setupWizard->server_url_box().Text(hstring(serverUrl));setupWizard->token_box().Password(L"wrong-token-0123456789");
                 co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
+                auto staleUrl=setupWizard->server_url_box();
+                auto staleToken=setupWizard->token_box();
                 trace("wizard smoke: bad-token test start");
                 setupWizard->test_access();
                 for(int i=0;i<300&&setupWizard->testing();++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
                 if(setupWizard->testing()||setupWizard->test_passed()||setupWizard->test_message()!=ui::tr(L"The server rejected the access token. Check that you copied the full token."))
-                    throw std::runtime_error("wizard Test connection did not report a rejected access token");
+                    throw std::runtime_error(std::string("wizard Test connection did not report a rejected access token")+(setupWizard->testing()?" (timeout)":setupWizard->test_message().empty()?" (empty result)":" (unexpected result)"));
                 trace("wizard smoke: bad-token test passed");
                 setupWizard->token_box().Password(hstring(testToken));co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 setupWizard->test_access();
                 for(int i=0;i<300&&setupWizard->testing();++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
                 if(setupWizard->testing()||!setupWizard->test_passed()||setupWizard->test_message()!=ui::tr(L"Connection test passed: the server accepted your access token.")||!setupWizard->error().empty())
-                    throw std::runtime_error("wizard Test connection did not pass against the real loopback server");
+                    throw std::runtime_error(std::string("wizard Test connection did not pass against the real loopback server")+(setupWizard->testing()?" (timeout)":setupWizard->test_message().empty()?" (empty result)":" (unexpected result)"));
+                staleUrl.Text(L"http://127.0.0.1:1");
+                staleToken.Password(L"obsolete-test-token");
+                co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                if(!setupWizard->test_passed()||setupWizard->test_message().empty())
+                    throw std::runtime_error("obsolete wizard fields invalidated the active connection test");
                 trace("wizard smoke: good-token test passed");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Folder)throw std::runtime_error("wizard Server flow did not reach Folder");
@@ -8911,8 +8946,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     for(int i=0;i<200&&(!paused||!pause_action_enabled());++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
                     co_await winrt::resume_after(std::chrono::milliseconds(600));co_await ui;
                     {std::ifstream input(clientState/L"sync.request");int pending=0;input>>pending;
-                    if(!child||!paused||!pause_action_enabled()||pending!=37||fs::exists(remoteProof))
-                        throw std::runtime_error("Reconnect did not preserve paused refresh");}
+                    if(!child)throw std::runtime_error("Reconnected agent exited before pause verification");
+                    if(!paused)throw std::runtime_error("Reconnected agent did not acknowledge persisted pause");
+                    if(!pause_action_enabled())throw std::runtime_error("Resume disabled after paused reconnect");
+                    if(pending!=37)throw std::runtime_error("Queued refresh changed during paused reconnect");
+                    if(fs::exists(remoteProof))throw std::runtime_error("Paused reconnect published the local edit");}
                     resume();
                     for(int i=0;i<300&&(paused||!fs::is_regular_file(remoteProof)||fs::exists(clientState/L"sync.request"));++i){
                         co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;

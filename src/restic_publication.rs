@@ -30,7 +30,7 @@ pub(super) fn publish(w:&Workspace,store:&Store,repository:&str,label:&str,path:
     db.execute("INSERT INTO publication VALUES(1,?1,?2,?3,?4,?5)",params![repository,label,path,payload,serde_json::to_string(&saved)?])?;
     send(store,path,payload)
 }
-fn has_pending(w:&Workspace)->Result<bool>{
+pub(crate) fn has_pending(w:&Workspace)->Result<bool>{
     Ok(database(w)?.query_row("SELECT EXISTS(SELECT 1 FROM publication WHERE id=1)",[],|r|r.get(0))?)
 }
 fn resume(w:&Workspace,store:&Store,repository:&str,label:&str,current:impl FnOnce()->Result<Option<String>>)->Result<Option<Snapshot>> {

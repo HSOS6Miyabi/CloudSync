@@ -1009,6 +1009,7 @@ pub use delta::backup_changed;
 
 #[path="restic_publication.rs"]
 mod publication;
+pub(crate) use publication::has_pending as publication_pending;
 pub use publication::{recover as recover_publication,acknowledge as acknowledge_publication};
 
 #[path="restic_changes.rs"]

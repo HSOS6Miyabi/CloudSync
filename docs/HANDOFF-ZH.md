@@ -3,8 +3,11 @@
 ## 工作区生命周期和按需文件
 
 - “断开”记录手动断开意图，保留文件、索引和凭据。下次启动不自动连接。用户发起连接并成功启动代理后解除这个限制。停止期间禁止重连和分离并发排队。
+- 状态查询和重连可能同时访问工作区登记文件。遇到登记锁竞争时单次最多等待约两秒，其他错误直接返回。工作区实际运行锁依旧拒绝第二个代理。桌面端若无法清除遗留的停止或分离指令则中止启动，避免重连后意外执行旧请求。
 - “暂停”在代理确认后生效，断开和重连保留暂停标记。暂停时收到的手动刷新请求保留至允许同步的下一轮。普通双向目录、WPS、Restic 备份和挂载均在开始处理时接收请求，不在上一轮结束时删除后来到达的请求。桌面重连只清理旧的停止和分离信号。刷新是合并同类请求的唤醒标记，不代表已传输成功。暂停时是否允许新的按需下载仍由对应策略决定。
 - 可用 `cargo test --locked --test direct_pause_status --test ordinary_pause_reconnect --test restic_pause_reconnect --test wps_mock pause -- --test-threads=1` 复查。WPS 使用本机回环服务，Restic 使用新建本地仓库。Windows 桌面验收脚本的 busy 和 idle 两种模式均在移除前执行一次暂停、断开、重连和恢复，并比对服务器收到的内容。
+- Restic 在已挂载工作区暂停重连时会延后仓库恢复。首次挂载中断且已有刷新或发布记录时，也会保留恢复状态。在等待恢复期间发出的分离请求会被明确拒绝，不会等恢复完成后自行分离。请先恢复同步，确认完成后再分离。分离成功后旧仓库绑定、对应的证书信任标记和延期下载标记在同一个本地事务中清除。此操作保留原始存储配置和仓库快照。
+- Windows 验收可在私有 NTFS 临时目录下设置 `CLOUDSYNC_CFAPI_TEST=1`、`CLOUDSYNC_USN_ACCESS=off`，运行 `cargo test --locked --test restic_pause_reconnect mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit -- --ignored --exact --nocapture --test-threads=1`。测试保留合成仓库和目录。若中途失败，先核实注册状态，切勿直接删除仍挂载的测试目录。
 - “保留本地文件并断开”先下载和还原占位文件。分离回执、代理退出状态和管道读取均正常后，桌面端才清除登记。遇到无法核实的 Cloud Filter 根、Explorer 登记或替换目录时保留现场。
 - 桌面单独启动反注册命令时，先核对工作区名称、同步类型、同步根及索引的实际目录身份。WPS 和 Restic 还要核对传入索引路径。命中其他工作区的目录或索引时拒绝操作，即使请求的名称没有登记。无桌面配置参数的独立 CLI 保持原有行为。
 - Windows 实测 `desktop_wps_detach_preflights_profile_and_index_before_hydration` 使用真实 Cloud Filter 和回环 WPS。错误索引、其他工作区名和错误同步类型没有下载文件。模拟传输截断后保留原登记，改写本地未同步文件，再用新进程成功分离并重试，下载文件与本地编辑内容均正确。

@@ -74,3 +74,140 @@ fn restic_watch_retains_paused_refresh_until_snapshot_after_reconnect() {
         .unwrap();
     assert_eq!(fs::read(dest).unwrap(), b"offline");
 }
+
+// Retain the private tree even on failure. Never recursively delete a
+// workspace which may still be registered with Windows.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires explicit Cloud Filter integration and a private NTFS TEMP"]
+fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
+    use cloudsync::cloud;
+    cloud::expose_placeholders().unwrap();
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"));
+    let base = tempfile::Builder::new()
+        .prefix("restic-mount-resume-")
+        .tempdir()
+        .unwrap()
+        .keep();
+    eprintln!("Retained fixture {}", base.display());
+    let root = base.join("root");
+    let source = base.join("source");
+    let state = base.join("index");
+    let repo = base.join("repository");
+    for dir in [&root, &source, &state, &repo] {
+        fs::create_dir(dir).unwrap();
+    }
+    let cfg = Config {
+        backend: "local".into(),
+        options: std::collections::BTreeMap::from([("root".into(), repo.to_str().unwrap().into())]),
+        credentials: Default::default(),
+    };
+    let storage = base.join("storage.json");
+    fs::write(&storage, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let password = "local-mount-pause-fixture";
+    let label = "mounted-pause";
+    let bytes: Vec<u8> = (0..131385).map(|i| (i % 251) as u8).collect();
+    fs::write(source.join("original.bin"), &bytes).unwrap();
+    restic::init(&cfg, password).unwrap();
+    let first = restic::backup(&source, &base.join("seed-state"), &cfg, password, label)
+        .unwrap()
+        .unwrap();
+    let launch = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+        cmd.env("RESTIC_PASSWORD", password)
+            .args(["restic", "--storage"])
+            .arg(&storage)
+            .args(["mount", "--root"])
+            .arg(&root)
+            .arg("--state")
+            .arg(&state)
+            .args([
+                "--label",
+                label,
+                "--pause-hydration",
+                "reject",
+                "--remote-check-seconds",
+                "0",
+                "--quiet-seconds",
+                "0",
+                "--max-delay-seconds",
+                "2",
+                "--min-interval-seconds",
+                "1",
+            ]);
+        watch::Watch::launch(&mut cmd, &state)
+    };
+    let pause = state.join("pause.request");
+    let refresh = state.join("sync.request");
+    let original = root.join("original.bin");
+    let edited = root.join("offline.txt");
+    let check_cold = || {
+        assert!(cloud::owned_root(&root).unwrap());
+        assert!(cloud::restic_placeholder(&original).unwrap().is_some());
+        assert_eq!(
+            cloud::placeholder_on_disk_bytes(&original).unwrap(),
+            Some(0)
+        );
+    };
+    let timeout = Duration::from_secs(120);
+    fs::write(&pause, b"0\n").unwrap();
+    let mut child = launch();
+    child.wait_for("SYNC PAUSED", timeout);
+    eprintln!("Initial paused mount acknowledged");
+    check_cold();
+    fs::write(&edited, b"paused").unwrap();
+    fs::write(&refresh, b"queued").unwrap();
+    thread::sleep(Duration::from_millis(2200));
+    assert_eq!(fs::read(&refresh).unwrap(), b"queued");
+    check_cold();
+    assert!(child.stop());
+    drop(child);
+    eprintln!("Paused mount exited normally");
+    check_cold();
+    assert_eq!(fs::read(&pause).unwrap(), b"0\n");
+    let before = restic::snapshots(&cfg, password).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].id, first.id);
+    fs::write(&edited, b"edited while disconnected").unwrap();
+    let mut child = launch();
+    child.wait_for("SYNC PAUSED", timeout);
+    let detach = state.join("detach.request");
+    fs::write(&detach, b"1\n").unwrap();
+    thread::sleep(Duration::from_millis(2200));
+    assert!(
+        !detach.exists(),
+        "deferred detach must be rejected, never replayed"
+    );
+    assert_eq!(fs::read(&refresh).unwrap(), b"queued");
+    assert_eq!(fs::read(&edited).unwrap(), b"edited while disconnected");
+    check_cold();
+    fs::remove_file(&pause).unwrap();
+    child.wait_for("SYNC RESUMED", Duration::from_secs(10));
+    child.wait_for("SYNC OK", timeout);
+    eprintln!("Reconnected mount published the change");
+    assert!(!refresh.exists());
+    check_cold();
+    fs::write(&detach, b"1\n").unwrap();
+    child.wait_for("DETACH START", timeout);
+    child.wait_for("DETACH OK", timeout);
+    assert!(child.wait_exit(Duration::from_secs(15)));
+    drop(child);
+    assert!(!cloud::owned_root(&root).unwrap());
+    cloud::ensure_plain_tree(&root).unwrap();
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+    assert_eq!(fs::read(&edited).unwrap(), b"edited while disconnected");
+    let after = restic::snapshots(&cfg, password).unwrap();
+    assert_eq!(after.len(), 2);
+    let latest = after.iter().find(|s| s.id != first.id).unwrap();
+    let session = restic::Session::open(&cfg, password, None).unwrap();
+    for name in ["original.bin", "offline.txt"] {
+        let exported = base.join(name);
+        session
+            .export(&latest.id, &format!("workspace/{name}"), &exported)
+            .unwrap();
+        assert_eq!(
+            fs::read(exported).unwrap(),
+            fs::read(root.join(name)).unwrap()
+        );
+    }
+}

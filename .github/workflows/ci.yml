@@ -53,6 +53,12 @@ jobs:
           }
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
+      - name: Verify paused Restic mounts across reconnect and Windows detach
+        if: runner.os == 'Windows'
+        run: cargo test --locked --test restic_pause_reconnect mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit -- --ignored --exact --nocapture --test-threads=1
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+          CLOUDSYNC_USN_ACCESS: 'off'
       - if: runner.os == 'Windows'
         run: |
           cargo test journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture

@@ -1218,12 +1218,24 @@ private:
                 serverUrlBox_=path_box(server_url_,L"WizardServerUrl",false);
                 serverUrlBox_.Header(box_value(ui::tr(L"Server URL")));serverUrlBox_.PlaceholderText(L"https://sync.example.com");
                 Automation::AutomationProperties::SetName(serverUrlBox_,ui::htr(L"Server URL"));
-                serverUrlBox_.TextChanged([this](auto const&,auto&&){invalidate_test();error_.clear();status_.clear();if(errorText_)errorText_.Visibility(Visibility::Collapsed);if(statusText_)statusText_.Visibility(Visibility::Collapsed);});
+                // WinUI can deliver initialization events after rebuilding the form.
+                auto serverEdit=[weak=weak_from_this(),rendered=render_generation_](bool url){
+                    auto self=weak.lock();
+                    if(!self||!self->active_||self->render_generation_!=rendered)return;
+                    if(url){
+                        if(!self->serverUrlBox_||std::wstring_view(self->serverUrlBox_.Text())==self->server_url_)return;
+                    }else if(!self->tokenBox_||std::wstring_view(self->tokenBox_.Password())==self->token_)return;
+                    self->invalidate_test();
+                    self->error_.clear();self->status_.clear();
+                    if(self->errorText_)self->errorText_.Visibility(Visibility::Collapsed);
+                    if(self->statusText_)self->statusText_.Visibility(Visibility::Collapsed);
+                };
+                serverUrlBox_.TextChanged([serverEdit](auto const&,auto&&){serverEdit(true);});
                 body_.Children().Append(serverUrlBox_);
                 tokenBox_=PasswordBox();tokenBox_.Header(box_value(ui::tr(L"Access token")));tokenBox_.PlaceholderText(ui::htr(L"Paste the access token (at least 16 characters)"));
                 tokenBox_.PasswordRevealMode(PasswordRevealMode::Peek);tokenBox_.MaxLength(65536);tokenBox_.Password(hstring(token_));
                 Automation::AutomationProperties::SetAutomationId(tokenBox_,hstring(L"WizardServerToken"));Automation::AutomationProperties::SetName(tokenBox_,ui::htr(L"Access token"));
-                tokenBox_.PasswordChanged([this](auto&&,auto&&){invalidate_test();error_.clear();status_.clear();if(errorText_)errorText_.Visibility(Visibility::Collapsed);});
+                tokenBox_.PasswordChanged([serverEdit](auto&&,auto&&){serverEdit(false);});
                 body_.Children().Append(tokenBox_);
                 rememberToggle_=make_toggle(L"Remember credentials on this device",remember_token_);
                 Automation::AutomationProperties::SetAutomationId(rememberToggle_,hstring(L"WizardRememberCredentials"));

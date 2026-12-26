@@ -55,6 +55,9 @@ try {
         Write-Output "PASS $Language $marker"
         return
     }
+    if ((Get-Content -LiteralPath $trace) -cnotcontains 'smoke: detach preserved pause and resume acknowledgements') {
+        throw 'Missing pause acknowledgement during detach'
+    }
     if ((Get-Content -LiteralPath $trace) -cnotcontains 'smoke: paused reconnect kept pending refresh until verified resume') {
         throw 'Missing paused reconnect and resume proof'
     }
