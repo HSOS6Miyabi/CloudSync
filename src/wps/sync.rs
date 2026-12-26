@@ -33,7 +33,7 @@ mod recycle_restore;
 #[cfg(debug_assertions)]
 mod probe_pair;
 #[cfg(debug_assertions)]
-pub use probe_pair::probe_sync_pair;
+pub use probe_pair::{probe_sync_pair,probe_sync_revision};
 
 const MAX_REMOTE_NODES: usize = 500_000;
 const MAX_DEPTH: usize = 96;

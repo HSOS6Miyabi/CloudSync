@@ -426,7 +426,7 @@ pub fn probe_empty_folder<C: WpsConfig + ?Sized>(config:&C, folder:&str, write:b
     if repeat {
         // Use identical synthetic content under a different name while the
         // verified original is still live. A provider may ignore small files.
-        payload.resize(256*1024, b'x');
+        payload.resize(5*1024*1024, b'x');
     }
     connection_test_with_payload(&client,group,parent,"isolated folder",&before.files,&nonce,&payload,repeat)?;
     ensure!(client.observe_directory_readonly(group,parent)?.files.is_empty(),"stage=cleanup-listing");
@@ -476,6 +476,8 @@ fn connection_test_with_payload(client:&WpsClient,group_id:i64,parent_id:i64,sco
     // A failed or differing read-back does not authorize cleanup of this listing entry.
     verify.map_err(|_|connection_test_failure(&name,"readback",None))?;
     let duplicate=if repeat {
+        // Bound the wait for the provider to index the first new object.
+        std::thread::sleep(Duration::from_secs(8));
         let second=uuid::Uuid::new_v4().simple().to_string();
         let snapshot=client.observe_directory_readonly(group_id,parent_id)?;
         ensure!(snapshot.files.len()==1 && snapshot.files[0].id==uploaded.id &&

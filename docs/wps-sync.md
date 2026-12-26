@@ -136,7 +136,7 @@ Desktop 的 WPS 向导对每个空间/文件夹行提供展开按钮（`WpsFolde
 
 普通文件使用 WPS v5 `create_update` 票据 + 对象存储 PUT/兼容 multipart POST + `/api/v5/files/file` commit。live 实测同一父目录同名 `create_update` 会更新**同一个 file ID**，`fver` 递增；CloudSync 在上传后重新分页列出该目录，按名称与 ID 解析新版本，只有确认结果唯一后才更新基线。上传期间本地内容会先复制到工作临时文件并校验 BLAKE3，防止边改边传。
 
-新建文件在普通上传前增加了官方 **rapid upload** 尝试：计算 MD5/SHA-1/SHA-256 后 `GET /api/v5/files/rapidupload`，命中（`result=ok` 且 `store/etag/key` 非空）则按原生语义带 `with_rapid:true` 的 `create_update` 上下文直接 commit（不再 PUT 正文）；未命中/403 `fileNotExists`/网络错误自动回退普通票据上传。已在真实 WPS 上用已有 4.5MB 文件哈希命中（`etag=MD5,key=SHA1,store=obscn`），并通过 CloudSync `wps --once` 实际上传了一个新副本，远端 file ID/fsha/size 正确。更新已有版本目前仍走普通更新上传，待条件版本预检进一步验证后再启用 rapid 更新。
+新建文件在普通上传前增加了官方 **rapid upload** 尝试：计算 MD5/SHA-1/SHA-256 后 `GET /api/v5/files/rapidupload`，命中（`result=ok` 且 `store/etag/key` 非空）则按原生语义带 `with_rapid:true` 的 `create_update` 上下文直接 commit（不再 PUT 正文）；服务端明确返回 403 和 `fileNotExists` 时回退普通票据上传。网络错误、矛盾响应或提交结果不明时停止本轮，避免重复提交。已在真实 WPS 上用已有 4.5MB 文件哈希命中（`etag=MD5,key=SHA1,store=obscn`），并通过 CloudSync `wps --once` 实际上传了一个新副本，远端 file ID/fsha/size 正确。更新已有版本目前仍走普通更新上传，待条件版本预检进一步验证后再启用 rapid 更新。
 
 更新已有文件时加入乐观版本预检：上传前与 commit 前各读取一次目标 metadata，核对 `fver/fsize/fsha` 仍等于本轮调和的基线；若云端已被其他写者修改，本轮返回版本冲突而不提交（下轮默认策略会转为冲突副本；`conflict_policy=local/latest` 则按策略重试覆盖）。这不是服务端原子条件提交，WPS `checkConflictBeforeCommit2Server` RPC 的完整参数/原子语义仍未复现，极窄的检查→commit 间隙仍存在。
 

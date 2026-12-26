@@ -10,11 +10,14 @@ enum Pass {
     Upload,
     Download,
     Reopen,
+    Update,
+    Pull,
 }
 struct Expected {
     pass: Pass,
     path: String,
     hash: String,
+    prior: Option<((i64, i64), String)>,
     receipt: Option<(i64, i64)>,
 }
 thread_local! { static EXPECTED: RefCell<Option<Expected>> = const { RefCell::new(None) }; }
@@ -35,7 +38,10 @@ pub(super) fn check_snapshot(
 ) -> Result<()> {
     EXPECTED.with_borrow(|expected| {
         let Some(e) = expected else { return Ok(()) };
-        let present = matches!(e.pass, Pass::Upload | Pass::Reopen);
+        let present = matches!(
+            e.pass,
+            Pass::Upload | Pass::Reopen | Pass::Update | Pass::Pull
+        );
         ensure!(
             local.len() == usize::from(present)
                 && (!present
@@ -44,10 +50,7 @@ pub(super) fn check_snapshot(
                         .is_some_and(|f| f.kind == "file" && f.hash == e.hash)),
             "local"
         );
-        ensure!(
-            base.len() == usize::from(e.pass == Pass::Reopen),
-            "baseline"
-        );
+        ensure!(base.len() == usize::from(e.prior.is_some()), "baseline");
         ensure!(
             remote.len() == 1 + usize::from(e.receipt.is_some()),
             "children"
@@ -58,10 +61,10 @@ pub(super) fn check_snapshot(
                 file.kind == "file" && (file.id, file.fver) == receipt,
                 "remote"
             );
-            if e.pass == Pass::Reopen {
+            if let Some((previous, hash)) = &e.prior {
                 let prior = base.get(&e.path).context("baseline")?;
                 ensure!(
-                    (prior.remote_id, prior.fver) == receipt && prior.hash == e.hash,
+                    (prior.remote_id, prior.fver) == *previous && prior.hash == *hash,
                     "baseline"
                 );
             }
@@ -76,7 +79,8 @@ pub(super) fn check_plan(actions: &[Action]) -> Result<()> {
             match (e.pass, actions) {
                 (Pass::Empty | Pass::Reopen, []) => true,
                 (Pass::Upload, [Action::UploadNew { path }])
-                | (Pass::Download, [Action::DownloadFile { path }]) => path == &e.path,
+                | (Pass::Update, [Action::UpdateFile { path }])
+                | (Pass::Download | Pass::Pull, [Action::DownloadFile { path }]) => path == &e.path,
                 _ => false,
             },
             "unexpected plan"
@@ -86,6 +90,14 @@ pub(super) fn check_plan(actions: &[Action]) -> Result<()> {
 }
 
 pub fn probe_sync_pair(config: &Config, group: i64, parent: i64, folder: &str) -> Result<()> {
+    run_pair(config, group, parent, folder, false)
+}
+
+pub fn probe_sync_revision(config: &Config, group: i64, parent: i64, folder: &str) -> Result<()> {
+    run_pair(config, group, parent, folder, true)
+}
+
+fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool) -> Result<()> {
     let mut stage = "stage=pair-preflight";
     let result = (|| -> Result<()> {
         ensure!(
@@ -125,11 +137,12 @@ pub fn probe_sync_pair(config: &Config, group: i64, parent: i64, folder: &str) -
         let path = format!("{folder}/{name}");
         let bytes = format!("CloudSync pair {}\n", uuid::Uuid::new_v4()).into_bytes();
         let hash = blake3::hash(&bytes).to_hex().to_string();
-        let set = |pass, receipt| {
+        let set = |pass, receipt, prior, local_hash: &str| {
             EXPECTED.replace(Some(Expected {
                 pass,
                 path: path.clone(),
-                hash: hash.clone(),
+                hash: local_hash.to_owned(),
+                prior,
                 receipt,
             }));
         };
@@ -159,7 +172,7 @@ pub fn probe_sync_pair(config: &Config, group: i64, parent: i64, folder: &str) -
             );
             Ok(sync)
         };
-        let verify = |sync: &WpsSync| -> Result<(i64, i64)> {
+        let verify = |sync: &WpsSync, bytes: &[u8]| -> Result<(i64, i64)> {
             let b = sync.baseline.get(&path).context("baseline")?;
             ensure!(
                 sync.baseline.len() == 1
@@ -170,14 +183,14 @@ pub fn probe_sync_pair(config: &Config, group: i64, parent: i64, folder: &str) -
                     && b.remote_id > 0
                     && b.remote_id != parent
                     && b.fver > 0
-                    && b.hash == hash
+                    && b.hash == blake3::hash(bytes).to_hex().as_str()
                     && fs::read(sync.w.path(&path)?)? == bytes,
                 "bytes"
             );
             Ok((b.remote_id, b.fver))
         };
         stage = "stage=pair-empty";
-        set(Pass::Empty, None);
+        set(Pass::Empty, None, None, &hash);
         let mut a = open("A")?;
         a.sync(true)?;
         ensure!(a.baseline.is_empty(), "baseline");
@@ -187,79 +200,144 @@ pub fn probe_sync_pair(config: &Config, group: i64, parent: i64, folder: &str) -
             use std::io::Write;
             fs::File::create_new(a.w.path(&path)?)?.write_all(&bytes)?;
         }
-        set(Pass::Upload, None);
+        set(Pass::Upload, None, None, &hash);
         a.sync(true)?;
-        let receipt = verify(&a)?;
+        let receipt = verify(&a, &bytes)?;
         drop(a);
         stage = "stage=pair-download";
-        set(Pass::Download, Some(receipt));
+        set(Pass::Download, Some(receipt), None, &hash);
         let mut b = open("B")?;
         b.sync(true)?;
-        ensure!(verify(&b)? == receipt, "receipt");
+        ensure!(verify(&b, &bytes)? == receipt, "receipt");
         drop(b);
         stage = "stage=pair-reopen";
-        set(Pass::Reopen, Some(receipt));
+        set(
+            Pass::Reopen,
+            Some(receipt),
+            Some((receipt, hash.clone())),
+            &hash,
+        );
         let mut a = open("A")?;
         a.sync(false)?;
-        ensure!(verify(&a)? == receipt, "receipt");
-        stage = "stage=pair-metadata";
-        let client = &a.client;
-        let (id, version) = receipt;
-        let observe = || {
-            let listing = client.list_children(group, parent)?;
-            let [item] = listing.as_slice() else {
-                bail!("listing")
+        ensure!(verify(&a, &bytes)? == receipt, "receipt");
+
+        // Verify both revisions independently. Only the last verified one is removed.
+        let mut current = (receipt, bytes);
+        for revision in 0..=usize::from(revise) {
+            let ((id, version), ref bytes) = current;
+            stage = if revision == 0 {
+                "stage=pair-metadata"
+            } else {
+                "stage=pair-revision-metadata"
+            };
+            let client = &a.client;
+
+            let observe = || {
+                let listing = client.list_children(group, parent)?;
+                let [item] = listing.as_slice() else {
+                    bail!("listing")
+                };
+                ensure!(
+                    item.id == id
+                        && item.fver == version
+                        && item.fname == name
+                        && !item.deleted
+                        && !item.is_folder()
+                        && item.fsize == bytes.len() as i64,
+                    "listing"
+                );
+                let meta = client.observe_commit_metadata_exact(group, id)?;
+                ensure!(
+                    meta.group_id == group
+                        && meta.parent_id == Some(parent)
+                        && meta.file_id == id
+                        && meta.version == version
+                        && meta.name.as_deref() == Some(name.as_str())
+                        && meta.size == Some(bytes.len() as u64),
+                    "metadata"
+                );
+                Ok(meta)
+            };
+            let meta = observe()?;
+            stage = if revision == 0 {
+                "stage=pair-readback"
+            } else {
+                "stage=pair-revision-readback"
+            };
+            let readback = client.readback_commit_exact(
+                &meta,
+                temp.path(),
+                &format!("{:x}", sha1::Sha1::digest(&bytes)),
+                &format!("{:x}", sha2::Sha256::digest(&bytes)),
+                CommitReadbackBudget {
+                    owner_max_bytes: bytes.len() as u64,
+                    owner_available_bytes: fs2::available_space(temp.path())?,
+                    owner_reserve_bytes: 1024 * 1024,
+                    timeout: Duration::from_secs(90),
+                },
+            )?;
+            ensure!(
+                fs::read(readback.download.file.path())? == bytes.as_slice(),
+                "bytes"
+            );
+            stage = if revision == 0 {
+                "stage=pair-recheck"
+            } else {
+                "stage=pair-revision-recheck"
             };
             ensure!(
-                item.id == id
-                    && item.fver == version
-                    && item.fname == name
-                    && !item.deleted
-                    && !item.is_folder()
-                    && item.fsize == bytes.len() as i64,
-                "listing"
+                client.resolve_folder(group, parent)?.name == folder && observe()? == meta,
+                "identity"
             );
-            let meta = client.observe_commit_metadata_exact(group, id)?;
+
+            if revise && revision == 0 {
+                drop(readback);
+                drop(a);
+                stage = "stage=pair-update";
+                let revised = format!(
+                    "CloudSync updated by workspace B {}\n",
+                    uuid::Uuid::new_v4()
+                )
+                .into_bytes();
+                ensure!(revised.len() != bytes.len(), "length");
+                let revised_hash = blake3::hash(&revised).to_hex().to_string();
+                set(
+                    Pass::Update,
+                    Some(receipt),
+                    Some((receipt, hash.clone())),
+                    &revised_hash,
+                );
+                let mut b = open("B")?;
+                ensure!(
+                    verify(&b, bytes)? == receipt
+                        && b.client.observe_commit_metadata_exact(group, id)? == meta,
+                    "prior"
+                );
+                fs::write(b.w.path(&path)?, &revised)?;
+                b.sync(true)?;
+                let next = verify(&b, &revised)?;
+                ensure!(next.0 == id && next.1 > version, "revision");
+                drop(b);
+                stage = "stage=pair-pull";
+                set(Pass::Pull, Some(next), Some((receipt, hash.clone())), &hash);
+                a = open("A")?;
+                ensure!(verify(&a, bytes)? == receipt, "prior");
+                a.sync(true)?;
+                ensure!(verify(&a, &revised)? == next, "revision");
+                current = (next, revised);
+                continue;
+            }
+            stage = "stage=pair-delete";
+            client.delete_node_once_acknowledged(group, id)?;
+            stage = "stage=pair-absent";
             ensure!(
-                meta.group_id == group
-                    && meta.parent_id == Some(parent)
-                    && meta.file_id == id
-                    && meta.version == version
-                    && meta.name.as_deref() == Some(name.as_str())
-                    && meta.size == Some(bytes.len() as u64),
-                "metadata"
+                client.single_delete_parent_observed_absent(group, parent, id)?,
+                "absence"
             );
-            Ok(meta)
-        };
-        let meta = observe()?;
-        stage = "stage=pair-readback";
-        let readback = client.readback_commit_exact(
-            &meta,
-            temp.path(),
-            &format!("{:x}", sha1::Sha1::digest(&bytes)),
-            &format!("{:x}", sha2::Sha256::digest(&bytes)),
-            CommitReadbackBudget {
-                owner_max_bytes: bytes.len() as u64,
-                owner_available_bytes: fs2::available_space(temp.path())?,
-                owner_reserve_bytes: 1024 * 1024,
-                timeout: Duration::from_secs(90),
-            },
-        )?;
-        ensure!(fs::read(readback.download.file.path())? == bytes, "bytes");
-        stage = "stage=pair-recheck";
-        ensure!(
-            client.resolve_folder(group, parent)?.name == folder && observe()? == meta,
-            "identity"
-        );
-        stage = "stage=pair-delete";
-        client.delete_node_once_acknowledged(group, id)?;
-        stage = "stage=pair-absent";
-        ensure!(
-            client.single_delete_parent_observed_absent(group, parent, id)?,
-            "absence"
-        );
-        empty()?;
-        Ok(())
+            empty()?;
+            return Ok(());
+        }
+        bail!("missing revision")
     })();
     result.map_err(|_| anyhow!(stage))
 }

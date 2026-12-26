@@ -371,10 +371,15 @@ fn run()->Result<()>{
         #[cfg(debug_assertions)]
         Command::WpsProbeFolder{storage,folder,mode}=>{
             let mut config=cloudsync::remote_store::Config::read(&storage)?;
-            if mode=="sync-pair" {
+            if matches!(mode.as_str(),"sync-pair"|"sync-revision") {
                 let (group,parent)=cloudsync::wps::ops::resolve_empty_probe(&config,&folder,false)?;
-                cloudsync::wps::sync::probe_sync_pair(&config,group,parent,&folder)?;
-                println!("WPS PAIR VERIFIED");
+                if mode=="sync-revision" {
+                    cloudsync::wps::sync::probe_sync_revision(&config,group,parent,&folder)?;
+                    println!("WPS REVISION VERIFIED");
+                } else {
+                    cloudsync::wps::sync::probe_sync_pair(&config,group,parent,&folder)?;
+                    println!("WPS PAIR VERIFIED");
+                }
                 return Ok(());
             }
             ensure!(matches!(mode.as_str(),"check"|"write-direct"|"write-rapid"),"stage=scope");
