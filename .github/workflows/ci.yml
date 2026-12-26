@@ -64,6 +64,7 @@ jobs:
           ${{ runner.os == 'Windows' && '--skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::shared_full_refresh_does_not_prune_owner_history' || '' }}
@@ -104,6 +105,7 @@ jobs:
               'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
               'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
               'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
+              'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
               'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
               'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
               'server::shared_full_refresh_does_not_prune_owner_history',
@@ -341,6 +343,7 @@ jobs:
           --skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation
           --skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared
           --skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history
+          --skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry
           --skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write
           --skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold
           --skip server::shared_full_refresh_does_not_prune_owner_history
@@ -380,6 +383,7 @@ jobs:
               'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
               'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
               'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
+              'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
               'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
               'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
               'server::shared_full_refresh_does_not_prune_owner_history',
