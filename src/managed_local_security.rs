@@ -50,6 +50,7 @@
    Ok(())
   }
   fn private_acl(p:&Path,dir:bool,protected:bool)->Result<()>{ordinary(p,dir)?;local_ntfs(p)?;let file=handle(p)?;private_acl_handle(&file,protected)}
+  #[cfg(test)] mod hosted_owner_diagnostic{use super::*;include!("managed_local_security/hosted_owner_diagnostic.rs");}
   // Diagnostics only for the three explicit owned preview fixtures. This uses
   // the owner already returned on the held object, never a new pathname or SID log.
   #[cfg(test)] fn fixture_preview_owner_diagnostic(owner:PSID,user:PSID){
