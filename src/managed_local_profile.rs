@@ -561,11 +561,10 @@ mod managed_preview_session_boundary_tests{
  use crate::local_managed_repository::{AuthenticatedManagedPreviewWitness,ManagedPreviewScope};
  #[test]
  fn authenticated_session_facts_alone_do_not_grant_managed_preview()->Result<()>{
-  // The outer runner independently qualifies its fresh private short TEMP.
   let parent=security::existing_dir(&std::env::temp_dir())?;
-  security::private_dir(&parent)?;
   let tmp=tempfile::Builder::new().prefix("preview-session-").tempdir_in(&parent)?;
-  let base=tmp.path().canonicalize()?;
+  let base=tmp.path().canonicalize()?.join("private");
+  security::create_private(&base)?;
   let workspace=security::new_path(&base.join("workspace"))?;
   security::create_private(&workspace)?;
   let repo=security::new_path(&base.join("repository"))?;
@@ -731,8 +730,9 @@ mod managed_preview_publisher_tests{
  #[test]
  fn authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation()->Result<()>{
   ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"fixture safety policy");
-  let temp=security::existing_dir(&std::env::temp_dir())?;security::private_dir(&temp)?;
-  let t=tempfile::Builder::new().prefix("preview-meta-").tempdir_in(&temp)?;let base=t.path().canonicalize()?;
+  let temp=security::existing_dir(&std::env::temp_dir())?;
+  let t=tempfile::Builder::new().prefix("preview-meta-").tempdir_in(&temp)?;let base=t.path().canonicalize()?.join("private");
+  security::create_private(&base)?;
   let workspace=security::new_path(&base.join("workspace"))?;security::create_private(&workspace)?;
   let repo_path=security::new_path(&base.join("repo"))?;let state=security::new_path(&base.join("state"))?;
   validate_locations(&workspace,&repo_path,&state)?;
@@ -769,8 +769,9 @@ mod managed_preview_publisher_tests{
  fn managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads()->Result<()>{
   use crate::immutable_pack::Domain;
   ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"fixture safety policy");
-  let temp=security::existing_dir(&std::env::temp_dir())?;security::private_dir(&temp)?;
-  let t=tempfile::Builder::new().prefix("publisher-").tempdir_in(&temp)?;let base=t.path().canonicalize()?;
+  let temp=security::existing_dir(&std::env::temp_dir())?;
+  let t=tempfile::Builder::new().prefix("publisher-").tempdir_in(&temp)?;let base=t.path().canonicalize()?.join("private");
+  security::create_private(&base)?;
   let workspace=security::new_path(&base.join("sender"))?;security::create_private(&workspace)?;
   let receiver=security::new_path(&base.join("receiver"))?;security::create_private(&receiver)?;
   let repo_path=security::new_path(&base.join("repository"))?;let state=security::new_path(&base.join("sender-state"))?;let reader_state=security::new_path(&base.join("receiver-state"))?;

@@ -132,8 +132,9 @@ impl PackStore for HttpFixture{
 #[test]
 fn first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body()->Result<()>{
  ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"synthetic scope required");
- let parent=std::env::temp_dir().canonicalize()?;security::private_dir(&parent)?;security::local_ntfs(&parent)?;
- let unique=tempfile::tempdir_in(&parent)?;let root=unique.path().canonicalize()?;
+ let parent=std::env::temp_dir().canonicalize()?;security::local_ntfs(&parent)?;
+ let unique=tempfile::tempdir_in(&parent)?;let root=unique.path().canonicalize()?.join("private");
+ security::create_private(&root)?;
  let repo_path=root.join("repo");let stage=root.join("stage");security::create_private(&stage)?;
  let repo_id=h(b"synthetic first folder HTTP");let binding=Binding::new("managed-local",&repo_id,&repo_id).map_err(|_|anyhow::anyhow!("binding"))?;
  let grant=Grant{root:repo_path.clone(),binding:binding.clone(),repo:repo_id.clone()};
