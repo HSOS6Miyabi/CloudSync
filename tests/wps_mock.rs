@@ -245,6 +245,8 @@ struct MockState {
     sdk_delete_wrong_parent_once: bool,
     #[cfg(feature="owned-wps-loopback-fixture")]
     sdk_delete_503_once: bool,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    namespace_rename_503_after_apply: bool,
 }
 
 impl MockState {
@@ -329,6 +331,8 @@ impl MockState {
             sdk_delete_wrong_parent_once: false,
             #[cfg(feature="owned-wps-loopback-fixture")]
             sdk_delete_503_once: false,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            namespace_rename_503_after_apply: false,
         }
     }
 }
@@ -1378,6 +1382,11 @@ fn handle_rename(st: &mut MockState, req: &HttpRequest, group: i64, file_id: i64
         node.fver += 1;
         node.mtime = mtime;
         st.mutations.push(format!("rename:{file_id}:{new_name}"));
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if st.namespace_rename_503_after_apply {
+        st.namespace_rename_503_after_apply=false;
+        return Ok(HttpResponse::json(503,json!({"result":"serviceUnavailable"})));
     }
     Ok(HttpResponse::ok())
 }
@@ -4374,6 +4383,34 @@ fn owned_loopback_namespace_arm_failure_sends_no_mutation() {
     let err=sync.sync(false).expect_err("no submission without durable arm");
     assert!(format!("{err:#}").contains("fixture namespace arm interrupted"),"{err:#}");
     assert!(h.server.rename_requests().is_empty());
+    assert!(h.server.move_requests().is_empty());
+    assert_eq!(owned_fixture_baseline_raw(&h,old),prior);
+    assert!(h.root.join(target).is_file());
+}
+
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_namespace_rename_503_after_apply_holds_move_and_replay() {
+    let h=Harness::new();
+    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h,&mut sync);
+    let old="Root/hello.txt";
+    let target="Root/docs/rename-uncertain.txt";
+    let prior=owned_fixture_baseline_raw(&h,old);
+    let leaf=h.server.child(ROOT_ID,"hello.txt").unwrap();
+    fs::rename(h.root.join(old),h.root.join(target)).unwrap();
+    state_lock(&h.server.state).namespace_rename_503_after_apply=true;
+    sync.sync(false).expect_err("rename response is ambiguous");
+    assert_eq!(h.server.node(leaf.id).unwrap().name,"rename-uncertain.txt");
+    assert_eq!(h.server.node(leaf.id).unwrap().parent_id,ROOT_ID);
+    assert_eq!(h.server.rename_requests().len(),1);
+    assert!(h.server.move_requests().is_empty());
+    sync.sync(false).expect_err("pending intent must block further dispatch");
+    drop(sync);
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    assert!(WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).is_err());
+    assert_eq!(h.server.rename_requests().len(),1);
     assert!(h.server.move_requests().is_empty());
     assert_eq!(owned_fixture_baseline_raw(&h,old),prior);
     assert!(h.root.join(target).is_file());
