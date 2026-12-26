@@ -353,6 +353,69 @@
    ensure!(create_preview_render_child(&rejected).is_err()&&fs::symlink_metadata(&rejected).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unqualified preview parent created child");
    Ok(())
   }
+  // Ordinary native server staging is intentionally not a managed/private
+  // ACL: the existing parent DACL/group inheritance is preserved. Only these
+  // two fresh create-new paths set the current user as the initial owner,
+  // as required by the unchanged ordinary publication fingerprint guard.
+  // No existing leaf is opened or changed, no fallback or path cleanup.
+  fn create_server_fresh_child(p:&Path,share:u32,flags:u32)->std::io::Result<File>{
+   use std::{io,os::windows::io::FromRawHandle};
+   use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_GENERIC_READ,FILE_GENERIC_WRITE}};
+   let invalid=||io::Error::other("ordinary server new stage qualification failed");
+   let parent=p.parent().filter(|_|p.is_absolute()&&p.file_name().is_some()).ok_or_else(invalid)?;
+   // Existing ordinary workspace checks and optional leases remain with the
+   // caller; never require a private parent or additional access rights.
+   ordinary(parent,true).map_err(|_|invalid())?;
+   let owner=sid_string().map_err(|_|invalid())?;
+   let descriptor:Vec<u16>=format!("O:{owner}").encode_utf16().chain(Some(0)).collect();
+   let file=unsafe{
+    let mut sd=null_mut();
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())==0||sd.is_null(){
+     return Err(invalid());
+    }
+    let _descriptor=Local(sd);
+    let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
+    let h=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE,share,&attrs,CREATE_NEW,flags,null_mut());
+    if h==INVALID_HANDLE_VALUE{return Err(io::Error::last_os_error())}
+    File::from_raw_handle(h as _)
+   };
+   // Failure retains the new empty leaf for diagnosis; never delete by name.
+   let verified=(||->Result<()>{
+    ensure!(file.metadata()?.len()==0,"new ordinary server stage not empty");
+    locked_id(&file)?;acl_fingerprint_handle(&file)?;Ok(())
+   })();
+   verified.map_err(|_|invalid())?;
+   Ok(file)
+  }
+  pub(crate) fn create_server_upload_stage(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_NORMAL};
+   let valid=p.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("upload-")).is_some_and(crate::model::valid_hash);
+   if !valid{return Err(std::io::Error::other("ordinary server upload name refused"));}
+   create_server_fresh_child(p,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL)
+  }
+  pub(crate) fn create_server_upload_candidate(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_ATTRIBUTE_TEMPORARY};
+   let valid=p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("history-copy-")&&s.len()>"history-copy-".len());
+   if !valid{return Err(std::io::Error::other("ordinary server candidate name refused"));}
+   // Preserve tempfile 3.27 named-file read/write/share/temporary behavior;
+   // do not request DELETE access, and do not combine NORMAL with TEMPORARY.
+   create_server_fresh_child(p,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_ATTRIBUTE_TEMPORARY)
+  }
+  #[cfg(test)]
+  pub(crate) fn fixture_server_group_dacl(f:&File)->Result<Vec<u16>>{
+   use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
+   use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+   unsafe{
+    let(mut group,mut acl,mut sd):(PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut());
+    let flags=GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+    let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,flags,null_mut(),&mut group,&mut acl,null_mut(),&mut sd);
+    let _d=Local(sd);ensure!(err==0&&!sd.is_null()&&!group.is_null()&&!acl.is_null(),"fixture group or DACL unavailable");
+    let mut text=null_mut();let mut len=0;
+    ensure!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,flags,&mut text,&mut len)!=0&&!text.is_null(),"fixture group or DACL unavailable");
+    let _s=Local(text.cast());ensure!(len>0&&len<=65536,"fixture group or DACL bound");
+    Ok(std::slice::from_raw_parts(text,len as usize).to_vec())
+   }
+  }
   // Create only a new, empty, journal-bound sibling from an already locked
   // and current-user-private source descriptor. No existing ACL is changed.
   // Caller verifies exact owner/group/DACL before writing any content.

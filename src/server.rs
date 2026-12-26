@@ -632,7 +632,8 @@ impl Server{
             "insufficient free space for independent upload publication");
         // Existing exact same-held, same-ACL, distinct-identity and no-clobber
         // copy; original upload's wire entry has no filesystem identity.
-        self.w.independent_history_copy(&source,&candidate,&u.manifest.entry().wire(),false,false)?;
+        #[cfg(windows)] self.w.independent_upload_publish_copy(&source,&candidate,&u.manifest.entry().wire())?;
+        #[cfg(not(windows))] self.w.independent_history_copy(&source,&candidate,&u.manifest.entry().wire(),false,false)?;
         drop(reservation);
         Ok(format!("publish-{id}"))
     }
@@ -1947,4 +1948,61 @@ fn committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chun
     }
     drop(server);t.disable_cleanup(false);
     Ok(())
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Result<()>{
+    use crate::managed_local_security as secure;
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let server=Server::open(&root,&state,"owned-ordinary-stage-owner-fixture".into())?;
+    let reference=server.w.work.join("owned-inheritance-reference");
+    let ordinary=OpenOptions::new().read(true).write(true).create_new(true).open(&reference)?;
+    let expected=secure::fixture_server_group_dacl(&ordinary)?;
+    let ordinary_qualified=secure::acl_fingerprint_handle(&ordinary).is_ok();
+    drop(ordinary);
+    let payload=b"owned native upload owner fixture";
+    let manifest=manifest(&payload[..])?;
+    let (epoch,seq)={let db=server.db.lock().unwrap();(db.epoch()?,db.seq()?)};
+    let m=Mutation{id:digest(b"owned fresh upload owner"),path:"sample.bin".into(),epoch,basis:0,entry:manifest.entry()};
+    let u=Upload{mutation:m.clone(),manifest};
+    let missing=server.prepare_upload(u.clone())?;
+    for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&payload[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+    let original=server.upload_path(&m.id)?;let candidate=server.upload_publish_path(&m.id)?;
+    let info=server.upload_info(&m.id)?;let info_raw=fs::read(&info)?;
+    let original_id=file_key(&original,&fs::symlink_metadata(&original)?);
+    let held=ScopedUploadStage::open(&server.w,&original,true,false)?;
+    let fingerprint=secure::acl_fingerprint_handle(&held.file)?;
+    ensure!(secure::fixture_server_group_dacl(&held.file)?==expected,"fresh upload changed inherited group or DACL");
+    ensure!(ScopedUploadStage::open(&server.w,&original,true,true).is_err(),"fresh upload overwrote existing stage");
+    let parallel=ScopedUploadStage::open(&server.w,&original,true,false)?;parallel.verify(&server.w)?;drop(parallel);drop(held);
+    let resumed=server.prepare_upload(u.clone())?;ensure!(resumed.missing.is_empty(),"fresh upload did not resume");
+    ensure!(file_key(&original,&fs::symlink_metadata(&original)?)==original_id&&fs::read(&original)?==payload&&fs::read(&info)?==info_raw,"existing stage changed");
+    {
+        let _upload=server.upload_lock(&m.id)?.write().unwrap();let db=server.db.lock().unwrap();
+        server.prepare_independent_upload_publish(&u)?;
+        ensure!(db.seq()?==seq&&db.pending()?.is_none()&&db.receipt(&m)?.is_none(),"fixture reached publication journal");
+    }
+    let fresh=OpenOptions::new().read(true).open(&candidate)?;
+    ensure!(secure::acl_fingerprint_handle(&fresh)?==fingerprint&&secure::fixture_server_group_dacl(&fresh)?==expected,"fresh candidate changed source ACL");
+    ensure!(file_key(&candidate,&fs::symlink_metadata(&candidate)?)!=original_id&&fs::read(&candidate)?==payload&&fs::read(&original)?==payload,"fresh candidate identity or bytes changed");
+    drop(fresh);
+    // The existing stage guard still refuses an independently created
+    // original, if that native ACL qualification failure exists.
+    if !ordinary_qualified{
+        let manifest=crate::model::manifest(&payload[..])?;
+        let m=Mutation{id:digest(b"owned legacy stage refusal"),path:"legacy.bin".into(),epoch:u.mutation.epoch.clone(),basis:0,entry:manifest.entry()};
+        let legacy=Upload{mutation:m.clone(),manifest};
+        let stage=server.upload_path(&m.id)?;let dest=server.upload_publish_path(&m.id)?;
+        let mut leaf=OpenOptions::new().write(true).create_new(true).open(&stage)?;
+        std::io::Write::write_all(&mut leaf,payload)?;leaf.sync_all()?;drop(leaf);
+        let old_id=file_key(&stage,&fs::symlink_metadata(&stage)?);
+        let _upload=server.upload_lock(&m.id)?.write().unwrap();let _db=server.db.lock().unwrap();
+        ensure!(server.prepare_independent_upload_publish(&legacy).is_err(),"existing unqualified upload owner accepted");
+        ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound)&&fs::read(&stage)?==payload&&file_key(&stage,&fs::symlink_metadata(&stage)?)==old_id,"unqualified existing stage changed");
+    }
+    ensure!(fs::symlink_metadata(root.join("sample.bin")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fixture published live file");
+    drop(server);t.disable_cleanup(false);Ok(())
 }

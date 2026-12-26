@@ -665,6 +665,12 @@ impl ScopedUploadStage {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW);
         }
+        #[cfg(windows)]
+        let file=if create_new{
+            ensure!(read,"fresh ordinary upload stage requires the original read/write mode");
+            crate::managed_local_security::create_server_upload_stage(path)?
+        }else{opts.open(path)?};
+        #[cfg(not(windows))]
         let file=opts.open(path)?;
         #[cfg(windows)] let _=ordinary_handle_identity(&file,false)?;
         let (key,links)=history_handle_key(&file)?;
@@ -711,6 +717,23 @@ pub(crate) fn open_verified_history_download(path:&Path,e:&Entry)->Result<File>{
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
 }
+#[cfg(windows)]
+fn server_upload_scope_matches(work:&Path,source:&Path,target:&Path)->bool{
+    source.parent()==Some(work)&&target.parent()==Some(work)&&
+    source.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("upload-")).is_some_and(valid_hash)&&
+    source.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("upload-"))==target.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("publish-"))
+}
+#[cfg(all(test,windows))]
+#[test]
+fn ordinary_upload_fresh_owner_pair_scope_is_exact(){
+    let work=Path::new("owned-fixture-work");let id="a".repeat(64);
+    let source=work.join(format!("upload-{id}"));let target=work.join(format!("publish-{id}"));
+    assert!(server_upload_scope_matches(work,&source,&target));
+    assert!(!server_upload_scope_matches(work,&source,&work.join(format!("publish-{}","b".repeat(64)))));
+    assert!(!server_upload_scope_matches(work,&source,&work.join("nested").join(format!("publish-{id}"))));
+    assert!(!server_upload_scope_matches(work,&work.join("upload-invalid"),&work.join("publish-invalid")));
+    assert!(!server_upload_scope_matches(work,&source,&work.join(format!("retired-{id}"))));
+}
 struct HistoryCopyDirectory(PathBuf);
 impl Drop for HistoryCopyDirectory{fn drop(&mut self){let _=fs::remove_dir(&self.0);}}
 impl Workspace{
@@ -743,6 +766,16 @@ impl Workspace{
     }
     /// Keep the transaction rollback object separate from any published history or restored file.
     pub(crate) fn independent_history_copy(&self,source:&Path,target:&Path,e:&Entry,private:bool,replay:bool)->Result<()> {
+        self.independent_history_copy_inner(source,target,e,private,replay,false)
+    }
+    /// Native server fresh publication only, not history restore/replay.
+    #[cfg(windows)]
+    pub(crate) fn independent_upload_publish_copy(&self,source:&Path,target:&Path,e:&Entry)->Result<()> {
+        ensure!(server_upload_scope_matches(&self.work,source,target),"ordinary upload publication scope changed");
+        self.independent_history_copy_inner(source,target,e,false,false,true)
+    }
+    fn independent_history_copy_inner(&self,source:&Path,target:&Path,e:&Entry,private:bool,replay:bool,server_upload:bool)->Result<()> {
+        #[cfg(not(windows))] let _=server_upload;
         self.verify()?;ensure!(e.kind=="file"&&e.valid(),"invalid history copy entry");
         let mut from=open_history_read(source)?;
         let (original_id,_)=history_handle_key(&from)?;
@@ -772,7 +805,14 @@ impl Workspace{
             Some(HistoryCopyDirectory(folder))
         }else{None};
         let stage_parent=stage_dir.as_ref().map(|x|x.0.as_path()).unwrap_or(&self.work);
-        let mut stage=tempfile::Builder::new().prefix("history-copy-").tempfile_in(stage_parent)?;
+        let mut builder=tempfile::Builder::new();builder.prefix("history-copy-");
+        #[cfg(windows)]
+        let mut stage=if server_upload{
+            ensure!(!private&&!replay&&stage_parent==self.work.as_path(),"ordinary upload candidate scope changed");
+            builder.make_in(stage_parent,crate::managed_local_security::create_server_upload_candidate)?
+        }else{builder.tempfile_in(stage_parent)?};
+        #[cfg(not(windows))]
+        let mut stage=builder.tempfile_in(stage_parent)?;
         let (new_id,links)=history_handle_key(stage.as_file())?;
         ensure!(new_id!=original_id&&links==1,"history stage identity unavailable");
         // Never write old bytes into a broad-access history stage or a different
