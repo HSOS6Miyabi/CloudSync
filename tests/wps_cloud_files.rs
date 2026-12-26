@@ -1741,6 +1741,133 @@ mod windows_cloud {
     }
 
     #[test]
+    fn desktop_wps_detach_preflights_profile_and_index_before_hydration() {
+        if !live() {
+            return;
+        }
+        let mock = MockWps::start();
+        let content = data(22, 5_700);
+        mock.add_file(0, "preflight.txt", &content);
+        let temp = tempfile::tempdir().unwrap();
+        let (root, state) = new_root(&temp, "wps-fod-desktop-detach-preflight");
+        let _cleanup = Cleanup { root: root.clone() };
+        let cfg = config(&mock, true);
+        let config_path = temp.path().join("wps-config.json");
+        fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+        sync.sync(true).unwrap();
+        let file = root.join("Team").join("preflight.txt");
+        assert!(cloudsync::cloud::is_placeholder(&file));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
+        drop(sync);
+
+        // The subprocesses use a private desktop registry, so this lifecycle
+        // test cannot inspect or modify the developer's real profile records.
+        let local_app_data = temp.path().join("isolated-localappdata");
+        let registry = local_app_data.join("CloudSync").join("Workspaces");
+        fs::create_dir_all(&registry).unwrap();
+        fs::write(registry.join("registry.lock"), []).unwrap();
+        let register = |profile: &str, registered_root: &Path, registered_state: &Path, mode: &str, cloud: bool| {
+            fs::write(
+                registry.join(format!("{profile}.json")),
+                serde_json::to_vec(&json!({
+                    "profile": profile,
+                    "root": registered_root.canonicalize().unwrap(),
+                    "state": registered_state.canonicalize().unwrap(),
+                    "mode": mode,
+                    "cloud": cloud,
+                    "root_id": cloudsync::cloud::file_id(registered_root).unwrap(),
+                    "state_id": cloudsync::cloud::file_id(registered_state).unwrap(),
+                })).unwrap(),
+            ).unwrap();
+        };
+        register("wps-preflight", &root, &state, "wps", true);
+        let invoke = |args: &[&std::ffi::OsStr]| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+                .args(args)
+                .env("LOCALAPPDATA", &local_app_data)
+                .env_remove("CLOUDSYNC_WPS_COOKIE")
+                .output()
+                .unwrap()
+        };
+        let desktop = std::ffi::OsStr::new("--desktop-profile");
+        let profile = std::ffi::OsStr::new("wps-preflight");
+        let command = std::ffi::OsStr::new("wps-detach");
+
+        // A caller-supplied index must match the active registered index.
+        let wrong_state = temp.path().join("wrong-index");
+        fs::create_dir(&wrong_state).unwrap();
+        let rejected_index = invoke(&[
+            command, desktop, profile, std::ffi::OsStr::new("--root"), root.as_os_str(),
+            std::ffi::OsStr::new("--state"), wrong_state.as_os_str(),
+            std::ffi::OsStr::new("--storage"), config_path.as_os_str(),
+        ]);
+        assert!(!rejected_index.status.success(), "mismatched registered index was accepted");
+        assert!(String::from_utf8_lossy(&rejected_index.stderr).contains("target differs from registered workspace"));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0), "index preflight must happen before hydration");
+
+        // A profile without its own record cannot claim an already bound tree.
+        let rejected_profile = invoke(&[
+            command, desktop, std::ffi::OsStr::new("other-profile"),
+            std::ffi::OsStr::new("--root"), root.as_os_str(),
+            std::ffi::OsStr::new("--state"), state.as_os_str(),
+            std::ffi::OsStr::new("--storage"), config_path.as_os_str(),
+        ]);
+        assert!(!rejected_profile.status.success(), "overlapping wrong profile was accepted");
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0), "profile preflight must happen before hydration");
+        assert!(String::from_utf8_lossy(&rejected_profile.stderr).contains("overlaps another desktop workspace"));
+
+        // The native detach command must reject a WPS profile before touching
+        // its online-only placeholder.
+        let native_detach = invoke(&[
+            std::ffi::OsStr::new("detach"), desktop, profile,
+            std::ffi::OsStr::new("--root"), root.as_os_str(),
+        ]);
+        assert!(!native_detach.status.success(), "native detach accepted a WPS profile");
+        assert!(String::from_utf8_lossy(&native_detach.stderr).contains("target differs from registered workspace"));
+        assert!(cloudsync::cloud::owned_root(&root).unwrap());
+        assert!(mock.blob_requests().is_empty());
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0), "mode preflight must happen before hydration");
+
+        // A short download must leave the original claim intact across processes.
+        let registration = registry.join("wps-preflight.json");
+        let before = fs::read(&registration).unwrap();
+        let untracked = root.join("not-yet-synced.txt");
+        fs::write(&untracked, b"before failure").unwrap();
+        mock.set_force_200(true);
+        mock.set_blob_behavior(false, true, false);
+        let detach = || invoke(&[
+            command, desktop, profile, std::ffi::OsStr::new("--root"), root.as_os_str(),
+            std::ffi::OsStr::new("--state"), state.as_os_str(),
+            std::ffi::OsStr::new("--storage"), config_path.as_os_str(),
+        ]);
+        let failed = detach();
+        assert!(!failed.status.success());
+        assert!(!String::from_utf8_lossy(&failed.stdout).contains("DETACH OK"));
+        assert!(!mock.blob_requests().is_empty(), "failure must be during hydration");
+        assert!(cloudsync::cloud::owned_root(&root).unwrap());
+        assert!(cloudsync::cloud::is_placeholder(&file));
+        assert_eq!(fs::read(&registration).unwrap(), before);
+        assert_eq!(fs::read(&untracked).unwrap(), b"before failure");
+        fs::write(&untracked, b"edited while disconnected").unwrap();
+        mock.set_blob_behavior(false, false, false);
+        mock.set_force_200(false);
+        let detached = detach();
+        assert!(detached.status.success(), "correct-profile wps-detach failed: {}", String::from_utf8_lossy(&detached.stderr));
+        assert_eq!(fs::read(&file).unwrap(), content);
+        assert!(!cloudsync::cloud::is_placeholder(&file));
+        assert_eq!(fs::read(&untracked).unwrap(), b"edited while disconnected");
+        let repeated = detach();
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert!(String::from_utf8_lossy(&detached.stdout).contains("DETACH OK"));
+        let record: serde_json::Value=serde_json::from_slice(&fs::read(registry.join("wps-preflight.json")).unwrap()).unwrap();
+        assert_eq!(record["cloud"],false);
+        assert!(repeated.status.success(), "repeat wps-detach failed: {}", String::from_utf8_lossy(&repeated.stderr));
+        assert_eq!(fs::read(&file).unwrap(), content);
+        assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+    }
+
+    #[test]
     fn wps_agent_run_handles_detach_request_and_restores_files() {
         if !live() {
             return;

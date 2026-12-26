@@ -350,6 +350,18 @@ fn run()->Result<()>{
         use cloudsync::wps::startup::{self,Stage};
         startup::step(Stage::Environment,cloudsync::cloud::expose_placeholders).map_err(startup::report_failure)?;
     }else{cloudsync::cloud::expose_placeholders()?;}
+    #[cfg(windows)]
+    if let Some(profile)=&a.desktop_profile{
+        let target=match &a.command{
+            Command::Detach{root,..}=>Some((root,None,"native")),
+            Command::WpsDetach{root,state,..}=>Some((root,Some(state.as_path()),"wps")),
+            Command::Restic{command:ResticCommand::DetachWorkspace{root,state,..},..}=>Some((root,Some(state.as_path()),"restic")),
+            _=>None,
+        };
+        if let Some((root,state,mode))=target{
+            cloudsync::workspaces::Registry::user()?.check_desktop_detach(profile,root,state,mode)?;
+        }
+    }
     let register=|root:&std::path::Path,state:&std::path::Path,mode:&str,cloud:bool|->Result<()>{
         if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.register(profile,root,state,mode,cloud)?;}Ok(())
     };

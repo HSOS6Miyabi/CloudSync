@@ -485,6 +485,34 @@ impl Registry{
         tmp.persist(self.directory.join(format!("{}.json",r.profile))).map_err(|e|e.error)?;
         crate::model::sync_dir(&self.directory)
     }
+    /// The desktop primary lease is held until the detach receipt. Check the
+    /// requested binding before provider startup, hydration or unregistration.
+    /// A legacy profile with no record may only target an unclaimed tree.
+    pub fn check_desktop_detach(&self,profile:&str,root:&Path,state:Option<&Path>,mode:&str)->Result<()>{
+        ensure!(valid_profile(profile)&&matches!(mode,"native"|"wps"|"restic")
+            &&(mode=="native")==state.is_none(),"invalid desktop detach request");
+        let root=root.canonicalize().context("open desktop detach root")?;
+        let state=state.map(Path::canonicalize).transpose().context("open desktop detach index")?;
+        let _lock=self.retirement_registry_lock()?;
+        for record in self.list_unlocked()?{
+            if record.profile!=profile{
+                for path in std::iter::once(&root).chain(state.iter()){
+                    ensure!(!overlap(path,&record.root)&&!overlap(path,&record.state),
+                        "detach target overlaps another desktop workspace");
+                }
+                continue;
+            }
+            ensure!(!record.retired&&record.mode==mode&&record.root==root
+                &&state.as_ref().is_none_or(|p|p==&record.state)
+                &&identity(&root)?==record.root_id&&identity(&record.state)?==record.state_id,
+                "desktop detach target differs from registered workspace");
+            // Allow a retry after the agent completed but the desktop missed
+            // its receipt. Never let an ordinary record detach a new provider.
+            #[cfg(windows)]
+            if !record.cloud{crate::cloud::ensure_retirement_unregistered_root(&root)?;}
+        }
+        Ok(())
+    }
     pub fn detached(&self,profile:&str)->Result<()>{
         let _lock=self.lock()?;
         if let Some(mut r)=self.list_unlocked()?.into_iter().find(|r|r.profile==profile){ensure!(!r.retired,"workspace is retired");
@@ -738,6 +766,29 @@ mod retirement_tests{
         assert_eq!(fs::read(root.join("local")).unwrap(),b"local");
         assert_eq!(fs::read(state.join("direct.db")).unwrap(),b"index-fixture");
         assert_eq!(fs::read(peer.join("remote")).unwrap(),b"remote");
+    }
+    #[test]
+    fn desktop_detach_checks_binding_before_acting()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");let state=t.path().join("state");
+        let other=t.path().join("other");let other_state=t.path().join("other-state");
+        for path in [&root,&state,&other,&other_state]{fs::create_dir(path)?;}
+        reg.register("fixture",&root,&state,"wps",true)?;
+        let record=reg.directory.join("fixture.json");let raw=fs::read(&record)?;
+        reg.check_desktop_detach("fixture",&root,Some(&state),"wps")?;
+        reg.check_desktop_detach("unrecorded",&other,Some(&other_state),"wps")?;
+        assert!(reg.check_desktop_detach("fixture",&other,Some(&state),"wps").is_err());
+        assert!(reg.check_desktop_detach("fixture",&root,Some(&other_state),"wps").is_err());
+        assert!(reg.check_desktop_detach("fixture",&root,None,"native").is_err());
+        assert!(reg.check_desktop_detach("fixture",&root,Some(&state),"restic").is_err());
+        assert!(reg.check_desktop_detach("unrecorded",&root,Some(&other_state),"wps").is_err());
+        assert!(reg.check_desktop_detach("unrecorded",&other,Some(&state),"wps").is_err());
+        fs::rename(&state,t.path().join("original-state"))?;
+        fs::create_dir(&state)?;
+        assert!(reg.check_desktop_detach("fixture",&root,Some(&state),"wps").is_err());
+        assert_eq!(fs::read(record)?,raw);
+        Ok(())
     }
     #[test]
     fn detach_rejects_replacement_root_without_clearing_cloud_binding(){
