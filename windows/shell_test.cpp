@@ -33,22 +33,47 @@ void write_mount_state(fs::path const& directory,std::wstring const& mountpoint)
     std::string ascii;for(wchar_t c:json)ascii.push_back(static_cast<char>(c));
     narrow<<ascii;
 }
+bool missing_path(DWORD error){return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND;}
+bool fixture_path_type(fs::path const& path,bool directory){
+    auto attributes=GetFileAttributesW(path.c_str());
+    if(attributes==INVALID_FILE_ATTRIBUTES)return missing_path(GetLastError());
+    return !(attributes&FILE_ATTRIBUTE_REPARSE_POINT)&&((attributes&FILE_ATTRIBUTE_DIRECTORY)!=0)==directory;
+}
+bool remove_fixture_path(fs::path const& path,bool directory){
+    if(!fixture_path_type(path,directory))return false;
+    std::error_code ec;fs::remove(path,ec);return !ec;
+}
 int wmain(int argc,wchar_t** argv){
     if(argc!=2)return 2;
     check(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
-    auto root=fs::temp_directory_path()/(L"cloudsync-shell-test-"+std::to_wstring(GetCurrentProcessId()));
+    GUID guid{};wchar_t nonce[39]{};
+    if(FAILED(CoCreateGuid(&guid))||StringFromGUID2(guid,nonce,39)!=39){CoUninitialize();return 1;}
+    const std::wstring id(nonce+1,36);
+    auto root=fs::temp_directory_path()/(L"cloudsync-shell-test-"+id);
     auto stateDir=root/L"mount-state";
-    auto key=L"Software\\CloudSync\\Desktop\\Profiles\\shell-test-"+std::to_wstring(GetCurrentProcessId());
+    auto key=L"Software\\CloudSync\\Desktop\\Profiles\\shell-test-"+id;
     HKEY registry=nullptr;HMODULE dll=nullptr;int result=0;
+    bool ownRoot=false,ownKey=false;
     try{
+        // Neither a reused PID nor a pre-existing fixture is ownership.
+        require(GetFileAttributesW(root.c_str())==INVALID_FILE_ATTRIBUTES&&missing_path(GetLastError()),"fixture directory already exists or cannot be inspected");
+        require(CreateDirectoryW(root.c_str(),nullptr)!=FALSE,"fixture directory could not be created exclusively");
+        ownRoot=true;
         fs::create_directories(root/L"workspace"/L"folder");
         std::ofstream(root/L"workspace"/L"file.txt")<<"payload";
         std::ofstream(root/L"outside.txt")<<"outside";
-        require(RegCreateKeyExW(HKEY_CURRENT_USER,key.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&registry,nullptr)==ERROR_SUCCESS,"profile registry creation failed");
+        HKEY prior=nullptr;
+        const auto priorStatus=RegOpenKeyExW(HKEY_CURRENT_USER,key.c_str(),0,KEY_READ,&prior);
+        if(prior)RegCloseKey(prior);
+        require(priorStatus==ERROR_FILE_NOT_FOUND||priorStatus==ERROR_PATH_NOT_FOUND,"fixture profile already exists or cannot be inspected");
+        DWORD disposition=0;
+        require(RegCreateKeyExW(HKEY_CURRENT_USER,key.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&registry,&disposition)==ERROR_SUCCESS,"profile registry creation failed");
+        require(disposition==REG_CREATED_NEW_KEY,"fixture profile was not newly created");
+        ownKey=true;
         const auto canonicalRoot=fs::canonical(root/L"workspace");
         set(registry,L"ShellRoot",canonicalRoot.wstring());set(registry,L"Mode",L"2");
-        SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",stateDir.c_str());
-        std::wcout<<L"Registered root: "<<canonicalRoot.wstring()<<L"\n";
+        require(SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",stateDir.c_str())!=FALSE,"fixture mount-state override failed");
+        std::wcout<<L"Synthetic workspace root: "<<canonicalRoot.wstring()<<L"\n";
         dll=LoadLibraryW(argv[1]);require(dll!=nullptr,"shell DLL could not load");
         using GetFactory=HRESULT(__stdcall*)(REFCLSID,REFIID,void**);
         auto factory=reinterpret_cast<GetFactory>(GetProcAddress(dll,"DllGetClassObject"));require(factory!=nullptr,"missing COM entry point");
@@ -122,7 +147,26 @@ int wmain(int argc,wchar_t** argv){
     }catch(std::exception const& e){std::cerr<<e.what()<<"\n";result=1;}
     SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",nullptr);
     if(registry)RegCloseKey(registry);
-    RegDeleteTreeW(HKEY_CURRENT_USER,key.c_str());
+    // The test creates only values, never subkeys. Refuse recursive cleanup
+    // if unexpected contents exist, and never delete an unowned profile.
+    if(ownKey&&RegDeleteKeyW(HKEY_CURRENT_USER,key.c_str())!=ERROR_SUCCESS){
+        std::cerr<<"Owned fixture profile cleanup not confirmed\n";result=1;
+    }
     if(dll)FreeLibrary(dll);
-    std::error_code ec;fs::remove_all(root,ec);CoUninitialize();return result;
+    if(ownRoot){
+        // Check every known parent before touching a descendant. No recursive
+        // delete: an unexpected node or extra file means retain and report.
+        bool clean=fixture_path_type(root,true)&&fixture_path_type(root/L"workspace",true)&&fixture_path_type(stateDir,true);
+        if(clean){
+            clean=remove_fixture_path(root/L"workspace"/L"file.txt",false)&&clean;
+            clean=remove_fixture_path(root/L"outside.txt",false)&&clean;
+            clean=remove_fixture_path(stateDir/L"state.json",false)&&clean;
+            clean=remove_fixture_path(root/L"workspace"/L"folder",true)&&clean;
+            clean=remove_fixture_path(root/L"workspace",true)&&clean;
+            clean=remove_fixture_path(stateDir,true)&&clean;
+            clean=remove_fixture_path(root,true)&&clean;
+        }
+        if(!clean){std::cerr<<"Owned fixture directory cleanup not confirmed\n";result=1;}
+    }
+    CoUninitialize();return result;
 }
