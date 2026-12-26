@@ -81,12 +81,28 @@ impl ExplorerPlan{
         let files:BTreeMap<_,_>=files.into_iter().filter(|(p,_)|p!=root&&p.starts_with(root)).collect();
         let mut folders:BTreeMap<PathBuf,Folder>=BTreeMap::new();
         if shell{
+            // A directory ratio is only meaningful when every planned data
+            // transfer below it has a known, representable byte total.
+            // Unknown transformed sizes or overflow must not turn a partial
+            // denominator into apparent completion. Independent known
+            // subtrees and the individual file rows remain available.
+            let mut unknown=BTreeSet::new();
             for (path,(size,_)) in &files{
-                let Some(size)=*size else{continue;};
-                if size==0{continue;}
                 for folder in parents(path,root){
-                    let state=folders.entry(folder).or_default();
-                    state.total=state.total.saturating_add(size);
+                    if unknown.contains(&folder){continue;}
+                    let Some(size)=*size else{
+                        folders.remove(&folder);
+                        unknown.insert(folder);
+                        continue;
+                    };
+                    if size==0{continue;}
+                    let state=folders.entry(folder.clone()).or_default();
+                    if let Some(total)=state.total.checked_add(size){
+                        state.total=total;
+                    }else{
+                        folders.remove(&folder);
+                        unknown.insert(folder);
+                    }
                 }
             }
         }
@@ -161,3 +177,27 @@ impl Drop for ExplorerPlan{
     }
 }
 
+
+#[cfg(test)]
+mod folder_total_tests{
+    use super::*;
+    #[test]
+    fn mixed_unknown_and_overflow_never_publish_partial_folder_totals(){
+        let root=PathBuf::from("fixture");
+        let entries=[
+            ("mixed/known",Some(10)),("mixed/unknown",None),
+            ("overflow/a",Some(u64::MAX)),("overflow/b",Some(1)),
+            ("known/a",Some(12)),("known/empty",Some(0)),("known/b",Some(8)),
+            ("empty/a",Some(0)),
+        ].into_iter().map(|(path,size)|(root.join(path),(size,Direction::Upload)));
+        // Only inspect the pure plan. No file access, callbacks or Shell calls.
+        let plan=ExplorerPlan::new(&root,entries,true);
+        assert!(!plan.folders.contains_key(&root));
+        assert!(!plan.folders.contains_key(&root.join("mixed")));
+        assert!(!plan.folders.contains_key(&root.join("overflow")));
+        assert!(!plan.folders.contains_key(&root.join("empty")));
+        assert_eq!(plan.folders.get(&root.join("known")).unwrap().total,20);
+        assert_eq!(plan.files.get(&root.join("mixed/known")).unwrap().0,Some(10));
+        assert_eq!(plan.files.get(&root.join("mixed/unknown")).unwrap().0,None);
+    }
+}
