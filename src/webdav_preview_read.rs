@@ -2,7 +2,7 @@
 // No configuration read, new credential input, remote discovery, original
 // download, mutable operations or production owner implementation.
 use super::*;
-use crate::immutable_pack::{RemotePreviewReadTransport,RemotePreviewReadView,DEFAULT_PREVIEW_HARD};
+use crate::immutable_pack::{RemotePreviewReadTransport,RemotePreviewReadView,ObservedPreviewAuthority,DEFAULT_PREVIEW_HARD};
 use std::sync::Arc;
 use reqwest013::header::{self,HeaderMap,HeaderName};
 
@@ -36,7 +36,7 @@ pub(crate) trait WebDavPreviewOwner:Send+Sync{
  fn current_read_grant(&self,_session:&EmptyCollection)->Result<Option<WebDavPreviewReadGrant>>{Ok(None)}
 }
 pub(crate) struct WebDavPreviewReadBridge<A:WebDavPreviewOwner>{
- session:Arc<EmptyCollection>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,grant:WebDavPreviewReadGrant,
+ session:Arc<EmptyCollection>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,grant:WebDavPreviewReadGrant,authority:ObservedPreviewAuthority,
 }
 #[derive(Clone,Copy)]
 enum Object{Head,Pack}
@@ -44,10 +44,10 @@ impl<A:WebDavPreviewOwner> WebDavPreviewReadBridge<A>{
  pub(crate) fn open(session:Arc<EmptyCollection>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
   let grant=owner.current_read_grant(&session).map_err(|_|anyhow::anyhow!("WebDAV preview authority unavailable"))?.context("no authenticated WebDAV preview read grant")?;
   ensure!(grant.valid(&session),"invalid WebDAV preview grant");
-  let this=Self{session,runtime,owner,grant};this.check()?;Ok(this)
+  let this=Self{session,runtime,owner,grant,authority:ObservedPreviewAuthority::default()};this.check()?;Ok(this)
  }
  fn check(&self)->Result<()>{
-  ensure!(self.owner.current_read_grant(&self.session).map_err(|_|anyhow::anyhow!("WebDAV preview authority unavailable"))?.as_ref()==Some(&self.grant)&&self.grant.valid(&self.session),"WebDAV preview owner/session/view changed");Ok(())
+  ensure!(self.authority.check(||self.owner.current_read_grant(&self.session).is_ok_and(|v|v.as_ref()==Some(&self.grant))&&self.grant.valid(&self.session)),"WebDAV preview owner/session/view changed or retired");Ok(())
  }
  fn expected_url(&self,object:Object)->Result<reqwest013::Url>{
   let mut u=self.session.base.clone();let v=&self.grant.view;
@@ -187,16 +187,22 @@ mod tests{
   let grant=WebDavPreviewReadGrant{namespace_identity:hash(b"own namespace"),base_identity:hash(session.base.as_str().as_bytes()),
    trust_identity:session.plan.trust_binding().0.to_owned(),view:view.clone(),head_etag:"\"head-etag\"".into(),pack_etag:"\"pack-etag\"".into()};
   let owner=Arc::new(Owner{session:session.clone(),grant,active:active.clone()});
-  let bridge=WebDavPreviewReadBridge::open(session,rt,owner)?;let read=RemotePreviewReadStore::open(&bridge)?;
+  let bridge=WebDavPreviewReadBridge::open(session.clone(),rt.clone(),owner.clone())?;let read=RemotePreviewReadStore::open(&bridge)?;
   ensure!(read.read_manifest(1)?==head&&read.read_range(&view.pack,off,len)?==expected,"exact WebDAV preview bytes mismatch");
   {let seen=server.seen.lock().unwrap();ensure!(seen.as_slice()==[(head_path.clone(),String::new(),"\"head-etag\"".into(),200,head.len()),
    (pack_path.clone(),format!("bytes={off}-{}",off+len-1),"\"pack-etag\"".into(),206,len as usize)],"exact WebDAV request set");}
-  for mode in [1,2,3,4,5,6,7,8,9,10,12]{server.clear(mode);ensure!(read.read_range(&view.pack,off,len).is_err(),"bad WebDAV response accepted");
-   let seen=server.seen.lock().unwrap();ensure!(seen.len()==1&&seen[0].0==pack_path,"WebDAV fallback/retry");drop(seen);active.store(true,Ordering::SeqCst);}
+  for mode in [1,2,3,4,5,6,7,8,9,10,12]{server.clear(mode);
+   let candidate=WebDavPreviewReadBridge::open(session.clone(),rt.clone(),owner.clone())?;let candidate_read=RemotePreviewReadStore::open(&candidate)?;
+   ensure!(candidate_read.read_range(&view.pack,off,len).is_err(),"bad WebDAV response accepted");
+   let seen=server.seen.lock().unwrap();ensure!(seen.len()==1&&seen[0].0==pack_path,"WebDAV fallback/retry");drop(seen);active.store(true,Ordering::SeqCst);
+   if mode==8{ensure!(candidate.current().is_err()&&candidate_read.read_range(&view.pack,off,len).is_err()&&server.seen.lock().unwrap().len()==1,"in-flight revoked WebDAV lease resurrected");}
+  }
   server.clear(11);ensure!(read.read_manifest(1).is_err()&&server.seen.lock().unwrap().len()==1,"206 head accepted or retried");
   server.clear(0);ensure!(read.read_range(&view.pack,off,len+1).is_err()&&server.seen.lock().unwrap().is_empty(),"wrong range sent");
   active.store(false,Ordering::SeqCst);ensure!(read.read_manifest(1).is_err()&&server.seen.lock().unwrap().is_empty(),"revoked owner sent");
-  active.store(true,Ordering::SeqCst);ensure!(read.read_range(&view.pack,off,len)?==expected&&server.seen.lock().unwrap().len()==1,"fresh authorized WebDAV range");
+  active.store(true,Ordering::SeqCst);ensure!(read.read_range(&view.pack,off,len).is_err()&&bridge.current().is_err()&&server.seen.lock().unwrap().is_empty(),"revoked WebDAV lease resurrected");
+  let fresh=WebDavPreviewReadBridge::open(session,rt,owner)?;let fresh_read=RemotePreviewReadStore::open(&fresh)?;
+  ensure!(fresh_read.read_range(&view.pack,off,len)?==expected&&server.seen.lock().unwrap().len()==1,"fresh authorized WebDAV range");
   Ok(())
  }
 }

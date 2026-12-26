@@ -2,7 +2,7 @@
 // Existing S3PreviewOwner contract remains the source of namespace/head authority;
 // no production implementation is supplied. No configuration or credential load.
 use super::*;
-use crate::immutable_pack::{RemotePreviewReadTransport,RemotePreviewReadView,DEFAULT_PREVIEW_HARD};
+use crate::immutable_pack::{RemotePreviewReadTransport,RemotePreviewReadView,ObservedPreviewAuthority,DEFAULT_PREVIEW_HARD};
 use axum::http::{self,header};
 use opendal::{Buffer,HttpBody,HttpTransport,HttpTransporter,OperationContext};
 use opendal::raw::oio::ReadStream;use futures_util::StreamExt;
@@ -112,7 +112,7 @@ impl<T:HttpTransport> HttpTransport for Gate<T>{
  }
 }
 pub(crate) struct S3PreviewReadBridge<A:S3PreviewReadOwner>{
- op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,scope:S3PreviewNamespace,grant:S3PreviewReadGrant,
+ op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,scope:S3PreviewNamespace,grant:S3PreviewReadGrant,authority:ObservedPreviewAuthority,
 }
 impl<A:S3PreviewReadOwner+'static> S3PreviewReadBridge<A>{
  pub(crate) fn open(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
@@ -121,16 +121,16 @@ impl<A:S3PreviewReadOwner+'static> S3PreviewReadBridge<A>{
   let scope=owner.current_namespace(&op)?.context("no authenticated preview S3 namespace")?;
   let grant=owner.current_read_grant(&op,&scope)?.context("no authenticated S3 read grant")?;
   ensure!(scope.valid()&&info.name()==scope.operator_name&&info.root()==scope.operator_root&&grant.valid(&scope),"S3 preview read scope invalid");
-  let this=Self{op,runtime,owner,scope,grant};this.check()?;Ok(this)
+  let this=Self{op,runtime,owner,scope,grant,authority:ObservedPreviewAuthority::default()};this.check()?;Ok(this)
  }
  fn check(&self)->Result<()>{
-  ensure!(self.owner.current_namespace(&self.op)?.as_ref()==Some(&self.scope)&&self.owner.current_read_grant(&self.op,&self.scope)?.as_ref()==Some(&self.grant),"S3 preview read authority changed");Ok(())
+  ensure!(self.authority.check(||self.owner.current_namespace(&self.op).is_ok_and(|v|v.as_ref()==Some(&self.scope))&&self.owner.current_read_grant(&self.op,&self.scope).is_ok_and(|v|v.as_ref()==Some(&self.grant))),"S3 preview read authority changed or retired");Ok(())
  }
  fn read_through<T:HttpTransport+'static>(&self,v:&RemotePreviewReadView,object:Object,inner:T)->Result<Vec<u8>>{
   self.check()?;ensure!(v==&self.grant.view&&v.valid(),"S3 preview view mismatch");
   let expected=Expected::new(&self.scope,&self.grant,object)?;
-  let op=self.op.clone();let owner=self.owner.clone();let scope=self.scope.clone();let grant=self.grant.clone();
-  let guard:OwnerCheck=Arc::new(move||{ensure!(owner.current_namespace(&op)?.as_ref()==Some(&scope)&&owner.current_read_grant(&op,&scope)?.as_ref()==Some(&grant),"S3 preview authority changed");Ok(())});
+  let op=self.op.clone();let owner=self.owner.clone();let scope=self.scope.clone();let grant=self.grant.clone();let authority=self.authority.clone();
+  let guard:OwnerCheck=Arc::new(move||{ensure!(authority.check(||owner.current_namespace(&op).is_ok_and(|v|v.as_ref()==Some(&scope))&&owner.current_read_grant(&op,&scope).is_ok_and(|v|v.as_ref()==Some(&grant))),"S3 preview authority changed or retired");Ok(())});
   let attempts=Arc::new(AtomicUsize::new(0));let sent=Arc::new(AtomicUsize::new(0));
   let gate=Gate{inner,expected:expected.clone(),owner:guard,attempts:attempts.clone(),sent:sent.clone()};
   // Use the existing Operator's signer, not Config::read/open or a new
@@ -223,7 +223,7 @@ mod tests{
    logical_id:opaque(b"logical"),generation:2,manifest_len:head.len() as u64,manifest_digest:opaque(&head),pack,offset:7,range_len:range.len() as u64,range_digest:opaque(&range)};
   let grant=S3PreviewReadGrant{view:view.clone(),pack_etag:"\"pack-etag\"".into(),canonical_base:reqwest013::Url::parse("http://127.0.0.1:9/cs-preview-synthetic/dedicated-preview/")?};
   let active=Arc::new(AtomicBool::new(true));let owner=Arc::new(Owner{op:op.clone(),scope:scope.clone(),grant:grant.clone(),active:active.clone()});
-  let bridge=S3PreviewReadBridge::open(op,rt,owner)?;
+  let bridge=S3PreviewReadBridge::open(op.clone(),rt.clone(),owner.clone())?;
   let seen=Arc::new(Mutex::new(Vec::new()));
   let fake=|object,mode|->Result<Fake>{Ok(Fake{expected:Expected::new(&scope,&grant,object)?,body:match object{Object::Head=>head.clone(),Object::Pack=>range.clone()},mode,seen:seen.clone(),active:active.clone()})};
   ensure!(bridge.read_through(&view,Object::Head,fake(Object::Head,0)?)?==head,"strict head actual OpenDAL dispatch");
@@ -251,15 +251,19 @@ mod tests{
   ensure!(bridge.runtime.block_on(gate.fetch(make_req(0)?)).is_err()&&gate.sent.load(Ordering::SeqCst)==1&&seen.lock().unwrap().len()==1,"raw replay reached fake transport");
   for mode in [1,2,3,4,5,6,7,8,10,11,12,13]{
    seen.lock().unwrap().clear();
-   ensure!(bridge.read_through(&view,Object::Pack,fake(Object::Pack,mode)?).is_err(),"invalid raw response accepted");
+   let candidate=S3PreviewReadBridge::open(op.clone(),rt.clone(),owner.clone())?;
+   ensure!(candidate.read_through(&view,Object::Pack,fake(Object::Pack,mode)?).is_err(),"invalid raw response accepted");
    ensure!(seen.lock().unwrap().len()==1,"retry/fallback raw dispatch");
    active.store(true,Ordering::SeqCst);
+   if mode==8{ensure!(candidate.current().is_err()&&candidate.read_through(&view,Object::Pack,fake(Object::Pack,0)?).is_err()&&seen.lock().unwrap().len()==1,"in-flight revoked S3 lease resurrected");}
   }
   seen.lock().unwrap().clear();ensure!(bridge.read_through(&view,Object::Head,fake(Object::Head,9)?).is_err()&&seen.lock().unwrap().len()==1,"206 head accepted or retried");
   seen.lock().unwrap().clear();let mut wrong=view.clone();wrong.generation+=1;
   ensure!(bridge.read_through(&wrong,Object::Pack,fake(Object::Pack,0)?).is_err()&&seen.lock().unwrap().is_empty(),"wrong view dispatched");
   active.store(false,Ordering::SeqCst);ensure!(bridge.read_through(&view,Object::Head,fake(Object::Head,0)?).is_err()&&seen.lock().unwrap().is_empty(),"revoked owner dispatched");
-  active.store(true,Ordering::SeqCst);ensure!(bridge.read_through(&view,Object::Pack,fake(Object::Pack,0)?)?==range&&seen.lock().unwrap().len()==1,"fresh granted range failed");
+  active.store(true,Ordering::SeqCst);ensure!(bridge.read_through(&view,Object::Pack,fake(Object::Pack,0)?).is_err()&&bridge.current().is_err()&&seen.lock().unwrap().is_empty(),"revoked S3 lease resurrected");
+  let fresh=S3PreviewReadBridge::open(op,rt,owner)?;
+  ensure!(fresh.read_through(&view,Object::Pack,fake(Object::Pack,0)?)?==range&&seen.lock().unwrap().len()==1,"fresh granted range failed");
   Ok(())
  }
 }

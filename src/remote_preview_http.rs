@@ -51,7 +51,7 @@ pub(crate) trait AuthenticatedPreviewHttpProvider {
  }
 }
 pub(crate) struct ProviderPreviewHttpTransport<'a,P:AuthenticatedPreviewHttpProvider>{
- provider:&'a P,grant:VerifiedPreviewHttpGrant,client:Client,
+ provider:&'a P,grant:VerifiedPreviewHttpGrant,client:Client,authority:ObservedPreviewAuthority,
 }
 impl<'a,P:AuthenticatedPreviewHttpProvider> ProviderPreviewHttpTransport<'a,P>{
  pub(crate) fn open(provider:&'a P)->Result<Self>{
@@ -62,10 +62,10 @@ impl<'a,P:AuthenticatedPreviewHttpProvider> ProviderPreviewHttpTransport<'a,P>{
    .no_gzip().no_brotli().no_deflate().no_zstd()
    .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
    .build().map_err(|_|anyhow::anyhow!("preview HTTP client unavailable"))?;
-  let this=Self{provider,grant,client};this.check()?;Ok(this)
+  let this=Self{provider,grant,client,authority:ObservedPreviewAuthority::default()};this.check()?;Ok(this)
  }
  fn check(&self)->Result<()>{
-  ensure!(self.provider.current_verified_grant().map_err(|_|anyhow::anyhow!("preview HTTP authority unavailable"))?.as_ref()==Some(&self.grant),"preview HTTP owner/namespace/view changed");Ok(())
+  ensure!(self.authority.check(||self.provider.current_verified_grant().is_ok_and(|v|v.as_ref()==Some(&self.grant))),"preview HTTP owner/namespace/view changed or retired");Ok(())
  }
  fn single<'h>(headers:&'h HeaderMap,name:HeaderName)->Result<Option<&'h str>>{
   let values=headers.get_all(name);let mut all=values.iter();
@@ -257,13 +257,22 @@ mod tests{
     seen[1].status==206&&seen[1].offered as u64==view.range_len&&seen[1].range==format!("bytes={}-{}",view.offset,view.offset+view.range_len-1),"actual provider request set");
   ensure!(wire.accepted==2&&wire.finished==2&&wire.lines==2&&wire.pack==1&&wire.manifest==1&&wire.other==0,"actual provider wire census");
   // A mis-signed URL/range or revocation after signing must not send.
-  for mode in [1,2,3,4,5,6]{server.clear(0)?;provider.mode.set(mode);ensure!(read.read_range(&p,view.offset,view.range_len).is_err(),"mis-signed request accepted");
-   ensure!(server.no_requests()?,"mis-signed request transmitted");provider.grant.replace(Some(grant.clone()));}
+  for mode in [1,2,3,4,5,6]{server.clear(0)?;provider.mode.set(mode);
+   let candidate=ProviderPreviewHttpTransport::open(&provider)?;let candidate_read=RemotePreviewReadStore::open(&candidate)?;
+   ensure!(candidate_read.read_range(&p,view.offset,view.range_len).is_err(),"mis-signed request accepted");
+   ensure!(server.no_requests()?,"mis-signed request transmitted");provider.grant.replace(Some(grant.clone()));
+   if mode==3{provider.mode.set(0);
+    ensure!(candidate.current().is_err()&&candidate_read.read_range(&p,view.offset,view.range_len).is_err()&&server.no_requests()?,"revoked signed request lease resurrected");}
+  }
   provider.mode.set(0);
   let mut wrong=grant.clone();wrong.view.remote_epoch=hash(b"changed epoch");provider.grant.replace(Some(wrong));server.clear(0)?;
   ensure!(read.read_manifest(1).is_err()&&server.no_requests()?,"stale scope sent");provider.grant.replace(Some(grant.clone()));
+  ensure!(read.read_manifest(1).is_err()&&http.current().is_err()&&server.no_requests()?,"stale scope resurrected");
+  let key_http=ProviderPreviewHttpTransport::open(&provider)?;let key_read=RemotePreviewReadStore::open(&key_http)?;
   let mut changed_key=grant.clone();changed_key.view.pack.class.key_version=Some(2);provider.grant.replace(Some(changed_key));
-  ensure!(read.read_manifest(1).is_err()&&server.no_requests()?,"changed key view sent");provider.grant.replace(Some(grant.clone()));
+  ensure!(key_read.read_manifest(1).is_err()&&server.no_requests()?,"changed key view sent");provider.grant.replace(Some(grant.clone()));
+  ensure!(key_read.read_manifest(1).is_err()&&key_http.current().is_err()&&server.no_requests()?,"old key lease resurrected");
+  let http=ProviderPreviewHttpTransport::open(&provider)?;let read=RemotePreviewReadStore::open(&http)?;
   ensure!(read.read_range(&p,view.offset,view.range_len+1).is_err()&&server.no_requests()?,"ungranted range sent");
   for mode in [1,2,3,4,5,6]{server.clear(mode)?;
    let err=read.read_range(&p,view.offset,view.range_len).err().context("bad response accepted")?;

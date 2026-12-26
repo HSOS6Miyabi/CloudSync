@@ -7,6 +7,8 @@ use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf}};
 use wps365_sdk::transform::{TransformV2,TransformConfigV2,CompressModeV2};
 #[cfg(test)] use wps365_sdk::transform::RcloneCrypt;
+#[path="preview_authority_fence.rs"] mod preview_authority_fence;
+pub(crate) use preview_authority_fence::ObservedPreviewAuthority;
 const MIB:usize=1024*1024;
 pub const MAX_RECORD:usize=8*MIB;
 pub const DEFAULT_DATA_TARGET:usize=16*MIB;
@@ -675,15 +677,15 @@ pub(crate) trait RemotePreviewReadTransport {
     fn sealed_manifest(&self,_view:&RemotePreviewReadView)->Result<Vec<u8>>{anyhow::bail!("remote preview transport unsupported")}
     fn immutable_range(&self,_view:&RemotePreviewReadView)->Result<Vec<u8>>{anyhow::bail!("remote preview transport unsupported")}
 }
-pub(crate) struct RemotePreviewReadStore<'a,T:RemotePreviewReadTransport>{transport:&'a T,view:RemotePreviewReadView}
+pub(crate) struct RemotePreviewReadStore<'a,T:RemotePreviewReadTransport>{transport:&'a T,view:RemotePreviewReadView,authority:ObservedPreviewAuthority}
 impl<'a,T:RemotePreviewReadTransport> RemotePreviewReadStore<'a,T>{
     pub(crate) fn open(transport:&'a T)->Result<Self>{
         let view=transport.current()?.context("no authenticated remote preview view")?;
         ensure!(view.valid(),"invalid remote preview view");
-        let this=Self{transport,view};this.check()?;Ok(this)
+        let this=Self{transport,view,authority:ObservedPreviewAuthority::default()};this.check()?;Ok(this)
     }
     fn check(&self)->Result<()>{
-        ensure!(self.transport.current()?.as_ref()==Some(&self.view),"remote preview authority changed");Ok(())
+        ensure!(self.authority.check(||self.transport.current().is_ok_and(|v|v.as_ref()==Some(&self.view))),"remote preview authority changed or retired");Ok(())
     }
 }
 impl<T:RemotePreviewReadTransport> PackStore for RemotePreviewReadStore<'_,T>{
@@ -746,6 +748,14 @@ fn authenticated_remote_preview_read_view_is_exact_and_read_only(){
     transport.revoked.set(true);
     assert!(read_committed_record(&s,&m.binding_id,1,&id,Domain::Preview,&c).is_err());
     assert_eq!(transport.reads.get(),2);
+    transport.revoked.set(false);transport.corrupt.set(false);
+    assert!(read_committed_record(&s,&m.binding_id,1,&id,Domain::Preview,&c).is_err());
+    assert_eq!(transport.reads.get(),2);
+    // Explicit new admission is allowed only when the trusted provider again
+    // returns its current view; the old observed-revoked lease is never reused.
+    let fresh=RemotePreviewReadStore::open(&transport).unwrap();
+    assert_eq!(read_committed_record(&fresh,&m.binding_id,1,&id,Domain::Preview,&c).unwrap(),b"synthetic preview record");
+    assert_eq!(transport.reads.get(),3);
 }
 // Explicit opt-in, owned loopback standard S3 protocol acceptance only.
 // The independent external fixture owner must provision a fresh empty bucket,
