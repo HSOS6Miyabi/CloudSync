@@ -151,6 +151,18 @@ static_assert(shell_notification_parent(L"C:\\item").empty());
 static_assert(shell_notification_parent(L"C:/dir/item")==L"C:/dir");
 static_assert(known_missing_shell_path(ERROR_FILE_NOT_FOUND)&&known_missing_shell_path(ERROR_PATH_NOT_FOUND));
 static_assert(!known_missing_shell_path(ERROR_ACCESS_DENIED)&&!known_missing_shell_path(ERROR_SUCCESS));
+static_assert([]{
+    wchar_t path[MAX_PATH+3]{};
+    path[0]=L'C';path[1]=L':';path[2]=L'\\';
+    for(size_t i=3;i<MAX_PATH;++i)path[i]=L'x';
+    path[MAX_PATH]=L'\\';path[MAX_PATH+1]=L'y';
+    const std::wstring_view target(path,MAX_PATH+2);
+    const auto parent=shell_notification_parent(target);
+    return parent.size()==MAX_PATH&&!shell_pathw_supported(parent.size())&&!shell_pathw_supported(target.size());
+}());
+static_assert(shell_notification_parent(L"item").empty()&&shell_notification_parent(L"").empty());
+static_assert(shell_notification_parent(L"\\\\server\\share\\item")==L"\\\\server\\share");
+static_assert(!known_missing_shell_path(ERROR_SHARING_VIOLATION)&&!known_missing_shell_path(ERROR_INVALID_NAME)&&!known_missing_shell_path(ERROR_FILENAME_EXCED_RANGE));
 bool notify_shell_parent(const std::wstring& shellPath){
     // Explorer can be displaying the parent in its parent's view, as well as
     // the changed item itself. Invalidate only a supported targeted parent.
