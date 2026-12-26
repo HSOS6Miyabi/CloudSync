@@ -596,6 +596,46 @@ fn saved_seed_only_download_noclobber_preserves_existing_file(){ use std::io::Wr
     let absent=t.path().join("absent.bin");seed_only_persist_download(staged,&absent).unwrap();
     assert_eq!(fs::read(&absent).unwrap(),b"new synthetic");
 }
+/// A placeholder/reparse destination must remain owned by the qualified
+/// provider operation. Failure or unsupported conversion is not delete authority.
+fn ordinary_download_destination_kind(is_file:bool,is_symlink:bool,is_reparse:bool,cloud:bool)->Result<()> {
+    ensure!(is_file&&!is_symlink&&!is_reparse&&!cloud,
+        "WPS ordinary download cannot replace nonordinary or placeholder destination; existing object retained");
+    Ok(())
+}
+fn require_ordinary_download_destination(dest:&Path,expected:&Entry)->Result<()> {
+    let m=fs::symlink_metadata(dest)?;
+    #[cfg(windows)]
+    let reparse={use std::os::windows::fs::MetadataExt;m.file_attributes()&0x400!=0};
+    #[cfg(not(windows))]
+    let reparse=false;
+    ordinary_download_destination_kind(m.is_file(),m.file_type().is_symlink(),reparse,cloud::is_placeholder(dest))?;
+    let key=model::file_key(dest,&m);
+    ensure!(!expected.file_key.is_empty()&&key==expected.file_key,
+        "WPS ordinary download destination identity changed; existing object retained");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_download_fallback_retains_nonordinary_and_identity_changed()->Result<()>{
+    assert!(ordinary_download_destination_kind(true,false,false,false).is_ok());
+    for state in [(true,false,true,true),(true,false,true,false),(true,false,false,true),(true,true,false,false),(false,false,false,false)]{
+        assert!(ordinary_download_destination_kind(state.0,state.1,state.2,state.3).is_err());
+    }
+    let temp=tempfile::tempdir()?;
+    let dest=temp.path().join("leaf.bin");
+    fs::write(&dest,b"same synthetic bytes")?;
+    let expected=Entry{kind:"file".into(),file_key:model::file_key(&dest,&fs::symlink_metadata(&dest)?),..Entry::default()};
+    #[cfg(any(unix,windows))]
+    require_ordinary_download_destination(&dest,&expected)?;
+    fs::rename(&dest,temp.path().join("original.bin"))?;
+    fs::write(&dest,b"same synthetic bytes")?;
+    assert!(require_ordinary_download_destination(&dest,&expected).is_err());
+    assert_eq!(fs::read(&dest)?,b"same synthetic bytes");
+    Ok(())
+}
+
 /// Publish a planned absent ordinary destination without replacing a late arrival.
 /// The caller must still establish its ordinary workspace/path invariants; this
 /// is a no-clobber leaf publication, not an ancestor lease or an existing-file CAS.
@@ -3509,6 +3549,9 @@ impl WpsSync {
             ensure!(expected_local.is_none()&&Self::placeholder_eligible(path),"saved-seed download requires an absent ordinary item");
         }
         self.ensure_local_unchanged(path, expected_local)?;
+        if let Some(expected)=expected_local{
+            require_ordinary_download_destination(&self.w.path(path)?,expected)?;
+        }
         if !seed_only{
             if let Some(parent) = self.w.path(path)?.parent() {
                 fs::create_dir_all(parent)?;
@@ -3569,12 +3612,11 @@ impl WpsSync {
             persist_absent_ordinary_download(download.file,&dest,path)?;
             None
         }else{
-            // MoveFileEx cannot reliably replace a Cloud Filter placeholder with an
-            // ordinary file; detach the placeholder first. Clean placeholders are
-            // normally updated in place, so this is the safe fallback path.
-            if cloud::is_placeholder(&dest) {
-                fs::remove_file(&dest).with_context(|| format!("remove online-only placeholder before replacing {path}"))?;
-            }
+            // The provider owns placeholder replacement. Never unlink a
+            // placeholder by pathname to recover from a failed/unsupported
+            // provider update. Ordinary replacement retains its former atomic
+            // publication semantics; this readback is not filesystem CAS.
+            require_ordinary_download_destination(&dest,expected_local.context("WPS ordinary download destination expectation unavailable")?)?;
             download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
             None
         };
@@ -3666,10 +3708,7 @@ impl WpsSync {
                 Self::activity(path, "downloaded", node.size);
                 Ok(())
             }
-            Err(error) => {
-                eprintln!("WPS placeholder update failed for {path}: {error:#}; downloading normally");
-                self.apply_download(path, remote, Some(&le))
-            }
+            Err(error) => Err(error.context("WPS placeholder update unconfirmed; existing object retained for next qualified observation")),
         }
     }
 
