@@ -303,9 +303,65 @@ def exercise(directory, backend, options, read, head=None):
     # bypass the parent process-boundary assertions.
     mutex_env = dict(ENV, CLOUDSYNC_MUTEX_TEST_CONFIG=str(config("mutex")))
     mutex_env.pop("CLOUDSYNC_LOCK_PROCESS_MODE", None)
-    subprocess.run(["cargo", "test", "--locked", "--release", "--test", "storage_mutex", "--", "--nocapture"],
-                   env=mutex_env,
-                   check=True, timeout=600)
+    if backend == "ftps":
+        # Cargo's own TLS certificate probe may populate SSL_CERT_FILE/DIR
+        # differently from the fixture CLI. Build the same single test target
+        # once, then run its exact compiler-reported executable directly.
+        ca_file = Path(options["tls_ca_file"])
+        ca_meta = ca_file.lstat()
+        assert ca_file.is_absolute() and ca_file == ca_file.resolve()
+        assert ca_file.parent == directory.resolve() and ca_file.name == "ca.crt"
+        assert stat.S_ISREG(ca_meta.st_mode) and ca_meta.st_nlink == 1
+        assert 0 < ca_meta.st_size <= 1024 * 1024
+        ca_sha = hashlib.sha256(ca_file.read_bytes()).digest()
+        build = subprocess.run(["cargo", "test", "--locked", "--release", "--test", "storage_mutex",
+                                "--no-run", "--message-format=json-render-diagnostics"],
+                               env=mutex_env, check=True, timeout=600, stdout=subprocess.PIPE)
+        source = (Path.cwd() / "tests" / "storage_mutex.rs").resolve()
+        artifacts = []
+        for line in build.stdout.splitlines():
+            msg = json.loads(line)
+            if msg.get("reason") != "compiler-artifact":
+                continue
+            target = msg.get("target", {})
+            if (target.get("name") == "storage_mutex" and target.get("kind") == ["test"]
+                    and msg.get("profile", {}).get("test") is True and msg.get("executable")):
+                assert Path(target["src_path"]).resolve() == source
+                artifacts.append(Path(msg["executable"]))
+        assert len(artifacts) == 1
+        test_exe = artifacts[0]
+        exe_meta = test_exe.lstat()
+        assert test_exe.is_absolute() and test_exe == test_exe.resolve()
+        assert stat.S_ISREG(exe_meta.st_mode) and os.access(test_exe, os.X_OK)
+        def executable_pin():
+            with test_exe.open("rb") as f:
+                return hashlib.file_digest(f, "sha256").hexdigest()
+        exe_sha = executable_pin()
+        # Only the isolated test executable and its own child processes see
+        # these explicit values; do not change Cargo's build/network trust.
+        test_env = dict(mutex_env, SSL_CERT_FILE=str(ca_file), SSL_CERT_DIR="")
+        names = {
+            "concurrent_sftp_directory_creation", "concurrent_webdav_directory_creation",
+            "independent_remote_connections_exclude_competing_writers",
+            "writer_ownership_survives_process_boundaries",
+        }
+        listing = subprocess.run([str(test_exe), "--list"], env=test_env,
+                                 check=True, timeout=60, stdout=subprocess.PIPE, text=True)
+        actual = [line.removesuffix(": test") for line in listing.stdout.splitlines()
+                  if line.endswith(": test")]
+        assert len(actual) == len(names) and set(actual) == names
+        assert executable_pin() == exe_sha and hashlib.sha256(ca_file.read_bytes()).digest() == ca_sha
+        result = subprocess.run([str(test_exe), "--nocapture"], env=test_env,
+                                timeout=600, stdout=subprocess.PIPE, text=True)
+        print(result.stdout, end="", flush=True)
+        result.check_returncode()
+        assert any(line.startswith("test result: ok. 4 passed; 0 failed; 0 ignored;")
+                   for line in result.stdout.splitlines())
+        assert executable_pin() == exe_sha and hashlib.sha256(ca_file.read_bytes()).digest() == ca_sha
+        print("FTPS MUTEX EXACT TEST ARTIFACT PASSED", flush=True)
+    else:
+        subprocess.run(["cargo", "test", "--locked", "--release", "--test", "storage_mutex", "--", "--nocapture"],
+                       env=mutex_env, check=True, timeout=600)
     if sftp_posix_hold:
         assert f.read_bytes() == b"version two"
         assert read("direct/files/sample") == prior_bytes
