@@ -1912,8 +1912,7 @@ impl WpsSync {
         Self::open_owned_sync_fixture(temp,listener,OwnedSyncFixture::Ordinary)
     }
     #[cfg(feature="owned-wps-loopback-fixture")]
-    #[doc(hidden)]
-    pub fn open_owned_sync_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,mode:OwnedSyncFixture<'_>)->Result<Self>{
+    fn owned_sync_paths(temp:&tempfile::TempDir)->Result<(PathBuf,PathBuf)>{
         let root=temp.path().join("workspace");
         let state=temp.path().join("state");
         let owner=temp.path().canonicalize()?;
@@ -1927,6 +1926,25 @@ impl WpsSync {
         }
         ensure!(root.canonicalize()?.parent()==Some(owner.as_path())&&state.canonicalize()?.parent()==Some(owner.as_path()),
             "WPS fixture directory outside owned temporary root");
+        Ok((root,state))
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn open_owned_drive_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,cloud:bool,policy:&str)->Result<Self>{
+        ensure!(matches!(policy,"copy"|"local"|"remote"|"latest"),"unknown fixture conflict policy");
+        let (root,state)=Self::owned_sync_paths(temp)?;
+        let config=Config{backend:"wps".into(),options:BTreeMap::from([
+            ("scope".into(),"drive".into()),("cloud_files".into(),cloud.to_string()),("conflict_policy".into(),policy.into()),
+            ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};
+        let client=WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?;
+        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client))
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn open_owned_sync_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,mode:OwnedSyncFixture<'_>)->Result<Self>{
+        let (root,state)=Self::owned_sync_paths(temp)?;
         let config=Config{backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"folders".into()),("folders".into(),"100:200".into()),
             ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};

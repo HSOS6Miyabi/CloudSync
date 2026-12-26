@@ -1,4 +1,6 @@
 //! WPS Files-On-Demand tests.
+//! Upload cases need --features owned-wps-loopback-fixture. Only the owned
+//! listener may receive object writes. Ordinary configured URLs must fail closed.
 //!
 //! `read_range` is covered by an ordinary loopback HTTP fake. The Cloud Filter
 //! lifecycle needs the Windows filter driver and a real NTFS workspace, so it
@@ -182,6 +184,8 @@ fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
 }
 
 struct MockWps {
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    fixture_listener: TcpListener,
     addr: SocketAddr,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
@@ -193,6 +197,8 @@ impl MockWps {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock WPS");
         listener.set_nonblocking(true).expect("nonblocking listener");
         let addr = listener.local_addr().expect("mock WPS address");
+        #[cfg(feature = "owned-wps-loopback-fixture")]
+        let fixture_listener = listener.try_clone().expect("retain owned mock WPS listener");
         let state = Arc::new(Mutex::new(State::new(addr)));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
@@ -220,7 +226,11 @@ impl MockWps {
                 }
             })
             .expect("spawn mock WPS");
-        Self { addr, state, stop, join: Some(join) }
+        Self {
+            #[cfg(feature = "owned-wps-loopback-fixture")]
+            fixture_listener,
+            addr, state, stop, join: Some(join),
+        }
     }
     fn url(&self) -> String {
         format!("http://{}", self.addr)
@@ -581,6 +591,11 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
         return if st.omit_content_range { response } else { response.with_header("Content-Range", format!("bytes {start}-{end}/{total}")) };
     }
     if let Some(token) = path.strip_prefix("/upload/") {
+        #[cfg(feature = "owned-wps-loopback-fixture")]
+        if req.method != "PUT" || req.header("cookie").is_some() {
+            st.protocol_errors.push("expected cookie-free object PUT".into());
+            return HttpResponse::json(400, json!({"error": "invalid object request"}));
+        }
         let Some(mut pending) = st.pending.get(token).cloned() else { return HttpResponse::json(404, json!({"error": "upload token"})) };
         if pending.uploaded.is_some() || req.body.len() != pending.size {
             return HttpResponse::json(400, json!({"error": "upload size mismatch"}));
@@ -644,7 +659,12 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
             }
             st.download_url_requests += 1;
             let nonce = st.download_url_requests;
-            HttpResponse::json(200, json!({"result": "ok", "url": format!("http://{}/blob/{id}?sig=fresh-{nonce}", st.addr)}))
+            let url = if cfg!(feature = "owned-wps-loopback-fixture") && req.header("cookie").unwrap_or("").contains("kso_sid=fixture-fixed") {
+                format!("http://{}/blob/{id}", st.addr)
+            } else {
+                format!("http://{}/blob/{id}?sig=fresh-{nonce}", st.addr)
+            };
+            HttpResponse::json(200, json!({"result": "ok", "url": url}))
         }
         ("GET", ["api", "v5", "groups", group, "files", file_id, "metadata"]) if *group == GROUP.to_string() => {
             let Some(id) = parse_file_id(file_id) else { return HttpResponse::json(400, json!({"error": "file id"})) };
@@ -708,6 +728,13 @@ fn handle_create_update(st: &mut State, req: &HttpRequest) -> Result<HttpRespons
             if node.is_folder || node.parent_id != parent_id || node.name != name {
                 return Err(format!("update target {id} does not match parent/name"));
             }
+            #[cfg(feature = "owned-wps-loopback-fixture")]
+            if body_i64(&body, "file_id")? != id || body_i64(&body, "fileid")? != id
+                || body_i64(&body, "file_version")? != node.fver || body_i64(&body, "fver")? != node.fver
+                || body_str(&body, "file_sha1")? != node.fsha()
+            {
+                return Err(format!("update preconditions differ from file {id}"));
+            }
             Some(id)
         }
         None => {
@@ -724,7 +751,11 @@ fn handle_create_update(st: &mut State, req: &HttpRequest) -> Result<HttpRespons
     Ok(HttpResponse::json(200, json!({
         "result": "ok", "method": "PUT", "url": format!("http://{}/upload/{token}", st.addr), "store": "ks3",
         "request": {"headers": {}},
-        "response": {"expect_code": [200], "args_etag": "etag", "args_key": ""},
+        "response": {
+            "expect_code": [200],
+            "args_etag": if cfg!(feature = "owned-wps-loopback-fixture") { "header.ETag" } else { "etag" },
+            "args_key": if cfg!(feature = "owned-wps-loopback-fixture") { "header.x-obs-save-key" } else { "" },
+        },
     })))
 }
 
@@ -742,6 +773,12 @@ fn handle_commit(st: &mut State, req: &HttpRequest) -> Result<HttpResponse, Stri
     let pending = st.pending.values().find(|p| p.etag == etag && p.uploaded.is_some()).cloned().ok_or("commit etag does not match a completed upload")?;
     if pending.parent_id != parent_id || pending.name != name || pending.size as i64 != size || pending.sha1 != sha1 {
         return Err("commit differs from upload ticket".into());
+    }
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    if body_str(&body, "store")? != "ks3" || body_str(&body, "key")? != pending.sha1
+        || body_str(&body, "storekey")? != pending.sha1
+    {
+        return Err("commit store or object keys differ from upload ticket".into());
     }
     let content = pending.uploaded.clone().ok_or("upload missing")?;
     st.clock += 1;
@@ -963,6 +1000,36 @@ fn pagination_dedupes_overlaps_requires_terminal_marker_and_enforces_budget() {
 }
 
 #[test]
+fn configured_loopback_is_not_an_owned_upload_fixture() {
+    let mock = MockWps::start();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(root.join("Team")).unwrap();
+    let file = root.join("Team/local.txt");
+    std::fs::write(&file, b"ordinary fixture").unwrap();
+    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    let error = sync.sync(true).expect_err("ordinary config must not authorize a mock upload");
+    assert!(format!("{error:#}").contains("WPS rapid lookup endpoint unavailable"), "{error:#}");
+    assert!(mock.commits().is_empty() && lock(&mock.state).pending.is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), b"ordinary fixture");
+    assert!(baseline_paths(&state).is_empty());
+}
+
+fn open_drive_test(temp: &tempfile::TempDir, mock: &MockWps, policy: &str) -> WpsSync {
+    std::fs::create_dir_all(temp.path().join("state")).unwrap();
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    { WpsSync::open_owned_drive_fixture(temp, &mock.fixture_listener, false, policy).unwrap() }
+    #[cfg(not(feature = "owned-wps-loopback-fixture"))]
+    {
+        let mut cfg = config(mock, false);
+        cfg.options.insert("conflict_policy".into(), policy.into());
+        WpsSync::open(&temp.path().join("workspace"), &temp.path().join("state"), &cfg).unwrap()
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
 fn conflict_policy_selects_local_remote_or_latest_without_creating_copies() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let scenario = |policy: &str, remote_newer: bool, local_wins: bool, expect_copy: bool| {
@@ -972,12 +1039,9 @@ fn conflict_policy_selects_local_remote_or_latest_without_creating_copies() {
         let local = data(43, 800);
         let id = mock.add_file(0, "doc.txt", &base);
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
+        let root = temp.path().join("workspace");
         std::fs::create_dir(&root).unwrap();
-        let state = temp.path().join("state");
-        let mut cfg = config(&mock, false);
-        cfg.options.insert("conflict_policy".into(), policy.into());
-        let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+        let mut sync = open_drive_test(&temp, &mock, policy);
         sync.sync(true).unwrap();
         let path = root.join("Team").join("doc.txt");
         assert_eq!(std::fs::read(&path).unwrap(), base);
@@ -1017,18 +1081,17 @@ fn conflict_policy_selects_local_remote_or_latest_without_creating_copies() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
 fn conflict_policy_local_resolves_initial_same_name_files_without_a_copy() {
     let mock = MockWps::start();
     let remote = data(51, 400);
     let local = data(52, 450);
     let id = mock.add_file(0, "doc.txt", &remote);
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("root");
+    let root = temp.path().join("workspace");
     std::fs::create_dir_all(root.join("Team")).unwrap();
     std::fs::write(root.join("Team").join("doc.txt"), &local).unwrap();
-    let mut cfg = config(&mock, false);
-    cfg.options.insert("conflict_policy".into(), "local".into());
-    let mut sync = WpsSync::open(&root, &temp.path().join("state"), &cfg).unwrap();
+    let mut sync = open_drive_test(&temp, &mock, "local");
     sync.sync(true).unwrap();
     assert!(conflict_copies(&root.join("Team")).is_empty());
     assert_eq!(mock.content(id), local);
@@ -1266,27 +1329,39 @@ fn downloads_require_complete_200_and_verified_size_sha1() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
 fn upload_commit_metadata_is_verified_before_baseline() {
     let mock = MockWps::start();
     let content = data(98, 777);
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("root");
+    let root = temp.path().join("workspace");
     std::fs::create_dir_all(root.join("Team")).unwrap();
     std::fs::write(root.join("Team").join("new.txt"), &content).unwrap();
     let state = temp.path().join("state");
-    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    let mut sync = open_drive_test(&temp, &mock, "copy");
     mock.set_commit_bad_fsha(true);
     let error = sync.sync(true).unwrap_err();
-    assert!(format!("{error:#}").contains("WPS commit returned checksum"), "{error:#}");
+    assert_eq!(error.root_cause().to_string(), "saved-seed explicit commit hint mismatched; retain unconfirmed revision");
     let id = lock(&mock.state).nodes.values().find(|n| n.name == "new.txt").map(|n| n.id).expect("server committed the upload");
     assert_eq!(mock.content(id), content);
     assert_eq!(std::fs::read(root.join("Team").join("new.txt")).unwrap(), content);
     assert!(baseline_paths(&state).is_empty(), "baseline must wait for a verified commit");
+    let pending = || {
+        let db = rusqlite::Connection::open(state.join("wps-sync.db")).unwrap();
+        db.query_row("SELECT id FROM wps_upload_revision WHERE path='Team/new.txt' AND confirmed_id IS NULL AND confirmed_ver IS NULL", [], |row| row.get::<_, String>(0)).unwrap()
+    };
+    let revision = pending();
     mock.set_commit_bad_fsha(false);
-    sync.sync(true).unwrap();
+    drop(sync);
+    let mut reopened = open_drive_test(&temp, &mock, "copy");
+    let held = reopened.sync(true).expect_err("a later listing cannot attest the original commit");
+    assert!(format!("{held:#}").contains("Unconfirmed WPS upload requires reconciliation"), "{held:#}");
+    assert_eq!(pending(), revision);
+    assert_eq!(mock.commits().len(), 1, "rechecking evidence must not duplicate a committed upload");
     assert_eq!(mock.content(id), content);
     assert!(conflict_copies(&root.join("Team")).is_empty());
-    assert!(baseline_paths(&state).iter().any(|p| p == "Team/new.txt"));
+    assert!(baseline_paths(&state).is_empty(), "unverified commit cannot become a baseline after restart");
+    assert_eq!(std::fs::read(root.join("Team/new.txt")).unwrap(), content);
     assert!(mock.errors().is_empty(), "{:?}", mock.errors());
 }
 
@@ -1358,6 +1433,24 @@ mod windows_cloud {
         (root, state)
     }
 
+    fn upload_root(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let root = temp.path().join("workspace");
+        let state = temp.path().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&state).unwrap();
+        (root.canonicalize().unwrap(), state)
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    fn open_upload(temp: &tempfile::TempDir, mock: &MockWps, cloud: bool) -> WpsSync {
+        WpsSync::open_owned_drive_fixture(temp, &mock.fixture_listener, cloud, "copy").unwrap()
+    }
+
+    #[cfg(not(feature = "owned-wps-loopback-fixture"))]
+    fn open_upload(temp: &tempfile::TempDir, mock: &MockWps, cloud: bool) -> WpsSync {
+        WpsSync::open(&temp.path().join("workspace"), &temp.path().join("state"), &config(mock, cloud)).unwrap()
+    }
+
     struct Cleanup {
         root: PathBuf,
     }
@@ -1375,6 +1468,7 @@ mod windows_cloud {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
     fn cloud_files_placeholders_hydrate_update_delete_and_conflict() {
         if !live() {
             return;
@@ -1391,10 +1485,9 @@ mod windows_cloud {
         let guide_id = mock.add_file(docs, "guide.txt", &guide);
 
         let temp = tempfile::tempdir().unwrap();
-        let (root, state) = new_root(&temp, "wps-fod-live");
+        let (root, state) = upload_root(&temp);
         let _cleanup = Cleanup { root: root.clone() };
-        let cfg = config(&mock, true);
-        let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+        let mut sync = open_upload(&temp, &mock, true);
         sync.sync(true).unwrap();
 
         let team = root.join("Team");
@@ -1694,6 +1787,7 @@ mod windows_cloud {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
     fn wps_fod_uploaded_ordinary_files_become_in_sync_placeholders_and_pins_reconcile() {
         if !live() {
             return;
@@ -1702,10 +1796,9 @@ mod windows_cloud {
         let existing = data(40, 1_200);
         let remote_id = mock.add_file(0, "remote.txt", &existing);
         let temp = tempfile::tempdir().unwrap();
-        let (root, state) = new_root(&temp, "wps-fod-upload");
+        let (root, _state) = upload_root(&temp);
         let _cleanup = Cleanup { root: root.clone() };
-        let cfg = config(&mock, true);
-        let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+        let mut sync = open_upload(&temp, &mock, true);
         sync.sync(true).unwrap();
         let team = root.join("Team");
         let remote_path = team.join("remote.txt");
@@ -1786,16 +1879,17 @@ mod windows_cloud {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
     fn wps_fod_exclusion_and_folder_operations_preserve_real_files() {
         if !live() { return; }
         let mock=MockWps::start();
         let remote_bytes=data(60,8192);
         let remote_id=mock.add_file(0,"excluded-remote.bin",&remote_bytes);
         let temp=tempfile::tempdir().unwrap();
-        let (root,state)=new_root(&temp,"wps-fod-explorer-status");
+        let (root,state)=upload_root(&temp);
         let _cleanup=Cleanup{root:root.clone()};
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
-        let mut sync=WpsSync::open(&root,&state,&config(&mock,true)).unwrap();
+        let mut sync = open_upload(&temp, &mock, true);
         sync.sync(true).unwrap();
         let team=root.join("Team");
         let remote=team.join("excluded-remote.bin");
@@ -1873,10 +1967,18 @@ mod windows_cloud {
         assert!(!moved.exists());
         assert!(placeholder_clean(&renamed,"Team/second/renamed.txt"));
         fs::remove_file(&renamed).unwrap();
-        fs::remove_dir(&second).unwrap();
         sync.sync(true).unwrap();
+        assert!(!baseline_paths(&state).iter().any(|p|p.starts_with("Team/second/")));
+        let second_id = lock(&mock.state).nodes.values().find(|n| n.is_folder && n.name == "second").unwrap().id;
+        fs::remove_dir(&second).unwrap();
+        // A filtered snapshot cannot authorize recursive provider deletion.
+        let hold = sync.sync(true).unwrap_err();
+        assert!(hold.root_cause().to_string().contains("recursive remote directory deletion is not qualified"), "{hold:#}");
         assert!(!second.exists());
-        assert!(!baseline_paths(&state).iter().any(|p|p.starts_with("Team/second")));
+        assert_eq!(mock.node_name(second_id).as_deref(), Some("second"));
+        assert!(baseline_paths(&state).iter().any(|p|p=="Team/second"));
+        fs::create_dir(&second).unwrap();
+        sync.sync(true).unwrap();
         assert_eq!(fs::read(&local).unwrap(),bytes,"unrelated excluded file remains unchanged");
         // Inclusion restores the ordinary file's upload eligibility while the
         // online WPS placeholder keeps its original remote identity and data.
@@ -1967,13 +2069,14 @@ mod windows_cloud {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
     fn wps_fod_retrofits_existing_synced_ordinary_files_without_reupload() {
         if !live() {
             return;
         }
         let mock = MockWps::start();
         let temp = tempfile::tempdir().unwrap();
-        let (root, state) = new_root(&temp, "wps-fod-retrofit");
+        let (root, state) = upload_root(&temp);
         let _cleanup = Cleanup { root: root.clone() };
         let team = root.join("Team");
         fs::create_dir_all(&team).unwrap();
@@ -1993,8 +2096,7 @@ mod windows_cloud {
         // Build the pre-fix workspace with FOD off: local files are uploaded and
         // remain ordinary, with real-content-hash baselines.
         {
-            let old_cfg = config(&mock, false);
-            let mut old = WpsSync::open(&root, &state, &old_cfg).unwrap();
+            let mut old = open_upload(&temp, &mock, false);
             old.sync(true).unwrap();
         }
         let commits = mock.commits().len();
@@ -2010,8 +2112,7 @@ mod windows_cloud {
         // synced clean ordinary files from the current remote revision without
         // re-uploading or downloading; dirty files go through the normal upload.
         {
-            let cfg = config(&mock, true);
-            let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+            let mut sync = open_upload(&temp, &mock, true);
             sync.sync(true).unwrap();
             assert_eq!(mock.commits().len(), commits + 1, "only the dirty file is uploaded; clean files are retrofitted");
             assert_eq!(mock.blob_requests().len(), blobs, "retrofit and the dirty upload must not download file content");
