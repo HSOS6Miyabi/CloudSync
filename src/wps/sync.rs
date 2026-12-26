@@ -4031,6 +4031,7 @@ impl WpsSync {
             }
             if let Some(base)=self.baseline.get(path){if base.upload_revision.as_ref().is_some_and(|r|r.hash!=le.hash||r.size!=le.size){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}}
             self.ensure_local_unchanged(path,Some(&le))?;
+            let prior=observe_conflict_baseline_tree(&self.db,&self.baseline,path)?;
             let conflict = self.unique_conflict_path(path, local, remote)?;
             let original = self.w.path(path)?;
             let target = self.w.path(&conflict)?;
@@ -4042,11 +4043,8 @@ impl WpsSync {
             persist_wps_canonical_conflict(download.file,&original,path)?;
             let local_remote = self.w.inspect(path, None, true)?;
             ensure!(local_remote.kind == "file" && local_remote.hash == expected_hash && local_remote.size == downloaded_size, "conflict file verification failed: {path}");
-            self.remove_baseline_tree(path)?;
-            self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
             let base = Baseline::from_parts(&local_remote, &re.as_file(), re.parent_id);
-            self.save_baseline(path, &base)?;
-            self.baseline.insert(path.to_owned(), base);
+            settle_resolved_conflict_baseline(&mut self.db,&mut self.baseline,path,&prior,base)?;
         } else {
             if le.kind=="dir"{
                 self.verify_local_subtree(path,local)?;
@@ -5644,6 +5642,81 @@ fn remote_rename_baseline_keeps_exact_prior_and_independent_destination_on_failu
     assert_eq!(serde_json::from_str::<Baseline>(&exact_baseline_raw(&db,new)?.unwrap())?,next);
     assert_eq!(baseline.get(new),Some(&next));assert_eq!(baseline.get(sibling),Some(&independent));
     assert_eq!(exact_baseline_raw(&db,sibling)?.as_deref(),Some(independent_raw.as_str()));
+    Ok(())
+}
+
+/// Exact raw tree snapshot for a fully resolved canonical file conflict.
+/// Reject unexpected database-only or changed memory witnesses before moving
+/// local bytes; compare the raw snapshot again inside the SQL transaction.
+fn observe_conflict_baseline_tree(db:&Connection,baseline:&BTreeMap<String,Baseline>,path:&str)->Result<BTreeMap<String,String>> {
+    let prefix=format!("{path}/");
+    let encoding:String=db.query_row("PRAGMA encoding",[],|r|r.get(0))?;
+    let (sql,end,range)=match encoding.as_str(){
+        "UTF-8"=>("SELECT path,data FROM wps_base WHERE path COLLATE BINARY=?1 OR (path COLLATE BINARY>=?2 AND path COLLATE BINARY<?3)",format!("{path}0"),true),
+        "UTF-16le"|"UTF-16be"=>("SELECT path,data FROM wps_base WHERE path COLLATE BINARY=?1 OR substr(CAST(path AS BLOB),1,length(CAST(?2 AS BLOB)))=CAST(?2 AS BLOB)",String::new(),false),
+        _=>bail!("WPS baseline database encoding unavailable"),
+    };
+    let mut stmt=db.prepare(sql)?;
+    let mut rows=if range{stmt.query(params![path,prefix,end])?}else{stmt.query(params![path,prefix])?};
+    let mut observed=BTreeMap::new();
+    while let Some(row)=rows.next()?{
+        let key:String=row.get(0)?;let raw:String=row.get(1)?;
+        ensure!(key==path||is_descendant(&key,path),"WPS conflict baseline outside exact tree");
+        let known=baseline.get(&key).context("WPS conflict has independent database baseline; retained")?;
+        ensure!(serde_json::from_str::<Baseline>(&raw)?==*known,"WPS conflict baseline changed; retained");
+        ensure!(observed.insert(key,raw).is_none(),"WPS conflict baseline duplicate; retained");
+    }
+    ensure!(baseline.keys().filter(|k|k.as_str()==path||is_descendant(k,path)).all(|k|observed.contains_key(k)),"WPS conflict baseline missing; retained");
+    Ok(observed)
+}
+fn settle_resolved_conflict_baseline(db:&mut Connection,baseline:&mut BTreeMap<String,Baseline>,path:&str,prior:&BTreeMap<String,String>,value:Baseline)->Result<()> {
+    let data=serde_json::to_string(&value)?;
+    let tx=db.transaction()?;
+    ensure!(observe_conflict_baseline_tree(&tx,baseline,path)?==*prior,"WPS canonical conflict prior raw baseline changed; retained");
+    delete_baseline_tree_exact(&tx,path)?;
+    tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)",params![path,data])?;
+    tx.commit()?;
+    baseline.retain(|key,_|key!=path&&!is_descendant(key,path));
+    baseline.insert(path.to_owned(),value);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn resolved_conflict_baseline_preserves_raw_tree_and_independent_alias_on_failure()->Result<()> {
+    let mut db=Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;")?;
+    let path="root/Target";let child="root/Target/child";let alias="root/target/unknown";
+    let mut baseline=BTreeMap::new();
+    for (id,p) in [(2,path),(3,child),(4,alias)]{
+        let base=Baseline::dir(1,id,1,p,10,1);
+        let raw=format!(" {} ",serde_json::to_string(&base)?);
+        db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![p,raw])?;
+        baseline.insert(p.to_owned(),base);
+    }
+    let original=baseline.clone();let prior=observe_conflict_baseline_tree(&db,&baseline,path)?;
+    assert_eq!(prior.len(),2);let alias_raw=exact_baseline_raw(&db,alias)?;
+    let next=Baseline::dir(1,2,1,"Target",11,2);
+    let changed_raw=serde_json::to_string(&baseline[child])?;
+    db.execute("UPDATE wps_base SET data=?2 WHERE path=?1",params![child,changed_raw])?;
+    assert!(settle_resolved_conflict_baseline(&mut db,&mut baseline,path,&prior,next.clone()).is_err());
+    assert_eq!(baseline,original);assert_eq!(exact_baseline_raw(&db,child)?.as_deref(),Some(changed_raw.as_str()));
+    db.execute("UPDATE wps_base SET data=?2 WHERE path=?1",params![child,&prior[child]])?;
+    db.execute("INSERT INTO wps_base VALUES(?1,?2)",params!["root/Target/new",&prior[child]])?;
+    assert!(settle_resolved_conflict_baseline(&mut db,&mut baseline,path,&prior,next.clone()).is_err());
+    assert_eq!(baseline,original);assert!(exact_baseline_raw(&db,"root/Target/new")?.is_some());
+    db.execute("DELETE FROM wps_base WHERE path=?1",["root/Target/new"])?;
+    db.execute_batch("CREATE TRIGGER refuse_conflict BEFORE INSERT ON wps_base WHEN NEW.path='root/Target' BEGIN SELECT RAISE(ABORT,'synthetic insert refusal'); END;")?;
+    assert!(settle_resolved_conflict_baseline(&mut db,&mut baseline,path,&prior,next.clone()).is_err());
+    assert_eq!(baseline,original);assert_eq!(observe_conflict_baseline_tree(&db,&baseline,path)?,prior);
+    db.execute_batch("DROP TRIGGER refuse_conflict;")?;
+    settle_resolved_conflict_baseline(&mut db,&mut baseline,path,&prior,next.clone())?;
+    assert_eq!(baseline.get(path),Some(&next));assert!(!baseline.contains_key(child));assert!(baseline.contains_key(alias));
+    assert_eq!(exact_baseline_raw(&db,alias)?,alias_raw);assert!(exact_baseline_raw(&db,child)?.is_none());
+    // Independent empty prior is also valid for a new file/file conflict.
+    let new="root/fresh";let absent=observe_conflict_baseline_tree(&db,&baseline,new)?;assert!(absent.is_empty());
+    settle_resolved_conflict_baseline(&mut db,&mut baseline,new,&absent,next)?;
+    assert!(baseline.contains_key(new));
     Ok(())
 }
 
