@@ -223,6 +223,8 @@ Windows 本地 Debug 出包时，CMake 配置需指定 `-DCMAKE_MSVC_RUNTIME_LIB
 - WPS SDK 位于 `sdk/rust/` 和 `sdk/java/`。Java 已测试构建使用 JDK 17 或以上；Rust 针对 MSVC x64。
 - 构建优先使用独立的新目标目录、经验证的缓存和锁文件；不覆盖当前产物或未知测试根。
 
+正式交付的 Linux/macOS/Windows agent 应显式启用 `cloudsync/webdav-http3`，并在编译步骤设置 `--cfg reqwest_unstable`；这不改变 H2 运行时默认值或 SDK 默认特性。正常 `windows/installer/build.ps1` 只接受已有的准确 `AgentPath`，在创建包暂存目录前核实其只读 `transport-capabilities` 中 H2、H3 和自定义 CA 均为 true，不会自动替换或重编 agent。该能力门禁只是编译功能证明，不能替代真实 HTTP/3 回环验收。
+
 在经确认的干净源码树、已配置 Visual Studio/MSVC x64、Windows SDK、WinApp SDK 及离线依赖的 PowerShell 环境中运行（以下是后续复现命令，不是对当前合并树的重新构建凭证）。先确认构建工具、依赖以及源码目录下的 `windows/.winapp`。实际 f7bb 构建沿用了预先核验的 1,714 份 WinApp SDK 资产；没有在 CMake 配置时下载/恢复它们。Cargo 的 `--offline` 不约束 CMake 或 WinApp CLI。如缺失，请先独立恢复并确认 SDK 版本、来源和资产，再运行配置；勿覆盖其他人正在使用的 checkout。
 
 ```powershell

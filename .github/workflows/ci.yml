@@ -86,7 +86,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
-      - run: cargo build --release
+      - name: Build shipping agent with WebDAV H3
+        run: cargo build --locked --release --features cloudsync/webdav-http3
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+      - name: Require shipping transport capabilities
+        run: python3 scripts/check_release_transport.py target/release/cloudsync
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-core-ubuntu-latest
@@ -105,7 +110,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
-      - run: cargo build --release
+      - name: Build shipping agent with WebDAV H3
+        run: cargo build --locked --release --features cloudsync/webdav-http3
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+      - name: Require shipping transport capabilities
+        run: python3 scripts/check_release_transport.py target/release/cloudsync
       - uses: actions/upload-artifact@v4
         with:
           name: cloudsync-core-macos-latest
@@ -181,7 +191,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
           if (-not $?) { exit 1 }
-      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Build shipping agent with WebDAV H3
+        run: cargo build --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+      - name: Require shipping transport capabilities
+        shell: pwsh
+        run: |
+          . ./windows/installer/Assert-TransportCapabilities.ps1
+          Assert-ShippingTransportAgent (Resolve-Path target/${{ matrix.target }}/release/cloudsync.exe).Path
       - shell: pwsh
         run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
       - name: Launch WinUI 3 and validate the settings and activity center
@@ -425,6 +443,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python tests/test_package_release.py -v
+      - run: python tests/test_release_transport.py -v
       - run: python tests/test_release_plan.py -v
       - uses: actions/download-artifact@v4
         with:

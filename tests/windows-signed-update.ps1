@@ -88,8 +88,14 @@ try {
     # Compile both native programs with a genuinely incremented version.
     $updated = [regex]::Replace($originalCargo,'(?m)^version\s*=\s*"\d+\.\d+\.\d+"',"version = ""$next""",1)
     [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.toml'),$updated)
-    & cargo build --release --target $target
-    if ($LASTEXITCODE -ne 0) { throw 'New version Rust build failed' }
+    $previousRustFlags = $env:RUSTFLAGS
+    try {
+        if ($env:RUSTFLAGS -notmatch '\breqwest_unstable\b') {
+            $env:RUSTFLAGS = ("$env:RUSTFLAGS --cfg reqwest_unstable").Trim()
+        }
+        & cargo build --release --target $target --features cloudsync/webdav-http3
+        if ($LASTEXITCODE -ne 0) { throw 'New version Rust build failed' }
+    } finally { $env:RUSTFLAGS = $previousRustFlags }
     & cmake -S windows -B windows/build -A $cmakeArchitecture
     if ($LASTEXITCODE -ne 0) { throw 'New version WinUI configuration failed' }
     & cmake --build windows/build --config Release --parallel

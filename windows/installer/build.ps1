@@ -28,6 +28,13 @@ try {
     if (-not $version) { throw 'Cargo.toml must contain a three-part application version' }
     $build = (Resolve-Path $BuildDirectory).Path
     $agent = (Resolve-Path $AgentPath).Path
+    # Shipping uses a prebuilt exact agent. Do not silently recompile or stage
+    # a default-feature H2-only binary. The isolated identity fixture is not a
+    # distributable product and intentionally has its separate guard.
+    if (-not $AgentIdentityTest) {
+        . (Join-Path $PSScriptRoot 'Assert-TransportCapabilities.ps1')
+        Assert-ShippingTransportAgent $agent
+    }
     $out = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory)) }
     $stage = Join-Path $build 'installer-stage'
     $normalMachinePackaging = !$AgentIdentityTest -and !$ResidentWorkerReceiptPath
