@@ -53,9 +53,9 @@ jobs:
           }
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
-      - name: Verify WPS detach requires a consumable request
+      - name: Verify WPS detach ownership, offline retries and request handling
         if: runner.os == 'Windows'
-        run: cargo test --locked --test wps_cloud_files windows_cloud::wps_agent_run_handles_detach_request_and_restores_files -- --exact --nocapture --test-threads=1
+        run: cargo test --locked --test wps_cloud_files detach -- --nocapture --test-threads=1
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_USN_ACCESS: 'off'

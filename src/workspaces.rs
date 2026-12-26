@@ -196,6 +196,10 @@ impl Registry{
     fn profile_lock(&self,profile:&str,auxiliary:bool,exclusive:bool)->Result<File>{
         ensure!(valid_profile(profile),"invalid desktop profile");
         let _registry=self.retirement_registry_lock()?;
+        self.profile_lock_under_registry(profile,auxiliary,exclusive)
+    }
+    fn profile_lock_under_registry(&self,profile:&str,auxiliary:bool,exclusive:bool)->Result<File>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
         let directory=fs::symlink_metadata(&self.directory)?;
         ensure!(directory.is_dir()&&!directory.file_type().is_symlink(),"invalid registry directory");
         #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(directory.file_attributes()&0x400==0,"invalid registry directory");}
@@ -241,16 +245,45 @@ impl Registry{
     }
     #[cfg(windows)]
     fn existing_workspace_locks(record:&Registration)->Result<Vec<File>>{
+        let retained=Self::lock_existing_pair(&record.root,&record.state)?;
+        if record.mode=="wps"{crate::wps::sync::check_removal_journals(&record.state)?;}
+        Ok(retained)
+    }
+    // Registration precedes Workspace::open. A failed first launch may
+    // have no lock files at all. Only permit a read-only plain-tree check
+    // in that case, never start a provider or revert a placeholder.
+    #[cfg(windows)]
+    pub(crate) fn lock_detach_pair(root:&Path,state:&Path)->Result<Option<Vec<File>>>{
+        for path in [root.join(crate::model::WORK).join("instance.lock"),state.join("instance.lock")]{
+            match fs::symlink_metadata(path){
+                Ok(_)=>return Self::lock_existing_pair(root,state).map(Some),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        crate::cloud::ensure_retirement_unregistered_root(root)?;
+        crate::cloud::ensure_plain_tree(root)?;
+        Ok(None)
+    }
+    // Lock the same existing files as Workspace::open without creating a
+    // missing index or accepting a renamed/replaced lock during maintenance.
+    #[cfg(windows)]
+    fn lock_existing_pair(root:&Path,state:&Path)->Result<Vec<File>>{
         use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
-        let work=record.root.join(crate::model::WORK);
-        for directory in [&record.root,&record.state,&work]{
+        let work=root.join(crate::model::WORK);
+        for directory in [root,state,work.as_path()]{
             let m=fs::symlink_metadata(directory)?;
-            ensure!(m.is_dir()&&m.file_attributes()&0x400==0&&directory.canonicalize()?==*directory,
+            // Cloud Filter marks its registered root as a reparse point.
+            // Only accept the exact provider-owned root, never a nested
+            // placeholder, junction, or reparse point in either metadata path.
+            let ordinary=m.file_attributes()&0x400==0;
+            ensure!(m.is_dir()&&!m.file_type().is_symlink()&&directory.canonicalize()?==directory
+                &&(ordinary||(directory==root&&crate::cloud::owned_root(root)?)),
                 "workspace metadata directory is unavailable or replaced");
         }
         let mut retained=Vec::new();
-        for path in [work.join("instance.lock"),record.state.join("instance.lock")]{
+        for path in [work.join("instance.lock"),state.join("instance.lock")]{
             let m=fs::symlink_metadata(&path)?;
             ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.file_attributes()&0x400==0&&m.len()==0,
                 "workspace lock is missing or invalid; original binding retained");
@@ -260,7 +293,6 @@ impl Registry{
             fs2::FileExt::try_lock_exclusive(&file).context("workspace or index is active")?;
             retained.push(file);
         }
-        if record.mode=="wps"{crate::wps::sync::check_removal_journals(&record.state)?;}
         Ok(retained)
     }
     pub fn retirement_status(&self,profile:&str)->Result<&'static str>{
@@ -609,17 +641,40 @@ impl Registry{
     }
     #[cfg(windows)]
     pub fn prepare_uninstall(&self)->Result<()>{
-        let _lock=self.lock()?;
-        for mut r in self.list_unlocked()?{
+        let _lock=self.retirement_registry_lock()?;
+        let mut records=self.list_unlocked()?;
+        let mut leases=Vec::new();
+        let mut plain_only=std::collections::HashSet::new();
+        // Preflight all profiles before changing the first one. Retained
+        // locks also cover independent CLI writers without a desktop profile.
+        for r in &records{
+            ensure!(!r.cleanup_pending,"workspace recovery pending for profile {}",r.profile);
             if !r.cloud{continue}
-            ensure!(identity(&r.root)?==r.root_id,"workspace unavailable: {}",r.root.display());
-            if crate::cloud::owned_root(&r.root)?{
-                // A Restic root must be disconnected using its repository
-                // credentials, so its durable snapshot reference can be removed.
-                ensure!(r.mode!="restic","keep repository files locally and disconnect profile {} before uninstalling",r.profile);
+            ensure!(!r.retired,"retired cloud workspace requires recovery");
+            ensure!(identity(&r.root)?==r.root_id&&identity(&r.state)?==r.state_id,
+                "workspace or index unavailable: {}",r.profile);
+            leases.push(self.profile_lock_under_registry(&r.profile,false,true)?);
+            leases.push(self.profile_lock_under_registry(&r.profile,true,true)?);
+            match Self::lock_detach_pair(&r.root,&r.state)?{
+                Some(pair)=>leases.extend(pair),
+                None=>{plain_only.insert(r.profile.clone());}
+            }
+            if r.mode=="wps"{crate::wps::sync::check_removal_journals(&r.state)?;}
+            if r.mode=="restic"{
+                ensure!(!crate::cloud::owned_root(&r.root)?,
+                    "keep repository files locally and disconnect profile {} before uninstalling",r.profile);
+            }
+        }
+        for r in records.iter_mut().filter(|r|r.cloud){
+            ensure!(identity(&r.root)?==r.root_id&&identity(&r.state)?==r.state_id,
+                "workspace or index changed during uninstall");
+            if r.mode=="restic"||plain_only.contains(&r.profile){
+                crate::cloud::ensure_retirement_unregistered_root(&r.root)?;
+                crate::cloud::ensure_plain_tree(&r.root)?;
+            }else{
                 crate::cloud::detach(&r.root,None,None)?;
             }
-            r.cloud=false;self.save(&r)?;
+            r.cloud=false;self.save(r)?;
         }
         Ok(())
     }
@@ -887,6 +942,60 @@ mod retirement_tests{
 mod retirement_existing_lock_tests{
     use super::*;
     #[test]
+    fn uninstall_handles_unstarted_plain_workspace_without_creating_locks()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let reg=Registry{directory:temp.path().join("registry")};
+        let root=temp.path().join("plain");
+        let state=temp.path().join("state");
+        fs::create_dir(&root)?;
+        reg.register("fixture",&root,&state,"wps",true)?;
+        fs::write(root.join("file"),b"kept")?;
+        reg.prepare_uninstall()?;
+        assert!(!reg.list()?[0].cloud);
+        assert!(!root.join(crate::model::WORK).exists());
+        assert!(!state.join("instance.lock").exists());
+        assert_eq!(fs::read(root.join("file"))?,b"kept");
+        Ok(())
+    }
+    #[test]
+    fn uninstall_preflights_every_workspace_before_clearing_plain_registrations()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let reg=Registry{directory:temp.path().join("registry")};
+        for name in ["first","second"]{
+            let root=temp.path().join(name);
+            let state=temp.path().join(format!("{name}-index"));
+            fs::create_dir(&root)?;
+            reg.register(name,&root,&state,"wps",true)?;
+            fs::create_dir(root.join(crate::model::WORK))?;
+            File::create(root.join(crate::model::WORK).join("instance.lock"))?;
+            File::create(state.join("instance.lock"))?;
+            fs::write(root.join("keep"),name)?;
+        }
+        let records=reg.list()?;
+        let last=records.last().unwrap();
+        let unchanged=||->Result<()>{
+            assert!(reg.list()?.iter().all(|r|r.cloud));
+            for r in &records{assert_eq!(fs::read_to_string(r.root.join("keep"))?,r.profile);}
+            Ok(())
+        };
+        let active=reg.admit_desktop_profile(&last.profile)?;
+        assert!(reg.prepare_uninstall().is_err());unchanged()?;drop(active);
+        let helper=reg.admit_desktop_auxiliary(&last.profile)?;
+        assert!(reg.prepare_uninstall().is_err());unchanged()?;drop(helper);
+        let db=rusqlite::Connection::open(last.state.join("wps-sync.db"))?;
+        db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            INSERT INTO wps_meta VALUES('remote_delete_intent_v1','incomplete')")?;
+        let error=reg.prepare_uninstall().unwrap_err();
+        assert!(format!("{error:#}").contains("decode pending WPS file deletion"),"{error:#}");
+        unchanged()?;
+        db.execute_batch("DELETE FROM wps_meta")?;
+        drop(db);
+        reg.prepare_uninstall()?;
+        assert!(reg.list()?.iter().all(|r|!r.cloud));
+        for r in &records{assert_eq!(fs::read_to_string(r.root.join("keep"))?,r.profile);}
+        Ok(())
+    }
+    #[test]
     fn existing_workspace_lock_qualification_retains_and_rejects_hardlink(){
         let t=tempfile::tempdir().unwrap();
         let reg=Registry{directory:t.path().join("registry")};
@@ -939,6 +1048,14 @@ mod retirement_cloud_pending_tests{
         assert!(reopened.select(&root.join("ordinary")).is_err());
         let record=reopened.list().unwrap().pop().unwrap();
         assert!(record.is_retired()&&record.cleanup_pending()&&record.cloud);
+        #[cfg(windows)]
+        {
+            let file=reg.directory.join("fixture.json");
+            let before=fs::read(&file).unwrap();
+            let error=reopened.prepare_uninstall().expect_err("uninstall lost pending recovery");
+            assert!(format!("{error:#}").contains("workspace recovery pending"),"{error:#}");
+            assert_eq!(fs::read(file).unwrap(),before);
+        }
         assert_eq!(fs::read(root.join("ordinary")).unwrap(),b"retained");
     }
 }

@@ -4802,8 +4802,11 @@ pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
         let root = root.canonicalize().context("open WPS sync root")?;
         ensure!(root.is_dir(), "WPS sync root must be a directory");
         let state=state.canonicalize().context("open WPS detach index")?;
+        // Standalone CLI callers may have no desktop lease. Keep both
+        // exclusive locks through hydration, reversion and unregistration.
+        let locks=crate::workspaces::Registry::lock_detach_pair(&root,&state)?;
         check_removal_journals(&state)?;
-        if !cloud::owned_root(&root)? {
+        if locks.is_none() || !cloud::owned_root(&root)? {
             return cloud::finish_machine_terminal_if_plain(&root);
         }
         let config=config.clone();

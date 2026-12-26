@@ -1768,6 +1768,22 @@ mod windows_cloud {
     }
 
     #[test]
+    fn wps_detach_plain_unstarted_workspace_does_not_create_metadata() {
+        if !live() { return; }
+        let mock = MockWps::start();
+        let temp = tempfile::tempdir().unwrap();
+        let (root,state) = new_root(&temp,"unstarted");
+        fs::create_dir(&state).unwrap();
+        let cfg = config(&mock, true);
+        cloudsync::wps::detach(&root,&state,&cfg).unwrap();
+        assert!(!root.join(cloudsync::model::WORK).exists());
+        assert_eq!(fs::read_dir(&state).unwrap().count(),0);
+        fs::write(state.join("instance.lock"),b"").unwrap();
+        assert!(cloudsync::wps::detach(&root,&state,&cfg).is_err());
+        assert!(mock.blob_requests().is_empty());
+    }
+
+    #[test]
     fn resident_wps_detach_needs_no_online_session_or_new_download() {
         if !live() { return; }
         let mock = MockWps::start();
@@ -1787,6 +1803,17 @@ mod windows_cloud {
         let mut offline = cfg.clone();
         offline.options.remove("cookie");
         offline.credentials.clear();
+        // Even with every byte resident and the provider disconnected, a live
+        // workspace or index owner must prevent standalone unregistration.
+        for lock in [root.join(cloudsync::model::WORK).join("instance.lock"), state.join("instance.lock")] {
+            let held = fs::OpenOptions::new().read(true).write(true).open(lock).unwrap();
+            fs2::FileExt::try_lock_exclusive(&held).unwrap();
+            let err = cloudsync::wps::detach(&root, &state, &offline).expect_err("detached a busy workspace");
+            assert!(format!("{err:#}").contains("workspace or index is active"), "{err:#}");
+            assert!(cloudsync::cloud::owned_root(&root).unwrap());
+            assert!(cloudsync::cloud::is_placeholder(&file));
+            assert_eq!(mock.blob_requests().len(), downloads);
+        }
         cloudsync::wps::detach(&root, &state, &offline).unwrap();
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
         assert!(!cloudsync::cloud::is_placeholder(&file));

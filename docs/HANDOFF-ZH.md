@@ -75,6 +75,13 @@ pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable <CloudSyncD
 - 新版桌面查询进程在本机保留专用版本化管道。移除检查使用 Windows 返回的服务端 PID 与进程快照逐项比对。只放行已核实的查询进程。旧版、同步代理、挂载助手和无法核实的进程均继续阻止移除。当前窗口仍需先结束自身 IPC，卸载检查保持不变。IPC 查询挂载状态不再刷新 state.json，挂载、卸载和 CLI 状态命令仍刷新它。
 - 工作区、IPC 和挂载状态共 17 项测试通过。真实查询进程连续 12 次核验成功，退出后以及同名管道由其他进程持有时均拒绝。设置 CS_EXPECT_RETIRE_CENSUS=busy 运行 workspace_ipc_retirement 中的 query_role_is_bound 测试，已验证旧版进程并存时始终阻止移除。空闲整机上的 idle 验收和完整桌面退役仍待完成。
 
+### 独立 WPS 分离和按用户卸载
+
+- 独立 WPS 分离在检查操作日志前独占同步根和索引的 instance.lock，直到占位文件还原和反注册完成。确认是 CloudSync 注册的精确同步根时，允许根目录具备 Cloud Filter 的重解析属性。索引和内部工作目录仍须为普通目录。任意一把锁正被占用或仅缺一把时，保留登记。
+- 登记早于第一次同步启动。若两把锁都还没创建，仅在 Windows 和 Explorer 确认无登记、整棵目录均为普通文件时允许完成已分离状态核实，不会为此创建锁或开始下载。未决恢复、云端删除、回收日志仍会阻止清理。
+- 按用户卸载在变动首个云工作区前逐项检查主进程、辅助进程、工作区和索引锁、绑定目录身份、WPS 日志和待恢复状态。遇到未完成的退役恢复时不能自动清除云登记。通过预检后仍逐项分离，后续操作失败不能自动撤销之前已完成的反注册。整机安装使用单独的卸载流程。
+- 设置 CLOUDSYNC_CFAPI_TEST=1 和 CLOUDSYNC_USN_ACCESS=off，在私有 NTFS 临时目录运行 `cargo test --locked --lib --test wps_cloud_files -- workspaces:: detach --nocapture --test-threads=1`。其中卸载预检使用临时登记目录，不会启动系统卸载程序。
+
 ### 分离请求的占用保护
 
 - Windows 桌面发出分离请求后，运行中的 WPS、原生和 Restic 代理必须先成功移除索引里的 detach.request 普通文件。遇到共享冲突时每隔 25 毫秒重试，最多重试 10 次。请求已取消时不分离，持续占用或目录冒充文件时返回失败，保留登记。桌面重连会先清除旧标记，清除失败则拒绝启动。独立 CLI 重新启动前须核实残留的分离请求，仍存在的有效请求会被处理。
