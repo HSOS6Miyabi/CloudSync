@@ -4176,7 +4176,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 pathHint.Visibility(Visibility::Visible);
             }
         });
-        box.TextChanged([sanitizing,lastPath,pathHint](auto const& sender,auto&&){
+        // Normalize in the same edit, before the index and review observers.
+        // TextChanged can be coalesced with a preceding programmatic edit.
+        box.TextChanging([sanitizing,lastPath,pathHint](auto const& sender,auto&&){
             if(*sanitizing)return;
             auto field=sender.template as<TextBox>();auto value=std::wstring(field.Text());
             auto accepted=normalized_folder_edit(value);
@@ -8278,9 +8280,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             setup->conflictCopies.IsOn(true);update_wps_review(setup);
             if(!reviewHas(ui::tr(L"Copies —")))throw std::runtime_error("WPS conflict-copy review did not restore");
             setup->root.Text(L"C:\\Temp\\WPS 365\r\n");
-            for(int attempt=0;attempt<25&&std::wstring(setup->root.Text())!=L"C:\\Temp\\WPS 365";++attempt){
-                co_await winrt::resume_after(std::chrono::milliseconds(60));co_await ui;
-            }
             if(std::wstring(setup->root.Text())!=L"C:\\Temp\\WPS 365")throw std::runtime_error("Folder field did not sanitize a trailing newline");
             setup->dialog.Hide();co_await operation;setup->closed=true;wpsSetup.reset();wps_ui::zero_string(normalized);
             storageMode.SelectedIndex(0);
