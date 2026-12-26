@@ -44,6 +44,18 @@ int main(){
         require(!legacy.still_resident(observe)&&checks==3);
         require(legacy.attempt(observe,succeed)&&checks==3&&attempts==3);
     }
+    {
+        using cloudsync::shell_thumbnail_dispatch::ExtractAttempt;
+        using cloudsync::shell_thumbnail_dispatch::extract_attempt;
+        std::vector<int> disposed;
+        auto dispose=[&](int bitmap){disposed.push_back(bitmap);};
+        require(extract_attempt(false,true,1,dispose)==ExtractAttempt::accepted&&disposed.empty());
+        require(extract_attempt(true,false,2,dispose)==ExtractAttempt::retry&&disposed==std::vector<int>{2});
+        require(extract_attempt(false,false,3,dispose)==ExtractAttempt::failed&&disposed==std::vector<int>({2,3}));
+        require(extract_attempt(true,false,0,dispose)==ExtractAttempt::retry&&disposed==std::vector<int>({2,3}));
+        require(extract_attempt(false,true,0,dispose)==ExtractAttempt::failed&&disposed==std::vector<int>({2,3}));
+        require(extract_attempt(false,false,0,dispose)==ExtractAttempt::failed&&disposed==std::vector<int>({2,3}));
+    }
     require(wps_policy_from_options(L"",L"")==L"local_first");
     require(wps_policy_from_options(L"  \t",L"\r\n")==::cloudsync_desktop_thumbnail_policy::desktop_default);
     require(wps_policy_from_options(L"cloud_first",L"false")==L"cloud_first");
@@ -53,5 +65,5 @@ int main(){
     require(wps_policy_from_options(L"",L"off")==L"local");
     require(wps_policy_from_options(L"invalid",L"true")==L"invalid");
     require(wps_policy_from_options(L"",L"invalid")==L"invalid");
-    std::cout<<"THUMBNAIL_LOCAL_PRIORITY_CONTRACT_PASS dispatch_cases=8 residency_fence_cases=6 policy_cases=9\n";
+    std::cout<<"THUMBNAIL_LOCAL_PRIORITY_CONTRACT_PASS dispatch_cases=8 residency_fence_cases=6 extraction_dispose_cases=6 policy_cases=9\n";
 }

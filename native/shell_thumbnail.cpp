@@ -789,8 +789,11 @@ bool try_extract_image(const std::wstring& clsid_text, const std::wstring& path,
     for (int attempt = 0; attempt < 8; ++attempt) {
         HBITMAP bitmap = nullptr;
         hr = extractor->Extract(&bitmap);
-        if (hr == E_PENDING) { Sleep(60); continue; }
-        if (SUCCEEDED(hr) && bitmap) {
+        using cloudsync::shell_thumbnail_dispatch::ExtractAttempt;
+        const auto outcome=cloudsync::shell_thumbnail_dispatch::extract_attempt(hr==E_PENDING,SUCCEEDED(hr),bitmap,
+            [](HBITMAP discarded){DeleteObject(discarded);});
+        if (outcome==ExtractAttempt::retry) { Sleep(60); continue; }
+        if (outcome==ExtractAttempt::accepted) {
             *out_bitmap = bitmap;
             *out_alpha = WTSAT_RGB;
             return true;

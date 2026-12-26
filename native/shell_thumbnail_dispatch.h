@@ -2,6 +2,15 @@
 #include <optional>
 
 namespace cloudsync::shell_thumbnail_dispatch {
+// Only a successful non-pending extraction transfers ownership to its caller.
+// A partial bitmap returned on a retry/failure remains ours to dispose.
+enum class ExtractAttempt { accepted,retry,failed };
+template<class Bitmap,class Dispose>
+ExtractAttempt extract_attempt(bool pending,bool succeeded,Bitmap bitmap,Dispose dispose){
+    if(!pending&&succeeded&&bitmap)return ExtractAttempt::accepted;
+    if(bitmap)dispose(bitmap);
+    return pending?ExtractAttempt::retry:ExtractAttempt::failed;
+}
 // A local-first attempt is allowed only while fresh metadata continues to
 // describe a resident item. Once that observation is lost, do not resume the
 // same local chain. Old delegation for other providers is unchanged.
