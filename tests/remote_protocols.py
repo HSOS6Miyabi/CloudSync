@@ -114,6 +114,21 @@ def exercise(directory, backend, options, read, head=None):
         result = subprocess.run([str(a) for a in (*args, "--delete-remote")],
                                 env=ENV, capture_output=True, text=True, timeout=180)
         assert result.returncode == 1
+        if ("Error: " + refusal) not in result.stderr.splitlines():
+            # Classify only known fixed text and bounded metadata for this owned
+            # fixture. Preserve the strict existing acceptance; do not print raw
+            # stdout/stderr, endpoint, token, provider body or filesystem path.
+            def stream_flags(text):
+                lines = text.splitlines()
+                return {"lines": min(len(lines), 255),
+                        "exact_error": ("Error: " + refusal) in lines,
+                        "exact_reason": refusal in lines,
+                        "reason_contains": refusal in text,
+                        "identity_hold_contains": "Direct identity-bound delete unavailable" in text,
+                        "has_error_prefix": any(line.startswith("Error: ") for line in lines),
+                        "has_ansi": "\x1b" in text}
+            print("REFUSAL_DIAGNOSTIC", json.dumps({"stdout": stream_flags(result.stdout),
+                                                    "stderr": stream_flags(result.stderr)}, sort_keys=True), flush=True)
         assert ("Error: " + refusal) in result.stderr.splitlines()
         assert read("direct/files/sample") == b"version two"
         if large is not None:
