@@ -5,7 +5,7 @@ param([Parameter(Mandatory)][string]$Stage)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-foreach ($leaf in 'CloudSyncDesktop.exe','cloudsync.exe','CloudSyncShell.dll',
+foreach ($leaf in 'CloudSyncDesktop.exe','cloudsync.exe','cloudsync-mount-helper.exe','CloudSyncShell.dll',
                    'CloudSyncShellHost.exe','CloudSyncThumbnail.dll','nwafu-captcha.exe') {
     $file = Get-Item -LiteralPath (Join-Path $Stage $leaf)
     if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked application component: $leaf" }
