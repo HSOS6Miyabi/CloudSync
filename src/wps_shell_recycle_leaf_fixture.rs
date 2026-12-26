@@ -1,7 +1,5 @@
-// Detached Windows test-only fixture for actual Shell adapter; not wired.
-// Owner must provide freshly created private local NTFS TEMP and explicitly
-// allocate one isolated ignored selector. It leaves its own recycle item and
-// private directory untouched for manual/authorized separate recovery testing.
+// Opt-in Windows test-only fixtures. Each requires its own fresh private
+// local NTFS TEMP and a separately authorized single ignored selector.
 #![cfg(windows)]
 #[cfg(test)]
 mod own_recycle_fixture{
@@ -11,6 +9,9 @@ mod own_recycle_fixture{
         FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_BACKUP_SEMANTICS,FILE_SHARE_READ,FILE_SHARE_DELETE,
         FILE_SHARE_WRITE,FILE_READ_ATTRIBUTES,FILE_LIST_DIRECTORY};
     extern "C"{
+        fn cs_restore_fixture_unelevated()->u32;
+        fn cs_restore_fixture_once(path:*const u16,held:*mut std::ffi::c_void,pidl:*const u8,size:u32,
+            diagnostic:*mut u32,count:u32)->u32;
         fn cs_wps_shell_recycle_leaf_candidate_diagnostic_v3(path:*const u16,original:*mut std::ffi::c_void,volume:u64,
             file_id:*const u8,bytes:u64,pidl:*mut u8,pidl_capacity:u32,pidl_size:*mut u32,
             diagnostic:*mut u32,diagnostic_count:u32)->u32;
@@ -42,7 +43,19 @@ mod own_recycle_fixture{
     #[test]
     #[ignore="requires actual separately authorized private Windows recycle fixture, not normal unit tests"]
     fn native_own_leaf_recycle_item_and_held_original_exact_bytes()->Result<()>{
-        ensure!(std::env::var("CS_WPS_RECYCLE_FIXTURE_ARM").as_deref()==Ok("private-own-leaf-v1"),"fixture not armed");
+        exercise_owned_leaf(false)
+    }
+    #[test]
+    #[ignore="requires separately authorized same-process Shell recycle and restore"]
+    fn native_own_leaf_recycle_restore_exact_identity_and_bytes()->Result<()>{
+        exercise_owned_leaf(true)
+    }
+    fn exercise_owned_leaf(restore:bool)->Result<()>{
+        let required=if restore{"private-own-restore-v1"}else{"private-own-leaf-v1"};
+        ensure!(std::env::var("CS_WPS_RECYCLE_FIXTURE_ARM").as_deref()==Ok(required),"fixture not armed");
+        if restore {
+            ensure!(unsafe{cs_restore_fixture_unelevated()}==1,"restore fixture requires unelevated token");
+        }
         let root=std::env::temp_dir();
         ensure!(root.is_absolute(),"owner private TEMP must be absolute");
         crate::managed_local_security::local_ntfs(&root)?;
@@ -57,7 +70,8 @@ mod own_recycle_fixture{
             .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(&own)?;
         let path=own.join("owned-synthetic-recycle-leaf.bin");
-        let data=b"CloudSync owned local Shell recycle fixture; no real user document.";
+        let payload=format!("CloudSync synthetic recycle fixture {}",uuid::Uuid::new_v4());
+        let data=payload.as_bytes();
         let mut create=fs::OpenOptions::new().create_new(true).write(true).share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
         create.write_all(data)?;create.sync_all()?;drop(create);
@@ -105,8 +119,27 @@ mod own_recycle_fixture{
         ensure!(held==data&&blake3::hash(&held)==before_hash,"fixture held bytes changed");
         ensure!(fs::read(&arm_path)?==arm_bytes,"fixture armed intent changed");
         ensure!(fs::read(&backup_path)?==data,"fixture local safety copy changed");
-        // No PIDL export, restore, cleanup, or user data read. Current observed
-        // recycle identity is not a durable post-restart restore authority.
+        if restore {
+            // No restart, lookup by name, alternate item, retry or cleanup.
+            let mut d=[u32::MAX;8];
+            let stage=unsafe{cs_restore_fixture_once(wide.as_ptr(),file.as_raw_handle(),pidl.as_ptr(),len,
+                d.as_mut_ptr(),d.len() as u32)};
+            ensure!(stage==0,"fixture Shell restore unverified stage {stage}, operation 0x{:08x}, query 0x{:08x}, aborted {}, pre {}, post {}, leaf {}, move 0x{:08x}, finish 0x{:08x}; no retry",
+                d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]);
+            let mut restored=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+            let mut observed:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+            ensure!(unsafe{GetFileInformationByHandleEx(restored.as_raw_handle() as _,FileIdInfo,
+                (&mut observed as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0,
+                "restored identity unavailable");
+            ensure!(observed.VolumeSerialNumber==before.VolumeSerialNumber &&
+                observed.FileId.Identifier==before.FileId.Identifier,"restored file differs from held original");
+            crate::managed_local_security::private_file(&path)?;
+            held.clear();
+            restored.read_to_end(&mut held)?;
+            ensure!(held==data && blake3::hash(&held)==before_hash,"restored bytes changed");
+            ensure!(fs::read(&arm_path)?==arm_bytes && fs::read(&backup_path)?==data,"fixture evidence changed");
+        }
         Ok(())
     }
 }

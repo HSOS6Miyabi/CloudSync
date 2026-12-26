@@ -413,3 +413,4 @@ extern "C" uint32_t cs_wps_shell_recycle_leaf_candidate_diagnostic_v3(
     if(!diagnostic||diagnostic_count!=DIAGNOSTIC_V3_COUNT){if(pidl_size)*pidl_size=0;return 0;}
     return recycle_leaf_impl(path,original,volume,file_id,bytes,pidl,pidl_capacity,pidl_size,diagnostic,diagnostic_count);
 }
+#include "wps_shell_restore_owned_fixture.h"

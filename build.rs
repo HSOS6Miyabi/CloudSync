@@ -32,6 +32,7 @@ fn main(){
                 println!("cargo:rustc-link-lib={library}");
             }
             println!("cargo:rerun-if-changed=native/wps_shell_recycle_leaf_candidate.cpp");
+            println!("cargo:rerun-if-changed=native/wps_shell_restore_owned_fixture.h");
         }
         build.compile("cloudsync_cf");
         println!("cargo:rustc-link-lib=windowsapp");
