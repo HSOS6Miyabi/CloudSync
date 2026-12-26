@@ -33,6 +33,12 @@
 #define MachineRootHash3 GetSHA256OfFile(StageDir + "\Microsoft.WindowsAppRuntime.Bootstrap.dll")
 #define MachineRootHash4 GetSHA256OfFile(StageDir + "\WebView2Loader.dll")
 #define MachineRootHash5 GetSHA256OfFile(StageDir + "\Microsoft.Web.WebView2.Core.dll")
+#ifdef ResidentWorkerAvailable
+#ifndef SignBuild
+#error Resident Worker requires production signing
+#endif
+#define MachineRootHash6 GetSHA256OfFile(StageDir + "\CloudSyncResidentWorker.exe")
+#endif
 #define MachineProvisionHash GetSHA256OfFile(SourcePath + "Initialize-MachineRegistration.ps1")
 #define MachineRegistrationHash GetSHA256OfFile(SourcePath + "register-shell-machine.ps1")
 
@@ -89,6 +95,9 @@ Name: "desktopicon"; Description: "Create a desktop shortcut for all users"; Fla
 Source: "{#StageDir}\CloudSyncDesktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\cloudsync.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\cloudsync-mount-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef ResidentWorkerAvailable
+Source: "{#StageDir}\CloudSyncResidentWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 #ifdef CaptchaAvailable
 Source: "{#StageDir}\nwafu-captcha.exe"; DestDir: "{app}"; Flags: ignoreversion
 #endif
@@ -333,6 +342,9 @@ begin
     VerifyMachineFile('Microsoft.WindowsAppRuntime.Bootstrap.dll', '{#MachineRootHash3}') and
     VerifyMachineFile('WebView2Loader.dll', '{#MachineRootHash4}') and
     VerifyMachineFile('Microsoft.Web.WebView2.Core.dll', '{#MachineRootHash5}');
+#ifdef ResidentWorkerAvailable
+  Result := Result and VerifyMachineFile('CloudSyncResidentWorker.exe', '{#MachineRootHash6}');
+#endif
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -449,6 +461,13 @@ begin
   Result := False;
   if MachineRemovalStarted then exit; { Never replay a mutation phase. }
   MachineExisting := True;
+#ifdef ResidentWorkerAvailable
+  if not VerifyMachineFile('CloudSyncResidentWorker.exe', '{#MachineRootHash6}') then
+  begin
+    if not UninstallSilent then MsgBox('Resident Worker differs from this installer. Shared binaries were not removed.', mbError, MB_OK);
+    exit;
+  end;
+#endif
   if not VerifyMachineFile('Initialize-MachineRegistration.ps1', '{#MachineProvisionHash}') or
      not VerifyMachineFile('register-shell-machine.ps1', '{#MachineRegistrationHash}') or
      not VerifyMachineFile('cloudsync.exe', '{#MachineRootHash1}') then begin

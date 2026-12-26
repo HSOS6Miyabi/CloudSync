@@ -11,7 +11,9 @@ param(
     [switch]$TestSigning,
     [switch]$AgentIdentityTest,
     [string]$AgentIdentityContextPath,
-    [string]$AgentIdentityContextSHA
+    [string]$AgentIdentityContextSHA,
+    [string]$ResidentWorkerReceiptPath,
+    [string]$ResidentWorkerReceiptSHA
 )
 if ([bool]$IsolatedPackageStage -ne [bool]$AgentIdentityTest) { throw 'Isolated package staging and agent identity must be explicitly opted in together' }
 if ($AgentIdentityTest -and (!$TestSigning -or $RequireSigning -or !$AgentIdentityContextPath -or !$AgentIdentityContextSHA -or !$GuiArtifactDirectory)) { throw 'Agent identity experiment requires explicit isolated GUI, owner context and TestSigning only' }
@@ -27,6 +29,23 @@ try {
     $out = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory)) }
     $stage = Join-Path $build 'installer-stage'
     $gui = if ($GuiArtifactDirectory) { (Resolve-Path -LiteralPath $GuiArtifactDirectory).Path } else { Join-Path $build 'Release' }
+    $residentWorker = $null
+    $workerStageLease = $null
+    if([bool]$ResidentWorkerReceiptPath -ne [bool]$ResidentWorkerReceiptSHA){throw 'Worker receipt and exact SHA must be supplied together'}
+    if($ResidentWorkerReceiptPath){
+        if(!$RequireSigning-or$IsolatedPackageStage-or$AgentIdentityTest-or$TestSigning){throw 'Resident Worker requires explicitly signed normal machine packaging; no unsigned Worker, fixture or test identity'}
+        foreach($name in @('BuildDirectory','OutputDirectory','AgentPath','GuiArtifactDirectory','RuntimeInstaller','InnoCompiler')){
+            if(!$PSBoundParameters.ContainsKey($name)-or![IO.Path]::IsPathFullyQualified((Get-Variable -Name $name -ValueOnly))){throw 'Worker requires explicit absolute owner inputs'}
+        }
+        if((Test-Path -LiteralPath $stage)-or(Test-Path -LiteralPath $out)){throw 'Worker fresh exact stage/output required; no reuse or cleanup'}
+        . (Join-Path $PSScriptRoot 'resident-worker-package-guard.ps1')
+        Assert-ResidentWorkerPackagingIntent $true ([bool]$RequireSigning) ([bool]$TestSigning) ([bool]$AgentIdentityTest) ([bool]$IsolatedPackageStage) (Test-Path -LiteralPath $stage) (Test-Path -LiteralPath $out)
+        Assert-ResidentWorkerPrivateDirectory $build
+        Assert-ResidentWorkerPrivateDirectory (Split-Path -Parent $out)
+        [void](Assert-ResidentWorkerOrdinary $RuntimeInstaller $false)
+        [void](Assert-ResidentWorkerOrdinary $InnoCompiler $false)
+        $residentWorker=Get-QualifiedResidentWorker $ResidentWorkerReceiptPath $ResidentWorkerReceiptSHA $root $Architecture $agent $gui
+    }
     $guiBinaries = @('CloudSyncDesktop.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','WebView2Loader.dll','Microsoft.Web.WebView2.Core.dll')
     foreach ($file in $guiBinaries) {
         if (-not (Test-Path -LiteralPath (Join-Path $gui $file) -PathType Leaf)) { throw "Required GUI artifact missing: $file" }
@@ -59,11 +78,14 @@ try {
         New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
         New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
         New-Item -ItemType Directory -Path (Join-Path $stage 'crt') -ErrorAction Stop | Out-Null
+    } elseif($residentWorker) {
+        $workerStageLease=Copy-WorkerVerifiedNormalStage $residentWorker $build $out $stage
     } else {
         New-Item -ItemType Directory -Path $out -Force | Out-Null
         if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
         New-Item -ItemType Directory -Path $stage,(Join-Path $stage 'crt') -Force | Out-Null
     }
+    if (!$residentWorker) {
     foreach ($file in $guiBinaries) {
         Copy-Item -LiteralPath (Join-Path $gui $file) -Destination $stage
         if($AgentIdentityTest){
@@ -73,6 +95,7 @@ try {
         }
     }
     Copy-Item $agent (Join-Path $stage 'cloudsync.exe')
+    if($residentWorker){Copy-QualifiedResidentWorker $residentWorker $stage}
     $mountHelper = Join-Path $root 'mount-helper/cloudsync-mount-helper.exe'
     if (-not (Test-Path -LiteralPath $mountHelper -PathType Leaf)) { throw 'Mount helper is missing: mount-helper/cloudsync-mount-helper.exe' }
     Copy-Item $mountHelper (Join-Path $stage 'cloudsync-mount-helper.exe')
@@ -82,6 +105,7 @@ try {
     $agentDirectory = Split-Path $agent
     $captchaHelper = Join-Path $agentDirectory 'nwafu-captcha.exe'
     if (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf)) {
+        if($residentWorker){throw 'Worker normal pair captcha missing; no fallback build'}
         if($AgentIdentityTest){throw 'No helper auto-build in isolated identity packaging'}
         $triple = $null
         if ((Split-Path $agentDirectory -Leaf) -eq 'release') {
@@ -184,6 +208,19 @@ try {
     if (-not ($crtFiles.Name -contains 'vcruntime140.dll')) { throw 'MSVC runtime is incomplete' }
     foreach ($dll in $crtFiles) { Copy-Item $dll.FullName (Join-Path $stage 'crt') }
 
+    } else {
+        # Already copied exact sealed stage: no normal discovery/download,
+        # recursive Copy-Item, runtime download, generated asset or auto-build.
+        $captchaAvailable=$true
+        $emailHelperAvailable=$true
+        $yoloAvailable=$true
+        $runtime=Join-Path $stage "WindowsAppRuntimeInstall-$Architecture.exe"
+        $sig=Get-AuthenticodeSignature -LiteralPath $runtime
+        if($sig.Status-ne'Valid'-or$sig.SignerCertificate.Subject-notmatch'Microsoft Corporation'){throw 'Invalid exact staged Windows runtime'}
+        foreach($required in @('tools/wps-email-login/package.json','tools/captcha-yolo/requirements.txt','crt/vcruntime140.dll')){
+            if(!$workerStageLease.rows.ContainsKey($required)){throw 'Normal stage required capability member absent'}
+        }
+    }
     if (-not $InnoCompiler) {
         $candidates = @(
             (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'),
@@ -226,12 +263,23 @@ try {
         }
     }
     $architectureBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','WebView2Loader.dll','cloudsync-mount-helper.exe')
+    if($residentWorker){
+        # All nine actual same-tree normal pair members must still match stage
+        # before any signing; no previous-test binary or implicit new build.
+        foreach($pairRow in $residentWorker.pairRows){
+            Assert-ResidentWorkerPin @{path=$pairRow.destination;sha=$pairRow.sha;bytes=$pairRow.bytes} $pairRow.destination
+            Assert-ResidentWorkerPin @{path=(Join-Path $stage $pairRow.name);sha=$pairRow.sha;bytes=$pairRow.bytes} (Join-Path $stage $pairRow.name)
+        }
+        Assert-ResidentWorkerStageImportCoverage $residentWorker $stage
+        $architectureBinaries += 'CloudSyncResidentWorker.exe'
+    }
     if ($captchaAvailable) { $architectureBinaries += 'nwafu-captcha.exe' }
     foreach ($binary in $architectureBinaries) {
         if ($binary -eq 'cloudsync-mount-helper.exe') { Assert-PEArchitecture (Join-Path $stage $binary) -AllowX64Emulation }
         else { Assert-PEArchitecture (Join-Path $stage $binary) }
     }
     $args = @("/DAppVersion=$version","/DStageDir=$stage","/DOutputDir=$out","/DAppArch=$Architecture")
+    if($residentWorker){$args += '/DResidentWorkerAvailable=1'}
     if($IsolatedPackageStage){$args += '/DIsolatedPackageStage=1'}
     if ($captchaAvailable) { $args += '/DCaptchaAvailable=1' }
     if ($emailHelperAvailable) { $args += '/DEmailHelperAvailable=1' }
@@ -284,8 +332,11 @@ try {
             # where it runs under x64 emulation) so all shipped executables are
             # covered by the same publisher signature.
             $signingBinaries = @('CloudSyncDesktop.exe','cloudsync.exe','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','cloudsync-mount-helper.exe')
+        if($residentWorker){$signingBinaries += 'CloudSyncResidentWorker.exe'}
             if ($captchaAvailable) { $signingBinaries += 'nwafu-captcha.exe' }
+            if($residentWorker){Lock-WorkerStageBeforeSigning $workerStageLease $signingBinaries}
             foreach ($binary in $signingBinaries) {
+                if($residentWorker){Confirm-WorkerSigningInput $workerStageLease $binary}
                 $f = Join-Path $stage $binary
                 Write-Host "Signing $binary"
                 & $tool @signingArgs $f
@@ -297,16 +348,32 @@ try {
             # Inno Setup invokes the same signer for Setup and its uninstaller.
             $sign = '/SCloudSyncSign=$q' + $tool + '$q ' + ($signingArgs -join ' ') + ' $f'
             $args += @('/DSignBuild=1',$sign)
-            if($IsolatedPackageStage){$args += '/DShellPackage=1'}
+            if($residentWorker){
+            if(!$cert-or$TestSigning-or!$RequireSigning){throw 'Worker package signer unavailable'}
+            $workerSig=Get-AuthenticodeSignature -LiteralPath (Join-Path $stage 'CloudSyncResidentWorker.exe')
+            if($workerSig.Status-ne'Valid'-or$workerSig.SignerCertificate.Thumbprint-cne$cert.Thumbprint-or!$workerSig.TimeStamperCertificate){throw 'Worker final distribution signer/timestamp mismatch'}
+        }
+        if($IsolatedPackageStage){$args += '/DShellPackage=1'}
         } elseif ($RequireSigning -or $TestSigning) { throw 'Signing credentials are required' }
         if($IsolatedPackageStage){
             $installerScript="$PSScriptRoot/CloudSync.iss"  # package-only fixture, never a normal installer
         }else{
             $manifestOut=Join-Path $out ("shell-generation-proof-"+[Guid]::NewGuid().ToString("N"))
-            New-Item -ItemType Directory -Path $manifestOut -ErrorAction Stop|Out-Null
+            if($residentWorker){Add-WorkerDirectory $workerStageLease.dst $manifestOut '' $true $true}else{New-Item -ItemType Directory -Path $manifestOut -ErrorAction Stop|Out-Null}
             $generation=& "$PSScriptRoot/New-ShellGenerationManifest.ps1" -StageDirectory $stage -OutputDirectory $manifestOut -Architecture $Architecture
             $args += @("/DShellGeneration=$($generation.generation)","/DShellGenerationManifest=$($generation.manifest)")
+            if($residentWorker){
+                $f=Get-WorkerFile $generation.manifest '' $generation.generation.ToUpperInvariant() -1
+                $workerStageLease.files.Add($f)
+                if(@(Get-ChildItem -LiteralPath $manifestOut -Force).Count-ne1){throw 'Unexpected manifest generation entry'}
+            }
             $installerScript="$PSScriptRoot/CloudSyncMachine.iss"
+        }
+        if($residentWorker){
+            # Hold exact physical final stage and raw non-signed inputs through ISCC.
+            Lock-WorkerFinalStage $workerStageLease $signingBinaries $cert $generation
+            if(@(Get-ChildItem -LiteralPath $out -Force).Count-ne1){throw 'Unexpected output before compiler'}
+            if(Test-Path -LiteralPath (Join-Path $out "CloudSync-Setup-$version-$Architecture.exe")){throw 'Installer output occupied'}
         }
         Write-Host "Compiling $Architecture installer, version $version"
         & $InnoCompiler @args $installerScript
@@ -322,8 +389,23 @@ try {
         if ($cert) { Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue }
     }
     if (-not (Test-Path $setup)) { throw 'Installer output missing' }
+    if($residentWorker){
+        Assert-WorkerStageInventory $stage $workerStageLease.dst $workerStageLease.rows
+        [void](Assert-ResidentWorkerOrdinary $setup $false)
+        $expectedOutput=@($setup,$manifestOut)
+        $actualOutput=@(Get-ChildItem -LiteralPath $out -Force|ForEach-Object FullName)
+        if(Compare-Object ($expectedOutput|Sort-Object) ($actualOutput|Sort-Object) -CaseSensitive){throw 'Unexpected signed Worker package output'}
+        $sidecar="$setup.sha256"
+        $hash=(Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sidecarBytes=[Text.Encoding]::ASCII.GetBytes("$hash  $([IO.Path]::GetFileName($setup))`r`n")
+        $f=[IO.File]::Open($sidecar,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try{$f.Write($sidecarBytes,0,$sidecarBytes.Length);$f.Flush($true)}finally{$f.Dispose()}
+        Write-Host "Installer: $setup"
+        Write-Host "SHA256: $hash"
+        return
+    }
     $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $([IO.Path]::GetFileName($setup))" | Set-Content -Encoding ascii "$setup.sha256"
     Write-Host "Installer: $setup"
     Write-Host "SHA256: $hash"
-} finally { Pop-Location }
+} finally { if($workerStageLease){Close-WorkerStage $workerStageLease}; Pop-Location }
