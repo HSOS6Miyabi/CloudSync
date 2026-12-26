@@ -2884,6 +2884,8 @@ impl WpsSync {
             }
             ensure_pending_file_rename_clear(&self.db,old,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
                 &new_path,node.group_id,node.parent_id,&node.remote_name,node.id,false)?;
+            // Do not move a file over a different existing baseline witness.
+            let old_raw=observe_remote_rename_baseline(&self.db,&self.baseline,old,&new_path,base)?;
             let (mut refreshed,same_content)=rebind_rename_baseline(base,&node,&local_old)?;
             // An old placeholder's synthetic hash is not a regular file
             // witness. Do not move/reidentify under a changed or unknown
@@ -2922,18 +2924,17 @@ impl WpsSync {
             }
             #[cfg(not(windows))]
             fs::rename(self.w.path(old)?, self.w.path(&new_path)?).with_context(|| format!("apply remote WPS rename {old} -> {new_path}"))?;
-            self.baseline.remove(old);
-            self.remove_baseline(old)?;
             let mut moved_local = local_old.clone();
             if same_content{
                 if let Some(next) = self.placeholder_identity(&new_path, &node) {
                     self.settle_placeholder_after_move(&new_path, &next, &mut moved_local, &mut refreshed)?;
                 }
             }
+            // Both local observations are complete. Keep the old raw witness
+            // until the exact old/new SQL transition commits.
+            settle_remote_rename_baseline(&mut self.db,&mut self.baseline,old,&new_path,&old_raw,refreshed)?;
             local.remove(old);
             local.insert(new_path.clone(), moved_local);
-            self.save_baseline(&new_path, &refreshed)?;
-            self.baseline.insert(new_path.clone(), refreshed);
             Self::activity(&new_path, "downloaded", base.size);
             if self.provider.is_some(){
                 if let (Ok(old_path),Ok(new_path))=(self.w.path(old),self.w.path(&new_path)){
@@ -5573,6 +5574,77 @@ fn matches_base_remote(base: &Baseline, node: &RemoteNode) -> bool {
         && base.remote_mtime == node.mtime
         && base.remote_size == node.size
         && base.fsha == node.fsha
+}
+
+fn exact_baseline_raw(db:&Connection,path:&str)->Result<Option<String>> {
+    Ok(db.query_row("SELECT data FROM wps_base WHERE path COLLATE BINARY=?1",[path],|r|r.get(0)).optional()?)
+}
+
+/// Preserve exact prior rename evidence without assuming the filesystem move
+/// and SQLite are a single transaction. A distinct destination witness blocks
+/// admission, and a changed raw prior blocks settlement rather than replay.
+fn observe_remote_rename_baseline(db:&Connection,baseline:&BTreeMap<String,Baseline>,old:&str,new:&str,expected:&Baseline)->Result<String> {
+    ensure!(old!=new&&baseline.get(old)==Some(expected)&&!baseline.contains_key(new),"WPS remote rename baseline path collision or prior changed; retained");
+    let raw=exact_baseline_raw(db,old)?.context("WPS remote rename prior baseline unavailable")?;
+    ensure!(serde_json::from_str::<Baseline>(&raw)?==*expected&&exact_baseline_raw(db,new)?.is_none(),"WPS remote rename baseline destination occupied or prior changed; retained");
+    Ok(raw)
+}
+fn settle_remote_rename_baseline(db:&mut Connection,baseline:&mut BTreeMap<String,Baseline>,old:&str,new:&str,old_raw:&str,value:Baseline)->Result<()> {
+    let expected=serde_json::from_str::<Baseline>(old_raw)?;
+    ensure!(old!=new&&baseline.get(old)==Some(&expected)&&!baseline.contains_key(new),"WPS remote rename memory witness changed; retained");
+    let data=serde_json::to_string(&value)?;
+    let tx=db.transaction()?;
+    ensure!(exact_baseline_raw(&tx,new)?.is_none(),"WPS remote rename destination witness appeared; retained");
+    ensure!(tx.execute("DELETE FROM wps_base WHERE path COLLATE BINARY=?1 AND data COLLATE BINARY=?2",params![old,old_raw])?==1,
+        "WPS remote rename raw prior changed; retained");
+    tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)",params![new,data])?;
+    tx.commit()?;
+    baseline.remove(old);
+    baseline.insert(new.to_owned(),value);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn remote_rename_baseline_keeps_exact_prior_and_independent_destination_on_failure()->Result<()> {
+    let mut db=Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;")?;
+    let old="root/old";let new="root/new";let sibling="root/other";
+    let mut prior=Baseline::dir(1,2,1,"old",10,3);prior.kind="file".into();
+    let mut next=prior.clone();next.remote_name="new".into();
+    let independent=Baseline::dir(1,7,1,"other",10,1);
+    let prior_raw=format!(" {} ",serde_json::to_string(&prior)?);
+    let independent_raw=serde_json::to_string(&independent)?;
+    let mut baseline=BTreeMap::from([(old.to_owned(),prior.clone()),(sibling.to_owned(),independent.clone())]);
+    db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![old,prior_raw])?;
+    db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![sibling,independent_raw])?;
+    let before=baseline.clone();
+    let raw=observe_remote_rename_baseline(&db,&baseline,old,new,&prior)?;
+    assert_eq!(raw,prior_raw);
+    db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![new,independent_raw])?;
+    assert!(observe_remote_rename_baseline(&db,&baseline,old,new,&prior).is_err());
+    assert!(settle_remote_rename_baseline(&mut db,&mut baseline,old,new,&raw,next.clone()).is_err());
+    assert_eq!(exact_baseline_raw(&db,new)?.as_deref(),Some(independent_raw.as_str()));
+    assert_eq!(exact_baseline_raw(&db,old)?.as_deref(),Some(raw.as_str()));
+    assert_eq!(baseline,before);
+    db.execute("DELETE FROM wps_base WHERE path=?1",[new])?;
+    let changed_raw=serde_json::to_string(&prior)?;
+    db.execute("UPDATE wps_base SET data=?2 WHERE path=?1",params![old,changed_raw])?;
+    assert!(settle_remote_rename_baseline(&mut db,&mut baseline,old,new,&raw,next.clone()).is_err());
+    assert_eq!(exact_baseline_raw(&db,old)?.as_deref(),Some(changed_raw.as_str()));
+    assert_eq!(baseline,before);
+    db.execute("UPDATE wps_base SET data=?2 WHERE path=?1",params![old,raw])?;
+    db.execute_batch("CREATE TRIGGER refuse_rename BEFORE INSERT ON wps_base WHEN NEW.path='root/new' BEGIN SELECT RAISE(ABORT,'synthetic insert refusal'); END;")?;
+    assert!(settle_remote_rename_baseline(&mut db,&mut baseline,old,new,&raw,next.clone()).is_err());
+    assert_eq!(exact_baseline_raw(&db,old)?.as_deref(),Some(raw.as_str()));
+    assert!(exact_baseline_raw(&db,new)?.is_none());assert_eq!(baseline,before);
+    db.execute_batch("DROP TRIGGER refuse_rename;")?;
+    settle_remote_rename_baseline(&mut db,&mut baseline,old,new,&raw,next.clone())?;
+    assert!(exact_baseline_raw(&db,old)?.is_none());assert!(!baseline.contains_key(old));
+    assert_eq!(serde_json::from_str::<Baseline>(&exact_baseline_raw(&db,new)?.unwrap())?,next);
+    assert_eq!(baseline.get(new),Some(&next));assert_eq!(baseline.get(sibling),Some(&independent));
+    assert_eq!(exact_baseline_raw(&db,sibling)?.as_deref(),Some(independent_raw.as_str()));
+    Ok(())
 }
 
 /// Match the exact local baseline key and slash-delimited descendants, just
