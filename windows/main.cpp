@@ -3367,20 +3367,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(recover){auto notice=recovery_result_dialog(recoveryMessage.empty()?(ui::chinese()?L"工作区已移除；恢复结果尚未确认，请检查所选父目录及原本地目录。":L"Workspace removed; recovery results unconfirmed. Inspect the selected parent and original local folder."):recoveryMessage);try{co_await notice.ShowAsync();}catch(...){}}
         if(pendingConfirmed)finish_workspace_retire_pending();else finish_workspace_retire_confirmed();
     }
-    // Explicit Quit and Disconnect share the same qualified cooperative signal.
-    // Reconnect retains the existing marker behavior and preference semantics.
-    void signal_agent_stop(bool reconnect){
-        if(!reconnect&&wpsStartupStop.writer){
-            if(!wps_startup_stop_guard::matches(reinterpret_cast<std::uintptr_t>(wpsStartupStop.child),reinterpret_cast<std::uintptr_t>(child),
-                wpsStartupStop.root.native(),wpsStartupStop.state.native(),activeRoot.native(),activeState.native(),
-                connectedWorkspaceMode==3,WaitForSingleObject(child,0)==WAIT_TIMEOUT))
-                throw std::runtime_error("Cannot signal the original WPS startup process");
+    // Explicit Quit, Disconnect and Reconnect signal the same original child.
+    // Reconnect intent is recorded by stop_agent only after this succeeds.
+    void signal_agent_stop(){
+        using wps_startup_stop_guard::SignalRoute;
+        const bool writerPresent=wpsStartupStop.writer!=nullptr;
+        const bool qualified=writerPresent&&wps_startup_stop_guard::matches(reinterpret_cast<std::uintptr_t>(wpsStartupStop.child),reinterpret_cast<std::uintptr_t>(child),
+            wpsStartupStop.root.native(),wpsStartupStop.state.native(),activeRoot.native(),activeState.native(),
+            connectedWorkspaceMode==3,WaitForSingleObject(child,0)==WAIT_TIMEOUT);
+        const auto route=wps_startup_stop_guard::signal_route(writerPresent,qualified);
+        if(route==SignalRoute::Refuse)throw std::runtime_error("Cannot signal the original WPS startup process");
+        if(route==SignalRoute::Pipe){
             const unsigned char stop=1;DWORD written=0;if(!WriteFile(wpsStartupStop.writer,&stop,1,&written,nullptr)||written!=1)throw std::runtime_error("Cannot signal the original WPS startup process");
         }else{
             // Old CLI: no authority to create the internal index from the
             // desktop. If it is still absent, preserve existing preferences
             // and let the user retry once the original agent opens it.
-            if(!reconnect&&connectedWorkspaceMode==3&&activeState==activeRoot/L".cloudsync-work"/L"index"){
+            if(connectedWorkspaceMode==3&&activeState==activeRoot/L".cloudsync-work"/L"index"){
                 const auto attrs=GetFileAttributesW(activeState.c_str());const auto error=attrs==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_SUCCESS;
                 if(attrs==INVALID_FILE_ATTRIBUTES&&(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND))
                     throw std::runtime_error(to_string(hstring(ui::chinese()?L"WPS 同步代理正在打开索引。此版本不能取消启动，请等待后重试。":L"The WPS agent is still opening its index. This agent cannot cancel startup; wait and try again.")));
@@ -3396,7 +3399,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(connection_transition())throw std::runtime_error("Wait for the current connection change to finish.");
         if(!child){if(reconnect)safe([this]{launch();},true);return;}
-        signal_agent_stop(reconnect);
+        signal_agent_stop();
         agentStopPending=true;restart=reconnect;
         refresh_connected_actions();
         reset_capacity_connection({});
@@ -3417,7 +3420,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
         if(seed_only_ui_blocking()){settings_message(L"Dedicated WPS test is active or its cleanup is uncertain. Wait for terminal proof.",2);return;}
 #endif
-        if(child&&!connection_transition())signal_agent_stop(false);
+        if(child&&!connection_transition())signal_agent_stop();
         quitting=true;refresh_quit_instance();restart=false;hide_panel();settings.AppWindow().Hide();settingsVisible=false;
         cloudPreviewRequest++;
         if(cloudServer)request_cloud_media_stop();
