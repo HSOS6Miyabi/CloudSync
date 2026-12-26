@@ -65,14 +65,22 @@ fn expired_journal_reconciliation(){
     let _=stop.send(());
 }
 #[cfg(windows)]
+fn assert_native_fixture_detached(root:&Path){
+    // Product detach/unregister has already required true native absence,
+    // not merely absence of our provider identity. Recheck the public facts.
+    assert!(!cloudsync::cloud::owned_root(root).unwrap());
+    assert!(!cloudsync::cloud::explorer_registered(root).unwrap());
+    cloudsync::cloud::ensure_plain_tree(root).unwrap();
+}
+
+#[cfg(windows)]
 #[test]
 fn cloud_filter_hydration(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(t,s,url,stop)=fixture();let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
+    let(mut t,s,url,stop)=fixture();let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
+    // Retain the owned native fixture even if registration or detach is uncertain.
+    t.disable_cleanup(true);
     let mut c=Client::open(&path,&t.path().join("cloud-index"),url,TOKEN.into(),true).unwrap();
-    struct Unregister(std::path::PathBuf);
-    impl Drop for Unregister{fn drop(&mut self){let _=cloudsync::cloud::unregister(&self.0);}}
-    let cleanup=Unregister(path.clone());
     put(&s.w.root,"remote.txt",b"cloud filter test");s.refresh(true).unwrap();
     c.sync_once(true).unwrap();
     assert!(cloudsync::cloud::is_placeholder(&path.join("remote.txt")));
@@ -81,7 +89,8 @@ fn cloud_filter_hydration(){
     c.sync_once(true).unwrap();assert_eq!(get(&path,"remote.txt"),b"new remote content");
     put(&path,"remote.txt",b"local content");c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"remote.txt"),b"local content");
     fs::remove_file(s.w.root.join("remote.txt")).unwrap();s.refresh(true).unwrap();c.sync_once(true).unwrap();assert!(!path.join("remote.txt").exists());
-    drop(c);drop(cleanup);let _=stop.send(());
+    drop(c);cloudsync::cloud::detach(&path,None,None).unwrap();
+    assert_native_fixture_detached(&path);let _=stop.send(());
 }
 
 #[test]
@@ -109,9 +118,11 @@ fn pause_requests_and_activity_history(){
 #[test]
 fn cloud_filter_detach_preserves_files(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(t,s,url,stop)=fixture();let root=t.path().join("detach-root");fs::create_dir(&root).unwrap();
+    let(mut t,s,url,stop)=fixture();let root=t.path().join("detach-root");fs::create_dir(&root).unwrap();
     let root=root.canonicalize().unwrap();
     put(&s.w.root,"online.txt",b"online only");put(&s.w.root,"local.txt",b"will be edited");s.refresh(true).unwrap();
+    // Retain the owned native fixture even if registration or detach is uncertain.
+    t.disable_cleanup(true);
     let mut c=Client::open(&root,&t.path().join("detach-index"),url.clone(),TOKEN.into(),true).unwrap();
     c.sync_once(true).unwrap();
     assert!(cloudsync::cloud::owned_root(&root).unwrap());
@@ -133,6 +144,7 @@ fn cloud_filter_detach_preserves_files(){
     assert_eq!(get(&root,"online.txt"),b"online only");
     assert_eq!(get(&root,"local.txt"),b"unsynchronized local edit");
     cloudsync::cloud::detach(&root,None,None).unwrap();
+    assert_native_fixture_detached(&root);
     let _=stop.send(());
 }
 
@@ -234,15 +246,14 @@ fn stable_object_locator_survives_move_and_path_reuse(){
 #[test]
 fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(t,s,url,stop)=fixture();let root=t.path().join("cloud-moves");fs::create_dir(&root).unwrap();
+    let(mut t,s,url,stop)=fixture();let root=t.path().join("cloud-moves");fs::create_dir(&root).unwrap();
     let root=root.canonicalize().unwrap();
     let payload=vec![0x41;2*MAX_CHUNK];
     put(&s.w.root,"old/online.bin",&payload);put(&s.w.root,"old/cached.bin",&payload);
     s.refresh(true).unwrap();
+    // Retain the owned native fixture even if registration or detach is uncertain.
+    t.disable_cleanup(true);
     let mut c=Client::open(&root,&t.path().join("cloud-moves-index"),url.clone(),TOKEN.into(),true).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup{fn drop(&mut self){let _=cloudsync::cloud::unregister(&self.0);}}
-    let cleanup=Cleanup(root.clone());
     c.sync_once(true).unwrap();
     let online=root.join("old/online.bin");let cached=root.join("old/cached.bin");
     assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(),Some(0));
@@ -284,21 +295,25 @@ fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
     // placeholder is still present and a subsequent remote move is pending.
     fs::rename(s.w.root.join("remote-moved"),s.w.root.join("later")).unwrap();s.refresh(true).unwrap();
     assert_eq!(fs::read(&online).unwrap(),payload);
-    drop(c);drop(cleanup);let _=stop.send(());
+    drop(c);cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
+    assert_native_fixture_detached(&root);let _=stop.send(());
 }
 
 #[cfg(windows)]
 #[test]
 fn cloud_filter_rejects_marking_unverified_content(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(t,_s,url,stop)=fixture();let root=t.path().join("mark-content");fs::create_dir(&root).unwrap();
+    let(mut t,_s,url,stop)=fixture();let root=t.path().join("mark-content");fs::create_dir(&root).unwrap();
     let root=root.canonicalize().unwrap();
+    // Retain the owned native fixture even if registration or detach is uncertain.
+    t.disable_cleanup(true);
     let p=cloudsync::cloud::Provider::start(&root,url,TOKEN.into()).unwrap();
     fs::write(root.join("local"),b"wrong").unwrap();
     let expected=manifest(&b"right"[..]).unwrap().entry();
     assert!(p.mark(&root,"local",&expected).is_err());
     assert!(!cloudsync::cloud::is_placeholder(&root.join("local")));
-    drop(p);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
+    drop(p);cloudsync::cloud::detach(&root,None,None).unwrap();
+    assert_native_fixture_detached(&root);let _=stop.send(());
 }
 
 #[test]
@@ -353,10 +368,12 @@ fn excluded_descendant_blocks_parent_deletion(){
 #[test]
 fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(t,s,url,stop)=fixture();let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
+    let(mut t,s,url,stop)=fixture();let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
     fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
     put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);put(&s.w.root,"unchanged.bin",b"same");s.refresh(true).unwrap();
-    let mut c=Client::open(&root,&state,url,TOKEN.into(),true).unwrap();
+    // Retain the owned native fixture even if registration or detach is uncertain.
+    t.disable_cleanup(true);
+    let mut c=Client::open(&root,&state,url.clone(),TOKEN.into(),true).unwrap();
     c.sync_once(true).unwrap();
     put(&root,"private.bin",b"local only");
     fs::write(state.join("exclusions.txt"),"private.bin\nonline.bin\nunchanged.bin\n").unwrap();
@@ -375,15 +392,18 @@ fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("private.bin")).unwrap(),Some(false));
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("unchanged.bin")).unwrap(),Some(false));
     assert_eq!(get(&root,"unchanged.bin"),b"same");
-    drop(c);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
+    drop(c);cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
+    assert_native_fixture_detached(&root);let _=stop.send(());
 }
 #[cfg(windows)]
 #[test]
 fn cloud_filter_honors_shell_pin_attributes(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(t,s,url,stop)=fixture();let root=t.path().join("cloud-policy");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    let(mut t,s,url,stop)=fixture();let root=t.path().join("cloud-policy");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
     let payload=vec![7;2*MAX_CHUNK];put(&s.w.root,"file.bin",&payload);s.refresh(true).unwrap();
-    let mut c=Client::open(&root,&t.path().join("policy-index"),url,TOKEN.into(),true).unwrap();c.sync_once(true).unwrap();
+    // Retain the owned native fixture even if registration or detach is uncertain.
+    t.disable_cleanup(true);
+    let mut c=Client::open(&root,&t.path().join("policy-index"),url.clone(),TOKEN.into(),true).unwrap();c.sync_once(true).unwrap();
     let p=root.join("file.bin");
     let attrib=|a:&str,b:&str|{assert!(std::process::Command::new("attrib.exe").args([a,b]).arg(&p).status().unwrap().success());};
     attrib("+P","-U");c.sync_once(true).unwrap();
@@ -392,19 +412,24 @@ fn cloud_filter_honors_shell_pin_attributes(){
     attrib("-P","+U");c.sync_once(true).unwrap();
     assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
     assert_eq!(get(&root,"file.bin"),payload);
-    drop(c);cloudsync::cloud::unregister(&root).unwrap();let _=stop.send(());
+    drop(c);cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
+    assert_native_fixture_detached(&root);let _=stop.send(());
 }
 
 #[cfg(windows)]
 #[test]
 fn cloud_filter_shell_registration_lifecycle(){
     if std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1"){return;}
-    let(t,_s,url,stop)=fixture();let root=t.path().join("explorer-root");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    let(mut t,_s,url,stop)=fixture();let root=t.path().join("explorer-root");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    // Retain the owned native fixture even if registration or detach is uncertain.
+    t.disable_cleanup(true);
     let c=Client::open(&root,&t.path().join("explorer-index"),url,TOKEN.into(),true).unwrap();
     assert!(cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root was not registered");
     drop(c);
     assert!(cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root must persist while disconnected");
+    cloudsync::cloud::ensure_plain_tree(&root).unwrap();
     cloudsync::cloud::unregister(&root).unwrap();
+    assert_native_fixture_detached(&root);
     assert!(!cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root must be removed");
     let _=stop.send(());
 }
