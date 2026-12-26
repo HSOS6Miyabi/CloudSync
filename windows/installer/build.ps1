@@ -13,11 +13,13 @@ param(
     [string]$AgentIdentityContextPath,
     [string]$AgentIdentityContextSHA,
     [string]$ResidentWorkerReceiptPath,
-    [string]$ResidentWorkerReceiptSHA
+    [string]$ResidentWorkerReceiptSHA,
+    [string]$StageDirectory
 )
 if ([bool]$IsolatedPackageStage -ne [bool]$AgentIdentityTest) { throw 'Isolated package staging and agent identity must be explicitly opted in together' }
 if ($AgentIdentityTest -and (!$TestSigning -or $RequireSigning -or !$AgentIdentityContextPath -or !$AgentIdentityContextSHA -or !$GuiArtifactDirectory)) { throw 'Agent identity experiment requires explicit isolated GUI, owner context and TestSigning only' }
 if (!$AgentIdentityTest -and ($AgentIdentityContextPath -or $AgentIdentityContextSHA)) { throw 'Unexpected identity context without explicit opt-in' }
+if($StageDirectory -and ($AgentIdentityTest -or $ResidentWorkerReceiptPath -or $ResidentWorkerReceiptSHA)){throw 'StageDirectory is only available for ordinary machine packaging'}
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 Push-Location $root
@@ -28,6 +30,11 @@ try {
     $agent = (Resolve-Path $AgentPath).Path
     $out = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory)) }
     $stage = Join-Path $build 'installer-stage'
+    $normalMachinePackaging = !$AgentIdentityTest -and !$ResidentWorkerReceiptPath
+    if($normalMachinePackaging){
+        . (Join-Path $PSScriptRoot 'normal-machine-package-stage-guard.ps1')
+        $stage = Resolve-NormalPackageStage $build $StageDirectory
+    }
     $gui = if ($GuiArtifactDirectory) { (Resolve-Path -LiteralPath $GuiArtifactDirectory).Path } else { Join-Path $build 'Release' }
     $residentWorker = $null
     $workerStageLease = $null
@@ -81,24 +88,25 @@ try {
     } elseif($residentWorker) {
         $workerStageLease=Copy-WorkerVerifiedNormalStage $residentWorker $build $out $stage
     } else {
-        New-Item -ItemType Directory -Path $out -Force | Out-Null
-        if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-        New-Item -ItemType Directory -Path $stage,(Join-Path $stage 'crt') -Force | Out-Null
+        Initialize-NormalPackageStage $build $stage $out "CloudSync-Setup-$version-$Architecture.exe"
     }
     if (!$residentWorker) {
     foreach ($file in $guiBinaries) {
-        Copy-Item -LiteralPath (Join-Path $gui $file) -Destination $stage
+        if($normalMachinePackaging){Copy-NormalPackageFile (Join-Path $gui $file) (Join-Path $stage $file)}
+        else{Copy-Item -LiteralPath (Join-Path $gui $file) -Destination $stage}
         if($AgentIdentityTest){
             $pins=@($identityContext.pins|Where-Object name -CEQ ('release/'+$file))
             $staged=Assert-AgentIdentityOrdinary (Join-Path $stage $file) $false
             if($pins.Count-ne1-or$staged.Length-ne$pins[0].bytes-or(Get-FileHash -LiteralPath $staged.FullName -Algorithm SHA256).Hash-cne$pins[0].sha){throw 'Staged GUI artifact lineage mismatch'}
         }
     }
-    Copy-Item $agent (Join-Path $stage 'cloudsync.exe')
+    if($normalMachinePackaging){Copy-NormalPackageFile $agent (Join-Path $stage 'cloudsync.exe')}
+    else{Copy-Item $agent (Join-Path $stage 'cloudsync.exe')}
     if($residentWorker){Copy-QualifiedResidentWorker $residentWorker $stage}
     $mountHelper = Join-Path $root 'mount-helper/cloudsync-mount-helper.exe'
     if (-not (Test-Path -LiteralPath $mountHelper -PathType Leaf)) { throw 'Mount helper is missing: mount-helper/cloudsync-mount-helper.exe' }
-    Copy-Item $mountHelper (Join-Path $stage 'cloudsync-mount-helper.exe')
+    if($normalMachinePackaging){Copy-NormalPackageFile $mountHelper (Join-Path $stage 'cloudsync-mount-helper.exe')}
+    else{Copy-Item $mountHelper (Join-Path $stage 'cloudsync-mount-helper.exe')}
     # The distributable captcha helper (sdk/rust, binary nwafu-captcha) is built
     # for the same target as the agent. Cargo's default-members only build the
     # cloudsync package, so build it on demand when it is not beside the agent.
@@ -123,7 +131,8 @@ try {
     }
     if (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf)) { throw "nwafu-captcha.exe is missing: $captchaHelper" }
     $captchaAvailable = $true
-    Copy-Item $captchaHelper (Join-Path $stage 'nwafu-captcha.exe')
+    if($normalMachinePackaging){Copy-NormalPackageFile $captchaHelper (Join-Path $stage 'nwafu-captcha.exe')}
+    else{Copy-Item $captchaHelper (Join-Path $stage 'nwafu-captcha.exe')}
     # WPS native email/password login uses a Node Playwright helper (Geetest v4
     # needs the browser-generated token). Ship the helper and its vendored
     # playwright-core; Node 20+ and installed Chrome/Edge are runtime prerequisites.
@@ -131,17 +140,25 @@ try {
     $emailHelperAvailable = $false
     if (Test-Path -LiteralPath $emailHelper -PathType Container) {
         $emailStage = Join-Path $stage 'tools/wps-email-login'
-        New-Item -ItemType Directory -Path $emailStage -Force | Out-Null
+        if($normalMachinePackaging){[void](Ensure-NormalPackageDirectory (Split-Path -Parent $emailStage));[void](New-NormalPackageDirectory $emailStage)}
+        else{New-Item -ItemType Directory -Path $emailStage -Force | Out-Null}
         foreach ($item in 'wps-email-login.mjs','slotnet.mjs','package.json','package-lock.json','README.md','.gitignore') {
             $src = Join-Path $emailHelper $item
-            if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item $src $emailStage }
+            if (Test-Path -LiteralPath $src -PathType Leaf) {
+                if($normalMachinePackaging){Copy-NormalPackageFile $src (Join-Path $emailStage $item)}else{Copy-Item $src $emailStage}
+            }
         }
         $emailModel = Join-Path $emailHelper 'model'
         if (Test-Path -LiteralPath $emailModel -PathType Container) {
-            Copy-Item $emailModel (Join-Path $emailStage 'model') -Recurse -Force
+            if($normalMachinePackaging){Copy-NormalPackageTree $emailModel (Join-Path $emailStage 'model')}
+            else{Copy-Item $emailModel (Join-Path $emailStage 'model') -Recurse -Force}
         }
         $modules = Join-Path $emailHelper 'node_modules'
         if (Test-Path -LiteralPath $modules -PathType Container) {
+            if($normalMachinePackaging){
+                $dropWin = if ($Architecture -eq 'arm64') { 'x64' } else { 'arm64' }
+                Copy-NormalPackageTree $modules (Join-Path $emailStage 'node_modules') @('onnxruntime-node/bin/napi-v6/darwin','onnxruntime-node/bin/napi-v6/linux',"onnxruntime-node/bin/napi-v6/win32/$dropWin")
+            } else {
             Copy-Item $modules (Join-Path $emailStage 'node_modules') -Recurse -Force
             # onnxruntime-node bundles native runtimes for every OS/arch; keep
             # only the target Windows architecture to avoid a ~300 MB stage.
@@ -156,6 +173,7 @@ try {
                 $drop = Join-Path $ortBin "win32/$dropWin"
                 if (Test-Path -LiteralPath $drop) { Remove-Item $drop -Recurse -Force }
             }
+            }
         }
         $emailHelperAvailable = $true
     }
@@ -165,26 +183,36 @@ try {
     $yoloAvailable = $false
     if (Test-Path -LiteralPath $yoloHelper -PathType Container) {
         $yoloStage = Join-Path $stage 'tools/captcha-yolo'
-        New-Item -ItemType Directory -Path $yoloStage -Force | Out-Null
+        if($normalMachinePackaging){[void](Ensure-NormalPackageDirectory (Split-Path -Parent $yoloStage));[void](New-NormalPackageDirectory $yoloStage)}
+        else{New-Item -ItemType Directory -Path $yoloStage -Force | Out-Null}
         foreach ($item in 'models','scripts','bin','tests') {
             $src = Join-Path $yoloHelper $item
-            if (Test-Path -LiteralPath $src) { Copy-Item $src (Join-Path $yoloStage $item) -Recurse -Force }
+            if (Test-Path -LiteralPath $src) {
+                if($normalMachinePackaging){Copy-NormalPackageTree $src (Join-Path $yoloStage $item)}else{Copy-Item $src (Join-Path $yoloStage $item) -Recurse -Force}
+            }
         }
         foreach ($item in 'README.md','NOTICE.md','LICENSE-MIT.txt','LICENSE-AGPL-3.0.txt','requirements.txt') {
             $src = Join-Path $yoloHelper $item
-            if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item $src $yoloStage }
+            if (Test-Path -LiteralPath $src -PathType Leaf) {
+                if($normalMachinePackaging){Copy-NormalPackageFile $src (Join-Path $yoloStage $item)}else{Copy-Item $src $yoloStage}
+            }
         }
         $yoloAvailable = $true
     }
-    Copy-Item "$PSScriptRoot/register-shell.ps1" $stage
-    Copy-Item "$PSScriptRoot/register-thumbnail-class.ps1" $stage
-    Copy-Item "$PSScriptRoot/unmount-drives.ps1" $stage
+    foreach($name in 'register-shell.ps1','register-thumbnail-class.ps1','unmount-drives.ps1'){
+        if($normalMachinePackaging){Copy-NormalPackageFile (Join-Path $PSScriptRoot $name) (Join-Path $stage $name)}
+        else{Copy-Item (Join-Path $PSScriptRoot $name) $stage}
+    }
     & "$root/windows/assets/make-assets.ps1" -OutputDirectory $stage
 
     # Embed the Microsoft redistributable for offline installation.
     $runtime = Join-Path $stage "WindowsAppRuntimeInstall-$Architecture.exe"
-    if ($RuntimeInstaller) { Copy-Item (Resolve-Path $RuntimeInstaller).Path $runtime }
+    if ($RuntimeInstaller) {
+        if($normalMachinePackaging){Copy-NormalPackageFile (Resolve-Path -LiteralPath $RuntimeInstaller).Path $runtime}
+        else{Copy-Item (Resolve-Path $RuntimeInstaller).Path $runtime}
+    }
     else {
+        if($normalMachinePackaging){Assert-NormalPackageAbsent $runtime}
         Invoke-WebRequest -Uri "https://aka.ms/windowsappsdk/1.8/1.8.260921001/windowsappruntimeinstall-$Architecture.exe" -OutFile $runtime
     }
     $sig = Get-AuthenticodeSignature $runtime
@@ -206,7 +234,10 @@ try {
     if (-not $crt) { throw "MSVC $Architecture redistributable directory not found" }
     $crtFiles = @(Get-ChildItem $crt.FullName -File -Filter '*.dll')
     if (-not ($crtFiles.Name -contains 'vcruntime140.dll')) { throw 'MSVC runtime is incomplete' }
-    foreach ($dll in $crtFiles) { Copy-Item $dll.FullName (Join-Path $stage 'crt') }
+    foreach ($dll in $crtFiles) {
+        if($normalMachinePackaging){Copy-NormalPackageFile $dll.FullName (Join-Path (Join-Path $stage 'crt') $dll.Name)}
+        else{Copy-Item $dll.FullName (Join-Path $stage 'crt')}
+    }
 
     } else {
         # Already copied exact sealed stage: no normal discovery/download,
@@ -379,6 +410,10 @@ try {
             if(@(Get-ChildItem -LiteralPath $out -Force).Count-ne1){throw 'Unexpected output before compiler'}
             if(Test-Path -LiteralPath (Join-Path $out "CloudSync-Setup-$version-$Architecture.exe")){throw 'Installer output occupied'}
         }
+        if($normalMachinePackaging){
+            Assert-NormalPackageAbsent (Join-Path $out "CloudSync-Setup-$version-$Architecture.exe")
+            Assert-NormalPackageAbsent (Join-Path $out "CloudSync-Setup-$version-$Architecture.exe.sha256")
+        }
         Write-Host "Compiling $Architecture installer, version $version"
         & $InnoCompiler @args $installerScript
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed: $LASTEXITCODE" }
@@ -409,7 +444,14 @@ try {
         return
     }
     $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $([IO.Path]::GetFileName($setup))" | Set-Content -Encoding ascii "$setup.sha256"
+    if($normalMachinePackaging){
+        Assert-NormalPackageAbsent "$setup.sha256"
+        $bytes=[Text.Encoding]::ASCII.GetBytes("$hash  $([IO.Path]::GetFileName($setup))"+[Environment]::NewLine)
+        $published=[IO.File]::Open("$setup.sha256",[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try{$published.Write($bytes);$published.Flush($true)}finally{$published.Dispose()}
+    }else{
+        "$hash  $([IO.Path]::GetFileName($setup))" | Set-Content -Encoding ascii "$setup.sha256"
+    }
     Write-Host "Installer: $setup"
     Write-Host "SHA256: $hash"
 } finally { if($workerStageLease){Close-WorkerStage $workerStageLease}; Pop-Location }
