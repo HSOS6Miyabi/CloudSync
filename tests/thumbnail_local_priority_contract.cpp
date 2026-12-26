@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 using cloudsync::shell_thumbnail_dispatch::try_saved_handlers;
-using cloudsync::wps_thumbnail_policy::wps_policy_from_options;
+using ::cloudsync_desktop_thumbnail_policy::wps_policy_from_options;
 static void require(bool value){if(!value)throw std::runtime_error("thumbnail local ordering contract failed");}
 int main(){
     using Opt=std::optional<int>;
@@ -24,7 +24,7 @@ int main(){
     verify(1,{},true,0,{1},0,false);
     verify({},{},true,0,{},0,false);
     require(wps_policy_from_options(L"",L"")==L"local_first");
-    require(wps_policy_from_options(L"  \t",L"\r\n")==cloudsync::wps_thumbnail_policy::desktop_default);
+    require(wps_policy_from_options(L"  \t",L"\r\n")==::cloudsync_desktop_thumbnail_policy::desktop_default);
     require(wps_policy_from_options(L"cloud_first",L"false")==L"cloud_first");
     require(wps_policy_from_options(L" LOCAL_ONLY ",L"true")==L"local");
     require(wps_policy_from_options(L"Prefer_Local",L"true")==L"local_first");

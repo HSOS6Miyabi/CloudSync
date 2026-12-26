@@ -286,7 +286,7 @@ std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring co
     }
     if(candidate)append_wps_candidate_environment(entries,*candidate);
     entries.push_back(L"CLOUDSYNC_TOKEN="+token);entries.push_back(L"RESTIC_PASSWORD="+password);entries.push_back(L"CLOUDSYNC_DESKTOP_PROFILE="+profileId);
-    if(!wpsStorage.empty()){entries.push_back(L"CLOUDSYNC_WPS_STORAGE="+wpsStorage);entries.push_back(L"CLOUDSYNC_WPS_THUMBNAIL_POLICY="+std::wstring(cloudsync::wps_thumbnail_policy::desktop_default));}
+    if(!wpsStorage.empty()){entries.push_back(L"CLOUDSYNC_WPS_STORAGE="+wpsStorage);entries.push_back(L"CLOUDSYNC_WPS_THUMBNAIL_POLICY="+std::wstring(::cloudsync_desktop_thumbnail_policy::desktop_default));}
     std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> out;for(auto const& s:entries){out.insert(out.end(),s.begin(),s.end());out.push_back(0);}out.push_back(0);
     for(auto& entry:entries)SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));
@@ -1263,7 +1263,7 @@ std::wstring normalize_cloud_file_path(std::wstring raw,fs::path const& root){
     return out;
 }
 // Shared pure policy resolver matches the actual Desktop child default.
-using cloudsync::wps_thumbnail_policy::wps_policy_from_options;
+using ::cloudsync_desktop_thumbnail_policy::wps_policy_from_options;
 std::wstring wps_thumbnail_policy(std::wstring const& config){
     try{
         auto json=read_storage_json(fs::path(config));

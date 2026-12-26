@@ -1,7 +1,9 @@
 #pragma once
 #include <string>
 #include <utility>
-namespace cloudsync::wps_thumbnail_policy {
+// Desktop includes older WPS helpers inside its anonymous namespace.
+// A separate global namespace avoids making their existing cloudsync ambiguous.
+namespace cloudsync_desktop_thumbnail_policy {
 inline constexpr wchar_t desktop_default[]=L"local_first";
 // Mirror SDK aliases and Unicode whitespace. When neither explicit option
 // exists, the Desktop media child defaults to local_first.
