@@ -209,7 +209,11 @@ fn shared_full_refresh_does_not_prune_owner_history(){
     fs::create_dir(&root).unwrap();
     let old=b"ordinary retained owner history";let new=b"ordinary current visible content";
     let adjacent=b"ordinary untouched neighbor";
-    fs::write(root.join("item.bin"),old).unwrap();fs::write(root.join("neighbor.bin"),adjacent).unwrap();
+    #[cfg(windows)]
+    crate::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
+    #[cfg(not(windows))]
+    fs::write(root.join("item.bin"),old).unwrap();
+    fs::write(root.join("neighbor.bin"),adjacent).unwrap();
     let policy=crate::storage::Policy{history_bytes:1,..Default::default()};
     let owner=Server::open_with_policy(&root,&state,"isolated-history-fixture".into(),policy.clone()).unwrap();
     let manifest=manifest(&new[..]).unwrap();
@@ -1185,6 +1189,9 @@ fn ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history(){
     let old=b"ordinary prior index fixture";
     let new=b"ordinary current index fixture";
     let neighbor=b"ordinary unchanged neighbor";
+    #[cfg(windows)]
+    crate::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
+    #[cfg(not(windows))]
     fs::write(root.join("item.bin"),old).unwrap();
     fs::write(root.join("neighbor.bin"),neighbor).unwrap();
     let owner=Server::open(&root,&state,"isolated-index-fixture".into()).unwrap();
@@ -1263,6 +1270,9 @@ fn upload_description_private_write_failure_preserves_owned_resume_and_existing_
     let root=t.path().join("files");let state=t.path().join("state");
     fs::create_dir(&root).unwrap();
     let old=b"ordinary old descriptor fixture";let new=b"ordinary new descriptor fixture";
+    #[cfg(windows)]
+    crate::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
+    #[cfg(not(windows))]
     fs::write(root.join("item.bin"),old).unwrap();
     let owner=Server::open(&root,&state,"isolated-upload-description-fixture".into()).unwrap();
     let manifest=manifest(&new[..]).unwrap();
@@ -1398,6 +1408,9 @@ fn committed_upload_cleanup_keeps_description_until_data_is_cleared(){
     let root=t.path().join("files");let state=t.path().join("state");
     fs::create_dir(&root).unwrap();
     let old=b"ordinary committed old";let new=b"ordinary committed new fixture";
+    #[cfg(windows)]
+    crate::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
+    #[cfg(not(windows))]
     fs::write(root.join("item.bin"),old).unwrap();
     let owner=Server::open(&root,&state,"isolated-committed-cleanup-fixture".into()).unwrap();
     let manifest=manifest(&new[..]).unwrap();

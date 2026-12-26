@@ -427,6 +427,32 @@
     Ok(std::slice::from_raw_parts(text,len as usize).to_vec())
    }
   }
+  // Positive server history fixtures need a current-user-owned initial file.
+  // Restrict this test-only helper to the fresh TempDir's conventional child;
+  // never re-own an existing leaf or weaken the real imported-file guard.
+  #[cfg(test)]
+  pub(crate) fn fixture_create_owned_server_import(t:&tempfile::TempDir,bytes:&[u8])->Result<()>{
+   use std::io::{Read,Seek,SeekFrom,Write};
+   use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_NORMAL};
+   let root=t.path().join("files");ordinary(t.path(),true)?;ordinary(&root,true)?;
+   let root=root.canonicalize()?;
+   ensure!(root.parent()==Some(t.path().canonicalize()?.as_path()),"unexpected owned fixture root");
+   let dest=root.join("item.bin");
+   ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fixture import name unavailable");
+   // Compare native group and DACL inheritance with an ordinary owned
+   // sibling. Its NamedTempFile is an independent fresh test object.
+   let reference=tempfile::Builder::new().prefix("fixture-inherited-acl-").tempfile_in(&root)?;
+   let expected=fixture_server_group_dacl(reference.as_file())?;
+   let mut file=create_server_fresh_child(&dest,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL)?;
+   let id=locked_id(&file)?;let acl=acl_fingerprint_handle(&file)?;
+   locked_path_matches(&file,&dest)?;
+   ensure!(file.metadata()?.len()==0&&fixture_server_group_dacl(&file)?==expected,"fixture initial group or DACL changed");
+   file.write_all(bytes)?;file.sync_all()?;file.seek(SeekFrom::Start(0))?;
+   let mut readback=Vec::new();file.read_to_end(&mut readback)?;
+   ensure!(readback.as_slice()==bytes&&locked_id(&file)?==id&&acl_fingerprint_handle(&file)?==acl&&fixture_server_group_dacl(&file)?==expected,"fixture import changed");
+   locked_path_matches(&file,&dest)?;
+   drop(file);reference.close()?;Ok(())
+  }
   // Create only a new, empty, journal-bound sibling from an already locked
   // and current-user-private source descriptor. No existing ACL is changed.
   // Caller verifies exact owner/group/DACL before writing any content.
