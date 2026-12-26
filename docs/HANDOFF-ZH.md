@@ -1,5 +1,62 @@
 # CloudSync 交接手册（2026-12-26）
 
+## 接手先读
+
+截至 2026-12-26，产品基线为 [4e715c6](https://github.com/HSOS6Miyabi/CloudSync/commit/4e715c65f2907e4bc267a60f880e6fade8aa49cb)，已推送 GitHub `main`。从 `d0f739a` 到此版本共 78 个提交。后续文档提交不改变程序。项目许可证见 [MITNC-1.0](../LICENSE)。当前交付为 Windows x64 Debug 试用版，**尚未完成发行验收**。下文旧提交、旧安装包及 Release 命令保留作历史复现依据。
+
+**第一项工作是在全机空闲的独立 Windows 11 环境验证移除工作区。** 原开发机有旧版客户端和代理运行。占用时拒绝移除已验证，不能用这项结果推断空闲时会成功。不要结束用户进程、清空登录配置或删除锁文件来取得通过结果。
+
+| 用户操作 | 应有行为 | 已有证据和缺口 |
+| --- | --- | --- |
+| 断开同步 | 停止当前同步，保留文件、索引和凭据，下次启动不自动重连。仍需手动连接。 | 中文桌面已验证暂停、断开、重连、恢复与目录替换拦截。断开不会主动下载全部云端文件。 |
+| 保留本地文件并反注册 | 将占位文件还原成普通文件，解除 Cloud Filter 和资源管理器登记。遇到占用、身份不符或未决操作时停止。 | 真实 WPS 运行中分离、停止后独立反注册和重复反注册均通过。三份文件各 131385 字节，哈希一致。 |
+| 移除工作区 | 停用同步任务和自启，保留退役记录、文件、索引、凭据和云端数据。符合条件的 WPS 工作区可选择把核实过的副本移至恢复目录。 | 首次连接失败相关的 29 项单元和 7 项 Windows 集成测试通过。取消和占用时保留原状已通过。空闲成功移除仍待端到端验收。 |
+| 点击通知 | 只向发出通知且仍存活的工作区转发“查看活动”或“打开文件夹”。 | 运行中和 COM 独立激活共四次系统通知中心操作通过。使用独立测试程序，未操作真实同步目录。 |
+
+### 取得代码与本地 Debug 构建
+
+从 GitHub 新建工作目录。已有仓库可用独立 worktree，避免把旧试验修改带入验收。以下命令使用 PowerShell 7.4+、Rust MSVC x64、VS 2026 C++ 工具链、Windows SDK、CMake 和 WinApp CLI。需预备锁定的 Cargo 依赖和 Windows App SDK 资产。缺少缓存时先按项目依赖清单恢复，CMake 配置可能联网。96 为并行上限，内存不足时降低。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+git clone https://github.com/HSOS6Miyabi/CloudSync.git CloudSync-takeover
+if ($LASTEXITCODE) { throw 'clone failed' }
+Set-Location CloudSync-takeover
+git merge-base --is-ancestor 4e715c65f2907e4bc267a60f880e6fade8aa49cb HEAD
+if ($LASTEXITCODE) { throw 'missing handoff baseline' }
+git status --short
+$out = Join-Path $env:LOCALAPPDATA ("CS-build-" + [guid]::NewGuid().ToString('N'))
+$env:CARGO_TARGET_DIR = "$out/rust"
+$env:CARGO_PROFILE_DEV_OPT_LEVEL = '0'
+cargo build --locked -j 96 -p cloudsync -p wps365-sdk --bin cloudsync --bin nwafu-captcha
+if ($LASTEXITCODE) { throw 'cargo build failed' }
+cmake -S windows -B "$out/gui" -G 'Visual Studio 18 2026' -A x64
+if ($LASTEXITCODE) { throw 'configure failed' }
+cmake --build "$out/gui" --config Debug --parallel 96 --target CloudSyncDesktop CloudSyncNotificationPayloadTest CloudSyncNotificationRoutingTest CloudSyncNotificationLiveTest
+if ($LASTEXITCODE) { throw 'desktop build failed' }
+```
+
+这是默认功能的开发构建入口，未在空白机器完整重演。Rust 代理位于 `$out/rust/debug`，桌面程序位于 `$out/gui/Debug`。运行桌面工作区测试时应使用含同版代理、辅助程序及运行库的完整目录。单独生成的 GUI 文件不能代替整套程序。安装包依赖见下文“Windows 安装包依赖验收”。
+
+### 首轮验收顺序
+
+1. 在隔离的 Windows 交互桌面，将 `$app` 设为配套程序目录。每项单独检查退出码。保留脚本打印的 Evidence 路径。CLI 返回 77 代表被占用或跳过，不能记为成功。
+2. 先完成以下三项。通过条件包括原文件和索引内容不变、退役状态明确、旧配置无法重连、同名新工作区使用独立标识。若失败，记录提交、系统版本、命令、退出码和脱敏日志。
+3. 再验证下文的 WPS 分离和通知按钮。真实 WPS 使用独立测试目录，保存登录配置，禁止把凭据、会话或用户索引提交到仓库。已保存 WPS 存储的连接检查采用只读路径，不能据此判定上传、回收或还原成功。
+
+```powershell
+pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli "$app/cloudsync.exe"
+pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli "$app/cloudsync.exe" -VerifyUnstarted
+pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable "$app/CloudSyncDesktop.exe" -Expected idle -Language zh-CN
+```
+
+### 修改入口与交付边界
+
+- 桌面动作与启动分派从 [windows/main.cpp](../windows/main.cpp) 查起。工作区登记、目录身份和退役逻辑见 [src/workspaces.rs](../src/workspaces.rs)。命令入口见 [src/main.rs](../src/main.rs)。Windows 分离流程见 [src/cloud_windows.rs](../src/cloud_windows.rs)，系统反注册调用见 [native/cloud.cpp](../native/cloud.cpp)。通知见 [desktop_notifications.h](../windows/desktop_notifications.h)。
+- 本次桌面 Debug 重编后通过隔离 `--smoke-test`。其余打包组件沿用上一轮 `8c7b278` 的输入。安装器编译完成，SHA-256 为 `BBD4C191F0784B51EF0A52D56EE45BE51338B975C22281DD79AEB79B998ECB42`。未签名，未在真实机器安装、升级或卸载。旧版安装包的成员核对结果仅适用于旧版。
+- 原开发机主目录还有 7 个已跟踪文件的本地修改和 69 个未跟踪文件，含实验代码、文档、证据文件和临时锁。它们未进入上述产品基线。接手时逐项对照主线审查，分支验证后再合并，不要整目录覆盖或执行 `git clean`。
+- 空闲移除之后，优先完成真实 WPS 长期续期与跨设备恢复、回收和还原，以及干净机器安装升级卸载。资源管理器、缩略图、协议和签名工作按文末待办推进。
+
 ## 工作区生命周期和按需文件
 
 - “断开”记录手动断开意图，保留文件、索引和凭据。下次启动不自动连接。用户发起连接并成功启动代理后解除这个限制。停止期间禁止重连和分离并发排队。
@@ -138,14 +195,14 @@ Windows 本地 Debug 出包时，CMake 配置需指定 `-DCMAKE_MSVC_RUNTIME_LIB
 - Direct 在归档和发布两个阶段退出子进程后均可重新打开并保持待核对状态。反向发布仍需单独启用和验收。
 - SDK 库测试 110 通过、2 忽略。WPS 合成回环 47 通过，默认配置 20 通过，独立目录路由测试 6 通过。以上分批验证，未执行签名发行。
 
-## 源码版本与交付边界
+## 历史版本与交付边界（f7bb8e6）
 
 - 本次整合的产品源码：`f7bb8e6a2363ddea9efde9fb452c22ffab77c172`（同源 Windows x64 试用安装包）。
 - Java SDK：`41852f7745dde8cf993be29b3faa52b19bc531df`，合入提交 `05e245602b03136abbcc6da43de56b3b9bea0b74`。Java 两项独立测试通过；合并后的整树尚未重新出包。
 - 主工作目录保留了此前未提交变更；未审定候选没有被批量加入主线。
 - 试用包版本 `0.1.0`，249,591,738 字节，SHA-256 `A2A66BBB93A82D58A7ABC1EA7623EE460F8082333EC101436706A3B8275A7FF6`。未签名、未用于实际全局安装验收，也不含可选 Resident Worker 和 sparse MSIX。
 
-## 当前实际验证
+## 历史验收记录（以文首增量为准）
 
 | 验收 | 结果及范围 |
 |---|---|
@@ -158,7 +215,7 @@ Windows 本地 Debug 出包时，CMake 配置需指定 `-DCMAKE_MSVC_RUNTIME_LIB
 | Server 数据完整性 | R4 特定 3/3 及补充 4/4 合成测试通过（SQLite 历史、上传失败恢复、共享刷新、恢复边界） |
 | Java SDK | 已独立测试可选秒传和 NIO 缓冲区优化；保留旧 API/默认配置/会话契约 |
 
-## 开发和构建入口
+## 历史 Release 构建入口
 
 - 同步引擎、IPC、HTTP Server、索引：`src/`、`native/`、根目录 `Cargo.toml`。
 - 桌面及 Explorer：`windows/CMakeLists.txt`、`windows/main.cpp`、`windows/setup_wizard.h`、`native/shell.cpp`。
