@@ -2344,9 +2344,22 @@ mod windows_cloud {
         fs::write(&local,&bytes).unwrap();
         fs::write(state.join("exclusions.txt"),"path:Team/excluded-remote.bin\npath:Team/first/excluded-local.txt\n").unwrap();
         sync.sync(true).unwrap();
+        // SYNC_TRANSFER_STATUS (shobjidl_core.h): STS_EXCLUDED = 0x100.
+        // A correct CF pin alone does not prove the Shell status column.
+        // Require an actual UInt32 property, never treat unavailable as clear.
+        const STS_EXCLUDED:u32=0x100;
+        let check_shell_exclusion=|p:&Path,expected:bool,label:&str|{
+            match cloudsync::cloud::shell_read_sync_flags(p){
+                Ok(Some(flags))=>assert_eq!(flags&STS_EXCLUDED!=0,expected,"{label}: unexpected native STS_EXCLUDED (flags={flags:#x})"),
+                Ok(None)=>panic!("{label}: HOLD, native SyncTransferStatus property unavailable"),
+                Err(error)=>panic!("{label}: HOLD, native SyncTransferStatus read failed: {error:#}"),
+            }
+        };
         assert_eq!(cloudsync::cloud::placeholder_is_excluded(&remote).unwrap(),Some(true));
+        check_shell_exclusion(&remote,true,"excluded online-only file");
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&remote).unwrap(),Some(0),"excluding online-only must not fetch");
         assert_eq!(cloudsync::cloud::placeholder_is_excluded(&local).unwrap(),Some(true));
+        check_shell_exclusion(&local,true,"excluded local file");
         assert_eq!(fs::read(&local).unwrap(),bytes);
         assert_eq!(mock.blob_requests().len(),blobs);
         assert_eq!(mock.commits().len(),commits,"excluded local file must not upload");
@@ -2426,8 +2439,10 @@ mod windows_cloud {
         fs::write(state.join("exclusions.txt"),"").unwrap();
         sync.sync(true).unwrap();
         assert_eq!(cloudsync::cloud::placeholder_is_excluded(&remote).unwrap(),Some(false));
+        check_shell_exclusion(&remote,false,"re-included online-only file");
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&remote).unwrap(),Some(0));
         assert_eq!(cloudsync::cloud::placeholder_is_excluded(&local).unwrap(),Some(false));
+        check_shell_exclusion(&local,false,"re-included local file");
         assert!(placeholder_clean(&local,"Team/first/excluded-local.txt"));
         assert_eq!(mock.content(remote_id),remote_bytes);
         sync.detach().unwrap();
