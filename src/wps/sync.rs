@@ -3528,7 +3528,8 @@ impl WpsSync {
             bail!("saved-seed held archive unsupported");
         }else{
             ensure!(self.seed_only_scope.is_none(),"saved-seed archive must use held stage");
-            let mut t=tempfile::NamedTempFile::new_in(p.parent().context("archive parent")?)?;
+            #[cfg(windows)] let mut t=tempfile::Builder::new().make_in(p.parent().context("archive parent")?,crate::managed_local_security::create_wps_upload_archive_child)?;
+            #[cfg(not(windows))] let mut t=tempfile::NamedTempFile::new_in(p.parent().context("archive parent")?)?;
             let mut input=fs::File::open(source.context("upload archive source unavailable")?)?;
             let got=crate::ordinary_file::copy_checked(&mut input,&mut t,size)?;
             ensure!(got.digest==hash&&got.size==size,"upload source changed before archiving");t.as_file().sync_all()?;

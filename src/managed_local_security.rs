@@ -199,7 +199,7 @@
   // and the existing held-file qualification still runs before any bytes.
   fn create_current_user_private_child(p:&Path,access:u32,share:u32,flags:u32)->std::io::Result<File>{
    use std::{io,os::windows::io::FromRawHandle};
-   use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL}};
+   use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,FILE_ATTRIBUTE_TEMPORARY}};
    let invalid=||io::Error::other("private child qualification failed");
    let parent=p.parent().filter(|_|p.is_absolute()&&p.file_name().is_some()).ok_or_else(invalid)?;
    private_dir(parent).map_err(|_|invalid())?;
@@ -219,7 +219,9 @@
     }
     let _descriptor=Local(sd);
     let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
-    let h=CreateFileW(wide(p).as_ptr(),access,share,&attrs,CREATE_NEW,flags|FILE_ATTRIBUTE_NORMAL,null_mut());
+    // NORMAL is valid only in the absence of another file attribute.
+    let attributes=if flags&FILE_ATTRIBUTE_TEMPORARY!=0{flags}else{flags|FILE_ATTRIBUTE_NORMAL};
+    let h=CreateFileW(wide(p).as_ptr(),access,share,&attrs,CREATE_NEW,attributes,null_mut());
     if h==INVALID_HANDLE_VALUE{return Err(io::Error::last_os_error())}
     File::from_raw_handle(h as _)
    };
@@ -251,6 +253,51 @@
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
    // Preserve the existing saved-seed move-stage rights and exclusive share.
    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT)
+  }
+  pub(crate) fn create_wps_upload_archive_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_TEMPORARY};
+   // Match tempfile 3.27 named Windows staging: read/write, sharing all,
+   // temporary attribute, and no DELETE access. Qualify owner before bytes.
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_TEMPORARY)
+  }
+  #[cfg(test)]
+  #[test]
+  fn wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber()->Result<()>{
+   use std::io::{Read,Write};
+   use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+   let t=tempfile::tempdir()?;let root=t.path().canonicalize()?;
+   let parent=root.join("wps-upload-history-v1");create_private(&parent)?;
+   // The already qualified explicit-owner history child has the ordinary
+   // inherited group/DACL proven by the separate private-child fixture.
+   let reference=create_wps_history_child(&parent.join("reference"))?;
+   let acl=acl_fingerprint_handle(&reference)?;drop(reference);
+   let mut stage=tempfile::Builder::new().make_in(&parent,create_wps_upload_archive_child)?;
+   private_file_locked(stage.as_file())?;
+   let id=locked_id(stage.as_file())?;
+   ensure!(stage.as_file().metadata()?.len()==0&&stage.as_file().metadata()?.file_attributes()&FILE_ATTRIBUTE_TEMPORARY!=0,
+    "new archive must be empty and temporary");
+   ensure!(acl_fingerprint_handle(stage.as_file())?==acl,"archive inherited security differs");
+   let held_path=stage.path().to_owned();
+   ensure!(create_wps_upload_archive_child(&held_path).err().is_some_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists),"archive staging collision not refused");
+   stage.write_all(b"synthetic archive bytes")?;stage.as_file().sync_all()?;private_file(stage.path())?;
+   let dest=parent.join("revision");
+   let file=stage.persist_noclobber(&dest).map_err(|e|e.error)?;drop(file);
+   let mut published=private_archive_locked(&dest)?;
+   let mut bytes=Vec::new();published.read_to_end(&mut bytes)?;
+   ensure!(bytes==b"synthetic archive bytes"&&locked_id(&published)?==id&&acl_fingerprint_handle(&published)?==acl,
+    "archive publication identity, bytes or ACL changed");
+   ensure!(published.metadata()?.file_attributes()&FILE_ATTRIBUTE_TEMPORARY==0,"archive persisted as temporary");
+   drop(published);
+   // A second candidate must not replace the first published revision.
+   let mut next=tempfile::Builder::new().make_in(&parent,create_wps_upload_archive_child)?;
+   next.write_all(b"different synthetic bytes")?;next.as_file().sync_all()?;
+   ensure!(next.persist_noclobber(&dest).is_err(),"archive no-clobber violated");
+   ensure!(fs::read(&dest)?==b"synthetic archive bytes"&&identity(&dest,false)?==id,"occupied archive changed");
+   let unqualified=root.join("unqualified");fs::create_dir(&unqualified)?;
+   ensure!(private_dir(&unqualified).is_err(),"ordinary parent unexpectedly qualified");
+   let leaf=unqualified.join("candidate");
+   ensure!(create_wps_upload_archive_child(&leaf).is_err()&&fs::symlink_metadata(&leaf).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unqualified parent created archive");
+   Ok(())
   }
   #[cfg(test)]
   #[test]
