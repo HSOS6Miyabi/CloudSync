@@ -623,6 +623,10 @@ impl Server{
     // a complete independent publish candidate before any live-file mutation.
     // The original verified upload remains immutable during unknown outcomes.
     fn prepare_independent_upload_publish(&self,u:&Upload)->Result<String>{
+        self.prepare_independent_upload_publish_inner(u,#[cfg(all(test,windows))] None)
+    }
+    fn prepare_independent_upload_publish_inner(&self,u:&Upload,
+        #[cfg(all(test,windows))] observation:Option<&crate::managed_local_security::StageAclSink>)->Result<String>{
         let id=&u.mutation.id;
         let source=self.upload_path(id)?;let candidate=self.upload_publish_path(id)?;
         self.require_no_upload_publish_candidate(id)?;
@@ -632,6 +636,13 @@ impl Server{
             "insufficient free space for independent upload publication");
         // Existing exact same-held, same-ACL, distinct-identity and no-clobber
         // copy; original upload's wire entry has no filesystem identity.
+        #[cfg(all(test,windows))]
+        if let Some(sink)=observation{
+            self.w.independent_upload_copy_observed(&source,&candidate,&u.manifest.entry().wire(),sink)?;
+        }else{
+            self.w.independent_history_copy(&source,&candidate,&u.manifest.entry().wire(),false,false)?;
+        }
+        #[cfg(not(all(test,windows)))]
         self.w.independent_history_copy(&source,&candidate,&u.manifest.entry().wire(),false,false)?;
         drop(reservation);
         Ok(format!("publish-{id}"))
@@ -1946,5 +1957,46 @@ fn committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chun
         assert!(crate::storage::list(&db,None,None,16)?.is_empty());
     }
     drop(server);t.disable_cleanup(false);
+    Ok(())
+}
+
+/// Explicit disposable hosted diagnostic, not a successful publication or an
+/// authority change. The original exact held ACL query supplies its evidence.
+#[cfg(all(test,windows))]
+#[test]
+#[ignore = "explicit hosted owned server ACL observation only"]
+fn owned_server_upload_stage_acl_witness()->Result<()>{
+    use crate::managed_local_security::{StageAclPhase,StageAclSink};
+    ensure!(std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true")
+        &&std::env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted")
+        &&std::env::var("CLOUDSYNC_OWN_SERVER_STAGE_ACL_WITNESS").as_deref()==Ok("1"),
+        "explicit disposable hosted diagnostic only");
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let server=Server::open(&root,&state,"owned-stage-acl-diagnostic".into())?;
+    let payload=b"synthetic upload stage witness";let manifest=manifest(&payload[..])?;
+    let (epoch,seq)={let db=server.db.lock().unwrap();(db.epoch()?,db.seq()?)};
+    let m=Mutation{id:digest(b"owned stage ACL diagnostic"),path:"new.bin".into(),epoch,basis:0,entry:manifest.entry()};
+    let u=Upload{mutation:m.clone(),manifest};
+    let missing=server.prepare_upload(u.clone())?;
+    for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&payload[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+    let original=server.upload_path(&m.id)?;let candidate=server.upload_publish_path(&m.id)?;
+    let description=server.upload_info(&m.id)?;let info=fs::read(&description)?;
+    let sink=StageAclSink::default();
+    let result={let _upload=server.upload_lock(&m.id)?.write().unwrap();let _db=server.db.lock().unwrap();
+        server.prepare_independent_upload_publish_inner(&u,Some(&sink))};
+    let rows=sink.into_inner();
+    ensure!(matches!(rows.first(),Some(r) if r.phase==StageAclPhase::UploadSource),"exact source security query not observed");
+    ensure!(rows.len()<=3&&rows.iter().enumerate().all(|(i,r)|r.phase==[StageAclPhase::UploadSource,StageAclPhase::NewCandidate,StageAclPhase::PublishedCandidate][i]),"unexpected diagnostic phase sequence");
+    for r in &rows{
+        let tri=|v:Option<bool>|match v{Some(true)=>"true",Some(false)=>"false",None=>"unknown"};
+        let phase=match r.phase{StageAclPhase::UploadSource=>"source",StageAclPhase::NewCandidate=>"new_candidate",StageAclPhase::PublishedCandidate=>"published_candidate"};
+        println!("OWN_SERVER_STAGE_ACL phase={} query_ok={} descriptor={} owner={} group={} dacl={} owner_valid={} group_valid={} owner_matches_user={}",phase,r.query_ok,tri(r.descriptor_present),tri(r.owner_present),tri(r.group_present),tri(r.dacl_present),tri(r.owner_valid),tri(r.group_valid),tri(r.owner_matches_user));
+    }
+    println!("OWN_SERVER_STAGE_ACL publication_prepared={} business_acceptance=false",result.is_ok());
+    if result.is_ok(){ensure!(rows.len()==3&&fs::read(&candidate)?==payload,"successful prepare missing exact candidate evidence");}
+    else if rows.len()==1{ensure!(!candidate.exists(),"source refusal unexpectedly created publication candidate");}
+    ensure!(fs::read(&original)?==payload&&fs::read(&description)?==info&&!root.join("new.bin").exists(),"diagnostic changed original or live target");
+    let db=server.db.lock().unwrap();ensure!(db.seq()?==seq&&db.pending()?.is_none()&&db.receipt(&m)?.is_none(),"diagnostic reached publication journal");
     Ok(())
 }

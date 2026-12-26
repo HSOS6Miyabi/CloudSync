@@ -297,10 +297,40 @@
   pub fn private_archive_locked(p:&Path)->Result<File>{ordinary(p,false)?;local_ntfs(p)?;let f=fs::OpenOptions::new().read(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;let _=locked_id(&f)?;locked_path_matches(&f,p)?;private_acl_handle(&f,false)?;Ok(f)}
   pub fn locked_id(f:&File)->Result<String>{unsafe{let mut i:BY_HANDLE_FILE_INFORMATION=std::mem::zeroed();ensure!(GetFileInformationByHandle(f.as_raw_handle() as _,&mut i)!=0&&i.dwFileAttributes&0x410==0&&i.nNumberOfLinks==1,"unsafe linked/changed locked file");Ok(format!("{:08x}:{:08x}{:08x}",i.dwVolumeSerialNumber,i.nFileIndexHigh,i.nFileIndexLow))}}
   pub fn acl_is_protected(f:&File)->Result<bool>{unsafe{let(mut acl,mut sd):(*mut ACL,*mut c_void)=(null_mut(),null_mut());let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,null_mut(),null_mut(),&mut acl,null_mut(),&mut sd);let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!acl.is_null(),"DACL unavailable");let(mut control,mut revision)=(0u16,0u32);ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0,"DACL control unavailable");Ok(control&SE_DACL_PROTECTED!=0)}}
+  #[cfg(test)]
+  #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+  pub(crate) enum StageAclPhase{UploadSource,NewCandidate,PublishedCandidate}
+  #[cfg(test)]
+  #[derive(Clone,Debug)]
+  pub(crate) struct StageAclWitness{
+   pub phase:StageAclPhase,pub query_ok:bool,pub descriptor_present:Option<bool>,
+   pub owner_present:Option<bool>,pub group_present:Option<bool>,pub dacl_present:Option<bool>,
+   pub owner_valid:Option<bool>,pub group_valid:Option<bool>,pub owner_matches_user:Option<bool>,
+  }
+  #[cfg(test)]
+  pub(crate) type StageAclSink=std::cell::RefCell<Vec<StageAclWitness>>;
   pub fn acl_fingerprint_handle(f:&File)->Result<String>{
+   acl_fingerprint_handle_inner(f,#[cfg(test)] None)
+  }
+  #[cfg(test)]
+  pub(crate) fn acl_fingerprint_handle_observed(f:&File,phase:StageAclPhase,sink:&StageAclSink)->Result<String>{
+   acl_fingerprint_handle_inner(f,Some((phase,sink)))
+  }
+  fn acl_fingerprint_handle_inner(f:&File,#[cfg(test)] observation:Option<(StageAclPhase,&StageAclSink)>)->Result<String>{
    use windows_sys::Win32::Security::{GROUP_SECURITY_INFORMATION};use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
    let user=user_sid()?;unsafe{let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
-    let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);let _d=Local(sd);ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null()&&EqualSid(owner,user.sid)!=0,"unsupported owner or ACL");let mut text=null_mut();let mut len=0;ensure!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,flags,&mut text,&mut len)!=0&&!text.is_null(),"cannot identify ACL");let _t=Local(text.cast());ensure!(len>0&&len<=65536,"ACL size bound");let text=std::slice::from_raw_parts(text,len as usize);let mut h=blake3::Hasher::new();for c in text{h.update(&c.to_le_bytes());}Ok(h.finalize().to_hex().to_string())
+    let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);let _d=Local(sd);
+    #[cfg(test)] if let Some((phase,sink))=observation{
+     let query_ok=err==0;
+     let known=query_ok&&!sd.is_null();
+     let owner_present=known.then_some(!owner.is_null());
+     let group_present=known.then_some(!group.is_null());
+     let owner_valid=if owner_present==Some(true){Some(IsValidSid(owner)!=0)}else{None};
+     let group_valid=if group_present==Some(true){Some(IsValidSid(group)!=0)}else{None};
+     let owner_matches_user=if owner_valid==Some(true){Some(EqualSid(owner,user.sid)!=0)}else{None};
+     sink.borrow_mut().push(StageAclWitness{phase,query_ok,descriptor_present:query_ok.then_some(!sd.is_null()),owner_present,group_present,dacl_present:known.then_some(!acl.is_null()),owner_valid,group_valid,owner_matches_user});
+    }
+    ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null()&&EqualSid(owner,user.sid)!=0,"unsupported owner or ACL");let mut text=null_mut();let mut len=0;ensure!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,flags,&mut text,&mut len)!=0&&!text.is_null(),"cannot identify ACL");let _t=Local(text.cast());ensure!(len>0&&len<=65536,"ACL size bound");let text=std::slice::from_raw_parts(text,len as usize);let mut h=blake3::Hasher::new();for c in text{h.update(&c.to_le_bytes());}Ok(h.finalize().to_hex().to_string())
    }
   }
   pub fn acl_fingerprint(p:&Path)->Result<String>{ordinary(p,false)?;acl_fingerprint_handle(&handle(p)?)}

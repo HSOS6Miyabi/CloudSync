@@ -743,20 +743,38 @@ impl Workspace{
     }
     /// Keep the transaction rollback object separate from any published history or restored file.
     pub(crate) fn independent_history_copy(&self,source:&Path,target:&Path,e:&Entry,private:bool,replay:bool)->Result<()> {
+        self.independent_history_copy_inner(source,target,e,private,replay,#[cfg(all(test,windows))] None)
+    }
+    #[cfg(all(test,windows))]
+    pub(crate) fn independent_upload_copy_observed(&self,source:&Path,target:&Path,e:&Entry,sink:&crate::managed_local_security::StageAclSink)->Result<()> {
+        self.independent_history_copy_inner(source,target,e,false,false,Some(sink))
+    }
+    fn independent_history_copy_inner(&self,source:&Path,target:&Path,e:&Entry,private:bool,replay:bool,
+        #[cfg(all(test,windows))] observation:Option<&crate::managed_local_security::StageAclSink>)->Result<()> {
+        #[cfg(all(test,windows))]
+        let fingerprint=|f:&File,phase|match observation{
+            Some(sink)=>crate::managed_local_security::acl_fingerprint_handle_observed(f,phase,sink),
+            None=>crate::managed_local_security::acl_fingerprint_handle(f),
+        };
         self.verify()?;ensure!(e.kind=="file"&&e.valid(),"invalid history copy entry");
         let mut from=open_history_read(source)?;
         let (original_id,_)=history_handle_key(&from)?;
         let modified=from.metadata()?.modified()?;
         ensure!(e.file_key.is_empty()||e.file_key==original_id,"history rollback identity changed");
         history_verify_handle(&mut from,source,e,&original_id,modified)?;
-        #[cfg(windows)] let original_acl=crate::managed_local_security::acl_fingerprint_handle(&from)?;
+        #[cfg(all(windows,not(test)))] let original_acl=crate::managed_local_security::acl_fingerprint_handle(&from)?;
+        #[cfg(all(windows,test))] let original_acl=fingerprint(&from,crate::managed_local_security::StageAclPhase::UploadSource)?;
         // A replay is accepted only after checking independent identity and complete bytes.
         let validate_target=|dest:&Path,expected:Option<&str>|->Result<()>{
             let mut f=open_history_read(dest)?;let (id,links)=history_handle_key(&f)?;
             ensure!(id!=original_id&&links==1&&expected.is_none_or(|x|x==id),"history copy is not independent");
             #[cfg(windows)] {
                 if private{crate::managed_local_security::private_file_locked(&f)?;}
-                else{ensure!(crate::managed_local_security::acl_fingerprint_handle(&f)?==original_acl,"ordinary restore ACL changed");}
+                else{
+                    #[cfg(not(test))] let acl=crate::managed_local_security::acl_fingerprint_handle(&f)?;
+                    #[cfg(test)] let acl=fingerprint(&f,crate::managed_local_security::StageAclPhase::PublishedCandidate)?;
+                    ensure!(acl==original_acl,"ordinary restore ACL changed");
+                }
             }
             let stamp=f.metadata()?.modified()?;history_verify_handle(&mut f,dest,e,&id,stamp)
         };
@@ -779,7 +797,11 @@ impl Workspace{
         // ordinary ACL. On uncertain ordinary ACLs, retain the rollback and stop.
         #[cfg(windows)] {
             if private{crate::managed_local_security::private_file_locked(stage.as_file())?;}
-            else{ensure!(crate::managed_local_security::acl_fingerprint_handle(stage.as_file())?==original_acl,"ordinary restore ACL cannot be preserved");}
+            else{
+                #[cfg(not(test))] let acl=crate::managed_local_security::acl_fingerprint_handle(stage.as_file())?;
+                #[cfg(test)] let acl=fingerprint(stage.as_file(),crate::managed_local_security::StageAclPhase::NewCandidate)?;
+                ensure!(acl==original_acl,"ordinary restore ACL cannot be preserved");
+            }
         }
         #[cfg(unix)] if !private{use std::os::unix::fs::{MetadataExt,PermissionsExt};let mode=from.metadata()?.mode()&0o777;stage.as_file().set_permissions(fs::Permissions::from_mode(mode))?;let sm=stage.as_file().metadata()?;let fm=from.metadata()?;ensure!(sm.uid()==fm.uid()&&sm.gid()==fm.gid()&&(sm.mode()&0o777)==mode,"ordinary restore owner or mode cannot be preserved");}
         from.seek(SeekFrom::Start(0))?;
