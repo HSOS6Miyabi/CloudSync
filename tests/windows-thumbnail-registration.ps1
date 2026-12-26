@@ -9,6 +9,7 @@ $extractIface = '{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}'
 $exts = @('.jpg','.jpeg','.jpe','.jfif','.png','.webp','.bmp','.gif','.tif','.tiff','.pdf','.pptx','.docx','.xlsx','.ppt','.doc','.xls')
 $hkcu = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Registry64)
 $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+$hkcr = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Registry64)
 function Get-Value([Microsoft.Win32.RegistryKey]$Root, [string]$SubKey, [string]$Name = '') {
     $key = $Root.OpenSubKey($SubKey, $false)
     if (-not $key) { return $null }
@@ -17,6 +18,40 @@ function Get-Value([Microsoft.Win32.RegistryKey]$Root, [string]$SubKey, [string]
 function Set-Value([Microsoft.Win32.RegistryKey]$Root, [string]$SubKey, [string]$Name, [object]$Value, [Microsoft.Win32.RegistryValueKind]$Kind = [Microsoft.Win32.RegistryValueKind]::String) {
     $key = $Root.CreateSubKey($SubKey, $true)
     try { $key.SetValue($Name, $Value, $Kind) } finally { $key.Dispose() }
+}
+function Test-Key([Microsoft.Win32.RegistryKey]$Root,[string]$SubKey) {
+    $key = $Root.OpenSubKey($SubKey,$false)
+    if (-not $key) { return $false }
+    $key.Dispose(); return $true
+}
+# Seed only absent defaults, and remember exactly which ancestor keys this
+# hosted test creates. Never overwrite an installed Office or image handler.
+function New-DefaultFixture([string]$SubKey,[string]$Value) {
+    Assert ($null -eq (Get-Value $hkcu $SubKey)) "fixture default is already present: $SubKey"
+    $newKeys = @()
+    $path = $SubKey
+    while (-not (Test-Key $hkcu $path)) {
+        $newKeys += $path
+        $path = $path.Substring(0,$path.LastIndexOf('\'))
+    }
+    return @{Path=$SubKey;Value=$Value;NewKeys=$newKeys}
+}
+function Remove-DefaultFixture($Fixture) {
+    if ($null -eq $Fixture) { return }
+    $current = Get-Value $hkcu $Fixture.Path
+    if ($null -ne $current) {
+        Assert ($current -ceq $Fixture.Value) "fixture default changed; retain it: $($Fixture.Path)"
+        $key = $hkcu.OpenSubKey($Fixture.Path,$true)
+        try { $key.DeleteValue('',$false) } finally { $key.Dispose() }
+    }
+    foreach ($path in $Fixture.NewKeys) {
+        $key = $hkcu.OpenSubKey($path,$false)
+        if ($key) {
+            try { $empty = $key.SubKeyCount -eq 0 -and $key.ValueCount -eq 0 }
+            finally { $key.Dispose() }
+            if ($empty) { $hkcu.DeleteSubKey($path,$false) }
+        }
+    }
 }
 function Run-Register([switch]$Remove) {
     & $script -InstallDirectory $inst -Remove:$Remove
@@ -31,13 +66,31 @@ try {
     if ($currentJpg -eq $clsid) { Run-Register -Remove }
     $bmpIface = "Software\Classes\.bmp\ShellEx\$iface"
     $dummy = '{11111111-2222-3333-4444-555555555555}'
-    $bmpPrevious = Get-Value $hkcu $bmpIface
-    $dummyCreated = $false
-    if (-not $bmpPrevious) {
-        Set-Value $hkcu $bmpIface '' $dummy
-        $dummyCreated = $true
-    }
+    $bmpExpected = Get-Value $hkcu $bmpIface
+    $pptxExtract = ".pptx\ShellEx\$extractIface"
+    $extractExpected = Get-Value $hkcr $pptxExtract
+    $bmpFixture = $null
+    $extractFixture = $null
+    $registerAttempted = $false
     try {
+        if ($null -eq $bmpExpected) {
+            $bmpExpected = $dummy
+            $bmpFixture = New-DefaultFixture $bmpIface $bmpExpected
+            Set-Value $hkcu $bmpIface '' $bmpExpected
+        }
+        Assert (-not [string]::IsNullOrWhiteSpace([string]$bmpExpected)) 'invalid prior .bmp handler'
+        # Hosted Windows runners need not have Office installed. Test the
+        # exact effective existing extractor, or an explicit synthetic
+        # IExtractImage association when none exists. Never invent an Office
+        # class registration; only the original association is exercised.
+        if ($null -eq $extractExpected) {
+            $extractExpected = '{aa3374ca-bd4d-4981-86db-1aeb986452f1}'
+            $extractFixture = New-DefaultFixture "Software\Classes\$pptxExtract" $extractExpected
+            Set-Value $hkcu $extractFixture.Path '' $extractExpected
+        }
+        Assert (-not [string]::IsNullOrWhiteSpace([string]$extractExpected)) 'invalid prior .pptx extractor'
+        Assert ((Get-Value $hkcr $pptxExtract) -ieq $extractExpected) 'effective .pptx extractor fixture is unavailable'
+        $registerAttempted = $true
         Run-Register
         Assert ((Get-Value $hkcu "Software\Classes\.jpg\ShellEx\$iface") -eq $clsid) 'per-extension thumbnail handler was not registered for .jpg'
         Assert ((Get-Value $hkcu "Software\Classes\.pptx\ShellEx\$iface") -eq $clsid) 'per-extension thumbnail handler was not registered for .pptx'
@@ -49,39 +102,39 @@ try {
         Assert ((Get-Value $hkcu "Software\Classes\CLSID\$clsid" 'DisableProcessIsolation') -eq 1) 'HKCU DisableProcessIsolation missing'
         Assert ((Get-Value $hklm "Software\Classes\CLSID\$clsid" 'DisableProcessIsolation') -eq 1) 'HKLM DisableProcessIsolation missing'
         Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Fallback' '.jpg') -ieq '{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}') 'default image thumbnail provider was not preserved'
-        Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\ExtractImage' '.pptx') -ieq '{35C5242B-7455-4F9C-962B-369EA43ED6F3}') 'Office PowerPoint extractor was not preserved'
-        Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Original' '.bmp') -eq $dummy) 'pre-existing .bmp thumbnail handler was not preserved'
+        Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\ExtractImage' '.pptx') -ieq $extractExpected) 'effective .pptx extractor was not preserved'
+        Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Original' '.bmp') -eq $bmpExpected) 'pre-existing .bmp thumbnail handler was not preserved'
         Assert ((Get-Value $hkcu $bmpIface) -eq $clsid) '.bmp handler was not overridden'
         Assert ((Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a41}') 'existing Exclude context verb was not registered'
         Assert ((Get-Value $hkcu 'Software\Classes\Directory\shell\CloudSync.Pin' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a47}') 'existing Pin context verb was not registered'
         Run-Register
         Assert ((Get-Value $hkcu "Software\Classes\.jpg\ShellEx\$iface") -eq $clsid) 'repeat registration lost the thumbnail handler'
-        Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Original' '.bmp') -eq $dummy) 'repeat registration overwrote the saved previous handler'
+        Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Original' '.bmp') -eq $bmpExpected) 'repeat registration overwrote the saved previous handler'
+        Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\ExtractImage' '.pptx') -ieq $extractExpected) 'repeat registration overwrote the saved .pptx extractor'
         Assert ((Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a41}') 'repeat registration lost context verbs'
         Run-Register -Remove
+        $registerAttempted = $false
+        Assert ((Get-Value $hkcr $pptxExtract) -ieq $extractExpected) 'uninstall changed the native .pptx extractor'
         foreach ($ext in $exts) {
             $value = Get-Value $hkcu "Software\Classes\$ext\ShellEx\$iface"
-            if ($ext -eq '.bmp') { Assert ($value -eq $dummy) 'uninstall did not restore the pre-existing .bmp handler' }
+            if ($ext -eq '.bmp') { Assert ($value -eq $bmpExpected) 'uninstall did not restore the pre-existing .bmp handler' }
             else { Assert (-not $value -or $value -ne $clsid) "uninstall left our handler on $ext" }
         }
         Assert (-not (Get-Value $hkcu "Software\Classes\CLSID\$clsid\InprocServer32")) 'uninstall left HKCU thumbnail class'
         Assert (-not (Get-Value $hklm "Software\Classes\CLSID\$clsid\InprocServer32")) 'uninstall left HKLM thumbnail class'
         Assert (-not (Test-Path 'HKCU:\Software\CloudSync\Thumbnail')) 'uninstall left saved thumbnail fallback state'
         Assert (-not (Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler')) 'uninstall left the Exclude verb'
-        Write-Host 'PASS: thumbnail handler registration (17 types), machine class + in-proc isolation, saved previous/Office/image fallback, existing verbs preserved, repeat registration idempotent, uninstall restored previous handler and removed CloudSync keys'
+        Write-Host 'PASS: thumbnail handler registration (17 types), machine class + in-proc isolation, saved previous/effective .pptx/image fallback, existing verbs preserved, repeat registration idempotent, uninstall restored previous handler and removed CloudSync keys'
     } finally {
-        if ($dummyCreated) {
-            foreach ($key in @($bmpIface, 'Software\Classes\.bmp\ShellEx')) {
-                $k = $hkcu.OpenSubKey($key, $true)
-                if ($k) {
-                    try { if ($key -eq $bmpIface) { $k.DeleteValue('', $false) } } finally { $k.Dispose() }
-                }
-            }
-            $ex = $hkcu.OpenSubKey('Software\Classes\.bmp\ShellEx', $false)
-            if ($ex) { try { if ($ex.SubKeyCount -eq 0 -and $ex.ValueCount -eq 0) { $hkcu.DeleteSubKeyTree('Software\Classes\.bmp\ShellEx', $false) } } finally { $ex.Dispose() } }
+        # A failed assertion must not leave our registration or synthetic
+        # association active. Unregister before restoring fixture defaults.
+        try { if ($registerAttempted) { Run-Register -Remove } }
+        finally {
+            try { Remove-DefaultFixture $extractFixture }
+            finally { Remove-DefaultFixture $bmpFixture }
         }
     }
 } finally {
-    $hkcu.Dispose(); $hklm.Dispose()
+    $hkcu.Dispose(); $hklm.Dispose(); $hkcr.Dispose()
 }
 
