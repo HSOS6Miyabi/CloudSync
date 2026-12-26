@@ -87,6 +87,55 @@
   // move/delete helpers. It excludes placeholders and holds ordinary parent
   // directories plus the exact file against rename/delete/write while hashing.
   const PREVIEW_OFFLINE_OR_RECALL:u32=0x1000|0x40000|0x400000;
+  // Only an in-process pre-journal restore-copy failure may use this proof.
+  // Keep the created object even if the optional identity proof fails after
+  // CREATE_NEW. Never reopen a pathname for DELETE or make DELETE mandatory.
+  pub(crate) struct RestoreStageDisposition {
+   path:PathBuf,id:String,ancestors:Vec<(PathBuf,File,String)>,
+  }
+  impl RestoreStageDisposition {
+   pub(crate) fn clear_failed_copy(&self,w:&crate::model::Workspace,stage:&File)->Result<()> {
+    ensure!(self.path.parent()==Some(w.work.as_path()),"restore stage parent changed");
+    w.verify()?;
+    for (path,held,id) in &self.ancestors {
+     ensure!(preview_directory_handle_id(held)?==*id&&identity(path,true)?==*id,"restore stage ancestor changed");
+    }
+    ensure!(locked_id(stage)?==self.id,"restore stage identity changed");
+    locked_path_matches(stage,&self.path)?;
+    delete_locked(stage)
+   }
+  }
+  pub(crate) fn try_create_restore_stage(w:&crate::model::Workspace,p:&Path)->Option<(File,Option<RestoreStageDisposition>)>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE,DELETE};
+   // All qualification is optional. The legacy create_new path remains the
+   // fallback, including on filesystems or ACLs without these capabilities.
+   let parents=(||->Result<Vec<(PathBuf,File,String)>>{
+    ensure!(p.parent()==Some(w.work.as_path())&&p.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("restore-")).is_some_and(|id|id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())),"not an owned restore stage name");
+    w.verify()?;local_ntfs(&w.work)?;
+    ensure!(w.work.canonicalize()?==w.work,"restore stage parent not canonical");
+    let mut chain:Vec<_>=w.work.ancestors().collect();chain.reverse();
+    let mut held=Vec::new();
+    for directory in chain {
+     let id=identity(directory,true)?;
+     let f=crate::model::ordinary_directory_lease(directory)?;
+     ensure!(preview_directory_handle_id(&f)?==id&&identity(directory,true)?==id,"restore stage ancestor changed");
+     held.push((directory.to_owned(),f,id));
+    }
+    w.verify()?;Ok(held)
+   })().ok()?;
+   let stage=fs::OpenOptions::new().write(true).create_new(true)
+       .access_mode(FILE_GENERIC_WRITE|DELETE).share_mode(0)
+       .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p).ok()?;
+   // No '?' on identity verification after successful creation: its failure
+   // must not discard the created object or consume the ordinary success path.
+   let proof=(||->Result<RestoreStageDisposition>{
+    let id=locked_id(&stage)?;
+    ensure!(id.split_once(':').is_some_and(|(volume,file)|volume!="00000000"&&file!="0000000000000000"),"restore stage identity unavailable");
+    locked_path_matches(&stage,p)?;w.verify()?;
+    Ok(RestoreStageDisposition{path:p.to_owned(),id,ancestors:parents})
+   })().ok();
+   Some((stage,proof))
+  }
   pub(crate) struct PreviewMetadataReadLease {file:File,path:PathBuf,id:String,ancestors:Vec<(PathBuf,File,String)>}
   fn preview_directory_handle_id(f:&File)->Result<String>{unsafe{
    let mut i:BY_HANDLE_FILE_INFORMATION=std::mem::zeroed();

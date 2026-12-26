@@ -17,6 +17,26 @@ fn copy_restore_stage(source:&mut impl std::io::Read,dest:&mut impl std::io::Wri
     Ok(())
 }
 
+// Restore preparation may reclaim a failed copy only before closing the same
+// CREATE_NEW handle. A missing optional proof preserves the previous behavior.
+fn copy_restore_stage_file(w:&Workspace,target:&Path,source:&mut impl std::io::Read,e:&Entry,allow_optional_delete:bool)->Result<()>{
+    #[cfg(windows)]
+    if allow_optional_delete{
+        if let Some((mut file,proof))=crate::managed_local_security::try_create_restore_stage(w,target){
+            let result=copy_restore_stage(source,&mut file,e).and_then(|_|Ok(file.sync_all()?));
+            if result.is_err(){
+                if let Some(proof)=proof.as_ref(){let _=proof.clear_failed_copy(w,&file);}
+            }
+            drop(file);drop(proof);
+            return result
+        }
+    }
+    #[cfg(not(windows))]
+    let _=(w,allow_optional_delete);
+    let mut file=OpenOptions::new().create_new(true).write(true).open(target)?;
+    copy_restore_stage(source,&mut file,e)?;file.sync_all()?;Ok(())
+}
+
 #[derive(Clone)]
 pub struct Server{
     pub w:Workspace,
@@ -746,8 +766,7 @@ impl Server{
         crate::storage::check_stage(&self.w,&self.storage,0,version.entry.size)?;
         let stage=format!("restore-{}",new_id());let target=self.w.work.join(&stage);
         let mut source=crate::storage::download_file(&self.w,&version)?; // same verified source handle
-        let mut f=OpenOptions::new().create_new(true).write(true).open(&target)?;
-        copy_restore_stage(&mut source,&mut f,&version.entry)?;f.sync_all()?;drop(f);drop(reservation);
+        copy_restore_stage_file(&self.w,&target,&mut source,&version.entry,true)?;drop(reservation);
         verify_file(&target,&version.entry)?;sync_dir(&self.w.work)?;
         let p=Pending{apply:Apply{path:name.clone(),old,new:version.entry,stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m)};
         db.prepare_restore(&p,&q)?;self.w.apply(&p.apply)?;
@@ -1500,4 +1519,46 @@ mod restore_stage_owned_cleanup_candidate_tests {
         assert_eq!(fs::read(&neighbor)?,b"keep");
         Ok(())
     }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn restore_prejournal_production_copy_uses_optional_exact_disposition()->Result<()>{
+    use std::io::Cursor;
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;let w=Workspace::open(&root,&state)?;
+    let expected=manifest(&b"abc"[..])?.entry();
+    let neighbor=root.join("neighbor");fs::write(&neighbor,b"keep")?;
+    let old=w.work.join(format!("restore-{:032x}",1));fs::write(&old,b"old")?;
+    // Probe the exact qualified capability on an independent new owned leaf.
+    // This test is not a claim that every supported filesystem grants DELETE.
+    let probe=w.work.join(format!("restore-{:032x}",2));
+    let (file,proof)=crate::managed_local_security::try_create_restore_stage(&w,&probe).context("owned NTFS test capability")?;
+    let proof=proof.context("owned NTFS stage identity")?;
+    proof.clear_failed_copy(&w,&file)?;drop(file);drop(proof);
+    assert!(!probe.exists());
+    for (i,body) in [b"ab".as_slice(),b"abcd".as_slice(),b"abd".as_slice()].into_iter().enumerate(){
+        let path=w.work.join(format!("restore-{:032x}",i+3));
+        assert!(copy_restore_stage_file(&w,&path,&mut Cursor::new(body),&expected,true).is_err());
+        assert!(!path.exists(),"known copy failure exact owned stage retained unexpectedly");
+        assert_eq!(crate::storage::staging(&w)?,3);
+    }
+    // Explicit ordinary write-only branch: no qualified DELETE access.
+    let retained=w.work.join(format!("restore-{:032x}",6));
+    assert!(copy_restore_stage_file(&w,&retained,&mut Cursor::new(b"abd"),&expected,false).is_err());
+    assert_eq!(fs::read(&retained)?,b"abd");
+    let good_no_delete=w.work.join(format!("restore-{:032x}",7));
+    copy_restore_stage_file(&w,&good_no_delete,&mut Cursor::new(b"abc"),&expected,false)?;
+    assert_eq!(fs::read(&good_no_delete)?,b"abc");
+    let good=w.work.join(format!("restore-{:032x}",8));
+    copy_restore_stage_file(&w,&good,&mut Cursor::new(b"abc"),&expected,true)?;
+    assert_eq!(fs::read(&good)?,b"abc");
+    assert!(copy_restore_stage_file(&w,&old,&mut Cursor::new(b"abc"),&expected,true).is_err());
+    assert_eq!(fs::read(&old)?,b"old");
+    let failed=w.work.join("missing-parent").join(format!("restore-{:032x}",9));
+    assert!(copy_restore_stage_file(&w,&failed,&mut Cursor::new(b"abc"),&expected,true).is_err());
+    assert!(!failed.exists()&&!failed.parent().unwrap().exists());
+    assert_eq!(crate::storage::staging(&w)?,12);
+    assert_eq!(fs::read(&neighbor)?,b"keep");
+    Ok(())
 }
