@@ -101,7 +101,15 @@ int wmain(int argc,wchar_t** argv){
             check(f->CreateInstance(nullptr,IID_PPV_ARGS(&commands[i])));
             PWSTR title=nullptr;check(commands[i]->GetTitle(file.Get(),&title));
             require(title&&std::wstring(title)==(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?expectedTitlesZh:expectedTitles)[i],"incorrect command title");CoTaskMemFree(title);
-            PWSTR icon=nullptr;check(commands[i]->GetIcon(file.Get(),&icon));require(icon!=nullptr,"missing command icon");std::wstring location(icon);CoTaskMemFree(icon);auto comma=location.rfind(L',');require(comma!=std::wstring::npos&&(location.substr(comma)==L",-"+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(211+i)),"wrong themed command icon resource ID");for(int base:{201,211}){HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-static_cast<int>(base+i),&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"themed command icon resource cannot be loaded");}
+            require(commands[i]->GetIcon(file.Get(),nullptr)==E_POINTER,"icon query must validate its output pointer");
+            PWSTR tip=nullptr;
+            auto tipResult=commands[i]->GetToolTip(file.Get(),&tip);
+            if(i==2){
+                check(tipResult);
+                require(tip&&std::wstring(tip)==(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy"),"history must explain that it saves a separate copy");
+                CoTaskMemFree(tip);
+            }else require(tipResult==E_NOTIMPL&&tip==nullptr,"unrelated command unexpectedly returned a tooltip");
+            PWSTR icon=nullptr;check(commands[i]->GetIcon(file.Get(),&icon));require(icon!=nullptr,"missing command icon");std::wstring location(icon);CoTaskMemFree(icon);auto comma=location.rfind(L',');require(comma!=std::wstring::npos&&fs::path(location.substr(0,comma)).is_absolute(),"icon location must use an absolute module path");require(comma!=std::wstring::npos&&(location.substr(comma)==L",-"+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(211+i)),"wrong themed command icon resource ID");for(int base:{201,211}){HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-static_cast<int>(base+i),&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"themed command icon resource cannot be loaded");}
         }
         auto expectState=[](ComPtr<IExplorerCommand>& cmd,IShellItemArray* target,EXPCMDSTATE expected,const char* message){
             EXPCMDSTATE state=ECS_ENABLED;

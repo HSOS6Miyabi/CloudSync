@@ -278,7 +278,16 @@ public:
     ULONG STDMETHODCALLTYPE AddRef() override{return ++refs;}
     ULONG STDMETHODCALLTYPE Release() override{auto n=--refs;if(!n)delete this;return n;}
     HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray*,LPWSTR* out) override{try{return duplicate((PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?titles_zh:titles)[action],out);}catch(...){return E_OUTOFMEMORY;}}
-    HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*,LPWSTR* out) override{try{return duplicate(desktop().wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);}catch(...){return E_FAIL;}}
+    HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*,LPWSTR* out) override{
+        if(!out)return E_POINTER;*out=nullptr;
+        try{
+            auto exe=desktop();
+            // A failed module lookup must not yield a successful relative
+            // icon location such as ",-201". Do not probe the filesystem here.
+            if(exe.empty()||!exe.is_absolute())return E_FAIL;
+            return duplicate(exe.wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);
+        }catch(...){return E_FAIL;}
+    }
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*,LPWSTR* out) override{if(action!=historyAction){if(out)*out=nullptr;return E_NOTIMPL;}if(!out)return E_POINTER;*out=nullptr;try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy",out);}catch(...){return E_OUTOFMEMORY;}}
     HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{if(!out)return E_POINTER;*out=ids[action];return S_OK;}
     HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL fOkToBeSlow,EXPCMDSTATE* out) override{
