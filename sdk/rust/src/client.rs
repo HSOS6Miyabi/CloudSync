@@ -358,19 +358,20 @@ fn commit_identity_hint(info:&Value,file:&WpsFile)->Result<Option<CommitIdentity
         group_id:info.get("groupid").map(|_|file.groupid),parent_id:info.get("parentid").map(|_|file.parentid),
         name:info.get("fname").map(|_|file.fname.clone()),size,sha1:info.get("fsha").map(|_|file.fsha.clone())}))
 }
-/// HEAD's ordinary rapid/block commits also accepted an unwrapped top-level
-/// object with an explicit `id`. Preserve that documented local SDK behavior
-/// only in these two routes; the strict dedicated storage parser stays closed.
+/// V5 may return a top-level id for ordinary direct, rapid or block commits.
+/// The dedicated seed-only storage parser retains its separate contract.
 /// A null outer fileinfo was treated as absent in HEAD. A non-null competing
 /// wrapper (or the newly supported nested wrapper) is ambiguous, not a fallback.
-fn ordinary_rapid_block_commit_result(value:&Value)->Result<Option<(WpsFile,CommitIdentityHint)>>{
-    let info=if value.get("id").is_some(){
+fn ordinary_commit_info(value:&Value)->Result<Option<&Value>>{
+    Ok(if value.get("id").is_some(){
         let top=value.get("fileinfo");
         let nested=value.get("result").and_then(Value::as_object).and_then(|r|r.get("fileinfo"));
         ensure!(top.is_none_or(Value::is_null)&&nested.is_none(),"ambiguous WPS commit identity wrapper");
         Some(value)
-    }else{commit_fileinfo(value)?};
-    let Some(info)=info else{return Ok(None)};
+    }else{commit_fileinfo(value)?})
+}
+fn ordinary_rapid_block_commit_result(value:&Value)->Result<Option<(WpsFile,CommitIdentityHint)>>{
+    let Some(info)=ordinary_commit_info(value)? else{return Ok(None)};
     let file=decode_provider_file(info.clone()).context("decode WPS rapid/block commit fileinfo")?;
     let hint=commit_identity_hint(info,&file)?.context("WPS rapid/block commit response identity unavailable")?;
     Ok(Some((file,hint)))
@@ -754,6 +755,22 @@ fn decode_commit_metadata_exact(value:&Value,group:i64,file:i64)->Result<CommitM
         name:text(&["fname","name","Name","file_name"])?,
         size,sha1:text(&["fsha","sha1","hex_sha1","HexSha1","file_sha1"])?,
         mtime:num(&["mtime","MTime","modified_at"])?,kind:text(&["ftype","filetype","type","Type"])?,deleted})
+}
+// V5 metadata can omit deleted. In that case require an explicit live row
+// from a complete, strictly scoped listing of the same directory and version.
+fn corroborate_commit_live(meta:&mut CommitMetadataObservation, listing:&StrictDirectoryObservation)->Result<()> {
+    let mut rows=listing.files.iter().filter(|r|r.id==meta.file_id || Some(&r.fname)==meta.name.as_ref());
+    let row=rows.next().context("WPS committed item missing from live listing")?;
+    ensure!(listing.group_id==meta.group_id && Some(listing.parent_id)==meta.parent_id &&
+        meta.deleted.is_none() && rows.next().is_none() && !row.deleted &&
+        row.id==meta.file_id && row.fver==meta.version && row.groupid==meta.group_id &&
+        Some(row.parentid)==meta.parent_id && Some(&row.fname)==meta.name.as_ref() &&
+        row.ftype=="file" && meta.kind.as_deref()==Some("file") &&
+        meta.size.is_some() && u64::try_from(row.fsize).ok()==meta.size &&
+        meta.sha1.as_deref().is_some_and(|v|v.len()==40 && v.bytes().all(|b|b.is_ascii_hexdigit()) && row.fsha.eq_ignore_ascii_case(v)),
+        "WPS committed item live listing differs");
+    meta.deleted=Some(false);
+    Ok(())
 }
 fn commit_metadata_sha1_compatible(provider:Option<&str>,local:&str)->bool{
     provider.is_none_or(|value|value.is_empty()||value.eq_ignore_ascii_case(local))
@@ -1450,6 +1467,26 @@ fn ordinary_direct_response_arg(selector:&str,json:&Value,headers:&reqwest::head
     let exact=if selected.is_empty(){literal}else{selected};
     ensure!(exact.is_empty()||fallback.is_empty()||exact==fallback,DirectResponseSelectorFault);
     Ok(if exact.is_empty(){fallback}else{exact})
+}
+
+// KS3 may retain the header selector even when the signed directive
+// explicitly moves the new filename to the response body. It remains an
+// opaque storage key, never a source for the local content digest.
+fn direct_storage_key(ticket:&UploadTicket,body:&Value,headers:&reqwest::header::HeaderMap)->Result<String>{
+    let selector=&ticket.response.args_key;
+    let key=ordinary_direct_response_arg(selector,body,headers,false)?;
+    if ticket.store!="ks3" || !selector.eq_ignore_ascii_case("header.newfilename") ||
+        !ticket.request.headers.iter().any(|(k,v)|k.eq_ignore_ascii_case("x-kss-newfilename-in-body") && v=="true"){
+        return Ok(key);
+    }
+    let selected=body.get("newfilename").and_then(Value::as_str).ok_or(DirectResponseSelectorFault)?;
+    ensure!(!selected.is_empty() && selected.len()<=1024 && selected.bytes().all(|b|b.is_ascii_graphic()) &&
+        (key.is_empty() || key==selected),DirectResponseSelectorFault);
+    let mut names=headers.get_all("newfilename").iter();
+    if let Some(name)=names.next(){
+        ensure!(name.as_bytes()==selected.as_bytes() && names.next().is_none(),DirectResponseSelectorFault);
+    }
+    Ok(selected.to_owned())
 }
 
 // Raw direct PUT uses the provider's signed representation metadata exactly.
@@ -2555,8 +2592,25 @@ impl WpsClient {
     }
     fn observe_commit_metadata_with_timeout(&self,group_id:i64,file_id:i64,timeout:Duration)->Result<CommitMetadataObservation>{
         ensure!(group_id>0&&file_id>0,"WPS stable identity unavailable");
+        let deadline=Instant::now()+timeout;
         let raw=self.commit_readonly_json(&format!("/api/v5/files/{file_id}/metadata"),&[("include".into(),"group".into())],timeout)?;
-        decode_commit_metadata_exact(&raw,group_id,file_id)
+        let mut meta=decode_commit_metadata_exact(&raw,group_id,file_id)?;
+        if meta.deleted.is_none() {
+            let parent=meta.parent_id.context("WPS commit parent unavailable")?;
+            let mut collector=StrictDirectoryCollector::new(group_id,parent)?;
+            let mut offset=0;
+            loop {
+                let page=self.commit_readonly_json(&format!("/api/v5/groups/{group_id}/files"),
+                    &[("parentid".into(),parent.to_string()),("offset".into(),offset.to_string()),("count".into(),"200".into())],
+                    commit_readback_remaining(deadline)?)?;
+                match collector.ingest(offset,&page)? {
+                    Some(next)=>offset=next,
+                    None=>break,
+                }
+            }
+            corroborate_commit_live(&mut meta,&collector.finish()?)?;
+        }
+        Ok(meta)
     }
     pub fn observe_commit_metadata_exact(&self,group_id:i64,file_id:i64)->Result<CommitMetadataObservation>{
         self.observe_commit_metadata_with_timeout(group_id,file_id,Duration::from_secs(90))
@@ -3505,7 +3559,7 @@ impl WpsClient {
         let header_text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
         let (etag,key)=if !self.seed_only_ephemeral{
             (ordinary_direct_response_arg(&ticket.response.args_etag,&json,&headers,true)?,
-             ordinary_direct_response_arg(&ticket.response.args_key,&json,&headers,false)?)
+             direct_storage_key(&ticket,&json,&headers)?)
         }else{
             let mut etag=normalize_etag(&pick(&ticket.response.args_etag));
             if etag.is_empty(){etag=normalize_etag(&header_text("etag"));}
@@ -3557,7 +3611,7 @@ impl WpsClient {
             return Ok(Some(file));
         }
         let committed=committed_result?;
-        let Some(info)=commit_fileinfo(&committed)? else{return Ok(None)};
+        let Some(info)=ordinary_commit_info(&committed)? else{return Ok(None)};
         let mut file=decode_provider_file(info.clone()).context("decode WPS commit fileinfo")?;
         ensure!(file.id!=0,"WPS commit response has no file id");
         *commit_hint=commit_identity_hint(info,&file)?;
@@ -4620,6 +4674,31 @@ mod tests {
         assert_eq!(commit_identity_hint(&raw["fileinfo"],&file).unwrap().unwrap().sha1.as_deref(),Some(""));
     }
     #[test]
+    fn missing_live_state_requires_an_exact_unambiguous_directory_row(){
+        let raw=json!({"id":71,"fver":3,"groupid":7,"parentid":8,"fname":"test.txt",
+            "fsize":3,"fsha":"a9993e364706816aba3e25717850c26c9cd0d89d","mtime":123,"ftype":"file"});
+        let meta=decode_commit_metadata_exact(&raw,7,71).unwrap();
+        let mut row=raw.clone();
+        row["deleted"]=json!(false);
+        let mut collector=StrictDirectoryCollector::new(7,8).unwrap();
+        collector.ingest(0,&json!({"next_offset":-1,"files":[row]})).unwrap();
+        let mut listing=collector.finish().unwrap();
+        let mut live=meta.clone();
+        corroborate_commit_live(&mut live,&listing).unwrap();
+        assert_eq!(live.deleted,Some(false));
+        live.deleted=Some(true);
+        assert!(corroborate_commit_live(&mut live,&listing).is_err());
+        let mut changed=meta.clone();changed.version+=1;
+        assert!(corroborate_commit_live(&mut changed,&listing).is_err());
+        changed=meta.clone();changed.sha1=None;
+        assert!(corroborate_commit_live(&mut changed,&listing).is_err());
+        let mut alias=listing.files[0].clone();alias.id+=1;
+        listing.files.push(alias);
+        assert!(corroborate_commit_live(&mut meta.clone(),&listing).is_err());
+        listing.files.clear();
+        assert!(corroborate_commit_live(&mut meta.clone(),&listing).is_err());
+    }
+    #[test]
     fn documented_stable_metadata_presence_and_bounded_readback_are_exact(){
         let raw=json!({"fileinfo":{"fileid":"71","fver":"3","groupid":"7","parentid":"8",
             "fname":"synthetic","fsize":3,"fsha":"a9993e364706816aba3e25717850c26c9cd0d89d","mtime":123,"ftype":"file","deleted":false}});
@@ -4816,6 +4895,22 @@ mod tests {
         assert_eq!(error.downcast_ref::<StorageTicketHeaderFault>(),Some(&StorageTicketHeaderFault{
             phase:Phase::DirectPut,store:Store::Obscn,reason:Reason::ContentType,
         }));
+    }
+    #[test]
+    fn ks3_signed_body_key_requires_the_exact_directive_and_no_contradiction(){
+        let mut t=UploadTicket{store:"ks3".into(),..Default::default()};
+        t.response.args_key="header.newfilename".into();
+        let body=json!({"newfilename":"opaque-storage-key"});
+        let mut headers=reqwest::header::HeaderMap::new();
+        assert_eq!(direct_storage_key(&t,&body,&headers).unwrap(),"");
+        t.request.headers.insert("X-Kss-Newfilename-In-Body".into(),"true".into());
+        assert_eq!(direct_storage_key(&t,&body,&headers).unwrap(),"opaque-storage-key");
+        assert!(direct_storage_key(&t,&json!({}),&headers).is_err());
+        headers.insert("newfilename","different".parse().unwrap());
+        assert!(direct_storage_key(&t,&body,&headers).is_err());
+        headers.clear();
+        headers.insert("x-obs-save-key","different".parse().unwrap());
+        assert!(direct_storage_key(&t,&body,&headers).is_err());
     }
     #[test]
     fn ks3_direct_signed_upload_directives_are_exact() {
@@ -5451,6 +5546,32 @@ mod tests {
 
     #[test]
     fn auth_source_resolution_ignores_partial_lower_modes_and_keeps_explicit_cookie_errors() {
+        // Parallel email tests change the fallback variables. Run these assertions
+        // alone so a partial configuration stays partial throughout the test.
+        const CHILD: &str = "CLOUDSYNC_TEST_AUTH_RESOLUTION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::auth_source_resolution_ignores_partial_lower_modes_and_keeps_explicit_cookie_errors");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--format", "pretty"])
+                .env(CHILD, "1")
+                .env_remove("CLOUDSYNC_WPS_COOKIE")
+                .env_remove("CLOUDSYNC_TEST_MISSING_COOKIE_ENV_7f3a")
+                .env_remove("WPS_EMAIL")
+                .env_remove("WPS_PASSWORD")
+                .env_remove("CLOUDSYNC_WPS_EMAIL_HELPER")
+                .env_remove("CLOUDSYNC_WPS_EMAIL_HEADLESS")
+                .env_remove("CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS")
+                .env_remove("NWAFU_USERNAME")
+                .env_remove("NWAFU_PASSWORD")
+                .env_remove("NWAFU_TOTP_SECRET")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
         // A selected cookie ignores partial email and partial NWAFU leftovers.
         let cookie_with_partials = crate::Config::wps()
             .with_option("cookie", "wps_sid=explicit-cookie; kso_sid=explicit-kso")
@@ -5485,7 +5606,6 @@ mod tests {
             .with_option("wps_email", "user@example.test")
             .with_option("wps_password", "pw")
             .with_cookie_env("CLOUDSYNC_TEST_MISSING_COOKIE_ENV_7f3a");
-        std::env::remove_var("CLOUDSYNC_TEST_MISSING_COOKIE_ENV_7f3a");
         let error = resolve_auth_sources(&missing_cookie_env).err().expect("missing explicit cookie env must error");
         let message = format!("{error:#}");
         assert!(message.contains("missing WPS credential environment variable CLOUDSYNC_TEST_MISSING_COOKIE_ENV_7f3a"), "{message}");

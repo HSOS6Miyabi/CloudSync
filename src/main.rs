@@ -23,6 +23,9 @@ enum Command{
     /// Edit an already registered disconnected Direct profile through a local bounded stdin/stdout session.
     #[cfg(windows)]
     DirectSelection{#[arg(long)]profile:String},
+    #[cfg(debug_assertions)]
+    #[command(hide=true)]
+    WpsProbeFolder{#[arg(long)]storage:PathBuf,#[arg(long)]folder:String,#[arg(long)]mode:String},
     /// Check a connection-test filename in one saved WPS folder.
     WpsTestStatus{#[arg(long)]storage:PathBuf,#[arg(long)]name:String},
     /// Check a storage destination without initializing a workspace.
@@ -365,6 +368,13 @@ fn run()->Result<()>{
         Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
         Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
+        #[cfg(debug_assertions)]
+        Command::WpsProbeFolder{storage,folder,mode}=>{
+            let mut config=cloudsync::remote_store::Config::read(&storage)?;
+            ensure!(matches!(mode.as_str(),"check"|"write-direct"|"write-rapid"),"stage=scope");
+            config.options.insert("enable_rapid_upload".into(),(mode=="write-rapid").to_string());
+            cloudsync::wps::ops::probe_empty_folder(&config,&folder,mode!="check")
+        }
         Command::WpsTestStatus{ref storage,ref name}=>{
             let config=cloudsync::remote_store::Config::read(storage)
                 .map_err(|_|anyhow::anyhow!("WPS test status unknown (configuration unavailable)"))?;

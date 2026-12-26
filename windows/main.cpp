@@ -8842,11 +8842,15 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             auto layout=workspace_fresh_layout::qualify(args[3],args[5]);if(!layout)return 1;freshWorkspaceRoot=layout->root;freshWorkspaceIndex=layout->index;
         }
         if(!id.empty())choose_profile(id);
-        if(has(L"--wps-test-status")||has(L"--wps-readonly-test")){
+        bool probe=false;
+#ifdef _DEBUG
+        probe=args.size()==5 && args[2]==L"--wps-probe-folder";
+#endif
+        if(probe||has(L"--wps-test-status")||has(L"--wps-readonly-test")){
             const bool readonly=args.size()==3&&args[2]==L"--wps-readonly-test";
-            if((!readonly&&(args.size()!=4||args[2]!=L"--wps-test-status"))||args[0]!=L"--profile"||id.empty())return 64;
+            if((!probe&&!readonly&&(args.size()!=4||args[2]!=L"--wps-test-status"))||args[0]!=L"--profile"||id.empty())return 64;
             auto name=readonly?std::wstring{}:args[3];
-            if(!readonly&&(name.size()!=std::wstring(L"cloudsync-connection-test-").size()+20||
+            if(!probe&&!readonly&&(name.size()!=std::wstring(L"cloudsync-connection-test-").size()+20||
                !name.starts_with(L"cloudsync-connection-test-")||!name.ends_with(L".txt")||
                name.substr(name.size()-20,16).find_first_not_of(L"0123456789abcdef")!=std::wstring::npos))return 64;
             try{
@@ -8859,6 +8863,31 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 if(config.empty()||path.extension()!=L".json"||!fs::is_regular_file(path)||
                    !fs::equivalent(path.parent_path(),managed_storage_directory()))return 65;
                 if(read_storage_json(path).GetNamedString(L"backend")!=L"wps")return 65;
+#ifdef _DEBUG
+                if(probe){
+                    if(!name.starts_with(L"CloudSync-")||name.size()>80||
+                       name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")!=std::wstring::npos||
+                       (args[4]!=L"check"&&args[4]!=L"write-direct"&&args[4]!=L"write-rapid"))return 64;
+                    auto report=[](std::string const& text){
+                        DWORD written{};
+                        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),text.data(),static_cast<DWORD>(text.size()),&written,nullptr);
+                    };
+                    try{
+                        auto output=run_agent(L"wps-probe-folder --storage "+quote(config)+L" --folder "+quote(name)+L" --mode "+args[4],L"",config);
+                        if(output.find("WPS PROBE EMPTY")!=std::string::npos)report("empty");
+                        else if(output.find("WPS CONNECTION TEST TRANSFER rapid-hit")!=std::string::npos)report("rapid-hit verified");
+                        else if(output.find("WPS CONNECTION TEST TRANSFER raw-put")!=std::string::npos)report("raw-put verified");
+                        else return 66;
+                        return 0;
+                    }catch(std::exception const& e){
+                        std::string line=e.what();
+                        for(auto label:{"scope","setup","listing","folder-create","folder-missing","not-empty","upload-or-commit","pre-upload","committed-listing-identity","committed-listing","committed-metadata","readback","predelete-recheck","delete-ack","cleanup-listing"}){
+                            if(line.find(std::string("stage=")+label)!=std::string::npos){report(label);break;}
+                        }
+                        return 68;
+                    }
+                }
+#endif
                 if(readonly){
                     run_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode wps",L"",config);
                     return 0;

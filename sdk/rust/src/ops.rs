@@ -387,6 +387,44 @@ pub fn connection_test<C: WpsConfig + ?Sized>(config: &C, write: bool) -> Result
     connection_test_write(&client,group_id,parent_id,&scope_name,&before,&id).map(|_| ())
 }
 
+/// Explicit diagnostic on one empty test directory below a selected space.
+/// Never upload into the space itself. Only provision explicitly named random test folders.
+#[cfg(debug_assertions)]
+pub fn probe_empty_folder<C: WpsConfig + ?Sized>(config:&C, folder:&str, write:bool)->Result<()> {
+    ensure!(config.backend()=="wps" && config.option("scope")==Some("folders") &&
+        folder.starts_with("CloudSync-") && folder.len()<=80 &&
+        folder.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'), "stage=scope");
+    let selected=parse_folders(config.option("folders").unwrap_or("")).map_err(|_|anyhow!("stage=scope"))?;
+    let &[(group,0)]=selected.as_slice() else {return Err(anyhow!("stage=scope"));};
+    let client=client_for(config).map_err(|_|anyhow!("stage=setup"))?;
+    let mut parent=client.observe_directory_readonly(group,0).map_err(|_|anyhow!("stage=listing"))?;
+    let mut created=None;
+    if write && folder.strip_prefix("CloudSync-Acceptance-").is_some_and(|s|s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit())) &&
+        !parent.files.iter().any(|f|f.fname.eq_ignore_ascii_case(folder)) {
+        let new=client.create_folder(group,0,folder).map_err(|_|anyhow!("stage=folder-create"))?;
+        created=Some(new.id);
+        parent=client.observe_directory_readonly(group,0).map_err(|_|anyhow!("stage=listing"))?;
+    }
+    let mut matching=parent.files.iter().filter(|f|f.fname.eq_ignore_ascii_case(folder));
+    let target=matching.next().context("stage=folder-missing")?;
+    ensure!(matching.next().is_none() && target.is_folder() && target.id>0 &&
+        created.is_none_or(|id|id==target.id) && target.fname==folder && target.parentid==0 && target.groupid==group && !target.deleted,"stage=scope");
+    let before=client.observe_directory_readonly(group,target.id).map_err(|_|anyhow!("stage=listing"))?;
+    ensure!(before.files.is_empty(),"stage=not-empty");
+    if !write {println!("WPS PROBE EMPTY");return Ok(());}
+    let nonce=uuid::Uuid::new_v4().simple().to_string();
+    let mut payload=connection_test_payload(&nonce)?;
+    let repeat=config.option("enable_rapid_upload")==Some("true");
+    if repeat {
+        // Use identical synthetic content under a different name while the
+        // verified original is still live. A provider may ignore small files.
+        payload.resize(256*1024, b'x');
+    }
+    connection_test_with_payload(&client,group,target.id,"isolated folder",&before.files,&nonce,&payload,repeat)?;
+    ensure!(client.observe_directory_readonly(group,target.id)?.files.is_empty(),"stage=cleanup-listing");
+    Ok(())
+}
+
 fn connection_test_failure(name:&str,stage:&'static str,detail:Option<String>)->anyhow::Error{
     // Only the closed diagnostic from connection_test_upload_fault is accepted here.
     // A block ticket can fail after earlier parts have already been sent.
@@ -404,6 +442,10 @@ fn connection_test_failure(name:&str,stage:&'static str,detail:Option<String>)->
 fn connection_test_write(client:&WpsClient,group_id:i64,parent_id:i64,scope_name:&str,before:&[WpsFile],id:&str)->Result<&'static str> {
     // Validate before slicing; deterministic fixture nonce is still index-safe.
     let payload = connection_test_payload(id)?;
+    connection_test_with_payload(client,group_id,parent_id,scope_name,before,id,&payload,false)
+}
+
+fn connection_test_with_payload(client:&WpsClient,group_id:i64,parent_id:i64,scope_name:&str,before:&[WpsFile],id:&str,payload:&[u8],repeat:bool)->Result<&'static str> {
     let name = format!("cloudsync-connection-test-{}.txt", &id[..16]);
     ensure!(!before.iter().any(|file| file.fname == name), "WPS temporary test item already exists");
     // A unique name alone does not defeat content-hash rapid upload.
@@ -425,6 +467,13 @@ fn connection_test_write(client:&WpsClient,group_id:i64,parent_id:i64,scope_name
     })();
     // A failed or differing read-back does not authorize cleanup of this listing entry.
     verify.map_err(|_|connection_test_failure(&name,"readback",None))?;
+    let duplicate=if repeat {
+        let second=uuid::Uuid::new_v4().simple().to_string();
+        let snapshot=client.observe_directory_readonly(group_id,parent_id)?;
+        ensure!(snapshot.files.len()==1 && snapshot.files[0].id==uploaded.id &&
+            snapshot.files[0].fver==uploaded.fver,"stage=committed-listing-identity");
+        Some(connection_test_with_payload(client,group_id,parent_id,scope_name,&snapshot.files,&second,payload,false))
+    }else{None};
     let current=client.observe_commit_metadata_exact(group_id,uploaded.id)
         .map_err(|_|connection_test_failure(&name,"predelete-recheck",None))?;
     if current!=metadata{return Err(connection_test_failure(&name,"predelete-recheck",None));}
@@ -441,6 +490,7 @@ fn connection_test_write(client:&WpsClient,group_id:i64,parent_id:i64,scope_name
         std::thread::sleep(Duration::from_millis(300));
     }
     if still_listed{return Err(connection_test_failure(&name,"cleanup-listing",None));}
+    if let Some(result)=duplicate{result?;}
     println!("WPS CONNECTION TEST TRANSFER {}",observation.transfer.label());
     println!("Storage connection test passed (WPS sign-in, listing, upload, read-back, deletion in {scope_name})");
     Ok(observation.transfer.label())
