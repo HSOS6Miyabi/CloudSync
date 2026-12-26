@@ -76,7 +76,7 @@ fn shared_client(mode:Mode)->Result<reqwest013::Client>{
 #[derive(Clone)]
 pub(super) struct ProtocolPlan{
     prefs:Prefs,endpoint:reqwest013::Url,extra_ca:Arc<Vec<reqwest013::Certificate>>,trust_marker:String,explicit_ca:bool,choice:Arc<OnceCell<Mode>>,last:Arc<AtomicU8>,
-    ordinary:Arc<OnceCell<reqwest013::Client>>,isolated:Arc<OnceCell<reqwest013::Client>>,preview:Arc<OnceCell<reqwest013::Client>>,
+    ordinary:Arc<OnceCell<reqwest013::Client>>,isolated:Arc<OnceCell<reqwest013::Client>>,preview:Arc<OnceCell<reqwest013::Client>>,staged_put:Arc<OnceCell<reqwest013::Client>>,
 }
 impl ProtocolPlan{
         pub(super) fn new(prefs:Prefs,endpoint:&str)->Result<Self>{Self::new_with_ca(prefs,endpoint,None)}
@@ -86,7 +86,7 @@ impl ProtocolPlan{
         ensure!(!prefs.http3||endpoint.scheme()=="https","WebDAV HTTP/3 requires HTTPS");
         ensure!(!ca_file.is_some_and(|s|!s.trim().is_empty())||endpoint.scheme()=="https","WebDAV CA certificate requires HTTPS");
         let trust=TrustSnapshot::load(ca_file)?;
-        Ok(Self{prefs,endpoint,extra_ca:Arc::new(transport_certificates(&trust)?),trust_marker:trust.identity(),explicit_ca:trust.has_explicit_roots(),choice:Arc::new(OnceCell::new()),last:Arc::new(AtomicU8::new(0)),ordinary:Arc::new(OnceCell::new()),isolated:Arc::new(OnceCell::new()),preview:Arc::new(OnceCell::new())})
+        Ok(Self{prefs,endpoint,extra_ca:Arc::new(transport_certificates(&trust)?),trust_marker:trust.identity(),explicit_ca:trust.has_explicit_roots(),choice:Arc::new(OnceCell::new()),last:Arc::new(AtomicU8::new(0)),ordinary:Arc::new(OnceCell::new()),isolated:Arc::new(OnceCell::new()),preview:Arc::new(OnceCell::new()),staged_put:Arc::new(OnceCell::new())})
     }
     pub(super) fn trust_binding(&self)->(&str,bool){(&self.trust_marker,self.explicit_ca)}
     pub(super) fn https_trust_binding(&self)->Option<(String,bool)>{
@@ -125,6 +125,20 @@ impl ProtocolPlan{
         let mode=self.mode().await?;
         let client=self.isolated.get_or_try_init(||async{make_client(mode,true,self.prefs.http3,&self.extra_ca)}).await?;
         Ok(mode.request_version(client.request(method,url)))
+    }
+    // Large ordinary PUTs must never use the potentially retryable transport
+    // or follow a redirect carrying the authenticated streamed file. This is
+    // a distinct client, even when an isolated empty-collection client exists.
+    pub(super) async fn staged_put_request(&self,url:reqwest013::Url)->Result<reqwest013::RequestBuilder>{
+        self.check_origin(&url)?;
+        let mode=self.mode().await?;
+        let client=self.staged_put.get_or_try_init(||async{make_client(mode,true,true,&self.extra_ca)}).await?;
+        Ok(mode.request_version(client.put(url)))
+    }
+    pub(super) fn staged_put_response_version_ok(&self,v:http::Version)->bool{
+        // A staged PUT has already selected the same protocol as ordinary
+        // requests; do not start a second negotiation on response.
+        self.preview_response_version_ok(v)
     }
     // Preview requires an already negotiated protocol choice. Never perform
     // the H3 OPTIONS probe as a side effect of a thumbnail read.

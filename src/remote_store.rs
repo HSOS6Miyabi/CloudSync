@@ -1050,7 +1050,7 @@ impl Store{
                 ftp.upload(&name,source)?;
                 ftp.rename(&name,p)
             }
-            Self::Remote{op,runtime,multipart,..}=>{
+            Self::Remote{op,runtime,multipart,webdav_empty,..}=>{
                 let cap=op.info().capability();
                 // S3 object replacement is atomic on completion of PUT/multipart.
                 // WebDAV and FTP use a staging object followed by a server rename.
@@ -1062,6 +1062,18 @@ impl Store{
                     let threshold=upload.map_or(8*1024*1024,|v|v.part) as u64;
                     if size<=threshold{
                         op.write(dest,tokio::fs::read(source).await?).await?;
+                    }else if op.info().scheme()=="webdav"{
+                        ensure!(cap.rename&&dest==name,"WebDAV large-file staging requires rename support");
+                        let session=webdav_empty.as_ref().context("WebDAV large-file authenticated staging scope unavailable")?;
+                        match op.stat(&name).await{
+                            Err(error) if error.kind()==ErrorKind::NotFound=>{},
+                            Ok(_)=>bail!("WebDAV staging path already exists; preserve existing object: {name}"),
+                            Err(error)=>return Err(anyhow::Error::from(error).context("WebDAV stage absence not confirmed"))
+                        }
+                        let digest=session.stage_large_put(&name,f,size).await.with_context(||format!("WebDAV large staging PUT: {name}"))?;
+                        let mut sink=std::io::sink();
+                        let received=remote_full_read::copy(op,&name,size,&mut sink).await.with_context(||format!("WebDAV large staging readback: {name}"))?;
+                        ensure!(received==digest,"WebDAV staged file readback differs; preserve stage and old target: {name}");
                     }else{
                         use tokio::io::AsyncReadExt;
                         let mut w=if let Some(v)=upload{
