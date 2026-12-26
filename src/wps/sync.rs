@@ -4555,11 +4555,21 @@ impl WpsSync {
             if self.seed_only_scope.is_some(){self.seed_only_local_admission()?;self.seed_only_snapshot()?;}
             let label = format!("{:?}", action);
             let target=self.w.path(action.path())?;
-            let callback=explorer.begin(&target);
+            let planned_local=local.get(action.path());
+            let callback=explorer.begin(&target,planned_local.map(|entry|entry.file_key.as_str()),planned_local.is_none());
             let namespace_removal=action.namespace_removal();
+            // An absent ordinary download may obtain a new native witness
+            // only from its own verified, committed local-file baseline.
+            let new_download_path=(matches!(&action,Action::DownloadFile{..})&&!local.contains_key(action.path()))
+                .then(||action.path().to_owned());
             let mut representation_pending=false;
             let result=self.apply_action(action, &local, &remote, callback.as_ref(),&mut representation_pending);
-            explorer.finish(&target,result.is_ok());
+            let verified_new_id=if result.is_ok(){
+                new_download_path.as_ref().and_then(|path|self.baseline.get(path))
+                    .filter(|base|base.kind=="file"&&!base.local_file_key.is_empty())
+                    .map(|base|base.local_file_key.as_str())
+            }else{None};
+            explorer.finish(&target,result.is_ok(),verified_new_id);
             // Namespace-only folder changes do not necessarily invoke a
             // Cloud Filter file callback. Refresh the affected view only after
             // the existing action and its baseline have settled.

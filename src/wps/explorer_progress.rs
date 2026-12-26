@@ -33,7 +33,67 @@ pub(super) struct ExplorerPlan{
     files:BTreeMap<PathBuf,(Option<u64>,Direction)>,
     folders:BTreeMap<PathBuf,Folder>,
     started:BTreeMap<PathBuf,Current>,
-    touched:BTreeSet<PathBuf>,
+    touched:BTreeMap<PathBuf,NativeWitness>,
+    root_witness:Option<NativeWitness>,
+}
+// Native property publication is advisory and path-based. Never knowingly
+// send a previous attempt's state to a replacement item. A successful
+// observed identity check is NOT atomic with the subsequent Shell call.
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum NativeIdentity { Known(String), Missing, Unknown, Invalidated }
+#[derive(Clone)]
+struct NativeWitness(Arc<Mutex<NativeIdentity>>);
+impl NativeWitness{
+    fn new(identity:NativeIdentity)->Self{Self(Arc::new(Mutex::new(identity)))}
+    fn planned_file(planned_id:Option<&str>,planned_absent:bool,current:NativeIdentity)->Self{
+        let identity=if planned_absent{
+            if current==NativeIdentity::Missing{current}else{NativeIdentity::Invalidated}
+        }else if let Some(expected)=planned_id.filter(|id|!id.is_empty()){
+            if current==NativeIdentity::Known(expected.to_owned()){current}else{NativeIdentity::Invalidated}
+        }else{NativeIdentity::Unknown};
+        Self::new(identity)
+    }
+    fn bound(&self)->bool{self.0.lock().map(|identity|matches!(&*identity,NativeIdentity::Known(_))).unwrap_or(false)}
+    fn admit(&self,current:NativeIdentity)->bool{
+        let Ok(mut expected)=self.0.lock() else{return false};
+        match (&*expected,&current){
+            (NativeIdentity::Known(id),NativeIdentity::Known(actual)) if id==actual=>true,
+            (NativeIdentity::Known(_),_)=>{*expected=NativeIdentity::Invalidated;false}
+            _=>false,
+        }
+    }
+    // Only an actual successful new-file publication may supply its saved
+    // verified baseline ID. Never rebound a previous existing/unknown target.
+    fn bind_verified_creation(&self,verified_id:&str,current:NativeIdentity)->bool{
+        let Ok(mut expected)=self.0.lock() else{return false};
+        if *expected!=NativeIdentity::Missing{return false}
+        if !verified_id.is_empty()&&current==NativeIdentity::Known(verified_id.to_owned()){
+            *expected=current;true
+        }else{*expected=NativeIdentity::Invalidated;false}
+    }
+}
+#[cfg(windows)]
+fn observe_native_identity(path:&Path)->NativeIdentity{
+    match std::fs::symlink_metadata(path){
+        Ok(meta) if !meta.file_type().is_symlink()=>{
+            match cloud::file_id(path){Ok(id) if !id.is_empty()=>NativeIdentity::Known(id),_=>NativeIdentity::Unknown}
+        }
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>NativeIdentity::Missing,
+        _=>NativeIdentity::Unknown,
+    }
+}
+#[cfg(not(windows))]
+fn observe_native_identity(_: &Path)->NativeIdentity{NativeIdentity::Unknown}
+fn observed_display_with(scope:&NativeWitness,scope_current:impl FnOnce()->NativeIdentity,target:&NativeWitness,target_current:impl FnOnce()->NativeIdentity,
+    publish:impl FnOnce())->bool{
+    // Suppressed targets need no further metadata work, and never inspect a
+    // descendant after the observed root has changed.
+    if !scope.bound()||!target.bound()||!scope.admit(scope_current())||!target.admit(target_current()){return false}
+    publish();true
+}
+fn observed_display(root:&Path,scope:&NativeWitness,path:&Path,target:&NativeWitness,done:u64,total:u64,active:bool){
+    observed_display_with(scope,||observe_native_identity(root),target,||observe_native_identity(path),
+        ||display(path,done,total,active));
 }
 fn parents(path:&Path,root:&Path)->Vec<PathBuf>{
     let mut result=Vec::new();
@@ -166,9 +226,9 @@ impl ExplorerPlan{
                 }
             }
         }
-        Self{root:root.to_path_buf(),shell,files,folders,started:BTreeMap::new(),touched:BTreeSet::new()}
+        Self{root:root.to_path_buf(),shell,files,folders,started:BTreeMap::new(),touched:BTreeMap::new(),root_witness:None}
     }
-    pub(super) fn begin(&mut self,path:&Path)->Option<TransferProgress>{
+    pub(super) fn begin(&mut self,path:&Path,planned_id:Option<&str>,planned_absent:bool)->Option<TransferProgress>{
         let &(expected,direction)=self.files.get(path)?;
         if self.started.contains_key(path){return None;}
         let current=Arc::new(Mutex::new(TransferObservation{done:0,total:expected,closed:false}));
@@ -177,18 +237,28 @@ impl ExplorerPlan{
         event(&name,"start",direction,0,expected);
         let file=path.to_path_buf();
         let shell=self.shell&&expected.is_some_and(|n|n>0);
-        let folders:Vec<_>=if shell{
-            self.touched.insert(path.to_path_buf());
-            parents(path,&self.root).into_iter().filter_map(|p|{
+        let (scope,target,folders)=if shell{
+            let root=&self.root;
+            let scope=self.root_witness.get_or_insert_with(||NativeWitness::new(observe_native_identity(root))).clone();
+            let scope_current=scope.admit(observe_native_identity(root));
+            let target=NativeWitness::planned_file(planned_id,planned_absent,if scope_current{observe_native_identity(path)}else{NativeIdentity::Unknown});
+            self.touched.insert(path.to_path_buf(),target.clone());
+            let folders=parents(path,&self.root).into_iter().filter_map(|p|{
                 let state=*self.folders.get(&p)?;
-                self.touched.insert(p.clone());
-                Some((p,state))
-            }).collect()
-        }else{Vec::new()};
-        if shell{
+                // Keep the same folder witness for this plan; never rebind
+                // an old denominator to a newly observed unrelated folder.
+                let witness=self.touched.entry(p.clone()).or_insert_with(||{
+                    if p==self.root{scope.clone()}else{NativeWitness::new(if scope_current{observe_native_identity(&p)}else{NativeIdentity::Unknown})}
+                }).clone();
+                Some((p,state,witness))
+            }).collect::<Vec<_>>();
+            (Some(scope),Some(target),folders)
+        }else{(None,None,Vec::new())};
+        let root=self.root.clone();
+        if let (Some(scope),Some(target))=(&scope,&target){
             let size=expected.unwrap();
-            display(&file,0,size,true);
-            for (parent,state) in &folders{display(parent,state.done,state.total,true);}
+            observed_display(&root,scope,&file,target,0,size,true);
+            for (parent,state,witness) in &folders{observed_display(&root,scope,parent,witness,state.done,state.total,true);}
         }
         let cb:TransferProgress=Arc::new(move|completed,total|{
             let done=completed.min(total);
@@ -197,23 +267,35 @@ impl ExplorerPlan{
             // directory bytes. Do not invent transformed/plaintext figures.
             // Do not submit new advisory Shell work after close. This is not
             // cancellation of a Shell call already admitted/in flight.
-            if shell&&expected==Some(total)&&progress_open(&current){
-                display(&file,done,total,true);
-                for (parent,state) in &folders{
-                    if !progress_open(&current){break;}
-                    display(parent,state.done.saturating_add(done).min(state.total),state.total,true);
+            if expected==Some(total)&&progress_open(&current){
+                if let (Some(scope),Some(target))=(&scope,&target){
+                    observed_display(&root,scope,&file,target,done,total,true);
+                    for (parent,state,witness) in &folders{
+                        if !progress_open(&current){break;}
+                        observed_display(&root,scope,parent,witness,state.done.saturating_add(done).min(state.total),state.total,true);
+                    }
                 }
             }
         });
         Some(cb)
     }
-    pub(super) fn finish(&mut self,path:&Path,success:bool){
+    pub(super) fn finish(&mut self,path:&Path,success:bool,verified_new_file_id:Option<&str>){
         let Some(current)=self.started.remove(path) else{return;};
         let (done,total)=close_progress(&current);
         let Some(&(_,direction))=self.files.get(path) else{return;};
         event(&relative(path,&self.root),if success{"complete"}else{"error"},direction,done,total);
         if !self.shell{return;}
-        if self.touched.remove(path){display(path,0,0,false);}
+        let Some(scope)=self.root_witness.as_ref() else{return;};
+        if let Some(target)=self.touched.remove(path){
+            if success{
+                if let Some(id)=verified_new_file_id{
+                    if scope.admit(observe_native_identity(&self.root)){
+                        target.bind_verified_creation(id,observe_native_identity(path));
+                    }
+                }
+            }
+            observed_display(&self.root,scope,path,&target,0,0,false);
+        }
         let size=self.files.get(path).and_then(|(size,_)|*size).unwrap_or_default();
         if !success||size==0{return;}
         // Only the verified operation can settle folder bytes. Source read
@@ -222,9 +304,11 @@ impl ExplorerPlan{
             let Some(state)=self.folders.get_mut(&folder) else{continue;};
             state.done=state.done.saturating_add(size).min(state.total);
             if state.done==state.total{
-                display(&folder,0,0,false);self.touched.remove(&folder);
-            }else{
-                display(&folder,state.done,state.total,true);
+                if let Some(target)=self.touched.remove(&folder){
+                    observed_display(&self.root,scope,&folder,&target,0,0,false);
+                }
+            }else if let Some(target)=self.touched.get(&folder){
+                observed_display(&self.root,scope,&folder,target,state.done,state.total,true);
             }
         }
     }
@@ -235,7 +319,9 @@ impl Drop for ExplorerPlan{
             let (done,total)=close_progress(current);
             if let Some(&(_,direction))=self.files.get(path){event(&relative(path,&self.root),"error",direction,done,total);}
         }
-        for path in &self.touched{display(path,0,0,false);}
+        if let Some(scope)=&self.root_witness{
+            for (path,target) in &self.touched{observed_display(&self.root,scope,path,target,0,0,false);}
+        }
     }
 }
 
@@ -243,6 +329,45 @@ impl Drop for ExplorerPlan{
 #[cfg(test)]
 mod folder_total_tests{
     use super::*;
+    #[test]
+    fn observed_identity_fences_old_attempt_and_requires_explicit_new_binding(){
+        use std::cell::Cell;
+        let id=|s:&str|NativeIdentity::Known(s.to_owned());
+        let root=NativeWitness::new(id("root"));
+        let a=NativeWitness::planned_file(Some("A"),false,id("A"));
+        let already_replaced=NativeWitness::planned_file(Some("A"),false,id("B"));
+        assert!(!already_replaced.admit(id("B")));
+        let late_arrival=NativeWitness::planned_file(None,true,id("B"));
+        assert!(!late_arrival.admit(id("B")));
+        assert!(!late_arrival.bind_verified_creation("B",id("B")));
+        let published=Cell::new(0);
+        let publish=||published.set(published.get()+1);
+        assert!(observed_display_with(&root,||id("root"),&a,||id("A"),publish));
+        // A currently reused name, and even A later returning to it, cannot
+        // receive the old retained callback or terminal clear.
+        assert!(!observed_display_with(&root,||id("root"),&a,||id("B"),publish));
+        assert!(!observed_display_with(&root,||id("root"),&a,||id("A"),publish));
+        assert!(!a.bind_verified_creation("B",id("B")));
+        let b=NativeWitness::new(id("B"));
+        assert!(observed_display_with(&root,||id("root"),&b,||id("B"),publish));
+        let missing=NativeWitness::planned_file(None,true,NativeIdentity::Missing);
+        assert!(!observed_display_with(&root,||id("root"),&missing,||id("created"),publish));
+        assert!(missing.bind_verified_creation("created",id("created")));
+        assert!(observed_display_with(&root,||id("root"),&missing,||id("created"),publish));
+        let ambiguous=NativeWitness::new(NativeIdentity::Missing);
+        assert!(!ambiguous.bind_verified_creation("expected",id("replacement")));
+        assert!(!ambiguous.bind_verified_creation("expected",id("expected")));
+        let unknown=NativeWitness::new(NativeIdentity::Unknown);
+        assert!(!unknown.bind_verified_creation("expected",id("expected")));
+        assert!(!observed_display_with(&root,||panic!("no root query for unknown target"),&unknown,||panic!("no unknown target query"),publish));
+        let folder=NativeWitness::new(id("folder"));
+        assert!(!observed_display_with(&root,||id("root"),&folder,||NativeIdentity::Unknown,publish));
+        assert!(!observed_display_with(&root,||id("root"),&folder,||id("folder"),publish));
+        let another=NativeWitness::new(id("another"));
+        assert!(!observed_display_with(&root,||id("other-root"),&another,||panic!("no descendant query after root change"),publish));
+        assert!(!observed_display_with(&root,||id("root"),&another,||id("another"),publish));
+        assert_eq!(published.get(),3);
+    }
     #[test]
     fn closed_attempt_rejects_retained_callback_without_affecting_successor(){
         use std::cell::RefCell;
