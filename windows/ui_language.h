@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <string_view>
 #include <utility>
+#include "wps_startup_diagnostic.h"
 
 namespace ui {
 inline bool g_chinese=false;
@@ -242,7 +243,7 @@ inline std::wstring const& lookup(std::wstring const& english){
         {L"CloudSync could not prepare the saved WPS sign-in configuration.",L"CloudSync 无法准备已保存的 WPS 登录配置。"},
         {L"CloudSync could not verify the WPS sign-in.",L"CloudSync 无法验证 WPS 登录状态。"},
         {L"CloudSync could not list the authorized WPS spaces.",L"CloudSync 无法获取有权访问的 WPS 空间。"},
-        {L"CloudSync could not verify the selected WPS folder scope.",L"CloudSync 无法验证选定的 WPS 文件夹范围。"},
+        {wps_startup_ui::scope_unverified_text_en,wps_startup_ui::scope_unverified_text_zh},
         {L"CloudSync could not verify the workspace identity.",L"CloudSync 无法验证工作区身份。"},
         {L"CloudSync could not open or read the WPS synchronization index.",L"CloudSync 无法打开或读取 WPS 同步索引。"},
         {L"CloudSync could not verify preprocessing settings for the workspace.",L"CloudSync 无法验证工作区的前处理设置。"},

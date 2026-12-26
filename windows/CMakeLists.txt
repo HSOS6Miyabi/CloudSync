@@ -327,5 +327,6 @@ add_custom_command(TARGET CloudSyncNotificationLiveTest POST_BUILD COMMAND "${CM
 add_executable(CloudSyncWorkspaceNameReuseTest EXCLUDE_FROM_ALL ../tests/workspace_name_reuse.cpp)
 add_executable(CloudSyncWpsExistingEditContractTest EXCLUDE_FROM_ALL ../tests/wps_existing_edit_contract.cpp)
 target_compile_features(CloudSyncWpsExistingEditContractTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncWpsExistingEditContractTest PRIVATE /utf-8)
 target_compile_options(CloudSyncWorkspaceNameReuseTest PRIVATE /utf-8 /W4)
 target_link_libraries(CloudSyncWorkspaceNameReuseTest PRIVATE advapi32 ole32)

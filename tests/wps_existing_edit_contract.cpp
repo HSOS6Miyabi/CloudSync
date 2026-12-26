@@ -1,4 +1,5 @@
 #include "../windows/wps_existing_edit_contract.h"
+#include "../windows/wps_startup_diagnostic.h"
 #include <iostream>
 #include <stdexcept>
 using namespace cloudsync::wps_existing_edit;
@@ -9,6 +10,15 @@ template<class F> static void must_hold(F&& f){
     require(held);
 }
 int main(){
+    // Existing fixed startup code remains accepted; only its conditional help copy changes.
+    wps_startup_ui::State scope_issue;
+    require(scope_issue.accept(wps_startup_ui::Kind::Error,L"wps",L"scope",L"scope-unverified"));
+    require(scope_issue.code==L"scope-unverified"&&scope_issue.terminal);
+    require(std::wstring_view(wps_startup_ui::code_text(scope_issue.code))==L"CloudSync could not verify the selected WPS folder scope. Check the selected folders; if multiple selections refer to the same folder or map to ambiguous local names, choose distinct roots.");
+    require(std::wstring_view(wps_startup_ui::scope_unverified_text_zh)==L"CloudSync 无法验证选定的 WPS 文件夹范围。请检查所选文件夹；如果重复选择了同一文件夹，或不同选择映射到有歧义的本地名称，请改选明确不同的根目录。");
+    wps_startup_ui::State unknown_scope_issue;
+    require(!unknown_scope_issue.accept(wps_startup_ui::Kind::Error,L"wps",L"scope",L"arbitrary-new-scope-code")&&!unknown_scope_issue.terminal);
+    require(std::wstring_view(wps_startup_ui::code_text(L"scope-unavailable"))==L"The selected WPS scope is not accessible.");
     // Synthetic option values and credential names only. No environment,
     // filesystem, network, account or WinRT operation.
     Map prior{{L"scope",L"folders"},{L"folders",L"7:8"},

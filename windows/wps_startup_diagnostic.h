@@ -8,6 +8,9 @@
 // path, HTTP response or arbitrary JSON field is displayed or logged here.
 namespace wps_startup_ui {
 enum class Kind{Stage,Error,Retry,Warning};
+// Generic scope failure can include an ambiguous root mapping; it is not a confirmed cause.
+inline constexpr wchar_t scope_unverified_text_en[]=L"CloudSync could not verify the selected WPS folder scope. Check the selected folders; if multiple selections refer to the same folder or map to ambiguous local names, choose distinct roots.";
+inline constexpr wchar_t scope_unverified_text_zh[]=L"CloudSync 无法验证选定的 WPS 文件夹范围。请检查所选文件夹；如果重复选择了同一文件夹，或不同选择映射到有歧义的本地名称，请改选明确不同的根目录。";
 inline wchar_t const* stage_text(std::wstring_view key){
     static constexpr std::pair<std::wstring_view,wchar_t const*> stages[]={
         {L"environment",L"Preparing the local environment"},
@@ -38,7 +41,7 @@ inline wchar_t const* code_text(std::wstring_view key){
         {L"session-configuration-invalid",L"CloudSync could not prepare the saved WPS sign-in configuration."},
         {L"sign-in-failed",L"CloudSync could not verify the WPS sign-in."},
         {L"list-spaces-failed",L"CloudSync could not list the authorized WPS spaces."},
-        {L"scope-unverified",L"CloudSync could not verify the selected WPS folder scope."},
+        {L"scope-unverified",scope_unverified_text_en},
         {L"binding-invalid",L"CloudSync could not verify the workspace identity."},
         {L"index-unavailable",L"CloudSync could not open or read the WPS synchronization index."},
         {L"transform-invalid",L"CloudSync could not verify preprocessing settings for the workspace."},
