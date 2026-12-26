@@ -860,6 +860,14 @@ impl Workspace {
         ensure!(valid_hash(mutation_id)&&a.stage==format!("publish-{mutation_id}")&&a.old.kind=="file"&&a.new.kind=="file"&&crate::storage::independent_history_id(&a.backup).is_some(),"fresh server history application scope changed");
         self.apply_inner(a,true)
     }
+    // Fresh ordinary server file deletion uses the same qualified private
+    // history creator. No upload stage, directory/type replacement or
+    // recovery/restore path is admitted here.
+    #[cfg(windows)]
+    pub(crate) fn apply_fresh_server_tombstone(&self,a:&Apply,mutation_id:&str)->Result<()>{
+        ensure!(valid_hash(mutation_id)&&a.stage.is_empty()&&a.old.kind=="file"&&a.new.kind.is_empty()&&a.new.valid()&&crate::storage::independent_history_id(&a.backup).is_some(),"fresh server tombstone history scope changed");
+        self.apply_inner(a,true)
+    }
     fn apply_inner(&self,a:&Apply,server_private_history:bool)->Result<()>{
         #[cfg(not(windows))] let _=server_private_history;
         let p=self.path(&a.path)?;

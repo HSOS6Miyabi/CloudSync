@@ -816,6 +816,8 @@ impl Server{
         #[cfg(windows)]
         if p.apply.old.kind=="file"&&p.apply.new.kind=="file"{
             self.w.apply_fresh_server_upload(&p.apply,&m.id)?;
+        }else if p.apply.old.kind=="file"&&p.apply.new.kind.is_empty(){
+            self.w.apply_fresh_server_tombstone(&p.apply,&m.id)?;
         }else{self.w.apply(&p.apply)?;}
         #[cfg(not(windows))]
         self.w.apply(&p.apply)?;
@@ -1966,6 +1968,64 @@ fn committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chun
         assert!(crate::storage::list(&db,None,None,16)?.is_empty());
     }
     drop(server);t.disable_cleanup(false);
+    Ok(())
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn ordinary_server_fresh_tombstone_preserves_owned_history_and_collision()->Result<()>{
+    use crate::managed_local_security as security;
+    use std::io::Write;
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    for collision in [false,true]{
+        let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+        let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
+        let before=b"qualified owned original tombstone file";
+        security::fixture_create_owned_server_import(&t,before)?;
+        let live=root.join("item.bin");let neighbor=root.join("neighbor.bin");
+        fs::write(&neighbor,b"owned unrelated neighbor")?;
+        let old_id=security::identity(&live,false)?;
+        let old_key=file_key(&live,&fs::symlink_metadata(&live)?);
+        let old_acl=security::acl_fingerprint(&live)?;
+        let server=Server::open(&root,&state,"owned-server-fresh-tombstone-fixture".into())?;
+        let (old,epoch,seq)={let db=server.db.lock().unwrap();(db.entry("item.bin")?,db.epoch()?,db.seq()?)};
+        ensure!(!old_key.is_empty()&&old.file_key==old_key&&old.hash==digest(before),"fixture original identity or digest changed");
+        let m=Mutation{id:digest(b"owned fresh tombstone fixture"),path:"item.bin".into(),epoch,basis:old.revision,entry:Entry::default()};
+        if !collision{
+            let committed=server.commit_mutation(m.clone())?;
+            ensure!(!committed.exists()&&committed.revision==seq+1&&fs::symlink_metadata(&live).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fresh tombstone did not settle");
+            ensure!(server.commit_mutation(m.clone())?==committed,"tombstone receipt replay changed");
+            let db=server.db.lock().unwrap();
+            let history=crate::storage::list(&db,Some("item.bin"),None,16)?;
+            ensure!(history.len()==1&&history[0].entry.hash==digest(before)&&history[0].entry.size==before.len() as u64&&db.seq()?==seq+1&&db.pending()?.is_none()&&db.receipt(&m)?==Some(committed)&&!db.entry("item.bin")?.exists(),"committed tombstone history receipt differs");
+            let archive=server.w.work.join(format!("retired-{}",history[0].id));
+            ensure!(fs::read(&archive)?==before&&security::identity(&archive,false)?!=old_id,"tombstone history bytes or identity differs");
+            security::private_file(&archive)?;
+        }else{
+            let _upload=server.upload_lock(&m.id)?.write().unwrap();
+            let mut db=server.db.lock().unwrap();
+            // Exact pending delete, same validator and empty stage as the
+            // ordinary commit path. Occupied deterministic archive must not
+            // be replaced or trigger removal of the unchanged original.
+            ensure!(server.validate_mutation(&m,&db)?==old,"fixture tombstone authorization changed");
+            let backup=format!("retired-{}",new_id());
+            let archive=server.w.work.join(format!("retired-{}",crate::storage::independent_history_id(&backup).context("fixture history id")?));
+            let mut f=OpenOptions::new().write(true).create_new(true).open(&archive)?;f.write_all(b"owned occupied tombstone history")?;f.sync_all()?;drop(f);
+            let archive_id=security::identity(&archive,false)?;
+            let p=Pending{apply:Apply{path:m.path.clone(),old:old.clone(),new:m.entry.clone(),stage:String::new(),backup:backup.clone()},mutation:Some(m.clone())};
+            db.prepare(&p)?;let pending_raw=serde_json::to_vec(&p)?;
+            let mut invalid=p.apply.clone();invalid.new=Entry::directory();
+            ensure!(server.w.apply_fresh_server_tombstone(&invalid,&m.id).is_err(),"directory change admitted by tombstone route");
+            invalid=p.apply.clone();invalid.stage="unexpected-stage".into();
+            ensure!(server.w.apply_fresh_server_tombstone(&invalid,&m.id).is_err(),"nonempty upload stage admitted by tombstone route");
+            ensure!(server.w.apply_fresh_server_tombstone(&p.apply,&m.id).is_err(),"occupied tombstone history accepted");
+            ensure!(fs::read(&live)?==before&&security::identity(&live,false)?==old_id&&security::acl_fingerprint(&live)?==old_acl,"failed tombstone changed old live object");
+            ensure!(fs::read(&archive)?==b"owned occupied tombstone history"&&security::identity(&archive,false)?==archive_id&&fs::symlink_metadata(server.w.work.join(&backup)).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"failed tombstone changed occupied archive or moved old object");
+            ensure!(serde_json::to_vec(&db.pending()?.context("pending tombstone missing")?)?==pending_raw&&db.seq()?==seq&&db.entry("item.bin")?==old&&db.receipt(&m)?.is_none(),"failed tombstone changed pending baseline");
+        }
+        ensure!(fs::read(&neighbor)?==b"owned unrelated neighbor","tombstone changed neighbor");
+        drop(server);t.disable_cleanup(false);
+    }
     Ok(())
 }
 
