@@ -4262,6 +4262,9 @@ impl WpsSync {
                     self.seed_only_snapshot()?;
                     self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::UploadRequest;
                     self.client.upload_seed_only_observed_exact(group_id,parent_id,&remote_name,temp.as_file_mut(),actual_size,&actual_hash,progress)?
+                }else if existing.is_none()&&!self.client.transform_active()&&actual_size>=20*1024*1024&&progress.is_some(){
+                    self.client.upload_ordinary_new_block_with_transport_progress(group_id,parent_id,&remote_name,temp.as_file(),actual_size,&actual_hash,&actual_sha1,progress)
+                        .with_context(||format!("upload {path} to WPS"))?
                 }else{
                     self.client.upload_ordinary_held_stage_observed_with_stats_progress(group_id,parent_id,&remote_name,temp.as_file(),actual_size,&actual_hash,&actual_sha1,existing.as_ref().map(|n| n.as_file()).as_ref(),progress)
                         .with_context(||format!("upload {path} to WPS"))?

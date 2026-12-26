@@ -211,12 +211,19 @@ impl<R:Read> ProgressReader<R>{
     fn new(file:R,total:u64,callback:Option<&TransferProgress>)->Self{
         Self{file,total,completed:0,callback:callback.cloned(),last:Instant::now()}
     }
+    // Presentation only: an already verified prior-part offset, never proof.
+    fn with_offset(file:R,total:u64,offset:u64,callback:Option<&TransferProgress>)->Self{
+        Self{file,total,completed:offset,callback:callback.cloned(),last:Instant::now()}
+    }
+}
+fn progress_due(n:usize,completed:u64,total:u64,elapsed:impl FnOnce()->Duration)->bool{
+    n>0&&(completed>=total||elapsed()>=Duration::from_millis(250))
 }
 impl<R:Read> Read for ProgressReader<R>{
     fn read(&mut self,buffer:&mut[u8])->std::io::Result<usize>{
         let n=self.file.read(buffer)?;
         self.completed=self.completed.saturating_add(n as u64);
-        if n>0&&(self.completed>=self.total||self.last.elapsed()>=Duration::from_millis(250)){
+        if progress_due(n,self.completed,self.total,||self.last.elapsed()){
             if let Some(cb)=&self.callback{cb(self.completed.min(self.total),self.total);}
             self.last=Instant::now();
         }
@@ -1355,6 +1362,10 @@ fn block_next_metadata_bytes(prior:usize,prior_count:usize,part:&Value)->Result<
         .context("WPS block part metadata size overflow")?;
     ensure!(next<=WPS_BLOCK_PART_METADATA_BUDGET,"WPS block part metadata budget exhausted; session retained");
     Ok(next)
+}
+// Kept after the existing verified part receipt; legacy display is ACK-only.
+fn report_verified_block_part(progress:Option<&TransferProgress>,offset:u64,len:u64,size:u64){
+    if let Some(cb)=progress{cb(offset+len,size);}
 }
 struct BlockPartProof{bytes:u64,md5:md5::Md5,failed:bool}
 struct BlockPartReader<R>{inner:R,proof:Arc<Mutex<BlockPartProof>>}
@@ -3625,16 +3636,16 @@ impl WpsClient {
     fn upload_held_data_with_hint(&self,group_id:i64,parent_id:i64,name:&str,source:&File,expected_size:u64,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<(Option<WpsFile>,Option<CommitIdentityHint>,String)>{
         ensure!(!self.seed_only_ephemeral,"saved-seed upload requires the held verified payload");
         let mut hint=None;let mut stored_sha1=String::new();
-        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::HeldStage(source),expected_size,existing,progress,&mut hint,&mut stored_sha1,None)?;
+        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::HeldStage(source),expected_size,existing,progress,&mut hint,&mut stored_sha1,None,false)?;
         Ok((file,hint,stored_sha1))
     }
     fn upload_data_with_hint(&self,group_id:i64,parent_id:i64,name:&str,source:&Path,expected_size:u64,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<(Option<WpsFile>,Option<CommitIdentityHint>,String)>{
         ensure!(!self.seed_only_ephemeral,"saved-seed upload requires the held verified payload");
         let mut hint=None;let mut stored_sha1=String::new();
-        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::File(source),expected_size,existing,progress,&mut hint,&mut stored_sha1,None)?;
+        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::File(source),expected_size,existing,progress,&mut hint,&mut stored_sha1,None,false)?;
         Ok((file,hint,stored_sha1))
     }
-    fn upload_data_inner(&self, group_id:i64,parent_id:i64,name:&str,source:UploadSource<'_>,expected_size:u64,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,stored_sha1:&mut String,mut test_transfer:Option<&mut Option<ConnectionTestTransfer>>)->Result<Option<WpsFile>>{
+    fn upload_data_inner(&self, group_id:i64,parent_id:i64,name:&str,source:UploadSource<'_>,expected_size:u64,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,stored_sha1:&mut String,mut test_transfer:Option<&mut Option<ConnectionTestTransfer>>,block_transport_display:bool)->Result<Option<WpsFile>>{
         require_upload_identity(group_id,parent_id,existing)?;
         ensure!(!self.is_owned_loopback_fixture()||expected_size<20*1024*1024,"WPS fixture only permits small ordinary uploads");
         if self.seed_only_ephemeral{
@@ -3683,7 +3694,7 @@ impl WpsClient {
             }
             if expected_size >= 20 * 1024 * 1024 {
                 ensure!(!matches!(&source,UploadSource::SeedOnly(_)),"saved-seed block upload unavailable");
-                return self.upload_block_new(group_id,parent_id,name,direct_file.take().context("WPS block held source unavailable")?,expected_size,&sha1_hex,&sha256_hex,progress,commit_hint);
+                return self.upload_block_new(group_id,parent_id,name,direct_file.take().context("WPS block held source unavailable")?,expected_size,&sha1_hex,&sha256_hex,progress,commit_hint,block_transport_display);
             }
         }
         let rapid_context = if existing.is_none()&&!self.seed_only_ephemeral&&self.enable_rapid_upload { Some(md5_hex.as_str()) } else { None };
@@ -3871,7 +3882,7 @@ impl WpsClient {
     /// ETags in a private append-only scoped session receipt. Evidence is
     /// retained on success or failure; a restarted sync cannot automatically
     /// resume, replay or discard an unresolved session.
-    fn upload_block_new(&self, group_id:i64,parent_id:i64,name:&str,mut file:File,size:u64,sha1:&str,sha256:&str,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>)->Result<Option<WpsFile>>{
+    fn upload_block_new(&self, group_id:i64,parent_id:i64,name:&str,mut file:File,size:u64,sha1:&str,sha256:&str,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,block_transport_display:bool)->Result<Option<WpsFile>>{
         // An unverified existing session is not an automatic retry permit.
         // This private, per-scoped-content session receipt remains even on
         // success; only an explicit owner reconciliation may remove it.
@@ -3931,7 +3942,12 @@ impl WpsClient {
             let proof=Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:md5::Md5::new(),failed:false}));
             let reader=BlockPartReader{inner:file.try_clone()?.take(len),proof:proof.clone()};
             save(&mut receipt,"part-send-armed",&key,&store,&upload_id,&part_infos,None)?;
-            let response=request.body(reqwest::blocking::Body::sized(reader,len)).send().map_err(seed_only_dynamic_transport_error)?;
+            let body=if block_transport_display&&progress.is_some(){
+                // Only the new host presentation path counts consumed bytes;
+                // BlockPartReader releases its proof lock before the callback.
+                reqwest::blocking::Body::sized(ProgressReader::with_offset(reader,size,offset,progress),len)
+            }else{reqwest::blocking::Body::sized(reader,len)};
+            let response=request.body(body).send().map_err(seed_only_dynamic_transport_error)?;
             ensure!(proof.try_lock().is_ok_and(|p|!p.failed&&p.bytes==len&&hex(&p.md5.clone().finalize())==md5_hex),"WPS block actual part bytes differ");
             block_response_status(ticket,response.status().as_u16())?;
             let etag=response.headers().get("etag").and_then(|v|v.to_str().ok()).map(normalize_etag).context("WPS block part ETag absent")?;
@@ -3942,7 +3958,7 @@ impl WpsClient {
             part_infos.push(part_info);
             save(&mut receipt,"part-observed",&key,&store,&upload_id,&part_infos,Some(len))?;
             part_metadata_bytes=metadata_next?; // no next ticket, merge or commit on budget exhaustion
-            if let Some(cb)=progress{cb(offset+len,size);}
+            report_verified_block_part(progress,offset,len,size);
         }
         ensure!(file.metadata()?.len()==size&&hex(&whole_sha1.finalize()).eq_ignore_ascii_case(sha1)&&hex(&whole_sha256.finalize()).eq_ignore_ascii_case(sha256),
             "WPS complete block source identity changed; merge refused");
@@ -4027,7 +4043,7 @@ impl WpsClient {
         source.seek(SeekFrom::Start(0))?;
         let payload=read_seed_only_upload_payload(source,expected_size,expected_hash)?;
         let mut hint=None;let mut stored_sha1=String::new();
-        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::SeedOnly(payload),expected_size,None,progress,&mut hint,&mut stored_sha1,None)?;
+        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::SeedOnly(payload),expected_size,None,progress,&mut hint,&mut stored_sha1,None,false)?;
         Ok(upload_outcome_from_held_digest(file,hint,expected_size,stored_sha1,true))
     }
     pub fn upload_file_with_stats_progress(&self, group_id:i64,parent_id:i64,name:&str,source:&Path,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<UploadOutcome>{
@@ -4059,6 +4075,17 @@ impl WpsClient {
         self.upload_ordinary_held_stage_observed_with_stats_progress(group_id,parent_id,name,source,expected_size,expected_hash,expected_sha1,existing,progress)
     }
     pub fn upload_ordinary_held_stage_observed_with_stats_progress(&self,group_id:i64,parent_id:i64,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
+        self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,name,source,expected_size,expected_hash,expected_sha1,existing,progress,false)
+    }
+    /// Host-only advisory transport progress for an ordinary new block upload.
+    /// These bytes are consumed by the storage request, not remote ACK or
+    /// verified commit. The legacy SDK callback retains its prior semantics.
+    #[doc(hidden)]
+    pub fn upload_ordinary_new_block_with_transport_progress(&self,group_id:i64,parent_id:i64,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
+        ensure!(!self.seed_only_ephemeral&&self.transform.is_none()&&expected_size>=20*1024*1024,"WPS host block display requires a new untransformed block upload");
+        self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,name,source,expected_size,expected_hash,expected_sha1,None,progress,true)
+    }
+    fn upload_ordinary_held_stage_observed_mode(&self,group_id:i64,parent_id:i64,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool)->Result<ObservedUploadOutcome>{
         ensure!(!self.seed_only_ephemeral&&!name.is_empty()&&!name.starts_with('.'),"WPS ordinary held stage unavailable");
         require_upload_identity(group_id,parent_id,existing)?;
         ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
@@ -4069,7 +4096,7 @@ impl WpsClient {
             return Ok(upload_outcome_from_held_digest(file,hint,stored_size,stored_sha1,true));
         }
         let mut hint=None;let mut stored_sha1=String::new();
-        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::QualifiedHeldStage(source,expected_hash,expected_sha1),expected_size,existing,progress,&mut hint,&mut stored_sha1,None)?;
+        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::QualifiedHeldStage(source,expected_hash,expected_sha1),expected_size,existing,progress,&mut hint,&mut stored_sha1,None,block_transport_display)?;
         Ok(upload_outcome_from_held_digest(file,hint,expected_size,stored_sha1,false))
     }
 
@@ -4087,7 +4114,7 @@ impl WpsClient {
         staged.write_all(stored)?;
         staged.flush()?;
         let mut hint=None;let mut stored_sha1=String::new();let mut transfer=None;
-        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::HeldStage(staged.as_file()),stored_size,None,None,&mut hint,&mut stored_sha1,Some(&mut transfer))?.context("WPS connection test commit response incomplete")?;
+        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::HeldStage(staged.as_file()),stored_size,None,None,&mut hint,&mut stored_sha1,Some(&mut transfer),false)?.context("WPS connection test commit response incomplete")?;
         let commit=hint.context("WPS connection test commit identity unavailable")?;
         ensure!(commit.file_id>0&&commit.version>0&&file.id==commit.file_id&&file.fver==commit.version&&
             commit.group_id.is_none_or(|v|v==group_id)&&commit.parent_id.is_none_or(|v|v==parent_id)&&
@@ -5051,6 +5078,69 @@ mod tests {
         let mut reader=BlockPartReader{inner:(&b"abcdef"[..]).take(3),proof:proof.clone()};
         let mut output=Vec::new();reader.read_to_end(&mut output).unwrap();assert_eq!(output,b"abc");
         let proof=proof.lock().unwrap();assert_eq!(proof.bytes,3);assert_eq!(STANDARD.encode(proof.md5.clone().finalize()),md5);
+    }
+    #[test]
+    fn block_transport_display_is_coalesced_and_keeps_legacy_ack_and_part_proof(){
+        // Pure local reader, no HTTP, ticket, account or journal access.
+        assert!(!progress_due(1,12,14,||Duration::from_millis(249)));
+        assert!(progress_due(1,12,14,||Duration::from_millis(250)));
+        assert!(progress_due(1,14,14,||panic!("final byte must report without timing")));
+        assert!(!progress_due(0,14,14,||panic!("EOF must not report")));
+        fn proof()->Arc<Mutex<BlockPartProof>>{Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:md5::Md5::new(),failed:false}))}
+        struct FailAfterOne(bool);
+        impl Read for FailAfterOne{
+            fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{
+                if self.0{return Err(std::io::Error::other("owned synthetic failed part"))}
+                self.0=true;b[0]=b'x';Ok(1)
+            }
+        }
+        let md5_hex=|b:&[u8]|hex(&md5::Md5::digest(b));
+        let p=proof();let observed=Arc::new(Mutex::new(Vec::new()));
+        let cb:TransferProgress={let p=p.clone();let observed=observed.clone();Arc::new(move|done,total|{
+            let held=p.try_lock().expect("display callback must not execute under proof lock");
+            observed.lock().unwrap().push((done,total,held.bytes));
+        })};
+        let base=11;let total=14;
+        let reader=BlockPartReader{inner:(&b"abc"[..]).take(3),proof:p.clone()};
+        let mut display=ProgressReader::with_offset(reader,total,base,Some(&cb));
+        let mut b=[0u8;1];
+        // Model a slow-reader interval without sleeping: force the existing
+        // throttler's last timestamp into the past, not a provider callback.
+        display.last=Instant::now()-Duration::from_millis(251);
+        assert_eq!(display.read(&mut b).unwrap(),1);assert_eq!(b,[b'a']);
+        assert_eq!(*observed.lock().unwrap(),vec![(12,14,1)]);
+        display.last=Instant::now()-Duration::from_millis(251);
+        assert_eq!(display.read(&mut b).unwrap(),1);assert_eq!(b,[b'b']);
+        assert_eq!(display.read(&mut b).unwrap(),1);assert_eq!(b,[b'c']);
+        assert_eq!(display.read(&mut b).unwrap(),0);
+        assert_eq!(*observed.lock().unwrap(),vec![(12,14,1),(13,14,2),(14,14,3)]);
+        {let p=p.lock().unwrap();assert!(!p.failed&&p.bytes==3);assert_eq!(hex(&p.md5.clone().finalize()),md5_hex(b"abc"));}
+        // The legacy reader path has no transport callback. The actual block
+        // callsite still emits the following helper only after verified ACK
+        // and durable journal; here the pure helper is invoked explicitly.
+        let legacy_proof=proof();let legacy_events=Arc::new(Mutex::new(Vec::new()));
+        let legacy_cb:TransferProgress={let events=legacy_events.clone();Arc::new(move|d,t|events.lock().unwrap().push((d,t)))};
+        let mut legacy=BlockPartReader{inner:(&b"abc"[..]).take(3),proof:legacy_proof.clone()};
+        let mut bytes=Vec::new();legacy.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes,b"abc");assert!(legacy_events.lock().unwrap().is_empty());
+        {let p=legacy_proof.lock().unwrap();assert!(!p.failed&&p.bytes==3);assert_eq!(hex(&p.md5.clone().finalize()),md5_hex(b"abc"));}
+        report_verified_block_part(Some(&legacy_cb),base,3,total);
+        assert_eq!(*legacy_events.lock().unwrap(),vec![(14,14)]);
+        // Failure leaves exactly the existing proof's consumed prefix and
+        // failed bit. No new progress is emitted for an unsuccessful read.
+        let failed=proof();let failed_events=Arc::new(Mutex::new(Vec::new()));
+        let failed_cb:TransferProgress={let p=failed.clone();let events=failed_events.clone();Arc::new(move|d,t|{
+            assert!(p.try_lock().is_ok());events.lock().unwrap().push((d,t));
+        })};
+        let inner=BlockPartReader{inner:FailAfterOne(false),proof:failed.clone()};
+        let mut display=ProgressReader::with_offset(inner,14,11,Some(&failed_cb));
+        display.last=Instant::now()-Duration::from_millis(251);
+        assert_eq!(display.read(&mut b).unwrap(),1);assert_eq!(b,[b'x']);
+        display.last=Instant::now()-Duration::from_millis(251);
+        assert!(display.read(&mut b).is_err());
+        assert_eq!(*failed_events.lock().unwrap(),vec![(12,14)]);
+        let p=failed.lock().unwrap();assert!(p.failed&&p.bytes==1);
+        assert_eq!(hex(&p.md5.clone().finalize()),md5_hex(b"x"));
     }
     #[test]
     fn documented_rapid_lookup_only_explicit_miss_and_unambiguous_hit_are_accepted(){

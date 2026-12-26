@@ -20,6 +20,12 @@ fn record_progress(current:&Current,done:u64,total:u64,emit:impl FnOnce())->bool
 fn close_progress(current:&Current)->(u64,Option<u64>){
     current.lock().map(|mut c|{c.closed=true;(c.done,c.total)}).unwrap_or((0,None))
 }
+// Byte consumption is not success; the caller's verified result alone
+// selects the terminal event and closes all future display callbacks.
+fn finish_progress(current:&Current,success:bool)->(&'static str,u64,Option<u64>){
+    let (done,total)=close_progress(current);
+    (if success{"complete"}else{"error"},done,total)
+}
 fn progress_open(current:&Current)->bool{
     current.lock().map(|c|!c.closed).unwrap_or(false)
 }
@@ -236,6 +242,17 @@ mod failure_tests{
         assert_eq!(*calls.borrow(),vec!["refresh";5]);
     }
     #[test]
+    fn block_transport_all_bytes_then_failure_is_error_not_complete(){
+        let current=std::sync::Arc::new(std::sync::Mutex::new(super::TransferObservation{done:0,total:Some(14),closed:false}));
+        assert!(super::record_progress(&current,12,14,||{}));
+        assert!(super::record_progress(&current,14,14,||{}));
+        assert_eq!(super::finish_progress(&current,false),("error",14,Some(14)));
+        assert!(!super::progress_open(&current));
+        assert!(!super::record_progress(&current,14,14,||panic!("late body callback must not reopen an error")));
+        let verified=std::sync::Arc::new(std::sync::Mutex::new(super::TransferObservation{done:14,total:Some(14),closed:false}));
+        assert_eq!(super::finish_progress(&verified,true),("complete",14,Some(14)));
+    }
+    #[test]
     fn terminal_diagnostic_and_refresh_remain_independent(){
         use crate::cloud::ShellSyncState::*;
         use std::{cell::RefCell,path::Path};
@@ -376,9 +393,9 @@ impl ExplorerPlan{
     }
     pub(super) fn finish(&mut self,path:&Path,success:bool,verified_new_file_id:Option<&str>){
         let Some(current)=self.started.remove(path) else{return;};
-        let (done,total)=close_progress(&current);
+        let (terminal,done,total)=finish_progress(&current,success);
         let Some(&(_,direction))=self.files.get(path) else{return;};
-        event(&relative(path,&self.root),if success{"complete"}else{"error"},direction,done,total);
+        event(&relative(path,&self.root),terminal,direction,done,total);
         if !self.shell{return;}
         let Some(scope)=self.root_witness.as_ref() else{return;};
         if let Some(target)=self.touched.remove(path){
