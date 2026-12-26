@@ -21,14 +21,40 @@ function Invoke-FixtureCli([string[]]$Arguments) {
     foreach ($key in 'TEMP','TMP','HOME','USERPROFILE') { $start.Environment[$key] = $scope }
     foreach ($key in 'LOCALAPPDATA','APPDATA') { $start.Environment[$key] = $app }
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
-    $child = [Diagnostics.Process]::Start($start)
+    # Keep native streams and independent start/terminal evidence even when a
+    # later assertion fails. The fixture never logs real account credentials.
+    $stem = Join-Path $scope ('cli-' + [guid]::NewGuid().ToString('N'))
+    $outPath = "$stem.stdout"
+    $errPath = "$stem.stderr"
+    $outFile = [IO.File]::Open($outPath,'CreateNew','Write','Read')
     try {
-        $child.StandardInput.Close()
-        $stdout = $child.StandardOutput.ReadToEndAsync()
-        $stderr = $child.StandardError.ReadToEndAsync()
-        $child.WaitForExit()
-        return @{ Code = $child.ExitCode; Out = $stdout.GetAwaiter().GetResult(); Err = $stderr.GetAwaiter().GetResult() }
-    } finally { $child.Dispose() }
+        $errFile = [IO.File]::Open($errPath,'CreateNew','Write','Read')
+        try {
+            $child = [Diagnostics.Process]::Start($start)
+            try {
+                $child.StandardInput.Close()
+                $stdout = $child.StandardOutput.BaseStream.CopyToAsync($outFile)
+                $stderr = $child.StandardError.BaseStream.CopyToAsync($errFile)
+                $started = @{ pid=$child.Id; birthUtc=$child.StartTime.ToUniversalTime().ToString('o'); command=$Arguments[0]; stage=$stage }
+                try {
+                    [IO.File]::WriteAllText("$stem.start.json",($started | ConvertTo-Json -Compress))
+                } finally {
+                    # Never force or retry a child if writing its receipt fails.
+                    $child.WaitForExit()
+                    [void]$stdout.GetAwaiter().GetResult()
+                    [void]$stderr.GetAwaiter().GetResult()
+                }
+                $outFile.Flush($true); $errFile.Flush($true)
+                $outBytes=$outFile.Length; $errBytes=$errFile.Length
+                $outFile.Dispose(); $errFile.Dispose()
+                $code=$child.ExitCode
+                $terminal=@{ pid=$child.Id; birthUtc=$started.birthUtc; exitCode=$code; observedUtc=[DateTime]::UtcNow.ToString('o'); stdoutSha256=(Get-FileHash -LiteralPath $outPath).Hash; stderrSha256=(Get-FileHash -LiteralPath $errPath).Hash; stdoutBytes=$outBytes; stderrBytes=$errBytes }
+                [IO.File]::WriteAllText("$stem.terminal.json",($terminal | ConvertTo-Json -Compress))
+                $utf8=[Text.UTF8Encoding]::new($false,$true)
+                return @{ Code=$code; Out=[IO.File]::ReadAllText($outPath,$utf8); Err=[IO.File]::ReadAllText($errPath,$utf8) }
+            } finally { $child.Dispose() }
+        } finally { $errFile.Dispose() }
+    } finally { $outFile.Dispose() }
 }
 
 function Assert-FixtureStatus([string]$Expected) {

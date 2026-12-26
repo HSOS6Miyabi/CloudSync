@@ -10,11 +10,20 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $exe=Get-Item -LiteralPath $Executable
-if (!$IsWindows -or $exe.Name -ine 'CloudSyncDesktop.exe' -or
-    !(Test-Path -LiteralPath (Join-Path $exe.DirectoryName 'cloudsync.exe') -PathType Leaf)) {
-    throw 'Expected a Windows desktop and paired agent'
+if (!$IsWindows -or $exe.Name -ine 'CloudSyncDesktop.exe' -or $exe.PSIsContainer -or
+    ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected an ordinary Windows desktop' }
+$agent=Get-Item -LiteralPath (Join-Path $exe.DirectoryName 'cloudsync.exe')
+if ($agent.PSIsContainer -or ($agent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected an ordinary paired agent' }
+$base=[Environment]::GetFolderPath('LocalApplicationData')
+foreach ($path in $base,$exe.DirectoryName) {
+    if ($path -notmatch '^[a-zA-Z]:\\' -or [IO.DriveInfo]::new($path).DriveType -ne 'Fixed') { throw 'Expected fixed local paths' }
+    for ($dir=[IO.DirectoryInfo]::new($path); $null -ne $dir; $dir=$dir.Parent) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected path' }
+    }
 }
-$scope=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('cs-retirement-ui-'+[guid]::NewGuid().ToString('N'))
+$desktopSha=(Get-FileHash -LiteralPath $exe.FullName).Hash
+$agentSha=(Get-FileHash -LiteralPath $agent.FullName).Hash
+$scope=Join-Path $base ('cs-retirement-ui-'+[guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $scope) { throw 'Test path already exists' }
 $acl=[Security.AccessControl.DirectorySecurity]::new()
 $acl.SetAccessRuleProtection($true,$false)
@@ -39,8 +48,19 @@ $start.Environment['CLOUDSYNC_USN_ACCESS']='off'
 $start.Environment['CS_EXPECT_RETIRE_CENSUS']=$Expected.ToLowerInvariant()
 $process=[Diagnostics.Process]::Start($start)
 try {
+    $birth=$process.StartTime.ToUniversalTime().ToString('o')
+    [IO.File]::WriteAllText((Join-Path $scope 'desktop.start.json'),(@{pid=$process.Id;birthUtc=$birth;desktopSha256=$desktopSha;agentSha256=$agentSha;expected=$Expected;language=$Language} | ConvertTo-Json -Compress))
     if (!$process.WaitForExit(150000)) { throw "UI test timeout. Check process $($process.Id) before retrying." }
-    if ($process.ExitCode -ne 0 -or !(Select-String -LiteralPath $result -Pattern '^PASS:')) {
+    $unchanged=((Get-FileHash -LiteralPath $exe.FullName).Hash -ceq $desktopSha -and (Get-FileHash -LiteralPath $agent.FullName).Hash -ceq $agentSha)
+    $terminal=@{pid=$process.Id;birthUtc=$birth;exitCode=$process.ExitCode;observedUtc=[DateTime]::UtcNow.ToString('o');pairUnchanged=$unchanged}
+    foreach ($path in $result,$trace) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $terminal[[IO.Path]::GetFileName($path)]=@{sha256=(Get-FileHash -LiteralPath $path).Hash;bytes=(Get-Item -LiteralPath $path).Length}
+        }
+    }
+    [IO.File]::WriteAllText((Join-Path $scope 'desktop.terminal.json'),($terminal | ConvertTo-Json -Depth 4 -Compress))
+    if (!$unchanged) { throw 'Paired executable changed during test' }
+    if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $result -PathType Leaf) -or @((Get-Content -LiteralPath $result)).Count -ne 1 -or !(Select-String -LiteralPath $result -Pattern '^PASS:')) {
         if (Test-Path -LiteralPath $trace) { Get-Content -LiteralPath $trace -Tail 6 }
         if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result -Tail 1 }
         throw "UI test failed ($($process.ExitCode))"
