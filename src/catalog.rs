@@ -38,10 +38,11 @@ pub fn store_in(t:&Connection,manifests:&[Manifest])->Result<()>{
     {
         let mut mf=t.prepare_cached("INSERT OR IGNORE INTO content_manifests VALUES (?1,?2,?3)")?;
         let mut ch=t.prepare_cached("INSERT OR IGNORE INTO content_chunks VALUES (?1,?2,?3,?4)")?;
+        let mut exists=t.prepare_cached("SELECT EXISTS(SELECT 1 FROM content_manifests WHERE hash=?1)")?;
         for m in manifests{
             ensure!(m.valid()&&m.size<=i64::MAX as u64,"invalid content manifest");
             // Existing content hashes need no repeated serialization or chunk rows.
-            if t.query_row("SELECT EXISTS(SELECT 1 FROM content_manifests WHERE hash=?1)",[&m.hash],|r|r.get::<_,bool>(0))?{continue;}
+            if exists.query_row([&m.hash],|r|r.get::<_,bool>(0))?{continue;}
             mf.execute(params![m.hash,serde_json::to_string(m)?,now() as i64])?;
             for c in &m.chunks{ch.execute(params![c.hash,m.hash,c.offset as i64,c.len])?;}
         }
@@ -94,4 +95,40 @@ pub fn observe(w:&Workspace,old:&Entries,mode:crate::observer::Scan,mut flush:im
 }
 pub fn observe_local(w:&Workspace,db:&Index,old:&Entries,mode:crate::observer::Scan)->Result<Entries>{
     observe(w,old,mode,|m|store(&db.db,m))
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_prepared_exists_preserves_batch_rows_and_invalid_rollback()->Result<()>{
+    let db=Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO meta VALUES('content_catalog','1');")?;
+    init(&db)?;
+    let first=manifest(&b"synthetic catalog one"[..])?;
+    let second=manifest(&b"synthetic catalog two"[..])?;
+    let absent=manifest(&b"synthetic catalog rollback candidate"[..])?;
+    let mut invalid=first.clone();invalid.size+=1;
+    assert!(first.valid()&&second.valid()&&absent.valid()&&!invalid.valid());
+    fn rows(db:&Connection)->Result<(Vec<(String,String,i64)>,Vec<(String,String,i64,i64)>)>{
+        let mut m=db.prepare("SELECT hash,manifest,created FROM content_manifests ORDER BY hash")?;
+        let mr=m.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut c=db.prepare("SELECT hash,file_hash,offset,len FROM content_chunks ORDER BY hash,file_hash,offset")?;
+        let cr=c.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((mr,cr))
+    }
+    store(&db,&[first.clone(),second.clone(),first.clone()])?;
+    let before=rows(&db)?;
+    let mut expected_manifest=vec![(first.hash.clone(),serde_json::to_string(&first)?),(second.hash.clone(),serde_json::to_string(&second)?)];expected_manifest.sort();
+    assert_eq!(before.0.iter().map(|(id,raw,_)|(id.clone(),raw.clone())).collect::<Vec<_>>(),expected_manifest);
+    let mut expected_chunks=Vec::new();
+    for m in [&first,&second]{for c in &m.chunks{expected_chunks.push((c.hash.clone(),m.hash.clone(),c.offset as i64,c.len as i64));}}
+    expected_chunks.sort();assert_eq!(before.1,expected_chunks);
+    store(&db,&[second.clone(),first.clone(),second.clone()])?;
+    assert_eq!(rows(&db)?,before,"existing manifests must not be rewritten");
+    // Even a duplicate hash is validated before existence may skip it. The
+    // caller's transaction must roll back an earlier new record on failure.
+    assert!(store(&db,&[absent.clone(),invalid]).is_err());
+    assert_eq!(rows(&db)?,before);assert!(manifest_for(&db,&absent.hash)?.is_none());
+    assert_eq!(manifest_for(&db,&first.hash)?.unwrap(),first);
+    assert_eq!(manifest_for(&db,&second.hash)?.unwrap(),second);
+    Ok(())
 }
