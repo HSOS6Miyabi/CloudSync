@@ -362,3 +362,118 @@ fn crash_reserved_census_matches_only_recorded_identity_preserves_hidden()->Resu
     assert_eq!(fs::read(&hidden)?,b"keep hidden");
     Ok(())
 }
+
+// Actual owned NTFS no-replace quarantine + durable test-only record. This
+// deliberately never publishes the staged bytes and never invokes production
+// recovery after a late arrival. The model must return Conflict; all four
+// actual objects and the original pending row remain for manual resolution.
+#[test]
+fn durable_quarantine_crash_late_active_collision_retains_all()->Result<()>{
+    use rusqlite::{params,Connection,TransactionBehavior};
+    let tmp=tempfile::TempDir::new()?;
+    let root=tmp.path().join("root");let state=tmp.path().join("state");
+    security::fixture_inherited_workspace(&root)?;fs::create_dir(&state)?;
+    let scope=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,true)?;
+    let root=scope.root().to_path_buf();let active=root.join("file.txt");
+    fs::write(&active,b"old")?;
+    let allow=|_:&str,r:u64|r==7;
+    let LocalObservation::Exact(old)=scope.observe("file.txt",4096,&allow)? else{anyhow::bail!("old unavailable")};
+    let want=LocalBytes{size:3,digest:blake3::hash(b"new").to_hex().to_string()};
+    let intent=LocalIntent{id:"5".repeat(64),binding:"a".repeat(64),relative:"file.txt".into(),revision:7,
+        parent_id:security::identity(&root,true)?,expected:Expected::File(old.clone()),desired:Desired::File(want.clone()),remove_approved:false};
+    let paths=scope.paths_for(&intent,&allow)?;
+    let dbpath=state.join("test-only-quarantine-journal.sqlite");
+    let (raw,full_raw,old_full,stage_full,archive_full,stage_exact,archive_exact)={
+        let mut stage=prepare(&scope,&intent,&allow,4096)?;
+        let mut db=Connection::open(&dbpath)?;
+        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+            CREATE TABLE fixture_journal(id TEXT PRIMARY KEY,epoch INTEGER NOT NULL,record TEXT NOT NULL,full_ids BLOB NOT NULL) WITHOUT ROWID;")?;
+        let before=ApplyRecord{intent:intent.clone(),epoch:1,stage_file_id:Some(security::locked_id(&stage.stage)?),
+            stage_acl:Some(stage.acl.clone()),archive_file_id:None,stage:None,archive:None,committed:false};
+        ensure!(before.valid(),"invalid reserved stage record");
+        let ids=serde_json::to_vec(&(stage.old_id,stage.stage_id))?;
+        // Reservation is durable before writing staged content.
+        db.execute("INSERT INTO fixture_journal VALUES(?1,1,?2,?3)",
+            params![&intent.id,serde_json::to_string(&before)?,ids])?;
+        stage.stage.write_all(b"new")?;stage.stage.sync_all()?;
+        let stage_exact=LocalApplyScope::exact_handle(&mut stage.stage,4096)?;
+        stage.verify()?;ensure!(stage_exact.content==want,"new bytes differ");
+        let mut archive=security::open_move_locked(&paths.archive,true)?;
+        security::private_file_locked(&archive)?;
+        let archive_full=full(&archive,false)?;
+        // Reserve independently owned private history before copying it.
+        let mut reserved=before.clone();reserved.epoch=2;reserved.stage=Some(stage_exact.clone());
+        reserved.archive_file_id=Some(security::locked_id(&archive)?);
+        ensure!(reserved.valid(),"invalid archive reservation");
+        let full_raw=serde_json::to_vec(&(stage.old_id,stage.stage_id,archive_full))?;
+        let before_raw=serde_json::to_string(&before)?;
+        let reserved_raw=serde_json::to_string(&reserved)?;
+        ensure!(db.execute("UPDATE fixture_journal SET epoch=2,record=?1,full_ids=?2 WHERE id=?3 AND epoch=1 AND CAST(record AS BLOB)=?4",
+            params![&reserved_raw,&full_raw,&intent.id,before_raw.as_bytes()])?==1,"reserve CAS");
+        let archive_exact=LocalApplyScope::copy_exact(&mut stage.old,&mut archive,&old.content)?;
+        security::private_file_locked(&archive)?;
+        ensure!(archive_full!=stage.old_id&&archive_full!=stage.stage_id,"archive identity not independent");
+        let mut recorded=reserved;recorded.epoch=3;recorded.archive=Some(archive_exact.clone());
+        ensure!(recorded.valid(),"invalid verified record");
+        let raw=serde_json::to_string(&recorded)?;
+        {
+            let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure!(tx.execute("UPDATE fixture_journal SET epoch=3,record=?1 WHERE id=?2 AND epoch=2 AND CAST(record AS BLOB)=?3 AND full_ids=?4",
+                params![&raw,&intent.id,reserved_raw.as_bytes(),&full_raw])?==1,"verify CAS");
+            tx.commit()?;
+        }
+        let read:(i64,String,Vec<u8>)=db.query_row("SELECT epoch,record,full_ids FROM fixture_journal WHERE id=?1",[&intent.id],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!(read,(3,raw.clone(),full_raw.clone()));
+        stage.verify()?;scope.check_apply(&intent,&paths.parent,&allow)?;
+        ensure!(missing(&paths.held),"unexpected quarantine leaf");
+        assert_eq!(LocalApplyScope::exact_handle(&mut stage.old,4096)?,old);
+        assert_eq!(LocalApplyScope::exact_handle(&mut stage.stage,4096)?,stage_exact);
+        assert_eq!(LocalApplyScope::exact_handle(&mut archive,4096)?,archive_exact);
+        // One exact held original moves to the reserved sibling, no replace.
+        security::rename_locked(&stage.old,&paths.held)?;
+        assert_eq!(full(&stage.old,false)?,stage.old_id);
+        assert_eq!(LocalApplyScope::exact_handle(&mut stage.old,4096)?,old);
+        stage.verify()?;
+        // Drop all locks/connection as at process death. Do not update the
+        // durable record to assert completion and do not publish the stage.
+        (raw,full_raw,stage.old_id,stage.stage_id,archive_full,stage_exact,archive_exact)
+    };
+    drop(scope);
+    assert!(!active.exists());
+    assert_eq!(fs::read(&paths.held)?,b"old");
+    let reopen=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,false)?;
+    let db=Connection::open(&dbpath)?;
+    let row:(i64,String,Vec<u8>)=db.query_row("SELECT epoch,record,full_ids FROM fixture_journal WHERE id=?1",[&intent.id],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    assert_eq!(row,(3,raw.clone(),full_raw.clone()));
+    let recorded:ApplyRecord=serde_json::from_str(&row.1)?;
+    ensure!(recorded.valid()&&!recorded.committed&&recorded.intent==intent,"reopened record differs");
+    let facts=reopen.facts(&intent,4096,&allow)?;
+    assert_eq!(decide(&recorded,&facts,7,true,RunKind::Recovery),Step::RestoreOriginal);
+    // Before recovery acts, a late ordinary file wins the active pathname.
+    let mut late=security::open_move_locked(&active,true)?;
+    late.write_all(b"late user bytes")?;late.sync_all()?;
+    let late_id=full(&late,false)?;drop(late);
+    let late_facts=reopen.facts(&intent,4096,&allow)?;
+    assert_eq!(decide(&recorded,&late_facts,7,true,RunKind::Recovery),Step::Conflict);
+    assert_eq!(decide(&recorded,&late_facts,7,true,RunKind::Normal),Step::Conflict);
+    assert_eq!(decide(&recorded,&late_facts,8,true,RunKind::Recovery),Step::Deferred);
+    // The fixture never acts on a Conflict. Exact actual bytes/ACL and full
+    // physical identities of the four distinct objects remain unchanged.
+    let mut original=security::open_move_locked(&paths.held,false)?;
+    let mut staged=security::open_move_locked(&paths.stage,false)?;
+    let mut archived=security::private_archive_locked(&paths.archive)?;
+    let mut arrived=security::open_move_locked(&active,false)?;
+    assert_eq!(full(&original,false)?,old_full);assert_eq!(LocalApplyScope::exact_handle(&mut original,4096)?,old);
+    assert_eq!(full(&staged,false)?,stage_full);assert_eq!(LocalApplyScope::exact_handle(&mut staged,4096)?,stage_exact);
+    assert_eq!(full(&archived,false)?,archive_full);assert_eq!(LocalApplyScope::exact_handle(&mut archived,4096)?,archive_exact);
+    assert_eq!(full(&arrived,false)?,late_id);
+    assert_eq!(LocalApplyScope::exact_handle(&mut arrived,4096)?.content,
+        LocalBytes{size:15,digest:blake3::hash(b"late user bytes").to_hex().to_string()});
+    assert!(![old_full,stage_full,archive_full].contains(&late_id));
+    let after:(i64,String,Vec<u8>)=db.query_row("SELECT epoch,record,full_ids FROM fixture_journal WHERE id=?1",[&intent.id],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    assert_eq!(after,(3,raw,full_raw));
+    Ok(())
+}
