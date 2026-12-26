@@ -1,0 +1,52 @@
+name: Native thumbnail framing (disposable hosted only)
+on:
+  push:
+    branches: [review/native-thumbnail-framing-hosted-only]
+permissions:
+  contents: read
+jobs:
+  framing:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build only thumbnail DLL and test
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub-hosted runner required' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Source identity differs' }
+          cmake -S windows -B windows/build-framing -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build windows/build-framing --config Release --target CloudSyncThumbnail CloudSyncThumbnailTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run exact default COM thumbnail framing fixture
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub-hosted runner required' }
+          if (Test-Path -LiteralPath 'HKCU:\Software\CloudSync') { throw 'Not a fresh disposable CloudSync profile namespace' }
+          $names = @('cloudsync','CloudSyncDesktop','CloudSyncShellHost','CloudSyncResidentWorker','CloudSyncThumbnailTest','CloudSyncMountHelper')
+          if (Get-Process -Name $names -ErrorAction SilentlyContinue) { throw 'Unexpected active CloudSync product' }
+          $exe = (Resolve-Path windows/build-framing/Release/CloudSyncThumbnailTest.exe).Path
+          $dll = (Resolve-Path windows/build-framing/Release/CloudSyncThumbnail.dll).Path
+          $png = (Resolve-Path tests/fixtures/cloud_thumbnail_test.png).Path
+          $files = @($exe,$dll,$png)
+          $before = @($files | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })
+          if ($before[2] -ne 'F4B7CBA6A5BD350F0CB6F9E4EBB248BCBBDDD519A8EB9D01B2185D223954B888' -or (Get-Item -LiteralPath $png).Length -ne 192) { throw 'Synthetic PNG identity differs' }
+          for ($i=0; $i -lt $files.Length; $i++) { Write-Output "FRAMING_INPUT $([IO.Path]::GetFileName($files[$i])) SHA256=$($before[$i]) BYTES=$((Get-Item -LiteralPath $files[$i]).Length)" }
+          $scope = Join-Path $env:RUNNER_TEMP ('cs-owned-thumbnail-framing-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $scope -ErrorAction Stop | Out-Null
+          $env:TEMP=$scope; $env:TMP=$scope
+          # The disposable runner's *default* fixture, not --live or --isolated-hkcu.
+          # No installer, signature, registered handler or external provider.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = @(& $exe $dll $png 2>&1 | ForEach-Object { $_.ToString() })
+          $code = $LASTEXITCODE
+          $output | Write-Output
+          Write-Output "FRAMING_NATURAL_EXIT=$code"
+          $after = @($files | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })
+          if (Compare-Object $before $after -SyncWindow 0) { throw 'Fixture input changed' }
+          $marker = 'THUMBNAIL_HTTP_COMPLETION_PASS bad_snapshot=1 denied_thumbnail=7 valid_chunked=1 denied_no_bitmap=8 duplicate_conflicting_length=1 malformed_length=1 empty_length=1 overcap_chunked=1'
+          if ($code -ne 0 -or @($output | Where-Object { $_ -ceq $marker }).Count -ne 1) { throw 'Exact framing acceptance failed or absent' }
+          if (@($output | Where-Object { $_ -match '^THUMBNAIL_ISOLATED_HKCU_|^PASS: live ' }).Count -ne 0) { throw 'Unexpected alternate test mode' }
+          Write-Output 'HOSTED_DEFAULT_THUMBNAIL_FRAMING_PASS marker_count=1 natural_exit=0'
