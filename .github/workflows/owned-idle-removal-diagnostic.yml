@@ -14,16 +14,26 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - name: Require disposable x64 Windows and existing runtime
+      - name: Require disposable x64 Windows and qualify runtime
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
             throw 'Disposable hosted x64 Windows required'
           }
-          if (!(Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8 | Where-Object { $_.Architecture.ToString() -ieq 'x64' })) {
-            throw 'Existing x64 Windows App Runtime 1.8 required; diagnostic does not install it'
+          $runtime = Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8 | Where-Object { $_.Architecture.ToString() -ieq 'x64' }
+          if (!$runtime) {
+            # Same pinned official runtime as tests/windows-desktop.ps1; hosted only.
+            $installer = Join-Path $env:RUNNER_TEMP ("windowsappruntimeinstall-x64-" + [guid]::NewGuid().ToString('N') + ".exe")
+            if (Test-Path -LiteralPath $installer) { throw 'Unexpected runtime installer path' }
+            Invoke-WebRequest -Uri 'https://aka.ms/windowsappsdk/1.8/1.8.260921001/windowsappruntimeinstall-x64.exe' -OutFile $installer
+            $p = Start-Process -FilePath $installer -ArgumentList '--quiet' -WindowStyle Hidden -Wait -PassThru
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "Windows App Runtime installer exit code $($p.ExitCode)" }
+            $p.Dispose()
+            $runtime = Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8 | Where-Object { $_.Architecture.ToString() -ieq 'x64' }
           }
+          if (!$runtime) { throw 'Windows App Runtime missing after setup' }
+          Write-Output 'OWNED_IDLE_RUNTIME_X64_1_8_PRESENT'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
