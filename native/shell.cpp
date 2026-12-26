@@ -26,6 +26,9 @@
 #include <thread>
 #include <mutex>
 #include <memory>
+#ifdef CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS
+#include <appmodel.h>
+#endif
 
 extern "C" int32_t cs_root_owned(const wchar_t*);
 namespace {
@@ -511,6 +514,35 @@ bool hosted_token_user(HANDLE token,std::vector<uint8_t>& data){
     data.resize(required);
     return GetTokenInformation(token,TokenUser,data.data(),required,&required)!=FALSE&&required>=sizeof(TOKEN_USER);
 }
+const char* hosted_package_context() noexcept{
+    UINT32 length=0;
+    const LONG status=GetCurrentPackageFullName(&length,nullptr);
+    if(status==APPMODEL_ERROR_NO_PACKAGE)return "none";
+    if(status==ERROR_INSUFFICIENT_BUFFER&&length>0)return "present";
+    return "unknown";
+}
+const char* hosted_exact_collection(const wchar_t* root,std::wstring const& id) noexcept{
+    try{
+        // The collection is available only in this explicitly owned hosted
+        // fixture. Inspect IDs solely for equality to our already-qualified ID.
+        // Never inspect unrelated paths, fields, or emit any collection counts.
+        if(!registry_root(id,root)||cs_root_owned(root)!=S_OK)return "unknown";
+        auto roots=StorageProviderSyncRootManager::GetCurrentSyncRoots();
+        if(!roots)return "unknown";
+        const auto count=roots.Size();
+        if(count>128)return "unknown";
+        bool found=false;
+        for(uint32_t i=0;i<count;++i){
+            auto item=roots.GetAt(i);
+            if(!item)return "unknown";
+            if(item.Id()!=id)continue;
+            if(found)return "unknown";
+            found=true;
+        }
+        if(!registry_root(id,root)||cs_root_owned(root)!=S_OK)return "unknown";
+        return found?"present":"not_observed";
+    }catch(...){return "unknown";}
+}
 void hosted_admission_observe(std::wstring const& id,bool existing) noexcept{
     try{
         Handle process{nullptr};
@@ -525,8 +557,8 @@ void hosted_admission_observe(std::wstring const& id,bool existing) noexcept{
         }
         int supported=-1;
         try{supported=StorageProviderSyncRootManager::IsSupported()?1:0;}catch(...){}
-        std::fprintf(stderr,"HOSTED_REGISTRATION_ADMISSION existing=%d token_user_equal=%d id_length=%zu id_within_limit=%d supported=%d\n",
-                     int(existing),same,id.size(),int(id.size()<=174),supported);
+        std::fprintf(stderr,"HOSTED_REGISTRATION_ADMISSION existing=%d token_user_equal=%d id_length=%zu id_within_limit=%d supported=%d package_context=%s\n",
+                     int(existing),same,id.size(),int(id.size()<=174),supported,hosted_package_context());
     }catch(...){std::fprintf(stderr,"HOSTED_REGISTRATION_ADMISSION observation=unavailable\n");}
 }
 }
@@ -654,7 +686,17 @@ extern "C" void cs_observe_owned_hosted_registration(const wchar_t* root){
             std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS folder=unqualified\n");return;
         }
         stage="lookup by folder";
-        auto current=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+        StorageProviderSyncRootInfo current{nullptr};
+        try{
+            current=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+        }catch(hresult_error const& e){
+            if(e.code().value!=HRESULT_FROM_WIN32(ERROR_NOT_FOUND))throw;
+            std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS stage=%s hresult=0x%08lx\n",stage,static_cast<unsigned long>(e.code().value));
+            // Both targeted lookups actually returned NOT_FOUND. The
+            // collection answer is diagnostic only, never absence/authority.
+            std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS exact_collection=%s\n",hosted_exact_collection(root,id));
+            return;
+        }
         if(!current){std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS folder_lookup=empty\n");return;}
         stage="fields";
         const bool idMatch=current.Id()==id;
