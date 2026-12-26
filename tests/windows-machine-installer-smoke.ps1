@@ -34,9 +34,41 @@ function Assert-CensusState([string]$Json,[int]$Code,[int]$ExpectedCode,[string]
  } finally{$doc.Dispose()}
 }
 function Assert-Census([string]$Json,[int]$Code){Assert-CensusState $Json $Code 0 'clear' 0 0 $true}
+# Pure source-order regression. This deliberately does not start Inno, query a
+# registry or simulate a privileged write. The real machine gate remains below.
+function Assert-RuntimeBeforeMaintenance([string]$Iss){
+ $body=[regex]::Match($Iss,'(?s)function PrepareToInstall\(var NeedsRestart: Boolean\): String;\s*(.*?)\s*procedure CurStepChanged\(')
+ if(!$body.Success){throw 'Cannot identify exact PrepareToInstall body'}
+ $code=[regex]::Replace($body.Groups[1].Value,'(?s)\{\s+.*?\}','')
+ $code=[regex]::Replace($code,'\s+',' ')
+ $ordered=@(
+  "if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\CloudSync')) <> 0 then",
+  "if not ConfigureMachineAdmission('Probe') then",
+  "if not AcquireAdmission() or not ConfigureMachineAdmission('Probe') then",
+  "if not ConfigureMachineShell(True, False) or not VerifyShellGeneration(True) then",
+  "if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-{#AppArch}.exe'), '--quiet', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then begin ReleaseAdmission(); Result := CustomMessage('RuntimeStartFailed'); exit; end;",
+  "if (ExitCode <> 0) and (ExitCode <> 3010) then begin ReleaseAdmission(); Result := FmtMessage(CustomMessage('RuntimeFailed'), [IntToStr(ExitCode)]); exit; end;",
+  'if ExitCode = 3010 then NeedsRestart := True;',
+  "if (RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') <> MachineExisting) or (MachineExisting and not AdmissionLocked) or not ConfigureMachineAdmission('Probe') then begin ReleaseAdmission(); Result := CustomMessage('OwnerAdmission'); exit; end;",
+  "if MachineExisting and not ConfigureMachineAdmission('BeginUpgrade') then begin ReleaseAdmission(); Result := CustomMessage('BeginMaintenance'); exit; end;"
+ )
+ $pos=-1
+ foreach($fragment in $ordered){$next=$code.IndexOf($fragment,[StringComparison]::Ordinal);if($next -le $pos){throw "Missing or reordered prerequisite gate: $fragment"};$pos=$next}
+ if([regex]::Matches($code,"ConfigureMachineAdmission\('BeginUpgrade'\)").Count -ne 1 -or [regex]::Matches($code,"WindowsAppRuntimeInstall-\{#AppArch\}\.exe'\), '--quiet'").Count -ne 1){throw 'Runtime/maintenance call count changed'}
+}
 if($SelfTest){
  $passed=0
  function NeedReject([scriptblock]$Action){try{&$Action}catch{$script:passed++;return};throw 'Expected rejection'}
+ $iss=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../windows/installer/CloudSyncMachine.iss'))
+ Assert-RuntimeBeforeMaintenance $iss;$passed++
+ # In-memory mutations prove the ordering regression fails if BeginUpgrade
+ # precedes runtime, a failure releases but does not exit, or the re-probe disappears.
+ $begin=[regex]::Match($iss,"(?s)  if MachineExisting and not ConfigureMachineAdmission\('BeginUpgrade'\) then.*?  end;").Value
+ if(!$begin){throw 'Cannot identify mutation anchor'}
+ NeedReject{Assert-RuntimeBeforeMaintenance ($iss.Replace($begin,'').Replace("  WizardForm.StatusLabel.Caption := CustomMessage('RuntimeInstalling');", $begin+"`n  WizardForm.StatusLabel.Caption := CustomMessage('RuntimeInstalling');"))}
+ NeedReject{Assert-RuntimeBeforeMaintenance ([regex]::Replace($iss,"(?s)(Result := CustomMessage\('RuntimeStartFailed'\);)\s*exit;",'$1',1))}
+ NeedReject{Assert-RuntimeBeforeMaintenance ([regex]::Replace($iss,"(?s)(Result := FmtMessage\(CustomMessage\('RuntimeFailed'\), \[IntToStr\(ExitCode\)\]\);)\s*exit;",'$1',1))}
+ NeedReject{Assert-RuntimeBeforeMaintenance ($iss.Replace("(MachineExisting and not AdmissionLocked) or not ConfigureMachineAdmission('Probe') then","(MachineExisting and not AdmissionLocked) then"))}
  Assert-EntryGate $true 'fixture' 'fixture' $true $false $false;$passed++
  NeedReject{Assert-EntryGate $false 'fixture' 'fixture' $true $false $false}
  NeedReject{Assert-EntryGate $true 'fixture' 'other' $true $false $false}
@@ -67,7 +99,7 @@ if($SelfTest){
  NeedReject{Assert-CensusState ($hold.Replace('"known_processes_idle":true','"known_processes_idle":false')) 1 1 'hold' 1 1 $true}
  NeedReject{Assert-CensusState ($hold.Replace('"shell_registrations":1','"shell_registrations":"1"')) 1 1 'hold' 1 1 $true}
  NeedReject{Assert-CensusState ($hold.Replace('"status":"hold"','"status":"hold","status":"hold"')) 1 1 'hold' 1 1 $true}
- Write-Output "PASS $passed synthetic admission/snapshot/census checks; no registry or setup operations";exit 0
+ Write-Output "PASS $passed synthetic admission/snapshot/census/source-order checks; no registry or setup operations";exit 0
 }
 # Deliberately refuse ordinary development machines. A separately reviewed clean
 # interactive VM run is needed for the full real lifecycle fixture.

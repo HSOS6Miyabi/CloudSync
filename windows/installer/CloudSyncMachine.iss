@@ -449,26 +449,39 @@ begin
     Result := CustomMessage('GenerationPreflight');
     exit;
   end;
+  { Runtime failure must not enter machine maintenance before product files
+    can be installed. Keep existing exclusive admission through this prerequisite. }
+  WizardForm.StatusLabel.Caption := CustomMessage('RuntimeInstalling');
+  ExtractTemporaryFile('WindowsAppRuntimeInstall-{#AppArch}.exe');
+  if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-{#AppArch}.exe'), '--quiet',
+    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+  begin
+    ReleaseAdmission();
+    Result := CustomMessage('RuntimeStartFailed');
+    exit;
+  end;
+  if (ExitCode <> 0) and (ExitCode <> 3010) then
+  begin
+    ReleaseAdmission();
+    Result := FmtMessage(CustomMessage('RuntimeFailed'), [IntToStr(ExitCode)]);
+    exit;
+  end;
+  if ExitCode = 3010 then NeedsRestart := True;
+  { Requalify ownership after the external prerequisite, without releasing
+    the existing lock. Do not convert a fresh install into an upgrade. }
+  if (RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') <> MachineExisting) or
+     (MachineExisting and not AdmissionLocked) or not ConfigureMachineAdmission('Probe') then
+  begin
+    ReleaseAdmission();
+    Result := CustomMessage('OwnerAdmission');
+    exit;
+  end;
   if MachineExisting and not ConfigureMachineAdmission('BeginUpgrade') then
   begin
     ReleaseAdmission();
     Result := CustomMessage('BeginMaintenance');
     exit;
   end;
-  WizardForm.StatusLabel.Caption := CustomMessage('RuntimeInstalling');
-  ExtractTemporaryFile('WindowsAppRuntimeInstall-{#AppArch}.exe');
-  if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-{#AppArch}.exe'), '--quiet',
-    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-  begin
-    Result := CustomMessage('RuntimeStartFailed');
-    exit;
-  end;
-  if (ExitCode <> 0) and (ExitCode <> 3010) then
-  begin
-    Result := FmtMessage(CustomMessage('RuntimeFailed'), [IntToStr(ExitCode)]);
-    exit;
-  end;
-  if ExitCode = 3010 then NeedsRestart := True;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
