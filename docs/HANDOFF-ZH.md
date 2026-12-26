@@ -75,6 +75,11 @@ pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable <CloudSyncD
 - 新版桌面查询进程在本机保留专用版本化管道。移除检查使用 Windows 返回的服务端 PID 与进程快照逐项比对。只放行已核实的查询进程。旧版、同步代理、挂载助手和无法核实的进程均继续阻止移除。当前窗口仍需先结束自身 IPC，卸载检查保持不变。IPC 查询挂载状态不再刷新 state.json，挂载、卸载和 CLI 状态命令仍刷新它。
 - 工作区、IPC 和挂载状态共 17 项测试通过。真实查询进程连续 12 次核验成功，退出后以及同名管道由其他进程持有时均拒绝。设置 CS_EXPECT_RETIRE_CENSUS=busy 运行 workspace_ipc_retirement 中的 query_role_is_bound 测试，已验证旧版进程并存时始终阻止移除。空闲整机上的 idle 验收和完整桌面退役仍待完成。
 
+### 分离请求的占用保护
+
+- Windows 桌面发出分离请求后，运行中的 WPS、原生和 Restic 代理必须先成功移除索引里的 detach.request 普通文件。遇到共享冲突时每隔 25 毫秒重试，最多重试 10 次。请求已取消时不分离，持续占用或目录冒充文件时返回失败，保留登记。桌面重连会先清除旧标记，清除失败则拒绝启动。独立 CLI 重新启动前须核实残留的分离请求，仍存在的有效请求会被处理。
+- 在隔离 NTFS 临时目录设置 CLOUDSYNC_CFAPI_TEST=1 和 CLOUDSYNC_USN_ACCESS=off 后，运行 `cargo test --locked --test wps_cloud_files detach -- --test-threads=1`。回环 WPS 配合真实 Windows Cloud Filter 检查拒绝删除共享时未下载占位文件、未反注册，解除占用并撤销旧请求后新请求能成功保留文件并分离。
+
 ### 移除前检查和暂停恢复
 
 - 用户确认移除时，桌面端先取得独占保护，在后台检查进程占用和工作区活动状态。检查结束后重新核对选中的工作区、同步路径、索引、存储配置及按需登记。已知占用时不写入待处理标记。实际变更前仍保留 IPC 停止确认、登记复核和代理侧锁定检查。

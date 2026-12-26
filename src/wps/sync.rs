@@ -4333,8 +4333,7 @@ impl WpsSync {
             }
             let observation=hydration.refresh(&self.w.state,self.provider.is_some(),|reject|match &self.provider{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
             crate::pause_hydration::announce(observation,&mut paused);
-            if detach.exists() {
-                let _ = fs::remove_file(&detach);
+            if crate::client::take_detach_request(&detach)? {
                 println!("DETACH START");
                 match self.detach_with_pause_hydration(observation.reject_new_fetch) {
                     Ok(()) => {

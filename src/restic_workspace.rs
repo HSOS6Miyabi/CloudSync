@@ -580,8 +580,7 @@ impl Mounted{
             if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){
                 // Reject a queued detach before retrying recovery. Otherwise a
                 // failed attach can leave the UI waiting and later detach unexpectedly.
-                if detach.try_exists()? {
-                    fs::remove_file(&detach)?;
+                if crate::client::take_detach_request(&detach)? {
                     eprintln!("DETACH ERROR: Repository startup recovery is pending; resume syncing and retry after recovery");
                 }
                 if observation.paused{
@@ -595,8 +594,7 @@ impl Mounted{
                 mark_restic_availability_deferred(&self.db.db)?;
                 pending.changed(Instant::now());
             }
-            if detach.exists(){
-                fs::remove_file(&detach)?;
+            if crate::client::take_detach_request(&detach)?{
                 match self.detach_with_pause_hydration(observation.reject_new_fetch){
                     Ok(())=>return Ok(()),
                     Err(error)=>{if !observation.reject_new_fetch||self.provider.is_none(){return Err(error)}eprintln!("DETACH ERROR: {error:#}");}

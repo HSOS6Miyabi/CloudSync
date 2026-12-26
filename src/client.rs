@@ -614,8 +614,7 @@ impl Client{
         loop{
             if stop.exists(){fs::remove_file(&stop)?;return Ok(());}
             let observation=hydration.refresh(&self.w.state,self.cloud.is_some(),|reject|match &self.cloud{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
-            if detach.exists(){
-                fs::remove_file(&detach)?;
+            if take_detach_request(&detach)?{
                 if self.cloud.is_some(){
                     println!("DETACH START");
                     match crate::cloud::hydrate_tree(&self.w.root).map_err(|e|if observation.reject_new_fetch{e.context("Could not download files while pause hydration is rejected; resume syncing before detaching")}else{e}).and_then(|_|self.cloud.as_mut().expect("connected provider").disconnect()){
@@ -671,6 +670,21 @@ fn pause_value_active_at(value:&str,now:u64)->bool{
 // start of an admitted pass. Never clear a second request at pass completion.
 pub(crate) fn take_sync_request(path:&Path,paused:bool)->Result<bool>{
     if paused{return Ok(false)}
+    consume_request(path)
+}
+
+// Do not hydrate or unregister on a marker we cannot claim. A concurrent
+// cancellation can remove the request while we wait for the writer.
+pub(crate) fn take_detach_request(path:&Path)->Result<bool>{
+    match fs::symlink_metadata(path){
+        Ok(meta)=>ensure!(meta.is_file(),"expected a regular detach request"),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),
+        Err(e)=>return Err(e.into()),
+    }
+    consume_request(path).context("cannot consume detach request")
+}
+
+fn consume_request(path:&Path)->Result<bool>{
     // A Windows desktop writer can still have the newly visible marker
     // open without FILE_SHARE_DELETE. Give it time to close before failing.
     let mut attempts=0;
@@ -724,6 +738,18 @@ mod pause_expiry_tests{
         assert!(take_sync_request(&path,false).unwrap());
         close.join().unwrap();
         assert!(!path.exists());
+    }
+    #[test]
+    fn detach_requires_a_consumable_marker(){
+        let state=tempfile::tempdir().unwrap();
+        let path=state.path().join("detach.request");
+        assert!(!take_detach_request(&path).unwrap());
+        fs::write(&path,b"1").unwrap();
+        assert!(take_detach_request(&path).unwrap());
+        assert!(!take_detach_request(&path).unwrap());
+        fs::create_dir(&path).unwrap();
+        assert!(take_detach_request(&path).is_err());
+        assert!(path.is_dir());
     }
     #[test]
     fn expired_pause_observation_preserves_marker_and_later_request(){

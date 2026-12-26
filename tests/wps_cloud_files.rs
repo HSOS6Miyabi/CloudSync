@@ -2000,11 +2000,17 @@ mod windows_cloud {
         let cfg = config(&mock, true);
         let config_path = temp.path().join("wps-config.json");
         fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        cloudsync::cloud::expose_placeholders().unwrap();
+        let isolated = temp.path().join("isolated-app");
+        fs::create_dir(&isolated).unwrap();
+        let launch = || std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+            .env("LOCALAPPDATA", &isolated)
+            .env_remove("CLOUDSYNC_WPS_COOKIE")
             .arg("wps").arg("--root").arg(&root).arg("--state").arg(&state).arg("--storage").arg(&config_path).arg("--interval").arg("10")
             .stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut child = launch();
         let online = root.join("Team").join("online.txt");
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
@@ -2018,7 +2024,34 @@ mod windows_cloud {
         }
         assert!(online.exists() && cloudsync::cloud::is_placeholder(&online), "persistent WPS agent did not create the placeholder");
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(), Some(0));
-        fs::write(state.join("detach.request"), b"1").unwrap();
+        // A visible request is not owned until the agent can consume it.
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::io::Write;
+        let marker = state.join("detach.request");
+        let mut writer = fs::OpenOptions::new().create_new(true).write(true)
+            .share_mode(3 /* FILE_SHARE_READ | FILE_SHARE_WRITE */).open(&marker).unwrap();
+        writer.write_all(b"1").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("agent failed to report locked detach marker");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let refused = child.wait_with_output().unwrap();
+        assert!(!refused.status.success(), "agent detached without consuming the locked marker");
+        assert!(!String::from_utf8_lossy(&refused.stdout).contains("DETACH START"));
+        assert!(String::from_utf8_lossy(&refused.stdout).contains("SYNC OK"));
+        assert!(cloudsync::cloud::owned_root(&root).unwrap());
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(), Some(0));
+        assert!(mock.blob_requests().is_empty());
+        drop(writer);
+        assert_eq!(fs::read(&marker).unwrap(), b"1");
+        fs::remove_file(&marker).unwrap();
+        let mut child = launch();
+        fs::write(&marker, b"1").unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while child.try_wait().unwrap().is_none() {
             if Instant::now() > deadline {
@@ -2031,7 +2064,7 @@ mod windows_cloud {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "agent failed: stdout={stdout} stderr={stderr}");
-        assert!(stdout.contains("SYNC OK"), "agent did not complete a sync: stdout={stdout} stderr={stderr}");
+        assert!(!marker.exists(), "successful detach left a stale marker");
         assert!(stdout.contains("DETACH START") && stdout.contains("DETACH OK"), "stdout={stdout} stderr={stderr}");
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
         assert!(!cloudsync::cloud::is_placeholder(&online));
