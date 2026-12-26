@@ -224,3 +224,93 @@ fn first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body()->R
     "unrelated_requests":0,"original_requests":0,"negative_206_200_cases":negative_raw}));
  Ok(())
 }
+
+// Opt-in two-process transport/reference fixture. No renderer or installation is
+// authorized here: the inputs are independently produced, pinned synthetic media
+// and PNG reference bytes. Reader receives metadata only over the inherited pipe.
+#[derive(Clone,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeReferenceItem {path:String,source_size:u64,source_hash:String,png_hash:String,entry:immutable_pack::Entry,pack:PackInfo}
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeReferencePlan {url:String,manifest_len:u64,manifest_hash:String,items:Vec<NativeReferenceItem>}
+struct NativeReferenceIndex { index:Index, shared:[u8;32] }
+impl AuthorizedPreviewIndex for NativeReferenceIndex {
+ fn current(&self,p:&ProfileBinding,path:&str)->Option<CurrentPreview>{self.index.current(p,path)}
+ fn current_preview_worker_authority(&self,p:&ProfileBinding,path:&str)->PreviewWorkerAuthority{
+  if self.current(p,path).is_some(){PreviewWorkerAuthority::NativeRequired(Some(self.shared))}else{PreviewWorkerAuthority::NotAuthorized}
+ }
+}
+fn native_reference_binding()->Result<Binding>{let id=h(b"isolated two-process reference fixture only v1");Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("fixture binding"))}
+fn native_reference_codec(b:&Binding)->Result<KeySuite>{KeySuite::new("isolated synthetic native reference v1",&PublicParameters{scheme:1,salt:[82;32],key_version:1},b)}
+fn native_reference_index(b:&Binding,profile:ProfileBinding,items:&[(String,u64,String)])->Result<NativeReferenceIndex>{
+ let mut map=BTreeMap::new();for(path,size,digest)in items{ensure!(matches!(path.as_str(),"media/owned-pattern.pdf"|"media/owned-pattern.mp4"),"unexpected fixture path");
+ let c=CurrentPreview{profile:profile.clone(),relative_path:path.clone(),binding_id:crate::repository_key_codec::pack_binding(b)?,directory_id:h(b"fixture media folder"),parent_id:h(b"fixture parent"),logical_id:h(path.as_bytes()),content_version:digest.clone(),source:Version{modified:"1".into(),size:*size,hash:digest.clone()},policy_revision:1,key_version:1,renderer_version:1,max_edge:256,self_hosted:true};ensure!(map.insert(path.clone(),c).is_none(),"duplicate fixture path");}
+ ensure!(map.len()==2,"fixture media count");
+ Ok(NativeReferenceIndex{index:Index(map),shared:native_shared_publication_reference(&h(b"synthetic scope"),1,&h(b"synthetic shared policy"),&h(b"synthetic package marker only"))?})
+}
+struct NativeReferenceHttp{transport:HttpFixture,selected:immutable_pack::Entry}
+impl PackStore for NativeReferenceHttp{
+ fn permits_binding(&self,b:&str)->bool{self.transport.permits_binding(b)}
+ fn permits(&self,b:&str,d:&str)->bool{self.transport.permits(b,d)}
+ fn permits_selected_record_v1(&self,e:&immutable_pack::Entry,p:&PackInfo)->bool{e==&self.selected&&self.transport.spans.get(&(p.id.clone(),e.offset,e.stored_len))==Some(p)}
+ fn create_immutable(&self,_:&PackInfo,_:&Path)->Result<()>{anyhow::bail!("read only fixture")}
+ fn publish_manifest(&self,_:u64,_:&[u8])->Result<()>{anyhow::bail!("read only fixture")}
+ fn read_manifest(&self,g:u64)->Result<Vec<u8>>{self.transport.read_manifest(g)}
+ fn read_range(&self,p:&PackInfo,o:u64,n:u64)->Result<Vec<u8>>{self.transport.read_range(p,o,n)}
+}
+fn native_reference_child(plan:NativeReferencePlan)->Result<()>{
+ let addr:std::net::SocketAddr=plan.url.strip_prefix("http://").context("fixture endpoint")?.parse()?;
+ ensure!(addr.ip()==std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)&&addr.port()>0,"non-owned fixture endpoint");
+ ensure!(plan.items.len()==2,"fixture item count");let b=native_reference_binding()?;let codec=native_reference_codec(&b)?;
+ let profile=ProfileBinding{profile:"reference-reader-b".into(),root_identity:"reference-root-b".into()};
+ let specs=plan.items.iter().map(|i|(i.path.clone(),i.source_size,i.source_hash.clone())).collect::<Vec<_>>();let idx=native_reference_index(&b,profile.clone(),&specs)?;
+ for i in plan.items{let c=idx.current(&profile,&i.path).context("fixture item")?;
+  ensure!(i.entry.identity.logical_id==c.logical_id&&i.entry.identity.encrypted&&i.entry.identity.domain==Domain::Preview&&i.entry.pack_id==i.pack.id,"fixture logical identity");
+  let ticket=capture(&idx,&profile,&i.path)?;ensure!(idx.current_native_worker_local_reference(&profile,&i.path).is_none(),"unexpected local Worker grant");
+  let http=NativeReferenceHttp{transport:HttpFixture{client:reqwest::blocking::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build()?,url:plan.url.clone(),binding:c.binding_id,folder:c.directory_id,manifest_len:plan.manifest_len,manifest_hash:plan.manifest_hash.clone(),spans:BTreeMap::from([((i.pack.id.clone(),i.entry.offset,i.entry.stored_len),i.pack.clone())]),log:RefCell::new(Vec::new())},selected:i.entry.clone()};
+  let got=read_preview(&http,&idx,&ticket,1,&codec)?;ensure!(got.source==Source::Cloud&&h(&got.bytes)==i.png_hash,"cold reference identity mismatch");
+  let logs=http.transport.log.borrow();ensure!(logs.len()==2&&logs[0].key=="/manifest/1"&&logs[0].status==200&&logs[0].consumed as u64==plan.manifest_len&&logs[1].status==206&&logs[1].consumed as u64==i.entry.stored_len,"unexpected cold reference reads");
+  println!("COLD_REFERENCE_CHILD {}",serde_json::json!({"pid":std::process::id(),"path":i.path,"png_blake3":i.png_hash,"width":got.width,"height":got.height,"range":logs[1].range,"consumed":logs[1].consumed}));
+ }
+ Ok(())
+}
+fn native_reference_file(var:&str,len:usize,sha:&str)->Result<Vec<u8>>{
+ use sha2::{Digest,Sha256};let path=PathBuf::from(std::env::var_os(var).context("explicit fixture path required")?);let file=File::open(path)?;let mut bytes=Vec::new();file.take(len as u64+1).read_to_end(&mut bytes)?;
+ ensure!(bytes.len()==len&&format!("{:x}",Sha256::digest(&bytes))==sha,"fixture source/reference pin mismatch");Ok(bytes)
+}
+#[test]
+#[ignore = "explicitly pinned owned media and independent reference PNGs required; not a Worker acceptance test"]
+fn native_reference_pdf_mp4_two_process_exact_range_cold_read()->Result<()>{
+ ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"synthetic scope required");
+ if std::env::var("CLOUDSYNC_NATIVE_REFERENCE_CHILD").as_deref()==Ok("1"){
+  let mut bytes=Vec::new();std::io::stdin().take(65537).read_to_end(&mut bytes)?;ensure!(bytes.len()<=65536,"oversized child metadata");return native_reference_child(serde_json::from_slice(&bytes)?);
+ }
+ let pdf=native_reference_file("CLOUDSYNC_REFERENCE_PDF",548,"2e1e39e3a17f5faeec16d04a3852ec9ee3cdd6f7f97f5d4e396b122a5f5a6350")?;
+ let mp4=native_reference_file("CLOUDSYNC_REFERENCE_MP4",33020,"90cc8d5726acab5a634ac357f6a7e2aca25aeb3b188084c96c9225d5da5f6021")?;
+ let png_pdf=native_reference_file("CLOUDSYNC_REFERENCE_PDF_PNG",788,"6066c3e7142fa84ef570e702cba9fbebd7c56de48a7bb3d416286635761cc687")?;
+ let png_mp4=native_reference_file("CLOUDSYNC_REFERENCE_MP4_PNG",17040,"4f3f7d68b036c7b2aff345fd1df02af6adaccb21880e0816ed6996e0e9198683")?;
+ let input=[("media/owned-pattern.pdf",pdf,png_pdf),("media/owned-pattern.mp4",mp4,png_mp4)];
+ let b=native_reference_binding()?;let codec=native_reference_codec(&b)?;let specs=input.iter().map(|(p,s,_)|((*p).to_owned(),s.len() as u64,h(s))).collect::<Vec<_>>();
+ let profile=ProfileBinding{profile:"reference-publisher-a".into(),root_identity:"reference-root-a".into()};let idx=native_reference_index(&b,profile.clone(),&specs)?;
+ let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;security::local_ntfs(&root)?;let store_path=root.join("repo");let stage=root.join("stage");security::create_private(&stage)?;
+ let id=h(b"isolated two-process reference fixture only v1");let grant=Grant{root:store_path.clone(),binding:b.clone(),repo:id.clone()};let store=LocalManagedRepository::initialize(&store_path,b.clone(),&id,&grant)?;
+ let mut encoded=Vec::new();let mut expected=BTreeMap::new();for(path,_,png) in &input{let t=capture(&idx,&profile,path)?;encoded.push(seed_native_reference_preview_for_cold_test(&idx,&t,png,&codec)?);expected.insert((*path).to_owned(),h(png));}
+ let (packs,entries)=PackBuilder::new(stage,immutable_pack::DEFAULT_PREVIEW_SOFT)?.build(Domain::Preview,&encoded,GroupMode::Directory,&codec)?;
+ let zero=Manifest{generation:0,binding_id:crate::repository_key_codec::pack_binding(&b)?,entries:BTreeMap::new(),packs:BTreeMap::new(),tombstones:BTreeMap::new()};let m=immutable_pack::append_generation(&store,&zero,&packs,entries,&codec)?;
+ ensure!(m.entries.len()==2&&m.entries.values().all(|e|e.identity.encrypted),"expected encrypted references only");let sealed=store.read_manifest(1)?;
+ let mut plan=NativeReferencePlan{url:String::new(),manifest_len:sealed.len() as u64,manifest_hash:h(&sealed),items:Vec::new()};let mut objects=BTreeMap::from([("/manifest/1".into(),sealed)]);
+ for p in m.packs.values(){objects.insert(format!("/pack/{}",p.id),store.read_range(p,0,p.len)?);}
+ for(path,size,digest)in specs{let e=m.entries.get(&format!("preview:{}",h(path.as_bytes()))).context("fixture record")?.clone();let p=m.packs.get(&e.pack_id).context("fixture pack")?.clone();plan.items.push(NativeReferenceItem{png_hash:expected[&path].clone(),path,source_size:size,source_hash:digest,entry:e,pack:p});}
+ ensure!(fs::read_dir(store_path.join("logical"))?.next().is_none(),"original source unexpectedly present in fixture repository");drop(input);drop(store);let server=OwnServer::start(objects)?;plan.url=server.url.clone();
+ let test=format!("{}::native_reference_pdf_mp4_two_process_exact_range_cold_read",module_path!().split_once("::").context("test module")?.1);
+ let child_root=root.join("reader-local");security::create_private(&child_root)?;ensure!(fs::read_dir(&child_root)?.next().is_none(),"reader state not empty");
+ let mut cmd=std::process::Command::new(std::env::current_exe()?);cmd.args(["--exact",&test,"--ignored","--nocapture"]).env_clear().env("CLOUDSYNC_NATIVE_REFERENCE_CHILD","1").env("CLOUDSYNC_USN_ACCESS","off").current_dir(&child_root).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+ for var in ["SystemRoot","WINDIR","COMSPEC","PATHEXT"]{if let Some(v)=std::env::var_os(var){cmd.env(var,v);}}
+ for var in ["TEMP","TMP","USERPROFILE","APPDATA","LOCALAPPDATA"]{cmd.env(var,&child_root);}
+ let mut child=cmd.spawn()?;let pid=child.id();let mut stdin=child.stdin.take().context("child pipe")?;stdin.write_all(&serde_json::to_vec(&plan)?)?;drop(stdin);let out=child.wait_with_output()?;
+ println!("COLD_REFERENCE_PARENT pid={} child_pid={} stdout={} stderr={}",std::process::id(),pid,String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+ ensure!(pid!=std::process::id()&&out.status.success()&&String::from_utf8_lossy(&out.stdout).matches("COLD_REFERENCE_CHILD ").count()==2,"independent child did not complete both items");
+ let log=server.log.lock().unwrap();ensure!(log.len()==4,"unexpected request count");for (i,pair) in plan.items.iter().zip(log.chunks_exact(2)){ensure!(pair[0].key=="/manifest/1"&&pair[0].range.is_empty()&&pair[0].status==200&&pair[0].offered as u64==plan.manifest_len&&pair[1].key==format!("/pack/{}",i.pack.id)&&pair[1].range==format!("bytes={}-{}",i.entry.offset,i.entry.offset+i.entry.stored_len-1)&&pair[1].status==206&&pair[1].offered as u64==i.entry.stored_len,"exact server range receipt mismatch");}
+ ensure!(fs::read_dir(store_path.join("logical"))?.next().is_none(),"fixture original touched");Ok(())
+}
