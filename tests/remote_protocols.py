@@ -22,6 +22,16 @@ ENV = dict(os.environ, RESTIC_PASSWORD="cloudsync-integration-password",
            AWS_DEFAULT_REGION="us-east-1")
 USER = "cloudsync"
 PASSWORD = "test-password"
+SUPPORTED_BACKENDS = ("s3", "webdav", "sftp", "ftp", "ftps")
+
+
+def selected_backends(arguments):
+    selected = tuple(arguments) or SUPPORTED_BACKENDS
+    if any(backend not in SUPPORTED_BACKENDS for backend in selected):
+        raise SystemExit("Unsupported protocol fixture backend; use s3, webdav, sftp, ftp or ftps")
+    if len(set(selected)) != len(selected):
+        raise SystemExit("Duplicate protocol fixture backend")
+    return selected
 
 def run(*args, **kw):
     subprocess.run([str(a) for a in args], env=ENV, check=True, timeout=180, **kw)
@@ -386,9 +396,12 @@ FTPServer(("127.0.0.1", int(sys.argv[2])), handler).serve_forever()
             run("sudo", "update-ca-certificates")
 
 if __name__ == "__main__":
+    # The exact allowed backend names become child directory components.
+    # Reject arbitrary/absolute/traversal values before creating any fixture.
+    backends = selected_backends(sys.argv[2:])
     t = tempfile.mkdtemp(prefix="cloudsync-protocols-")
     try:
-        for backend in sys.argv[2:] or ["s3", "webdav", "sftp", "ftp", "ftps"]:
+        for backend in backends:
             directory = Path(t) / backend
             directory.mkdir()
             test(directory, backend)
