@@ -19,6 +19,35 @@ async fn upload(app:&Router,m:Mutation,bytes:&[u8])->StatusCode{
     }
     request(app,Method::POST,"/v1/commit",serde_json::to_vec(&m).unwrap()).await.0
 }
+// Test-only Windows positive-fixture seed. Use the real ordinary upload path
+// for these three initially missing files, not a default-owner import.
+// No product helper/API or existing ACL is changed.
+#[cfg(windows)]
+async fn seed_owned_initial_history_source(s:&Server,app:&Router,root:&std::path::Path,path:&str,bytes:&[u8]){
+    assert!(matches!(path,"target.bin"|"pinned"|"peer"));
+    assert!(fs::symlink_metadata(root.join(path)).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+    let (epoch,seq)={
+        let db=s.db.lock().unwrap();
+        assert!(!db.entry(path).unwrap().exists()&&db.pending().unwrap().is_none());
+        assert_eq!(cloudsync::storage::staging(&s.w).unwrap(),0);
+        (db.epoch().unwrap(),db.seq().unwrap())
+    };
+    let m=Mutation{id:digest(format!("owned initial history fixture {path}").as_bytes()),path:path.into(),
+        epoch:epoch.clone(),basis:0,entry:manifest(bytes).unwrap().entry()};
+    assert_eq!(upload(app,m.clone(),bytes).await,StatusCode::OK);
+    let db=s.db.lock().unwrap();let e=db.entry(path).unwrap();
+    assert_eq!(db.seq().unwrap(),seq+1);assert_eq!(db.epoch().unwrap(),epoch);
+    assert!(db.pending().unwrap().is_none());
+    assert_eq!(db.receipt(&m).unwrap(),Some(e.wire()));
+    assert_eq!(e.hash,digest(bytes));assert_eq!(e.size,bytes.len() as u64);
+    assert!(!e.file_key.is_empty());assert_eq!(cloudsync::cloud::file_id(&root.join(path)).unwrap(),e.file_key);
+    assert_eq!(fs::read(root.join(path)).unwrap(),bytes);
+    assert!(cloudsync::storage::list(&db,Some(path),None,8).unwrap().is_empty());
+    assert_eq!(cloudsync::storage::staging(&s.w).unwrap(),0);
+    let usage=cloudsync::storage::usage(&s.w,&db).unwrap();
+    assert_eq!(usage.history_bytes,0);assert_eq!(usage.staging_bytes,0);assert_eq!(usage.unmanaged_bytes,0);
+}
+
 #[tokio::test]
 async fn history_restore_and_quotas(){
     let t=tempfile::tempdir().unwrap();let root=t.path().join("root");fs::create_dir(&root).unwrap();
@@ -250,6 +279,7 @@ async fn history_restore_stage_quota_failure_preserves_live_history_and_retry_id
     let adjacent=b"neighbor";
     let allocation=b"unrelated-stage!";
     assert_eq!((prior.len(),current.len(),allocation.len()),(8,7,16));
+    #[cfg(not(windows))]
     fs::write(root.join(TARGET),prior).unwrap();
     fs::write(root.join(NEIGHBOR),adjacent).unwrap();
     fn owned_file_id(path: &std::path::Path) -> String {
@@ -267,12 +297,17 @@ async fn history_restore_stage_quota_failure_preserves_live_history_and_retry_id
         #[cfg(not(any(windows,unix)))]
         panic!("fixture physical file identity unavailable")
     }
+    #[cfg(not(windows))]
     let original_owner_id=owned_file_id(&root.join(TARGET));
     let neighbor_owner_id=owned_file_id(&root.join(NEIGHBOR));
     let neighbor_time=fs::metadata(root.join(NEIGHBOR)).unwrap().modified().unwrap();
     let policy=Policy{workspace_bytes:64,staging_bytes:16,..Policy::default()};
     let s=Server::open_with_policy(&root,&state,TOKEN.into(),policy.clone()).unwrap();
     let app=s.router();
+    #[cfg(windows)]
+    seed_owned_initial_history_source(&s,&app,&root,TARGET,prior).await;
+    #[cfg(windows)]
+    let original_owner_id=owned_file_id(&root.join(TARGET));
 
     let (epoch, base)={
         let db=s.db.lock().unwrap();
@@ -1665,13 +1700,20 @@ async fn original_history_pin_prune_preserves_physical_bytes_and_fails_closed() 
     let peer_bytes = b"synthetic unrelated history ordinary pruning";
     let later = b"synthetic newer live bytes";
     let neighbor = b"synthetic untouched neighbor";
+    #[cfg(not(windows))]
     fs::write(root.join("pinned"), pin_bytes).unwrap();
+    #[cfg(not(windows))]
     fs::write(root.join("peer"), peer_bytes).unwrap();
     fs::write(root.join("neighbor"), neighbor).unwrap();
     let s = Server::open_with_policy(&root, &t.path().join("state"),
                                      TOKEN.into(), Policy::default()).unwrap();
     assert!(s.w.work.canonicalize().unwrap().starts_with(t.path().canonicalize().unwrap()));
     let app = s.router();
+    #[cfg(windows)]
+    {
+        seed_owned_initial_history_source(&s,&app,&root,"pinned",pin_bytes).await;
+        seed_owned_initial_history_source(&s,&app,&root,"peer",peer_bytes).await;
+    }
     let epoch = s.db.lock().unwrap().epoch().unwrap();
     for name in ["pinned", "peer"] {
         let old = s.db.lock().unwrap().entry(name).unwrap();

@@ -94,6 +94,65 @@ impl Fixture {
             sequence, old, old_id, adjacent, adjacent_mtime }, server)
     }
 
+    // The durable replacement test requires a genuinely product-created old
+    // file, not an imported fixture with a hosted runner's default owner.
+    // Seed through the ordinary authenticated loopback before any commit
+    // barrier/counting middleware for the actual replacement is installed.
+    async fn new_product_seeded() -> (Self, Server) {
+        let scratch=temp_root();
+        let root=scratch.path().join("server");let state=scratch.path().join("index");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(NEIGHBOR),ADJACENT).unwrap();
+        let adjacent_mtime=fs::metadata(root.join(NEIGHBOR)).unwrap().modified().unwrap();
+        let auth=format!("local-disposable-{}",new_id());
+        let server=Server::open(&root,&state,auth.clone()).unwrap();
+        let (epoch,before,adjacent)={
+            let db=server.db.lock().unwrap();
+            assert!(!db.entry(NAME).unwrap().exists()&&db.pending().unwrap().is_none());
+            (db.epoch().unwrap(),db.seq().unwrap(),db.entry(NEIGHBOR).unwrap())
+        };
+        assert!(fs::symlink_metadata(root.join(NAME)).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+        let manifest=manifest(OLD).unwrap();
+        let seed=Mutation{id:digest(format!("native-initial-seed-{}",new_id()).as_bytes()),path:NAME.into(),epoch:epoch.clone(),basis:0,entry:manifest.entry()};
+        let upload=Upload{mutation:seed.clone(),manifest};
+        let peer=Local::start(server.router()).await;
+        let c=client();
+        let missing:Missing=c.post(peer.url("/v1/upload")).bearer_auth(&auth).json(&upload)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert!(missing.committed.is_none()&&!missing.missing.is_empty());
+        for index in missing.missing{
+            let part=&upload.manifest.chunks[index];let start=part.offset as usize;let end=start+part.len as usize;
+            assert_eq!(c.put(peer.url(&format!("/v1/upload/chunk?id={}&index={index}",seed.id))).bearer_auth(&auth)
+                .body(OLD[start..end].to_vec()).send().await.unwrap().status(),StatusCode::NO_CONTENT);
+        }
+        let staged:Missing=c.post(peer.url("/v1/upload")).bearer_auth(&auth).json(&upload)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert!(staged.committed.is_none()&&staged.missing.is_empty());
+        let committed:Entry=c.post(peer.url("/v1/commit")).bearer_auth(&auth).json(&seed)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        drop(c);peer.finish().await;
+        let old_id=identity(&root.join(NAME));
+        let (sequence,old)={
+            let db=server.db.lock().unwrap();let old=db.entry(NAME).unwrap();
+            assert_eq!(db.seq().unwrap(),before+1);assert_eq!(db.epoch().unwrap(),epoch);
+            assert!(db.pending().unwrap().is_none());
+            assert_eq!(db.receipt(&seed).unwrap(),Some(committed.clone()));
+            assert_eq!(old.wire(),committed);assert_eq!(old.file_key,old_id);assert_eq!(old.hash,digest(OLD));
+            assert!(cloudsync::storage::list(&db,Some(NAME),None,100).unwrap().is_empty());
+            assert_eq!(cloudsync::storage::staging(&server.w).unwrap(),0);
+            assert_eq!(db.entry(NEIGHBOR).unwrap(),adjacent);
+            (db.seq().unwrap(),old)
+        };
+        assert_eq!(fs::read(root.join(NAME)).unwrap(),OLD);
+        assert_eq!(fs::read(root.join(NEIGHBOR)).unwrap(),ADJACENT);
+        assert_eq!(fs::metadata(root.join(NEIGHBOR)).unwrap().modified().unwrap(),adjacent_mtime);
+        let manifest=cloudsync::model::manifest(NEW).unwrap();
+        let mutation=Mutation{id:digest(format!("native-loopback-{}",new_id()).as_bytes()),path:NAME.into(),epoch,
+            basis:old.revision,entry:manifest.entry()};
+        assert_ne!(mutation.id,seed.id);
+        (Self{_scratch:scratch,root,state,auth,upload:Upload{mutation,manifest},sequence,old,old_id,adjacent,adjacent_mtime},server)
+    }
+
     fn open(&self) -> Server { Server::open(&self.root, &self.state, self.auth.clone()).unwrap() }
 
     fn adjacent_unchanged(&self, server: &Server) {
@@ -254,7 +313,7 @@ async fn complete_stage_cancel_before_commit_preserves_old_version_over_loopback
 
 #[tokio::test]
 async fn durable_commit_with_unreceived_loopback_reply_retries_without_second_publication() {
-    let (f, server) = Fixture::new();
+    let (f, server) = Fixture::new_product_seeded().await;
     let (ready_tx, ready_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     let gate = Arc::new(Mutex::new(Some((ready_tx, release_rx))));
