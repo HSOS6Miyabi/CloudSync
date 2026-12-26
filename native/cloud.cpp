@@ -715,10 +715,16 @@ static HRESULT revert_eligibility(HANDLE h,int allow_hydration){
         return HRESULT_FROM_WIN32(ERROR_FILE_OFFLINE);
     return S_OK;
 }
-// Preflight opens metadata only. The mutating path repeats this same check
-// on its exclusive handle because residency may change after a scan.
+// Test residency before requesting access that could be denied for an
+// offline file. Probe the actual exclusive open without converting data.
+// cs_revert repeats the check because the probe does not reserve the file.
 int32_t cs_check_local_revert(const wchar_t* path){
-    auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    {
+        auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+        auto eligible=revert_eligibility(h,0);
+        if(eligible!=S_OK)return eligible;
+    }
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     return revert_eligibility(h,0);
 }
 int32_t cs_revert(const wchar_t* path,int allow_hydration){

@@ -767,7 +767,7 @@ fn walk_cloud_tree(root:&Path,hydrate:bool,revert:bool)->Result<()>{
                 }
                 if !hydrate&&!revert{
                     let status=hr(unsafe{cs_check_local_revert(wide(&p).as_ptr())})
-                        .with_context(||format!("cannot revert locally: {}. Download all files before uninstalling",p.display()))?;
+                        .with_context(||format!("cannot revert locally: {}. Download all files, close open files and check write access before uninstalling",p.display()))?;
                     ensure!(status==0,"placeholder changed during preflight: {}",p.display());
                 }
                 if revert{

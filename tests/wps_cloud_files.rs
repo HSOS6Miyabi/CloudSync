@@ -1800,6 +1800,8 @@ mod windows_cloud {
         }
         let records = registry.list().unwrap();
         assert_eq!(records.len(),2);
+        let first = &records[0];
+        let _first_cleanup = Cleanup { root:first.root.clone() };
         let last = &records[1];
         let _cleanup = Cleanup { root:last.root.clone() };
         let mock = MockWps::start();
@@ -1808,6 +1810,13 @@ mod windows_cloud {
         mock.add_file(0,"a-resident.txt",&a);
         mock.add_file(0,"z-offline.txt",&b);
         let cfg = config(&mock,true);
+        let first_file = first.root.join("Team/a-resident.txt");
+        let first_other = first.root.join("Team/z-offline.txt");
+        let mut first_sync = WpsSync::open(&first.root,&first.state,&cfg).unwrap();
+        first_sync.sync(true).unwrap();
+        assert_eq!(fs::read(&first_file).unwrap(),a);
+        assert_eq!(fs::read(&first_other).unwrap(),b);
+        drop(first_sync);
         let mut sync = WpsSync::open(&last.root,&last.state,&cfg).unwrap();
         sync.sync(true).unwrap();
         let resident = last.root.join("Team/a-resident.txt");
@@ -1821,6 +1830,8 @@ mod windows_cloud {
         let before = saved();
         let refused = registry.prepare_uninstall().expect_err("offline uninstall succeeded");
         assert!(saved()==before,"preflight changed an earlier profile");
+        assert!(cloudsync::cloud::owned_root(&first.root).unwrap());
+        assert!(cloudsync::cloud::is_placeholder(&first_file));
         assert!(cloudsync::cloud::is_placeholder(&resident),"earlier placeholder reverted");
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&offline).unwrap(),Some(0));
         assert!(cloudsync::cloud::owned_root(&last.root).unwrap());
@@ -1830,8 +1841,23 @@ mod windows_cloud {
         assert_eq!(fs::read(&offline).unwrap(),b);
         drop(sync);
         let downloads = mock.blob_requests().len();
+        // A reader allows metadata queries, but prevents exclusive reversion.
+        let reader = fs::File::open(&offline).unwrap();
+        let busy = registry.prepare_uninstall().expect_err("busy uninstall succeeded");
+        assert!(saved()==before,"busy file caused partial uninstall");
+        assert!(cloudsync::cloud::owned_root(&first.root).unwrap());
+        assert!(cloudsync::cloud::is_placeholder(&first_file));
+        assert!(cloudsync::cloud::owned_root(&last.root).unwrap());
+        assert!(cloudsync::cloud::is_placeholder(&resident));
+        assert!(format!("{busy:#}").contains("cannot revert locally"),"{busy:#}");
+        drop(reader);
         registry.prepare_uninstall().unwrap();
         assert!(registry.list().unwrap().iter().all(|r|!r.cloud));
+        assert!(!cloudsync::cloud::owned_root(&first.root).unwrap());
+        assert!(!cloudsync::cloud::is_placeholder(&first_file));
+        assert!(!cloudsync::cloud::is_placeholder(&first_other));
+        assert_eq!(fs::read(&first_file).unwrap(),a);
+        assert_eq!(fs::read(&first_other).unwrap(),b);
         assert!(!cloudsync::cloud::owned_root(&last.root).unwrap());
         assert!(!cloudsync::cloud::is_placeholder(&resident));
         assert!(!cloudsync::cloud::is_placeholder(&offline));
