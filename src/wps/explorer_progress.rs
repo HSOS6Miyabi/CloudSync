@@ -6,7 +6,23 @@ use wps365_sdk::client::TransferProgress;
 
 #[derive(Clone,Copy,Default)]
 struct Folder{done:u64,total:u64}
-type Current=Arc<Mutex<(u64,Option<u64>)>>;
+struct TransferObservation{done:u64,total:Option<u64>,closed:bool}
+type Current=Arc<Mutex<TransferObservation>>;
+// Serialize each attempt's progress events with its terminal snapshot. The
+// callback can outlive finish (SDK retains an Arc); it must not resurrect a
+// transfer after close. The short state/event lock never covers Shell calls.
+fn record_progress(current:&Current,done:u64,total:u64,emit:impl FnOnce())->bool{
+    let Ok(mut c)=current.lock() else{return false};
+    if c.closed{return false;}
+    c.done=done;c.total=Some(total);
+    emit();true
+}
+fn close_progress(current:&Current)->(u64,Option<u64>){
+    current.lock().map(|mut c|{c.closed=true;(c.done,c.total)}).unwrap_or((0,None))
+}
+fn progress_open(current:&Current)->bool{
+    current.lock().map(|c|!c.closed).unwrap_or(false)
+}
 #[derive(Clone,Copy)]
 pub(super) enum Direction{Upload,Download}
 impl Direction{fn as_str(self)->&'static str{match self{Self::Upload=>"upload",Self::Download=>"download"}}}
@@ -155,7 +171,7 @@ impl ExplorerPlan{
     pub(super) fn begin(&mut self,path:&Path)->Option<TransferProgress>{
         let &(expected,direction)=self.files.get(path)?;
         if self.started.contains_key(path){return None;}
-        let current=Arc::new(Mutex::new((0,expected)));
+        let current=Arc::new(Mutex::new(TransferObservation{done:0,total:expected,closed:false}));
         self.started.insert(path.to_path_buf(),current.clone());
         let name=relative(path,&self.root);
         event(&name,"start",direction,0,expected);
@@ -176,13 +192,15 @@ impl ExplorerPlan{
         }
         let cb:TransferProgress=Arc::new(move|completed,total|{
             let done=completed.min(total);
-            if let Ok(mut c)=current.lock(){*c=(done,Some(total));}
-            event(&name,"progress",direction,done,Some(total));
+            if !record_progress(&current,done,total,||event(&name,"progress",direction,done,Some(total))){return;}
             // Only compatible totals contribute to the original planned
             // directory bytes. Do not invent transformed/plaintext figures.
-            if shell&&expected==Some(total){
+            // Do not submit new advisory Shell work after close. This is not
+            // cancellation of a Shell call already admitted/in flight.
+            if shell&&expected==Some(total)&&progress_open(&current){
                 display(&file,done,total,true);
                 for (parent,state) in &folders{
+                    if !progress_open(&current){break;}
                     display(parent,state.done.saturating_add(done).min(state.total),state.total,true);
                 }
             }
@@ -191,7 +209,7 @@ impl ExplorerPlan{
     }
     pub(super) fn finish(&mut self,path:&Path,success:bool){
         let Some(current)=self.started.remove(path) else{return;};
-        let (done,total)=current.lock().map(|c|*c).unwrap_or((0,None));
+        let (done,total)=close_progress(&current);
         let Some(&(_,direction))=self.files.get(path) else{return;};
         event(&relative(path,&self.root),if success{"complete"}else{"error"},direction,done,total);
         if !self.shell{return;}
@@ -214,7 +232,7 @@ impl ExplorerPlan{
 impl Drop for ExplorerPlan{
     fn drop(&mut self){
         for (path,current) in &self.started{
-            let (done,total)=current.lock().map(|c|*c).unwrap_or((0,None));
+            let (done,total)=close_progress(current);
             if let Some(&(_,direction))=self.files.get(path){event(&relative(path,&self.root),"error",direction,done,total);}
         }
         for path in &self.touched{display(path,0,0,false);}
@@ -225,6 +243,26 @@ impl Drop for ExplorerPlan{
 #[cfg(test)]
 mod folder_total_tests{
     use super::*;
+    #[test]
+    fn closed_attempt_rejects_retained_callback_without_affecting_successor(){
+        use std::cell::RefCell;
+        let current=Arc::new(Mutex::new(TransferObservation{done:0,total:Some(10),closed:false}));
+        let late=current.clone();
+        let events=RefCell::new(Vec::new());
+        assert!(record_progress(&current,3,10,||{assert!(current.try_lock().is_err());events.borrow_mut().push("progress");}));
+        assert!(progress_open(&current));
+        assert_eq!(close_progress(&current),(3,Some(10)));
+        events.borrow_mut().push("terminal");
+        drop(current);
+        assert!(!record_progress(&late,10,10,||events.borrow_mut().push("late")));
+        assert!(!progress_open(&late));
+        assert_eq!(close_progress(&late),(3,Some(10)));
+        assert_eq!(*events.borrow(),vec!["progress","terminal"]);
+        let next=Arc::new(Mutex::new(TransferObservation{done:0,total:None,closed:false}));
+        assert!(record_progress(&next,1,20,||events.borrow_mut().push("next")));
+        assert!(!progress_open(&late)&&progress_open(&next));
+        assert_eq!(close_progress(&next),(1,Some(20)));
+    }
     #[test]
     fn confirmed_move_refresh_is_scoped_and_covers_both_parents(){
         let root=if cfg!(windows){PathBuf::from(r"C:\synthetic-root")}else{PathBuf::from("/synthetic-root")};
