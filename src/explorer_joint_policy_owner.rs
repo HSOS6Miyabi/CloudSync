@@ -1,6 +1,6 @@
 //! Fresh-only, single joint policy+ID1/ID2 publication queue contract.
 //! No registration, legacy migration, WinRT/SetAsync or production caller.
-//! A native owner must prove an exact physical item, typed ID2 cause, real
+//! A native owner must prove an exact physical item, typed ID2 cause or verified absence, real
 //! authenticated per-path policy and durable never-published/receipt witness.
 use anyhow::{ensure,Result};
 use rusqlite::{Connection,OpenFlags,OptionalExtension,TransactionBehavior,params};
@@ -12,13 +12,23 @@ const MAX_ROWS:i64=8192;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub(crate) struct ItemKey{pub root:Digest,pub item:Digest,pub physical:Digest}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
-pub(crate) enum PositiveBadge{Failure{cause:Digest},Conflict{cause:Digest}}
+pub(crate) enum PositiveBadge{
+ Failure{cause:Digest},Conflict{cause:Digest},
+ // Positive owner's proof that both typed ID2 causes are absent for this
+ // exact current item. Not a missing record, native flags or an ACK/clear.
+ KnownAbsent{proof:Digest},
+}
 impl PositiveBadge{
- fn valid(self)->bool{match self{Self::Failure{cause}|Self::Conflict{cause}=>cause!=[0;32]}}
+ fn valid(self)->bool{match self{
+  Self::Failure{cause}|Self::Conflict{cause}=>cause!=[0;32],
+  Self::KnownAbsent{proof}=>proof!=[0;32],
+ }}
  fn can_follow(self,prior:Self)->bool{
   // A downgrade requires an independently qualified exact ID2 resolution.
-  // This initial positive-only contract deliberately holds all downgrades.
-  !matches!((prior,self),(Self::Failure{..},Self::Conflict{..}))
+  // Even verified current absence cannot clear previously published ID2.
+  !matches!((prior,self),
+   (Self::Failure{..},Self::Conflict{..})|
+   (Self::Failure{..}|Self::Conflict{..},Self::KnownAbsent{..}))
  }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -44,6 +54,8 @@ impl JointItem{
 /// Root worker's actual current physical/scope/ID2 owner. No implementation
 /// in legacy host. PositiveBadge is derived from verified typed business cause
 /// and exact live item, never arbitrary error strings or path/default guesses.
+/// KnownAbsent additionally requires positive proof of absence of both causes;
+/// unknown owner/item evidence remains None.
 pub(crate) trait JointOwner{
  // This is a retained exclusive owner lease, not a transient snapshot. A
  // production implementation must keep its owner/item grant and private DB
@@ -62,9 +74,16 @@ impl FullVector{
  // Ordered pure resource projection only; no Shell call/schema registration.
  // ID1 preserves the existing included/excluded selection resource. ID2 is
  // positive verified terminal failure or conflict, separate from ID1.
+ // Known absence omits ID2 only under the fresh/monotonic admission
+ // contract; resources alone are never permission to replace existing IDs.
  pub(crate) fn resources(self)->Option<Vec<(u8,u16)>>{
   if !self.valid(){return None}
-  let mut result=vec![(1,if self.item.excluded{231}else{202}),(2,match self.item.badge{PositiveBadge::Failure{..}=>232,PositiveBadge::Conflict{..}=>233})];
+  let mut result=vec![(1,if self.item.excluded{231}else{202})];
+  match self.item.badge{
+   PositiveBadge::Failure{..}=>result.push((2,232)),
+   PositiveBadge::Conflict{..}=>result.push((2,233)),
+   PositiveBadge::KnownAbsent{..}=>{},
+  }
   result.extend(self.policy.glyphs().into_iter().map(|g|(g.property_id,g.resource_id)));Some(result)
  }
  fn same_identity(self,old:Self)->bool{
@@ -239,6 +258,31 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   let p=VerifiedPolicyGlyphState{owner_scope:i.owner_scope,owner_epoch:i.owner_epoch,logical_item:i.logical_item,binding_digest:i.binding_digest,
    path_digest:i.path_digest,catalog_generation:1,catalog_digest:[11;32],manifest_digest:[12;32],source_digest:[13;32],control_generation:1,
    policy_revision:1,policy_digest:[14;32],mask:2};(i,p)
+ }
+ #[test]fn known_absence_can_project_fresh_glyphs_but_never_clear_prior_id2(){
+  let(i,p)=fixture();let p=VerifiedPolicyGlyphState{mask:15,..p};
+  let healthy=FullVector{item:JointItem{badge:PositiveBadge::KnownAbsent{proof:[20;32]},..i},policy:p};
+  let unknown=FullVector{item:JointItem{badge:PositiveBadge::KnownAbsent{proof:[0;32]},..i},policy:p};
+  let conflict=FullVector{item:i,policy:p};
+  let failure=FullVector{item:JointItem{badge:PositiveBadge::Failure{cause:[21;32]},..i},policy:p};
+  // Preserve the existing serialized positive variants exactly.
+  for (wire,badge) in [
+   (serde_json::json!({"Conflict":{"cause":[9u8;32]}}),i.badge),
+   (serde_json::json!({"Failure":{"cause":[21u8;32]}}),failure.item.badge),
+  ]{
+   assert_eq!(serde_json::from_value::<PositiveBadge>(wire.clone()).unwrap(),badge);
+   assert_eq!(serde_json::to_value(badge).unwrap(),wire);
+  }
+  assert_eq!(unknown.resources(),None);
+  assert_eq!(healthy.resources(),Some(vec![(1,202),(3,241),(4,242),(5,243),(6,244)]));
+  assert_eq!(conflict.resources().unwrap()[1],(2,233));
+  assert_eq!(failure.resources().unwrap()[1],(2,232));
+  assert!(positive(healthy,healthy)&&positive(conflict,healthy)&&positive(failure,healthy));
+  assert!(!positive(healthy,conflict)&&!positive(healthy,failure)&&!positive(conflict,failure));
+  // Badge absence does not change scope or processor clear guards.
+  let excluded=FullVector{item:JointItem{scope_epoch:2,excluded:true,..healthy.item},policy:p};
+  let fewer=FullVector{policy:VerifiedPolicyGlyphState{mask:7,..p},..healthy};
+  assert!(positive(excluded,healthy));assert!(!positive(healthy,excluded));assert!(!positive(fewer,healthy));
  }
  #[test]fn unknown_fresh_and_uncertain_attempt_never_clear_or_replay()->Result<()>{
   let d=tempfile::tempdir()?;let(i,p)=fixture();
