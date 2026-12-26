@@ -194,19 +194,19 @@
    let f=fs::OpenOptions::new().read(true).write(create).create_new(create).access_mode(FILE_GENERIC_READ|DELETE|if create{FILE_GENERIC_WRITE}else{0}).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
    let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe locked file");let _=locked_id(&f)?;locked_path_matches(&f,p)?;Ok(f)
   }
-  // WPS private child creation only: set the current-user owner at CREATE_NEW.
+  // Private child creation only: set the current-user owner at CREATE_NEW.
   // No group/DACL supplied: normal Windows inheritance remains in effect,
   // and the existing held-file qualification still runs before any bytes.
-  fn create_wps_private_child(p:&Path,access:u32,share:u32,flags:u32)->std::io::Result<File>{
+  fn create_current_user_private_child(p:&Path,access:u32,share:u32,flags:u32)->std::io::Result<File>{
    use std::{io,os::windows::io::FromRawHandle};
    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL}};
-   let invalid=||io::Error::other("WPS private child qualification failed");
+   let invalid=||io::Error::other("private child qualification failed");
    let parent=p.parent().filter(|_|p.is_absolute()&&p.file_name().is_some()).ok_or_else(invalid)?;
    private_dir(parent).map_err(|_|invalid())?;
    let parent_id=identity(parent,true).map_err(|_|invalid())?;
    let parent_lease=crate::model::ordinary_directory_lease(parent).map_err(|_|invalid())?;
    let verify_parent=||->Result<()>{
-    ensure!(preview_directory_handle_id(&parent_lease)?==parent_id&&identity(parent,true)?==parent_id,"WPS private parent identity changed");
+    ensure!(preview_directory_handle_id(&parent_lease)?==parent_id&&identity(parent,true)?==parent_id,"private parent identity changed");
     private_dir(parent)
    };
    verify_parent().map_err(|_|invalid())?;
@@ -226,24 +226,31 @@
    // On a failed postcondition retain the newly created empty leaf. Do not
    // retry, change its ACL, or delete by name after uncertain identity.
    let verified=(||->Result<()>{
-    ensure!(file.metadata()?.len()==0,"WPS private child not empty");
+    ensure!(file.metadata()?.len()==0,"private child not empty");
     private_file_locked(&file)?;locked_path_matches(&file,p)?;verify_parent()
    })();
    verified.map_err(|_|invalid())?;
    Ok(file)
   }
+  pub(crate) fn create_preview_render_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE};
+   // Keep the tempfile writer's existing rights and sharing, including
+   // delete sharing needed by its verified read-only transition.
+   let path=if p.is_absolute(){p.to_path_buf()}else{std::path::absolute(p)?};
+   create_current_user_private_child(&path,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT)
+  }
   pub(crate) fn create_wps_history_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE};
-   create_wps_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT)
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT)
   }
   pub(crate) fn create_wps_recovery_journal(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::{Foundation::GENERIC_WRITE,Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH}};
-   create_wps_private_child(p,GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
+   create_current_user_private_child(p,GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
   }
   pub(crate) fn create_wps_saved_archive_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
    // Preserve the existing saved-seed move-stage rights and exclusive share.
-   create_wps_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT)
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT)
   }
   #[cfg(test)]
   #[test]
@@ -275,7 +282,8 @@
    for (name,create) in [
     ("history",create_wps_history_child as fn(&Path)->std::io::Result<File>),
     ("journal",create_wps_recovery_journal as fn(&Path)->std::io::Result<File>),
-    ("archive",create_wps_saved_archive_child as fn(&Path)->std::io::Result<File>)
+    ("archive",create_wps_saved_archive_child as fn(&Path)->std::io::Result<File>),
+    ("preview",create_preview_render_child as fn(&Path)->std::io::Result<File>)
    ]{
     let p=parent.join(name);
     let mut file=create(&p)?;private_file_locked(&file)?;assert_eq!(file.metadata()?.len(),0);
@@ -295,6 +303,7 @@
    ensure!(private_dir(&unqualified).is_err(),"ordinary synthetic directory unexpectedly qualified");
    let rejected=unqualified.join("rejected");
    ensure!(create_wps_history_child(&rejected).is_err()&&fs::symlink_metadata(&rejected).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unqualified parent created child");
+   ensure!(create_preview_render_child(&rejected).is_err()&&fs::symlink_metadata(&rejected).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unqualified preview parent created child");
    Ok(())
   }
   // Create only a new, empty, journal-bound sibling from an already locked
