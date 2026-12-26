@@ -297,7 +297,7 @@ impl Registry{
             crate::cloud::check_workspace_retire_idle()?;
             let held=Self::existing_workspace_locks(record)?;
             crate::cloud::expose_placeholders()?;
-            ensure!(!crate::cloud::owned_root(&record.root)?,"detach the Files On-Demand workspace first");
+            crate::cloud::ensure_retirement_unregistered_root(&record.root)?;
             crate::cloud::ensure_plain_tree(&record.root)?;
             crate::cloud::check_workspace_retire_idle()?;
             Ok(held)
