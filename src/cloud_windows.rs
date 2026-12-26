@@ -982,7 +982,7 @@ pub struct WpsReadContext {
 }
 /// Online-only Cloud Filter projection of WPS cloud files.
 pub struct WpsCloud{ptr:*mut c_void,_context:Option<Box<WpsReadContext>>,
-    scope:Option<selection_scope::ScopeQueue>,scope_root:Option<(u64,u64)>,_machine_witness:Option<MachineWitness>}
+    scope:Option<selection_scope::ScopeQueue>,scope_root:Option<(u64,u64)>,_machine_witness:Option<Arc<MachineWitness>>}
 fn split_file_identity(p:&Path)->Option<(u64,u64)>{
     let identity=file_id(p).ok()?;let (v,i)=identity.split_once(':')?;
     Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(i,16).ok()?))
@@ -995,10 +995,10 @@ extern "C" fn scope_current(context:*mut c_void)->i32{
         i32::from((current.f)())
     })).unwrap_or(0)
 }
-fn start_selection_scope(root:&Path)->(Option<selection_scope::ScopeQueue>,Option<(u64,u64)>){
+fn start_selection_scope(root:&Path,machine_witness:Option<Arc<MachineWitness>>)->(Option<selection_scope::ScopeQueue>,Option<(u64,u64)>){
     if unsafe{cs_shell_selection_scope_qualified(wide(root).as_ptr())}!=0{return (None,None)}
     let Some((volume,file))=split_file_identity(root) else{return (None,None)};
-    let q=selection_scope::ScopeQueue::start(format!("{volume:x}:{file:x}"),|w,current|{
+    let q=selection_scope::ScopeQueue::start_with_guard(format!("{volume:x}:{file:x}"),machine_witness,|w,current|{
         let mut ctx=ScopeCurrent{f:current};
         (unsafe{cs_shell_publish_selection_scope(wide(&w.root).as_ptr(),wide(&w.path).as_ptr(),w.root_volume,w.root_file,
             w.volume,w.file_id,w.identity.as_ptr(),w.identity.len() as u32,i32::from(w.excluded),scope_current,
@@ -1022,9 +1022,12 @@ impl WpsCloud{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(WpsReadContext{open:Box::new(open),client:Default::default()});let mut ptr=std::ptr::null_mut();
-        let machine_witness=arm_machine_witness(root)?;
+        let machine_witness=arm_machine_witness(root)?.map(Arc::new);
         hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,&mut ptr)})?;
-        let (scope,scope_root)=start_selection_scope(root);
+        // The scope publisher may remain inside SetAsync after a bounded
+        // close. Keep the same qualified machine admission/marker handles
+        // alive in both owners until their actual lifetimes end.
+        let (scope,scope_root)=start_selection_scope(root,machine_witness.clone());
         Ok(Self{ptr,_context:Some(context),scope,scope_root,_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}

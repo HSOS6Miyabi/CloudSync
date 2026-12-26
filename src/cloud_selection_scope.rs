@@ -124,7 +124,13 @@ pub(super) struct ScopeQueue{shared:Shared}
 impl ScopeQueue{
     // One worker per physical owned root. The root gate survives a timed-out
     // close until the actual worker exits; no raw provider/session pointer is retained.
-    pub(super) fn start(root_key:String,publish:impl Fn(&Witness,&dyn Fn()->bool)->bool+Send+'static)->Option<Self>{
+    #[cfg(test)]
+    fn start(root_key:String,publish:impl Fn(&Witness,&dyn Fn()->bool)->bool+Send+'static)->Option<Self>{
+        Self::start_with_guard(root_key,(),publish)
+    }
+    // An optional retained owner guard is transferred to the worker, not
+    // borrowed from the provider. A timeout cannot release it prematurely.
+    pub(super) fn start_with_guard(root_key:String,guard:impl Send+'static,publish:impl Fn(&Witness,&dyn Fn()->bool)->bool+Send+'static)->Option<Self>{
         {let mut roots=roots().lock().ok()?;if !roots.insert(root_key.clone()){return None}}
         let lease=RootLease(root_key);
         let shared=Arc::new((Mutex::new(State::new()),Condvar::new()));
@@ -135,6 +141,10 @@ impl ScopeQueue{
             // A clean close can therefore immediately start its successor.
             let _finish=Finish(child.clone());
             let _lease=lease;
+            // Both the publisher and its owner guard must drop before the
+            // root gate is released and Finish signals terminal completion.
+            let _guard=guard;
+            let publish=publish;
             loop{
                 let job={
                     let mut s=match child.0.lock(){Ok(s)=>s,Err(_)=>return};
@@ -370,6 +380,30 @@ mod tests{
             // Test the actual gate, not a sleep or a probabilistic retry.
             assert!(!roots().lock().unwrap().contains(&key));
         }
+    }
+    #[test]
+    fn uncertain_close_retains_owner_guard_until_worker_terminal(){
+        let (entered,ready)=std::sync::mpsc::sync_channel(1);
+        let (release,held)=std::sync::mpsc::sync_channel(1);
+        let key="pure-test-shared-owner-guard".to_owned();
+        let owner=Arc::new(());let weak=Arc::downgrade(&owner);
+        let q=ScopeQueue::start_with_guard(key.clone(),owner.clone(),move|_,current|{
+            entered.send(()).unwrap();held.recv().unwrap();current()
+        }).unwrap();
+        let e=q.snapshot([1;32]).unwrap();assert!(q.enqueue(e,witness("a",true)));
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(owner); // provider's lifetime ends while the publisher is held
+        assert_eq!(q.close(Duration::from_millis(1)),Drain::StillRunningUnknown);
+        assert!(weak.upgrade().is_some());
+        assert!(ScopeQueue::start(key.clone(),|_,_|true).is_none());
+        release.send(()).unwrap();
+        assert_eq!(q.close(Duration::from_secs(2)),Drain::CancelledOrUncertain);
+        assert!(weak.upgrade().is_none());
+        // Idle successful close has exactly the same guard-before-ack order.
+        let owner=Arc::new(());let weak=Arc::downgrade(&owner);
+        let next=ScopeQueue::start_with_guard(key,owner,|_,_|true).unwrap();
+        assert_eq!(next.close(Duration::from_secs(2)),Drain::Completed);
+        assert!(weak.upgrade().is_none());
     }
     #[test]
     fn scope_queue_close_reports_unknown_while_fake_publisher_is_held(){
