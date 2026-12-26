@@ -18,7 +18,7 @@ ENV={'SystemRoot':str(win),'WINDIR':str(win),'SYSTEMDRIVE':'C:','PATH':str(win/'
 cap=subprocess.run([str(EXE),'transport-capabilities'],env=ENV,capture_output=True,timeout=15,check=True)
 mode=sys.argv[4]; assert mode in ('h1','h2','h3')
 assert mode!='h3' or json.loads(cap.stdout).get('webdav_http3') is True, 'H3 not compiled; no server launched'
-root=BASE/'remote';root.mkdir();(root/'direct').mkdir();(root/'changed').mkdir();(root/'probe').mkdir();(root/'type-change').mkdir()
+root=BASE/'remote';root.mkdir();(root/'direct').mkdir();(root/'changed').mkdir();(root/'probe').mkdir();(root/'type-change').mkdir();(root/'continuous').mkdir()
 prior=Path(sys.argv[5]).resolve(strict=True); ca=prior/'ca.pem';cert=prior/'leaf.pem';key=prior/'leaf.key'
 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM if mode=='h3' else socket.SOCK_STREAM) as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
 app=WsgiDAVApp(dict(provider_mapping={'/':str(root)},http_authenticator={'domain_controller':None},simple_dc={'user_mapping':{'*':{'fixture':{'password':'fixture-only-pass','roles':['admin']}}}},verbose=0))
@@ -127,6 +127,37 @@ try:
  after3=snapshot(db3);assert after3['baseline']==before3['baseline'] and after3['attempts']==[] and after3['marker']==[]
  assert any(x[0]=='tree' for x in after3['pending'])
  result['webdav_directory_type_change_retains_tree_no_data_writes']=True
+ # Continuous worker enters a stop-only hold on unknown MOVE, without
+ # consuming the already queued manual request or starting another pass.
+ source4=BASE/'source-continuous';source4.mkdir();f4=source4/'sample';f4.write_bytes(old)
+ state4=BASE/'state-continuous';db4=state4/'direct.db';args4=['direct','--root',source4,'--state',state4,'--storage',conf('continuous')]
+ run('continuous-initialize',*args4,'--once','--initialize')
+ before4=snapshot(db4);f4.write_bytes(payload)
+ marker=state4/'sync.request';marker.write_bytes(b'37')
+ continuous_log=BASE/'continuous-worker.log';stop=state4/'stop.request';fault['mode']='hide_success'
+ with continuous_log.open('wb') as stream:
+  proc=subprocess.Popen([str(EXE),*map(str,args4),'--interval','1'],env=ENV,stdout=stream,stderr=subprocess.STDOUT)
+  try:
+   deadline=time.monotonic()+90
+   while time.monotonic()<deadline and proc.poll() is None:
+    if b'SYNC ERROR WEBDAV_MOVE_UNRESOLVED:' in continuous_log.read_bytes():break
+    time.sleep(.1)
+   assert proc.poll() is None and b'SYNC ERROR WEBDAV_MOVE_UNRESOLVED:' in continuous_log.read_bytes()
+   fault['mode']=None;count=len(requests)
+   target4=root/'continuous/files/sample';assert target4.read_bytes()==payload
+   target4.write_bytes(external)
+   time.sleep(2.5)
+   raw=continuous_log.read_bytes()
+   assert raw.count(b'SYNC START')==1 and raw.count(b'SYNC ERROR')==1 and raw.count(b'SYNC STATUS {"state":"permanent-error","reason":"WEBDAV_MOVE_UNRESOLVED"}')==1
+   assert len(requests)==count and marker.read_bytes()==b'37' and target4.read_bytes()==external
+  finally:
+   stop.write_bytes(b'0');proc.wait(timeout=10)
+ assert proc.returncode==0 and marker.read_bytes()==b'37'
+ logs.append(dict(tag='continuous-worker',exit=proc.returncode,sha256=h(continuous_log)))
+ after4=snapshot(db4);assert after4['baseline']==before4['baseline'] and len(after4['attempts'])==1 and len(after4['marker'])==1
+ count=len(requests);run('continuous-held-reopen',*args4,'--once',expect=1)
+ assert len(requests)==count and marker.read_bytes()==b'37' and snapshot(db4)==after4 and target4.read_bytes()==external
+ result['continuous_stop_only_hold_manual_request_preserved']=True
  result.update(status='PASS_PROTECTIVE_GUARD',confirmed_move_foreign_same_size_not_acknowledged=True,foreign_reconnect_no_remote_io=True)
 except Exception as e:result=dict(status='HOLD',reason=repr(e),partial=result)
 finally:ctl['loop'].call_soon_threadsafe(ctl['done'].set);t.join(10)

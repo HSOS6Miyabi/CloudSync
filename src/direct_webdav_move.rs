@@ -5,8 +5,20 @@ use rusqlite::{params,Connection,OptionalExtension,Transaction};
 use crate::{model::{self,Entry},remote_store::DirectWebdavMoveWitness};
 
 const TABLE:&str="direct_webdav_move_v1";
+const DDL:&str="CREATE TABLE direct_webdav_move_v1(
+        id TEXT PRIMARY KEY,path TEXT NOT NULL UNIQUE,epoch TEXT NOT NULL,destination TEXT NOT NULL,
+        old_entry TEXT,old_stamp TEXT,desired_entry TEXT NOT NULL,stage TEXT NOT NULL,
+        stage_digest TEXT NOT NULL,stage_size TEXT NOT NULL,stage_strong_etag TEXT,
+        prior_observation TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase='dispatch_uncertain')) WITHOUT ROWID";
 const MARKER:&str="direct_webdav_move_required_v1";
 const HOLD:&str="Direct WebDAV MOVE outcome unresolved; protective conflict requires qualified recovery; preserve local and remote versions";
+#[derive(Debug)]
+pub(super) struct Hold;
+impl std::fmt::Display for Hold{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(HOLD)}
+}
+impl std::error::Error for Hold{}
+
 
 // This holds only the affected Direct workspace, before any ordinary scan,
 // pending deletion or pre-shard write. Other workspaces and providers never
@@ -14,28 +26,31 @@ const HOLD:&str="Direct WebDAV MOVE outcome unresolved; protective conflict requ
 pub(super) fn gate(db:&Connection)->Result<()> {
     let marker:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.meta WHERE key=?1 COLLATE NOCASE)",[MARKER],|r|r.get(0))?;
     let shadow:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name=?1 COLLATE NOCASE)",[TABLE],|r|r.get(0))?;
-    ensure!(!marker&&!shadow,"{HOLD}");
-    let table:Option<String>=db.query_row("SELECT type FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE",[TABLE],|r|r.get(0)).optional()?;
-    if let Some(kind)=table{
-        ensure!(kind=="table","{HOLD}");
+    ensure!(!marker&&!shadow,Hold);
+    let table:Option<(String,Option<String>)>=db.query_row("SELECT type,sql FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE",[TABLE],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((kind,sql))=table{
+        ensure!(kind=="table"&&sql.as_deref()==Some(DDL),Hold);
+        verify_no_triggers(db)?;
         let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.direct_webdav_move_v1)",[],|r|r.get(0))?;
-        ensure!(!pending,"{HOLD}");
+        ensure!(!pending,Hold);
     }
     Ok(())
 }
 
+fn verify_no_triggers(db:&Connection)->Result<()>{
+    let triggers:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN('direct_webdav_move_v1','meta','direct_files','direct_dirty','client_pending','direct_delete_identity')) OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN('direct_webdav_move_v1','meta','direct_files','direct_dirty','client_pending','direct_delete_identity'))",[],|r|r.get(0))?;
+    ensure!(!triggers,Hold);
+    Ok(())
+}
 pub(super) struct Attempt{id:String,path:String}
 pub(super) fn begin(db:&Connection,path:&str,old:&Entry,desired:&Entry,witness:&DirectWebdavMoveWitness)->Result<Attempt>{
     gate(db)?;
+    verify_no_triggers(db)?;
     ensure!(model::valid_path(path)&&witness.target==format!("files/{path}")&&desired.kind=="file"&&desired.valid()&&desired.size==witness.size&&desired.hash==witness.digest,"invalid Direct WebDAV MOVE witness");
     ensure!(db.query_row("PRAGMA main.synchronous",[],|r|r.get::<_,i64>(0))?>=2,"Direct WebDAV MOVE witness requires durable SQLite synchronization");
     // Index::open establishes WAL + FULL. No transaction spans the network.
     let tx=db.unchecked_transaction()?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS main.direct_webdav_move_v1(
-        id TEXT PRIMARY KEY,path TEXT NOT NULL UNIQUE,epoch TEXT NOT NULL,destination TEXT NOT NULL,
-        old_entry TEXT,old_stamp TEXT,desired_entry TEXT NOT NULL,stage TEXT NOT NULL,
-        stage_digest TEXT NOT NULL,stage_size TEXT NOT NULL,stage_strong_etag TEXT,
-        prior_observation TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase='dispatch_uncertain')) WITHOUT ROWID")?;
+    tx.execute_batch(&DDL.replacen("CREATE TABLE ","CREATE TABLE IF NOT EXISTS main.",1))?;
     let epoch:String=tx.query_row("SELECT value FROM main.meta WHERE key='epoch'",[],|r|r.get(0))?;
     let destination:String=tx.query_row("SELECT value FROM main.meta WHERE key='direct_destination'",[],|r|r.get(0))?;
     let prior:Option<(String,String)>=tx.query_row("SELECT entry,stamp FROM main.direct_files WHERE path=?1",[path],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -84,6 +99,19 @@ mod tests{
         let db=Connection::open(&path).unwrap();assert!(gate(&db).is_err());
         db.execute("DELETE FROM client_pending",[]).unwrap();assert!(gate(&db).is_err());
         db.execute("DELETE FROM meta WHERE key=?1",[MARKER]).unwrap();assert!(gate(&db).is_err());
+    }
+    #[test]
+    fn move_gate_rejects_foreign_empty_schema_and_triggers(){
+        let tmp=tempfile::tempdir().unwrap();let db=fixture(&tmp.path().join("owned.db"));gate(&db).unwrap();
+        db.execute_batch("CREATE TABLE direct_webdav_move_v1(id TEXT);").unwrap();
+        assert!(gate(&db).unwrap_err().downcast_ref::<Hold>().is_some());
+        db.execute_batch("DROP TABLE direct_webdav_move_v1;").unwrap();
+        db.execute_batch(DDL).unwrap();gate(&db).unwrap();
+        db.execute_batch("CREATE TRIGGER foreign_attempt AFTER INSERT ON direct_webdav_move_v1 BEGIN DELETE FROM client_pending; END;").unwrap();
+        assert!(gate(&db).unwrap_err().downcast_ref::<Hold>().is_some());
+        db.execute_batch("DROP TRIGGER foreign_attempt; DROP TABLE direct_webdav_move_v1; CREATE TRIGGER foreign_marker AFTER INSERT ON meta BEGIN DELETE FROM client_pending; END;").unwrap();
+        gate(&db).unwrap(); // legacy no-table startup is unchanged
+        let e=desired();assert!(begin(&db,"a",&Entry::default(),&e,&witness(&e)).err().unwrap().downcast_ref::<Hold>().is_some());
     }
     #[test]
     fn move_confirmed_retires_only_in_matching_baseline_transaction(){

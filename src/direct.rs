@@ -48,7 +48,7 @@ fn direct_reverse_legacy_gate(c:&Connection)->Result<()>{
 pub enum StartupIssue{
     RootUnavailable,IndexRequired,IndexUnverified,ConfigUnreadable,DestinationOverlap,
     DestinationUninitialized,DestinationNotEmpty,DestinationOwnedElsewhere,
-    DestinationUnverified,SftpHostIdentityRejected,RegistrationRejected,
+    DestinationUnverified,SftpHostIdentityRejected,WebdavMoveUnresolved,RegistrationRejected,
 }
 impl StartupIssue{
     pub fn event(self)->(&'static str,&'static str){match self{
@@ -61,12 +61,13 @@ impl StartupIssue{
         Self::DestinationNotEmpty=>("destination","DESTINATION_NOT_EMPTY"),
         Self::DestinationOwnedElsewhere=>("destination","DESTINATION_OWNED_ELSEWHERE"),
         Self::DestinationUnverified=>("destination","DESTINATION_UNVERIFIED"), Self::SftpHostIdentityRejected=>("destination","SFTP_HOST_IDENTITY_REJECTED"),
+        Self::WebdavMoveUnresolved=>("index","WEBDAV_MOVE_UNRESOLVED"),
         Self::RegistrationRejected=>("registration","REGISTRATION_REJECTED"),
     }}
     pub fn report<T>(result:Result<T>,fallback:Self,desktop:bool)->Result<T>{
         if desktop{
             if let Err(error)=&result{
-                let issue=if error.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){Self::SftpHostIdentityRejected}else{error.downcast_ref::<Self>().copied().unwrap_or(fallback)};let (stage,code)=issue.event();
+                let issue=if error.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){Self::SftpHostIdentityRejected}else if error.downcast_ref::<direct_webdav_move::Hold>().is_some(){Self::WebdavMoveUnresolved}else{error.downcast_ref::<Self>().copied().unwrap_or(fallback)};let (stage,code)=issue.event();
                 eprintln!("DIRECT-STARTUP 1 {stage} {code}");
             }
         }
@@ -84,6 +85,7 @@ impl std::fmt::Display for StartupIssue{
         Self::IndexUnverified=>"Direct preflight could not verify the index",
         Self::ConfigUnreadable=>"Direct storage configuration could not be read",
         Self::DestinationUnverified=>"Direct destination could not be opened", Self::SftpHostIdentityRejected=>"SFTP host identity rejected",
+        Self::WebdavMoveUnresolved=>"Direct WebDAV MOVE outcome unresolved; preserve both versions",
         Self::RegistrationRejected=>"Direct workspace registration did not complete",
     })}
 }
@@ -503,7 +505,19 @@ impl Direct{
         if let Some(gap)=gap.as_deref_mut(){gap.commit_us+=gap_lap(&mut at);gap.commit_calls+=1;}
         Ok(())
     }
-    pub fn sync(&mut self,force:bool)->Result<()>{self.sync_with_journal_boundary(force,false)}
+    pub fn sync(&mut self,force:bool)->Result<()>{
+        let result=self.sync_with_journal_boundary(force,false);
+        self.classify_webdav_move_result(result)
+    }
+    fn classify_webdav_move_result(&self,result:Result<()>)->Result<()>{
+        // Publication can fail after arming in several layers, including
+        // final readback or the baseline transaction. Consult durable state,
+        // never error strings. If WebDAV state cannot be read, stop too.
+        if result.is_err()&&self.store.is_webdav(){
+            direct_webdav_move::gate(&self.db.db).map_err(|_|direct_webdav_move::Hold)?;
+        }
+        result
+    }
     fn sync_with_journal_boundary(&mut self,force:bool,verify_boundary:bool)->Result<()>{
         // Take the prior cache now: any early error invalidates it.
         let prior_summary=self.summary_cache.take();
@@ -666,7 +680,7 @@ impl Direct{
     }
     fn run_internal(&mut self,interval:Duration,sftp_config:Option<&Config>)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");
-        let mut sftp_reconnect_pending=false;let mut sftp_identity_hold=false;
+        let mut sftp_reconnect_pending=false;let mut sftp_identity_hold=false;let mut webdav_move_hold=false;
         let mut sftp_reconnect_safe=true;
         let mut last=std::time::Instant::now();
         let pause=self.w.state.join("pause.request");
@@ -679,12 +693,18 @@ impl Direct{
             // Only the typed host identity rejection below enters this in-process HOLD.
             // Do not poll, reconnect, touch index/remote data, or consume sync requests.
             // The ordinary stop marker above still lets the user disconnect.
-            if sftp_identity_hold{std::thread::sleep(Duration::from_millis(250));continue;}
+            if sftp_identity_hold||webdav_move_hold{std::thread::sleep(Duration::from_millis(250));continue;}
             let active_pause=crate::client::pause_active(&pause)?;
             if active_pause!=paused{if !active_pause{verify_boundary=true;}println!("{}",if active_pause{"SYNC PAUSED"}else{"SYNC RESUMED"});paused=active_pause;}
             if !paused{
                 // Consume only when entering an admitted pass, never while paused or after a pass.
-                if direct_manual_ready(paused,sync.exists()){let _=fs::remove_file(&sync);}
+                // For WebDAV defer consuming an already queued request until
+                // this pass is known not to have entered a durable MOVE HOLD.
+                // A marker created or modified in the meantime remains queued.
+                let webdav_manual=if self.store.is_webdav()&&direct_manual_ready(paused,sync.exists()){
+                    fs::symlink_metadata(&sync).ok().filter(|m|m.file_type().is_file()).map(|m|(m.len(),m.modified().ok(),model::file_key(&sync,&m)))
+                }else{None};
+                if !self.store.is_webdav()&&direct_manual_ready(paused,sync.exists()){let _=fs::remove_file(&sync);}
                 let force=last.elapsed()>=Duration::from_secs(900);
                 // Existing lock-parent STAT follows w.verify() before mkdir
                 // or lock claims; no extra healthy round trip. A prior possibly
@@ -717,6 +737,16 @@ impl Direct{
                         result
                     }
                 }else{self.sync_with_journal_boundary(force,verify_boundary)};
+                let result=self.classify_webdav_move_result(result);
+                if let Err(e)=&result{
+                    if e.downcast_ref::<direct_webdav_move::Hold>().is_some(){
+                        eprintln!("SYNC STATUS {{\"state\":\"permanent-error\",\"reason\":\"WEBDAV_MOVE_UNRESOLVED\"}}\nSYNC ERROR WEBDAV_MOVE_UNRESOLVED: {e}");
+                        webdav_move_hold=true;continue;
+                    }
+                }
+                if let Some(before)=webdav_manual{
+                    if fs::symlink_metadata(&sync).ok().filter(|m|m.file_type().is_file()).map(|m|(m.len(),m.modified().ok(),model::file_key(&sync,&m))).as_ref()==Some(&before){let _=fs::remove_file(&sync);}
+                }
                 match result{
                     Ok(())=>{verify_boundary=false;if force{last=std::time::Instant::now();}println!("SYNC OK");}
                     Err(e)=>{if let Some(identity)=Self::sftp_identity_rejection(&e).filter(|_|sftp_config.is_some()){eprintln!("SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: {identity}");sftp_identity_hold=true;continue;}else{eprintln!("SYNC ERROR: {e:#}");}}
