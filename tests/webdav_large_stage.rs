@@ -88,6 +88,12 @@ fn large_webdav_stage_single_put_and_fault_retains_old_target() {
                     assert!(response.status().is_success());
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
+                if large_put && current == 3 {
+                    // Real stage was written, but the success response exceeds
+                    // the qualified response budget. Never MOVE on headers alone.
+                    assert!(response.status().is_success());
+                    return (StatusCode::CREATED, vec![0u8; 65 * 1024]).into_response();
+                }
                 response
             }
         }));
@@ -126,7 +132,7 @@ fn large_webdav_stage_single_put_and_fault_retains_old_target() {
     let bytes = (0..SIZE).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     fs::write(&source, &bytes).unwrap();
 
-    for mode in [1, 2, 0] {
+    for mode in [1, 2, 3, 0] {
         fault.store(mode, Ordering::SeqCst);
         observed.lock().unwrap().clear();
         let result = store.publish("files/a", &source);
@@ -161,7 +167,7 @@ fn large_webdav_stage_single_put_and_fault_retains_old_target() {
             if mode == 1 {
                 assert!(put.partial.is_some());
             }
-            if mode == 2 {
+            if mode == 2 || mode == 3 {
                 let stage = put.path.strip_prefix("/dav/").unwrap();
                 assert_eq!(fs::read(remote.join(stage)).unwrap(), bytes);
             }
