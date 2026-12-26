@@ -1,0 +1,73 @@
+name: Owned ordinary server stage ACL witness
+on:
+  push:
+    branches: [diagnostic/owned-server-stage-acl-witness]
+permissions:
+  contents: read
+jobs:
+  owned-server-stage-acl-witness:
+    if: ${{ github.event_name == 'push' && github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/diagnostic/owned-server-stage-acl-witness' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: X64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            arch: ARM64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Measure exact owned upload-stage ACL query
+        shell: pwsh
+        env:
+          CLOUDSYNC_USN_ACCESS: 'off'
+          CLOUDSYNC_OWN_SERVER_STAGE_ACL_WITNESS: '1'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/diagnostic/owned-server-stage-acl-witness') { throw 'Dedicated disposable hosted diagnostic branch required' }
+          if ($env:RUNNER_ARCH -cne $env:EXPECTED_ARCH -or ($env:EXPECTED_ARCH -ceq 'X64' -and $env:EXPECTED_TARGET -cne 'x86_64-pc-windows-msvc') -or ($env:EXPECTED_ARCH -ceq 'ARM64' -and $env:EXPECTED_TARGET -cne 'aarch64-pc-windows-msvc') -or $env:EXPECTED_ARCH -cnotin @('X64','ARM64')) { throw 'Unexpected native architecture' }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Exact diagnostic checkout required' }
+          $scope = Join-Path $env:RUNNER_TEMP ('owned-stage-acl-' + [Guid]::NewGuid().ToString('N'))
+          if (Test-Path -LiteralPath $scope) { throw 'Fresh local test scope required' }
+          New-Item -ItemType Directory -Path $scope | Out-Null
+          $env:TEMP = $scope
+          $env:TMP = $scope
+          $selector = 'server::owned_server_upload_stage_acl_witness'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = @(cargo test --locked --target $env:EXPECTED_TARGET --lib $selector -- --ignored --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+          $code = $LASTEXITCODE
+          $tri = '(true|false|unknown)'
+          $rowPattern = '^OWN_SERVER_STAGE_ACL phase=(source|new_candidate|published_candidate) query_ok=(true|false) descriptor=' + $tri + ' owner=' + $tri + ' group=' + $tri + ' dacl=' + $tri + ' owner_valid=' + $tri + ' group_valid=' + $tri + ' owner_matches_user=' + $tri + '$'
+          $resultPattern = '^OWN_SERVER_STAGE_ACL publication_prepared=(true|false) business_acceptance=false$'
+          # libtest --nocapture prefixes the first printed row with the exact test name.
+          $prefix = 'test ' + $selector + ' ... '
+          $markers = @($output | ForEach-Object {
+            if ($_.StartsWith($prefix)) { $_.Substring($prefix.Length) }
+            else { $_ }
+          } | Where-Object { $_.StartsWith('OWN_SERVER_STAGE_ACL ') })
+          $rows = @($markers | Where-Object { $_ -cmatch $rowPattern })
+          $results = @($markers | Where-Object { $_ -cmatch $resultPattern })
+          # Only fixed booleans/unknown and phase names enter the public log.
+          $rows | Write-Output
+          $results | Write-Output
+          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or @($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1 -or $rows.Count -lt 1 -or $rows.Count -gt 3 -or $results.Count -ne 1 -or $rows.Count + $results.Count -ne $markers.Count) { throw 'Exact owned diagnostic collection failed or unavailable' }
+          $phases = @('source','new_candidate','published_candidate')
+          for ($i=0;$i -lt $rows.Count;$i++) {
+            if (!$rows[$i].StartsWith("OWN_SERVER_STAGE_ACL phase=$($phases[$i]) ")) { throw 'Unexpected diagnostic phase sequence' }
+          }
+          if ($results[0] -ceq 'OWN_SERVER_STAGE_ACL publication_prepared=true business_acceptance=false' -and $rows.Count -ne 3) { throw 'Prepared diagnostic lacks full phase observation' }
+          Write-Output 'OWN_SERVER_STAGE_ACL_COLLECTION measured=true business_acceptance=false'
