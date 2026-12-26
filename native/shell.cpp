@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <thread>
 #include <mutex>
+#include <memory>
 
 extern "C" int32_t cs_root_owned(const wchar_t*);
 namespace {
