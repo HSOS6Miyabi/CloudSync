@@ -2018,7 +2018,7 @@ fn ordinary_pending_history_metadata_collision_prevents_acknowledgement()->Resul
         let result=db.finish(&p,server.w.inspect("item.bin",None,true)?,&server.w);
         if wrong==0{
             let committed=result?;
-            ensure!(db.pending()?.is_none()&&db.seq()?==seq+1&&db.receipt(&m)?==Some(committed),"exact duplicate did not settle");
+            ensure!(committed.file_key==live_key&&db.pending()?.is_none()&&db.seq()?==seq+1&&db.receipt(&m)?==Some(committed.wire()),"exact duplicate did not settle");
         }else{
             let err=result.err().context("mismatched history metadata acknowledged")?;
             ensure!(err.to_string()=="pending history version metadata differs","fixture did not reach metadata guard");
