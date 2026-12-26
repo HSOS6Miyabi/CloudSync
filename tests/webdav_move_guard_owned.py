@@ -2,7 +2,7 @@
 Usage: script.py exact-exe sha256 new-dir h1|h2|h3 owned-cert-dir (ca.pem,leaf.pem,leaf.key).
 Never use a real storage URL or credentials.
 """
-import os,sys,json,hashlib,subprocess,threading,time,datetime,socket,asyncio,sqlite3,contextlib,shutil,uuid
+import traceback,os,sys,json,hashlib,subprocess,threading,time,datetime,socket,asyncio,sqlite3,contextlib,shutil,uuid
 from pathlib import Path
 from wsgidav.wsgidav_app import WsgiDAVApp
 from hypercorn.config import Config
@@ -89,7 +89,7 @@ try:
  fault['mode']='hide_success';run('move-committed-response-hidden',*args,expect=1);fault['mode']=None
  assert len(move_events)==1 and move_events[-1]['actual_provider_status'].startswith('204');assert target.read_bytes()==new
  after=snapshot(db);assert after['baseline']==baseline['baseline'] and any(x[0]=='sample' for x in after['pending']) and len(after['attempts'])==1 and len(after['marker'])==1
- assert after['attempts'][0][0]==after['marker'][0][0] and after['attempts'][0][1]=='sample' and after['attempts'][0][7]==move_events[-1]['path'].lstrip('/')
+ assert after['attempts'][0][0]==after['marker'][0][0] and after['attempts'][0][1]=='sample' and after['attempts'][0][7]==move_events[-1]['path'].removeprefix('/direct/')
  assert {str(p.relative_to(root)):h(p) for p in (root/'direct/.cloudsync-direct/index').glob('*.sqlite')}==meta
  external=b'owned independent external revision';target.write_bytes(external);assert target.read_bytes()==external
  # Exclusions cannot silently clear the uncertain intent or allow another MOVE.
@@ -159,7 +159,7 @@ try:
  assert len(requests)==count and marker.read_bytes()==b'37' and snapshot(db4)==after4 and target4.read_bytes()==external
  result['continuous_stop_only_hold_manual_request_preserved']=True
  result.update(status='PASS_PROTECTIVE_GUARD',confirmed_move_foreign_same_size_not_acknowledged=True,foreign_reconnect_no_remote_io=True)
-except Exception as e:result=dict(status='HOLD',reason=repr(e),partial=result)
+except Exception as e:result=dict(status='HOLD',reason=repr(e),traceback=traceback.format_exc(),partial=result)
 finally:ctl['loop'].call_soon_threadsafe(ctl['done'].set);t.join(10)
 result.update(server_natural_shutdown=not t.is_alive() and not errs,server_errors=errs)
 if (BASE/'access.log').exists():
