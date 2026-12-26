@@ -77,10 +77,50 @@ fn internal_index_remains_local_across_scans_and_real_direct_file_operations(){
     fs::copy(root.join("normal.bin"),root.join("folder/copied.bin")).unwrap();
     d.sync(true).unwrap();
     assert_eq!(fs::read(remote.join("files/folder/copied.bin")).unwrap(),b"normal");
+    #[cfg(not(windows))]
+    let read_state=||{
+        let db=rusqlite::Connection::open_with_flags(state.join("direct.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut q=db.prepare("SELECT path,shard,entry,stamp FROM direct_files ORDER BY path").unwrap();
+        let baseline=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let mut q=db.prepare("SELECT path FROM client_pending ORDER BY path").unwrap();
+        let pending=q.query_map([],|r|r.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        (baseline,pending)
+    };
+    #[cfg(not(windows))]
+    let (before,pending)=read_state();
+    #[cfg(not(windows))]
+    assert!(pending.is_empty());
     fs::rename(root.join("folder/copied.bin"),root.join("renamed.bin")).unwrap();
     fs::remove_dir(root.join("folder")).unwrap();
-    d.sync(true).unwrap();
-    assert!(!remote.join("files/folder").exists());
+    #[cfg(windows)]{
+        d.sync(true).unwrap();
+        assert!(!remote.join("files/folder").exists());
+    }
+    #[cfg(not(windows))]{
+        // POSIX Local has no qualified identity-bound deletion. The sorted old
+        // folder is encountered before publishing the new name; retain all bytes.
+        let err=d.sync(true).unwrap_err();
+        assert_eq!(err.root_cause().to_string(),"Direct identity-bound delete unavailable for this backend; preserve object and pending baseline");
+        assert_eq!(fs::read(remote.join("files/folder/copied.bin")).unwrap(),b"normal");
+        assert_eq!(fs::read(root.join("renamed.bin")).unwrap(),b"normal");
+        assert!(!remote.join("files/renamed.bin").exists());
+        assert_eq!(fs::read(protected.join("remote-user-data")).unwrap(),b"keep remote");
+        assert!(!protected.join(INTERNAL_INDEX).exists());
+        let (after,pending)=read_state();
+        assert_eq!(after,before);
+        assert!(pending.iter().any(|p|p=="folder"));
+        assert!(pending.iter().any(|p|p=="renamed.bin"));
+        drop(d);
+        // Disable deletion explicitly, reopen the same owned index and verify
+        // the new upload without pretending the old version was deleted.
+        d=Direct::open(&root,&state,&config,false,false,false).unwrap();
+        d.sync(true).unwrap();
+        assert_eq!(fs::read(remote.join("files/folder/copied.bin")).unwrap(),b"normal");
+        let (retained,pending)=read_state();
+        assert!(pending.is_empty());
+        assert!(before.iter().all(|row|retained.contains(row)));
+        assert!(retained.iter().any(|row|row.0=="renamed.bin"));
+    }
     assert_eq!(fs::read(remote.join("files/renamed.bin")).unwrap(),b"normal");
     assert_eq!(fs::read(protected.join("remote-user-data")).unwrap(),b"keep remote");
     assert!(!protected.join(INTERNAL_INDEX).exists());
