@@ -267,23 +267,15 @@ pub fn inspect_children<C: WpsConfig + ?Sized>(
     }))
 }
 
-fn choose_write_target<C: WpsConfig + ?Sized>(client: &WpsClient, config: &C) -> Result<(i64, i64, String)> {
-    let spaces = client.list_spaces()?;
-    let scope = config.option("scope").unwrap_or("drive");
-    if scope == "folders" {
-        let selections = parse_folders(config.option("folders").unwrap_or(""))?;
-        let (group_id, file_id) = selections.first().copied().context("no selected WPS folder")?;
-        if file_id == 0 {
-            let space = spaces.iter().find(|s| s.group_id == group_id).with_context(|| format!("WPS group {group_id} is not accessible"))?;
-            return Ok((space.group_id, 0, space.name.clone()));
-        }
-        let folder = client.resolve_folder(group_id, file_id)?;
-        return Ok((folder.group_id, file_id, folder.name));
-    }
-    // Prefer an ordinary team space over special private spaces (for example
-    // Auto Backup), which may have restricted upload semantics.
-    let space = spaces.iter().find(|s| s.kind == "team").or_else(|| spaces.first()).context("no WPS space is available for a write test")?;
-    Ok((space.group_id, 0, space.name.clone()))
+fn selected_write_target(scope:Option<&str>, folders:Option<&str>) -> Result<(i64,i64)> {
+    const MESSAGE:&str="WPS write test requires exactly one selected non-root folder";
+    ensure!(scope==Some("folders"),MESSAGE);
+    let raw=folders.context(MESSAGE)?;
+    ensure!(!raw.contains(','),MESSAGE);
+    let selections=parse_folders(raw).map_err(|_|anyhow!(MESSAGE))?;
+    let &[(group,parent)]=selections.as_slice() else {return Err(anyhow!(MESSAGE));};
+    ensure!(parent>0,MESSAGE);
+    Ok((group,parent))
 }
 
 /// Observe only the selected directory. Never fetch content or renew a session.
@@ -373,11 +365,18 @@ mod saved_card_listing_tests{
 /// named temporary file, then delete it. A cleanup failure is reported explicitly
 /// with the temporary item name; it is never silently treated as success.
 pub fn connection_test<C: WpsConfig + ?Sized>(config: &C, write: bool) -> Result<()> {
+    let selection=if write {
+        Some(selected_write_target(config.option("scope"),config.option("folders"))?)
+    }else{None};
     let client = client_for(config)?;
     let _info = client.login_info().context("verify WPS sign-in")?;
     let spaces = client.list_spaces().context("list WPS spaces")?;
     ensure!(!spaces.is_empty(), "WPS account returned no accessible spaces");
-    let (group_id, parent_id, scope_name) = if write { choose_write_target(&client, config)? } else { (spaces[0].group_id, 0, spaces[0].name.clone()) };
+    let (group_id, parent_id, scope_name) = if let Some((group,parent))=selection {
+        let folder=client.resolve_folder(group,parent)?;
+        ensure!(folder.group_id==group && folder.root_folder_id==parent,"WPS test folder identity differs");
+        (group,parent,folder.name)
+    } else { (spaces[0].group_id, 0, spaces[0].name.clone()) };
     let before = client.list_children(group_id, parent_id).with_context(|| format!("list WPS folder in {scope_name}"))?;
     if !write {
         println!("Storage connection test passed (read-only WPS listing, {} items in {scope_name})", before.len());
@@ -516,6 +515,16 @@ pub fn owned_loopback_connection_test_write_with_rapid(listener:&std::net::TcpLi
 mod tests {
     use super::*;
 
+    #[test]
+    fn write_probe_rejects_implicit_roots_and_ambiguous_selections() {
+        assert_eq!(selected_write_target(Some("folders"),Some("7:8")).unwrap(),(7,8));
+        for raw in ["","7:0","0:8","7:-1","7:8,","7:8,7:8","7:8,7:9","invalid"] {
+            assert!(selected_write_target(Some("folders"),Some(raw)).is_err());
+        }
+        for mode in [None,Some("drive"),Some("team")] {
+            assert!(selected_write_target(mode,Some("7:8")).is_err());
+        }
+    }
     #[test]
     fn direct_ticket_rejection_precedes_storage_write() {
         let fault="WPS upload ticket header rejected: phase=direct-put store=ks3 reason=unknown-header";

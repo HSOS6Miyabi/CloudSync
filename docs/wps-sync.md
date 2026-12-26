@@ -67,7 +67,7 @@ cloudsync.exe wps-history ... download --group ... --file ... --version <history
 cloudsync.exe wps-history ... restore --group ... --file ... --version <history_id>
 ```
 
-`wps-inspect` 只读输出账号和可选文件夹树（供向导使用），不会主动调用 `grant_token` 轮换 Cookie。`storage-test --write` 只创建/删除唯一命名的临时对象。`wps --once` 执行单次同步并输出与 Direct 相同格式的 `SYNC START`、`ACTIVITY`、`SYNC SUMMARY`、`SYNC OK/ERROR` 行，桌面活动中心可直接显示。
+`wps-inspect` 只读输出账号和可选文件夹树（供向导使用），不会主动调用 `grant_token` 轮换 Cookie。保存卡片和主向导第 5 步只验证登录和空间列表。单独执行 `storage-test --write` 时必须选择一个非根目录。客户端会上传唯一命名的临时对象，核对提交身份并独立下载比对，清理前再次检查版本。若状态不明，应先核对原测试项，避免重复提交。`wps --once` 执行单次同步并输出与 Direct 相同格式的 `SYNC START`、`ACTIVITY`、`SYNC SUMMARY`、`SYNC OK/ERROR` 行，桌面活动中心可直接显示。
 
 **向导懒加载（2026-12-23）**：`wps-inspect` 不带父级参数时保持原有 `--max-depth`/`--max-nodes` 整树语义（CLI 兼容）；桌面向导首次验证改为 `--max-depth 1`，只列出空间与第一层文件夹，因此不再在显示任何行之前同步遍历 8 层/2000 节点。传入 `--parent-group <group>` 时切换为**限定父级**模式：`--parent-id`（0 表示空间根）与可选的 `--parent-path` 指定父级，`--max-depth 1` 只调用一次 `WpsClient::list_children(parent)` 返回直接子文件夹，`depth` 相对父级（直接子级为 1）、`path` 以 `parent_path` 为前缀并沿用 `safe_label` 规则；返回 JSON 仍为 `version/account/spaces/folders/truncated`（`folders` 只含该父级的后代），Desktop 共用同一解析器。`--max-depth > 1` 时只在指定父级下按相对深度逐层列出，不遍历其他空间/祖先；`--max-nodes` 为每次响应的文件夹上限并设置 `truncated`。`--parent-id`/`--parent-path` 缺少 `--parent-group` 会报错。SDK 对应 `wps365_sdk::ops::inspect`（兼容保留）与 `ops::inspect_children(config, group_id, parent_id, parent_path, max_depth, max_nodes)`。
 
