@@ -17,6 +17,27 @@ function Assert-ResidentWorkerPin($Pin,[string]$ExpectedPath,[bool]$AllowEmpty=$
     $i=Assert-ResidentWorkerOrdinary $ExpectedPath $false
     if($i.Length-ne[long]$Pin.bytes-or(Get-FileHash -LiteralPath $ExpectedPath -Algorithm SHA256).Hash-cne$Pin.sha){throw 'Worker input pin mismatch'}
 }
+# Read and authenticate the very bytes subsequently parsed, with no intermediate
+# path reopen. Holding a read-only sharing lease also excludes concurrent writers
+# for the duration of this bounded observation; it does not grant runtime authority.
+function Get-ResidentWorkerPinnedJson($Pin,[string]$ExpectedPath,[long]$MaxBytes=1048576){
+    if($Pin.path-cne$ExpectedPath-or$Pin.sha-notmatch'^[A-F0-9]{64}$'-or[long]$Pin.bytes-le0-or[long]$Pin.bytes-gt$MaxBytes){throw 'Worker JSON pin shape/path or size'}
+    $i=Assert-ResidentWorkerOrdinary $ExpectedPath $false
+    if($i.Length-ne[long]$Pin.bytes){throw 'Worker JSON size mismatch'}
+    $held=[IO.File]::Open($ExpectedPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try{
+        if($held.Length-ne[long]$Pin.bytes-or$held.Length-gt$MaxBytes){throw 'Worker held JSON size changed'}
+        $mem=[IO.MemoryStream]::new();try{$held.CopyTo($mem);$raw=$mem.ToArray()}finally{$mem.Dispose()}
+        if($raw.Length-ne[long]$Pin.bytes-or$held.Length-ne[long]$Pin.bytes){throw 'Worker held JSON read changed'}
+        $h=[Security.Cryptography.SHA256]::Create()
+        try{$digest=([BitConverter]::ToString($h.ComputeHash($raw))).Replace('-','')}finally{$h.Dispose()}
+        if($digest-cne$Pin.sha){throw 'Worker held JSON pin mismatch'}
+        # Get-Content previously accepted the optional UTF-8 BOM; preserve
+        # this writer compatibility, after authenticating the entire raw file.
+        $offset=if($raw.Length-ge3-and$raw[0]-eq0xef-and$raw[1]-eq0xbb-and$raw[2]-eq0xbf){3}else{0}
+        [Text.UTF8Encoding]::new($false,$true).GetString($raw,$offset,$raw.Length-$offset)|ConvertFrom-Json -ErrorAction Stop
+    }finally{$held.Dispose()}
+}
 function Assert-ResidentWorkerMachine([string]$Path,[string]$Architecture){
     $f=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
     try{
@@ -55,11 +76,11 @@ function Get-QualifiedResidentWorker([string]$ReceiptPath,[string]$ReceiptSHA,[s
     $expectedWorker=Join-Path $r.buildRoot 'Release\CloudSyncResidentWorker.exe'
     Assert-ResidentWorkerPin $r.worker $expectedWorker
     # Actual owner build evidence, independent from the copied binary/name.
-    foreach($pin in @($r.buildStart,$r.buildTerminal,$r.configureReceipt,$r.normalPairManifest,$r.cmake)){Assert-ResidentWorkerPin $pin $pin.path}
+    Assert-ResidentWorkerPin $r.cmake $r.cmake.path
     # Actual normal immutable pair manifests already carry these exact
     # head/tree, artifact and protected-copy fields. A receipt cannot merely
     # assert that arbitrary existing agent/GUI files came from this source.
-    $pair=Get-Content -LiteralPath $r.normalPairManifest.path -Raw|ConvertFrom-Json
+    $pair=Get-ResidentWorkerPinnedJson $r.normalPairManifest $r.normalPairManifest.path
     if($pair.head-cne$r.sourceCommit-or$pair.tree-cne$r.sourceTree-or$pair.actualPairCopy-ne$true-or$pair.protectedACL2-ne$true-or$pair.sameAlignedRelease-ne$true-or$pair.testOnly-ne$false-or$pair.rows.Count-ne9){throw 'Worker normal pair source/copy mismatch'}
     $pairRoot=$pair.pair
     if($Gui-cne$pairRoot-or(Split-Path -Parent $Agent)-cne$pairRoot){throw 'Worker package requires one exact normal pair root'}
@@ -73,14 +94,14 @@ function Get-QualifiedResidentWorker([string]$ReceiptPath,[string]$ReceiptSHA,[s
         $rows=@($pair.rows|Where-Object name -CEQ $binding.name)
         if($rows.Count-ne1-or$rows[0].destination-cne$binding.expected.path-or$rows[0].sha-cne$binding.expected.sha-or$rows[0].bytes-ne$binding.expected.bytes){throw 'Worker normal pair artifact mismatch'}
     }
-    $cfg=Get-Content -LiteralPath $r.configureReceipt.path -Raw|ConvertFrom-Json
+    $cfg=Get-ResidentWorkerPinnedJson $r.configureReceipt $r.configureReceipt.path
     if($cfg.state-cne'ACTUAL_NORMAL_WORKER_CONFIGURE'-or$cfg.sourceRoot-cne$SourceRoot-or$cfg.buildRoot-cne$r.buildRoot-or
        $cfg.architecture-cne$Architecture-or$cfg.sourceCommit-cne$r.sourceCommit-or$cfg.sourceTree-cne$r.sourceTree-or
        $cfg.noDownload-ne$true-or$cfg.terminal.exit-ne0-or$cfg.terminal.natural-ne$true-or$cfg.terminal.gone-ne$true-or$cfg.terminal.forced-ne$false){throw 'Worker configure evidence mismatch'}
     [void](Assert-ResidentWorkerOrdinary $cfg.cppwinrtInclude $true)
     Assert-ResidentWorkerPin $cfg.sdkPdfHeader (Join-Path $cfg.cppwinrtInclude 'winrt\Windows.Data.Pdf.h')
-    $start=Get-Content -LiteralPath $r.buildStart.path -Raw|ConvertFrom-Json
-    $done=Get-Content -LiteralPath $r.buildTerminal.path -Raw|ConvertFrom-Json
+    $start=Get-ResidentWorkerPinnedJson $r.buildStart $r.buildStart.path
+    $done=Get-ResidentWorkerPinnedJson $r.buildTerminal $r.buildTerminal.path
     if($start.exe.path-cne$r.cmake.path-or$start.exe.sha-cne$r.cmake.sha-or$start.exe.bytes-ne$r.cmake.bytes-or
        $start.pid-ne$done.pid-or$start.birthUtc-cne$done.birthUtc-or$done.exit-ne0-or$done.natural-ne$true-or$done.gone-ne$true-or
        $done.forced-ne$false-or$done.deadline-ne$false-or$done.artifact.path-cne$r.worker.path-or

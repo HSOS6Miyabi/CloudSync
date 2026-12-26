@@ -39,4 +39,33 @@ Assert-WorkerStageName 'CloudSyncDesktop.exe'
 foreach($bad in @('','../x','a/../x','a\b','a//b','a:stream','x/CON.txt','x/file.','x/file ')){
     MustThrow {Assert-WorkerStageName $bad}
 }
-Write-Output 'synthetic Worker packaging intent, import-plan and stage-path contract PASS'
+# Owned, synthetic non-authority JSON file. Test the held read/pin boundary
+# separately from the full package gate (no signer, registry or Worker launch).
+$proofPath=Join-Path ([IO.Path]::GetTempPath()) ("cs-worker-proof-"+[guid]::NewGuid().ToString('N')+".json")
+function Write-OwnedProof([byte[]]$Bytes) {
+    $x=[IO.File]::Open($proofPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try{$x.Write($Bytes,0,$Bytes.Length)}finally{$x.Dispose()}
+}
+try {
+    Write-OwnedProof ([Text.UTF8Encoding]::new($false).GetBytes('{"kind":"synthetic","generation":7}'))
+    $pin=@{path=$proofPath;sha=(Get-FileHash -LiteralPath $proofPath -Algorithm SHA256).Hash;bytes=(Get-Item -LiteralPath $proofPath).Length}
+    $parsed=Get-ResidentWorkerPinnedJson $pin $proofPath
+    if($parsed.kind-cne'synthetic'-or$parsed.generation-ne7){throw 'held JSON parse mismatch'}
+    MustThrow {Get-ResidentWorkerPinnedJson $pin ($proofPath+'.other')}
+    MustThrow {Get-ResidentWorkerPinnedJson $pin $proofPath 1}
+    $bad=$pin.Clone();$bad.sha='0'*64;MustThrow {Get-ResidentWorkerPinnedJson $bad $proofPath}
+    $bad=$pin.Clone();$bad.bytes+=1;MustThrow {Get-ResidentWorkerPinnedJson $bad $proofPath}
+    $writer=[IO.File]::Open($proofPath,[IO.FileMode]::Open,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{MustThrow {Get-ResidentWorkerPinnedJson $pin $proofPath}}finally{$writer.Dispose()}
+    [IO.File]::Delete($proofPath)
+    Write-OwnedProof ([byte[]](@(0xef,0xbb,0xbf)+[Text.UTF8Encoding]::new($false).GetBytes('{"kind":"bom"}')))
+    $pin=@{path=$proofPath;sha=(Get-FileHash -LiteralPath $proofPath -Algorithm SHA256).Hash;bytes=(Get-Item -LiteralPath $proofPath).Length}
+    if((Get-ResidentWorkerPinnedJson $pin $proofPath).kind-cne'bom'){throw 'UTF-8 BOM compatibility lost'}
+    [IO.File]::Delete($proofPath)
+    Write-OwnedProof ([byte[]]@(0xff,0xfe,0x7b))
+    $pin=@{path=$proofPath;sha=(Get-FileHash -LiteralPath $proofPath -Algorithm SHA256).Hash;bytes=(Get-Item -LiteralPath $proofPath).Length}
+    MustThrow {Get-ResidentWorkerPinnedJson $pin $proofPath}
+} finally {
+    if([IO.File]::Exists($proofPath)){[IO.File]::Delete($proofPath)}
+}
+Write-Output 'synthetic Worker packaging intent, import-plan, stage-path and held JSON contract PASS'
