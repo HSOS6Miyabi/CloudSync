@@ -122,7 +122,9 @@ void trace(std::string const& stage) noexcept{
         if(n&&n<32768){std::ofstream out(fs::path(p),std::ios::app);out<<stage<<"\n";out.flush();}
     }catch(...){}
 }
-constexpr wchar_t baseSettings[]=L"Software\\CloudSync\\Desktop";
+std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
+std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+fs::path smokeDirectory;
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
 std::wstring shellMountPath,shellPinPath;
 bool shellOpenRequested=false,managedLocalSetupRequested=false,workspaceChooserRequested=false,workspaceBackgroundRequested=false,workspacePendingRecoveryRequested=false,freshWorkspaceSetupRequested=false,newWorkspaceNameRequested=false;std::wstring freshWorkspaceRoot,freshWorkspaceIndex;
@@ -130,7 +132,7 @@ bool shellOpenRequested=false,managedLocalSetupRequested=false,workspaceChooserR
 bool managedProductTestRequested=false,managedLauncherTestRequested=false;
 #endif
 const wchar_t* settingsKey=settingsPath.c_str();
-std::wstring profile_key(std::wstring const& id){return id==L"default"?std::wstring(baseSettings):std::wstring(baseSettings)+L"\\Profiles\\"+id;}
+std::wstring profile_key(std::wstring const& id){return id==L"default"?baseSettings:baseSettings+L"\\Profiles\\"+id;}
 void choose_profile(std::wstring const& id){
     if(id.empty()||id.size()>64||id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")!=std::wstring::npos)throw std::runtime_error("Invalid workspace profile");
     profileId=id;settingsPath=profile_key(id);settingsKey=settingsPath.c_str();
@@ -156,7 +158,7 @@ bool strictly_absent_workspace_name(std::wstring const& id){
 }
 std::vector<std::wstring> profile_ids(){
     std::vector<std::wstring> ids{L"default"};HKEY key{};
-    if(RegOpenKeyExW(HKEY_CURRENT_USER,(std::wstring(baseSettings)+L"\\Profiles").c_str(),0,KEY_READ,&key)==ERROR_SUCCESS){
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,(baseSettings+L"\\Profiles").c_str(),0,KEY_READ,&key)==ERROR_SUCCESS){
         for(DWORD i=0;;++i){wchar_t b[256]{};DWORD n=256;auto r=RegEnumKeyExW(key,i,b,&n,nullptr,nullptr,nullptr,nullptr);if(r==ERROR_NO_MORE_ITEMS)break;if(r!=ERROR_SUCCESS){RegCloseKey(key);throw std::runtime_error("Cannot enumerate profiles");}
             std::wstring id(b,n);if(!id.empty()&&id.size()<=64&&id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")==std::wstring::npos)ids.push_back(id);}
         RegCloseKey(key);
@@ -779,8 +781,7 @@ std::wstring time_text(uint64_t stamp){
 }
 void startup_setting(bool enabled){
     for(auto const& id:profile_ids())enabled=enabled||profile_autostart(id);
-    constexpr wchar_t run[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    HKEY key{};if(RegCreateKeyExW(HKEY_CURRENT_USER,run,0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr)!=ERROR_SUCCESS)throw std::runtime_error("cannot update Windows startup");
+    HKEY key{};if(RegCreateKeyExW(HKEY_CURRENT_USER,startupKey.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr)!=ERROR_SUCCESS)throw std::runtime_error("cannot update Windows startup");
     LONG result=ERROR_SUCCESS;
     if(enabled){auto value=quote((executable_dir()/L"CloudSyncDesktop.exe").wstring())+L" --all-profiles --background";result=RegSetValueExW(key,L"CloudSync",0,REG_SZ,reinterpret_cast<const BYTE*>(value.c_str()),static_cast<DWORD>((value.size()+1)*sizeof(wchar_t)));}
     else {result=RegDeleteValueW(key,L"CloudSync");if(result==ERROR_FILE_NOT_FOUND)result=ERROR_SUCCESS;}
@@ -1359,7 +1360,7 @@ std::wstring next_free_drive_letter(){
 // profile. Remember which profile mounted each point (best effort; the Shell
 // extension also infers it from the mount's remote/root when this is absent).
 void save_mount_owner(std::wstring const& point,std::wstring const& profile){
-    auto keyPath=std::wstring(baseSettings)+L"\\MountOwners";
+    auto keyPath=baseSettings+L"\\MountOwners";
     HKEY key{};
     if(RegCreateKeyExW(HKEY_CURRENT_USER,keyPath.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr)==ERROR_SUCCESS){
         RegSetValueExW(key,point.c_str(),0,REG_SZ,reinterpret_cast<const BYTE*>(profile.c_str()),static_cast<DWORD>((profile.size()+1)*sizeof(wchar_t)));
@@ -1367,7 +1368,7 @@ void save_mount_owner(std::wstring const& point,std::wstring const& profile){
     }
 }
 void clear_mount_owner(std::wstring const& point){
-    auto keyPath=std::wstring(baseSettings)+L"\\MountOwners";
+    auto keyPath=baseSettings+L"\\MountOwners";
     HKEY key{};
     if(RegOpenKeyExW(HKEY_CURRENT_USER,keyPath.c_str(),0,KEY_SET_VALUE,&key)==ERROR_SUCCESS){
         RegDeleteValueW(key,point.c_str());RegCloseKey(key);
@@ -1884,7 +1885,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     static std::vector<std::wstring> registered_profile_names_for_preflight(){
         std::vector<std::wstring> names{L"default"};HKEY key{};
-        auto status=RegOpenKeyExW(HKEY_CURRENT_USER,(std::wstring(baseSettings)+L"\\Profiles").c_str(),0,KEY_READ,&key);
+        auto status=RegOpenKeyExW(HKEY_CURRENT_USER,(baseSettings+L"\\Profiles").c_str(),0,KEY_READ,&key);
         if(status==ERROR_FILE_NOT_FOUND||status==ERROR_PATH_NOT_FOUND)return names;
         if(status!=ERROR_SUCCESS)throw std::runtime_error("Cannot enumerate saved workspace registration metadata");
         struct Close{HKEY key;~Close(){RegCloseKey(key);}} close{key};
@@ -7558,9 +7559,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(!GetWindowRect(hwnd(panel),&bounds)||!GetMonitorInfoW(MonitorFromWindow(hwnd(panel),MONITOR_DEFAULTTONEAREST),&monitor))
                     throw std::runtime_error("tray panel bounds are unavailable");
                 work=monitor.rcWork;auto workWidth=static_cast<int>(work.right-work.left),workHeight=static_cast<int>(work.bottom-work.top);
-                auto expectedWidth=std::min(MulDiv(410,dpi,96),workWidth),expectedHeight=std::min(MulDiv(700,dpi,96),workHeight);
-                if(bounds.right-bounds.left!=expectedWidth||bounds.bottom-bounds.top!=expectedHeight)
-                    throw std::runtime_error("tray panel is not the taller compact layout");
+                const int expectedWidth=std::min(MulDiv(360,dpi,96),workWidth);
+                const int heightLimit=std::min(MulDiv(540,dpi,96),workHeight);
+                const auto actualHeight=bounds.bottom-bounds.top;
+                const auto visibleDip=panelHeaderContent.ActualHeight()+panelBodyScroll.ActualHeight()+panelFooterScroll.ActualHeight();
+                if(bounds.right-bounds.left!=expectedWidth||actualHeight<=0||actualHeight>heightLimit||
+                   bounds.left<work.left||bounds.right>work.right||bounds.top<work.top||bounds.bottom>work.bottom||
+                   panelBodyScroll.ActualHeight()<=0||panelFooterScroll.ActualHeight()<=0||
+                   visibleDip*dpi/96.0>actualHeight+3)
+                    throw std::runtime_error("measured tray panel content is outside compact work-area bounds");
                 if(status.FontSize()>15.1||detail.FontSize()<11.9||detail.MaxLines()!=2||detail.TextWrapping()!=TextWrapping::Wrap)
                     throw std::runtime_error("tray panel status block is not compact");
                 auto statusTip=ToolTipService::GetToolTip(detail);
@@ -7664,10 +7671,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("WPS cloud file path normalization is incorrect");
                 bool unsafe=false;try{normalize_cloud_file_path(L"../outside.jpg",{});}catch(std::exception const&){unsafe=true;}
                 if(!unsafe)throw std::runtime_error("WPS cloud file traversal path was accepted");
-                auto tempRoot=fs::temp_directory_path()/L"cloudsync-wps-preview-smoke-root";
+                auto tempRoot=smokeDirectory/L"cloudsync-wps-preview-smoke-root";
                 fs::create_directories(tempRoot);auto tempFile=tempRoot/L"inside.jpg";{std::ofstream out(tempFile,std::ios::binary|std::ios::trunc);out<<"x";}
                 if(normalize_cloud_file_path(tempFile.wstring(),tempRoot)!=L"inside.jpg")throw std::runtime_error("WPS cloud absolute file path was not mapped into the workspace");
-                bool outside=false;try{normalize_cloud_file_path((fs::temp_directory_path()/L"cloudsync-outside-smoke.jpg").wstring(),tempRoot);}catch(std::exception const&){outside=true;}
+                bool outside=false;try{normalize_cloud_file_path((smokeDirectory/L"cloudsync-outside-smoke.jpg").wstring(),tempRoot);}catch(std::exception const&){outside=true;}
                 if(!outside)throw std::runtime_error("WPS cloud file outside the workspace was accepted");
                 std::error_code tempEc;fs::remove(tempFile,tempEc);fs::remove(tempRoot,tempEc);
                 auto hash=std::string(64,'a');
@@ -7727,7 +7734,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 for(auto& entry:entries)SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));
             }
             {
-                auto envPath=fs::temp_directory_path()/L"cloudsync-wps-env-smoke.json";
+                auto envPath=smokeDirectory/L"cloudsync-wps-env-smoke.json";
                 {std::ofstream out(envPath,std::ios::binary|std::ios::trunc);auto data=to_string(candidateWps.Stringify());out.write(data.data(),static_cast<std::streamsize>(data.size()));}
                 auto block=child_environment(L"smoke-cloud-media-token",L"",envPath.wstring(),envPath.wstring());
                 bool hasToken=false,hasStorage=false;std::wstring wantStorage=L"CLOUDSYNC_WPS_STORAGE="+envPath.wstring();
@@ -7993,8 +8000,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto cloudPath=managed_storage_directory()/(L"smoke-cloud-"+storage_id()+L".json");
                 auto cloudOffPath=managed_storage_directory()/(L"smoke-cloud-off-"+storage_id()+L".json");
                 std::error_code smokeEc;
-                auto smokeRoot=fs::temp_directory_path(smokeEc)/L"cloudsync-wps-smoke-root";
-                auto smokeState=fs::temp_directory_path(smokeEc)/L"cloudsync-wps-smoke-state";
+                auto smokeRoot=smokeDirectory/L"cloudsync-wps-smoke-root";
+                auto smokeState=smokeDirectory/L"cloudsync-wps-smoke-state";
                 fs::create_directories(smokeRoot,smokeEc);fs::create_directories(smokeState,smokeEc);
                 {std::ofstream out(cloudPath,std::ios::binary|std::ios::trunc);auto data=to_string(savedWps.Stringify());out.write(data.data(),static_cast<std::streamsize>(data.size()));}
                 auto cloudOff=wps_ui::make_config(normalized,false,L"",true,false,managedName,false);
@@ -8011,7 +8018,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(detachCard.Visibility()!=Visibility::Visible)throw std::runtime_error("WPS cloud registration did not expose Detach");
                 try{check_workspace_settings();}catch(std::exception const& e){throw std::runtime_error(std::string("WPS cloud registration guard rejected unchanged settings: ")+e.what());}
                 storageConfig.Text(hstring(cloudOffPath.wstring()));update_mode_cards();
-                bool cloudOffRejected=false;try{check_workspace_settings();}catch(std::exception const&){cloudOffRejected=true;}
+                bool cloudOffRejected=false;
+                try{check_workspace_settings();}
+                catch(hresult_error const& error){
+                    const auto category=ui::chinese()?L"文件按需设置":L"Files On-Demand setting";
+                    cloudOffRejected=error.code()==E_FAIL && std::wstring_view(error.message()).ends_with(category);
+                }
                 if(!cloudOffRejected||onDemandCard.Visibility()!=Visibility::Collapsed||cloud.IsOn())
                     throw std::runtime_error("WPS Files-On-Demand disable was not guarded by the registered workspace");
                 fs::remove(cloudPath,smokeEc);fs::remove(cloudOffPath,smokeEc);fs::remove_all(smokeRoot,smokeEc);fs::remove_all(smokeState,smokeEc);
@@ -8147,13 +8159,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("mount point containment matching is incorrect");
                 if(next_free_drive_letter().empty()||normalize_mount_point(L" r:\\ ").size()!=2)
                     throw std::runtime_error("drive letter helpers are incorrect");
+                auto oldPoint=std::wstring(mountPoint.Text());
+                mountPoint.Text(L"Q:");
                 mountList=snapshot.mounts;staleMountList=snapshot.stale;mountStatusAvailable=true;mountStatusError.clear();update_mount_controls();
+                if(unmountButton.IsEnabled())throw std::runtime_error("unrelated drive must not permit unmount");
+                mountPoint.Text(L"R:");update_mount_controls();
                 auto mountedText=std::wstring(mountStatusText.Text());
                 if(mountedText.find(L"R:")==std::wstring::npos||mountedText.find(ui::tr(L"Network drive"))==std::wstring::npos||
                     std::wstring(mountStatusDetail.Text()).find(ui::tr(L"cache ")+L"auto")==std::wstring::npos||!unmountButton.IsEnabled()||mountStatusDetail.Visibility()!=Visibility::Visible)
                     throw std::runtime_error("mounted network-drive status and unmount action are not shown correctly");
                 MountSource localSource;localSource.ok=true;localSource.local=true;localSource.root=L"C:\\Sync Data";
-                auto oldPoint=std::wstring(mountPoint.Text()),oldCacheSize=std::wstring(mountCacheSize.Text()),oldCacheDir=std::wstring(mountCacheDir.Text());
+                auto oldCacheSize=std::wstring(mountCacheSize.Text()),oldCacheDir=std::wstring(mountCacheDir.Text());
                 auto oldCacheMode=mountCacheMode.SelectedIndex();auto oldNetwork=mountNetwork.IsOn();auto oldReadOnly=mountReadOnly.IsOn();
                 mountPoint.Text(L"R:");mountCacheMode.SelectedIndex(0);mountNetwork.IsOn(true);mountReadOnly.IsOn(false);mountCacheSize.Text(L"20G");mountCacheDir.Text(L"");
                 auto mountArgs=build_mount_arguments(L"R:",localSource,L"20G",L"");
@@ -8175,7 +8191,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("storage-backed mount arguments are incorrect");
                 if(!valid_cache_size(L"10G")||!valid_cache_size(L"10Gi")||!valid_cache_size(L"Auto")||valid_cache_size(L"ten")||valid_cache_size(L"10XB"))
                     throw std::runtime_error("cache size validation is incorrect");
-                auto ownerValue=[&](){wchar_t buf[128]{};DWORD bytes=sizeof(buf);if(RegGetValueW(HKEY_CURRENT_USER,L"Software\\CloudSync\\Desktop\\MountOwners",L"SmokeTest:",RRF_RT_REG_SZ,nullptr,buf,&bytes)!=ERROR_SUCCESS)return std::wstring{};return std::wstring(buf);};
+                auto ownerValue=[&](){wchar_t buf[128]{};DWORD bytes=sizeof(buf);if(RegGetValueW(HKEY_CURRENT_USER,(baseSettings+L"\\MountOwners").c_str(),L"SmokeTest:",RRF_RT_REG_SZ,nullptr,buf,&bytes)!=ERROR_SUCCESS)return std::wstring{};return std::wstring(buf);};
                 save_mount_owner(L"SmokeTest:",L"smoke-owner");if(ownerValue()!=L"smoke-owner")throw std::runtime_error("mount owner profile was not recorded for Shell Open CloudSync");
                 clear_mount_owner(L"SmokeTest:");if(!ownerValue().empty())throw std::runtime_error("mount owner profile was not cleared after unmount");
                 mountPoint.Text(hstring(oldPoint));mountCacheMode.SelectedIndex(oldCacheMode);mountNetwork.IsOn(oldNetwork);mountReadOnly.IsOn(oldReadOnly);mountCacheSize.Text(hstring(oldCacheSize));mountCacheDir.Text(hstring(oldCacheDir));
@@ -8250,7 +8266,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                             RegCloseKey(key);
                         }
                         HKEY run{};
-                        if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,KEY_READ,&run)==ERROR_SUCCESS){
+                        if(RegOpenKeyExW(HKEY_CURRENT_USER,startupKey.c_str(),0,KEY_READ,&run)==ERROR_SUCCESS){
                             DWORD bytes=0;
                             if(RegQueryValueExW(run,L"CloudSync",nullptr,&runType,nullptr,&bytes)==ERROR_SUCCESS&&bytes<=131072){
                                 runData.resize(bytes);
@@ -8274,7 +8290,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                             RegCloseKey(key);
                         }
                         HKEY run{};
-                        if(RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,nullptr,0,KEY_SET_VALUE,nullptr,&run,nullptr)==ERROR_SUCCESS){
+                        if(RegCreateKeyExW(HKEY_CURRENT_USER,startupKey.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&run,nullptr)==ERROR_SUCCESS){
                             if(runExisted)RegSetValueExW(run,L"CloudSync",0,runType,runData.empty()?nullptr:runData.data(),static_cast<DWORD>(runData.size()));
                             else RegDeleteValueW(run,L"CloudSync");
                             RegCloseKey(run);
@@ -8283,8 +8299,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 } registry;
                 struct ServerProcess{HANDLE process=nullptr;~ServerProcess(){if(process){TerminateProcess(process,0);WaitForSingleObject(process,3000);CloseHandle(process);}}} smokeServer;
                 struct TempCleanup{std::vector<fs::path> paths;~TempCleanup(){for(auto const& path:paths){std::error_code ec;fs::remove_all(path,ec);}}} temp;
-                auto tempRoot=fs::temp_directory_path()/(L"cloudsync-wizard-smoke-"+std::to_wstring(GetCurrentProcessId()));
-                std::error_code tempEc;fs::remove_all(tempRoot,tempEc);fs::create_directories(tempRoot,tempEc);
+                auto tempRoot=smokeDirectory/(L"cloudsync-wizard-smoke-"+std::to_wstring(GetCurrentProcessId()));
+                std::error_code tempEc;fs::create_directories(tempRoot);
                 temp.paths.push_back(tempRoot);
                 auto directRoot=tempRoot/L"direct-root",directState=tempRoot/L"direct-state";
                 auto serverRoot=tempRoot/L"server-root",serverState=tempRoot/L"server-state";
@@ -8327,11 +8343,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     values.state_folder=(directState/L"nested").wstring();
                     if(!setup_ui::folder_problem(values).empty())throw std::runtime_error("wizard valid folder pair was rejected");
                     values.mode=setup_ui::Mode::Wps;values.mode_chosen=true;
-                    if(setup_ui::conflict_effect(setup_ui::Mode::Direct,false).find(L"Keep both")==std::wstring::npos||
+                    if(setup_ui::conflict_effect(setup_ui::Mode::Direct,false).find(L"One-way mirror")==std::wstring::npos||
                         setup_ui::conflict_effect(setup_ui::Mode::Wps,false).find(L"Newest edit wins")==std::wstring::npos||
                         setup_ui::deletion_effect(setup_ui::Mode::Direct,false).find(L"Off")==std::wstring::npos||
                         setup_ui::deletion_effect(setup_ui::Mode::Wps,true).find(L"On")==std::wstring::npos||
-                        setup_ui::on_demand_effect(setup_ui::Mode::Direct,false,false).find(L"Unavailable")==std::wstring::npos)
+                        setup_ui::on_demand_effect(setup_ui::Mode::Direct,false,false).find(L"unavailable for one-way direct storage")==std::wstring::npos)
                         throw std::runtime_error("wizard safety explanations are incorrect");
                 }
                 if(!wizard_should_auto_open())throw std::runtime_error("wizard did not detect a first run with no configured mode");
@@ -8379,7 +8395,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 auto origin=[&](int i){return setupWizard->mode_card(i).TransformToVisual(setupWizard->root()).TransformPoint({0,0});};
                 const auto p0=origin(0),p1=origin(1),p2=origin(2),p3=origin(3);
-                if(!(p1.X>=p0.X+setupWizard->mode_card(0).ActualWidth()&&
+                const auto cardsGrid=setupWizard->mode_card(0).Parent().as<Grid>();
+                if(cardsGrid.ActualWidth()<560){
+                    for(int i=1;i<setup_ui::mode_count;++i)
+                        if(std::abs(origin(i).X-p0.X)>=1||origin(i).Y<origin(i-1).Y+setupWizard->mode_card(i-1).ActualHeight())
+                            throw std::runtime_error("wizard narrow mode cards overlap or use an incorrect row order");
+                }else if(!(p1.X>=p0.X+setupWizard->mode_card(0).ActualWidth()&&
                     p2.Y>=p0.Y+setupWizard->mode_card(0).ActualHeight()&&
                     p3.Y>=p1.Y+setupWizard->mode_card(1).ActualHeight()&&
                     p3.X>=p2.X+setupWizard->mode_card(2).ActualWidth()&&
@@ -8671,7 +8692,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(workspacePendingRecoveryRequested){open_pending_recovery_window();return;}if(workspaceChooserRequested){open_workspace_chooser();return;}
         if(managedLocalSetupRequested||profile_is_managed_manual(profileId)){open_managed_window();return;}
         require_known_profile_mode();
-        smoke=std::wstring(GetCommandLineW()).find(L"--smoke-test")!=std::wstring::npos;
+        smoke=!smokeDirectory.empty();
         bool pauseRestartRequested=false;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
         auto command=std::wstring(GetCommandLineW());
@@ -8715,7 +8736,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(firstUseTest||firstUseFailure||firstUseResume||firstUseWps||firstUseWpsDiagnostic||firstUsePause||firstUseWebdav||firstUseFtps||firstUseSftp){show_settings(0);first_use_local_test(firstUseFailure,firstUseResume,firstUseWps,firstUseWpsDiagnostic,firstUsePause,firstUseWebdav,firstUseRetained,firstUseCapability,firstUseFtps,firstUseSftp,firstUseDirectSelection);return;}
         if(pauseRestartRequested){fs::path local,index,remote;if(!pause_restart_fixture(local,index,remote)){first_use_pause_restart_test();return;}}
 #endif
-        if(smoke&&!pauseRestartRequested){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
+        if(!smokeDirectory.empty()&&!pauseRestartRequested){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
         auto directStartup=review_unfinished_direct_startup();
         if(directStartup!=DirectPendingStartup::Legacy){
             show_settings(1);
@@ -8763,14 +8784,45 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
       catch(std::exception const& e){trace(std::string("OnLaunched error: ")+e.what());throw;}
     }
 };
+// Keep the test namespace alive through application shutdown. Only clean up
+// objects created by this invocation, even if initialization fails partway.
+struct SmokeIsolation {
+    bool ownsKey=false,ownsDirectory=false;
+    void initialize(){
+        auto id=L"smoke-"+lower_copy(storage_id());
+        baseSettings=L"Software\\CloudSyncDesktop-"+id;
+        startupKey=baseSettings+L"\\Run";
+        choose_profile(id);
+        auto create=[](std::wstring const& path){
+            HKEY key{};DWORD disposition{};
+            if(RegCreateKeyExW(HKEY_CURRENT_USER,path.c_str(),0,nullptr,REG_OPTION_VOLATILE,KEY_READ|KEY_WRITE,nullptr,&key,&disposition)!=ERROR_SUCCESS)
+                throw std::runtime_error("Cannot isolate smoke registry");
+            RegCloseKey(key);
+            if(disposition!=REG_CREATED_NEW_KEY)throw std::runtime_error("Smoke registry already exists");
+        };
+        create(baseSettings);ownsKey=true;
+        create(baseSettings+L"\\Profiles");
+        create(settingsPath);
+        create(baseSettings+L"\\MountOwners");
+        create(startupKey);
+        smokeDirectory=fs::absolute(fs::temp_directory_path()/(L"cloudsync-"+id));
+        if(!fs::create_directory(smokeDirectory))throw std::runtime_error("Smoke directory already exists");
+        ownsDirectory=true;
+        if(!SetEnvironmentVariableW(L"LOCALAPPDATA",smokeDirectory.c_str()))
+            throw std::runtime_error("Cannot isolate smoke storage");
+    }
+    ~SmokeIsolation(){
+        if(ownsKey)RegDeleteTreeW(HKEY_CURRENT_USER,baseSettings.c_str());
+        if(ownsDirectory){std::error_code ec;fs::remove_all(smokeDirectory,ec);}
+    }
+};
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     machine_install_admission::lease machineAdmission;
     auto machineState=machineAdmission.acquire(machine_install_admission::role::desktop);
     if(machineState!=machine_install_admission::outcome::portable&&machineState!=machine_install_admission::outcome::admitted){
         machineAdmission.release();machine_install_admission::explain(machineState);return 79;
     }
-    std::wstring commandLine=GetCommandLineW();
-    bool smoke=commandLine.find(L"--smoke-test")!=std::wstring::npos;
+    SmokeIsolation isolation;bool smoke=false;
     try{
         winrt::init_apartment(winrt::apartment_type::single_threaded);
         int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);if(!argv)return 1;
@@ -8781,6 +8833,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
 #endif
         auto has=[&](std::wstring const& v){return std::find(args.begin(),args.end(),v)!=args.end();};
         auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};
+        smoke=has(L"--smoke-test");
+        if(smoke){
+            if(args.size()!=1)return 64;
+            isolation.initialize();
+        }
         workspaceChooserRequested=has(L"--workspace-chooser");workspaceBackgroundRequested=has(L"--background");workspacePendingRecoveryRequested=has(L"--workspace-retired-recovery");if(workspacePendingRecoveryRequested&&(args.size()!=3||args[0]!=L"--profile"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--workspace-retired-recovery"))return 1;
         newWorkspaceNameRequested=has(L"--fresh-workspace-name");if(newWorkspaceNameRequested&&(args.size()!=3||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-name"))return 1;
         freshWorkspaceSetupRequested=has(L"--fresh-workspace-root")||has(L"--fresh-workspace-index");
@@ -8791,7 +8848,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         if(has(L"--cleanup-storage-secrets")){
             auto registryValue=[&](wchar_t const* name){
                 wchar_t buffer[32768]{};DWORD bytes=sizeof(buffer);
-                if(RegGetValueW(HKEY_CURRENT_USER,baseSettings,name,RRF_RT_REG_SZ,nullptr,buffer,&bytes)!=ERROR_SUCCESS)return std::wstring{};
+                if(RegGetValueW(HKEY_CURRENT_USER,baseSettings.c_str(),name,RRF_RT_REG_SZ,nullptr,buffer,&bytes)!=ERROR_SUCCESS)return std::wstring{};
                 return std::wstring(buffer);
             };
             auto registeredMode=registryValue(L"RegisteredMode"),registeredRoot=registryValue(L"RegisteredRoot");
@@ -8820,11 +8877,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             };
             cleanup(baseSettings);
             HKEY profiles{};
-            if(RegOpenKeyExW(HKEY_CURRENT_USER,(std::wstring(baseSettings)+L"\\Profiles").c_str(),0,KEY_READ,&profiles)==ERROR_SUCCESS){
+            if(RegOpenKeyExW(HKEY_CURRENT_USER,(baseSettings+L"\\Profiles").c_str(),0,KEY_READ,&profiles)==ERROR_SUCCESS){
                 for(DWORD index=0;;++index){
                     wchar_t name[256]{};DWORD length=256;auto result=RegEnumKeyExW(profiles,index,name,&length,nullptr,nullptr,nullptr,nullptr);
                     if(result==ERROR_NO_MORE_ITEMS)break;
-                    if(result==ERROR_SUCCESS)cleanup(std::wstring(baseSettings)+L"\\Profiles\\"+name);
+                    if(result==ERROR_SUCCESS)cleanup(baseSettings+L"\\Profiles\\"+name);
                 }
                 RegCloseKey(profiles);
             }

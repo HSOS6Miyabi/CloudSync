@@ -54,6 +54,14 @@ if(NOT "${CLOUDSYNC_LOCAL_BUILD_ID}" STREQUAL "")
     target_compile_definitions(CloudSyncDesktop PRIVATE CLOUDSYNC_LOCAL_BUILD_ID=L\"${CLOUDSYNC_LOCAL_BUILD_ID}\")
 endif()
 target_compile_options(CloudSyncDesktop PRIVATE /bigobj /utf-8 /W4)
+# cmake -S windows -B windows/build -DCLOUDSYNC_FAST_DEBUG=ON
+# cmake --build windows/build --config Debug --target CloudSyncDesktop
+option(CLOUDSYNC_FAST_DEBUG "Precompile desktop headers for local MSVC Debug builds" OFF)
+if(MSVC AND CLOUDSYNC_FAST_DEBUG)
+    target_precompile_headers(CloudSyncDesktop PRIVATE
+        "$<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/pch.h>")
+    set_source_files_properties(../native/signature.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+endif()
 # Consume the explicitly supplied test pin for this configure only.
 # Never add the definition to the normal or FirstUseTest targets. Automatic
 # reconfigure without an explicit pin removes the dedicated target (fail closed).
