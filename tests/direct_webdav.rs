@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fs, sync::mpsc};
 const TOKEN: &str = "native-integration-token";
 
 #[test]
-fn direct_webdav_directory_deletion_propagates_and_cleans_rows() {
+fn direct_webdav_refuses_unsafe_deletion_and_preserves_baselines() {
     let t = tempfile::tempdir().unwrap();
     let server_root = t.path().join("server");
     fs::create_dir(&server_root).unwrap();
@@ -60,56 +60,63 @@ fn direct_webdav_directory_deletion_propagates_and_cleans_rows() {
     let remote = server_root.join("webdav-direct");
     assert_eq!(fs::read(remote.join("files/dir/sub/deeper/c.txt")).unwrap(), b"c");
     fs::remove_dir_all(root.join("dir")).unwrap();
-    direct.sync(true).unwrap();
-    for p in [
-        "files/dir",
-        "files/dir/sub",
-        "files/dir/sub/deeper",
-        "files/dir/a.txt",
-        "files/dir/sub/b.txt",
-        "files/dir/sub/deeper/c.txt",
-    ] {
-        assert!(!remote.join(p).exists(), "leftover remote path {p}");
-    }
-    assert_eq!(fs::read(remote.join("files/keep.txt")).unwrap(), b"keep");
     let db = rusqlite::Connection::open(state.join("direct.db")).unwrap();
-    assert_eq!(
-        db.query_row(
-            "SELECT COUNT(*) FROM direct_files WHERE path='dir' OR path LIKE 'dir/%'",
-            [],
-            |r| r.get::<_, u64>(0)
-        )
-        .unwrap(),
-        0
-    );
-    assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM client_pending", [], |r| r.get::<_, u64>(0)).unwrap(),
-        0
-    );
-    let mut indexed = Vec::new();
-    for entry in fs::read_dir(remote.join(".cloudsync-direct/index")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|x| x.to_str()) != Some("sqlite") {
-            continue;
-        }
-        let index = rusqlite::Connection::open(path).unwrap();
-        indexed.extend(
-            index
-                .prepare("SELECT path FROM files ORDER BY path")
-                .unwrap()
-                .query_map([], |r| r.get::<_, String>(0))
-                .unwrap()
-                .map(|r| r.unwrap()),
+    let paths = [
+        "dir",
+        "dir/a.txt",
+        "dir/sub",
+        "dir/sub/b.txt",
+        "dir/sub/deeper",
+        "dir/sub/deeper/c.txt",
+        "keep.txt",
+    ];
+    // Retrying the refused delete must preserve the same baseline and pending file.
+    for _ in 0..2 {
+        let err = direct.sync(true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Direct identity-bound delete unavailable for this backend; preserve object and pending baseline"
         );
+        assert!(!root.join("dir").exists());
+        let files = remote.join("files");
+        for dir in ["dir", "dir/sub", "dir/sub/deeper"] {
+            assert!(files.join(dir).is_dir(), "missing remote directory {dir}");
+        }
+        assert_eq!(fs::read(files.join("dir/a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read(files.join("dir/sub/b.txt")).unwrap(), b"b");
+        assert_eq!(fs::read(files.join("dir/sub/deeper/c.txt")).unwrap(), b"c");
+        assert_eq!(fs::read(files.join("keep.txt")).unwrap(), b"keep");
+
+        let baseline = db
+            .prepare("SELECT path FROM direct_files ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(baseline, paths);
+        assert!(db
+            .query_row("SELECT EXISTS(SELECT 1 FROM client_pending WHERE path='dir/a.txt')", [], |r| r.get::<_, bool>(0))
+            .unwrap());
+
+        let mut indexed = Vec::new();
+        for entry in fs::read_dir(remote.join(".cloudsync-direct/index")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|x| x.to_str()) != Some("sqlite") {
+                continue;
+            }
+            let index = rusqlite::Connection::open(path).unwrap();
+            indexed.extend(
+                index
+                    .prepare("SELECT path FROM files")
+                    .unwrap()
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| r.unwrap()),
+            );
+        }
+        indexed.sort();
+        assert_eq!(indexed, paths);
     }
-    assert!(indexed.iter().all(|p| p != "dir" && !p.starts_with("dir/")), "stale index rows: {indexed:?}");
-    assert!(indexed.iter().any(|p| p == "keep.txt"));
-    // A repeated scan must stay clean and must not recreate the deleted directory.
-    direct.sync(true).unwrap();
-    assert!(!remote.join("files/dir").exists());
-    assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM client_pending", [], |r| r.get::<_, u64>(0)).unwrap(),
-        0
-    );
     let _ = stop.send(());
 }

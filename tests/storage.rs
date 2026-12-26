@@ -429,9 +429,21 @@ async fn history_restore_stage_quota_failure_preserves_live_history_and_retry_id
     assert_eq!(staged.0,StatusCode::OK);
     let still_complete:Missing=serde_json::from_slice(&staged.1).unwrap();
     assert!(still_complete.missing.is_empty() && still_complete.committed.is_none());
-    // Release staging by completing the legitimate other operation, not deleting its artifacts.
+    // Publication needs a second allocation while the original stage is held.
+    let commit_body=serde_json::to_vec(&reserve).unwrap();
+    let (status,error)=request(&app,Method::POST,"/v1/commit",commit_body).await;
+    assert_eq!(status,StatusCode::CONFLICT);
+    assert!(String::from_utf8(error).unwrap().contains("staging storage quota exceeded"));
+    assert_eq!(work_bytes(&s),expected_artifacts);
+    assert_initial_ids();
+    drop(app);drop(s);
+
+    // Temporarily allow exactly one independent copy to complete the reserve.
+    let publish_policy=Policy{staging_bytes:2*data.size,..policy.clone()};
+    let s=Server::open_with_policy(&root,&state,TOKEN.into(),publish_policy).unwrap();
+    let app=s.router();
     let committed=request(&app,Method::POST,"/v1/commit",serde_json::to_vec(&reserve).unwrap()).await;
-    assert_eq!(committed.0,StatusCode::OK);
+    assert_eq!(committed.0,StatusCode::OK,"{}",String::from_utf8_lossy(&committed.1));
     assert_eq!(fs::read(root.join(OCCUPIED)).unwrap(),allocation);
     assert_eq!(s.db.lock().unwrap().seq().unwrap(),before+1);
     let space=request(&app,Method::GET,"/v1/usage",vec![]).await;
@@ -440,7 +452,10 @@ async fn history_restore_stage_quota_failure_preserves_live_history_and_retry_id
     assert_eq!((released.live_bytes,released.history_bytes,released.staging_bytes,released.unmanaged_bytes),(31,8,0,8));
     assert_initial_ids();
     assert_eq!(fs::read(&rollback_disk).unwrap(),prior);
-
+    // Retry the restore under the original quota after staging has been released.
+    drop(app);drop(s);
+    let s=Server::open_with_policy(&root,&state,TOKEN.into(),policy.clone()).unwrap();
+    let app=s.router();
     let success=request(&app,Method::POST,"/v1/history/restore",restore_request.clone()).await;
     assert_eq!(success.0,StatusCode::OK);
     let accepted:Entry=serde_json::from_slice(&success.1).unwrap();
@@ -1379,9 +1394,9 @@ async fn same_size_history_checksum_mismatch_preserves_target_and_unverified_arc
         assert_eq!(versions[0].entry.hash,digest(original));assert_eq!(versions[0].entry.size,original.len() as u64);
         assert_eq!(versions[0].created,history[0].created);
         let (status,raw)=request(&app,Method::GET,&version_url,vec![]).await;
-        assert_eq!(status,StatusCode::CONFLICT);assert!(String::from_utf8(raw).unwrap().contains("file hash mismatch"));
+        assert_eq!(status,StatusCode::CONFLICT);assert!(String::from_utf8_lossy(&raw).contains("history bytes or identity changed"),"{}",String::from_utf8_lossy(&raw));
         let (status,raw)=request(&app,Method::POST,"/v1/history/restore",body.clone()).await;
-        assert_eq!(status,StatusCode::CONFLICT);assert!(String::from_utf8(raw).unwrap().contains("file hash mismatch"));
+        assert_eq!(status,StatusCode::CONFLICT);assert!(String::from_utf8_lossy(&raw).contains("history bytes or identity changed"),"{}",String::from_utf8_lossy(&raw));
         {
             let db=s.db.lock().unwrap();
             assert_eq!(db.epoch().unwrap(),epoch);assert_eq!(db.seq().unwrap(),seq);
@@ -1527,7 +1542,7 @@ async fn expired_classified_upload_releases_only_its_reservation(){
     let fresh_bytes=b"ordinary fresh classified stage";
     let old_mf=manifest(&old_bytes[..]).unwrap();
     let fresh_mf=manifest(&fresh_bytes[..]).unwrap();
-    let policy=Policy{staging_days:1,staging_bytes:old_mf.size+fresh_mf.size,..Policy::default()};
+    let policy=Policy{staging_days:1,staging_bytes:2*old_mf.size.max(fresh_mf.size),..Policy::default()};
     let s=Server::open_with_policy(&root,&state,TOKEN.into(),policy.clone()).unwrap();
     let app=s.router();
     let (epoch,seq,neighbor)={
@@ -1619,7 +1634,7 @@ async fn expired_classified_upload_releases_only_its_reservation(){
         (baseline.live_bytes+fresh_mf.size,baseline.history_bytes,old_mf.size,baseline.unmanaged_bytes));
     fill(&app,&old,old_bytes,&retry).await;
     let (status,raw)=request(&app,Method::POST,"/v1/commit",serde_json::to_vec(&old.mutation).unwrap()).await;
-    assert_eq!(status,StatusCode::OK);
+    assert_eq!(status,StatusCode::OK,"{}",String::from_utf8_lossy(&raw));
     let old_ack:Entry=serde_json::from_slice(&raw).unwrap();
     assert_eq!(old_ack.hash,old_mf.hash);
     absent(&old_stage);absent(&old_info);

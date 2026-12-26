@@ -51,7 +51,19 @@ fn internal_index_remains_local_across_scans_and_real_direct_file_operations(){
         options:BTreeMap::from([("root".into(),remote.to_string_lossy().into_owned())]),
         credentials:BTreeMap::new(),
     };
+    let err=Direct::open(&root,&state,&config,true,false,true).err().expect("must retain historical state");
+    assert_eq!(err.root_cause().to_string(),"Direct index missing from nonempty historical state; original retained");
+    assert_eq!(fs::read(state.join("local-only")).unwrap(),b"private test data");
+    assert!(!state.join("direct.db").exists());
+    assert!(fs::read_dir(&remote).unwrap().next().is_none());
+
+    // Initialize a fresh workspace before adding private index contents.
+    let root=t.path().join("fresh");
+    fs::create_dir(&root).unwrap();
+    let state=root.join(WORK).join(INTERNAL_INDEX);
+    fs::write(root.join("normal.bin"),b"normal").unwrap();
     let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();
+    fs::write(state.join("local-only"),b"private test data").unwrap();
     d.sync(true).unwrap();
     assert_eq!(fs::read(remote.join("files/normal.bin")).unwrap(),b"normal");
     assert!(!remote.join("files").join(WORK).exists());
