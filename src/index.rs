@@ -600,6 +600,16 @@ impl Index{
         t.execute("DELETE FROM meta WHERE key='pending_move'",[])?;prune_changes(&t)?;t.commit()?;Ok(())
     }
     pub fn recover(&mut self,w:&Workspace)->Result<()>{
+        #[cfg(feature="owned-explorer-recovery-diagnostic")]
+        {self.recover_inner(w,None)}
+        #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+        {self.recover_inner(w)}
+    }
+    #[cfg(feature="owned-explorer-recovery-diagnostic")]
+    pub(crate) fn recover_with_probe(&mut self,w:&Workspace,probe:Option<&crate::server::OwnedRecoveryPhaseProbe>)->Result<()>{
+        self.recover_inner(w,probe)
+    }
+    fn recover_inner(&mut self,w:&Workspace,#[cfg(feature="owned-explorer-recovery-diagnostic")] probe:Option<&crate::server::OwnedRecoveryPhaseProbe>)->Result<()>{
         let pending=Self::pending_record(&self.db)?;
         crate::moves::recover(w,self)?;
         if let Some(record)=pending{
@@ -607,7 +617,13 @@ impl Index{
                 PendingRecord::Restore(r)=>(r.restore_pending_v1.pending,Some(r.restore_pending_v1.request)),
                 PendingRecord::Ordinary(p)=>(p,None),
             };
-            if let Err(err)=w.apply(&p.apply){
+            #[cfg(feature="owned-explorer-recovery-diagnostic")]
+            let phase=std::cell::Cell::new(crate::model::RecoveryApplyPhase::ResolvePath);
+            #[cfg(feature="owned-explorer-recovery-diagnostic")]
+            let applied=if probe.is_some(){w.apply_with_phase(&p.apply,&phase)}else{w.apply(&p.apply)};
+            #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+            let applied=w.apply(&p.apply);
+            if let Err(err)=applied{
                 let path=w.path(&p.apply.path)?;
                 let backup=w.work.join(&p.apply.backup);
                 let mut current=w.inspect(&p.apply.path,None,true)?;
@@ -630,6 +646,8 @@ impl Index{
                         if valid_hash(&m.id)&&m.path==p.apply.path&&m.basis==p.apply.old.revision
                             &&m.entry.same(&p.apply.new)&&self.epoch().is_ok_and(|epoch|epoch==m.epoch)
                             &&(p.apply.stage==format!("upload-{}",m.id)||p.apply.stage==format!("publish-{}",m.id)){
+                            #[cfg(feature="owned-explorer-recovery-diagnostic")]
+                            if let Some(probe)=probe{probe.record(phase.get());}
                             return Err(err.context("ordinary upload recovery retained unchanged prior file and pending stage"));
                         }
                     }

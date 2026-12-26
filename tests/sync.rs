@@ -32,6 +32,11 @@ fn commit_409_category(body:&[u8])->&'static str{
 async fn owned_commit_409_observer(axum::extract::State(failed):axum::extract::State<std::sync::Arc<std::sync::atomic::AtomicBool>>,req:axum::extract::Request,next:axum::middleware::Next)->axum::response::Response{
     let selected=req.method()==axum::http::Method::POST
         &&req.uri().path_and_query().is_some_and(|path|path.as_str()=="/v1/commit");
+    #[cfg(feature="owned-explorer-recovery-diagnostic")]
+    let (req,phase)={let mut req=req;let phase=if selected{
+        let probe=cloudsync::server::OwnedRecoveryPhaseProbe::default();
+        req.extensions_mut().insert(probe.clone());Some(probe)
+    }else{None};(req,phase)};
     let response=next.run(req).await;
     if !selected||response.status()!=axum::http::StatusCode::CONFLICT{return response;}
     let(parts,body)=response.into_parts();
@@ -41,6 +46,10 @@ async fn owned_commit_409_observer(axum::extract::State(failed):axum::extract::S
         Err(_)=>{failed.store(true,std::sync::atomic::Ordering::SeqCst);panic!("owned commit diagnostic response exceeded bound or failed to read")},
     };
     eprintln!("OWN_EXPLORER_COMMIT_409 category={}",commit_409_category(&bytes));
+    #[cfg(feature="owned-explorer-recovery-diagnostic")]
+    if commit_409_category(&bytes)=="ordinary_recovery_hold"{
+        eprintln!("OWN_EXPLORER_RECOVERY stage={}",phase.as_ref().map_or("unknown",|p|p.held_phase()));
+    }
     axum::response::Response::from_parts(parts,axum::body::Body::from(bytes))
 }
 fn fixture()->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
