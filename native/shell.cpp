@@ -567,23 +567,40 @@ extern "C" int32_t cs_shell_unregister(const wchar_t* root){
         int32_t result=E_FAIL;
         std::thread worker([&]{
             const char* operation="initialize unregister apartment";
+            const char* stage="apartment";
             try{
                 Apartment apartment;
                 for(int attempt=0;attempt<3;++attempt){
                     operation="verify sync root before removal";
+                    stage="registry mapping";
                     if(!registry_root(id,root)){result=S_OK;return;}
+                    stage="WinRT lookup by ID";
                     auto current=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
-                    if(!same_lifecycle_registration(current,root)||cs_root_owned(root)!=S_OK){
+                    stage="registration qualification";
+                    if(!same_lifecycle_registration(current,root,&stage)){
+                        std::fprintf(stderr,"CloudSync Explorer unregister qualification refused (%s)\n",stage);
+                        result=E_ACCESSDENIED;return;
+                    }
+                    stage="Cloud Filter owner";
+                    if(cs_root_owned(root)!=S_OK){
+                        std::fprintf(stderr,"CloudSync Explorer unregister qualification refused (%s)\n",stage);
                         result=E_ACCESSDENIED;return;
                     }
                     operation="unregister sync root";
+                    stage="WinRT unregister";
                     try{StorageProviderSyncRootManager::Unregister(id);}
                     catch(hresult_error const& e){shell_error(operation,e);}
                     operation="verify unregistered root";
+                    stage="registry mapping";
                     if(!registry_root(id,root)){result=S_OK;return;}
                     Sleep(250*(attempt+1));
                 }
-            }catch(hresult_error const& e){shell_error(operation,e);result=e.code();}
+            }catch(hresult_error const& e){
+                shell_error(operation,e);
+                // Fixed qualification-stage labels only; no paths, IDs or registration content.
+                std::fprintf(stderr,"CloudSync Explorer unregister failed at stage (%s)\n",stage);
+                result=e.code();
+            }
             catch(...){result=winrt::to_hresult();}
         });
         worker.join();
