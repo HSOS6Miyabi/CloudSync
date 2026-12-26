@@ -6,6 +6,9 @@ if ([int]$os.BuildNumber -lt 22000 -or $os.ProductType -ne 1) { throw 'Windows 1
 . "$PSScriptRoot/windows-interactive-ready.ps1"
 $exe = (Resolve-Path $Executable).Path
 $out = [IO.Path]::GetFullPath('dist/explorer-review')
+if ($VerifyNativeStatusRefresh -and (Test-Path -LiteralPath (Join-Path $out 'native-status-refresh.json'))) {
+    throw 'HOLD: prior native status receipt exists; use a fresh isolated artifact directory'
+}
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase,System.Drawing,System.Windows.Forms
 if ($VerifyNativeStatusRefresh) { . "$PSScriptRoot/windows-explorer-native-status-observation.ps1" }
@@ -227,6 +230,8 @@ try {
             baseline=$baselineStatus.text;pinned=$pinStatus.text;released=$freeStatus.text
             pinNativeMs=(Get-NativeStatusElapsed $pinStart $pinNative);pinObservedMs=(Get-NativeStatusElapsed $pinStart $pinStatus.tick)
             releaseNativeMs=(Get-NativeStatusElapsed $freeStart $freeNative);releaseObservedMs=(Get-NativeStatusElapsed $freeStart $freeStatus.tick)
+            baselineSpacingMs=$baselineStatus.observationSpacingMs;pinnedSpacingMs=$pinStatus.observationSpacingMs;releasedSpacingMs=$freeStatus.observationSpacingMs
+            consecutiveVisibleObservations=2;minimumSpacingMs=200
             manualRefresh=$false;customPropertyIdsVerified=$false;glyphPixelAssertion=$false
         }
     }
@@ -267,8 +272,13 @@ try {
     if ([IO.File]::ReadAllText((Join-Path $local 'excluded.cloudsyncdemo')) -ne 'Local-only test data') {throw 'Detached excluded file content differs'}
     $detached = $true
     if ($VerifyNativeStatusRefresh) {
-        $nativeStatusReceipt.detachConfirmedByAgent=$true
-        $nativeStatusReceipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'native-status-refresh.json')
+        $nativeStatusReceipt['detachConfirmedByAgent']=$true
+        # Exclusive creation also refuses a receipt that appeared after the
+        # initial check. Never overwrite evidence from another attempt.
+        $receiptPath=Join-Path $out 'native-status-refresh.json'
+        $receiptBytes=[Text.UTF8Encoding]::new($false).GetBytes(($nativeStatusReceipt | ConvertTo-Json))
+        $receiptFile=[IO.File]::Open($receiptPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $receiptFile.Write($receiptBytes,0,$receiptBytes.Length) } finally { $receiptFile.Dispose() }
     }
     'PASS: native Windows 11 menu, pin, release, exclusions, and complete local file restoration' | Set-Content (Join-Path $out 'result.txt')
 } catch {

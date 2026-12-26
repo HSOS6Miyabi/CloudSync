@@ -50,10 +50,24 @@ function Get-NativeStatusObservation($Window,[IntPtr]$ExpectedHwnd,[uint32]$Expe
 }
 function Wait-NativeStatusObservation($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid,[string]$Directory,[string]$FileName,[scriptblock]$Accept) {
     $deadline=[Diagnostics.Stopwatch]::StartNew()
+    $prior=$null
     do {
         $value=Get-NativeStatusObservation $Window $Hwnd $ExpectedPid $Directory $FileName
-        if ($null -ne $value -and (& $Accept $value)) { return $value }
-        Start-Sleep -Milliseconds 100
+        if ($null -ne $value -and (& $Accept $value)) {
+            # Require two consecutive, independently sampled visible cells.
+            # Unknown/inaccessible/changed observations reset the confirmation;
+            # an old sample cannot be bridged across a gap.
+            if ($null -ne $prior -and $prior.header -ceq $value.header -and $prior.text -ceq $value.text) {
+                $spacing=($value.tick-$prior.tick)*1000.0/[Diagnostics.Stopwatch]::Frequency
+                if ($spacing -ge 200) {
+                    return [pscustomobject]@{text=$value.text;header=$value.header;tick=$value.tick;firstConsistentTick=$prior.tick;observationSpacingMs=$spacing}
+                }
+            }
+            $prior=$value
+        } else {
+            $prior=$null
+        }
+        Start-Sleep -Milliseconds 220
     } while ($deadline.Elapsed.TotalSeconds -lt 12)
     throw 'HOLD: native Status column is inaccessible or did not visibly update; no refresh was requested'
 }
