@@ -1320,7 +1320,7 @@ pub struct WpsSync {
 
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum NamespaceFixtureFault{Arm,Settle}
+enum NamespaceFixtureFault{Arm,Settle,RemoteLocalSettle}
 
 const LOCAL_RECYCLE_SHIELD_DDL:&str="CREATE TABLE wps_local_recycle_intent_v1(path TEXT PRIMARY KEY,scope TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_id INTEGER NOT NULL,remote_ver INTEGER NOT NULL,remote_name TEXT NOT NULL,base_data TEXT NOT NULL,local_key TEXT NOT NULL,full_key TEXT NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,nonce TEXT NOT NULL,phase TEXT NOT NULL,receipt_digest TEXT) WITHOUT ROWID";
 fn valid_recycle_legacy_key(key:&str)->bool{
@@ -2199,6 +2199,7 @@ pub enum OwnedSyncFixture<'a> {
     OrdinaryNoRapid,
     NamespaceArmFailure,
     NamespaceSettlementFailure,
+    RemoteLocalSettlementFailure,
     Transform(&'a Config),
     Reported,
     ReportedSecond,
@@ -2286,6 +2287,7 @@ impl WpsSync {
         let namespace_fixture_fault=match &mode{
             OwnedSyncFixture::NamespaceArmFailure=>Some(NamespaceFixtureFault::Arm),
             OwnedSyncFixture::NamespaceSettlementFailure=>Some(NamespaceFixtureFault::Settle),
+            OwnedSyncFixture::RemoteLocalSettlementFailure=>Some(NamespaceFixtureFault::RemoteLocalSettle),
             _=>None,
         };
         let client=match mode {
@@ -2932,6 +2934,12 @@ impl WpsSync {
             }
             // Both local observations are complete. Keep the old raw witness
             // until the exact old/new SQL transition commits.
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            {
+                let fail=self.take_namespace_fixture_fault(NamespaceFixtureFault::RemoteLocalSettle);
+                settle_remote_rename_baseline_inner(&mut self.db,&mut self.baseline,old,&new_path,&old_raw,refreshed,fail)?;
+            }
+            #[cfg(not(feature="owned-wps-loopback-fixture"))]
             settle_remote_rename_baseline(&mut self.db,&mut self.baseline,old,&new_path,&old_raw,refreshed)?;
             local.remove(old);
             local.insert(new_path.clone(), moved_local);
@@ -5587,7 +5595,15 @@ fn observe_remote_rename_baseline(db:&Connection,baseline:&BTreeMap<String,Basel
     ensure!(serde_json::from_str::<Baseline>(&raw)?==*expected&&exact_baseline_raw(db,new)?.is_none(),"WPS remote rename baseline destination occupied or prior changed; retained");
     Ok(raw)
 }
+#[cfg(any(test,not(feature="owned-wps-loopback-fixture")))]
 fn settle_remote_rename_baseline(db:&mut Connection,baseline:&mut BTreeMap<String,Baseline>,old:&str,new:&str,old_raw:&str,value:Baseline)->Result<()> {
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    {settle_remote_rename_baseline_inner(db,baseline,old,new,old_raw,value,false)}
+    #[cfg(not(feature="owned-wps-loopback-fixture"))]
+    {settle_remote_rename_baseline_inner(db,baseline,old,new,old_raw,value)}
+}
+fn settle_remote_rename_baseline_inner(db:&mut Connection,baseline:&mut BTreeMap<String,Baseline>,old:&str,new:&str,old_raw:&str,value:Baseline,
+    #[cfg(feature="owned-wps-loopback-fixture")] fail_before_commit:bool)->Result<()> {
     let expected=serde_json::from_str::<Baseline>(old_raw)?;
     ensure!(old!=new&&baseline.get(old)==Some(&expected)&&!baseline.contains_key(new),"WPS remote rename memory witness changed; retained");
     let data=serde_json::to_string(&value)?;
@@ -5596,6 +5612,10 @@ fn settle_remote_rename_baseline(db:&mut Connection,baseline:&mut BTreeMap<Strin
     ensure!(tx.execute("DELETE FROM wps_base WHERE path COLLATE BINARY=?1 AND data COLLATE BINARY=?2",params![old,old_raw])?==1,
         "WPS remote rename raw prior changed; retained");
     tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)",params![new,data])?;
+    // Explicit owned-loopback fault after both SQL writes, without adding a
+    // forbidden trigger or weakening the normal recycle/schema guards.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    ensure!(!fail_before_commit,"fixture remote local rename settlement interrupted");
     tx.commit()?;
     baseline.remove(old);
     baseline.insert(new.to_owned(),value);
