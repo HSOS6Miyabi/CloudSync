@@ -3302,6 +3302,49 @@ impl WpsClient {
         Ok(())
     }
 
+    /// Host-only namespace submission. The host must durably arm before calling.
+    /// A response is not proof of completion: independently observe exact metadata.
+    #[doc(hidden)]
+    pub fn rename_node_once(&self, group: i64, id: i64, name: &str) -> Result<()> {
+        require_group_file(group,id)?;
+        ensure!(!name.is_empty(), "empty WPS rename target");
+        self.namespace_mutation_once(Method::PUT,format!("/api/v3/groups/{group}/files/{id}"),json!({"fname":name}))
+    }
+
+    #[doc(hidden)]
+    pub fn move_node_once(&self, group: i64, id: i64, target_group: i64, parent: i64) -> Result<()> {
+        require_group_file(group,id)?;
+        require_group_parent(target_group,parent)?;
+        self.namespace_mutation_once(Method::POST,format!("/api/v3/groups/{group}/files/batch/move"),json!({"fileids":[id],"target_groupid":target_group,"target_parentid":parent}))
+    }
+
+    fn namespace_mutation_once(&self, method:Method, path:String, body:Value)->Result<()> {
+        self.ordinary_control_origin()?;
+        self.ensure_fresh()?;
+        self.check_bound_sync_session()?;
+        let cookie=self.cookie_header();
+        ensure!(!cookie.trim().is_empty(),"WPS namespace session unavailable");
+        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(90)).build()?;
+        let response=client.request(method,format!("{}{path}",self.ordinary_control_origin()?))
+            .header(COOKIE,cookie).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
+            .header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/")
+            .json(&body).send().map_err(|_|anyhow!("WPS namespace submission outcome unverified"))?;
+        ensure!(response.status()==reqwest::StatusCode::OK,"WPS namespace acknowledgement unverified");
+        let bounds=response.headers().get_all(CONTENT_LENGTH);let mut lens=bounds.iter();
+        let size=lens.next().map(|v|v.to_str().ok().and_then(|v|v.parse::<u64>().ok()).context("WPS namespace acknowledgement length invalid")).transpose()?;
+        ensure!(lens.next().is_none(),"WPS namespace acknowledgement length ambiguous");
+        let bytes=read_seed_only_metadata_body(response,size)?;
+        let value:Value=serde_json::from_slice(&bytes).map_err(|_|anyhow!("WPS namespace acknowledgement invalid"))?;
+        ensure!(value.is_object()&&value.get("result").and_then(Value::as_str)==Some("ok"),"WPS namespace acknowledgement unverified");
+        for key in ["failed","failures","failed_files","failed_list"]{
+            if let Some(v)=value.get(key){ensure!(v.as_array().is_some_and(Vec::is_empty),"WPS namespace acknowledgement failure or malformed list");}
+        }
+        if let Some(v)=value.get("failed_count"){ensure!(json_i64(v)==Some(0),"WPS namespace acknowledgement failure count unverified");}
+        Ok(())
+    }
+
     pub fn delete_node(&self, group_id: i64, file_id: i64) -> Result<()> {
         require_group_file(group_id,file_id)?;
         let body = json!({"fileids": [file_id]});

@@ -13,6 +13,7 @@
 //!   a destructive operation. Root containers are never renamed or deleted.
 
 mod remote_delete;
+mod remote_namespace;
 use wps365_sdk::client::{TransferProgress, WpsClient, WpsFile, WpsIdentity, WpsSpace};
 use super::explorer_progress::{Direction,ExplorerPlan};
 use crate::cloud::{self, wps_placeholder_at, WpsCloud};
@@ -2101,6 +2102,7 @@ impl WpsSync {
              CREATE TABLE IF NOT EXISTS wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;",
         )?;
+        remote_namespace::require_clear(&db)?;
         let _pending_delete = remote_delete::Intent::load(&db)?;
         let previous: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous {
@@ -2655,29 +2657,36 @@ impl WpsSync {
                 ensure_pending_file_rename_clear(&self.db,&old,old_remote.group_id,old_remote.parent_id,&old_remote.remote_name,old_remote.id,
                     &new_path,target_group,target_parent,new_segment,target_id,renamed&&moved)?;
             }
+            if renamed || moved {
+                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment)?;
+            }
             if renamed {
-                self.client.rename(base.group_id, base.remote_id, new_segment).with_context(|| format!("rename WPS file {old} -> {new_segment}"))?;
+                self.client.rename_node_once(base.group_id, base.remote_id, new_segment).with_context(|| format!("rename WPS file {old} -> {new_segment}"))?;
+                if moved {
+                    let intermediate=self.confirm_rename_move(base.remote_id,new_segment,base.parent_id,base.group_id)?;
+                    let observed=RemoteNode::from_file(old.clone(),&intermediate,base.parent_id,false);
+                    ensure!(rename_content_unchanged(&base,&observed),"WPS rename intermediate content unproved; move held");
+                }
             }
             if moved {
-                self.client.move_node(base.group_id, base.remote_id, target_group, target_parent).with_context(|| format!("move WPS file {old} -> {new_path}"))?;
+                self.client.move_node_once(base.group_id, base.remote_id, target_group, target_parent).with_context(|| format!("move WPS file {old} -> {new_path}"))?;
             }
             if renamed || moved {
                 let metadata = self.confirm_rename_move(base.remote_id, &new_segment, target_parent, target_group)?;
                 let node = RemoteNode::from_file(new_path.clone(), &metadata, target_parent, false);
                 let (mut updated,same_content)=rebind_rename_baseline(&base,&node,&entry)?;
                 ensure!(same_content||self.provider.is_none(),"WPS provider move content was not proved unchanged; baseline retained");
-                remote.remove(&old);
-                remote.insert(new_path.clone(), node.clone());
-                self.baseline.remove(&old);
-                self.remove_baseline(&old)?;
                 let mut moved_entry = entry.clone();
                 if same_content{
                     if let Some(next) = self.placeholder_identity(&new_path, &node) {
                         self.settle_placeholder_after_move(&new_path, &next, &mut moved_entry, &mut updated)?;
                     }
                 }
+                remote_namespace::settle(&mut self.db,&old,&new_path,&updated)?;
+                remote.remove(&old);
+                remote.insert(new_path.clone(), node.clone());
+                self.baseline.remove(&old);
                 local.insert(new_path.clone(), moved_entry.clone());
-                self.save_baseline(&new_path, &updated)?;
                 self.baseline.insert(new_path.clone(), updated);
                 // Keep the old remote entry visible in the map? The old path
                 // no longer exists; planning will see missing old baseline.
@@ -4124,6 +4133,7 @@ impl WpsSync {
         println!("SYNC START");
         self.client.check_bound_sync_session()?;
         self.w.verify()?;
+        remote_namespace::require_clear(&self.db)?;
         let delete_intent=remote_delete::Intent::load(&self.db)?;
         ensure!(delete_intent.is_none()||self.seed_only_scope.is_none(),"pending WPS deletion requires ordinary reconciliation");
         let mut recycle=LocalRecycleShield::load(&self.db)?;
@@ -4746,6 +4756,7 @@ impl WpsPathHistory {
 fn require_resolved_journals(db:&Connection)->Result<()> {
     ensure!(!LocalRecycleShield::load(db)?.active(),
         "WPS local recycle recovery pending; keep workspace registration");
+    remote_namespace::require_clear(db)?;
     ensure!(remote_delete::Intent::load(db)?.is_none(),
         "WPS remote deletion unresolved; reconcile before detaching or removing workspace");
     Ok(())
