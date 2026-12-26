@@ -556,6 +556,7 @@ std::optional<PauseHydrationActual> parse_pause_hydration_actual(std::string con
     }catch(...){return {};}
 }
 #include "wps_setup.h"
+#include "wps_test_target.h"
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
 #include "seed_only_one_shot_supervisor.h"
 #include "wps_future_fixture_lease.h"
@@ -1939,9 +1940,25 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             return prior.empty()||!fs::is_regular_file(fs::path(prior),ec)||ec;
         }catch(...){return false;}
     }
+    bool fresh_recovery_conflict()const{
+        return quitting||rebuilding||child||cloudServer||wpsSetup||storageEditorOpen||storageTestBusy||
+            workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed||detaching||detachOnly||
+            mountBusy||updateBusy||directSelectionBusy||manualExclusionEditorBusy; // A read-only mount-status poll is not a mutation.
+    }
+    wchar_t const* fresh_recovery_wait_message()const noexcept{
+        return ui::chinese()?L"正在核对旧注册与新工作区，请先完成或取消独立设置。":L"Reviewing the retained registration and new workspace; finish or cancel independent setup first.";
+    }
     winrt::fire_and_forget offer_fresh_workspace_recovery(){
-        if(quitting||child||cloudServer||wpsSetup||storageEditorOpen||storageTestBusy||workspaceRetireBusy||freshRecoveryBusy||!stale_wps_registered_configuration())co_return;
-        auto lifetime=get_strong();winrt::apartment_context ui;freshRecoveryBusy=true;struct FreshGuard{bool& b;~FreshGuard(){b=false;}} busy{freshRecoveryBusy};auto content=settings.Content().as<FrameworkElement>();ContentDialog dialog;dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());
+        if(quitting||freshRecoveryBusy||!stale_wps_registered_configuration())co_return;
+        if(fresh_recovery_conflict()){
+            auto message=ui::chinese()?L"请等待当前操作结束，然后在工作区页面开始独立的新工作区设置。原注册目录仍保留。":L"Wait for the current operation to finish, then start independent setup from Workspaces. The previous registration remains reserved.";
+            settings_message(message,2);if(wizardActive&&setupWizard)setupWizard->external_error(message);co_return;
+        }
+        auto lifetime=get_strong();winrt::apartment_context ui;auto recoveryProfile=profileId;struct FreshGuard{App* owner;~FreshGuard() noexcept{owner->freshRecoveryBusy=false;owner->nextMountPoll=0;owner->refresh_quit_instance();}} busy{this};freshRecoveryBusy=true;refresh_quit_instance();
+        try{
+        auto content=settings.Content().try_as<FrameworkElement>();
+        if(!content||!content.XamlRoot())throw std::runtime_error("Recovery XamlRoot not ready");
+        ContentDialog dialog;dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());
         dialog.Title(box_value(hstring(ui::chinese()?L"原 WPS 工作区仍有注册记录":L"Previous WPS workspace registration remains")));
         auto panel=StackPanel();panel.Spacing(8);
         panel.Children().Append(text(hstring(ui::chinese()?L"原存储配置不可用，可能仍有在线占位文件。不能确认原工作区已断开，也不会清空注册、下载或移动原文件。您可以选择下方独立的新名称与两个空目录，直接开始新工作区设置；旧工作区仍保留。":L"The prior storage configuration is unavailable; online-only placeholders may remain. The former registration cannot be confirmed detached and will not be cleared, downloaded or moved. Choose a new name and two independent empty folders to start a new workspace; the previous one stays reserved.")));
@@ -1950,11 +1967,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto browseRoot=button(hstring(ui::chinese()?L"选择本地文件夹":L"Choose local folder"));browseRoot.Click([this,newRoot](auto&&,auto&&){safe([this,newRoot]{browse(newRoot);});});panel.Children().Append(browseRoot);
         TextBox newIndex;newIndex.Header(box_value(hstring(ui::chinese()?L"独立的新空索引文件夹":L"Independent new empty index folder")));Automation::AutomationProperties::SetAutomationId(newIndex,L"FreshWorkspaceIndex");panel.Children().Append(newIndex);
         auto browseIndex=button(hstring(ui::chinese()?L"选择索引文件夹":L"Choose index folder"));browseIndex.Click([this,newIndex](auto&&,auto&&){safe([this,newIndex]{browse(newIndex);});});panel.Children().Append(browseIndex);
-        auto error=raw_text(L"");error.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(error,L"FreshWorkspaceRecoveryMessage");panel.Children().Append(error);
+        auto error=raw_text(L"");error.TextWrapping(TextWrapping::Wrap);error.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(error,L"FreshWorkspaceRecoveryMessage");Automation::AutomationProperties::SetLiveSetting(error,Automation::Peers::AutomationLiveSetting::Assertive);
         struct Choice{std::wstring id,root,index;};auto selected=std::make_shared<Choice>();
         dialog.PrimaryButtonText(hstring(ui::chinese()?L"开始新工作区设置":L"Start new workspace setup"));dialog.SecondaryButtonText(hstring(ui::chinese()?L"工作区选择器":L"Workspace chooser"));dialog.CloseButtonText(ui::htr(L"Cancel"));dialog.DefaultButton(ContentDialogButton::Close);
         dialog.PrimaryButtonClick([this,name,newRoot,newIndex,error,selected](auto&&,ContentDialogButtonClickEventArgs const& args){
-            auto fail=[&](std::wstring const& message){args.Cancel(true);error.Text(hstring(message));};
+            auto fail=[&](std::wstring const& message){args.Cancel(true);error.Text(hstring(message));Automation::AutomationProperties::SetName(error,error.Text());error.Visibility(Visibility::Visible);};
             auto id=std::wstring(name.Text());
             if(id==L"default"||!workspace_name_ui::valid_syntax(id)||!strictly_absent_workspace_name(id)){fail(ui::chinese()?L"请输入与现有工作区不同且可用的新名称。":L"Choose an available name different from existing workspaces.");return;}
             auto layout=workspace_fresh_layout::qualify(std::wstring(newRoot.Text()),std::wstring(newIndex.Text()));
@@ -1962,12 +1979,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             try{check_workspace_disjoint_for_profile(layout->root,layout->index,id,true);}catch(...){fail(ui::chinese()?L"无法证明新目录与保留的旧目录和索引独立。请改选其他空目录；若旧索引路径无法确认，需恢复原登记信息。":L"Cannot prove the new folders are disjoint from retained workspace paths. Choose different empty folders; if the old index path is unknown, recover the original registration metadata.");return;}
             *selected=Choice{id,layout->root,layout->index};
         });
-        auto scroll=ScrollViewer();scroll.MaxHeight(480);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.Content(panel);dialog.Content(scroll);
-        try{
+        auto scroll=ScrollViewer();scroll.MaxHeight(480);scroll.MinHeight(0);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);scroll.Content(panel);
+        // Validation errors must remain outside the scrolling form, adjacent to its top.
+        // The form can shrink/scroll at small windows; the error row is reserved only on rejection.
+        auto recoveryContent=Grid();row_def(recoveryContent,GridUnitType::Auto);row_def(recoveryContent,GridUnitType::Star);recoveryContent.RowSpacing(6);
+        recoveryContent.Children().Append(error);Grid::SetRow(scroll,1);recoveryContent.Children().Append(scroll);dialog.Content(recoveryContent);
             auto result=co_await dialog.ShowAsync();
+            if(result!=ContentDialogResult::Primary&&result!=ContentDialogResult::Secondary)co_return;
+            if(fresh_recovery_conflict()||profileId!=recoveryProfile||!stale_wps_registered_configuration())throw std::runtime_error("Fresh workspace state changed");
             if(result==ContentDialogResult::Secondary){open_workspace_chooser_process();co_return;}
-            if(result!=ContentDialogResult::Primary||selected->id.empty())co_return;
-            if(child||cloudServer||quitting)throw std::runtime_error("Fresh workspace state changed");
+            if(selected->id.empty())co_return;
             bool qualified=false;std::wstring rootPath,indexPath;
             co_await winrt::resume_background();
             try{
@@ -1977,12 +1998,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
             }catch(...){}
             co_await ui;
-            if(!qualified||child||cloudServer||quitting)throw std::runtime_error("Fresh workspace state changed");
+            if(!qualified||fresh_recovery_conflict()||profileId!=recoveryProfile||!stale_wps_registered_configuration()||!settingsVisible)throw std::runtime_error("Fresh workspace state changed");
             auto exe=executable_dir()/L"CloudSyncDesktop.exe";auto args=L"--profile "+quote(selected->id)+L" --fresh-workspace-root "+quote(rootPath)+L" --fresh-workspace-index "+quote(indexPath);
             if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",exe.c_str(),args.c_str(),nullptr,SW_SHOWNORMAL))<=32)throw std::runtime_error("Cannot open fresh workspace setup");
             auto message=ui::chinese()?L"已打开独立的新工作区设置。原工作区未改变，请在新窗口继续。":L"Independent workspace setup opened. The previous workspace is unchanged; continue in the new window.";
             settings_message(message,1);if(wizardActive&&setupWizard)setupWizard->external_error(message);
-        }catch(...){auto message=ui::chinese()?L"新工作区尚未启动，原工作区未改变。请重新核对名称和目录。":L"New workspace has not started; the previous workspace is unchanged. Review the name and folders.";settings_message(message,2);if(wizardActive&&setupWizard)setupWizard->external_error(message);}
+        }catch(...){auto message=ui::chinese()?L"新工作区尚未启动，原工作区未改变。请在工作区页面点击“开始独立的新工作区设置”，并核对名称和目录。":L"New workspace has not started; the previous workspace is unchanged. Choose Start independent workspace setup on Workspaces and review the name and folders.";settings_message(message,2);if(wizardActive&&setupWizard)setupWizard->external_error(message);}
     }
     bool wps_config_cloud_files() const{
         try{
@@ -2082,6 +2103,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         workspaceList.SelectedIndex(previous>=0?previous:current);
     }
     void open_workspace_ui(std::wstring const& id,bool create){
+        if(freshRecoveryBusy)throw std::runtime_error(to_string(hstring(fresh_recovery_wait_message())));
         if(!workspace_name_ui::valid_syntax(id))throw std::runtime_error("Use a unique name with lowercase letters, digits or hyphens");
         if(create&&(id==L"default"||id==profileId||profile_exists(id)))throw std::runtime_error("This workspace name is already in use. Open the existing workspace instead.");
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
@@ -2134,6 +2156,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return {selected,remote,parallel,seconds,std::move(point)};
     }
     void persist(std::optional<PersistNumbers> preflight={}){
+        if(freshRecoveryBusy)throw std::runtime_error(to_string(hstring(fresh_recovery_wait_message())));
         if(workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed||profile_retired_marker(profileId)||profile_retirement_pending(profileId))throw std::runtime_error("Workspace removal is active, uncertain or complete");
         require_known_profile_mode();
         auto validated=preflight?*preflight:validate_persist();const auto selectedMode=validated.mode;const auto validatedRemoteCheck=validated.remoteCheck;const auto validatedParallelism=validated.parallelism;const auto validatedInterval=validated.interval;
@@ -2809,6 +2832,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
 #endif
     void launch(){
+        if(freshRecoveryBusy)throw std::runtime_error(to_string(hstring(fresh_recovery_wait_message())));
         if(workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed||profile_retired_marker(profileId)||profile_retirement_pending(profileId))throw std::runtime_error("Workspace removal is active, uncertain or complete");
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
         if(seed_only_ui_blocking())throw std::runtime_error("Wait for the dedicated WPS test to finish or resolve cleanup before connecting.");
@@ -2882,6 +2906,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         settings_message(L"",0);update_status(L"Connecting",pauseTransition==PauseTransition::Pausing?L"The saved pause remains in effect until resumed or its duration ends.":L"Checking local and remote files.",true,1);add_log(L"Synchronization agent started.");
     }
     void start_detach(){
+        if(freshRecoveryBusy)throw std::runtime_error(to_string(hstring(fresh_recovery_wait_message())));
         if(detaching)return;
         if(child){
             if(!activeCloud)throw std::runtime_error("Disconnect the current connection before detaching the previous Files On-Demand workspace.");
@@ -3013,6 +3038,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         workspaceRetireButton.Visibility(status==WorkspaceRetireStatus::active?Visibility::Visible:Visibility::Collapsed);
     }
     winrt::fire_and_forget confirm_workspace_retire(){
+        if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);co_return;}
         if(workspaceRetirementUncertain){refresh_workspace_retire_action(true);co_return;}
         if(workspaceRetireBusy||workspaceRetireProbeBusy||quitting||wizardActive||detaching||detachOnly||directSelectionBusy||manualExclusionEditorBusy||storageEditorOpen||storageTestBusy||mountBusy||mountStatusBusy||selected_workspace_id()!=profileId)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;auto id=profileId;
@@ -3128,13 +3154,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void refresh_quit_instance() noexcept {
         // UI projection only. A disposed/rebuilding button cannot prevent normal Quit.
-        try{if(quitInstance)quitInstance.IsEnabled(!quitting&&!wizardActive
+        try{if(quitInstance)quitInstance.IsEnabled(!quitting&&!wizardActive&&!freshRecoveryBusy
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
             &&!seed_only_ui_blocking()
 #endif
             );}catch(...){}
     }
     void quit(){
+        if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);return;}
         if(workspaceRetireBusy||desktop_ipc::retirement_waiting()){settings_message(ui::chinese()?L"请等待移除状态或本地通信进程自然结束。":L"Wait for removal status or natural desktop IPC exit.",2);return;}
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
         if(seed_only_ui_blocking()){settings_message(L"Dedicated WPS test is active or its cleanup is uncertain. Wait for terminal proof.",2);return;}
@@ -3567,7 +3594,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return out;
     }
     winrt::fire_and_forget check_updates(bool download=false,bool automatic=false){
-        if(updateBusy||quitting||smoke)co_return;
+        if(freshRecoveryBusy||updateBusy||quitting||smoke)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
         updateBusy=true;checkUpdateButton.IsEnabled(false);installUpdateButton.IsEnabled(false);
         updateStatus.Text(ui::htr(download?L"Downloading and verifying update…":L"Checking for updates…"));
@@ -3624,7 +3651,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!mountBusy&&!mountStatusBusy&&unix_time()>=nextMountPoll){nextMountPoll=unix_time()+(visible?5:15);refresh_mount_status();}
             if(visible&&!capacityBusy&&unix_time()>=nextCapacityPoll){nextCapacityPoll=unix_time()+30;refresh_capacity();}
         }
-        if(!smoke&&!quitting&&automaticUpdates&&automaticUpdates.IsOn()&&!updateBusy&&unix_time()>=nextUpdateCheck&&!wasBusy&&!detaching){
+        if(!smoke&&!quitting&&!freshRecoveryBusy&&automaticUpdates&&automaticUpdates.IsOn()&&!updateBusy&&unix_time()>=nextUpdateCheck&&!wasBusy&&!detaching){
             nextUpdateCheck=unix_time()+86400;check_updates(false,true);
         }
         if(!child)return;
@@ -4735,7 +4762,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(mountNextLetter)mountNextLetter.IsEnabled(!busy);
     }
     winrt::fire_and_forget refresh_mount_status(bool announce=false){
-        if(mountStatusBusy||quitting)co_return;
+        if(freshRecoveryBusy||mountStatusBusy||quitting)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
         mountStatusBusy=true;update_mount_controls();
         MountSnapshot snapshot;std::string output;std::wstring error;
@@ -4762,6 +4789,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(announce)trace(std::string("mount status: ")+(mountStatusAvailable?"available":"error")+" count="+std::to_string(mountList.size()));
     }
     winrt::fire_and_forget mount_drive(){
+        if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);co_return;}
         try{if(workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed||profile_retired_marker(profileId)||profile_retirement_pending(profileId))co_return;}catch(...){settings_message(L"Cannot confirm workspace retirement status",2);co_return;}
         if(!read_checked_profile_mode()){settings_message(unsupported_profile_mode_message(),2);co_return;}
         if(mountBusy||quitting)co_return;
@@ -4816,6 +4844,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         nextMountPoll=0;refresh_mount_status();
     }
     winrt::fire_and_forget unmount_drive(){
+        if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);co_return;}
         if(mountBusy||quitting)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
         if(mountList.empty()){settings_message(L"No mounted CloudSync drive was found. Refresh the drive status and try again.",2);co_return;}
@@ -4972,6 +5001,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             data.interval=parse_interval(std::wstring(s->interval.Text()),10,3600,L"Enter a WPS 365 polling interval from 10 to 3600 seconds.");
         }
         return {};
+    }
+    std::optional<std::wstring> wps_write_test_target(std::shared_ptr<wps_ui::WpsSetup> const& s,WpsFormData const& data) const{
+        if(!s||s->selectedKeys.size()!=1||data.folders.size()!=1)return std::nullopt;
+        auto const& selected=s->selectedKeys.front();
+        auto found=s->nodes.find(selected);
+        if(found==s->nodes.end())return std::nullopt;
+        auto const& node=found->second;
+        if(!wps_test_target::qualified(data.foldersScope,s->treeLoaded&&!s->verifiedCookie.empty()&&s->verifiedCookie==data.cookie,
+            s->inspect.truncated,s->missingSaved,s->selectedKeys.size(),data.folders.size(),
+            selected==data.folders.front()&&selected==wps_ui::folder_key(node),
+            node.kind==L"folder",node.group_id,node.file_id,node.path))return std::nullopt;
+        return node.path+(ui::chinese()?L"（空间 ID ":L" (space ID ")+std::to_wstring(node.group_id)+
+            (ui::chinese()?L"，文件夹 ID ":L", folder ID ")+std::to_wstring(node.file_id)+(ui::chinese()?L"）":L")");
     }
     void set_wps_status(std::shared_ptr<wps_ui::WpsSetup> const& s,std::wstring const& message,int kind=0){
         if(!s||!s->status)return;
@@ -5202,6 +5244,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(s->inspect.truncated)add_row(L"Some WPS folders are not shown. If you cannot verify the intended sync scope, cancel without saving.",L"Some folders are not shown due to the listing limit. A selected parent still includes all descendants, including unchecked or unseen folders. Do not broaden your sync scope to cover unseen folders.",warning_brush(theme));
             if(s->missingSaved>0)add_row(L"Saved selections",std::to_wstring(s->missingSaved)+ui::tr(L" selection(s) are not in the loaded folders yet and are kept unchanged."),warning_brush(theme),false);
         }else add_row(L"Scope",ui::tr(L"Entire WPS drive — all accessible private and team spaces"),nullptr,false);
+        auto testTarget=wps_write_test_target(s,data);
+        add_row(ui::chinese()?L"写入测试目标":L"Write-test target",
+            testTarget?*testTarget:(ui::chinese()?L"请选择一个已验证的普通文件夹；全盘、空间根目录、多选或未完整确认的范围不执行写入测试。":L"Select one verified folder. Whole-drive, space roots, multiple or unconfirmed selections cannot be write-tested."),
+            testTarget?nullptr:warning_brush(theme),false);
         add_row(L"Local folder",data.root.empty()?ui::tr(L"Not chosen"):data.root,nullptr,false);
         add_row(L"Index directory",data.state.empty()?ui::tr(L"Not chosen"):data.state,nullptr,false);
         add_row(L"Polling interval",wps_ui::trim_copy(std::wstring(s->interval.Text()))+ui::tr(L" seconds (minimum 10)"),nullptr,false);
@@ -5383,7 +5429,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         s->form.Children().Append(deletionWarning);
         s->reviewHint=subdued(L"Review the settings above before saving.");s->reviewHint.TextWrapping(TextWrapping::Wrap);s->form.Children().Append(s->reviewHint);
         s->test=button(L"Test access");s->test.HorizontalAlignment(HorizontalAlignment::Left);Automation::AutomationProperties::SetAutomationId(s->test,L"WpsSetupTest");s->form.Children().Append(s->test);
-        note(L"Test access writes one uniquely named temporary test file in the chosen scope (prefers a team space), reads it back and removes it.");
+        note(ui::chinese()?L"仅对上方显示的单个已验证普通文件夹创建一个临时测试文件，读取校验后删除。若只需验证登录或列表，请使用“验证并加载 WPS 文件夹”。":L"Creates one temporary file only in the single verified folder shown above, reads it back and deletes it. For read-only sign-in and listing, use Verify & load WPS folders.");
         note(wizardWpsDefaults?L"Save & continue setup stores the WPS configuration and returns to the main wizard. Review the local folder and safety settings before connecting. Cancel leaves any existing configuration unchanged.":L"Save & connect stores this configuration, starts WPS 365 synchronization and enables the connection on Account. Cancel leaves any existing configuration unchanged.");
 
         s->scroll=ScrollViewer();s->scroll.Content(s->form);s->scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);s->scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);s->scroll.HorizontalScrollMode(ScrollMode::Disabled);s->scroll.HorizontalContentAlignment(HorizontalAlignment::Stretch);
@@ -5699,8 +5745,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto lifetime=get_strong();winrt::apartment_context ui;
         WpsFormData data;auto problem=wps_form_problem(s,data,false);
         if(!problem.empty()){set_wps_status(s,problem,2);update_wps_review(s);co_return;}
+        auto testTarget=wps_write_test_target(s,data);
+        if(!testTarget){
+            wps_ui::zero_string(data.cookie);
+            set_wps_status(s,ui::chinese()?L"写入测试需要一个已验证的普通文件夹。请选择且仅选择一个文件夹；也可使用“验证并加载 WPS 文件夹”进行只读检查。未执行写入。":L"Write test requires exactly one verified folder. Select just one folder, or use Verify & load WPS folders for a read-only check. Nothing was written.",2);
+            update_wps_review(s);co_return;
+        }
         s->testing=true;refresh_wps_controls(s);update_wps_scope(s);
-        set_wps_status(s,L"Testing WPS 365 access — creates one temporary test file, reads it back for verification and attempts cleanup. If cleanup fails, the file may remain.",0);
+        set_wps_status(s,(ui::chinese()?L"正在测试：":L"Testing: ")+*testTarget+(ui::chinese()?L"。创建一个临时文件，读取校验并尝试删除。清理失败时文件可能保留。":L". One temporary file is created, read back and cleanup attempted. It may remain if cleanup fails."),0);
         std::string error,testOutput;
         co_await winrt::resume_background();
         try{
@@ -6086,7 +6138,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             value.wps_cloud_on=setup_ui::wps_cloud_config(options).value_or(false);
         }catch(...){}
     }
-    void open_setup_wizard(bool returnToWorkspaceOnCancel=false){
+    void open_setup_wizard(bool returnToWorkspaceOnCancel=false,bool preselectExplicitFreshWps=false){
+        if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);return;}
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
         if(seed_only_ui_blocking()){settings_message(L"Wait for the dedicated WPS test outcome and cleanup.",2);return;}
 #endif
@@ -6099,6 +6152,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             show_settings(0);
             auto initial=wizardOriginal;
             restore_pending_wps_setup(initial);
+            if(preselectExplicitFreshWps){
+                // Only the explicit independently-qualified fresh workspace launch may choose WPS.
+                // Do not manufacture a completed/resumed configuration to set the radio state.
+                if(!freshWorkspaceSetupRequested||initial.mode_index!=3||initial.configured||initial.connected||initial.resume_wps||!initial.storage_config.empty()||
+                   initial.root!=freshWorkspaceRoot||initial.state!=freshWorkspaceIndex)throw std::runtime_error("Fresh WPS initial choice no longer qualifies");
+                initial.preselect_explicit_fresh_wps=true;
+            }
             setupWizard->open(initial);
             trace("wizard: opened");
         }catch(...){wizardActive=false;refresh_quit_instance();wizardReturnWorkspace.clear();throw;}
@@ -6348,6 +6408,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return host;
     }
     winrt::fire_and_forget edit_wps_setup(bool fromWizard=false){
+        if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);co_return;}
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
         if(seed_only_ui_blocking()){settings_message(L"Wait for the dedicated WPS test outcome and cleanup.",2);co_return;}
 #endif
@@ -6402,6 +6463,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         wizardWpsDefaults=false;
     }
     winrt::fire_and_forget edit_storage(bool import=false){
+        if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);co_return;}
         if(!read_checked_profile_mode()){settings_message(unsupported_profile_mode_message(),2);co_return;}
         if(storageEditorOpen||storageTestBusy||quitting)co_return;
         auto lifetime=get_strong();storageEditorOpen=true;
@@ -6728,7 +6790,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         workspaceConnectReady=false;
         trace("settings: create window");settings=Window();settings.Title(hstring(profile_title()+ui::tr(L" Settings")));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
         try{wpsPolling=std::to_wstring(parse_interval(load_setting(L"WpsInterval",L"60"),10,3600,L""));}catch(...){wpsPolling=L"60";}
-        auto layout=Grid();row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);col_def(layout,GridUnitType::Pixel,222);col_def(layout,GridUnitType::Star);
+        auto layout=Grid();row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);col_def(layout,GridUnitType::Pixel,222);col_def(layout,GridUnitType::Star);
+        // A stale WPS recovery action must not sit inside either scroll viewport.
+        // A collapsed/nonexistent banner leaves ordinary settings with no new visible row.
+        if(stale_wps_registered_configuration()){
+            auto recoveryBanner=StackPanel();recoveryBanner.Padding({18,12,18,12});recoveryBanner.Spacing(6);
+            auto warning=raw_text(hstring(ui::chinese()?L"原 WPS 存储配置不可用，原注册目录仍保留。请选择新名称和独立空目录。":L"The previous WPS configuration is unavailable; its registered folders remain reserved. Choose a new name and independent empty folders."));
+            warning.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(warning,L"StaleWorkspaceRecoveryStatus");Automation::AutomationProperties::SetName(warning,warning.Text());recoveryBanner.Children().Append(warning);
+            auto freshEntry=button(hstring(ui::chinese()?L"开始独立的新工作区设置":L"Start independent workspace setup"));
+            freshEntry.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(freshEntry,L"OpenFreshWorkspaceRecovery");
+            freshEntry.Click([this](auto&&,auto&&){offer_fresh_workspace_recovery();});recoveryBanner.Children().Append(freshEntry);
+            Grid::SetRow(recoveryBanner,0);Grid::SetColumnSpan(recoveryBanner,2);layout.Children().Append(recoveryBanner);
+        }
         auto navColumn=layout.ColumnDefinitions().GetAt(0);
         layout.SizeChanged([navColumn](auto&&,SizeChangedEventArgs const& e){
             double width=e.NewSize().Width<820?180:222;
@@ -6754,8 +6827,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // so capacity stays at the bottom; overflow (including enlarged text/details) scrolls
         // both navigation and capacity instead of hiding the only capacity controls.
         auto sidebarScroll=ScrollViewer();sidebarScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);sidebarScroll.VerticalScrollMode(ScrollMode::Enabled);sidebarScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);sidebarScroll.HorizontalScrollMode(ScrollMode::Disabled);sidebarScroll.HorizontalContentAlignment(HorizontalAlignment::Stretch);sidebarScroll.IsTabStop(true);Automation::AutomationProperties::SetAutomationId(sidebarScroll,L"SettingsSidebarScroll");Automation::AutomationProperties::SetName(sidebarScroll,ui::htr(L"Settings"));sidebarScroll.Content(sidebarLayout);
-        sidebarScroll.SizeChanged([sidebarLayout](auto&&,SizeChangedEventArgs const& e){auto h=static_cast<double>(e.NewSize().Height);if(std::isfinite(h)&&h>=0.0&&sidebarLayout.MinHeight()!=h)sidebarLayout.MinHeight(h);});layout.Children().Append(sidebarScroll);apply_capacity();
-        pageHost=ContentControl();pageHost.HorizontalContentAlignment(HorizontalAlignment::Stretch);pageHost.VerticalContentAlignment(VerticalAlignment::Stretch);Grid::SetColumn(pageHost,1);layout.Children().Append(pageHost);
+        sidebarScroll.SizeChanged([sidebarLayout](auto&&,SizeChangedEventArgs const& e){auto h=static_cast<double>(e.NewSize().Height);if(std::isfinite(h)&&h>=0.0&&sidebarLayout.MinHeight()!=h)sidebarLayout.MinHeight(h);});Grid::SetRow(sidebarScroll,1);layout.Children().Append(sidebarScroll);apply_capacity();
+        pageHost=ContentControl();pageHost.HorizontalContentAlignment(HorizontalAlignment::Stretch);pageHost.VerticalContentAlignment(VerticalAlignment::Stretch);Grid::SetRow(pageHost,1);Grid::SetColumn(pageHost,1);layout.Children().Append(pageHost);
         trace("settings: sync page");auto syncPage=page(L"Sync and backup",L"Check the current workspace and choose what CloudSync keeps synchronized.");
         auto syncOverview=StackPanel();syncOverview.Spacing(8);syncPageState=raw_text(L"",15,true);syncPageState.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(syncPageState,L"SyncPageCurrentStatus");syncOverview.Children().Append(syncPageState);syncPageDetail=subdued(L"",12);syncPageDetail.TextWrapping(TextWrapping::Wrap);syncOverview.Children().Append(syncPageDetail);
         syncPageNow=button(L"Open connection settings");Automation::AutomationProperties::SetAutomationId(syncPageNow,L"SyncPageSyncNow");syncPageNow.HorizontalAlignment(HorizontalAlignment::Stretch);syncPageNow.Click([this](auto&&,auto&&){safe([this]{if(child)sync_now();else open_current_connection_settings();});});syncOverview.Children().Append(syncPageNow);
@@ -6805,10 +6878,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto chooserEntry=button(hstring(ui::chinese()?L"工作区选择器 / 待处理工作区":L"Workspace chooser / pending workspaces"));
         Automation::AutomationProperties::SetAutomationId(chooserEntry,L"OpenWorkspaceChooser");
         chooserEntry.Click([this](auto&&,auto&&){if(!quitting&&!wizardActive&&!workspaceRetireBusy)safe([this]{open_workspace_chooser_process();});});profiles.Children().Append(chooserEntry);
-        if(stale_wps_registered_configuration()){
-            auto freshEntry=button(hstring(ui::chinese()?L"开始独立的新工作区设置":L"Start independent workspace setup"));
-            Automation::AutomationProperties::SetAutomationId(freshEntry,L"OpenFreshWorkspaceRecovery");freshEntry.Click([this](auto&&,auto&&){offer_fresh_workspace_recovery();});profiles.Children().Append(freshEntry);
-        }
         refresh_workspace_list();
         auto switchProfile=button(L"Open selected workspace");switchProfile.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(switchProfile,L"OpenSelectedWorkspace");switchProfile.Click([this](auto&&,auto&&){safe([this]{auto id=selected_workspace_id();if(!id.empty()&&id!=profileId)open_workspace_ui(id,false);});});profiles.Children().Append(switchProfile);auto selectionHint=subdued(L"",12);selectionHint.TextWrapping(TextWrapping::Wrap);profiles.Children().Append(selectionHint);
         workspaceAddExpander=Expander();workspaceAddExpander.Header(box_value(ui::htr(L"Add workspace")));workspaceAddExpander.HorizontalAlignment(HorizontalAlignment::Stretch);workspaceAddExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);workspaceAddExpander.IsExpanded(false);Automation::AutomationProperties::SetAutomationId(workspaceAddExpander,L"AddWorkspaceEntry");
@@ -7011,7 +7080,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Automation::AutomationProperties::SetAutomationId(settingsWebdavProtocol,L"SettingsWebdavActualProtocol");
         statusText.Children().Append(settingsWebdavProtocol);render_webdav_protocol();
         settingsSftpCapabilities=subdued(L"",12);settingsSftpCapabilities.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(settingsSftpCapabilities,L"SettingsSftpCapabilities");statusText.Children().Append(settingsSftpCapabilities);render_sftp_capabilities();Grid::SetColumn(statusText,1);statusArea.Children().Append(statusText);bottom.Children().Append(statusArea);
-        apply=button(child?L"Save and reconnect":L"Save settings");apply.Background(brush(23,110,199));apply.Foreground(brush(255,255,255));Grid::SetColumn(apply,1);bottom.Children().Append(apply);auto close=button(L"Close");Grid::SetColumn(close,2);bottom.Children().Append(close);Grid::SetRow(bottom,1);Grid::SetColumnSpan(bottom,2);layout.Children().Append(bottom);
+        apply=button(child?L"Save and reconnect":L"Save settings");apply.Background(brush(23,110,199));apply.Foreground(brush(255,255,255));Grid::SetColumn(apply,1);bottom.Children().Append(apply);auto close=button(L"Close");Grid::SetColumn(close,2);bottom.Children().Append(close);Grid::SetRow(bottom,2);Grid::SetColumnSpan(bottom,2);layout.Children().Append(bottom);
         connect.Click([this](auto&&,auto&&){
             if(quitting||wizardActive||selected_workspace_id()!=profileId)return;
             const auto shownGuided=workspaceConnectGuided;refresh_workspace_connect_action();
@@ -7038,7 +7107,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         apply_title_theme(settings,layout.ActualTheme());
         layout.ActualThemeChanged([this](FrameworkElement const& element,auto&&){apply_title_theme(settings,element.ActualTheme());render_settings_sync_status();render_operation_message();if(setupWizard)setupWizard->apply_theme(element.ActualTheme());});
         refresh_sync_page_controls();trace("settings: content set");
-        settings.AppWindow().Closing([this](auto&&,auto const& args){if(!quitting&&!rebuilding){args.Cancel(true);settings.AppWindow().Hide();settingsVisible=false;apply_taskbar_progress();}});
+        settings.AppWindow().Closing([this](auto&&,auto const& args){if(freshRecoveryBusy&&!quitting){args.Cancel(true);settings_message(fresh_recovery_wait_message(),2);return;}if(!quitting&&!rebuilding){args.Cancel(true);settings.AppWindow().Hide();settingsVisible=false;apply_taskbar_progress();}});
     }
     Windows::Foundation::IAsyncAction visual_test(fs::path directory){
         auto lifetime=get_strong();winrt::apartment_context ui;
@@ -8634,7 +8703,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto layout=workspace_fresh_layout::qualify(freshWorkspaceRoot,freshWorkspaceIndex);if(!layout)throw std::runtime_error("Fresh folders changed");
                 check_workspace_disjoint_for_profile(layout->root,layout->index,profileId,true);
                 root.Text(hstring(layout->root));state.Text(hstring(layout->index));storageMode.SelectedIndex(3);storageConfig.Text(L"");
-                open_setup_wizard();return;
+                open_setup_wizard(false,true);return;
             }catch(...){show_settings(1);settings_message(ui::chinese()?L"新目录或旧工作区保留状态发生变化。未开始同步，请重新选择独立目录。":L"New folders or retained workspace metadata changed. Synchronization did not start; choose independent folders again.",2);return;}
         }
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -8662,7 +8731,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             return;
         }
-        if(wizard_should_auto_open()){trace("wizard: first run");open_setup_wizard();if(stale_wps_registered_configuration())offer_fresh_workspace_recovery();return;}
+        // A retained WPS registration with missing storage is not an ordinary
+        // first run. Show a persistent recovery entry before any setup wizard
+        // or automatic connection, and attempt the modal only after activation.
+        if(stale_wps_registered_configuration()){
+            // Show the fixed, keyboard-accessible recovery banner. User chooses once;
+            // no startup ContentDialog race or automatic action.
+            show_settings(1);
+            return;
+        }
+        if(wizard_should_auto_open()){trace("wizard: first run");open_setup_wizard();return;}
         if(!shellMountPath.empty()){
             auto point=next_free_drive_letter();if(!point.empty())mountPoint.Text(hstring(point));
             show_settings(0);trace("shell: mount requested");safe([this]{mount_drive();});return;

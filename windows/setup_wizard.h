@@ -537,6 +537,7 @@ struct Initial{
     std::wstring server_url,token,storage_config,restic_password,restic_label,root,state;
     bool remember_token=false,cloud_on=false,direct_delete=false,direct_initialize=false;
     bool native_cloud=false,wps_conflict_keep_both=true,wps_delete=false,wps_cloud_on=false;
+    bool preselect_explicit_fresh_wps=false;
 };
 struct Final{
     int mode_index=0;
@@ -664,7 +665,7 @@ public:
 
     void open(Initial const& initial){
         initial_=initial;fresh_wps_focus_diagnosed_=false;
-        active_=true;step_=initial.resume_wps?Step::Configure:Step::Welcome;mode_=mode_from_settings_index(initial.mode_index);mode_chosen_=initial.configured||initial.resume_wps;
+        active_=true;step_=initial.resume_wps?Step::Configure:Step::Welcome;mode_=mode_from_settings_index(initial.mode_index);mode_chosen_=initial.configured||initial.resume_wps||(initial.preselect_explicit_fresh_wps&&mode_==Mode::Wps&&!initial.configured&&!initial.connected&&!initial.resume_wps&&initial.storage_config.empty());
         server_url_=initial.server_url;token_=initial.token;storage_config_=initial.storage_config;
         restic_password_=initial.restic_password;restic_label_=initial.restic_label;
         local_folder_=initial.root;state_folder_=initial.state;
