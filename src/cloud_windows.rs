@@ -973,6 +973,28 @@ extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,da
     match result{Ok(Ok(()))=>0,_=>1}
 }
 
+// The selection-status walk is independent of WPS's ordinary dot-name
+// scanner. Transaction siblings must not be converted to exclusion markers
+// or have pin/property state changed before the journal can inspect them.
+// Do not broaden this to ordinary hidden names: their existing policy stays.
+fn wps_exclusion_transaction_name(name:&str)->bool{
+    crate::local_apply_contract::reserved(name)
+}
+#[cfg(test)]
+#[test]
+fn wps_exclusion_reserved_transaction_only_preserves_hidden_policy(){
+    let stage=format!("Team/.cloudsync-localapply-stage-{}.tmp","a".repeat(64));
+    let held=format!("Team/.cloudsync-localapply-quarantine-{}.tmp","b".repeat(64));
+    assert!(wps_exclusion_transaction_name(&stage));
+    assert!(wps_exclusion_transaction_name(&held.to_ascii_uppercase()));
+    assert!(wps_exclusion_transaction_name(&format!("{stage}/descendant")));
+    assert!(wps_exclusion_transaction_name("Team/.cloudsync-localapply-history-v2/file"));
+    assert!(!wps_exclusion_transaction_name("Team/.ordinary-user-hidden"));
+    assert!(!wps_exclusion_transaction_name("Team/.ordinary-hidden/subfile"));
+    assert!(!wps_exclusion_transaction_name(&format!("Team/.cloudsync-localapply-stage-{}.tmp","a".repeat(63))));
+    assert!(!wps_exclusion_transaction_name("Team/ordinary.txt"));
+}
+
 /// State shared with Cloud Filter callbacks for a WPS-backed sync root.
 /// Connected reads reuse the agent's client. A standalone detach checks
 /// the existing index once when the first missing range is requested.
@@ -1068,7 +1090,7 @@ impl WpsCloud{
                 let entry=entry?;
                 let path=entry.path();
                 let name=path.strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\u{005c}',"/");
-                if !valid_path(&name)||entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){
+                if !valid_path(&name)||entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK)||wps_exclusion_transaction_name(&name){
                     if entry.file_type().is_dir(){entries.skip_current_dir();}
                     continue;
                 }
