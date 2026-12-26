@@ -50,11 +50,32 @@
    Ok(())
   }
   fn private_acl(p:&Path,dir:bool,protected:bool)->Result<()>{ordinary(p,dir)?;local_ntfs(p)?;let file=handle(p)?;private_acl_handle(&file,protected)}
+  // Diagnostics only for the three explicit owned preview fixtures. This uses
+  // the owner already returned on the held object, never a new pathname or SID log.
+  #[cfg(test)] fn fixture_preview_owner_diagnostic(owner:PSID,user:PSID){
+   use windows_sys::Win32::Security::{TokenOwner,TOKEN_OWNER};
+   let current=std::thread::current();
+   if !matches!(current.name(),Some("preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes"|"preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement"|"preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention")){return;}
+   unsafe{
+    let mut token:HANDLE=null_mut();
+    if OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut token)==0{eprintln!("PREVIEW_PRIVATE_OWNER_DIAGNOSTIC owner_matches_user=0 default_owner_available=0 stage=token_open");return;}
+    let token=Handle(token);let mut n=0;
+    GetTokenInformation(token.0,TokenOwner,null_mut(),0,&mut n);
+    if n<size_of::<TOKEN_OWNER>() as u32||n>65536{eprintln!("PREVIEW_PRIVATE_OWNER_DIAGNOSTIC owner_matches_user=0 default_owner_available=0 stage=token_owner_size");return;}
+    let words=(n as usize+size_of::<usize>()-1)/size_of::<usize>();let mut data=vec![0usize;words];
+    if GetTokenInformation(token.0,TokenOwner,data.as_mut_ptr().cast(),n,&mut n)==0{eprintln!("PREVIEW_PRIVATE_OWNER_DIAGNOSTIC owner_matches_user=0 default_owner_available=0 stage=token_owner_query");return;}
+    let default=(*(data.as_ptr() as *const TOKEN_OWNER)).Owner;
+    if default.is_null()||IsValidSid(default)==0||IsValidSid(owner)==0{eprintln!("PREVIEW_PRIVATE_OWNER_DIAGNOSTIC owner_matches_user=0 default_owner_available=0 stage=owner_validation");return;}
+    eprintln!("PREVIEW_PRIVATE_OWNER_DIAGNOSTIC owner_matches_user=0 default_owner_available=1 owner_matches_token_default={} token_default_matches_user={} owner_is_builtin_admins={} owner_is_local_system={}",
+     u8::from(EqualSid(owner,default)!=0),u8::from(EqualSid(default,user)!=0),u8::from(IsWellKnownSid(owner,WinBuiltinAdministratorsSid)!=0),u8::from(IsWellKnownSid(owner,WinLocalSystemSid)!=0));
+   }
+  }
   fn private_acl_handle(file:&File,protected:bool)->Result<()>{let user=user_sid()?;
    unsafe{
     let(mut owner,mut acl,mut sd):(PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut());
     let error=GetSecurityInfo(file.as_raw_handle() as _,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&mut owner,null_mut(),&mut acl,null_mut(),&mut sd);
     let _descriptor=Local(sd);ensure!(error==0&&!sd.is_null()&&!owner.is_null()&&!acl.is_null(),"local ACL unavailable");
+    #[cfg(test)] if protected&&EqualSid(owner,user.sid)==0{fixture_preview_owner_diagnostic(owner,user.sid);}
     ensure!(EqualSid(owner,user.sid)!=0,"managed directory must be owned by current user");
     let(mut control,mut revision)=(0u16,0u32);ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0&&(!protected||control&SE_DACL_PROTECTED!=0),"managed ACL not protected");
     let count=(*acl).AceCount;ensure!(count>0&&count<=64,"unsupported directory ACL");
