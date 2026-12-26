@@ -2968,7 +2968,7 @@ fn wps_missing_checksum_verifies_bytes_and_restart_keeps_receipt(){
 }
 
 #[test]
-fn wps_unavailable_receipt_readback_preserves_pending_and_recovers_without_echo(){
+fn wps_unavailable_receipt_readback_preserves_pending_and_requires_reconciliation_without_echo(){
     let h=Harness::new();let mut sync=h.open_upload();sync_ok(&h,&mut sync);
     let path="Root/receipt-interrupted.txt";let data=b"synthetic pending receipt bytes";
     {
@@ -2990,12 +2990,38 @@ fn wps_unavailable_receipt_readback_preserves_pending_and_recovers_without_echo(
     let archive=h.state.join("wps-upload-history-v1");
     let files:Vec<_>=fs::read_dir(&archive).unwrap().map(|e|fs::read(e.unwrap().path()).unwrap()).collect();
     assert_eq!(files.iter().filter(|v|v.as_slice()==data).count(),1,"pending archived original retained");
+    let pending=||{
+        let db=rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut query=db.prepare("SELECT id,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver FROM wps_upload_revision WHERE path=?1").unwrap();
+        let rows=query.query_map([path],|r|{
+            let row:(String,i64,i64,String,i64,i64,String,u64,Option<i64>,Option<i64>)=
+                (r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?);
+            Ok(row)
+        }).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows.len(),1);
+        rows.into_iter().next().unwrap()
+    };
+    let old=pending();
+    assert_eq!((old.1,old.2,old.3.as_str(),old.4,old.5),(GROUP_ID,ROOT_ID,"receipt-interrupted.txt",0,0));
+    assert_eq!(old.6,blake3::hash(data).to_hex().to_string());
+    assert_eq!((old.7,old.8,old.9),(data.len() as u64,None,None));
     drop(sync);
-    state_lock(&h.server.state).receipt_interrupted_fault=false;
-    let mut restarted=h.open_upload();sync_ok(&h,&mut restarted);
+    {
+        let mut st=state_lock(&h.server.state);
+        st.receipt_interrupted_fault=false;
+        st.empty_checksum_target=None;
+    }
+    // A later matching checksum does not prove which request committed.
+    // Ordinary startup must retain the original until explicit reconciliation.
+    let mut restarted=h.open_upload();
+    let error=restarted.sync(false).expect_err("uncertain commit must remain pending");
+    assert!(format!("{error:#}").contains("reconciliation-required"),"{error:#}");
     assert_eq!(h.server.commits().len(),before+1,"do not repeat an uncertain committed upload");
     assert_eq!(h.read_local(path),data);
-    assert!(baseline_rows(&h.state)[path]["upload_revision"]["id"].is_string());
+    assert_eq!(pending(),old);
+    assert_eq!(fs::read(archive.join(format!("{}.revision",old.0))).unwrap(),data);
+    assert!(!baseline_rows(&h.state).contains_key(path));
+    assert_eq!(h.server.node(confirmed.id).unwrap().content,data);
     assert!(h.server.protocol_errors().is_empty());
 }
 
