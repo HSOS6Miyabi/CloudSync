@@ -441,6 +441,12 @@ impl Direct{
                 let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
                 lease.baseline_stamp(&expected)?
             }else if let Some(published)=webdav_published.as_ref(){published.stamp.clone()}
+            else if !old.same(e)&&self.store.is_s3(){
+                // Only a freshly published Direct S3 file requires this full
+                // readback. Failure returns before any baseline/pending commit.
+                let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
+                self.store.direct_s3_published_stamp(&dest,&expected)?
+            }
             else{self.store.stat(&dest)?.context("uploaded file missing")?};
             if let Some(gap)=gap.as_deref_mut(){gap.stat_us+=gap_lap(&mut at);}
             ensure!(s.file&&s.size==e.size,"uploaded file length mismatch");
@@ -764,6 +770,7 @@ impl Direct{
 }
 #[cfg(test)]
 mod tests{
+    include!("direct_s3_publication_readback_fixture.rs");
     use super::*;
     #[test]
     fn direct_reverse_reserved_state_holds_legacy_without_new_schema(){

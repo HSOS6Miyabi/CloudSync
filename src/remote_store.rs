@@ -1028,6 +1028,21 @@ impl Store{
             }
         }
     }
+    pub(crate) fn is_s3(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3")}
+    /// Direct data-file acknowledgement only. A successful PUT or multipart
+    /// completion and equal length are not evidence of the current body.
+    /// This full read verifies observed bytes, not a write CAS or protection
+    /// from a writer after our final observation.
+    pub(crate) fn direct_s3_published_stamp(&self,p:&str,expected:&crate::ordinary_file::Identity)->Result<Stat>{
+        let Self::Remote{op,runtime,..}=self else{bail!("Direct S3 readback unavailable")};
+        ensure!(op.info().scheme()=="s3"&&p.strip_prefix("files/").is_some_and(|v|!v.is_empty()),"Direct S3 readback scope unavailable");
+        checked_relative(p)?;
+        runtime.block_on(async{
+            let observed=remote_full_read::copy_observed(op,p,expected.size,&mut std::io::sink()).await?;
+            ensure!(observed.digest==expected.digest,"Direct S3 published target differs");
+            Ok::<_,anyhow::Error>(Stat{file:true,size:expected.size,modified:observed.modified})
+        }).context("Direct S3 publication not verified; retain local baseline and pending work")
+    }
     pub(crate) fn is_webdav(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="webdav")}
     pub(crate) fn direct_webdav_supported(&self)->bool{matches!(self,Self::Remote{op,webdav_empty:Some(_),..} if op.info().scheme()=="webdav"&&op.info().capability().rename)}
     /// Direct data-file publication only. Generic publication and Restic
