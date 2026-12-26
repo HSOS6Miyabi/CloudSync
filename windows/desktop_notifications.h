@@ -67,8 +67,7 @@ struct Notices {
     LPARAM token=0;
     std::wstring key;
     bool attempted=false;
-    ULONGLONG lastComplete=0,lastWarning=0;
-    std::wstring lastText;
+    NotificationThrottle throttle;
 
     HWND host=nullptr;
     bool start(HWND window){
@@ -103,16 +102,8 @@ struct Notices {
     ~Notices(){stop();}
     bool show(HWND window,Kind kind,bool chinese,std::wstring const& title,std::wstring const& body) noexcept {
         try{
-            auto now=GetTickCount64();
+            if(!throttle.admit(kind,title,body,GetTickCount64()))return true;
             bool complete=kind==Kind::complete;
-            if(complete){
-                if(lastComplete && now-lastComplete<60000)return true;
-                lastComplete=now;
-            }else{
-                auto text=title+L"\n"+body;
-                if(lastWarning && now-lastWarning<30000 && text==lastText)return true;
-                lastWarning=now;lastText=std::move(text);
-            }
             if(!start(window))return false;
             if(manager.Setting()!=sdk::AppNotificationSetting::Enabled)return true;
             sdk::AppNotification n{winrt::hstring(payload(kind,chinese,title,body,key))};

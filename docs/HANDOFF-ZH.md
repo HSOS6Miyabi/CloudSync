@@ -90,7 +90,7 @@ Windows 本地 Debug 出包时，CMake 配置需指定 `-DCMAKE_MSVC_RUNTIME_LIB
 
 - 项目与 WPS Rust SDK 使用 [MITNC-1.0](../LICENSE)。单独声明许可的组件沿用各自条款。Windows 安装包在安装目录写入 LICENSE。
 - Windows 交互通知提供“查看活动”和“打开文件夹”。前者展开当前工作区的诊断与活动日志，后者打开同步目录。通知只路由到发出提醒且仍在运行的工作区。退出时请求清理本次通知。
-- 保留每个工作区原有的通知开关。同步完成提醒静音，每分钟至多一次。相同警告 30 秒内不重复弹出。系统禁用应用通知时尊重该设置，现代接口不可用时回退托盘提醒。
+- 保留每个工作区原有的通知开关。同步完成提醒静音，每分钟至多一次。每个工作区按通知显示的标题和正文独立去重，30 秒内记录最近 64 条不同警告。交替出现的相同警告也会被抑制，重复事件不会延长等待时间。系统禁用应用通知时尊重该设置，现代接口不可用时回退托盘提醒。
 - 系统以独立进程激活通知时，在工作区选择、自动连接和单实例转发之前通过 Windows App SDK 取得操作参数。只将活动或目录操作转交仍持有对应随机标识的窗口。原窗口已关闭则不打开其他工作区。实现依据见 [Windows App SDK 激活示例](https://learn.microsoft.com/en-us/windows/apps/develop/notifications/app-notifications/app-notifications-quickstart) 和 [未打包应用的激活开关](https://github.com/microsoft/WindowsAppSDK/blob/main/dev/AppNotifications/AppNotificationUtility.h)。
 - 可单独构建 CloudSyncNotificationPayloadTest、CloudSyncNotificationRoutingTest 和 CloudSyncNotificationLiveTest。前两个测试已通过，覆盖中英文 XML、跨进程向两个隐藏窗口传递按钮、错误动作、低 32 位相同的标识以及窗口退出后同名新窗口拒绝接收旧通知。桌面 --smoke-test 使用隔离配置检查活动按钮和错误目标拒绝，不发送系统通知。
 - CloudSyncNotificationLiveTest --live 只注册独立测试程序，发送一条合成的静音通知，从系统历史的 XML 读取两个按钮的标签、激活类型和参数。通过应用自己的分发函数验证两条消息到达对应测试窗口，然后移除测试组和注册。本机已通过。--click 和 --click-folder 分别需要在 30 秒内点击“查看活动”和“打开文件夹”。测试程序也支持独立激活进程转发。这两种模式不会自行分发模拟点击。自动化未发现可操作的横幅，点击等待超时。真实点击及由 Windows 启动新进程的完整交互仍未通过验收。

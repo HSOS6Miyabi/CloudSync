@@ -71,6 +71,23 @@ void check_payload(cs_notice::Kind kind, bool chinese, std::wstring const& key) 
 } // namespace
 
 int main() {
+    using cs_notice::Kind;
+    cs_notice::NotificationThrottle first, second;
+    require(first.admit(Kind::complete,L"",L"",0), "first completion suppressed");
+    require(first.admit(Kind::attention,L"a",L"x",1), "first warning suppressed");
+    require(first.admit(Kind::conflict,L"b",L"x",2), "different warning suppressed");
+    require(!first.admit(Kind::attention,L"a",L"x",30000), "alternating warning repeated");
+    require(second.admit(Kind::attention,L"a",L"x",30000), "workspace shared throttle");
+    require(first.admit(Kind::attention,L"a",L"x",30001), "duplicate extended quiet period");
+    require(!first.admit(Kind::complete,L"",L"",59999), "completion repeated too soon");
+    require(first.admit(Kind::complete,L"",L"",60000), "completion never rearmed");
+    const std::wstring visible(384, L'z');
+    require(first.admit(Kind::retained,L"a",visible,60001), "new warning suppressed");
+    require(!first.admit(Kind::retained,L"a",visible+L"hidden",60002), "invisible suffix repeated warning");
+    for (int i=0;i<64;++i)
+        require(first.admit(Kind::attention,L"a",std::to_wstring(i),60003), "distinct warning suppressed");
+    require(first.admit(Kind::retained,L"a",visible,60004), "oldest entry not evicted");
+
     const std::wstring key = L"0123456789ABCDEF";
     const std::vector<cs_notice::Kind> kinds = {
         cs_notice::Kind::complete,

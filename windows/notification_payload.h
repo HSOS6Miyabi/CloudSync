@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cstdint>
+#include <deque>
+#include <optional>
 #include <string>
+#include <utility>
 
 namespace cs_notice {
 enum class Kind { complete, attention, conflict, retained };
@@ -35,6 +39,31 @@ inline void append_text(std::wstring& xml, std::wstring const& text, std::size_t
     }
 }
 } // namespace detail
+
+// One per workspace. Keep only the text that Windows can actually display.
+class NotificationThrottle {
+    struct Warning { std::uint64_t at; std::wstring text; };
+    std::deque<Warning> recent;
+    std::optional<std::uint64_t> completed;
+public:
+    bool admit(Kind kind, std::wstring const& title, std::wstring const& body, std::uint64_t now) {
+        while (!recent.empty() && now - recent.front().at >= 30000) recent.pop_front();
+        if (kind == Kind::complete) {
+            if (completed && now - *completed < 60000) return false;
+            completed = now;
+            return true;
+        }
+        std::wstring text;
+        detail::append_text(text, title, 96);
+        text += L"</text><text>";
+        detail::append_text(text, body, 384);
+        for (auto const& item : recent)
+            if (item.text == text) return false;
+        if (recent.size() == 64) recent.pop_front();
+        recent.push_back({now, std::move(text)});
+        return true;
+    }
+};
 
 inline std::wstring payload(Kind kind, bool chinese, std::wstring const& title,
                             std::wstring const& message, std::wstring const& key) {
