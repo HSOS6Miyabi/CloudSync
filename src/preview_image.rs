@@ -55,6 +55,45 @@ pub(super) fn normalize_image(mime:&str, bytes:&[u8], edge:u32)->Result<(&'stati
     if !(16..=1024).contains(&edge){return Err(Failure::InvalidRequest)}
     if bytes.is_empty()||bytes.len()>MAX_INPUT_BYTES{return Err(Failure::InputLimit)}
     let mut img=decode(bytes,fmt(mime,bytes)?)?;
+    // A decoded RGBA8 already has the exact bytes used by to_rgba8().
+    // Keep the alpha decision before resize and preserve conversion for other formats.
+    let transparent=img.color().has_alpha()&&match img.as_rgba8(){
+        Some(raw)=>raw.pixels().any(|p|p[3]!=255),
+        None=>img.to_rgba8().pixels().any(|p|p[3]!=255),
+    };
+    let (w,h)=img.dimensions();
+    if w.max(h)>edge{img=img.resize(edge,edge,FilterType::Lanczos3);}
+    let (width,height)=img.dimensions();
+    if width==0||height==0||width.max(height)>edge||width>w||height>h{return Err(Failure::Dimensions)}
+    let mut output=BoundedVec{bytes:Vec::new(),exceeded:false};
+    if transparent {
+        let raw=img.into_rgba8();
+        PngEncoder::new(&mut output).write_image(raw.as_raw(),width,height,image::ExtendedColorType::Rgba8).map_err(|_|Failure::OutputLimit)?;
+    } else {
+        let raw=img.into_rgb8();
+        let encoded=PngEncoder::new(&mut output).write_image(raw.as_raw(),width,height,image::ExtendedColorType::Rgb8);
+        if encoded.is_err(){
+            // Preserve the usual lossless PNG result. A fully opaque image
+            // whose normalized PNG actually exceeded the byte limit can use
+            // a fresh bounded JPEG encoding of the same normalized pixels.
+            if !output.exceeded{return Err(Failure::OutputLimit)}
+            let mut jpeg=BoundedVec{bytes:Vec::new(),exceeded:false};
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg,80)
+                .encode(raw.as_raw(),width,height,image::ExtendedColorType::Rgb8).map_err(|_|Failure::OutputLimit)?;
+            if jpeg.bytes.is_empty(){return Err(Failure::InvalidImage)}
+            return Ok(("image/jpeg",jpeg.bytes))
+        }
+    }
+    if output.bytes.is_empty(){return Err(Failure::InvalidImage)}
+    Ok(("image/png",output.bytes))
+}
+#[cfg(test)] mod tests {
+use super::*;
+// Frozen pre-change algorithm as an independent byte-equivalence oracle.
+fn normalize_image_before_copy_reduction(mime:&str, bytes:&[u8], edge:u32)->Result<(&'static str,Vec<u8>),Failure>{
+    if !(16..=1024).contains(&edge){return Err(Failure::InvalidRequest)}
+    if bytes.is_empty()||bytes.len()>MAX_INPUT_BYTES{return Err(Failure::InputLimit)}
+    let mut img=decode(bytes,fmt(mime,bytes)?)?;
     let transparent=img.color().has_alpha()&&img.to_rgba8().pixels().any(|p|p[3]!=255);
     let (w,h)=img.dimensions();
     if w.max(h)>edge{img=img.resize(edge,edge,FilterType::Lanczos3);}
@@ -82,8 +121,28 @@ pub(super) fn normalize_image(mime:&str, bytes:&[u8], edge:u32)->Result<(&'stati
     if output.bytes.is_empty(){return Err(Failure::InvalidImage)}
     Ok(("image/png",output.bytes))
 }
-#[cfg(test)] mod tests {
-use super::*;
+#[test] fn normalize_consumed_buffers_match_copy_reference_bytes(){
+    let (w,h)=(73,49);
+    let fixtures=[
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(w,h,|x,y|image::Rgb([x as u8,y as u8,80]))),
+        DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w,h,|x,y|image::Rgba([x as u8,y as u8,80,255]))),
+        DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w,h,|x,y|image::Rgba([x as u8,y as u8,80,if x<35{10}else{255}]))),
+        DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_fn(w,h,|x,y|image::LumaA([(x+y)as u8,if x<35{20}else{255}]))),
+        DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(w,h,|x,y|image::Rgba([(x*311)as u16,(y*401)as u16,20000,if x<35{128}else{65534}]))),
+        DynamicImage::ImageLumaA16(image::ImageBuffer::from_fn(w,h,|x,y|image::LumaA([((x+y)*300)as u16,if x<35{32768}else{65535}]))),
+    ];
+    for (i,fixture) in fixtures.iter().enumerate(){
+        let mut input=Cursor::new(Vec::new());fixture.write_to(&mut input,ImageFormat::Png).unwrap();let input=input.into_inner();
+        let decoded=decode(&input,ImageFormat::Png).unwrap();assert_eq!(decoded.color(),fixture.color(),"case {i} must exercise exact decoded pixel format");
+        for edge in [32,128]{
+            let expected=normalize_image_before_copy_reduction("image/png",&input,edge).unwrap();
+            let actual=normalize_image("image/png",&input,edge).unwrap();
+            assert_eq!(actual,expected,"case {i} edge {edge} encoded bytes");
+            assert_eq!(image::load_from_memory(&actual.1).unwrap().dimensions(),if edge==128{(w,h)}else{(32,21)});
+        }
+    }
+}
+
 fn png(w:u32,h:u32)->Vec<u8>{let im=image::RgbaImage::from_fn(w,h,|x,y|image::Rgba([(x%256) as u8,(y%256) as u8,80,if x<128{10}else{255}]));let mut bytes=Vec::new();PngEncoder::new(&mut bytes).write_image(im.as_raw(),w,h,image::ExtendedColorType::Rgba8).unwrap();bytes}
 #[test] fn real_png_bound_and_alpha(){let (mime,out)=normalize_image("image/png",&png(256,144),128).unwrap();assert_eq!(mime,"image/png");let im=image::load_from_memory(&out).unwrap();assert_eq!(im.dimensions(),(128,72));assert!(im.to_rgba8().pixels().any(|p|p[3]<255));}
 #[test] fn real_max_edge_1024(){let (_,out)=normalize_image("image/png",&png(1200,600),1024).unwrap();assert_eq!(image::load_from_memory(&out).unwrap().dimensions(),(1024,512));assert!(out.len()<=MAX_OUTPUT_BYTES);}
@@ -103,6 +162,8 @@ fn png(w:u32,h:u32)->Vec<u8>{let im=image::RgbaImage::from_fn(w,h,|x,y|image::Rg
     assert!(PngEncoder::new(&mut png).write_image(decoded.as_raw(),800,800,image::ExtendedColorType::Rgb8).is_err());
     assert!(png.exceeded,"must exercise actual PNG byte cap, not another failure");
     let (mime,out)=normalize_image("image/jpeg",&input,1024).unwrap();
+    let (reference_mime,reference)=normalize_image_before_copy_reduction("image/jpeg",&input,1024).unwrap();
+    assert_eq!(mime,reference_mime);assert_eq!(out,reference);
     assert_eq!(mime,"image/jpeg");assert!(out.len()<=MAX_OUTPUT_BYTES);
     assert_eq!(image::guess_format(&out).unwrap(),ImageFormat::Jpeg);
     assert_eq!(image::load_from_memory(&out).unwrap().dimensions(),(800,800));
