@@ -35,6 +35,8 @@ impl Drop for OwnServer{
  fn drop(&mut self){self.stop.store(true,Ordering::SeqCst);if let Some(t)=self.thread.take(){let _=t.join();}}
 }
 fn serve_one(mut s:TcpStream,objects:&BTreeMap<String,Vec<u8>>,mode:u8,log:&Mutex<Vec<Offer>>)->Result<()>{
+ // Keep listener polling independent from bounded, blocking connection IO on Windows.
+ s.set_nonblocking(false)?;
  s.set_read_timeout(Some(Duration::from_secs(2)))?;s.set_write_timeout(Some(Duration::from_secs(2)))?;
  let mut input=Vec::new();let mut b=[0u8;1];
  while input.len()<8192{if s.read(&mut b)?==0{break}input.push(b[0]);if input.ends_with(b"\r\n\r\n"){break}}
