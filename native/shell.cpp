@@ -573,7 +573,10 @@ extern "C" void cs_observe_owned_hosted_registration(const wchar_t* root){
         }
         stage="lookup by ID";
         try{
-            (void)StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+            auto current=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+            if(!current){
+                std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS lookup_by_id=empty\n");return;
+            }
             std::fprintf(stderr,"HOSTED_REGISTRATION_WITNESS lookup_by_id=available\n");return;
         }catch(hresult_error const& e){
             if(e.code().value!=HRESULT_FROM_WIN32(ERROR_NOT_FOUND))throw;
