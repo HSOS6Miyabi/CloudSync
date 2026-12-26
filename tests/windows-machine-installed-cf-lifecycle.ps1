@@ -1,0 +1,217 @@
+# Dot-source only. The guarded normal machine harness invokes this function
+# after an actual installed package and clear machine census. It uses a real
+# installed CloudSync server/client, synthetic local bytes, and no user roots.
+function Invoke-OwnedMachineCloudFilesGate(
+    [string]$InstallDirectory,[string]$EvidenceDirectory,[scriptblock]$OnProtectedUninstall
+){
+    if(!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted'){throw 'Disposable machine only'}
+    $expected=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
+    if($InstallDirectory -ine $expected){throw 'Only actual fixed machine install'}
+    if(!$OnProtectedUninstall){throw 'Missing real uninstaller refusal callback'}
+    $agent=(Assert-Ordinary (Join-Path $InstallDirectory 'cloudsync.exe') $false).FullName
+    $agentHash=(Get-FileHash -LiteralPath $agent).Hash
+    $base=[Environment]::GetFolderPath('LocalApplicationData')
+    [void](Assert-Ordinary $base $true)
+    if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($base)).DriveFormat -cne 'NTFS'){throw 'Real CF fixture requires NTFS'}
+    $fixture=Join-Path $base ('CloudSyncMachineCF-'+[guid]::NewGuid().ToString('N'))
+    if(Test-Path -LiteralPath $fixture){throw 'Fixture collision'}
+    [void](New-Item -ItemType Directory -Path $fixture)
+    [void](Assert-Ordinary $fixture $true)
+    $remote=Join-Path $fixture 'peer';$peerState=Join-Path $fixture 'peer-index';$local=Join-Path $fixture 'local';$index=Join-Path $fixture 'index';$app=Join-Path $fixture 'app'
+    foreach($path in $remote,$peerState,$local,$index,$app){[void](New-Item -ItemType Directory -Path $path)}
+    $remoteFile=Join-Path $remote 'online.bin';$localFile=Join-Path $local 'keep.bin';$leaf=Join-Path $local 'online.bin'
+    [IO.File]::WriteAllBytes($remoteFile,[Security.Cryptography.RandomNumberGenerator]::GetBytes(131385))
+    [IO.File]::WriteAllBytes($localFile,[Security.Cryptography.RandomNumberGenerator]::GetBytes(16385))
+    $remotePin=File-Pin $remoteFile;$localPin=File-Pin $localFile
+    $token=[guid]::NewGuid().ToString('N')
+    # Native read-only metadata with OPEN_REPARSE_POINT, never hydrate a leaf
+    # just to verify it. Native launch has an isolated console; no global Ctrl+C.
+    if(!('CsInstalledCfFixtureNative' -as [type])){
+        Add-Type @"
+using System;
+using System.Text;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.ComponentModel;
+using Microsoft.Win32.SafeHandles;
+using System.Diagnostics;
+public static class CsInstalledCfFixtureNative {
+ [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+ struct STARTUPINFO { public uint cb; public string lpReserved,lpDesktop,lpTitle; public uint dwX,dwY,dwXSize,dwYSize,dwXCountChars,dwYCountChars,dwFillAttribute,dwFlags; public ushort wShowWindow,cbReserved2; public IntPtr lpReserved2,hStdInput,hStdOutput,hStdError; }
+ [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION {public IntPtr hProcess,hThread;public uint dwProcessId,dwThreadId;}
+ [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)]
+ static extern bool CreateProcessW(string app,StringBuilder command,IntPtr processAttrs,IntPtr threadAttrs,bool inherit,uint flags,IntPtr env,string cwd,ref STARTUPINFO si,out PROCESS_INFORMATION pi);
+ [DllImport("kernel32",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+ [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)] static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr attrs,uint disposition,uint flags,IntPtr template);
+ [DllImport("kernel32",SetLastError=true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int cls,[Out]byte[] b,uint size);
+ [DllImport("cldapi.dll")] static extern uint CfGetPlaceholderStateFromAttributeTag(uint attributes,uint tag);
+ [DllImport("cldapi.dll",CharSet=CharSet.Unicode)] static extern int CfGetSyncRootInfoByPath(string path,int cls,[Out]byte[] b,uint size,out uint returned);
+ [DllImport("cldapi.dll")] static extern int CfGetPlaceholderInfo(SafeFileHandle h,int cls,[Out]byte[] b,uint size,out uint returned);
+ public class Meta {public uint Attributes,Tag,CfState;public long OnDiskBytes=-1;public string PhysicalId;public int RootQueryStatus;public bool RootRegistered;public bool RootDefinitelyAbsent;}
+ static void Need(bool ok) {if(!ok) throw new Win32Exception(Marshal.GetLastWin32Error());}
+ public static Process StartPrivateConsole(string app,string command,string env,string cwd){
+   var si=new STARTUPINFO{cb=(uint)Marshal.SizeOf<STARTUPINFO>(),dwFlags=1,wShowWindow=0};
+   IntPtr e=Marshal.StringToHGlobalUni(env);
+   PROCESS_INFORMATION pi;
+   try{Need(CreateProcessW(app,new StringBuilder(command),IntPtr.Zero,IntPtr.Zero,false,0x410,e,cwd,ref si,out pi));}
+   finally{Marshal.FreeHGlobal(e);}
+   try{var p=Process.GetProcessById((int)pi.dwProcessId);var h=p.Handle;return p;}
+   finally{CloseHandle(pi.hThread);CloseHandle(pi.hProcess);}
+ }
+ public static Meta Read(string path,bool leaf){
+   using(var h=CreateFileW(path,0x80,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)){
+      Need(!h.IsInvalid);
+      byte[] a=new byte[8],id=new byte[24];Need(GetFileInformationByHandleEx(h,9,a,8));Need(GetFileInformationByHandleEx(h,18,id,24));
+      var m=new Meta{Attributes=BitConverter.ToUInt32(a,0),Tag=BitConverter.ToUInt32(a,4),PhysicalId=Convert.ToHexString(id)};
+      m.CfState=CfGetPlaceholderStateFromAttributeTag(m.Attributes,m.Tag);
+      if(!leaf){
+        byte[] root=new byte[8192];uint used;int hr=CfGetSyncRootInfoByPath(path,1,root,(uint)root.Length,out used);
+        m.RootQueryStatus=hr;m.RootRegistered=hr==0;m.RootDefinitelyAbsent=(uint)hr==0x80070176u||(uint)hr==0x80070186u;
+        if(!m.RootRegistered&&!m.RootDefinitelyAbsent)throw new InvalidOperationException("CF root status unknown");
+      }
+      if(leaf && m.CfState!=0xffffffff && (m.CfState&1)!=0){
+        byte[] b=new byte[8192];uint n;int hr=CfGetPlaceholderInfo(h,1,b,(uint)b.Length,out n);
+        if(hr!=0||n<60)throw new InvalidOperationException("CF metadata qualification failed");
+        m.OnDiskBytes=BitConverter.ToInt64(b,0);
+      }
+      return m;
+   }
+ }
+}
+"@
+    }
+    function Write-OwnJson([string]$name,$value){
+        $p=Join-Path $EvidenceDirectory $name
+        $f=[IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+        try{$b=[Text.UTF8Encoding]::new($false).GetBytes(($value|ConvertTo-Json -Depth 12));$f.Write($b)}finally{$f.Dispose()}
+        return $p
+    }
+    function FixtureEnvironment {
+        $m=[ordered]@{}
+        foreach($key in 'SystemRoot','WINDIR','COMSPEC','SystemDrive','ProgramFiles','ProgramFiles(x86)','ProgramW6432','CommonProgramFiles','ProgramData','ALLUSERSPROFILE','OS','PROCESSOR_ARCHITECTURE'){
+            $v=[Environment]::GetEnvironmentVariable($key);if($v){$m[$key]=$v}
+        }
+        foreach($key in 'TEMP','TMP','HOME','USERPROFILE'){$m[$key]=$fixture}
+        foreach($key in 'APPDATA','LOCALAPPDATA'){$m[$key]=$app}
+        $m['CLOUDSYNC_USN_ACCESS']='off';$m['CLOUDSYNC_TOKEN']=$token
+        return $m
+    }
+    function Run-FixtureCli([string[]]$Arguments,[string]$Tag){
+        $stdout=Join-Path $EvidenceDirectory "$Tag.stdout";$stderr=Join-Path $EvidenceDirectory "$Tag.stderr"
+        if((Test-Path -LiteralPath $stdout) -or (Test-Path -LiteralPath $stderr)){throw 'Fixture log collision'}
+        $envs=@{};$map=FixtureEnvironment;foreach($key in $map.Keys){$envs[$key]=$map[$key]}
+        $quoted=($Arguments|ForEach-Object {Quote-Own $_}) -join ' '
+        $p=Start-Process -FilePath $agent -ArgumentList $quoted -WorkingDirectory $fixture -UseNewEnvironment -Environment $envs -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+        try{
+            $null=$p.Handle;$birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
+            [void](Write-OwnJson "$Tag-start.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;stdout=$stdout;stderr=$stderr}))
+            if(!$p.WaitForExit(180000)){
+                [void](Write-OwnJson "$Tag-timeout-HOLD.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;stdout=$stdout;stderr=$stderr;noForce=$true;naturalExit=$null}))
+                throw "Fixture process timed out $Tag; no force"
+            }
+            [void](Write-OwnJson "$Tag-terminal.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;exit=$p.ExitCode;natural=$true;stdout=File-Pin $stdout;stderr=File-Pin $stderr}))
+            return [pscustomobject]@{Code=$p.ExitCode;Out=[IO.File]::ReadAllText($stdout);Err=[IO.File]::ReadAllText($stderr)}
+        }finally{$p.Dispose()}
+    }
+    function Quote-Own([string]$s){if($s.Contains('"') -or $s.Contains([char]0) -or $s.EndsWith('\')){throw 'Unsafe fixture argument'};return '"'+$s+'"'}
+    function Start-OwnServer([int]$Port,[string]$Phase){
+        if((Get-FileHash -LiteralPath $agent).Hash -cne $agentHash){throw 'Installed agent changed'}
+        $serverArgs=@($agent,'server','--root',$remote,'--state',$peerState,'--listen',"127.0.0.1:$Port",'--interval','1')
+        $envs=FixtureEnvironment
+        $block=([string]::Join([char]0,@($envs.Keys|Sort-Object|ForEach-Object {"$_=$($envs[$_])"})))+[char]0+[char]0
+        $p=[CsInstalledCfFixtureNative]::StartPrivateConsole($agent,(($serverArgs|ForEach-Object {Quote-Own $_}) -join ' '),$block,$fixture)
+        if($p.HasExited -or $p.Path -ine $agent){throw 'Installed server identity unavailable'}
+        $birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
+        try{
+            $proof=Write-OwnJson "$Phase-server-receipt.json" ([ordered]@{schema=1;state='OWN_FIXTURE_SERVER_PRIVATE_CONSOLE';pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;computer=$env:COMPUTERNAME;fixture=$fixture;listen="127.0.0.1:$Port"})
+            return [pscustomobject]@{Process=$p;Birth=$birth;Receipt=$proof;ReceiptSHA=(Get-FileHash -LiteralPath $proof).Hash;StopAttempted=$false}
+        }catch{
+            Write-Warning "Own server receipt HOLD; preserve exact PID $($p.Id) birth $birth fixture $fixture, no retry/force"
+            $p.Dispose();throw
+        }
+    }
+    function Wait-OwnServer($s,[int]$Port){
+        $until=[DateTime]::UtcNow.AddSeconds(30)
+        do{
+            if($s.Process.HasExited){throw 'Fixture server exited before readiness'}
+            $listeners=@(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
+            if($listeners.Count -gt 0){
+                if($listeners.Count -ne 1 -or $listeners[0].OwningProcess -ne $s.Process.Id -or $listeners[0].LocalAddress -cne '127.0.0.1'){throw 'Unexpected loopback listener; no request'}
+                try{[void](Invoke-RestMethod "http://127.0.0.1:$Port/v1/snapshot" -Headers @{Authorization="Bearer $token"} -TimeoutSec 2 -MaximumRedirection 0);return}catch{Start-Sleep -Milliseconds 250}
+            }
+            Start-Sleep -Milliseconds 250
+        }while([DateTime]::UtcNow -lt $until)
+        throw 'Own server readiness timeout'
+    }
+    function Stop-OwnServer($s){
+        if($s.StopAttempted){throw 'No server shutdown replay'}
+        $s.StopAttempted=$true
+        $psi=[Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'));$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+        $psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
+        foreach($v in '-NoProfile','-File',"$PSScriptRoot/windows-machine-fixture-console-control.ps1",'-ServerPid',[string]$s.Process.Id,'-ServerBirth',[string]$s.Birth,'-FixtureReceipt',$s.Receipt,'-ReceiptSHA',$s.ReceiptSHA){$psi.ArgumentList.Add($v)}
+        $controller=[Diagnostics.Process]::Start($psi)
+        try{$stdout=$controller.StandardOutput.ReadToEndAsync();$stderr=$controller.StandardError.ReadToEndAsync();if(!$controller.WaitForExit(45000)){throw 'Controller did not exit; preserve'}
+            $o=$stdout.GetAwaiter().GetResult();$e=$stderr.GetAwaiter().GetResult()
+            [void](Write-OwnJson ("stop-"+$s.Process.Id+'.json') ([ordered]@{controller=$controller.Id;exit=$controller.ExitCode;server=$s.Process.Id;stdout=$o;stderr=$e}))
+            if($controller.ExitCode -ne 0 -or $o.Trim() -cne 'OWN_FIXTURE_SERVER_NATURAL_EXIT_0' -or !$s.Process.HasExited -or $s.Process.ExitCode -ne 0){throw 'Own server natural shutdown unproved'}
+        }finally{$controller.Dispose()}
+    }
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+    $listener.Start();try{$port=$listener.LocalEndpoint.Port}finally{$listener.Stop()}
+    $url="http://127.0.0.1:$port";$server=$null
+    try {
+        $server=Start-OwnServer $port 'initial';Wait-OwnServer $server $port
+        $made=Run-FixtureCli @('client','--root',$local,'--state',$index,'--server',$url,'--cloud-files','--once') 'real-installed-cloud-client'
+        if($made.Code -ne 0){throw 'Installed client did not create fixture'}
+        $rootBefore=[CsInstalledCfFixtureNative]::Read($local,$false);$leafBefore=[CsInstalledCfFixtureNative]::Read($leaf,$true)
+        if(!$rootBefore.RootRegistered -or $leafBefore.CfState -eq 0xffffffff -or ($leafBefore.CfState -band 1) -eq 0 -or $leafBefore.OnDiskBytes -ne 0){throw 'Actual registered root and zero-resident leaf not proved'}
+        $sentinel=Join-Path $index 'fixture-keep.bin';[IO.File]::WriteAllBytes($sentinel,[byte[]](1,4,7));$indexPin=File-Pin $sentinel
+        Stop-OwnServer $server;$server.Process.Dispose();$server=$null
+        $census=Run-FixtureCli @('machine-uninstall-census') 'registered-root-no-server-census'
+        Assert-CensusState $census.Out $census.Code 1 'hold' 1 1 $true
+        $j=$census.Out.Trim()|ConvertFrom-Json
+        function Assert-OwnOriginalBytes([string]$Phase){
+            Assert-SnapshotEqual $remotePin (File-Pin $remoteFile) "$Phase peer bytes"
+            Assert-SnapshotEqual $localPin (File-Pin $localFile) "$Phase local bytes"
+            Assert-SnapshotEqual $indexPin (File-Pin $sentinel) "$Phase index bytes"
+        }
+        [void](Write-OwnJson 'registered-root-proof.json' ([ordered]@{fixture=$fixture;root=$rootBefore;leaf=$leafBefore;remote=$remotePin;local=$localPin;index=$indexPin;census=$j}))
+        & $OnProtectedUninstall
+        $rootAfter=[CsInstalledCfFixtureNative]::Read($local,$false);$leafAfter=[CsInstalledCfFixtureNative]::Read($leaf,$true)
+        if(($rootAfter|ConvertTo-Json -Compress) -cne ($rootBefore|ConvertTo-Json -Compress) -or ($leafAfter|ConvertTo-Json -Compress) -cne ($leafBefore|ConvertTo-Json -Compress)){throw 'Uninstall refusal changed registered root or leaf'}
+        Assert-OwnOriginalBytes 'uninstall refusal'
+        $held=Run-FixtureCli @('machine-uninstall-census') 'post-uninstall-refusal-hold-census'
+        Assert-CensusState $held.Out $held.Code 1 'hold' 1 1 $true
+        $offline=Run-FixtureCli @('detach','--root',$local) 'offline-detach-refusal'
+        if($offline.Code -ne 1){throw 'Offline detach did not return expected refusal exit'}
+        $rootOffline=[CsInstalledCfFixtureNative]::Read($local,$false);$leafOffline=[CsInstalledCfFixtureNative]::Read($leaf,$true)
+        if(($rootOffline|ConvertTo-Json -Compress) -cne ($rootBefore|ConvertTo-Json -Compress) -or ($leafOffline|ConvertTo-Json -Compress) -cne ($leafBefore|ConvertTo-Json -Compress)){throw 'Offline detach changed registered root or leaf'}
+        Assert-OwnOriginalBytes 'offline detach refusal'
+        $held=Run-FixtureCli @('machine-uninstall-census') 'post-offline-detach-hold-census'
+        Assert-CensusState $held.Out $held.Code 1 'hold' 1 1 $true
+        $server=Start-OwnServer $port 'reconnect';Wait-OwnServer $server $port
+        $detach=Run-FixtureCli @('detach','--root',$local,'--server',$url) 'own-real-online-detach'
+        if($detach.Code -ne 0 -or $detach.Out.Trim() -cne 'DETACH OK'){throw 'Own online detach not proved'}
+        $rootDone=[CsInstalledCfFixtureNative]::Read($local,$false);$leafDone=[CsInstalledCfFixtureNative]::Read($leaf,$true)
+        if(!$rootDone.RootDefinitelyAbsent -or $rootDone.PhysicalId -cne $rootBefore.PhysicalId -or $leafDone.PhysicalId -cne $leafBefore.PhysicalId -or $rootDone.CfState -ne 0 -or $leafDone.CfState -ne 0 -or ($rootDone.Attributes -band 0x441400) -ne 0 -or ($leafDone.Attributes -band 0x441400) -ne 0){throw 'Root/leaf still special or unknown'}
+        if((File-Pin $leaf).sha256 -cne $remotePin.sha256 -or (File-Pin $leaf).bytes -ne $remotePin.bytes -or (File-Pin $remoteFile).sha256 -cne $remotePin.sha256 -or (File-Pin $localFile).sha256 -cne $localPin.sha256 -or (File-Pin $sentinel).sha256 -cne $indexPin.sha256){throw 'Actual detached/restored or sentinel bytes differ'}
+        Stop-OwnServer $server;$server.Process.Dispose();$server=$null
+        $clear=Run-FixtureCli @('machine-uninstall-census') 'after-detach-census'
+        Assert-Census $clear.Out $clear.Code
+        [void](Write-OwnJson 'detached-root-leaf-proof.json' ([ordered]@{fixture=$fixture;root=$rootDone;leaf=$leafDone;localBytes=File-Pin $leaf;remote=File-Pin $remoteFile;sentinel=File-Pin $sentinel;formal='ACTUAL_INSTALLED_CF_LIFECYCLE_PASS_BEFORE_FINAL_UNINSTALL'}))
+        Write-Host "PASS actual installed CF root/leaf, witness-only refusal, bytes-restored detach; retained $fixture"
+        return [pscustomobject]@{Fixture=$fixture;Root=$local;Leaf=$leaf;RootPhysicalId=$rootDone.PhysicalId;LeafPhysicalId=$leafDone.PhysicalId;PreservedFiles=@(
+          [pscustomobject]@{Path=$leaf;Pin=(File-Pin $leaf)},
+          [pscustomobject]@{Path=$remoteFile;Pin=(File-Pin $remoteFile)},
+          [pscustomobject]@{Path=$localFile;Pin=(File-Pin $localFile)},
+          [pscustomobject]@{Path=$sentinel;Pin=(File-Pin $sentinel)}
+        )}
+    } finally {
+        # No forced process stop, no unregistration or deletion on failure.
+        if($server){
+            try{if(!$server.Process.HasExited -and !$server.StopAttempted){Stop-OwnServer $server}}
+            catch{Write-Warning 'Owned server shutdown HOLD; retain fixture and process'}
+            finally{$server.Process.Dispose()}
+        }
+    }
+}

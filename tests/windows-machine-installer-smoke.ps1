@@ -9,7 +9,8 @@ param(
  [Parameter(Mandatory,ParameterSetName='Machine')][string]$Setup,
  [Parameter(Mandatory,ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SetupSHA256,
  [Parameter(Mandatory,ParameterSetName='Machine')][string]$EvidenceDirectory,
- [Parameter(ParameterSetName='Machine')][switch]$RequireSigning
+ [Parameter(ParameterSetName='Machine')][switch]$RequireSigning,
+ [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -19,11 +20,20 @@ function Assert-EntryGate([bool]$Explicit,[string]$Expected,[string]$Actual,[boo
 function Assert-SnapshotEqual($Before,$After,[string]$Stage) {
  if(($Before|ConvertTo-Json -Depth 12 -Compress) -cne ($After|ConvertTo-Json -Depth 12 -Compress)){throw "State changed: $Stage; preserve evidence"}
 }
-function Assert-Census([string]$Json,[int]$Code) {
- if($Code -ne 0){throw 'Census exit nonzero'}
- $j=$Json|ConvertFrom-Json -AsHashtable
- if($j.Count -ne 5 -or @('schema','status','pending_owner_directories','shell_registrations','known_processes_idle'|Where-Object {!$j.Contains($_)}).Count -ne 0 -or $j.schema -ne 1 -or $j.status -cne 'clear' -or $j.pending_owner_directories -ne 0 -or $j.shell_registrations -ne 0 -or $j.known_processes_idle -isnot [bool] -or !$j.known_processes_idle){throw 'Census not clear'}
+function Assert-CensusState([string]$Json,[int]$Code,[int]$ExpectedCode,[string]$Status,[int]$OwnerCount,[int]$ShellCount,[bool]$Idle) {
+ if($Code -ne $ExpectedCode){throw 'Unexpected census exit'}
+ $doc=[System.Text.Json.JsonDocument]::Parse($Json)
+ try{
+  $root=$doc.RootElement
+  $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach($prop in $root.EnumerateObject()){if(!$names.Add($prop.Name)){throw 'Duplicate census property'}}
+  if($names.Count -ne 5 -or !$names.SetEquals([string[]]@('schema','status','pending_owner_directories','shell_registrations','known_processes_idle')) -or
+     $root.GetProperty('schema').GetInt32() -ne 1 -or $root.GetProperty('status').GetString() -cne $Status -or
+     $root.GetProperty('pending_owner_directories').GetInt32() -ne $OwnerCount -or $root.GetProperty('shell_registrations').GetInt32() -ne $ShellCount -or
+     $root.GetProperty('known_processes_idle').GetBoolean() -ne $Idle){throw 'Census state does not match exact expected values'}
+ } finally{$doc.Dispose()}
 }
+function Assert-Census([string]$Json,[int]$Code){Assert-CensusState $Json $Code 0 'clear' 0 0 $true}
 if($SelfTest){
  $passed=0
  function NeedReject([scriptblock]$Action){try{&$Action}catch{$script:passed++;return};throw 'Expected rejection'}
@@ -48,6 +58,15 @@ if($SelfTest){
  NeedReject{Assert-Census ($clear.Replace('"known_processes_idle":true','"known_processes_idle":false')) 0}
  NeedReject{Assert-Census '{"schema":1,"status":"clear"}' 0}
  NeedReject{Assert-Census ($clear.Replace('"schema":1','"schema":1,"unknown":1')) 0}
+ NeedReject{Assert-Census ($clear.Replace('"schema":1','"schema":1,"schema":1')) 0}
+ NeedReject{Assert-Census ($clear.Replace('"shell_registrations":0','"shell_registrations":"0"')) 0}
+ NeedReject{Assert-Census ($clear.Replace('"known_processes_idle":true','"known_processes_idle":"true"')) 0}
+ $hold='{"schema":1,"status":"hold","pending_owner_directories":1,"shell_registrations":1,"known_processes_idle":true}'
+ Assert-CensusState $hold 1 1 'hold' 1 1 $true;$passed++
+ NeedReject{Assert-CensusState $hold 2 1 'hold' 1 1 $true}
+ NeedReject{Assert-CensusState ($hold.Replace('"known_processes_idle":true','"known_processes_idle":false')) 1 1 'hold' 1 1 $true}
+ NeedReject{Assert-CensusState ($hold.Replace('"shell_registrations":1','"shell_registrations":"1"')) 1 1 'hold' 1 1 $true}
+ NeedReject{Assert-CensusState ($hold.Replace('"status":"hold"','"status":"hold","status":"hold"')) 1 1 'hold' 1 1 $true}
  Write-Output "PASS $passed synthetic admission/snapshot/census checks; no registry or setup operations";exit 0
 }
 # Deliberately refuse ordinary development machines. A separately reviewed clean
@@ -115,29 +134,98 @@ try{
  Assert-EntryGate ([bool]$RunDisposableMachine) $ExpectedComputerName $env:COMPUTERNAME $admin $existing (Known-Processes)
  $setupItem=Assert-Ordinary $Setup $false
  if($setupItem.Name -notmatch '^CloudSync-Setup-[\w.-]+-(x64|arm64)\.exe$' -or (Get-FileHash -LiteralPath $setupItem.FullName).Hash -ne $SetupSHA256){throw 'Artifact mismatch'}
- if($RequireSigning){$sig=Get-AuthenticodeSignature -LiteralPath $setupItem.FullName;if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate){throw 'Invalid setup signature'}}
+ $publisher=$null
+ if($RequireSigning){$sig=Get-AuthenticodeSignature -LiteralPath $setupItem.FullName;if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate){throw 'Invalid setup signature'};$publisher=$sig.SignerCertificate.Thumbprint}
  if(![IO.Path]::IsPathFullyQualified($EvidenceDirectory) -or (Test-Path -LiteralPath $EvidenceDirectory)){throw 'Fresh absolute evidence required'}
  [void](Assert-Ordinary (Split-Path -Parent $EvidenceDirectory) $true);[void](New-Item -ItemType Directory -Path $EvidenceDirectory -ErrorAction Stop)
  $before=Snapshot;Save-Evidence 'machine-before.json' $before
- $args=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=3010')
+ $setupArgs=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=3010','/LANG=english')
  $log=Join-Path $EvidenceDirectory 'install.log'
- $code=Invoke-OwnedSetup $setupItem.FullName ($args+@('/TASKS=desktopicon',"/LOG=$log")) 'install'
+ $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'install'
  if($code -ne 0){throw "Install exit $code; no retry/restart"}
  $installed=Snapshot;Save-Evidence 'machine-installed.json' $installed
  if(!$installed.marker -or $installed.installDirectory -ine $install -or !$installed.generation -or $installed.pending -or !$installed.uninstallEntry -or !$installed.shortcut -or !$installed.desktopShortcut -or !$installed.admissionLock -or $installed.currentUserSettingsPresent){throw 'Machine ownership contract not satisfied'}
  if(!$installed.generationManifest -or $installed.generationManifest.sha256 -ine $installed.generation){throw 'Generation marker/manifest mismatch'}
  foreach($id in $ids){$leaf=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};$expected=Join-Path $install "shell-generations\$($installed.generation)\$leaf";if($installed.com[$id] -ine $expected -or !(File-Pin $expected)){throw 'COM generation mismatch'}}
+ if($publisher){
+  foreach($leaf in 'CloudSyncDesktop.exe','cloudsync.exe','unins000.exe',"shell-generations\$($installed.generation)\CloudSyncShell.dll","shell-generations\$($installed.generation)\CloudSyncShellHost.exe","shell-generations\$($installed.generation)\CloudSyncThumbnail.dll"){
+   $sig=Get-AuthenticodeSignature -LiteralPath (Join-Path $install $leaf)
+   if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Thumbprint -ne $publisher){throw 'Installed signer/timestamp differs'}
+  }
+ }
  $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
  Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
  Assert-SnapshotEqual $installed (Snapshot) 'read-only census'
+ # Exercise the normal existing-generation maintenance entry. It must refuse
+ # a held real admission lock and not terminate processes or change machine
+ # state; a later same-artifact reinstallation is not a distinct-generation
+ # Explorer-loaded upgrade and is reported separately.
+ $upgradeLock=[IO.File]::Open((Join-Path $data 'MachineRegistrationV1\admission.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
+ try{
+  $upgradeLock.Lock(0,1)
+  $log=Join-Path $EvidenceDirectory 'reinstall-busy.log'
+  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'reinstall-locked'
+  if($code -eq 0 -or $code -eq 3010){throw 'Admission-denied reinstall unexpectedly proceeded'}
+  $denialLog=Get-Content -LiteralPath $log -Raw -ErrorAction Stop
+  if($denialLog -notmatch 'CloudSync is in use or its machine admission lock is not ready'){throw 'Reinstall failure not attributable to admission denial'}
+  Save-Evidence 'reinstall-denial-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='machine admission denial'})
+ }finally{$upgradeLock.Dispose()}
+ Assert-SnapshotEqual $installed (Snapshot) 'reinstall admission denial'
+ Save-Evidence 'machine-after-reinstall-denial.json' (Snapshot)
+ $log=Join-Path $EvidenceDirectory 'reinstall.log'
+ if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Original setup changed'}
+ $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'same-generation-reinstall'
+ if($code -ne 0){throw "Reinstall exit $code; preserve evidence, no restart"}
+ $reinstalled=Snapshot;Save-Evidence 'machine-reinstalled.json' $reinstalled
+ foreach($key in 'marker','installDirectory','generation','pending','uninstallEntry','installTreePresent','machineStorePresent','currentUserSettingsPresent','com','verbs','shortcut','desktopShortcut','admissionLock','generationManifest'){
+  Assert-SnapshotEqual $installed[$key] $reinstalled[$key] "reinstall stable $key"
+ }
+ foreach($name in 'cloudsync.exe','CloudSyncDesktop.exe','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){
+  Assert-SnapshotEqual $installed.files[$name] $reinstalled.files[$name] "same-generation member $name"
+ }
+ $installed=$reinstalled
+ $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
+ Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
+ Assert-SnapshotEqual $installed (Snapshot) 'reinstalled read-only census'
+ $cfProof=$null
+ if($CloudFilesLifecycle){
+  . "$PSScriptRoot/windows-machine-installed-cf-lifecycle.ps1"
+  $cfProof=Invoke-OwnedMachineCloudFilesGate $install $EvidenceDirectory {
+    $protectedBefore=Snapshot;Save-Evidence 'machine-before-root-refusal.json' $protectedBefore
+    $log=Join-Path $EvidenceDirectory 'uninstall-registered-root-refused.log'
+    $code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($setupArgs+@("/LOG=$log")) 'uninstall-registered-root'
+    if($code -eq 0 -or $code -eq 3010){throw 'Actual registered-root uninstall unexpectedly proceeded'}
+    $denialLog=Get-Content -LiteralPath $log -Raw -ErrorAction Stop
+    if($denialLog -notmatch 'CS_UNINSTALL census owner_pending=1 shell_registrations=1 known_processes_idle=true' -or $denialLog -notmatch 'CS_UNINSTALL blocked stage=census'){throw 'Uninstaller refusal not attributable to root/witness census'}
+    Save-Evidence 'root-refusal-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='exact root/witness census'})
+    $protectedAfter=Snapshot;Save-Evidence 'machine-after-root-refusal.json' $protectedAfter
+    Assert-SnapshotEqual $protectedBefore $protectedAfter 'actual registered-root refusal'
+  }
+  $installed=Snapshot;Save-Evidence 'machine-after-cf-detach.json' $installed
+ }
  # Real admission lock; not a simulated CF root. Product must refuse removal
  # without mutating fixed app files, marker, COM and shortcuts.
  $lock=[IO.File]::Open((Join-Path $data 'MachineRegistrationV1\admission.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
- try{$lock.Lock(0,1);$log=Join-Path $EvidenceDirectory 'uninstall-busy.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($args+@("/LOG=$log")) 'uninstall-locked';if($code -eq 0 -or $code -eq 3010){throw 'Admission denial did not protect install'}}finally{$lock.Dispose()}
+ try{
+  $lock.Lock(0,1);$log=Join-Path $EvidenceDirectory 'uninstall-busy.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($setupArgs+@("/LOG=$log")) 'uninstall-locked'
+  if($code -eq 0 -or $code -eq 3010){throw 'Admission denial did not protect install'}
+  $denialLog=Get-Content -LiteralPath $log -Raw -ErrorAction Stop
+  if($denialLog -notmatch 'CS_UNINSTALL blocked stage=exclusive-admission'){throw 'Uninstall failure not attributable to exclusive admission'}
+  Save-Evidence 'uninstall-denial-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='exclusive admission denial'})
+ }finally{$lock.Dispose()}
  Assert-SnapshotEqual $installed (Snapshot) 'admission refusal';Save-Evidence 'machine-after-denial.json' (Snapshot)
- $log=Join-Path $EvidenceDirectory 'uninstall.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($args+@("/LOG=$log")) 'uninstall'
+ $log=Join-Path $EvidenceDirectory 'uninstall.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($setupArgs+@("/LOG=$log")) 'uninstall'
  if($code -ne 0){throw "Uninstall exit $code; preserve evidence, no restart"}
  $after=Snapshot;Save-Evidence 'machine-after.json' $after
  Assert-SnapshotEqual $before $after 'ordinary uninstall post-state'
- Write-Output 'PASS machine smoke only: fixed global install, real census, admission refusal unchanged, normal removal. NOT full release acceptance.'
+ if($CloudFilesLifecycle){
+  if(!$cfProof -or @($cfProof.PreservedFiles).Count -ne 4){throw 'Missing real CF data-preservation receipt'}
+  $rootFinal=[CsInstalledCfFixtureNative]::Read($cfProof.Root,$false)
+  $leafFinal=[CsInstalledCfFixtureNative]::Read($cfProof.Leaf,$true)
+  if(!$rootFinal.RootDefinitelyAbsent -or $rootFinal.PhysicalId -cne $cfProof.RootPhysicalId -or $leafFinal.PhysicalId -cne $cfProof.LeafPhysicalId -or $rootFinal.CfState -ne 0 -or $leafFinal.CfState -ne 0 -or ($rootFinal.Attributes -band 0x441400) -ne 0 -or ($leafFinal.Attributes -band 0x441400) -ne 0){throw 'Final uninstall altered own detached root/leaf or identity'}
+  foreach($r in $cfProof.PreservedFiles){Assert-SnapshotEqual $r.Pin (File-Pin $r.Path) 'post-uninstall fixture bytes'}
+  Save-Evidence 'machine-final-cf-data-preserved.json' ([ordered]@{root=$rootFinal;leaf=$leafFinal;preservedFiles=$cfProof.PreservedFiles;fixture=$cfProof.Fixture;noDeletion=$true})
+ }
+ if($CloudFilesLifecycle){Write-Output 'PASS installed machine CF lifecycle: real root/leaf, witness-only refusal, own detach bytes, admission lock refusal and normal removal. Loaded distinct-generation Explorer and interactive cancel remain separate release gates.'}
+ else{Write-Output 'PASS machine smoke only: fixed global install, same-generation reinstall, real census, admission refusals unchanged, normal removal. NOT full release acceptance.'}
 }finally{$machine.Dispose();$user.Dispose()}
