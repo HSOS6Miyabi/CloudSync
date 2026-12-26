@@ -634,7 +634,7 @@ impl Client{
                 let _=rx.recv_timeout(Duration::from_millis(250));continue;
             }
             crate::pause_hydration::announce(observation,&mut paused);
-            let manual=sync.exists();if manual{let _=fs::remove_file(&sync);}
+            let manual=take_sync_request(&sync,observation.paused)?;
             let force=manual||last.elapsed()>Duration::from_secs(900);
             let mode=observer.as_ref().map(|o|o.take(force||first)).unwrap_or(Scan::Full(force||first));
             let resume=!force;
