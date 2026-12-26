@@ -389,7 +389,7 @@ pub fn connection_test<C: WpsConfig + ?Sized>(config: &C, write: bool) -> Result
 /// Explicit diagnostic on one empty test directory below a selected space.
 /// Never upload into the space itself. Only provision explicitly named random test folders.
 #[cfg(debug_assertions)]
-pub fn probe_empty_folder<C: WpsConfig + ?Sized>(config:&C, folder:&str, write:bool)->Result<()> {
+pub fn resolve_empty_probe<C: WpsConfig + ?Sized>(config:&C, folder:&str, write:bool)->Result<(i64,i64)> {
     ensure!(config.backend()=="wps" && config.option("scope")==Some("folders") &&
         folder.starts_with("CloudSync-") && folder.len()<=80 &&
         folder.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'), "stage=scope");
@@ -410,7 +410,16 @@ pub fn probe_empty_folder<C: WpsConfig + ?Sized>(config:&C, folder:&str, write:b
         created.is_none_or(|id|id==target.id) && target.fname==folder && target.parentid==0 && target.groupid==group && !target.deleted,"stage=scope");
     let before=client.observe_directory_readonly(group,target.id).map_err(|_|anyhow!("stage=listing"))?;
     ensure!(before.files.is_empty(),"stage=not-empty");
+    Ok((group,target.id))
+}
+
+#[cfg(debug_assertions)]
+pub fn probe_empty_folder<C: WpsConfig + ?Sized>(config:&C, folder:&str, write:bool)->Result<()> {
+    let (group,parent)=resolve_empty_probe(config,folder,write)?;
     if !write {println!("WPS PROBE EMPTY");return Ok(());}
+    let client=client_for(config)?;
+    let before=client.observe_directory_readonly(group,parent)?;
+    ensure!(before.files.is_empty(),"stage=not-empty");
     let nonce=uuid::Uuid::new_v4().simple().to_string();
     let mut payload=connection_test_payload(&nonce)?;
     let repeat=config.option("enable_rapid_upload")==Some("true");
@@ -419,8 +428,8 @@ pub fn probe_empty_folder<C: WpsConfig + ?Sized>(config:&C, folder:&str, write:b
         // verified original is still live. A provider may ignore small files.
         payload.resize(256*1024, b'x');
     }
-    connection_test_with_payload(&client,group,target.id,"isolated folder",&before.files,&nonce,&payload,repeat)?;
-    ensure!(client.observe_directory_readonly(group,target.id)?.files.is_empty(),"stage=cleanup-listing");
+    connection_test_with_payload(&client,group,parent,"isolated folder",&before.files,&nonce,&payload,repeat)?;
+    ensure!(client.observe_directory_readonly(group,parent)?.files.is_empty(),"stage=cleanup-listing");
     Ok(())
 }
 

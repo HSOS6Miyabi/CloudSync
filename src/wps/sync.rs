@@ -30,6 +30,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
 mod recycle_restore;
 
+#[cfg(debug_assertions)]
+mod probe_pair;
+#[cfg(debug_assertions)]
+pub use probe_pair::probe_sync_pair;
+
 const MAX_REMOTE_NODES: usize = 500_000;
 const MAX_DEPTH: usize = 96;
 
@@ -2013,6 +2018,12 @@ impl WpsSync {
         let transforms_active = client.transform_active();
         ensure!(!seed_only_ephemeral||!transforms_active,"saved-seed test requires ordinary untransformed bytes");
         enter(Stage::SignIn);
+        #[cfg(debug_assertions)]
+        let info = if probe_pair::active() {
+            ensure!(!client.transform_active() && !options.cloud_files && !cloud::owned_root(&w.root)?, "probe workspace");
+            client.login_info()?
+        } else { client.authenticate().context("sign in to WPS")? };
+        #[cfg(not(debug_assertions))]
         let info = client.authenticate().context("sign in to WPS")?;
         let mut roots=if let Some(scope)=seed_only_scope.as_ref(){
             enter(Stage::Scope);
@@ -2985,6 +2996,8 @@ impl WpsSync {
     }
 
     fn activity(path: &str, action: &str, size: u64) {
+        #[cfg(debug_assertions)]
+        if probe_pair::active() { return; }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         println!("ACTIVITY {}", serde_json::json!({"path": path, "action": action, "size": size, "time": now}));
     }
@@ -4085,6 +4098,8 @@ impl WpsSync {
         // interpreted as remote deletions.
         let mut remote=if self.seed_only_scope.is_some(){self.seed_only_snapshot()?}else{self.remote_snapshot(&rules).context("enumerate WPS drive")?};
         let mut local = self.scan_local(&rules).context("scan local WPS workspace")?;
+        #[cfg(debug_assertions)]
+        probe_pair::check_snapshot(&local, &remote, &self.baseline)?;
         recycle.project_current(&local,&remote)?;
         recycle.seal_topology(&self.baseline,&local,&remote,&self.roots)?;
         // Active intent must first protect current aliases and unproved parent
@@ -4103,10 +4118,14 @@ impl WpsSync {
                 (vec![Action::DownloadFile{path}],false)
             }
         }else{self.plan(&local,&remote,&recycle).context("plan WPS actions")?};
+        #[cfg(debug_assertions)]
+        probe_pair::check_plan(&actions)?;
         // Only planned data transfers contribute bytes. Directory metadata,
         // placeholder creation and deletes do not invent transfer progress.
         let transformed=self.client.transform_active();
         let mut explorer=ExplorerPlan::new(&self.w.root,actions.iter().filter_map(|action|{
+            #[cfg(debug_assertions)]
+            if probe_pair::active() { return None; }
             let path=action.path();
             let (size,direction)=match action{
                 Action::UploadNew{..}|Action::UpdateFile{..}=>(if transformed{None}else{Some(local.get(path)?.size)},Direction::Upload),
