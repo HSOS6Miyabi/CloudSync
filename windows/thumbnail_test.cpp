@@ -153,20 +153,32 @@ struct MockCloudMedia {
     void respond_framed(SOCKET client, const std::string& content_type, const std::string& body, const char* source, int mode) {
         std::string head = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type + "\r\n";
         if (source) head += std::string("x-cloudsync-thumbnail-source: ") + source + "\r\n";
-        bool chunked=mode==3||mode==4;
+        bool chunked=mode==3||mode==4||mode==9;
         if(chunked) head += "Transfer-Encoding: chunked\r\n";
+        else if(mode==6) head += "Content-Length: " + std::to_string(body.size()) + "\r\nContent-Length: " + std::to_string(body.size()+17) + "\r\n";
+        else if(mode==7) head += "Content-Length: " + std::to_string(body.size()) + "x\r\n";
+        else if(mode==8) head += "Content-Length: 0\r\n";
         else head += "Content-Length: " + std::to_string(mode==5?8u*1024u*1024u+1:body.size()+17) + "\r\n";
         head += "Connection: close\r\n\r\n";
         send_all(client,head.data(),head.size());
-        // Even the invalid replies contain a complete parseable JSON/PNG
-        // prefix. Only the valid framing permits that prefix to be consumed.
-        if(!chunked){send_all(client,body.data(),body.size());return;}
+        // Except the empty-body case, these replies contain a complete
+        // parseable JSON/PNG prefix. Only valid framing permits its use.
+        if(!chunked){if(mode!=8)send_all(client,body.data(),body.size());return;}
         auto send_chunk=[&](const char* data,size_t size){
             char length[32]{};sprintf_s(length,"%zx\r\n",size);send_all(client,length,strlen(length));send_all(client,data,size);send_all(client,"\r\n",2);
         };
         const size_t first=body.size()/2;
         send_chunk(body.data(),first);send_chunk(body.data()+first,body.size()-first);
-        if(mode==3)send_all(client,"0\r\n\r\n",5);
+        if(mode==9){
+            // Offer a complete PNG prefix followed by bounded repeated
+            // chunks past the real client limit, with no Content-Length.
+            // Only one 64 KiB fixture buffer is allocated. The client must
+            // reject the response instead of decoding its valid PNG prefix.
+            const std::string padding(64u*1024u,'\0');
+            for(size_t offered=body.size();offered<=8u*1024u*1024u;offered+=padding.size())
+                send_chunk(padding.data(),padding.size());
+        }
+        if(mode==3||mode==9)send_all(client,"0\r\n\r\n",5);
     }
     std::string snapshot_body() const {
         std::string hash(64, 'a');
@@ -214,7 +226,7 @@ struct MockCloudMedia {
             }
             if (path.find("path=photo.jpg") != std::string::npos) {
                 auto image=std::string(reinterpret_cast<const char*>(png.data()),png.size());int mode=body_mode.load();
-                if(mode>=2&&mode<=5)respond_framed(client,"image/png",image,"cloud",mode);
+                if(mode>=2&&mode<=9)respond_framed(client,"image/png",image,"cloud",mode);
                 else respond(client, 200, "OK", "image/png", image, "cloud");
             } else {
                 respond(client, 404, "Not Found", "text/plain", "no local or cloud thumbnail");
@@ -422,7 +434,7 @@ int wmain(int argc, wchar_t** argv) {
         // 4b. Real private transport body framing: matching JSON/PNG bytes
         // alone do not authorize use of a truncated HTTP response. Complete
         // chunked responses must remain compatible with the same route.
-        for(int mode:{1,2,3,4,5}){
+        for(int mode:{1,2,3,4,5,6,7,8,9}){
             auto before_snapshot=mock.snapshot_hits.load(),before_thumb=mock.thumbnail_hits.load();mock.body_mode.store(mode);
             auto provider=make_provider(get_class);ComPtr<IShellItem> item;
             check(SHCreateItemFromParsingName(photo.c_str(),nullptr,IID_PPV_ARGS(&item)));check(provider.initialize(item.Get()));
@@ -430,12 +442,12 @@ int wmain(int argc, wchar_t** argv) {
             auto hr=provider.provider->GetThumbnail(256,&bitmap,&alpha);
             mock.body_mode.store(0);
             if(mode==3){check(hr);check_bitmap(bitmap,64,32);DeleteObject(bitmap);}
-            else{require(FAILED(hr)&&bitmap==nullptr,"incomplete or overlimit cloud response returned a bitmap");}
+            else{require(FAILED(hr)&&bitmap==nullptr,"invalid, incomplete, empty or overlimit cloud response returned a bitmap");}
             require(mock.snapshot_hits.load()==before_snapshot+1,"unexpected framing snapshot count");
             require(mock.thumbnail_hits.load()==before_thumb+(mode==1?0:1),"incomplete snapshot triggered thumbnail request or unexpected count");
             require(mock.auth_failures.load()==0,"framing fixture authorization changed");
         }
-        std::cout << "THUMBNAIL_HTTP_COMPLETION_PASS bad_snapshot=1 bad_thumbnail=3 valid_chunked=1 offline_fallback=0\n";
+        std::cout << "THUMBNAIL_HTTP_COMPLETION_PASS bad_snapshot=1 denied_thumbnail=7 valid_chunked=1 denied_no_bitmap=8 duplicate_conflicting_length=1 malformed_length=1 empty_length=1 overcap_chunked=1\n";
         std::cout << "PASS: cloud thumbnail fetch (snapshot + version-bound 256px request), bearer auth, offline-placeholder no-hydration failure, local WIC fallback, local-first inside WPS root\n";
 
         // 5. Live Shell path: IShellItemImageFactory resolves the registered
