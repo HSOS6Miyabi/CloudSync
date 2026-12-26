@@ -69,6 +69,7 @@ jobs:
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::shared_full_refresh_does_not_prune_owner_history' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::shared_full_refresh_preserves_owner_expired_uploads' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final' || '' }}
@@ -119,6 +120,7 @@ jobs:
               'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
               'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
               'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
+              'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage',
               'server::shared_full_refresh_does_not_prune_owner_history',
               'server::shared_full_refresh_preserves_owner_expired_uploads',
               'server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final',
@@ -131,12 +133,29 @@ jobs:
           $failed = $false
           $PSNativeCommandUseErrorActionPreference = $false
           foreach ($test in $tests) {
-            $output = @(cargo test --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $extra = @()
+            if ($test -ceq 'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage') { $extra = @('--nocapture') }
+            $output = @(cargo test --lib $test -- --exact --test-threads=1 @extra 2>&1 | ForEach-Object { $_.ToString() })
             $code = $LASTEXITCODE
             $output | Write-Output
             if ($code -ne 0 -or !($output -match '^running 1 test$') -or !($output -match '^test result: ok\. 1 passed; 0 failed;')) {
               $failed = $true
               Write-Warning "Required exact owned fixture failed or was not executed: $test"
+            }
+            if ($test -ceq 'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage') {
+              $prefix = 'test ' + $test + ' ... '
+              $marked = @($output | ForEach-Object { if ($_.StartsWith($prefix)) { $_.Substring($prefix.Length) } else { $_ } } | Where-Object { $_.StartsWith('OWN_SERVER_FRESH_OWNER ') })
+              $proof = if ($marked.Count -eq 1) { [regex]::Match($marked[0], '^OWN_SERVER_FRESH_OWNER reference_owner_matches_user=(true|false|unknown) reference_acl_qualified=(true|false) legacy_refusal_exercised=(true|false)$') } else { $null }
+              if ($null -eq $proof -or !$proof.Success) {
+                $failed = $true
+                Write-Warning 'Owned server fresh-owner evidence missing or malformed'
+              } else {
+                $owner = $proof.Groups[1].Value; $qualified = $proof.Groups[2].Value; $legacy = $proof.Groups[3].Value
+                if ($qualified -ceq $legacy -or ($owner -ceq 'false' -and $qualified -ceq 'true') -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+                  $failed = $true
+                  Write-Warning 'Owned server fresh-owner evidence inconsistent'
+                }
+              }
             }
           }
           if ($failed) { exit 1 }
@@ -426,6 +445,7 @@ jobs:
           --skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry
           --skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write
           --skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold
+          --skip server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage
           --skip server::shared_full_refresh_does_not_prune_owner_history
           --skip server::shared_full_refresh_preserves_owner_expired_uploads
           --skip server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final
@@ -475,6 +495,7 @@ jobs:
               'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
               'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
               'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
+              'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage',
               'server::shared_full_refresh_does_not_prune_owner_history',
               'server::shared_full_refresh_preserves_owner_expired_uploads',
               'server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final',
@@ -486,12 +507,29 @@ jobs:
           $failed = $false
           $PSNativeCommandUseErrorActionPreference = $false
           foreach ($test in $tests) {
-            $output = @(cargo test --target aarch64-pc-windows-msvc --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $extra = @()
+            if ($test -ceq 'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage') { $extra = @('--nocapture') }
+            $output = @(cargo test --target aarch64-pc-windows-msvc --lib $test -- --exact --test-threads=1 @extra 2>&1 | ForEach-Object { $_.ToString() })
             $code = $LASTEXITCODE
             $output | Write-Output
             if ($code -ne 0 -or !($output -match '^running 1 test$') -or !($output -match '^test result: ok\. 1 passed; 0 failed;')) {
               $failed = $true
               Write-Warning "Required exact owned fixture failed or was not executed: $test"
+            }
+            if ($test -ceq 'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage') {
+              $prefix = 'test ' + $test + ' ... '
+              $marked = @($output | ForEach-Object { if ($_.StartsWith($prefix)) { $_.Substring($prefix.Length) } else { $_ } } | Where-Object { $_.StartsWith('OWN_SERVER_FRESH_OWNER ') })
+              $proof = if ($marked.Count -eq 1) { [regex]::Match($marked[0], '^OWN_SERVER_FRESH_OWNER reference_owner_matches_user=(true|false|unknown) reference_acl_qualified=(true|false) legacy_refusal_exercised=(true|false)$') } else { $null }
+              if ($null -eq $proof -or !$proof.Success) {
+                $failed = $true
+                Write-Warning 'Owned server fresh-owner evidence missing or malformed'
+              } else {
+                $owner = $proof.Groups[1].Value; $qualified = $proof.Groups[2].Value; $legacy = $proof.Groups[3].Value
+                if ($qualified -ceq $legacy -or ($owner -ceq 'false' -and $qualified -ceq 'true') -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+                  $failed = $true
+                  Write-Warning 'Owned server fresh-owner evidence inconsistent'
+                }
+              }
             }
           }
           if ($failed) { exit 1 }

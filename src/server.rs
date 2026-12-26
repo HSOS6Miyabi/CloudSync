@@ -1962,6 +1962,8 @@ fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Res
     let ordinary=OpenOptions::new().read(true).write(true).create_new(true).open(&reference)?;
     let expected=secure::fixture_server_group_dacl(&ordinary)?;
     let ordinary_qualified=secure::acl_fingerprint_handle(&ordinary).is_ok();
+    let ordinary_owner_matches_user=secure::fixture_server_owner_matches_user(&ordinary);
+    ensure!(!ordinary_qualified||ordinary_owner_matches_user!=Some(false),"ordinary reference qualification inconsistent");
     drop(ordinary);
     let payload=b"owned native upload owner fixture";
     let manifest=manifest(&payload[..])?;
@@ -1991,6 +1993,7 @@ fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Res
     drop(fresh);
     // The existing stage guard still refuses an independently created
     // original, if that native ACL qualification failure exists.
+    let mut legacy_refusal_exercised=false;
     if !ordinary_qualified{
         let manifest=crate::model::manifest(&payload[..])?;
         let m=Mutation{id:digest(b"owned legacy stage refusal"),path:"legacy.bin".into(),epoch:u.mutation.epoch.clone(),basis:0,entry:manifest.entry()};
@@ -2002,7 +2005,11 @@ fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Res
         let _upload=server.upload_lock(&m.id)?.write().unwrap();let _db=server.db.lock().unwrap();
         ensure!(server.prepare_independent_upload_publish(&legacy).is_err(),"existing unqualified upload owner accepted");
         ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound)&&fs::read(&stage)?==payload&&file_key(&stage,&fs::symlink_metadata(&stage)?)==old_id,"unqualified existing stage changed");
+        legacy_refusal_exercised=true;
     }
     ensure!(fs::symlink_metadata(root.join("sample.bin")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fixture published live file");
+    ensure!(legacy_refusal_exercised!=ordinary_qualified,"legacy refusal branch not qualified");
+    let owner=match ordinary_owner_matches_user{Some(true)=>"true",Some(false)=>"false",None=>"unknown"};
+    println!("OWN_SERVER_FRESH_OWNER reference_owner_matches_user={} reference_acl_qualified={} legacy_refusal_exercised={}",owner,ordinary_qualified,legacy_refusal_exercised);
     drop(server);t.disable_cleanup(false);Ok(())
 }

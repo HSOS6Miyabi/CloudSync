@@ -402,6 +402,17 @@
    create_server_fresh_child(p,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_ATTRIBUTE_TEMPORARY)
   }
   #[cfg(test)]
+  pub(crate) fn fixture_server_owner_matches_user(f:&File)->Option<bool>{
+   let user=user_sid().ok()?;
+   unsafe{
+    let(mut owner,mut sd):(PSID,*mut c_void)=(null_mut(),null_mut());
+    let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION,&mut owner,null_mut(),null_mut(),null_mut(),&mut sd);
+    let _d=Local(sd);
+    if err!=0||sd.is_null()||owner.is_null()||IsValidSid(owner)==0{return None;}
+    Some(EqualSid(owner,user.sid)!=0)
+   }
+  }
+  #[cfg(test)]
   pub(crate) fn fixture_server_group_dacl(f:&File)->Result<Vec<u16>>{
    use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
