@@ -489,6 +489,57 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
+#ifdef CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS
+namespace {
+struct HostedAdmissionScope{
+    std::wstring path;
+    BY_HANDLE_FILE_INFORMATION physical;
+};
+thread_local std::unique_ptr<HostedAdmissionScope> hosted_admission_scope;
+bool hosted_admission_matches(const wchar_t* root) noexcept{
+    try{
+        if(!hosted_admission_scope||!same_path(shell_path(root),hosted_admission_scope->path))return false;
+        auto a=folder_id(root),b=hosted_admission_scope->physical;
+        return a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow;
+    }catch(...){return false;}
+}
+bool hosted_token_user(HANDLE token,std::vector<uint8_t>& data){
+    DWORD required=0;
+    if(GetTokenInformation(token,TokenUser,nullptr,0,&required)||GetLastError()!=ERROR_INSUFFICIENT_BUFFER||
+       required<sizeof(TOKEN_USER)||required>65536)return false;
+    data.resize(required);
+    return GetTokenInformation(token,TokenUser,data.data(),required,&required)!=FALSE&&required>=sizeof(TOKEN_USER);
+}
+void hosted_admission_observe(std::wstring const& id,bool existing) noexcept{
+    try{
+        Handle process{nullptr};
+        std::vector<uint8_t> a,b;
+        const bool known=OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&process.h)&&
+            hosted_token_user(process.h,a)&&hosted_token_user(GetCurrentThreadEffectiveToken(),b);
+        int same=-1;
+        if(known){
+            auto pa=reinterpret_cast<TOKEN_USER*>(a.data())->User.Sid;
+            auto pb=reinterpret_cast<TOKEN_USER*>(b.data())->User.Sid;
+            if(pa&&pb&&IsValidSid(pa)&&IsValidSid(pb))same=EqualSid(pa,pb)?1:0;
+        }
+        int supported=-1;
+        try{supported=StorageProviderSyncRootManager::IsSupported()?1:0;}catch(...){}
+        std::fprintf(stderr,"HOSTED_REGISTRATION_ADMISSION existing=%d token_user_equal=%d id_length=%zu id_within_limit=%d supported=%d\n",
+                     int(existing),same,id.size(),int(id.size()<=174),supported);
+    }catch(...){std::fprintf(stderr,"HOSTED_REGISTRATION_ADMISSION observation=unavailable\n");}
+}
+}
+extern "C" int32_t cs_begin_owned_hosted_registration_admission(const wchar_t* root){
+    try{
+        if(!root||!*root||hosted_admission_scope)return E_ACCESSDENIED;
+        const auto physical=folder_id(root);
+        if(!(physical.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(physical.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return E_ACCESSDENIED;
+        hosted_admission_scope=std::make_unique<HostedAdmissionScope>(HostedAdmissionScope{shell_path(root),physical});
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
+extern "C" void cs_end_owned_hosted_registration_admission(){hosted_admission_scope.reset();}
+#endif
 extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration){
     const char* operation="initialize";
     try{
@@ -496,6 +547,10 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
         auto id=root_id(root);
         operation="read existing registration";
         const bool existing=registry_root(id,root);
+#ifdef CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS
+        const bool observe_admission=hosted_admission_matches(root);
+        if(observe_admission)hosted_admission_observe(id,existing);
+#endif
         ScopeIcons scope_icons;
         const bool qualified_icons=new_scope_registration==1&&installed_scope_icons(scope_icons);
         if(existing){
@@ -540,12 +595,22 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
         }
         operation="register sync root";
         for(int attempt=0;attempt<3;++attempt){
+#ifdef CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS
+            bool register_returned=false;
+#endif
             try{
                 StorageProviderSyncRootManager::Register(info);
+#ifdef CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS
+                register_returned=true;
+                if(observe_admission)std::fprintf(stderr,"HOSTED_REGISTRATION_ADMISSION register_hresult=0x00000000\n");
+#endif
                 operation="verify registry";
                 if(registry_root(id,root))return S_OK;
                 throw_hresult(E_FAIL);
             }catch(hresult_error const& e){
+#ifdef CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS
+                if(observe_admission&&!register_returned)std::fprintf(stderr,"HOSTED_REGISTRATION_ADMISSION register_hresult=0x%08lx\n",static_cast<unsigned long>(e.code().value));
+#endif
                 shell_error(operation,e);
                 if(attempt==2)throw;
                 Sleep(250*(attempt+1));

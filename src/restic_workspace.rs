@@ -696,8 +696,12 @@ mod tests{
             let id=cloud::file_id(&canonical).unwrap();
             (canonical,id)
         };
+        #[cfg(feature="owned-hosted-registration-witness")]
+        let admission=cloud::begin_owned_hosted_registration_admission(&witness_root,&witness_id);
         let mounted=Mounted::open(&root,&t.path().join("state"),&cfg,password,"mount-test").unwrap();
         mounted.attach(Some(&snap.id),"workspace").unwrap();
+        #[cfg(feature="owned-hosted-registration-witness")]
+        drop(admission);
         #[cfg(feature="owned-hosted-registration-witness")]
         {
             eprintln!("HOSTED_REGISTRATION_WITNESS_CHECKPOINT phase=after_attach");

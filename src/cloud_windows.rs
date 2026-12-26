@@ -56,6 +56,29 @@ extern "C"{
 #[derive(Serialize,Deserialize)]
 struct Identity{provider:String,path:String,entry:Entry}
 #[cfg(all(test,feature="owned-hosted-registration-witness"))]
+pub(crate) struct OwnedHostedRegistrationAdmission(std::marker::PhantomData<std::rc::Rc<()>>);
+#[cfg(all(test,feature="owned-hosted-registration-witness"))]
+impl Drop for OwnedHostedRegistrationAdmission{
+    fn drop(&mut self){
+        extern "C"{fn cs_end_owned_hosted_registration_admission();}
+        unsafe{cs_end_owned_hosted_registration_admission();}
+    }
+}
+#[cfg(all(test,feature="owned-hosted-registration-witness"))]
+pub(crate) fn begin_owned_hosted_registration_admission(root:&Path,original_id:&str)->Option<OwnedHostedRegistrationAdmission>{
+    if !["GITHUB_ACTIONS","RUNNER_ENVIRONMENT","CLOUDSYNC_CFAPI_TEST","CLOUDSYNC_HOSTED_REGISTRATION_WITNESS"]
+        .iter().zip(["true","github-hosted","1","1"]).all(|(&key,value)|std::env::var(key).as_deref()==Ok(value))||
+        root.canonicalize().ok().as_deref()!=Some(root)||file_id(root).ok().as_deref()!=Some(original_id){
+        eprintln!("HOSTED_REGISTRATION_ADMISSION scope=unqualified");return None;
+    }
+    extern "C"{fn cs_begin_owned_hosted_registration_admission(root:*const u16)->i32;}
+    if unsafe{cs_begin_owned_hosted_registration_admission(wide(root).as_ptr())}!=0{
+        eprintln!("HOSTED_REGISTRATION_ADMISSION scope=unavailable");return None;
+    }
+    eprintln!("HOSTED_REGISTRATION_ADMISSION scope=armed_same_thread");
+    Some(OwnedHostedRegistrationAdmission(std::marker::PhantomData))
+}
+#[cfg(all(test,feature="owned-hosted-registration-witness"))]
 pub(crate) fn observe_owned_hosted_registration(root:&Path,original_id:&str){
     // Called only by the synthetic Restic test, with its original physical ID.
     if !["GITHUB_ACTIONS","RUNNER_ENVIRONMENT","CLOUDSYNC_CFAPI_TEST","CLOUDSYNC_HOSTED_REGISTRATION_WITNESS"]
