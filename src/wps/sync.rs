@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
+mod recycle_restore;
+
 const MAX_REMOTE_NODES: usize = 500_000;
 const MAX_DEPTH: usize = 96;
 
@@ -109,6 +112,30 @@ pub(crate) fn wps_recycle_capabilities_v1()->WpsRecycleCapabilitiesV1{
     WpsRecycleCapabilitiesV1{schema:1,provider:"wps",explicit_off:true,
         local_recycle_exact:false,remote_recycle_exact:false,recycle_restore_exact:false,
         remote_permanent_exact:false,restore_status:"unsupported"}
+}
+// Final mutation routing is independent of the planner. An explicit recycle
+// request can never reach the legacy permanent-unlink branch. Off also rejects
+// a stale/internal delete action before opening any path or changing baseline.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum LocalDeleteDispatch{LegacyPermanent,RecycleOnly}
+fn local_delete_dispatch(enabled:bool,explicit_recycle:bool,placeholder:bool)->Result<LocalDeleteDispatch>{
+    ensure!(enabled,"WPS local deletion is disabled; file retained");
+    if explicit_recycle{
+        ensure!(!placeholder,"WPS local recycle of cloud placeholders is not qualified");
+        Ok(LocalDeleteDispatch::RecycleOnly)
+    }else{Ok(LocalDeleteDispatch::LegacyPermanent)}
+}
+#[cfg(test)]
+#[test]
+fn local_delete_dispatch_never_downgrades_recycle_or_disabled_policy(){
+    for enabled in [false,true]{for recycle in [false,true]{for placeholder in [false,true]{
+        let actual=local_delete_dispatch(enabled,recycle,placeholder);
+        match (enabled,recycle,placeholder){
+            (false,_,_)|(true,true,true)=>assert!(actual.is_err()),
+            (true,true,false)=>assert_eq!(actual.unwrap(),LocalDeleteDispatch::RecycleOnly),
+            (true,false,_)=>assert_eq!(actual.unwrap(),LocalDeleteDispatch::LegacyPermanent),
+        }
+    }}}
 }
 fn explicit_delete_mode(config:&Config,key:&str,legacy_key:&str)->Result<Option<ExplicitDeleteMode>>{
     let Some(value)=config.options.get(key) else{return Ok(None)};
@@ -1009,6 +1036,8 @@ impl LocalRecycleShield{
     }
     fn load(db:&Connection)->Result<Self>{
         let mut result=Self::default();
+        #[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
+        recycle_restore::check_history(db)?;
         let schema:Option<(String,String)>=db.query_row("SELECT type,sql FROM sqlite_master WHERE name='wps_local_recycle_intent_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((kind,sql))=schema else{return Ok(result)};
         ensure!(kind=="table"&&sql==LOCAL_RECYCLE_SHIELD_DDL,"WPS recycle journal exact schema differs; refusing reconciliation");
@@ -3477,7 +3506,7 @@ impl WpsSync {
     /// placeholder for that version. Remove it through Cloud Filter so no
     /// hydration or ordinary file deletion is involved.
     fn apply_delete_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>) -> Result<()> {
-        ensure!(!self.explicit_local_recycle_requested,"WPS local recycle of cloud placeholders is not qualified");
+        let _route=local_delete_dispatch(self.options.delete_local,self.explicit_local_recycle_requested,true)?;
         let Some(base) = self.baseline.get(path).cloned() else { return Ok(()) };
         if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,None)?;}
         let le = local.get(path).with_context(|| format!("missing local entry for placeholder delete {path}"))?;
@@ -3628,19 +3657,17 @@ impl WpsSync {
                 if base.remote_id == 0 || base.group_id == 0 {
                     bail!("refusing to delete protected WPS root {path}");
                 }
-                if self.seed_only_scope.is_none(){
-                    let observed=remote.get(&path).context("WPS planned delete snapshot identity unavailable")?;
-                    ensure!(!observed.is_root&&observed.kind==base.kind&&observed.group_id==base.group_id&&
-                        observed.parent_id==base.parent_id&&observed.id==base.remote_id&&observed.remote_name==base.remote_name,
-                        "WPS planned delete snapshot target differs");
-                    ensure_pending_upload_action_clear(&self.db,&path,observed.group_id,observed.parent_id,&observed.remote_name,observed.id,
-                        (base.kind=="dir").then_some((remote,true)))?;
-                }
                 // The selected snapshot is filtered: it cannot prove absence
                 // of excluded/hidden descendants. No raw terminal recursive
                 // proof/atomic provider condition exists in this path.
                 ensure!(!remote_directory_delete&&base.kind!="dir",
                     "WPS recursive remote directory deletion is not qualified; folder retained");
+                let observed=remote.get(&path).context("WPS planned delete snapshot identity unavailable")?;
+                verify_remote_delete(self.options.delete_remote, &base, observed)?;
+                if self.seed_only_scope.is_none(){
+                    ensure_pending_upload_action_clear(&self.db,&path,observed.group_id,observed.parent_id,&observed.remote_name,observed.id,
+                        (base.kind=="dir").then_some((remote,true)))?;
+                }
                 // Explicit legacy single-file delete remains non-atomic.
                 self.client.delete_node(base.group_id, base.remote_id).with_context(|| format!("delete WPS item {path}"))?;
                 self.confirm_remote_deleted(base.group_id, base.parent_id, base.remote_id, &path)?;
@@ -3650,6 +3677,7 @@ impl WpsSync {
                 Ok(())
             }
             Action::DeleteLocalFile { path } | Action::DeleteLocalDir { path } => {
+                let route=local_delete_dispatch(self.options.delete_local,self.explicit_local_recycle_requested,false)?;
                 let base = self.baseline.get(&path).cloned().with_context(|| format!("missing baseline for local delete {path}"))?;
                 if self.seed_only_scope.is_none(){
                     ensure_pending_upload_action_clear(&self.db,&path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
@@ -3669,12 +3697,12 @@ impl WpsSync {
                 } else {
                     ensure!(!local_directory_delete&&le.kind == "file", "local path changed type since scan: {path}");
                     ensure!(!metadata.file_type().is_symlink(), "refusing to remove symlinked file {path}");
-                    if self.explicit_local_recycle_requested{
+                    if route==LocalDeleteDispatch::RecycleOnly{
                         #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
                         {
-                            let capability=self.local_recycle_capability.take().context("WPS local recycle owner authority unavailable")?;
+                            let mut capability=self.local_recycle_capability.take().context("WPS local recycle owner authority unavailable")?;
                             let raw=serde_json::to_string(&base)?;
-                            let status=crate::wps_local_recycle_host_adapter::execute_qualified(&mut self.db,capability,&path,&dest,
+                            let status=crate::wps_local_recycle_host_adapter::execute_qualified(&mut self.db,&mut capability,&path,&dest,
                                 base.group_id,base.parent_id,base.remote_id,base.fver,&base.remote_name,&raw,
                                 &base.local_file_key,&le.hash,le.size)?;
                             bail!("WPS local recycle disposition {:?}; prior baseline and intent retained; no replay",status);
@@ -4873,6 +4901,41 @@ mod restore_remote_upload_classification_tests{
         assert!(planned_upload_target(path,true,Some(&node)).is_err());
         assert!(planned_upload_target(path,false,Some(&node)).is_err());
     }
+}
+
+// Recheck the selected snapshot at dispatch. This cannot protect against a
+// provider-side change after enumeration without a conditional delete API.
+fn verify_remote_delete(enabled: bool, base: &Baseline, node: &RemoteNode) -> Result<()> {
+    ensure!(enabled, "WPS remote deletion is disabled; item retained");
+    ensure!(
+        !node.is_root && node.kind == "file" && node.group_id > 0 && node.id > 0
+            && node.fver > 0 && node.parent_id == base.parent_id
+            && node.remote_name == base.remote_name && matches_base_remote(base, node),
+        "WPS planned delete snapshot target or version differs"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn remote_delete_requires_enabled_policy_and_exact_snapshot() {
+    let file = WpsFile {
+        id: 51, groupid: 1, parentid: 11, fname: "item".into(), ftype: "file".into(),
+        fsize: 7, fver: 2, mtime: 12, fsha: "a".repeat(40), ..WpsFile::default()
+    };
+    let local = Entry { kind: "file".into(), size: 7, ..Entry::default() };
+    let mut base = Baseline::from_parts(&local, &file, 11);
+    let mut node = RemoteNode::from_file("root/item".into(), &file, 11, false);
+    verify_remote_delete(true, &base, &node).unwrap();
+    assert!(verify_remote_delete(false, &base, &node).is_err());
+    node.id += 1;
+    assert!(verify_remote_delete(true, &base, &node).is_err());
+    node.id = file.id;
+    node.fver += 1;
+    assert!(verify_remote_delete(true, &base, &node).is_err());
+    base.fver = 0;
+    node.fver = 0;
+    assert!(verify_remote_delete(true, &base, &node).is_err());
 }
 
 fn matches_base_remote(base: &Baseline, node: &RemoteNode) -> bool {

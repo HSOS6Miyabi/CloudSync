@@ -66,6 +66,35 @@ fn recalc(file:&mut fs::File,size:u64,hash:&str)->Result<()>{
     ensure!(got.size==size&&got.digest==hash,"WPS recycle source content changed");
     file.seek(SeekFrom::Start(0))?;Ok(())
 }
+// A future fixture owner must retain the original source handle and pinned
+// parent across the whole external round trip. Reopen the original name
+// without following a final reparse point and deny writes/deletes until the
+// audit transaction completes. A new file with identical bytes cannot pass.
+impl QualifiedLocalRecycle {
+    pub(crate) fn with_restored_original(
+        &self,
+        audit: impl FnOnce(&str, &str, &str, String, &str, u64) -> Result<()>,
+    ) -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        let dest = &self.exact_path;
+        ensure!(dest.is_absolute(), "WPS restore requires an absolute original path");
+        crate::managed_local_security::private_dir(dest.parent().context("WPS restore parent unavailable")?)?;
+        crate::managed_local_security::local_ntfs(dest)?;
+        crate::managed_local_security::ordinary(dest, false)?;
+        let mut restored = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(dest)?;
+        let (key, volume, id) = held_keys(&restored)?;
+        ensure!(key == self.legacy_key && volume == self.full_volume && id == self.full_file_id
+            && volume > 0 && id != [0;16] && held_keys(&self.source)? == (key.clone(), volume, id),
+            "WPS restored path does not reference the held original");
+        recalc(&mut restored, self.size, &self.hash)?;
+        let full = format!("{volume:016x}:{}", id.iter().map(|b|format!("{b:02x}")).collect::<String>());
+        audit(&self.logical_path, &self.owned_scope, &key, full, &self.hash, self.size)
+    }
+}
 fn verify_baseline(tx:&Connection,i:&Intent)->Result<()>{
     let binding:Option<String>=tx.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0)).optional()?;
     let data:Option<String>=tx.query_row("SELECT data FROM wps_base WHERE path=?1",[&i.path],|r|r.get(0)).optional()?;
@@ -115,7 +144,7 @@ fn record(db:&mut Connection,i:&Intent,status:Disposition,receipt:Option<&str>)-
     tx.commit()?;Ok(())
 }
 pub(crate) fn execute_qualified(
-    db:&mut Connection, mut owner:QualifiedLocalRecycle, path:&str,dest:&Path,
+    db:&mut Connection, owner:&mut QualifiedLocalRecycle, path:&str,dest:&Path,
     group:i64,parent:i64,remote_id:i64,remote_ver:i64,remote_name:&str,
     raw_prior_baseline:&str,expected_legacy:&str,expected_hash:&str,expected_size:u64,
 )->Result<RecycleDispositionReceipt>{
@@ -195,6 +224,47 @@ mod tests{
             assert!(arm(&mut db,&i).is_err());
             assert_eq!(db.query_row("SELECT phase FROM wps_local_recycle_intent_v1",[],|r|r.get::<_,String>(0)).unwrap(),status.phase());
             assert_eq!(db.query_row("SELECT data FROM wps_base",[],|r|r.get::<_,String>(0)).unwrap(),i.base_data);
+        }
+    }
+    #[test]
+    fn observed_recycle_digest_survives_disk_reopen_but_is_not_restore_locator(){
+        // Own synthetic file-backed SQLite only. No Windows Shell/provider call
+        // and no durable real PIDL; the digest is deliberately synthetic.
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("recycle-observed.sqlite");
+        let i=Intent{path:"root/file".into(),scope:"a".repeat(64),group:1,parent:2,remote_id:3,remote_ver:4,
+            remote_name:"file".into(),base_data:"synthetic prior raw".into(),local_key:"1:2".into(),
+            full_key:"0000000000000001:02020202020202020202020202020202".into(),
+            hash:"b".repeat(64),size:5,nonce:"c".repeat(32)};
+        let digest="d".repeat(64);
+        {
+            let mut db=Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL);").unwrap();
+            db.execute("INSERT INTO wps_meta VALUES('binding',?1)",[&i.scope]).unwrap();
+            db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![i.path,i.base_data]).unwrap();
+            arm(&mut db,&i).unwrap();
+            record(&mut db,&i,Disposition::Observed,Some(digest.as_str())).unwrap();
+        }
+        {
+            let mut db=Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA synchronous=FULL;").unwrap();
+            // The real durable schema stores identity and digest, never a
+            // replayable locator. Same bytes/name is not original restore.
+            let fields:Vec<String>={let mut q=db.prepare("PRAGMA table_info(wps_local_recycle_intent_v1)").unwrap();
+                let mapped=q.query_map([],|r|r.get::<_,String>(1)).unwrap(); mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()};
+            assert_eq!(fields.iter().map(String::as_str).collect::<Vec<_>>(),vec!["path","scope","group_id","parent_id","remote_id","remote_ver","remote_name",
+                "base_data","local_key","full_key","hash","size","nonce","phase","receipt_digest"]);
+            let current:(String,i64,i64,i64,i64,String,String,String,String)=db.query_row(
+                "SELECT scope,group_id,parent_id,remote_id,remote_ver,local_key,full_key,phase,receipt_digest FROM wps_local_recycle_intent_v1",
+                [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).unwrap();
+            assert_eq!(current,(i.scope.clone(),i.group,i.parent,i.remote_id,i.remote_ver,i.local_key.clone(),i.full_key.clone(),
+                "observed-current-only".to_string(),digest.clone()));
+            assert_eq!(db.query_row("SELECT data FROM wps_base WHERE path=?1",[&i.path],|r|r.get::<_,String>(0)).unwrap(),i.base_data);
+            assert!(arm(&mut db,&i).is_err());
+            assert!(record(&mut db,&i,Disposition::Observed,Some(digest.as_str())).is_err());
+            let mut alias=i.clone();alias.path="root/restored-alias".into();alias.nonce="e".repeat(32);
+            db.execute("INSERT INTO wps_base VALUES(?1,?2)",params![alias.path,alias.base_data]).unwrap();
+            assert!(arm(&mut db,&alias).is_err());
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_local_recycle_intent_v1",[],|r|r.get::<_,i64>(0)).unwrap(),1);
         }
     }
     #[test]
