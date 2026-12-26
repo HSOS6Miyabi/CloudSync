@@ -418,9 +418,13 @@ fn local_thumbnail_observation(w:&crate::model::Workspace,v:&Version,before:&Ent
 fn recheck_thumbnail_observation(initial:&LocalThumbnailObservation,current:Result<LocalThumbnailObservation,LocalPreviewMetadata>)->Result<(),LocalPreviewMetadata>{
     if &current?==initial{Ok(())}else{Err(LocalPreviewMetadata::Changed)}
 }
+async fn thumbnail_blocking<T:Send+'static>(permit:&Arc<tokio::sync::OwnedSemaphorePermit>,work:impl FnOnce()->T+Send+'static)->Result<T,tokio::task::JoinError>{
+    let permit=permit.clone();
+    tokio::task::spawn_blocking(move||{let _permit=permit;work()}).await
+}
 async fn local_preview_metadata(server:&Server,v:&Version,before:&Entry,permit:&Arc<tokio::sync::OwnedSemaphorePermit>)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
-    let w=server.w.clone();let v=v.clone();let before=before.clone();let permit=permit.clone();
-    tokio::task::spawn_blocking(move||{let _permit=permit;local_thumbnail_observation(&w,&v,&before)})
+    let w=server.w.clone();let v=v.clone();let before=before.clone();
+    thumbnail_blocking(permit,move||local_thumbnail_observation(&w,&v,&before))
         .await.unwrap_or(Err(LocalPreviewMetadata::Unverified))
 }
 fn thumbnail_observation_error(error:LocalPreviewMetadata)->Response{
@@ -475,11 +479,7 @@ pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry
     }
     // The admission permit spans fetch, normalization and final observation;
     // its blocking clone also survives task cancellation until decode ends.
-    let work_permit=permit.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit=work_permit;
-        preview_image::normalize_image(mime, &bytes, max_edge)
-    }).await;
+    let result = thumbnail_blocking(&permit,move||preview_image::normalize_image(mime,&bytes,max_edge)).await;
     let Ok(Ok((mime, bytes))) = result else { return unavailable() };
     if !version_is_current(server, v, before).await { return stale() }
     if let Err(error)=recheck_thumbnail_observation(&initial,local_preview_metadata(server,v,before,&permit).await){
@@ -492,6 +492,38 @@ pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn thumbnail_blocking_cancellation_retains_admission_until_work_exits(){
+        // Private budget: no global static/semaphore or actual sidecar.
+        let budget=Arc::new(tokio::sync::Semaphore::new(2));
+        let permit=Arc::new(budget.clone().try_acquire_owned().unwrap());
+        let second=budget.clone().try_acquire_owned().unwrap();
+        let (started_tx,started_rx)=tokio::sync::oneshot::channel();
+        let (release_tx,release_rx)=tokio::sync::oneshot::channel();
+        let (finished_tx,finished_rx)=tokio::sync::oneshot::channel();
+        let caller=tokio::spawn(async move{
+            thumbnail_blocking(&permit,move||{
+                started_tx.send(()).unwrap();
+                let _=release_rx.blocking_recv();
+                finished_tx.send(()).unwrap();
+            }).await
+        });
+        let deadline=Duration::from_secs(10);
+        tokio::time::timeout(deadline,started_rx).await.unwrap().unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(budget.clone().try_acquire_owned().is_err());
+        // Other document index operations retain their independent blocking
+        // dispatch and need not wait for thumbnail capacity.
+        assert_eq!(tokio::time::timeout(deadline,tokio::task::spawn_blocking(||17)).await.unwrap().unwrap(),17);
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(deadline,finished_rx).await.unwrap().unwrap();
+        let recovered=tokio::time::timeout(deadline,budget.clone().acquire_owned()).await.unwrap().unwrap();
+        assert!(budget.clone().try_acquire_owned().is_err());
+        drop(recovered);drop(second);
+        assert_eq!(budget.available_permits(),2);
+        println!("LOCAL_THUMBNAIL_CANCELLATION_PASS held=2 aborted_caller=1 unrelated_blocking=1 released=2");
+    }
     #[test]
     fn local_preview_file_classification_and_residency_require_safe_local_route(){
         use LocalPreviewMetadata::*;
