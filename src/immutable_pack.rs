@@ -159,6 +159,13 @@ impl PackBuilder{
 pub trait PackStore{
  fn verified_range_and_conditional_commit(&self)->bool{false}
  fn permits(&self,_binding_id:&str,_directory_id:&str)->bool{false}
+ /// Internal selected-record authorization. Default retains the existing
+ /// directory permission contract for existing stores. A per-item remote
+ /// view must additionally bind the authenticated entry and physical range.
+ #[doc(hidden)]
+ fn permits_selected_record_v1(&self,entry:&Entry,_pack:&PackInfo)->bool{
+  self.permits(&entry.identity.binding_id,&entry.identity.directory_id)
+ }
  /// Root-wide index access must be granted by the configured backend, not UI paths.
  fn permits_binding(&self,_binding_id:&str)->bool{false}
  /// Needed to reconstruct all records in a pack, not just an individual selected path.
@@ -171,7 +178,8 @@ pub trait PackStore{
 }
 fn record_key(id:&str,domain:Domain)->String{format!("{}:{id}",match domain{Domain::Data=>"data",Domain::Preview=>"preview"})}
 fn read_entry(store:&impl PackStore,m:&Manifest,id:&str,domain:Domain,codec:&impl RecordCodec)->Result<Vec<u8>>{
- let e=m.entries.get(&record_key(id,domain)).context("no record")?;ensure!(m.binding_id==e.identity.binding_id&&store.permits(&e.identity.binding_id,&e.identity.directory_id),"unauthorized record");let p=m.packs.get(&e.pack_id).context("no immutable pack")?;
+ let e=m.entries.get(&record_key(id,domain)).context("no record")?;ensure!(m.binding_id==e.identity.binding_id,"unauthorized record");let p=m.packs.get(&e.pack_id).context("no immutable pack")?;
+ ensure!(store.permits_selected_record_v1(e,p),"unauthorized record");
  ensure!(opaque(&e.pack_id)&&p.id==e.pack_id&&p.domain==domain&&e.identity.logical_id==id&&e.identity.domain==domain&&p.class.matches(&e.identity,&e.placement),"record/pack identity mismatch");
  ensure!(e.stored_len<=MAX_RECORD as u64+MIB as u64&&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=p.payload_len),"invalid range");
  ensure!(e.identity.plain_len<=MAX_RECORD as u64&&(domain!=Domain::Preview||e.identity.encrypted),"invalid recorded logical size/key mode");
@@ -255,8 +263,9 @@ pub fn append_generation(store:&impl PackStore,old:&Manifest,new_packs:&[Stage],
 // must never delete from this function. Unknown pins/capability mean no GC.
 // Read/copy the authenticated-manifest stored bytes unchanged. No decrypt/re-encode.
 fn copy_live_record(store:&impl PackStore,m:&Manifest,id:&str,domain:Domain)->Result<Encoded>{
- let e=m.entries.get(&record_key(id,domain)).context("missing live record")?;ensure!(m.binding_id==e.identity.binding_id&&store.permits(&e.identity.binding_id,&e.identity.directory_id),"unauthorized record");
+ let e=m.entries.get(&record_key(id,domain)).context("missing live record")?;ensure!(m.binding_id==e.identity.binding_id,"unauthorized record");
  let p=m.packs.get(&e.pack_id).context("missing live pack")?;
+ ensure!(store.permits_selected_record_v1(e,p),"unauthorized record");
  ensure!(p.domain==domain&&e.identity.domain==domain&&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=p.payload_len)&&e.stored_len<=MAX_RECORD as u64+MIB as u64,"invalid source range");
  let bytes=store.read_range(p,e.offset,e.stored_len)?;ensure!(bytes.len() as u64==e.stored_len&&hash(&bytes)==e.stored_digest,"corrupt live stored record");
  Ok(Encoded{identity:e.identity.clone(),placement:e.placement.clone(),bytes})
@@ -618,7 +627,8 @@ impl PackStore for FaultStore<'_>{
    ensure!(self.codec.authenticated_manifest()&&store.permits_binding(&self.value.binding_id),"verified manifest scope changed");
    let data=read_entry(store,&self.value,id,domain,self.codec)?;
    let entry=self.value.entries.get(&record_key(id,domain)).context("record missing")?;
-   ensure!(store.permits_binding(&self.value.binding_id)&&store.permits(&entry.identity.binding_id,&entry.identity.directory_id),"verified record scope changed");Ok(data)
+   let pack=self.value.packs.get(&entry.pack_id).context("record pack missing")?;
+   ensure!(store.permits_binding(&self.value.binding_id)&&store.permits_selected_record_v1(entry,pack),"verified record scope changed");Ok(data)
   }
  }
 
@@ -713,6 +723,13 @@ impl<'a,T:RemotePreviewReadTransport> RemotePreviewReadStore<'a,T>{
 impl<T:RemotePreviewReadTransport> PackStore for RemotePreviewReadStore<'_,T>{
     fn permits_binding(&self,b:&str)->bool{b==self.view.binding_id&&self.check().is_ok()}
     fn permits(&self,b:&str,d:&str)->bool{b==self.view.binding_id&&d==self.view.directory_id&&self.check().is_ok()}
+    fn permits_selected_record_v1(&self,e:&Entry,p:&PackInfo)->bool{
+        self.check().is_ok()&&e.identity.domain==Domain::Preview&&
+        e.identity.logical_id==self.view.logical_id&&e.identity.binding_id==self.view.binding_id&&
+        e.identity.directory_id==self.view.directory_id&&e.pack_id==self.view.pack.id&&
+        p==&self.view.pack&&e.offset==self.view.offset&&e.stored_len==self.view.range_len&&
+        e.stored_digest==self.view.range_digest
+    }
     fn create_immutable(&self,_:&PackInfo,_:&Path)->Result<()>{anyhow::bail!("remote preview read only")}
     fn publish_manifest(&self,_:u64,_:&[u8])->Result<()>{anyhow::bail!("remote preview read only")}
     fn read_manifest(&self,generation:u64)->Result<Vec<u8>>{
@@ -755,6 +772,18 @@ fn authenticated_remote_preview_read_view_is_exact_and_read_only(){
     let view=RemotePreviewReadView{owner_incarnation:hash(b"owner"),remote_epoch:hash(b"epoch"),binding_id:m.binding_id.clone(),
         directory_id:e.identity.directory_id.clone(),logical_id:id.clone(),generation:1,manifest_len:sealed.len() as u64,
         manifest_digest:hash(&sealed),pack:m.packs[&e.pack_id].clone(),offset:e.offset,range_len:e.stored_len,range_digest:e.stored_digest.clone()};
+    // The default method remains object-safe and respects an existing
+    // store's directory permission without requiring any implementation.
+    let old_store:&dyn PackStore=&base;
+    assert!(old_store.permits_selected_record_v1(e,&view.pack));
+    let mut mismatched=view.clone();mismatched.logical_id=hash(b"different granted logical ID");
+    let wrong=Fixture{base:&base,view:mismatched,revoked:Cell::new(false),corrupt:Cell::new(false),reads:Cell::new(0)};
+    let wrong_store=RemotePreviewReadStore::open(&wrong).unwrap();
+    assert!(read_committed_record(&wrong_store,&m.binding_id,1,&id,Domain::Preview,&c).is_err());
+    assert!(copy_committed_live_record(&wrong_store,&m.binding_id,1,&id,Domain::Preview,&c).is_err());
+    let snapshot=verify_manifest(&wrong_store,&m.binding_id,1,&c).unwrap();
+    assert!(snapshot.read_record(&wrong_store,&id,Domain::Preview).is_err());
+    assert_eq!(wrong.reads.get(),0);
     let transport=Fixture{base:&base,view,revoked:Cell::new(false),corrupt:Cell::new(false),reads:Cell::new(0)};
     let s=RemotePreviewReadStore::open(&transport).unwrap();
     assert!(!s.verified_range_and_conditional_commit());
@@ -986,6 +1015,7 @@ fn managed_data_pack_fault_and_legacy_catalog_fence_fixture() -> Result<()> {
  impl<S:PackStore> PackStore for Inject<'_,S>{
   fn verified_range_and_conditional_commit(&self)->bool{self.base.verified_range_and_conditional_commit()}
   fn permits(&self,b:&str,d:&str)->bool{self.base.permits(b,d)}
+  fn permits_selected_record_v1(&self,e:&Entry,p:&PackInfo)->bool{self.base.permits_selected_record_v1(e,p)}
   fn permits_binding(&self,b:&str)->bool{self.base.permits_binding(b)}
   fn may_rebuild_index(&self,c:&PackClass)->bool{self.base.may_rebuild_index(c)}
   fn create_immutable(&self,p:&PackInfo,src:&Path)->Result<()>{self.base.create_immutable(p,src)?;self.creates.set(self.creates.get()+1);Ok(())}

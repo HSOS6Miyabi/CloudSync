@@ -105,6 +105,7 @@ pub(crate) fn worker_reference(index:&impl AuthorizedPreviewIndex,t:&PreviewTick
  impl<S:PackStore,I:AuthorizedPreviewIndex> PackStore for Guard<'_,S,I>{
   fn verified_range_and_conditional_commit(&self)->bool{self.check().is_ok()&&self.store.verified_range_and_conditional_commit()}
   fn permits(&self,b:&str,d:&str)->bool{self.check().is_ok()&&self.store.permits(b,d)}
+  fn permits_selected_record_v1(&self,e:&immutable_pack::Entry,p:&PackInfo)->bool{self.check().is_ok()&&self.store.permits_selected_record_v1(e,p)}
   fn permits_binding(&self,b:&str)->bool{self.check().is_ok()&&self.store.permits_binding(b)}
   fn may_rebuild_index(&self,c:&PackClass)->bool{self.check().is_ok()&&self.store.may_rebuild_index(c)}
   fn create_immutable(&self,p:&PackInfo,source:&Path)->Result<()>{self.check()?;self.store.create_immutable(p,source)}
@@ -360,6 +361,7 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
  impl<S:PackStore,I:AuthorizedPreviewIndex> PackStore for BatchGuard<'_,S,I>{
   fn verified_range_and_conditional_commit(&self)->bool{self.check().is_ok()&&self.store.verified_range_and_conditional_commit()}
   fn permits(&self,b:&str,d:&str)->bool{self.check().is_ok()&&self.store.permits(b,d)}
+  fn permits_selected_record_v1(&self,e:&immutable_pack::Entry,p:&PackInfo)->bool{self.check().is_ok()&&self.store.permits_selected_record_v1(e,p)}
   fn permits_binding(&self,b:&str)->bool{self.check().is_ok()&&self.store.permits_binding(b)}
   fn may_rebuild_index(&self,c:&PackClass)->bool{self.check().is_ok()&&self.store.may_rebuild_index(c)}
   fn create_immutable(&self,p:&PackInfo,s:&Path)->Result<()>{self.check()?;self.store.create_immutable(p,s)}
@@ -402,6 +404,7 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
  impl<S,I:AuthorizedPreviewIndex> ReadMemo<'_,S,I>{fn check(&self)->Result<()>{for (t,reference) in self.tickets.iter().zip(&self.worker_references){recheck_worker(self.index,t,*reference)?;}Ok(())}}
  impl<S:PackStore,I:AuthorizedPreviewIndex> PackStore for ReadMemo<'_,S,I>{
   fn permits(&self,b:&str,d:&str)->bool{self.check().is_ok()&&self.store.permits(b,d)}
+  fn permits_selected_record_v1(&self,e:&immutable_pack::Entry,p:&PackInfo)->bool{self.check().is_ok()&&self.store.permits_selected_record_v1(e,p)}
   fn permits_binding(&self,b:&str)->bool{self.check().is_ok()&&self.store.permits_binding(b)}
   fn may_rebuild_index(&self,c:&PackClass)->bool{self.check().is_ok()&&self.store.may_rebuild_index(c)}
   fn create_immutable(&self,_:&PackInfo,_:&Path)->Result<()>{anyhow::bail!("read-only viewport")}
@@ -421,6 +424,7 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
   for (i,t) in tickets.iter().enumerate(){let c=&t.current;let e=m.entries.get(&format!("preview:{}",c.logical_id)).context("no current viewport preview")?;
    ensure!(e.identity.source_version==source_identity_with_worker_reference(t,memo.worker_references[i])?&&e.identity.binding_id==*binding&&e.identity.directory_id==c.directory_id&&e.identity.policy_revision==c.policy_revision&&e.identity.domain==Domain::Preview&&e.identity.encrypted&&e.identity.key_version==Some(c.key_version),"viewport preview version/scope mismatch");
    let p=m.packs.get(&e.pack_id).context("viewport pack missing")?;ensure!(p.domain==Domain::Preview&&p.len<=1024*1024&&e.stored_len>0&&e.offset.checked_add(e.stored_len).is_some_and(|x|x<=p.payload_len),"viewport range invalid");
+   ensure!(store.permits_selected_record_v1(e,p),"viewport selected record not authorized");
    bytes=bytes.checked_add(e.stored_len).context("viewport bytes overflow")?;ensure!(bytes<=8*1024*1024,"viewport range bytes limit");by_pack.entry(e.pack_id.clone()).or_default().push((e.offset,e.stored_len));
   }
   for (id,mut ranges)in by_pack{ranges.sort_unstable();let p=m.packs.get(&id).context("viewport pack missing")?;let mut cursor=0;
@@ -730,6 +734,24 @@ mod real_local_preview_batch_tests {
   for c in ib.contexts.values_mut(){c.profile=b.clone();c.source.modified="2".into();}
   let bt:Vec<_>=paths.iter().map(|p|capture(&ib,&b,p)).collect::<Result<_>>()?;
   let refs:Vec<_>=bt.iter().collect();let opens=sources.opens.get();
+  // A directory grant alone is not sufficient when a store denies the
+  // already selected authenticated entry. Verify both wrapper forwarding and
+  // the viewport coalescing path before any stored range could be fetched.
+  struct DeniedSelected<'a,S>{inner:&'a S,ranges:Cell<usize>}
+  impl<S:PackStore> PackStore for DeniedSelected<'_,S>{
+   fn permits(&self,b:&str,d:&str)->bool{self.inner.permits(b,d)}
+   fn permits_selected_record_v1(&self,_:&immutable_pack::Entry,_:&PackInfo)->bool{false}
+   fn permits_binding(&self,b:&str)->bool{self.inner.permits_binding(b)}
+   fn create_immutable(&self,_:&PackInfo,_:&Path)->Result<()>{anyhow::bail!("readonly")}
+   fn read_range(&self,p:&PackInfo,o:u64,n:u64)->Result<Vec<u8>>{self.ranges.set(self.ranges.get()+1);self.inner.read_range(p,o,n)}
+   fn publish_manifest(&self,_:u64,_:&[u8])->Result<()>{anyhow::bail!("readonly")}
+   fn read_manifest(&self,g:u64)->Result<Vec<u8>>{self.inner.read_manifest(g)}
+  }
+  let denied=DeniedSelected{inner:&remote,ranges:Cell::new(0)};
+  assert!(denied.permits(&binding_id,&bt[0].current.directory_id));
+  assert!(read_preview(&denied,&ib,&bt[0],1,&reader_key).is_err());
+  assert!(read_preview_batch(&denied,&ib,&refs,1,&reader_key).is_err());
+  assert_eq!(denied.ranges.get(),0);
   let previews=read_preview_batch(&remote,&ib,&refs,1,&reader_key)?;
   assert_eq!(previews.len(),4);assert_eq!(sources.opens.get(),opens);
   for (t,img) in bt.iter().zip(&imgs){let got=&previews[&t.current.logical_id];assert_eq!(got.bytes,img.preview().bytes);assert_eq!((got.width,got.height),(64,64));assert_eq!(got.source,Source::Cloud);}
