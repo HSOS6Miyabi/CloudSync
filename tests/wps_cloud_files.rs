@@ -1895,6 +1895,20 @@ mod windows_cloud {
             std::ffi::OsStr::new("--storage"), config_path.as_os_str(),
         ]);
 
+        // The default build must also check restore history, even without
+        // an intent table or any credentials needed for local hydration.
+        let index = rusqlite::Connection::open(state.join("wps-sync.db")).unwrap();
+        index.execute_batch("CREATE TABLE wps_local_restore_verified_v1(path TEXT)").unwrap();
+        let damaged = detach();
+        assert!(!damaged.status.success());
+        assert!(String::from_utf8_lossy(&damaged.stderr).contains("WPS restore history schema differs"));
+        assert!(cloudsync::cloud::owned_root(&root).unwrap());
+        assert!(mock.blob_requests().is_empty());
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
+        assert_eq!(fs::read(&registration).unwrap(), before);
+        index.execute_batch("DROP TABLE wps_local_restore_verified_v1").unwrap();
+        drop(index);
+
         // Account identity is checked before detach hydrates any content.
         mock.set_login_userid(1662033383i64);
         let wrong_account = detach();

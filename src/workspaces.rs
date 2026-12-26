@@ -253,6 +253,7 @@ impl Registry{
             fs2::FileExt::try_lock_exclusive(&file).context("workspace or index is active")?;
             retained.push(file);
         }
+        if record.mode=="wps"{crate::wps::sync::check_removal_journals(&record.state)?;}
         Ok(retained)
     }
     pub fn retirement_status(&self,profile:&str)->Result<&'static str>{
@@ -865,6 +866,18 @@ mod retirement_existing_lock_tests{
         let held=Registry::existing_workspace_locks(&record).unwrap();
         assert_eq!(held.len(),2);assert!(Registry::existing_workspace_locks(&record).is_err());
         drop(held);
+        let database=record.state.join("wps-sync.db");
+        assert!(!database.exists(),"checking locks must not create a missing index");
+        let db=rusqlite::Connection::open(&database).unwrap();
+        db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE wps_local_restore_verified_v1(path TEXT)").unwrap();
+        assert!(Registry::existing_workspace_locks(&record).is_err());
+        db.execute_batch("DROP TABLE wps_local_restore_verified_v1;
+            INSERT INTO wps_meta VALUES('remote_delete_intent_v1','incomplete')").unwrap();
+        assert!(Registry::existing_workspace_locks(&record).is_err());
+        db.execute_batch("DELETE FROM wps_meta WHERE key='remote_delete_intent_v1'").unwrap();
+        drop(db);
+        assert_eq!(Registry::existing_workspace_locks(&record).unwrap().len(),2);
         let alias=work.join("owned-lock-alias");fs::hard_link(&a,&alias).unwrap();
         assert!(Registry::existing_workspace_locks(&record).is_err());
         assert_eq!(fs::metadata(&a).unwrap().len(),0);assert_eq!(fs::metadata(&alias).unwrap().len(),0);

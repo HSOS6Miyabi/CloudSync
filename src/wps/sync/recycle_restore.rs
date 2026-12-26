@@ -1,9 +1,12 @@
 //! Audit a separately observed round trip. Never initiate a restore, release
 //! a shield, advance the baseline, or treat a Shell digest as a locator.
-use super::{ensure, params, Connection, LocalRecycleShield, OptionalExtension, Result};
+use super::{ensure, Connection, OptionalExtension, Result};
+#[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
+use super::{params, LocalRecycleShield};
+#[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
 use rusqlite::TransactionBehavior;
 
-const DDL: &str = "CREATE TABLE wps_local_restore_verified_v1(
+pub(super) const DDL: &str = "CREATE TABLE wps_local_restore_verified_v1(
     path TEXT PRIMARY KEY, scope TEXT NOT NULL, nonce TEXT NOT NULL UNIQUE,
     receipt_digest TEXT NOT NULL, group_id INTEGER NOT NULL, parent_id INTEGER NOT NULL,
     remote_id INTEGER NOT NULL, remote_ver INTEGER NOT NULL, remote_name TEXT NOT NULL,
@@ -14,6 +17,7 @@ const DDL: &str = "CREATE TABLE wps_local_restore_verified_v1(
 
 // Independent post-restore observations supplied by the fixture owner.
 // No deserializer, user configuration, or production capability.
+#[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
 pub(super) struct RestoreEvidence {
     pub(super) path: String,
     pub(super) scope: String,
@@ -67,6 +71,7 @@ pub(super) fn record_verified_restore(db: &mut Connection, e: &RestoreEvidence) 
     persist_restore(db, e, None)
 }
 
+#[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
 fn persist_restore(db: &mut Connection, e: &RestoreEvidence, prior_raw: Option<&str>) -> Result<()> {
     let sync: i64 = db.query_row("PRAGMA main.synchronous", [], |r| r.get(0))?;
     let journal: String = db.query_row("PRAGMA main.journal_mode", [], |r| r.get(0))?;

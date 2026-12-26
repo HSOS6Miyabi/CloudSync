@@ -28,8 +28,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
 mod recycle_restore;
+#[cfg(test)]
+mod recycle_read_tests;
 
 #[cfg(all(test,windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
 pub(crate) fn audit_fixture_restore(
@@ -1059,12 +1060,20 @@ impl LocalRecycleShield{
     }
     fn load(db:&Connection)->Result<Self>{
         let mut result=Self::default();
-        #[cfg(any(test, all(windows, debug_assertions, feature = "owned-wps-recycle-fixture")))]
-        recycle_restore::check_history(db)?;
-        let schema:Option<(String,String)>=db.query_row("SELECT type,sql FROM sqlite_master WHERE name='wps_local_recycle_intent_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        let Some((kind,sql))=schema else{return Ok(result)};
+        // The reader is also needed when this build cannot initiate a restore.
+        // A partial or ambiguous journal must never look like an empty shield.
+        let unsafe_schema:bool=db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='trigger'
+                AND lower(tbl_name) IN ('wps_local_restore_verified_v1','wps_local_recycle_intent_v1','wps_base','wps_meta'))
+             OR EXISTS(SELECT 1 FROM sqlite_temp_master WHERE lower(tbl_name) IN
+                ('wps_local_restore_verified_v1','wps_local_recycle_intent_v1','wps_base','wps_meta'))",
+            [],|row|row.get(0))?;
+        ensure!(!unsafe_schema,"WPS recycle journal shadow or trigger");
+        let history=recycle_restore::check_history(db)?;
+        let schema:Option<(String,String)>=db.query_row("SELECT type,sql FROM main.sqlite_master WHERE name='wps_local_recycle_intent_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((kind,sql))=schema else{ensure!(!history,"orphan WPS restore history");return Ok(result)};
         ensure!(kind=="table"&&sql==LOCAL_RECYCLE_SHIELD_DDL,"WPS recycle journal exact schema differs; refusing reconciliation");
-        let scope:String=db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
+        let scope:String=db.query_row("SELECT value FROM main.wps_meta WHERE key='binding'",[],|r|r.get(0))?;
         ensure!(crate::ordinary_file::valid_digest(&scope),"WPS recycle journal binding unavailable");
         let mut query=db.prepare("SELECT
             CASE WHEN length(CAST(path AS BLOB))<=8192 THEN path END,
@@ -1078,7 +1087,9 @@ impl LocalRecycleShield{
             CASE WHEN length(CAST(hash AS BLOB))=64 THEN hash END,size,
             CASE WHEN length(CAST(nonce AS BLOB))=32 THEN nonce END,
             CASE WHEN receipt_digest IS NULL THEN NULL WHEN length(CAST(receipt_digest AS BLOB))=64 THEN receipt_digest ELSE '' END
-            FROM wps_local_recycle_intent_v1 LIMIT 100001")?;
+            FROM main.wps_local_recycle_intent_v1 LIMIT 100001")?;
+        let mut full_keys=BTreeSet::new();
+        let mut nonces=BTreeSet::new();
         let mut rows=query.query([])?;let mut count=0usize;
         while let Some(row)=rows.next()?{
             count+=1;ensure!(count<=100000,"WPS recycle journal row budget exceeded");
@@ -1100,8 +1111,10 @@ impl LocalRecycleShield{
             result.add_path(&path)?;
             result.budget=result.budget.checked_add(name.len()).and_then(|n|n.checked_add(key.len())).context("recycle shield identity budget overflow")?;
             ensure!(result.budget<=32*1024*1024,"recycle shield identity budget exceeded");
-            result.ids.insert((group,id));result.names.insert((group,parent,name));
-            if parent>0{result.parents.insert((group,parent));}result.local_keys.insert(key);
+            ensure!(result.ids.insert((group,id))&&result.names.insert((group,parent,name))&&
+                result.local_keys.insert(key)&&full_keys.insert(full_key)&&nonces.insert(nonce),
+                "ambiguous WPS recycle journal identity");
+            if parent>0{result.parents.insert((group,parent));}
         }
         Ok(result)
     }
@@ -2100,7 +2113,7 @@ impl WpsSync {
             if reporting&&previous!=binding{return Err(startup::explicit(Stage::Binding,Code::StateBindingMismatch))}
             ensure!(previous == binding, "WPS sync state belongs to a different account or folder selection; use a new index directory or the original selection");
         } else {
-            let recycle_table_exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='wps_local_recycle_intent_v1' COLLATE NOCASE)",[],|r|r.get(0))?;
+            let recycle_table_exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE lower(name) IN ('wps_local_recycle_intent_v1','wps_local_restore_verified_v1'))",[],|r|r.get(0))?;
             ensure!(!recycle_table_exists,"WPS recycle journal lacks original authenticated binding; refusing to initialize it");
             db.execute("INSERT INTO wps_meta VALUES('binding',?1)", [&binding])?;
         }
@@ -4272,6 +4285,7 @@ impl WpsSync {
         self.detach_with_pause_hydration(reject)
     }
     fn detach_with_pause_hydration(&mut self,reject:bool)->Result<()> {
+        require_resolved_journals(&self.db)?;
         let root = self.w.root.clone();
         if self.provider.is_none() && !cloud::owned_root(&root)? {
             bail!("Cloud Filter is not connected");
@@ -4734,6 +4748,43 @@ impl WpsPathHistory {
 }
 
 
+fn require_resolved_journals(db:&Connection)->Result<()> {
+    ensure!(!LocalRecycleShield::load(db)?.active(),
+        "WPS local recycle recovery pending; keep workspace registration");
+    ensure!(remote_delete::Intent::load(db)?.is_none(),
+        "WPS remote deletion unresolved; reconcile before detaching or removing workspace");
+    Ok(())
+}
+
+// Called under the workspace locks, including before the already-plain shortcut.
+// Never create an empty database in a workspace that has not started syncing.
+#[cfg(windows)]
+pub(crate) fn check_removal_journals(state:&Path)->Result<()> {
+    verify_history_local_path(state,false)?;
+    ensure!(state.is_dir(),"WPS removal index unavailable");
+    let path=state.join("wps-sync.db");
+    let mut present=false;
+    for leaf in ["wps-sync.db","wps-sync.db-wal","wps-sync.db-shm","wps-sync.db-journal"] {
+        let file=state.join(leaf);
+        match fs::symlink_metadata(&file) {
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
+            metadata=>{
+                ensure!(metadata?.is_file(),"WPS index journal is not a file");
+                verify_history_local_path(&file,false)?;
+                if file==path {present=true}
+                else {ensure!(present,"WPS index journal without database")}
+            }
+        }
+    }
+    if !present{return Ok(())}
+    let mut db=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(3))?;
+    let tx=db.transaction()?;
+    require_resolved_journals(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Restore and unregister a WPS Files-On-Demand root without a running WPS
 /// agent. This connects a temporary Cloud Filter provider backed by the
 /// configured WPS client to hydrate online-only files, then reverts every
@@ -4750,10 +4801,11 @@ pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
     {
         let root = root.canonicalize().context("open WPS sync root")?;
         ensure!(root.is_dir(), "WPS sync root must be a directory");
+        let state=state.canonicalize().context("open WPS detach index")?;
+        check_removal_journals(&state)?;
         if !cloud::owned_root(&root)? {
             return cloud::finish_machine_terminal_if_plain(&root);
         }
-        let state=state.canonicalize().context("open WPS detach index")?;
         let config=config.clone();
         let provider=WpsCloud::start_for_detach(&root,move||open_detach_client(&state,&config))
             .context("connect WPS Files On-Demand provider for detach")?;
