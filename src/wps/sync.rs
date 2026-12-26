@@ -716,6 +716,18 @@ fn verified_creation_baseline(stage:Option<String>,baseline_key:&str)->Option<St
 fn verified_creation_current(verified:Option<&str>,current:Option<&str>)->bool{
     verified.is_some_and(|id|!id.is_empty()&&current==Some(id))
 }
+fn unchanged_upload_feedback_key(prior:Option<&str>,committed:Option<&str>)->bool{
+    prior.is_some_and(|id|!id.is_empty()&&committed==Some(id))
+}
+#[cfg(test)]
+#[test]
+fn unchanged_upload_feedback_requires_exact_nonempty_committed_key(){
+    assert!(unchanged_upload_feedback_key(Some("original"),Some("original")));
+    assert!(!unchanged_upload_feedback_key(Some("original"),Some("new")));
+    assert!(!unchanged_upload_feedback_key(Some("original"),None));
+    assert!(!unchanged_upload_feedback_key(None,Some("original")));
+    assert!(!unchanged_upload_feedback_key(Some(""),Some("")));
+}
 fn persist_absent_ordinary_download(file:tempfile::NamedTempFile,dest:&Path,path:&str)->Result<Option<String>>{
     #[cfg(windows)]
     let before=seed_only_source_identity(file.as_file()).ok();
@@ -4616,6 +4628,7 @@ impl WpsSync {
             let planned_local=local.get(action.path());
             let callback=explorer.begin(&target,planned_local.map(|entry|entry.file_key.as_str()),planned_local.is_none());
             let failure_witness=explorer.failure_witness(&target,planned_local.map(|entry|entry.file_key.as_str()));
+            let unchanged_upload_path=matches!(&action,Action::UploadNew{..}|Action::UpdateFile{..}).then(||action.path().to_owned());
             let namespace_removal=action.namespace_removal();
             let absent_download=matches!(&action,Action::DownloadFile{..})&&!local.contains_key(action.path());
             let mut representation_pending=false;
@@ -4640,8 +4653,19 @@ impl WpsSync {
                 }else{None};
                 let refresh_only=namespace_removal||(absent_download&&
                     !verified_creation_current(verified_new_id,observed_new_id.as_deref()));
-                verified_action_feedback_with(&target,refresh_only,feedback,
-                    cloud::shell_feedback_status,cloud::notify_sync_result);
+                if let Some(path)=unchanged_upload_path.as_deref(){
+                    // The terminal upload state belongs only to the unchanged
+                    // local file whose original key was committed in the
+                    // baseline. Never associate it with a later arrival or a
+                    // new representation whose physical identity changed.
+                    let prior=planned_local.filter(|e|e.kind=="file"&&!e.file_key.is_empty()).map(|e|e.file_key.as_str());
+                    let committed=self.baseline.get(path).filter(|e|e.kind=="file").map(|e|e.local_file_key.as_str());
+                    let witness=failure_witness.as_ref().filter(|_|result.is_ok()&&unchanged_upload_feedback_key(prior,committed));
+                    super::explorer_progress::verified_unchanged_upload_feedback(&target,witness,feedback);
+                }else{
+                    verified_action_feedback_with(&target,refresh_only,feedback,
+                        cloud::shell_feedback_status,cloud::notify_sync_result);
+                }
             }
             match result {
                 Ok(()) => {}

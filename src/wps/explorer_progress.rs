@@ -168,9 +168,50 @@ pub(super) fn permanent_failure_feedback(path:&Path,witness:Option<&FailureFeedb
         ||witness.map_or(NativeIdentity::Unknown,|w|observe_native_identity(&w.root)),
         ||observe_native_identity(path),cloud::shell_sync_status,cloud::notify_sync_result);
 }
+// A verified upload keeps its original local identity; no fresh path adoption
+// is needed or permitted for advisory success. The caller has already
+// checked the committed baseline against the original planned file key.
+fn verified_unchanged_upload_feedback_with(path:&Path,witness:Option<&FailureFeedbackWitness>,feedback:Option<cloud::ShellFeedbackState>,
+    scope_current:impl FnOnce()->NativeIdentity,target_current:impl FnOnce()->NativeIdentity,
+    publish:impl FnOnce(&Path,cloud::ShellFeedbackState),refresh:impl FnOnce(&Path)){
+    let Some(state)=feedback else{return};
+    if let Some(w)=witness.filter(|w|w.path.as_path()==path){
+        observed_display_with(&w.scope,scope_current,&w.target,target_current,||publish(path,state));
+    }
+    refresh(path);
+}
+pub(super) fn verified_unchanged_upload_feedback(path:&Path,witness:Option<&FailureFeedbackWitness>,feedback:Option<cloud::ShellFeedbackState>){
+    verified_unchanged_upload_feedback_with(path,witness,feedback,
+        ||witness.map_or(NativeIdentity::Unknown,|w|observe_native_identity(&w.root)),
+        ||observe_native_identity(path),cloud::shell_feedback_status,cloud::notify_sync_result);
+}
 #[cfg(test)]
 mod failure_tests{
     use super::{failure_state,terminal_feedback_with};
+    #[test]
+    fn verified_unchanged_upload_feedback_requires_current_plan_identity(){
+        use super::{FailureFeedbackWitness,NativeIdentity,NativeWitness,verified_unchanged_upload_feedback_with};
+        use crate::cloud::{ShellFeedbackState as Feedback,ShellSyncState as State};
+        use std::{cell::RefCell,path::{Path,PathBuf}};
+        let root=PathBuf::from("synthetic-root");let path=root.join("item");let id=|s:&str|NativeIdentity::Known(s.into());
+        let make=||FailureFeedbackWitness{root:root.clone(),path:path.clone(),scope:NativeWitness::new(id("root")),target:NativeWitness::planned_file(Some("local"),false,id("local"))};
+        let calls=RefCell::new(Vec::new());
+        let publish=|p:&Path,s|{assert_eq!(p,path.as_path());calls.borrow_mut().push(Some(s));};
+        let refresh=|p:&Path|{assert_eq!(p,path.as_path());calls.borrow_mut().push(None);};
+        for feedback in [Feedback::Legacy(State::Clear),Feedback::RepresentationPending]{
+            let w=make();
+            verified_unchanged_upload_feedback_with(&path,Some(&w),Some(feedback),||id("root"),||id("local"),publish,refresh);
+            assert_eq!(*calls.borrow(),vec![Some(feedback),None]);calls.borrow_mut().clear();
+            verified_unchanged_upload_feedback_with(&path,Some(&w),Some(feedback),||id("root"),||id("replacement"),publish,refresh);
+            verified_unchanged_upload_feedback_with(&path,Some(&w),Some(feedback),||panic!("invalidated upload scope queried"),||panic!("invalidated upload target queried"),publish,refresh);
+            let changed_root=make();
+            verified_unchanged_upload_feedback_with(&path,Some(&changed_root),Some(feedback),||id("other-root"),||panic!("descendant queried after root change"),publish,refresh);
+            verified_unchanged_upload_feedback_with(&path,None,Some(feedback),||panic!("unbound root queried"),||panic!("unbound target queried"),publish,refresh);
+            assert_eq!(*calls.borrow(),vec![None;4]);calls.borrow_mut().clear();
+            verified_unchanged_upload_feedback_with(&path,Some(&make()),None,||panic!("no success root queried"),||panic!("no success target queried"),publish,refresh);
+            assert!(calls.borrow().is_empty());
+        }
+    }
     #[test]
     fn permanent_failure_feedback_requires_current_plan_identity_but_always_refreshes(){
         use super::{FailureFeedbackWitness,NativeIdentity,NativeWitness,permanent_failure_feedback_with};
