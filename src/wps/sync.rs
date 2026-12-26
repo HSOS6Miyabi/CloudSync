@@ -3868,7 +3868,7 @@ impl WpsSync {
         let expected_hash = download.hash.clone();
         let downloaded_size = download.size;
         let mut created_stage_id=None;
-        let mut held_download=if seed_only{
+        let mut held_download:Option<SeedOnlyHeldDownload>=if seed_only{
             self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadPublication;
             #[cfg(windows)]
             {Some(seed_only_publish_held_download(download.file,&dest,seed_parent_lease.context("saved-seed held download parent unavailable")?,&expected_hash,downloaded_size)?)}
