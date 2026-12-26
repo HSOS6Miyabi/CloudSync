@@ -261,6 +261,7 @@ fn validate_wal(main:&mut Held,wal:&mut Held,stage:&mut PrivateStage,root:&Path,
     let bytes=(frames as u64).checked_mul(page.checked_add(24).context("WAL frame size")?).and_then(|n|n.checked_add(32)).context("WAL length overflow")?;
     ensure!(bytes==wal.original.len||recognized_prior_wal_extent(wal,page,bytes)?,"Direct WAL has an ambiguous tail; original retained");
     super::direct_webdav_move::gate(&db)?; // authoritative recovered snapshot, before opening Store
+    super::direct_s3_publication::gate(&db)?;
     drop(db);Ok(())
 }
 
@@ -301,7 +302,7 @@ impl DirectIndexPreflight {
                     }
                 } else {
                     let base=stage.child("base")?;stage.verify_child(&base)?;main.copy_to(&base)?;
-                    let (db,_)=snapshot_view(&base.join(DB),&root,&root_id,false)?;super::direct_webdav_move::gate(&db)?;drop(db);files.push(main);
+                    let (db,_)=snapshot_view(&base.join(DB),&root,&root_id,false)?;super::direct_webdav_move::gate(&db)?;super::direct_s3_publication::gate(&db)?;drop(db);files.push(main);
                 }
                 ensure!(sidecars(&state)?==seen,"Direct recovery files changed; original retained");
                 for f in &mut files{f.verify(&state)?;}

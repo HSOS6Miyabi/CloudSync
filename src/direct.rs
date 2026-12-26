@@ -7,6 +7,7 @@ use std::{fs::{self,File},io::{Read,Write},path::Path,time::Duration};
 #[path="direct_history.rs"] mod direct_history;
 #[path="direct_index_preflight.rs"] mod direct_index_preflight;
 #[path="direct_webdav_move.rs"] mod direct_webdav_move;
+#[path="direct_s3_publication.rs"] mod direct_s3_publication;
 pub use direct_index_preflight::DirectIndexPreflight;
 const OWNER:&str=".cloudsync-direct/owner.json";
 const PAGE:i64=256;
@@ -67,7 +68,7 @@ impl StartupIssue{
     pub fn report<T>(result:Result<T>,fallback:Self,desktop:bool)->Result<T>{
         if desktop{
             if let Err(error)=&result{
-                let issue=if error.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){Self::SftpHostIdentityRejected}else if error.downcast_ref::<direct_webdav_move::Hold>().is_some(){Self::WebdavMoveUnresolved}else{error.downcast_ref::<Self>().copied().unwrap_or(fallback)};let (stage,code)=issue.event();
+                let issue=if error.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){Self::SftpHostIdentityRejected}else if error.downcast_ref::<direct_webdav_move::Hold>().is_some(){Self::WebdavMoveUnresolved}else{error.downcast_ref::<Self>().copied().unwrap_or(fallback)};let (stage,code)=if error.downcast_ref::<direct_s3_publication::Hold>().is_some(){("index","S3_PUBLICATION_UNRESOLVED")}else{issue.event()};
                 eprintln!("DIRECT-STARTUP 1 {stage} {code}");
             }
         }
@@ -191,6 +192,7 @@ impl Direct{
         direct_recycle_ordinary_gate(&db.db)?; // before remote owner/lock and ordinary Direct bootstrap
         direct_reverse_legacy_gate(&db.db)?; // never legacy-write with pending or required reverse state
         direct_webdav_move::gate(&db.db)?; // unresolved file MOVE must precede remote owner/lock
+        direct_s3_publication::gate(&db.db)?; // checked earlier by qualified snapshot too
         db.db.execute_batch("
             CREATE TABLE IF NOT EXISTS direct_files(path TEXT PRIMARY KEY,shard INTEGER NOT NULL,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS direct_shard ON direct_files(shard,path);
@@ -410,9 +412,12 @@ impl Direct{
         // removing descendants before a file MOVE could lose the old tree.
         ensure!(!(self.store.is_webdav()&&type_changed&&old.kind=="dir"),
             "Direct WebDAV directory-to-file type change unresolved; preserve remote directory and resolve explicitly: {p}");
+        ensure!(!(self.store.is_s3()&&type_changed&&old.kind=="dir"),
+            "Direct S3 directory-to-file change is not a qualified publication transaction: {p}");
         if type_changed{ensure!(self.delete_remote,"remote path type changed: {p}");}
         let mut publication=None;
         let mut webdav_attempt=None;
+        let mut s3_attempt=None;
         let mut webdav_published=None;
         let stamp=if e.kind=="file"{
             if type_changed&&old.kind=="file"{self.delete_owned_file(&dest,old)?;}
@@ -433,7 +438,14 @@ impl Direct{
                     let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
                     let (attempt,published)=self.store.direct_webdav_publish(&dest,src.path(),&expected,|w|direct_webdav_move::begin(&self.db.db,p,old,e,w))?;
                     webdav_attempt=Some(attempt);webdav_published=Some(published);
-                }else{publication=self.publish_owned_file(&dest,src.path(),old,e)?;}
+                }else{
+                    if self.store.is_s3(){
+                        // Local source verification above is pre-dispatch.
+                        // Once armed even a crash before the first write is HOLD.
+                        s3_attempt=Some(direct_s3_publication::begin(&self.db.db,p,&dest,old,e,&self.owner)?);
+                    }
+                    publication=self.publish_owned_file(&dest,src.path(),old,e)?;
+                }
                 if let Some(gap)=gap.as_deref_mut(){gap.publish_us+=gap_lap(&mut at);gap.verified_files+=1;}
             }
             let mut at=gap.is_some().then(std::time::Instant::now);
@@ -481,6 +493,7 @@ impl Direct{
         let mut at=gap.is_some().then(std::time::Instant::now);
         let t=self.db.db.unchecked_transaction()?;
         if let Some(attempt)=webdav_attempt.as_ref(){attempt.verify_before_commit(&t)?;}
+        if let Some(attempt)=s3_attempt.as_ref(){attempt.verify_before_commit(&t,&self.owner)?;}
         if clear_subtree{
             let lo=format!("{p}/");let hi=format!("{p}0");
             t.execute("INSERT OR IGNORE INTO direct_dirty SELECT DISTINCT shard FROM direct_files WHERE path>=?1 AND path<?2",[&lo,&hi])?;
@@ -505,6 +518,7 @@ impl Direct{
             ensure!(lease.baseline_stamp(&expected)?==stamp,"Direct held publication changed before baseline commit");
         }
         if let Some(attempt)=webdav_attempt.as_ref(){attempt.retire(&t)?;}
+        if let Some(attempt)=s3_attempt.as_ref(){attempt.retire(&t,&stamp)?;}
         t.commit()?;
         // Even SQLite commit must run while the verified file is not replaceable.
         drop(publication);
@@ -513,14 +527,17 @@ impl Direct{
     }
     pub fn sync(&mut self,force:bool)->Result<()>{
         let result=self.sync_with_journal_boundary(force,false);
-        self.classify_webdav_move_result(result)
+        self.classify_publication_result(result)
     }
-    fn classify_webdav_move_result(&self,result:Result<()>)->Result<()>{
+    fn classify_publication_result(&self,result:Result<()>)->Result<()>{
         // Publication can fail after arming in several layers, including
         // final readback or the baseline transaction. Consult durable state,
         // never error strings. If WebDAV state cannot be read, stop too.
         if result.is_err()&&self.store.is_webdav(){
             direct_webdav_move::gate(&self.db.db).map_err(|_|direct_webdav_move::Hold)?;
+        }
+        if result.is_err()&&self.store.is_s3(){
+            direct_s3_publication::gate(&self.db.db).map_err(|_|direct_s3_publication::Hold)?;
         }
         result
     }
@@ -538,6 +555,7 @@ impl Direct{
         direct_recycle_ordinary_gate(&self.db.db)?; // before writer lock/pre-shards/observation/pending
         direct_reverse_legacy_gate(&self.db.db)?; // before every ordinary writer pass, no reverse fallback
         direct_webdav_move::gate(&self.db.db)?; // before pre-shards and pending observation
+        direct_s3_publication::gate(&self.db.db)?; // before lock, rules, pending or provider I/O
         let writer=self.store.lock(".cloudsync-direct/write.lock")?;
         let writer_lock_us=gap_lap(&mut at);
         ensure!(self.store.read_all(OWNER)?==self.owner,"remote destination changed");
@@ -577,11 +595,11 @@ impl Direct{
         // Reject a selected directory-to-file conversion before the pending
         // loop can apply any descendant deletion or publication. In particular,
         // this does not rely on a parent row sorting before its children.
-        if self.store.is_webdav(){
+        if self.store.is_webdav()||self.store.is_s3(){
             let blocked:Option<String>=self.db.db.query_row(
                 "SELECT r.path FROM direct_files r JOIN client_entries l ON l.scope=2 AND l.path=r.path WHERE json_extract(r.entry,'$.kind')='dir' AND json_extract(l.entry,'$.kind')='file' AND NOT cloudsync_excluded(r.path) LIMIT 1",
                 [],|row|row.get(0)).optional()?;
-            if let Some(p)=blocked{anyhow::bail!("Direct WebDAV directory-to-file type change unresolved; preserve remote directory and resolve explicitly: {p}");}
+            if let Some(p)=blocked{if self.store.is_s3(){anyhow::bail!("Direct S3 directory-to-file change is not a qualified publication transaction: {p}");}anyhow::bail!("Direct WebDAV directory-to-file type change unresolved; preserve remote directory and resolve explicitly: {p}");}
         }
         let queue_setup_us=gap_lap(&mut at);
         let mut apply_gap=phase_gap.then(ApplyGap::default);
@@ -686,7 +704,7 @@ impl Direct{
     }
     fn run_internal(&mut self,interval:Duration,sftp_config:Option<&Config>)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");
-        let mut sftp_reconnect_pending=false;let mut sftp_identity_hold=false;let mut webdav_move_hold=false;
+        let mut sftp_reconnect_pending=false;let mut sftp_identity_hold=false;let mut webdav_move_hold=false;let mut s3_publication_hold=false;
         let mut sftp_reconnect_safe=true;
         let mut last=std::time::Instant::now();
         let pause=self.w.state.join("pause.request");
@@ -699,18 +717,24 @@ impl Direct{
             // Only the typed host identity rejection below enters this in-process HOLD.
             // Do not poll, reconnect, touch index/remote data, or consume sync requests.
             // The ordinary stop marker above still lets the user disconnect.
-            if sftp_identity_hold||webdav_move_hold{std::thread::sleep(Duration::from_millis(250));continue;}
+            if sftp_identity_hold||webdav_move_hold||s3_publication_hold{std::thread::sleep(Duration::from_millis(250));continue;}
             let active_pause=crate::client::pause_active(&pause)?;
             if active_pause!=paused{if !active_pause{verify_boundary=true;}println!("{}",if active_pause{"SYNC PAUSED"}else{"SYNC RESUMED"});paused=active_pause;}
             if !paused{
+                // The persistent S3 fence must precede manual request consumption,
+                // even if the current local profile uses another provider.
+                if let Err(e)=direct_s3_publication::gate(&self.db.db){
+                    eprintln!("SYNC STATUS {{\"state\":\"permanent-error\",\"reason\":\"S3_PUBLICATION_UNRESOLVED\"}}\nSYNC ERROR S3_PUBLICATION_UNRESOLVED: {e}");
+                    s3_publication_hold=true;continue;
+                }
                 // Consume only when entering an admitted pass, never while paused or after a pass.
-                // For WebDAV defer consuming an already queued request until
-                // this pass is known not to have entered a durable MOVE HOLD.
+                // For WebDAV and S3 defer consuming an already queued request until
+                // this pass is known not to have entered a durable publication HOLD.
                 // A marker created or modified in the meantime remains queued.
-                let webdav_manual=if self.store.is_webdav()&&direct_manual_ready(paused,sync.exists()){
+                let guarded_manual=if (self.store.is_webdav()||self.store.is_s3())&&direct_manual_ready(paused,sync.exists()){
                     fs::symlink_metadata(&sync).ok().filter(|m|m.file_type().is_file()).map(|m|(m.len(),m.modified().ok(),model::file_key(&sync,&m)))
                 }else{None};
-                if !self.store.is_webdav()&&direct_manual_ready(paused,sync.exists()){let _=fs::remove_file(&sync);}
+                if !self.store.is_webdav()&&!self.store.is_s3()&&direct_manual_ready(paused,sync.exists()){let _=fs::remove_file(&sync);}
                 let force=last.elapsed()>=Duration::from_secs(900);
                 // Existing lock-parent STAT follows w.verify() before mkdir
                 // or lock claims; no extra healthy round trip. A prior possibly
@@ -743,14 +767,18 @@ impl Direct{
                         result
                     }
                 }else{self.sync_with_journal_boundary(force,verify_boundary)};
-                let result=self.classify_webdav_move_result(result);
+                let result=self.classify_publication_result(result);
                 if let Err(e)=&result{
                     if e.downcast_ref::<direct_webdav_move::Hold>().is_some(){
                         eprintln!("SYNC STATUS {{\"state\":\"permanent-error\",\"reason\":\"WEBDAV_MOVE_UNRESOLVED\"}}\nSYNC ERROR WEBDAV_MOVE_UNRESOLVED: {e}");
                         webdav_move_hold=true;continue;
                     }
+                    if e.downcast_ref::<direct_s3_publication::Hold>().is_some(){
+                        eprintln!("SYNC STATUS {{\"state\":\"permanent-error\",\"reason\":\"S3_PUBLICATION_UNRESOLVED\"}}\nSYNC ERROR S3_PUBLICATION_UNRESOLVED: {e}");
+                        s3_publication_hold=true;continue;
+                    }
                 }
-                if let Some(before)=webdav_manual{
+                if let Some(before)=guarded_manual{
                     if fs::symlink_metadata(&sync).ok().filter(|m|m.file_type().is_file()).map(|m|(m.len(),m.modified().ok(),model::file_key(&sync,&m))).as_ref()==Some(&before){let _=fs::remove_file(&sync);}
                 }
                 match result{

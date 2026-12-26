@@ -27,8 +27,8 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         let shard=model::prefix("item.bin") as i64;
         d.db.db.execute("INSERT INTO direct_files(path,shard,entry,stamp) VALUES(?1,?2,?3,?4)",params!["item.bin",shard,serde_json::to_string(&old.wire())?,serde_json::to_string(&stamp)?])?;
         d.db.db.execute("INSERT OR IGNORE INTO client_pending(path) VALUES('item.bin')",[])?;
-        let baseline=||->Result<(String,String)>{Ok(d.db.db.query_row("SELECT entry,stamp FROM direct_files WHERE path='item.bin'",[],|r|Ok((r.get(0)?,r.get(1)?)))?)};
-        let before=baseline()?;
+        fn baseline(d:&Direct)->Result<(String,String)>{Ok(d.db.db.query_row("SELECT entry,stamp FROM direct_files WHERE path='item.bin'",[],|r|Ok((r.get(0)?,r.get(1)?)))?)}
+        let before=baseline(&d)?;
         let observed=d.w.inspect("item.bin",None,true)?;
         ensure!(observed.hash==model::digest(NEW)&&observed.size==NEW.len() as u64,"fixture local source differs");
         let oracle=Arc::new(Mutex::new(Oracle{body:OLD.to_vec(),writes:Vec::new(),gets:0,heads:0,unexpected:0}));
@@ -97,15 +97,30 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         // local bootstrap above neither delegates remote owner acquisition nor
         // authorizes any external provider or real workspace.
         d.store=Store::Remote{op,runtime:runtime.clone(),multipart:None,webdav_empty:None,webdav_trust:None};
+        // A positively local pre-dispatch verification failure never arms the
+        // S3 uncertainty marker and may be retried as before.
+        let mut wrong=observed.clone();wrong.hash=model::digest(b"wrong local fixture hash");
+        let pre=d.apply("item.bin",&wrong,&old,&Rules::default()).err().context("bad local source accepted")?;
+        ensure!(pre.to_string()=="local file changed during copy: item.bin"&&direct_s3_publication::gate(&d.db.db).is_ok()&&baseline(&d)?==before&&pending_count(&d)==1,"pre-dispatch error armed or settled");
+        ensure!(!d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='direct_s3_publication_v1')",[],|r|r.get::<_,bool>(0))?&&oracle.lock().unwrap().writes.is_empty(),"pre-dispatch error touched journal or provider");
         let result=d.apply("item.bin",&observed,&old,&Rules::default());
+        let attempt=if mode!=Case::Exact{
+            let row:(String,String,String)=d.db.db.query_row("SELECT id,desired_digest,phase FROM direct_s3_publication_v1 WHERE path='item.bin'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            ensure!(row.1==observed.hash&&row.2=="dispatch_uncertain"&&direct_s3_publication::gate(&d.db.db).err().is_some_and(|e|e.downcast_ref::<direct_s3_publication::Hold>().is_some()),"unknown publication not durably held");
+            let held=d.sync(false).err().context("unresolved publication admitted a subsequent pass")?;
+            ensure!(held.downcast_ref::<direct_s3_publication::Hold>().is_some(),"subsequent pass did not use durable hold");
+            let after:(String,String,String)=d.db.db.query_row("SELECT id,desired_digest,phase FROM direct_s3_publication_v1 WHERE path='item.bin'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            ensure!(after==row,"subsequent pass changed witness");Some(row)
+        }else{None};
         let _=stop.send(());runtime.block_on(task)??;
-        let after=baseline()?;
+        let after=baseline(&d)?;
         let x=oracle.lock().unwrap();
         ensure!(x.writes==vec![NEW.to_vec()]&&x.gets==1&&x.unexpected==0,"fixture expected a single write/read and no cleanup");
         if mode==Case::Exact{
             result?;
             let committed:Entry=serde_json::from_str(&after.0)?;
             ensure!(committed.same(&observed)&&pending_count(&d)==0&&x.body==NEW&&x.heads>=2,"exact target did not settle");
+            ensure!(direct_s3_publication::gate(&d.db.db).is_ok()&&d.db.db.query_row("SELECT COUNT(*) FROM direct_s3_publication_v1",[],|r|r.get::<_,i64>(0))?==0,"verified settlement retained marker");
         }else{
             let error=result.err().context("unverified target settled")?;
             ensure!(error.to_string()=="Direct S3 publication not verified; retain local baseline and pending work","wrong Direct S3 protective failure");
@@ -115,7 +130,19 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
             ensure!(after==before&&pending_count(&d)==1,"unverified publication changed baseline or drained pending");
         }
         ensure!(fs::read(root.join("item.bin"))?==NEW,"fixture source changed");
+        drop(x);drop(d);
+        if let Some(row)=attempt{
+            // Exact ordinary reopen must refuse the recovered private snapshot
+            // before Store construction, independently of provider selection.
+            let error=Direct::preflight_index(&root,&state,false).err().context("unresolved publication reopened")?;
+            ensure!(error.downcast_ref::<direct_s3_publication::Hold>().is_some(),"reopen did not report durable publication hold");
+            // Read the closed owned index only after preflight refusal. No
+            // recovery/clear, provider configuration or new write is attempted.
+            let db=Connection::open_with_flags(state.join("direct.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            let actual:(String,String,String)=db.query_row("SELECT id,desired_digest,phase FROM direct_s3_publication_v1 WHERE path='item.bin'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            ensure!(actual==row&&db.query_row("SELECT COUNT(*) FROM client_pending",[],|r|r.get::<_,i64>(0))?==1&&direct_s3_publication::gate(&db).err().is_some_and(|e|e.downcast_ref::<direct_s3_publication::Hold>().is_some()),"reopened unknown state changed");
+        }
     }
-    println!("DIRECT_S3_PUBLISHED_READBACK_PASS exact_settled=1 equal_length_mismatch_held=1 read_error_held=1 original_baseline_pending_retained=2 data_writes=3 full_reads=3 retry_cleanup=0 cas_claim=0");
+    println!("DIRECT_S3_PUBLISHED_READBACK_PASS exact_settled=1 equal_length_mismatch_held=1 read_error_held=1 original_baseline_pending_retained=2 data_writes=3 full_reads=3 retry_cleanup=0 predispatch_unarmed=3 durable_pass_hold=2 reopen_hold=2 cas_claim=0");
     Ok(())
 }
