@@ -69,6 +69,7 @@ try {
     Write-Host "Runtime before installation:"
     Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8 | Select-Object Name,Version,Architecture | Format-Table | Out-String | Write-Host
     Install-CloudSync 'install.log'
+    if ((Get-FileHash -LiteralPath "$install\LICENSE").Hash -ne (Get-FileHash -LiteralPath "$PSScriptRoot\..\LICENSE").Hash) { throw 'Installed LICENSE differs from repository LICENSE' }
     Assert-InstalledSignatures
     foreach ($name in 'CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','vcruntime140.dll','unins000.exe') {
         if (-not (Test-Path (Join-Path $install $name))) { throw "Missing installed file $name" }

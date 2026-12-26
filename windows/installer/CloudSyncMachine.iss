@@ -39,6 +39,7 @@
 #endif
 #define MachineRootHash6 GetSHA256OfFile(StageDir + "\CloudSyncResidentWorker.exe")
 #endif
+#define MachineLicenseHash GetSHA256OfFile(SourcePath + "..\..\LICENSE")
 #define MachineProvisionHash GetSHA256OfFile(SourcePath + "Initialize-MachineRegistration.ps1")
 #define MachineRegistrationHash GetSHA256OfFile(SourcePath + "register-shell-machine.ps1")
 
@@ -125,6 +126,7 @@ Source: "register-shell-machine.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "register-shell-machine.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "Initialize-MachineRegistration.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "Initialize-MachineRegistration.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\unmount-drives.ps1"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef ShellPackage
 Source: "{#StageDir}\CloudSync.Shell.msix"; DestDir: "{app}"; Flags: ignoreversion
@@ -341,6 +343,7 @@ begin
     VerifyMachineFile('cloudsync-mount-helper.exe', '{#MachineRootHash2}') and
     VerifyMachineFile('Microsoft.WindowsAppRuntime.Bootstrap.dll', '{#MachineRootHash3}') and
     VerifyMachineFile('WebView2Loader.dll', '{#MachineRootHash4}') and
+    VerifyMachineFile('LICENSE', '{#MachineLicenseHash}') and
     VerifyMachineFile('Microsoft.Web.WebView2.Core.dll', '{#MachineRootHash5}');
 #ifdef ResidentWorkerAvailable
   Result := Result and VerifyMachineFile('CloudSyncResidentWorker.exe', '{#MachineRootHash6}');

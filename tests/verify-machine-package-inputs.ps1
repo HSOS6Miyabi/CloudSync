@@ -38,6 +38,7 @@ $digest = (Get-FileHash -LiteralPath $Setup).Hash.ToLowerInvariant()
 if ([IO.File]::ReadAllText($sidecar).TrimEnd([char]13,[char]10) -cne "$digest  $name") { throw 'Installer sidecar mismatch' }
 
 $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+[void]$expected.Add((Get-OrdinaryPath (Join-Path (Split-Path (Split-Path $InstallerSource)) 'LICENSE')))
 foreach ($member in @(
     'CloudSyncDesktop.exe', 'cloudsync.exe', 'cloudsync-mount-helper.exe',
     'CloudSyncShell.dll', 'CloudSyncShellHost.exe', 'CloudSyncThumbnail.dll',
