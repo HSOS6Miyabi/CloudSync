@@ -314,3 +314,8 @@ foreach(case Routing Live)
 endforeach()
 add_custom_command(TARGET CloudSyncNotificationLiveTest POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${BOOTSTRAP_DLL}" "$<TARGET_FILE_DIR:CloudSyncNotificationLiveTest>")
+
+# Uses only an isolated HKCU test key and synthetic retirement responses.
+add_executable(CloudSyncWorkspaceNameReuseTest EXCLUDE_FROM_ALL ../tests/workspace_name_reuse.cpp)
+target_compile_options(CloudSyncWorkspaceNameReuseTest PRIVATE /utf-8 /W4)
+target_link_libraries(CloudSyncWorkspaceNameReuseTest PRIVATE advapi32 ole32)

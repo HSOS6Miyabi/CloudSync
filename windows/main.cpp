@@ -87,6 +87,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "sftp_capability_status.h"
 #include "sftp_identity_notice.h"
 #include "workspace_name_syntax.h"
+#include "workspace_name_reuse.h"
 #include "workspace_reconnect_guard.h"
 #include "workspace_fresh_layout.h"
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
@@ -143,6 +144,15 @@ void choose_profile(std::wstring const& id){
     profileId=id;settingsPath=profile_key(id);settingsKey=settingsPath.c_str();
 }
 std::wstring profile_title(){return profileId==L"default"?L"CloudSync":L"CloudSync "+profileId;}
+// Window routing, command lines and notifications always use the immutable ID.
+std::wstring workspace_label(std::wstring const& id){
+    workspace_reuse::Key profiles;
+    if(id==L"default"||RegOpenKeyExW(HKEY_CURRENT_USER,(baseSettings+L"\\Profiles").c_str(),0,KEY_READ,&profiles.handle)!=ERROR_SUCCESS)return id;
+    return workspace_reuse::label(profiles.handle,id);
+}
+std::wstring workspace_caption(){
+    return profileId==L"default"?L"CloudSync":L"CloudSync "+workspace_label(profileId);
+}
 enum class WorkspaceRetireStatus{unknown,active,retired,retired_pending,unregistered};
 WorkspaceRetireStatus query_workspace_retirement(std::wstring const& id) noexcept;
 bool profile_retirement_marker(std::wstring const& id,wchar_t const* name){
@@ -415,6 +425,26 @@ RetirementPreflight retirement_preflight(std::wstring const& id) noexcept {
     if(idle!=S_OK)return RetirementPreflight::unavailable;
     return query_workspace_retirement(id)==WorkspaceRetireStatus::active?
         RetirementPreflight::ready:RetirementPreflight::inactive;
+}
+std::wstring reserve_replacement_workspace(std::wstring const& name){
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+    throw std::runtime_error("Workspace replacement unavailable in isolated runner");
+#else
+    workspace_reuse::Key profiles;
+    workspace_reuse::require(RegOpenKeyExW(HKEY_CURRENT_USER,(baseSettings+L"\\Profiles").c_str(),0,
+        KEY_READ|KEY_CREATE_SUB_KEY,&profiles.handle)==ERROR_SUCCESS);
+    return workspace_reuse::reserve(profiles.handle,name,[](std::wstring const& key){
+        using State=workspace_reuse::State;
+        switch(query_workspace_retirement(key)){
+            case WorkspaceRetireStatus::retired:return State::retired;
+            case WorkspaceRetireStatus::unregistered:return State::unregistered;
+            default:return State::unknown;
+        }
+    });
+#endif
+}
+void open_replacement_workspace(std::wstring const& name){
+    open_profile(reserve_replacement_workspace(name));
 }
 void open_new_named_workspace(std::wstring const& id){
     if(id==L"default"||!workspace_name_ui::valid_syntax(id)||!strictly_absent_workspace_name(id)||query_workspace_retirement(id)!=WorkspaceRetireStatus::unregistered)throw std::runtime_error("New workspace unavailable");
@@ -1814,7 +1844,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(icon<0||icon>=state_icon_count)icon=state_offline;
         if(iconState!=icon){auto next=make_cloud_icon(icon);if(next){if(trayIcon)DestroyIcon(trayIcon);trayIcon=next;}iconState=icon;}
         NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_TIP|NIF_SHOWTIP|NIF_ICON;n.hIcon=trayIcon;
-        std::wstring tip=profile_title()+L" — "+ui::tr(std::wstring(title));wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
+        std::wstring tip=workspace_caption()+L" — "+ui::tr(std::wstring(title));wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
     }
     void render_sync_summary(){if(!summary)return;summary.Visibility(syncSummaryKnown?Visibility::Visible:Visibility::Collapsed);if(syncSummaryKnown)summary.Text(hstring((connectedWorkspaceMode==1?ui::tr(L"Indexed: "):std::wstring{})+std::to_wstring(syncSummaryFiles)+ui::tr(std::wstring(syncSummaryFiles==1?L" file · ":L" files · "))+size_text(syncSummaryBytes)));else summary.Text(ui::htr(child?L"Checking files…":L"No workspace connected"));} bool sftp_identity_held() const{return child&&sftpIdentityHoldChild==child;} bool pause_action_enabled() const{
         return child&&!sftp_identity_held()&&!quitting&&!detaching&&!restart&&panelStatusTitle!=L"Disconnecting"&&pauseTransition==PauseTransition::Idle&&
@@ -2188,12 +2218,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!workspaceList)return;auto selected=selected_workspace_id();if(selected.empty())selected=profileId;
         auto ids=profile_ids();if(std::find(ids.begin(),ids.end(),profileId)==ids.end())ids.push_back(profileId);
         int current=0,previous=-1;workspaceList.Items().Clear();
-        for(auto const& id:ids){ListBoxItem item;auto line=StackPanel();line.Spacing(2);auto name=id==L"default"?ui::htr(L"Default workspace"):hstring(id);auto title=raw_text(name,14);title.TextWrapping(TextWrapping::Wrap);line.Children().Append(title);auto hint=subdued(id==profileId?L"Current workspace":L"Open to view its current status",12);hint.TextWrapping(TextWrapping::Wrap);line.Children().Append(hint);item.Content(line);item.Tag(box_value(hstring(id)));item.MinHeight(44);item.HorizontalContentAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetName(item,hstring(std::wstring(name)+L", "+ui::tr(id==profileId?L"Current workspace":L"Open to view its current status")));if(id==profileId)current=static_cast<int>(workspaceList.Items().Size());if(id==selected)previous=static_cast<int>(workspaceList.Items().Size());workspaceList.Items().Append(item);}
+        for(auto const& id:ids){ListBoxItem item;auto line=StackPanel();line.Spacing(2);auto name=id==L"default"?ui::htr(L"Default workspace"):hstring(workspace_label(id));auto title=raw_text(name,14);title.TextWrapping(TextWrapping::Wrap);line.Children().Append(title);auto hint=subdued(id==profileId?L"Current workspace":L"Open to view its current status",12);hint.TextWrapping(TextWrapping::Wrap);line.Children().Append(hint);item.Content(line);item.Tag(box_value(hstring(id)));item.MinHeight(44);item.HorizontalContentAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetName(item,hstring(std::wstring(name)+L", "+ui::tr(id==profileId?L"Current workspace":L"Open to view its current status")));if(id==profileId)current=static_cast<int>(workspaceList.Items().Size());if(id==selected)previous=static_cast<int>(workspaceList.Items().Size());workspaceList.Items().Append(item);}
         workspaceList.SelectedIndex(previous>=0?previous:current);
+    }
+    winrt::fire_and_forget create_replacement(std::wstring name){
+        auto lifetime=get_strong();winrt::apartment_context ui;bool opened=false;
+        co_await winrt::resume_background();
+        try{open_replacement_workspace(name);opened=true;}catch(...){}
+        co_await ui;
+        if(!quitting&&!opened)settings_message(ui::chinese()?L"无法新建同名工作区。请检查工作区列表和移除状态。":L"Cannot create a workspace with this name. Check the workspace list and removal status.",2);
     }
     void open_workspace_ui(std::wstring const& id,bool create){
         if(freshRecoveryBusy)throw std::runtime_error(to_string(hstring(fresh_recovery_wait_message())));
         if(!workspace_name_ui::valid_syntax(id))throw std::runtime_error("Use a unique name with lowercase letters, digits or hyphens");
+        if(create&&id!=L"default"&&id!=profileId&&profile_retired_marker(id)){create_replacement(id);return;}
         if(create&&(id==L"default"||id==profileId||profile_exists(id)))throw std::runtime_error("This workspace name is already in use. Open the existing workspace instead.");
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
         testWorkspaceLaunchIntent=id;++testWorkspaceLaunchCount; // explicit isolated developer runner only; never launch another Windows process.
@@ -3169,12 +3207,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         }else{
             dialog.Title(box_value(hstring(ui::chinese()?L"移除工作区同步任务？":L"Remove workspace synchronization?")));
-            dialog.Content(text(hstring(ui::chinese()?L"移除当前同步任务并停止自动启动。保留本地文件（包括未同步或未跟踪文件）、远端文件和索引，不删除文件或凭据。原名称仍会保留。请先卸载该工作区的云盘。":L"Remove this synchronization task and disable its automatic startup. Keep local files, including unsynced or untracked files, remote files and the index. No files or credentials are deleted. The workspace name stays reserved. Unmount its cloud drive first.")));
+            dialog.Content(text(hstring(ui::chinese()?L"移除当前同步任务并停止自动启动。保留本地文件（包括未同步或未跟踪文件）、远端文件和索引，不删除文件或凭据。移除完成后可用原显示名称新建独立工作区，旧配置不会转移。请先卸载该工作区的云盘。":L"Remove this synchronization task and disable its automatic startup. Keep local files, including unsynced or untracked files, remote files and the index. No files or credentials are deleted. After removal you can reuse the display name for a separate workspace. Settings do not transfer. Unmount its cloud drive first.")));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"移除工作区":L"Remove workspace"));
             if(ordinary_wps_recovery_ready(storedConfig)){
                 dialog.PrimaryButtonText(hstring(ui::chinese()?L"保留本地文件":L"Keep local files"));
                 dialog.SecondaryButtonText(hstring(ui::chinese()?L"移出同步目录（保留在恢复目录）":L"Move out of sync folder (keep in recovery)"));
-                dialog.Content(text(hstring(ui::chinese()?L"两种方式均停止同步，保留远端文件和原工作区名称。保留本地文件不移动任何文件；移至恢复目录仅移动已核实的本地副本，未同步、未跟踪、已更改或无法核实的文件保留原处。移动前需联网核对远端元数据，不下载文件正文。移动不释放磁盘空间，不是永久删除，也不使用回收站。":L"Both choices stop synchronization, keep remote files and reserve the workspace name. Keep local files moves nothing. Move to recovery relocates only verified local copies; unsynced, untracked, changed or unverified files remain in place. The move requires network access to verify remote metadata, but does not download file contents. Moving does not free disk space, permanently delete files or use the Recycle Bin.")));
+                dialog.Content(text(hstring(ui::chinese()?L"两种方式均停止同步，保留远端文件和原工作区记录。保留本地文件不移动任何文件；移至恢复目录仅移动已核实的本地副本，未同步、未跟踪、已更改或无法核实的文件保留原处。移动前需联网核对远端元数据，不下载文件正文。移动不释放磁盘空间，不是永久删除，也不使用回收站。":L"Both choices stop synchronization, keep remote files and retain the original workspace record. Keep local files moves nothing. Move to recovery relocates only verified local copies; unsynced, untracked, changed or unverified files remain in place. The move requires network access to verify remote metadata, but does not download file contents. Moving does not free disk space, permanently delete files or use the Recycle Bin.")));
             }
         }
         if(smoke)smokeRetireDialog=dialog;
@@ -6954,7 +6992,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void build_settings(){
         workspaceConnectReady=false;
-        trace("settings: create window");settings=Window();settings.Title(hstring(profile_title()+ui::tr(L" Settings")));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
+        trace("settings: create window");settings=Window();settings.Title(hstring(workspace_caption()+ui::tr(L" Settings")));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
         try{wpsPolling=std::to_wstring(parse_interval(load_setting(L"WpsInterval",L"60"),10,3600,L""));}catch(...){wpsPolling=L"60";}
         auto layout=Grid();row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);col_def(layout,GridUnitType::Pixel,222);col_def(layout,GridUnitType::Star);
         // A stale WPS recovery action must not sit inside either scroll viewport.
@@ -7037,7 +7075,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         trace("settings: account page");auto accountPage=page(L"Workspaces",L"Open a separate workspace or manage the current connection.");
         auto detailsHost=StackPanel();detailsHost.Spacing(12);
         // Current workspace capacity appears in the persistent settings sidebar instead.
-        auto profiles=StackPanel();profiles.Spacing(10);auto currentHeading=raw_text(hstring(ui::tr(L"Current workspace")+L": "+(profileId==L"default"?ui::tr(L"Default workspace"):profileId)),16);currentHeading.TextWrapping(TextWrapping::Wrap);profiles.Children().Append(currentHeading);
+        auto profiles=StackPanel();profiles.Spacing(10);auto currentHeading=raw_text(hstring(ui::tr(L"Current workspace")+L": "+(profileId==L"default"?ui::tr(L"Default workspace"):workspace_label(profileId))),16);currentHeading.TextWrapping(TextWrapping::Wrap);profiles.Children().Append(currentHeading);
         workspaceCurrentStatus=subdued(L"Not connected");workspaceCurrentStatus.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(workspaceCurrentStatus,L"CurrentWorkspaceStatus");profiles.Children().Append(workspaceCurrentStatus);
         workspaceCurrentMode=subdued(L"");workspaceCurrentMode.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(workspaceCurrentMode,L"CurrentWorkspaceMode");profiles.Children().Append(workspaceCurrentMode);
         workspaceList=ListBox();workspaceList.MaxHeight(220);workspaceList.HorizontalContentAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(workspaceList,L"WorkspaceList");Automation::AutomationProperties::SetName(workspaceList,ui::htr(L"Workspaces"));profiles.Children().Append(workspaceList);
@@ -8874,6 +8912,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                               (retired?WorkspaceRetireStatus::retired:WorkspaceRetireStatus::active))
                             throw std::runtime_error("Workspace removal state or file preservation failed");
                     }
+                    // Stay inside the synthetic registry. Never open a second desktop.
+                    std::wstring replacement;
+                    try{replacement=reserve_replacement_workspace(profileId);}catch(...){}
+                    if(testIdle){
+                        if(replacement.empty()||replacement==profileId||workspace_label(replacement)!=profileId||
+                           profile_retired_marker(replacement)||profile_retirement_pending(replacement)||
+                           query_workspace_retirement(replacement)!=WorkspaceRetireStatus::unregistered||
+                           query_workspace_retirement(profileId)!=WorkspaceRetireStatus::retired)
+                            throw std::runtime_error("Workspace display name replacement failed");
+                        bool duplicate=false;
+                        try{reserve_replacement_workspace(profileId);duplicate=true;}catch(...){}
+                        if(duplicate)throw std::runtime_error("Duplicate workspace name accepted");
+                    }else if(!replacement.empty())throw std::runtime_error("Busy workspace name reused");
+                    trace(testBusy?"smoke: busy workspace name retained":"smoke: name reused with separate identity");
                     trace(testBusy?"smoke: removal cancelled then blocked, files kept, index unchanged":"smoke: removal cancelled then retired, files kept, index unchanged");
                 }
                 trace("wizard smoke: completed");
@@ -8910,6 +8962,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             result=query_workspace_retirement(id); if(state->closed.load())throw std::runtime_error("Workspace chooser closed");
             if(action==ChooserAction::create){
                 if(result==WorkspaceRetireStatus::unregistered&&strictly_absent_workspace_name(id)){open_new_named_workspace(id);done=true;}
+                else if(result==WorkspaceRetireStatus::retired){open_replacement_workspace(id);done=true;}
             }else if(action==ChooserAction::review){
                 if(result==WorkspaceRetireStatus::retired_pending){open_pending_workspace_profile(id);done=true;}
                 else if(result==WorkspaceRetireStatus::active)restored=review_interrupted_removal(id);
@@ -8926,7 +8979,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
             }
             if(auto list=state->list.get()){
-                ListBoxItem item;item.Content(box_value(hstring(id)));item.Tag(box_value(hstring(id)));item.MinHeight(44);list.Items().Append(item);
+                ListBoxItem item;item.Content(box_value(hstring(workspace_label(id))));item.Tag(box_value(hstring(id)));item.MinHeight(44);list.Items().Append(item);
             }
             if(auto status=state->status.get())status.Text(hstring(ui::chinese()?L"已确认工作区未移除。自动启动已关闭，可手动打开。":L"Removal did not commit. Automatic startup is off. You can open the workspace manually."));
         }else if(auto status=state->status.get())if(!done){
@@ -8946,7 +8999,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         }catch(...){incomplete=true;}
         co_await ui;if(quitting)co_return;
-        for(auto const& id:candidates){ListBoxItem item;item.Content(box_value(hstring(id)));item.Tag(box_value(hstring(id)));item.MinHeight(44);list.Items().Append(item);}
+        for(auto const& id:candidates){ListBoxItem item;item.Content(box_value(hstring(workspace_label(id))));item.Tag(box_value(hstring(id)));item.MinHeight(44);list.Items().Append(item);}
         // Normal names are displayed from local metadata only. Exact paired CLI
         // status is checked lazily on selection; a backend-only tombstone still
         // blocks open_profile and is routed to pending review, never ordinary startup.
@@ -8956,11 +9009,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         for(auto const& id:marked){
             co_await winrt::resume_background();auto state=query_workspace_retirement(id);bool reviewable=state==WorkspaceRetireStatus::active&&guarded_pending_value(id);co_await ui;if(quitting)co_return;
             if(state==WorkspaceRetireStatus::retired_pending){
-                ListBoxItem item;item.Content(box_value(hstring(id+(ui::chinese()?L" · 仍有按需文件待处理":L" · remaining on-demand files pending"))));item.Tag(box_value(hstring(id)));item.MinHeight(44);pending.Items().Append(item);
+                ListBoxItem item;item.Content(box_value(hstring(workspace_label(id)+(ui::chinese()?L" · 仍有按需文件待处理":L" · remaining on-demand files pending"))));item.Tag(box_value(hstring(id)));item.MinHeight(44);pending.Items().Append(item);
              }else if(reviewable){
-                ListBoxItem item;item.Content(box_value(hstring(id+(ui::chinese()?L" · 复核未完成的移除（不连接）":L" · recheck interrupted removal without connecting"))));item.Tag(box_value(hstring(id)));item.MinHeight(44);pending.Items().Append(item);
+                ListBoxItem item;item.Content(box_value(hstring(workspace_label(id)+(ui::chinese()?L" · 复核未完成的移除（不连接）":L" · recheck interrupted removal without connecting"))));item.Tag(box_value(hstring(id)));item.MinHeight(44);pending.Items().Append(item);
             }else if(state!=WorkspaceRetireStatus::retired){
-                ListBoxItem item;item.Content(box_value(hstring(id+(ui::chinese()?L" · 移除状态待复核，不连接":L" · removal status unconfirmed; inactive"))));item.IsEnabled(false);item.MinHeight(44);pending.Items().Append(item);
+                ListBoxItem item;item.Content(box_value(hstring(workspace_label(id)+(ui::chinese()?L" · 移除状态待复核，不连接":L" · removal status unconfirmed; inactive"))));item.IsEnabled(false);item.MinHeight(44);pending.Items().Append(item);
             }
         }
     }

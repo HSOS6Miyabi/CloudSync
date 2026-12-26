@@ -48,5 +48,7 @@ try {
     $outcome=if ($Expected -eq 'busy') {'blocked'} else {'retired'}
     $marker="smoke: removal cancelled then $outcome, files kept, index unchanged"
     if (!(Select-String -LiteralPath $trace -SimpleMatch $marker)) { throw 'Missing removal outcome' }
-    Write-Output "PASS $Language $marker"
+    $nameMarker=if ($Expected -eq 'busy') {'smoke: busy workspace name retained'} else {'smoke: name reused with separate identity'}
+    if (!(Select-String -LiteralPath $trace -SimpleMatch $nameMarker)) { throw 'Missing workspace name outcome' }
+    Write-Output "PASS $Language $marker / $nameMarker"
 } finally { $process.Dispose() }
