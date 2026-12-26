@@ -10,7 +10,8 @@
 //! * `/v1/thumbnail` source selection: `thumbnail_policy = local` (default,
 //!   old behaviour), `cloud`/`cloud_first` (cloud then automatic local
 //!   fallback), `local_first` (local, then cloud when local generation is
-//!   unavailable, e.g. encrypted/compressed or still-online files);
+//!   unavailable for an untransformed stored file; enabled/unknown transforms
+//!   exclude the vendor source);
 //! * `GET /v1/wps/properties?path=…&modified=…&size=…[&hash=…]` returning the
 //!   typed [`CloudFileProperties`] plus flattened cloud attributes for the
 //!   synced WPS file without downloading its content.
@@ -25,7 +26,8 @@
 //! are logged without response bodies and degrade to the local thumbnail when
 //! the policy allows it. The local DocumentIndexer may be unavailable or unable
 //! to read encrypted/compressed content; those cases simply produce a 404/503
-//! from the local source so `local_first` can fall through to the cloud.
+//! from the local source; `local_first` can fall through to the cloud only
+//! when the exact persisted sync transform marker proves `off`.
 
 use crate::document_indexer::{local_thumbnail, resolve_thumbnail, version_is_current, version_and_identity_are_current, Thumbnail, Version};
 use crate::model::Entry;
@@ -181,6 +183,19 @@ impl WpsMediaService {
     /// version (so a stale cloud object is not shown for a locally edited
     /// file). Any such case simply leaves the local thumbnail as the source.
     pub(crate) fn lookup(&self, path: &str, entry: &Entry) -> Option<WpsMapping> {
+        self.lookup_baseline(path,entry,false)
+    }
+
+    // Vendor thumbnails must describe an untransformed object. The media
+    // client config is independent of the sync state: require the exact
+    // persisted sync marker and selected row in the same SQLite observation.
+    // Old/missing/unknown markers never prove untransformed bytes.
+    fn lookup_untransformed_thumbnail(&self,path:&str,entry:&Entry)->Option<WpsMapping>{
+        if !self.policy.allows_cloud(){return None}
+        self.lookup_baseline(path,entry,true)
+    }
+
+    fn lookup_baseline(&self,path:&str,entry:&Entry,require_off:bool)->Option<WpsMapping>{
         if !self.baseline_db.is_file() {
             return None;
         }
@@ -189,8 +204,13 @@ impl WpsMediaService {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .ok()?;
+        let sql=if require_off{
+            "SELECT b.data FROM wps_base b WHERE b.path=?1 AND
+             (SELECT COUNT(*) FROM wps_meta WHERE key COLLATE BINARY='transform_fingerprint')=1 AND
+             EXISTS(SELECT 1 FROM wps_meta WHERE key COLLATE BINARY='transform_fingerprint' AND typeof(value)='text' AND value COLLATE BINARY='off')"
+        }else{"SELECT data FROM wps_base WHERE path=?1"};
         let data: Option<String> = connection
-            .query_row("SELECT data FROM wps_base WHERE path=?1", [path], |row| row.get(0))
+            .query_row(sql, [path], |row| row.get(0))
             .optional()
             .ok()?;
         let row: BaselineRow = serde_json::from_str(&data?).ok()?;
@@ -297,7 +317,7 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
     let mapping = service
         .as_ref()
         .filter(|service| service.policy.allows_cloud())
-        .and_then(|service| service.lookup(&version.path, &before));
+        .and_then(|service| service.lookup_untransformed_thumbnail(&version.path, &before));
     let sources: &[ThumbnailSource] = match &service {
         Some(service) => service.policy.sources(mapping.is_some()),
         None => &[ThumbnailSource::Local],
@@ -332,7 +352,7 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
                     let current=||{
                         workspace.path(&relative).ok().is_some_and(|path|
                             physical_mapping_is_current(&path,&relative,&expected_entry,&mapping))&&
-                        service.lookup(&relative,&expected_entry).as_ref()==Some(&mapping)
+                        service.lookup_untransformed_thumbnail(&relative,&expected_entry).as_ref()==Some(&mapping)
                     };
                     if !current(){return Ok(None)}
                     let thumbnail=service.fetch_thumbnail(file_id,max_edge);
@@ -536,6 +556,13 @@ mod tests {
         let cloud = WpsMediaService::open(&storage, &state).unwrap();
         assert_eq!(cloud.policy(), ThumbnailPolicy::CloudFirst);
         assert_eq!(cloud.policy().sources(true), &[ThumbnailSource::Cloud, ThumbnailSource::Local]);
+
+        // An enabled transform in the current media client remains local-only
+        // regardless of its requested vendor preference.
+        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first","transform_compress":"gzip"},"credentials":{}}"#).unwrap();
+        let transformed=WpsMediaService::open(&storage,&state).unwrap();
+        assert_eq!(transformed.policy(),ThumbnailPolicy::Local);
+        assert_eq!(transformed.policy().sources(true),&[ThumbnailSource::Local]);
 
         std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","cloud_thumbnail_preferred":"true"},"credentials":{}}"#).unwrap();
         let preferred = WpsMediaService::open(&storage, &state).unwrap();

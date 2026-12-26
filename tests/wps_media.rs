@@ -47,7 +47,7 @@ fn png(width: u32, height: u32) -> Vec<u8> {
 
 // Only test-owned paths may be queued here. The signed mock responds
 // after the selected mutation, deterministically within the network await.
-enum MediaRace{Baseline(PathBuf),ReplacePhysical(PathBuf)}
+enum MediaRace{Baseline(PathBuf),ReplacePhysical(PathBuf),TransformMarker(PathBuf)}
 #[derive(Clone, Default)]
 struct WpsCounters {
     thumbnail: Arc<AtomicUsize>,
@@ -101,6 +101,10 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
                             let mut row:Value=serde_json::from_str(&raw).unwrap();
                             row["fver"]=json!(row["fver"].as_i64().unwrap()+1);
                             conn.execute("UPDATE wps_base SET data=?1 WHERE path='photo.jpg'",[row.to_string()]).unwrap();
+                        }
+                        Some(MediaRace::TransformMarker(db))=>{
+                            let conn=rusqlite::Connection::open(db).unwrap();
+                            conn.execute("UPDATE wps_meta SET value=?1 WHERE key='transform_fingerprint'",["a".repeat(64)]).unwrap();
                         }
                         Some(MediaRace::ReplacePhysical(path))=>{
                             use std::io::Write;
@@ -169,6 +173,8 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
         std::fs::create_dir_all(&state).unwrap();
         let conn = rusqlite::Connection::open(state.join("wps-sync.db")).unwrap();
         conn.execute("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID", []).unwrap();
+        // Real sync initialization persists this exact marker even with no transforms.
+        conn.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO wps_meta VALUES('transform_fingerprint','off');").unwrap();
         for (path, remote_id, entry) in [("photo.jpg", 502i64, &photo), ("cloud-only.jpg", 501i64, &cloud_only)] {
             let row = json!({"kind":"file","hash":entry.hash,"size":entry.size,"group_id":GROUP,"remote_id":remote_id,"fver":1,"remote_size":entry.size,"fsha":"abc123"});
             conn.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)", rusqlite::params![path, row.to_string()]).unwrap();
@@ -222,10 +228,13 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
     // WPS revision in the live baseline while the signed media response is
     // pending. Also exercise a same-content local file object replacement.
     // The outdated request must not release cloud OR local fallback bytes.
-    for baseline_race in [true,false]{
+    for race_kind in 0..3{
         let (app,dir,photo,_,local_calls)=fixture_with_entries("cloud_first",LocalMode::Png,&wps_base).await;
-        let race=if baseline_race{MediaRace::Baseline(dir.path().join("state/wps-sync.db"))}
-            else{MediaRace::ReplacePhysical(dir.path().join("files/photo.jpg"))};
+        let race=match race_kind{
+            0=>MediaRace::Baseline(dir.path().join("state/wps-sync.db")),
+            1=>MediaRace::ReplacePhysical(dir.path().join("files/photo.jpg")),
+            _=>MediaRace::TransformMarker(dir.path().join("state/wps-sync.db")),
+        };
         let calls_before=(counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst));
         assert!(counters.race.lock().unwrap().replace(race).is_none());
         let (status,source,_)=fetch(&app,&format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64",photo.modified,photo.size,photo.hash)).await;
@@ -234,6 +243,37 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
         assert_eq!(local_calls.load(Ordering::SeqCst),0);
         assert!(counters.race.lock().unwrap().is_none(),"race hook must actually run");
         assert_eq!((counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst)),(calls_before.0+1,calls_before.1+1,calls_before.2));
+    }
+
+    // An independently configured media companion must not consult the vendor
+    // unless the selected baseline proves the exact ordinary transform marker.
+    // Preserve the resident local source and provider metadata behavior.
+    for marker in [Some("active-transform"),Some("OFF"),None]{
+        let (app,dir,photo,_,local_calls)=fixture_with_entries("cloud_first",LocalMode::Png,&wps_base).await;
+        let conn=rusqlite::Connection::open(dir.path().join("state/wps-sync.db")).unwrap();
+        if let Some(value)=marker{
+            assert_eq!(conn.execute("UPDATE wps_meta SET value=?1 WHERE key='transform_fingerprint'",[value]).unwrap(),1);
+        }else{
+            assert_eq!(conn.execute("DELETE FROM wps_meta WHERE key='transform_fingerprint'",[]).unwrap(),1);
+        }
+        drop(conn);
+        let before=(counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst));
+        let (status,source,body)=fetch(&app,&format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64",photo.modified,photo.size,photo.hash)).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(source.as_deref(),Some("local"));assert_eq!(body,wps_png);assert_eq!(local_calls.load(Ordering::SeqCst),1);
+        assert_eq!((counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst)),before,"unqualified transform marker must make zero vendor requests");
+        let (status,_,_)=fetch(&app,&format!("/v1/wps/properties?path=photo.jpg&modified={}&size={}&hash={}",photo.modified,photo.size,photo.hash)).await;
+        assert_eq!(status,StatusCode::OK,"properties are not a vendor thumbnail");
+        assert_eq!((counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst)),(before.0,before.1,before.2+1));
+    }
+    // If the local indexer is unavailable, a missing metadata table is still
+    // never permission to query the vendor or report a misleading cloud image.
+    {
+        let (app,dir,photo,_,local_calls)=fixture_with_entries("cloud_first",LocalMode::Missing,&wps_base).await;
+        let conn=rusqlite::Connection::open(dir.path().join("state/wps-sync.db")).unwrap();conn.execute("DROP TABLE wps_meta",[]).unwrap();drop(conn);
+        let before=(counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst));
+        let (status,source,_)=fetch(&app,&format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64",photo.modified,photo.size,photo.hash)).await;
+        assert_eq!(status,StatusCode::NOT_FOUND);assert_eq!(source,None);assert_eq!(local_calls.load(Ordering::SeqCst),1);
+        assert_eq!((counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst)),before);
     }
 
     // ---- cloud_first: cloud failure -> automatic local fallback.
@@ -255,7 +295,7 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
     assert!(local_calls.load(Ordering::SeqCst) >= 1);
     assert_eq!(counters.thumbnail.load(Ordering::SeqCst), before, "local_first must not call WPS when local succeeds");
 
-    // ---- local_first: local unavailable (e.g. encrypted/compressed file) -> cloud.
+    // ---- local_first: ordinary untransformed local preview unavailable -> cloud.
     let before = counters.thumbnail.load(Ordering::SeqCst);
     let (app, _dir, photo, _cloud_only, _local_calls) = fixture_with_entries("local_first", LocalMode::Missing, &wps_base).await;
     let (status, source, body) = fetch(&app, &format!("/v1/thumbnail?path=photo.jpg&modified={}&size={}&hash={}&max_edge=64", photo.modified, photo.size, photo.hash)).await;
