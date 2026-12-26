@@ -9025,8 +9025,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
                     }
                     {std::ifstream input(remoteProof,std::ios::binary);std::string proof;input>>proof;
-                    if(!child||paused||proof!="queued"||fs::exists(clientState/L"sync.request")||fs::exists(clientState/L"pause.request"))
-                        throw std::runtime_error("Resume failed to publish queued change");}
+                    const bool childAlive=bool(child),pausedAck=paused,queuedBytes=proof=="queued";
+                    const bool syncMarker=fs::exists(clientState/L"sync.request"),pauseMarker=fs::exists(clientState/L"pause.request");
+                    if(!childAlive||pausedAck||!queuedBytes||syncMarker||pauseMarker){
+                        // Only fixed state labels and booleans from this synthetic
+                        // smoke scope. Never include raw agent output, paths or tokens.
+                        auto status=[&]()->char const*{
+                            switch(panelStatusState){
+                                case state_synced:return "synced";case state_syncing:return "syncing";
+                                case state_error:return "error";case state_offline:return "offline";
+                                case state_paused:return "paused";case state_permanent_error:return "permanent-error";
+                                case state_conflict:return "conflict";default:return "unknown";
+                            }
+                        };
+                        auto transition=pauseTransition==PauseTransition::Idle?"idle":
+                            pauseTransition==PauseTransition::Pausing?"pausing":"resuming";
+                        auto bit=[](bool v){return v?"1":"0";};
+                        throw std::runtime_error(std::string("Resume failed to publish queued change")+
+                            " child="+bit(childAlive)+" paused="+bit(pausedAck)+" queued_bytes="+bit(queuedBytes)+
+                            " sync_marker="+bit(syncMarker)+" pause_marker="+bit(pauseMarker)+
+                            " status="+status()+" transition="+transition);
+                    }}
                     trace("smoke: paused reconnect kept pending refresh until verified resume");
                 }
                 if(child){stop_agent(false);for(int i=0;i<160&&child;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}}
