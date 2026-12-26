@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <sddl.h>
+#include "../native/workspace_retirement_idle.h"
 #ifdef CLOUDSYNC_WPS_PENDING_RECOVERY_ONLY
 #error Historical owner-specific pending recovery was retired; no generic replacement authority.
 #endif
@@ -405,6 +406,14 @@ WorkspaceRetireStatus query_workspace_retirement(std::wstring const& id) noexcep
         if(status==L"unregistered")return WorkspaceRetireStatus::unregistered;
     }catch(...){}
     return WorkspaceRetireStatus::unknown;
+}
+enum class RetirementPreflight { ready, busy, unavailable, inactive };
+RetirementPreflight retirement_preflight(std::wstring const& id) noexcept {
+    auto idle=workspace_retirement::check_idle();
+    if(idle==HRESULT_FROM_WIN32(ERROR_BUSY))return RetirementPreflight::busy;
+    if(idle!=S_OK)return RetirementPreflight::unavailable;
+    return query_workspace_retirement(id)==WorkspaceRetireStatus::active?
+        RetirementPreflight::ready:RetirementPreflight::inactive;
 }
 void open_new_named_workspace(std::wstring const& id){
     if(id==L"default"||!workspace_name_ui::valid_syntax(id)||!strictly_absent_workspace_name(id)||query_workspace_retirement(id)!=WorkspaceRetireStatus::unregistered)throw std::runtime_error("New workspace unavailable");
@@ -3133,12 +3142,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto content=settings.Content().as<FrameworkElement>();ContentDialog dialog;dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());
         dialog.CloseButtonText(ui::htr(L"Cancel"));dialog.DefaultButton(ContentDialogButton::Close);
         enum class Step{stop,keep,retire};auto step=Step::retire;bool recover=false,cloudPartial=false;auto storedConfig=load_setting(L"StorageConfig");
+        auto savedRoot=load_setting(L"Root"),savedIndex=load_setting(L"State"),savedRegistration=registered_root();
+        auto bindingUnchanged=[&]{
+            return id==profileId&&selected_workspace_id()==id&&!quitting&&!wizardActive&&!workspaceRetireBusy&&
+                !workspaceRetirementUncertain&&!workspaceRetiredConfirmed&&!freshRecoveryBusy&&!detaching&&!detachOnly&&!agentStopPending&&
+                savedRoot==load_setting(L"Root")&&savedIndex==load_setting(L"State")&&savedRegistration==registered_root()&&
+                storedConfig==load_setting(L"StorageConfig");
+        };
         if(child||cloudServer){
             if(!child){settings_message(ui::chinese()?L"请等待媒体服务停止，再移除工作区。":L"Wait for the media service to stop before removing this workspace.",2);co_return;}
             step=Step::stop;dialog.Title(box_value(hstring(ui::chinese()?L"先停止当前同步？":L"Stop the current synchronization first?")));
             dialog.Content(text(hstring(ui::chinese()?L"这只停止同步，不下载或删除文件。停止完成后可再次选择移除工作区。":L"This only stops syncing; it does not download or delete files. Choose Remove workspace again when the connection stops.")));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"停止连接":L"Stop connection"));
-        }else if(!registered_root().empty()){
+        }else if(!savedRegistration.empty()){
             step=Step::keep;dialog.Title(box_value(hstring(ui::chinese()?L"保留本地文件并断开？":L"Keep local files and disconnect?")));
             dialog.Content(text(hstring(ui::chinese()?L"当前工作区仍登记为文件按需。只有选择保留文件才会下载在线文件；目前尚无法安全执行仅移除本地的操作。如不希望下载，请取消，当前连接已停止，远端文件不删除。":L"This workspace is still registered for Files On-Demand. Only choosing Keep files downloads online-only files; local-only removal is not yet safely available here. Cancel if you do not want to download; the connection is stopped and remote files are not deleted.")));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"保留本地文件":L"Keep local files"));
@@ -3148,22 +3164,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         }else{
             dialog.Title(box_value(hstring(ui::chinese()?L"移除工作区同步任务？":L"Remove workspace synchronization?")));
-            dialog.Content(text(hstring(ui::chinese()?L"移除当前同步任务并停止自动启动。保留本地文件（包括未同步或未跟踪文件）、远端文件和索引，不删除文件或凭据。请先卸载该工作区的云盘。":L"Remove this synchronization task and disable its automatic startup. Keep local files, including unsynced or untracked files, remote files and the index. No files or credentials are deleted. Unmount this workspace's cloud drive first.")));
+            dialog.Content(text(hstring(ui::chinese()?L"移除当前同步任务并停止自动启动。保留本地文件（包括未同步或未跟踪文件）、远端文件和索引，不删除文件或凭据。原名称仍会保留。请先卸载该工作区的云盘。":L"Remove this synchronization task and disable its automatic startup. Keep local files, including unsynced or untracked files, remote files and the index. No files or credentials are deleted. The workspace name stays reserved. Unmount its cloud drive first.")));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"移除工作区":L"Remove workspace"));
             if(ordinary_wps_recovery_ready(storedConfig)){
                 dialog.PrimaryButtonText(hstring(ui::chinese()?L"保留本地文件":L"Keep local files"));
                 dialog.SecondaryButtonText(hstring(ui::chinese()?L"移出同步目录（保留在恢复目录）":L"Move out of sync folder (keep in recovery)"));
-                dialog.Content(text(hstring(ui::chinese()?L"两种方式均停止同步并保留远端文件。保留本地文件不移动任何文件；移至恢复目录仅移动已核实的本地副本，未同步、未跟踪、已更改或无法核实的文件保留原处。移动前需联网核对远端元数据，不下载文件正文。移动不释放磁盘空间，不是永久删除，也不使用回收站。":L"Both choices stop synchronization and keep remote files. Keep local files moves nothing. Move to recovery relocates only verified local copies; unsynced, untracked, changed or unverified files remain in place. The move requires network access to verify remote metadata, but does not download file contents. Moving does not free disk space, permanently delete files or use the Recycle Bin.")));
+                dialog.Content(text(hstring(ui::chinese()?L"两种方式均停止同步，保留远端文件和原工作区名称。保留本地文件不移动任何文件；移至恢复目录仅移动已核实的本地副本，未同步、未跟踪、已更改或无法核实的文件保留原处。移动前需联网核对远端元数据，不下载文件正文。移动不释放磁盘空间，不是永久删除，也不使用回收站。":L"Both choices stop synchronization, keep remote files and reserve the workspace name. Keep local files moves nothing. Move to recovery relocates only verified local copies; unsynced, untracked, changed or unverified files remain in place. The move requires network access to verify remote metadata, but does not download file contents. Moving does not free disk space, permanently delete files or use the Recycle Bin.")));
             }
         }
         try{auto choice=co_await dialog.ShowAsync();if(choice==ContentDialogResult::Secondary&&step==Step::retire&&ordinary_wps_recovery_ready(storedConfig))recover=true;
             else if(choice==ContentDialogResult::Secondary&&step==Step::keep&&workspaceCloudRecoveryAvailable&&registered_wps_recovery_ready(storedConfig)){recover=true;cloudPartial=true;step=Step::retire;}
             else if(choice!=ContentDialogResult::Primary)co_return;}catch(...){co_return;}
-        if(id!=profileId||selected_workspace_id()!=id||quitting||wizardActive||workspaceRetireBusy)co_return;
+        if(!bindingUnchanged())co_return;
         if(step==Step::stop){safe([this]{stop_agent(false);});co_return;}
         if(step==Step::keep){safe([this]{start_detach();});co_return;}
         if(child||cloudServer||(!cloudPartial&&!registered_root().empty())||mountBusy||mountStatusBusy||storageTestBusy||storageEditorOpen||directSelectionBusy||manualExclusionEditorBusy){settings_message(ui::chinese()?L"工作区状态已变化，请等待停止并复核。":L"Workspace state changed. Wait for it to stop and review again.",2);co_return;}
-        auto savedRoot=load_setting(L"Root"),savedIndex=load_setting(L"State");
         if(savedRoot.empty()||savedIndex.empty()){settings_message(ui::chinese()?L"无法确认已保存的工作区目录和索引。":L"Cannot confirm saved workspace and index folders.",2);co_return;}
         std::wstring recoveryParent,recoveryCredential;
         if(recover){
@@ -3175,9 +3190,34 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(id!=profileId||selected_workspace_id()!=id||child||cloudServer||quitting||workspaceRetireBusy||(!cloudPartial&&!registered_root().empty())||storedConfig!=load_setting(L"StorageConfig")||savedRoot!=load_setting(L"Root")||savedIndex!=load_setting(L"State")||!(cloudPartial?(workspaceCloudRecoveryAvailable&&registered_wps_recovery_ready(storedConfig)):ordinary_wps_recovery_ready(storedConfig)))co_return;
             try{auto c=read_storage_json(fs::path(storedConfig));auto refer=storage_map(c,L"credentials");if(c.GetNamedString(L"backend")!=L"wps"||refer.size()!=1||!refer.contains(L"cookie")||!managed_storage_secret(refer.at(L"cookie")))co_return;recoveryCredential=refer.at(L"cookie");}catch(...){co_return;}
         }
+        auto canStartRemoval=[&]{
+            return bindingUnchanged()&&!child&&!cloudServer&&!mountBusy&&!mountStatusBusy&&!storageTestBusy&&!storageEditorOpen&&
+                !directSelectionBusy&&!manualExclusionEditorBusy&&!workspaceRetireProbeBusy&&!updateBusy;
+        };
+        if(!canStartRemoval())co_return;
         RetirementGuard retirementGuard;
         try{if(!retirementGuard.acquire(id)||profile_retirement_pending(id)||profile_retired_marker(id))throw std::runtime_error("Removal fenced");}
         catch(...){settings_message(ui::chinese()?L"无法独占此工作区，未启动移除。":L"Cannot reserve this workspace. Removal did not start.",2);co_return;}
+        // Do not persist pending intent for a busy machine or a stale dialog.
+        // Keep the reservation across the read-only probe. The agent repeats
+        // admission under the workspace locks before committing any change.
+        workspaceRetireProbeBusy=true;
+        co_await winrt::resume_background();
+        auto preflight=retirement_preflight(id);
+        co_await ui;
+        workspaceRetireProbeBusy=false;
+        if(!canStartRemoval())co_return;
+        if(preflight==RetirementPreflight::busy||preflight==RetirementPreflight::unavailable){
+            if(preflight==RetirementPreflight::busy)
+                settings_message(ui::chinese()?L"尚未移除工作区。请先断开其他同步任务、卸载云盘并退出旧版 CloudSync，再重试。":L"Workspace not removed. Disconnect other sync tasks, unmount cloud drives and exit older CloudSync instances before retrying.",2);
+            else
+                settings_message(ui::chinese()?L"无法确认后台进程状态，未启动移除。请稍后重试。":L"Cannot verify background processes. Removal did not start. Try again later.",2);
+            co_return;
+        }
+        if(preflight!=RetirementPreflight::ready||profile_retirement_pending(id)||profile_retired_marker(id)){
+            settings_message(ui::chinese()?L"无法确认工作区仍处于活动状态，未启动移除。请重新检查工作区。":L"Cannot confirm this workspace is still active. Removal did not start. Check the workspace again.",2);
+            co_return;
+        }
         workspaceRecoveryAttempt=recover;
         try{save_setting(L"WorkspaceRetirementPendingV1",L"2");if(recover)save_setting(L"WorkspaceRetirementRecoveryV1",L"1");}
         catch(...){
@@ -7666,6 +7706,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
                 }
                 if(page.ActualWidth()<=0||page.ActualHeight()<=0)throw std::runtime_error("settings page not laid out");
+            }
+            // In a sterile smoke profile, no process state can authorize removal.
+            {
+                auto result=retirement_preflight(L"smoke-unregistered");
+                if(result==RetirementPreflight::ready)throw std::runtime_error("Unregistered workspace admitted");
+                wchar_t expected[16]{};
+                if(GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",expected,16)==4&&
+                    std::wstring_view(expected)==L"busy"&&result!=RetirementPreflight::busy)
+                    throw std::runtime_error("Busy retirement check missed an active process");
+                trace(result==RetirementPreflight::busy?"smoke: retirement busy before pending":"smoke: retirement unavailable");
             }
             // Exercise the real notification host without registering for or sending OS notifications.
             notices.token=0x1234;

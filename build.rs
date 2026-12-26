@@ -43,6 +43,7 @@ fn main(){
         println!("cargo:rustc-link-lib=Bcrypt");
     }
     println!("cargo:rerun-if-changed=native/cloud.cpp");
+    println!("cargo:rerun-if-changed=native/workspace_retirement_idle.h");
     println!("cargo:rerun-if-changed=native/hydration_admission.h");
     println!("cargo:rerun-if-changed=native/shell.cpp");
     println!("cargo:rerun-if-changed=native/shell_selection_scope.inc");
