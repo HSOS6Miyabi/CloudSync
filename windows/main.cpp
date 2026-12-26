@@ -87,6 +87,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "desktop_ipc.h"
 #include "sftp_capability_status.h"
 #include "sftp_identity_notice.h"
+#include "webdav_move_notice.h"
 #include "workspace_name_syntax.h"
 #include "workspace_name_reuse.h"
 #include "workspace_profile_cleanup.h"
@@ -1595,7 +1596,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ContentControl pageHost{nullptr};
     std::vector<UIElement> pages;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
-    HANDLE child=nullptr,pipe=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,wpsDiagnosticChild=nullptr;bool wpsUnstructuredNotice=false;
+    HANDLE child=nullptr,pipe=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;bool wpsUnstructuredNotice=false;
     HWND trayWindow=nullptr;
     HICON trayIcon=nullptr;
     com_ptr<ITaskbarList3> taskbarList;
@@ -1614,7 +1615,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool trayAdded=false,panelVisible=false,settingsVisible=false,quitting=false,restart=false,menuOpen=false,paused=false,wasError=false,wasBusy=false,smoke=false;
     int iconState=-1; int panelStatusState=state_offline,pendingSyncErrorState=state_error; std::wstring panelStatusTitle=L"Not connected",panelStatusDetail=L"Connect to start syncing your files."; bool syncSummaryKnown=false; uint64_t syncSummaryFiles=0,syncSummaryBytes=0;
     wps_startup_ui::State wpsStartup;
-    std::wstring directFirstUseFailure;
+    std::wstring directFirstUseFailure;bool directMoveStartupHold=false,pendingMoveReason=false;
     enum class TlsStartupFailure{None,UntrustedRoot,HostMismatch};TlsStartupFailure tlsStartupFailure=TlsStartupFailure::None;
     bool updateBusy=false;
     uint64_t nextUpdateCheck=0;
@@ -1824,8 +1825,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_TIP|NIF_SHOWTIP|NIF_ICON;n.hIcon=trayIcon;
         std::wstring tip=workspace_caption()+L" — "+ui::tr(std::wstring(title));wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
     }
-    void render_sync_summary(){if(!summary)return;summary.Visibility(syncSummaryKnown?Visibility::Visible:Visibility::Collapsed);if(syncSummaryKnown)summary.Text(hstring((connectedWorkspaceMode==1?ui::tr(L"Indexed: "):std::wstring{})+std::to_wstring(syncSummaryFiles)+ui::tr(std::wstring(syncSummaryFiles==1?L" file · ":L" files · "))+size_text(syncSummaryBytes)));else summary.Text(ui::htr(child?L"Checking files…":L"No workspace connected"));} bool sftp_identity_held() const{return child&&sftpIdentityHoldChild==child;} bool pause_action_enabled() const{
-        return child&&!sftp_identity_held()&&!connection_transition()&&panelStatusTitle!=L"Disconnecting"&&pauseTransition==PauseTransition::Idle&&
+    void render_sync_summary(){if(!summary)return;summary.Visibility(syncSummaryKnown?Visibility::Visible:Visibility::Collapsed);if(syncSummaryKnown)summary.Text(hstring((connectedWorkspaceMode==1?ui::tr(L"Indexed: "):std::wstring{})+std::to_wstring(syncSummaryFiles)+ui::tr(std::wstring(syncSummaryFiles==1?L" file · ":L" files · "))+size_text(syncSummaryBytes)));else summary.Text(ui::htr(child?L"Checking files…":L"No workspace connected"));} bool sftp_identity_held() const{return child&&sftpIdentityHoldChild==child;} bool sync_protectively_held()const{return sftp_identity_held()||(child&&webdavMoveHoldChild==child);} bool pause_action_enabled() const{
+        return child&&!sync_protectively_held()&&!connection_transition()&&panelStatusTitle!=L"Disconnecting"&&pauseTransition==PauseTransition::Idle&&
             !(setupWizard&&setupWizard->waiting_for_reconnect()&&(!paused||setupWizard->stopping_connection()));
     }
     wchar_t const* pause_action_key() const{
@@ -1849,7 +1850,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(syncConfiguredContent)syncConfiguredContent.Visibility(configured?Visibility::Visible:Visibility::Collapsed);
         if(syncPageState)syncPageState.Text(hstring(ui::tr(panelStatusTitle)));
         if(syncPageDetail)syncPageDetail.Text(hstring(capped_text(ui::tr(panelStatusDetail))));
-        if(syncPageNow){auto label=ui::htr(child?L"Sync now":L"Open connection settings");syncPageNow.Content(box_value(label));Automation::AutomationProperties::SetName(syncPageNow,label);syncPageNow.IsEnabled(!sftp_identity_held()&&!quitting&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(!child||(!paused&&pauseTransition==PauseTransition::Idle)));}
+        if(syncPageNow){auto label=ui::htr(child?L"Sync now":L"Open connection settings");syncPageNow.Content(box_value(label));Automation::AutomationProperties::SetName(syncPageNow,label);syncPageNow.IsEnabled(!sync_protectively_held()&&!quitting&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(!child||(!paused&&pauseTransition==PauseTransition::Idle)));}
         if(syncPagePause){auto label=ui::htr(pause_action_key());syncPagePause.Content(box_value(label));Automation::AutomationProperties::SetName(syncPagePause,label);syncPagePause.Visibility(child?Visibility::Visible:Visibility::Collapsed);syncPagePause.IsEnabled(pause_action_enabled());}
         if(syncPageFolder){syncPageFolder.Visibility(child?Visibility::Visible:Visibility::Collapsed);syncPageFolder.IsEnabled(child&&!activeRoot.empty()&&!quitting);}
     }
@@ -1863,7 +1864,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void refresh_panel_sync_action(){
         auto label=ui::htr(!child?L"Connect":L"Sync now");
-        auto enabled=!sftp_identity_held()&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(!child||(!paused&&pauseTransition==PauseTransition::Idle));
+        auto enabled=!sync_protectively_held()&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(!child||(!paused&&pauseTransition==PauseTransition::Idle));
         if(panelSyncLabel)panelSyncLabel.Text(label);
         if(panelSyncButton){panelSyncButton.IsEnabled(enabled);Automation::AutomationProperties::SetName(panelSyncButton,label);}
         if(panelSyncCommand){panelSyncCommand.Text(label);panelSyncCommand.IsEnabled(enabled);}
@@ -1929,7 +1930,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void pause_or_resume(){if(!pause_action_enabled())return;if(paused)resume();else pause_for(0);}
     void sync_now(){
-        if(child){if(sftp_identity_held()||paused||pauseTransition!=PauseTransition::Idle)return;request(L"sync.request");update_status(L"Synchronizing",L"Checking for changes.",true,1);}
+        if(child){if(sync_protectively_held()||paused||pauseTransition!=PauseTransition::Idle)return;request(L"sync.request");update_status(L"Synchronizing",L"Checking for changes.",true,1);}
         else show_settings(1);
     }
     void open_folder(){
@@ -2302,7 +2303,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));CloseHandle(writer);
         if(!ok){CloseHandle(pipe);pipe=nullptr;throw std::runtime_error("cannot start synchronization agent");}
-        pending.reset();child=pi.hProcess;sftpIdentityHoldChild=nullptr;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
+        pending.reset();child=pi.hProcess;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
         if(job)AssignProcessToJobObject(job,child);
     }
     // Future explicit one-shot test UI admission seam only. Not connected to
@@ -2951,7 +2952,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(directSelectionBusy||manualExclusionEditorBusy)throw std::runtime_error("Close the folder selection or exclusion editor before connecting.");
         if(child)return;
         directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
-        directFirstUseFailure.clear();wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
+        directFirstUseFailure.clear();directMoveStartupHold=false;pendingMoveReason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
         auto selectedMode=mode();
         std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
         std::wstring config(storageConfig.Text()),password(selectedMode==2?std::wstring(repositoryPassword.Password()):L""),label(repositoryLabel.Text());
@@ -3545,6 +3546,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         struct Message{std::string_view event;wchar_t const* en;wchar_t const* zh;};
         static constexpr Message messages[]={
             {"DIRECT-STARTUP 1 root ROOT_UNAVAILABLE",L"The local workspace could not be opened. Check that its original folder is available.",L"无法打开本地工作区。请确认原文件夹可用。"},
+            {webdav_move_notice::startup_event,webdav_move_notice::detail.en,webdav_move_notice::detail.zh},
             {"DIRECT-STARTUP 1 index INDEX_REQUIRED",L"The selected index is missing. Reconnect using the original index, or explicitly initialize only a new empty destination.",L"找不到所选索引。请使用原索引重新连接；仅在目标全新且为空时明确选择初始化。"},
             {"DIRECT-STARTUP 1 index INDEX_UNVERIFIED",L"CloudSync could not verify the workspace and index. Check the selected folders and whether another instance has the index open.",L"无法验证工作区和索引。请检查所选目录，并确认其他实例未占用该索引。"},
             {"DIRECT-STARTUP 1 configuration CONFIG_UNREADABLE",L"The storage configuration could not be read. Check the configuration file in Settings.",L"无法读取存储配置。请在设置中检查配置文件。"},
@@ -3557,7 +3559,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             {"DIRECT-STARTUP 1 registration REGISTRATION_REJECTED",L"The workspace could not be registered. Check the selected workspace and its original index before retrying.",L"工作区登记未完成。重试前请检查所选工作区及其原索引。"},
         };
         for(auto const& message:messages)if(message.event==line){
-            directFirstUseFailure=ui::chinese()?message.zh:message.en;
+            directFirstUseFailure=ui::chinese()?message.zh:message.en;directMoveStartupHold=line==webdav_move_notice::startup_event;
             add_log(directFirstUseFailure); // Only the exact fixed CLI diagnostic above.
             return;
         }
@@ -3588,11 +3590,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void handle_line(std::string const& line){
         // The typed SYNC STATUS belongs only to the immediately adjacent SYNC ERROR.
         // Auxiliary lines have early returns below: invalidate before dispatch.
-        if(!line.starts_with("SYNC STATUS ")&&!line.starts_with("SYNC ERROR"))pendingSyncErrorState=state_error;
-        if(sftp_identity_held()&&(line=="SYNC START"||line=="SYNC OK"||line=="SYNC PAUSED"||line=="SYNC RESUMED"||line.starts_with("SYNC ERROR")||line.starts_with("SYNC STATUS "))){
+        if(!line.starts_with("SYNC STATUS ")&&!line.starts_with("SYNC ERROR")){pendingSyncErrorState=state_error;pendingMoveReason=false;}
+        if(sync_protectively_held()&&(line=="SYNC START"||line=="SYNC OK"||line=="SYNC PAUSED"||line=="SYNC RESUMED"||line.starts_with("SYNC ERROR")||line.starts_with("SYNC STATUS "))){
             if(line.starts_with("SYNC ERROR"))add_log(to_hstring(line).c_str());
-            pendingSyncErrorState=state_error; // Discard any classification while this child is held.
-            return; // The current Direct child has entered identity HOLD; disconnect/exit still handled normally.
+            pendingSyncErrorState=state_error;pendingMoveReason=false; // Discard any classification while this child is held.
+            return; // The current Direct child has entered protective HOLD; disconnect/exit still handled normally.
         }
         if(!current_wps_diagnostic_child()&&line.starts_with("DIRECT-STARTUP ")){observe_direct_first_use_failure(line);return;}
         if(!current_wps_diagnostic_child())observe_tls_startup_failure(line);
@@ -3628,10 +3630,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(line.starts_with("SYNC STATUS ")){
             // Paired with the next SYNC ERROR; unknown/malformed values stay retry.
-            pendingSyncErrorState=state_error;
+            pendingSyncErrorState=state_error;pendingMoveReason=false;
             try{
                 auto value=JsonObject::Parse(to_hstring(line.substr(12)));
-                if(value.GetNamedString(L"state")==L"permanent-error")pendingSyncErrorState=state_permanent_error;
+                if(value.GetNamedString(L"state")==L"permanent-error"){pendingSyncErrorState=state_permanent_error;pendingMoveReason=value.GetNamedString(L"reason",L"")==webdav_move_notice::reason;}
             }catch(...){}
             return;
         }
@@ -3735,11 +3737,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(line=="SYNC PAUSED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=true;pauseTransition=PauseTransition::Idle;update_status(L"Syncing is paused",hstring(paused_hydration_detail()),false,4);if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_paused();return;}
         if(line=="SYNC RESUMED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=false;pauseTransition=PauseTransition::Idle;update_status(L"Syncing files",L"Checking for changes.",true,1);if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_resumed();return;}
+        const bool moveHold=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&webdav_move_notice::watch_match(pendingMoveReason,line);
+        if(moveHold){
+            // The exact fixed agent error is safe to retain; never echo an arbitrary reason field.
+            auto detail=std::wstring(ui::chinese()?webdav_move_notice::detail.zh:webdav_move_notice::detail.en);
+            log_wps_child_line(line);add_log(detail);
+            clear_protected_missing_pass();clear_current_transfers();
+            pendingSyncErrorState=state_error;pendingMoveReason=false;webdavMoveHoldChild=child;
+            if(!wasError||panelStatusState!=state_permanent_error){if(notifyError.IsOn())balloon(L"CloudSync needs attention",detail,NIIF_WARNING);}
+            wasError=true;update_status(L"Synchronization needs attention",hstring(detail),false,state_permanent_error);
+            if(setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_protective_hold(detail);
+            return;
+        }
         log_wps_child_line(line);
         if(line.starts_with("SYNC ERROR")){
             clear_protected_missing_pass();
             clear_current_transfers();
-            auto errorState=pendingSyncErrorState;pendingSyncErrorState=state_error; bool identityRejected=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SSH host key verification failed"||line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SFTP reconnect host identity changed; explicit revalidation is required"); if(identityRejected){sftpIdentityHoldChild=child;errorState=state_permanent_error;}
+            auto errorState=pendingSyncErrorState;pendingSyncErrorState=state_error;pendingMoveReason=false; bool identityRejected=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SSH host key verification failed"||line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SFTP reconnect host identity changed; explicit revalidation is required"); if(identityRejected){sftpIdentityHoldChild=child;errorState=state_permanent_error;}
             const auto identityCopy=sftp_identity_notice::watch_copy(sftp_identity_notice::watch_kind(line,identityRejected));
             auto const* identityMessage=ui::chinese()?identityCopy.zh:identityCopy.en;
             bool needsAttention=errorState==state_permanent_error;
@@ -3869,7 +3883,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             DWORD code=1;
             if(!GetExitCodeProcess(child,&code)||(drain!=AgentDrainDecision::Drained&&(detaching||detachOnly||detachSucceeded)))code=1;
             if((detaching||detachOnly)&&!detachSucceeded)code=1;
-            CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
+            CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
             clear_protected_missing_pass();
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
             reset_capacity_connection({});
@@ -3885,12 +3899,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 exitDetail+=directFirstUseFailure;
             }
             if(completedDetach){add_log(L"Files restored locally. CloudSync disconnected.");update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);}
-            else update_status(code?L"CloudSync needs attention":L"Not connected",hstring(code?(exitDetail.empty()?ui::tr(L"Review the activity log in settings."):exitDetail):ui::tr(L"Connect to start synchronizing this workspace.")),false,code?2:3);
+            else update_status(code?L"CloudSync needs attention":L"Not connected",hstring(code?(exitDetail.empty()?ui::tr(L"Review the activity log in settings."):exitDetail):ui::tr(L"Connect to start synchronizing this workspace.")),false,code?(directMoveStartupHold?state_permanent_error:state_error):state_offline);
             add_log(L"Agent exited with code "+std::to_wstring(code));
             refresh_workspace_retire_action();
             clear_connected_setup_success();
             if(quitting){finish_quit();return;}
-            auto directFailure=std::move(directFirstUseFailure);directFirstUseFailure.clear();
+            auto directFailure=std::move(directFirstUseFailure);directFirstUseFailure.clear();const bool moveStartupHold=directMoveStartupHold;directMoveStartupHold=false;
             if(!restart&&setupWizard&&setupWizard->waiting_for_reconnect()){
                 auto detail=startup_detail();
                 if(code&&!directFailure.empty()){
@@ -3898,7 +3912,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     detail+=directFailure;
                 }
                 setupWizard->connect_failed(ui::tr(L"Synchronization agent stopped before the first sync completed. Exit code: ")+std::to_wstring(code)+
-                    (detail.empty()?ui::tr(L". Review the activity log."):L".\n"+detail));
+                    (detail.empty()?ui::tr(L". Review the activity log."):L".\n"+detail),moveStartupHold);
             }
             if(restart){
                 restart=false;safe([this]{launch();},true);
@@ -7787,7 +7801,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         // Rule is committed. Refresh is separately requested only
                         // for the same live, permitted connection; no duplicate Save.
                         bool requested=false;
-                        if(connected&&child&&!paused&&pauseTransition==PauseTransition::Idle&&!sftp_identity_held()&&
+                        if(connected&&child&&!paused&&pauseTransition==PauseTransition::Idle&&!sync_protectively_held()&&
                            !quitting&&!detaching&&!detachOnly&&activeState.wstring()==*bound){
                             FILETIME freshBirth{},e{},k{},u{};
                             if(WaitForSingleObject(child,0)==WAIT_TIMEOUT&&GetProcessId(child)==childPid&&

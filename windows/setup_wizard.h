@@ -776,9 +776,9 @@ public:
         if(host_.connected)host_.connected(mount_after_);
         render(true);
     }
-    void connect_failed(std::wstring const& message){
+    void connect_failed(std::wstring const& message,bool protective_hold=false){
         if(!active_)return;
-        connecting_=false;stopping_connection_=false;status_.clear();error_=ui::tr(L"Could not connect: ")+capped_text(message,500);if(mode_==Mode::Direct)error_+=L"\n"+ui::tr(L"Check the destination setup and index selection. Initialize only a new empty destination and new index; do not remove existing data or indexes.");status_kind_=2;render();
+        connecting_=false;stopping_connection_=false;status_.clear();error_=ui::tr(L"Could not connect: ")+capped_text(message,500);if(mode_==Mode::Direct&&!protective_hold)error_+=L"\n"+ui::tr(L"Check the destination setup and index selection. Initialize only a new empty destination and new index; do not remove existing data or indexes.");status_kind_=2;render();
     }
     void first_sync_phase(std::wstring const& detail){
         if(!active_||!connecting_||stopping_connection_||first_sync_identity_hold_||detail.empty())return;
@@ -791,6 +791,10 @@ public:
         if(!detail.empty())note+=L"\n"+capped_text(detail,350);
         if(error_==note)return;
         error_=std::move(note);status_.clear();status_kind_=2;render();
+    }
+    void first_sync_protective_hold(std::wstring const& detail){
+        if(!active_||!connecting_||stopping_connection_||first_sync_identity_hold_)return;
+        first_sync_identity_hold_=true;error_=capped_text(detail,500);status_.clear();status_kind_=2;render();
     }
     void first_sync_identity_hold(){
         if(!active_||!connecting_||stopping_connection_||first_sync_identity_hold_)return;
