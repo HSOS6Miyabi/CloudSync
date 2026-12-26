@@ -656,7 +656,17 @@ impl Index{
                 return Ok(());
             }
             self.finish_pending(&p,w.inspect(&p.apply.path,None,true)?,w,restore.as_ref())?;
-            if !p.apply.stage.is_empty(){let _=std::fs::remove_file(w.work.join(&p.apply.stage));}
+            // A restarted native independent publication has no durable
+            // physical identity for its stage. In particular apply's
+            // already-visible fast path need not inspect that pathname.
+            // The live receipt is valid, but it does not authorize deleting
+            // an unknown object now at the stage name. Keep the candidate
+            // marker and original upload/descriptor protected from expiry.
+            // Ordinary live commit cleanup and legacy/restore recovery paths
+            // retain their existing behavior.
+            let retain_native_publish=restore.is_none()&&p.mutation.as_ref().is_some_and(|m|
+                valid_hash(&m.id)&&p.apply.stage==format!("publish-{}",m.id));
+            if !retain_native_publish&&!p.apply.stage.is_empty(){let _=std::fs::remove_file(w.work.join(&p.apply.stage));}
         }Ok(())
     }
     fn client_map(&self,scope:i64)->Result<Entries>{

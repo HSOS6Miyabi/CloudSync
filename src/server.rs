@@ -2019,3 +2019,86 @@ fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Res
     println!("OWN_SERVER_FRESH_OWNER reference_owner_matches_user={} reference_acl_qualified={} legacy_refusal_exercised={}",owner,ordinary_qualified,legacy_refusal_exercised);
     drop(server);t.disable_cleanup(false);Ok(())
 }
+
+
+#[cfg(test)]
+#[test]
+fn recovered_native_publish_receipt_retains_unqualified_candidate_and_original()->Result<()>{
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    // Two fresh, disposable, entirely owned synthetic scopes. The second
+    // models an unknown stage name observed after restart, not another root.
+    for replaced in [false,true]{
+        let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+        let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+        let live=root.join("new.bin");let neighbor=root.join("neighbor.bin");
+        fs::write(&neighbor,b"owned neighboring fixture")?;
+        let server=Server::open(&root,&state,"owned-recovered-publish-cleanup-fixture".into())?;
+        let payload=b"owned native recovery payload";let manifest=manifest(&payload[..])?;
+        let (old,epoch,seq)={let db=server.db.lock().unwrap();(db.entry("new.bin")?,db.epoch()?,db.seq()?)};
+        assert!(!old.exists());
+        let m=Mutation{id:digest(b"owned native recovered publish"),path:"new.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
+        let u=Upload{mutation:m.clone(),manifest};
+        let missing=server.prepare_upload(u.clone())?;
+        for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&payload[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+        let original=server.upload_path(&m.id)?;let candidate=server.upload_publish_path(&m.id)?;
+        let description=server.upload_info(&m.id)?;let info=fs::read(&description)?;
+        let original_id=file_key(&original,&fs::symlink_metadata(&original)?);
+        let retained_alias=server.w.work.join("owned-retained-candidate-fixture");
+        {
+            let _upload=server.upload_lock(&m.id)?.write().unwrap();let db=server.db.lock().unwrap();
+            let stage=server.prepare_independent_upload_publish(&u)?;
+            let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage,backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
+            db.prepare(&p)?;server.w.apply(&p.apply)?;
+            assert!(db.pending()?.is_some()&&db.receipt(&m)?.is_none());
+            assert_eq!(db.seq()?,seq);
+        }
+        let live_id=file_key(&live,&fs::symlink_metadata(&live)?);
+        assert!(!live_id.is_empty()&&!original_id.is_empty()&&live_id!=original_id);
+        assert_eq!(file_key(&candidate,&fs::symlink_metadata(&candidate)?),live_id);
+        assert_eq!(fs::read(&live)?,payload);
+        drop(server);
+        // Only our own known fixture alias is moved and a new owned
+        // create-new sentinel placed in this fixture at the old stage name.
+        // Recover must not infer its ownership from the journal's name.
+        let sentinel=b"unqualified stage name fixture";
+        let candidate_bytes:&[u8]=if replaced{
+            assert!(fs::symlink_metadata(&retained_alias).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+            fs::rename(&candidate,&retained_alias)?;
+            let mut other=OpenOptions::new().write(true).create_new(true).open(&candidate)?;
+            std::io::Write::write_all(&mut other,sentinel)?;other.sync_all()?;drop(other);
+            assert_eq!(file_key(&retained_alias,&fs::symlink_metadata(&retained_alias)?),live_id);
+            sentinel
+        }else{payload};
+        let observed_stage_id=file_key(&candidate,&fs::symlink_metadata(&candidate)?);
+        assert!(!observed_stage_id.is_empty());
+        if replaced{assert_ne!(observed_stage_id,live_id);}
+        let server=Server::open(&root,&state,"owned-recovered-publish-cleanup-fixture".into())?;
+        let ack={
+            let db=server.db.lock().unwrap();
+            assert!(db.pending()?.is_none());assert_eq!(db.seq()?,seq+1);
+            db.receipt(&m)?.context("recovered exact ordinary receipt missing")?
+        };
+        assert!(ack.same(&m.entry));
+        assert_eq!(server.prepare_upload(u.clone())?.committed,Some(ack.clone()));
+        assert_eq!(server.commit_mutation(m.clone())?,ack);
+        assert!(server.accept_chunk(&m.id,0,payload,false).is_err());
+        server.cleanup_expired_upload(&m.id,0)?;
+        assert_eq!(fs::read(&candidate)?,candidate_bytes);
+        assert_eq!(file_key(&candidate,&fs::symlink_metadata(&candidate)?),observed_stage_id);
+        assert_eq!(fs::read(&original)?,payload);
+        assert_eq!(file_key(&original,&fs::symlink_metadata(&original)?),original_id);
+        assert_eq!(fs::read(&description)?,info);
+        assert_eq!(fs::read(&live)?,payload);
+        assert_eq!(file_key(&live,&fs::symlink_metadata(&live)?),live_id);
+        assert_eq!(fs::read(&neighbor)?,b"owned neighboring fixture");
+        if replaced{assert_eq!(fs::read(&retained_alias)?,payload);}
+        {
+            let db=server.db.lock().unwrap();
+            assert!(db.pending()?.is_none());assert_eq!(db.seq()?,seq+1);
+            assert_eq!(db.receipt(&m)?,Some(ack));
+        }
+        drop(server);t.disable_cleanup(false);
+    }
+    Ok(())
+}
