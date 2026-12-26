@@ -139,14 +139,22 @@ fn small_direct_shard_layout(db:&Connection,shard:i64)->bool{
 }
 // Borrow source SQLite TEXT only during one insert on a distinct destination
 // connection. Preserve query/order, binding, error and transaction boundaries.
+fn direct_shard_text<'a>(row:&'a rusqlite::Row<'_>,index:usize)->rusqlite::Result<&'a str>{
+    let value=row.get_ref(index)?;
+    value.as_str().map_err(|error|match error{
+        rusqlite::types::FromSqlError::InvalidType=>rusqlite::Error::InvalidColumnType(
+            index,row.as_ref().column_name(index).unwrap_or_default().to_owned(),value.data_type()),
+        other=>rusqlite::Error::FromSqlConversionFailure(index,value.data_type(),Box::new(other)),
+    })
+}
 fn copy_direct_shard_rows(source:&Connection,dest:&rusqlite::Transaction<'_>,shard:i64)->Result<()>{
     let mut src=source.prepare_cached("SELECT path,entry,stamp FROM direct_files WHERE shard=?1 ORDER BY path")?;
     let mut rows=src.query([shard])?;
     let mut dst=dest.prepare_cached("INSERT INTO files VALUES(?1,?2,?3)")?;
     while let Some(row)=rows.next()?{
-        let path=row.get_ref(0)?.as_str()?;
-        let entry=row.get_ref(1)?.as_str()?;
-        let stamp=row.get_ref(2)?.as_str()?;
+        let path=direct_shard_text(row,0)?;
+        let entry=direct_shard_text(row,1)?;
+        let stamp=direct_shard_text(row,2)?;
         dst.execute(params![path,entry,stamp])?;
     }
     Ok(())
@@ -533,7 +541,14 @@ impl Direct{
             let rows=q.query_map([PAGE],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             drop(q);
             if rows.is_empty(){break;}
+            let mut subtree_may_have_changed=false;
             for(p,l,r)in rows{
+                // Removing a directory also clears its descendants' pending rows
+                // and physical identities. Never replay those stale page entries.
+                if subtree_may_have_changed&&!self.db.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM client_pending WHERE path=?1)",[&p],|row|row.get::<_,bool>(0))?{
+                    continue;
+                }
                 if rules.excludes(&p)||self.protected_missing(&p)?{
                     self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&p])?;continue;
                 }
@@ -544,6 +559,7 @@ impl Direct{
                 }
                 summary_may_have_applied=true;
                 self.apply_measured(&p,&l,&r,&rules,apply_gap.as_mut())?;
+                subtree_may_have_changed|=self.delete_remote&&r.kind=="dir"&&l.kind!="dir";
                 if phase_gap{apply_calls+=1;}
             }
         }
