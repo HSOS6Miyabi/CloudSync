@@ -101,7 +101,7 @@ try {
     & cmake --build windows/build --config Release --parallel
     if ($LASTEXITCODE -ne 0) { throw 'New version WinUI build failed' }
     Write-Host '=== Build next signed installer ==='
-    & ./windows/installer/build.ps1 -Architecture $Architecture -AgentPath "target/$target/release/cloudsync.exe" -OutputDirectory $nextOut -RuntimeInstaller $runtime -TestSigning
+    & ./windows/installer/build.ps1 -Architecture $Architecture -AgentPath "target/$target/release/cloudsync.exe" -OutputDirectory $nextOut -RuntimeInstaller $runtime -TestSigning -StageDirectory (Join-Path $PWD 'windows/build/installer-stage-update')
     $nextSetup = Join-Path $nextOut "CloudSync-Setup-$next-$Architecture.exe"
     Assert-Signer $nextSetup $cert.Thumbprint
 
