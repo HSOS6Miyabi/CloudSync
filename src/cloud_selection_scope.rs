@@ -20,10 +20,16 @@ pub(super) struct Witness {
 }
 #[derive(Clone,PartialEq,Eq)]
 struct Job{epoch:u64,seq:u64,witness:Witness}
-pub(super) struct ScopeScan{epoch:u64,cursor:Option<PathBuf>,next:BTreeMap<PathBuf,Witness>}
+pub(super) struct ScopeScan{epoch:u64,cursor:Option<PathBuf>,next:BTreeMap<PathBuf,Witness>,running:Option<Job>,running_changed:bool}
 impl ScopeScan{
     pub(super) fn offer(&mut self,witness:Witness){
         if witness.identity.is_empty()||witness.identity.len()>4096||!scope_path_valid(&witness.root,&witness.path){return}
+        // Admission paging must not hide a changed in-flight witness. Keep
+        // just the exact running job captured at scan start, independently
+        // of the cursor and bounded page; do not admit extra work here.
+        if self.running.as_ref().is_some_and(|j|j.witness.path==witness.path&&j.witness!=witness){
+            self.running_changed=true;
+        }
         if self.cursor.as_ref().is_some_and(|p|&witness.path<=p){return}
         if self.next.len()>=MAX_PENDING&&!self.next.contains_key(&witness.path){
             if self.next.last_key_value().is_some_and(|(p,_)|&witness.path>=p){return}
@@ -69,10 +75,16 @@ impl State{
     }
     fn scan(&self,epoch:u64)->Option<ScopeScan>{
         if self.closing||epoch!=self.epoch{return None}
-        Some(ScopeScan{epoch,cursor:self.cursor.clone(),next:BTreeMap::new()})
+        Some(ScopeScan{epoch,cursor:self.cursor.clone(),next:BTreeMap::new(),running:self.running.clone(),running_changed:false})
     }
     fn admit_scan(&mut self,scan:ScopeScan)->bool{
         if self.closing||scan.epoch!=self.epoch||scan.cursor!=self.cursor{return false}
+        // Only fence the same running job observed by this scan, not a
+        // successor which might already have started. This is sticky even
+        // when the replacement cannot be admitted in this page.
+        if scan.running_changed&&scan.running.is_some()&&scan.running==self.running{
+            self.running_invalidated=true;
+        }
         if scan.next.is_empty(){self.cursor=None;return true}
         for (path,witness) in scan.next{
             if !self.enqueue(scan.epoch,witness){return false}
@@ -323,6 +335,27 @@ mod tests{
         assert!(!s.current(&running));s.running=None;
         let job=s.dequeue().unwrap();assert!(job.seq>running.seq);assert!(s.current(&job));
         assert_eq!(job.witness,a);
+    }
+    #[test]
+    fn scan_cursor_cannot_hide_changed_running_witness(){
+        let mut s=State::new();let e=s.snapshot([1;32]).unwrap();
+        let a=witness("a",true);assert!(s.enqueue(e,a.clone()));let running=s.dequeue().unwrap();
+        let mut page=s.scan(e).unwrap();
+        for i in 0..MAX_PENDING{page.offer(witness(&format!("b{i:04}"),true));}
+        assert!(s.admit_scan(page));assert_eq!(s.pending.len(),MAX_PENDING);
+        let mut scan=s.scan(e).unwrap();let mut changed=a.clone();changed.file_id=99;changed.identity=vec![9];
+        scan.offer(changed.clone()); // behind the current admission cursor
+        scan.offer(witness("z",true)); // queue cannot admit it
+        assert!(!scan.next.contains_key(&changed.path));assert!(!s.admit_scan(scan));
+        assert!(!s.current(&running));assert_eq!(s.pending.len(),MAX_PENDING);
+        // Old-equal observations must not revive the fenced attempt.
+        let mut again=s.scan(e).unwrap();again.offer(a);assert!(s.admit_scan(again));
+        assert!(!s.current(&running));
+        // When a new job begins, an observation tied to the old job cannot
+        // invalidate it, even if the same scan cursor remains current.
+        let mut old=s.scan(e).unwrap();old.offer(changed);
+        s.running=None;let successor=s.dequeue().unwrap();
+        assert!(s.admit_scan(old));assert!(s.current(&successor));
     }
     #[test]
     fn scope_queue_close_reports_unknown_while_fake_publisher_is_held(){
