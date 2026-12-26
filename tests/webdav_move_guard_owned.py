@@ -137,34 +137,42 @@ try:
  continuous_log=BASE/'continuous-worker.log';stop=state4/'stop.request';fault['mode']='hide_success'
  with continuous_log.open('wb') as stream:
   proc=subprocess.Popen([str(EXE),*map(str,args4),'--interval','1'],env=ENV,stdout=stream,stderr=subprocess.STDOUT)
+  continuous_evidence=dict(pid=proc.pid,started_utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
   try:
    deadline=time.monotonic()+90
    while time.monotonic()<deadline and proc.poll() is None:
     if b'SYNC ERROR WEBDAV_MOVE_UNRESOLVED:' in continuous_log.read_bytes():break
     time.sleep(.1)
    assert proc.poll() is None and b'SYNC ERROR WEBDAV_MOVE_UNRESOLVED:' in continuous_log.read_bytes()
-   fault['mode']=None;count=len(requests)
+   fault['mode']=None;count=len(requests);continuous_evidence['requests_at_hold']=count
    target4=root/'continuous/files/sample';assert target4.read_bytes()==payload
    target4.write_bytes(external)
    time.sleep(2.5)
    raw=continuous_log.read_bytes()
    assert raw.count(b'SYNC START')==1 and raw.count(b'SYNC ERROR')==1 and raw.count(b'SYNC STATUS {"state":"permanent-error","reason":"WEBDAV_MOVE_UNRESOLVED"}')==1
    assert len(requests)==count and marker.read_bytes()==b'37' and target4.read_bytes()==external
+   continuous_evidence['requests_after_wait']=len(requests);continuous_evidence['manual_marker_hex']=marker.read_bytes().hex();continuous_evidence['sync_starts']=raw.count(b'SYNC START');continuous_evidence['sync_errors']=raw.count(b'SYNC ERROR')
   finally:
    stop.write_bytes(b'0');proc.wait(timeout=10)
- assert proc.returncode==0 and marker.read_bytes()==b'37'
+ assert proc.returncode==0 and marker.read_bytes()==b'37' and not stop.exists()
+ continuous_evidence.update(natural_exit=proc.returncode,stop_consumed=not stop.exists(),finished_utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
  logs.append(dict(tag='continuous-worker',exit=proc.returncode,sha256=h(continuous_log)))
  after4=snapshot(db4);assert after4['baseline']==before4['baseline'] and len(after4['attempts'])==1 and len(after4['marker'])==1
  count=len(requests);run('continuous-held-reopen',*args4,'--once',expect=1)
  assert len(requests)==count and marker.read_bytes()==b'37' and snapshot(db4)==after4 and target4.read_bytes()==external
+ continuous_evidence.update(requests_at_reopen=count,requests_after_reopen=len(requests));result['continuous_worker_evidence']=continuous_evidence
  result['continuous_stop_only_hold_manual_request_preserved']=True
  result.update(status='PASS_PROTECTIVE_GUARD',confirmed_move_foreign_same_size_not_acknowledged=True,foreign_reconnect_no_remote_io=True)
 except Exception as e:result=dict(status='HOLD',reason=repr(e),traceback=traceback.format_exc(),partial=result)
 finally:ctl['loop'].call_soon_threadsafe(ctl['done'].set);t.join(10)
 result.update(server_natural_shutdown=not t.is_alive() and not errs,server_errors=errs)
-if (BASE/'access.log').exists():
+result['wsgi_request_count']=len(requests)
+if (BASE/'access.log').is_file():
  wire=(BASE/'access.log').read_text().splitlines();result.update(wire_count=len(wire),all_wire_expected=bool(wire) and all((' '+{'h1':'1.1','h2':'2','h3':'3'}[mode]+' ' in line) for line in wire),wire_sha=h(BASE/'access.log'))
  if result['status']=='PASS_PROTECTIVE_GUARD' and not result['all_wire_expected']:result['status']='HOLD_WIRE_VERSION'
+ # H3 stream abort can lack a completed access-log row; never infer one.
+ if result['status']=='PASS_PROTECTIVE_GUARD' and mode!='h3' and len(wire)!=len(requests):result['status']='HOLD_HTTP_CENSUS'
+elif result['status']=='PASS_PROTECTIVE_GUARD':result['status']='HOLD_MISSING_ACCESS_LOG'
 receipt=dict(exe_sha256=h(EXE),baseline='exact SHA supplied for candidate; check source binding separately',mode=mode,result=result,large_calls=large_calls,move_events=move_events,logs=logs,utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
 (BASE/'receipt.json').write_text(json.dumps(receipt,indent=2));print(receipt,flush=True)
 
