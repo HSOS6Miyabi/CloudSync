@@ -1432,3 +1432,72 @@ mod native_restore_bounded_stage_tests{
         Ok(())
     }
 }
+// Test-only qualification: an in-process, known pre-journal failure may
+// dispose of the exact object it just created only when DELETE access and
+// a no-share handle were already obtained. This is not wired into ordinary
+// restore: do not add DELETE as a requirement for existing successful saves,
+// and never infer authority over an unknown crash orphan from its filename.
+#[cfg(all(test,windows))]
+mod restore_stage_owned_cleanup_candidate_tests {
+    use super::*;
+    use crate::managed_local_security as security;
+    use std::io::{self,Cursor};
+    #[derive(Debug,PartialEq,Eq)]
+    enum Qualification { Prepared,FailedCleared,FailedRetained }
+    fn qualified_prejournal_attempt(w:&Workspace,leaf:&str,body:&[u8],expected:&Entry,
+        allow_disposition:bool,fail_before_journal:impl FnOnce()->io::Result<()>)->Result<Qualification>{
+        w.verify()?;
+        ensure!(leaf.strip_prefix("restore-").is_some_and(|id|id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())),"invalid synthetic stage leaf");
+        let path=w.work.join(leaf);
+        let _parent=crate::model::ordinary_directory_lease(&w.work)?;
+        let mut stage=security::open_move_locked(&path,true)?; // CREATE_NEW; no share, exact owned DELETE access
+        let identity=security::locked_id(&stage)?;
+        let prepared=(||->Result<()>{
+            copy_restore_stage(&mut Cursor::new(body),&mut stage,expected)?;
+            stage.sync_all()?;
+            fail_before_journal()?;
+            ensure!(security::locked_id(&stage)?==identity,"synthetic stage identity changed");
+            w.verify()?;Ok(())
+        })();
+        if prepared.is_ok(){return Ok(Qualification::Prepared)}
+        // This branch deliberately never invokes path-based remove_file.
+        // Unknown ownership or unavailable disposition must retain evidence.
+        let qualified=allow_disposition&&w.verify().is_ok()&&security::locked_id(&stage).is_ok_and(|id|id==identity);
+        if qualified&&security::delete_locked(&stage).is_ok(){
+            drop(stage);
+            if matches!(fs::symlink_metadata(&path),Err(e) if e.kind()==io::ErrorKind::NotFound){return Ok(Qualification::FailedCleared)}
+        }
+        Ok(Qualification::FailedRetained)
+    }
+    #[test]
+    fn restore_prejournal_owned_failure_cleanup_preserves_unqualified_stages_and_quota()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;let w=Workspace::open(&root,&state)?;
+        let expected=manifest(&b"abc"[..])?.entry();
+        let neighbor=root.join("neighbor");fs::write(&neighbor,b"keep")?;
+        let orphan=format!("restore-{}","1".repeat(32));fs::write(w.work.join(&orphan),b"old")?;
+        assert_eq!(crate::storage::staging(&w)?,3);
+        for (i,body) in [b"ab".as_slice(),b"abcd".as_slice(),b"abd".as_slice()].into_iter().enumerate(){
+            let leaf=format!("restore-{:032x}",i+2);
+            assert_eq!(qualified_prejournal_attempt(&w,&leaf,body,&expected,true,||Ok(()))?,Qualification::FailedCleared);
+            assert!(matches!(fs::symlink_metadata(w.work.join(&leaf)),Err(e) if e.kind()==io::ErrorKind::NotFound));
+            assert_eq!(crate::storage::staging(&w)?,3);
+        }
+        let clear=format!("restore-{}","5".repeat(32));
+        assert_eq!(qualified_prejournal_attempt(&w,&clear,b"abc",&expected,true,||Err(io::Error::other("synthetic pre-journal failure")))?,Qualification::FailedCleared);
+        let retained=format!("restore-{}","6".repeat(32));
+        assert_eq!(qualified_prejournal_attempt(&w,&retained,b"abd",&expected,false,||Ok(()))?,Qualification::FailedRetained);
+        assert_eq!(fs::read(w.work.join(&retained))?,b"abd");
+        assert_eq!(crate::storage::staging(&w)?,6);
+        assert!(qualified_prejournal_attempt(&w,&orphan,b"abc",&expected,true,||Ok(())).is_err());
+        assert_eq!(fs::read(w.work.join(&orphan))?,b"old");
+        let ready=format!("restore-{}","7".repeat(32));
+        assert_eq!(qualified_prejournal_attempt(&w,&ready,b"abc",&expected,true,||Ok(()))?,Qualification::Prepared);
+        assert_eq!(fs::read(w.work.join(&ready))?,b"abc");
+        assert_eq!(crate::storage::staging(&w)?,9);
+        let mut quota=crate::storage::Policy::default();quota.staging_bytes=9;
+        assert!(crate::storage::check_stage(&w,&quota,0,1).is_err());
+        assert_eq!(fs::read(&neighbor)?,b"keep");
+        Ok(())
+    }
+}
