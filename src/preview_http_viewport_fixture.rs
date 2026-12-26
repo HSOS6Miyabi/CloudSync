@@ -314,3 +314,67 @@ fn native_reference_pdf_mp4_two_process_exact_range_cold_read()->Result<()>{
  let log=server.log.lock().unwrap();ensure!(log.len()==4,"unexpected request count");for (i,pair) in plan.items.iter().zip(log.chunks_exact(2)){ensure!(pair[0].key=="/manifest/1"&&pair[0].range.is_empty()&&pair[0].status==200&&pair[0].offered as u64==plan.manifest_len&&pair[1].key==format!("/pack/{}",i.pack.id)&&pair[1].range==format!("bytes={}-{}",i.entry.offset,i.entry.offset+i.entry.stored_len-1)&&pair[1].status==206&&pair[1].offered as u64==i.entry.stored_len,"exact server range receipt mismatch");}
  ensure!(fs::read_dir(store_path.join("logical"))?.next().is_none(),"fixture original touched");Ok(())
 }
+
+
+// Owned reference-only invalidation fixture. The source metadata and PNGs
+// are synthetic, not renderer output or authority for a real media file.
+#[test]
+fn native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range()->Result<()>{
+ ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"synthetic scope required");
+ let b=native_reference_binding()?;let codec=native_reference_codec(&b)?;
+ let specs=vec![("media/owned-pattern.pdf".to_owned(),548,h(b"synthetic PDF source metadata only")),("media/owned-pattern.mp4".to_owned(),33020,h(b"synthetic MP4 source metadata only"))];
+ let profile_a=ProfileBinding{profile:"invalidation-publisher-a".into(),root_identity:"invalidation-root-a".into()};let idx_a=native_reference_index(&b,profile_a.clone(),&specs)?;
+ let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;security::local_ntfs(&root)?;let store_path=root.join("repo");let stage=root.join("stage");security::create_private(&stage)?;
+ let id=h(b"isolated two-process reference fixture only v1");let grant=Grant{root:store_path.clone(),binding:b.clone(),repo:id.clone()};let store=LocalManagedRepository::initialize(&store_path,b.clone(),&id,&grant)?;
+ let mut records=Vec::new();let mut pngs=BTreeMap::new();for(i,(path,_,_))in specs.iter().enumerate(){let png=fixture_png(0x1215+(i as u64)*13)?;let t=capture(&idx_a,&profile_a,path)?;records.push(seed_native_reference_preview_for_cold_test(&idx_a,&t,&png,&codec)?);pngs.insert(path.clone(),png);}
+ let builder=PackBuilder::new(stage.clone(),immutable_pack::DEFAULT_PREVIEW_SOFT)?;let(packs,entries)=builder.build(Domain::Preview,&records,GroupMode::Directory,&codec)?;
+ let zero=Manifest{generation:0,binding_id:crate::repository_key_codec::pack_binding(&b)?,entries:BTreeMap::new(),packs:BTreeMap::new(),tombstones:BTreeMap::new()};let mut m=immutable_pack::append_generation(&store,&zero,&packs,entries,&codec)?;
+ ensure!(m.entries.len()==2&&m.entries.values().all(|e|e.identity.encrypted),"expected encrypted reference records");drop(store);drop(codec);
+ let remote=LocalManagedRepository::open(&store_path,b.clone(),&id,&grant)?;let reader=native_reference_codec(&b)?;
+ let profile=ProfileBinding{profile:"invalidation-reader-b".into(),root_identity:"invalidation-root-b".into()};let idx=native_reference_index(&b,profile.clone(),&specs)?;
+ let make_index=|c:CurrentPreview|NativeReferenceIndex{shared:idx.shared,index:Index(BTreeMap::from([(c.relative_path.clone(),c)]))};
+ use crate::local_managed_repository::{fixture_reset_preview_access_counts as reset,fixture_preview_access_counts as counts};
+ // Real loopback selected-range reader must reject a parent-only move from
+ // the authenticated manifest before *any* pack HTTP request for either item.
+ let sealed=remote.read_manifest(1)?;let manifest_len=sealed.len() as u64;let manifest_hash=h(&sealed);let mut objects=BTreeMap::from([("/manifest/1".into(),sealed)]);
+ for pack in m.packs.values(){objects.insert(format!("/pack/{}",pack.id),remote.read_range(pack,0,pack.len)?);}
+ let server=OwnServer::start(objects)?;
+ for(path,_,_)in &specs{
+  let mut moved=idx.current(&profile,path).context("fixture remote item")?;let e=m.entries.get(&format!("preview:{}",moved.logical_id)).context("fixture remote record")?.clone();let p=m.packs.get(&e.pack_id).context("fixture remote pack")?.clone();
+  moved.parent_id=h(b"different parent with same directory identity");let moved_index=make_index(moved.clone());let t=capture(&moved_index,&profile,path)?;
+  let http=NativeReferenceHttp{transport:HttpFixture{client:reqwest::blocking::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build()?,url:server.url.clone(),binding:moved.binding_id,folder:moved.directory_id,manifest_len,manifest_hash:manifest_hash.clone(),spans:BTreeMap::from([((p.id.clone(),e.offset,e.stored_len),p)]),log:RefCell::new(Vec::new())},selected:e};
+  ensure!(read_preview(&http,&moved_index,&t,1,&reader).is_err(),"remote parent-only move read single");ensure!(read_preview_batch(&http,&moved_index,&[&t],1,&reader).is_err(),"remote parent-only move read batch");
+  let log=http.transport.log.borrow();ensure!(log.len()==2&&log.iter().all(|r|r.key=="/manifest/1"&&r.status==200&&r.consumed as u64==manifest_len),"remote parent move touched pack range");
+ }
+ {let log=server.log.lock().unwrap();ensure!(log.len()==4&&log.iter().all(|r|r.key=="/manifest/1"&&r.range.is_empty()),"remote parent invalidation server requests");}drop(server);
+ for(path,_,_)in &specs{
+  let current=idx.current(&profile,path).context("fixture item")?;let old=capture(&idx,&profile,path)?;
+  reset();ensure!(read_preview(&remote,&idx,&old,m.generation,&reader)?.bytes==pngs[path],"current reference mismatch");ensure!(counts().0==0&&counts().1>0,"current reference access accounting");
+  let mut rename=current.clone();let ext=renderer_extension(path)?;rename.relative_path=format!("media/renamed.{ext}");let renamed_path=rename.relative_path.clone();let renamed_index=make_index(rename);let renamed=capture(&renamed_index,&profile,&renamed_path)?;
+  ensure!(source_identity(&old)?==source_identity(&renamed)?,"same parent/extension rename must preserve content identity");
+  reset();ensure!(read_preview(&remote,&renamed_index,&old,m.generation,&reader).is_err()&&counts()==(0,0),"old path ticket read after rename");
+  reset();ensure!(read_preview_batch(&remote,&renamed_index,&[&renamed],m.generation,&reader)?[&current.logical_id].bytes==pngs[path]&&counts().0==0&&counts().1>0,"same parent rename must retain reference");
+  for mode in 0..4{
+   let mut changed=current.clone();match mode{
+    0=>{changed.parent_id=h(b"new containing-folder parent");changed.relative_path=format!("new-parent/media/owned-pattern.{ext}");},
+    1=>{changed.directory_id=h(b"different containing directory");changed.relative_path=format!("other/owned-pattern.{ext}");},
+    2=>{changed.content_version=h(b"new logical source version");},
+    _=>{changed.source.hash=h(b"new source digest");},
+   }
+   let moved_path=changed.relative_path.clone();let changed_index=make_index(changed);let changed_ticket=capture(&changed_index,&profile,&moved_path)?;
+   if mode<2{ensure!(source_identity(&changed_ticket)?==source_identity(&old)?,"fixture move unexpectedly changed portable digest");}
+   for batch in [false,true]{reset();let result=if batch{read_preview_batch(&remote,&changed_index,&[&changed_ticket],m.generation,&reader).map(|_|())}else{read_preview(&remote,&changed_index,&changed_ticket,m.generation,&reader).map(|_|())};
+    let error=result.err().context("stale current reference unexpectedly returned")?;ensure!(error.to_string()==if batch{"viewport preview version/scope mismatch"}else{"preview record is stale or outside current authority"},"wrong invalidation reason");ensure!(counts()==(0,0),"stale/moved reference touched original or range");}
+  }
+  // Owner removes the current item: old ticket must fail before any pack read.
+  let absent=NativeReferenceIndex{shared:idx.shared,index:Index(BTreeMap::new())};reset();ensure!(capture(&absent,&profile,path).is_err()&&read_preview(&remote,&absent,&old,m.generation,&reader).is_err()&&counts()==(0,0),"deleted owner item remained readable");
+  // Explicit authenticated pack deletion on current head, no original or range
+  // reads for the deleted reference even with an otherwise unchanged fixture index.
+  let prior=m.entries.get(&format!("preview:{}",current.logical_id)).context("live record")?.identity.logical_revision;m=immutable_pack::delete_entry(&remote,&m,&current.logical_id,Domain::Preview,prior,&reader)?;
+  for batch in [false,true]{reset();let r=if batch{read_preview_batch(&remote,&idx,&[&old],m.generation,&reader).map(|_|())}else{read_preview(&remote,&idx,&old,m.generation,&reader).map(|_|())};ensure!(r.is_err()&&counts()==(0,0),"current tombstone read old range");}
+  let next=seed_native_reference_preview_for_cold_test(&idx,&old,&fixture_png(0x9f095+prior)?,&reader)?;let(p,e)=builder.build(Domain::Preview,&[next],GroupMode::Directory,&reader)?;
+  let rejected=immutable_pack::append_generation(&remote,&m,&p,e,&reader).err().context("offline revival accepted")?;ensure!(rejected.to_string()=="tombstoned logical identity cannot be reused by offline update","wrong tombstone denial");ensure!(remote.latest_pack()?==m.generation,"tombstone head changed on refused revival");
+ }
+ ensure!(m.generation==3&&m.entries.is_empty()&&m.tombstones.len()==2&&fs::read_dir(store_path.join("logical"))?.next().is_none(),"fixture tombstone/original boundary");
+ println!("NATIVE_REFERENCE_INVALIDATION_PASS pdf_mp4=2 same_parent_rename=2 parent_directory_version_digest_denied=16 current_tombstones=2 no_revival=2 stale_ranges=0 remote_parent_manifest_only=4");Ok(())
+}
