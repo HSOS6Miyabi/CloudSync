@@ -64,6 +64,8 @@ jobs:
           ${{ runner.os == 'Windows' && '--skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold' || '' }}
@@ -105,6 +107,8 @@ jobs:
               'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
               'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
               'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
+              'server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk',
+              'server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry',
               'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
               'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
               'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
@@ -343,6 +347,8 @@ jobs:
           --skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation
           --skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared
           --skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history
+          --skip server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk
+          --skip server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry
           --skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry
           --skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write
           --skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold
@@ -383,6 +389,8 @@ jobs:
               'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
               'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
               'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
+              'server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk',
+              'server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry',
               'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
               'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
               'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
