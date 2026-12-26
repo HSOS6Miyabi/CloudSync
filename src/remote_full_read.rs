@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use opendal::Operator;
 use std::io::Write;
 
-fn strong_etag(value: &str) -> bool {
+pub(super) fn strong_etag(value: &str) -> bool {
     value.len() > 2
         && value.len() <= 256
         && value.starts_with('"')
@@ -25,6 +25,17 @@ pub(super) async fn copy(
     size: u64,
     out: &mut impl Write,
 ) -> Result<String> {
+    Ok(copy_observed(op,path,size,out).await?.digest)
+}
+
+pub(super) struct ReadObservation{
+    pub digest:String,pub strong_etag:Option<String>,pub modified:Option<String>,
+}
+/// Also return the strong validator observed on both sides of the same full
+/// read. Diagnostic evidence only: no write or future conditional authority.
+pub(super) async fn copy_observed(
+    op:&Operator,path:&str,size:u64,out:&mut impl Write,
+)->Result<ReadObservation>{
     let before = op.stat(path).await?;
     ensure!(
         before.is_file() && before.content_length() == size,
@@ -67,7 +78,7 @@ pub(super) async fn copy(
             && etag == after.etag(),
         "storage changed during complete read"
     );
-    Ok(hash.finalize().to_hex().to_string())
+    Ok(ReadObservation{digest:hash.finalize().to_hex().to_string(),strong_etag:etag.filter(|tag|strong_etag(tag)).map(str::to_owned),modified:after.last_modified().map(|v|v.to_string())})
 }
 
 #[cfg(test)]

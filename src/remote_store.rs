@@ -128,6 +128,13 @@ impl wps365_sdk::WpsConfig for Config {
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Stat{pub file:bool,pub size:u64,pub modified:Option<String>}
+pub(crate) struct DirectWebdavMoveWitness{
+    pub stage:String,pub target:String,pub size:u64,pub digest:String,
+    pub stage_strong_etag:Option<String>,pub prior_observation:String,
+}
+pub(crate) struct DirectWebdavPublished{
+    pub stamp:Stat,target:String,digest:String,strong_etag:Option<String>,
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Multipart{part:usize,concurrency:usize}
 fn s3_multipart_abort_notice(s3:bool,abort_confirmed:bool)->Option<&'static str>{
@@ -1020,6 +1027,86 @@ impl Store{
                 Ok(out)
             }
         }
+    }
+    pub(crate) fn is_webdav(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="webdav")}
+    pub(crate) fn direct_webdav_supported(&self)->bool{matches!(self,Self::Remote{op,webdav_empty:Some(_),..} if op.info().scheme()=="webdav"&&op.info().capability().rename)}
+    /// Direct data-file publication only. Generic publication and Restic
+    /// retain their existing routes. The callback must commit intent before
+    /// this function sends the one prepared MOVE; no local pre-dispatch
+    /// failure invokes it. Once invoked, unknown outcome survives restart.
+    pub(crate) fn direct_webdav_publish<T>(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,
+        before_move:impl FnOnce(&DirectWebdavMoveWitness)->Result<T>)->Result<(T,DirectWebdavPublished)>{
+        let Self::Remote{op,runtime,webdav_empty:Some(session),..}=self else{bail!("Direct WebDAV authenticated stage unavailable")};
+        ensure!(op.info().scheme()=="webdav"&&op.info().capability().rename,"Direct WebDAV MOVE unavailable");
+        checked_relative(p)?;let (parent,_)=p.rsplit_once('/').context("Direct WebDAV target parent missing")?;
+        self.mkdir(parent)?;
+        let stage=format!("{parent}/.cloudsync-upload-{}",crate::model::new_id());
+        let (verified,prepared)=runtime.block_on(async{
+            match op.stat(&stage).await{
+                Err(e) if e.kind()==ErrorKind::NotFound=>{},
+                Ok(_)=>bail!("Direct WebDAV stage already exists; preserve stage"),
+                Err(e)=>return Err(e.into()),
+            }
+            let f=tokio::fs::File::open(source).await?;
+            let size=f.metadata().await?.len();ensure!(size==expected.size,"Direct WebDAV stage source changed");
+            if size<=8*1024*1024{
+                let data=tokio::fs::read(source).await?;ensure!(data.len() as u64==size,"Direct WebDAV stage source changed");
+                op.write(&stage,data).await?;
+            }else{
+                let digest=session.stage_large_put(&stage,f,size).await?;
+                ensure!(digest==expected.digest,"Direct WebDAV stage source digest changed");
+            }
+            let observed=remote_full_read::copy_observed(op,&stage,size,&mut std::io::sink()).await?;
+            ensure!(observed.digest==expected.digest,"Direct WebDAV staged readback differs; preserve stage");
+            // Diagnostic evidence, NOT a condition on the first ordinary
+            // write and never proof permitting unqualified recovery replay.
+            let prior=match op.stat(p).await{
+                Ok(m)=>serde_json::json!({"exists":true,"file":m.is_file(),"size":m.content_length(),"strong_etag":m.etag().filter(|tag|remote_full_read::strong_etag(tag))}),
+                Err(e) if e.kind()==ErrorKind::NotFound=>serde_json::json!({"exists":false}),
+                Err(_)=>serde_json::json!({"exists":null}),
+            };
+            let prepared=session.prepare_direct_move(&stage,p).await?;
+            Ok::<_,anyhow::Error>((DirectWebdavMoveWitness{stage,target:p.to_owned(),size,digest:observed.digest,stage_strong_etag:observed.strong_etag,prior_observation:serde_json::to_string(&prior)?},prepared))
+        })?;
+        // No await or request-building work between committing the intent
+        // and executing the prepared request. A process crash in this
+        // tiny window remains conservatively unknown, never auto-retired.
+        let attempt=before_move(&verified)?;
+        let published=runtime.block_on(async{
+            session.dispatch_direct_move(prepared).await?;
+            // No cleanup DELETE: a successful MOVE must consume its source.
+            // A leftover/unknown stage retains the durable attempt instead of
+            // deleting possibly significant remote data or replaying MOVE.
+            match op.stat(&verified.stage).await{
+                Err(e) if e.kind()==ErrorKind::NotFound=>{},
+                _=>bail!("Direct WebDAV MOVE stage disappearance unconfirmed; preserve stage and versions"),
+            }
+            // A confirmed server response does not establish that a later
+            // remote edit is ours. Verify actual current target content and
+            // its observed metadata before admitting the local baseline.
+            let observed=remote_full_read::copy_observed(op,p,expected.size,&mut std::io::sink()).await?;
+            ensure!(observed.digest==expected.digest,"Direct WebDAV published target differs; preserve versions and witness");
+            Ok::<_,anyhow::Error>(DirectWebdavPublished{stamp:Stat{file:true,size:expected.size,modified:observed.modified},target:p.to_owned(),digest:observed.digest,strong_etag:observed.strong_etag})
+        }).context("Direct WebDAV MOVE protective conflict; preserve local and remote versions and witness")?;
+        Ok((attempt,published))
+    }
+    pub(crate) fn verify_direct_webdav_published(&self,published:&DirectWebdavPublished)->Result<()>{
+        let Self::Remote{op,runtime,..}=self else{bail!("Direct WebDAV verification unavailable")};
+        ensure!(op.info().scheme()=="webdav","Direct WebDAV verification unavailable");
+        runtime.block_on(async{
+            if let Some(tag)=published.strong_etag.as_deref(){
+                let m=op.stat(&published.target).await?;
+                ensure!(m.is_file()&&m.content_length()==published.stamp.size&&m.last_modified().map(|v|v.to_string())==published.stamp.modified&&m.etag()==Some(tag),"Direct WebDAV published target changed before baseline; preserve versions and witness");
+            }else{
+                // No qualified strong validator: do not mistake matching
+                // size/mtime alone for the same bytes at the final check.
+                let observed=remote_full_read::copy_observed(op,&published.target,published.stamp.size,&mut std::io::sink()).await?;
+                ensure!(observed.digest==published.digest&&observed.modified==published.stamp.modified,"Direct WebDAV published target changed before baseline; preserve versions and witness");
+            }
+            // This is an observation; no server-side CAS against a writer
+            // after the final check is claimed.
+            Ok(())
+        }).context("Direct WebDAV MOVE protective conflict; target identity not confirmed before baseline")
     }
     pub fn publish(&self,p:&str,source:&Path)->Result<()>{
         checked_relative(p)?;

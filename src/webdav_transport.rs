@@ -130,12 +130,15 @@ impl ProtocolPlan{
     // or follow a redirect carrying the authenticated streamed file. This is
     // a distinct client, even when an isolated empty-collection client exists.
     pub(super) async fn staged_put_request(&self,url:reqwest013::Url)->Result<reqwest013::RequestBuilder>{
+        self.staged_mutation_request(reqwest013::Method::PUT,url).await
+    }
+    pub(super) async fn staged_mutation_request(&self,method:reqwest013::Method,url:reqwest013::Url)->Result<reqwest013::RequestBuilder>{
         self.check_origin(&url)?;
         let mode=self.mode().await?;
         // Match ordinary H1/H2 proxy behavior while explicitly disabling
         // redirects and retries. H3 itself always disables the proxy.
         let client=self.staged_put.get_or_try_init(||async{make_client(mode,false,true,&self.extra_ca)}).await?;
-        Ok(mode.request_version(client.put(url)))
+        Ok(mode.request_version(client.request(method,url)))
     }
     pub(super) fn staged_put_response_version_ok(&self,v:http::Version)->bool{
         // A staged PUT has already selected the same protocol as ordinary

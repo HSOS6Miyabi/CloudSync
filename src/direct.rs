@@ -6,6 +6,7 @@ use std::{fs::{self,File},io::{Read,Write},path::Path,time::Duration};
 
 #[path="direct_history.rs"] mod direct_history;
 #[path="direct_index_preflight.rs"] mod direct_index_preflight;
+#[path="direct_webdav_move.rs"] mod direct_webdav_move;
 pub use direct_index_preflight::DirectIndexPreflight;
 const OWNER:&str=".cloudsync-direct/owner.json";
 const PAGE:i64=256;
@@ -187,6 +188,7 @@ impl Direct{
         let db=Index::open(&w.state.join("direct.db"),&w.root)?;
         direct_recycle_ordinary_gate(&db.db)?; // before remote owner/lock and ordinary Direct bootstrap
         direct_reverse_legacy_gate(&db.db)?; // never legacy-write with pending or required reverse state
+        direct_webdav_move::gate(&db.db)?; // unresolved file MOVE must precede remote owner/lock
         db.db.execute_batch("
             CREATE TABLE IF NOT EXISTS direct_files(path TEXT PRIMARY KEY,shard INTEGER NOT NULL,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS direct_shard ON direct_files(shard,path);
@@ -404,9 +406,14 @@ impl Direct{
         // resolve the existing remote path first.
         if type_changed{ensure!(self.delete_remote,"remote path type changed: {p}");}
         let mut publication=None;
+        let mut webdav_attempt=None;
+        let mut webdav_published=None;
         let stamp=if e.kind=="file"{
             if type_changed&&old.kind=="file"{self.delete_owned_file(&dest,old)?;}
             if !old.same(e){
+                // Reject an unsupported authenticated Direct route before
+                // any type-replacement directory mutation.
+                ensure!(!self.store.is_webdav()||self.store.direct_webdav_supported(),"Direct WebDAV MOVE scope unavailable; preserve remote versions");
                 let mut at=gap.is_some().then(std::time::Instant::now);
                 let src=self.verified_source(p,e)?;
                 if let Some(gap)=gap.as_deref_mut(){gap.verify_us+=gap_lap(&mut at);}
@@ -416,14 +423,19 @@ impl Direct{
                     ensure!(self.remove_selected_directory(p,old,rules)?,"remote directory contains retained or unverified data; resolve type change explicitly: {p}");
                     at=gap.is_some().then(std::time::Instant::now);
                 }
-                publication=self.publish_owned_file(&dest,src.path(),old,e)?;
+                if self.store.is_webdav(){
+                    let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
+                    let (attempt,published)=self.store.direct_webdav_publish(&dest,src.path(),&expected,|w|direct_webdav_move::begin(&self.db.db,p,old,e,w))?;
+                    webdav_attempt=Some(attempt);webdav_published=Some(published);
+                }else{publication=self.publish_owned_file(&dest,src.path(),old,e)?;}
                 if let Some(gap)=gap.as_deref_mut(){gap.publish_us+=gap_lap(&mut at);gap.verified_files+=1;}
             }
             let mut at=gap.is_some().then(std::time::Instant::now);
             let s=if let Some(lease)=publication.as_ref(){
                 let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
                 lease.baseline_stamp(&expected)?
-            }else{self.store.stat(&dest)?.context("uploaded file missing")?};
+            }else if let Some(published)=webdav_published.as_ref(){published.stamp.clone()}
+            else{self.store.stat(&dest)?.context("uploaded file missing")?};
             if let Some(gap)=gap.as_deref_mut(){gap.stat_us+=gap_lap(&mut at);}
             ensure!(s.file&&s.size==e.size,"uploaded file length mismatch");
             s
@@ -453,8 +465,10 @@ impl Direct{
         // Removing or replacing a baseline directory removes every baseline row
         // below it too; their remote objects were just removed recursively.
         let clear_subtree=self.delete_remote&&old.kind=="dir"&&old.kind!=e.kind;
+        if let Some(published)=webdav_published.as_ref(){self.store.verify_direct_webdav_published(published)?;}
         let mut at=gap.is_some().then(std::time::Instant::now);
         let t=self.db.db.unchecked_transaction()?;
+        if let Some(attempt)=webdav_attempt.as_ref(){attempt.verify_before_commit(&t)?;}
         if clear_subtree{
             let lo=format!("{p}/");let hi=format!("{p}0");
             t.execute("INSERT OR IGNORE INTO direct_dirty SELECT DISTINCT shard FROM direct_files WHERE path>=?1 AND path<?2",[&lo,&hi])?;
@@ -478,6 +492,7 @@ impl Direct{
             let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
             ensure!(lease.baseline_stamp(&expected)?==stamp,"Direct held publication changed before baseline commit");
         }
+        if let Some(attempt)=webdav_attempt.as_ref(){attempt.retire(&t)?;}
         t.commit()?;
         // Even SQLite commit must run while the verified file is not replaceable.
         drop(publication);
@@ -498,6 +513,7 @@ impl Direct{
         let verify_workspace_us=gap_lap(&mut at);
         direct_recycle_ordinary_gate(&self.db.db)?; // before writer lock/pre-shards/observation/pending
         direct_reverse_legacy_gate(&self.db.db)?; // before every ordinary writer pass, no reverse fallback
+        direct_webdav_move::gate(&self.db.db)?; // before pre-shards and pending observation
         let writer=self.store.lock(".cloudsync-direct/write.lock")?;
         let writer_lock_us=gap_lap(&mut at);
         ensure!(self.store.read_all(OWNER)?==self.owner,"remote destination changed");

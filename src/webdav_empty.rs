@@ -8,6 +8,9 @@ enum Auth{None,Basic(String,String),Bearer(String)}
 pub struct EmptyCollection{
     base:reqwest013::Url,plan:webdav_transport::ProtocolPlan,auth:Auth,cap:OnceLock<bool>
 }
+pub(super) struct PreparedDirectMove{
+    client:reqwest013::Client,request:reqwest013::Request,source:reqwest013::Url,
+}
 impl EmptyCollection{
     #[cfg(test)]
     pub(super) fn new(options:&HashMap<String,String>,prefs:webdav_transport::Prefs)->Result<Option<Self>>{
@@ -33,6 +36,37 @@ impl EmptyCollection{
     async fn request(&self,method:reqwest013::Method,url:reqwest013::Url)->Result<reqwest013::RequestBuilder>{
         let request=self.plan.isolated_request(method,url).await?.timeout(Duration::from_secs(15));
         Ok(match &self.auth{Auth::None=>request,Auth::Basic(u,p)=>request.basic_auth(u,Some(p)),Auth::Bearer(t)=>request.bearer_auth(t)})
+    }
+    // Prepare every local/fallible request component before the caller
+    // commits its durable intent. No MOVE is sent by this method.
+    pub(super) async fn prepare_direct_move(&self,stage:&str,target:&str)->Result<PreparedDirectMove>{
+        checked_relative(stage)?;checked_relative(target)?;
+        let (sp,leaf)=stage.rsplit_once('/').context("missing Direct stage parent")?;
+        let (tp,_)=target.rsplit_once('/').context("missing Direct target parent")?;
+        let suffix=leaf.strip_prefix(".cloudsync-upload-").context("invalid Direct stage name")?;
+        ensure!(stage!=target&&sp==tp&&suffix.len()==32&&suffix.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"invalid Direct WebDAV MOVE scope");
+        let url=|path:&str|->Result<reqwest013::Url>{let mut u=self.base.clone();{let mut parts=u.path_segments_mut().map_err(|_|anyhow::anyhow!("invalid Direct WebDAV base"))?;parts.pop_if_empty();for part in path.split('/'){parts.push(part);}}Ok(u)};
+        let source=url(stage)?;let destination=url(target)?;
+        let method=reqwest013::Method::from_bytes(b"MOVE")?;
+        let request=self.plan.staged_mutation_request(method,source.clone()).await?
+            .header("Destination",destination.as_str()).header("Overwrite","T").header(reqwest013::header::CONTENT_LENGTH,"0");
+        let request=match &self.auth{Auth::None=>request,Auth::Basic(u,p)=>request.basic_auth(u,Some(p)),Auth::Bearer(t)=>request.bearer_auth(t)};
+        let (client,request)=request.build_split();
+        Ok(PreparedDirectMove{client,request:request.context("prepare Direct WebDAV MOVE")?,source})
+    }
+    // Called only after durable intent. The dedicated client cannot retry or
+    // redirect. Any outcome other than complete same-origin success is HOLD,
+    // even if the returned status looks like a precondition failure.
+    pub(super) async fn dispatch_direct_move(&self,prepared:PreparedDirectMove)->Result<()>{
+        let mut reply=prepared.client.execute(prepared.request).await.map_err(|_|anyhow::anyhow!("Direct WebDAV MOVE outcome unresolved; preserve source and stage"))?;
+        self.plan.observe(reply.version());
+        ensure!(reply.url()==&prepared.source&&self.plan.staged_put_response_version_ok(reply.version())&&matches!(reply.status().as_u16(),200|201|204),"Direct WebDAV MOVE outcome unresolved; preserve source and stage");
+        let mut total=0usize;
+        while let Some(chunk)=reply.chunk().await.map_err(|_|anyhow::anyhow!("Direct WebDAV MOVE response incomplete; preserve source and stage"))?{
+            total=total.checked_add(chunk.len()).context("Direct MOVE response overflow")?;
+            ensure!(total<=64*1024,"Direct MOVE response too large; preserve source and stage");
+        }
+        Ok(())
     }
     fn capability(response:&reqwest013::Response)->bool{
         response.status().is_success()&&response.headers().get(CAP).is_some_and(|v|v=="1")
