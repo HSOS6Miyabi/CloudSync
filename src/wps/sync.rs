@@ -718,6 +718,71 @@ fn seed_only_source_identity(file:&fs::File)->Result<(String,String)>{
     Ok((legacy,format!("{:016x}:{id}",full.VolumeSerialNumber)))
 }
 #[cfg(windows)]
+fn remove_ordinary_local_held(w:&Workspace,name:&str,expected:&Entry,qualified:impl FnOnce()->Result<()>)->Result<()> {
+    use std::io::Read;
+    let target=w.path(name)?;
+    let parent=target.parent().context("WPS local deletion parent unavailable")?;
+    crate::managed_local_security::local_ntfs(parent)?;
+    let ancestors=parent.ancestors().filter(|p|p.is_absolute()).collect::<Vec<_>>();
+    ensure!(!ancestors.is_empty()&&ancestors.len()<=64,"WPS local deletion ancestor bound");
+    let mut leases=Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors.into_iter().rev(){leases.push(crate::model::ordinary_directory_lease(ancestor)?);}
+    ensure!(w.path(name)?==target,"WPS local deletion path changed");
+    let mut held=crate::managed_local_security::open_move_locked(&target,false)?;
+    let (legacy,physical)=seed_only_source_identity(&held)?;
+    ensure!(expected.kind=="file"&&!expected.file_key.is_empty()&&legacy==expected.file_key&&held.metadata()?.len()==expected.size,
+        "WPS local deletion identity changed; file retained");
+    let mut hasher=blake3::Hasher::new();
+    let mut data=[0u8;65536];
+    let mut count=0u64;
+    loop {
+        let n=held.read(&mut data)?;
+        if n==0{break;}
+        count=count.checked_add(n as u64).context("WPS local deletion byte overflow")?;
+        ensure!(count<=expected.size,"WPS local deletion length changed");
+        hasher.update(&data[..n]);
+    }
+    ensure!(count==expected.size&&hasher.finalize().to_hex().as_str()==expected.hash,
+        "WPS local deletion content changed; file retained");
+    ensure!(seed_only_source_identity(&held)?==(legacy,physical)&&held.metadata()?.len()==expected.size,"WPS local deletion held identity changed");
+    seed_only_held_path_matches(&held,&target)?;
+    w.verify()?;
+    qualified()?;
+    crate::managed_local_security::delete_locked(&held)?;
+    drop(held);
+    match fs::symlink_metadata(&target){
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+        Ok(_)=>bail!("WPS local deletion pathname remains occupied; baseline retained"),
+        Err(error)=>Err(error.into()),
+    }
+}
+
+#[cfg(all(windows,test))]
+#[test]
+fn ordinary_local_disposition_refuses_replacement_and_hardlink() {
+    let temp=tempfile::tempdir().unwrap();
+    let w=Workspace::open(&temp.path().join("root"),&temp.path().join("state")).unwrap();
+    let target=w.root.join("leaf.bin");
+    fs::write(&target,b"fixture bytes").unwrap();
+    let prior=w.inspect("leaf.bin",None,true).unwrap();
+    let parked=w.root.join("original.bin");
+    fs::rename(&target,&parked).unwrap();
+    fs::write(&target,b"fixture bytes").unwrap();
+    assert!(remove_ordinary_local_held(&w,"leaf.bin",&prior,||Ok(())).is_err());
+    assert_eq!(fs::read(&target).unwrap(),b"fixture bytes");
+    let current=w.inspect("leaf.bin",None,true).unwrap();
+    let alias=w.root.join("alias.bin");
+    fs::hard_link(&target,&alias).unwrap();
+    assert!(remove_ordinary_local_held(&w,"leaf.bin",&current,||Ok(())).is_err());
+    assert!(target.is_file()&&alias.is_file());
+    fs::remove_file(alias).unwrap();
+    assert!(remove_ordinary_local_held(&w,"leaf.bin",&current,||bail!("fixture authority revoked")).is_err());
+    assert!(target.is_file());
+    remove_ordinary_local_held(&w,"leaf.bin",&current,||Ok(())).unwrap();
+    assert!(!target.exists()&&parked.is_file());
+}
+
+#[cfg(windows)]
 fn seed_only_open_original(path:&Path,entry:&Entry)->Result<(fs::File,String)>{
     use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
@@ -3367,6 +3432,23 @@ impl WpsSync {
         Ok(())
     }
 
+    /// The planned ordinary local object must still be both the prior
+    /// recorded identity and the active pathname identity. No pathname unlink
+    /// is performed: the same exclusive file handle supplies bytes and disposition.
+    fn remove_verified_ordinary_local(&self,path:&str,prior:&Baseline,expected:&Entry)->Result<()> {
+        ensure!(prior.kind=="file"&&expected.kind=="file"&&!prior.local_file_key.is_empty()&&
+            prior.local_file_key==expected.file_key&&prior.local_matches(expected),"WPS local deletion prior identity unavailable or changed; file retained");
+        #[cfg(windows)]
+        {
+            remove_ordinary_local_held(&self.w,path,expected,||self.client.check_bound_sync_session())
+        }
+        #[cfg(not(windows))]
+        {
+            let _=path;
+            bail!("WPS local deletion requires supported held-file disposition; file retained")
+        }
+    }
+
     /// Strict physical-tree observation for an interim destructive-action
     /// hold. An excluded/hidden/unmapped child is never permission to move or
     /// remove it. A successful observation still does NOT hold native handles.
@@ -3601,7 +3683,12 @@ impl WpsSync {
         let le = local.get(path).with_context(|| format!("missing local entry for placeholder delete {path}"))?;
         self.ensure_local_unchanged(path, Some(le))?;
         let dest = self.w.path(path)?;
-        if dest.exists() {
+        let present=match fs::symlink_metadata(&dest){
+            Ok(_)=>true,
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>false,
+            Err(error)=>return Err(error.into()),
+        };
+        if present {
             if let Some(provider) = self.provider.as_ref() {
                 let Some(current) = wps_placeholder_at(&dest, path)? else {
                     return Err(anyhow!("WPS placeholder changed before removal: {path}"));
@@ -3609,7 +3696,7 @@ impl WpsSync {
                 ensure!(current.hash() == le.hash && current.size == le.size, "WPS placeholder changed before removal: {path}");
                 provider.remove(&dest, &current)?;
             } else {
-                fs::remove_file(&dest)?;
+                bail!("WPS placeholder removal requires its registered provider; file retained");
             }
         }
         self.remove_baseline_tree(path)?;
@@ -3807,7 +3894,7 @@ impl WpsSync {
                         #[cfg(not(all(windows,debug_assertions,feature="owned-wps-recycle-fixture")))]
                         bail!("WPS local recycle capability unavailable; file retained");
                     }
-                    fs::remove_file(&dest)?;
+                    self.remove_verified_ordinary_local(&path,&base,&le)?;
                 }
                 self.remove_baseline_tree(&path)?;
                 self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
