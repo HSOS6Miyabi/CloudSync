@@ -1971,6 +1971,68 @@ fn committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chun
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn ordinary_pending_history_metadata_collision_prevents_acknowledgement()->Result<()>{
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    for wrong in 0..4{
+        let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+        let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
+        let before=b"owned prior history metadata";let desired=b"owned new history metadata";
+        #[cfg(windows)]
+        crate::managed_local_security::fixture_create_owned_server_import(&t,before)?;
+        #[cfg(not(windows))]
+        fs::write(root.join("item.bin"),before)?;
+        let live=root.join("item.bin");let neighbor=root.join("neighbor.bin");
+        fs::write(&neighbor,b"owned neighbor")?;
+        let server=Server::open(&root,&state,"owned-server-history-metadata-fixture".into())?;
+        let (old,epoch,seq)={let db=server.db.lock().unwrap();(db.entry("item.bin")?,db.epoch()?,db.seq()?)};
+        let manifest=manifest(&desired[..])?;
+        let m=Mutation{id:digest(b"owned history metadata fixture"),path:"item.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
+        let u=Upload{mutation:m.clone(),manifest};
+        let missing=server.prepare_upload(u.clone())?;
+        for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+        let original=server.upload_path(&m.id)?;let info=server.upload_info(&m.id)?;let info_raw=fs::read(&info)?;
+        let _upload=server.upload_lock(&m.id)?.write().unwrap();
+        let mut db=server.db.lock().unwrap();
+        let stage=server.prepare_independent_upload_publish(&u)?;
+        let candidate=server.w.work.join(&stage);
+        let backup=format!("retired-{}",new_id());
+        let id=crate::storage::independent_history_id(&backup).context("fixture history id")?;
+        let archive=server.w.work.join(format!("retired-{id}"));
+        let p=Pending{apply:Apply{path:m.path.clone(),old:old.clone(),new:m.entry.clone(),stage,backup},mutation:Some(m.clone())};
+        db.prepare(&p)?;let pending_raw=serde_json::to_vec(&p)?;
+        #[cfg(windows)]
+        server.w.apply_fresh_server_upload(&p.apply,&m.id)?;
+        #[cfg(not(windows))]
+        server.w.apply(&p.apply)?;
+        ensure!(fs::read(&live)?==desired&&fs::read(&archive)?==before,"fixture publication or archive differs");
+        let live_key=file_key(&live,&fs::symlink_metadata(&live)?);let history_key=file_key(&archive,&fs::symlink_metadata(&archive)?);
+        ensure!(!live_key.is_empty()&&!history_key.is_empty()&&live_key!=history_key,"fixture publication identity unavailable");
+        let mut foreign=old.wire();if wrong==2{foreign.revision+=1;}
+        let path=if wrong==1{"other.bin"}else{"item.bin"};
+        let size=old.size as i64+i64::from(wrong==3);
+        let raw=serde_json::to_string(&foreign)?;
+        db.db.execute("INSERT INTO history VALUES(?1,?2,?3,19,?4)",rusqlite::params![&id,path,&raw,size])?;
+        let result=db.finish(&p,server.w.inspect("item.bin",None,true)?,&server.w);
+        if wrong==0{
+            let committed=result?;
+            ensure!(db.pending()?.is_none()&&db.seq()?==seq+1&&db.receipt(&m)?==Some(committed),"exact duplicate did not settle");
+        }else{
+            let err=result.err().context("mismatched history metadata acknowledged")?;
+            ensure!(err.to_string()=="pending history version metadata differs","fixture did not reach metadata guard");
+            ensure!(serde_json::to_vec(&db.pending()?.context("pending history missing")?)?==pending_raw&&db.entry("item.bin")?==old&&db.seq()?==seq&&db.receipt(&m)?.is_none(),"mismatched history changed pending receipt or baseline");
+        }
+        let actual:(String,String,i64,i64)=db.db.query_row("SELECT path,entry,created,size FROM history WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        ensure!(actual==(path.to_owned(),raw,19,size),"existing history metadata changed");
+        ensure!(fs::read(&live)?==desired&&fs::read(&archive)?==before&&file_key(&live,&fs::symlink_metadata(&live)?)==live_key&&file_key(&archive,&fs::symlink_metadata(&archive)?)==history_key&&fs::read(&neighbor)?==b"owned neighbor","history record changed live/archive or neighbor");
+        ensure!(fs::read(&candidate)?==desired&&fs::read(&original)?==desired&&fs::read(&info)?==info_raw,"history record changed original or candidate stage");
+        drop(db);drop(_upload);drop(server);t.disable_cleanup(false);
+    }
+    Ok(())
+}
+
 #[cfg(all(test,windows))]
 #[test]
 fn ordinary_server_fresh_tombstone_preserves_owned_history_and_collision()->Result<()>{

@@ -84,11 +84,54 @@ pub fn record(db:&Connection,p:&Pending,w:&Workspace)->Result<()>{
     // publishing new visible contents. The original rollback is not history.
     let independent=w.work.join(format!("retired-{history_id}"));
     w.verify_prepared_history(&independent,&p.apply.old)?;
-    record_version(db,&history_id,&p.apply.path,&p.apply.old)
+    record_pending_version(db,&history_id,&p.apply.path,&p.apply.old)
+}
+// Only the pending acknowledgement transaction uses this check. The shared
+// capture_tree caller and existing INSERT OR IGNORE behavior are untouched.
+// An exact duplicate keeps its original creation timestamp, but a mismatched
+// historical row must never acknowledge another version's archive.
+fn record_pending_version(db:&Connection,id:&str,p:&str,e:&Entry)->Result<()>{
+    record_version(db,id,p,e)?;
+    let (path,raw,size):(String,String,i64)=db.query_row(
+        "SELECT path,entry,size FROM main.history WHERE id=?1 COLLATE BINARY",[id],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let recorded:Entry=serde_json::from_str(&raw)?;
+    ensure!(path==p&&recorded==e.wire()&&size==e.size as i64,"pending history version metadata differs");
+    Ok(())
 }
 pub fn record_version(db:&Connection,id:&str,p:&str,e:&Entry)->Result<()>{
     ensure!(valid_id(id)&&valid_path(p)&&e.kind=="file"&&e.valid()&&e.size<=i64::MAX as u64,"invalid history version");
     db.execute("INSERT OR IGNORE INTO history VALUES (?1,?2,?3,?4,?5)",params![id,p,serde_json::to_string(&e.wire())?,now() as i64,e.size as i64])?;Ok(())
+}
+#[cfg(test)]
+#[test]
+fn pending_history_metadata_exact_duplicate_and_conflicts()->Result<()>{
+    for wrong in 0..4{
+        let db=Connection::open_in_memory()?;
+        db.execute_batch(HISTORY_TABLE_SQL)?;
+        let id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";let p="item.bin";
+        let e=Entry{kind:"file".into(),hash:digest(b"owned history metadata"),size:b"owned history metadata".len() as u64,revision:7,..Default::default()};
+        let mut foreign=e.wire();if wrong==2{foreign.revision+=1;}
+        let path=if wrong==1{"other.bin"}else{p};
+        let size=e.size as i64+i64::from(wrong==3);
+        let raw=serde_json::to_string(&foreign)?;
+        db.execute("INSERT INTO history VALUES(?1,?2,?3,19,?4)",params![id,path,&raw,size])?;
+        {
+            let tx=db.unchecked_transaction()?;
+            let result=record_pending_version(&tx,id,p,&e);
+            ensure!(result.is_ok()==(wrong==0),"history metadata conflict decision differs");
+            if wrong==0{tx.commit()?;}
+            else{tx.rollback()?;}
+        }
+        let actual:(String,String,i64,i64)=db.query_row("SELECT path,entry,created,size FROM history WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        ensure!(actual==(path.to_owned(),raw,19,size),"existing history metadata changed");
+    }
+    let db=Connection::open_in_memory()?;db.execute_batch(HISTORY_TABLE_SQL)?;
+    let e=Entry{kind:"file".into(),hash:digest(b"fresh"),size:5,..Default::default()};
+    let id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let tx=db.unchecked_transaction()?;record_pending_version(&tx,id,"fresh.bin",&e)?;tx.commit()?;
+    let count:i64=db.query_row("SELECT COUNT(*) FROM history",[],|r|r.get(0))?;
+    ensure!(count==1,"fresh history record missing");Ok(())
 }
 pub fn version(db:&Index,id:&str)->Result<Version>{
     ensure!(valid_id(id),"invalid history identifier");
