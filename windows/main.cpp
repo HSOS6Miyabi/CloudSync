@@ -8842,6 +8842,35 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             auto layout=workspace_fresh_layout::qualify(args[3],args[5]);if(!layout)return 1;freshWorkspaceRoot=layout->root;freshWorkspaceIndex=layout->index;
         }
         if(!id.empty())choose_profile(id);
+        if(has(L"--wps-test-status")||has(L"--wps-readonly-test")){
+            const bool readonly=args.size()==3&&args[2]==L"--wps-readonly-test";
+            if((!readonly&&(args.size()!=4||args[2]!=L"--wps-test-status"))||args[0]!=L"--profile"||id.empty())return 64;
+            auto name=readonly?std::wstring{}:args[3];
+            if(!readonly&&(name.size()!=std::wstring(L"cloudsync-connection-test-").size()+20||
+               !name.starts_with(L"cloudsync-connection-test-")||!name.ends_with(L".txt")||
+               name.substr(name.size()-20,16).find_first_not_of(L"0123456789abcdef")!=std::wstring::npos))return 64;
+            try{
+                auto config=load_setting(L"StorageConfig");
+                if(config.empty()&&load_setting(L"SetupWizardCompleted").empty()){
+                    auto raw=load_setting(L"SetupWizardPendingWps");
+                    if(!raw.empty())config=std::wstring(StorageJson::Parse(hstring(raw)).GetNamedString(L"config"));
+                }
+                auto path=fs::path(config);
+                if(config.empty()||path.extension()!=L".json"||!fs::is_regular_file(path)||
+                   !fs::equivalent(path.parent_path(),managed_storage_directory()))return 65;
+                if(read_storage_json(path).GetNamedString(L"backend")!=L"wps")return 65;
+                if(readonly){
+                    run_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode wps",L"",config);
+                    return 0;
+                }
+                auto result=run_agent(L"wps-test-status --storage "+quote(config)+L" --name "+quote(name),L"",config);
+                while(!result.empty()&&(result.back()=='\r'||result.back()=='\n'))result.pop_back();
+                if(result=="WPS test status absent")return 0;
+                if(result=="WPS test status present")return 10;
+                if(result=="WPS test status conflict")return 11;
+                return 66;
+            }catch(...){return 67;}
+        }
         managedLocalSetupRequested=has(L"--managed-local-setup");
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
         managedProductTestRequested=has(L"--first-use-managed-product-test");managedLauncherTestRequested=has(L"--first-use-managed-launcher-test");if(managedProductTestRequested)managedLocalSetupRequested=true;

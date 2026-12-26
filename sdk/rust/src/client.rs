@@ -1487,9 +1487,11 @@ fn block_ticket_headers(ticket:&Value,size:u64,md5_b64:&str,merge:bool,require_m
             if !seen.insert(name.clone()){return Err(fault(Reason::DuplicateName).into());}
             if value.len()>8192||!value.bytes().all(|b|(0x20..=0x7e).contains(&b)){return Err(fault(Reason::ValueBounds).into());}
             let rejected=match name.as_str(){
-                // Same closed request-specific KS3 policy as before. The labels
-                // below classify rejection only; no new authorization scheme,
-                // header, provider or credential is admitted.
+                // WPS KS3 direct PUT tickets sign these two exact directives.
+                "x-kss-newfilename-in-body" | "x-kss-server-side-encryption"
+                    if phase == StorageTicketHeaderPhase::DirectPut && store == StorageTicketStore::Ks3 &&
+                       matches!((name.as_str(), value), ("x-kss-newfilename-in-body", "true") |
+                           ("x-kss-server-side-encryption", "AES256")) => None,
                 "authorization"=> (!canonical_kss_authorization(value)).then_some(Reason::AuthorizationSignature),
                 "x-kss-date"=> (!canonical_kss_date(value)).then_some(Reason::KssDate),
                 "content-md5"=> (value!=md5_b64).then_some(Reason::ContentMd5),
@@ -1504,6 +1506,10 @@ fn block_ticket_headers(ticket:&Value,size:u64,md5_b64:&str,merge:bool,require_m
             if let Some(reason)=rejected{return Err(fault(reason).into());}
             result.push((name,value.to_owned()));
         }
+    }
+    if (seen.contains("x-kss-newfilename-in-body") || seen.contains("x-kss-server-side-encryption"))
+        && !seen.contains("authorization") {
+        return Err(fault(Reason::SignatureFieldsIncomplete).into());
     }
     if seen.contains("authorization")!=seen.contains("x-kss-date")||
         (require_md5_with_kss&&seen.contains("authorization")&&!seen.contains("content-md5")){
@@ -4810,6 +4816,27 @@ mod tests {
         assert_eq!(error.downcast_ref::<StorageTicketHeaderFault>(),Some(&StorageTicketHeaderFault{
             phase:Phase::DirectPut,store:Store::Obscn,reason:Reason::ContentType,
         }));
+    }
+    #[test]
+    fn ks3_direct_signed_upload_directives_are_exact() {
+        let ticket=json!({"store":"ks3","request":{"headers":{
+            "Authorization":"KSS fixture:signature","X-Kss-Date":"fixture",
+            "X-Kss-NewFilename-In-Body":"true","X-Kss-Server-Side-Encryption":"AES256",
+            "Content-Type":"text/plain"
+        }}});
+        let headers=block_ticket_headers(&ticket,3,"",false,false).unwrap();
+        assert_eq!(headers.len(),5);
+        assert!(block_ticket_headers(&ticket,3,"",true,false).is_err());
+        for (path,value) in [
+            ("/store","bigks3"),("/request/headers/X-Kss-NewFilename-In-Body","false"),
+            ("/request/headers/X-Kss-Server-Side-Encryption","aes256"),
+        ] {
+            let mut invalid=ticket.clone();
+            *invalid.pointer_mut(path).unwrap()=json!(value);
+            assert!(block_ticket_headers(&invalid,3,"",false,false).is_err());
+        }
+        let unsigned=json!({"store":"ks3","request":{"headers":{"x-kss-newfilename-in-body":"true"}}});
+        assert!(block_ticket_headers(&unsigned,3,"",false,false).is_err());
     }
     #[test]
     fn ordinary_raw_direct_put_preserves_qualified_signed_mime_only(){

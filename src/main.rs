@@ -23,6 +23,8 @@ enum Command{
     /// Edit an already registered disconnected Direct profile through a local bounded stdin/stdout session.
     #[cfg(windows)]
     DirectSelection{#[arg(long)]profile:String},
+    /// Check a connection-test filename in one saved WPS folder.
+    WpsTestStatus{#[arg(long)]storage:PathBuf,#[arg(long)]name:String},
     /// Check a storage destination without initializing a workspace.
     StorageTest{#[arg(long)]storage:PathBuf,#[arg(long)]write:bool,#[arg(long,hide=true)]saved_card_mode:Option<String>},
     /// Remove an abandoned storage mutex after every destination client stops.
@@ -363,6 +365,14 @@ fn run()->Result<()>{
         Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
         Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
+        Command::WpsTestStatus{ref storage,ref name}=>{
+            let config=cloudsync::remote_store::Config::read(storage)
+                .map_err(|_|anyhow::anyhow!("WPS test status unknown (configuration unavailable)"))?;
+            let status=cloudsync::wps::ops::connection_test_status(&config,name)?;
+            println!("WPS test status {status}");
+            return Ok(());
+        }
+
         Command::StorageTest{storage,write,saved_card_mode}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;
             if saved_card_test_guard(&config.backend,write,saved_card_mode.as_deref())?{

@@ -286,6 +286,29 @@ fn choose_write_target<C: WpsConfig + ?Sized>(client: &WpsClient, config: &C) ->
     Ok((space.group_id, 0, space.name.clone()))
 }
 
+/// Observe only the selected directory. Never fetch content or renew a session.
+pub fn connection_test_status<C: WpsConfig + ?Sized>(config: &C, name: &str) -> Result<&'static str> {
+    ensure!(name.strip_prefix("cloudsync-connection-test-").and_then(|x|x.strip_suffix(".txt")).is_some_and(|id|id.len()==16&&id.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))), "Unsupported WPS test name");
+    ensure!(config.backend() == "wps" && config.option("scope") == Some("folders"),
+        "WPS test status requires selected folders");
+    let folders = parse_folders(config.option("folders").unwrap_or(""))
+        .map_err(|_| anyhow!("Invalid WPS folder selection"))?;
+    let &[(group, parent)] = folders.as_slice() else {
+        anyhow::bail!("WPS test status requires one selected folder");
+    };
+    // A selected space root is valid for this metadata-only lookup, never for implicit writes.
+    // Ephemeral mode disables session cache access. No block transfers use the state path.
+    let observation = WpsClient::from_config_seed_only_ephemeral(config, std::path::Path::new("."))
+        .and_then(|client| client.observe_directory_readonly(group, parent))
+        .map_err(|_| anyhow!("WPS test status unknown (directory unverified)"))?;
+    let mut matches = observation.files.iter().filter(|file| file.fname == name);
+    match (matches.next(), matches.next()) {
+        (None, None) => Ok("absent"),
+        (Some(file), None) if file.ftype == "file" => Ok("present"),
+        _ => Ok("conflict"),
+    }
+}
+
 fn find_child(client: &WpsClient, group_id: i64, parent_id: i64, name: &str) -> Result<Option<WpsFile>> {
     for attempt in 0..12 {
         let mut matching = client.list_children(group_id, parent_id)?.into_iter().filter(|f| f.fname == name);
@@ -365,6 +388,13 @@ pub fn connection_test<C: WpsConfig + ?Sized>(config: &C, write: bool) -> Result
 }
 
 fn connection_test_failure(name:&str,stage:&'static str,detail:Option<String>)->anyhow::Error{
+    // Only the closed diagnostic from connection_test_upload_fault is accepted here.
+    // A block ticket can fail after earlier parts have already been sent.
+    if stage=="upload-or-commit" {
+        if let Some(fault)=detail.as_deref().filter(|s|s.starts_with("WPS upload ticket header rejected: phase=direct-put ")) {
+            return anyhow!("WPS connection test incomplete: stage=pre-upload; storage PUT and commit were not attempted; {fault}");
+        }
+    }
     // Name is generated locally from a validated nonce. No provider ID,
     // signed URL, response text, credential, or folder path is emitted.
     let detail=detail.map(|value|format!("; {value}")).unwrap_or_default();
@@ -435,6 +465,17 @@ pub fn owned_loopback_connection_test_write_with_rapid(listener:&std::net::TcpLi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_ticket_rejection_precedes_storage_write() {
+        let fault="WPS upload ticket header rejected: phase=direct-put store=ks3 reason=unknown-header";
+        let message=connection_test_failure("temp.txt","upload-or-commit",Some(fault.into())).to_string();
+        assert!(message.contains("stage=pre-upload") && message.contains(fault));
+        assert!(!message.contains("may remain") && !message.contains("temp.txt"));
+        for detail in [None,Some(fault.replace("direct-put","block-part"))] {
+            assert!(connection_test_failure("temp.txt","upload-or-commit",detail).to_string().contains("temp.txt may remain"));
+        }
+    }
 
     #[test]
     fn connection_test_branch_label_requires_exact_own_commit_metadata() {

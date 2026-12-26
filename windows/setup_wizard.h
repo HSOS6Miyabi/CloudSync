@@ -764,7 +764,7 @@ public:
         if(!problem.empty()){error_=ui::tr(problem);test_passed_=false;test_message_.clear();render();return;}
         error_.clear();status_.clear();status_kind_=0;test_passed_=false;
         testing_=true;
-        test_message_=ui::tr(mode_==Mode::Server?L"Connecting to the server…":mode_==Mode::Direct?L"Testing storage access — creates, reads back and attempts to remove one temporary test object…":mode_==Mode::Wps?L"Testing WPS 365 access — creates, reads back and attempts to remove one temporary test file…":L"Testing the Restic repository — listing snapshots…");
+        test_message_=ui::tr(mode_==Mode::Server?L"Connecting to the server…":mode_==Mode::Direct?L"Testing storage access — creates, reads back and attempts to remove one temporary test object…":mode_==Mode::Wps?(ui::chinese()?L"正在只读验证 WPS 365 登录和空间列表…":L"Checking WPS 365 sign-in and space listing (read-only)…"):L"Testing the Restic repository — listing snapshots…");
         render();
         test_access_async();
     }
@@ -1520,7 +1520,7 @@ private:
         testBtn_=action_button(L"Test access",L"WizardTestAccess");testBtn_.IsEnabled(!testing_&&!connecting_);
         testBtn_.Click([this](auto&&,auto&&){test_access();});testRow.Children().Append(testBtn_);
         wchar_t const* explanation=mode_==Mode::Direct?L"Optional. Creates one temporary test object, reads it back and attempts to remove it. A cleanup failure may leave the test object.":
-            mode_==Mode::Wps?L"Optional. Creates one temporary test file, reads it back and attempts to remove it. A cleanup failure may leave the test file.":
+            mode_==Mode::Wps?(ui::chinese()?L"可选。仅验证 WPS 365 登录和空间列表，不写入任何文件。":L"Optional. Checks WPS 365 sign-in and lists spaces without writing any files."):
             mode_==Mode::Restic?L"Optional. Opens the repository and reads its snapshot list; does not start synchronization.":
             L"Optional. Checks the server connection and sign-in; does not start synchronization.";
         auto note=subdued(explanation,12);Automation::AutomationProperties::SetAutomationId(note,hstring(L"WizardReviewTestExplanation"));testRow.Children().Append(note);
@@ -1672,8 +1672,8 @@ private:
                         run_agent(L"storage-test --storage "+quote(config)+L" --write",L"",config);
                         ok=true;message=ui::tr(L"Storage test passed: connection, listing, write, read-back and deletion verified.");
                     }else if(mode==Mode::Wps){
-                        run_agent(L"storage-test --storage "+quote(config)+L" --write",L"",config);
-                        ok=true;message=ui::tr(L"WPS 365 test passed: sign-in, listing, upload, read-back and deletion verified.");
+                        run_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode wps",L"",config);
+                        ok=true;message=ui::chinese()?L"WPS 登录和空间列表验证通过。未写入任何文件。":L"WPS sign-in and space listing verified. No files were written.";
                     }else{
                         auto pass=password;
                         run_agent(L"restic --storage "+quote(config)+L" snapshots",pass,config);
