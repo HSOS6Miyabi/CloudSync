@@ -90,6 +90,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "sftp_capability_status.h"
 #include "sftp_identity_notice.h"
 #include "webdav_move_notice.h"
+#include "s3_publication_notice.h"
 #include "workspace_name_syntax.h"
 #include "workspace_name_reuse.h"
 #include "workspace_profile_cleanup.h"
@@ -1590,7 +1591,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool trayAdded=false,panelVisible=false,settingsVisible=false,quitting=false,restart=false,menuOpen=false,paused=false,wasError=false,wasBusy=false,smoke=false;
     int iconState=-1; int panelStatusState=state_offline,pendingSyncErrorState=state_error; std::wstring panelStatusTitle=L"Not connected",panelStatusDetail=L"Connect to start syncing your files."; bool syncSummaryKnown=false; uint64_t syncSummaryFiles=0,syncSummaryBytes=0;
     wps_startup_ui::State wpsStartup;
-    std::wstring directFirstUseFailure;bool directMoveStartupHold=false,pendingMoveReason=false;
+    std::wstring directFirstUseFailure;bool directMoveStartupHold=false,pendingMoveReason=false,pendingS3Reason=false;
     enum class TlsStartupFailure{None,UntrustedRoot,HostMismatch};TlsStartupFailure tlsStartupFailure=TlsStartupFailure::None;
     bool updateBusy=false;
     uint64_t nextUpdateCheck=0;
@@ -2315,7 +2316,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }else ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));CloseHandle(writer);
         if(!ok){CloseHandle(pipe);pipe=nullptr;throw std::runtime_error("cannot start synchronization agent");}
-        pending.reset();child=pi.hProcess;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
+        pending.reset();child=pi.hProcess;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
         if(job)AssignProcessToJobObject(job,child);
     }
     // Future explicit one-shot test UI admission seam only. Not connected to
@@ -2964,7 +2965,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(directSelectionBusy||manualExclusionEditorBusy)throw std::runtime_error("Close the folder selection or exclusion editor before connecting.");
         if(child)return;
         directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
-        directFirstUseFailure.clear();directMoveStartupHold=false;pendingMoveReason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
+        directFirstUseFailure.clear();directMoveStartupHold=false;pendingMoveReason=false;pendingS3Reason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
         auto selectedMode=mode();
         std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
         std::wstring config(storageConfig.Text()),password(selectedMode==2?std::wstring(repositoryPassword.Password()):L""),label(repositoryLabel.Text());
@@ -3620,6 +3621,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         static constexpr Message messages[]={
             {"DIRECT-STARTUP 1 root ROOT_UNAVAILABLE",L"The local workspace could not be opened. Check that its original folder is available.",L"无法打开本地工作区。请确认原文件夹可用。"},
             {webdav_move_notice::startup_event,webdav_move_notice::detail.en,webdav_move_notice::detail.zh},
+            {s3_publication_notice::startup_event,s3_publication_notice::detail.en,s3_publication_notice::detail.zh},
             {"DIRECT-STARTUP 1 index INDEX_REQUIRED",L"The selected index is missing. Reconnect using the original index, or explicitly initialize only a new empty destination.",L"找不到所选索引。请使用原索引重新连接；仅在目标全新且为空时明确选择初始化。"},
             {"DIRECT-STARTUP 1 index INDEX_UNVERIFIED",L"CloudSync could not verify the workspace and index. Check the selected folders and whether another instance has the index open.",L"无法验证工作区和索引。请检查所选目录，并确认其他实例未占用该索引。"},
             {"DIRECT-STARTUP 1 configuration CONFIG_UNREADABLE",L"The storage configuration could not be read. Check the configuration file in Settings.",L"无法读取存储配置。请在设置中检查配置文件。"},
@@ -3663,10 +3665,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void handle_line(std::string const& line){
         // The typed SYNC STATUS belongs only to the immediately adjacent SYNC ERROR.
         // Auxiliary lines have early returns below: invalidate before dispatch.
-        if(!line.starts_with("SYNC STATUS ")&&!line.starts_with("SYNC ERROR")){pendingSyncErrorState=state_error;pendingMoveReason=false;}
+        if(!line.starts_with("SYNC STATUS ")&&!line.starts_with("SYNC ERROR")){pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false;}
         if(sync_protectively_held()&&(line=="SYNC START"||line=="SYNC OK"||line=="SYNC PAUSED"||line=="SYNC RESUMED"||line.starts_with("SYNC ERROR")||line.starts_with("SYNC STATUS "))){
             if(line.starts_with("SYNC ERROR"))add_log(to_hstring(line).c_str());
-            pendingSyncErrorState=state_error;pendingMoveReason=false; // Discard any classification while this child is held.
+            pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false; // Discard any classification while this child is held.
             return; // The current Direct child has entered protective HOLD; disconnect/exit still handled normally.
         }
         if(!current_wps_diagnostic_child()&&line.starts_with("DIRECT-STARTUP ")){observe_direct_first_use_failure(line);return;}
@@ -3703,10 +3705,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(line.starts_with("SYNC STATUS ")){
             // Paired with the next SYNC ERROR; unknown/malformed values stay retry.
-            pendingSyncErrorState=state_error;pendingMoveReason=false;
+            pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false;
             try{
                 auto value=JsonObject::Parse(to_hstring(line.substr(12)));
-                if(value.GetNamedString(L"state")==L"permanent-error"){pendingSyncErrorState=state_permanent_error;pendingMoveReason=value.GetNamedString(L"reason",L"")==webdav_move_notice::reason;}
+                if(value.GetNamedString(L"state")==L"permanent-error"){pendingSyncErrorState=state_permanent_error;pendingMoveReason=value.GetNamedString(L"reason",L"")==webdav_move_notice::reason;pendingS3Reason=value.GetNamedString(L"reason",L"")==s3_publication_notice::reason;}
             }catch(...){}
             return;
         }
@@ -3816,7 +3818,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto detail=std::wstring(ui::chinese()?webdav_move_notice::detail.zh:webdav_move_notice::detail.en);
             log_wps_child_line(line);add_log(detail);
             clear_protected_missing_pass();clear_current_transfers();
-            pendingSyncErrorState=state_error;pendingMoveReason=false;webdavMoveHoldChild=child;
+            pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false;webdavMoveHoldChild=child;
             if(!wasError||panelStatusState!=state_permanent_error){if(notifyError.IsOn())balloon(L"CloudSync needs attention",detail,NIIF_WARNING);}
             wasError=true;update_status(L"Synchronization needs attention",hstring(detail),false,state_permanent_error);
             if(setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_protective_hold(detail);
@@ -3840,9 +3842,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             clear_protected_missing_pass();
             clear_current_transfers();
-            auto errorState=pendingSyncErrorState;pendingSyncErrorState=state_error;pendingMoveReason=false; bool identityRejected=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SSH host key verification failed"||line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SFTP reconnect host identity changed; explicit revalidation is required"); if(identityRejected){sftpIdentityHoldChild=child;errorState=state_permanent_error;}
+            const bool s3Notice=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&s3_publication_notice::watch_match(pendingS3Reason,line);
+            auto errorState=pendingSyncErrorState;pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false; bool identityRejected=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SSH host key verification failed"||line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SFTP reconnect host identity changed; explicit revalidation is required"); if(identityRejected){sftpIdentityHoldChild=child;errorState=state_permanent_error;}
             const auto identityCopy=sftp_identity_notice::watch_copy(sftp_identity_notice::watch_kind(line,identityRejected));
             auto const* identityMessage=ui::chinese()?identityCopy.zh:identityCopy.en;
+            auto const* s3Message=ui::chinese()?s3_publication_notice::detail.zh:s3_publication_notice::detail.en;
+            if(s3Notice)add_log(s3Message);
             bool needsAttention=errorState==state_permanent_error;
             auto wpsAttention=wps_watch_ui::Attention::None;
             if(current_wps_diagnostic_child()&&errorState==state_error&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"){
@@ -3858,9 +3863,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 return;
             }
             if((!wasError||panelStatusState!=errorState)&&notifyError.IsOn())
-                balloon(L"CloudSync needs attention",identityRejected?identityMessage:needsAttention?L"Open Activity in Settings for error details before retrying synchronization.":L"Synchronization will retry. Open activity in settings for details.",NIIF_WARNING);
-            wasError=true;update_status(needsAttention?L"Synchronization needs attention":L"Syncing is interrupted",identityRejected?identityMessage:needsAttention?L"Review the error details in Activity before retrying.":L"CloudSync will retry automatically.",false,errorState);
-            if(child&&setupWizard&&setupWizard->waiting_for_reconnect()){if(identityRejected)setupWizard->first_sync_identity_hold();else setupWizard->first_sync_retry(wpsStartup.retrying?startup_detail():std::wstring{});}
+                balloon(L"CloudSync needs attention",identityRejected?identityMessage:s3Notice?s3Message:needsAttention?L"Open Activity in Settings for error details before retrying synchronization.":L"Synchronization will retry. Open activity in settings for details.",NIIF_WARNING);
+            wasError=true;update_status(needsAttention?L"Synchronization needs attention":L"Syncing is interrupted",identityRejected?identityMessage:s3Notice?s3Message:needsAttention?L"Review the error details in Activity before retrying.":L"CloudSync will retry automatically.",false,errorState);
+            if(child&&setupWizard&&setupWizard->waiting_for_reconnect()){if(identityRejected)setupWizard->first_sync_identity_hold();else setupWizard->first_sync_retry(s3Notice?std::wstring(s3Message):wpsStartup.retrying?startup_detail():std::wstring{});}
         }
     }
     static std::string update_tool(bool download){
@@ -3970,7 +3975,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             DWORD code=1;
             if(!GetExitCodeProcess(child,&code)||(drain!=AgentDrainDecision::Drained&&(detaching||detachOnly||detachSucceeded)))code=1;
             if((detaching||detachOnly)&&!detachSucceeded)code=1;
-            wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
+            wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
             clear_protected_missing_pass();
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
             reset_capacity_connection({});
