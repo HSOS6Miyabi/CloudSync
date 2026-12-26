@@ -413,6 +413,46 @@ impl Action {
     fn depth(&self) -> usize {
         self.path().matches('/').count()
     }
+    fn namespace_removal(&self)->bool{
+        matches!(self,Self::DeleteRemoteDir{..}|Self::DeleteLocalDir{..}|Self::DeleteRemoteFile{..}
+            |Self::DeleteLocalFile{..}|Self::DeleteLocalPlaceholder{..})
+    }
+}
+
+// A verified removal no longer owns the old pathname. Do not clear/write
+// its volatile status: the item is absent, or that name might already belong
+// to a new object. The existing advisory view refresh remains independent.
+fn verified_action_feedback_with(path:&Path,namespace_removal:bool,feedback:Option<cloud::ShellFeedbackState>,
+    publish:impl FnOnce(&Path,cloud::ShellFeedbackState),refresh:impl FnOnce(&Path)){
+    if let Some(state)=feedback{
+        if !namespace_removal{publish(path,state);}
+        refresh(path);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn verified_removal_refreshes_without_writing_unowned_path_status(){
+    use std::cell::RefCell;
+    let path=Path::new("synthetic-only");
+    let p=||"synthetic-only".to_owned();
+    let removes=[Action::DeleteRemoteDir{path:p()},Action::DeleteLocalDir{path:p()},
+        Action::DeleteRemoteFile{path:p()},Action::DeleteLocalFile{path:p()},Action::DeleteLocalPlaceholder{path:p()}];
+    let others=[Action::Conflict{path:p()},Action::CreateRemoteDir{path:p()},Action::CreateLocalDir{path:p()},
+        Action::UploadNew{path:p()},Action::UpdateFile{path:p()},Action::DownloadFile{path:p()},
+        Action::CreatePlaceholder{path:p()},Action::UpdatePlaceholder{path:p()}];
+    for (action,removed) in removes.into_iter().map(|a|(a,true)).chain(others.into_iter().map(|a|(a,false))){
+        assert_eq!(action.namespace_removal(),removed);
+        for(success,pending) in [(true,false),(true,true),(false,false),(false,true)]{
+            let calls=RefCell::new(Vec::new());
+            let feedback=cloud::ShellFeedbackState::after_verified_action(success,pending);
+            verified_action_feedback_with(path,removed,feedback,
+                |target,state|{assert_eq!(target,path);assert_eq!(Some(state),feedback);calls.borrow_mut().push("status");},
+                |target|{assert_eq!(target,path);calls.borrow_mut().push("refresh");});
+            let expected=if !success{vec![]}else if removed{vec!["refresh"]}else{vec!["status","refresh"]};
+            assert_eq!(*calls.borrow(),expected);
+        }
+    }
 }
 
 // Dedicated seed-only mapping is narrower than ordinary WPS display-name
@@ -4516,6 +4556,7 @@ impl WpsSync {
             let label = format!("{:?}", action);
             let target=self.w.path(action.path())?;
             let callback=explorer.begin(&target);
+            let namespace_removal=action.namespace_removal();
             let mut representation_pending=false;
             let result=self.apply_action(action, &local, &remote, callback.as_ref(),&mut representation_pending);
             explorer.finish(&target,result.is_ok());
@@ -4523,13 +4564,12 @@ impl WpsSync {
             // Cloud Filter file callback. Refresh the affected view only after
             // the existing action and its baseline have settled.
             if self.provider.is_some(){
-                if let Some(state)=cloud::ShellFeedbackState::after_verified_action(result.is_ok(),representation_pending){
-                    if representation_pending{
-                        eprintln!("WPS upload committed; Explorer representation pending.");
-                    }
-                    cloud::shell_feedback_status(&target,state);
-                    cloud::notify_sync_result(&target);
+                let feedback=cloud::ShellFeedbackState::after_verified_action(result.is_ok(),representation_pending);
+                if feedback.is_some()&&representation_pending{
+                    eprintln!("WPS upload committed; Explorer representation pending.");
                 }
+                verified_action_feedback_with(&target,namespace_removal,feedback,
+                    cloud::shell_feedback_status,cloud::notify_sync_result);
             }
             match result {
                 Ok(()) => {}
