@@ -2723,6 +2723,11 @@ impl WpsSync {
             self.save_baseline(&new_path, &refreshed)?;
             self.baseline.insert(new_path.clone(), refreshed);
             Self::activity(&new_path, "downloaded", base.size);
+            if self.provider.is_some(){
+                if let (Ok(old_path),Ok(new_path))=(self.w.path(old),self.w.path(&new_path)){
+                    super::explorer_progress::refresh_confirmed_move(&self.w.root,&old_path,&new_path);
+                }
+            }
         }
 
         // 2. Local renames/moves: unique same-hash pairing.
@@ -2822,6 +2827,11 @@ impl WpsSync {
                 // no longer exists; planning will see missing old baseline.
                 let _ = old_remote;
                 Self::activity(&new_path, "uploaded", moved_entry.size);
+                if self.provider.is_some(){
+                    if let (Ok(old_path),Ok(new_path))=(self.w.path(&old),self.w.path(&new_path)){
+                        super::explorer_progress::refresh_confirmed_move(&self.w.root,&old_path,&new_path);
+                    }
+                }
             }
         }
         Ok(())

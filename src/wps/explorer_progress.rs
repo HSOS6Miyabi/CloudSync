@@ -73,6 +73,20 @@ mod failure_tests{
         assert_eq!(failure_state(&anyhow::anyhow!("unknown failure")),"retry");
     }
 }
+fn move_refresh_targets<'a>(root:&Path,old:&'a Path,new:&'a Path)->Vec<&'a Path>{
+    use std::path::Component;
+    let scoped=|path:&Path|root.is_absolute()&&path.strip_prefix(root).is_ok_and(|relative|{
+        !relative.as_os_str().is_empty()&&relative.components().all(|c|matches!(c,Component::Normal(_)))
+    });
+    if !scoped(old)||!scoped(new){return Vec::new()}
+    if old.parent()!=new.parent(){vec![old,new]}else{vec![new]}
+}
+/// Advisory only, after the actual move and baseline have been verified.
+/// Existing native refresh invalidates the parent even when the old item
+/// disappeared; it does not set/clear sync flags or infer object identity.
+pub(super) fn refresh_confirmed_move(root:&Path,old:&Path,new:&Path){
+    for path in move_refresh_targets(root,old,new){cloud::notify_sync_result(path);}
+}
 fn relative(path:&Path,root:&Path)->String{
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\',"/")
 }
@@ -181,6 +195,18 @@ impl Drop for ExplorerPlan{
 #[cfg(test)]
 mod folder_total_tests{
     use super::*;
+    #[test]
+    fn confirmed_move_refresh_is_scoped_and_covers_both_parents(){
+        let root=if cfg!(windows){PathBuf::from(r"C:\synthetic-root")}else{PathBuf::from("/synthetic-root")};
+        let old=root.join("a").join("old.bin");
+        let moved=root.join("b").join("new.bin");
+        let renamed=root.join("a").join("renamed.bin");
+        assert_eq!(move_refresh_targets(&root,&old,&moved),vec![old.as_path(),moved.as_path()]);
+        assert_eq!(move_refresh_targets(&root,&old,&renamed),vec![renamed.as_path()]);
+        assert!(move_refresh_targets(&root,&old,&root).is_empty());
+        assert!(move_refresh_targets(&root,&root.join("..").join("outside"),&moved).is_empty());
+        assert!(move_refresh_targets(&root,&old,&root.with_file_name("other-root").join("new.bin")).is_empty());
+    }
     #[test]
     fn mixed_unknown_and_overflow_never_publish_partial_folder_totals(){
         let root=PathBuf::from("fixture");
