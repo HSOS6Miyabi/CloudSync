@@ -29,7 +29,31 @@ static void pump() {
     Sleep(50);
 }
 
-static int run(WPARAM expected) {
+// Only the SDK-launched process can signal the argument-specific receipt.
+// This signal does not route an action. The host independently requires the
+// production dispatcher to deliver its matching window message.
+static std::wstring receipt_name(std::wstring const& argument) {
+    return L"Local\\CloudSync.NotificationLiveTest." + argument;
+}
+
+static int relay() {
+    if (!cs_notice::handle_activation_launch()) return 1;
+    namespace lifecycle = winrt::Microsoft::Windows::AppLifecycle;
+    auto activation = lifecycle::AppInstance::GetCurrent().GetActivatedEventArgs();
+    if (!activation || activation.Kind()!=lifecycle::ExtendedActivationKind::AppNotification) return 1;
+    auto data = activation.Data().try_as<cs_notice::sdk::AppNotificationActivatedEventArgs>();
+    if (!data) return 1;
+    std::wstring arg(data.Argument());
+    if (arg.size()<16 || arg.substr(0,16).find_first_not_of(L"0123456789abcdef")!=std::wstring::npos ||
+        (arg.substr(16)!=L".activity" && arg.substr(16)!=L".folder")) return 1;
+    if (HANDLE ack = OpenEventW(EVENT_MODIFY_STATE,FALSE,receipt_name(arg).c_str())) {
+        SetEvent(ack);
+        CloseHandle(ack);
+    }
+    return 0;
+}
+
+static int run(WPARAM expected, bool requireRelay) {
     using namespace cs_notice;
     WNDCLASSW cls{};
     cls.hInstance = GetModuleHandleW(nullptr);
@@ -103,9 +127,28 @@ static int run(WPARAM expected) {
         std::cout << "PASS both stored actions routed to the test host" << std::endl;
     }
     if (expected) {
+        struct Receipt {
+            HANDLE value = nullptr;
+            ~Receipt(){if(value) CloseHandle(value);}
+        } receipt;
+        if (requireRelay) {
+            auto name = receipt_name(expected==static_cast<WPARAM>(Action::activity) ? activityArg : folderArg);
+            receipt.value = CreateEventW(nullptr,TRUE,FALSE,name.c_str());
+            if (!receipt.value || GetLastError()==ERROR_ALREADY_EXISTS)
+                throw std::runtime_error("Cannot create independent activation receipt");
+            // Leave the persisted notification and its live host intact, but
+            // remove the running process's COM listener before the shell click.
+            manager.Unregister();
+        }
         std::cout << "TEST GROUP " << winrt::to_string(notices.key) << std::endl;
         until = GetTickCount64()+30000;
         while (!received && GetTickCount64()<until) pump();
+        if (requireRelay) {
+            const bool confirmed = received && WaitForSingleObject(receipt.value,5000)==WAIT_OBJECT_0;
+            manager.Register();
+            if (!confirmed) throw std::runtime_error("No independent Windows activation receipt");
+            std::cout << "PASS separate SDK activation process" << std::endl;
+        }
         if (received != expected)
             throw std::runtime_error("Expected activation not received");
         std::cout << "PASS Windows delivered " <<
@@ -121,20 +164,22 @@ static int run(WPARAM expected) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2) return 2;
+    const bool activation = cs_notice::is_activation_launch({argv+1,argv+argc});
+    if (argc != 2 && !activation) return 2;
     std::wstring_view arg(argv[1]);
     WPARAM expected = 0;
-    if (arg == L"--click") expected = static_cast<WPARAM>(cs_notice::Action::activity);
-    else if (arg == L"--click-folder") expected = static_cast<WPARAM>(cs_notice::Action::folder);
-    else if (arg != L"--live" && arg != cs_notice::activation_switch) return 2;
+    bool requireRelay = arg == L"--relay-click" || arg == L"--relay-click-folder";
+    if (arg == L"--click" || arg == L"--relay-click") expected = static_cast<WPARAM>(cs_notice::Action::activity);
+    else if (arg == L"--click-folder" || arg == L"--relay-click-folder") expected = static_cast<WPARAM>(cs_notice::Action::folder);
+    else if (arg != L"--live" && !activation) return 2;
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         winrt::check_hresult(MddBootstrapInitialize2(0x00010008,L"",PACKAGE_VERSION{},0x0010));
         struct Bootstrap { ~Bootstrap(){ MddBootstrapShutdown(); } } runtime;
         // A new process launched by the shell relays activation, never shows
         // a second test notification or opens a real working directory.
-        if (arg == cs_notice::activation_switch) return cs_notice::handle_activation_launch() ? 0 : 1;
-        return run(expected);
+        if (activation) return relay();
+        return run(expected,requireRelay);
     } catch (winrt::hresult_error const& e) {
         std::cerr << "Windows error " << std::hex << e.code().value << ": " << winrt::to_string(e.message()) << std::endl;
     } catch (std::exception const& e) {

@@ -70,6 +70,12 @@ bool check(std::wstring const& argument, Host const* target = nullptr,
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    using cs_notice::is_activation_launch;
+    std::wstring flag(cs_notice::activation_switch);
+    if (!is_activation_launch({flag}) || !is_activation_launch({flag,L"-Embedding"}) ||
+        is_activation_launch({}) || is_activation_launch({L"-Embedding",flag}) ||
+        is_activation_launch({flag+L"path"}) || is_activation_launch({flag,L"--profile"}) ||
+        is_activation_launch({flag,L"-Embedding",L"extra"})) return 1;
     if (argc == 3 && std::wstring(argv[1]) == L"--dispatch") {
         cs_notice::dispatch(argv[2]);
         return 0;

@@ -124,7 +124,8 @@ Windows 本地 Debug 出包时，CMake 配置需指定 `-DCMAKE_MSVC_RUNTIME_LIB
 - 保留每个工作区原有的通知开关。同步完成提醒静音，每分钟至多一次。每个工作区按通知显示的标题和正文独立去重，30 秒内记录最近 64 条不同警告。交替出现的相同警告也会被抑制，重复事件不会延长等待时间。系统禁用应用通知时尊重该设置，现代接口不可用时回退托盘提醒。
 - 系统以独立进程激活通知时，在工作区选择、自动连接和单实例转发之前通过 Windows App SDK 取得操作参数。只将活动或目录操作转交仍持有对应随机标识的窗口。原窗口已关闭则不打开其他工作区。实现依据见 [Windows App SDK 激活示例](https://learn.microsoft.com/en-us/windows/apps/develop/notifications/app-notifications/app-notifications-quickstart) 和 [未打包应用的激活开关](https://github.com/microsoft/WindowsAppSDK/blob/main/dev/AppNotifications/AppNotificationUtility.h)。
 - 可单独构建 CloudSyncNotificationPayloadTest、CloudSyncNotificationRoutingTest 和 CloudSyncNotificationLiveTest。前两个测试已通过，覆盖中英文 XML、跨进程向两个隐藏窗口传递按钮、错误动作、低 32 位相同的标识以及窗口退出后同名新窗口拒绝接收旧通知。桌面 --smoke-test 使用隔离配置检查活动按钮和错误目标拒绝，不发送系统通知。
-- CloudSyncNotificationLiveTest --live 只注册独立测试程序，发送一条合成的静音通知，从系统历史的 XML 读取两个按钮的标签、激活类型和参数。通过应用自己的分发函数验证两条消息到达对应测试窗口，然后移除测试组和注册。本机已通过。--click 和 --click-folder 分别需要在 30 秒内点击“查看活动”和“打开文件夹”。测试程序也支持独立激活进程转发。这两种模式不会自行分发模拟点击。自动化未发现可操作的横幅，点击等待超时。真实点击及由 Windows 启动新进程的完整交互仍未通过验收。
+- CloudSyncNotificationLiveTest --live 只注册独立测试程序，发送一条合成的静音通知，从系统历史的 XML 读取两个按钮的标签、激活类型和参数。通过应用自己的分发函数验证两条消息到达对应测试窗口，然后移除测试组和注册。本机已通过。--click 和 --click-folder 分别需要在 30 秒内点击“查看活动”和“打开文件夹”。在 Windows 11 本机通知中心已实测两个按钮，运行中回调与独立进程转发共四项通过。独立激活时实测 COM 在激活开关后追加 -Embedding，桌面程序兼容这两种启动形式，拒绝额外参数。
+- 在空闲的交互桌面执行 `pwsh -NoProfile -File tests/notification-center-live.ps1 -Executable <CloudSyncNotificationLiveTest.exe 路径>`，再追加 `-Relay` 重跑。脚本通过系统通知中心操作带随机测试标识的按钮。后者先撤销测试进程的监听，同时要求收到新进程回执和原窗口的正确消息。两种测试均使用独立测试程序，不会打开实际工作区或触发同步。
 
 ## 2026-12-26 增量验收
 

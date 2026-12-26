@@ -9558,7 +9558,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         if(std::any_of(args.begin(),args.end(),[](auto const& arg){return arg.starts_with(cs_notice::activation_switch);})){
             // Notification activation is a short-lived relay, before any
             // profile choice, instance forwarding or automatic connection.
-            if(args.size()!=1||args.front()!=cs_notice::activation_switch)return 1;
+            if(!cs_notice::is_activation_launch(args))return 1;
             try{
                 check_hresult(MddBootstrapInitialize2(0x00010008,L"",PACKAGE_VERSION{},0x0010));
                 struct Runtime{~Runtime(){MddBootstrapShutdown();}} runtime;

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstring>
+#include <vector>
 #include <objbase.h>
 #include <winrt/Microsoft.Windows.AppLifecycle.h>
 #include <winrt/Microsoft.Windows.AppNotifications.h>
@@ -37,6 +38,11 @@ inline void dispatch(std::wstring const& arg) {
 // command line. Retrieve activation data only from the SDK. Never open the
 // default workspace if the original host has gone away.
 inline constexpr std::wstring_view activation_switch=L"----AppNotificationActivated:";
+// COM appends -Embedding to the unpackaged server command line.
+inline bool is_activation_launch(std::vector<std::wstring> const& args) {
+    return (args.size()==1 || (args.size()==2 && args[1]==L"-Embedding")) &&
+           args.front()==activation_switch;
+}
 inline void forward_callback(sdk::AppNotificationManager const&,
                              sdk::AppNotificationActivatedEventArgs const& args) noexcept {
     try { dispatch(std::wstring(args.Argument())); } catch (...) {}
