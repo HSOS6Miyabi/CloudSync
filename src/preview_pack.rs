@@ -397,6 +397,29 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
  // contiguous requested record byte ranges (never gaps/unrequested records),
  // then feed existing per-record verification. No provider-specific cache or
  // local index is required. Current ticket authority is checked at every I/O.
+ // Exactly one selected span can reuse the complete owned range response.
+ // No authority is granted here; callers have already checked the current
+ // ticket and later consume the same range through normal record verification.
+ fn memoize_single_viewport_record(memo:&mut BTreeMap<(String,u64,u64),Vec<u8>>,id:&str,start:u64,end:u64,span:(u64,u64),actual:Vec<u8>)->Result<()>{
+  let len=end.checked_sub(start).context("viewport range overflow")?;
+  ensure!(len>0&&span==(start,len)&&actual.len() as u64==len,"viewport slice missing");
+  let std::collections::btree_map::Entry::Vacant(slot)=memo.entry((id.to_owned(),start,len))else{anyhow::bail!("duplicate viewport range")};
+  slot.insert(actual);Ok(())
+ }
+ #[cfg(test)]
+ #[test]
+ fn singleton_viewport_memo_reuses_owned_range_and_rejects_invalid_or_duplicate()->Result<()>{
+  let mut memo=BTreeMap::new();let id="synthetic pack";let original=vec![3,1,4,1,5];let address=original.as_ptr();
+  memoize_single_viewport_record(&mut memo,id,7,12,(7,5),original)?;
+  let key=(id.to_owned(),7,5);let stored=memo.get(&key).context("selected range missing")?;
+  assert_eq!(stored.as_ptr(),address);assert_eq!(stored.as_slice(),&[3,1,4,1,5]);
+  for (start,end,span,actual) in [(8,12,(8,4),vec![1,2,3]),(7,12,(8,4),vec![0;5]),(12,7,(12,1),vec![1]),(7,7,(7,0),vec![]),(7,12,(7,5),vec![9;6]),(7,12,(7,5),vec![9;5])]{
+   assert!(memoize_single_viewport_record(&mut memo,id,start,end,span,actual).is_err());
+   assert_eq!(memo.len(),1);assert_eq!(memo.get(&key).unwrap().as_ptr(),address);assert_eq!(memo.get(&key).unwrap().as_slice(),&[3,1,4,1,5]);
+  }
+  let consumed=memo.remove(&key).context("selected range missing")?;assert_eq!(consumed.as_ptr(),address);assert!(memo.is_empty());
+  Ok(())
+ }
  struct ReadMemo<'a,S,I>{
   store:&'a S,index:&'a I,tickets:&'a [&'a PreviewTicket],worker_references:Vec<Option<[u8;32]>>,generation:u64,sealed:std::cell::RefCell<Option<Vec<u8>>>,
   ranges:std::cell::RefCell<BTreeMap<(String,u64,u64),Vec<u8>>>,
@@ -432,7 +455,11 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
     while cursor<ranges.len()&&ranges[cursor].0==end{end=end.checked_add(ranges[cursor].1).context("range overflow")?;ensure!(end-start<=1024*1024,"viewport run exceeds bound");cursor+=1;}
     if cursor<ranges.len(){ensure!(ranges[cursor].0>=end,"overlapping viewport ranges");}
     memo.check()?;let actual=store.read_range(p,start,end-start)?;ensure!(actual.len() as u64==end-start,"viewport short range");memo.check()?;
+    if cursor-first==1{
+     memoize_single_viewport_record(memo.ranges.get_mut(),&id,start,end,ranges[first],actual)?;
+    }else{
     for (off,len) in &ranges[first..cursor]{let lo=usize::try_from(*off-start)?;let hi=lo.checked_add(usize::try_from(*len)?).context("viewport index overflow")?;let b=actual.get(lo..hi).context("viewport slice missing")?.to_vec();ensure!(memo.ranges.get_mut().insert((id.clone(),*off,*len),b).is_none(),"duplicate viewport range");}
+    }
    }
   }
   let mut result=BTreeMap::new();for (i,t) in tickets.iter().enumerate(){let p=read_preview_verified(&memo,index,t,&verified,memo.worker_references[i])?;result.insert(t.current.logical_id.clone(),p);}
