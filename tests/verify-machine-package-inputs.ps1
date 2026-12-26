@@ -61,6 +61,35 @@ foreach ($item in Get-ChildItem -LiteralPath $Stage -Force -Recurse) {
     }
 }
 
+# A Git archive can contain the helper but omit ignored runtime dependencies.
+# Check the source lock against the staged dependency graph without running Node.
+$helper = 'tools\wps-email-login'
+$sourceHelper = Join-Path (Split-Path (Split-Path $InstallerSource)) $helper
+if (Test-Path -LiteralPath $sourceHelper -PathType Container) {
+    $lockPath = Get-OrdinaryPath (Join-Path $sourceHelper 'package-lock.json')
+    $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -AsHashtable
+    $stagedHelper = Join-Path $Stage $helper
+    $stagedLock = Get-OrdinaryPath (Join-Path $stagedHelper 'package-lock.json')
+    if ((Get-FileHash -LiteralPath $lockPath).Hash -ne (Get-FileHash -LiteralPath $stagedLock).Hash) {
+        throw 'WPS helper lockfile differs from source'
+    }
+    foreach ($key in $lock.packages.Keys) {
+        if (!$key) { continue }
+        if ($key -notmatch '^node_modules/(?:@[\w.-]+/)?[\w-][\w.-]*(?:/node_modules/(?:@[\w.-]+/)?[\w-][\w.-]*)*$') {
+            throw "Unexpected WPS package path: $key"
+        }
+        $manifest = Join-Path $stagedHelper "$key/package.json"
+        if (!(Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Missing WPS runtime dependency: $key" }
+        $installed = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -AsHashtable
+        if ($installed.version -cne $lock.packages[$key].version) { throw "WPS package version mismatch: $key" }
+    }
+    foreach ($file in @('wps-email-login.mjs','slotnet.mjs','node_modules\playwright-core\index.js',
+            "node_modules\onnxruntime-node\bin\napi-v6\win32\$arch\onnxruntime_binding.node",
+            "node_modules\onnxruntime-node\bin\napi-v6\win32\$arch\onnxruntime.dll")) {
+        [void]$expected.Add((Join-Path $stagedHelper $file))
+    }
+}
+
 $lines = [IO.File]::ReadAllLines($Log)
 $success = @($lines -match '^Successful compile .*Resulting Setup program filename is:$')
 if ($success.Count -ne 1 -or $lines[-4] -cne $success[0] -or $lines[-3] -ne $Setup -or

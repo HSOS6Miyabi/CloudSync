@@ -16,6 +16,10 @@
 - 新版桌面查询进程在本机保留专用版本化管道。移除检查使用 Windows 返回的服务端 PID 与进程快照逐项比对。只放行已核实的查询进程。旧版、同步代理、挂载助手和无法核实的进程均继续阻止移除。当前窗口仍需先结束自身 IPC，卸载检查保持不变。IPC 查询挂载状态不再刷新 state.json，挂载、卸载和 CLI 状态命令仍刷新它。
 - 工作区、IPC 和挂载状态共 17 项测试通过。真实查询进程连续 12 次核验成功，退出后以及同名管道由其他进程持有时均拒绝。设置 CS_EXPECT_RETIRE_CENSUS=busy 运行 workspace_ipc_retirement 中的 query_role_is_bound 测试，已验证旧版进程并存时始终阻止移除。空闲整机上的 idle 验收和完整桌面退役仍待完成。
 
+## Windows 安装包依赖验收
+
+打包前须在隔离源码目录按 tools/wps-email-login/package-lock.json 准备完整运行时依赖。仅解开 Git 归档可能只有 playwright-core。完成打包后用 tests/verify-machine-package-inputs.ps1 核对锁文件、已安装模块版本、目标架构 ONNX 文件和 Inno 编译输入。本机已验证缺件样本被拒绝，补齐后 721 项输入与前版相比仅 cloudsync.exe 哈希发生变化。此检查不代替安装测试。
+
 ## 桌面通知与许可证
 
 - 项目与 WPS Rust SDK 使用 [MITNC-1.0](../LICENSE)。单独声明许可的组件沿用各自条款。Windows 安装包在安装目录写入 LICENSE。
