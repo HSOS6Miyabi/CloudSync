@@ -275,3 +275,90 @@ fn held_sibling_pending_raw_ack_sql_rollback_not_publish()->Result<()>{
     assert_eq!(fs::read(root.join(ordinary_near_name))?,b"ordinary sibling");
     Ok(())
 }
+
+// Test-only bounded census for an ordinary synthetic parent. A reserved name
+// is not proof of ownership: only a persisted exact full native identity,
+// ACL and verified bytes qualify the one journal-bound stage for exclusion.
+// No product scanner, recovery mutation, or remote transfer uses this model.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Census{Clear,OwnedStageOnly,UnknownReservedHold}
+fn fixture_census(parent:&Path,expected_name:&str,recorded:Option<(&FullId,&LocalExact)>)->Result<Census>{
+    let parents=Parents::acquire(parent)?;
+    let mut result=Census::Clear;
+    let mut count=0usize;
+    for item in fs::read_dir(parent)?{
+        let item=item?;
+        count+=1;
+        ensure!(count<=128,"synthetic census bound");
+        let name=item.file_name().into_string().map_err(|_|anyhow::anyhow!("non-UTF8 census leaf"))?;
+        if !reserved(&name){continue}
+        if name!=expected_name || recorded.is_none(){return Ok(Census::UnknownReservedHold)}
+        let (expected_id,expected)=recorded.context("missing exact stage receipt")?;
+        let verified=(||->Result<bool>{
+            let mut file=security::open_move_locked(&item.path(),false)?;
+            let exact=LocalApplyScope::exact_handle(&mut file,expected.content.size)?;
+            Ok(full(&file,false)?==*expected_id&&exact==*expected)
+        })();
+        if !matches!(verified,Ok(true)){return Ok(Census::UnknownReservedHold)}
+        result=Census::OwnedStageOnly;
+    }
+    parents.verify()?;
+    if matches!(result,Census::Clear)&&recorded.is_some(){return Ok(Census::UnknownReservedHold)}
+    Ok(result)
+}
+#[test]
+fn crash_reserved_census_matches_only_recorded_identity_preserves_hidden()->Result<()>{
+    let tmp=tempfile::TempDir::new()?;
+    let root=tmp.path().join("root");let state=tmp.path().join("state");
+    security::fixture_inherited_workspace(&root)?;fs::create_dir(&state)?;
+    let scope=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,true)?;
+    let root=scope.root().to_path_buf();
+    let active=root.join("file.txt");let hidden=root.join(".ordinary-user-hidden");
+    fs::write(&active,b"old")?;fs::write(&hidden,b"keep hidden")?;
+    let allow=|_:&str,r:u64|r==7;
+    let LocalObservation::Exact(old)=scope.observe("file.txt",4096,&allow)? else{anyhow::bail!("old unavailable")};
+    let want=LocalBytes{size:3,digest:blake3::hash(b"new").to_hex().to_string()};
+    let intent=LocalIntent{id:"4".repeat(64),binding:"a".repeat(64),relative:"file.txt".into(),revision:7,
+        parent_id:security::identity(&root,true)?,expected:Expected::File(old.clone()),desired:Desired::File(want.clone()),remove_approved:false};
+    let paths=scope.paths_for(&intent,&allow)?;
+    let name=paths.stage.file_name().and_then(|x|x.to_str()).context("stage leaf")?;
+    let record=ApplyRecord{intent:intent.clone(),epoch:1,stage_file_id:None,stage_acl:None,archive_file_id:None,stage:None,archive:None,committed:false};
+    assert!(record.valid());
+    assert!(!reserved(".ordinary-user-hidden"));
+    assert_eq!(fixture_census(&root,name,None)?,Census::Clear);
+    // Crash window: stage CREATE_NEW and exact intended data, but the
+    // durable journal has not recorded its identity. Never adopt by bytes.
+    let mut orphan=prepare(&scope,&intent,&allow,4096)?;
+    orphan.stage.write_all(b"new")?;orphan.stage.sync_all()?;
+    let exact=LocalApplyScope::exact_handle(&mut orphan.stage,4096)?;
+    let native=orphan.stage_id;
+    orphan.verify()?;
+    assert_eq!(exact.content,want);
+    drop(orphan);
+    assert_eq!(fixture_census(&root,name,None)?,Census::UnknownReservedHold);
+    let observations=scope.facts(&intent,4096,&allow)?;
+    assert_eq!(decide(&record,&observations,7,true,RunKind::Normal),Step::Conflict);
+    assert_eq!(decide(&record,&observations,7,true,RunKind::Recovery),Step::Conflict);
+    // The following record is a separate synthetic fixture witness, not
+    // recovery adoption of an unknown file. Only exact previously recorded
+    // identity may classify this leaf, and classification permits no publish.
+    let mut reserved_record=record.clone();
+    reserved_record.stage_file_id=Some(exact.file_id.clone());
+    reserved_record.stage_acl=Some(exact.acl.clone());
+    assert!(reserved_record.valid());
+    assert_eq!(fixture_census(&root,name,Some((&native,&exact)))?,Census::OwnedStageOnly);
+    assert_eq!(decide(&reserved_record,&observations,7,true,RunKind::Recovery),Step::RecordStage);
+    let wrong=(native.0,[0u8;16]);
+    assert_eq!(fixture_census(&root,name,Some((&wrong,&exact)))?,Census::UnknownReservedHold);
+    // An unrelated late reserved name blocks the census even when the first
+    // stage has an exact witness. Existing ordinary hidden file is untouched.
+    fs::write(&paths.held,b"unknown late collision")?;
+    assert_eq!(fixture_census(&root,name,Some((&native,&exact)))?,Census::UnknownReservedHold);
+    let later=scope.facts(&intent,4096,&allow)?;
+    assert_eq!(decide(&reserved_record,&later,7,true,RunKind::Recovery),Step::Conflict);
+    assert_eq!(fs::read(&active)?,b"old");
+    assert_eq!(fs::read(&paths.stage)?,b"new");
+    assert_eq!(fs::read(&paths.held)?,b"unknown late collision");
+    assert_eq!(fs::read(&hidden)?,b"keep hidden");
+    Ok(())
+}
