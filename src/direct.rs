@@ -844,13 +844,22 @@ mod tests{
         assert_eq!(c.query_row("SELECT entry FROM files WHERE path='legacy'",[],|r|r.get::<_,String>(0)).unwrap(),"legacy-entry");drop(c);
         // Removing the only synthetic source must publish an owned empty
         // catalog, never omit the bucket or infer its deletion remotely.
-        fs::remove_file(root.join("tiny.bin")).unwrap();d.sync(true).unwrap();
+        fs::remove_file(root.join("tiny.bin")).unwrap();
+        if cfg!(windows){
+        d.sync(true).unwrap();
         assert!(!remote.join("files/tiny.bin").exists());assert!(p.is_file());
         let c=Connection::open_with_flags(&p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         assert_eq!(c.query_row("PRAGMA page_size",[],|r|r.get::<_,u64>(0)).unwrap(),2048);
         assert_eq!(c.query_row("SELECT COUNT(*) FROM files",[],|r|r.get::<_,u64>(0)).unwrap(),0);
         assert_eq!(c.query_row("SELECT value FROM metadata WHERE key='owner'",[],|r|r.get::<_,String>(0)).unwrap().as_bytes(),owner.as_slice());drop(c);
         assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        }else{
+            assert_unqualified_local_delete_holds(&mut d,&remote);
+            assert_eq!(fs::read(remote.join("files/tiny.bin")).unwrap(),b"first compact synthetic bytes");
+            assert_eq!(fs::read(&p).unwrap(),first);
+            fs::write(root.join("tiny.bin"),b"first compact synthetic bytes").unwrap();
+            d.sync(true).unwrap();assert_eq!(pending_count(&d),0);
+        }
         let memory=Connection::open_in_memory().unwrap();
         assert!(!small_direct_shard_layout(&memory,0)); // unknown schema
         memory.execute_batch("CREATE TABLE direct_files(path TEXT,shard INTEGER,entry TEXT,stamp TEXT); INSERT INTO direct_files VALUES('a',0,'x','y')").unwrap();
@@ -868,6 +877,33 @@ mod tests{
     }
     fn pending_count(d:&Direct)->u64{
         d.db.db.query_row("SELECT COUNT(*) FROM client_pending",[],|r|r.get(0)).unwrap()
+    }
+
+    // A non-Windows Local backend has no qualified identity-bound delete lease.
+    // Compare the acknowledged rows and published index bytes before and after
+    // the exact expected refusal, not merely a generic error.
+    fn local_delete_baseline_rows(d:&Direct)->Vec<(String,i64,String,String)>{
+        d.db.db.prepare("SELECT path,shard,entry,stamp FROM direct_files ORDER BY path").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+    fn local_delete_index_bytes(remote:&Path)->Vec<(std::ffi::OsString,Vec<u8>)>{
+        let mut rows=Vec::new();
+        for entry in fs::read_dir(remote.join(".cloudsync-direct/index")).unwrap(){
+            let entry=entry.unwrap();
+            if entry.path().extension().and_then(|x|x.to_str())==Some("sqlite"){
+                assert!(entry.file_type().unwrap().is_file());rows.push((entry.file_name(),fs::read(entry.path()).unwrap()));
+            }
+        }
+        rows.sort_by(|a,b|a.0.cmp(&b.0));rows
+    }
+    fn assert_unqualified_local_delete_holds(d:&mut Direct,remote:&Path){
+        assert!(!cfg!(windows));
+        let rows=local_delete_baseline_rows(d);let indexes=local_delete_index_bytes(remote);let owner=fs::read(remote.join(OWNER)).unwrap();
+        let error=d.sync(true).unwrap_err();
+        assert!(format!("{error:#}").contains("Direct identity-bound delete unavailable for this backend"));
+        assert_eq!(local_delete_baseline_rows(d),rows);
+        assert_eq!(local_delete_index_bytes(remote),indexes);
+        assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+        assert!(pending_count(d)>0);
     }
     fn remote_index_paths(remote:&Path)->Vec<String>{
         let mut out=Vec::new();
@@ -1024,9 +1060,17 @@ mod tests{
         assert_eq!(fs::read(t.path().join("new-file-retained")).unwrap(),b"ordinary new file");
         // Ordinary retry with the exact observed source available again.
         fs::rename(t.path().join("new-file-retained"),root.join("item")).unwrap();
+        if cfg!(windows){
         d.sync(true).unwrap();assert_eq!(fs::read(remote.join("files/item")).unwrap(),b"ordinary new file");
         assert_eq!(fs::read(remote.join("files/neighbor")).unwrap(),b"ordinary neighbor");
         assert_eq!(pending_count(&d),0);
+        }else{
+            assert_unqualified_local_delete_holds(&mut d,&remote);
+            assert_eq!(fs::read(remote.join("files/item/sub/old.bin")).unwrap(),b"ordinary prior tree bytes");
+            assert_eq!(fs::read(remote.join("files/neighbor")).unwrap(),b"ordinary neighbor");
+            assert_eq!(fs::read(root.join("item")).unwrap(),b"ordinary new file");
+            assert_eq!(rows(&d),baseline_rows);assert_eq!(shard_bytes(),baseline_shards);
+        }
     }
     #[test]
     fn direct_selected_scope_protects_excluded_descendants_and_type_changes(){
@@ -1043,10 +1087,12 @@ mod tests{
         assert_eq!(store.apply(0,&selection,Proposal::Replace(scope)).unwrap(),Outcome::Committed(1));
         fs::write(state.join("exclusions.manual.txt"),b"path:dir/manual\n").unwrap();d.sync(true).unwrap();
         let owned=root.join("dir").canonicalize().unwrap();assert!(owned.starts_with(root.canonicalize().unwrap()));fs::remove_dir_all(&owned).unwrap();
-        d.sync(true).unwrap();
+        if cfg!(windows){d.sync(true).unwrap();}else{assert_unqualified_local_delete_holds(&mut d,&remote);}
         assert_eq!(fs::read(remote.join("files/dir/private/p.txt")).unwrap(),b"private retained");
         assert_eq!(fs::read(remote.join("files/dir/manual/m.txt")).unwrap(),b"manual retained");
-        assert!(!remote.join("files/dir/active/a.txt").exists());assert!(remote.join("files/dir").is_dir());
+        if cfg!(windows){assert!(!remote.join("files/dir/active/a.txt").exists());}
+        else{assert_eq!(fs::read(remote.join("files/dir/active/a.txt")).unwrap(),b"active remove");}
+        assert!(remote.join("files/dir").is_dir());
         let before=baseline_paths(&d);
         fs::write(root.join("dir"),b"replacement file").unwrap();
         assert!(d.sync(true).is_err());
@@ -1164,11 +1210,13 @@ mod tests{
         d.sync(true).unwrap();
         assert_eq!(fs::read(remote.join("files/dir/selected/a.txt")).unwrap(),b"selected");assert!(!remote.join("files/dir/unselected").exists());
         let owned=root.join("dir").canonicalize().unwrap();assert!(owned.starts_with(root.canonicalize().unwrap()));fs::remove_dir_all(&owned).unwrap();
-        fs::write(root.join("dir"),b"unselected replacement").unwrap();d.sync(true).unwrap();
+        fs::write(root.join("dir"),b"unselected replacement").unwrap();
+        if cfg!(windows){d.sync(true).unwrap();}else{assert_unqualified_local_delete_holds(&mut d,&remote);}
         assert!(!remote.join("files/dir").is_file());
         let observed:Option<String>=d.db.db.query_row("SELECT entry FROM client_entries WHERE scope=2 AND path='dir'",[],|r|r.get(0)).optional().unwrap();
         assert!(observed.is_none(),"traversal-only replacement was observed as a regular object");
-        assert!(!remote.join("files/dir/selected/a.txt").exists());
+        if cfg!(windows){assert!(!remote.join("files/dir/selected/a.txt").exists());}
+        else{assert_eq!(fs::read(remote.join("files/dir/selected/a.txt")).unwrap(),b"selected");}
     }
     #[test]
     fn direct_unindexed_remote_descendant_never_removed_by_directory_operation(){
@@ -1178,8 +1226,8 @@ mod tests{
         let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();d.sync(true).unwrap();
         fs::write(remote.join("files/dir/unknown.txt"),b"unindexed external fixture").unwrap();
         let owned=root.join("dir").canonicalize().unwrap();assert!(owned.starts_with(root.canonicalize().unwrap()));fs::remove_dir_all(&owned).unwrap();
-        d.sync(true).unwrap();
-        assert!(!remote.join("files/dir/known.txt").exists());
+        if cfg!(windows){d.sync(true).unwrap();assert!(!remote.join("files/dir/known.txt").exists());}
+        else{assert_unqualified_local_delete_holds(&mut d,&remote);assert_eq!(fs::read(remote.join("files/dir/known.txt")).unwrap(),b"known");}
         assert_eq!(fs::read(remote.join("files/dir/unknown.txt")).unwrap(),b"unindexed external fixture");
         fs::write(root.join("dir"),b"replacement").unwrap();
         assert!(d.sync(true).is_err());assert_eq!(fs::read(remote.join("files/dir/unknown.txt")).unwrap(),b"unindexed external fixture");
@@ -1620,6 +1668,7 @@ mod tests{
         let before=baseline_paths(&d);
         for p in ["dir","dir/a.txt","dir/sub","dir/sub/b.txt","dir/sub/deeper","dir/sub/deeper/c.txt","dir2/sibling.txt","keep/kept.txt"]{assert!(before.contains(&p.to_string()),"missing baseline {p}");}
         fs::remove_dir_all(root.join("dir")).unwrap();
+        if cfg!(windows){
         d.sync(true).unwrap();
         for p in ["files/dir","files/dir/sub","files/dir/sub/deeper","files/dir/a.txt","files/dir/sub/b.txt","files/dir/sub/deeper/c.txt"]{
             assert!(!remote.join(p).exists(),"leftover remote path {p}");
@@ -1644,6 +1693,14 @@ mod tests{
         d.sync(true).unwrap();
         assert_eq!(pending_count(&d),0);
         assert_eq!(baseline_paths(&d),after);
+        }else{
+            for _ in 0..2{
+                assert_unqualified_local_delete_holds(&mut d,&remote);
+                for (path,bytes) in [("files/dir/a.txt",b"a".as_slice()),("files/dir/sub/b.txt",b"b".as_slice()),("files/dir/sub/deeper/c.txt",b"c".as_slice()),("files/dir2/sibling.txt",b"sibling".as_slice()),("files/keep/kept.txt",b"kept".as_slice())]{
+                    assert_eq!(fs::read(remote.join(path)).unwrap(),bytes);
+                }
+            }
+        }
     }
     #[test]
     fn direct_without_delete_remote_retains_directory_baseline_and_pending_clean(){
@@ -1674,6 +1731,7 @@ mod tests{
         let config=local_config(&remote);
         let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();d.sync(true).unwrap();
         fs::remove_dir_all(root.join("dir")).unwrap();fs::write(root.join("dir"),b"now a file").unwrap();
+        if cfg!(windows){
         d.sync(true).unwrap();
         assert_eq!(fs::read(remote.join("files/dir")).unwrap(),b"now a file");
         assert!(!remote.join("files/dir/sub").exists());
@@ -1682,6 +1740,15 @@ mod tests{
         assert!(after.iter().any(|p|p=="dir"));
         assert_eq!(pending_count(&d),0);
         assert!(remote_index_paths(&remote).iter().all(|p|p!="dir/sub"&&!p.starts_with("dir/sub/")));
+        }else{
+            assert_unqualified_local_delete_holds(&mut d,&remote);
+            assert_eq!(fs::read(root.join("dir")).unwrap(),b"now a file");
+            assert_eq!(fs::read(remote.join("files/dir/a.txt")).unwrap(),b"a");
+            assert_eq!(fs::read(remote.join("files/dir/sub/b.txt")).unwrap(),b"b");
+            assert_eq!(fs::read(remote.join("files/dir/sub/deeper/c.txt")).unwrap(),b"c");
+            assert_eq!(fs::read(remote.join("files/dir2/sibling.txt")).unwrap(),b"sibling");
+            assert_eq!(fs::read(remote.join("files/keep/kept.txt")).unwrap(),b"kept");
+        }
         // Without --delete-remote a type change is still refused before any deletion.
         let root2=t.path().join("root2");let state2=t.path().join("state2");let remote2=t.path().join("remote2");
         directory_tree(&root2);
