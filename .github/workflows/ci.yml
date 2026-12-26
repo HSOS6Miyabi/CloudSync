@@ -347,11 +347,75 @@ jobs:
         with:
           name: cloudsync-installer-${{ matrix.arch }}
           path: dist/installer
-      - name: Test installation, upgrade and safe uninstallation
+      - name: Verify exact single installer and run machine lifecycle
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
+          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')
+          if ($setups.Count -ne 1 -or $sidecars.Count -ne 1) { throw 'Expected one setup and one digest' }
+          $setup = $setups[0]
+          if ($setup.Name -notlike '*-${{ matrix.arch }}.exe' -or $sidecars[0].Name -cne ($setup.Name + '.sha256')) { throw 'Wrong setup architecture/name' }
+          $record = (Get-Content -LiteralPath $sidecars[0].FullName -Raw).TrimEnd("`r", "`n")
+          if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$') -or $Matches[2] -cne $setup.Name) { throw 'Invalid digest sidecar' }
+          $sha = $Matches[1]
+          if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) { throw 'Setup digest mismatch' }
           $sign = '${{ inputs.sign_release }}' -eq 'true'
-          ./tests/windows-installer.ps1 -Architecture ${{ matrix.arch }} -RequireSigning:$sign
+          $evidence = Join-Path $env:RUNNER_TEMP 'installer-cf-lifecycle-evidence'
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $evidence -RequireSigning:$sign -CloudFilesLifecycle
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installer-cf-lifecycle-evidence-${{ matrix.arch }}
+          path: ${{ runner.temp }}/installer-cf-lifecycle-evidence
+          if-no-files-found: warn
+  installer-smoke:
+    needs: desktop
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudsync-installer-${{ matrix.arch }}
+          path: dist/installer
+      - name: Pure admission, stage and signer metadata fixture tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./tests/windows-machine-installer-smoke.ps1 -SelfTest
+          ./tests/windows-normal-package-stage-gate.ps1 -FixtureRoot (Join-Path $env:RUNNER_TEMP 'machine-package-stage-fixture')
+          ./tests/windows-package-signer-preservation.ps1
+      - name: Verify exact single installer and run basic machine smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
+          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')
+          if ($setups.Count -ne 1 -or $sidecars.Count -ne 1) { throw 'Expected one setup and one digest' }
+          $setup = $setups[0]
+          if ($setup.Name -notlike '*-${{ matrix.arch }}.exe' -or $sidecars[0].Name -cne ($setup.Name + '.sha256')) { throw 'Wrong setup architecture/name' }
+          $record = (Get-Content -LiteralPath $sidecars[0].FullName -Raw).TrimEnd("`r", "`n")
+          if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$') -or $Matches[2] -cne $setup.Name) { throw 'Invalid digest sidecar' }
+          $sha = $Matches[1]
+          if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) { throw 'Setup digest mismatch' }
+          $sign = '${{ inputs.sign_release }}' -eq 'true'
+          $evidence = Join-Path $env:RUNNER_TEMP 'installer-smoke-evidence'
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $evidence -RequireSigning:$sign
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installer-smoke-evidence-${{ matrix.arch }}
+          path: ${{ runner.temp }}/installer-smoke-evidence
+          if-no-files-found: warn
   storage-protocols:
     needs: linux-release
     runs-on: ubuntu-latest
@@ -401,39 +465,16 @@ jobs:
         run: /usr/bin/time -v cargo test --release --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
   signed-update:
     needs: desktop
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            arch: x64
-            target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            arch: arm64
-            target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - uses: actions/cache@v4
-        with:
-          path: |
-            windows/.winapp
-            windows/build/winapp-tools
-          key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: cloudsync-desktop-${{ matrix.arch }}
-          path: windows/build/Release
-      - name: Exercise signed update with disposable trusted certificates
-        shell: pwsh
-        run: ./tests/windows-signed-update.ps1 -Architecture ${{ matrix.arch }}
+      - name: Machine signed distinct-generation acceptance status
+        shell: bash
+        run: |
+          echo 'HOLD: distinct-generation signed machine update is not qualified; the historical per-user fixture remains in tests/windows-signed-update.ps1.'
+          if [[ '${{ inputs.sign_release }}' == 'true' ]]; then
+            echo 'Signed release remains blocked until a real machine-generation update test is qualified.' >&2
+            exit 1
+          fi
   release-package:
     needs: [core, arm64-core, linux-release, macos-release, desktop]
     runs-on: ubuntu-latest
