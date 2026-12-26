@@ -3014,7 +3014,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         persist(validated);
         activeCloud=selectedMode==2||(selectedMode==0&&cloud.IsOn())||(selectedMode==3&&wpsCloud);detaching=false;detachOnly=false;detachSucceeded=false;
         if(activeCloud){save_setting(L"RegisteredRoot",activeRoot.wstring());save_setting(L"RegisteredEndpoint",selectedMode==0?endpoint:config);save_setting(L"RegisteredMode",std::to_wstring(selectedMode));save_setting(L"RegisteredLabel",label);save_setting(L"RegisteredState",activeState.wstring());}
-        std::error_code ec;fs::remove(activeState/L"stop.request",ec);fs::remove(activeState/L"sync.request",ec);fs::remove(activeState/L"detach.request",ec);
+        std::error_code ec;fs::remove(activeState/L"stop.request",ec);fs::remove(activeState/L"detach.request",ec);
+        // A queued refresh belongs to the index. The agent consumes it only
+        // when it admits a sync pass, including after a paused reconnect.
         const wchar_t* modes[]={L"sse",L"websocket",L"poll"};
         int mode=std::clamp(transport.SelectedIndex(),0,2);
         auto locations=L" --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring());std::wstring cmd=quote(exe.wstring());
@@ -8892,6 +8894,34 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("wizard re-run did not open or preselect the configured mode");
                 invoke(setupWizard->cancel_button());co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
                 if(setupWizard->active()||load_setting(L"SetupWizardCompleted")!=L"1")throw std::runtime_error("wizard re-run Cancel did not keep the completion flag");
+                if(testBusy||testIdle){
+                    if(!child||!smoke||!profileId.starts_with(L"smoke-")||!fs::equivalent(clientState,activeState)||
+                       !fs::equivalent(clientRoot,activeRoot)||activeCloud)throw std::runtime_error("Expected isolated ordinary client");
+                    pause_for(0);
+                    for(int i=0;i<200&&(!paused||!pause_action_enabled());++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                    if(!paused||!pause_action_enabled())throw std::runtime_error("Missing pause acknowledgement");
+                    auto localProof=clientRoot/L"paused-reconnect.txt",remoteProof=serverRoot/L"paused-reconnect.txt";
+                    if(fs::exists(localProof)||fs::exists(remoteProof))throw std::runtime_error("Unexpected pause fixture");
+                    {std::ofstream out(localProof,std::ios::binary);out<<"queued";out.close();if(!out)throw std::runtime_error("Cannot write pause fixture");}
+                    request(L"sync.request",37);
+                    stop_agent(false);
+                    for(int i=0;i<200&&child;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                    if(child||fs::exists(remoteProof)||!fs::is_regular_file(clientState/L"pause.request"))throw std::runtime_error("Paused disconnect lost state");
+                    launch();
+                    for(int i=0;i<200&&(!paused||!pause_action_enabled());++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                    co_await winrt::resume_after(std::chrono::milliseconds(600));co_await ui;
+                    {std::ifstream input(clientState/L"sync.request");int pending=0;input>>pending;
+                    if(!child||!paused||!pause_action_enabled()||pending!=37||fs::exists(remoteProof))
+                        throw std::runtime_error("Reconnect did not preserve paused refresh");}
+                    resume();
+                    for(int i=0;i<300&&(paused||!fs::is_regular_file(remoteProof)||fs::exists(clientState/L"sync.request"));++i){
+                        co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
+                    }
+                    {std::ifstream input(remoteProof,std::ios::binary);std::string proof;input>>proof;
+                    if(!child||paused||proof!="queued"||fs::exists(clientState/L"sync.request")||fs::exists(clientState/L"pause.request"))
+                        throw std::runtime_error("Resume failed to publish queued change");}
+                    trace("smoke: paused reconnect kept pending refresh until verified resume");
+                }
                 if(child){stop_agent(false);for(int i=0;i<160&&child;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}}
                 if(child)throw std::runtime_error("wizard smoke synchronization agent did not stop");
                 if(smokeServer.process){TerminateProcess(smokeServer.process,0);WaitForSingleObject(smokeServer.process,3000);CloseHandle(smokeServer.process);smokeServer.process=nullptr;}

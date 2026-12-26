@@ -4318,6 +4318,7 @@ impl WpsSync {
         let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
         let detach = self.w.state.join("detach.request");
         let pause = self.w.state.join("pause.request");
+        let request = self.w.state.join("sync.request");
         let selected_groups: BTreeSet<i64> = self.roots.iter().map(|r| r.group_id).collect();
         // WPS's native change status is only a wake-up hint; the full v5 listing
         // remains authoritative. Poll no faster than every 5s or slower than 15s.
@@ -4348,6 +4349,7 @@ impl WpsSync {
             }
             let mut synced = false;
             if !paused {
+                crate::client::take_sync_request(&request,paused)?;
                 match self.sync(false) {
                     Ok(()) => {
                         consecutive_errors = 0;
@@ -4393,7 +4395,7 @@ impl WpsSync {
             let mut next_pin_reconcile = Instant::now() + Duration::from_secs(1);
             while Instant::now() < deadline
                 && !self.w.state.join("stop.request").exists()
-                && !self.w.state.join("sync.request").exists()
+                && (paused || !request.exists())
                 && !detach.exists()
             {
                 // Explorer "Always keep on this device" / "Free up space" only
@@ -4427,7 +4429,6 @@ impl WpsSync {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
-            let _ = fs::remove_file(self.w.state.join("sync.request"));
         }
     }
 }

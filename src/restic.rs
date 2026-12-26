@@ -865,8 +865,7 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
         observe_pause_state(&pause,&mut paused)?;
         let now=Instant::now();
         let new_rules=serde_json::to_string(&Rules::read(&w.state)?)?;
-        let manual=request.exists();
-        if manual{fs::remove_file(&request)?;}
+        let manual=crate::client::take_sync_request(&request,paused)?;
         let force=manual||new_rules!=rules||last_verify.elapsed()>=Duration::from_secs(900);
         let scan=if force{Scan::Full(true)}else{observer.as_ref().map(|observer|observer.take(false)).unwrap_or(Scan::Unchanged)};
         match changes::observe(&w,&db,scan,!force){

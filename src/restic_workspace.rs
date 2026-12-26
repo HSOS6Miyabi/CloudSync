@@ -584,8 +584,7 @@ impl Mounted{
                 pending.changed(now);
                 if !observation.reject_new_fetch{if let Err(e)=self.policy(mode){eprintln!("SYNC ERROR: {e:#}");}}
             }
-            if sync.exists(){
-                fs::remove_file(&sync)?;
+            if crate::client::take_sync_request(&sync,observation.paused)?{
                 let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;if !observation.reject_new_fetch{self.policy(scan)?;}
                 pending.changed(now);
             }

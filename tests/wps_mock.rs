@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const INITIAL_COOKIE: &str = "wps_sid=test; exp=60; nexp=60";
@@ -542,7 +542,6 @@ impl MockWps {
         }
     }
 
-    #[cfg(feature="owned-wps-loopback-fixture")]
     fn fixture_add_file(&self, parent_id: i64, name: &str, bytes: &[u8]) -> i64 {
         let mut st=state_lock(&self.state);
         assert!(st.nodes.get(&parent_id).is_some_and(|node|node.is_folder),"fixture parent must be an existing folder");
@@ -2043,6 +2042,78 @@ fn initial_remote_files() -> BTreeMap<String, Vec<u8>> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[path = "support/watch.rs"]
+mod watch;
+
+fn launch_wps_watch(root: &Path, state: &Path, storage: &Path) -> watch::Watch {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+    cmd.arg("wps").arg("--root").arg(root).arg("--state").arg(state)
+        .arg("--storage").arg(storage).args(["--interval", "10"])
+        .env_remove("CLOUDSYNC_WPS_COOKIE");
+    watch::Watch::launch(&mut cmd, state)
+}
+
+fn assert_wps_marker_unchanged(path: &Path, expected: &[u8], duration: Duration) {
+    let deadline = Instant::now() + duration;
+    loop {
+        assert_eq!(fs::read(path).expect("read retained WPS marker"), expected, "WPS marker changed while paused");
+        if Instant::now() >= deadline { break; }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The persistent WPS CLI must retain a manual sync request through pause and
+/// process restart, then honor it after resume and download the new mock file.
+#[test]
+fn wps_cli_pause_ack_keeps_pending_sync_request_across_restart() {
+    let h = Harness::new();
+    let storage = h.temp.path().join("pause-reconnect-storage.json");
+    let mut config = h.config.clone();
+    config.options.insert("delete_remote".into(), "false".into());
+    config.options.insert("delete_local".into(), "false".into());
+    fs::write(&storage, serde_json::to_vec(&config).unwrap()).expect("write private loopback WPS fixture config");
+
+    let pause = h.state.join("pause.request");
+    let sync_request = h.state.join("sync.request");
+    let (new_id, new_bytes) = ("pause-reconnect-new.txt", b"downloaded after WPS resume\n" as &[u8]);
+    let mut watch = launch_wps_watch(&h.root, &h.state, &storage);
+    watch.wait_for("SYNC OK", Duration::from_secs(15));
+    assert_eq!(h.read_local("Root/hello.txt"), b"hello from remote\n");
+    let prior_blob_downloads = h.server.blob_downloads().len();
+
+    fs::write(&pause, b"0\n").expect("pause WPS CLI");
+    watch.wait_for("SYNC PAUSED", Duration::from_secs(5));
+    let remote_id = h.server.fixture_add_file(ROOT_ID, new_id, new_bytes);
+    fs::write(&sync_request, b"manual-sync\n").expect("queue manual sync while paused");
+    let request_bytes = b"manual-sync\n";
+    assert_wps_marker_unchanged(&sync_request, request_bytes, Duration::from_millis(1500));
+    assert_eq!(fs::read(&pause).unwrap(), b"0\n");
+    assert!(!h.root.join("Root").join(new_id).exists(), "paused WPS pass downloaded a new remote file");
+    assert_eq!(h.server.blob_downloads().len(), prior_blob_downloads, "paused WPS pass fetched remote bytes");
+
+    assert!(watch.stop(), "paused WPS CLI did not stop gracefully");
+    assert_wps_marker_unchanged(&sync_request, request_bytes, Duration::from_millis(1500));
+    assert_eq!(fs::read(&pause).unwrap(), b"0\n", "disconnect must preserve the pause marker");
+    assert_eq!(h.server.blob_downloads().len(), prior_blob_downloads, "disconnect fetched a file while paused");
+    drop(watch);
+
+    let mut restarted = launch_wps_watch(&h.root, &h.state, &storage);
+    restarted.wait_for("SYNC PAUSED", Duration::from_secs(5));
+    assert_wps_marker_unchanged(&sync_request, request_bytes, Duration::from_millis(1500));
+    assert_eq!(fs::read(&pause).unwrap(), b"0\n", "restart must preserve the pause marker");
+    assert!(!h.root.join("Root").join(new_id).exists(), "pending request ran before explicit resume");
+    assert_eq!(h.server.blob_downloads().len(), prior_blob_downloads, "pending request fetched a file before resume");
+
+    fs::remove_file(&pause).expect("resume WPS CLI");
+    restarted.wait_for("SYNC RESUMED", Duration::from_secs(5));
+    restarted.wait_for("SYNC OK", Duration::from_secs(15));
+    assert!(!sync_request.exists(), "manual sync request should be consumed by the resumed pass");
+    assert_eq!(h.read_local(&format!("Root/{new_id}")), new_bytes);
+    assert!(h.server.blob_downloads().contains(&remote_id), "new remote file was not fetched from loopback mock");
+    assert!(restarted.stop(), "resumed WPS CLI did not stop gracefully");
+    assert!(h.server.protocol_errors().is_empty(), "mock WPS protocol errors: {:?}", h.server.protocol_errors());
+}
 
 /// (1) The first pass materializes only the selected folder (`Root`), including
 /// its nested directory, and an unchanged second pass is a no-op.

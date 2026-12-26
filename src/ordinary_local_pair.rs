@@ -563,16 +563,16 @@ pub fn run_ordinary_local(options:OrdinaryLocalOptions)->Result<()>{
     if active!=paused{println!("{}",if active{"SYNC PAUSED"}else{"SYNC RESUMED"});paused=active;}
     if paused&&options.once{return Ok(())}
     if !paused{
+       if !options.once{crate::client::take_sync_request(&wake,paused)?;}
        let result=pair.output_once(&selection,options.policy_revision,&deletes);
        if options.once{return result}
        if let Err(e)=result{eprintln!("SYNC ERROR: {e:#}");}
     }
     let until=std::time::Instant::now()+std::time::Duration::from_secs(options.interval);
-    while std::time::Instant::now()<until&&!stop.exists()&&!wake.exists(){
+    while std::time::Instant::now()<until&&!stop.exists()&&(paused||!wake.exists()){
        if crate::client::pause_active(&pause)?!=paused{break}
        std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    if wake.exists(){let _=fs::remove_file(&wake);}
  }
 }
 
