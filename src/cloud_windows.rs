@@ -1052,7 +1052,7 @@ impl WpsCloud{
         let mut enqueue_scope=|path:&Path,expected:&[u8],excluded:bool,before:Option<(u64,u64)>|{
             let (Some(scan),Some((root_volume,root_file)),Some((volume,file_id)))=
                 (scope_scan.as_mut(),self.scope_root,before) else{return};
-            if !selection_scope::scope_path_valid(&w.root,path)||split_file_identity(&w.root)!=Some((root_volume,root_file))||
+            if !scan.wants_path(path)||!selection_scope::scope_path_valid(&w.root,path)||split_file_identity(&w.root)!=Some((root_volume,root_file))||
                 split_file_identity(path)!=Some((volume,file_id)){return;}
             let Ok(Some(d))=details(path) else{return;};
             let Ok(id)=parse_wps(&d.identity) else{return};

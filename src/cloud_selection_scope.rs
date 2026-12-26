@@ -22,6 +22,17 @@ pub(super) struct Witness {
 struct Job{epoch:u64,seq:u64,witness:Witness}
 pub(super) struct ScopeScan{epoch:u64,cursor:Option<PathBuf>,next:BTreeMap<PathBuf,Witness>,running:Option<Job>,running_changed:bool}
 impl ScopeScan{
+    fn page_wants_path(&self,path:&std::path::Path)->bool{
+        if self.cursor.as_ref().is_some_and(|p|path<=p.as_path()){return false}
+        self.next.len()<MAX_PENDING||self.next.contains_key(path)||
+            self.next.last_key_value().is_some_and(|(p,_)|path<p.as_path())
+    }
+    // Skip only witness construction for paths which this bounded page
+    // cannot admit. Its largest key can only decrease once full. Always
+    // observe the exact captured running path, even outside this page.
+    pub(super) fn wants_path(&self,path:&std::path::Path)->bool{
+        self.running.as_ref().is_some_and(|j|j.witness.path==path)||self.page_wants_path(path)
+    }
     pub(super) fn offer(&mut self,witness:Witness){
         if witness.identity.is_empty()||witness.identity.len()>4096||!scope_path_valid(&witness.root,&witness.path){return}
         // Admission paging must not hide a changed in-flight witness. Keep
@@ -30,9 +41,8 @@ impl ScopeScan{
         if self.running.as_ref().is_some_and(|j|j.witness.path==witness.path&&j.witness!=witness){
             self.running_changed=true;
         }
-        if self.cursor.as_ref().is_some_and(|p|&witness.path<=p){return}
+        if !self.page_wants_path(&witness.path){return}
         if self.next.len()>=MAX_PENDING&&!self.next.contains_key(&witness.path){
-            if self.next.last_key_value().is_some_and(|(p,_)|&witness.path>=p){return}
             self.next.pop_last();
         }
         self.next.insert(witness.path.clone(),witness);
@@ -223,6 +233,40 @@ mod tests{
         let mut old=s.scan(e).unwrap();old.offer(witness("file9999",true));
         let fresh=s.snapshot([2;32]).unwrap();assert_ne!(e,fresh);assert!(!s.admit_scan(old));assert!(s.pending.is_empty());assert!(s.cursor.is_none());
         let mut fresh_scan=s.scan(fresh).unwrap();fresh_scan.offer(witness("file0000",false));assert!(s.admit_scan(fresh_scan));assert!(!s.pending.values().next().unwrap().witness.excluded);
+    }
+    #[test]
+    fn witness_prefilter_preserves_sorted_unsorted_duplicates_running_and_wrap(){
+        for reverse in [false,true]{
+            let mut s=State::new();let e=s.snapshot([1;32]).unwrap();
+            let running=witness("zzzz",true);assert!(s.enqueue(e,running.clone()));let job=s.dequeue().unwrap();
+            let mut paths:Vec<_>=(0..520).map(|i|witness(&format!("file{i:04}"),true)).collect();
+            if reverse{paths.reverse();}
+            let mut duplicate=witness("file0005",false);duplicate.identity=vec![9];
+            let mut changed=running.clone();changed.file_id=44;
+            paths.push(duplicate.clone());paths.push(changed.clone());
+            // Independent reference: the first 256 unique paths, retaining the
+            // last complete witness for each, irrespective of input order.
+            let mut reference=BTreeMap::new();
+            for w in &paths{reference.insert(w.path.clone(),w.clone());}
+            let expected:BTreeMap<_,_>=reference.into_iter().take(MAX_PENDING).collect();
+            let mut scan=s.scan(e).unwrap();let mut requests=0;
+            for w in paths{
+                if scan.wants_path(&w.path){requests+=1;scan.offer(w);}
+            }
+            assert!(scan.next==expected);
+            assert_eq!(scan.next.get(&duplicate.path),Some(&duplicate));
+            assert!(scan.running_changed);
+            assert_eq!(requests,if reverse{522}else{MAX_PENDING+2});
+            assert!(s.admit_scan(scan));assert!(!s.current(&job));
+        }
+        let mut s=State::new();let e=s.snapshot([1;32]).unwrap();
+        let a=witness("a",true);let z=witness("z",true);
+        let mut first=s.scan(e).unwrap();assert!(first.wants_path(&a.path));first.offer(a.clone());
+        assert!(s.admit_scan(first));s.pending.clear();
+        let mut second=s.scan(e).unwrap();assert!(!second.wants_path(&a.path));assert!(second.wants_path(&z.path));second.offer(z);
+        assert!(s.admit_scan(second));s.pending.clear();
+        let end=s.scan(e).unwrap();assert!(!end.wants_path(&a.path));assert!(s.admit_scan(end));
+        assert!(s.scan(e).unwrap().wants_path(&a.path));
     }
     #[test]
     fn scope_scan_partial_admission_resumes_after_accepted_cursor(){
