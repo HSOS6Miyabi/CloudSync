@@ -1014,6 +1014,7 @@ inline std::wstring const& lookup(std::wstring const& english){
         {L"Cloud properties request failed.",L"云端属性请求失败。"},
         {L"Connect WPS 365 before loading a cloud preview.",L"请先连接 WPS 365，再加载云端预览。"},
         {L"The local cloud media server is not running. Reconnect WPS 365 and try again.",L"本地云端媒体服务未运行。请重新连接 WPS 365 后重试。"},
+        {L"Decoding thumbnail…",L"正在解码缩略图…"},
         {L"The thumbnail image could not be decoded.",L"无法解码缩略图图片。"},
         {L"the local cloud media server stopped unexpectedly",L"本地云端媒体服务意外停止"},
         {L"Choose an existing file inside the WPS 365 synchronized folder.",L"请选择 WPS 365 同步文件夹内已存在的文件。"},

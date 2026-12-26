@@ -1498,14 +1498,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     CloudPreviewView cloudPreview;UIElement previewCapabilityCard{nullptr};TextBlock previewCapabilityNote{nullptr};
     struct CloudPreviewResult{
         std::wstring path,error,thumbnailSource,thumbnailNote,propertiesError;
-        bool thumbnailOk=false,propertiesOk=false;
+        bool thumbnailOk=false,propertiesOk=false,thumbnailDecodePending=false;
         std::string thumbnail;
         std::vector<std::pair<std::wstring,std::wstring>> properties;
         // A complete response is not evidence of a decoded bitmap. Keep the
         // selected path and independently loaded properties, but never display
         // a successful thumbnail source after the presentation failed.
+        void begin_thumbnail_decode(){thumbnailDecodePending=thumbnailOk&&!thumbnail.empty();}
+        void thumbnail_decode_succeeded(){thumbnailDecodePending=false;}
         void thumbnail_decode_failed(std::wstring note){
-            thumbnailOk=false;thumbnailSource.clear();thumbnail.clear();thumbnailNote=std::move(note);
+            thumbnailDecodePending=false;thumbnailOk=false;thumbnailSource.clear();thumbnail.clear();thumbnailNote=std::move(note);
         }
     };
     CloudPreviewResult cloudPreviewResult;
@@ -4476,7 +4478,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         auto shown=fs::path(cloudPreviewResult.path).filename().wstring();
         cloudPreview.status.Text(hstring(shown.empty()?cloudPreviewResult.path:shown));cloudPreview.status.ClearValue(TextBlock::ForegroundProperty());
-        if(cloudPreviewResult.thumbnailOk){
+        if(cloudPreviewResult.thumbnailDecodePending){
+            clear_source();clear_img();
+            cloudPreview.note.Text(ui::htr(L"Decoding thumbnail…"));cloudPreview.note.Visibility(Visibility::Visible);
+        }else if(cloudPreviewResult.thumbnailOk){
             if(cloudPreviewResult.thumbnailSource==L"cloud"){
                 cloudPreview.source.Text(ui::htr(L"Source: Cloud thumbnail"));cloudPreview.source.Foreground(success_brush(settings_theme()));
             }else{
@@ -4735,8 +4740,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 co_return;
             }
             cloudPreviewBusy=false;cloudPreviewResult=std::move(result);
+            cloudPreviewResult.begin_thumbnail_decode();
             apply_cloud_preview_result();update_cloud_preview_controls();
-            if(cloudPreviewResult.thumbnailOk&&!cloudPreviewResult.thumbnail.empty()){
+            if(cloudPreviewResult.thumbnailDecodePending){
                 auto bytes=cloudPreviewResult.thumbnail;
                 try{
                     auto stream=Windows::Storage::Streams::InMemoryRandomAccessStream();
@@ -4748,7 +4754,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     co_await bitmap.SetSourceAsync(stream);
                     if(request!=cloudPreviewRequest||quitting)co_return;
                     if(cloudPreview.image){cloudPreview.image.Source(bitmap);cloudPreview.image.Visibility(Visibility::Visible);}
-                    if(cloudPreview.imageFrame)cloudPreview.imageFrame.Visibility(Visibility::Visible);
+                    cloudPreviewResult.thumbnail_decode_succeeded();
+                    apply_cloud_preview_result();
                 }catch(...){
                     if(request==cloudPreviewRequest&&!quitting){
                         cloudPreviewResult.thumbnail_decode_failed(ui::tr(L"The thumbnail image could not be decoded."));
@@ -8270,13 +8277,25 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 cloudPreviewResult.thumbnailSource=L"local";cloudPreviewResult.thumbnailNote=ui::tr(L"Local fallback: the cloud thumbnail was unavailable or the current policy prefers local.");apply_cloud_preview_result();
                 if(std::wstring(cloudPreview.source.Text())!=ui::tr(L"Source: Local fallback")||std::wstring(cloudPreview.note.Text())!=ui::tr(L"Local fallback: the cloud thumbnail was unavailable or the current policy prefers local."))
                     throw std::runtime_error("WPS local thumbnail fallback was not labelled clearly");
-                // State-only simulation of the actual decode-failure branch;
-                // no network request or real thumbnail decoder in this test.
+                // State-only simulation of the pending, decoded and failed
+                // presentation branches; no network or actual decoder here.
                 for(auto source:{L"cloud",L"local"}){
-                    cloudPreviewResult.thumbnailOk=true;cloudPreviewResult.thumbnailSource=source;cloudPreviewResult.thumbnail="synthetic undecodable bytes";
+                    cloudPreviewResult.thumbnailOk=true;cloudPreviewResult.thumbnailSource=source;cloudPreviewResult.thumbnail="synthetic thumbnail bytes";
+                    cloudPreviewResult.thumbnailNote=ui::tr(std::wstring_view(source)==L"cloud"?L"Cloud thumbnail from WPS. The file content was not downloaded.":L"Local fallback: the cloud thumbnail was unavailable or the current policy prefers local.");
                     const auto savedProperties=cloudPreviewResult.properties;
+                    cloudPreviewResult.begin_thumbnail_decode();apply_cloud_preview_result();
+                    if(!cloudPreviewResult.thumbnailDecodePending||!cloudPreviewResult.thumbnailOk||cloudPreview.source.Visibility()!=Visibility::Collapsed||
+                        cloudPreview.imageFrame.Visibility()!=Visibility::Collapsed||std::wstring(cloudPreview.note.Text())!=ui::tr(L"Decoding thumbnail…")||
+                        std::wstring(cloudPreview.status.Text())!=L"photo.jpg"||std::wstring(cloudPreview.details.Text()).find(L"Test Owner")==std::wstring::npos)
+                        throw std::runtime_error("Pending thumbnail decode displayed a successful source or lost properties");
+                    cloudPreviewResult.thumbnail_decode_succeeded();apply_cloud_preview_result();
+                    if(cloudPreviewResult.thumbnailDecodePending||!cloudPreviewResult.thumbnailOk||cloudPreview.source.Visibility()!=Visibility::Visible||
+                        std::wstring(cloudPreview.source.Text())!=ui::tr(std::wstring_view(source)==L"cloud"?L"Source: Cloud thumbnail":L"Source: Local fallback")||
+                        std::wstring(cloudPreview.status.Text())!=L"photo.jpg"||std::wstring(cloudPreview.details.Text()).find(L"Test Owner")==std::wstring::npos)
+                        throw std::runtime_error("Decoded thumbnail success state was not restored");
+                    cloudPreviewResult.begin_thumbnail_decode();apply_cloud_preview_result();
                     cloudPreviewResult.thumbnail_decode_failed(ui::tr(L"The thumbnail image could not be decoded."));
-                    if(cloudPreviewResult.thumbnailOk||!cloudPreviewResult.thumbnailSource.empty()||!cloudPreviewResult.thumbnail.empty()||
+                    if(cloudPreviewResult.thumbnailDecodePending||cloudPreviewResult.thumbnailOk||!cloudPreviewResult.thumbnailSource.empty()||!cloudPreviewResult.thumbnail.empty()||
                         cloudPreviewResult.path!=L"Projects/photo.jpg"||!cloudPreviewResult.error.empty()||!cloudPreviewResult.propertiesOk||cloudPreviewResult.properties!=savedProperties)
                         throw std::runtime_error("Thumbnail decode failure did not clear only thumbnail success state");
                     apply_cloud_preview_result();
@@ -8285,12 +8304,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         std::wstring(cloudPreview.details.Text()).find(L"Test Owner")==std::wstring::npos)
                         throw std::runtime_error("Thumbnail decode failure presentation retained a success source or lost properties");
                 }
+                trace("smoke: thumbnail decode pending/success/failure states cloud/local passed");
                 cloudPreviewResult=CloudPreviewResult{};cloudPreviewResult.error=ui::tr(L"The file is not in the WPS synchronized index yet. Wait for synchronization to finish, or choose another file.");cloudPreviewPath.clear();apply_cloud_preview_result();
                 if(std::wstring(cloudPreview.status.Text())!=ui::tr(L"Cloud preview unavailable")||cloudPreview.source.Visibility()!=Visibility::Collapsed)
                     throw std::runtime_error("WPS cloud preview error state is not displayed");
                 cloudPreviewPath=savedPath;cloudPreviewResult=savedResult;cloudPreviewBusy=savedBusy;apply_cloud_preview_result();
             }
-            if(ui::chinese()&&(ui::tr(L"WPS cloud preview")==L"WPS cloud preview"||ui::tr(L"Source: Local fallback")==L"Source: Local fallback"||ui::tr(L"Cloud properties")==L"Cloud properties"||ui::tr(L"Thumbnail policy: ")==L"Thumbnail policy: "))
+            if(ui::chinese()&&(ui::tr(L"WPS cloud preview")==L"WPS cloud preview"||ui::tr(L"Source: Local fallback")==L"Source: Local fallback"||ui::tr(L"Cloud properties")==L"Cloud properties"||ui::tr(L"Thumbnail policy: ")==L"Thumbnail policy: "||ui::tr(L"Decoding thumbnail…")==L"Decoding thumbnail…"))
                 throw std::runtime_error("WPS cloud preview Chinese localization is missing");
             auto setup=make_wps_setup();wpsSetup=setup;
             auto operation=setup->dialog.ShowAsync();
