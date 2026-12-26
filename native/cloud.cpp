@@ -14,6 +14,7 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <cstdio>
 #include <mutex>
 #include <condition_variable>
@@ -128,23 +129,54 @@ std::wstring shell_notification_path(const wchar_t* path){
     else if(shellPath.rfind(L"\\\\?\\",0)==0)shellPath=shellPath.substr(4);
     return shellPath;
 }
-void notify_shell(const wchar_t* path,bool removed=false){
-    if(!path||!*path)return;
-    const auto shellPath=shell_notification_path(path);
-    if(removed){
-        SHChangeNotify(SHCNE_DELETE,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
-    }else{
-        SHChangeNotify(SHCNE_ATTRIBUTES,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
-        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
-    }
+constexpr bool shell_pathw_supported(size_t length){return length>0&&length<MAX_PATH;}
+constexpr std::wstring_view shell_notification_parent(std::wstring_view path){
+    const auto slash=path.find_last_of(L"\\/");
+    return slash!=std::wstring_view::npos&&slash>2?path.substr(0,slash):std::wstring_view{};
+}
+constexpr bool known_missing_shell_path(DWORD error){
+    return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND;
+}
+static_assert(shell_pathw_supported(MAX_PATH-1)&&!shell_pathw_supported(MAX_PATH)&&!shell_pathw_supported(MAX_PATH+1));
+static_assert(!shell_pathw_supported(0));
+static_assert([]{
+    wchar_t path[MAX_PATH+1]{};
+    path[0]=L'C';path[1]=L':';path[2]=L'\\';path[3]=L'd';path[4]=L'\\';
+    for(size_t i=5;i<MAX_PATH;++i)path[i]=L'x';
+    const std::wstring_view target(path,MAX_PATH);
+    return !shell_pathw_supported(target.size())&&shell_pathw_supported(shell_notification_parent(target).size());
+}());
+static_assert(shell_notification_parent(L"C:\\dir\\item")==L"C:\\dir");
+static_assert(shell_notification_parent(L"C:\\item").empty());
+static_assert(shell_notification_parent(L"C:/dir/item")==L"C:/dir");
+static_assert(known_missing_shell_path(ERROR_FILE_NOT_FOUND)&&known_missing_shell_path(ERROR_PATH_NOT_FOUND));
+static_assert(!known_missing_shell_path(ERROR_ACCESS_DENIED)&&!known_missing_shell_path(ERROR_SUCCESS));
+bool notify_shell_parent(const std::wstring& shellPath){
     // Explorer can be displaying the parent in its parent's view, as well as
-    // the changed item itself. Invalidate both without refreshing all folders.
-    const auto slash=shellPath.find_last_of(L"\\/");
-    if(slash!=std::wstring::npos&&slash>2){
-        const auto parent=shellPath.substr(0,slash);
-        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,parent.c_str(),nullptr);
-        SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,parent.c_str(),nullptr);
+    // the changed item itself. Invalidate only a supported targeted parent.
+    const auto parentView=shell_notification_parent(shellPath);
+    if(parentView.empty())return true;
+    if(!shell_pathw_supported(parentView.size()))return false;
+    const std::wstring parent(parentView);
+    SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,parent.c_str(),nullptr);
+    SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,parent.c_str(),nullptr);
+    return true;
+}
+bool notify_shell(const wchar_t* path,bool removed=false){
+    if(!path||!*path)return false;
+    const auto shellPath=shell_notification_path(path);
+    const bool itemSupported=shell_pathw_supported(shellPath.size());
+    if(itemSupported){
+        if(removed){
+            SHChangeNotify(SHCNE_DELETE,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
+        }else{
+            SHChangeNotify(SHCNE_ATTRIBUTES,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
+            SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
+        }
     }
+    // A short parent still gets its advisory refresh for an unsupported item.
+    const bool parentSupported=notify_shell_parent(shellPath);
+    return itemSupported&&parentSupported;
 }
 struct ShellRefresh{
     const wchar_t* path;
@@ -159,7 +191,8 @@ void notify_created(const wchar_t* dir,const wchar_t* name){
         if(!path.empty()&&path.back()!=L'\\'&&path.back()!=L'/')path+=L'\\';
         path+=name;
         const auto display=shell_notification_path(path.c_str());
-        SHChangeNotify(SHCNE_CREATE,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        if(shell_pathw_supported(display.size()))
+            SHChangeNotify(SHCNE_CREATE,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
         notify_shell(path.c_str());
     }catch(...){}
 }
@@ -541,21 +574,14 @@ int32_t cs_notify_sync_result(const wchar_t* path){
     if(!path||!*path)return E_INVALIDARG;
     try{
         if(GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES){
-            notify_shell(path);
-        }else{
-            // The filesystem already reported the delete/rename; invalidate
-            // its parent view after the sync action has been verified.
-            std::wstring parent(path);
-            const auto slash=parent.find_last_of(L"\\/");
-            if(slash!=std::wstring::npos&&slash>2){
-                parent.resize(slash);
-
-                const auto display=shell_notification_path(parent.c_str());
-                SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
-                SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
-            }
+            return notify_shell(path)?S_OK:HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
         }
-        return S_OK;
+        const auto error=GetLastError();
+        if(!known_missing_shell_path(error))return error?HRESULT_FROM_WIN32(error):E_FAIL;
+        // The filesystem already reported the delete/rename; invalidate its
+        // supported parent view, not a guessed item or global view.
+        const auto display=shell_notification_path(path);
+        return notify_shell_parent(display)?S_OK:HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
     }catch(...){return E_FAIL;}
 }
 int32_t cs_provider_status(void* ptr,int32_t status){
