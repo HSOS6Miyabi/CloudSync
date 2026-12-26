@@ -1,4 +1,4 @@
-
+# CS encrypted preview transport and acceptance limits
 
 ## Verified synthetic follow-up (through `d67ac1b`)
 
@@ -6,6 +6,7 @@ All executions below used individually pinned integrated test binaries, owned sy
 
 | Integrated build / test | Actual result and boundary |
 |---|---|
+| `997f3c7` / `native_reference_pdf_mp4_two_process_exact_range_cold_read` | Independent publisher and cold-reader processes both exited naturally with code 0. PDF 254x205, exact 1,382-byte encrypted record; MP4 256x144, exact 17,636-byte encrypted record. Two sealed manifest reads and two exact 206 requests, exact reference digests, zero original requests/objects and no reader Worker grant. References came from an owned Windows.Data.Pdf OS probe and FFmpeg, not signed CS Worker rendering; no real two-device or production owner claim. |
 | `c3261b7` / `native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range` | Both PDF/MP4 reference records retain same-parent rename semantics. Parent/directory/version/digest mismatch denied 16 times, current tombstone twice, revival twice; stale range requests 0. Parent-only HTTP negatives read four manifests and zero record ranges. |
 | `c3261b7` / `preview_gc_plan_denies_conflicting_immutable_spans_and_tombstone_history` | Four conflicting immutable spans, four conflicting tombstone histories and mixed roots refused; four incomplete pin sets return no plan. Pure planner only, not authorization to delete anything. |
 | `3e11d98` / `native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin` | Two authenticated relocations preserve exact ciphertext bytes/digest and logical source identity; four new-parent single/batch positives, four old-authority negatives, two historical references remain readable; physical GC 0. |
