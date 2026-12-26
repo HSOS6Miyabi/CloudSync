@@ -1291,6 +1291,7 @@ pub(crate) mod managed_preview_auth_adapter_tests{
  fn managed_thumbnail_owner_actual_loopback_source_has_zero_original_access()->Result<()>{managed_thumbnail_http_fixture(false)}
  #[test]
  fn managed_thumbnail_owner_lifetime_revocation_closes_actual_route()->Result<()>{managed_thumbnail_http_fixture(true)}
+ include!("managed_preview_multi_item_fixture.rs");
  fn managed_thumbnail_http_fixture(lifecycle_only:bool)->Result<()>{
   use crate::{preview_pack,immutable_pack::{self,Domain,Manifest,PackBuilder,GroupMode}};
   use sha2::{Digest,Sha256};
