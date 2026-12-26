@@ -208,6 +208,8 @@ struct MockState {
     omit_commit_identity_once:Option<String>,
     #[cfg(feature="owned-wps-loopback-fixture")]
     commit_503_after_apply_once:Option<String>,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    commit_disconnect_after_apply_once:Option<String>,
     empty_checksum_target:Option<String>,
     alias_folder_metadata:bool,
     multiple_sessions:bool,
@@ -297,6 +299,8 @@ impl MockState {
             omit_commit_identity_once:None,
             #[cfg(feature="owned-wps-loopback-fixture")]
             commit_503_after_apply_once:None,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            commit_disconnect_after_apply_once:None,
             empty_checksum_target:None,
             alias_folder_metadata:false,
             multiple_sessions:false,
@@ -617,6 +621,7 @@ impl HttpRequest {
 }
 
 struct HttpResponse {
+    disconnect_before_response: bool,
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -625,6 +630,7 @@ struct HttpResponse {
 impl HttpResponse {
     fn json(status: u16, value: Value) -> Self {
         Self {
+            disconnect_before_response:false,
             status,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: value.to_string().into_bytes(),
@@ -743,6 +749,11 @@ fn read_request(stream: &mut TcpStream,upload_read_delay_ms:u64) -> std::io::Res
 }
 
 fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Result<()> {
+    // The handler has consumed the request and applied its synthetic mutation.
+    // Close the owned TCP stream before any status line or response bytes.
+    if response.disconnect_before_response{
+        return stream.shutdown(std::net::Shutdown::Write);
+    }
     let reason = match response.status {
         200 => "OK",
         400 => "Bad Request",
@@ -1080,6 +1091,7 @@ fn handle_blob(st: &mut MockState, file_id: i64) -> Result<HttpResponse, String>
     if st.receipt_interrupted_fault&&node.parent_id==ROOT_ID&&node.name=="receipt-interrupted.txt"{st.receipt_failed_blobs.push(file_id);return Ok(HttpResponse::json(503,json!({"result":"temporarily unavailable"})))}
     st.blob_downloads.push(file_id);
     Ok(HttpResponse {
+        disconnect_before_response:false,
         status: 200,
         headers: vec![("Content-Type".into(), "application/octet-stream".into())],
         body: node.content.clone(),
@@ -1312,6 +1324,13 @@ fn handle_commit(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, 
     if st.commit_503_after_apply_once.as_deref()==Some(name.as_str()){
         st.commit_503_after_apply_once.take();
         return Ok(HttpResponse::json(503,json!({"result":"serviceUnavailable"})));
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if st.commit_disconnect_after_apply_once.as_deref()==Some(name.as_str()){
+        st.commit_disconnect_after_apply_once.take();
+        let mut response=HttpResponse::ok();
+        response.disconnect_before_response=true;
+        return Ok(response);
     }
     if st.omit_commit_identity_once.as_deref()==Some(name.as_str()){
         st.omit_commit_identity_once.take();
@@ -4433,6 +4452,17 @@ fn owned_loopback_namespace_rename_503_after_apply_holds_move_and_replay() {
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_host_rapid_disabled_commit_503_retains_revision_no_replay(){
+    owned_host_rapid_disabled_uncertain_commit(false);
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_host_rapid_disabled_commit_disconnect_retains_revision_no_replay(){
+    owned_host_rapid_disabled_uncertain_commit(true);
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn owned_host_rapid_disabled_uncertain_commit(disconnect:bool){
     for existing in [false,true]{
         let h=Harness::new();
         {let mut st=state_lock(&h.server.state);st.current_kso=Some("fixture-fixed".into());st.rapid_fixture_enabled=true;}
@@ -4447,8 +4477,16 @@ fn owned_loopback_host_rapid_disabled_commit_503_retains_revision_no_replay(){
         let before=h.server.requests().len();
         let count_before=h.server.commits().len();
         h.write_local(&path,RAPID_FIXTURE_BYTES);
-        state_lock(&h.server.state).commit_503_after_apply_once=Some(name.into());
+        {
+            let mut fixture=state_lock(&h.server.state);
+            if disconnect{fixture.commit_disconnect_after_apply_once=Some(name.into());}
+            else{fixture.commit_503_after_apply_once=Some(name.into());}
+        }
         sync.sync(false).expect_err("applied commit with unconfirmed result must hold");
+        {
+            let fixture=state_lock(&h.server.state);
+            assert!(fixture.commit_disconnect_after_apply_once.is_none()&&fixture.commit_503_after_apply_once.is_none(),"requested post-commit fault not reached");
+        }
         let requests=h.server.requests();
         let attempts=&requests[before..];
         assert_eq!(attempts.iter().filter(|x|x.method=="GET"&&x.path=="/api/v5/files/rapidupload").count(),0);
