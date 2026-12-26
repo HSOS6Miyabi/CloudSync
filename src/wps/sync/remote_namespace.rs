@@ -5,7 +5,9 @@ const KEY:&str="remote_namespace_intent_v1";
 
 pub(super) fn require_clear(db:&Connection)->Result<()> {
     let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key=?1)",[KEY],|r|r.get(0))?;
-    ensure!(!pending,"WPS remote rename/move unresolved; retain index and reconcile manually before syncing or removal");
+    if pending {
+        return Err(crate::wps::startup::reconciliation_required("WPS remote rename/move unresolved; retain index and reconcile manually before syncing or removal"));
+    }
     Ok(())
 }
 
@@ -32,4 +34,20 @@ pub(super) fn settle(db:&mut Connection,old:&str,new:&str,updated:&Baseline)->Re
     ensure!(tx.execute("DELETE FROM wps_meta WHERE key=?1",[KEY])?==1,"WPS namespace intent unavailable");
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pending_namespace_barrier_reports_typed_reconciliation() {
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)").unwrap();
+        require_clear(&db).unwrap();
+        // Any present row, even damaged or unparseable, must fail closed.
+        db.execute("INSERT INTO wps_meta VALUES(?1,'untrusted')",[KEY]).unwrap();
+        let error=require_clear(&db).unwrap_err();
+        let fault=error.downcast_ref::<crate::wps::startup::Fault>().unwrap();
+        assert_eq!(fault.code,crate::wps::startup::Code::ReconciliationRequired);
+    }
 }

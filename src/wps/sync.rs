@@ -3685,6 +3685,7 @@ impl WpsSync {
     }
 
     fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,progress:Option<&TransferProgress>,representation_pending:&mut bool) -> Result<()> {
+        self.client.check_bound_sync_session()?;
         let action_path = action.path().to_owned();
         let is_update = matches!(&action, Action::UpdateFile { .. });
         let remote_directory_delete=matches!(&action,Action::DeleteRemoteDir{..});
@@ -4087,6 +4088,12 @@ impl WpsSync {
     /// synchronization.
     fn reconcile_pin_states(&mut self) {
         if self.provider.is_none() {
+            return;
+        }
+        // A background callback may have failed the account witness after the
+        // last pass, or a namespace transaction may remain unresolved.
+        // Do not initiate local residency changes on that stale authority.
+        if self.client.check_bound_sync_session().is_err() || remote_namespace::require_clear(&self.db).is_err() {
             return;
         }
         match cloud::reconcile_pin_states(&self.w.root) {
