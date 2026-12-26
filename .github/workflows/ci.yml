@@ -55,7 +55,20 @@ jobs:
           ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range' || '' }}
           ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin' || '' }}
           ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget' || '' }}
-      - name: Verify owned preview and Windows Direct fixtures with explicit USN-off
+          ${{ runner.os == 'Windows' && '--skip direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes' || '' }}
+          ${{ runner.os == 'Windows' && '--skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::shared_full_refresh_does_not_prune_owner_history' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::shared_full_refresh_preserves_owner_expired_uploads' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused' || '' }}
+      - name: Verify owned fixtures with explicit USN-off
         if: always() && !cancelled()
         shell: pwsh
         env:
@@ -80,7 +93,20 @@ jobs:
               'preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body',
               'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range',
               'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin',
-              'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget'
+              'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget',
+              'direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes',
+              'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
+              'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
+              'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
+              'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
+              'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
+              'server::shared_full_refresh_does_not_prune_owner_history',
+              'server::shared_full_refresh_preserves_owner_expired_uploads',
+              'server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final',
+              'wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity',
+              'wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity',
+              'wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer',
+              'wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused'
             )
           }
           $failed = $false
@@ -212,7 +238,20 @@ jobs:
           --skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range
           --skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin
           --skip preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget
-      - name: Verify owned preview and Windows Direct fixtures with explicit USN-off
+          --skip direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes
+          --skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation
+          --skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared
+          --skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history
+          --skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write
+          --skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold
+          --skip server::shared_full_refresh_does_not_prune_owner_history
+          --skip server::shared_full_refresh_preserves_owner_expired_uploads
+          --skip server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final
+          --skip wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity
+          --skip wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity
+          --skip wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer
+          --skip wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused
+      - name: Verify owned fixtures with explicit USN-off
         if: always() && !cancelled()
         shell: pwsh
         env:
@@ -236,7 +275,20 @@ jobs:
               'preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body',
               'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range',
               'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin',
-              'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget'
+              'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget',
+              'direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes',
+              'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
+              'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
+              'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
+              'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
+              'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
+              'server::shared_full_refresh_does_not_prune_owner_history',
+              'server::shared_full_refresh_preserves_owner_expired_uploads',
+              'server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final',
+              'wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity',
+              'wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity',
+              'wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer',
+              'wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused'
           )
           $failed = $false
           $PSNativeCommandUseErrorActionPreference = $false
