@@ -19,7 +19,7 @@ begin
   if not Value then RaiseException('CS_CENSUS_PARSER_TEST_FAILED ' + LabelText);
 end;
 function InitializeSetup(): Boolean;
-var N, S: Integer; Idle, Clear: Boolean; MessageText: String;
+var N, S: Integer; Idle, Clear, Parsed: Boolean; MessageText: String;
 begin
   Result := False; { Never install anything, even when all assertions pass. }
   Need(ParseMachineCensus('{"known_processes_idle":true,"pending_owner_directories":0,"schema":1,"shell_registrations":0,"status":"clear"}', N, S, Idle, Clear), 'clear parse');
@@ -44,8 +44,18 @@ begin
   Need(not ParseMachineCensus('{"status":"hold","shell_registrations":1,"schema":1,"pending_owner_directories":4097,"known_processes_idle":false}',N,S,Idle,Clear),'owner overflow');
   Need(not ParseMachineCensus('{"status":"hold","shell_registrations":1,"schema":1,"pending_owner_directories":0,"known_processes_idle":false,"synthetic_private":"not-a-real-path"}',N,S,Idle,Clear),'unexpected private field');
   Need(not ParseMachineCensus('{"status":"hold","shell_registrations":01,"schema":1,"pending_owner_directories":0,"known_processes_idle":false}',N,S,Idle,Clear),'noncanonical decimal');
-  Need(MachineCensusProcessSucceeded(True,0),'known success');
-  Need(not MachineCensusProcessSucceeded(True,1),'nonzero never authorize');
-  Need(not MachineCensusProcessSucceeded(False,0),'start failure never authorize');
+  Parsed := ParseMachineCensus('{"known_processes_idle":true,"pending_owner_directories":0,"schema":1,"shell_registrations":0,"status":"clear"}', N,S,Idle,Clear);
+  Need(MachineCensusProcessSucceeded(True,0,Parsed,Clear),'native zero and exact clear authorize');
+  Need(not MachineCensusProcessSucceeded(True,1,Parsed,Clear),'nonzero clear never authorize');
+  Need(not MachineCensusProcessSucceeded(False,0,Parsed,Clear),'start failure never authorize');
+  Need(not MachineCensusProcessSucceeded(True,0,False,Clear),'capture unavailable never authorize');
+  Parsed := ParseMachineCensus('{"status":"hold","shell_registrations":1,"schema":1,"pending_owner_directories":0,"known_processes_idle":true}',N,S,Idle,Clear);
+  Need(Parsed and not Clear and not MachineCensusProcessSucceeded(True,0,Parsed,Clear),'zero with valid hold never authorize');
+  Parsed := ParseMachineCensus('{"status":"clear","shell_registrations":1,"schema":1,"pending_owner_directories":0,"known_processes_idle":true}',N,S,Idle,Clear);
+  Need(not Parsed and not MachineCensusProcessSucceeded(True,0,Parsed,Clear),'zero with contradictory clear never authorize');
+  Parsed := ParseMachineCensus('{"status":"clear","shell_registrations":0,"schema":1,"schema":1,"known_processes_idle":true}',N,S,Idle,Clear);
+  Need(not Parsed and not MachineCensusProcessSucceeded(True,0,Parsed,Clear),'zero with malformed duplicate never authorize');
+  Parsed := ParseMachineCensus('',N,S,Idle,Clear);
+  Need(not Parsed and not MachineCensusProcessSucceeded(True,0,Parsed,Clear),'zero with empty output never authorize');
   Log('CS_CENSUS_PARSER_TEST_PASS');
 end;

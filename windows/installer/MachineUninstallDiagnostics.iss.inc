@@ -1,5 +1,5 @@
-{ Closed schema-1 census decoder. It supplies diagnostics only; never an authority
-  to proceed. The existing verified process exit code is the sole census gate. }
+{ Closed schema-1 census decoder. A verified process exit zero and an exact
+  captured clear schema are both required; diagnostics alone never authorize. }
 function CensusDecimal(S: String; MaxValue: Integer; var N: Integer): Boolean;
 var I: Integer;
 begin
@@ -77,7 +77,8 @@ begin
   Result := 'owner_pending=' + IntToStr(OwnerCount) + ' shell_registrations=' + IntToStr(ShellCount) + ' known_processes_idle=' + IdleText;
 end;
 
-function MachineCensusProcessSucceeded(Started: Boolean; ExitCode: Integer): Boolean;
+function MachineCensusProcessSucceeded(Started: Boolean; ExitCode: Integer;
+  Parsed, Clear: Boolean): Boolean;
 begin
-  Result := Started and (ExitCode = 0);
+  Result := Started and (ExitCode = 0) and Parsed and Clear;
 end;

@@ -494,8 +494,8 @@ end;
 
 #include "MachineUninstallDiagnostics.iss.inc"
 
-{ Do not change the prior success criterion (started and exit 0). Structured
-  stdout is solely for diagnosis on refusal and cannot permit a nonzero exit. }
+{ Require the prior native success criterion (started and exit 0) AND exact
+  clear stdout. A capture/schema failure or contradiction must never authorize. }
 function LocalizedCensusHoldMessage(OwnerCount, ShellCount: Integer; Idle: Boolean): String;
 begin
   Result := CustomMessage('CensusPaused');
@@ -518,14 +518,14 @@ begin
   end;
   if not Started then begin Log('CS_UNINSTALL census_start_failed'); exit; end;
   Log('CS_UNINSTALL census_exit code=' + IntToStr(ExitCode));
-  Parsed := False;
+  Parsed := False; Clear := False;
   if not Output.Error and (GetArrayLength(Output.StdOut) = 1) then
     Parsed := ParseMachineCensus(Output.StdOut[0], OwnerCount, ShellCount, Idle, Clear);
   if Parsed then begin
     Log('CS_UNINSTALL census ' + MachineCensusSummary(OwnerCount, ShellCount, Idle));
-    if (ExitCode <> 0) and not Clear then Reason := LocalizedCensusHoldMessage(OwnerCount, ShellCount, Idle);
+    if not Clear then Reason := LocalizedCensusHoldMessage(OwnerCount, ShellCount, Idle);
   end else Log('CS_UNINSTALL census_structure_unavailable');
-  Result := MachineCensusProcessSucceeded(Started, ExitCode);
+  Result := MachineCensusProcessSucceeded(Started, ExitCode, Parsed, Clear);
 end;
 
 procedure MachineRemovalBlocked(Code, Reason: String);
