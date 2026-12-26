@@ -74,25 +74,32 @@ fn direct_local_cli_reports_real_pause_and_resume() {
         })).unwrap(),
     ).unwrap();
     fs::write(root.join("initial.txt"), b"first").unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_cloudsync"))
-        .arg("direct")
-        .arg("--root").arg(&root)
-        .arg("--state").arg(&state)
-        .arg("--storage").arg(config)
-        .args(["--initialize", "--interval", "60"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn().unwrap();
-    let mut agent = Agent {child, state: state.clone()};
-    let stdout = agent.child.stdout.take().unwrap();
-    let (tx, rx)=mpsc::channel();
-    let read=thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
+    let launch = |initialize: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+        command
+            .arg("direct")
+            .arg("--root").arg(&root)
+            .arg("--state").arg(&state)
+            .arg("--storage").arg(&config)
+            .args(["--interval", "60"]);
+        if initialize { command.arg("--initialize"); }
+        let child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn().unwrap();
+        let mut agent = Agent {child, state: state.clone()};
+        let stdout = agent.child.stdout.take().unwrap();
+        let (tx, rx)=mpsc::channel();
+        let read=thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+        (agent, rx, read)
+    };
+    let (mut agent, rx, read) = launch(true);
     wait_line(&rx, "SYNC OK");
     assert_eq!(fs::read(remote.join("files/initial.txt")).unwrap(), b"first");
 
@@ -104,6 +111,21 @@ fn direct_local_cli_reports_real_pause_and_resume() {
     thread::sleep(Duration::from_millis(500));
     assert!(!remote.join("files/changed-while-paused.txt").exists());
 
+    // Reconnect must respect the persisted pause and reuse the existing index.
+    fs::write(state.join("sync.request"), b"1\n").unwrap();
+    assert!(agent.stop(), "paused disconnect did not exit normally");
+    read.join().unwrap();
+    drop(agent);
+    assert!(!state.join("stop.request").exists());
+    assert!(state.join("pause.request").is_file());
+    assert!(state.join("sync.request").is_file());
+    assert!(!remote.join("files/changed-while-paused.txt").exists());
+    assert_eq!(fs::read(root.join("changed-while-paused.txt")).unwrap(), b"second");
+
+    let (mut agent, rx, read) = launch(false);
+    wait_line(&rx, "SYNC PAUSED");
+    assert!(state.join("sync.request").is_file());
+    assert!(!remote.join("files/changed-while-paused.txt").exists());
     fs::remove_file(state.join("pause.request")).unwrap();
     wait_line(&rx, "SYNC RESUMED");
     wait_line(&rx, "SYNC OK");
@@ -112,6 +134,16 @@ fn direct_local_cli_reports_real_pause_and_resume() {
         b"second"
     );
 
+    assert!(!state.join("sync.request").exists());
+    // The reconnected process must still accept an ordinary pause/resume cycle.
+    fs::write(state.join("pause.request"), b"0\n").unwrap();
+    wait_line(&rx, "SYNC PAUSED");
+    fs::write(root.join("after-reconnect.txt"), b"third").unwrap();
+    assert!(!remote.join("files/after-reconnect.txt").exists());
+    fs::remove_file(state.join("pause.request")).unwrap();
+    wait_line(&rx, "SYNC RESUMED");
+    wait_line(&rx, "SYNC OK");
+    assert_eq!(fs::read(remote.join("files/after-reconnect.txt")).unwrap(), b"third");
     assert!(agent.stop(), "isolated subprocess did not exit normally");
     read.join().unwrap();
 }
