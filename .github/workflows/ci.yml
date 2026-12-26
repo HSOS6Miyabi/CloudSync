@@ -68,6 +68,7 @@ jobs:
           ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity' || '' }}
           ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer' || '' }}
           ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused' || '' }}
+          ${{ runner.os == 'Windows' && '--skip original_history_pin_prune_preserves_physical_bytes_and_fails_closed' || '' }}
       - name: Verify owned fixtures with explicit USN-off
         if: always() && !cancelled()
         shell: pwsh
@@ -173,6 +174,21 @@ jobs:
             throw 'Owned diagnostic did not finish exactly one naturally passing test'
           }
           Write-Output 'OWN_OWNER_DIAGNOSTIC_COLLECTION_COMPLETE business_acceptance=false'
+      - name: Verify exact owned storage history fixture with explicit USN-off
+        if: always() && !cancelled() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CLOUDSYNC_USN_ACCESS: 'off'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $test = 'original_history_pin_prune_preserves_physical_bytes_and_fails_closed'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = @(cargo test --locked --test storage $test -- --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+          $code = $LASTEXITCODE
+          $output | Write-Output
+          $running = @($output -cmatch '^running 1 test$')
+          $passed = @($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')
+          if ($code -ne 0 -or $running.Count -ne 1 -or $passed.Count -ne 1) { throw 'Required exact owned storage fixture failed or was not executed' }
       - name: Verify standalone WPS SDK state and one-attempt deletion
         if: runner.os == 'Windows'
         run: |
@@ -303,6 +319,7 @@ jobs:
           --skip wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity
           --skip wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer
           --skip wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused
+          --skip original_history_pin_prune_preserves_physical_bytes_and_fails_closed
       - name: Verify owned fixtures with explicit USN-off
         if: always() && !cancelled()
         shell: pwsh
@@ -406,6 +423,21 @@ jobs:
             throw 'Owned diagnostic did not finish exactly one naturally passing test'
           }
           Write-Output 'OWN_OWNER_DIAGNOSTIC_COLLECTION_COMPLETE business_acceptance=false'
+      - name: Verify exact owned storage history fixture with explicit USN-off
+        if: always() && !cancelled() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CLOUDSYNC_USN_ACCESS: 'off'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $test = 'original_history_pin_prune_preserves_physical_bytes_and_fails_closed'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = @(cargo test --locked --target aarch64-pc-windows-msvc --test storage $test -- --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+          $code = $LASTEXITCODE
+          $output | Write-Output
+          $running = @($output -cmatch '^running 1 test$')
+          $passed = @($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')
+          if ($code -ne 0 -or $running.Count -ne 1 -or $passed.Count -ne 1) { throw 'Required exact owned storage fixture failed or was not executed' }
       - run: cargo test --target aarch64-pc-windows-msvc --test sync cloud_filter -- --nocapture
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
