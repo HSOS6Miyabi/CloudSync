@@ -4,16 +4,21 @@ use std::{fs, path::Path, process::Command};
 #[test]
 fn wps_history_rejects_unproven_local_paths_before_authentication() {
     let t = tempfile::tempdir().unwrap();
-    let appdata = t.path().join("profile-data");
-    let root = t.path().join("workspace");
-    let state = t.path().join("state");
+    // macOS temporary paths can have a symlink ancestor. The legitimate
+    // cases exercise the later profile/baseline gate, not that earlier guard.
+    let fixture = t.path().canonicalize().unwrap();
+    assert!(fixture.ancestors().filter(|p| p.file_name().is_some()).all(|p|
+        !fs::symlink_metadata(p).unwrap().file_type().is_symlink()));
+    let appdata = fixture.join("profile-data");
+    let root = fixture.join("workspace");
+    let state = fixture.join("state");
     fs::create_dir_all(root.join(".cloudsync-work")).unwrap();
     fs::create_dir_all(root.join("folder")).unwrap();
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&appdata).unwrap();
     let file = root.join("new.txt");
     fs::write(&file, b"local-only").unwrap();
-    let outside = t.path().join("outside.txt");
+    let outside = fixture.join("outside.txt");
     fs::write(&outside, b"unrelated").unwrap();
 
     // This is an isolated subprocess-only workspace registry, not the user's
@@ -26,7 +31,7 @@ fn wps_history_rejects_unproven_local_paths_before_authentication() {
         Some(value) => std::env::set_var("LOCALAPPDATA", value),
         None => std::env::remove_var("LOCALAPPDATA"),
     }
-    let config = t.path().join("storage.json");
+    let config = fixture.join("storage.json");
     fs::write(
         &config,
         serde_json::to_vec(&serde_json::json!({
