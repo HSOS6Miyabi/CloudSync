@@ -31,13 +31,17 @@ fn jpeg(width: u16, height: u16) -> Vec<u8> {
 }
 
 fn png(width: u32, height: u32) -> Vec<u8> {
-    let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
-    b.extend_from_slice(&13u32.to_be_bytes());
-    b.extend_from_slice(b"IHDR");
-    b.extend_from_slice(&width.to_be_bytes());
-    b.extend_from_slice(&height.to_be_bytes());
-    b.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
-    b
+    // Local thumbnails must survive a full decode and normalization.
+    let pixels = image::RgbImage::from_fn(width, height, |x, y| image::Rgb([x as u8, y as u8, 80]));
+    let mut bytes = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(&mut bytes),
+        pixels.as_raw(),
+        width,
+        height,
+        image::ExtendedColorType::Rgb8,
+    ).unwrap();
+    bytes
 }
 
 #[derive(Clone, Default)]
@@ -270,7 +274,6 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
     assert_eq!(props["attributes"]["file_zone.bucket"], "wps-file");
     assert_eq!(props["attributes"]["fileinfo.link_id"], "linkid");
     assert!(props.get("content").is_none());
-    let _ = png(1, 1);
 
     wps_task.abort();
 }
