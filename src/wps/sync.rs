@@ -713,6 +713,23 @@ fn move_wps_conflict_copy(from:&Path,to:&Path)->std::io::Result<()>{
         Err(std::io::Error::last_os_error())
     }else{Ok(())}
 }
+// The provider path may span sibling directories. Unlike the ordinary held
+// path it is still a pathname operation, but never requests replacement.
+#[cfg(windows)]
+fn move_remote_placeholder_noclobber(from:&Path,to:&Path)->Result<()>{
+    use std::os::windows::ffi::OsStrExt;
+    ensure!(from.is_absolute()&&to.is_absolute()&&from!=to,"invalid WPS placeholder move");
+    let encode=|p:&Path|->Result<Vec<u16>>{
+        let mut v=p.as_os_str().encode_wide().collect::<Vec<_>>();
+        ensure!(!v.contains(&0),"invalid WPS placeholder move path");
+        v.push(0);Ok(v)
+    };
+    let from=encode(from)?;let to=encode(to)?;
+    if unsafe{windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(),to.as_ptr(),0)}==0{
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
 // Retain existing non-Windows rename semantics in this Windows-focused repair.
 #[cfg(not(windows))]
 fn move_wps_conflict_copy(from:&Path,to:&Path)->std::io::Result<()>{fs::rename(from,to)}
@@ -780,6 +797,67 @@ fn seed_only_source_identity(file:&fs::File)->Result<(String,String)>{
     let id=full.FileId.Identifier.iter().map(|b|format!("{b:02x}")).collect::<String>();
     Ok((legacy,format!("{:016x}:{id}",full.VolumeSerialNumber)))
 }
+#[cfg(windows)]
+fn rename_ordinary_local_held(w:&Workspace,old:&str,new:&str,expected:&Entry,qualified:impl FnOnce()->Result<()>)->Result<()> {
+    use std::io::Read;
+    let from=w.path(old)?;let to=w.path(new)?;
+    ensure!(from!=to,"WPS local rename requires distinct paths");
+    let mut leases=Vec::new();
+    for path in [&from,&to]{
+        let parent=path.parent().context("WPS rename parent unavailable")?;
+        crate::managed_local_security::local_ntfs(parent)?;
+        let ancestors=parent.ancestors().filter(|p|p.is_absolute()).collect::<Vec<_>>();
+        ensure!(!ancestors.is_empty()&&ancestors.len()<=64,"WPS local rename ancestor bound");
+        for ancestor in ancestors.into_iter().rev(){leases.push(crate::model::ordinary_directory_lease(ancestor)?);}
+    }
+    ensure!(w.path(old)?==from&&w.path(new)?==to,"WPS local rename path changed");
+    let mut held=crate::managed_local_security::open_move_locked(&from,false)?;
+    let (legacy,physical)=seed_only_source_identity(&held)?;
+    ensure!(expected.kind=="file"&&!expected.file_key.is_empty()&&legacy==expected.file_key&&held.metadata()?.len()==expected.size,
+        "WPS local rename source identity changed");
+    let mut hasher=blake3::Hasher::new();let mut buffer=[0u8;65536];let mut count=0u64;
+    loop{
+        let n=held.read(&mut buffer)?;if n==0{break}
+        count=count.checked_add(n as u64).context("WPS local rename byte overflow")?;
+        ensure!(count<=expected.size,"WPS local rename source length changed");
+        hasher.update(&buffer[..n]);
+    }
+    ensure!(count==expected.size&&hasher.finalize().to_hex().as_str()==expected.hash,"WPS local rename source content changed");
+    ensure!(seed_only_source_identity(&held)?==(legacy,physical),"WPS local rename source identity changed");
+    seed_only_held_path_matches(&held,&from)?;
+    w.verify()?;qualified()?;
+    // No replace is enforced by the kernel, not by an earlier absent check.
+    crate::managed_local_security::rename_locked(&held,&to)?;
+    seed_only_held_path_matches(&held,&to)?;
+    Ok(())
+}
+
+#[cfg(all(windows,test))]
+#[test]
+fn remote_ordinary_rename_never_clobbers_late_target_or_same_byte_source_replacement(){
+    let temp=tempfile::tempdir().unwrap();
+    let w=Workspace::open(&temp.path().join("root"),&temp.path().join("state")).unwrap();
+    fs::create_dir(w.root.join("folder")).unwrap();
+    let from=w.root.join("old.bin");let to=w.root.join("folder/new.bin");
+    fs::write(&from,b"source witness").unwrap();
+    let entry=w.inspect("old.bin",None,true).unwrap();
+    fs::write(&to,b"late unrelated target").unwrap();
+    assert!(rename_ordinary_local_held(&w,"old.bin","folder/new.bin",&entry,||Ok(())).is_err());
+    assert_eq!(fs::read(&from).unwrap(),b"source witness");
+    assert_eq!(fs::read(&to).unwrap(),b"late unrelated target");
+    fs::remove_file(&to).unwrap();
+    fs::rename(&from,w.root.join("parked.bin")).unwrap();
+    fs::write(&from,b"source witness").unwrap();
+    assert!(rename_ordinary_local_held(&w,"old.bin","folder/new.bin",&entry,||Ok(())).is_err());
+    assert!(!to.exists()&&from.is_file());
+    let current=w.inspect("old.bin",None,true).unwrap();
+    assert!(rename_ordinary_local_held(&w,"old.bin","folder/new.bin",&current,||bail!("fixture revoked")).is_err());
+    assert!(!to.exists()&&from.is_file());
+    rename_ordinary_local_held(&w,"old.bin","folder/new.bin",&current,||Ok(())).unwrap();
+    assert!(!from.exists());assert_eq!(fs::read(&to).unwrap(),b"source witness");
+    assert_eq!(model::file_key(&to,&fs::symlink_metadata(&to).unwrap()),current.file_key);
+}
+
 #[cfg(windows)]
 fn remove_ordinary_local_held(w:&Workspace,name:&str,expected:&Entry,qualified:impl FnOnce()->Result<()>)->Result<()> {
     use std::io::Read;
@@ -2709,6 +2787,27 @@ impl WpsSync {
                     continue;
                 }
             }
+            #[cfg(windows)]
+            {
+                let from=self.w.path(old)?;let to=self.w.path(&new_path)?;
+                if cloud::is_placeholder(&from){
+                    // Keep the registered provider's current representation;
+                    // the pathname move has no source-CAS claim. Do not replace
+                    // an occupied destination even if it appeared after scan.
+                    ensure!(self.provider.is_some(),"WPS placeholder rename provider unavailable");
+                    self.ensure_local_unchanged(old,Some(&local_old))?;
+                    let m=fs::symlink_metadata(&from)?;
+                    ensure!(!local_old.file_key.is_empty()&&model::file_key(&from,&m)==local_old.file_key,"WPS placeholder rename source changed");
+                    self.client.check_bound_sync_session()?;
+                    move_remote_placeholder_noclobber(&from,&to)?;
+                }else{
+                    ensure!(!base.local_file_key.is_empty()&&base.local_file_key==local_old.file_key,
+                        "WPS remote rename prior local identity changed; file retained");
+                    rename_ordinary_local_held(&self.w,old,&new_path,&local_old,||self.client.check_bound_sync_session())
+                        .with_context(|| format!("apply remote WPS rename {old} -> {new_path}"))?;
+                }
+            }
+            #[cfg(not(windows))]
             fs::rename(self.w.path(old)?, self.w.path(&new_path)?).with_context(|| format!("apply remote WPS rename {old} -> {new_path}"))?;
             self.baseline.remove(old);
             self.remove_baseline(old)?;
