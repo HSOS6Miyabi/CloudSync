@@ -1,6 +1,9 @@
 use cloudsync::{client::Client,server::Server,model::*};
 use std::{fs,path::Path,sync::mpsc};
 const TOKEN:&str="native-integration-token";
+#[cfg(all(windows,feature="owned-explorer-recovery-diagnostic"))]
+#[path="support/owned_explorer_old_source.rs"]
+mod owned_explorer_old_source;
 fn put(root:&Path,p:&str,b:&[u8]){let f=root.join(p);fs::create_dir_all(f.parent().unwrap()).unwrap();fs::write(f,b).unwrap();}
 fn get(root:&Path,p:&str)->Vec<u8>{fs::read(root.join(p)).unwrap()}
 /// Owned test-only observation of an existing native commit error. Never emit
@@ -139,12 +142,22 @@ fn cloud_filter_hydration(){
     let(mut t,s,url,stop)=fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     t.disable_cleanup(true);
+    #[cfg(feature="owned-explorer-recovery-diagnostic")]
+    let source=owned_explorer_old_source::SourceRoot::new(&t,&s.w.root).unwrap();
+    #[cfg(feature="owned-explorer-recovery-diagnostic")]
+    let remote=source.create("remote.txt",b"cloud filter test").unwrap();
     let mut c=Client::open(&path,&t.path().join("cloud-index"),url,TOKEN.into(),true).unwrap();
-    put(&s.w.root,"remote.txt",b"cloud filter test");s.refresh(true).unwrap();
+    #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+    put(&s.w.root,"remote.txt",b"cloud filter test");
+    s.refresh(true).unwrap();
     c.sync_once(true).unwrap();
     assert!(cloudsync::cloud::is_placeholder(&path.join("remote.txt")));
     assert_eq!(get(&path,"remote.txt"),b"cloud filter test");
-    put(&s.w.root,"remote.txt",b"new remote content");s.refresh(true).unwrap();
+    #[cfg(feature="owned-explorer-recovery-diagnostic")]
+    source.edit(&remote,b"new remote content").unwrap();
+    #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+    put(&s.w.root,"remote.txt",b"new remote content");
+    s.refresh(true).unwrap();
     c.sync_once(true).unwrap();assert_eq!(get(&path,"remote.txt"),b"new remote content");
     put(&path,"remote.txt",b"local content");c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"remote.txt"),b"local content");
     fs::remove_file(s.w.root.join("remote.txt")).unwrap();s.refresh(true).unwrap();c.sync_once(true).unwrap();assert!(!path.join("remote.txt").exists());
@@ -431,8 +444,19 @@ fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     let diagnostic_failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let(mut t,s,url,stop)=fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
     fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
-    put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);put(&s.w.root,"unchanged.bin",b"same");s.refresh(true).unwrap();
+    #[cfg(feature="owned-explorer-recovery-diagnostic")]
+    {
+        // Retain before qualifying fresh server sources; no native registration yet.
+        t.disable_cleanup(true);
+        let source=owned_explorer_old_source::SourceRoot::new(&t,&s.w.root).unwrap();
+        source.create("online.bin",&vec![42;MAX_CHUNK]).unwrap();
+        source.create("unchanged.bin",b"same").unwrap();
+    }
+    #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
+    {put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);put(&s.w.root,"unchanged.bin",b"same");}
+    s.refresh(true).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
+    #[cfg(not(feature="owned-explorer-recovery-diagnostic"))]
     t.disable_cleanup(true);
     let mut c=Client::open(&root,&state,url.clone(),TOKEN.into(),true).unwrap();
     c.sync_once(true).unwrap();
