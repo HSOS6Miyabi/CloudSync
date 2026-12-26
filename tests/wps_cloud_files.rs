@@ -130,6 +130,7 @@ struct State {
     blob_response_delay_ms: u64,
     upload_response_delay_ms: u64,
     upload_read_delay_ms: u64,
+    observation_gate: Option<Arc<ObservationGate>>,
     commit_bad_fsha: bool,
     protocol_errors: Vec<String>,
 }
@@ -168,6 +169,7 @@ impl State {
             blob_response_delay_ms: 0,
             upload_response_delay_ms: 0,
             upload_read_delay_ms: 0,
+            observation_gate: None,
             commit_bad_fsha: false,
             protocol_errors: Vec::new(),
         }
@@ -185,6 +187,90 @@ impl State {
 
 fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// Test harness only. A supervisor may acknowledge a named observation stage
+// through this test process's stdin. No command drives product state; every
+// wait has a fixed deadline and a missed acknowledgement is visual HOLD.
+struct ObservationGate {
+    commands: Mutex<Option<std::sync::mpsc::Receiver<String>>>,
+    incomplete: AtomicBool,
+    upload_waited: AtomicBool,
+    upload_held: AtomicBool,
+    native_during_hold: AtomicBool,
+}
+
+impl ObservationGate {
+    fn new(commands: std::sync::mpsc::Receiver<String>) -> Self {
+        Self {
+            commands: Mutex::new(Some(commands)),
+            incomplete: AtomicBool::new(false),
+            upload_waited: AtomicBool::new(false),
+            upload_held: AtomicBool::new(false),
+            native_during_hold: AtomicBool::new(false),
+        }
+    }
+
+    fn from_stdin() -> Arc<Self> {
+        use std::io::BufRead;
+        let (tx,rx)=std::sync::mpsc::sync_channel(8);
+        // The input helper is intentionally detached: the exact isolated test
+        // process may exit even if its supervisor keeps the stdin pipe open.
+        thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line)=line else {break};
+                if tx.send(line).is_err(){break;}
+            }
+        });
+        Arc::new(Self::new(rx))
+    }
+
+    fn wait(&self,stage:&str,budget:Duration)->bool {
+        let deadline=Instant::now()+budget;
+        let expected=format!("continue {stage}");
+        eprintln!("OBSERVE_READY {stage} (bounded)");
+        // Take the test receiver briefly, then release the mutex before
+        // waiting. Stage ownership is sequential, including the body gate.
+        let commands=self.commands.lock().unwrap().take();
+        let acknowledged=if let Some(commands)=commands {
+            let acknowledged=loop {
+                let Some(remaining)=deadline.checked_duration_since(Instant::now()) else {break false};
+                match commands.recv_timeout(remaining) {
+                    Ok(command) if command==expected=>break true,
+                    Ok(_)=>{},
+                    Err(_)=>break false,
+                }
+            };
+            *self.commands.lock().unwrap()=Some(commands);
+            acknowledged
+        }else{false};
+        if acknowledged{
+            eprintln!("OBSERVE_ACK {stage}");
+            return true;
+        }
+        self.incomplete.store(true,Ordering::SeqCst);
+        eprintln!("VISUAL_HOLD {stage}: acknowledgement unavailable");
+        false
+    }
+}
+
+#[test]
+fn owned_observation_gate_requires_exact_stage_and_releases_on_timeout() {
+    let (tx,rx)=std::sync::mpsc::channel();
+    let gate=ObservationGate::new(rx);
+    tx.send("continue other".to_owned()).unwrap();
+    tx.send("continue excluded".to_owned()).unwrap();
+    assert!(gate.wait("excluded",Duration::from_secs(1)));
+    assert!(!gate.incomplete.load(Ordering::SeqCst));
+    tx.send("continue excluded".to_owned()).unwrap();
+    assert!(!gate.wait("rename",Duration::from_millis(10)));
+    assert!(gate.incomplete.load(Ordering::SeqCst));
+    tx.send("continue rename".to_owned()).unwrap();
+    tx.send("continue close".to_owned()).unwrap();
+    assert!(gate.wait("close",Duration::from_secs(1)));
+    assert!(gate.incomplete.load(Ordering::SeqCst));
+    drop(tx);
+    assert!(!gate.wait("eof",Duration::from_secs(1)));
 }
 
 struct MockWps {
@@ -448,7 +534,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn read_request(stream: &mut TcpStream,upload_delay_ms:u64) -> std::io::Result<Option<HttpRequest>> {
+fn read_request(stream: &mut TcpStream,upload_delay_ms:u64,observation:Option<&ObservationGate>) -> std::io::Result<Option<HttpRequest>> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -494,6 +580,22 @@ fn read_request(stream: &mut TcpStream,upload_delay_ms:u64) -> std::io::Result<O
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "request body ended early"));
         }
         body.extend_from_slice(&chunk[..read]);
+        // Only the exact synthetic 8 MiB PUT in the opted-in owned fixture.
+        // This is real TCP backpressure, not a synthetic Shell progress write.
+        if method=="PUT"&&path.starts_with("/upload/")&&content_length==8*1024*1024&&body.len()>=64*1024&&body.len()<content_length{
+            if let Some(gate)=observation {
+                // The only mock listener thread processes requests serially.
+                if !gate.upload_waited.load(Ordering::SeqCst) {
+                    // SDK request explicitly allows 600 seconds (client.rs);
+                    // the fixture read timeout is 30 seconds. Keep this
+                    // one-shot pause much shorter than either.
+                    gate.upload_held.store(true,Ordering::SeqCst);
+                    gate.upload_waited.store(true,Ordering::SeqCst);
+                    gate.wait("upload",Duration::from_secs(8));
+                    gate.upload_held.store(false,Ordering::SeqCst);
+                }
+            }
+        }
         if upload_delay_ms>0&&path.starts_with("/upload/"){
             thread::sleep(Duration::from_millis(upload_delay_ms));
         }
@@ -520,8 +622,12 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
 }
 
 fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
-    let upload_delay=lock(state).upload_read_delay_ms;
-    let Some(request) = read_request(&mut stream,upload_delay)? else { return Ok(()) };
+    let (upload_delay,observation)={
+        let st=lock(state);
+        (st.upload_read_delay_ms,st.observation_gate.clone())
+    };
+    // Do not hold the mock State mutex across the observation pause.
+    let Some(request) = read_request(&mut stream,upload_delay,observation.as_deref())? else { return Ok(()) };
     let response = handle(state, &request);
     if request.path.starts_with("/blob/") {
         // Deterministically race the selected revision after constructing
@@ -2348,6 +2454,14 @@ mod windows_cloud {
     fn wps_fod_exclusion_and_folder_operations_preserve_real_files() {
         if !live() { return; }
         let mock=MockWps::start();
+        let observation=if cfg!(feature="owned-wps-loopback-fixture")
+            &&std::env::var("CLOUDSYNC_CFAPI_OBSERVE").as_deref()==Ok("1") {
+            Some(ObservationGate::from_stdin())
+        }else{None};
+        lock(&mock.state).observation_gate=observation.clone();
+        let checkpoint=|stage:&str|{
+            if let Some(gate)=&observation {gate.wait(stage,Duration::from_secs(45));}
+        };
         let remote_bytes=data(60,8192);
         let remote_id=mock.add_file(0,"excluded-remote.bin",&remote_bytes);
         let mut temp=retained_cloud_status_temp();
@@ -2390,6 +2504,7 @@ mod windows_cloud {
         assert_eq!(fs::read(&local).unwrap(),bytes);
         assert_eq!(mock.blob_requests().len(),blobs);
         assert_eq!(mock.commits().len(),commits,"excluded local file must not upload");
+        checkpoint("excluded");
         let normal=first.join("copy.txt");
         fs::copy(&local,&normal).unwrap();
         let other=first.join("second.txt");
@@ -2409,20 +2524,34 @@ mod windows_cloud {
             let clear=cloudsync::cloud::shell_transfer_progress(p,0,0,false);
             eprintln!("Shell explicit property roundtrip: set={set:?} read={got:?} clear={clear:?}");
         }
+        let observed_gate=observation.clone();
         let observer=thread::spawn(move||{
             let until=Instant::now()+Duration::from_secs(45);
             let mut last=String::new();
+            let mut genuine_progress=false;
             while Instant::now()<until{
+                let held_before=observed_gate.as_ref().is_some_and(|gate|gate.upload_held.load(Ordering::SeqCst));
                 let file=cloudsync::cloud::shell_read_transfer_progress(&observed_file);
                 let folder=cloudsync::cloud::shell_read_transfer_progress(&observed_folder);
                 let status=format!("file={file:?} folder={folder:?}"); if status!=last{eprintln!("Shell property observer: {status}");last=status;}
                 if matches!(file,Ok(Some((done,total))) if done>0&&done<total&&total==file_total)
                     &&matches!(folder,Ok(Some((done,total))) if done>0&&done<total&&total==folder_total){
-                    return true;
+                    genuine_progress=true;
+                    if let Some(gate)=&observed_gate {
+                        if held_before&&gate.upload_held.load(Ordering::SeqCst){
+                            gate.native_during_hold.store(true,Ordering::SeqCst);
+                            eprintln!("OBSERVE_PROGRESS_READY: concurrent genuine intermediate file/folder values");
+                            return true;
+                        }
+                    }else{return true;}
+                }
+                if genuine_progress&&observed_gate.as_ref().is_some_and(|gate|
+                    gate.upload_waited.load(Ordering::SeqCst)&&!gate.upload_held.load(Ordering::SeqCst)){
+                    break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            false
+            genuine_progress
         });
         sync.sync(true).unwrap();
         let progress_observed=observer.join().unwrap();
@@ -2447,6 +2576,7 @@ mod windows_cloud {
         sync.sync(true).unwrap();
         assert!(!moved.exists());
         assert!(placeholder_clean(&renamed,"Team/second/renamed.txt"));
+        checkpoint("rename");
         fs::remove_file(&renamed).unwrap();
         sync.sync(true).unwrap();
         assert!(!baseline_paths(&state).iter().any(|p|p.starts_with("Team/second/")));
@@ -2472,6 +2602,8 @@ mod windows_cloud {
         check_shell_exclusion(&local,false,"re-included local file");
         assert!(placeholder_clean(&local,"Team/first/excluded-local.txt"));
         assert_eq!(mock.content(remote_id),remote_bytes);
+        checkpoint("included");
+        checkpoint("close");
         sync.detach().unwrap();
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
         assert!(!cloudsync::cloud::is_placeholder(&local));
@@ -2490,6 +2622,15 @@ mod windows_cloud {
         cloudsync::cloud::ensure_plain_tree(temp.path()).unwrap();
         // A failure anywhere above leaves this exact fixture intact for
         // owner-qualified recovery; only full success permits cleanup.
+        // Visual HOLD is not a native test failure, but keep its own evidence
+        // even after a successful strict detach. Acknowledgement is not proof
+        // that Explorer actually displayed anything.
+        if let Some(gate)=&observation {
+            if gate.incomplete.load(Ordering::SeqCst)||!gate.native_during_hold.load(Ordering::SeqCst) {
+                eprintln!("VISUAL_HOLD: native fixture detached; observation evidence retained");
+                return;
+            }
+        }
         temp.disable_cleanup(false);
     }
 
