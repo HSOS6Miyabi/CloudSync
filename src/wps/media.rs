@@ -217,6 +217,14 @@ impl WpsMediaService {
         row.mapping_for(entry)
     }
 
+    // An observed current physical file + exact baseline row + transform marker.
+    // This is not an atomic remote version or owner lease.
+    fn thumbnail_mapping_is_current(&self,workspace:&crate::model::Workspace,relative:&str,entry:&Entry,mapping:&WpsMapping)->bool{
+        workspace.path(relative).ok().is_some_and(|path|
+            physical_mapping_is_current(&path,relative,entry,mapping))&&
+        self.lookup_untransformed_thumbnail(relative,entry).as_ref()==Some(mapping)
+    }
+
     /// Perform a blocking cloud thumbnail fetch. Called inside
     /// `spawn_blocking` by the HTTP handler.
     fn fetch_thumbnail(&self, file_id: i64, max_edge: u32) -> Result<wps365_sdk::CloudThumbnail> {
@@ -344,27 +352,26 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
             ThumbnailSource::Cloud => {
                 let (Some(service), Some(mapping)) = (service.as_ref(), mapping.as_ref()) else { continue };
                 if !version_and_identity_are_current(&server,&version,&before).await{return stale();}
-                let service = service.clone();
-                let mapping=(*mapping).clone();
-                let file_id = mapping.file_id;
+                let worker=service.clone();
+                let worker_mapping=(*mapping).clone();
+                let file_id=mapping.file_id;
                 let workspace=server.w.clone();let relative=version.path.clone();let expected_entry=before.clone();
-                let outcome = tokio::task::spawn_blocking(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
-                    let current=||{
-                        workspace.path(&relative).ok().is_some_and(|path|
-                            physical_mapping_is_current(&path,&relative,&expected_entry,&mapping))&&
-                        service.lookup_untransformed_thumbnail(&relative,&expected_entry).as_ref()==Some(&mapping)
-                    };
+                let outcome=tokio::task::spawn_blocking(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
+                    let current=||worker.thumbnail_mapping_is_current(&workspace,&relative,&expected_entry,&worker_mapping);
                     if !current(){return Ok(None)}
-                    let thumbnail=service.fetch_thumbnail(file_id,max_edge);
+                    let thumbnail=worker.fetch_thumbnail(file_id,max_edge);
                     if !current(){return Ok(None)}
                     thumbnail.map(Some)
                 }).await;
                 match outcome {
                     Ok(Ok(None))=>return stale(),
                     Ok(Ok(Some(thumb))) => {
-                        if !version_and_identity_are_current(&server, &version, &before).await {
-                            return stale();
-                        }
+                        if !version_and_identity_are_current(&server,&version,&before).await{return stale();}
+                        // The final async local index observation may have run
+                        // while another sync state changed. Recheck the same
+                        // physical item and marker/row *after* that await.
+                        // No await or remote operation follows this observation.
+                        if !service.thumbnail_mapping_is_current(&server.w,&version.path,&before,mapping){return stale();}
                         let mime = thumb.content_type();
                         let response = (
                             [
@@ -544,6 +551,28 @@ mod tests {
         old_id.modified=fresh.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().min(u64::MAX as u128) as u64;
         assert_eq!(fresh.len(),old_id.size);
         assert!(!physical_mapping_is_current(&path,"owned.pdf",&old_id,&map));
+    }
+
+    #[test]
+    fn final_thumbnail_mapping_observation_refuses_marker_or_row_change(){
+        let dir=tempfile::tempdir().unwrap();let root=dir.path().join("files");let state=dir.path().join("state");
+        std::fs::create_dir(&root).unwrap();std::fs::write(root.join("photo.jpg"),b"owned fixture only").unwrap();
+        let server=Server::open(&root,&state,"owned-fixture-only-token".into()).unwrap();
+        let e=server.db.lock().unwrap().entry("photo.jpg").unwrap();let db=Connection::open(state.join("wps-sync.db")).unwrap();
+        db.execute_batch("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO wps_meta VALUES('transform_fingerprint','off');").unwrap();
+        let mut row=serde_json::json!({"kind":"file","hash":e.hash,"size":e.size,"group_id":1,"remote_id":2,"fver":3,"remote_size":e.size,"fsha":"fixture"});baseline(&db,"photo.jpg",&row);
+        let config=dir.path().join("wps.json");std::fs::write(&config,r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first"},"credentials":{}}"#).unwrap();
+        let service=WpsMediaService::open(&config,&state).unwrap();let expected=service.lookup_untransformed_thumbnail("photo.jpg",&e).unwrap();
+        assert!(service.thumbnail_mapping_is_current(&server.w,"photo.jpg",&e,&expected));
+        // Model an intervening observation without a provider request: the
+        // captured request is still the same indexed file, but the current
+        // marker or baseline row is no longer the one originally observed.
+        db.execute("UPDATE wps_meta SET value='transformed' WHERE key='transform_fingerprint'",[]).unwrap();
+        assert_eq!(server.db.lock().unwrap().entry("photo.jpg").unwrap(),e);
+        assert!(!service.thumbnail_mapping_is_current(&server.w,"photo.jpg",&e,&expected));
+        db.execute("UPDATE wps_meta SET value='off' WHERE key='transform_fingerprint'",[]).unwrap();
+        row["fver"]=serde_json::json!(4);db.execute("UPDATE wps_base SET data=?1 WHERE path='photo.jpg'",[row.to_string()]).unwrap();
+        assert!(!service.thumbnail_mapping_is_current(&server.w,"photo.jpg",&e,&expected));
     }
 
     #[test]
