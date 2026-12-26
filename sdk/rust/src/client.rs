@@ -1723,11 +1723,20 @@ impl WpsClient {
     #[cfg(feature="owned-wps-loopback-fixture")]
     #[doc(hidden)]
     pub fn from_owned_loopback_fixture_with_rapid(listener:&std::net::TcpListener,enable_rapid_upload:bool)->Result<Self>{
+        Self::owned_fixture_session(listener,enable_rapid_upload,false)
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn from_owned_second_fixture(listener:&std::net::TcpListener)->Result<Self>{
+        Self::owned_fixture_session(listener,true,true)
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn owned_fixture_session(listener:&std::net::TcpListener,enable_rapid_upload:bool,second:bool)->Result<Self>{
         let addr=listener.local_addr()?;
         ensure!(addr.ip()==std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)&&addr.port()>0,
             "WPS fixture requires an owned IPv4 loopback listener");
         let origin=format!("http://{addr}");
-        let cookie="wps_sid=test; kso_sid=fixture-fixed; exp=60; nexp=60";
+        let cookie=if second{"wps_sid=test; kso_sid=fixture-second; exp=60; nexp=60"}else{"wps_sid=test; kso_sid=fixture-fixed; exp=60; nexp=60"};
         let http=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(10)).user_agent(DEFAULT_UA).build()?;
@@ -1742,6 +1751,13 @@ impl WpsClient {
             nwafu:None,wps_email:None,transform:None,just_logged_in:AtomicBool::new(false),
             last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
         })
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn from_owned_transformed_fixture<C: WpsConfig + ?Sized>(listener:&std::net::TcpListener,config:&C)->Result<Self>{
+        let mut client=Self::from_owned_loopback_fixture(listener)?;
+        client.transform=resolve_transform(config)?;
+        Ok(client)
     }
     pub(crate) fn is_owned_loopback_fixture(&self)->bool{
         #[cfg(feature="owned-wps-loopback-fixture")]

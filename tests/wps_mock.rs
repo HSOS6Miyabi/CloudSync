@@ -1,4 +1,7 @@
 //! Deterministic local mock-server integration tests for `WpsSync`.
+//! Run `cargo test --test wps_mock` to verify custom-origin upload refusal.
+//! Run `cargo test --features owned-wps-loopback-fixture --test wps_mock`
+//! to exercise successful writes using a retained listener and inert session.
 //!
 //! Every test owns its loopback `TcpListener` on an OS-assigned ephemeral port
 //! and its own temporary workspace/state directories, so tests are parallel
@@ -11,6 +14,8 @@
 //! (create_update ticket -> PUT object bytes with ETag -> commit).
 
 use cloudsync::remote_store::Config;
+#[cfg(feature="owned-wps-loopback-fixture")]
+use cloudsync::wps::sync::OwnedSyncFixture;
 use cloudsync::wps::{ops, WpsClient, WpsSync};
 use serde_json::{json, Value};
 use sha1::Digest as _;
@@ -1506,6 +1511,13 @@ impl Harness {
         WpsSync::open(&self.root, &self.state, &self.config).expect("WpsSync::open with local mock server")
     }
 
+    fn open_upload(&self)->WpsSync{
+        #[cfg(feature="owned-wps-loopback-fixture")]
+        {open_fixed_owned_deletion_fixture(self)}
+        #[cfg(not(feature="owned-wps-loopback-fixture"))]
+        {self.open()}
+    }
+
     fn try_open(&self, config: &Config) -> anyhow::Result<WpsSync> {
         WpsSync::open(&self.root, &self.state, config)
     }
@@ -1796,21 +1808,29 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
         assert_eq!(sha256_hex(&fs::read(&exe).unwrap()),expected.to_string_lossy().to_ascii_lowercase());
     }
     let h=Harness::with_server(MockWps::start_concurrent());
-    let b_root=h.temp.path().join("workspace-b");let b_state=h.temp.path().join("state-b");
+    let b_temp=tempfile::tempdir().unwrap();
+    let b_root=b_temp.path().join("workspace");let b_state=b_temp.path().join("state");
     fs::create_dir(&b_root).unwrap();fs::create_dir(&b_state).unwrap();
     let config=h.temp.path().join("concurrent-storage.json");
     let mut cfg=h.config.clone();cfg.options.insert("delete_remote".into(),"false".into());cfg.options.insert("delete_local".into(),"false".into());
     fs::write(&config,serde_json::to_vec(&cfg).unwrap()).unwrap();
-    let command=|root:&Path,state:&Path|{
-        let mut cmd=Command::new(&exe);
-        cmd.arg("wps").arg("--root").arg(root).arg("--state").arg(state).arg("--storage").arg(&config).arg("--once")
-            .stdout(Stdio::piped()).stderr(Stdio::piped());
-        cmd
+    let once=|temp:&tempfile::TempDir|->anyhow::Result<()>{
+        #[cfg(feature="owned-wps-loopback-fixture")]
+        if std::env::var_os("CLOUDSYNC_CONCURRENCY_CLI").is_none(){
+            let (session,mode)=if temp.path()==b_temp.path(){
+                ("fixture-second",OwnedSyncFixture::ReportedSecond)
+            }else{("fixture-fixed",OwnedSyncFixture::Reported)};
+            state_lock(&h.server.state).issued_kso.insert(session.into());
+            return WpsSync::open_owned_sync_fixture(temp,&h.server.fixture_listener,mode)?.sync(true);
+        }
+        let result=Command::new(&exe).arg("wps").arg("--root").arg(temp.path().join("workspace"))
+            .arg("--state").arg(temp.path().join("state")).arg("--storage").arg(&config).arg("--once")
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
+        anyhow::ensure!(result.status.success(),"CLI cycle failed: {}",String::from_utf8_lossy(&result.stderr));
+        Ok(())
     };
-    let a1=command(&h.root,&h.state).output().unwrap();
-    assert!(a1.status.success(),"initial A: {}",String::from_utf8_lossy(&a1.stderr));
-    let b1=command(&b_root,&b_state).output().unwrap();
-    assert!(b1.status.success(),"initial B: {}",String::from_utf8_lossy(&b1.stderr));
+    once(&h.temp).expect("initial A");
+    once(&b_temp).expect("initial B");
     assert_eq!(h.read_local("Root/hello.txt"),b"hello from remote\n");
     assert_eq!(fs::read(b_root.join("Root/hello.txt")).unwrap(),b"hello from remote\n");
     // Both clients are stopped after their normal --once cycle. Editing
@@ -1822,15 +1842,29 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
     let race=Arc::new(CommitRace::new(201,sha1_hex(b_data)));
     state_lock(&h.server.state).race=Some(race.clone());
     let prior=h.server.commits().len();
-    let a=command(&h.root,&h.state).spawn().unwrap();
-    let b=command(&b_root,&b_state).spawn().unwrap();
-    let a_result=a.wait_with_output().unwrap();
-    race.release_late(); // Always release second request before any assertion.
-    let b_result=b.wait_with_output().unwrap();
+    let (a_result,b_result)=thread::scope(|scope|{
+        let a=scope.spawn(||once(&h.temp));
+        let b=scope.spawn(||once(&b_temp));
+        let first=a.join();
+        race.release_late();
+        (first.unwrap(),b.join().unwrap())
+    });
     state_lock(&h.server.state).race=None;
+    if !cfg!(feature="owned-wps-loopback-fixture") {
+        for result in [a_result,b_result]{
+            let err=result.unwrap_err().to_string();
+            assert!(err.contains("synchronization-failed"),"{err}");
+        }
+        assert_eq!(race.prechecks(),0);
+        assert_no_remote_write(&h);
+        assert_eq!(h.read_local("Root/hello.txt"),a_data);
+        assert_eq!(fs::read(b_root.join("Root/hello.txt")).unwrap(),b_data);
+        assert_eq!(h.server.node(201).unwrap().content,b"hello from remote\n");
+        return;
+    }
     assert_eq!(race.prechecks(),2,"paired final version checks did not both reach the simulated no-CAS provider");
-    assert!(a_result.status.success(),"A commit failed before race was reproduced: {}",String::from_utf8_lossy(&a_result.stderr));
-    assert!(b_result.status.success(),"B commit failed before race was reproduced: {}",String::from_utf8_lossy(&b_result.stderr));
+    a_result.expect("A commit failed before race was reproduced");
+    b_result.expect("B commit failed before race was reproduced");
     assert_eq!(h.server.commits().len(),prior+2,"expected exactly two distinct commits");
     assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get("Root/hello.txt").map(Vec::as_slice),Some(b_data.as_slice()),"late canonical commit must be the last one on this no-CAS provider");
     assert_eq!(h.read_local("Root/hello.txt"),a_data);
@@ -1843,9 +1877,8 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
     assert_eq!(read_archive(&h.state,&receipt_a),a_data);assert_eq!(read_archive(&b_state,&receipt_b),b_data);
     // Ordinary reconciling clients must not silently erase the previously
     // acknowledged A revision when they observe B's later canonical update.
-    let after_a=command(&h.root,&h.state).output().unwrap();
-    let after_b=command(&b_root,&b_state).output().unwrap();
-    assert!(after_a.status.success()&&after_b.status.success(),"post-conflict reconciliation failed");
+    once(&h.temp).expect("post-conflict reconciliation A");
+    once(&b_temp).expect("post-conflict reconciliation B");
     assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
     let remote=h.server.remote_tree(ROOT_ID,"Root");
     let local_a=local_files(&h.root);let local_b=local_files(&b_root);
@@ -1856,9 +1889,9 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
     assert_eq!(h.read_local("Root/hello.txt"),b_data,"canonical must follow latest confirmed provider version");
     let copies:Vec<_>=local_a.iter().filter(|(p,data)|p.contains("conflict copy upload")&&data.as_slice()==a_data).collect();assert_eq!(copies.len(),1,"retain exactly one earlier acknowledged revision");
     assert_eq!(read_archive(&h.state,&receipt_a),a_data,"visible copy is not a mutable alias for archive");
-    for _ in 0..2{assert!(command(&h.root,&h.state).output().unwrap().status.success());assert!(command(&b_root,&b_state).output().unwrap().status.success());}
+    for _ in 0..2{once(&h.temp).unwrap();once(&b_temp).unwrap();}
     let final_remote=h.server.remote_tree(ROOT_ID,"Root");assert_eq!(final_remote.get("Root/hello.txt").map(Vec::as_slice),Some(b_data.as_slice()));assert_eq!(h.server.commits().len(),prior+2,"retained historical copy is local-only, never an echo upload");assert_eq!(local_files(&h.root).values().filter(|data|data.as_slice()==a_data).count(),1,"exactly one visible retained revision after convergence");
-    let quiet=h.server.commits().len();assert!(command(&h.root,&h.state).output().unwrap().status.success());assert!(command(&b_root,&b_state).output().unwrap().status.success());assert_eq!(h.server.commits().len(),quiet,"stable reconciliation must not repeat uploads");
+    let quiet=h.server.commits().len();once(&h.temp).unwrap();once(&b_temp).unwrap();assert_eq!(h.server.commits().len(),quiet,"stable reconciliation must not repeat uploads");
 }
 #[cfg(windows)]
 #[test]
@@ -1909,6 +1942,23 @@ fn desktop_wps_diagnostic_preserves_invalid_pending_scope_and_local_bytes(){
         assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
     }
 }
+fn assert_no_remote_write(h:&Harness){
+    assert!(h.server.mutations().is_empty());
+    assert!(h.server.commits().is_empty());
+    assert!(h.server.protocol_errors().is_empty());
+    assert!(!h.server.requests().iter().any(|r|r.path.starts_with("/upload/")
+        ||r.path.starts_with("/api/v5/files/upload/")||r.path=="/api/v5/files/rapidupload"
+        ||(r.path=="/api/v5/files/file"&&r.method=="POST")));
+}
+
+fn assert_custom_upload_denied(h:&Harness,sync:&mut WpsSync,path:&str,bytes:&[u8]){
+    let error=sync.sync(false).expect_err("custom origin must not accept uploads");
+    assert!(error.chain().any(|cause|cause.to_string()=="WPS rapid lookup endpoint unavailable"),"{error:#}");
+    assert_no_remote_write(h);
+    assert_eq!(h.read_local(path),bytes);
+    assert!(!baseline_rows(&h.state).contains_key(path));
+}
+
 fn sync_ok(harness: &Harness, sync: &mut WpsSync) {
     let result = sync.sync(false);
     let errors = harness.server.protocol_errors();
@@ -2059,6 +2109,10 @@ fn local_create_update_and_remote_edit_round_trip() {
     let blobs_after_initial = h.server.blob_downloads();
 
     h.write_local("Root/local-new.txt", b"created locally\n");
+    if !cfg!(feature="owned-wps-loopback-fixture"){
+        assert_custom_upload_denied(&h,&mut sync,"Root/local-new.txt",b"created locally\n");
+        return;
+    }
     h.write_local("Root/docs/local-note.txt", b"nested local note\n");
     h.write_local("Root/newdir/inside.txt", b"inside new local directory\n");
     sync_ok(&h, &mut sync);
@@ -2178,7 +2232,7 @@ fn local_create_update_and_remote_edit_round_trip() {
 #[test]
 fn simultaneous_edit_keeps_remote_canonical_and_uploads_conflict_copy_without_loop() {
     let h = Harness::new();
-    let mut sync = h.open();
+    let mut sync = h.open_upload();
     sync_ok(&h, &mut sync);
     let initial_rows = baseline_rows(&h.state);
     assert_eq!(initial_rows["Root/hello.txt"]["fver"], 3);
@@ -2210,6 +2264,10 @@ fn simultaneous_edit_keeps_remote_canonical_and_uploads_conflict_copy_without_lo
     assert!(h.server.child(200, &conflict_name).is_none(), "conflict copy upload is deferred to the next pass");
 
     // Next pass uploads the preserved local edit as a brand-new remote file.
+    if !cfg!(feature="owned-wps-loopback-fixture"){
+        assert_custom_upload_denied(&h,&mut sync,&conflict_path,local_edit);
+        return;
+    }
     sync_ok(&h, &mut sync);
     let uploaded = h.server.child(200, &conflict_name).expect("conflict copy uploaded on the next pass");
     assert_eq!(uploaded.content, local_edit);
@@ -2244,10 +2302,14 @@ fn simultaneous_edit_keeps_remote_canonical_and_uploads_conflict_copy_without_lo
 #[test]
 fn local_and_remote_deletes_are_propagated() {
     let h = Harness::new();
-    let mut sync = h.open();
+    let mut sync = h.open_upload();
     sync_ok(&h, &mut sync);
 
     h.write_local("Root/doomed.txt", b"delete me locally\n");
+    if !cfg!(feature="owned-wps-loopback-fixture"){
+        assert_custom_upload_denied(&h,&mut sync,"Root/doomed.txt",b"delete me locally\n");
+        return;
+    }
     sync_ok(&h, &mut sync);
     let doomed_id = h.server.child(200, "doomed.txt").expect("doomed.txt uploaded").id;
     let nested_id = h.server.child(202, "nested.txt").expect("nested fixture").id;
@@ -2532,7 +2594,17 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
 
     let plain = b"transparent transform payload; ".repeat(4000);
     h.write_local("Root/secret.txt", &plain);
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    let mut up = {
+        state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+        WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::Transform(&config)).unwrap()
+    };
+    #[cfg(not(feature="owned-wps-loopback-fixture"))]
     let mut up = WpsSync::open(&h.root, &h.state, &config).expect("open transformed WPS sync");
+    if !cfg!(feature="owned-wps-loopback-fixture"){
+        assert_custom_upload_denied(&h,&mut up,"Root/secret.txt",&plain);
+        return;
+    }
     sync_ok(&h, &mut up);
 
     let node = h.server.child(ROOT_ID, "secret.txt").expect("uploaded transformed node");
@@ -2565,11 +2637,15 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     assert_eq!(h.server.blob_downloads(), downloads, "converged pass must not re-download");
 
     // A fresh workspace downloads and transparently decrypts/decompresses.
-    let root2 = h.temp.path().join("workspace-down");
-    let state2 = h.temp.path().join("state-down");
+    let temp2=tempfile::tempdir().unwrap();
+    let root2=temp2.path().join("workspace");
+    let state2=temp2.path().join("state");
     fs::create_dir_all(&root2).unwrap();
     fs::create_dir_all(&state2).unwrap();
-    let mut down = WpsSync::open(&root2, &state2, &config).expect("open fresh transformed WPS sync");
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    let mut down=WpsSync::open_owned_sync_fixture(&temp2,&h.server.fixture_listener,OwnedSyncFixture::Transform(&config)).unwrap();
+    #[cfg(not(feature="owned-wps-loopback-fixture"))]
+    let mut down=WpsSync::open(&root2,&state2,&config).unwrap();
     sync_ok(&h, &mut down);
     assert_eq!(local_files(&root2).get("Root/secret.txt").map(Vec::as_slice), Some(plain.as_slice()), "download must yield plaintext");
     let rows2 = baseline_rows(&state2);
@@ -2624,11 +2700,15 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     // Wrong password: decoding fails closed and no file is published.
     let mut wrong = config.clone();
     wrong.options.insert("transform_crypt_password".into(), "wrong-password".into());
-    let root3 = h.temp.path().join("workspace-wrong");
-    let state3 = h.temp.path().join("state-wrong");
+    let temp3=tempfile::tempdir().unwrap();
+    let root3=temp3.path().join("workspace");
+    let state3=temp3.path().join("state");
     fs::create_dir_all(&root3).unwrap();
     fs::create_dir_all(&state3).unwrap();
-    let mut bad = WpsSync::open(&root3, &state3, &wrong).expect("open wrong-password sync");
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    let mut bad=WpsSync::open_owned_sync_fixture(&temp3,&h.server.fixture_listener,OwnedSyncFixture::Transform(&wrong)).unwrap();
+    #[cfg(not(feature="owned-wps-loopback-fixture"))]
+    let mut bad=WpsSync::open(&root3,&state3,&wrong).unwrap();
     let error = bad.sync(false).expect_err("wrong crypt password must fail");
     let message = format!("{error:#}");
     assert!(message.contains("authentication failed") || message.contains("bad magic"), "unexpected error: {message}");
@@ -2867,11 +2947,15 @@ fn wps_inspect_cli_exposes_shallow_and_scoped_listing_flags() {
 
 #[test]
 fn wps_missing_checksum_verifies_bytes_and_restart_keeps_receipt(){
-    let h=Harness::new();let mut sync=h.open();sync_ok(&h,&mut sync);
+    let h=Harness::new();let mut sync=h.open_upload();sync_ok(&h,&mut sync);
     let path="Root/receipt-fixture.txt";let data=b"synthetic receipt content";
     let before=h.server.blob_downloads().len();
     state_lock(&h.server.state).omit_listing_sha=true;
     h.write_local(path,data);
+    if !cfg!(feature="owned-wps-loopback-fixture"){
+        assert_custom_upload_denied(&h,&mut sync,path,data);
+        return;
+    }
     sync_ok(&h,&mut sync);
     assert!(h.server.blob_downloads().len()>before,"listing without checksum needs full read-back");
     let receipt=baseline_rows(&h.state)[path]["upload_revision"].clone();
@@ -2879,17 +2963,28 @@ fn wps_missing_checksum_verifies_bytes_and_restart_keeps_receipt(){
     assert_eq!(fs::read(h.state.join("wps-upload-history-v1").join(format!("{id}.revision"))).unwrap(),data);
     let commits=h.server.commits().len();drop(sync);
     state_lock(&h.server.state).omit_listing_sha=false;
-    let mut restarted=h.open();sync_ok(&h,&mut restarted);
+    let mut restarted=h.open_upload();sync_ok(&h,&mut restarted);
     assert_eq!(h.server.commits().len(),commits);assert_eq!(h.read_local(path),data);
 }
 
 #[test]
 fn wps_unavailable_receipt_readback_preserves_pending_and_recovers_without_echo(){
-    let h=Harness::new();let mut sync=h.open();sync_ok(&h,&mut sync);
+    let h=Harness::new();let mut sync=h.open_upload();sync_ok(&h,&mut sync);
     let path="Root/receipt-interrupted.txt";let data=b"synthetic pending receipt bytes";
-    state_lock(&h.server.state).receipt_interrupted_fault=true;
+    {
+        // Omit the digest from the commit and metadata as well as the listing.
+        // Otherwise a verified metadata response can confirm this revision.
+        let mut st=state_lock(&h.server.state);
+        st.empty_checksum_target=Some("receipt-interrupted.txt".into());
+        st.receipt_interrupted_fault=true;
+    }
     let before=h.server.commits().len();h.write_local(path,data);
-    assert!(sync.sync(false).is_err(),"confirmation failure must surface");
+    if !cfg!(feature="owned-wps-loopback-fixture"){
+        assert_custom_upload_denied(&h,&mut sync,path,data);
+        return;
+    }
+    let error=sync.sync(false).expect_err("confirmation failure must surface");
+    assert!(format!("{error:#}").contains("WPS readback storage status unverified"),"{error:#}");
     let commits=h.server.commits();assert_eq!(commits.len(),before+1);let confirmed=&commits[before];assert_eq!(confirmed.name,"receipt-interrupted.txt");assert_eq!(confirmed.parent_id,ROOT_ID);let failed=state_lock(&h.server.state).receipt_failed_blobs.clone();assert!(!failed.is_empty(),"target verification fault must trigger");assert!(failed.iter().all(|id|*id==confirmed.id),"fault must match committed target");assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get(path).map(Vec::as_slice),Some(data.as_slice()));assert_eq!(h.read_local(path),data);
     assert!(baseline_rows(&h.state).get(path).is_none(),"unconfirmed bytes cannot advance baseline");
     let archive=h.state.join("wps-upload-history-v1");
@@ -2897,7 +2992,7 @@ fn wps_unavailable_receipt_readback_preserves_pending_and_recovers_without_echo(
     assert_eq!(files.iter().filter(|v|v.as_slice()==data).count(),1,"pending archived original retained");
     drop(sync);
     state_lock(&h.server.state).receipt_interrupted_fault=false;
-    let mut restarted=h.open();sync_ok(&h,&mut restarted);
+    let mut restarted=h.open_upload();sync_ok(&h,&mut restarted);
     assert_eq!(h.server.commits().len(),before+1,"do not repeat an uncertain committed upload");
     assert_eq!(h.read_local(path),data);
     assert!(baseline_rows(&h.state)[path]["upload_revision"]["id"].is_string());
@@ -2917,22 +3012,78 @@ fn wps_transfer_direction_matches_real_file_actions() {
     let h=Harness::new();
     let up:Vec<u8>=(0..(2*1024*1024+31)).map(|i|((i*17+i/251)%256) as u8).collect();
     let down:Vec<u8>=(0..(2*1024*1024+17)).map(|i|((i*23+i/239)%256) as u8).collect();
+    // The feature build runs all three passes in one test subprocess so
+    // the client retains the actual listening socket throughout each pass.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    let owned=std::env::var_os("CLOUDSYNC_CONCURRENCY_CLI").is_none();
+    #[cfg(not(feature="owned-wps-loopback-fixture"))]
+    let owned=false;
+    let (first,events,quiet)=if owned {
+        #[cfg(feature="owned-wps-loopback-fixture")]
+        if std::env::var_os("WPS_DIRECTION_CHILD").is_some(){
+            state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+            let pass=||{
+                println!("\nBEGIN_WPS_PASS");
+                WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::Reported).unwrap().sync(true).unwrap();
+                println!("END_WPS_PASS");
+            };
+            pass();
+            h.server.fixture_update(201,&down);
+            h.write_local("Root/direction-upload.bin",&up);
+            pass();
+            assert_eq!(h.server.child(ROOT_ID,"direction-upload.bin").unwrap().content,up);
+            assert_eq!(h.read_local("Root/hello.txt"),down);
+            assert!(h.server.auth_rejections().is_empty());
+            pass();
+            return;
+        }
+        let output=Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","wps_transfer_direction_matches_real_file_actions","--nocapture"])
+            .env("WPS_DIRECTION_CHILD","1").output().unwrap();
+        assert!(output.status.success(),"fixture child failed: {}",String::from_utf8_lossy(&output.stderr));
+        let stdout=String::from_utf8(output.stdout).unwrap();
+        let mut passes=stdout.split("BEGIN_WPS_PASS").skip(1).map(|section|
+            section.split_once("END_WPS_PASS").unwrap().0.lines().filter_map(|line|line.strip_prefix("TRANSFER "))
+                .map(|line|serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>());
+        let result=(passes.next().unwrap(),passes.next().unwrap(),passes.next().unwrap());
+        assert!(passes.next().is_none());
+        result
+    }else{
     let config=h.temp.path().join("direction-storage.json");
     let mut cfg=h.config.clone();
     for name in ["delete_remote","delete_local","cloud_files"] {cfg.options.insert(name.into(),"false".into());}
     fs::write(&config,serde_json::to_vec(&cfg).unwrap()).unwrap();
-    let step=|| {
+    let step=|expect_denied:bool| {
         let result=Command::new(&exe).arg("wps").arg("--root").arg(&h.root)
             .arg("--state").arg(&h.state).arg("--storage").arg(&config).arg("--once")
             .stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap();
-        assert!(result.status.success(),"fixture CLI did not complete");
+        if expect_denied{
+            assert!(!result.status.success());
+            let stderr=String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains("synchronization-failed"),"{stderr}");
+            assert_no_remote_write(&h);
+            assert_eq!(h.read_local("Root/direction-upload.bin"),up);
+            return Vec::new();
+        }
+        assert!(result.status.success(),"fixture CLI did not complete: {}",String::from_utf8_lossy(&result.stderr));
         String::from_utf8(result.stdout).unwrap().lines().filter_map(|line|line.strip_prefix("TRANSFER "))
             .map(|line|serde_json::from_str::<Value>(line).expect("typed transfer event")).collect::<Vec<_>>()
     };
-    let first=step(); assert!(first.iter().any(|e|e["direction"]=="download"));
+    let first=step(false);
     h.server.fixture_update(201,&down);
     h.write_local("Root/direction-upload.bin",&up);
-    let events=step();
+    if !cfg!(feature="owned-wps-loopback-fixture"){
+        assert!(first.iter().any(|e|e["direction"]=="download"));
+        step(true);
+        return;
+    }
+    let events=step(false);
+    assert_eq!(h.server.child(ROOT_ID,"direction-upload.bin").unwrap().content,up);
+    assert_eq!(h.read_local("Root/hello.txt"),down);
+    assert!(h.server.auth_rejections().is_empty());
+    (first,events,step(false))
+    };
+    assert!(first.iter().any(|e|e["direction"]=="download"));
     for (path,direction,bytes) in [("Root/direction-upload.bin","upload",up.len()),("Root/hello.txt","download",down.len())] {
         let own:Vec<_>=events.iter().filter(|e|e["path"].as_str().is_some_and(|s|s.replace('\\',"/")==path)).collect();
         assert!(!own.is_empty(),"missing real transfer event for {path}");
@@ -2949,10 +3100,7 @@ fn wps_transfer_direction_matches_real_file_actions() {
         assert_eq!(own.last().unwrap()["completed_bytes"].as_u64(),Some(bytes as u64));
         assert_eq!(own.last().unwrap()["total_bytes"].as_u64(),Some(bytes as u64));
     }
-    assert_eq!(h.server.child(ROOT_ID,"direction-upload.bin").unwrap().content,up);
-    assert_eq!(h.read_local("Root/hello.txt"),down);
-    assert!(h.server.auth_rejections().is_empty());
-    assert!(step().is_empty(),"unchanged third pass must not invent transfer events");
+    assert!(quiet.is_empty(),"unchanged third pass must not invent transfer events");
 }
 
 // Explicit debug-feature-only, wholly synthetic test fixtures. They use

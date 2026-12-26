@@ -1856,6 +1856,15 @@ mod ordinary_upload_provenance_tests{
  }
 }
 
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[doc(hidden)]
+pub enum OwnedSyncFixture<'a> {
+    Ordinary,
+    Transform(&'a Config),
+    Reported,
+    ReportedSecond,
+}
+
 impl WpsSync {
     pub fn open(root: &Path, state: &Path, config: &Config) -> Result<Self> {
         Self::open_staged(root,state,config,false,crate::pause_hydration::Policy::Allow,None)
@@ -1895,6 +1904,11 @@ impl WpsSync {
     #[cfg(feature="owned-wps-loopback-fixture")]
     #[doc(hidden)]
     pub fn open_owned_loopback_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener)->Result<Self>{
+        Self::open_owned_sync_fixture(temp,listener,OwnedSyncFixture::Ordinary)
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn open_owned_sync_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,mode:OwnedSyncFixture<'_>)->Result<Self>{
         let root=temp.path().join("workspace");
         let state=temp.path().join("state");
         let owner=temp.path().canonicalize()?;
@@ -1911,8 +1925,17 @@ impl WpsSync {
         let config=Config{backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"folders".into()),("folders".into(),"100:200".into()),
             ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};
-        let client=WpsClient::from_owned_loopback_fixture(listener)?;
-        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client))
+        let reporting=matches!(mode,OwnedSyncFixture::Reported|OwnedSyncFixture::ReportedSecond);
+        let client=match mode {
+            OwnedSyncFixture::Transform(settings)=>WpsClient::from_owned_transformed_fixture(listener,settings)?,
+            OwnedSyncFixture::ReportedSecond=>WpsClient::from_owned_second_fixture(listener)?,
+            _=>WpsClient::from_owned_loopback_fixture(listener)?,
+        };
+        let mut config=config;
+        if reporting {
+            for key in ["delete_remote","delete_local","cloud_files"] {config.options.insert(key.into(),"false".into());}
+        }
+        Self::open_staged_inner(&root,&state,&config,reporting,crate::pause_hydration::Policy::Allow,None,Some(client))
     }
     // Explicit fresh owned-loopback test only. Unlike the historical fixture,
     // this selects one exact observed dedicated folder and disables both
