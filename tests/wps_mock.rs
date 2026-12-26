@@ -2809,7 +2809,58 @@ fn renames_and_moves_keep_remote_id_and_do_not_reupload() {
     // Local rename: the same content hash is paired with the old baseline, so
     // the existing remote id is renamed in place (PUT rename), no upload.
     let commits_before = h.server.commits().len();
+    #[cfg(not(feature="owned-wps-loopback-fixture"))]
+    let raw_state=||{
+        // Read only while the fixture's WpsSync remains open; no repair,
+        // checkpoint, restart, or removal of the pending namespace witness.
+        let db=rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).unwrap();
+        let mut q=db.prepare("SELECT path,data FROM wps_base ORDER BY path").unwrap();
+        let raw=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap()
+            .collect::<rusqlite::Result<BTreeMap<String,String>>>().unwrap();
+        let meta=|key:&str|db.query_row("SELECT value FROM wps_meta WHERE key=?1",[key],|r|r.get::<_,String>(0)).unwrap();
+        (raw,meta("binding"),meta("transform_fingerprint"))
+    };
+    #[cfg(not(feature="owned-wps-loopback-fixture"))]
+    let before=raw_state();
     fs::rename(h.root.join("Root/hello-renamed.txt"), h.root.join("Root/hello-local-renamed.txt")).expect("local rename");
+    #[cfg(not(feature="owned-wps-loopback-fixture"))]
+    {
+        // A configurable ordinary mock origin does not authorize the new
+        // one-attempt host namespace route. Preserve the earlier remote-only
+        // positive assertions, then prove no remote write and retain intent.
+        let error=sync.sync(false).expect_err("unqualified ordinary origin accepted namespace mutation");
+        assert!(error.chain().any(|e|e.to_string()=="WPS ordinary control endpoint unavailable"),"{error:#}");
+        assert_no_remote_write(&h);
+        assert_eq!(h.server.commits().len(),commits_before);
+        assert!(h.server.rename_requests().is_empty()&&h.server.move_requests().is_empty());
+        assert!(!h.server.requests().iter().any(|r|
+            (r.method=="PUT"&&r.path==format!("/api/v3/groups/{GROUP_ID}/files/201"))
+            ||(r.method=="POST"&&r.path==format!("/api/v3/groups/{GROUP_ID}/files/batch/move"))));
+        assert_eq!(h.server.blob_downloads().len(),blobs);
+        assert_eq!(h.server.remote_tree(ROOT_ID,"Root"),after_remote_rename);
+        let remote=h.server.node(201).expect("old remote identity");
+        assert_eq!((remote.id,remote.group_id,remote.parent_id,remote.fver),(201,GROUP_ID,ROOT_ID,4));
+        assert_eq!(remote.name,"hello-renamed.txt");
+        let mut local_expected=after_remote_rename.clone();
+        let content=local_expected.remove("Root/hello-renamed.txt").unwrap();
+        local_expected.insert("Root/hello-local-renamed.txt".into(),content);
+        assert_eq!(local_files(&h.root),local_expected);
+        assert_eq!(raw_state(),before,"refused namespace operation changed old baseline or binding");
+        let db=rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).unwrap();
+        let intent:String=db.query_row("SELECT value FROM wps_meta WHERE key='remote_namespace_intent_v1'",[],|r|r.get(0)).unwrap();
+        let intent:Value=serde_json::from_str(&intent).unwrap();
+        assert_eq!(intent,json!({
+            "old":"Root/hello-renamed.txt","new":"Root/hello-local-renamed.txt",
+            "baseline":serde_json::from_str::<Value>(&before.0["Root/hello-renamed.txt"]).unwrap(),
+            "binding":before.1,"transform":before.2,"target_group":GROUP_ID,
+            "target_parent":ROOT_ID,"target_name":"hello-local-renamed.txt"
+        }));
+        // No second sync, intent clearing, or recovery is attempted here.
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    {
     sync_ok(&h, &mut sync);
     let renamed = h.server.node(201).expect("id preserved after local rename");
     assert_eq!(renamed.name, "hello-local-renamed.txt");
@@ -2858,6 +2909,7 @@ fn renames_and_moves_keep_remote_id_and_do_not_reupload() {
     assert_eq!(h.server.mutations(), mutations);
     assert_eq!(h.server.blob_downloads().len(), blobs);
     assert_eq!(local_files(&h.root), h.server.remote_tree(ROOT_ID, "Root"));
+    }
 }
 
 /// (8) Transparent compress-then-encrypt pipeline end to end through WpsSync:

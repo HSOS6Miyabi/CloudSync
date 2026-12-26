@@ -279,6 +279,22 @@ jobs:
           $running = @($output -cmatch '^running 1 test$')
           $passed = @($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')
           if ($code -ne 0 -or $running.Count -ne 1 -or $passed.Count -ne 1) { throw 'Required exact owned storage fixture failed or was not executed' }
+      - name: Verify exact owned WPS namespace rename and move
+        if: always() && !cancelled() && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Disposable hosted runner required' }
+          if ($env:RUNNER_OS -cnotin @('Windows','Linux','macOS') -or $env:RUNNER_ARCH -cnotin @('X64','ARM64')) { throw 'Unexpected hosted fixture platform' }
+          $target = @()
+          if ($env:RUNNER_OS -ceq 'Windows' -and $env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
+          $test = 'renames_and_moves_keep_remote_id_and_do_not_reupload'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = @(cargo test --locked @target --features owned-wps-loopback-fixture --test wps_mock $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+          $code = $LASTEXITCODE
+          $output | Write-Output
+          if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+            throw 'Required exact owned WPS namespace fixture failed or was not executed'
+          }
       - name: Verify standalone WPS SDK state and one-attempt deletion
         if: runner.os == 'Windows'
         run: |
@@ -618,6 +634,21 @@ jobs:
           $running = @($output -cmatch '^running 1 test$')
           $passed = @($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')
           if ($code -ne 0 -or $running.Count -ne 1 -or $passed.Count -ne 1) { throw 'Required exact owned storage fixture failed or was not executed' }
+      - name: Verify exact owned WPS namespace rename and move
+        if: always() && !cancelled() && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Disposable hosted runner required' }
+          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'ARM64') { throw 'ARM64 hosted Windows required' }
+          $target = @('--target','aarch64-pc-windows-msvc')
+          $test = 'renames_and_moves_keep_remote_id_and_do_not_reupload'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = @(cargo test --locked @target --features owned-wps-loopback-fixture --test wps_mock $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+          $code = $LASTEXITCODE
+          $output | Write-Output
+          if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+            throw 'Required exact owned WPS namespace fixture failed or was not executed'
+          }
       - run: cargo test --target aarch64-pc-windows-msvc --test sync cloud_filter -- --nocapture
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
