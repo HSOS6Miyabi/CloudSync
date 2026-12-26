@@ -141,6 +141,10 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         for dir in ["A", "A-state", "B", "B-state"] {
             fs::create_dir(temp.path().join(dir))?;
         }
+        if fod {
+            fs::create_dir(temp.path().join("C"))?;
+            fs::create_dir(temp.path().join("C-state"))?;
+        }
         let mut scoped = config.clone();
         for key in ["delete_local", "delete_remote"] {
             scoped.options.remove(key);
@@ -179,7 +183,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         let open = |side: &str| -> Result<WpsSync> {
             let root = temp.path().join(side);
             let state = temp.path().join(format!("{side}-state"));
-            let use_cloud = fod && side == "B";
+            let use_cloud = fod && matches!(side, "B" | "C");
             let mut scoped = scoped.clone();
             let deleting = EXPECTED.with_borrow(|e| e.as_ref().is_some_and(|v| v.pass == Pass::Delete));
             if deleting {
@@ -252,22 +256,26 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
             #[cfg(windows)]
             {
                 stage = "stage=pair-placeholder";
-                let file = b.w.path(&path)?;
-                let base = b.baseline.get(&path).context("file baseline")?;
-                let id = cloud::wps_placeholder_at(&file, &path)?.context("placeholder")?;
-                ensure!(
-                    cloud::owned_root(&b.w.root)? && cloud::is_placeholder(&file)
-                        && cloud::placeholder_on_disk_bytes(&file)? == Some(0)
-                        && id.provider == WpsIdentity::PROVIDER && id.path == path
-                        && id.group_id == group && (id.file_id, id.fver) == receipt
-                        && id.size == bytes.len() as u64 && id.remote_mtime == base.remote_mtime
-                        && id.fsha == base.fsha && base.hash == id.hash()
-                        && b.baseline.len() == 1 && base.kind == "file"
-                        && base.size == id.size && base.remote_size == id.size
-                        && base.remote_name == name && base.parent_id == parent
-                        && base.group_id == group && (base.remote_id, base.fver) == receipt,
-                    "unverified placeholder"
-                );
+                let verify_placeholder = |b: &WpsSync| -> Result<_> {
+                    let file = b.w.path(&path)?;
+                    let base = b.baseline.get(&path).context("file baseline")?;
+                    let id = cloud::wps_placeholder_at(&file, &path)?.context("placeholder")?;
+                    ensure!(
+                        cloud::owned_root(&b.w.root)? && cloud::is_placeholder(&file)
+                            && cloud::placeholder_on_disk_bytes(&file)? == Some(0)
+                            && id.provider == WpsIdentity::PROVIDER && id.path == path
+                            && id.group_id == group && (id.file_id, id.fver) == receipt
+                            && id.size == bytes.len() as u64 && id.remote_mtime == base.remote_mtime
+                            && id.fsha == base.fsha && base.hash == id.hash()
+                            && b.baseline.len() == 1 && base.kind == "file"
+                            && base.size == id.size && base.remote_size == id.size
+                            && base.remote_name == name && base.parent_id == parent
+                            && base.group_id == group && (base.remote_id, base.fver) == receipt,
+                        "unverified placeholder"
+                    );
+                    Ok(file)
+                };
+                let file = verify_placeholder(&b)?;
                 stage = "stage=pair-ranges";
                 let first = b.client.read_range(group, receipt.0, 0, 256)?;
                 let second = b.client.read_range(group, receipt.0, 64, 64)?;
@@ -287,6 +295,25 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                 cloud::ensure_retirement_unregistered_root(&b.w.root)?;
                 cloud::ensure_plain_tree(&b.w.root)?;
                 ensure!(!cloud::is_placeholder(&file) && fs::read(&file)? == bytes, "local bytes");
+
+                stage = "stage=pair-offline-placeholder";
+                let mut c = open("C")?;
+                c.sync(true)?;
+                let file = verify_placeholder(&c)?;
+                let root = c.w.root.clone();
+                let state = temp.path().join("C-state");
+                drop(c);
+                ensure!(cloud::owned_root(&root)? && cloud::is_placeholder(&file)
+                    && cloud::placeholder_on_disk_bytes(&file)? == Some(0), "provider stopped");
+                let mut detach_config = scoped.clone();
+                detach_config.options.insert("cloud_files".into(), "true".into());
+                for step in ["stage=pair-standalone-detach", "stage=pair-repeat-detach"] {
+                    stage = step;
+                    super::detach(&root, &state, &detach_config)?;
+                    cloud::ensure_retirement_unregistered_root(&root)?;
+                    cloud::ensure_plain_tree(&root)?;
+                    ensure!(!cloud::is_placeholder(&file) && fs::read(&file)? == bytes, "restored bytes");
+                }
             }
         } else {
             ensure!(verify(&b, &bytes)? == receipt, "receipt");
@@ -437,7 +464,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                 "absence"
             );
             empty()?;
-            if fod { println!("WPS OVERLAPPING RANGES VERIFIED\nWPS PLACEHOLDER DETACH VERIFIED"); }
+            if fod { println!("WPS OVERLAPPING RANGES VERIFIED\nWPS PLACEHOLDER DETACH VERIFIED\nWPS STANDALONE AND REPEAT DETACH VERIFIED"); }
             return Ok(());
         }
         bail!("missing revision")
