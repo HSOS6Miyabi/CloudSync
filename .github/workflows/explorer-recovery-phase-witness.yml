@@ -1,0 +1,67 @@
+name: Owned Explorer recovery phase witness
+on:
+  push:
+    branches: [diagnostic/owned-explorer-recovery-phase]
+permissions:
+  contents: read
+concurrency:
+  group: owned-explorer-recovery-phase-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  RUSTFLAGS: --cfg reqwest_unstable
+jobs:
+  owned-explorer-recovery-phase:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/owned-explorer-recovery-phase'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Compile only the owned Debug feature and run exact two existing fixtures
+        shell: pwsh
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+          CLOUDSYNC_EXPLORER_TEST: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64' -or
+              $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+              $env:GITHUB_REF -cne 'refs/heads/diagnostic/owned-explorer-recovery-phase') { throw 'Hosted diagnostic qualification failed' }
+          $head = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Exact checkout qualification failed' }
+          $base = @('test','--locked','--target','x86_64-pc-windows-msvc','--features','webdav-http3,owned-explorer-recovery-diagnostic','--test','sync')
+          $compile = @(& cargo @base --no-run 2>&1 | ForEach-Object { $_.ToString() })
+          $compileExit = $LASTEXITCODE
+          Write-Output "OWN_EXPLORER_RECOVERY_COMPILE exit=$compileExit"
+          if ($compileExit -ne 0) { throw 'Owned recovery diagnostic compile failed' }
+          $allOk = $true
+          $selectors = @('cloud_filter_hydration','cloud_filter_exclusion_preserves_local_data_and_can_resume')
+          $category = 'owner_or_acl|managed_owner|managed_acl_not_protected|managed_acl_scope|acl_preservation|invalid_mutation|history_anchor_invalid|history_anchor_rejected_or_epoch_changed|stale_revision|local_unindexed|upload_mismatch|candidate_retained|staging_quota|publish_space|pending_operation|retired_occupied|destination_changed|ordinary_ack_content|ordinary_recovery_hold|unknown'
+          $stages = 'resolve_path|inspect_before|verify_visible_history|sync_visible_parent|destination_check|verify_new_stage|remove_old_dir|history_identity|history_copy|history_verify|old_rename|sync_backup_directory|verify_backup|create_new_dir|link_new_file|unsupported_entry|sync_parent|unknown'
+          foreach ($selector in $selectors) {
+            # Existing fixture owns its temp root/loopback; no installer or other test.
+            Write-Output "OWN_EXPLORER_RECOVERY_FIXTURE selector=$selector"
+            $out = @(& cargo @base $selector -- --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $exit = $LASTEXITCODE
+            foreach ($line in $out) {
+              # Libtest may prefix the first fixture marker with its exact test name.
+              $prefix = "test $selector ... "
+              if ($line.StartsWith($prefix,[StringComparison]::Ordinal)) { $line=$line.Substring($prefix.Length) }
+              if ($line -cmatch ('^OWN_EXPLORER_COMMIT_409 category=(' + $category + ')$') -or
+                  $line -cmatch ('^OWN_EXPLORER_RECOVERY stage=(' + $stages + ')$')) { Write-Output $line }
+            }
+            $ran = @($out -cmatch '^running 1 test$').Count -eq 1
+            $passed = @($out -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -eq 1
+            $failed = @($out -cmatch '^test result: FAILED\. 0 passed; 1 failed; 0 ignored;').Count -eq 1
+            Write-Output "OWN_EXPLORER_RECOVERY_RESULT selector=$selector exit=$exit ran_exactly_one=$ran passed=$passed failed=$failed"
+            if ($exit -ne 0 -or !$ran -or !$passed -or $failed) { $allOk = $false }
+          }
+          if (!$allOk) { throw 'Owned recovery diagnostic retained original test failure or missing exact result' }
