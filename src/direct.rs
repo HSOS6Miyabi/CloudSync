@@ -404,6 +404,10 @@ impl Direct{
         // A type replacement removes the old remote entry only when deletion
         // propagation is explicitly enabled; otherwise the administrator must
         // resolve the existing remote path first.
+        // WebDAV directory replacement is not yet a qualified transaction:
+        // removing descendants before a file MOVE could lose the old tree.
+        ensure!(!(self.store.is_webdav()&&type_changed&&old.kind=="dir"),
+            "Direct WebDAV directory-to-file type change unresolved; preserve remote directory and resolve explicitly: {p}");
         if type_changed{ensure!(self.delete_remote,"remote path type changed: {p}");}
         let mut publication=None;
         let mut webdav_attempt=None;
@@ -549,6 +553,15 @@ impl Direct{
             // Excluded paths retain their remote and baseline versions, so do
             // not requeue them on every pass just to clear them again.
             self.db.db.execute("INSERT OR IGNORE INTO client_pending SELECT path FROM direct_files WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=direct_files.path) AND NOT cloudsync_excluded(direct_files.path) AND NOT EXISTS(SELECT 1 FROM direct_protected_missing p WHERE p.path=direct_files.path)",[])?;
+        }
+        // Reject a selected directory-to-file conversion before the pending
+        // loop can apply any descendant deletion or publication. In particular,
+        // this does not rely on a parent row sorting before its children.
+        if self.store.is_webdav(){
+            let blocked:Option<String>=self.db.db.query_row(
+                "SELECT r.path FROM direct_files r JOIN client_entries l ON l.scope=2 AND l.path=r.path WHERE json_extract(r.entry,'$.kind')='dir' AND json_extract(l.entry,'$.kind')='file' AND NOT cloudsync_excluded(r.path) LIMIT 1",
+                [],|row|row.get(0)).optional()?;
+            if let Some(p)=blocked{anyhow::bail!("Direct WebDAV directory-to-file type change unresolved; preserve remote directory and resolve explicitly: {p}");}
         }
         let queue_setup_us=gap_lap(&mut at);
         let mut apply_gap=phase_gap.then(ApplyGap::default);

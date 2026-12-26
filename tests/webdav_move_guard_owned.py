@@ -18,7 +18,7 @@ ENV={'SystemRoot':str(win),'WINDIR':str(win),'SYSTEMDRIVE':'C:','PATH':str(win/'
 cap=subprocess.run([str(EXE),'transport-capabilities'],env=ENV,capture_output=True,timeout=15,check=True)
 mode=sys.argv[4]; assert mode in ('h1','h2','h3')
 assert mode!='h3' or json.loads(cap.stdout).get('webdav_http3') is True, 'H3 not compiled; no server launched'
-root=BASE/'remote';root.mkdir();(root/'direct').mkdir();(root/'changed').mkdir();(root/'probe').mkdir()
+root=BASE/'remote';root.mkdir();(root/'direct').mkdir();(root/'changed').mkdir();(root/'probe').mkdir();(root/'type-change').mkdir()
 prior=Path(sys.argv[5]).resolve(strict=True); ca=prior/'ca.pem';cert=prior/'leaf.pem';key=prior/'leaf.key'
 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM if mode=='h3' else socket.SOCK_STREAM) as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
 app=WsgiDAVApp(dict(provider_mapping={'/':str(root)},http_authenticator={'domain_controller':None},simple_dc={'user_mapping':{'*':{'fixture':{'password':'fixture-only-pass','roles':['admin']}}}},verbose=0))
@@ -106,13 +106,34 @@ try:
  assert (root/'changed/files/sample').read_bytes()==external_large and f2.read_bytes()==payload
  after2=snapshot(db2);assert after2['baseline']==before2['baseline'] and len(after2['attempts'])==1 and len(after2['marker'])==1 and any(x[0]=='sample' for x in after2['pending'])
  count=len(requests);run('changed-reconnect',*args2,expect=1);assert len(requests)==count and snapshot(db2)==after2 and (root/'changed/files/sample').read_bytes()==external_large
+ # Independent selected directory replacement, even with delete enabled:
+ # local old tree is moved outside selected source; remote tree is never touched.
+ source3=BASE/'source-type-change';source3.mkdir();tree=source3/'tree';tree.mkdir()
+ (tree/'child').write_bytes(b'owned old child');(tree/'nested').mkdir();(tree/'nested'/'leaf').write_bytes(b'owned old leaf')
+ (source3/'neighbor').write_bytes(b'owned type neighbor')
+ db3=BASE/'state-type-change'/'direct.db';args3=['direct','--root',source3,'--state',BASE/'state-type-change','--storage',conf('type-change'),'--delete-remote','--once']
+ run('type-change-initialize',*args3,'--initialize')
+ remote3=root/'type-change/files';old_tree=remote3/'tree'
+ def tree_census(path):
+  return sorted((p.relative_to(path).as_posix(),'dir' if p.is_dir() else h(p)) for p in path.rglob('*'))
+ before3=snapshot(db3);before_tree=tree_census(remote3)
+ assert old_tree.is_dir() and (old_tree/'child').read_bytes()==b'owned old child' and (old_tree/'nested'/'leaf').read_bytes()==b'owned old leaf'
+ assert before3['attempts']==[] and before3['marker']==[]
+ tree.rename(BASE/'retained-local-type-tree');tree.write_bytes(b'owned replacement')
+ count=len(requests);run('type-change-held',*args3,expect=1)
+ assert b'Direct WebDAV directory-to-file type change unresolved' in (BASE/'type-change-held.log').read_bytes()
+ data_mutations=[(m,p) for m,p in requests[count:] if p.startswith('/type-change/files') and m in ('PUT','MOVE','DELETE','MKCOL','COPY','PROPPATCH')]
+ assert data_mutations==[] and tree_census(remote3)==before_tree and tree.read_bytes()==b'owned replacement'
+ after3=snapshot(db3);assert after3['baseline']==before3['baseline'] and after3['attempts']==[] and after3['marker']==[]
+ assert any(x[0]=='tree' for x in after3['pending'])
+ result['webdav_directory_type_change_retains_tree_no_data_writes']=True
  result.update(status='PASS_PROTECTIVE_GUARD',confirmed_move_foreign_same_size_not_acknowledged=True,foreign_reconnect_no_remote_io=True)
 except Exception as e:result=dict(status='HOLD',reason=repr(e),partial=result)
 finally:ctl['loop'].call_soon_threadsafe(ctl['done'].set);t.join(10)
 result.update(server_natural_shutdown=not t.is_alive() and not errs,server_errors=errs)
 if (BASE/'access.log').exists():
  wire=(BASE/'access.log').read_text().splitlines();result.update(wire_count=len(wire),all_wire_expected=bool(wire) and all((' '+{'h1':'1.1','h2':'2','h3':'3'}[mode]+' ' in line) for line in wire),wire_sha=h(BASE/'access.log'))
- if result['status']=='PASS' and not result['all_wire_expected']:result['status']='HOLD_WIRE_VERSION'
+ if result['status']=='PASS_PROTECTIVE_GUARD' and not result['all_wire_expected']:result['status']='HOLD_WIRE_VERSION'
 receipt=dict(exe_sha256=h(EXE),baseline='exact SHA supplied for candidate; check source binding separately',mode=mode,result=result,large_calls=large_calls,move_events=move_events,logs=logs,utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
 (BASE/'receipt.json').write_text(json.dumps(receipt,indent=2));print(receipt,flush=True)
 
