@@ -254,6 +254,25 @@ begin
     ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
 end;
 
+{ The captured child output is not logged: a failed helper or census may
+  contain local context. Log only a fixed stage, launch result and exit code. }
+function RunUninstallHelper(ScriptArgs, Stage: String): Boolean;
+var ExitCode: Integer; Output: TExecOutput; Started: Boolean;
+begin
+  Result := False; Started := False; ExitCode := -1;
+  try
+    Started := ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), ScriptArgs,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
+  except
+    Log('CS_UNINSTALL helper_capture_exception stage=' + Stage);
+    exit;
+  end;
+  if not Started then begin Log('CS_UNINSTALL helper_start_failed stage=' + Stage); exit; end;
+  Log('CS_UNINSTALL helper_exit stage=' + Stage + ' code=' + IntToStr(ExitCode));
+  if Output.Error then Log('CS_UNINSTALL helper_capture_unavailable stage=' + Stage);
+  Result := ExitCode = 0;
+end;
+
 function ConfigureMachineShell(Preflight, Removing: Boolean): Boolean;
 var
   Script, Args: String;
@@ -268,7 +287,10 @@ begin
   if Preflight then Args := Args + ' -Preflight';
   if MachineExisting then Args := Args + ' -Existing';
   if Removing then Args := Args + ' -Remove';
-  Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+  if IsUninstaller then begin
+    if Removing then Result := RunUninstallHelper(Args, 'com-remove') else
+      Result := RunUninstallHelper(Args, 'com-probe');
+  end else Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
     ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
 end;
 
@@ -285,8 +307,9 @@ begin
     if (Mode = 'Probe') and not FileExists(Script) then ExtractTemporaryFile('Initialize-MachineRegistration.ps1');
   end;
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" -InstallDirectory "' + ExpandConstant('{app}') + '" -Generation "{#ShellGeneration}" -Mode ' + Mode;
-  Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
-    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
+  if IsUninstaller then Result := RunUninstallHelper(Args, 'admission-' + Mode) else
+    Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
 end;
 
 function VerifyMachineFile(Name, Expected: String): Boolean;
@@ -386,55 +409,84 @@ begin
   end;
 end;
 
+#include "MachineUninstallDiagnostics.iss.inc"
+
+{ Do not change the prior success criterion (started and exit 0). Structured
+  stdout is solely for diagnosis on refusal and cannot permit a nonzero exit. }
+function RunMachineUninstallCensus(var Reason: String): Boolean;
+var ExitCode, OwnerCount, ShellCount: Integer; Output: TExecOutput;
+  Started, Parsed, Idle, Clear: Boolean;
+begin
+  Result := False; Started := False; ExitCode := -1;
+  Reason := 'Could not verify sync roots and process state. Uninstall paused. Keep the workspaces and contact an administrator. / 无法核实同步根及进程状态，卸载已暂停。请保留工作区并联系管理员。';
+  try
+    Started := ExecAndCaptureOutput(ExpandConstant('{app}\cloudsync.exe'), 'machine-uninstall-census',
+      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
+  except
+    Log('CS_UNINSTALL census_capture_exception'); exit;
+  end;
+  if not Started then begin Log('CS_UNINSTALL census_start_failed'); exit; end;
+  Log('CS_UNINSTALL census_exit code=' + IntToStr(ExitCode));
+  Parsed := False;
+  if not Output.Error and (GetArrayLength(Output.StdOut) = 1) then
+    Parsed := ParseMachineCensus(Output.StdOut[0], OwnerCount, ShellCount, Idle, Clear);
+  if Parsed then begin
+    Log('CS_UNINSTALL census ' + MachineCensusSummary(OwnerCount, ShellCount, Idle));
+    if (ExitCode <> 0) and not Clear then Reason := MachineCensusHoldMessage(OwnerCount, ShellCount, Idle);
+  end else Log('CS_UNINSTALL census_structure_unavailable');
+  Result := MachineCensusProcessSucceeded(Started, ExitCode);
+end;
+
+procedure MachineRemovalBlocked(Code, Reason: String);
+begin
+  ReleaseAdmission();
+  Log('CS_UNINSTALL blocked stage=' + Code);
+  if not UninstallSilent then MsgBox(Reason, mbError, MB_OK);
+end;
 function PrepareConfirmedMachineRemoval(): Boolean;
-var
-  Prior: String;
-  ExitCode: Integer;
+var Prior, Reason: String;
 begin
   Result := False;
   if MachineRemovalStarted then exit; { Never replay a mutation phase. }
   MachineExisting := True;
   if not VerifyMachineFile('Initialize-MachineRegistration.ps1', '{#MachineProvisionHash}') or
      not VerifyMachineFile('register-shell-machine.ps1', '{#MachineRegistrationHash}') or
-     not VerifyMachineFile('cloudsync.exe', '{#MachineRootHash1}') then
-  begin
-    if not UninstallSilent then MsgBox('Machine maintenance files differ from this installer. Shared binaries were not removed.', mbError, MB_OK);
-    exit;
+     not VerifyMachineFile('cloudsync.exe', '{#MachineRootHash1}') then begin
+    MachineRemovalBlocked('maintenance-files', 'Maintenance components do not match this installation. Shared files were not removed; use the matching installer. / 维护组件与当前安装不一致。共享程序文件未移除，请使用匹配的安装程序。'); exit;
   end;
   if not RegQueryStringValue(HKLM64, 'Software\CloudSync\MachineInstallV1', 'ShellGeneration', Prior) or
-     (Prior <> '{#ShellGeneration}') or not ConfigureMachineAdmission('Probe') or
-     not AcquireAdmission() then
-  begin
-    ReleaseAdmission();
-    if not UninstallSilent then MsgBox('Machine ownership or exclusive admission could not be verified. Close CloudSync first.', mbError, MB_OK);
-    exit;
+     (Prior <> '{#ShellGeneration}') then begin
+    MachineRemovalBlocked('generation', 'Could not verify ownership of this installation generation. Shared files were not removed. / 无法确认当前安装代际的所有权。共享程序文件未移除。'); exit;
   end;
-  if not ConfigureMachineAdmission('Probe') or
-     not Exec(ExpandConstant('{app}\cloudsync.exe'), 'machine-uninstall-census', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) or
-     (ExitCode <> 0) or not ConfigureMachineShell(True, False) then
-  begin
-    ReleaseAdmission();
-    if not UninstallSilent then MsgBox('CloudSync sync roots or active processes remain. Each user must keep files locally and disconnect from the normal application first.', mbError, MB_OK);
-    exit;
+  if not ConfigureMachineAdmission('Probe') then begin
+    MachineRemovalBlocked('owner-probe-before-lock', 'Could not verify machine registration ownership or record integrity. Keep existing workspaces and contact an administrator. / 无法核实机器注册所有权或记录完整性。请保留工作区并联系管理员。'); exit;
+  end;
+  if not AcquireAdmission() then begin
+    MachineRemovalBlocked('exclusive-admission', 'Could not acquire exclusive uninstall admission. CloudSync may still be running, or the lock could not be verified. Exit CloudSync normally before retrying. / 无法取得安全卸载专用锁。应用可能仍在运行，或锁文件无法核实。请正常退出后重试。'); exit;
+  end;
+  if not ConfigureMachineAdmission('Probe') then begin
+    MachineRemovalBlocked('owner-probe-after-lock', 'Machine registration ownership could not be verified after exclusive admission. Shared files were not removed. / 取得专用锁后，机器注册所有权仍无法核实。共享程序文件未移除。'); exit;
+  end;
+  if not RunMachineUninstallCensus(Reason) then begin
+    MachineRemovalBlocked('census', Reason); exit;
+  end;
+  if not ConfigureMachineShell(True, False) then begin
+    MachineRemovalBlocked('com-probe', 'Could not verify Explorer component or shortcut ownership. Uninstall paused; shared files were not removed. / 无法确认资源管理器组件或快捷方式的所有权。卸载已暂停，共享程序文件未移除。'); exit;
   end;
   if not FileCopy(ExpandConstant('{app}\Initialize-MachineRegistration.ps1'), ExpandConstant('{tmp}\machine-registration-finalize.ps1'), True) or
-     (CompareText(GetSHA256OfFile(ExpandConstant('{tmp}\machine-registration-finalize.ps1')), '{#MachineProvisionHash}') <> 0) then
-  begin
-    ReleaseAdmission();
-    if not UninstallSilent then MsgBox('Could not qualify machine state finalizer. Shared binaries were not removed.', mbError, MB_OK);
-    exit;
+     (CompareText(GetSHA256OfFile(ExpandConstant('{tmp}\machine-registration-finalize.ps1')), '{#MachineProvisionHash}') <> 0) then begin
+    MachineRemovalBlocked('finalizer-copy', 'Could not verify the machine registration finalizer. Shared files were not removed. / 无法核实机器注册清理组件。共享程序文件未移除。'); exit;
   end;
-  if not ConfigureMachineAdmission('BeginRemove') or not ConfigureMachineShell(False, True) then
-  begin
-    ReleaseAdmission();
-    if not UninstallSilent then MsgBox('Machine COM removal did not complete. Existing files remain; no profile data was removed.', mbError, MB_OK);
-    exit;
+  if not ConfigureMachineAdmission('BeginRemove') then begin
+    MachineRemovalBlocked('begin-remove', 'Machine registration could not safely enter removal. Existing files are retained; do not manually delete unknown records. / 机器注册无法安全进入移除阶段，现有文件保留。请勿手动删除未知记录。'); exit;
+  end;
+  if not ConfigureMachineShell(False, True) then begin
+    MachineRemovalBlocked('com-remove', 'Explorer component removal did not complete. Existing files remain; user workspace data was not removed. / 资源管理器组件移除未完成。现有文件保留，未移除用户工作区数据。'); exit;
   end;
   { Retain the exclusive admission handle through file removal. }
   MachineRemovalStarted := True;
   Result := True;
 end;
-
 { Inno 6.7.4 invokes InitializeUninstall BEFORE the standard confirmation
   and mutex cancellation prompts. Keep this startup callback non-mutating.
   usUninstall follows that confirmation and app mutex check and immediately

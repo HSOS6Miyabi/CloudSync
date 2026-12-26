@@ -1,0 +1,51 @@
+#ifndef CLOUDSYNC_CENSUS_TEST_ARM
+#error Explicit standalone parser-test opt-in required; no installation, registry or product process
+#endif
+#if CLOUDSYNC_CENSUS_TEST_ARM != 1
+#error CLOUDSYNC_CENSUS_TEST_ARM must equal 1
+#endif
+[Setup]
+AppName=CloudSync census diagnostics parser fixture
+AppVersion=1
+CreateAppDir=no
+Uninstallable=no
+PrivilegesRequired=lowest
+DisableWelcomePage=yes
+OutputBaseFilename=cloudsync-census-parser-test
+[Code]
+#include "..\MachineUninstallDiagnostics.iss.inc"
+procedure Need(Value: Boolean; LabelText: String);
+begin
+  if not Value then RaiseException('CS_CENSUS_PARSER_TEST_FAILED ' + LabelText);
+end;
+function InitializeSetup(): Boolean;
+var N, S: Integer; Idle, Clear: Boolean; MessageText: String;
+begin
+  Result := False; { Never install anything, even when all assertions pass. }
+  Need(ParseMachineCensus('{"known_processes_idle":true,"pending_owner_directories":0,"schema":1,"shell_registrations":0,"status":"clear"}', N, S, Idle, Clear), 'clear parse');
+  Need((N=0) and (S=0) and Idle and Clear, 'clear facts');
+  Need(ParseMachineCensus('{"status":"hold","shell_registrations":5,"schema":1,"pending_owner_directories":2,"known_processes_idle":false}', N,S,Idle,Clear), 'mixed reordered parse');
+  Need((N=2) and (S=5) and not Idle and not Clear, 'mixed facts');
+  MessageText := MachineCensusHoldMessage(N,S,Idle);
+  Need((Pos('同步根注册：5',MessageText)>0) and (Pos('所有者记录：2',MessageText)>0) and (Pos('仍有 CloudSync 进程运行',MessageText)>0), 'mixed message');
+  Need((Pos('Uninstall paused.',MessageText)=1) and (Pos('Explorer sync root registrations remaining: 5',MessageText)>0) and (Pos('Pending registration owner records: 2',MessageText)>0) and (Pos('CloudSync processes are still running.',MessageText)>0),'English fallback and current language');
+  Need(MachineCensusSummary(N,S,Idle)='owner_pending=2 shell_registrations=5 known_processes_idle=false','sanitized summary');
+  MessageText := MachineCensusHoldMessage(0,5,True);
+  Need((Pos('同步根注册：5',MessageText)>0) and (Pos('所有者记录',MessageText)=0) and (Pos('仍有 CloudSync 进程运行',MessageText)=0),'shell only');
+  MessageText := MachineCensusHoldMessage(3,0,True);
+  Need((Pos('所有者记录：3',MessageText)>0) and (Pos('同步根注册',MessageText)=0),'owner only');
+  MessageText := MachineCensusHoldMessage(0,0,False);
+  Need((Pos('仍有 CloudSync 进程运行',MessageText)>0) and (Pos('同步根注册',MessageText)=0),'busy only');
+  Need(not ParseMachineCensus('{"status":"clear","shell_registrations":1,"schema":1,"pending_owner_directories":0,"known_processes_idle":true}',N,S,Idle,Clear),'contradictory clear');
+  Need(not ParseMachineCensus('{"status":"hold","shell_registrations":0,"schema":1,"pending_owner_directories":0,"known_processes_idle":true}',N,S,Idle,Clear),'contradictory hold');
+  Need(not ParseMachineCensus('{"status":"hold","shell_registrations":5,"schema":1,"schema":1,"known_processes_idle":false}',N,S,Idle,Clear),'duplicate and missing');
+  Need(not ParseMachineCensus('{"status":"hold","shell_registrations":-1,"schema":1,"pending_owner_directories":0,"known_processes_idle":false}',N,S,Idle,Clear),'negative');
+  Need(not ParseMachineCensus('{"status":"hold","shell_registrations":2147483648,"schema":1,"pending_owner_directories":0,"known_processes_idle":false}',N,S,Idle,Clear),'overflow');
+  Need(not ParseMachineCensus('{"status":"hold","shell_registrations":1,"schema":1,"pending_owner_directories":4097,"known_processes_idle":false}',N,S,Idle,Clear),'owner overflow');
+  Need(not ParseMachineCensus('{"status":"hold","shell_registrations":1,"schema":1,"pending_owner_directories":0,"known_processes_idle":false,"synthetic_private":"not-a-real-path"}',N,S,Idle,Clear),'unexpected private field');
+  Need(not ParseMachineCensus('{"status":"hold","shell_registrations":01,"schema":1,"pending_owner_directories":0,"known_processes_idle":false}',N,S,Idle,Clear),'noncanonical decimal');
+  Need(MachineCensusProcessSucceeded(True,0),'known success');
+  Need(not MachineCensusProcessSucceeded(True,1),'nonzero never authorize');
+  Need(not MachineCensusProcessSucceeded(False,0),'start failure never authorize');
+  Log('CS_CENSUS_PARSER_TEST_PASS');
+end;
