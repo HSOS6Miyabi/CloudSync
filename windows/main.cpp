@@ -62,6 +62,7 @@
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
+#include "desktop_notifications.h"
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
@@ -1602,9 +1603,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void settings_failure(std::wstring const& prefix,std::wstring const& detail){
         add_log(prefix+detail);settings_message(ui::tr(prefix)+ui::tr(detail),2);
     }
-    void balloon(std::wstring const& title,std::wstring const& message,DWORD flags){
-        if(!trayAdded)return;NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_INFO;n.dwInfoFlags=flags;
+    cs_notice::Notices notices;
+    Expander activityExpander{nullptr};
+    void open_activity(){
+        if(quitting||!activityExpander)return;
+        show_settings(0);activityExpander.IsExpanded(true);
+        auto target=winrt::make_weak(activityExpander);
+        settings.DispatcherQueue().TryEnqueue([target]{if(auto view=target.get())view.StartBringIntoView();});
+    }
+    void balloon(std::wstring const& title,std::wstring const& message,DWORD flags,cs_notice::Kind kind=cs_notice::Kind::attention){
+        if(smoke||quitting||!trayAdded||(flags==NIIF_INFO?!notifyCompleteSaved:!notifyErrorSaved))return;NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_INFO;n.dwInfoFlags=flags;
         auto shownTitle=ui::tr(title),shownMessage=ui::tr(message);
+        if(notices.show(trayWindow,flags==NIIF_INFO?cs_notice::Kind::complete:kind,ui::chinese(),shownTitle,shownMessage))return;
         wcsncpy_s(n.szInfoTitle,shownTitle.c_str(),_TRUNCATE);wcsncpy_s(n.szInfo,shownMessage.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
     }
     static wchar_t const* taskbar_overlay_description(int icon){
@@ -2953,7 +2963,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         catch(std::exception const& e){
             // Keep the existing connection and UI intent until the request succeeds.
             // If the agent nevertheless received it, its actual exit is authoritative.
-            balloon(L"CloudSync needs attention",std::wstring(to_hstring(e.what())),NIIF_WARNING);
+            balloon(L"CloudSync needs attention",L"Operation failed. Open CloudSync for details.",NIIF_WARNING);
             throw;
         }
     }
@@ -3182,6 +3192,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         release_taskbar_state();
         if(trayAdded){NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;Shell_NotifyIconW(NIM_DELETE,&n);trayAdded=false;}
         if(trayIcon){DestroyIcon(trayIcon);trayIcon=nullptr;}
+        notices.stop();
         if(trayWindow){DestroyWindow(trayWindow);trayWindow=nullptr;}
         desktop_ipc::shutdown();
         if(job){CloseHandle(job);job=nullptr;}
@@ -3519,7 +3530,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             bool newRetainedNotice=retainedDirectoryNotice&&!retainedDirectoryNoticeReported;
             if(retainedDirectoryNotice)retainedDirectoryNoticeReported=true;
             if(conflictCopy||newRetainedNotice){
-                if(notifyError.IsOn())balloon(L"CloudSync needs attention",conflictCopy?L"Synchronization completed with conflict copies.":L"Synchronization completed with retained folders.",NIIF_WARNING);
+                if(notifyError.IsOn())balloon(L"CloudSync needs attention",conflictCopy?L"Synchronization completed with conflict copies.":L"Synchronization completed with retained folders.",NIIF_WARNING,conflictCopy?cs_notice::Kind::conflict:cs_notice::Kind::retained);
             }else if(!retainedDirectoryNotice&&wasBusy&&notifyComplete.IsOn())balloon(L"CloudSync",L"Synchronization completed.",NIIF_INFO);
             wasError=false;paused=false;wpsStartup.success();tlsStartupFailure=TlsStartupFailure::None;
             if(conflictCopy||retainedDirectoryNotice)update_status(completionTitle,hstring(completionNotice),false,state_conflict);
@@ -3816,6 +3827,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto self=reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
         if(self){
             if(msg==self->taskbarCreated){self->trayAdded=false;self->tray_add();self->apply_taskbar_overlay(self->panelStatusState);self->apply_taskbar_progress();return 0;}
+            if(msg==cs_notice::action_message){
+                if(l&&l==self->notices.token&&!self->quitting)self->safe([self,w]{
+                    if(w==static_cast<WPARAM>(cs_notice::Action::activity))self->open_activity();
+                    else if(w==static_cast<WPARAM>(cs_notice::Action::folder))self->open_folder();
+                });
+                return 0;
+            }
             if(msg==activateMessage){self->safe([self]{self->show_panel();});return 0;}
             if(msg==shutdownMessage){self->safe([self]{self->quit();});return 0;}
             if(msg==WM_COPYDATA){
@@ -3834,7 +3852,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 return FALSE;
             }
-            if(msg==trayMessage){auto event=LOWORD(l);if(event==WM_CONTEXTMENU){self->tray_context();return 0;}if(event==NIN_SELECT||event==NIN_KEYSELECT){self->safe([self]{if(self->panelVisible)self->hide_panel();else self->show_panel();});return 0;}}
+            if(msg==trayMessage){auto event=LOWORD(l);if(event==NIN_BALLOONUSERCLICK){self->safe([self]{self->open_activity();});return 0;}if(event==WM_CONTEXTMENU){self->tray_context();return 0;}if(event==NIN_SELECT||event==NIN_KEYSELECT){self->safe([self]{if(self->panelVisible)self->hide_panel();else self->show_panel();});return 0;}}
             if(msg==WM_QUERYENDSESSION){if(self->child)try{self->request(L"stop.request");}catch(...){}return TRUE;}
         }
         return DefWindowProcW(h,msg,w,l);
@@ -7056,7 +7074,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         releases.HorizontalAlignment(HorizontalAlignment::Stretch);releases.VerticalAlignment(VerticalAlignment::Stretch);updateActions.Children().Append(releases);updates.Children().Append(updateActions);
         aboutPage.Children().Append(setting_card(L"Updates",L"Automatic installation is available for signed releases from the current trusted publisher.",updates));aboutPage.Children().Append(languageCard);
         activity=TextBox();activity.IsReadOnly(true);activity.AcceptsReturn(true);activity.TextWrapping(TextWrapping::Wrap);activity.Height(220);activity.PlaceholderText(ui::htr(L"Synchronization messages appear here."));activity.Text(hstring(ui::tr_multiline(log)));
-        auto diagnostics=Expander();diagnostics.Header(box_value(ui::htr(L"Diagnostics and activity log")));diagnostics.HorizontalAlignment(HorizontalAlignment::Stretch);diagnostics.HorizontalContentAlignment(HorizontalAlignment::Stretch);diagnostics.IsExpanded(false);diagnostics.Content(setting_card(L"Activity log",L"Details about synchronization, connection and recovery.",activity));syncPage.Children().Append(diagnostics);pages.push_back(aboutPage);
+        auto diagnostics=Expander();activityExpander=diagnostics;diagnostics.Header(box_value(ui::htr(L"Diagnostics and activity log")));diagnostics.HorizontalAlignment(HorizontalAlignment::Stretch);diagnostics.HorizontalContentAlignment(HorizontalAlignment::Stretch);diagnostics.IsExpanded(false);diagnostics.Content(setting_card(L"Activity log",L"Details about synchronization, connection and recovery.",activity));syncPage.Children().Append(diagnostics);pages.push_back(aboutPage);
         navigation.SelectionChanged([this](auto&&,auto&&){int i=navigation.SelectedIndex();if(apply)apply.Visibility(i==0||(i==1&&selected_workspace_id()==profileId)?Visibility::Visible:Visibility::Collapsed);if(i==1){refresh_managed_entry();refresh_workspace_retire_action();}if(i==0){refresh_direct_selection_controls();refresh_sync_page_controls();}if(i>=0&&static_cast<size_t>(i)<pages.size()){auto scroll=ScrollViewer();scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);if(auto old=pageHost.Content().try_as<ScrollViewer>())old.Content(nullptr);scroll.Content(pages[i]);pageHost.Content(scroll);}});
         auto bottom=Grid();bottom.Padding({18,12,18,12});bottom.ColumnSpacing(12);bottom.Background(brush(128,128,128,10));col_def(bottom,GridUnitType::Star);col_def(bottom,GridUnitType::Auto);col_def(bottom,GridUnitType::Auto);
         auto statusArea=Grid();statusArea.ColumnSpacing(8);col_def(statusArea,GridUnitType::Auto);col_def(statusArea,GridUnitType::Star);statusArea.VerticalAlignment(VerticalAlignment::Center);
@@ -7547,6 +7565,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 if(page.ActualWidth()<=0||page.ActualHeight()<=0)throw std::runtime_error("settings page not laid out");
             }
+            // Exercise the real notification host without registering for or sending OS notifications.
+            notices.token=0x1234;
+            if(!SetPropW(trayWindow,cs_notice::owner_property,reinterpret_cast<HANDLE>(notices.token)))throw std::runtime_error("notification host unavailable");
+            cs_notice::dispatch(L"0000000000001235.activity");
+            cs_notice::dispatch(L"0000000000001234.invalid");
+            co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+            if(activityExpander.IsExpanded()||navigation.SelectedIndex()!=3)throw std::runtime_error("notification routed to wrong workspace");
+            cs_notice::dispatch(L"0000000000001234.activity");
+            for(int i=0;i<25&&!activityExpander.IsExpanded();++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+            RemovePropW(trayWindow,cs_notice::owner_property);notices.token=0;
+            if(!activityExpander.IsExpanded()||navigation.SelectedIndex()!=0||notices.attempted)throw std::runtime_error("notification failed to open activity");
+            activityExpander.IsExpanded(false);
             settings.AppWindow().Hide();settingsVisible=false;
             show_panel();
             co_await winrt::resume_after(std::chrono::milliseconds(500));co_await ui;
@@ -8550,7 +8580,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(smokeServer.process){TerminateProcess(smokeServer.process,0);WaitForSingleObject(smokeServer.process,3000);CloseHandle(smokeServer.process);smokeServer.process=nullptr;}
                 trace("wizard smoke: completed");
             }
-            report("PASS: settings navigation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar overlay, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
+            report("PASS: settings navigation, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar overlay, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
         }catch(hresult_error const& e){report("FAIL: "+to_string(e.message()));}
         catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
         quit();
