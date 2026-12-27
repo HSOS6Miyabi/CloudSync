@@ -1,11 +1,9 @@
 name: Managed Local exact held acknowledgement hosted fixture
 on:
-  workflow_dispatch:
-    inputs:
-      source_commit:
-        description: Exact approved source commit
-        type: string
-        required: true
+  push:
+    branches: [codex/managed-local-held-ack-hosted-de5cde]
+    paths:
+      - '.github/workflows/managed-local-held-ack-hosted.yml'
 
 permissions:
   contents: read
@@ -16,28 +14,60 @@ concurrency:
 
 jobs:
   exact-windows-x64:
+    if: github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.run_attempt == '1'
     runs-on: windows-latest
     timeout-minutes: 45
     env:
       EXACT_SOURCE: de5cde2963326152921a26508f792ecfb1ca1a30
-      APPROVED_SOURCE: ${{ inputs.source_commit }}
+      EXACT_WORKFLOW_PARENT: 0669b732455fba8bbb07395eb2681b290fd8ffc1
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       RUSTFLAGS: --cfg reqwest_unstable
       CLOUDSYNC_USN_ACCESS: 'off'
     steps:
-      - name: Admit genuine disposable runner and exact source
+      - name: Admit only first dedicated branch creation on genuine hosted Windows x64
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
               $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
-              $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+              $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
               $env:GITHUB_REF -cne 'refs/heads/codex/managed-local-held-ack-hosted-de5cde' -or
-              $env:APPROVED_SOURCE -cne $env:EXACT_SOURCE) { throw 'Exact hosted fixture admission denied' }
+              $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Exact hosted fixture admission denied' }
+          $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+          if ($event.created -ne $true -or $event.deleted -ne $false -or $event.forced -ne $false -or
+              $event.before -cne ('0'*40) -or $event.after -cne $env:GITHUB_SHA -or
+              $event.ref -cne $env:GITHUB_REF) { throw 'Not the first exact dedicated branch creation' }
       - uses: actions/checkout@v4
         with:
-          ref: de5cde2963326152921a26508f792ecfb1ca1a30
+          ref: ${{ github.sha }}
+          fetch-depth: 3
           persist-credentials: false
+      - name: Bind exact workflow-only event ancestry and detach immutable fixture source
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $workflow = '.github/workflows/managed-local-held-ack-hosted.yml'
+          $eventHead=(& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $eventHead -cne $env:GITHUB_SHA) { throw 'Event checkout differs' }
+          $headParents=((& git rev-list --parents -n1 $eventHead).Trim() -split '\s+')
+          if ($LASTEXITCODE -ne 0 -or $headParents.Count -ne 2 -or $headParents[0] -cne $eventHead -or
+              $headParents[1] -cne $env:EXACT_WORKFLOW_PARENT) { throw 'Unexpected workflow event parent' }
+          $priorParents=((& git rev-list --parents -n1 $env:EXACT_WORKFLOW_PARENT).Trim() -split '\s+')
+          if ($LASTEXITCODE -ne 0 -or $priorParents.Count -ne 2 -or $priorParents[0] -cne $env:EXACT_WORKFLOW_PARENT -or
+              $priorParents[1] -cne $env:EXACT_SOURCE) { throw 'Unexpected immutable fixture ancestry' }
+          $revision=@(git diff --name-status $env:EXACT_WORKFLOW_PARENT $eventHead --)
+          if ($LASTEXITCODE -ne 0 -or $revision.Count -ne 1 -or $revision[0] -cne ("M" + [char]9 + $workflow)) { throw 'Workflow revision contains nonworkflow change' }
+          $closure=@(git diff --name-status $env:EXACT_SOURCE $eventHead --)
+          if ($LASTEXITCODE -ne 0 -or $closure.Count -ne 1 -or $closure[0] -cne ("A" + [char]9 + $workflow)) { throw 'Event contains nonfixture source change' }
+          $dirty=@(git status --porcelain)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw 'Event source not clean' }
+          & git -c advice.detachedHead=false checkout --detach $env:EXACT_SOURCE
+          if ($LASTEXITCODE -ne 0) { throw 'Immutable fixture checkout failed' }
+          $actual=(& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXACT_SOURCE) { throw 'Immutable fixture checkout differs' }
+          Write-Output 'MANAGED_HELD_ACK_HOSTED_SOURCE_BOUND workflow_only=true exact_fixture_parent=true first_branch_creation=true'
       - uses: dtolnay/rust-toolchain@stable
       - name: Exact hosted private fixture verification
         shell: pwsh
