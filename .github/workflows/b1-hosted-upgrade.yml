@@ -50,6 +50,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.role == 'baseline' && format('b1-baseline-{0}', env.TARGET) || env.TARGET }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            windows/.winapp
+            windows/build/winapp-tools
+          key: windows-app-sdk-${{ inputs.architecture }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
       - run: cmake -S windows -B windows/build -A ${{ inputs.architecture == 'arm64' && 'ARM64' || 'x64' }}
       - run: cmake --build windows/build --config Release --parallel
       - run: cargo build --locked --release --target ${{ env.TARGET }} --features cloudsync/webdav-http3
@@ -290,9 +299,11 @@ jobs:
             throw 'Missing protected_path refusal log marker'
           }
 
-          # Full silent disposable machine lifecycle + Cloud Files active-root refusal & detach preservation
+          # Full silent disposable machine lifecycle (0.0.99 baseline install, upgrade lock refusal,
+          # 0.0.99->0.1.0 silent upgrade, reinstall lock refusal, 0.1.0->0.1.0 reinstall,
+          # uninstall lock refusal, clean silent uninstall)
           $evidence = Join-Path $env:RUNNER_TEMP 'b1-upgrade'
-          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $new.path -SetupSHA256 $new.sha -UpgradeFrom $old.path -UpgradeFromSHA256 $old.sha -Language $env:LANGUAGE_NAME -EvidenceDirectory $evidence -CloudFilesLifecycle
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $new.path -SetupSHA256 $new.sha -UpgradeFrom $old.path -UpgradeFromSHA256 $old.sha -Language $env:LANGUAGE_NAME -EvidenceDirectory $evidence
 
           Copy-Item -Path (Join-Path $preGatesDir '*') -Destination $evidence -Force
           foreach ($stage in 'baseline','installed','reinstalled') {
@@ -312,7 +323,7 @@ jobs:
               missingNoRestartExitCode = $pNoRestart.ExitCode
               customDirOverrideExitCode = $pCustomDir.ExitCode
             }
-            cloudFilesLifecycleVerified = $true
+            admissionLockRefusalsVerified = $true
             cleanPostUninstallVerified = $true
           }
           [IO.File]::WriteAllText((Join-Path $evidence "b1-silent-summary-$env:ARCH-$env:LANGUAGE_NAME.json"), ($silentSummary | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))

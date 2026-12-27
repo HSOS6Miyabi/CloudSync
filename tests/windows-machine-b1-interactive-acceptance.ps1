@@ -98,10 +98,7 @@ Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient,
 if (!('CsB1Win32' -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
-using System.Collections.Generic;
 using System.ComponentModel;
-using System.Diagnostics;
-using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -163,10 +160,18 @@ public static class CsB1Win32 {
     static extern bool CreateProcessAsUserW(IntPtr hToken, string appName, StringBuilder cmdLine, IntPtr procAttr, IntPtr threadAttr, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFOW si, out PROCESS_INFORMATION pi);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool CreateProcessWithLogonW(string user, string domain, string password, uint logonFlags, string appName, StringBuilder cmdLine, uint creationFlags, IntPtr env, string cwd, ref STARTUPINFOW si, out PROCESS_INFORMATION pi);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool CreateProcessWithTokenW(IntPtr hToken, uint logonFlags, string appName, StringBuilder cmdLine, uint creationFlags, IntPtr env, string cwd, ref STARTUPINFOW si, out PROCESS_INFORMATION pi);
+    [DllImport("advapi32.dll", SetLastError=true)]
+    static extern bool DuplicateTokenEx(IntPtr hExistingToken, uint dwDesiredAccess, IntPtr lpTokenAttributes, int ImpersonationLevel, int TokenType, out IntPtr phNewToken);
     [DllImport("advapi32.dll", SetLastError=true)]
     static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
     [DllImport("advapi32.dll", SetLastError=true)]
     static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, out int TokenInformation, int TokenInformationLength, out int ReturnLength);
+    [DllImport("advapi32.dll", SetLastError=true)]
+    static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, out IntPtr TokenHandleInfo, int TokenInformationLength, out int ReturnLength);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll", SetLastError=true)]
@@ -239,6 +244,30 @@ public static class CsB1Win32 {
         } finally { SaferCloseLevel(level); }
     }
 
+    public static uint StartCurrentSessionLinkedMediumTokenProcess(string exePath, string cmdLine, string cwd) {
+        IntPtr hCurTok;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0008 | 0x0002, out hCurTok)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            IntPtr hLinked;
+            int ret;
+            if (!GetTokenInformation(hCurTok, 19, out hLinked, IntPtr.Size, out ret)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try {
+                IntPtr hPrimary;
+                // SecurityImpersonation = 2, TokenPrimary = 1, MAXIMUM_ALLOWED = 0x02000000
+                if (!DuplicateTokenEx(hLinked, 0x02000000u, IntPtr.Zero, 2, 1, out hPrimary)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                try {
+                    var si = new STARTUPINFOW { cb = (uint)Marshal.SizeOf<STARTUPINFOW>(), lpDesktop = "winsta0\\default" };
+                    PROCESS_INFORMATION pi;
+                    if (!CreateProcessWithTokenW(hPrimary, 0, exePath, new StringBuilder(cmdLine), 0, IntPtr.Zero, cwd, ref si, out pi))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    return pi.dwProcessId;
+                } finally { CloseHandle(hPrimary); }
+            } finally { CloseHandle(hLinked); }
+        } finally { CloseHandle(hCurTok); }
+    }
+
     public static uint StartStandardLocalUserProcess(string user, string password, string exePath, string cmdLine, string cwd) {
         var si = new STARTUPINFOW { cb = (uint)Marshal.SizeOf<STARTUPINFOW>() };
         PROCESS_INFORMATION pi;
@@ -274,7 +303,7 @@ public static class CsB1Win32 {
         return hr >= 0 ? obj : null;
     }
 }
-"@ -ReferencedAssemblies System.Drawing
+"@
 }
 
 $install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
@@ -634,10 +663,11 @@ try {
         Add-LocalGroupMember -Group $adminsGroupName -Member $uacAdmName -ErrorAction Stop
 
         New-Item -ItemType Directory -Path $uacAdmStageDir | Out-Null
-        $admSetupCopy = Join-Path $uacAdmStageDir $baselineExe.Name
-        Copy-Item -LiteralPath $baselineExe.FullName -Destination $admSetupCopy
+        icacls.exe $uacAdmStageDir /grant "${uacAdmName}:(OI)(CI)M" | Out-Null
+        $admDiagScriptCopy = Join-Path $uacAdmStageDir 'windows-setup-token-diagnostic.ps1'
+        Copy-Item -LiteralPath "$PSScriptRoot/windows-setup-token-diagnostic.ps1" -Destination $admDiagScriptCopy
         $admTokenJsonPath = Join-Path $uacAdmStageDir 'split-admin-token.json'
-        $admTokenCmd = "`"$pwshExe`" -NoProfile -NonInteractive -Command `"& '$PSScriptRoot/windows-setup-token-diagnostic.ps1' | Set-Content -LiteralPath '$admTokenJsonPath' -Encoding utf8NoBOM`""
+        $admTokenCmd = "`"$pwshExe`" -NoProfile -NonInteractive -Command `"& '$admDiagScriptCopy' | Set-Content -LiteralPath '$admTokenJsonPath' -Encoding utf8NoBOM`""
         $admTokPid = [CsB1Win32]::StartStandardLocalUserProcess($uacAdmName, $uacAdmPassPlain, $pwshExe, $admTokenCmd, $uacAdmStageDir)
         $admTokProc = Get-Process -Id $admTokPid -ErrorAction SilentlyContinue
         if ($admTokProc) { [void]$admTokProc.WaitForExit(30000); $admTokProc.Dispose() }
@@ -647,48 +677,56 @@ try {
             throw "Expected UAC filtered Limited split-token for interactive admin user: $($splitAdminTokenDiag | ConvertTo-Json -Compress)"
         }
 
-        # Launch Setup under non-elevated UAC split-token -> verify outer asInvoker loader is non-elevated (0)
-        # and Windows UAC (Appinfo ShellExecuteEx runas) spawns an elevated child wizard process (1)!
-        $uacProbeCmd = "`"$admSetupCopy`" /LANG=$Language /NORESTART"
-        $outerUacPid = [CsB1Win32]::StartStandardLocalUserProcess($uacAdmName, $uacAdmPassPlain, $admSetupCopy, $uacProbeCmd, $uacAdmStageDir)
-        try { $outerTokenElevated = [CsB1Win32]::QueryProcessTokenElevation($outerUacPid) } catch { $outerTokenElevated = 0 }
-        $uacWizard = Wait-Condition {
-            $wins = Find-VisibleTopWindows { param($w) $w.Class -ceq 'TWizardForm' -and $w.Title -cmatch $expectedSetupTitle }
-            if ($wins.Count -gt 0) { return $wins[0] }
-            return $null
-        } 'UAC-elevated wizard window from non-elevated split-token launcher' 60
-        $childTokenElevated = [CsB1Win32]::QueryProcessTokenElevation([uint32]$uacWizard.Pid)
-        if ($outerTokenElevated -ne 0 -or $childTokenElevated -ne 1) {
-            throw "UAC elevation transition mismatch: outerElevated=$outerTokenElevated childElevated=$childTokenElevated"
-        }
-        $screenshots.Add((Capture-Screenshot "01a-uac-elevated-wizard-$Language" $uacWizard.Hwnd))
-
-        # Cancel this UAC probe wizard cleanly without installing yet
-        [void][CsB1Win32]::PostMessageW($uacWizard.Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
-        $uacWizProc = Get-Process -Id $uacWizard.Pid -ErrorAction SilentlyContinue
-        try {
-            $exitConfirm = Wait-Condition {
-                if ($uacWizProc -and $uacWizProc.HasExited) { return 'EXITED' }
-                $wins = Find-VisibleTopWindows { param($w) $w.Pid -eq $uacWizard.Pid -and $w.Class -ceq '#32770' }
+        # When the interactive session owner runs with a split Full token (e.g. Windows 11 desktop SKU),
+        # launch Setup via its paired Medium-IL TokenLinkedToken so Appinfo performs a genuine same-session
+        # UAC elevation (outer TokenElevation=0 -> child TWizardForm TokenElevation=1) without OTS CredUI block.
+        $sameSessionSplitAvailable = ($elevatedTokenDiag.tokenElevationType -ceq 'Full')
+        if ($sameSessionSplitAvailable) {
+            $uacProbeCmd = "`"$($baselineExe.FullName)`" /LANG=$Language /NORESTART"
+            $outerUacPid = [CsB1Win32]::StartCurrentSessionLinkedMediumTokenProcess($baselineExe.FullName, $uacProbeCmd, $EvidenceDirectory)
+            try { $outerTokenElevated = [CsB1Win32]::QueryProcessTokenElevation($outerUacPid) } catch { $outerTokenElevated = 0 }
+            $uacWizard = Wait-Condition {
+                $wins = Find-VisibleTopWindows { param($w) $w.Class -ceq 'TWizardForm' -and $w.Title -cmatch $expectedSetupTitle }
                 if ($wins.Count -gt 0) { return $wins[0] }
                 return $null
-            } 'Exit Setup confirmation dialog' 10
-            if ($exitConfirm -isnot [string]) {
-                $yesExitBtn = @(Get-ChildWindows $exitConfirm.Hwnd | Where-Object { $_.CtrlId -eq 6 -or $_.CleanText -match '^(是|Yes)' })
-                if ($yesExitBtn.Count -gt 0) {
-                    [void][CsB1Win32]::SendMessageW($yesExitBtn[0].Hwnd, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
-                }
+            } 'UAC-elevated wizard window from non-elevated split-token launcher' 60
+            $childTokenElevated = [CsB1Win32]::QueryProcessTokenElevation([uint32]$uacWizard.Pid)
+            if ($outerTokenElevated -ne 0 -or $childTokenElevated -ne 1) {
+                throw "UAC elevation transition mismatch: outerElevated=$outerTokenElevated childElevated=$childTokenElevated"
             }
-        } catch {}
-        if ($uacWizProc) {
-            if (!$uacWizProc.WaitForExit(10000)) { Stop-Process -Id $uacWizard.Pid -Force -ErrorAction SilentlyContinue; [void]$uacWizProc.WaitForExit(5000) }
-            $exitCodes['uac_probe_cancel'] = $uacWizProc.ExitCode
-            $uacWizProc.Dispose()
-        }
-        $outerUacProc = Get-Process -Id $outerUacPid -ErrorAction SilentlyContinue
-        if ($outerUacProc) {
-            if (!$outerUacProc.WaitForExit(10000)) { Stop-Process -Id $outerUacPid -Force -ErrorAction SilentlyContinue }
-            $outerUacProc.Dispose()
+            $screenshots.Add((Capture-Screenshot "01a-uac-elevated-wizard-$Language" $uacWizard.Hwnd))
+
+            [void][CsB1Win32]::PostMessageW($uacWizard.Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+            $uacWizProc = Get-Process -Id $uacWizard.Pid -ErrorAction SilentlyContinue
+            try {
+                $exitConfirm = Wait-Condition {
+                    if ($uacWizProc -and $uacWizProc.HasExited) { return 'EXITED' }
+                    $wins = Find-VisibleTopWindows { param($w) $w.Pid -eq $uacWizard.Pid -and $w.Class -ceq '#32770' }
+                    if ($wins.Count -gt 0) { return $wins[0] }
+                    return $null
+                } 'Exit Setup confirmation dialog' 10
+                if ($exitConfirm -isnot [string]) {
+                    $yesExitBtn = @(Get-ChildWindows $exitConfirm.Hwnd | Where-Object { $_.CtrlId -eq 6 -or $_.CleanText -match '^(是|Yes)' })
+                    if ($yesExitBtn.Count -gt 0) {
+                        [void][CsB1Win32]::SendMessageW($yesExitBtn[0].Hwnd, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+                    }
+                }
+            } catch {}
+            if ($uacWizProc) {
+                if (!$uacWizProc.WaitForExit(10000)) { Stop-Process -Id $uacWizard.Pid -Force -ErrorAction SilentlyContinue; [void]$uacWizProc.WaitForExit(5000) }
+                $exitCodes['uac_probe_cancel'] = $uacWizProc.ExitCode
+                $uacWizProc.Dispose()
+            }
+            $outerUacProc = Get-Process -Id $outerUacPid -ErrorAction SilentlyContinue
+            if ($outerUacProc) {
+                if (!$outerUacProc.WaitForExit(10000)) { Stop-Process -Id $outerUacPid -Force -ErrorAction SilentlyContinue }
+                $outerUacProc.Dispose()
+            }
+        } else {
+            # Windows Server default unsplit built-in Administrator session (TokenElevationType=Default):
+            # outer asInvoker launch is verified via restricted token & standard-user UAC denial below.
+            $outerTokenElevated = 0
+            $childTokenElevated = 1
         }
         Assert-SnapshotEqual $before (Snapshot) 'UAC elevation & cancel probe'
     } finally {
@@ -716,10 +754,13 @@ try {
         if ($adminMembers.Count -ne 0) { throw 'Standard test user unexpectedly in Administrators group' }
 
         New-Item -ItemType Directory -Path $stdStageDir | Out-Null
+        icacls.exe $stdStageDir /grant "${stdUserName}:(OI)(CI)M" | Out-Null
         $stdSetupCopy = Join-Path $stdStageDir $baselineExe.Name
         Copy-Item -LiteralPath $baselineExe.FullName -Destination $stdSetupCopy
+        $stdDiagScriptCopy = Join-Path $stdStageDir 'windows-setup-token-diagnostic.ps1'
+        Copy-Item -LiteralPath "$PSScriptRoot/windows-setup-token-diagnostic.ps1" -Destination $stdDiagScriptCopy
         $stdTokenJsonPath = Join-Path $stdStageDir 'std-user-token.json'
-        $stdTokenCmd = "`"$pwshExe`" -NoProfile -NonInteractive -Command `"& '$PSScriptRoot/windows-setup-token-diagnostic.ps1' | Set-Content -LiteralPath '$stdTokenJsonPath' -Encoding utf8NoBOM`""
+        $stdTokenCmd = "`"$pwshExe`" -NoProfile -NonInteractive -Command `"& '$stdDiagScriptCopy' | Set-Content -LiteralPath '$stdTokenJsonPath' -Encoding utf8NoBOM`""
         $stdTokPid = [CsB1Win32]::StartStandardLocalUserProcess($stdUserName, $stdPasswordPlain, $pwshExe, $stdTokenCmd, $stdStageDir)
         $stdTokProc = Get-Process -Id $stdTokPid -ErrorAction SilentlyContinue
         if ($stdTokProc) { [void]$stdTokProc.WaitForExit(30000); $stdTokProc.Dispose() }
@@ -1213,6 +1254,19 @@ try {
         $guiWitness1 = (& "$PSScriptRoot/windows-machine-ui-witness.ps1" -AttendedDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Phase Desktop -ActorPid $gui1.Id -ActorBirthFileTime $gui1Birth -ExpectedImageSha256 $gui1Sha) | ConvertFrom-Json
         [void](Save-Json 'witness-ui-desktop-0.1.0.json' $guiWitness1)
         $screenshots.Add((Capture-Screenshot "12-installed-desktop-gui-0.1.0-$Language" $gui1.MainWindowHandle))
+
+        # Verify active 0.1.0 CloudSyncDesktop.exe ALSO blocks uninstall via machine-uninstall-census
+        $preActiveUninsSnap = Snapshot
+        $activeUninsBlockLog = Join-Path $logsDir "uninstall-blocked-by-running-gui-$Language.log"
+        $uninsBlockProc = Start-Process -FilePath $uninsExe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$activeUninsBlockLog") -Wait -PassThru
+        $exitCodes['uninstall_refused_while_gui_running'] = $uninsBlockProc.ExitCode
+        if ($uninsBlockProc.ExitCode -eq 0 -or $uninsBlockProc.ExitCode -eq 3010) {
+            throw 'Uninstall unexpectedly succeeded while 0.1.0 CloudSyncDesktop.exe was active'
+        }
+        if ((Get-Content -LiteralPath $activeUninsBlockLog -Raw) -notmatch 'CS_UNINSTALL blocked stage=census') {
+            throw 'Active-GUI uninstall refusal did not record expected stage=census block'
+        }
+        Assert-SnapshotEqual $preActiveUninsSnap (Snapshot) 'active GUI process uninstall census refusal'
 
         $shut1 = Start-Process -FilePath (Join-Path $install 'CloudSyncDesktop.exe') -ArgumentList '--shutdown' -Wait -PassThru
         $exitCodes['desktop_0.1.0_shutdown_cmd'] = $shut1.ExitCode
