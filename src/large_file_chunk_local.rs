@@ -34,12 +34,12 @@ impl ProjectionQuota {
         Ok(())
     }
 }
-struct RootLease {
+pub(crate) struct RootLease {
     root: PathBuf,
     ancestors: Vec<(PathBuf, File, String)>,
 }
 impl RootLease {
-    fn open(root: &Path) -> Result<Self> {
+    pub(crate) fn open(root: &Path) -> Result<Self> {
         // Explicit canonical local private root only. Never follow an unqualified
         // root alias; hold each ordinary ancestor with deny-delete semantics.
         ensure!(
@@ -69,7 +69,7 @@ impl RootLease {
         lease.verify()?;
         Ok(lease)
     }
-    fn verify(&self) -> Result<()> {
+    pub(crate) fn verify(&self) -> Result<()> {
         security::private_dir(&self.root)?;
         for (p, f, id) in &self.ancestors {
             ensure!(

@@ -2,22 +2,35 @@
 //! manifest. No production caller, catalog/activation, immutable writes,
 //! V1 decoder changes, provider mutation, or external physical path lookup.
 use crate::{
+    large_file_chunk as chunk,
+    large_file_chunk_local::RootLease,
     large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2, WireRoleV2,
     },
     logical_object::ObjectRef,
+    managed_local_security as security,
     streaming_object::StreamingObjectStore,
 };
 use anyhow::{ensure, Context, Result};
-use std::io::{self, Write};
+use md5::{Digest as _, Md5};
+use sha1::Sha1;
+use sha2::Sha256;
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
 
 /// A successful actual immutable read proves only one original wire object's
 /// complete bytes. It is not decoded logical integrity or publication.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedWireV2 {
     role: WireRoleV2,
     size: u64,
     digest: String,
+    root: RootLease,
+    path: PathBuf,
+    id: String,
+    file: File,
 }
 impl VerifiedWireV2 {
     pub(crate) fn role(&self) -> WireRoleV2 {
@@ -30,6 +43,24 @@ impl VerifiedWireV2 {
         &self.digest
     }
 }
+impl Read for VerifiedWireV2 {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        // Only this opaque Read implementation is exposed; no path or write
+        // handle leaves the private adapter, even on success.
+        let check = (|| -> Result<()> {
+            self.root.verify()?;
+            security::private_file_locked(&self.file)?;
+            ensure!(
+                security::locked_id(&self.file)? == self.id
+                    && self.file.metadata()?.len() == self.size,
+                "verified wire stage changed"
+            );
+            security::locked_path_matches(&self.file, &self.path)
+        })();
+        check.map_err(|_| io::Error::other("verified wire stage unavailable"))?;
+        self.file.read(out)
+    }
+}
 /// Sticky bounded forwarding writer. The provider must stream through Write,
 /// enforce complete EOF, and return the true count. Independently check all
 /// actual bytes and reject swallowed sink errors.
@@ -39,6 +70,7 @@ struct DigestBounded<W> {
     count: u64,
     hash: blake3::Hasher,
     failed: bool,
+    advertised: Option<(Md5, Sha1, Sha256, chunk::WireHashes)>,
 }
 impl<W: Write> DigestBounded<W> {
     fn new(out: W, cap: u64) -> Self {
@@ -48,7 +80,14 @@ impl<W: Write> DigestBounded<W> {
             count: 0,
             hash: blake3::Hasher::new(),
             failed: false,
+            advertised: None,
         }
+    }
+    fn with_advertised(mut self, expected: &chunk::WireHashes) -> Self {
+        if expected.md5.is_some() || expected.sha1.is_some() || expected.sha256.is_some() {
+            self.advertised = Some((Md5::new(), Sha1::new(), Sha256::new(), expected.clone()));
+        }
+        self
     }
     fn fail(&mut self, kind: io::ErrorKind, message: &'static str) -> io::Error {
         self.failed = true;
@@ -61,6 +100,23 @@ impl<W: Write> DigestBounded<W> {
                 && self.hash.finalize().to_hex().as_str() == digest,
             "split immutable extent/digest or writer differs"
         );
+        if let Some((md, sh, sh256, expected)) = self.advertised {
+            ensure!(
+                expected
+                    .md5
+                    .as_deref()
+                    .is_none_or(|s| format!("{:x}", md.finalize()) == s)
+                    && expected
+                        .sha1
+                        .as_deref()
+                        .is_none_or(|s| format!("{:x}", sh.finalize()) == s)
+                    && expected
+                        .sha256
+                        .as_deref()
+                        .is_none_or(|s| format!("{:x}", sh256.finalize()) == s),
+                "advertised split wire hash differs"
+            );
+        }
         Ok(self.out)
     }
 }
@@ -96,6 +152,11 @@ impl<W: Write> Write for DigestBounded<W> {
             return Err(self.fail(io::ErrorKind::InvalidData, "invalid split sink count"));
         }
         self.hash.update(&b[..n]);
+        if let Some((md, sh, sh256, _)) = self.advertised.as_mut() {
+            md.update(&b[..n]);
+            sh.update(&b[..n]);
+            sh256.update(&b[..n]);
+        }
         self.count += n as u64;
         Ok(n)
     }
@@ -129,11 +190,11 @@ fn permit(store: &impl StreamingObjectStore, ctx: &ManifestContextV2) -> Result<
     Ok(())
 }
 
-/// The private_unclaimed_sink must be a private stage owned by the caller,
-/// never a visible destination. An error may leave partial bytes in it;
-/// discard/retain it privately according to the caller's recovery protocol.
-/// Only a successful result proves complete wire bytes; no logical decoder
-/// or catalog publication is authorized. No production code uses this yet.
+/// Windows-only first adapter: create the private unclaimed file internally
+/// under an exact canonical private NTFS stage root held through readback.
+/// Failures return no handle; an incomplete owned private file may remain.
+/// Successful result exposes Read only, not a path or writable handle. No
+/// production logical decoder/catalog publication or cleanup authority.
 pub(crate) fn read_verified_wire(
     store: &impl StreamingObjectStore,
     codec: &ChunkManifestCodecV2,
@@ -141,7 +202,7 @@ pub(crate) fn read_verified_wire(
     expected: &ManifestContextV2,
     role: WireRoleV2,
     limits: ManifestLimitsV2,
-    private_unclaimed_sink: &mut dyn Write,
+    private_stage_root: &Path,
 ) -> Result<VerifiedWireV2> {
     permit(store, expected)?;
     let manifest = codec.open(sealed, expected, limits)?;
@@ -165,7 +226,17 @@ pub(crate) fn read_verified_wire(
         ensure!(actual == want.bytes, "split marker actual bytes differ");
         permit(store, expected)?;
     }
-    let mut whole = DigestBounded::new(private_unclaimed_sink, group.original.size);
+    let root = RootLease::open(private_stage_root)?;
+    root.verify()?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("unclaimed stage randomness: {e}"))?;
+    let name = nonce.iter().map(|v| format!("{v:02x}")).collect::<String>();
+    let path = private_stage_root.join(format!(".cloudsync-v2-unclaimed-{name}"));
+    let mut file = security::open_move_locked(&path, true)?;
+    security::private_file_locked(&file)?;
+    let id = security::locked_id(&file)?;
+    let mut whole =
+        DigestBounded::new(&mut file, group.original.size).with_advertised(plan.hashes());
     for part in &group.parts {
         permit(store, expected)?;
         ensure!(
@@ -181,11 +252,24 @@ pub(crate) fn read_verified_wire(
     }
     whole.flush()?;
     whole.finish(group.original.size, &group.original.id)?;
+    file.sync_all()?;
+    root.verify()?;
+    security::private_file_locked(&file)?;
+    ensure!(
+        security::locked_id(&file)? == id && file.metadata()?.len() == group.original.size,
+        "private verified stage changed"
+    );
+    security::locked_path_matches(&file, &path)?;
+    file.seek(SeekFrom::Start(0))?;
     permit(store, expected)?;
     Ok(VerifiedWireV2 {
         role,
         size: group.original.size,
         digest: group.original.id.clone(),
+        root,
+        path,
+        id,
+        file,
     })
 }
 
@@ -394,11 +478,12 @@ mod tests {
         store: &FixtureStore,
         key: &ChunkManifestCodecV2,
         manifest: &ChunkManifestV2,
-    ) -> Result<(Result<VerifiedWireV2>, Vec<u8>)> {
+    ) -> Result<(Result<(WireRoleV2, u64, String)>, Vec<u8>)> {
         let sealed = key.seal(manifest, &manifest.context, limits())?;
-        let stage = tempfile::tempdir()?;
-        let p = stage.path().join("unclaimed-wire");
-        let mut out = OpenOptions::new().write(true).create_new(true).open(&p)?;
+        let owned = tempfile::tempdir()?;
+        let private = owned.path().join("private-unclaimed");
+        security::create_private(&private)?;
+        let root = private.canonicalize()?;
         let result = read_verified_wire(
             store,
             key,
@@ -406,12 +491,36 @@ mod tests {
             &manifest.context,
             WireRoleV2::Data,
             limits(),
-            &mut out,
+            &root,
         );
-        out.sync_all()?;
-        drop(out);
-        // This file is strictly synthetic and never a published destination.
-        Ok((result, fs::read(&p)?))
+        match result {
+            Ok(mut wire) => {
+                let proof = (wire.role(), wire.size(), wire.digest().to_owned());
+                let mut bytes = Vec::new();
+                wire.read_to_end(&mut bytes)?;
+                drop(wire);
+                Ok((Ok(proof), bytes))
+            }
+            Err(error) => {
+                // Inspect only this newly-created synthetic fixture's private
+                // retained file after the failed adapter returned no handle.
+                let entries = fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()?;
+                ensure!(entries.len() <= 1, "unexpected synthetic stage census");
+                let bytes = if let Some(entry) = entries.first() {
+                    ensure!(
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".cloudsync-v2-unclaimed-"),
+                        "foreign fixture stage"
+                    );
+                    fs::read(entry.path())?
+                } else {
+                    Vec::new()
+                };
+                Ok((Err(error), bytes))
+            }
+        }
     }
     fn rclone_recipe(small: bool) -> WireRecipeV2 {
         WireRecipeV2::RcloneSimpleJson {
@@ -450,9 +559,9 @@ mod tests {
             let store = FixtureStore::new(&m.context, &objects, Fault::None)?;
             let (verified, actual) = read_owned_stage(&store, &key, &m)?;
             let verified = verified?;
-            assert_eq!(verified.role(), WireRoleV2::Data);
-            assert_eq!(verified.size(), bytes.len() as u64);
-            assert_eq!(verified.digest(), hash(&bytes));
+            assert_eq!(verified.0, WireRoleV2::Data);
+            assert_eq!(verified.1, bytes.len() as u64);
+            assert_eq!(verified.2, hash(&bytes));
             assert_eq!(actual, bytes);
             assert_eq!(
                 store.calls.get(),
@@ -503,6 +612,28 @@ mod tests {
         let (result, stage) = read_owned_stage(&store, &key, &bad_whole)?;
         assert!(result.is_err());
         assert_eq!(stage, bytes);
+        // Matching planned/actual marker bytes are not evidence that their
+        // advertised whole-wire hashes are true; independently hash data.
+        for kind in 0..3 {
+            let mut hashes = chunk::WireHashes::default();
+            match kind {
+                0 => hashes.md5 = Some("a".repeat(32)),
+                1 => hashes.sha1 = Some("b".repeat(40)),
+                _ => hashes.sha256 = Some("c".repeat(64)),
+            }
+            let recipe = WireRecipeV2::OpenListFolder {
+                part_bytes: 64,
+                prefix: "[openlist_chunk]".into(),
+                suffix: "".into(),
+                large_only: false,
+                hashes,
+            };
+            let (manifest, objects) = fixture(&bytes, recipe)?;
+            let store = FixtureStore::new(&manifest.context, &objects, Fault::None)?;
+            let (result, stage) = read_owned_stage(&store, &key, &manifest)?;
+            assert!(result.is_err());
+            assert_eq!(stage, bytes);
+        }
         // A partial or even full failed private stage is never verified.
         Ok(())
     }
