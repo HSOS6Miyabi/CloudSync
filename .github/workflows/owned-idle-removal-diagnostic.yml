@@ -1,15 +1,15 @@
-name: Owned idle workspace removal CF origin and HRESULT diagnostic (x64)
+name: Owned idle workspace removal CF held BASIC diagnostic (x64)
 on:
   push:
-    branches: [review/hosted-idle-removal-cf-origin-744ebc9]
+    branches: [review/hosted-idle-removal-cf-handle-basic-8faa3e0]
 permissions:
   contents: read
 concurrency:
-  group: owned-idle-removal-cf-origin-diagnostic-${{ github.ref }}
+  group: owned-idle-removal-cf-handle-basic-diagnostic-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   idle-removal:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-idle-removal-cf-origin-744ebc9' && github.event_name == 'push'
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-idle-removal-cf-handle-basic-8faa3e0' && github.event_name == 'push'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -17,7 +17,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-idle-removal-cf-origin-744ebc9' -or $env:GITHUB_EVENT_NAME -cne 'push') {
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-idle-removal-cf-handle-basic-8faa3e0' -or $env:GITHUB_EVENT_NAME -cne 'push') {
             throw 'Exact repository push branch required'
           }
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
@@ -48,10 +48,10 @@ jobs:
           $head = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
           $parent = git rev-parse HEAD^
-          if ($LASTEXITCODE -ne 0 -or $parent -cne '744ebc9d3809a55385c758e4054a24498d9c7f1a') { throw 'Unexpected diagnostic source parent' }
+          if ($LASTEXITCODE -ne 0 -or $parent -cne '8faa3e0bd00a56541efa2bf765a2eddb2f69bd5e') { throw 'Unexpected diagnostic source parent' }
           $changed = @(git diff --name-only HEAD^ HEAD)
           if ($LASTEXITCODE -ne 0 -or $changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/owned-idle-removal-diagnostic.yml') { throw 'Unexpected source change' }
-          Write-Output 'OWNED_IDLE_CF_ORIGIN_SOURCE_744EBC9_VERIFIED'
+          Write-Output 'OWNED_IDLE_CF_HANDLE_BASIC_SOURCE_8FAA3E0_VERIFIED'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
