@@ -2,7 +2,16 @@ use super::{run,Action,Compression,MASTER_ENV,ManagedSession};
 use crate::managed_local_security;
 use std::{fs,path::{Path,PathBuf},process::{Command,Stdio}};
 const MASTER:&str="synthetic auto managed sync master";
-fn root()->PathBuf{let mut b=[0u8;8];getrandom::fill(&mut b).unwrap();let r=std::env::temp_dir().join(format!("dot-cs-managed-sync-{}-{:x}",std::process::id(),u64::from_le_bytes(b)));fs::create_dir(&r).unwrap();fs::create_dir(r.join("workspace-a")).unwrap();fs::create_dir(r.join("workspace-b")).unwrap();r}
+fn root()->PathBuf{fixture_root(false)}
+// A materialized download is a hard link from the managed private stage.
+// Its inherited ACL stays with the file. A replacement and the independent
+// race candidate must inherit that same ACL even under a user-only TEMP.
+fn fixture_root(match_stage_acl:bool)->PathBuf{
+ let mut b=[0u8;8];getrandom::fill(&mut b).unwrap();
+ let r=std::env::temp_dir().join(format!("dot-cs-managed-sync-{}-{:x}",std::process::id(),u64::from_le_bytes(b)));
+ if match_stage_acl{managed_local_security::create_private(&r).unwrap()}else{fs::create_dir(&r).unwrap()}
+ fs::create_dir(r.join("workspace-a")).unwrap();fs::create_dir(r.join("workspace-b")).unwrap();r
+}
 fn bytes(label:&str,n:usize)->Vec<u8>{format!("synthetic sync actual {label}\r\n").as_bytes().iter().cycle().copied().take(n).collect()}
 #[test]fn sync_worker(){
  let Some(p)=std::env::var_os("CS_OWN_SYNC_ROOT")else{return};let r=PathBuf::from(p).canonicalize().unwrap();assert_eq!(r.parent(),Some(std::env::temp_dir().canonicalize().unwrap().as_path()));assert!(r.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-")));
@@ -228,7 +237,7 @@ fn managed_sync_legacy_recipe_absent_without_candidate_holds(){check_legacy_reci
  #[test]fn managed_sync_real_rename_unknown_preserves_pending_and_versions(){for (mode,published) in [("unknown-old-moved-b",false),("unknown-new-published-b",true)]{check_rename_unknown(mode,published,false);}}
  #[test]fn managed_sync_recovery_rename_unknown_preserves_pending(){check_rename_unknown("unknown-old-moved-b",false,true);}
  fn check_rename_unknown(mode:&str,published:bool,recovery_fault:bool){
-   let r=root();worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();
+   let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();
    let first=bytes("old rollback retained",8195);let newer=bytes("new stage retained",8201);fs::write(&a,&first).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);assert_eq!(fs::read(&b).unwrap(),first);
    let old_id=managed_local_security::identity(&b,false).unwrap();let acl=managed_local_security::acl_fingerprint(&b).unwrap();let index=r.join("workspace-b/.cloudsync-managed-state/index.sqlite");
    let inspect=||{let db=rusqlite::Connection::open(&index).unwrap();let base:(String,i64,Option<String>)=db.query_row("SELECT digest,size,local_id FROM baseline WHERE path='course/file.txt'",[],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?))).unwrap();let rows:Vec<String>=db.prepare("SELECT body FROM pending ORDER BY k").unwrap().query_map([],|x|x.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();(base,rows)};
@@ -303,11 +312,20 @@ fn managed_sync_noop_100_small_files_reports_actual_operation_counts(){
 fn managed_sync_held_ack_same_bytes_different_file_id_race(){
  let temp=std::env::temp_dir().canonicalize().unwrap();managed_local_security::private_dir(&temp).unwrap();
  for before in [true,false]{
-  let r=root();worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");
+  let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");
   fs::create_dir(a.parent().unwrap()).unwrap();let old=bytes("ack race old archive",8195);let new=bytes("ack race new same-content generation",8201);
   fs::write(&a,&old).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
   worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);assert_eq!(fs::read(&b).unwrap(),old);
   let old_id=managed_local_security::identity(&b,false).unwrap();let acl=managed_local_security::acl_fingerprint(&b).unwrap();
+  // Verify the actual empty sibling and candidate creation contexts before
+  // arming either fault. Delete only through the still-held fresh handles.
+  for parent in [b.parent().unwrap(),r.as_path()]{
+   let probe=parent.join("ack-inheritance-probe.tmp");
+   let f=managed_local_security::open_move_locked(&probe,true).unwrap();
+   assert_eq!(managed_local_security::acl_fingerprint_handle(&f).unwrap(),acl,"fixture inheritance differs from downloaded file");
+   managed_local_security::delete_locked(&f).unwrap();drop(f);
+   assert_eq!(fs::symlink_metadata(&probe).unwrap_err().kind(),std::io::ErrorKind::NotFound);
+  }
   let index=r.join("workspace-b/.cloudsync-managed-state/index.sqlite");
   let inspect=||{
    let db=rusqlite::Connection::open(&index).unwrap();

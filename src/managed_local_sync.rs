@@ -366,7 +366,18 @@
      Plan::Adopt(_)=>{if self.finish_sync(&mut db,canonical)?{report.adopted+=1}else{report.deferred.push(path.clone())}},
      Plan::Copy{from:Side::Local,content,..}=>{let logical_id=f.as_ref().map(|f|f.id.clone()).map_or_else(random_id,Ok)?;let recipe=self.legacy_write_recipe(canonical,&logical_id)?;let r=Upload{path:canonical.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,canonical,false)?),recipe:Some(recipe)};db.save_upload(&r)?;if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(path.clone());}},
      Plan::Copy{from:Side::Remote,expected:None,..}=>{match self.execute(Action::Get{path:canonical.to_owned()}){Ok(_)=>{if self.finish_sync(&mut db,canonical)?{report.downloaded+=1}else{report.deferred.push(path.clone())}},Err(_)=>report.conflicts.push(path.clone())}},
-     Plan::Copy{from:Side::Remote,expected:Some(old),content}=>{if let Some(f)=f.as_ref(){match self.remote_replace(&mut db,canonical,&old,&content,&f.id){Ok(true)=>report.local_updates+=1,Ok(false)=>report.conflicts.push(path.clone()),Err(_)=>report.deferred.push(path.clone())}}else{report.deferred.push(path.clone())}},
+     Plan::Copy{from:Side::Remote,expected:Some(old),content}=>{if let Some(f)=f.as_ref(){let replacement=self.remote_replace(&mut db,canonical,&old,&content,&f.id);
+      #[cfg(test)]
+      if FIXTURE_POST_RENAME_UNKNOWN.with(|slot|slot.borrow().as_ref().is_some_and(|(armed,_)|armed==canonical)){
+       // Preserve the first failure while the exact-path hook is still armed.
+       // The injected post-rename error consumes it and follows normal reporting.
+       match &replacement{
+        Err(e)=>anyhow::bail!("fixture replacement stopped before requested rename: {e:#}"),
+        Ok(false)=>anyhow::bail!("fixture replacement rejected before requested rename: check inherited ACL"),
+        Ok(true)=>anyhow::bail!("fixture replacement completed without requested rename"),
+       }
+      }
+      match replacement{Ok(true)=>report.local_updates+=1,Ok(false)=>report.conflicts.push(path.clone()),Err(_)=>report.deferred.push(path.clone())}}else{report.deferred.push(path.clone())}},
      Plan::Conflict=>report.conflicts.push(path.clone()),Plan::Deferred|Plan::Delete{..}=>report.deferred.push(path.clone()),
     }
    }
@@ -388,7 +399,7 @@
    ensure!(FIXTURE_POST_RENAME_UNKNOWN.with(|slot|slot.borrow().is_none()),"fixture already armed");
    FIXTURE_POST_RENAME_UNKNOWN.with(|slot|{slot.replace(Some((path.to_owned(),phase)));});
    let result=self.sync_once();let consumed=FIXTURE_POST_RENAME_UNKNOWN.with(|slot|slot.borrow_mut().take().is_none());
-   ensure!(consumed,"fixture did not reach real completed rename");Ok(serde_json::to_value(result?)?)
+   let report=result?;ensure!(consumed,"fixture did not reach real completed rename (conflicts={}, deferred={})",report.conflicts.len(),report.deferred.len());Ok(serde_json::to_value(report)?)
   }
   // Only the hard-coded owned fixture worker may arm this seam. The actual
   // recovery operation is a single existing pending row, not a workspace scan.
