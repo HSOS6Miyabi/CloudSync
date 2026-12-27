@@ -4832,7 +4832,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if((!value.empty()&&cleaned.empty())||cleaned.find_first_of(L"\r\n")!=std::wstring::npos)return {};
         return folder_path_input::unwrap_explorer_copy(std::move(cleaned));
     }
-    UIElement folder_field(TextBox const& box){
+    UIElement folder_field(TextBox const& box,wchar_t const* browseId,wchar_t const* browseName){
         box.AcceptsReturn(true);box.TextWrapping(TextWrapping::Wrap);
         box.MinHeight(64);box.MaxHeight(128);
         auto sanitizing=std::make_shared<bool>(false);
@@ -4871,7 +4871,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             ToolTipService::SetToolTip(field,box_value(hstring(cleaned)));
         });
-        auto row=Grid();row.ColumnSpacing(8);row.RowSpacing(4);row_def(row,GridUnitType::Auto);row_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);row.Children().Append(box);auto select=button(L"Browse…");select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);row.Children().Append(select);select.Click([this,box](auto&&,auto&&){safe([this,box]{browse(box);});});
+        auto row=Grid();row.ColumnSpacing(8);row.RowSpacing(4);row_def(row,GridUnitType::Auto);row_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);row.Children().Append(box);auto select=button(L"Browse…");Automation::AutomationProperties::SetAutomationId(select,hstring(browseId));Automation::AutomationProperties::SetName(select,ui::htr(browseName));select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);row.Children().Append(select);select.Click([this,box](auto&&,auto&&){safe([this,box]{browse(box);});});
         Grid::SetRow(pathHint,1);Grid::SetColumnSpan(pathHint,2);row.Children().Append(pathHint);return row;
     }
     static std::wstring friendly_storage_summary(StorageJson const& json){
@@ -6327,11 +6327,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 
         step(L"3 · Local folder and options");
         s->root=TextBox();s->root.Header(box_value(ui::htr(L"Local folder")));s->root.PlaceholderText(L"C:\\Users\\You\\Documents\\WPS 365");s->root.Text(root.Text());
-        Automation::AutomationProperties::SetAutomationId(s->root,L"WpsSetupLocalFolder");
-        s->form.Children().Append(folder_field(s->root));s->root.MinHeight(44);s->root.MaxHeight(96);
+        Automation::AutomationProperties::SetAutomationId(s->root,L"WpsSetupLocalFolder");Automation::AutomationProperties::SetName(s->root,ui::htr(L"Local folder"));
+        s->form.Children().Append(folder_field(s->root,L"WpsSetupBrowseLocalFolder",L"Browse for the local sync folder"));s->root.MinHeight(44);s->root.MaxHeight(96);
         s->state=TextBox();s->state.Header(box_value(ui::htr(L"Index directory (stores synchronization state)")));s->state.Text(state.Text());
-        Automation::AutomationProperties::SetAutomationId(s->state,L"WpsSetupStateFolder");
-        s->form.Children().Append(folder_field(s->state));s->state.MinHeight(44);s->state.MaxHeight(96);
+        Automation::AutomationProperties::SetAutomationId(s->state,L"WpsSetupStateFolder");Automation::AutomationProperties::SetName(s->state,ui::htr(L"Index directory (stores synchronization state)"));
+        s->form.Children().Append(folder_field(s->state,L"WpsSetupBrowseIndexFolder",L"Browse for the index directory"));s->state.MinHeight(44);s->state.MaxHeight(96);
         auto autoIndex=std::make_shared<bool>(setup_ui::default_index_selected(std::wstring(s->root.Text()),std::wstring(s->state.Text())));
         auto updatingIndex=std::make_shared<bool>(false);
         auto refreshIndex=[s,autoIndex,updatingIndex]{
@@ -8116,13 +8116,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         detailsHost.Children().Append(providerRecycleCard);
         if(cloudPreview.card)detailsHost.Children().Append(cloudPreview.card);
         if(previewCapabilityCard)detailsHost.Children().Append(previewCapabilityCard);
-        auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(ui::htr(L"CloudSync folder")));root.Text(hstring(load_setting(L"Root")));folders.Children().Append(folder_field(root));root.MinHeight(44);
+        auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(ui::htr(L"CloudSync folder")));root.Text(hstring(load_setting(L"Root")));Automation::AutomationProperties::SetAutomationId(root,L"SettingsLocalFolder");Automation::AutomationProperties::SetName(root,ui::htr(L"CloudSync folder"));folders.Children().Append(folder_field(root,L"SettingsBrowseLocalFolder",L"Browse for the local sync folder"));root.MinHeight(44);
         state=TextBox();state.Header(box_value(ui::htr(L"Index directory")));
         auto savedIndex=load_setting(L"State");
         auto autoAccountIndex=std::make_shared<bool>(setup_ui::default_index_selected(std::wstring(root.Text()),savedIndex));
         auto updatingAccountIndex=std::make_shared<bool>(false);
         state.Text(hstring(*autoAccountIndex?setup_ui::default_index_directory(std::wstring(root.Text())):savedIndex));
-        folders.Children().Append(folder_field(state));state.MinHeight(44);
+        Automation::AutomationProperties::SetAutomationId(state,L"SettingsIndexFolder");Automation::AutomationProperties::SetName(state,ui::htr(L"Index directory"));folders.Children().Append(folder_field(state,L"SettingsBrowseIndexFolder",L"Browse for the index directory"));state.MinHeight(44);
         auto refreshAccountIndex=[this,autoAccountIndex,updatingAccountIndex]{
             if(!*autoAccountIndex||folder_path_has_line_break(root.Text()))return;
             *updatingAccountIndex=true;state.Text(hstring(setup_ui::default_index_directory(std::wstring(root.Text()))));*updatingAccountIndex=false;
@@ -9759,6 +9759,29 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 bool menuHasWizard=false;
                 for(auto const& item:settingsMenu.Items())if(auto menuItem=item.try_as<MenuFlyoutItem>())if(std::wstring(menuItem.Text())==ui::tr(L"Setup wizard"))menuHasWizard=true;
                 if(!menuHasWizard)throw std::runtime_error("Help & settings menu has no Setup wizard command");
+                // The two folder fields must expose distinct semantic Browse
+                // actions, without changing the visible button text or path value.
+                auto verifyFolderBrowse=[&](Grid const& row,TextBox const& field,wchar_t const* fieldId,wchar_t const* browseId,wchar_t const* browseName){
+                    if(!row||row.Children().Size()!=3||row.Children().GetAt(0).try_as<TextBox>()!=field||field.TextWrapping()!=TextWrapping::Wrap||
+                        AutomationProperties::GetAutomationId(field)!=hstring(fieldId))
+                        throw std::runtime_error("folder path field lost its exact semantic identity");
+                    auto browse=row.Children().GetAt(1).try_as<Button>();
+                    if(!browse||buttonText(browse)!=ui::tr(L"Browse…")||AutomationProperties::GetAutomationId(browse)!=hstring(browseId)||
+                        AutomationProperties::GetName(browse)!=ui::htr(browseName))throw std::runtime_error("folder Browse action has incorrect semantic identity");
+                };
+                verifyFolderBrowse(root.Parent().try_as<Grid>(),root,L"SettingsLocalFolder",L"SettingsBrowseLocalFolder",L"Browse for the local sync folder");
+                verifyFolderBrowse(state.Parent().try_as<Grid>(),state,L"SettingsIndexFolder",L"SettingsBrowseIndexFolder",L"Browse for the index directory");
+                // Exercise the same WPS folder-field controls without opening a
+                // login window or reading any saved WPS configuration/session.
+                for(bool index:{false,true}){
+                    auto field=TextBox();field.Text(L"C:\\synthetic-folder");auto before=field.Text();
+                    auto fieldId=index?L"WpsSetupStateFolder":L"WpsSetupLocalFolder";
+                    auto browseId=index?L"WpsSetupBrowseIndexFolder":L"WpsSetupBrowseLocalFolder";
+                    auto browseName=index?L"Browse for the index directory":L"Browse for the local sync folder";
+                    AutomationProperties::SetAutomationId(field,fieldId);
+                    auto row=folder_field(field,browseId,browseName).as<Grid>();verifyFolderBrowse(row,field,fieldId,browseId,browseName);
+                    if(field.Text()!=before)throw std::runtime_error("folder semantic identity changed synthetic path data");
+                }
                 // Layout-only regression on a separate wizard in the existing smoke
                 // window. The synthetic host cannot start an agent or write a profile.
                 {
