@@ -2,12 +2,12 @@
 # after an actual installed package and clear machine census. It uses a real
 # installed CloudSync server/client, synthetic local bytes, and no user roots.
 function Invoke-OwnedMachineCloudFilesGate(
-    [string]$InstallDirectory,[string]$EvidenceDirectory,[scriptblock]$OnProtectedUninstall
+    [string]$InstallDirectory,[string]$EvidenceDirectory,[scriptblock]$OnProtectedUninstall,[switch]$FreshBasic
 ){
     if(!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted'){throw 'Disposable machine only'}
     $expected=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
     if($InstallDirectory -ine $expected){throw 'Only actual fixed machine install'}
-    if(!$OnProtectedUninstall){throw 'Missing real uninstaller refusal callback'}
+    if(!$FreshBasic -and !$OnProtectedUninstall){throw 'Missing real uninstaller refusal callback'}
     $agent=(Assert-Ordinary (Join-Path $InstallDirectory 'cloudsync.exe') $false).FullName
     $agentHash=(Get-FileHash -LiteralPath $agent).Hash
     $base=[Environment]::GetFolderPath('UserProfile')
@@ -176,6 +176,7 @@ public static class CsInstalledCfFixtureNative {
             Assert-SnapshotEqual $indexPin (File-Pin $sentinel) "$Phase index bytes"
         }
         [void](Write-OwnJson 'registered-root-proof.json' ([ordered]@{fixture=$fixture;root=$rootBefore;leaf=$leafBefore;remote=$remotePin;local=$localPin;index=$indexPin;census=$j}))
+        if(!$FreshBasic){
         & $OnProtectedUninstall
         $rootAfter=[CsInstalledCfFixtureNative]::Read($local,$false);$leafAfter=[CsInstalledCfFixtureNative]::Read($leaf,$true)
         if(($rootAfter|ConvertTo-Json -Compress) -cne ($rootBefore|ConvertTo-Json -Compress) -or ($leafAfter|ConvertTo-Json -Compress) -cne ($leafBefore|ConvertTo-Json -Compress)){throw 'Uninstall refusal changed registered root or leaf'}
@@ -189,6 +190,7 @@ public static class CsInstalledCfFixtureNative {
         Assert-OwnOriginalBytes 'offline detach refusal'
         $held=Run-FixtureCli @('machine-uninstall-census') 'post-offline-detach-hold-census'
         Assert-CensusState $held.Out $held.Code 1 'hold' 1 1 $true
+        }else{Assert-OwnOriginalBytes 'initial fixture before reconnect'}
         $server=Start-OwnServer $port 'reconnect';Wait-OwnServer $server $port
         $detach=Run-FixtureCli @('detach','--root',$local,'--server',$url) 'own-real-online-detach'
         if($detach.Code -ne 0 -or $detach.Out.Trim() -cne 'DETACH OK'){throw 'Own online detach not proved'}
@@ -199,7 +201,7 @@ public static class CsInstalledCfFixtureNative {
         $clear=Run-FixtureCli @('machine-uninstall-census') 'after-detach-census'
         Assert-Census $clear.Out $clear.Code
         [void](Write-OwnJson 'detached-root-leaf-proof.json' ([ordered]@{fixture=$fixture;root=$rootDone;leaf=$leafDone;localBytes=File-Pin $leaf;remote=File-Pin $remoteFile;sentinel=File-Pin $sentinel;formal='ACTUAL_INSTALLED_CF_LIFECYCLE_PASS_BEFORE_FINAL_UNINSTALL'}))
-        Write-Host "PASS actual installed CF root/leaf, witness-only refusal, bytes-restored detach; retained $fixture"
+        if($FreshBasic){Write-Host 'PASS initial actual installed CF root/leaf and bytes-restored detach; desktop UI not exercised'}else{Write-Host "PASS actual installed CF root/leaf, witness-only refusal, bytes-restored detach; retained $fixture"}
         return [pscustomobject]@{Fixture=$fixture;Root=$local;Leaf=$leaf;RootPhysicalId=$rootDone.PhysicalId;LeafPhysicalId=$leafDone.PhysicalId;PreservedFiles=@(
           [pscustomobject]@{Path=$leaf;Pin=(File-Pin $leaf)},
           [pscustomobject]@{Path=$remoteFile;Pin=(File-Pin $remoteFile)},
