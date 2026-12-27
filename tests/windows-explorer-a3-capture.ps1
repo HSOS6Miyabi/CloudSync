@@ -77,20 +77,22 @@ function Shoot($Folder,$Names,$Stage,$Label,$Mode,$Size){
  [void][A3Window]::ShowWindow($ownedHwnd,3);[void][A3Window]::BringWindowToTop($ownedHwnd);[void][A3Window]::SetForegroundWindow($ownedHwnd)
  [void](WaitActual {[A3Window]::GetForegroundWindow() -eq $ownedHwnd} 3)
  $ae=[Windows.Automation.AutomationElement]::FromHandle($ownedHwnd)
- $visible=@()
- foreach($name in $Names){
-  if(!(Test-Path -LiteralPath (Join-Path $Folder $name))){throw 'Actual screenshot target missing'}
-  $shellItem=$doc.Folder.ParseName($name)
-  if(!$shellItem -or (Normal $shellItem.Path) -ne (Normal (Join-Path $Folder $name))){throw "Actual folder item path mismatch"}
-  $display=[string]$shellItem.Name
-  $cond=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,$display)
-  $row=WaitActual { @($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0})|Select-Object -First 1 } 3
-  $visible+=$name
- }
- $headers=@();$statusVisible=$true;$resizeFailed=$false
+ $headers=@();$statusVisible=$true;$resizeFailed=$false;$columnSetupFailed=$false;$statusNames=@('Status','Availability status','状态','可用性状态')
  if($Mode -eq 4){
   $cond=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::HeaderItem)
-  $status=@($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen -and $_.Current.Name -in @('Status','状态')})
+  $status=@($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen -and $_.Current.Name -in $statusNames})
+  # Reuse the external A3 scoped IColumnManager implementation only when
+  # Status is absent or too narrow. It changes view columns, not item state.
+  if($status.Count -ne 1 -or $status[0].Current.BoundingRectangle.Width -lt 160){
+   try{
+    if(!(CurrentWindow $Folder)){throw 'Folder changed before column setup'}
+    if(-not ('CloudSyncA3Native' -as [type])){. "$PSScriptRoot/windows-explorer-native-status-observation.ps1"}
+    if(![CloudSyncA3Native]::EnableStatusColumns($window)){$columnSetupFailed=$true}
+    Start-Sleep -Milliseconds 200
+    if(!(CurrentWindow $Folder)){throw 'Folder changed after column setup'}
+    $status=@($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen -and $_.Current.Name -in $statusNames})
+   }catch{$columnSetupFailed=$true}
+  }
   # Optional semantic UIA resize only, never global pointer or keyboard.
   if($status.Count -eq 1 -and $status[0].Current.BoundingRectangle.Width -lt 160){
    $pattern=$null
@@ -99,19 +101,44 @@ function Shoot($Folder,$Names,$Stage,$Label,$Mode,$Size){
    }
   }
   $headers=@($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen}|ForEach-Object{@{name=$_.Current.Name;width=$_.Current.BoundingRectangle.Width}})
-  $statusVisible=@($headers|Where-Object{$_.name -in @('Status','状态') -and $_.width -gt 0}).Count -gt 0
+  $statusVisible=@($headers|Where-Object{$_.name -in $statusNames -and $_.width -gt 0}).Count -gt 0
+ }
+ $visible=@();$rowBounds=@()
+ foreach($name in $Names){
+  if(!(Test-Path -LiteralPath (Join-Path $Folder $name))){throw 'Actual screenshot target missing'}
+  $shellItem=$doc.Folder.ParseName($name)
+  if(!$shellItem -or (Normal $shellItem.Path) -ne (Normal (Join-Path $Folder $name))){throw "Actual folder item path mismatch"}
+  # Require a unique visible data row from this owned Explorer process,
+  # using its exact COM-resolved display name or exact filename.
+  $displayNames=@([string]$shellItem.Name,$name)|Select-Object -Unique
+  $row=WaitActual {
+   foreach($display in $displayNames){
+    try{
+     $cond=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,$display)
+     $rows=@($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{
+      !$_.Current.IsOffscreen -and $_.Current.ProcessId -eq $ownedPid -and $_.Current.ControlType -in @([Windows.Automation.ControlType]::ListItem,[Windows.Automation.ControlType]::DataItem) -and
+      $_.Current.BoundingRectangle.Width -gt 0 -and $_.Current.BoundingRectangle.Height -gt 0
+     })
+     if($rows.Count -eq 1){return $rows[0]}
+    }catch [Windows.Automation.ElementNotAvailableException]{}
+   }
+  } 8
+  $rr=$row.Current.BoundingRectangle
+  $rowBounds+=@{name=$name;x=$rr.Left;y=$rr.Top;width=$rr.Width;height=$rr.Height}
+  $visible+=$name
  }
  $r=New-Object A3Window+RECT;if([A3Window]::DwmGetWindowAttribute($ownedHwnd,9,[ref]$r,16) -ne 0){throw 'Actual Explorer bounds unavailable'}
  $b=[Windows.Forms.Screen]::FromHandle($ownedHwnd).Bounds
  # Maximized Win32 window may extend invisible borders; crop to physical screen.
  $left=[Math]::Max($r.Left,$b.Left);$top=[Math]::Max($r.Top,$b.Top);$width=[Math]::Min($r.Right,$b.Right)-$left;$height=[Math]::Min($r.Bottom,$b.Bottom)-$top
  if($width -lt 640 -or $height -lt 480){throw 'Actual visible desktop too small'}
+ foreach($rowRect in $rowBounds){if([Math]::Min($rowRect.x+$rowRect.width,$left+$width)-le[Math]::Max($rowRect.x,$left) -or [Math]::Min($rowRect.y+$rowRect.height,$top+$height)-le[Math]::Max($rowRect.y,$top)){throw "Actual data row outside captured window: $($rowRect.name)"}}
  Start-Sleep -Milliseconds 100
  if([A3Window]::GetForegroundWindow() -ne $ownedHwnd -or !(CurrentWindow $Folder)){throw 'Explorer lost foreground before screenshot'}
  $png=Join-Path $control "$Stage-$Label.png";$bmp=New-Object Drawing.Bitmap $width,$height;$g=[Drawing.Graphics]::FromImage($bmp)
  try{$g.CopyFromScreen($left,$top,0,0,[Drawing.Size]::new($width,$height));$bmp.Save($png,[Drawing.Imaging.ImageFormat]::Png)}finally{$g.Dispose();$bmp.Dispose()}
  if([A3Window]::GetForegroundWindow() -ne $ownedHwnd -or !(CurrentWindow $Folder)){throw 'Explorer lost foreground during screenshot'}
- return @{png=[IO.Path]::GetFileName($png);sha256=(Get-FileHash -LiteralPath $png -Algorithm SHA256).Hash;view=[int]$doc.CurrentViewMode;iconSize=[int]$doc.IconSize;visible=$visible;headers=$headers;statusVisible=$statusVisible;resizeFailed=$resizeFailed;window=("{0:X}" -f $ownedHwnd.ToInt64());pid=$ownedPid;width=$width;height=$height}
+ return @{png=[IO.Path]::GetFileName($png);sha256=(Get-FileHash -LiteralPath $png -Algorithm SHA256).Hash;view=[int]$doc.CurrentViewMode;iconSize=[int]$doc.IconSize;visible=$visible;headers=$headers;rowBounds=$rowBounds;statusVisible=$statusVisible;resizeFailed=$resizeFailed;columnSetupFailed=$columnSetupFailed;window=("{0:X}" -f $ownedHwnd.ToInt64());pid=$ownedPid;width=$width;height=$height}
 }
 $oldEnv=@{}
 foreach($name in @('CLOUDSYNC_CFAPI_TEST','CLOUDSYNC_EXPLORER_TEST','CLOUDSYNC_DESKTOP_ICON_EXE','CLOUDSYNC_A3_CONTROL','CLOUDSYNC_A3_NONCE')){$oldEnv[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
