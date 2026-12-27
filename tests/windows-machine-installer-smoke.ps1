@@ -277,21 +277,28 @@ function Save-Evidence([string]$Name,$Value){
  $f=[IO.File]::Open((Join-Path $EvidenceDirectory $Name),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
  try{$bytes=[Text.UTF8Encoding]::new($false).GetBytes(($Value|ConvertTo-Json -Depth 12));$f.Write($bytes)}finally{$f.Dispose()}
 }
+$lifecyclePhase='machine_entry_gate'
 try{
  $admin=([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
  $existing=(Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $userData) -or (Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $desktopShortcut) -or (Key-Present $machine 'Software\CloudSync') -or (Key-Present $user 'Software\CloudSync') -or (Key-Present $machine $uninstallKey) -or (Key-Present $user $uninstallKey)
  foreach($k in $comKeys){if((Key-Present $machine $k) -or (Key-Present $user $k)){$existing=$true}}
  Assert-EntryGate ([bool]$RunDisposableMachine) $ExpectedComputerName $env:COMPUTERNAME $admin $existing (Known-Processes)
+ $lifecyclePhase='setup_artifact_identity'
  $setupItem=Assert-Ordinary $Setup $false
  if($setupItem.Name -notmatch '^CloudSync-Setup-[\w.-]+-(x64|arm64)\.exe$' -or (Get-FileHash -LiteralPath $setupItem.FullName).Hash -ne $SetupSHA256){throw 'Artifact mismatch'}
+ $lifecyclePhase='setup_signing_gate'
  $publisher=$null
  if($RequireSigning){$sig=Get-AuthenticodeSignature -LiteralPath $setupItem.FullName;if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate){throw 'Invalid setup signature'};$publisher=$sig.SignerCertificate.Thumbprint}
+ $lifecyclePhase='evidence_scope'
  if(![IO.Path]::IsPathFullyQualified($EvidenceDirectory) -or (Test-Path -LiteralPath $EvidenceDirectory)){throw 'Fresh absolute evidence required'}
  [void](Assert-Ordinary (Split-Path -Parent $EvidenceDirectory) $true);[void](New-Item -ItemType Directory -Path $EvidenceDirectory -ErrorAction Stop)
+ $lifecyclePhase='before_install_snapshot'
  $before=Snapshot;Save-Evidence 'machine-before.json' $before
  $setupArgs=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=3010','/LANG=english')
+ $lifecyclePhase='initial_install_invoke'
  $log=Join-Path $EvidenceDirectory 'install.log'
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'install'
+ $lifecyclePhase='initial_install_exit'
  if($code -ne 0){
   $diagnostic=[ordered]@{stage='unknown';helper='none';child_exit=-1}
   $generationPhase='unknown'
@@ -312,50 +319,73 @@ try{
   }
   throw "Install exit $code; no retry/restart"
  }
+ $lifecyclePhase='installed_snapshot'
  $installed=Snapshot;Save-Evidence 'machine-installed.json' $installed
+ $lifecyclePhase='installed_ownership_contract'
  if(!$installed.marker -or $installed.installDirectory -ine $install -or !$installed.generation -or $installed.pending -or !$installed.uninstallEntry -or !$installed.shortcut -or !$installed.desktopShortcut -or !$installed.admissionLock -or $installed.currentUserSettingsPresent){throw 'Machine ownership contract not satisfied'}
+ $lifecyclePhase='installed_generation_manifest'
  if(!$installed.generationManifest -or $installed.generationManifest.sha256 -ine $installed.generation){throw 'Generation marker/manifest mismatch'}
+ $lifecyclePhase='installed_com_generation'
  foreach($id in $ids){$leaf=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};$expected=Join-Path $install "shell-generations\$($installed.generation)\$leaf";if($installed.com[$id] -ine $expected -or !(File-Pin $expected)){throw 'COM generation mismatch'}}
+ $lifecyclePhase='installed_signer'
  if($publisher){
   foreach($leaf in 'CloudSyncDesktop.exe','cloudsync.exe','unins000.exe',"shell-generations\$($installed.generation)\CloudSyncShell.dll","shell-generations\$($installed.generation)\CloudSyncShellHost.exe","shell-generations\$($installed.generation)\CloudSyncThumbnail.dll"){
    $sig=Get-AuthenticodeSignature -LiteralPath (Join-Path $install $leaf)
    if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Thumbprint -ne $publisher){throw 'Installed signer/timestamp differs'}
   }
  }
+ $lifecyclePhase='installed_census'
  $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
  Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
+ $lifecyclePhase='installed_census_snapshot'
  Assert-SnapshotEqual $installed (Snapshot) 'read-only census'
  # Exercise the normal existing-generation maintenance entry. It must refuse
  # a held real admission lock and not terminate processes or change machine
  # state; a later same-artifact reinstallation is not a distinct-generation
  # Explorer-loaded upgrade and is reported separately.
+ $lifecyclePhase='reinstall_lock_open'
  $upgradeLock=[IO.File]::Open((Join-Path $data 'MachineRegistrationV1\admission.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
  try{
+  $lifecyclePhase='reinstall_lock_acquire'
   $upgradeLock.Lock(0,1)
+  $lifecyclePhase='reinstall_denial_invoke'
   $log=Join-Path $EvidenceDirectory 'reinstall-busy.log'
   $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'reinstall-locked'
+  $lifecyclePhase='reinstall_denial_exit'
   if($code -eq 0 -or $code -eq 3010){throw 'Admission-denied reinstall unexpectedly proceeded'}
   $denialLog=Get-Content -LiteralPath $log -Raw -ErrorAction Stop
+  $lifecyclePhase='reinstall_denial_attribution'
   if($denialLog -notmatch 'CloudSync is in use or its machine admission lock is not ready'){throw 'Reinstall failure not attributable to admission denial'}
+  $lifecyclePhase='reinstall_denial_evidence'
   Save-Evidence 'reinstall-denial-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='machine admission denial'})
  }finally{$upgradeLock.Dispose()}
+ $lifecyclePhase='reinstall_denial_snapshot'
  Assert-SnapshotEqual $installed (Snapshot) 'reinstall admission denial'
  Save-Evidence 'machine-after-reinstall-denial.json' (Snapshot)
+ $lifecyclePhase='reinstall_artifact_recheck'
  $log=Join-Path $EvidenceDirectory 'reinstall.log'
  if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Original setup changed'}
+ $lifecyclePhase='reinstall_invoke'
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'same-generation-reinstall'
+ $lifecyclePhase='reinstall_exit'
  if($code -ne 0){throw "Reinstall exit $code; preserve evidence, no restart"}
+ $lifecyclePhase='reinstalled_snapshot'
  $reinstalled=Snapshot;Save-Evidence 'machine-reinstalled.json' $reinstalled
+ $lifecyclePhase='reinstalled_state_equality'
  foreach($key in 'marker','installDirectory','generation','pending','uninstallEntry','installTreePresent','machineStorePresent','currentUserSettingsPresent','com','verbs','shortcut','desktopShortcut','admissionLock','generationManifest'){
   Assert-SnapshotEqual $installed[$key] $reinstalled[$key] "reinstall stable $key"
  }
+ $lifecyclePhase='reinstalled_member_equality'
  foreach($name in 'cloudsync.exe','CloudSyncDesktop.exe','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){
   Assert-SnapshotEqual $installed.files[$name] $reinstalled.files[$name] "same-generation member $name"
  }
  $installed=$reinstalled
+ $lifecyclePhase='reinstalled_census'
  $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
  Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
+ $lifecyclePhase='reinstalled_census_snapshot'
  Assert-SnapshotEqual $installed (Snapshot) 'reinstalled read-only census'
+ $lifecyclePhase='optional_cf_gate'
  $cfProof=$null
  if($CloudFilesLifecycle){
   . "$PSScriptRoot/windows-machine-installed-cf-lifecycle.ps1"
@@ -374,18 +404,28 @@ try{
  }
  # Real admission lock; not a simulated CF root. Product must refuse removal
  # without mutating fixed app files, marker, COM and shortcuts.
+ $lifecyclePhase='uninstall_lock_open'
  $lock=[IO.File]::Open((Join-Path $data 'MachineRegistrationV1\admission.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
  try{
+  $lifecyclePhase='uninstall_denial_invoke'
   $lock.Lock(0,1);$log=Join-Path $EvidenceDirectory 'uninstall-busy.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($setupArgs+@("/LOG=$log")) 'uninstall-locked'
+  $lifecyclePhase='uninstall_denial_exit'
   if($code -eq 0 -or $code -eq 3010){throw 'Admission denial did not protect install'}
   $denialLog=Get-Content -LiteralPath $log -Raw -ErrorAction Stop
+  $lifecyclePhase='uninstall_denial_attribution'
   if($denialLog -notmatch 'CS_UNINSTALL blocked stage=exclusive-admission'){throw 'Uninstall failure not attributable to exclusive admission'}
+  $lifecyclePhase='uninstall_denial_evidence'
   Save-Evidence 'uninstall-denial-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='exclusive admission denial'})
  }finally{$lock.Dispose()}
+ $lifecyclePhase='uninstall_denial_snapshot'
  Assert-SnapshotEqual $installed (Snapshot) 'admission refusal';Save-Evidence 'machine-after-denial.json' (Snapshot)
+ $lifecyclePhase='uninstall_invoke'
  $log=Join-Path $EvidenceDirectory 'uninstall.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($setupArgs+@("/LOG=$log")) 'uninstall'
+ $lifecyclePhase='uninstall_exit'
  if($code -ne 0){throw "Uninstall exit $code; preserve evidence, no restart"}
+ $lifecyclePhase='uninstall_final_snapshot'
  $after=Snapshot;Save-Evidence 'machine-after.json' $after
+ $lifecyclePhase='uninstall_final_equality'
  Assert-SnapshotEqual $before $after 'ordinary uninstall post-state'
  if($CloudFilesLifecycle){
   if(!$cfProof -or @($cfProof.PreservedFiles).Count -ne 4){throw 'Missing real CF data-preservation receipt'}
@@ -397,4 +437,11 @@ try{
  }
  if($CloudFilesLifecycle){Write-Output 'PASS installed machine CF lifecycle: real root/leaf, witness-only refusal, own detach bytes, admission lock refusal and normal removal. Loaded distinct-generation Explorer and interactive cancel remain separate release gates.'}
  else{Write-Output 'PASS machine smoke only: fixed global install, same-generation reinstall, real census, admission refusals unchanged, normal removal. NOT full release acceptance.'}
+}catch{
+ # Keep the original failure and existing initial setup diagnostic. Only a
+ # fixed current phase is exposed on the normal machine-smoke path.
+ if(!$CloudFilesLifecycle){
+  try{Write-Output ('CS_MACHINE_LIFECYCLE_FAILURE phase='+$lifecyclePhase)}catch{}
+ }
+ throw
 }finally{$machine.Dispose();$user.Dispose()}
