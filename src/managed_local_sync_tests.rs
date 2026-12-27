@@ -303,6 +303,40 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  assert_eq!(worker(&r,"list-a"),list_before);assert_eq!(own_inventory(&r.join("repo")),repo_before);
  println!("MANAGED_SCOPED_FILE_FIXTURE root={}",r.display());
 }
+/// Focused independent witness for the fixed-file route's early pending
+/// admission fence. Neither a rerun of a two-workspace replacement fixture
+/// nor evidence that the shipping engine consumes an active scope.
+#[test]fn managed_scoped_fixed_file_pending_fence_preserves_exact_row_and_anchor(){
+ let r=fixture_root(true);worker(&r,"init-a");
+ let wa=r.join("workspace-a");let excluded=wa.join("Excluded/file.txt");
+ fs::create_dir(wa.join("Excluded")).unwrap();
+ write_owned(excluded.clone(),b"pending fence anchor").unwrap();
+ assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ write_owned(excluded.clone(),b"pending fence local version").unwrap();
+ assert_eq!(worker(&r,"stage-scoped-excluded-a")["staged"],true);
+ let state=wa.join(".cloudsync-managed-state");let index=state.join("index.sqlite");
+ let read_rows=||{
+   let db=rusqlite::Connection::open_with_flags(&index,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+   let anchor=db.query_row("SELECT logical_id,digest,size,local_id FROM baseline WHERE k='excluded/file.txt'",[],
+       |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,Option<String>>(3)?))).unwrap();
+   let pending=db.query_row("SELECT body,status FROM upload_outbox WHERE k='excluded/file.txt'",[],
+       |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).unwrap();
+   let outbox_count=db.query_row("SELECT count(*) FROM upload_outbox",[],|row|row.get::<_,i64>(0)).unwrap();
+   (anchor,pending,outbox_count)
+ };
+ let rows=read_rows();assert_eq!(rows.1.1,"pending");assert_eq!(rows.2,1);
+ let file_bytes=fs::read(&excluded).unwrap();let file_id=managed_local_security::identity(&excluded,false).unwrap();
+ let marker=fs::read(state.join("index-marker.json")).unwrap();
+ let catalog=worker(&r,"list-a");let repo=own_inventory(&r.join("repo"));
+ assert_eq!(worker(&r,"scope-pending-a")["held"],true);
+ assert_eq!(read_rows(),rows);
+ assert_eq!(fs::read(&excluded).unwrap(),file_bytes);
+ assert_eq!(managed_local_security::identity(&excluded,false).unwrap(),file_id);
+ assert_eq!(fs::read(state.join("index-marker.json")).unwrap(),marker);
+ assert_eq!(worker(&r,"list-a"),catalog);
+ assert_eq!(own_inventory(&r.join("repo")),repo);
+ println!("MANAGED_SCOPED_FIXED_FILE_PENDING_FENCE root={}",r.display());
+}
 #[test]fn managed_scoped_directory_fixture_admits_new_branches_without_excluded_anchors(){
  let r=fixture_root(true);worker(&r,"init-a");
  let wa=r.join("workspace-a");let wb=r.join("workspace-b");
