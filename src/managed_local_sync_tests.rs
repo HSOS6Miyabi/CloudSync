@@ -64,6 +64,15 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
   });
   serde_json::json!({"pixel":pixel,"original":original,"ranges":ranges})
  },
+ "cold-preview-wire-b"=>{
+  let s=ManagedSession::open(&b).unwrap();
+  let caps=s.packed_preview_capabilities().unwrap();
+  crate::local_managed_repository::fixture_reset_preview_access_counts();
+  let received=s.read_packed_preview_json("Projects/Docs/photo.png").unwrap();
+  assert!(s.read_packed_preview_json("Projects/Docs/missing.pdf").is_err());
+  let (original,ranges)=crate::local_managed_repository::fixture_preview_access_counts();
+  serde_json::json!({"receipt":received,"capabilities":caps,"original":original,"ranges":ranges})
+ },
  "profiled-sync-a"=>{let (report,counts)=super::managed_sync::with_sync_counts(||run(&a,Action::SyncOnce)).unwrap();serde_json::json!({"report":report,"counts":counts})},
  "sync-b"=>run(&b,Action::SyncOnce).unwrap(),
  "interrupt-first-upload-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_interrupt_upload_after_candidate("first-new.txt").unwrap();serde_json::json!({"interrupted_upload":true})},
@@ -470,7 +479,7 @@ fn managed_sync_resident_worker_requires_live_item_owner_in_process(){
  let r=fixture_root(true);worker(&r,"init-a");
  let docs=r.join("workspace-a/Projects/Docs");fs::create_dir_all(&docs).unwrap();
  for ext in ["pdf","mp4"]{
-  fs::write(docs.join(format!("file.{ext}")),bytes("owner denial only",1024)).unwrap();
+  write_owned(docs.join(format!("file.{ext}")),bytes("owner denial only",1024)).unwrap();
  }
  let check=|mode|{
   let report=worker(&r,mode);
@@ -484,4 +493,21 @@ fn managed_sync_resident_worker_requires_live_item_owner_in_process(){
  assert_eq!(check("sync-previews-a")["uploaded"],2);
  #[cfg(feature="resident-preview-worker")]
  assert_eq!(check("deny-native-previews-a")["uploaded"],0);
+}
+
+#[test]
+fn managed_sync_cold_preview_wire_result_and_readiness(){
+ use base64::Engine;
+ let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");
+ let path=r.join("workspace-a/Projects/Docs/photo.png");fs::create_dir_all(path.parent().unwrap()).unwrap();
+ let mut png=Vec::new();image::RgbImage::from_pixel(512,256,image::Rgb([17,83,29])).write_to(&mut std::io::Cursor::new(&mut png),image::ImageFormat::Png).unwrap();
+ write_owned(&path,&png).unwrap();
+ let pass=worker(&r,"sync-previews-a");assert_eq!(pass["previews"]["published"],1,"{pass}");
+ let received=worker(&r,"cold-preview-wire-b");assert_eq!(received["original"],0);assert!(received["ranges"].as_u64().unwrap()>0);assert!(!r.join("workspace-b/Projects").exists());
+ let caps=&received["capabilities"];assert_eq!(caps["schema"],1);assert_eq!(caps["read_only"],true);
+ assert_eq!(caps["native_worker_compiled"],cfg!(feature="resident-preview-worker"));assert_eq!(caps["native_worker_ready"],false);assert_eq!(caps["native_worker_status"],"authenticated_host_required");
+ let wire=&received["receipt"];assert_eq!(wire["schema"],1);assert_eq!(wire["source"],"cloud");assert_eq!(wire["width"],256);assert_eq!(wire["height"],128);
+ assert_eq!(wire["version"]["size"],png.len() as u64);assert_eq!(wire["version"]["hash"],blake3::hash(&png).to_hex().as_str());
+ let data=base64::engine::general_purpose::STANDARD.decode(wire["image_base64"].as_str().unwrap()).unwrap();
+ assert!(data.len()<=crate::desktop_preview::MAX_PREVIEW_BYTES);assert_eq!(image::load_from_memory(&data).unwrap().to_rgb8().get_pixel(0,0).0,[17,83,29]);
 }
