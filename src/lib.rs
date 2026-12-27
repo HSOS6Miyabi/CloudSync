@@ -30,6 +30,7 @@ mod explorer_joint_v3_model;
 pub mod logical_object;
 pub mod streaming_object;
 pub mod large_file_chunk;
+#[cfg(windows)] pub mod large_file_chunk_local;
 pub mod local_managed_repository;
 #[cfg(windows)]
 mod managed_local_security;

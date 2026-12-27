@@ -49,7 +49,7 @@ impl Limits {
     }
     // Windows-portable wire leaves. Unsupported POSIX-only names remain
     // explicit HOLD rather than being lossy-normalized or mapped to devices.
-    fn leaf(self, name: &str) -> Result<()> {
+    pub(crate) fn leaf(self, name: &str) -> Result<()> {
         ensure!(
             (1..=4096).contains(&self.max_name_bytes)
                 && !name.is_empty()
@@ -382,6 +382,68 @@ pub struct Plan {
     extent: Extent,
 }
 impl Plan {
+    /// Requalify an already prepared plan under the current caller's limits.
+    /// A plain object is not a chunk, so its single part need not fit the
+    /// chunk-part cap; the logical object cap still applies.
+    pub(crate) fn validate_under(&self, l: Limits) -> Result<()> {
+        ensure!(
+            l.max_part_bytes > 0
+                && l.max_part_bytes <= i64::MAX as u64
+                && l.max_parts > 0
+                && u64::from(l.max_parts) <= MAX_PARTS
+                && (1..=4096).contains(&l.max_name_bytes),
+            "current chunk limits"
+        );
+        ensure!(
+            self.total <= l.max_object_bytes
+                && self.total <= i64::MAX as u64
+                && !self.parts.is_empty()
+                && self.parts.len() <= l.max_parts as usize,
+            "current object/part count limit"
+        );
+        if self.extent == Extent::Plain {
+            ensure!(
+                self.parts.len() == 1 && self.markers.is_empty(),
+                "invalid plain plan"
+            )
+        }
+        let mut offset = 0u64;
+        let mut path_bytes = 0usize;
+        for p in &self.parts {
+            ensure!(
+                p.offset == offset && (self.extent == Extent::Plain || p.size <= l.max_part_bytes),
+                "current chunk extent/size bound"
+            );
+            offset = offset
+                .checked_add(p.size)
+                .context("current chunk extent overflow")?;
+            path_bytes = path_bytes
+                .checked_add(p.path.len())
+                .context("current chunk path overflow")?;
+            let mut n = 0;
+            for leaf in p.path.split('/') {
+                l.leaf(leaf)?;
+                n += 1;
+            }
+            ensure!((1..=2).contains(&n), "current chunk path depth");
+        }
+        for m in &self.markers {
+            path_bytes = path_bytes
+                .checked_add(m.path.len())
+                .context("current marker path overflow")?;
+            let mut n = 0;
+            for leaf in m.path.split('/') {
+                l.leaf(leaf)?;
+                n += 1;
+            }
+            ensure!((1..=2).contains(&n), "current marker path depth");
+        }
+        ensure!(
+            offset == self.total && path_bytes <= MAX_PLAN_PATH_BYTES,
+            "current chunk plan bound"
+        );
+        Ok(())
+    }
     pub fn parts(&self) -> &[Part] {
         &self.parts
     }
