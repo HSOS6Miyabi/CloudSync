@@ -171,7 +171,7 @@ mod joint_indexed_source_tests{
         crate::cloud::write_verified_explorer_processor_policy(&state,Binding::new("native","synthetic-directory-shell","workspace").unwrap(),1,Effective::default(),vec![],1,true).unwrap();
         let mut client=Client::open(&root,&state,endpoint,token.into(),true).unwrap();
         client.sync_once(true).unwrap();
-        let epoch=client.db.client_state().unwrap().epoch;
+        let (epoch,_)=client.fetch_persisted().unwrap();
         assert!(root.join("vault").is_dir()&&server.join("vault").is_dir());
         let unindexed=root.join("unindexed");fs::create_dir(&unindexed).unwrap();
         assert!(client.db.joint_directory_receipt("unindexed",&epoch).unwrap().is_none());
