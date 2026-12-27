@@ -1028,6 +1028,73 @@ mod tests{
         }
     }
     #[test]
+    fn verified_source_eof_drift_rejected_without_publication()->Result<()>{
+        use std::io::{Seek,SeekFrom};
+        #[cfg(windows)]
+        assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+        let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir(&root)?;
+        let guard=b"owned verified-source fixture guard";
+        fs::write(root.join("guard.bin"),guard)?;
+        let cfg=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&cfg,true,false,false)?;
+        d.sync(true)?;
+        let baseline=local_delete_baseline_rows(&d);
+        let indexes=local_delete_index_bytes(&remote);
+        let owner=fs::read(remote.join(OWNER))?;
+        let peer=remote.join("files").join("guard.bin");
+        let peer_id=model::file_key(&peer,&fs::symlink_metadata(&peer)?);
+        ensure!(!peer_id.is_empty()&&fs::read(&peer)?==guard&&baseline.len()==1&&!indexes.is_empty(),"fixture baseline not established");
+        let assert_unchanged=||->Result<()>{
+            ensure!(local_delete_baseline_rows(&d)==baseline&&local_delete_index_bytes(&remote)==indexes&&fs::read(remote.join(OWNER))?==owner,"source verification changed baseline or published index");
+            ensure!(pending_count(&d)==0&&d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|r|r.get::<_,u64>(0))?==0,"source verification changed pending state");
+            let peer_entries=fs::read_dir(remote.join("files"))?.collect::<std::io::Result<Vec<_>>>()?;
+            ensure!(peer_entries.len()==1&&peer_entries[0].file_name()==std::ffi::OsStr::new("guard.bin"),"source verification published a candidate");
+            ensure!(fs::read(&peer)?==guard&&model::file_key(&peer,&fs::symlink_metadata(&peer)?)==peer_id,"source verification changed prior physical bytes");
+            Ok(())
+        };
+        // Read the actual verified_source helper for unchanged file lengths
+        // spanning the new buffer floor and original 1 MiB cap/EOF boundary.
+        for size in [0usize,32,4096,4097,1024*1024-1,1024*1024,1024*1024+1]{
+            let name=format!("owned-exact-{size}.bin");
+            let path=root.join(&name);
+            let payload:Vec<u8>=(0..size).map(|i|(i%251) as u8).collect();
+            fs::write(&path,&payload)?;
+            let expected=d.w.inspect(&name,None,true)?;
+            let id=model::file_key(&path,&fs::symlink_metadata(&path)?);
+            ensure!(!id.is_empty()&&expected.kind=="file"&&expected.size==size as u64&&expected.hash==model::digest(&payload),"fixture observation differs");
+            let mut copy=d.verified_source(&name,&expected)?;
+            let handle=copy.as_file_mut();handle.seek(SeekFrom::Start(0))?;
+            let mut actual=Vec::new();handle.read_to_end(&mut actual)?;
+            ensure!(actual==payload&&handle.metadata()?.len()==size as u64,"verified copy bytes differ");
+            drop(copy);
+            ensure!(fs::read(&path)?==payload&&model::file_key(&path,&fs::symlink_metadata(&path)?)==id,"verified copy changed original");
+            assert_unchanged()?;
+        }
+        // Deterministic drift between observation and helper invocation, not
+        // a claimed mid-read race. The observed entry is deliberately stale.
+        for (label,old,new) in [
+            ("empty-growth",vec![],vec![1]),
+            ("growth",vec![2;32],vec![2;33]),
+            ("shrink",vec![3;32],vec![3;31]),
+            ("same-size",vec![4;32],vec![5;32]),
+        ]{
+            let name=format!("owned-drift-{label}.bin");let path=root.join(&name);
+            fs::write(&path,&old)?;
+            let expected=d.w.inspect(&name,None,true)?;
+            let id=model::file_key(&path,&fs::symlink_metadata(&path)?);
+            ensure!(!id.is_empty()&&expected.kind=="file"&&expected.size==old.len() as u64&&expected.hash==model::digest(&old),"stale fixture observation differs");
+            fs::write(&path,&new)?;
+            ensure!(model::file_key(&path,&fs::symlink_metadata(&path)?)==id&&fs::read(&path)?==new,"fixture drift changed identity or wrong bytes");
+            let error=d.verified_source(&name,&expected).err().context("stale source accepted")?;
+            ensure!(error.to_string()==format!("local file changed during copy: {name}"),"stale source error differs");
+            ensure!(fs::read(&path)?==new&&model::file_key(&path,&fs::symlink_metadata(&path)?)==id,"failed copy changed original");
+            assert_unchanged()?;
+        }
+        drop(d);t.disable_cleanup(false);Ok(())
+    }
+    #[test]
     fn direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes(){
         // This dedicated fixture requests the ordinary full-scan fallback,
         // never changes global process env and never opens a real volume USN.
