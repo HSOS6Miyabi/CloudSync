@@ -806,7 +806,7 @@ mod indexed_observation_tests{
             let root=t.path().join("files");let state=t.path().join("state");
             std::fs::create_dir(&root).unwrap();
             let w=Workspace::open(&root,&state).unwrap();
-            let live=root.join("file");std::fs::write(&live,b"before").unwrap();
+            let live=root.join("file");crate::managed_local_security::fixture_create_owned_index_live_import(&t,b"before").unwrap();
             let index=state.join("index.db");let mut db=Index::open(&index,&w.root).unwrap();
             db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
             let old=db.entry("file").unwrap();let seq=db.seq().unwrap();let epoch=db.epoch().unwrap();
@@ -818,7 +818,7 @@ mod indexed_observation_tests{
             let original=w.work.join(format!("upload-{}",m.id));
             let publish=w.work.join(&pending.apply.stage);let backup=w.work.join(&pending.apply.backup);
             let history_id=crate::storage::independent_history_id(&pending.apply.backup).unwrap();
-            std::fs::write(&original,b"wanted").unwrap();
+            crate::managed_local_security::fixture_create_owned_index_source(&t,&w,&original,b"wanted").unwrap();
             let original_id=file_key(&original,&std::fs::metadata(&original).unwrap());
             assert!(!original_id.is_empty());
             w.independent_history_copy(&original,&publish,&new.wire(),false,false).unwrap();
@@ -879,7 +879,7 @@ mod indexed_observation_tests{
             let root=t.path().join("files");let state=t.path().join("state");
             std::fs::create_dir(&root).unwrap();
             let w=Workspace::open(&root,&state).unwrap();let live=root.join("file");
-            std::fs::write(&live,b"wanted").unwrap();
+            crate::managed_local_security::fixture_create_owned_index_live_import(&t,b"wanted").unwrap();
             let index=state.join("index.db");let mut db=Index::open(&index,&w.root).unwrap();
             db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
             let initial=db.entry("file").unwrap();let epoch=db.epoch().unwrap();
@@ -888,7 +888,7 @@ mod indexed_observation_tests{
             let first_pending=Pending{apply:Apply{path:"file".into(),old:initial,new:before.clone(),
                 stage:format!("publish-{}",first.id),backup:format!("retired-{}",new_id())},mutation:Some(first)};
             let source=w.work.join("fixture-source");let first_stage=w.work.join(&first_pending.apply.stage);
-            std::fs::write(&source,b"before").unwrap();
+            crate::managed_local_security::fixture_create_owned_index_source(&t,&w,&source,b"before").unwrap();
             w.independent_history_copy(&source,&first_stage,&before.wire(),false,false).unwrap();
             let history_id=crate::storage::independent_history_id(&first_pending.apply.backup).unwrap();
             db.prepare(&first_pending).unwrap();w.apply(&first_pending.apply).unwrap();
@@ -944,7 +944,11 @@ mod indexed_observation_tests{
             let root=t.path().join("files");let state=t.path().join("state");
             std::fs::create_dir(&root).unwrap();
             let w=Workspace::open(&root,&state).unwrap();
-            let live=root.join("file");std::fs::write(&live,b"before").unwrap();
+            let live=root.join("file");
+            #[cfg(windows)]
+            crate::managed_local_security::fixture_create_owned_index_live_import(&t,b"before").unwrap();
+            #[cfg(not(windows))]
+            std::fs::write(&live,b"before").unwrap();
             let index=state.join("index.db");let mut db=Index::open(&index,&w.root).unwrap();
             db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
             let old=db.entry("file").unwrap();let seq=db.seq().unwrap();let epoch=db.epoch().unwrap();
@@ -957,6 +961,9 @@ mod indexed_observation_tests{
             let backup=w.work.join(&pending.apply.backup);
             let history_id=crate::storage::independent_history_id(&pending.apply.backup).unwrap();
             let history=w.work.join(format!("retired-{history_id}"));
+            #[cfg(windows)]
+            crate::managed_local_security::fixture_create_owned_index_source(&t,&w,&stage,b"wanted").unwrap();
+            #[cfg(not(windows))]
             std::fs::write(&stage,b"wanted").unwrap();
             std::fs::OpenOptions::new().write(true).open(&stage).unwrap().sync_all().unwrap();
             let original_id=file_key(&stage,&std::fs::metadata(&stage).unwrap());assert!(!original_id.is_empty());

@@ -938,6 +938,9 @@ mod independent_history_tests{
         let state=parent.path().join("state");
         let w=Workspace::open(&root,&state).unwrap();
         let source=root.join("sample");let old=b"synthetic history payload";
+        #[cfg(windows)]
+        crate::managed_local_security::fixture_create_owned_model_history_import(&parent,old).unwrap();
+        #[cfg(not(windows))]
         fs::write(&source,old).unwrap();
         let entry=w.inspect("sample",None,true).unwrap();
         let rollback=w.work.join(format!("retired-{}",new_id()));

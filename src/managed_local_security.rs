@@ -482,14 +482,42 @@
    fixture_create_owned_server_import_at(t,"root","item.bin",bytes)
   }
   #[cfg(test)]
+  pub(crate) fn fixture_create_owned_model_history_import(t:&tempfile::TempDir,bytes:&[u8])->Result<()>{
+   fixture_create_owned_server_import_at(t,"root","sample",bytes)
+  }
+  #[cfg(test)]
+  pub(crate) fn fixture_create_owned_index_live_import(t:&tempfile::TempDir,bytes:&[u8])->Result<()>{
+   fixture_create_owned_server_import_at(t,"files","file",bytes)
+  }
+  // Three exact existing index fixtures create their own source under the
+  // verified workspace work directory. No other work leaf is admitted.
+  #[cfg(test)]
+  pub(crate) fn fixture_create_owned_index_source(t:&tempfile::TempDir,w:&crate::model::Workspace,dest:&Path,bytes:&[u8])->Result<()>{
+   ordinary(t.path(),true)?;
+   let parent=t.path().canonicalize()?;
+   w.verify()?;
+   ensure!(w.root==parent.join("files")&&w.state==parent.join("state")&&w.work==w.root.join(crate::model::WORK),"unexpected owned index fixture workspace");
+   ordinary(&w.work,true)?;
+   ensure!(w.work.canonicalize()?==w.work&&dest.parent()==Some(w.work.as_path()),"unexpected owned index fixture work root");
+   let expected1=format!("upload-{}",crate::model::digest(b"ordinary stale observation synthetic"));
+   let expected2=format!("upload-{}",crate::model::digest(b"ordinary synthetic publication"));
+   ensure!(dest.file_name().and_then(|s|s.to_str()).is_some_and(|name|name=="fixture-source"||name==expected1||name==expected2),"unexpected owned index fixture source");
+   fixture_create_owned_file_leaf(&w.work,dest,bytes)
+  }
+  #[cfg(test)]
   fn fixture_create_owned_server_import_at(t:&tempfile::TempDir,folder:&str,leaf:&str,bytes:&[u8])->Result<()>{
-   use std::io::{Read,Seek,SeekFrom,Write};
-   use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_NORMAL};
-   ensure!(matches!((folder,leaf),("files","item.bin"|"recover.bin")|("root","item.bin")),"unexpected owned fixture leaf");
+   ensure!(matches!((folder,leaf),("files","item.bin"|"recover.bin"|"file")|("root","item.bin"|"sample")),"unexpected owned fixture leaf");
    let root=t.path().join(folder);ordinary(t.path(),true)?;ordinary(&root,true)?;
    let root=root.canonicalize()?;
    ensure!(root.parent()==Some(t.path().canonicalize()?.as_path()),"unexpected owned fixture root");
    let dest=root.join(leaf);
+   fixture_create_owned_file_leaf(&root,&dest,bytes)
+  }
+  #[cfg(test)]
+  fn fixture_create_owned_file_leaf(root:&Path,dest:&Path,bytes:&[u8])->Result<()>{
+   use std::io::{Read,Seek,SeekFrom,Write};
+   use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_NORMAL};
+   ensure!(dest.parent()==Some(root),"fixture import parent differs");
    ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fixture import name unavailable");
    // Compare native group and DACL inheritance with an ordinary owned
    // sibling. Its NamedTempFile is an independent fresh test object.
