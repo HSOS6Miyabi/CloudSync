@@ -37,7 +37,30 @@ foreach($n in @('CloudSyncShell.dll','CloudSyncThumbnail.dll','CloudSyncShellHos
 $manifest=Join-Path $Scope 'synthetic.manifest'
 WriteNew $manifest ([Text.UTF8Encoding]::new($false).GetBytes(($rows-join[char]10)+[char]10))
 $generation=(FileHash $manifest).ToLowerInvariant()
+# Read back the exact fixture framing before any child. This is not an
+# installed runtime or a PE file.
+$actualRows=[Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes($manifest)).Split([char]10)
+if($actualRows.Count-ne7 -or $actualRows[0]-cne'CS-SHELL-GENERATION-1' -or $actualRows[1]-cne'arch=x64' -or $actualRows[-1]-cne''){throw 'Synthetic manifest framing differs'}
+for($i=0;$i-lt$rows.Count;$i++){if($actualRows[$i]-cne$rows[$i]){throw 'Synthetic manifest row differs'}}
 $exe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# Keep the exact child handle from Process.Start until natural terminal
+# evidence is recorded. In Windows PowerShell 5.1 the previous Start-Process
+# wrapper did not preserve independent raw exit/birth evidence.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class CrtDiagnosticProcessIdentity {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetProcessTimes(IntPtr process, out long creation, out long exit, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+}
+"@
+function SaveReceipt([string]$Path,$Value){
+  WriteNew $Path ([Text.UTF8Encoding]::new($false).GetBytes(($Value|ConvertTo-Json -Depth 6)))
+}
 function InvokeCase([string]$Name,[string]$Expected){
   $app=Join-Path $Scope $Name;[void][IO.Directory]::CreateDirectory($app);OrdinaryDirectory $app
   $crt=Join-Path $app 'vcruntime140.dll';$held=$null;$before=$null
@@ -62,12 +85,35 @@ function InvokeCase([string]$Name,[string]$Expected){
   if(Test-Path -LiteralPath $crt -PathType Leaf){$before=FileHash $crt}
   if($Name-ceq'locked'){$held=[IO.File]::Open($crt,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)}
   $stdout=Join-Path $Scope ($Name+'.stdout');$stderr=Join-Path $Scope ($Name+'.stderr')
+  $proc=[Diagnostics.Process]::new();$outFile=$null;$errFile=$null
   try{
-    $args=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $validator + '"'),
+    foreach($literal in @($validator,$app,$manifest)){if($literal.Contains('"') -or $literal.EndsWith('\')){throw 'Unexpected fixture argument form'}}
+    $arguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $validator + '"'),
       '-InstallDirectory',('"' + $app + '"'),'-Generation',$generation,'-ManifestPath',('"' + $manifest + '"'),'-Preflight','-Architecture','x64')
-    $proc=Start-Process -FilePath $exe -ArgumentList $args -WorkingDirectory $Scope -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    $proc.WaitForExit();$exitCode=$proc.ExitCode
-  }finally{if($held){$held.Dispose()}}
+    $si=[Diagnostics.ProcessStartInfo]::new();$si.FileName=$exe;$si.Arguments=$arguments-join' ';$si.WorkingDirectory=$Scope
+    $si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true
+    $proc.StartInfo=$si
+    $outFile=[IO.File]::Open($stdout,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    $errFile=[IO.File]::Open($stderr,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    if(!$proc.Start()){throw 'Synthetic validator child did not start'}
+    $childId=$proc.Id;$handle=$proc.Handle
+    $birth=0L;$notUsed1=0L;$notUsed2=0L;$notUsed3=0L
+    if($handle-eq[IntPtr]::Zero -or ![CrtDiagnosticProcessIdentity]::GetProcessTimes($handle,[ref]$birth,[ref]$notUsed1,[ref]$notUsed2,[ref]$notUsed3) -or $birth-le0){throw 'Synthetic validator held identity unavailable'}
+    SaveReceipt (Join-Path $Scope ($Name+'.start.json')) @{pid=$childId;birthFileTimeUtc=$birth;heldHandle=$true;arguments=$arguments;manifestSha=$generation;validatorSha=FileHash $validator;exeSha=FileHash $exe;expected=$Expected}
+    $readOut=$proc.StandardOutput.BaseStream.CopyToAsync($outFile)
+    $readErr=$proc.StandardError.BaseStream.CopyToAsync($errFile)
+    $proc.WaitForExit()
+    [void]$readOut.GetAwaiter().GetResult();[void]$readErr.GetAwaiter().GetResult()
+    $outFile.Dispose();$outFile=$null;$errFile.Dispose();$errFile=$null
+    $birthAgain=0L;$terminalTime=0L;$kernel=0L;$user=0L;$nativeCode=[uint32]0
+    if(![CrtDiagnosticProcessIdentity]::GetProcessTimes($handle,[ref]$birthAgain,[ref]$terminalTime,[ref]$kernel,[ref]$user) -or
+       ![CrtDiagnosticProcessIdentity]::GetExitCodeProcess($handle,[ref]$nativeCode) -or $birthAgain-ne$birth -or $terminalTime-lt$birth -or !$proc.HasExited){throw 'Synthetic validator natural terminal identity unavailable'}
+    $exitCode=$nativeCode
+    SaveReceipt (Join-Path $Scope ($Name+'.terminal.json')) @{pid=$childId;birthFileTimeUtc=$birth;terminalFileTimeUtc=$terminalTime;heldHandle=$true;natural=$true;exit=$exitCode;expected=$Expected;stdout=@{bytes=(Get-Item -LiteralPath $stdout).Length;sha=FileHash $stdout};stderr=@{bytes=(Get-Item -LiteralPath $stderr).Length;sha=FileHash $stderr}}
+  }finally{
+    if($outFile){$outFile.Dispose()};if($errFile){$errFile.Dispose()};$proc.Dispose()
+    if($held){$held.Dispose()}
+  }
   if($before -and (FileHash $crt)-cne$before){throw 'Synthetic existing bytes changed'}
   $line=@(Get-Content -LiteralPath $stdout | Where-Object {$_ -ceq 'CS_GENERATION_VERIFY_FAILURE phase=root_crt_member'}).Count
   switch($Expected){
