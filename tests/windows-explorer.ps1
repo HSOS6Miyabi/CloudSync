@@ -157,7 +157,7 @@ function Select-ExplorerFile([string]$Name,[string]$FolderOverride=$local) {
     $target = $window.Document.Folder.ParseName($Name)
     if (-not $target -or $target.Path -ine $path) { throw "Explorer cannot resolve $Name in $FolderOverride" }
     $window.Document.SelectItem($target,29)
-    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.SelectionItemPattern]::IsSelectedProperty,$true)
+    $selectedCondition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.SelectionItemPattern]::IsSelectedProperty,$true)
     Wait-Until {
         Hide-CloudSyncFirstLogon
         if ($window.Document.Folder.Self.Path -ine $FolderOverride) { throw 'Explorer folder changed' }
@@ -168,7 +168,7 @@ function Select-ExplorerFile([string]$Name,[string]$FolderOverride=$local) {
         }
         try {
             # Display names may omit extensions or include status text. Require a unique selected row.
-            $rows = @($ui.FindAll([Windows.Automation.TreeScope]::Descendants,$condition) | Where-Object {
+            $rows = @($ui.FindAll([Windows.Automation.TreeScope]::Descendants,$selectedCondition) | Where-Object {
                 !$_.Current.IsOffscreen -and $_.Current.ProcessId -eq $ui.Current.ProcessId -and
                 $_.Current.ControlType -in @([Windows.Automation.ControlType]::ListItem,[Windows.Automation.ControlType]::DataItem)
             })
