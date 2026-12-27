@@ -39,7 +39,7 @@ winrt::fire_and_forget probe_direct_selection(){
 winrt::fire_and_forget open_direct_selection(){
     auto lifetime=get_strong();winrt::apartment_context ui;if(directSelectionBusy||child||wizardActive||!direct_selection_saved_profile()||!directSelectionKnown||!directSelectionSupported)co_return;
     auto openingButton=directSelectionButton;directSelectionBusy=true;refresh_direct_selection_controls();auto id=profileId;auto savedRoot=fs::path(load_setting(L"Root")),savedState=fs::path(load_setting(L"State"));bool chinese=ui::chinese();
-    std::optional<direct_selection_ui::BoundSource> bound;std::shared_ptr<selection_ui::Dialog> dialog;bool saved=false;
+    std::optional<direct_selection_ui::BoundSource> bound;std::shared_ptr<selection_ui::Dialog> dialog;bool saved=false,uncertain=false;
     co_await winrt::resume_background();try{bound=direct_selection_ui::open(executable_dir()/L"cloudsync.exe",id,savedRoot,savedState,chinese);}catch(...){}co_await ui;
     try{if(!bound)throw std::runtime_error("Selector unavailable");
         if(quitting||child||wizardActive||id!=profileId||!direct_selection_saved_profile()||fs::path(load_setting(L"Root"))!=savedRoot||fs::path(load_setting(L"State"))!=savedState)throw std::runtime_error("Workspace configuration changed");
@@ -52,11 +52,18 @@ winrt::fire_and_forget open_direct_selection(){
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
     directSelectionTestDialog.reset();
 #endif
-    dialog.reset();co_await winrt::resume_background();if(bound){if(!saved)try{bound->pipe->call(direct_selection_ui::request(L"cancel"));}catch(...){}bound.reset();}
+    if(dialog)uncertain=dialog->commit_outcome_uncertain();
+    dialog.reset();co_await winrt::resume_background();if(bound){
+        // On uncertain commit, do not send another request to that session.
+        // Close through the existing helper lifetime/EOF handling.
+        if(!saved&&!uncertain)try{bound->pipe->call(direct_selection_ui::request(L"cancel"));}catch(...){}
+        bound.reset();
+    }
     co_await ui;directSelectionBusy=false;if(!quitting){refresh_direct_selection_controls();
         if(settingsVisible&&navigation.SelectedIndex()==0&&id==profileId&&openingButton==directSelectionButton&&openingButton.IsEnabled())
             openingButton.Focus(FocusState::Programmatic);
-        if(saved)settings_message(chinese?L"已保存文件夹选择。下次正常同步时生效，不会自动连接。":L"Folder selection saved for the next normal synchronization. It will not connect automatically.",0);}
+        if(saved)settings_message(chinese?L"已保存文件夹选择。下次正常同步时生效，不会自动连接。":L"Folder selection saved for the next normal synchronization. It will not connect automatically.",0);
+        else if(uncertain&&id==profileId)settings_message(direct_selection_ui::tr(selection_ui::uncertain_commit_message,chinese),2);}
 }
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 // Actual product Account wizard -> normal Sync settings folder picker ->

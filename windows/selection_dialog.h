@@ -32,6 +32,27 @@ static_assert(!clear_search_allowed(false,false,false,false));
 static_assert(!clear_search_allowed(true,false,true,true));
 static_assert(!clear_search_allowed(false,true,true,true));
 static_assert(!clear_search_allowed(true,true,true,true));
+
+// A false/absent commit reply does not prove that persistence failed.
+// Only a new dialog with a newly read policy may resume editing.
+inline constexpr std::wstring_view uncertain_commit_message=L"Unable to confirm whether the selection was saved. Close and reopen to review the current selection.";
+inline constexpr bool commit_uncertainty_after(bool already_uncertain,bool confirmed) noexcept {
+    return already_uncertain||!confirmed;
+}
+inline constexpr bool selection_interaction_blocked(bool committing,bool uncertain) noexcept {
+    return committing||uncertain;
+}
+inline constexpr bool selection_close_allowed(bool committing) noexcept {return !committing;}
+static_assert(!commit_uncertainty_after(false,true));
+static_assert(commit_uncertainty_after(false,false));
+static_assert(commit_uncertainty_after(true,true)); // never clear uncertainty in-place
+static_assert(!selection_interaction_blocked(false,false));
+static_assert(selection_interaction_blocked(true,false));
+static_assert(selection_interaction_blocked(false,true));
+static_assert(selection_interaction_blocked(true,true));
+static_assert(selection_close_allowed(false)&&!selection_close_allowed(true));
+static_assert(!search_change_allowed(false,selection_interaction_blocked(false,true)));
+
 inline bool relative_path(std::wstring_view p) {
     if (p.empty()) return true; // logical configured root
     if (p.front()==L'/' || p.back()==L'/' || p.size()>8192) return false;
@@ -201,7 +222,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
     std::wstring search_,search_next_,selected_;
     bool restart_search_=false;
     std::set<std::wstring> restart_children_;
-    bool loading_=false,committing_=false,previewed_=false,closed_=false,refreshing_=false,updatingRows_=false;
+    bool loading_=false,committing_=false,commit_uncertain_=false,previewed_=false,closed_=false,refreshing_=false,updatingRows_=false;
     struct Realized {winrt::weak_ref<controls::Grid> grid;size_t depth;};
     std::map<std::wstring,Realized> realized_;
     uint64_t generation_=0;
@@ -267,11 +288,12 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         if(search_.empty()||node.relative.empty())return node.label;
         return node.label+L" — "+node.relative;
     }
+    bool interaction_blocked()const noexcept{return selection_interaction_blocked(committing_,commit_uncertain_);}
     void refresh_clear_search(){
-        clearSearch_.IsEnabled(clear_search_allowed(loading_,committing_,!searchBox_.Text().empty(),!search_.empty()));
+        clearSearch_.IsEnabled(clear_search_allowed(loading_,interaction_blocked(),!searchBox_.Text().empty(),!search_.empty()));
     }
     void refresh_buttons(){
-        auto node=selected_node();bool available=bool(node)&&!loading_&&!committing_;
+        auto node=selected_node();bool available=bool(node)&&!loading_&&!interaction_blocked();
         expand_.IsEnabled(available&&node->has_children&&!cache_.expanded.contains(node->cursor)&&search_.empty());
         collapse_.IsEnabled(available&&cache_.expanded.contains(node->cursor)&&search_.empty());
         auto treeTarget=tree_listing_target();
@@ -285,13 +307,13 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         }
         more_.Content(box_value(moreLabel));auto_ui::AutomationProperties::SetName(more_,hstring(moreName));
         controls::ToolTipService::SetToolTip(more_,box_value(hstring(moreName)));
-        more_.IsEnabled(!loading_&&!committing_&&next);
-        include_.IsEnabled(bool(node)&&!committing_);exclude_.IsEnabled(bool(node)&&!committing_);
-        all_.IsEnabled(!committing_);none_.IsEnabled(!committing_);
-        searchBox_.IsEnabled(search_change_allowed(loading_,committing_));searchButton_.IsEnabled(search_change_allowed(loading_,committing_));refresh_clear_search();
-        list.IsEnabled(!committing_);
-        primary_.IsEnabled(!loading_&&!committing_);
-        cancel_.IsEnabled(!committing_);
+        more_.IsEnabled(!loading_&&!interaction_blocked()&&next);
+        include_.IsEnabled(bool(node)&&!interaction_blocked());exclude_.IsEnabled(bool(node)&&!interaction_blocked());
+        all_.IsEnabled(!interaction_blocked());none_.IsEnabled(!interaction_blocked());
+        searchBox_.IsEnabled(search_change_allowed(loading_,interaction_blocked()));searchButton_.IsEnabled(search_change_allowed(loading_,interaction_blocked()));refresh_clear_search();
+        list.IsEnabled(!interaction_blocked());
+        primary_.IsEnabled(!loading_&&!interaction_blocked());
+        cancel_.IsEnabled(selection_close_allowed(committing_));
         if(node){
             auto state=draft_.check(node->relative);
             focusStatus_.Text(hstring(row_caption(*node)+L" — "+tr(state==Check::Checked?L"Included":state==Check::Mixed?L"Partially selected":L"Excluded")));
@@ -308,11 +330,11 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         bool canExpand=search_.empty()&&node.has_children;
         bool expanded=cache_.expanded.contains(node.cursor);
         expand.Content(box_value(hstring(expanded?L"▾":L"▸")));expand.Opacity(canExpand?1.0:0.0);
-        expand.IsEnabled(canExpand&&!loading_&&!committing_);expand.IsTabStop(canExpand);
+        expand.IsEnabled(canExpand&&!loading_&&!interaction_blocked());expand.IsTabStop(canExpand&&!commit_uncertain_);
         auto_ui::AutomationProperties::SetName(expand,hstring(tr(expanded?L"Collapse folder":L"Expand folder")+L" "+node.label));
         auto expected=draft_.check(node.relative);
         if(expected==Check::Mixed)check.IsChecked(nullptr);else check.IsChecked(expected==Check::Checked);
-        check.IsEnabled(!committing_);
+        check.IsEnabled(!interaction_blocked());
         auto state=tr(expected==Check::Checked?L"Included":expected==Check::Mixed?L"Partially selected":L"Excluded");
         auto caption=row_caption(node);
         auto_ui::AutomationProperties::SetName(check,hstring(caption+L" — "+state));
@@ -337,7 +359,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         auto value=check.IsChecked();
         auto observed=value?(value.Value()?Check::Checked:Check::Unchecked):Check::Mixed;
         if(expected==observed)return;
-        if(committing_){update_realized();return;}
+        if(interaction_blocked()){update_realized();return;}
         // Native controls can cycle checked -> indeterminate; users need a
         // deterministic include/exclude toggle, not a third editable value.
         draft_.set_subtree(node->second.relative,expected!=Check::Checked);
@@ -347,7 +369,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         update_realized(); // do NOT replace ItemsSource or lose scroll/focus
     }
     void row_expand(controls::Button const& button){
-        if(loading_||committing_||closed_||!button.Tag())return;
+        if(loading_||interaction_blocked()||closed_||!button.Tag())return;
         auto key=std::wstring(winrt::unbox_value<hstring>(button.Tag()));
         auto pos=std::find_if(visible_.begin(),visible_.end(),[&](auto const& row){return row.cursor==key;});
         if(pos==visible_.end())return;
@@ -419,10 +441,10 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         }
     }
     void edit(bool include){
-        if(committing_)return;
+        if(interaction_blocked())return;
         if(auto node=selected_node()){draft_.set_subtree(node->relative,include);invalidate_preview();update_realized();}
     }
-    void set_all(bool include){if(committing_)return;draft_.set_subtree(L"",include);invalidate_preview();update_realized();}
+    void set_all(bool include){if(interaction_blocked())return;draft_.set_subtree(L"",include);invalidate_preview();update_realized();}
     // The service consumes a continuation even if the page subsequently fails.
     // Keep displayed rows and draft; only a new first page can recover it.
     void mark_page_retry(Query const& query,bool search){
@@ -432,6 +454,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
     }
     winrt::fire_and_forget request(Query query,bool search,bool replace){
         auto self=shared_from_this();winrt::apartment_context ui;
+        if(commit_uncertain_)co_return;
         auto gen=++generation_;loading_=true;status(tr(L"Loading folders…"));refresh_buttons();
         std::optional<Page> answer;
         try{co_await winrt::resume_background();answer=source_.load(query);}catch(...){}
@@ -450,15 +473,15 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         }catch(...){mark_page_retry(query,search);status(tr(L"Folder response did not match this workspace. Existing selections were kept."));refresh_buttons();}
     }
     void expand_selected(){
-        if(committing_||loading_||!search_.empty())return;
+        if(interaction_blocked()||loading_||!search_.empty())return;
         if(auto node=selected_node();node&&node->has_children){
             if(cache_.loaded.contains(node->cursor)){cache_.expanded.insert(node->cursor);render(true);}
             else request({node->cursor,L"",L""},false,true);
         }
     }
-    void collapse_selected(){if(closed_||loading_||committing_||!search_.empty())return;cache_.expanded.erase(selected_);render(true);}
+    void collapse_selected(){if(closed_||loading_||interaction_blocked()||!search_.empty())return;cache_.expanded.erase(selected_);render(true);}
     void more(){
-        if(committing_||loading_)return;
+        if(interaction_blocked()||loading_)return;
         if(!search_.empty()){
             if(restart_search_)request({source_.root.cursor,L"",search_},true,true);
             else if(!search_next_.empty())request({source_.root.cursor,search_next_,search_},true,false);
@@ -469,15 +492,15 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         }
     }
     void do_search(){
-        if(!search_change_allowed(loading_,committing_))return;
+        if(!search_change_allowed(loading_,interaction_blocked()))return;
         auto text=std::wstring(searchBox_.Text());if(text.empty()){clear_search();return;}
         if(text.size()>256){status(tr(L"Search is too long."));return;}
         request({source_.root.cursor,L"",text},true,true);
     }
-    void clear_search(){if(!search_change_allowed(loading_,committing_))return;++generation_;loading_=false;search_.clear();search_next_.clear();search_rows_.clear();search_membership_.clear();restart_search_=false;searchBox_.Text(L"");status(L"");render();}
+    void clear_search(){if(!search_change_allowed(loading_,interaction_blocked()))return;++generation_;loading_=false;search_.clear();search_next_.clear();search_rows_.clear();search_membership_.clear();restart_search_=false;searchBox_.Text(L"");status(L"");render();}
     winrt::fire_and_forget review(){
         auto self=shared_from_this();
-        if(closed_||loading_||committing_)co_return;
+        if(closed_||loading_||interaction_blocked())co_return;
         winrt::apartment_context ui;auto candidate=proposal();
         committing_=true;refresh_buttons();
         if(!previewed_){
@@ -493,8 +516,14 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
             co_await ui;committing_=false;
             if(!closed_&&commit&&commit->committed){saved=true;window_.Close();}
             else if(!closed_){
-                invalidate_preview();
-                status(commit&&!commit->message.empty()?commit->message:tr(L"Selection could not be saved. Review again; previous settings were kept."));
+                // A negative/absent response has no typed proof of noncommit.
+                // Retain the draft for inspection, but no more operations.
+                commit_uncertain_=commit_uncertainty_after(commit_uncertain_,false);
+                previewed_=false;
+                status(tr(uncertain_commit_message));
+                cancel_.Content(box_value(label(L"Close")));
+                auto_ui::AutomationProperties::SetName(cancel_,label(L"Close"));
+                update_realized();
             }
         }
         if(!closed_)refresh_buttons();
@@ -502,6 +531,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
 public:
     controls::ListView list;
     bool saved=false;
+    bool commit_outcome_uncertain()const noexcept{return commit_uncertain_;}
     explicit Dialog(Source source):source_(std::move(source)),draft_(source_.initial){
         if(!source_.load||!source_.preview||!source_.commit||source_.binding.backend.empty()||source_.binding.instance.empty()||source_.binding.root.empty())
             throw std::invalid_argument("Selective sync source is not configured");
@@ -620,11 +650,11 @@ public:
             else if(e.Key()==Key::Space){if(auto node=self->selected_node())self->edit(self->draft_.check(node->relative)!=Check::Checked);e.Handled(true);}
         }});
         primary_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->review();});
-        cancel_.Click([weak](auto&&,auto&&){if(auto self=weak.lock();self&&!self->committing_)self->window_.Close();});
+        cancel_.Click([weak](auto&&,auto&&){if(auto self=weak.lock();self&&selection_close_allowed(self->committing_))self->window_.Close();});
         grid.KeyDown([weak](auto&&,ux::Input::KeyRoutedEventArgs const& e){if(auto self=weak.lock();self&&!e.Handled()&&e.Key()==winrt::Windows::System::VirtualKey::Escape){
-            if(!self->committing_)self->window_.Close();e.Handled(true);
+            if(selection_close_allowed(self->committing_))self->window_.Close();e.Handled(true);
         }});
-        aw.Closing([weak](auto&&,auto const& args){if(auto self=weak.lock();self&&self->committing_)args.Cancel(true);});
+        aw.Closing([weak](auto&&,auto const& args){if(auto self=weak.lock();self&&!selection_close_allowed(self->committing_))args.Cancel(true);});
         window_.Closed([weak](auto&&,auto&&){if(auto self=weak.lock()){
             self->closed_=true;++self->generation_;self->release_owner();SetEvent(self->finished_.get());
         }});
