@@ -53,6 +53,13 @@ public static class CsInstalledCfFixtureNative {
  [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)]
  static extern bool CreateProcessW(string app,StringBuilder command,IntPtr processAttrs,IntPtr threadAttrs,bool inherit,uint flags,IntPtr env,string cwd,ref STARTUPINFO si,out PROCESS_INFORMATION pi);
  [DllImport("kernel32",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool QueryFullProcessImageNameW(IntPtr process,uint flags,StringBuilder filename,ref uint length);
+ public class ProcessImageObservation { public int Win32Error; public string Image; }
+ public static ProcessImageObservation ProcessImage(IntPtr process){
+   var name=new StringBuilder(32768);uint count=(uint)name.Capacity;
+   if(!QueryFullProcessImageNameW(process,0,name,ref count))return new ProcessImageObservation{Win32Error=Marshal.GetLastWin32Error()};
+   return new ProcessImageObservation{Image=name.ToString()};
+ }
  [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)] static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr attrs,uint disposition,uint flags,IntPtr template);
  [DllImport("kernel32",SetLastError=true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int cls,[Out]byte[] b,uint size);
  [DllImport("cldapi.dll")] static extern uint CfGetPlaceholderStateFromAttributeTag(uint attributes,uint tag);
@@ -315,21 +322,79 @@ public static class CsInstalledCfFixtureNative {
             throw "Ordinary peer-index metadata failed at $Phase`: $($_.Exception.Message)"
         }
     }
+    function Finish-OwnServerCapture($Capture,$Proc){
+        if(!$Capture -or $Capture.Finalized -or !$Proc.HasExited){return}
+        if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($Capture.OutTask,$Capture.ErrTask),5000)){throw 'Server pipe capture did not naturally drain; preserve evidence'}
+        $Capture.OutStream.Flush();$Capture.ErrStream.Flush()
+        $Capture.OutStream.Dispose();$Capture.ErrStream.Dispose()
+        $Capture.Finalized=$true
+        [void](Write-OwnJson "$($Capture.Phase)-server-terminal.json" ([ordered]@{pid=$Proc.Id;birth=[string]$Capture.Birth;exit=$Proc.ExitCode;natural=$true;noForce=$true;stdout=(File-Pin $Capture.Stdout);stderr=(File-Pin $Capture.Stderr)}))
+    }
+    function Start-CapturedOwnServer([string[]]$Arguments,[string]$Phase,[int]$Port){
+        # Like the actual installed one-shot client, use a complete explicit
+        # child environment and argument vector. Unlike CreateProcessW with a
+        # private console, capture diagnostics even for an immediate exit.
+        $envs=FixtureEnvironment;$psi=[Diagnostics.ProcessStartInfo]::new($agent)
+        $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.WorkingDirectory=$fixture
+        $psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true;$psi.Environment.Clear()
+        foreach($key in $envs.Keys){$psi.Environment[[string]$key]=[string]$envs[$key]}
+        if($psi.Environment['CLOUDSYNC_TOKEN']-cne$token -or $token.Length-ne32){throw 'Synthetic child token not bound'}
+        foreach($arg in $Arguments){$psi.ArgumentList.Add($arg)}
+        $stdout=Join-Path $EvidenceDirectory "$Phase-server.stdout";$stderr=Join-Path $EvidenceDirectory "$Phase-server.stderr"
+        $outStream=[IO.File]::Open($stdout,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+        $errStream=[IO.File]::Open($stderr,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+        $proc=[Diagnostics.Process]::new();$proc.StartInfo=$psi
+        try{if(!$proc.Start()){throw 'Owned captured server start failed'}}
+        catch{$outStream.Dispose();$errStream.Dispose();$proc.Dispose();[void](Write-OwnJson "$Phase-server-start-failed.json" ([ordered]@{agentSha256=$agentHash;listen="127.0.0.1:$Port";exceptionType=$_.Exception.GetType().FullName;noForce=$true;noRetry=$true}));throw}
+        $outTask=$proc.StandardOutput.BaseStream.CopyToAsync($outStream);$errTask=$proc.StandardError.BaseStream.CopyToAsync($errStream)
+        $cap=[pscustomobject]@{Phase=$Phase;Birth=$null;Stdout=$stdout;Stderr=$stderr;OutStream=$outStream;ErrStream=$errStream;OutTask=$outTask;ErrTask=$errTask;Finalized=$false}
+        try{$null=$proc.Handle;$birth=$proc.StartTime.ToUniversalTime().ToFileTimeUtc();$cap.Birth=$birth}
+        catch{
+            [void](Write-OwnJson "$Phase-server-birth-HOLD.json" ([ordered]@{pid=$proc.Id;agentSha256=$agentHash;listen="127.0.0.1:$Port";exceptionType=$_.Exception.GetType().FullName;noForce=$true;noRetry=$true}))
+            if($proc.HasExited){Finish-OwnServerCapture $cap $proc;$proc.Dispose()}
+            throw
+        }
+        [void](Write-OwnJson "$Phase-server-start.json" ([ordered]@{pid=$proc.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;listen="127.0.0.1:$Port";explicitEnvironment=$true;syntheticTokenBound=$true;stdout=$stdout;stderr=$stderr}))
+        # Query the exact retained process handle, not an immediately
+        # enumerated MainModule/Process.Path field which may be unavailable.
+        $deadline=[DateTime]::UtcNow.AddSeconds(3);$image=$null
+        do{
+            if($proc.HasExited){Finish-OwnServerCapture $cap $proc;$proc.Dispose();throw "Owned server $Phase naturally exited before image qualification"}
+            $image=[CsInstalledCfFixtureNative]::ProcessImage($proc.Handle)
+            if(!$image.Win32Error -and $image.Image){
+                if($image.Image-ine$agent){
+                    [void](Write-OwnJson "$Phase-server-image-HOLD.json" ([ordered]@{pid=$proc.Id;birth=[string]$birth;win32=$image.Win32Error;matchesPinnedAgent=$false;naturalExit=$null;noForce=$true}))
+                    throw 'Owned process image mismatch; no control or retry'
+                }
+                return [pscustomobject]@{Process=$proc;Birth=$birth;Capture=$cap}
+            }
+            Start-Sleep -Milliseconds 60
+        }while([DateTime]::UtcNow-lt$deadline)
+        if($proc.HasExited){Finish-OwnServerCapture $cap $proc;$proc.Dispose();throw "Owned server $Phase naturally exited before qualification"}
+        [void](Write-OwnJson "$Phase-server-image-HOLD.json" ([ordered]@{pid=$proc.Id;birth=[string]$birth;win32=$image.Win32Error;matchesPinnedAgent=$false;naturalExit=$null;noForce=$true}))
+        throw 'Owned process image unavailable after deadline; preserve'
+    }
     function Start-OwnServer([int]$Port,[string]$Phase){
         if((Get-FileHash -LiteralPath $agent).Hash -cne $agentHash){throw 'Installed agent changed'}
         $serverArgs=@($agent,'server','--root',$remote,'--state',$peerState,'--listen',"127.0.0.1:$Port",'--interval','1')
         $stateId=$null
         if($FreshBasic){$serverArgs+=@('--shared-workspace');$m=Read-OwnPeerState 'before-server-start';$stateId=$m.PhysicalId}
-        $envs=FixtureEnvironment
-        $block=([string]::Join([char]0,@($envs.Keys|Sort-Object|ForEach-Object {"$_=$($envs[$_])"})))+[char]0+[char]0
-        $p=[CsInstalledCfFixtureNative]::StartPrivateConsole($agent,(($serverArgs|ForEach-Object {Quote-Own $_}) -join ' '),$block,$fixture)
-        if($p.HasExited -or $p.Path -ine $agent){throw 'Installed server identity unavailable'}
-        $birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
+        $capture=$null
+        if($FreshBasic){
+            $launched=Start-CapturedOwnServer @($serverArgs|Select-Object -Skip 1) $Phase $Port
+            $p=$launched.Process;$birth=$launched.Birth;$capture=$launched.Capture
+        }else{
+            $envs=FixtureEnvironment
+            $block=([string]::Join([char]0,@($envs.Keys|Sort-Object|ForEach-Object {"$_=$($envs[$_])"})))+[char]0+[char]0
+            $p=[CsInstalledCfFixtureNative]::StartPrivateConsole($agent,(($serverArgs|ForEach-Object {Quote-Own $_}) -join ' '),$block,$fixture)
+            if($p.HasExited -or $p.Path -ine $agent){throw 'Installed server identity unavailable'}
+            $birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
+        }
         try{
             $proofData=[ordered]@{schema=1;state='OWN_FIXTURE_SERVER_PRIVATE_CONSOLE';pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;computer=$env:COMPUTERNAME;fixture=$fixture;listen="127.0.0.1:$Port"}
             if($FreshBasic){$proofData.state='OWN_FIXTURE_SERVER_COOPERATIVE_STOP';$proofData.stateDirectory=$peerState;$proofData.stateId=$stateId}
             $proof=Write-OwnJson "$Phase-server-receipt.json" $proofData
-            return [pscustomobject]@{Process=$p;Birth=$birth;Receipt=$proof;ReceiptSHA=(Get-FileHash -LiteralPath $proof).Hash;StopAttempted=$false;StateId=$stateId}
+            return [pscustomobject]@{Process=$p;Birth=$birth;Receipt=$proof;ReceiptSHA=(Get-FileHash -LiteralPath $proof).Hash;StopAttempted=$false;StateId=$stateId;Capture=$capture}
         }catch{
             Write-Warning "Own server receipt HOLD; preserve exact PID $($p.Id) birth $birth fixture $fixture, no retry/force"
             $p.Dispose();throw
@@ -338,11 +403,26 @@ public static class CsInstalledCfFixtureNative {
     function Wait-OwnServer($s,[int]$Port){
         $until=[DateTime]::UtcNow.AddSeconds(30)
         do{
-            if($s.Process.HasExited){throw 'Fixture server exited before readiness'}
+            if($s.Process.HasExited){if($FreshBasic){Finish-OwnServerCapture $s.Capture $s.Process};throw 'Fixture server exited before readiness'}
+            if($FreshBasic){
+                $image=[CsInstalledCfFixtureNative]::ProcessImage($s.Process.Handle)
+                if($image.Win32Error -or $image.Image-ine$agent -or $s.Process.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$s.Birth){throw 'Owned listener process identity changed; no request'}
+            }
             $listeners=@(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
             if($listeners.Count -gt 0){
                 if($listeners.Count -ne 1 -or $listeners[0].OwningProcess -ne $s.Process.Id -or $listeners[0].LocalAddress -cne '127.0.0.1'){throw 'Unexpected loopback listener; no request'}
-                try{[void](Invoke-RestMethod "http://127.0.0.1:$Port/v1/snapshot" -Headers @{Authorization="Bearer $token"} -TimeoutSec 2 -MaximumRedirection 0);return}catch{Start-Sleep -Milliseconds 250}
+                $snapshotReady=$false
+                try{[void](Invoke-RestMethod "http://127.0.0.1:$Port/v1/snapshot" -Headers @{Authorization="Bearer $token"} -TimeoutSec 2 -MaximumRedirection 0);$snapshotReady=$true}
+                catch{if($s.Process.HasExited){if($FreshBasic){Finish-OwnServerCapture $s.Capture $s.Process};throw 'Fixture server exited while establishing readiness'}}
+                if($snapshotReady){
+                    if($FreshBasic){
+                        $readyMeta=Read-OwnPeerState 'server-readiness'
+                        $readyImage=[CsInstalledCfFixtureNative]::ProcessImage($s.Process.Handle)
+                        if($readyMeta.PhysicalId-cne$s.StateId -or $s.Process.HasExited -or $readyImage.Win32Error -or $readyImage.Image-ine$agent){throw 'Ready server state or image identity differs'}
+                        [void](Write-OwnJson "$($s.Capture.Phase)-server-ready.json" ([ordered]@{pid=$s.Process.Id;birth=[string]$s.Birth;listener="127.0.0.1:$Port";stateId=$s.StateId;authenticatedSnapshot=$true;noRedirect=$true}))
+                    }
+                    return
+                }
             }
             Start-Sleep -Milliseconds 250
         }while([DateTime]::UtcNow -lt $until)
@@ -353,7 +433,9 @@ public static class CsInstalledCfFixtureNative {
         $s.StopAttempted=$true
         if($FreshBasic){
             $proc=$s.Process
-            if($proc.HasExited -or $proc.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$s.Birth -or $proc.Path-ine$agent -or (Get-FileHash -LiteralPath $agent).Hash-cne$agentHash -or (Get-FileHash -LiteralPath $s.Receipt).Hash-cne$s.ReceiptSHA){throw 'Owned cooperative server identity differs'}
+            if($proc.HasExited){Finish-OwnServerCapture $s.Capture $proc;throw 'Owned cooperative server unexpectedly already exited'}
+            $image=[CsInstalledCfFixtureNative]::ProcessImage($proc.Handle)
+            if($proc.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$s.Birth -or $image.Win32Error -or $image.Image-ine$agent -or (Get-FileHash -LiteralPath $agent).Hash-cne$agentHash -or (Get-FileHash -LiteralPath $s.Receipt).Hash-cne$s.ReceiptSHA){throw 'Owned cooperative server identity differs'}
             $proofData=Get-Content -LiteralPath $s.Receipt -Raw|ConvertFrom-Json
             if($proofData.state-cne'OWN_FIXTURE_SERVER_COOPERATIVE_STOP' -or $proofData.pid-ne$proc.Id -or [long]$proofData.birth-ne$s.Birth -or $proofData.stateDirectory-cne$peerState -or $proofData.stateId-cne$s.StateId -or $proofData.fixture-cne$fixture -or $proofData.agentSha256-cne$agentHash){throw 'Owned cooperative receipt differs'}
             $meta=Read-OwnPeerState 'before-cooperative-stop'
@@ -370,6 +452,7 @@ public static class CsInstalledCfFixtureNative {
                 [void](Write-OwnJson ("stop-"+$proc.Id+'.json') ([ordered]@{server=$proc.Id;state='OWN_COOPERATIVE_STOP_HOLD';naturalExit=$null;noForce=$true}))
                 throw 'Owned cooperative stop deadline; preserve'
             }
+            Finish-OwnServerCapture $s.Capture $proc
             $after=Read-OwnPeerState 'after-cooperative-stop'
             $consumed=!(Test-Path -LiteralPath $marker)
             [void](Write-OwnJson ("stop-"+$proc.Id+'.json') ([ordered]@{server=$proc.Id;state='OWN_COOPERATIVE_STOP_TERMINAL';naturalExit=$proc.ExitCode;markerConsumed=$consumed;stateIdUnchanged=($after.PhysicalId-ceq$s.StateId);noForce=$true}))
@@ -480,6 +563,7 @@ public static class CsInstalledCfFixtureNative {
         $held=Run-FixtureCli @('machine-uninstall-census') 'post-offline-detach-hold-census'
         Assert-CensusState $held.Out $held.Code 1 'hold' 1 1 $true
         }else{Assert-OwnOriginalBytes 'initial fixture before reconnect'}
+        # Reconnect on the same endpoint; a real bind failure is diagnostic evidence, not a port-remapping retry.
         $server=Start-OwnServer $port 'reconnect';Wait-OwnServer $server $port
         $beforeDetachObservation=Observe-OwnCfPhase 'before-detach'
         if($FreshBasic){
@@ -539,7 +623,7 @@ public static class CsInstalledCfFixtureNative {
     } finally {
         # No forced process stop, no unregistration or deletion on failure.
         if($server){
-            try{if(!$server.Process.HasExited -and !$server.StopAttempted){Stop-OwnServer $server}}
+            try{if($server.Process.HasExited -and $FreshBasic){Finish-OwnServerCapture $server.Capture $server.Process}elseif(!$server.Process.HasExited -and !$server.StopAttempted){Stop-OwnServer $server}}
             catch{Write-Warning 'Owned server shutdown HOLD; retain fixture and process'}
             finally{$server.Process.Dispose()}
         }
