@@ -83,6 +83,47 @@ fn vector_shape(version:Version,resources:&[Resource])->VectorShape{
  if previous==7{VectorShape::RequiresCommittedFileLayoutProof}else{VectorShape::PrefixOnly}
 }
 
+// Prospective lifecycle negotiation only. A successful shape observation
+// never establishes ownership, absence, registration or retirement authority.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Binary { V2Only,V2AndV3 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RootState {
+    /// All three absence observations and actual ordinary root qualification
+    /// must be obtained independently under the current physical root lease.
+    Absent {cf:bool,registry:bool,winrt_by_both:bool,ordinary:bool},
+    Established(QualifiedShape),
+    UnknownOrMixed,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Request {
+    Connect {desired:Version,v3_explicit:bool,committed_route_available:bool,resource_available:bool},
+    ExplicitRetire,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum LifecycleShape {
+    Hold,
+    UnsupportedExistingVersion,
+    ExistingReconnectOnly {version:Version,requested_change_unavailable:bool},
+    FreshRequiresRegistrationAuthority(Version),
+    RetireRequiresSeparateCurrentAuthority(Version),
+}
+fn lifecycle_shape(binary:Binary,state:RootState,request:Request)->LifecycleShape{
+    let supports=|v|v==Version::V2||binary==Binary::V2AndV3;
+    match (state,request){
+        (RootState::Established(q),_) if !supports(q.version)=>LifecycleShape::UnsupportedExistingVersion,
+        (RootState::Established(q),Request::Connect{desired,..})=>LifecycleShape::ExistingReconnectOnly{
+            version:q.version,requested_change_unavailable:desired!=q.version},
+        (RootState::Established(q),Request::ExplicitRetire)=>
+            LifecycleShape::RetireRequiresSeparateCurrentAuthority(q.version),
+        (RootState::Absent{cf:true,registry:true,winrt_by_both:true,ordinary:true},
+            Request::Connect{desired:Version::V2,..})=>LifecycleShape::FreshRequiresRegistrationAuthority(Version::V2),
+        (RootState::Absent{cf:true,registry:true,winrt_by_both:true,ordinary:true},
+            Request::Connect{desired:Version::V3,v3_explicit:true,committed_route_available:true,resource_available:true})
+            if binary==Binary::V2AndV3=>LifecycleShape::FreshRequiresRegistrationAuthority(Version::V3),
+        _=>LifecycleShape::Hold,
+    }
+}
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -140,6 +181,35 @@ mod tests{
    for invalid in [&[][..],&[(7,245)][..],&[(3,241)][..],&[(1,232)][..],
       &[(1,202),(2,232),(2,233)][..],&[(1,202),(7,245),(6,244)][..],&[(1,202),(7,244)][..],&[(1,202),(8,245)][..]]{
       assert_eq!(vector_shape(Version::V3,invalid),VectorShape::Reject);
+   }
+ }
+ #[test]
+ fn lifecycle_never_migrates_existing_or_downgrades_unknown_root(){
+   let v2=RootState::Established(QualifiedShape{version:Version::V2,generation:GEN,physical:PHYSICAL});
+   let v3=RootState::Established(QualifiedShape{version:Version::V3,generation:[0x55;16],physical:PHYSICAL});
+   let request=|desired|Request::Connect{desired,v3_explicit:true,committed_route_available:true,resource_available:true};
+   assert_eq!(lifecycle_shape(Binary::V2AndV3,v2,request(Version::V3)),LifecycleShape::ExistingReconnectOnly{version:Version::V2,requested_change_unavailable:true});
+   assert_eq!(lifecycle_shape(Binary::V2AndV3,v3,request(Version::V2)),LifecycleShape::ExistingReconnectOnly{version:Version::V3,requested_change_unavailable:true});
+   assert_eq!(lifecycle_shape(Binary::V2AndV3,v2,request(Version::V2)),LifecycleShape::ExistingReconnectOnly{version:Version::V2,requested_change_unavailable:false});
+   for req in [request(Version::V2),request(Version::V3),Request::ExplicitRetire]{
+      assert_eq!(lifecycle_shape(Binary::V2Only,v3,req),LifecycleShape::UnsupportedExistingVersion);
+      assert_eq!(lifecycle_shape(Binary::V2AndV3,RootState::UnknownOrMixed,req),LifecycleShape::Hold);
+   }
+   assert_eq!(lifecycle_shape(Binary::V2AndV3,v3,Request::ExplicitRetire),LifecycleShape::RetireRequiresSeparateCurrentAuthority(Version::V3));
+   assert_eq!(lifecycle_shape(Binary::V2AndV3,v2,Request::ExplicitRetire),LifecycleShape::RetireRequiresSeparateCurrentAuthority(Version::V2));
+   let absent=RootState::Absent{cf:true,registry:true,winrt_by_both:true,ordinary:true};
+   assert_eq!(lifecycle_shape(Binary::V2AndV3,absent,request(Version::V3)),LifecycleShape::FreshRequiresRegistrationAuthority(Version::V3));
+   assert_eq!(lifecycle_shape(Binary::V2Only,absent,request(Version::V3)),LifecycleShape::Hold);
+   assert_eq!(lifecycle_shape(Binary::V2Only,absent,request(Version::V2)),LifecycleShape::FreshRequiresRegistrationAuthority(Version::V2));
+   assert_eq!(lifecycle_shape(Binary::V2AndV3,absent,Request::ExplicitRetire),LifecycleShape::Hold);
+   for i in 0..4{
+      let incomplete=RootState::Absent{cf:i!=0,registry:i!=1,winrt_by_both:i!=2,ordinary:i!=3};
+      assert_eq!(lifecycle_shape(Binary::V2AndV3,incomplete,request(Version::V3)),LifecycleShape::Hold);
+      assert_eq!(lifecycle_shape(Binary::V2Only,incomplete,request(Version::V2)),LifecycleShape::Hold);
+   }
+   for i in 0..3{
+      let not_ready=Request::Connect{desired:Version::V3,v3_explicit:i!=0,committed_route_available:i!=1,resource_available:i!=2};
+      assert_eq!(lifecycle_shape(Binary::V2AndV3,absent,not_ready),LifecycleShape::Hold);
    }
  }
 }
