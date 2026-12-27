@@ -25,6 +25,7 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t*,const uint8_t*,
 extern "C" int32_t cs_shell_registered(const wchar_t*);
 extern "C" int32_t cs_shell_unregister(const wchar_t*);
 extern "C" int32_t cs_root_owned(const wchar_t*);
+extern "C" void cs_shell_record_notification(int32_t is_dir_refresh);
 
 namespace {
 struct Handle {
@@ -163,31 +164,39 @@ static_assert([]{
 static_assert(shell_notification_parent(L"item").empty()&&shell_notification_parent(L"").empty());
 static_assert(shell_notification_parent(L"\\\\server\\share\\item")==L"\\\\server\\share");
 static_assert(!known_missing_shell_path(ERROR_SHARING_VIOLATION)&&!known_missing_shell_path(ERROR_INVALID_NAME)&&!known_missing_shell_path(ERROR_FILENAME_EXCED_RANGE));
-bool notify_shell_parent(const std::wstring& shellPath){
+bool notify_shell_parent(const std::wstring& shellPath,bool updateDir){
     // Explorer can be displaying the parent in its parent's view, as well as
-    // the changed item itself. Invalidate only a supported targeted parent.
+    // the changed item itself. Invalidate only a supported targeted parent;
+    // avoid whole-directory re-enumeration on in-place item attribute updates.
     const auto parentView=shell_notification_parent(shellPath);
     if(parentView.empty())return true;
     if(!shell_pathw_supported(parentView.size()))return false;
     const std::wstring parent(parentView);
     SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,parent.c_str(),nullptr);
-    SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,parent.c_str(),nullptr);
+    cs_shell_record_notification(0);
+    if(updateDir){
+        SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,parent.c_str(),nullptr);
+        cs_shell_record_notification(1);
+    }
     return true;
 }
-bool notify_shell(const wchar_t* path,bool removed=false){
+bool notify_shell(const wchar_t* path,bool removed=false,bool created=false){
     if(!path||!*path)return false;
     const auto shellPath=shell_notification_path(path);
     const bool itemSupported=shell_pathw_supported(shellPath.size());
     if(itemSupported){
         if(removed){
             SHChangeNotify(SHCNE_DELETE,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
+            cs_shell_record_notification(0);
         }else{
             SHChangeNotify(SHCNE_ATTRIBUTES,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
+            cs_shell_record_notification(0);
             SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,shellPath.c_str(),nullptr);
+            cs_shell_record_notification(0);
         }
     }
     // A short parent still gets its advisory refresh for an unsupported item.
-    const bool parentSupported=notify_shell_parent(shellPath);
+    const bool parentSupported=notify_shell_parent(shellPath,removed||created||!itemSupported);
     return itemSupported&&parentSupported;
 }
 struct ShellRefresh{
@@ -203,9 +212,11 @@ void notify_created(const wchar_t* dir,const wchar_t* name){
         if(!path.empty()&&path.back()!=L'\\'&&path.back()!=L'/')path+=L'\\';
         path+=name;
         const auto display=shell_notification_path(path.c_str());
-        if(shell_pathw_supported(display.size()))
+        if(shell_pathw_supported(display.size())){
             SHChangeNotify(SHCNE_CREATE,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
-        notify_shell(path.c_str());
+            cs_shell_record_notification(0);
+        }
+        notify_shell(path.c_str(),false,true);
     }catch(...){}
 }
 HRESULT acknowledge_dehydrate(const CF_CALLBACK_INFO* ci,NTSTATUS status){
@@ -232,6 +243,16 @@ void CALLBACK notify_dehydrate(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARA
 }
 // Informational only: dehydration is already complete, no response is expected.
 void CALLBACK notify_dehydrate_completion(const CF_CALLBACK_INFO*,const CF_CALLBACK_PARAMETERS*) noexcept{}
+struct ActiveHydrationContext {
+    CF_CONNECTION_KEY connection{};
+    CF_TRANSFER_KEY transfer{};
+    int64_t file_size=0;
+    bool active=false;
+};
+thread_local ActiveHydrationContext g_hydration_tls{};
+void set_active_hydration(CF_CONNECTION_KEY c,CF_TRANSFER_KEY t,int64_t s,bool a) noexcept{
+    g_hydration_tls={c,t,s,a};
+}
 void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) noexcept{
     auto* ctx=static_cast<Context*>(ci->CallbackContext);
     const int64_t start=p->FetchData.RequiredFileOffset.QuadPart;
@@ -250,9 +271,13 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
         if(FAILED(hr))std::fprintf(stderr,"CloudSync: paused hydration rejection could not be reported (0x%08lx).\n",static_cast<unsigned long>(hr));
         return;
     }
+    struct HydrationTlsGuard {
+        HydrationTlsGuard(CF_CONNECTION_KEY c,CF_TRANSFER_KEY t,int64_t s){set_active_hydration(c,t,s,true);}
+        ~HydrationTlsGuard(){set_active_hydration({},{},0,false);}
+    } tlsGuard{ci->ConnectionKey,ci->TransferKey,size};
     try{
         while(off<end){
-            LARGE_INTEGER total{},completed{};total.QuadPart=length;completed.QuadPart=std::clamp<int64_t>(off-start,0,length);
+            LARGE_INTEGER total{},completed{};total.QuadPart=size;completed.QuadPart=std::clamp<int64_t>(off,0,size);
             CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
             const auto n=static_cast<uint32_t>(std::min<int64_t>(end-off,4*1024*1024));
             std::vector<uint8_t> data(n);
@@ -261,7 +286,7 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
             }
             if(FAILED(transfer(ci,off,n,data.data(),0)))return;
             off+=n;
-            completed.QuadPart=std::clamp<int64_t>(off-start,0,length);
+            completed.QuadPart=std::clamp<int64_t>(off,0,size);
             CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
         }
     }catch(...){if(off<end)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
@@ -271,6 +296,15 @@ CF_FS_METADATA metadata(int64_t size){
 }
 }
 extern "C" {
+void cs_report_hydration_progress(uint64_t completed,uint64_t total_hint){
+    if(!g_hydration_tls.active)return;
+    const int64_t denom=g_hydration_tls.file_size>0?g_hydration_tls.file_size:static_cast<int64_t>(total_hint);
+    if(denom<=0)return;
+    LARGE_INTEGER tot{},comp{};
+    tot.QuadPart=denom;
+    comp.QuadPart=std::clamp<int64_t>(static_cast<int64_t>(std::min<uint64_t>(completed,static_cast<uint64_t>(INT64_MAX))),0,denom);
+    CfReportProviderProgress(g_hydration_tls.connection,g_hydration_tls.transfer,tot,comp);
+}
 int32_t cs_usn_open(const wchar_t* root,void** handle,uint64_t* volume,uint64_t* root_id){
     *handle=nullptr;
     wchar_t setting[32]{};
@@ -593,7 +627,7 @@ int32_t cs_notify_sync_result(const wchar_t* path){
         // The filesystem already reported the delete/rename; invalidate its
         // supported parent view, not a guessed item or global view.
         const auto display=shell_notification_path(path);
-        return notify_shell_parent(display)?S_OK:HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+        return notify_shell_parent(display,true)?S_OK:HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
     }catch(...){return E_FAIL;}
 }
 int32_t cs_provider_status(void* ptr,int32_t status){
@@ -637,7 +671,7 @@ int32_t cs_cloud_volume(const wchar_t* root){
     return _wcsicmp(filesystem,L"NTFS")==0?S_OK:S_FALSE;
 }
 int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_initial,int32_t wps_scope_capability,void** out){
-    if((reject_initial!=0&&reject_initial!=1)||(wps_scope_capability!=0&&wps_scope_capability!=1))return E_INVALIDARG;
+    if((reject_initial!=0&&reject_initial!=1)||(wps_scope_capability<0||wps_scope_capability>2))return E_INVALIDARG;
     auto context=std::make_unique<Context>();context->read=read;context->user=user;
     context->hydration_admission.set_pause_reject(reject_initial!=0);
     CF_SYNC_REGISTRATION reg{};reg.StructSize=sizeof(reg);
@@ -663,7 +697,7 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_
     }
     // Only the current fresh-root admission may add a custom definition.
     // An old CF-only root must not be migrated during ordinary reconnection.
-    const int32_t new_scope_registration=own!=S_OK&&wps_scope_capability==1?1:0;
+    const int32_t new_scope_registration=own!=S_OK?wps_scope_capability:0;
     int32_t shell_fallback_safe=0,shell_retry_safe=0;
     auto shell=cs_shell_register_with_outcome(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity),new_scope_registration,&shell_fallback_safe,&shell_retry_safe);
     own=cs_root_owned(root);

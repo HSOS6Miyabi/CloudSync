@@ -6,6 +6,7 @@
 #include <shlobj.h>
 #include <propkey.h>
 #include <propvarutil.h>
+#include <propsys.h>
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"propsys.lib")
 #pragma comment(lib,"ole32.lib")
@@ -25,8 +26,29 @@
 #include <cstdio>
 #include <thread>
 #include <mutex>
+#include <atomic>
 
 extern "C" int32_t cs_root_owned(const wchar_t*);
+extern "C" int32_t cs_sync_root_definitely_absent(const wchar_t*);
+namespace {
+std::atomic<uint64_t> g_shell_item_notifications{0};
+std::atomic<uint64_t> g_shell_dir_refreshes{0};
+}
+extern "C" void cs_shell_record_notification(int32_t is_dir_refresh){
+    if(is_dir_refresh)g_shell_dir_refreshes.fetch_add(1,std::memory_order_relaxed);
+    else g_shell_item_notifications.fetch_add(1,std::memory_order_relaxed);
+}
+extern "C" int32_t cs_shell_notification_stats(uint64_t* item_updates,uint64_t* dir_refreshes,int32_t reset){
+    if(!item_updates||!dir_refreshes)return E_INVALIDARG;
+    if(reset){
+        *item_updates=g_shell_item_notifications.exchange(0,std::memory_order_relaxed);
+        *dir_refreshes=g_shell_dir_refreshes.exchange(0,std::memory_order_relaxed);
+    }else{
+        *item_updates=g_shell_item_notifications.load(std::memory_order_relaxed);
+        *dir_refreshes=g_shell_dir_refreshes.load(std::memory_order_relaxed);
+    }
+    return S_OK;
+}
 namespace {
 using namespace winrt;
 using namespace Windows::Storage;
@@ -55,11 +77,13 @@ struct Apartment {
     Apartment(const Apartment&)=delete;
     Apartment& operator=(const Apartment&)=delete;
 };
-// Windows SDK propkey.h: System.StorageProviderTransferProgress is a
-// VT_VECTOR|VT_UI4 of two UInt32 values ordered (current,maximum) at runtime; keep
-// the exact PKEY value available when compiling against older SDK headers.
-// The public CloudSync call remains (completed,total) in u64 bytes; only
-// Explorer's volatile display property is converted to a bounded ratio.
+// Windows volatile Shell property store (CVolatilePropertyStore) follows Microsoft's
+// CloudMirror contract: SetValue requires VT_VECTOR|VT_UI8 of two values in
+// (current, maximum) order (each <= UINT32_MAX), normalizes storage to
+// VT_VECTOR|VT_UI4 [current, maximum], projects item percentage [percent, 100],
+// and transitions PKEY_StorageProviderState to STORAGEPROVIDERSTATE_TRANSFERRING (6).
+// Passing VT_VECTOR|VT_UI4 directly is silently ignored on Windows 11, and
+// passing [maximum, current] fails with E_INVALIDARG (0x80070057) when current < maximum.
 constexpr PROPERTYKEY transfer_progress_key={{0xE77E90DF,0x6271,0x4F5B,{0x83,0x4F,0x2D,0xD1,0xF2,0x45,0xDD,0xA4}},4};
 struct TransferPropertyProgress { uint32_t maximum,current; };
 constexpr bool valid_progress_request(uint64_t completed,uint64_t total,bool active){
@@ -126,6 +150,7 @@ UINT32 existing_sync_flags(IPropertyStore* store){
 }
 std::wstring shell_path(const wchar_t* root){
     std::wstring p(root);
+    for(auto& ch:p){if(ch==L'/')ch=L'\\';}
     if(p.rfind(L"\\\\?\\UNC\\",0)==0)return L"\\\\"+p.substr(8);
     if(p.rfind(L"\\\\?\\",0)==0)return p.substr(4);
     return p;
@@ -178,6 +203,7 @@ HRESULT notify_property_update(IShellItem2* item,const wchar_t* path,bool change
     const bool available=SUCCEEDED(hr)&&pidl.value;
     if(update_notification(available,0)==UpdateNotification::ItemIdList){
         SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_IDLIST|SHCNF_FLUSHNOWAIT,pidl.value,nullptr);
+        cs_shell_record_notification(0);
         // A property status transition can also change the visible containing
         // directory row. Clone the already resolved item PIDL; never parse a
         // second path, infer a parent of an unresolved item, or refresh desktop.
@@ -188,14 +214,17 @@ HRESULT notify_property_update(IShellItem2* item,const wchar_t* path,bool change
             const bool removed=parent.value&&ILRemoveLastID(parent.value);
             const bool nonempty=removed&&!ILIsEmpty(parent.value);
             const bool immediate=nonempty&&ILIsParent(parent.value,pidl.value,TRUE);
-            if(parent_update_eligible(changedStatus,parent.value!=nullptr,removed,nonempty,immediate))
+            if(parent_update_eligible(changedStatus,parent.value!=nullptr,removed,nonempty,immediate)){
                 SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_IDLIST|SHCNF_FLUSHNOWAIT,parent.value,nullptr);
+                cs_shell_record_notification(1);
+            }
         }
         return S_OK;
     }
     auto display=shell_path(path);
     if(update_notification(false,display.size())==UpdateNotification::ShortPath){
         SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        cs_shell_record_notification(0);
         return S_OK;
     }
     // PATHW requires a MAX_PATH-bounded string. The property commit already
@@ -267,8 +296,8 @@ std::wstring icon(){
     return L"%SystemRoot%\\System32\\shell32.dll,3";
 }
 }
-#include "shell_selection_scope.inc"
 #include "shell_processor_glyph_map.inc"
+#include "shell_selection_scope.inc"
 namespace {
 // Installer contract: exact protected machine owner and only three
 // allow principals. Users may browse parent, create own SID child, and
@@ -577,8 +606,8 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         auto store=volatile_properties(path,&item);
         PropertyValue progress,status;
         const auto wire=transfer_property_progress(completed,total,active!=0);
-        ULONG values[]{wire.current,wire.maximum};
-        check_hresult(InitPropVariantFromUInt32Vector(values,2,&progress.value));
+        UINT64 values[]{wire.current,wire.maximum};
+        check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
         const UINT32 before=existing_sync_flags(store.get());
         const UINT32 after=progress_flags(before,active!=0);
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
@@ -624,17 +653,30 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         if(!path||!completed||!total||!active)return E_INVALIDARG;
         *completed=0;*total=0;*active=0;
         PropertyApartment apartment;
-        auto store=volatile_properties(path);
+        winrt::com_ptr<IShellItem2> item;
+        auto store=volatile_properties(path,&item);
         PropertyValue progress,status;
         check_hresult(store->GetValue(PKEY_SyncTransferStatus,&status.value));
-        if(status.value.vt!=VT_UI4||!(status.value.ulVal&STS_TRANSFERRING))return S_FALSE;
+        bool transferring=(status.value.vt==VT_UI4&&(status.value.ulVal&STS_TRANSFERRING)!=0);
+        if(!transferring&&item){
+            constexpr PROPERTYKEY provider_state_key={{0xE77E90DF,0x6271,0x4F5B,{0x83,0x4F,0x2D,0xD1,0xF2,0x45,0xDD,0xA4}},3};
+            PropertyValue st;
+            if(SUCCEEDED(item->GetProperty(provider_state_key,&st.value))&&st.value.vt==VT_UI4&&st.value.ulVal==6)transferring=true;
+        }
+        if(!transferring)return S_FALSE;
         check_hresult(store->GetValue(transfer_progress_key,&progress.value));
-        uint64_t maximum=0,current=0;
+        if((progress.value.vt==VT_EMPTY||progress.value.vt==VT_NULL)&&item){
+            // During kernel CFAPI placeholder hydration, CfReportProviderProgress
+            // projects live progress through IShellItem2::GetProperty rather than
+            // the raw volatile property bag.
+            PropVariantClear(&progress.value);
+            if(FAILED(item->GetProperty(transfer_progress_key,&progress.value)))return S_FALSE;
+        }
+        if(progress.value.vt==VT_EMPTY||progress.value.vt==VT_NULL)return S_FALSE;
+        uint64_t current=0,maximum=0;
         if(progress.value.vt==(VT_VECTOR|VT_UI4)&&progress.value.caul.cElems==2&&progress.value.caul.pElems){
             current=progress.value.caul.pElems[0];maximum=progress.value.caul.pElems[1];
         }else if(progress.value.vt==(VT_VECTOR|VT_UI8)&&progress.value.cauh.cElems==2&&progress.value.cauh.pElems){
-            // Tolerate a widened property variant only within the documented
-            // UInt32 domain and the same maximum,current ordering.
             current=progress.value.cauh.pElems[0].QuadPart;maximum=progress.value.cauh.pElems[1].QuadPart;
         }else{return E_INVALIDARG;}
         if(!valid_transfer_property_progress(maximum,current))return E_INVALIDARG;
@@ -695,6 +737,7 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
         const bool existing=registry_root(id,root);
         ScopeIcons scope_icons;
         const bool qualified_icons=new_scope_registration==1&&installed_scope_icons(scope_icons);
+        const bool qualified_joint=new_scope_registration==2&&joint_schema_icons(scope_icons);
         if(existing){
             // The established root is never migrated or re-registered by this
             // new path. If supported identity readback is unavailable, preserve
@@ -752,6 +795,12 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
             StorageProviderItemPropertyDefinition scope;
             scope.Id(scope_property_id);scope.DisplayNameResource(scope_property_name);
             info.StorageProviderItemPropertyDefinitions().Append(scope);
+        }else if(!existing&&qualified_joint){
+            for(auto const& def:joint_property_definitions){
+                StorageProviderItemPropertyDefinition prop;
+                prop.Id(def.id);prop.DisplayNameResource(def.name);
+                info.StorageProviderItemPropertyDefinitions().Append(prop);
+            }
         }
         operation="register sync root";
         // A failure from Register itself does not establish absence. Do not
@@ -834,5 +883,193 @@ extern "C" int32_t cs_shell_unregister(const wchar_t* root){
         });
         worker.join();
         return result;
+    }catch(...){return winrt::to_hresult();}
+}
+namespace {
+std::string utf8_from_wide(std::wstring_view w){
+    if(w.empty())return {};
+    const int needed=WideCharToMultiByte(CP_UTF8,0,w.data(),static_cast<int>(w.size()),nullptr,0,nullptr,nullptr);
+    if(needed<=0)return {};
+    std::string out(static_cast<size_t>(needed),'\0');
+    WideCharToMultiByte(CP_UTF8,0,w.data(),static_cast<int>(w.size()),out.data(),needed,nullptr,nullptr);
+    return out;
+}
+std::string json_string(std::wstring_view w){
+    const auto s=utf8_from_wide(w);
+    std::string out="\"";
+    for(unsigned char c:s){
+        switch(c){
+            case '\"':out+="\\\"";break;
+            case '\\':out+="\\\\";break;
+            case '\b':out+="\\b";break;
+            case '\f':out+="\\f";break;
+            case '\n':out+="\\n";break;
+            case '\r':out+="\\r";break;
+            case '\t':out+="\\t";break;
+            default:
+                if(c<0x20){char buf[8]{};std::snprintf(buf,sizeof buf,"\\u%04x",c);out+=buf;}
+                else out.push_back(static_cast<char>(c));
+        }
+    }
+    out.push_back('\"');
+    return out;
+}
+int32_t write_json_buffer(std::string const& payload,uint8_t* out,uint32_t cap,uint32_t* written){
+    if(!written)return E_INVALIDARG;
+    *written=static_cast<uint32_t>(payload.size());
+    if(!out||cap<payload.size())return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    if(!payload.empty())std::memcpy(out,payload.data(),payload.size());
+    return S_OK;
+}
+std::string format_int_list(std::vector<int32_t> const& ids){
+    std::string s="[";
+    for(size_t i=0;i<ids.size();++i){if(i)s+=",";s+=std::to_string(ids[i]);}
+    s+="]";
+    return s;
+}
+std::vector<std::wstring> propvariant_string_vector(PROPVARIANT const& pv){
+    std::vector<std::wstring> out;
+    if(pv.vt==(VT_VECTOR|VT_LPWSTR)&&pv.calpwstr.pElems){
+        for(ULONG i=0;i<pv.calpwstr.cElems;++i){
+            out.emplace_back(pv.calpwstr.pElems[i]?pv.calpwstr.pElems[i]:L"");
+        }
+    }else if(pv.vt==VT_LPWSTR&&pv.pwszVal){
+        out.emplace_back(pv.pwszVal);
+    }
+    return out;
+}
+}
+extern "C" int32_t cs_shell_query_sync_root(const wchar_t* root,uint8_t* out,uint32_t cap,uint32_t* written){
+    try{
+        if(!root||!*root||!written)return E_INVALIDARG;
+        Apartment apartment;
+        const auto id=root_id(root);
+        bool reg_present=false;
+        int32_t reg_hr=S_OK;
+        try{reg_present=registry_root(id,root);}
+        catch(...){reg_hr=winrt::to_hresult();}
+        const int32_t cf_owned_hr=cs_root_owned(root);
+        const int32_t cf_absent_hr=cs_sync_root_definitely_absent(root);
+
+        bool by_id_found=false;int32_t by_id_hr=S_OK;
+        std::wstring by_id_id,by_id_path,by_id_display,by_id_icon,by_id_ver;
+        std::vector<int32_t> by_id_props;
+        try{
+            auto info=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+            if(info){
+                by_id_found=true;
+                by_id_id=info.Id().c_str();
+                if(info.Path())by_id_path=info.Path().Path().c_str();
+                by_id_display=info.DisplayNameResource().c_str();
+                by_id_icon=info.IconResource().c_str();
+                by_id_ver=info.Version().c_str();
+                for(auto const& d:info.StorageProviderItemPropertyDefinitions())by_id_props.push_back(d.Id());
+            }else{by_id_hr=HRESULT_FROM_WIN32(ERROR_NOT_FOUND);}
+        }catch(...){by_id_hr=winrt::to_hresult();}
+
+        bool by_folder_found=false;int32_t by_folder_hr=S_OK;
+        std::wstring by_folder_id,by_folder_path;
+        std::vector<int32_t> by_folder_props;
+        try{
+            auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
+            auto info=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+            if(info){
+                by_folder_found=true;
+                by_folder_id=info.Id().c_str();
+                if(info.Path())by_folder_path=info.Path().Path().c_str();
+                for(auto const& d:info.StorageProviderItemPropertyDefinitions())by_folder_props.push_back(d.Id());
+            }else{by_folder_hr=HRESULT_FROM_WIN32(ERROR_NOT_FOUND);}
+        }catch(...){by_folder_hr=winrt::to_hresult();}
+
+        std::string json="{";
+        json+="\"expected_id\":"+json_string(id)+",";
+        json+="\"registry_present\":"+std::string(reg_present?"true":"false")+",";
+        json+="\"registry_hr\":"+std::to_string(static_cast<uint32_t>(reg_hr))+",";
+        json+="\"cf_owned\":"+std::string(cf_owned_hr==S_OK?"true":"false")+",";
+        json+="\"cf_owned_hr\":"+std::to_string(static_cast<uint32_t>(cf_owned_hr))+",";
+        json+="\"cf_definitely_absent\":"+std::string(cf_absent_hr==S_OK?"true":"false")+",";
+        json+="\"by_id_found\":"+std::string(by_id_found?"true":"false")+",";
+        json+="\"by_id_hr\":"+std::to_string(static_cast<uint32_t>(by_id_hr))+",";
+        json+="\"by_id_id\":"+json_string(by_id_id)+",";
+        json+="\"by_id_path\":"+json_string(by_id_path)+",";
+        json+="\"by_id_display_name\":"+json_string(by_id_display)+",";
+        json+="\"by_id_icon_resource\":"+json_string(by_id_icon)+",";
+        json+="\"by_id_version\":"+json_string(by_id_ver)+",";
+        json+="\"by_id_property_ids\":"+format_int_list(by_id_props)+",";
+        json+="\"by_folder_found\":"+std::string(by_folder_found?"true":"false")+",";
+        json+="\"by_folder_hr\":"+std::to_string(static_cast<uint32_t>(by_folder_hr))+",";
+        json+="\"by_folder_id\":"+json_string(by_folder_id)+",";
+        json+="\"by_folder_path\":"+json_string(by_folder_path)+",";
+        json+="\"by_folder_property_ids\":"+format_int_list(by_folder_props);
+        json+="}";
+        return write_json_buffer(json,out,cap,written);
+    }catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_shell_read_item_properties(const wchar_t* path,uint8_t* out,uint32_t cap,uint32_t* written){
+    try{
+        if(!path||!*path||!written)return E_INVALIDARG;
+        PropertyApartment apartment;
+        winrt::com_ptr<IShellItem2> item;
+        check_hresult(SHCreateItemFromParsingName(shell_path(path).c_str(),nullptr,__uuidof(IShellItem2),item.put_void()));
+
+        constexpr PROPERTYKEY placeholder_status_key={{0xB2F9B9D6,0xFEC4,0x4DD5,{0x94,0xD7,0x89,0x57,0x48,0x8C,0x80,0x7B}},2};
+        constexpr PROPERTYKEY provider_state_key={{0xE77E90DF,0x6271,0x4F5B,{0x83,0x4F,0x2D,0xD1,0xF2,0x45,0xDD,0xA4}},3};
+        constexpr PROPERTYKEY custom_states_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},118};
+        constexpr PROPERTYKEY custom_fqid_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},119};
+        constexpr PROPERTYKEY custom_ids_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},121};
+        constexpr PROPERTYKEY custom_vals_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},122};
+        constexpr PROPERTYKEY custom_icons_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},123};
+
+        auto opt_u32=[&](PROPERTYKEY const& k)->std::string{
+            PropertyValue pv;
+            if(SUCCEEDED(item->GetProperty(k,&pv.value))&&pv.value.vt==VT_UI4)return std::to_string(pv.value.ulVal);
+            return "null";
+        };
+        const auto placeholder_status=opt_u32(placeholder_status_key);
+        const auto provider_state=opt_u32(provider_state_key);
+
+        uint32_t sync_flags=0;const bool has_sync_flags=cs_shell_read_sync_flags(path,&sync_flags)==S_OK;
+        uint64_t prog_done=0,prog_total=0;int prog_active=0;
+        const bool has_prog=cs_shell_read_transfer_progress(path,&prog_done,&prog_total,&prog_active)==S_OK&&prog_active!=0;
+
+        std::wstring custom_fqid;
+        std::vector<std::wstring> state_ids,state_vals,state_icons;
+        PropertyValue blob;
+        if(SUCCEEDED(item->GetProperty(custom_states_key,&blob.value))&&blob.value.vt==VT_BLOB&&blob.value.blob.cbSize>0&&blob.value.blob.pBlobData){
+            winrt::com_ptr<IPropertyStore> mem;
+            if(SUCCEEDED(PSCreateMemoryPropertyStore(__uuidof(IPropertyStore),mem.put_void()))){
+                auto persist=mem.try_as<IPersistSerializedPropStorage>();
+                if(persist&&SUCCEEDED(persist->SetPropertyStorage(reinterpret_cast<PCUSERIALIZEDPROPSTORAGE>(blob.value.blob.pBlobData),blob.value.blob.cbSize))){
+                    PropertyValue fqid,ids,vals,icons;
+                    if(SUCCEEDED(mem->GetValue(custom_fqid_key,&fqid.value))&&fqid.value.vt==VT_LPWSTR&&fqid.value.pwszVal)
+                        custom_fqid=fqid.value.pwszVal;
+                    if(SUCCEEDED(mem->GetValue(custom_ids_key,&ids.value)))state_ids=propvariant_string_vector(ids.value);
+                    if(SUCCEEDED(mem->GetValue(custom_vals_key,&vals.value)))state_vals=propvariant_string_vector(vals.value);
+                    if(SUCCEEDED(mem->GetValue(custom_icons_key,&icons.value)))state_icons=propvariant_string_vector(icons.value);
+                }
+            }
+        }
+        const size_t n=std::max(state_ids.size(),std::max(state_vals.size(),state_icons.size()));
+        std::string states_json="[";
+        for(size_t i=0;i<n;++i){
+            if(i)states_json+=",";
+            const auto& raw_id=i<state_ids.size()?state_ids[i]:std::wstring{};
+            const auto& val=i<state_vals.size()?state_vals[i]:std::wstring{};
+            const auto& ico=i<state_icons.size()?state_icons[i]:std::wstring{};
+            int32_t parsed_id=0;
+            if(!raw_id.empty())parsed_id=static_cast<int32_t>(std::wcstol(raw_id.c_str(),nullptr,10));
+            states_json+="{\"id\":"+std::to_string(parsed_id)+",\"id_raw\":"+json_string(raw_id)+",\"value\":"+json_string(val)+",\"icon_reference\":"+json_string(ico)+"}";
+        }
+        states_json+="]";
+
+        std::string json="{";
+        json+="\"placeholder_status\":"+placeholder_status+",";
+        json+="\"provider_state\":"+provider_state+",";
+        json+="\"sync_transfer_status\":"+(has_sync_flags?std::to_string(sync_flags):std::string("null"))+",";
+        json+="\"transfer_progress\":"+(has_prog?("["+std::to_string(prog_done)+","+std::to_string(prog_total)+"]"):std::string("null"))+",";
+        json+="\"custom_provider_fqid\":"+json_string(custom_fqid)+",";
+        json+="\"custom_states\":"+states_json;
+        json+="}";
+        return write_json_buffer(json,out,cap,written);
     }catch(...){return winrt::to_hresult();}
 }
