@@ -153,6 +153,12 @@ enum ManagedLocalCommand{
     List,
     /// Browse immediate logical folders and files in the authenticated Managed catalog (read-only).
     SelectionTree{#[arg(long,default_value="")]parent:String,#[arg(long)]generation:Option<u64>,#[arg(long,default_value_t=0)]offset:usize,#[arg(long,default_value_t=128)]page_size:usize},
+    /// Browse local names and authenticated catalog names (read-only, no file hydration).
+    WorkspaceSelectionTree{#[arg(long,default_value="")]parent:String,#[arg(long)]generation:Option<String>,
+        #[arg(long)]profile_scope:Option<String>,#[arg(long)]local_inventory:Option<String>,
+        #[arg(long,default_value="0")]offset:String,#[arg(long,default_value="128")]page_size:String},
+    /// Preview recursive workspace selection from one bounded JSON draft on stdin; never save or apply.
+    WorkspaceSelectionPreview,
     /// Run one conservative managed synchronization pass (no automatic delete or rename).
     SyncOnce{
         /// Publish encrypted previews of fully resident files after this pass only.
@@ -188,6 +194,7 @@ impl ManagedLocalCommand{
             Self::Attach{workspace,repository}=>Action::Attach{workspace:workspace.clone(),repository:repository.clone()},
             Self::List=>Action::List,
             Self::SelectionTree{..}=>unreachable!("handled as read-only managed logical tree"),
+            Self::WorkspaceSelectionTree{..}|Self::WorkspaceSelectionPreview=>unreachable!("handled as read-only managed workspace observation"),
             Self::Preview{..}|Self::PreviewCapabilities=>unreachable!("handled as read-only managed preview query"),
             Self::NativePreviewDeploymentStatus=>unreachable!("handled as read-only deployment status"),
             Self::SyncOnce{publish_previews}=>if *publish_previews{Action::SyncOnceWithPreviews}else{Action::SyncOnce},
@@ -202,6 +209,48 @@ impl ManagedLocalCommand{
     }
 }
 
+#[cfg(windows)]
+fn managed_workspace_digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+#[cfg(windows)]
+fn managed_workspace_context(generation:Option<&str>,scope:Option<&str>,inventory:Option<&str>)
+ ->Result<Option<cloudsync::managed_local_profile::ManagedWorkspaceContext>>{
+    use cloudsync::managed_local_profile::{ManagedWorkspaceContext,ManagedSelectionContext};
+    match(generation,scope,inventory){
+        (None,None,None)=>Ok(None),
+        (Some(g),Some(s),Some(i))=>{
+            ensure!(g.len()<=20&&g.bytes().all(|b|b.is_ascii_digit())&&managed_workspace_digest(s)&&managed_workspace_digest(i),
+                "invalid managed workspace observation context");
+            let generation=g.parse::<u64>().map_err(|_|anyhow::anyhow!("invalid managed workspace observation context"))?;
+            ensure!(generation>0,"invalid managed workspace observation context");
+            Ok(Some(ManagedWorkspaceContext{schema:1,catalog:ManagedSelectionContext{schema:1,profile_scope:s.into(),generation},local_inventory:i.into()}))
+        },
+        _=>anyhow::bail!("managed workspace observation context must be supplied together"),
+    }
+}
+#[cfg(windows)]
+fn managed_workspace_page(offset:&str,page_size:&str)->Result<(usize,usize)>{
+    fn number(s:&str)->Result<usize>{
+        ensure!(!s.is_empty()&&s.len()<=5&&s.bytes().all(|b|b.is_ascii_digit()),"invalid managed workspace page arguments");
+        s.parse().map_err(|_|anyhow::anyhow!("invalid managed workspace page arguments"))
+    }
+    let(offset,page_size)=(number(offset)?,number(page_size)?);
+    ensure!(offset<=16384&&(1..=256).contains(&page_size),"invalid managed workspace page arguments");
+    Ok((offset,page_size))
+}
+#[cfg(windows)]
+fn managed_workspace_draft_read(input:impl std::io::Read)->Result<cloudsync::managed_local_profile::ManagedWorkspaceSelectionDraft>{
+    use std::io::Read;
+    const LIMIT:usize=1024*1024;
+    let mut bytes=Vec::new();
+    input.take((LIMIT+1)as u64).read_to_end(&mut bytes).map_err(|_|anyhow::anyhow!("managed workspace draft input unavailable"))?;
+    ensure!(bytes.len()<=LIMIT,"managed workspace draft input exceeds limit");
+    let draft:cloudsync::managed_local_profile::ManagedWorkspaceSelectionDraft=serde_json::from_slice(&bytes)
+        .map_err(|_|anyhow::anyhow!("invalid managed workspace draft JSON"))?;
+    let c=&draft.context;
+    ensure!(c.schema==1&&c.catalog.schema==1&&c.catalog.generation>0&&managed_workspace_digest(&c.catalog.profile_scope)&&managed_workspace_digest(&c.local_inventory),
+        "invalid managed workspace observation context");
+    Ok(draft)
+}
 #[derive(Subcommand)]
 enum WpsPathHistoryCommand{ List, DownloadCopy{#[arg(long)]selection:String,#[arg(long)]version:i64,#[arg(long)]output:PathBuf,#[arg(long,default_value_t=5)]reserve_percent:u32,#[arg(long,default_value_t=0)]reserve_bytes:u64} }
 #[derive(Subcommand)]
@@ -411,6 +460,16 @@ fn run()->Result<()>{
     if let Command::ManagedLocal{state,command}=&a.command{
         let out=match command{
             ManagedLocalCommand::SelectionTree{parent,generation,offset,page_size}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.selection_tree_json(parent,*generation,*offset,*page_size)?,
+            ManagedLocalCommand::WorkspaceSelectionTree{parent,generation,profile_scope,local_inventory,offset,page_size}=>{
+                let context=managed_workspace_context(generation.as_deref(),profile_scope.as_deref(),local_inventory.as_deref())?;
+                let(offset,page_size)=managed_workspace_page(offset,page_size)?;
+                ensure!(offset==0||context.is_some(),"managed workspace continuation needs exact context");
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.workspace_selection_tree_json(parent,context.as_ref(),offset,page_size)?
+            },
+            ManagedLocalCommand::WorkspaceSelectionPreview=>{
+                let draft=managed_workspace_draft_read(std::io::stdin().lock())?;
+                serde_json::to_value(cloudsync::managed_local_profile::ManagedSession::open(state)?.preview_workspace_selection(draft)?)?
+            },
             ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.read_packed_preview_json(path)?,
             ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
             ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
@@ -847,4 +906,40 @@ fn managed_local_logical_tree_is_explicit_read_only_cli(){
     let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selection-tree","--parent","资料","--generation","7","--offset","128","--page-size","256"]).unwrap();
     assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectionTree{parent,generation:Some(7),offset:128,page_size:256},..} if parent=="资料"));
     assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selection-tree","--commit"]).is_err());
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_workspace_tree_cli_context_and_page_are_bounded_read_only(){
+    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-tree"]).unwrap();
+    assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionTree{parent,generation:None,profile_scope:None,local_inventory:None,offset,page_size},..}if parent.is_empty()&&offset=="0"&&page_size=="128"));
+    assert!(managed_workspace_context(None,None,None).unwrap().is_none());
+    let hash="a".repeat(64);let inventory="b".repeat(64);
+    let bound=managed_workspace_context(Some("7"),Some(&hash),Some(&inventory)).unwrap().unwrap();
+    assert_eq!(bound.catalog.generation,7);assert_eq!(bound.local_inventory,inventory);
+    assert!(managed_workspace_context(Some("7"),Some(&hash),None).is_err());
+    assert!(managed_workspace_context(Some("0"),Some(&hash),Some(&inventory)).is_err());
+    assert_eq!(managed_workspace_context(Some("private-value"),Some(&hash),Some(&inventory)).unwrap_err().to_string(),"invalid managed workspace observation context");
+    assert_eq!(managed_workspace_page("10","256").unwrap(),(10,256));
+    assert!(managed_workspace_page("16385","256").is_err());assert!(managed_workspace_page("0","257").is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-tree","--commit"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-preview","--save"]).is_err());
+}
+#[cfg(all(test,windows))]
+#[test]
+fn managed_workspace_draft_cli_stdin_is_bounded_strict_and_redacted(){
+    use std::io::Read;
+    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-preview"]).unwrap();
+    assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionPreview,..}));
+    let scope="a".repeat(64);let inventory="b".repeat(64);
+    let bytes=serde_json::to_vec(&serde_json::json!({"context":{"schema":1,"catalog":{"schema":1,"profile_scope":scope,"generation":7},"local_inventory":inventory},"selection":{"mode":"only","value":["Local"]}})).unwrap();
+    let valid=managed_workspace_draft_read(bytes.as_slice()).unwrap();
+    assert_eq!(valid.context.catalog.generation,7);
+    assert!(matches!(valid.selection,cloudsync::allow_roots::Selection::Only(v)if v==vec!["Local"]));
+    let private=b"{\"secret\":\"private-value\"}";
+    assert_eq!(managed_workspace_draft_read(private.as_slice()).unwrap_err().to_string(),"invalid managed workspace draft JSON");
+    let mut trailing=bytes.clone();trailing.extend_from_slice(b"{}");
+    assert!(managed_workspace_draft_read(trailing.as_slice()).is_err());
+    let too_large=std::io::repeat(b' ').take((1024*1024+1)as u64);
+    assert_eq!(managed_workspace_draft_read(too_large).unwrap_err().to_string(),"managed workspace draft input exceeds limit");
 }
