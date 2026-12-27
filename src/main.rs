@@ -22,6 +22,8 @@ enum Command{
     PauseHydrationCapabilities,
     #[command(hide=true)]
     WpsStartupStopCapabilities,
+    #[command(hide=true)]
+    NativeTransferAdvisoryCapabilities,
     /// Edit an already registered disconnected Direct profile through a local bounded stdin/stdout session.
     #[cfg(windows)]
     DirectSelection{#[arg(long)]profile:String},
@@ -122,7 +124,7 @@ enum Command{
         /// Exit after the first client disconnects (tests); the desktop uses reconnect mode.
         #[arg(long)]once:bool,
     },
-    Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
+    Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy,#[arg(long,hide=true)]desktop_advisory_v2_pipe_handle:Option<usize>,#[arg(long,hide=true)]desktop_advisory_v2_generation:Option<String>},
 }
 
 #[cfg(windows)]
@@ -284,6 +286,14 @@ fn run()->Result<()>{
     if matches!(&a.command,Command::WpsStartupStopCapabilities){
         println!("{{\"wps_startup_stop_pipe_v1\":{}}}",cfg!(windows));return Ok(());
     }
+    if matches!(&a.command,Command::NativeTransferAdvisoryCapabilities){
+        if cfg!(windows){
+            println!(r#"{{"native_transfer_advisory_v2":true,"max_frame":8192,"max_active":64}}"#);
+        }else{
+            println!(r#"{{"native_transfer_advisory_v2":false}}"#);
+        }
+        return Ok(());
+    }
     if matches!(&a.command,Command::PauseHydrationCapabilities){
         println!("{{\"pause_hydration\":{}}}",cfg!(windows));return Ok(());
     }
@@ -404,6 +414,7 @@ fn run()->Result<()>{
         Command::SelectionCapabilities=>unreachable!("reported before backend initialization"),
         Command::PauseHydrationCapabilities=>unreachable!("reported before backend initialization"),
         Command::WpsStartupStopCapabilities=>unreachable!("reported before backend initialization"),
+        Command::NativeTransferAdvisoryCapabilities=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
         Command::DirectSelection{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
@@ -693,8 +704,20 @@ fn run()->Result<()>{
         Command::MountStatus(args)=>cloudsync::vfs_mount::run_status(args),
         Command::StorageUsage(args)=>cloudsync::vfs_mount::run_storage_usage(args),
         Command::IpcServer{pipe,once}=>cloudsync::desktop_ipc::run_server(&pipe,once),
-  Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration}=>{
-            ensure!(interval>0,"invalid interval");ensure!(!once||pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");register(&root,&state,"native",cloud_files)?;let mut c=Client::open_with_pause_hydration(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files,pause_hydration)?;
+  Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration,desktop_advisory_v2_pipe_handle,desktop_advisory_v2_generation}=>{
+            ensure!(interval>0,"invalid interval");
+            ensure!(!once||pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");
+            let desktop_advisory=match (desktop_advisory_v2_pipe_handle,desktop_advisory_v2_generation.as_deref()){
+                (None,None)=>None,
+                (Some(handle),Some(generation))=>{
+                    ensure!(a.desktop_profile.is_some()&&!once,"native desktop advisory pipe is for a paired desktop watch");
+                    Some(cloudsync::client::qualify_desktop_advisory_v2(handle,generation)?)
+                }
+                _=>anyhow::bail!("native desktop advisory pipe requires both handle and generation"),
+            };
+            register(&root,&state,"native",cloud_files)?;
+            let mut c=Client::open_with_pause_hydration(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files,pause_hydration)?;
+            if let Some(pipe)=desktop_advisory{let _=c.install_desktop_advisory_v2(pipe);}
             c.set_parallelism(parallelism as usize)?;
             if once{c.sync_once(true)?;}else{c.run(Duration::from_secs(interval),&notify)?;}
             #[cfg(windows)]

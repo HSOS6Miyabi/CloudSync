@@ -40,6 +40,8 @@
 #include <string>
 #include "agent_line_framer.h"
 #include "native_sync_activity_fallback.h"
+#include "transfer_advisory_v2_receiver.h"
+#include "native_advisory_launch_admission.h"
 #include "wps_thumbnail_policy.h"
 #include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
@@ -440,6 +442,11 @@ bool query_workspace_recovery_capability() noexcept{return query_workspace_capab
 bool query_wps_startup_stop_pipe_capability() noexcept{
     try{auto result=retirement_command(L"wps-startup-stop-capabilities",false);if(!result.terminal||result.output.empty()||result.output.size()>4096)return false;
         auto value=Windows::Data::Json::JsonObject::Parse(to_hstring(result.output));return value.Size()==1&&value.GetNamedBoolean(L"wps_startup_stop_pipe_v1");
+    }catch(...){return false;}
+}
+bool query_native_advisory_v2_capability() noexcept{
+    try{auto result=retirement_command(std::wstring(native_advisory_launch::capability_command),false);
+        return result.terminal&&native_advisory_launch::exact_reply(result.output);
     }catch(...){return false;}
 }
 WorkspaceRetireStatus query_workspace_retirement(std::wstring const& id) noexcept {
@@ -1625,7 +1632,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     uint64_t testRetainedSummaryUpdates=0;
 #endif
     FontIcon statusIcon{nullptr};
-    ProgressRing progress{nullptr}; ProgressBar panelTransferBar{nullptr}; TextBlock panelTransferDetail{nullptr}; ScrollViewer panelBodyScroll{nullptr};
+    ProgressRing progress{nullptr}; ProgressBar panelTransferBar{nullptr},settingsTransferBar{nullptr}; TextBlock panelTransferDetail{nullptr},settingsTransferDetail{nullptr}; ScrollViewer panelBodyScroll{nullptr};
     StackPanel recent{nullptr},panelBodyContent{nullptr},panelFooterContent{nullptr};
     Grid panelHeaderContent{nullptr},panelQuickActions{nullptr};
     ScrollViewer panelFooterScroll{nullptr};
@@ -1634,7 +1641,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ContentControl pageHost{nullptr};
     std::vector<UIElement> pages;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
-    HANDLE child=nullptr,pipe=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;bool wpsUnstructuredNotice=false;
+    HANDLE child=nullptr,pipe=nullptr,advisoryPipe=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;bool wpsUnstructuredNotice=false;
     HWND trayWindow=nullptr;
     HICON trayIcon=nullptr;
     com_ptr<ITaskbarList3> taskbarList;
@@ -1643,7 +1650,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     struct TransferSummary{bool active=false,known=false,zeroTotal=false,reuseKnown=true;uint64_t done=0,total=0,reused=0;};
     std::map<std::wstring,TransferRecord> activeTransfers;
     bool transferOverflow=false;
-    native_sync_activity_fallback::Pass nativeSyncActivity;bool panelNativeActivityLabel=false;
+    native_sync_activity_fallback::Pass nativeSyncActivity;bool panelNativeActivityLabel=false,settingsNativeActivityLabel=false;
+    transfer_advisory_v2_receiver::Receiver nativeAdvisoryV2;
+    transfer_advisory_v2_fixture::Generation advisoryGeneration{};
+    std::string advisoryPending;
+    std::optional<bool> nativeAdvisoryV2Capability;
+    bool currentChildUsesAdvisoryV2=false,drainingAgentPipes=false,transferRenderDirty=false;
+    uint64_t uiTransferRenderCount=0,uiTransferEventCount=0,uiTaskbarCallCount=0,uiAdvisoryV2FrameCount=0;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
     bool testTaskbarIntermediateApplied=false,testTaskbarUnknownApplied=false,testTaskbarCleared=false,testTransferStartZero=false;
     uint64_t testTransferMaxDone=0,testTransferIncreases=0;
@@ -1815,6 +1828,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             const bool nativeActivity=native_activity_visible(summary.active);
             if(!settingsVisible||(!summary.active&&!nativeActivity)){
                 if(taskbarList){
+                    ++uiTaskbarCallCount;
                     auto hr=taskbarList->SetProgressState(hwnd(settings),TBPF_NOPROGRESS);
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
                     if(SUCCEEDED(hr))testTaskbarCleared=true;
@@ -1824,20 +1838,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             ensure_taskbar_list();
             if(nativeActivity){
-                // An authoritative native pass is active, but it reports no
-                // transfer bytes. Never call SetProgressValue for this case.
+                ++uiTaskbarCallCount;
                 taskbarList->SetProgressState(hwnd(settings),TBPF_INDETERMINATE);return;
             }
             if(!summary.known){
-                // Windows cannot show a paused/error percentage for an
-                // unknown total. The real paused/error overlay remains.
                 auto progressState=paused||state_stops_transfer(panelStatusState)?TBPF_NOPROGRESS:TBPF_INDETERMINATE;
+                ++uiTaskbarCallCount;
                 auto hr=taskbarList->SetProgressState(hwnd(settings),progressState);
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
                 if(progressState==TBPF_INDETERMINATE&&SUCCEEDED(hr))testTaskbarUnknownApplied=true;
 #endif
                 return;
             }
+            ++uiTaskbarCallCount;
             auto stateResult=taskbarList->SetProgressState(hwnd(settings),panelStatusState==state_permanent_error?TBPF_ERROR:paused||state_stops_transfer(panelStatusState)?TBPF_PAUSED:TBPF_NORMAL);
             auto valueResult=taskbarList->SetProgressValue(hwnd(settings),summary.done,summary.total);
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -1847,40 +1860,177 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #endif
         }catch(...){}
     }
-    void render_panel_transfer(){if(!panelTransferBar||!panelTransferDetail)return;auto transfer=current_transfer_progress();
+    void render_transfer_surface(ProgressBar const& bar,TextBlock const& detailBlock,bool& nativeLabelFlag,ElementTheme theme){
+        if(!bar||!detailBlock)return;
+        auto transfer=current_transfer_progress();
         const bool nativeActivity=native_activity_visible(transfer.active);
-        if(std::exchange(panelNativeActivityLabel,nativeActivity)!=nativeActivity){
-            Automation::AutomationProperties::SetName(panelTransferBar,nativeActivity?
+        if(std::exchange(nativeLabelFlag,nativeActivity)!=nativeActivity){
+            Automation::AutomationProperties::SetName(bar,nativeActivity?
                 hstring(ui::chinese()?L"同步活动":L"Synchronization activity"):ui::htr(L"Active transfer progress"));
         }
         if(nativeActivity){
             auto label=hstring(ui::chinese()?L"正在同步，暂无字节级进度":L"Synchronizing; byte-level progress is not reported.");
-            panelTransferDetail.Visibility(Visibility::Visible);panelTransferBar.Visibility(Visibility::Visible);
-            panelTransferBar.IsIndeterminate(true);panelTransferBar.Foreground(brush(31,121,218));
-            panelTransferDetail.Text(label);Automation::AutomationProperties::SetHelpText(panelTransferBar,label);
-            ToolTipService::SetToolTip(panelTransferDetail,box_value(label));return;
+            detailBlock.Visibility(Visibility::Visible);bar.Visibility(Visibility::Visible);
+            bar.IsIndeterminate(true);bar.Value(0);bar.Foreground(brush(31,121,218));
+            detailBlock.Text(label);Automation::AutomationProperties::SetHelpText(bar,label);
+            ToolTipService::SetToolTip(detailBlock,box_value(label));return;
         }
-        bool active=transfer.active;bool uncertain=!transfer.known;bool stopped=paused||state_stops_transfer(panelStatusState);panelTransferDetail.Visibility(active?Visibility::Visible:Visibility::Collapsed);panelTransferBar.Visibility(active&&(!uncertain||!stopped)?Visibility::Visible:Visibility::Collapsed);panelTransferBar.IsIndeterminate(active&&uncertain&&!stopped);double percentage=active&&transfer.known?std::clamp(100.0*static_cast<double>(transfer.done)/static_cast<double>(transfer.total),0.0,100.0):0;panelTransferBar.Value(percentage);panelTransferBar.Foreground(panelStatusState==state_permanent_error?critical_brush(panel_theme()):panelStatusState==state_conflict?warning_brush(panel_theme()):paused||panelStatusState==state_error?brush(91,108,126):brush(31,121,218));auto prefix=paused?L"Paused transfers: ":stopped?L"Transfer progress before interruption: ":L"Active transfers: ";auto quantity=[stopped](auto const& part){
+        bool active=transfer.active;bool uncertain=!transfer.known;bool stopped=paused||state_stops_transfer(panelStatusState);
+        detailBlock.Visibility(active?Visibility::Visible:Visibility::Collapsed);
+        bar.Visibility(active&&(!uncertain||!stopped)?Visibility::Visible:Visibility::Collapsed);
+        bar.IsIndeterminate(active&&uncertain&&!stopped);
+        double percentage=active&&transfer.known?std::clamp(100.0*static_cast<double>(transfer.done)/static_cast<double>(transfer.total),0.0,100.0):0;
+        bar.Value(percentage);
+        bar.Foreground(panelStatusState==state_permanent_error?critical_brush(theme):panelStatusState==state_conflict?warning_brush(theme):paused||panelStatusState==state_error?brush(91,108,126):brush(31,121,218));
+        auto prefix=paused?L"Paused transfers: ":stopped?L"Transfer progress before interruption: ":L"Active transfers: ";
+        auto quantity=[stopped](auto const& part){
             if(part.known){auto value=size_text(part.done)+L" / "+size_text(part.total);if(!stopped&&part.done==part.total)value+=L" · "+std::wstring(ui::chinese()?L"等待传输结果":L"Waiting for transfer result");return value;}
             if(part.zeroTotal)return stopped?size_text(0):size_text(0)+L" · "+(ui::chinese()?L"等待传输结果":L"Waiting for transfer result");
             return ui::tr(L"total size not reported");
-        };auto label=ui::tr(prefix)+quantity(transfer);for(auto const& [direction,key]:std::array<std::pair<TransferDirection,wchar_t const*>,3>{{{TransferDirection::Upload,L"Upload: "},{TransferDirection::Download,L"Download: "},{TransferDirection::Unknown,L"Direction not reported: "}}}){auto part=current_transfer_progress(direction);if(part.active){
-            label+=L"\n"+ui::tr(key)+quantity(part);
-            if(part.known&&part.reuseKnown&&part.reused){
-                label+=ui::chinese()?L"\n本次传输 ":L"\nTransferred this attempt ";
-                label+=size_text(part.done-part.reused);
-                label+=ui::chinese()?L" · 已复用 ":L" · Reused ";
-                label+=size_text(part.reused);
+        };
+        auto label=ui::tr(prefix)+quantity(transfer);
+        for(auto const& [direction,key]:std::array<std::pair<TransferDirection,wchar_t const*>,3>{{{TransferDirection::Upload,L"Upload: "},{TransferDirection::Download,L"Download: "},{TransferDirection::Unknown,L"Direction not reported: "}}}){
+            auto part=current_transfer_progress(direction);
+            if(part.active){
+                label+=L"\n"+ui::tr(key)+quantity(part);
+                if(part.known&&part.reuseKnown&&part.reused){
+                    label+=ui::chinese()?L"\n本次传输 ":L"\nTransferred this attempt ";
+                    label+=size_text(part.done-part.reused);
+                    label+=ui::chinese()?L" · 已复用 ":L" · Reused ";
+                    label+=size_text(part.reused);
+                }
             }
-        }}panelTransferDetail.Text(hstring(label));Automation::AutomationProperties::SetHelpText(panelTransferBar,hstring(label));ToolTipService::SetToolTip(panelTransferDetail,box_value(hstring(label)));} void render_current_transfers(){apply_taskbar_progress();render_panel_transfer();}
+        }
+        detailBlock.Text(hstring(label));
+        Automation::AutomationProperties::SetHelpText(bar,hstring(label));
+        ToolTipService::SetToolTip(detailBlock,box_value(hstring(label)));
+    }
+    void render_panel_transfer(){render_transfer_surface(panelTransferBar,panelTransferDetail,panelNativeActivityLabel,panel_theme());}
+    void render_settings_transfer(){render_transfer_surface(settingsTransferBar,settingsTransferDetail,settingsNativeActivityLabel,settings_theme());}
+    void render_current_transfers(){++uiTransferRenderCount;apply_taskbar_progress();render_panel_transfer();render_settings_transfer();}
+    void request_transfer_render(){if(drainingAgentPipes){transferRenderDirty=true;return;}render_current_transfers();}
     void clear_current_transfers(){
-        activeTransfers.clear();transferOverflow=false;nativeSyncActivity.clear();render_current_transfers();
+        activeTransfers.clear();transferOverflow=false;nativeSyncActivity.clear();request_transfer_render();
+    }
+    void close_advisory_pipe() noexcept{
+        if(advisoryPipe){CloseHandle(advisoryPipe);advisoryPipe=nullptr;}
+        advisoryPending.clear();advisoryGeneration={};
+    }
+    void emit_f1_metrics_trace(char const* stage) noexcept{
+        if(GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_TRACE",nullptr,0)==0)return;
+        trace(std::string("f1-metrics(")+stage+"): events="+std::to_string(uiTransferEventCount)+
+            " renders="+std::to_string(uiTransferRenderCount)+
+            " taskbar="+std::to_string(uiTaskbarCallCount)+
+            " v2_frames="+std::to_string(uiAdvisoryV2FrameCount));
+    }
+    static bool parse_advisory_v2_pass_line(std::string_view line,transfer_advisory_v2_fixture::Generation& genOut,std::uint64_t& passOut)noexcept{
+        constexpr std::string_view prefix="ADVISORY V2 PASS ";
+        if(!line.starts_with(prefix))return false;
+        line.remove_prefix(prefix.size());
+        if(line.size()<34||line[32]!=' ')return false;
+        auto gen=transfer_advisory_v2_fixture::parse_generation_hex(line.substr(0,32));
+        if(!gen)return false;
+        auto passText=line.substr(33);
+        if(passText.empty()||passText.size()>20||passText[0]=='0')return false;
+        std::uint64_t pass=0;
+        for(char c:passText){
+            if(c<'0'||c>'9')return false;
+            auto digit=static_cast<std::uint64_t>(c-'0');
+            if(pass>(UINT64_MAX-digit)/10)return false;
+            pass=pass*10+digit;
+        }
+        if(!pass)return false;
+        genOut=*gen;passOut=pass;return true;
+    }
+    void sync_advisory_v2_transfers(){
+        if(!currentChildUsesAdvisoryV2)return;
+        std::map<std::wstring,TransferRecord> next;
+        if(child&&nativeAdvisoryV2.armed()){
+            nativeAdvisoryV2.for_each_active(reinterpret_cast<std::uintptr_t>(child),advisoryGeneration,
+                [&](transfer_advisory_v2_receiver::Snapshot const& snap){
+                    auto wpath=std::wstring(to_hstring(snap.identity.path));
+                    if(wpath.empty()||wpath.size()>32768)return;
+                    TransferRecord rec;
+                    rec.direction=snap.identity.direction==transfer_advisory_v2_fixture::Direction::Upload
+                        ?TransferDirection::Upload:TransferDirection::Download;
+                    rec.done=snap.counts.ready;
+                    rec.known=snap.counts.total.has_value()&&snap.counts.ready<=*snap.counts.total;
+                    rec.total=snap.counts.total.value_or(0);
+                    rec.reused=snap.counts.ready>=snap.counts.transferred?(snap.counts.ready-snap.counts.transferred):0;
+                    rec.reuseKnown=rec.known;
+#ifdef CLOUDSYNC_FIRST_USE_TESTS
+                    if(rec.known&&rec.done==0)testTransferStartZero=true;
+                    if(rec.known&&rec.done>testTransferMaxDone){testTransferMaxDone=rec.done;++testTransferIncreases;}
+#endif
+                    next.insert_or_assign(std::move(wpath),rec);
+                });
+        }
+        auto same=[](TransferRecord const& a,TransferRecord const& b)noexcept{
+            return a.done==b.done&&a.total==b.total&&a.reused==b.reused&&
+                a.known==b.known&&a.reuseKnown==b.reuseKnown&&a.direction==b.direction;
+        };
+        bool changed=next.size()!=activeTransfers.size()||transferOverflow;
+        if(!changed){
+            for(auto itA=next.begin(),itB=activeTransfers.begin();itA!=next.end();++itA,++itB){
+                if(itA->first!=itB->first||!same(itA->second,itB->second)){changed=true;break;}
+            }
+        }
+        if(changed){
+            activeTransfers=std::move(next);
+            transferOverflow=false;
+            request_transfer_render();
+        }
+    }
+    void drain_advisory_v2_pipe(){
+        if(!advisoryPipe||!child)return;
+        const auto childId=reinterpret_cast<std::uintptr_t>(child);
+        const auto gen=advisoryGeneration;
+        std::size_t tickFrames=0,tickBytes=0;
+        auto feedChunk=[&](std::string_view chunk)->bool{
+            std::size_t pos=0;
+            while(pos<chunk.size()&&tickFrames<256){
+                auto slice=chunk.substr(pos,std::min<std::size_t>(chunk.size()-pos,transfer_advisory_v2_fixture::max_input));
+                auto res=nativeAdvisoryV2.feed(childId,gen,slice);
+                pos+=res.consumed;
+                tickFrames+=res.frames;
+                uiAdvisoryV2FrameCount+=res.frames;
+                uiTransferEventCount+=res.frames;
+                if(res.state==transfer_advisory_v2_fixture::FeedState::Closed){
+                    close_advisory_pipe();return false;
+                }
+                if(res.state==transfer_advisory_v2_fixture::FeedState::BudgetReached&&res.consumed==0)break;
+            }
+            if(pos<chunk.size())advisoryPending.assign(chunk.data()+pos,chunk.size()-pos);
+            return true;
+        };
+        if(!advisoryPending.empty()){
+            std::string saved=std::move(advisoryPending);advisoryPending.clear();
+            if(!feedChunk(saved)){sync_advisory_v2_transfers();return;}
+        }
+        while(advisoryPipe&&advisoryPending.empty()&&tickBytes<65536&&tickFrames<256){
+            DWORD avail=0;
+            if(!PeekNamedPipe(advisoryPipe,nullptr,0,nullptr,&avail,nullptr)){
+                if(GetLastError()==ERROR_BROKEN_PIPE)nativeAdvisoryV2.eof(childId,gen);
+                else nativeAdvisoryV2.retire();
+                close_advisory_pipe();break;
+            }
+            if(!avail)break;
+            char buf[8192];DWORD n=0;
+            if(!ReadFile(advisoryPipe,buf,std::min<DWORD>(avail,sizeof buf),&n,nullptr)||!n){
+                nativeAdvisoryV2.eof(childId,gen);
+                close_advisory_pipe();break;
+            }
+            tickBytes+=n;
+            if(!feedChunk(std::string_view(buf,n)))break;
+        }
+        sync_advisory_v2_transfers();
     }
     void read_transfer_event(Windows::Data::Json::JsonObject const& value){
         using Windows::Data::Json::JsonValueType;
+        ++uiTransferEventCount;
         auto path=std::wstring(value.GetNamedString(L"path")),phase=std::wstring(value.GetNamedString(L"phase"));
         if(path.empty()||path.size()>32768)return;
-        if(phase==L"complete"||phase==L"error"){activeTransfers.erase(path);render_current_transfers();return;}
+        if(phase==L"complete"||phase==L"error"){activeTransfers.erase(path);request_transfer_render();return;}
         if(phase!=L"start"&&phase!=L"progress")return;
         auto number=[&](wchar_t const* name,uint64_t& out){
             if(!value.HasKey(name))return false;
@@ -1897,8 +2047,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(phase==L"start"&&transfer.known&&transfer.done==0)testTransferStartZero=true;
         if(phase==L"progress"&&transfer.known&&transfer.done>testTransferMaxDone){testTransferMaxDone=transfer.done;++testTransferIncreases;}
 #endif
-        if(activeTransfers.size()>=4096&&!activeTransfers.contains(path)){transferOverflow=true;render_current_transfers();return;}
-        activeTransfers.insert_or_assign(std::move(path),transfer);render_current_transfers();
+        if(activeTransfers.size()>=4096&&!activeTransfers.contains(path)){transferOverflow=true;request_transfer_render();return;}
+        activeTransfers.insert_or_assign(std::move(path),transfer);request_transfer_render();
     }
     void release_taskbar_state(){
         try{if(taskbarList&&settings){taskbarList->SetProgressState(hwnd(settings),TBPF_NOPROGRESS);taskbarList->SetOverlayIcon(hwnd(settings),nullptr,nullptr);}}catch(...){}
@@ -1966,7 +2116,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);statusIcon.Visibility(busy?Visibility::Collapsed:Visibility::Visible);
         statusIcon.Glyph(icon==state_permanent_error?L"\uE711":icon==state_conflict?L"\uE7BA":icon==state_error?L"\uE917":icon==state_paused?L"\uE769":icon==state_offline?L"\uE753":icon==state_syncing?L"\uE895":L"\uE73E");
         statusIcon.Foreground(icon==state_permanent_error?critical_brush(panel_theme()):icon==state_conflict?warning_brush(panel_theme()):icon==state_paused||icon==state_error||icon==state_offline?brush(108,119,134):icon==state_syncing?brush(33,120,205):success_brush(panel_theme()));
-        wasBusy=busy;refresh_panel_sync_action();tray_update(icon,hstring(shownTitle));apply_taskbar_overlay(icon);render_current_transfers();
+        wasBusy=busy;refresh_panel_sync_action();tray_update(icon,hstring(shownTitle));apply_taskbar_overlay(icon);request_transfer_render();
     }
     void report_operation_error(std::wstring const& message,bool synchronizationStartup){
         add_log(message);
@@ -2390,7 +2540,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(autostartChanged)startup_setting(autostart.IsOn());savedWorkspaceMode=selectedMode;savedWorkspaceConfigured=!root.Text().empty();render_workspace_overview();}catch(hresult_error const& e){throw std::runtime_error(to_string(hstring(ui::tr(L"Some settings may already have been saved. Review them before retrying. ")+std::wstring(e.message()))));}catch(std::exception const& e){throw std::runtime_error(to_string(hstring(ui::tr(L"Some settings may already have been saved. Review them before retrying. ")+std::wstring(to_hstring(e.what())))));}
     }
-    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={},HANDLE startupStopChild=nullptr){
+    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={},HANDLE startupStopChild=nullptr,HANDLE advisoryChildWriter=nullptr){
+        nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
         auto env=child_environment(secret,password,storage);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
         if(!CreatePipe(&pipe,&writer,&sa,0))throw std::runtime_error("cannot create activity pipe");
@@ -2398,19 +2549,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;si.hStdInput=nullptr;
         PROCESS_INFORMATION pi{};
         BOOL ok=FALSE;
-        if(startupStopChild){
-            // Only the pipe writer and the read-only stop pipe duplicate
-            // are inherited for this exact targeted launch.
+        if(startupStopChild||advisoryChildWriter){
             STARTUPINFOEXW sx{};sx.StartupInfo=si;sx.StartupInfo.cb=sizeof(sx);
             SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,1,0,&size);
             try{
                 if(pipePrivate&&size){
-                    std::vector<unsigned char> storage(size);
-                    sx.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+                    std::vector<unsigned char> storageBuf(size);
+                    sx.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storageBuf.data());
                     if(InitializeProcThreadAttributeList(sx.lpAttributeList,1,0,&size)){
                         struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attrs{sx.lpAttributeList};
-                        HANDLE handles[]={writer,startupStopChild};
-                        if(UpdateProcThreadAttribute(sx.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,sizeof(handles),nullptr,nullptr)){
+                        HANDLE handles[3]={writer,nullptr,nullptr};
+                        DWORD handleCount=1;
+                        if(startupStopChild)handles[handleCount++]=startupStopChild;
+                        if(advisoryChildWriter&&advisoryChildWriter!=startupStopChild)handles[handleCount++]=advisoryChildWriter;
+                        if(UpdateProcThreadAttribute(sx.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,handleCount*sizeof(HANDLE),nullptr,nullptr)){
                             ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),executable_dir().c_str(),&sx.StartupInfo,&pi);
                         }
                     }
@@ -3138,7 +3290,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else{cmd+=L" wps"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
         if(sendHydration)cmd+=L" --pause-hydration "+policy;pauseHydrationActual.reset();
         struct HandleGuard{HANDLE value=nullptr;~HandleGuard(){if(value)CloseHandle(value);}};
-        HandleGuard startupReader,startupWriter,startupChild;
+        HandleGuard startupReader,startupWriter,startupChild,advReader,advWriter;
+        transfer_advisory_v2_fixture::Generation advGen{};
+        bool useAdvisoryV2=false;
+        if(selectedMode==0){
+            if(!nativeAdvisoryV2Capability.has_value())nativeAdvisoryV2Capability=query_native_advisory_v2_capability();
+            const native_advisory_launch::LaunchFacts facts{selectedMode,cloud.IsOn(),true,child!=nullptr,false};
+            if(native_advisory_launch::shipping_admission(facts,nativeAdvisoryV2Capability.value_or(false))){
+                for(int attempt=0;attempt<4&&!transfer_advisory_v2_fixture::nonzero(advGen);++attempt){
+                    if(BCryptGenRandom(nullptr,advGen.data(),static_cast<ULONG>(advGen.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)advGen={};
+                }
+                if(transfer_advisory_v2_fixture::nonzero(advGen)&&
+                   CreatePipe(&advReader.value,&advWriter.value,nullptr,65536)&&
+                   SetHandleInformation(advWriter.value,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)){
+                    useAdvisoryV2=true;
+                    cmd+=L" --desktop-advisory-v2-pipe-handle "+std::to_wstring(reinterpret_cast<std::uintptr_t>(advWriter.value))+
+                         L" --desktop-advisory-v2-generation "+transfer_advisory_v2_fixture::format_generation_hex_wide(advGen);
+                }else{
+                    advReader=HandleGuard{};advWriter=HandleGuard{};advGen={};
+                }
+            }
+        }
         fs::path startupRoot,startupState;
         if(selectedMode==3&&setup_ui::exact_internal_index_path(folder,db)){
             const auto attrs=GetFileAttributesW(activeState.c_str());const auto missingError=attrs==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_SUCCESS;
@@ -3156,7 +3328,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         auto capacityScope=capture_capacity_connection(selectedMode,activeRoot.wstring(),config);
         wpsStartupStop.reset();
-        spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config,startupChild.value);
+        spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config,startupChild.value,useAdvisoryV2?advWriter.value:nullptr);
+        if(advWriter.value){CloseHandle(advWriter.value);advWriter.value=nullptr;}
+        if(useAdvisoryV2&&advReader.value&&nativeAdvisoryV2.arm(reinterpret_cast<std::uintptr_t>(child),advGen)){
+            advisoryPipe=advReader.value;advReader.value=nullptr;
+            advisoryGeneration=advGen;currentChildUsesAdvisoryV2=true;
+        }
         if(startupChild.value){CloseHandle(startupChild.value);startupChild.value=nullptr;}
         if(startupWriter.value){
             wpsStartupStop.writer=startupWriter.value;startupWriter.value=nullptr;wpsStartupStop.child=child;
@@ -3542,6 +3719,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         notices.stop();
         if(trayWindow){DestroyWindow(trayWindow);trayWindow=nullptr;}
         desktop_ipc::shutdown();
+        nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
         if(job){CloseHandle(job);job=nullptr;}
         if(settings){settings.Close();settings=nullptr;}
         if(panel){panel.Close();panel=nullptr;}
@@ -3765,11 +3943,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // arbitrary continuation text, headers, URLs or response bodies.
         if(!wpsUnstructuredNotice){wpsUnstructuredNotice=true;add_log(ui::chinese()?L"WPS 提供了未分类诊断，原始细节不显示。":L"WPS supplied an unclassified diagnostic; raw details are not displayed.");}
     }
-    void handle_line(std::string const& line){
+    void handle_line(std::string const& line,std::optional<transfer_advisory_v2_receiver::AuthorityStamp> const& advisoryAuthority={}){
+        if(advisoryAuthority&&(line=="SYNC OK"||line.starts_with("SYNC ERROR")||line=="SYNC PAUSED"||
+           line=="SYNC RESUMED"||line=="DETACH START"||line=="DETACH OK"||line.starts_with("DETACH ERROR"))){
+            nativeAdvisoryV2.authoritative_end(*advisoryAuthority);
+            sync_advisory_v2_transfers();
+        }
         if(line=="SYNC OK"||line.starts_with("SYNC ERROR")||line=="SYNC PAUSED"||
            line=="SYNC RESUMED"||line=="DETACH START"||line=="DETACH OK"||line.starts_with("DETACH ERROR")){
             if(nativeSyncActivity.clear())
-                try{render_current_transfers();}catch(...){/* advisory UI must not consume the authoritative terminal line */}
+                try{request_transfer_render();}catch(...){/* advisory UI must not consume the authoritative terminal line */}
         }
         // The typed SYNC STATUS belongs only to the immediately adjacent SYNC ERROR.
         // Auxiliary lines have early returns below: invalidate before dispatch.
@@ -3826,6 +4009,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(a.action==L"conflict")pendingConflictCopyNotice=true;
             events.push_front(std::move(a));if(events.size()>50)events.pop_back();recentDirty=true;return;
         }
+        if(line.starts_with("ADVISORY V2 PASS ")){
+            transfer_advisory_v2_fixture::Generation parsedGen{};std::uint64_t pass=0;
+            if(advisoryAuthority&&parse_advisory_v2_pass_line(line,parsedGen,pass)&&advisoryAuthority->source.generation==parsedGen){
+                nativeAdvisoryV2.announce(advisoryAuthority->source.child,parsedGen,pass);
+            }
+            return;
+        }
         if(line.starts_with("TRANSFER ")){
             read_transfer_event(JsonObject::Parse(to_hstring(line.substr(9))));return;
         }
@@ -3860,6 +4050,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             wpsStartup.next_attempt();tlsStartupFailure=TlsStartupFailure::None;
             if(pauseTransition!=PauseTransition::Idle&&!persisted_pause_requested()){pauseTransition=PauseTransition::Idle;paused=false;}
             if(!paused&&pauseTransition!=PauseTransition::Pausing&&!detaching&&panelStatusTitle!=L"Disconnecting"){
+                if(advisoryAuthority)nativeAdvisoryV2.authoritative_start(*advisoryAuthority,
+                    child&&connectedWorkspaceMode==0&&!connection_transition()&&!exitObserved&&
+                    pauseTransition==PauseTransition::Idle&&WaitForSingleObject(child,0)==WAIT_TIMEOUT);
                 nativeSyncActivity.begin(reinterpret_cast<std::uintptr_t>(child),connectedWorkspaceMode==0,
                     child&&!quitting&&!restart&&pauseTransition==PauseTransition::Idle,
                     child&&connectedWorkspaceMode==0&&!exitObserved&&WaitForSingleObject(child,0)==WAIT_TIMEOUT);
@@ -3873,6 +4066,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!child||protectedMissingPassChild!=child||connectedWorkspaceMode!=1)protectedMissing.reset();
             clear_protected_missing_pass();
             clear_current_transfers();
+            emit_f1_metrics_trace("sync-ok");
             if(pauseTransition!=PauseTransition::Idle&&!persisted_pause_requested()){pauseTransition=PauseTransition::Idle;paused=false;}
             if(paused||pauseTransition==PauseTransition::Pausing||detaching||panelStatusTitle==L"Disconnecting"){wasError=false;return;}
             directFirstUseFailure.clear();
@@ -3921,7 +4115,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // Retain its pause acknowledgement while showing detach progress.
             if(detaching&&!detachOnly){paused=line=="SYNC PAUSED";pauseTransition=PauseTransition::Idle;return;}
         }
-        if(line=="SYNC PAUSED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=true;pauseTransition=PauseTransition::Idle;update_status(L"Syncing is paused",hstring(paused_hydration_detail()),false,4);if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_paused();return;}
+        if(line=="SYNC PAUSED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=true;pauseTransition=PauseTransition::Idle;emit_f1_metrics_trace("sync-paused");update_status(L"Syncing is paused",hstring(paused_hydration_detail()),false,4);if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_paused();return;}
         if(line=="SYNC RESUMED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=false;pauseTransition=PauseTransition::Idle;update_status(L"Syncing files",L"Checking for changes.",true,1);if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_resumed();return;}
         const bool moveHold=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&webdav_move_notice::watch_match(pendingMoveReason,line);
         if(moveHold){
@@ -3961,6 +4155,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             clear_protected_missing_pass();
             clear_current_transfers();
+            emit_f1_metrics_trace("sync-error");
             const bool s3Notice=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&s3_publication_notice::watch_match(pendingS3Reason,line);
             auto errorState=pendingSyncErrorState;pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false; bool identityRejected=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SSH host key verification failed"||line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SFTP reconnect host identity changed; explicit revalidation is required"); if(identityRejected){sftpIdentityHoldChild=child;errorState=state_permanent_error;}
             const auto identityCopy=sftp_identity_notice::watch_copy(sftp_identity_notice::watch_kind(line,identityRejected));
@@ -4070,16 +4265,37 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             nextUpdateCheck=unix_time()+86400;check_updates(false,true);
         }
         if(!child)return;
-        // Never present an exited native child as live while its buffered output drains.
-        if(connectedWorkspaceMode==0&&nativeSyncActivity.armed()&&WaitForSingleObject(child,0)==WAIT_OBJECT_0&&nativeSyncActivity.clear())
-            try{render_current_transfers();}catch(...){/* advisory UI must not interrupt drain */}
-        DWORD avail=0;size_t total=0;
-        while(total<131072&&PeekNamedPipe(pipe,nullptr,0,nullptr,&avail,nullptr)&&avail){
-            char data[4096];DWORD n=0;if(!ReadFile(pipe,data,std::min<DWORD>(avail,sizeof data),&n,nullptr)||!n)break;total+=n;
-            bool callbacksOk=pending.feed(std::string_view(data,n),[this](std::string const& line){
-                handle_line(line);
-            },[this]{add_log(L"Unable to read an activity message.");});
-            if(!callbacksOk){try{add_log(L"Unable to read an activity message.");}catch(...){/* diagnostic failure must not mutate stream state */}}
+        {
+            struct PipeDrainRenderScope{
+                App& app;
+                explicit PipeDrainRenderScope(App& owner)noexcept:app(owner){app.drainingAgentPipes=true;app.transferRenderDirty=false;}
+                ~PipeDrainRenderScope(){
+                    app.drainingAgentPipes=false;
+                    if(app.transferRenderDirty){
+                        app.transferRenderDirty=false;
+                        try{app.render_current_transfers();}catch(...){}
+                    }
+                }
+            } drainRenderScope{*this};
+            const auto advisorySource=nativeAdvisoryV2.capture_source(reinterpret_cast<std::uintptr_t>(child));
+            const auto advisoryAuthority=advisorySource?nativeAdvisoryV2.stamp_line(*advisorySource):std::nullopt;
+            if(advisoryAuthority&&(connection_transition()||paused||
+                pauseTransition!=PauseTransition::Idle||WaitForSingleObject(child,0)!=WAIT_TIMEOUT)){
+                nativeAdvisoryV2.authoritative_end(*advisoryAuthority);
+                sync_advisory_v2_transfers();
+            }
+            // Never present an exited native child as live while its buffered output drains.
+            if(connectedWorkspaceMode==0&&nativeSyncActivity.armed()&&WaitForSingleObject(child,0)==WAIT_OBJECT_0&&nativeSyncActivity.clear())
+                request_transfer_render();
+            DWORD avail=0;size_t total=0;
+            while(total<131072&&PeekNamedPipe(pipe,nullptr,0,nullptr,&avail,nullptr)&&avail){
+                char data[4096];DWORD n=0;if(!ReadFile(pipe,data,std::min<DWORD>(avail,sizeof data),&n,nullptr)||!n)break;total+=n;
+                bool callbacksOk=pending.feed(std::string_view(data,n),[this,advisorySource](std::string const& line){
+                    handle_line(line,advisorySource?nativeAdvisoryV2.stamp_line(*advisorySource):std::nullopt);
+                },[this]{add_log(L"Unable to read an activity message.");});
+                if(!callbacksOk){try{add_log(L"Unable to read an activity message.");}catch(...){/* diagnostic failure must not mutate stream state */}}
+            }
+            drain_advisory_v2_pipe();
         }
         if(recentDirty){recentDirty=false;render_recent();}
         if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){
@@ -4099,6 +4315,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             DWORD code=1;
             if(!GetExitCodeProcess(child,&code)||(drain!=AgentDrainDecision::Drained&&(detaching||detachOnly||detachSucceeded)))code=1;
             if((detaching||detachOnly)&&!detachSucceeded)code=1;
+            emit_f1_metrics_trace("agent-exit");
+            nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
             wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
             clear_protected_missing_pass();
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
@@ -4329,7 +4547,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto stateBox=Grid();stateBox.Padding({14,5,14,5});stateBox.ColumnSpacing(8);col_def(stateBox,GridUnitType::Auto);col_def(stateBox,GridUnitType::Star);
         auto symbol=Grid();symbol.Width(28);symbol.Height(28);statusIcon=glyph(L"\uE753",24);statusIcon.Foreground(brush(128,128,128));symbol.Children().Append(statusIcon);
         progress=ProgressRing();progress.Width(25);progress.Height(25);progress.IsActive(false);progress.Visibility(Visibility::Collapsed);symbol.Children().Append(progress);stateBox.Children().Append(symbol);
-        auto labels=StackPanel();labels.Spacing(2);status=text(L"Not connected",15,true);detail=subdued(L"Connect to start syncing your files.",12);detail.TextWrapping(TextWrapping::Wrap);detail.TextTrimming(TextTrimming::CharacterEllipsis);detail.MaxLines(2);labels.Children().Append(status);labels.Children().Append(detail);panelWebdavProtocol=subdued(L"",12);panelWebdavProtocol.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelWebdavProtocol,L"PanelWebdavActualProtocol");labels.Children().Append(panelWebdavProtocol);render_webdav_protocol();panelSftpCapabilities=subdued(L"",12);panelSftpCapabilities.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelSftpCapabilities,L"PanelSftpCapabilities");labels.Children().Append(panelSftpCapabilities);render_sftp_capabilities();panelTransferBar=ProgressBar();panelTransferBar.Minimum(0);panelTransferBar.Maximum(100);panelTransferBar.Height(6);panelTransferBar.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferBar,L"PanelTransferProgress");Automation::AutomationProperties::SetName(panelTransferBar,ui::htr(L"Active transfer progress"));labels.Children().Append(panelTransferBar);panelTransferDetail=subdued(L"",12);panelTransferDetail.TextWrapping(TextWrapping::Wrap);panelTransferDetail.Visibility(Visibility::Collapsed);labels.Children().Append(panelTransferDetail);panelHydrationState=subdued(L"",12);panelHydrationState.TextWrapping(TextWrapping::Wrap);panelHydrationState.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelHydrationState,L"PanelPauseHydrationState");labels.Children().Append(panelHydrationState);render_pause_hydration();panelOperationStatus=subdued(L"",12);panelOperationStatus.TextWrapping(TextWrapping::Wrap);panelOperationStatus.TextTrimming(TextTrimming::CharacterEllipsis);panelOperationStatus.MaxLines(2);Automation::AutomationProperties::SetAutomationId(panelOperationStatus,L"PanelOperationError");labels.Children().Append(panelOperationStatus);render_operation_message();Grid::SetColumn(labels,1);stateBox.Children().Append(labels);panelBody.Children().Append(stateBox);
+        auto labels=StackPanel();labels.Spacing(2);status=text(L"Not connected",15,true);detail=subdued(L"Connect to start syncing your files.",12);detail.TextWrapping(TextWrapping::Wrap);detail.TextTrimming(TextTrimming::CharacterEllipsis);detail.MaxLines(2);labels.Children().Append(status);labels.Children().Append(detail);panelWebdavProtocol=subdued(L"",12);panelWebdavProtocol.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelWebdavProtocol,L"PanelWebdavActualProtocol");labels.Children().Append(panelWebdavProtocol);render_webdav_protocol();panelSftpCapabilities=subdued(L"",12);panelSftpCapabilities.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelSftpCapabilities,L"PanelSftpCapabilities");labels.Children().Append(panelSftpCapabilities);render_sftp_capabilities();panelTransferBar=ProgressBar();panelTransferBar.Minimum(0);panelTransferBar.Maximum(100);panelTransferBar.Height(6);panelTransferBar.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferBar,L"PanelTransferProgress");Automation::AutomationProperties::SetName(panelTransferBar,ui::htr(L"Active transfer progress"));labels.Children().Append(panelTransferBar);panelTransferDetail=subdued(L"",12);panelTransferDetail.TextWrapping(TextWrapping::Wrap);panelTransferDetail.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferDetail,L"PanelTransferDetail");labels.Children().Append(panelTransferDetail);panelHydrationState=subdued(L"",12);panelHydrationState.TextWrapping(TextWrapping::Wrap);panelHydrationState.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelHydrationState,L"PanelPauseHydrationState");labels.Children().Append(panelHydrationState);render_pause_hydration();panelOperationStatus=subdued(L"",12);panelOperationStatus.TextWrapping(TextWrapping::Wrap);panelOperationStatus.TextTrimming(TextTrimming::CharacterEllipsis);panelOperationStatus.MaxLines(2);Automation::AutomationProperties::SetAutomationId(panelOperationStatus,L"PanelOperationError");labels.Children().Append(panelOperationStatus);render_operation_message();Grid::SetColumn(labels,1);stateBox.Children().Append(labels);panelBody.Children().Append(stateBox);
         auto capacityPanelCard=Border();capacityPanelCard.Padding({12,1,12,2});capacityPanelCard.Background(brush(128,128,128,10));capacityPanelCard.Child(make_capacity_view(capacityPanel,true));panelBody.Children().Append(capacityPanelCard);
         auto heading=Grid();heading.Padding({12,5,12,5});heading.Background(brush(128,128,128,16));heading.Children().Append(text(L"Recent activity",12,true));panelBody.Children().Append(heading);
         renderedRecent.clear();renderedRecentTheme.reset();recent=StackPanel();panelBody.Children().Append(recent);render_recent();
@@ -7395,6 +7613,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         pageHost=ContentControl();pageHost.HorizontalContentAlignment(HorizontalAlignment::Stretch);pageHost.VerticalContentAlignment(VerticalAlignment::Stretch);Grid::SetRow(pageHost,1);Grid::SetColumn(pageHost,1);layout.Children().Append(pageHost);
         trace("settings: sync page");auto syncPage=page(L"Sync and backup",L"Check the current workspace and choose what CloudSync keeps synchronized.");
         auto syncOverview=StackPanel();syncOverview.Spacing(8);syncPageState=raw_text(L"",15,true);syncPageState.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(syncPageState,L"SyncPageCurrentStatus");syncOverview.Children().Append(syncPageState);syncPageDetail=subdued(L"",12);syncPageDetail.TextWrapping(TextWrapping::Wrap);syncOverview.Children().Append(syncPageDetail);
+        settingsTransferBar=ProgressBar();settingsTransferBar.Minimum(0);settingsTransferBar.Maximum(100);settingsTransferBar.Height(6);settingsTransferBar.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(settingsTransferBar,L"SettingsTransferProgress");Automation::AutomationProperties::SetName(settingsTransferBar,ui::htr(L"Active transfer progress"));syncOverview.Children().Append(settingsTransferBar);
+        settingsTransferDetail=subdued(L"",12);settingsTransferDetail.TextWrapping(TextWrapping::Wrap);settingsTransferDetail.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(settingsTransferDetail,L"SettingsTransferDetail");syncOverview.Children().Append(settingsTransferDetail);render_settings_transfer();
         syncPageNow=button(L"Open connection settings");Automation::AutomationProperties::SetAutomationId(syncPageNow,L"SyncPageSyncNow");syncPageNow.HorizontalAlignment(HorizontalAlignment::Stretch);syncPageNow.Click([this](auto&&,auto&&){safe([this]{if(child)sync_now();else open_current_connection_settings();});});syncOverview.Children().Append(syncPageNow);
         syncPagePause=button(L"Pause syncing");Automation::AutomationProperties::SetAutomationId(syncPagePause,L"SyncPagePauseSync");syncPagePause.HorizontalAlignment(HorizontalAlignment::Stretch);syncPagePause.Click([this](auto&&,auto&&){safe([this]{pause_or_resume();});});syncOverview.Children().Append(syncPagePause);
         syncPageFolder=button(L"Open folder");Automation::AutomationProperties::SetAutomationId(syncPageFolder,L"SyncPageOpenFolder");syncPageFolder.HorizontalAlignment(HorizontalAlignment::Stretch);syncPageFolder.Click([this](auto&&,auto&&){safe([this]{open_folder();});});syncOverview.Children().Append(syncPageFolder);syncOverviewCard=setting_card(L"Current workspace status",L"",syncOverview);syncOverviewCard.Visibility(Visibility::Collapsed);syncPage.Children().Append(syncOverviewCard);
@@ -8299,6 +8519,35 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             handle_line(R"(SYNC SUMMARY {"files":1,"bytes":1024})");
             render_recent();handle_line("SYNC OK");
             if(events.size()!=1||std::wstring(summary.Text())!=std::to_wstring(1)+ui::tr(L" file · ")+L"1.0 KB")throw std::runtime_error("activity message not displayed"); handle_line("SYNC PAUSED");handle_line("SYNC OK");if(!paused||panelStatusState!=state_paused)throw std::runtime_error("late completion falsely cleared pause");handle_line("SYNC RESUMED");update_status(L"Syncing files",L"Checking for changes.",false,state_syncing);if(statusIcon.Glyph()!=L"\uE895")throw std::runtime_error("non-busy sync state displayed success icon");syncSummaryKnown=false;render_sync_summary();if(std::wstring(summary.Text())!=ui::tr(L"No workspace connected"))throw std::runtime_error("disconnected summary was stale");handle_line(R"(TRANSFER {"path":"a.txt","phase":"progress","completed_bytes":25,"total_bytes":100})");if(panelTransferBar.Visibility()!=Visibility::Visible||panelTransferBar.IsIndeterminate()||std::abs(panelTransferBar.Value()-25.0)>0.001)throw std::runtime_error("tray did not display actual active transfer bytes");handle_line(R"(TRANSFER {"path":"b.txt","phase":"progress","completed_bytes":10,"total_bytes":null})");if(!panelTransferBar.IsIndeterminate())throw std::runtime_error("tray invented a percentage for an unknown total");handle_line(R"(TRANSFER {"path":"a.txt","phase":"complete","completed_bytes":100,"total_bytes":100})");handle_line(R"(TRANSFER {"path":"b.txt","phase":"complete","completed_bytes":10,"total_bytes":null})");if(panelTransferBar.Visibility()!=Visibility::Collapsed)throw std::runtime_error("tray retained stale transfer bar after all transfers ended");handle_line(R"(TRANSFER {"path":"up","phase":"progress","direction":"upload","completed_bytes":30,"total_bytes":100})");handle_line(R"(TRANSFER {"path":"down","phase":"progress","direction":"download","completed_bytes":50,"total_bytes":200})");auto up=current_transfer_progress(TransferDirection::Upload),down=current_transfer_progress(TransferDirection::Download),all=current_transfer_progress();if(!up.known||up.done!=30||up.total!=100||!down.known||down.done!=50||down.total!=200||!all.known||all.done!=80||all.total!=300)throw std::runtime_error("direction progress differs from measured aggregate");handle_line(R"(TRANSFER {"path":"old","phase":"start","completed_bytes":0,"total_bytes":null})");if(!current_transfer_progress(TransferDirection::Unknown).active||current_transfer_progress().known)throw std::runtime_error("legacy unknown transfer was misclassified");handle_line(R"(TRANSFER {"path":"up","phase":"error"})");if(current_transfer_progress(TransferDirection::Upload).active)throw std::runtime_error("failed upload stale");clear_current_transfers();if(current_transfer_progress().active)throw std::runtime_error("direction reset stale");
+            {
+                // Verify Settings page & Status panel stay 100% consistent across known %, unknown total, and coalesced drain.
+                handle_line(R"(TRANSFER {"path":"sync-ui.bin","direction":"upload","phase":"progress","completed_bytes":40,"total_bytes":160,"reused_bytes":16})");
+                if(settingsTransferBar.Visibility()!=Visibility::Visible||panelTransferBar.Visibility()!=Visibility::Visible||
+                   settingsTransferBar.IsIndeterminate()||panelTransferBar.IsIndeterminate()||
+                   std::abs(settingsTransferBar.Value()-25.0)>0.001||std::abs(panelTransferBar.Value()-25.0)>0.001||
+                   settingsTransferDetail.Text()!=panelTransferDetail.Text())
+                    throw std::runtime_error("Settings page transfer progress differed from Status panel");
+                handle_line(R"(TRANSFER {"path":"unknown-ui.bin","direction":"download","phase":"progress","completed_bytes":32,"total_bytes":null})");
+                if(!settingsTransferBar.IsIndeterminate()||!panelTransferBar.IsIndeterminate()||
+                   settingsTransferDetail.Text()!=panelTransferDetail.Text())
+                    throw std::runtime_error("Settings page invented a percentage for unknown total");
+                clear_current_transfers();
+                if(settingsTransferBar.Visibility()!=Visibility::Collapsed||panelTransferBar.Visibility()!=Visibility::Collapsed)
+                    throw std::runtime_error("Settings page retained stale transfer bar after clear");
+                const auto eventsBefore=uiTransferEventCount,rendersBefore=uiTransferRenderCount;
+                {
+                    drainingAgentPipes=true;transferRenderDirty=false;
+                    for(int tick=1;tick<=50;++tick){
+                        handle_line("TRANSFER {\"path\":\"burst.bin\",\"direction\":\"upload\",\"phase\":\"progress\",\"completed_bytes\":"+std::to_string(tick*10)+",\"total_bytes\":1000}");
+                    }
+                    drainingAgentPipes=false;
+                    if(transferRenderDirty){transferRenderDirty=false;render_current_transfers();}
+                }
+                if(uiTransferEventCount-eventsBefore!=50||uiTransferRenderCount-rendersBefore!=1||
+                   std::abs(settingsTransferBar.Value()-50.0)>0.001||std::abs(panelTransferBar.Value()-50.0)>0.001)
+                    throw std::runtime_error("Pipe drain coalescing did not batch intermediate UI/Taskbar refreshes into a single render");
+                clear_current_transfers();
+            }
             hide_panel();show_settings(1);
             co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;
             if(navigation.SelectedIndex()!=1)throw std::runtime_error("account navigation failed"); {auto wpsVersions=Windows::Data::Json::JsonArray::Parse(LR"([{"id":"0","version":3,"size":12,"time":1700000000,"current":true},{"id":"9007199254740993","version":2,"size":10,"time":1699000000,"current":false}])");auto wpsHistory=make_wps_history_dialog(L"C:\\Test\\history.txt",wpsVersions);if(wpsHistory.ids.size()!=1||wpsHistory.ids.front()!=L"9007199254740993"||!wpsHistory.dialog.IsPrimaryButtonEnabled())throw std::runtime_error("WPS history dialog lost an opaque ID, exposed current version as downloadable, or did not enable a historical copy");}

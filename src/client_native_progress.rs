@@ -6,6 +6,41 @@
 //! validated stage/local reuse. An acknowledgement means a successful chunk
 //! response (upload) or validated stage write (download), never bytes read.
 use crate::model::Manifest;
+use super::transfer_advisory_v2_model::{self as v2,writer};
+use std::sync::Arc;
+
+pub(super) type ShellCallback = Box<dyn Fn(u64, u64, bool) + Send + Sync + 'static>;
+
+pub(super) struct Session { publisher:Option<Arc<writer::Publisher>>,generation:v2::Generation,last_pass:u64 }
+impl Session {
+    pub(super) fn new<W:std::io::Write+Send+'static>(generation:v2::Generation,sink:W)->Self{
+        Self{publisher:writer::Publisher::spawn(generation,sink).map(Arc::new),generation,last_pass:0}
+    }
+    pub(super) fn writer_started(&self)->bool{self.publisher.is_some()}
+    pub(super) fn open_pass(&mut self,ordered:&mut impl std::io::Write)->Option<PassGuard>{
+        let next=self.last_pass.checked_add(1)?;
+        self.last_pass=next;
+        let publisher=self.publisher.as_ref()?.clone();
+        if !publisher.open_pass(next){return None}
+        let guard=PassGuard{publisher,pass:next};
+        if write_pass_anchor(ordered,self.generation,next).is_err(){
+            drop(guard);self.publisher=None;return None
+        }
+        Some(guard)
+    }
+}
+fn write_pass_anchor(mut ordered:impl std::io::Write,generation:v2::Generation,pass:u64)->std::io::Result<()>{
+    let mut hex=String::with_capacity(32);
+    const HEX:&[u8;16]=b"0123456789abcdef";
+    for b in generation{hex.push(HEX[(b>>4) as usize] as char);hex.push(HEX[(b&15) as usize] as char);}
+    writeln!(ordered,"ADVISORY V2 PASS {hex} {pass}")?;
+    ordered.flush()
+}
+pub(super) struct PassGuard{publisher:Arc<writer::Publisher>,pass:u64}
+impl Drop for PassGuard{fn drop(&mut self){let _=self.publisher.close_pass(self.pass);}}
+fn counts(s:Snapshot,reused:u64)->v2::Counts{
+    v2::Counts{ready:s.completed,transferred:s.completed-reused,total:Some(s.total)}
+}
 
 // The existing desktop JSON reader admits exact integer values through 2^53-1.
 const MAX_PRESENTABLE_BYTES: u64 = (1u64 << 53) - 1;
@@ -122,33 +157,84 @@ impl EventState {
         Some(if verified&&s.completed==s.total{Terminal::Complete(s)}else{Terminal::Error(s)})
     }
 }
-struct EventSlot { state:EventState, last:std::time::Instant }
-/// Scope is qualified by Client before creation. No filesystem/Shell work,
-/// transfer authority, or retry is performed here. Broken stdout is advisory.
-pub(super) struct Attempt<'a> { path:&'a str, direction:Direction, slot:std::sync::Mutex<EventSlot> }
+struct EventSlot { state:EventState, last:std::time::Instant, last_shell:std::time::Instant, binary:Option<writer::Attempt> }
+/// Scope is qualified by Client before creation. Advisory Shell callbacks (when
+/// attached for an Explorer-registered root) run outside `slot` and `Accounting`
+/// locks so presentation never contends with chunk workers.
+pub(super) struct Attempt<'a> {
+    path:&'a str,
+    direction:Direction,
+    binary:Option<(Arc<writer::Publisher>,u64)>,
+    shell:Option<ShellCallback>,
+    slot:std::sync::Mutex<EventSlot>,
+}
 impl<'a> Attempt<'a> {
     pub(super) fn new(path:&'a str,direction:Direction)->Self{
-        Self{path,direction,slot:std::sync::Mutex::new(EventSlot{state:EventState::default(),last:std::time::Instant::now()})}
+        let now=std::time::Instant::now();
+        Self{path,direction,binary:None,shell:None,slot:std::sync::Mutex::new(EventSlot{state:EventState::default(),last:now,last_shell:now,binary:None})}
+    }
+    pub(super) fn new_with(path:&'a str,direction:Direction,pass:Option<&PassGuard>,shell:Option<ShellCallback>)->Self{
+        let mut attempt=Self::new(path,direction);
+        if let Some(p)=pass{attempt.binary=Some((p.publisher.clone(),p.pass));}
+        attempt.shell=shell;
+        attempt
     }
     fn emit(&self,phase:&str,s:Snapshot,reused:u64){
         use std::io::Write;
         let _=writeln!(std::io::stdout().lock(),"TRANSFER {}",serde_json::json!({"path":self.path,"phase":phase,"direction":self.direction.key(),"completed_bytes":s.completed,"total_bytes":s.total,"reused_bytes":reused}));
     }
+    fn publish_shell(&self,completed:u64,total:u64,active:bool){
+        if let Some(cb)=&self.shell{cb(completed,total,active);}
+    }
     fn start(&self,s:Snapshot){
-        let Ok(mut v)=self.slot.lock()else{return};
-        if !v.state.start(s){return}
-        self.emit("start",Snapshot{completed:0,total:s.total},0);
-        if s.completed>0{self.emit("progress",s,v.state.reused)}
-        v.last=std::time::Instant::now();
+        let emit_shell={
+            let Ok(mut v)=self.slot.lock()else{return};
+            if !v.state.start(s){return}
+            let now=std::time::Instant::now();
+            v.last_shell=now;
+            if let Some((publisher,pass))=&self.binary{
+                let direction=match self.direction{Direction::Upload=>v2::Direction::Upload,Direction::Download=>v2::Direction::Download};
+                v.binary=publisher.admit(*pass,direction,self.path,counts(s,v.state.reused));
+            }else{
+                self.emit("start",Snapshot{completed:0,total:s.total},0);
+                if s.completed>0{self.emit("progress",s,v.state.reused)}
+                v.last=now;
+            }
+            s.total>0
+        };
+        if emit_shell{self.publish_shell(s.completed,s.total,true);}
     }
     fn update(&self,s:Snapshot){
-        let Ok(mut v)=self.slot.lock()else{return};
-        if !v.state.update(s){return}
-        if s.completed==s.total||v.last.elapsed()>=std::time::Duration::from_millis(250){self.emit("progress",s,v.state.reused);v.last=std::time::Instant::now();}
+        let emit_shell={
+            let Ok(mut v)=self.slot.lock()else{return};
+            if !v.state.update(s){return}
+            let now=std::time::Instant::now();
+            let shell_due=s.total>0&&(s.completed==s.total||v.last_shell.elapsed()>=std::time::Duration::from_millis(250));
+            if shell_due{v.last_shell=now;}
+            if self.binary.is_some(){
+                if let Some(a)=&v.binary{let _=a.update(counts(s,v.state.reused));}
+            }else if s.completed==s.total||v.last.elapsed()>=std::time::Duration::from_millis(250){
+                self.emit("progress",s,v.state.reused);v.last=now;
+            }
+            shell_due
+        };
+        if emit_shell{self.publish_shell(s.completed,s.total,true);}
     }
     pub(super) fn finish(&self,verified:bool){
-        let Ok(mut v)=self.slot.lock()else{return};
-        if let Some(t)=v.state.finish(verified){match t{Terminal::Complete(s)=>self.emit("complete",s,v.state.reused),Terminal::Error(s)=>self.emit("error",s,v.state.reused)}}
+        let terminal_snapshot={
+            let Ok(mut v)=self.slot.lock()else{return};
+            let Some(t)=v.state.finish(verified)else{return};
+            let (ok,s)=match t{Terminal::Complete(s)=>(true,s),Terminal::Error(s)=>(false,s)};
+            if self.binary.is_some(){
+                if let Some(a)=&v.binary{let _=a.finish(ok,counts(s,v.state.reused));}
+            }else if ok{
+                self.emit("complete",s,v.state.reused);
+            }else{
+                self.emit("error",s,v.state.reused);
+            }
+            s
+        };
+        self.publish_shell(terminal_snapshot.completed,terminal_snapshot.total,false);
     }
 }
 impl Drop for Attempt<'_>{fn drop(&mut self){self.finish(false)}}
@@ -185,6 +271,35 @@ mod tests {
         ] }
     }
     fn snap(completed: u64) -> Snapshot { Snapshot { completed, total: 10 } }
+
+    #[test]
+    fn v2_mapping_and_shell_callback_follow_verified_lifecycle(){
+        assert_eq!(counts(snap(3),3),v2::Counts{ready:3,transferred:0,total:Some(10)});
+        assert_eq!(counts(snap(8),3),v2::Counts{ready:8,transferred:5,total:Some(10)});
+        assert_eq!(counts(snap(10),3),v2::Counts{ready:10,transferred:7,total:Some(10)});
+        let mut ordered=Vec::new();
+        write_pass_anchor(&mut ordered,[0x2a;16],17).unwrap();
+        assert_eq!(ordered,b"ADVISORY V2 PASS 2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a 17\n");
+        let events=Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events=events.clone();
+        let mut session=Session::new([0x44;16],std::io::sink());
+        assert!(session.writer_started());
+        ordered.clear();
+        let guard=session.open_pass(&mut ordered).unwrap();
+        let manifest=sample();
+        {
+            let attempt=Attempt::new_with("a.bin",Direction::Upload,Some(&guard),Some(Box::new(move|done,total,active|{
+                sink_events.lock().unwrap().push((done,total,active));
+            })));
+            let ledger=begin(Some(&attempt),&manifest,&[0,2]);
+            acknowledge(Some(&attempt),&ledger,0);
+            acknowledge(Some(&attempt),&ledger,2);
+            attempt.finish(true);
+        }
+        let log=events.lock().unwrap().clone();
+        assert_eq!(log.first(),Some(&(3,10,true)));
+        assert_eq!(log.last(),Some(&(10,10,false)));
+    }
 
     #[test]
     fn reused_basis_and_out_of_order_acks_never_double_count() {

@@ -4,9 +4,71 @@ use reqwest::blocking::{Client as Http,Response};
 use serde::de::DeserializeOwned;
 use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRead,BufReader},path::{Path,PathBuf},sync::mpsc,time::Duration};
 
-// Private ordinary-transfer advisory accounting; no CF hydration or Shell calls.
+// Private transfer advisory accounting and CSAP V2 transport model.
+#[allow(dead_code)]
+#[path="transfer_advisory_v2_model.rs"] mod transfer_advisory_v2_model;
 #[allow(dead_code)]
 #[path="client_native_progress.rs"] mod client_native_progress;
+
+#[derive(Debug)]
+struct WatchInterrupted;
+impl std::fmt::Display for WatchInterrupted{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("watch pass interrupted")}
+}
+impl std::error::Error for WatchInterrupted{}
+fn is_watch_interrupted(error:&anyhow::Error)->bool{
+    error.downcast_ref::<WatchInterrupted>().is_some()
+}
+
+#[doc(hidden)]
+pub struct DesktopAdvisoryPipe{
+    generation:transfer_advisory_v2_model::Generation,
+    file:File,
+}
+
+#[doc(hidden)]
+pub fn qualify_desktop_advisory_v2(raw:usize,generation_hex:&str)->Result<DesktopAdvisoryPipe>{
+    let generation=transfer_advisory_v2_model::parse_generation_hex(generation_hex)
+        .context("invalid native desktop advisory generation")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle,FromRawHandle};
+        use windows_sys::Win32::{
+            Foundation::{GetHandleInformation,SetHandleInformation,HANDLE,HANDLE_FLAG_INHERIT,INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{GetFileType,FILE_TYPE_PIPE},
+            System::Pipes::{GetNamedPipeInfo,PeekNamedPipe,PIPE_SERVER_END},
+        };
+        ensure!(raw!=0&&raw!=usize::MAX,"invalid native desktop advisory pipe handle");
+        let handle=raw as HANDLE;
+        ensure!(handle!=INVALID_HANDLE_VALUE,"invalid native desktop advisory pipe handle");
+        for std_handle in [
+            std::io::stdin().as_raw_handle() as HANDLE,
+            std::io::stdout().as_raw_handle() as HANDLE,
+            std::io::stderr().as_raw_handle() as HANDLE,
+        ]{
+            ensure!(handle!=std_handle,"native desktop advisory pipe cannot alias stdio");
+        }
+        let mut flags=0u32;
+        ensure!(unsafe{GetHandleInformation(handle,&mut flags)}!=0&&flags&HANDLE_FLAG_INHERIT!=0
+            &&unsafe{GetFileType(handle)}==FILE_TYPE_PIPE,
+            "native desktop advisory channel is not an inherited pipe");
+        let mut mode=0u32;
+        ensure!(unsafe{GetNamedPipeInfo(handle,&mut mode,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut())}!=0
+            &&mode&PIPE_SERVER_END==0,
+            "native desktop advisory channel must be a write-only pipe client endpoint");
+        let mut ready=0u32;
+        ensure!(unsafe{PeekNamedPipe(handle,std::ptr::null_mut(),0,std::ptr::null_mut(),&mut ready,std::ptr::null_mut())}==0,
+            "native desktop advisory channel must not grant pipe read access");
+        let _=unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0)};
+        let file=unsafe{File::from_raw_handle(handle as std::os::windows::io::RawHandle)};
+        Ok(DesktopAdvisoryPipe{generation,file})
+    }
+    #[cfg(not(windows))]
+    {
+        let _=(raw,generation);
+        anyhow::bail!("native desktop advisory pipe requires Windows")
+    }
+}
 
 /// Failures from the bounded indexed reconcile pass, in original reporting order.
 /// Keep the exact prior display text while preserving each real error for callers.
@@ -65,7 +127,7 @@ fn read_native_preview_metadata(reader:impl std::io::Read)->Result<NativeIndexed
     Ok(serde_json::from_str(text)?)
 }
 
-pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize,idle:Option<(String,u64,u64,u64)>,exclusions:crate::exclusions::Rules,pause_hydration:crate::pause_hydration::Policy}
+pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize,idle:Option<(String,u64,u64,u64)>,exclusions:crate::exclusions::Rules,pause_hydration:crate::pause_hydration::Policy,advisory:Option<client_native_progress::Session>}
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
         Self::open_with_pause_hydration(root,state,endpoint,token,cloud,crate::pause_hydration::Policy::Allow)
@@ -82,9 +144,21 @@ impl Client{
         let provider=if cloud{let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;Some(Provider::start_with_pause_hydration(&w.root,endpoint.clone(),token.clone(),initial)?)}else{None};
         db.recover(&w)?;
         let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration})
+        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration,advisory:None})
     }
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
+    #[doc(hidden)]
+    pub fn install_desktop_advisory_v2(&mut self,pipe:DesktopAdvisoryPipe)->bool{
+        self.inject_native_advisory(pipe.generation,pipe.file)
+    }
+    #[doc(hidden)]
+    pub fn inject_native_advisory<W:std::io::Write+Send+'static>(&mut self,generation:[u8;16],sink:W)->bool{
+        if self.advisory.is_some(){return false}
+        let session=client_native_progress::Session::new(generation,sink);
+        let started=session.writer_started();
+        if started{self.advisory=Some(session);}
+        started
+    }
     fn req(&self,method:reqwest::Method,route:&str)->reqwest::blocking::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
     fn get<T:DeserializeOwned>(&self,route:&str,q:&[(&str,String)])->Result<T>{Ok(self.req(reqwest::Method::GET,route).query(q).send()?.error_for_status()?.json()?)}
     // Owner-only Native indexed metadata observation. Bind to the already
@@ -282,11 +356,11 @@ impl Client{
         let m:Manifest=self.get("/v1/manifest",&[("path",p.into()),("hash",e.hash.clone())])?;
         ensure!(m.valid()&&m.entry().same(e),"invalid manifest");Ok(m)
     }
-    fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry,progress:Option<&client_native_progress::Attempt<'_>>)->Result<Entry>{
+    fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<Entry>{
         ensure!(!self.exclusions.excludes(p)&&!self.exclusions.excludes(source),"excluded path");
         let m=self.db.operation(&s.epoch,p,r.revision,e)?;
         if e.kind=="file"{
-            let progress=if p==source&&self.cloud.is_none(){progress}else{None};let source=self.w.path(source)?;
+            let progress=if p==source{progress}else{None};let source=self.w.path(source)?;
             let mf=match crate::catalog::manifest_for(&self.db.db,&e.hash)?{Some(m)=>m,None=>manifest(File::open(&source)?)?};
             ensure!(mf.entry().same(e),"local file changed");
             crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;
@@ -294,7 +368,7 @@ impl Client{
             if let Some(v)=missing.committed{return Ok(v);}
             let ledger=client_native_progress::begin(progress,&mf,&missing.missing);
             let http=&self.http;let url=format!("{}/v1/upload/chunk",self.endpoint);let token=&self.token;
-            transfer::parallel(missing.missing.len(),self.parallelism,|n|{
+            let completed=transfer::parallel_until(missing.missing.len(),self.parallelism,||interrupt.is_some_and(|f|f()),|n|{
                 let i=missing.missing[n];
                 let c=mf.chunks.get(i).context("invalid missing chunk")?;
                 let b=read_chunk(&mut File::open(&source)?,c)?;
@@ -303,11 +377,13 @@ impl Client{
                 let res=if compressed.len()+64<b.len(){req.header("x-cloudsync-encoding","zstd").body(compressed)}else{req.body(b)};
                 res.send()?.error_for_status()?;client_native_progress::acknowledge(progress,&ledger,i);Ok(())
             })?;
+            if !completed{return Err(WatchInterrupted.into());}
+            if interrupt.is_some_and(|f|f()){return Err(WatchInterrupted.into());}
         }
         let out:Entry=self.post("/v1/commit",&m)?;ensure!(out.same(e),"commit mismatch");Ok(out)
     }
-    fn download(&self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>)->Result<String>{
-        let progress=if self.cloud.is_none(){progress}else{None};let mf=self.manifest(p,e)?;
+    fn download(&self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<String>{
+        let mf=self.manifest(p,e)?;
         let stage=format!("download-{}",digest(format!("{p}\0{}",e.hash).as_bytes()));
         #[cfg(windows)]
         let mut out=crate::managed_local_security::open_native_download_stage(&self.w,&self.w.work.join(&stage))?;
@@ -331,7 +407,7 @@ impl Client{
         #[cfg(not(windows))] drop(out);
         let ledger=client_native_progress::begin(progress,&mf,&missing);let stage_path=self.w.work.join(&stage);
         let http=&self.http;let url=format!("{}/v1/chunk",self.endpoint);let token=&self.token;
-        transfer::parallel(missing.len(),self.parallelism,|n|{
+        let completed=transfer::parallel_until(missing.len(),self.parallelism,||interrupt.is_some_and(|f|f()),|n|{
             let c=&mf.chunks[missing[n]];
             let response=http.get(&url).bearer_auth(token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
             let b=bounded_chunk(response,c)?;
@@ -341,9 +417,10 @@ impl Client{
         #[cfg(windows)] {out.sync_all()?;drop(out);}
         #[cfg(not(windows))]
         OpenOptions::new().write(true).open(&stage_path)?.sync_all()?;
+        if !completed||interrupt.is_some_and(|f|f()){return Err(WatchInterrupted.into());}
         verify_manifest(&self.w.work.join(&stage),&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;Ok(stage)
     }
-    fn pull(&mut self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>)->Result<()>{
+    fn pull(&mut self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
         ensure!(!self.exclusions.excludes(p),"excluded path");
         ensure!(self.w.inspect(p,None,true)?.same(l),"local file changed");
         if l.same(e){return Ok(());}
@@ -358,7 +435,7 @@ impl Client{
             }
             if c.install(&self.w.root,p,l,e)?{return Ok(());}
         }
-        let stage=if e.kind=="file"{self.download(p,e,l,progress)?}else{String::new()};
+        let stage=if e.kind=="file"{self.download(p,e,l,progress,interrupt)?}else{String::new()};
         let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
         self.db.prepare(&op)?;
         #[cfg(windows)]
@@ -390,7 +467,7 @@ impl Client{
             if d::remember_conflict_dir(&self.db,name)?{
                 let e=d::entry(&self.db.db,1,name)?;
                 ensure!(!e.exists()||e.kind=="dir","conflict destination occupied: {name}");
-                if !e.exists(){self.push(&state,name,"",&Entry::directory(),&e,None)?;}
+                if !e.exists(){self.push(&state,name,"",&Entry::directory(),&e,None,None)?;}
             }
             Ok(())
         };
@@ -406,7 +483,7 @@ impl Client{
                 else{
                     let remote=d::entry(&self.db.db,1,&dest)?;
                     ensure!(!remote.exists()||remote.same(&e),"conflict destination occupied: {dest}");
-                    if !remote.same(&e){self.push(&state,&dest,&p,&e,&remote,None)?;self.activity(&dest,"conflict",e.size);}
+                    if !remote.same(&e){self.push(&state,&dest,&p,&e,&remote,None,None)?;self.activity(&dest,"conflict",e.size);}
                 }
                 after=p;
             }
@@ -420,61 +497,88 @@ impl Client{
         if !action.is_empty()&&(result.kind=="file"||l.kind=="file"||b.kind=="file"){self.activity(p,action,result.size);}
         if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())
     }
-    fn reconcile_forced(&mut self,s:&mut ClientState,p:&str,l:Entry,side:crate::reconcile::Side)->Result<()>{
+    fn reconcile_forced(&mut self,s:&mut ClientState,p:&str,l:Entry,side:crate::reconcile::Side,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
         let b=s.base.get(p).cloned().unwrap_or_default();
         let r=s.remote.get(p).cloned().unwrap_or_default();
         use crate::reconcile::Side;
-        // A new directory forces its whole subtree to one side, including
-        // ordinary file children. Reuse the normal transfer and terminal
-        // checks only when its decision agrees with the forced side.
-        if self.cloud.is_none()&&!l.same(&r)&&((side==Side::Remote&&r.kind=="file"&&l.kind!="dir"&&l.same(&b))
+        if !l.same(&r)&&((side==Side::Remote&&r.kind=="file"&&l.kind!="dir"&&l.same(&b))
             ||(side==Side::Local&&l.kind=="file"&&r.kind!="dir"&&r.same(&b))){
-            return self.reconcile(s,p,l)
+            return self.reconcile(s,p,l,advisory_pass,interrupt)
         }
         let (result,action)=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             (r,"")
         }
         else if side==Side::Remote{
-            self.pull(p,&r,&l,None)?;
+            self.pull(p,&r,&l,None,interrupt)?;
             let action=if r.exists(){"downloaded"}else{"removed"};(r,action)
         }else{
-            let e=self.push(s,p,p,&l,&r,None)?;
+            let e=self.push(s,p,p,&l,&r,None,interrupt)?;
             if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
             let action=if l.exists(){"uploaded"}else{"removed"};(e,action)
         };
         self.finish_reconcile(s,p,&l,&b,result,action)
     }
-    // Same-path ordinary files qualify, including a verified absent download
-    // target. Existing files require a matching physical identity. Cloud Files,
-    // conflict copies and directory replacements stay outside this ledger.
-    fn ordinary_progress<'p>(&self,p:&'p str,l:&Entry,direction:client_native_progress::Direction)->Option<client_native_progress::Attempt<'p>>{
-        if self.cloud.is_some()||!valid_path(p){return None}
-        // pull verifies absence before starting the stage. Its ledger describes
-        // validated stage writes only and never opens an Explorer target.
+    fn explorer_shell_sink(&self,target:&Path)->Option<client_native_progress::ShellCallback>{
+        #[cfg(windows)]
+        {
+            if self.cloud.is_none()||!crate::cloud::explorer_registered(&self.w.root).unwrap_or(false){return None}
+            let root=self.w.root.clone();
+            let root_id=crate::cloud::file_id(&root).ok().filter(|s|!s.is_empty())?;
+            let target_path=target.to_path_buf();
+            let target_id=crate::cloud::file_id(&target_path).ok().filter(|s|!s.is_empty())?;
+            let invalidated=std::sync::atomic::AtomicBool::new(false);
+            Some(Box::new(move|done,total,active|{
+                if invalidated.load(std::sync::atomic::Ordering::Acquire){return;}
+                let ok=crate::cloud::file_id(&root).ok().as_deref()==Some(root_id.as_str())
+                    &&crate::cloud::file_id(&target_path).ok().as_deref()==Some(target_id.as_str());
+                if !ok{
+                    invalidated.store(true,std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                let _=crate::cloud::shell_transfer_progress(&target_path,done,total,active);
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            let _=target;
+            None
+        }
+    }
+    fn ordinary_progress<'p>(&self,p:&'p str,l:&Entry,direction:client_native_progress::Direction,advisory_pass:Option<&client_native_progress::PassGuard>)->Option<client_native_progress::Attempt<'p>>{
+        if !valid_path(p){return None}
         if !l.exists()&&direction==client_native_progress::Direction::Download{
-            return Some(client_native_progress::Attempt::new(p,direction))
+            return Some(client_native_progress::Attempt::new_with(p,direction,advisory_pass,None))
         }
         if l.kind!="file"||l.file_key.is_empty(){return None}
         let path=self.w.path(p).ok()?;let meta=fs::symlink_metadata(&path).ok()?;
         if !meta.is_file()||meta.file_type().is_symlink(){return None}
-        #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return None}}
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes()&0x400!=0{
+                if self.cloud.is_none()||!crate::cloud::is_placeholder(&path)||!crate::cloud::local_thumbnail_available(&path).unwrap_or(false){
+                    return None
+                }
+            }
+        }
         if file_key(&path,&meta)!=l.file_key{return None}
-        Some(client_native_progress::Attempt::new(p,direction))
+        let shell=self.explorer_shell_sink(&path);
+        Some(client_native_progress::Attempt::new_with(p,direction,advisory_pass,shell))
     }
-    fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry)->Result<()>{
+    fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
         let b=s.base.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();
         let mut action="";let mut progress=None;
         let result=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             r
         }else if l.same(&b){action=if r.exists(){"downloaded"}else{"removed"};
-            if r.kind=="file"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Download);}
-            self.pull(p,&r,&l,progress.as_ref())?;r}
+            if r.kind=="file"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Download,advisory_pass);}
+            self.pull(p,&r,&l,progress.as_ref(),interrupt)?;r}
         else if r.same(&b){
             action=if l.exists(){"uploaded"}else{"removed"};
-            if r.kind!="dir"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Upload);}
-            let e=self.push(s,p,p,&l,&r,progress.as_ref())?;
+            if r.kind!="dir"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Upload,advisory_pass);}
+            let e=self.push(s,p,p,&l,&r,progress.as_ref(),interrupt)?;
             if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
             e
         }else{
@@ -484,16 +588,20 @@ impl Client{
                 let cp=format!("{}{}.conflict-{}-{}",if parent.is_empty(){String::new()}else{format!("{parent}/")},if name.len()<80{name.to_string()}else{digest(name.as_bytes())[..16].to_string()},&self.id[..8],&l.hash[..12]);
                 let prior=crate::clientdb::entry(&self.db.db,1,&cp)?;
                 ensure!(!prior.exists()||prior.same(&l),"conflict destination occupied");
-                if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None)?;}
+                if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None,interrupt)?;}
                 self.activity(&cp,"conflict",l.size);
                 eprintln!("Preserved concurrent version: {cp}");
             }
-            action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l,None)?;r
+            action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l,None,interrupt)?;r
         };
         self.finish_reconcile(s,p,&l,&b,result,action)?;
         if let Some(attempt)=progress.as_ref(){
             let verified=s.base.get(p).zip(s.observed.get(p)).is_some_and(|(base,actual)|base.same(actual));
-            attempt.finish(verified)
+            attempt.finish(verified);
+            #[cfg(windows)]
+            if verified&&action=="downloaded"&&self.cloud.is_some()&&crate::cloud::explorer_registered(&self.w.root).unwrap_or(false){
+                if let Ok(tp)=self.w.path(p){let _=crate::cloud::shell_transfer_progress(&tp,0,0,false);}
+            }
         }
         Ok(())
     }
@@ -555,6 +663,10 @@ impl Client{
         Ok((epoch,seq))
     }
     fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool)->Result<()>{
+        let _=self.sync_scan_with_interrupt(mode,observer,resume,None)?;
+        Ok(())
+    }
+    fn sync_scan_with_interrupt(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
         use crate::clientdb as d;
         self.exclusions=crate::exclusions::Rules::read(&self.w.state)?;
         let scope_changed=d::configure_rules(&self.db,&self.exclusions)?;
@@ -565,7 +677,7 @@ impl Client{
                 self.w.verify()?;
                 let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
                 if !p.reset&&p.epoch==*epoch&&p.seq==*seq&&p.changes.is_empty()&&d::checkpoint(&self.db)?==p.anchor{
-                    println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));return Ok(());
+                    println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));return Ok(true);
                 }
             }
         }
@@ -597,34 +709,47 @@ impl Client{
             self.preserve_tree_indexed(&epoch,&root)?;after=root;
         }
         d::adopt_matching(&self.db,self.cloud.is_some())?;
-        let mut errors=Vec::new();let mut started=false;
+        let mut errors=Vec::new();let mut started=false;let mut advisory_pass=None;let mut interrupted=false;
         loop{
             let work=d::work(&self.db)?;
             if work.is_empty(){break;}
             for(p,side)in work{
+                if interrupt.is_some_and(|f|f()){interrupted=true;break;}
                 let (mut state,local)=d::path_state(&self.db,&epoch,seq,&p)?;
-                if !started{println!("SYNC START");started=true;}
+                if !started{
+                    println!("SYNC START");started=true;
+                    if let Some(session)=self.advisory.as_mut(){
+                        advisory_pass=session.open_pass(&mut std::io::stdout().lock());
+                    }
+                }
                 let outcome=match side{
-                    Some(side)=>self.reconcile_forced(&mut state,&p,local,side),
-                    None=>self.reconcile(&mut state,&p,local),
+                    Some(side)=>self.reconcile_forced(&mut state,&p,local,side,advisory_pass.as_ref(),interrupt),
+                    None=>self.reconcile(&mut state,&p,local,advisory_pass.as_ref(),interrupt),
                 };
                 if let Err(e)=outcome{
+                    if is_watch_interrupted(&e){interrupted=true;break;}
                     if let Some(o)=observer{o.invalidate();}errors.push((p.clone(),e));
                 }
                 else{d::finish_remark(&self.db,&p)?;}
                 d::done(&self.db,&p)?;
                 if errors.len()>=32{break;}
             }
-            if errors.len()>=32{break;}
+            if interrupted||errors.len()>=32{break;}
         }
+        drop(advisory_pass);
         d::settle(&self.db)?;
+        if interrupted{
+            if let Some(o)=observer{o.invalidate();}
+            if let Some(c)=&self.cloud{c.status(0);}
+            return Ok(false);
+        }
         if !errors.is_empty(){return Err(anyhow::Error::new(SyncFailures{failures:errors}));}
         ensure!(d::protected_count(&self.db)?==0,"Synchronization deferred: a directory change affects excluded files or folders");
         if let Some(c)=&self.cloud{c.release_requests(&self.w,&self.db,&self.exclusions)?;}
         let (count,bytes)=d::summary(&self.db)?;
         if !d::has_pending(&self.db)?&&!d::cache_pending(&self.db)?{self.idle=Some((epoch,seq,count,bytes));}
         if let Some(c)=&self.cloud{c.status(0);}
-        println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(())
+        println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(true)
     }
     pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{
         let (tx,rx)=mpsc::sync_channel(1);
@@ -689,8 +814,10 @@ impl Client{
             let mode=observer.as_ref().map(|o|o.take(force||first)).unwrap_or(Scan::Full(force||first));
             let resume=!force;
             first=false;if force{last=std::time::Instant::now();}
-            match self.sync_scan(mode,observer.as_ref(),resume){
-                Ok(())=>{println!("SYNC OK");}
+            let should_interrupt=||stop.exists()||detach.exists()||pause_active(&pause).unwrap_or(false);
+            match self.sync_scan_with_interrupt(mode,observer.as_ref(),resume,Some(&should_interrupt)){
+                Ok(true)=>{println!("SYNC OK");}
+                Ok(false)=>{first=true;continue;}
                 Err(e)=>{if let Some(c)=&self.cloud{c.status(2);}eprintln!("SYNC ERROR: {e:#}");},
             }
             let deadline=std::time::Instant::now()+interval;
@@ -756,6 +883,40 @@ pub fn pause_active(path:&Path)->Result<bool>{
     // Observing expiration is read-only. Unlinking by name could erase a new
     // pause request written after this read. Explicit Resume owns removal.
     Ok(pause_value_active_at(&value,unix_seconds()))
+}
+
+#[cfg(all(windows,test))]
+mod desktop_advisory_pipe_tests{
+    use super::*;
+    #[test]
+    fn desktop_advisory_pipe_requires_inherited_write_only_pipe_and_valid_generation()->Result<()>{
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle,SetHandleInformation,HANDLE,HANDLE_FLAG_INHERIT},
+            System::{Pipes::CreatePipe,Threading::CreateEventW},
+        };
+        struct Owned(HANDLE);
+        impl Drop for Owned{fn drop(&mut self){if !self.0.is_null(){unsafe{CloseHandle(self.0);}}}}
+        let valid_gen="123456789abcdef0123456789abcdef0";
+        assert!(qualify_desktop_advisory_v2(0,valid_gen).is_err());
+        let mut read=std::ptr::null_mut();let mut write=std::ptr::null_mut();
+        ensure!(unsafe{CreatePipe(&mut read,&mut write,std::ptr::null(),0)}!=0,"pipe creation failed");
+        let read=Owned(read);let mut write=Owned(write);
+        assert!(qualify_desktop_advisory_v2(write.0 as usize,valid_gen).is_err());
+        ensure!(unsafe{SetHandleInformation(read.0,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0,"set read inherit");
+        assert!(qualify_desktop_advisory_v2(read.0 as usize,valid_gen).is_err());
+        let ev=Owned(unsafe{CreateEventW(std::ptr::null(),1,0,std::ptr::null())});
+        ensure!(!ev.0.is_null()&&unsafe{SetHandleInformation(ev.0,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0,"set event inherit");
+        assert!(qualify_desktop_advisory_v2(ev.0 as usize,valid_gen).is_err());
+        ensure!(unsafe{SetHandleInformation(write.0,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0,"set write inherit");
+        assert!(qualify_desktop_advisory_v2(write.0 as usize,"00000000000000000000000000000000").is_err());
+        assert!(qualify_desktop_advisory_v2(write.0 as usize,"123456789ABCDEF0123456789ABCDEF0").is_err());
+        let raw=write.0 as usize;
+        write.0=std::ptr::null_mut();
+        let qualified=qualify_desktop_advisory_v2(raw,valid_gen)?;
+        assert_eq!(qualified.generation,[0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0,0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0]);
+        drop(qualified);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

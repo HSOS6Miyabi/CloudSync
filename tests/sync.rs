@@ -874,3 +874,439 @@ fn ntfs_usn_server_reopens_with_retained_identity_and_invalid_cursor_fallback(){
     s.refresh_paths(std::collections::BTreeMap::new()).unwrap();
     assert_eq!(s.db.lock().unwrap().entry("after/a").unwrap().hash,digest(b"changed"));
 }
+
+#[cfg(windows)]
+#[test]
+fn ordinary_native_f1_csap_v2_unconsumed_pipe_never_blocks_and_emits_frames(){
+    use std::io::Read;
+    use std::os::windows::io::{FromRawHandle,RawHandle};
+    use std::process::Stdio;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle,SetHandleInformation,HANDLE,HANDLE_FLAG_INHERIT},
+        System::Pipes::CreatePipe,
+    };
+
+    let(mut hosted,server,url)=native_progress_fixture();
+    let scratch=hosted.scratch.path();
+    let home=scratch.join("home");
+    let left=scratch.join("left");
+    let state=scratch.join("left-state");
+    for dir in [&home,&left]{fs::create_dir(dir).unwrap();}
+    for idx in 0..36usize{
+        let rel=format!("batch/file_{idx:02}.bin");
+        let payload=vec![(idx as u8).wrapping_mul(17).wrapping_add(3);4096];
+        put(&left,&rel,&payload);
+    }
+
+    let mut read_pipe:HANDLE=std::ptr::null_mut();
+    let mut write_pipe:HANDLE=std::ptr::null_mut();
+    assert!(unsafe{CreatePipe(&mut read_pipe,&mut write_pipe,std::ptr::null(),2048)}!=0,"CreatePipe failed");
+    assert!(unsafe{SetHandleInformation(read_pipe,HANDLE_FLAG_INHERIT,0)}!=0);
+    assert!(unsafe{SetHandleInformation(write_pipe,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0);
+
+    let gen_hex="00112233445566778899aabbccddeeff";
+    let system=std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
+    let bin=system.join("System32");
+    let mut cmd=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+    cmd.arg("client")
+        .arg("--root").arg(&left)
+        .arg("--state").arg(&state)
+        .arg("--server").arg(&url)
+        .args(["--interval","60","--notify","poll","--parallelism","4"])
+        .arg("--desktop-advisory-v2-pipe-handle").arg((write_pipe as usize).to_string())
+        .arg("--desktop-advisory-v2-generation").arg(gen_hex)
+        .env_clear()
+        .current_dir(&home)
+        .env("HOME",&home).env("USERPROFILE",&home).env("LOCALAPPDATA",&home).env("APPDATA",&home)
+        .env("TMP",&home).env("TEMP",&home).env("NO_PROXY","127.0.0.1")
+        .env("CLOUDSYNC_TOKEN",TOKEN).env("CLOUDSYNC_DESKTOP_PROFILE","default").env("CLOUDSYNC_USN_ACCESS","off")
+        .env("SystemRoot",&system).env("WINDIR",&system)
+        .env("PATH",std::env::join_paths([bin,system]).unwrap())
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child=cmd.spawn().expect("spawn paired CSAP V2 client");
+    unsafe{CloseHandle(write_pipe);}
+
+    // Deliberately do NOT read read_pipe until child finishes its sync pass & exits: proves zero backpressure deadlock.
+    let stdout=child.stdout.take().unwrap();
+    let stderr=child.stderr.take().unwrap();
+    let stop_state=state.clone();
+    let(status,out,err)=std::thread::scope(|scope|{
+        let out=scope.spawn(move||{
+            use std::io::BufRead;
+            let mut lines=Vec::new();
+            let mut stopped=false;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok){
+                if !stopped&&line=="SYNC OK"{
+                    let _=fs::write(stop_state.join("stop.request"),b"1\n");
+                    stopped=true;
+                }
+                lines.push(line);
+            }
+            lines
+        });
+        let err=scope.spawn(move||drain_native_progress(stderr));
+        let status=child.wait();
+        (status,out.join(),err.join())
+    });
+    let status=status.unwrap();
+    let stdout_lines=out.unwrap();
+    let(stderr_bytes,err_overflow)=err.unwrap().unwrap();
+    assert!(!err_overflow);
+    assert!(status.success(),"CSAP V2 client failed: {}",String::from_utf8_lossy(&stderr_bytes));
+
+    let stdout_text=stdout_lines.join("\n");
+    assert!(
+        stdout_text.lines().any(|line|line=="ADVISORY V2 PASS 00112233445566778899aabbccddeeff 1"),
+        "missing ADVISORY V2 PASS control anchor: {stdout_text}"
+    );
+    assert!(
+        !stdout_text.lines().any(|line|line.starts_with("TRANSFER ")),
+        "legacy TRANSFER JSON leaked onto stdout when CSAP V2 was active: {stdout_text}"
+    );
+
+    let mut pipe_file=unsafe{fs::File::from_raw_handle(read_pipe as RawHandle)};
+    let mut wire=Vec::new();
+    pipe_file.read_to_end(&mut wire).unwrap();
+    assert!(wire.len()>68,"expected Hello + transfer CSAP V2 binary frames on advisory pipe, got {} bytes",wire.len());
+    assert_eq!(&wire[0..4],b"CSAP");
+    assert_eq!(u16::from_le_bytes([wire[4],wire[5]]),2);
+    assert_eq!(
+        &wire[12..28],
+        &[0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff]
+    );
+    // First frame is Hello (52-byte header + 6-byte payload = 58 bytes), followed by pass=1 transfer frames.
+    let first_payload_len=u32::from_le_bytes(wire[8..12].try_into().unwrap()) as usize;
+    let second_offset=52+first_payload_len;
+    assert!(wire.len()>=second_offset+52,"expected pass=1 frame after Hello");
+    assert_eq!(&wire[second_offset..second_offset+4],b"CSAP");
+    assert_eq!(u64::from_le_bytes(wire[second_offset+28..second_offset+36].try_into().unwrap()),1);
+
+    for idx in 0..36usize{
+        let rel=format!("batch/file_{idx:02}.bin");
+        assert_eq!(get(&server.w.root,&rel).len(),4096);
+    }
+    assert!(hosted.finish());
+}
+
+#[test]
+fn ordinary_native_f1_watch_pause_mid_transfer_interrupts_and_reuses_staged_chunks_on_resume(){
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}};
+    use std::time::{Duration,Instant};
+
+    let scratch=tempfile::tempdir().unwrap();
+    let srv_root=scratch.path().join("server");
+    let srv_state=scratch.path().join("server-state");
+    let cli_root=scratch.path().join("client");
+    let cli_state=scratch.path().join("client-state");
+    let home=scratch.path().join("home");
+    for d in [&srv_root,&cli_root,&cli_state,&home]{fs::create_dir_all(d).unwrap();}
+
+    let server=Server::open(&srv_root,&srv_state,TOKEN.into()).unwrap();
+    let hosted_srv=server.clone();
+    let put_chunks=Arc::new(AtomicUsize::new(0));
+    let get_changes=Arc::new(AtomicUsize::new(0));
+    let pace=Arc::new(AtomicBool::new(true));
+    let (put_c,chg_c,pace_c)=(put_chunks.clone(),get_changes.clone(),pace.clone());
+
+    let (url_tx,url_rx)=mpsc::channel();
+    let (stop_tx,stop_rx)=tokio::sync::oneshot::channel::<()>();
+    let srv_thread=std::thread::spawn(move||{
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async move{
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            url_tx.send(format!("http://{}",listener.local_addr().unwrap())).unwrap();
+            let router=hosted_srv.router().layer(axum::middleware::from_fn(move|req:axum::extract::Request,next:axum::middleware::Next|{
+                let (put_c,chg_c,pace_c)=(put_c.clone(),chg_c.clone(),pace_c.clone());
+                async move{
+                    let is_put=req.method()==axum::http::Method::PUT&&req.uri().path()=="/v1/upload/chunk";
+                    let is_chg=req.method()==axum::http::Method::GET&&req.uri().path()=="/v1/changes";
+                    if is_chg{chg_c.fetch_add(1,Ordering::SeqCst);}
+                    let resp=next.run(req).await;
+                    if is_put&&resp.status().is_success(){
+                        put_c.fetch_add(1,Ordering::SeqCst);
+                        if pace_c.load(Ordering::SeqCst){
+                            tokio::time::sleep(Duration::from_millis(160)).await;
+                        }
+                    }
+                    resp
+                }
+            }));
+            axum::serve(listener,router).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
+        });
+    });
+    let url=url_rx.recv().unwrap();
+
+    // Deterministic payload whose exact CDC chunk count & sizes come from `manifest`.
+    let mut payload=vec![0u8;4*MAX_CHUNK+257];
+    let mut seed=0x9e37_79b9_7f4a_7c15u64;
+    for b in &mut payload{
+        seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;
+        *b=seed as u8;
+    }
+    let expected_manifest=manifest(&payload[..]).unwrap();
+    let expected_chunks=expected_manifest.chunks.len();
+    assert!(expected_chunks>=6,"expected multi-chunk CDC manifest, got {expected_chunks}");
+    put(&cli_root,"sample.bin",&payload);
+
+    let mut cmd=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+    cmd.arg("client")
+        .arg("--root").arg(&cli_root)
+        .arg("--state").arg(&cli_state)
+        .arg("--server").arg(&url)
+        .args(["--interval","60","--notify","poll","--parallelism","1"])
+        .env_clear().current_dir(&home)
+        .env("HOME",&home).env("USERPROFILE",&home).env("LOCALAPPDATA",&home).env("APPDATA",&home)
+        .env("TMP",&home).env("TEMP",&home).env("NO_PROXY","127.0.0.1")
+        .env("CLOUDSYNC_TOKEN",TOKEN).env("CLOUDSYNC_USN_ACCESS","off")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]{
+        let system=std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
+        let bin=system.join("System32");
+        cmd.env("SystemRoot",&system).env("WINDIR",&system)
+            .env("PATH",std::env::join_paths([bin,system]).unwrap());
+    }
+    let mut child=cmd.spawn().expect("spawn watch client");
+    struct KillOnDrop(Option<std::process::Child>);
+    impl Drop for KillOnDrop{
+        fn drop(&mut self){
+            if let Some(mut c)=self.0.take(){let _=c.kill();let _=c.wait();}
+        }
+    }
+    let stdout=child.stdout.take().unwrap();
+    let mut guard=KillOnDrop(Some(child));
+    let (line_tx,line_rx)=mpsc::channel();
+    let reader=std::thread::spawn(move||{
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok){
+            if line_tx.send(line).is_err(){break;}
+        }
+    });
+
+    let wait_two=Instant::now()+Duration::from_secs(15);
+    while put_chunks.load(Ordering::SeqCst)<2{
+        assert!(Instant::now()<wait_two,"timed out waiting for first 2 uploaded chunks");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pause_file=cli_state.join("pause.request");
+    fs::write(&pause_file,b"0\n").unwrap();
+
+    let mut pre_pause_lines=Vec::new();
+    let pause_deadline=Instant::now()+Duration::from_secs(15);
+    loop{
+        let rem=pause_deadline.saturating_duration_since(Instant::now());
+        let line=line_rx.recv_timeout(rem).unwrap_or_else(|e|panic!("timed out waiting for SYNC PAUSED ({e}); pre_pause_lines={pre_pause_lines:?}, puts={}",put_chunks.load(Ordering::SeqCst)));
+        if line=="SYNC PAUSED"{break;}
+        assert_ne!(line,"SYNC OK","interrupted transfer must never emit false SYNC OK");
+        assert!(!line.starts_with("SYNC ERROR"),"pause interrupt must never emit SYNC ERROR: {line}");
+        pre_pause_lines.push(line);
+    }
+
+    let puts_at_pause=put_chunks.load(Ordering::SeqCst);
+    assert!(puts_at_pause>=2&&puts_at_pause<expected_chunks,"expected partial chunk upload before pause, got {puts_at_pause}/{expected_chunks} (lines={pre_pause_lines:?})");
+    let changes_at_pause=get_changes.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(750));
+    assert_eq!(put_chunks.load(Ordering::SeqCst),puts_at_pause,"paused client uploaded chunks while paused");
+    assert_eq!(get_changes.load(Ordering::SeqCst),changes_at_pause,"paused client polled /v1/changes while paused");
+
+    // Resume without pacing and verify staged chunks are reused rather than re-uploaded.
+    pace.store(false,Ordering::SeqCst);
+    fs::remove_file(&pause_file).unwrap();
+
+    let mut saw_resumed=false;
+    let mut resume_transfers:Vec<serde_json::Value>=Vec::new();
+    let mut post_resume_lines=Vec::new();
+    let resume_deadline=Instant::now()+Duration::from_secs(25);
+    loop{
+        let rem=resume_deadline.saturating_duration_since(Instant::now());
+        let line=line_rx.recv_timeout(rem).unwrap_or_else(|e|panic!("timed out waiting for SYNC OK after resume ({e}); saw_resumed={saw_resumed}, post_resume_lines={post_resume_lines:?}, puts={}",put_chunks.load(Ordering::SeqCst)));
+        if line=="SYNC RESUMED"{saw_resumed=true;continue;}
+        if let Some(rest)=line.strip_prefix("TRANSFER "){
+            resume_transfers.push(serde_json::from_str(rest).unwrap());
+            continue;
+        }
+        if line=="SYNC OK"{break;}
+        post_resume_lines.push(line);
+    }
+    assert!(saw_resumed,"expected SYNC RESUMED before SYNC OK");
+    let total_puts=put_chunks.load(Ordering::SeqCst);
+    assert_eq!(total_puts,expected_chunks,"expected exact CDC chunk count across pause+resume (zero duplicate chunk re-uploads), got {total_puts}/{expected_chunks}");
+    let terminal=resume_transfers.last().expect("resume transfer events");
+    assert_eq!(terminal["phase"].as_str(),Some("complete"));
+    assert_eq!(terminal["completed_bytes"].as_u64(),Some(payload.len() as u64));
+    let expected_reused:u64=expected_manifest.chunks[..puts_at_pause].iter().map(|c|c.len as u64).sum();
+    assert_eq!(
+        terminal["reused_bytes"].as_u64(),
+        Some(expected_reused),
+        "expected reused_bytes to match exact byte sum of previously staged CDC chunks"
+    );
+    assert_eq!(get(&server.w.root,"sample.bin"),payload);
+
+    fs::write(cli_state.join("stop.request"),b"1\n").unwrap();
+    let mut child=guard.0.take().unwrap();
+    let stop_deadline=Instant::now()+Duration::from_secs(10);
+    let mut exited_cleanly=false;
+    while Instant::now()<stop_deadline{
+        if let Some(st)=child.try_wait().unwrap(){
+            exited_cleanly=st.success();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !exited_cleanly{let _=child.kill();let _=child.wait();}
+    let _=reader.join();
+    let _=stop_tx.send(());
+    srv_thread.join().unwrap();
+    assert!(exited_cleanly,"watch client did not exit cleanly on stop.request");
+}
+
+#[cfg(windows)]
+#[test]
+fn ordinary_native_f1_cloud_files_upload_hydration_and_explorer_transfer_progress(){
+    use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    use std::time::{Duration,Instant};
+
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1")
+        ||std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1")
+    {
+        return;
+    }
+
+    let mut temp=cloudsync::cloud::sync_root_tempdir("f1-cf-explorer-").unwrap();
+    temp.disable_cleanup(true);
+    let srv_root=temp.path().join("server");
+    let srv_state=temp.path().join("server-state");
+    let root_a=temp.path().join("client-a");
+    let state_a=temp.path().join("state-a");
+    let root_b=temp.path().join("client-b");
+    let state_b=temp.path().join("state-b");
+    for d in [&srv_root,&root_a,&state_a,&root_b,&state_b]{fs::create_dir_all(d).unwrap();}
+    let root_a=root_a.canonicalize().unwrap();
+    let root_b=root_b.canonicalize().unwrap();
+
+    let server=Server::open(&srv_root,&srv_state,TOKEN.into()).unwrap();
+    let hosted_srv=server.clone();
+    let pace_put=Arc::new(AtomicBool::new(false));
+    let pace_get=Arc::new(AtomicBool::new(false));
+    let (pace_put_c,pace_get_c)=(pace_put.clone(),pace_get.clone());
+
+    let (url_tx,url_rx)=mpsc::channel();
+    let (stop_tx,stop_rx)=tokio::sync::oneshot::channel::<()>();
+    let srv_thread=std::thread::spawn(move||{
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async move{
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            url_tx.send(format!("http://{}",listener.local_addr().unwrap())).unwrap();
+            let router=hosted_srv.router().layer(axum::middleware::from_fn(move|req:axum::extract::Request,next:axum::middleware::Next|{
+                let (pace_put_c,pace_get_c)=(pace_put_c.clone(),pace_get_c.clone());
+                async move{
+                    let is_put=req.method()==axum::http::Method::PUT&&req.uri().path()=="/v1/upload/chunk";
+                    let is_get=req.method()==axum::http::Method::GET&&req.uri().path()=="/v1/chunk";
+                    if is_put&&pace_put_c.load(Ordering::SeqCst){
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                    }
+                    if is_get&&pace_get_c.load(Ordering::SeqCst){
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                    }
+                    next.run(req).await
+                }
+            }));
+            axum::serve(listener,router).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
+        });
+    });
+    let url=url_rx.recv().unwrap();
+
+    let mut payload=vec![0u8;2*MAX_CHUNK+99];
+    let mut seed=0x517c_c1b7_2722_0a95u64;
+    for b in &mut payload{
+        seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;
+        *b=seed as u8;
+    }
+
+    let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        // Part A: --cloud-files upload publishes live System.StorageProviderTransferProgress + STS_TRANSFERRING and clears on completion
+        let mut client_a=Client::open(&root_a,&state_a,url.clone(),TOKEN.into(),true).unwrap();
+        client_a.set_parallelism(1).unwrap();
+        assert!(cloudsync::cloud::explorer_registered(&root_a).unwrap());
+        let upload_target=root_a.join("hydratable.bin");
+        put(&root_a,"hydratable.bin",&payload);
+        pace_put.store(true,Ordering::SeqCst);
+        let upload_done=Arc::new(AtomicBool::new(false));
+        let poll_done=upload_done.clone();
+        let poll_target=upload_target.clone();
+        let payload_len=payload.len() as u64;
+        let poller=std::thread::spawn(move||{
+            let mut saw_flag=false;
+            let mut saw_pos=false;
+            let up_deadline=Instant::now()+Duration::from_secs(20);
+            while !poll_done.load(Ordering::Acquire)&&Instant::now()<up_deadline{
+                if let Ok(Some(flags))=cloudsync::cloud::shell_read_sync_flags(&poll_target){
+                    if flags&0x04!=0{saw_flag=true;}
+                }
+                if let Ok(Some((done,total)))=cloudsync::cloud::shell_read_transfer_progress(&poll_target){
+                    assert_eq!(total,payload_len);
+                    assert!(done<=total);
+                    if done>0{saw_pos=true;}
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            (saw_flag,saw_pos)
+        });
+        client_a.sync_once(true).unwrap();
+        upload_done.store(true,Ordering::Release);
+        let (saw_upload_flag,saw_upload_positive_progress)=poller.join().unwrap();
+        pace_put.store(false,Ordering::SeqCst);
+        assert_eq!(get(&server.w.root,"hydratable.bin"),payload);
+        assert!(saw_upload_flag,"expected Explorer STS_TRANSFERRING (0x04) during --cloud-files upload");
+        assert!(saw_upload_positive_progress,"expected positive System.StorageProviderTransferProgress during --cloud-files upload");
+        assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&upload_target).unwrap(),None);
+        assert_eq!(cloudsync::cloud::shell_read_sync_flags(&upload_target).unwrap().unwrap_or(0)&0x04,0);
+
+        // Part B: --cloud-files placeholder creation leaves zero transfer flag, hydration exposes STS_TRANSFERRING and clears cleanly
+        let mut client_b=Client::open(&root_b,&state_b,url.clone(),TOKEN.into(),true).unwrap();
+        assert!(cloudsync::cloud::explorer_registered(&root_b).unwrap());
+        client_b.sync_once(true).unwrap();
+        let target=root_b.join("hydratable.bin");
+        assert!(cloudsync::cloud::is_placeholder(&target));
+        assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&target).unwrap(),None);
+        assert_eq!(cloudsync::cloud::shell_read_sync_flags(&target).unwrap().unwrap_or(0)&0x04,0);
+
+        pace_get.store(true,Ordering::SeqCst);
+        let read_target=target.clone();
+        let reader=std::thread::spawn(move||fs::read(read_target).unwrap());
+
+        let mut saw_hydration_flag=false;
+        let deadline=Instant::now()+Duration::from_secs(20);
+        while !reader.is_finished()&&Instant::now()<deadline{
+            if let Ok(Some(flags))=cloudsync::cloud::shell_read_sync_flags(&target){
+                if flags&0x04!=0{saw_hydration_flag=true;}
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        let hydrated=reader.join().unwrap();
+        assert_eq!(hydrated,payload);
+        assert!(saw_hydration_flag,"expected Explorer STS_TRANSFERRING (0x04) during placeholder hydration");
+        let settle_deadline=Instant::now()+Duration::from_secs(3);
+        while Instant::now()<settle_deadline{
+            if cloudsync::cloud::shell_read_sync_flags(&target).unwrap().unwrap_or(0)&0x04==0{break;}
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let post_flags=cloudsync::cloud::shell_read_sync_flags(&target).unwrap().unwrap_or(0);
+        assert_eq!(post_flags&0x04,0,"hydration must clear STS_TRANSFERRING on completion");
+        assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&target).unwrap(),None,"hydration must clear transfer progress on completion");
+
+        drop(client_b);
+        drop(client_a);
+    }));
+
+    let _=cloudsync::cloud::unregister(&root_b);
+    let _=cloudsync::cloud::unregister(&root_a);
+    let _=stop_tx.send(());
+    let _=srv_thread.join();
+    if result.is_ok(){
+        assert!(!cloudsync::cloud::explorer_registered(&root_a).unwrap());
+        assert!(!cloudsync::cloud::explorer_registered(&root_b).unwrap());
+        temp.disable_cleanup(false);
+    }else{
+        std::panic::resume_unwind(result.unwrap_err());
+    }
+}
