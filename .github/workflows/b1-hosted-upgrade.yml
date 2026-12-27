@@ -1,4 +1,4 @@
-name: Reuse exact 22a unsigned package with matched resident fixture
+name: Reuse exact 22a unsigned package with matched resident metadata witness
 
 on:
   workflow_dispatch:
@@ -18,14 +18,14 @@ permissions:
   actions: read
 jobs:
   fresh-installed-cli:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/fresh-installed-basic-22a-reuse-resident-r1' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.architecture == 'x64' && inputs.confirm_disposable_install
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/fresh-installed-basic-22a-reuse-observe-r1' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.architecture == 'x64' && inputs.confirm_disposable_install
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Qualify and reuse exact prior package archive without rebuild
         shell: pwsh
@@ -34,7 +34,7 @@ jobs:
         run: |
           #requires -Version 7.4
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true' -or (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne '67570af9f4e6b5a48e347b1f5dc1324a68d0d8b8' -or (git rev-parse HEAD~2).Trim() -cne 'daa053f1a695901cf817ce34ffe780a855208755' -or (git rev-parse 'HEAD~2^{tree}').Trim() -cne '39093b8658dfeb3dddd827b5ae39b60006a408df') { throw 'Hosted exact source only' }
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true' -or (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne '240a587363f1178dae5a07982eb70dd88c0c1e6a' -or (git rev-parse HEAD~2).Trim() -cne '67570af9f4e6b5a48e347b1f5dc1324a68d0d8b8' -or (git rev-parse HEAD~3).Trim() -cne 'daa053f1a695901cf817ce34ffe780a855208755' -or (git rev-parse 'HEAD~3^{tree}').Trim() -cne '39093b8658dfeb3dddd827b5ae39b60006a408df') { throw 'Hosted exact source only' }
           $delta = @(git diff --name-only HEAD^ HEAD)
           if ($delta.Count -ne 2 -or @($delta | Where-Object { $_ -cnotin @('.github/workflows/b1-hosted-upgrade.yml','tests/windows-fresh-initial-cf-lifecycle.ps1') }).Count -or @(git status --porcelain --untracked-files=all).Count) { throw 'Unexpected test correction scope' }
           $repo = 'HSOS6Miyabi/CloudSync'
@@ -81,12 +81,12 @@ jobs:
           if ($receipt.toolchain.Count -ne 5 -or $receipt.toolchain.source -cne '67570af9f4e6b5a48e347b1f5dc1324a68d0d8b8' -or $receipt.toolchain.host -cne 'x86_64-pc-windows-msvc') { throw 'Native compiler evidence missing' }
           foreach ($key in 'cargo','rustc','rustdoc') { if ($receipt.toolchain[$key].Count -ne 3 -or $receipt.toolchain[$key].sha -cnotmatch '^[A-F0-9]{64}$' -or $receipt.toolchain[$key].bytes -le 0 -or $receipt.toolchain[$key].version -cnotmatch "^$key [0-9]+\.[0-9]+\.[0-9]+ ") { throw 'Native compiler evidence differs' } }
           if ((Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status -ne 'NotSigned') { throw 'Expected unsigned snapshot' }
-          $evidence = Join-Path $env:RUNNER_TEMP 'initial-22a-matched-resident-evidence'
+          $evidence = Join-Path $env:RUNNER_TEMP 'initial-22a-metadata-evidence'
           ./tests/windows-fresh-initial-machine-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $evidence -Language chinesesimplified -CloudFilesLifecycle -FreshInstalledBasic -FreshAgentSHA256 $receipt.pins['cloudsync.exe'] -FreshDesktopSHA256 $receipt.pins['CloudSyncDesktop.exe'] -FreshHelperSHA256 $receipt.pins['nwafu-captcha.exe']
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: initial-22a-matched-resident-evidence-x64
-          path: ${{ runner.temp }}/initial-22a-matched-resident-evidence
+          name: initial-22a-metadata-evidence-x64
+          path: ${{ runner.temp }}/initial-22a-metadata-evidence
           if-no-files-found: warn
           retention-days: 1

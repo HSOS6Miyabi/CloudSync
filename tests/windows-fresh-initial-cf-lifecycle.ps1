@@ -58,6 +58,72 @@ public static class CsInstalledCfFixtureNative {
  [DllImport("cldapi.dll")] static extern uint CfGetPlaceholderStateFromAttributeTag(uint attributes,uint tag);
  [DllImport("cldapi.dll",CharSet=CharSet.Unicode)] static extern int CfGetSyncRootInfoByPath(string path,int cls,[Out]byte[] b,uint size,out uint returned);
  [DllImport("cldapi.dll")] static extern int CfGetPlaceholderInfo(SafeFileHandle h,int cls,[Out]byte[] b,uint size,out uint returned);
+ [DllImport("cldapi.dll")] static extern int CfGetSyncRootInfoByHandle(SafeFileHandle h,int cls,[Out]byte[] b,uint size,out uint returned);
+ // The prefix follows CF_SYNC_ROOT_STANDARD_INFO from the x64 Windows SDK.
+ [StructLayout(LayoutKind.Sequential)] struct RootPrefix { public long RootId; public uint Hydration,Population,InSync,Hardlink,ProviderStatus; [MarshalAs(UnmanagedType.ByValArray,SizeConst=512)] public byte[] ProviderName; [MarshalAs(UnmanagedType.ByValArray,SizeConst=512)] public byte[] ProviderVersion; public uint IdentityLength; public byte IdentityFirst; }
+ public class RootObservation { public int Hr=int.MinValue;public uint Returned;public long RootFileId;public bool NativeContext,NativeProviderName,MatchesPhysicalRoot; }
+ public class Observation {
+   public int OpenWin32Error,AttributeWin32Error,IdWin32Error,StandardWin32Error;
+   public uint Attr,Tag,CfState=0xffffffff;public string PhysicalId;
+   public long LogicalBytes=-1,PhysicalLow64;
+   public RootObservation ByPath=new RootObservation(),ByHandle=new RootObservation();
+   public int PlaceholderHr=int.MinValue;public uint PlaceholderReturned;
+   public long OnDiskBytes=-1,ValidatedBytes=-1,ModifiedBytes=-1,PlaceholderFileId,PlaceholderRootFileId;
+   public uint PinState,InSyncState,PlaceholderIdentityLength;
+   public bool PlaceholderIdMatchesPhysical,PlaceholderRootMatchesExpected,PlaceholderNativeIdentity;
+ }
+ static RootObservation DecodeRoot(int hr,uint used,byte[] b,long expectedRoot){
+   var o=new RootObservation{Hr=hr,Returned=used};
+   int identityOffset=Marshal.OffsetOf<RootPrefix>("IdentityFirst").ToInt32();
+   int lengthOffset=Marshal.OffsetOf<RootPrefix>("IdentityLength").ToInt32();
+   int providerNameOffset=Marshal.OffsetOf<RootPrefix>("ProviderName").ToInt32();
+   if(hr!=0||used<identityOffset||used>b.Length)return o;
+   o.RootFileId=BitConverter.ToInt64(b,0);
+   o.MatchesPhysicalRoot=expectedRoot!=0&&o.RootFileId==expectedRoot;
+   o.NativeProviderName=Encoding.Unicode.GetString(b,providerNameOffset,512).TrimEnd('\0')=="CloudSync";
+   var expected=Encoding.ASCII.GetBytes("CloudSync.Native\0");
+   uint n=BitConverter.ToUInt32(b,lengthOffset);
+   if(n==expected.Length&&used-identityOffset>=n){
+     bool match=true;for(int i=0;i<expected.Length;i++)if(b[identityOffset+i]!=expected[i])match=false;
+     o.NativeContext=match;
+   }
+   return o;
+ }
+ public static Observation Observe(string path,long parentRootId){
+   var o=new Observation();
+   using(var h=CreateFileW(path,0x80,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)){
+     if(h.IsInvalid){o.OpenWin32Error=Marshal.GetLastWin32Error();return o;}
+     byte[] attr=new byte[8],id=new byte[24],standard=new byte[24];
+     if(GetFileInformationByHandleEx(h,9,attr,8)){o.Attr=BitConverter.ToUInt32(attr,0);o.Tag=BitConverter.ToUInt32(attr,4);o.CfState=CfGetPlaceholderStateFromAttributeTag(o.Attr,o.Tag);}else o.AttributeWin32Error=Marshal.GetLastWin32Error();
+     if(GetFileInformationByHandleEx(h,18,id,24)){o.PhysicalId=Convert.ToHexString(id);o.PhysicalLow64=BitConverter.ToInt64(id,8);}else o.IdWin32Error=Marshal.GetLastWin32Error();
+     if(GetFileInformationByHandleEx(h,1,standard,24)){o.LogicalBytes=BitConverter.ToInt64(standard,8);}else o.StandardWin32Error=Marshal.GetLastWin32Error();
+     // Resolve only metadata for this exact held fixture item; never open file data.
+     long expectedRoot=parentRootId==0?o.PhysicalLow64:parentRootId;
+     byte[] b=new byte[8192];uint used;
+     int q=CfGetSyncRootInfoByHandle(h,1,b,(uint)b.Length,out used);o.ByHandle=DecodeRoot(q,used,b,expectedRoot);
+     b=new byte[8192];q=CfGetSyncRootInfoByPath(path,1,b,(uint)b.Length,out used);o.ByPath=DecodeRoot(q,used,b,expectedRoot);
+     if(parentRootId!=0){
+       b=new byte[8192];q=CfGetPlaceholderInfo(h,1,b,(uint)b.Length,out used);o.PlaceholderHr=q;o.PlaceholderReturned=used;
+       if(q==0&&used>=60&&used<=b.Length){
+         o.OnDiskBytes=BitConverter.ToInt64(b,0);o.ValidatedBytes=BitConverter.ToInt64(b,8);o.ModifiedBytes=BitConverter.ToInt64(b,16);
+         o.PinState=BitConverter.ToUInt32(b,32);o.InSyncState=BitConverter.ToUInt32(b,36);
+         o.PlaceholderFileId=BitConverter.ToInt64(b,40);o.PlaceholderRootFileId=BitConverter.ToInt64(b,48);
+         o.PlaceholderIdMatchesPhysical=o.PhysicalLow64!=0&&o.PlaceholderFileId==o.PhysicalLow64;
+         o.PlaceholderRootMatchesExpected=o.PlaceholderRootFileId==parentRootId;
+         uint n=BitConverter.ToUInt32(b,56);o.PlaceholderIdentityLength=n;
+         if(n>0&&n<=4096&&used-60>=n)try{
+           using(var doc=System.Text.Json.JsonDocument.Parse(new ReadOnlyMemory<byte>(b,60,(int)n))){
+             var item=doc.RootElement;
+             o.PlaceholderNativeIdentity=item.GetProperty("provider").GetString()=="CloudSync.Native"&&
+               item.GetProperty("path").GetString()==Path.GetFileName(path)&&
+               item.GetProperty("entry").GetProperty("size").GetInt64()==o.LogicalBytes;
+           }
+         }catch(System.Exception){}
+       }
+     }
+     return o;
+   }
+ }
  public class Meta {public uint Attributes,Tag,CfState;public long OnDiskBytes=-1;public string PhysicalId;public int RootQueryStatus;public bool RootRegistered;public bool RootDefinitelyAbsent;}
  static void Need(bool ok) {if(!ok) throw new Win32Exception(Marshal.GetLastWin32Error());}
  public static Process StartPrivateConsole(string app,string command,string env,string cwd){
@@ -132,6 +198,19 @@ public static class CsInstalledCfFixtureNative {
         $f=[IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
         try{$b=[Text.UTF8Encoding]::new($false).GetBytes(($value|ConvertTo-Json -Depth 12));$f.Write($b)}finally{$f.Dispose()}
         return $p
+    }
+    function Observe-OwnCfPhase([string]$Phase){
+        if(!$FreshBasic){return}
+        # Evidence only. This is not a replacement for any strict Read or
+        # gate below. Persist partial HR/Win32 fields before assertions.
+        $rootMeta=[CsInstalledCfFixtureNative]::Observe($local,0)
+        $coldMeta=[CsInstalledCfFixtureNative]::Observe($leaf,$rootMeta.PhysicalLow64)
+        $residentMetaObservation=[CsInstalledCfFixtureNative]::Observe($localFile,$rootMeta.PhysicalLow64)
+        [void](Write-OwnJson "$Phase-cf-metadata.json" ([ordered]@{
+            phase=$Phase;installedAgentSha256=$agentHash;root=$rootMeta;coldItem=$coldMeta;matchedResident=$residentMetaObservation
+            coldExpectedSize=$remotePin.bytes;residentExpectedSize=$localPin.bytes
+            observation='CF attribute/tag/file ID/standard metadata only; no file contents read'
+        }))
     }
     function FixtureEnvironment {
         $m=[ordered]@{}
@@ -243,8 +322,13 @@ public static class CsInstalledCfFixtureNative {
             $meta=Read-OwnPeerState 'before-cooperative-stop'
             if($meta.PhysicalId-cne$s.StateId){throw 'Owned cooperative state identity differs'}
             $marker=Join-Path $peerState 'cloud-media.stop.request'
-            $f=[IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            if(Test-Path -LiteralPath $marker){throw 'Existing marker must be preserved'}
+            $markerTemp=Join-Path $peerState ('cloud-media.stop-publish-'+[guid]::NewGuid().ToString('N')+'.tmp')
+            if(Test-Path -LiteralPath $markerTemp){throw 'Stop staging collision'}
+            $f=[IO.File]::Open($markerTemp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
             try{$f.WriteByte(49);$f.Flush($true)}finally{$f.Dispose()}
+            [IO.File]::Move($markerTemp,$marker,$false)
+            [void](Write-OwnJson ("stop-"+$proc.Id+'-published.json') ([ordered]@{server=$proc.Id;birth=[string]$s.Birth;stateId=$s.StateId;markerPreviouslyAbsent=$true;markerAtomicClosedPublication=$true;noForce=$true}))
             if(!$proc.WaitForExit(30000)){
                 [void](Write-OwnJson ("stop-"+$proc.Id+'.json') ([ordered]@{server=$proc.Id;state='OWN_COOPERATIVE_STOP_HOLD';naturalExit=$null;noForce=$true}))
                 throw 'Owned cooperative stop deadline; preserve'
@@ -293,7 +377,14 @@ public static class CsInstalledCfFixtureNative {
             }
         }
         $server=Start-OwnServer $port 'initial';Wait-OwnServer $server $port
+        Observe-OwnCfPhase 'before-client'
         $made=Run-FixtureCli @('client','--root',$local,'--state',$index,'--server',$url,'--cloud-files','--once') 'real-installed-cloud-client'
+        Observe-OwnCfPhase 'after-client'
+        if($FreshBasic){
+            $afterClientCensus=Run-FixtureCli @('machine-uninstall-census') 'after-client-observed-census'
+            # Record independent actual census even if it reports HOLD/error.
+            [void](Write-OwnJson 'after-client-observed-census-summary.json' ([ordered]@{exit=$afterClientCensus.Code;stdout=$afterClientCensus.Out;stderr=$afterClientCensus.Err}))
+        }
         if($made.Code -ne 0){throw 'Installed client did not create fixture'}
         $rootBefore=[CsInstalledCfFixtureNative]::Read($local,$false);$leafBefore=[CsInstalledCfFixtureNative]::Read($leaf,$true)
         if(!$rootBefore.RootRegistered -or $leafBefore.CfState -eq 0xffffffff -or ($leafBefore.CfState -band 1) -eq 0 -or $leafBefore.OnDiskBytes -ne 0){throw 'Actual registered root and zero-resident leaf not proved'}
@@ -338,7 +429,9 @@ public static class CsInstalledCfFixtureNative {
         Assert-CensusState $held.Out $held.Code 1 'hold' 1 1 $true
         }else{Assert-OwnOriginalBytes 'initial fixture before reconnect'}
         $server=Start-OwnServer $port 'reconnect';Wait-OwnServer $server $port
+        Observe-OwnCfPhase 'before-detach'
         $detach=Run-FixtureCli @('detach','--root',$local,'--server',$url) 'own-real-online-detach'
+        Observe-OwnCfPhase 'after-detach'
         if($detach.Code -ne 0 -or $detach.Out.Trim() -cne 'DETACH OK'){throw 'Own online detach not proved'}
         $rootDone=[CsInstalledCfFixtureNative]::Read($local,$false);$leafDone=[CsInstalledCfFixtureNative]::Read($leaf,$true)
         if(!$rootDone.RootDefinitelyAbsent -or $rootDone.PhysicalId -cne $rootBefore.PhysicalId -or $leafDone.PhysicalId -cne $leafBefore.PhysicalId -or $rootDone.CfState -ne 0 -or $leafDone.CfState -ne 0 -or ($rootDone.Attributes -band 0x441400) -ne 0 -or ($leafDone.Attributes -band 0x441400) -ne 0){throw 'Root/leaf still special or unknown'}
