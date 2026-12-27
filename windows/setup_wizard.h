@@ -1048,6 +1048,7 @@ private:
         if(step_==Step::Review){set_button_label(nextBtn_,connect_action_label(mode_));}
         else{set_button_label(nextBtn_,L"Next");}
     }
+    bool fixed_review_error() const{return step_==Step::Review&&connecting_&&!error_.empty();}
     void append_error(StackPanel const& body){
         errorText_=TextBlock();errorText_.TextWrapping(TextWrapping::Wrap);errorText_.Foreground(critical_brush(theme_));
         errorText_.Text(hstring(error_));errorText_.Visibility(error_.empty()?Visibility::Collapsed:Visibility::Visible);
@@ -1550,8 +1551,9 @@ private:
             L"Optional. Checks the server connection and sign-in; does not start synchronization.";
         auto note=subdued(explanation,12);Automation::AutomationProperties::SetAutomationId(note,hstring(L"WizardReviewTestExplanation"));testRow.Children().Append(note);
         body_.Children().Append(testRow);
-        if(!error_.empty()||!test_message_.empty()||!status_.empty()){append_error(body_);append_status(body_);}
-        else{append_error(body_);append_status(body_);}
+        // In-flight errors belong beside Cancel, not after the scrollable summary.
+        if(!fixed_review_error())append_error(body_);
+        append_status(body_);
     }
     void render_result(){
         auto center=StackPanel();center.Spacing(8);center.HorizontalAlignment(HorizontalAlignment::Left);
@@ -1618,7 +1620,17 @@ private:
             }
             right.Children().Append(nextBtn_);
         }
-        grid.Children().Append(left);grid.Children().Append(right);footer_.Child(grid);
+        grid.Children().Append(left);grid.Children().Append(right);
+        if(fixed_review_error()){
+            // Keep one assertive WizardError peer in a stationary area. The
+            // bounded detail viewport preserves room for the cancellation action.
+            auto fixed=StackPanel();fixed.Spacing(8);
+            auto notice=StackPanel();append_error(notice);
+            auto detail=ScrollViewer();detail.MaxHeight(96);detail.Content(notice);
+            detail.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+            detail.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+            fixed.Children().Append(detail);fixed.Children().Append(grid);footer_.Child(fixed);
+        }else footer_.Child(grid);
     }
     Button action_button(std::wstring const& english,std::wstring const& id,bool primary=false){
         auto value=button(hstring(english));

@@ -9678,6 +9678,59 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 bool menuHasWizard=false;
                 for(auto const& item:settingsMenu.Items())if(auto menuItem=item.try_as<MenuFlyoutItem>())if(std::wstring(menuItem.Text())==ui::tr(L"Setup wizard"))menuHasWizard=true;
                 if(!menuHasWizard)throw std::runtime_error("Help & settings menu has no Setup wizard command");
+                // Layout-only regression on a separate wizard in the existing smoke
+                // window. The synthetic host cannot start an agent or write a profile.
+                {
+                    auto owner=settings.Content().as<Grid>();
+                    auto fixture=Grid();fixture.MaxWidth(620);fixture.MaxHeight(540);
+                    owner.Children().Append(fixture);
+                    struct RemoveFixture{Grid owner,fixture;~RemoveFixture(){uint32_t i{};if(owner.Children().IndexOf(fixture,i))owner.Children().RemoveAt(i);}} removeFixture{owner,fixture};
+                    setup_ui::Host localHost;
+                    localHost.theme=[&]{return owner.ActualTheme();};
+                    localHost.connect=[](setup_ui::Final const&,std::wstring&){return setup_ui::ConnectResult::Starting;};
+                    localHost.stop_connecting=[]{};
+                    auto layoutWizard=std::make_shared<setup_ui::WizardUi>(std::move(localHost));
+                    layoutWizard->build(fixture);
+                    setup_ui::Initial initial;initial.configured=true;initial.server_url=L"http://127.0.0.1:8080";
+                    initial.token=L"0123456789abcdef";initial.root=clientRoot.wstring();initial.state=clientState.wstring();
+                    layoutWizard->open(initial);
+                    for(int i=0;i<5;++i)layoutWizard->next();
+                    if(!layoutWizard->waiting_for_reconnect()||layoutWizard->step()!=setup_ui::Step::Review)
+                        throw std::runtime_error("wizard notice layout fixture did not reach connecting Review");
+                    auto countId=[](auto&& self,DependencyObject const& node,std::wstring_view id)->int{
+                        if(!node)return 0;
+                        int count=0;if(auto element=node.try_as<FrameworkElement>())count=std::wstring_view(AutomationProperties::GetAutomationId(element))==id?1:0;
+                        for(int i=0;i<VisualTreeHelper::GetChildrenCount(node);++i)count+=self(self,VisualTreeHelper::GetChild(node,i),id);
+                        return count;
+                    };
+                    auto verifyNotice=[&]{
+                        fixture.UpdateLayout();auto error=layoutWizard->error_block();auto cancel=layoutWizard->cancel_button();
+                        auto body=findById(findById,fixture,L"WizardBodyScroll").try_as<ScrollViewer>();
+                        if(!body||!error||!cancel||countId(countId,fixture,L"WizardError")!=1||
+                            error.Visibility()!=Visibility::Visible||error.Text().empty()||!cancel.IsEnabled()||
+                            !Peers::FrameworkElementAutomationPeer::CreatePeerForElement(error))
+                            throw std::runtime_error("wizard fixed error or cancellation peer unavailable");
+                        auto errorPos=error.TransformToVisual(fixture).TransformPoint({0,0});
+                        auto bodyPos=body.TransformToVisual(fixture).TransformPoint({0,0});
+                        auto cancelPos=cancel.TransformToVisual(fixture).TransformPoint({0,0});
+                        if(error.ActualHeight()<=0||cancel.ActualHeight()<=0||errorPos.Y+1<bodyPos.Y+body.ActualHeight()||
+                            errorPos.Y>=cancelPos.Y||cancelPos.Y+cancel.ActualHeight()>fixture.ActualHeight()+1)
+                            throw std::runtime_error("wizard fixed error is not outside the review scroll above a visible Cancel");
+                    };
+                    co_await winrt::resume_after(std::chrono::milliseconds(90));co_await ui;
+                    layoutWizard->first_sync_retry();verifyNotice();
+                    auto previous=layoutWizard->error_block();layoutWizard->first_sync_retry();
+                    if(layoutWizard->error_block()!=previous)throw std::runtime_error("identical first sync retry notice recreated the peer");
+                    fixture.MaxWidth(880);fixture.MaxHeight(720);
+                    auto body=findById(findById,fixture,L"WizardBodyScroll").try_as<ScrollViewer>();
+                    if(!body)throw std::runtime_error("wizard notice fixture missing review body");
+                    body.ChangeView(nullptr,box_value(body.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                    layoutWizard->first_sync_protective_hold(std::wstring(450,L'a'));verifyNotice();
+                    layoutWizard->mark_connected();fixture.UpdateLayout();
+                    if(countId(countId,fixture,L"WizardError")!=0||layoutWizard->step()!=setup_ui::Step::Result)
+                        throw std::runtime_error("wizard fixed error did not clear on completion");
+                    layoutWizard->abandon();
+                }
                 invoke(wizardEntry);
                 for(int i=0;i<80&&(!setupWizard||!setupWizard->active()||setupWizard->title_block().ActualWidth()<=0);++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
                 if(!setupWizard||!setupWizard->active()||setupWizard->title_block().ActualWidth()<=0)throw std::runtime_error("wizard did not open from the Help & settings button");
