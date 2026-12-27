@@ -609,6 +609,41 @@ impl ManagedSession {
             Outcome::Published => anyhow::bail!("unexpected preview write"),
         }
     }
+    /// Bounded, read-only wire result for the explicit product CLI endpoint.
+    /// There is no fallback rendering, hydration, or raw source access.
+    pub fn read_packed_preview_json(&self, path: &str) -> Result<serde_json::Value> {
+        use base64::Engine;
+        let preview = self.read_packed_preview(path)?;
+        ensure!(
+            preview.source == crate::desktop_preview::Source::Cloud
+                && preview.bytes.len() <= crate::desktop_preview::MAX_PREVIEW_BYTES,
+            "unexpected packed preview result"
+        );
+        Ok(serde_json::json!({
+            "schema":1,
+            "source":"cloud",
+            "mime":preview.mime,
+            "width":preview.width,
+            "height":preview.height,
+            "version":{"modified":preview.version.modified,"size":preview.version.size,"hash":preview.version.hash},
+            "image_base64":base64::engine::general_purpose::STANDARD.encode(&preview.bytes)
+        }))
+    }
+    /// Native qualification is per item, not inferred from the compiled
+    /// feature or the existence of a local executable.
+    pub fn packed_preview_capabilities(&self) -> Result<serde_json::Value> {
+        self.preview_session_boundary()?.checked_facts()?;
+        let has_host = self.preview_worker.is_some();
+        Ok(serde_json::json!({
+            "schema":1,
+            "read_only":true,
+            "image_extensions":["png","jpg","jpeg"],
+            "native_extensions":["pdf","mp4","docx","xlsx","pptx"],
+            "native_worker_compiled":cfg!(feature = "resident-preview-worker"),
+            "native_worker_ready":false,
+            "native_worker_status":if has_host {"item_authorization_required"} else {"authenticated_host_required"}
+        }))
+    }
     fn preview_item(&self, path: &str, publish: bool) -> Result<Outcome> {
         let native = media(path).context("unsupported preview type")?;
         ensure!(

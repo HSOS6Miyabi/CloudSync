@@ -158,6 +158,10 @@ enum ManagedLocalCommand{
     },
     /// Inspect the current managed session and installed native preview Worker; no installation or rendering.
     NativePreviewDeploymentStatus,
+    /// Read an already published encrypted thumbnail, never hydrate or render a source.
+    Preview{#[arg(long)]path:String},
+    /// Report packed preview capabilities for this authenticated session.
+    PreviewCapabilities,
     /// Publish a real local file from the workspace at an expected generation.
     Put{#[arg(long)]path:String,#[arg(long)]expected:u64},
     /// Materialize a current file without overwriting a differing local file.
@@ -182,6 +186,7 @@ impl ManagedLocalCommand{
             Self::Attach{workspace,repository}=>Action::Attach{workspace:workspace.clone(),repository:repository.clone()},
             Self::List=>Action::List,
             Self::NativePreviewDeploymentStatus=>unreachable!("handled as read-only deployment status"),
+            Self::Preview{..}|Self::PreviewCapabilities=>unreachable!("handled as read-only managed preview query"),
             Self::SyncOnce{publish_previews}=>if *publish_previews{Action::SyncOnceWithPreviews}else{Action::SyncOnce},
             Self::Put{path,expected}=>Action::Put{path:path.clone(),expected:*expected},
             Self::Get{path}=>Action::Get{path:path.clone()},
@@ -371,13 +376,15 @@ fn run()->Result<()>{
         return Ok(())
     }
     if matches!(&a.command,Command::TransportCapabilities){
-        println!("{{\"webdav_http2\":true,\"webdav_http3\":{},\"webdav_tls_ca\":true,\"managed_local_manual\":{},\"managed_local_sync_once\":{},\"managed_local_continuous_auto\":false,\"workspace_retirement_v1\":{},\"workspace_remove_local_recovery_v1\":{},\"workspace_remove_local_cloud_partial_v1\":{},\"workspace_finish_retired_keep_local_v1\":{}}}",cfg!(feature="webdav-http3"),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows));
+        println!("{{\"webdav_http2\":true,\"webdav_http3\":{},\"webdav_tls_ca\":true,\"managed_local_manual\":{},\"managed_local_sync_once\":{},\"managed_local_continuous_auto\":false,\"managed_local_packed_previews\":{},\"workspace_retirement_v1\":{},\"workspace_remove_local_recovery_v1\":{},\"workspace_remove_local_cloud_partial_v1\":{},\"workspace_finish_retired_keep_local_v1\":{}}}",cfg!(feature="webdav-http3"),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows));
         return Ok(())
     }
     #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
         let out=match command{
             ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
+            ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.read_packed_preview_json(path)?,
+            ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
             other=>cloudsync::managed_local_profile::run(state,other.action())?,
         };
         println!("{}",serde_json::to_string(&out)?);
@@ -800,4 +807,15 @@ fn native_preview_deployment_inspection_is_explicit_and_has_no_grant_flags() {
     let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","native-preview-deployment-status"]).unwrap();
     assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::NativePreviewDeploymentStatus,..}));
     assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","native-preview-deployment-status","--package-digest","fixture"]).is_err());
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_local_cold_preview_commands_parse_without_changing_sync_contract(){
+ let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","preview","--path","Projects/Docs/file.pdf"]).unwrap();
+ assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::Preview{path},..} if path=="Projects/Docs/file.pdf"));
+ let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","preview-capabilities"]).unwrap();
+ assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::PreviewCapabilities,..}));
+ let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","sync-once"]).unwrap();
+ assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::SyncOnce{publish_previews:false},..}));
 }
