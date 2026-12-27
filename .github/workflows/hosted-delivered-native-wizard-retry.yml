@@ -1,0 +1,116 @@
+name: Actual delivered Native wizard same armed failure manual retry
+on:
+  push:
+    branches: ['review/n2-delivered-native-wizard-retry-r1']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fresh-delivered-n2:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/n2-delivered-native-wizard-retry-r1' && github.event_name == 'push' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Qualify exact delivered source and fresh interactive desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:GITHUB_ACTIONS-cne'true' -or $env:RUNNER_ARCH-cne'X64' -or (git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or (git rev-parse HEAD^).Trim()-cne'263f4937949fbb1ddf9638ca7a29ddbf505b9f00'){throw 'Exact delivered source plus test fixture only'}
+          $expected=@('.github/workflows/hosted-delivered-native-wizard-retry.yml','tests/windows-machine-installer-smoke.ps1','tests/windows-n2-installed-wizard-retry.ps1','tests/windows-n2-root-observer.cpp')
+          $delta=@(git diff --name-only HEAD^ HEAD)
+          if($delta.Count-ne$expected.Count -or @($delta|Where-Object{$_-cnotin$expected}).Count -or @(git status --porcelain --untracked-files=all).Count){throw 'Unexpected product source change'}
+          if([Diagnostics.Process]::GetCurrentProcess().SessionId-eq0-or![Environment]::UserInteractive-or!([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Fresh interactive hosted admin unavailable, no mutation'}
+          Add-Type @"
+          using System;using System.Text;using System.Runtime.InteropServices;
+          public static class InputGate {
+            [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint f,bool i,uint a);
+            [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr h);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr h,int i,StringBuilder value,int size,out int need);
+            public static bool Default(){var h=OpenInputDesktop(0,false,1);if(h==IntPtr.Zero)return false;try{var s=new StringBuilder(128);int n;return GetUserObjectInformationW(h,2,s,s.Capacity*2,out n)&&s.ToString()=="Default";}finally{CloseDesktop(h);}}
+          }
+          "@
+          if(![InputGate]::Default()){throw 'Normal Default input desktop unavailable; no action'}
+      - name: Reuse exact prior delivered installer archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          #requires -Version 7.4
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:GITHUB_ACTIONS-cne'true'){throw 'Fresh hosted only'}
+          $repo='HSOS6Miyabi/CloudSync'
+          $run=gh api "repos/$repo/actions/runs/52134169879"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or $run.id-ne52134169879 -or $run.head_sha-cne'8c65de74cc414497ec628c88079ea5cfccf807d9' -or $run.status-cne'completed' -or $run.conclusion-cne'success' -or $run.run_attempt-ne1){throw 'Actual delivered run lineage differs'}
+          $j=gh api "repos/$repo/actions/runs/52134169879/jobs"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or @($j.jobs|Where-Object{$_.id-eq161207780510 -and $_.name-ceq'package' -and $_.conclusion-ceq'success'}).Count-ne1 -or @($j.jobs|Where-Object{$_.name-ceq'fresh-installed-native-paired' -and $_.conclusion-ceq'success'}).Count-ne1){throw 'Original package/install outcome differs'}
+          $a=gh api "repos/$repo/actions/artifacts/17986610123"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or $a.id-ne17986610123 -or $a.name-cne'initial-normal-systemdrive-x64' -or $a.expired -or $a.size_in_bytes-ne250105582 -or $a.digest-cne'sha256:1a7e65dad154666a9b5958bffd8c233b1fbdb1abbf8f1e398688676ec9a762fd' -or $a.workflow_run.id-ne52134169879){throw 'Exact delivered artifact differs'}
+          $owned=Join-Path $env:RUNNER_TEMP 'n2-delivered-package'
+          if(Test-Path -LiteralPath $owned){throw 'Fresh archive scope required'}
+          [void][IO.Directory]::CreateDirectory($owned)
+          $archive=Join-Path $owned 'exact.zip'
+          gh api "repos/$repo/actions/artifacts/17986610123/zip" > $archive
+          if($LASTEXITCODE-ne0 -or (Get-Item -LiteralPath $archive).Length-ne250105582 -or (Get-FileHash -LiteralPath $archive).Hash-cne'1A7E65DAD154666A9B5958BFFD8C233B1FBDB1ABBF8F1E398688676EC9A762FD'){throw 'Delivered archive bytes differ'}
+          $zip=[IO.Compression.ZipFile]::OpenRead($archive)
+          try{
+            $expected=@('CloudSync-Setup-0.1.0-x64.exe','CloudSync-Setup-0.1.0-x64.exe.sha256','build.json');$entries=@($zip.Entries)
+            if($entries.Count-ne3 -or @($entries|Where-Object{$_.FullName-cnotin$expected -or $_.Name-cne$_.FullName -or $_.Length-le0 -or $_.Length-gt400MB}).Count -or @($entries.FullName|Select-Object -Unique).Count-ne3){throw 'Delivered archive membership differs'}
+          }finally{$zip.Dispose()}
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive,(Join-Path $owned 'package'))
+      - name: Compile only independent native read-only root observer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'n2-native-observer'
+          if(Test-Path -LiteralPath $out){throw 'Fresh observer output required'};[void](New-Item -ItemType Directory -Path $out)
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          if($LASTEXITCODE-ne0-or!$vs){throw 'Expected native toolchain unavailable'}
+          $vc=Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat';if(!(Test-Path -LiteralPath $vc -PathType Leaf)){throw 'Native x64 tool setup missing'}
+          $root=(Get-Location).Path
+          $script=Join-Path $out 'compile.cmd'
+          $cmd=@('@echo off',('call "'+$vc+'"'),'if errorlevel 1 exit /b 91','where cl.exe','if errorlevel 1 exit /b 92',
+            ('cl.exe /nologo /std:c++20 /EHsc /utf-8 /MT /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /Fo"'+$out+'\observer.obj" /Fe:"'+$out+'\observer.exe" "'+$root+'\tests\windows-n2-root-observer.cpp" cldapi.lib windowsapp.lib advapi32.lib shell32.lib ole32.lib uuid.lib'),
+            'if errorlevel 1 exit /b 93',
+            'exit /b %errorlevel%')
+          [IO.File]::WriteAllLines($script,$cmd,[Text.Encoding]::ASCII)
+          & $script > (Join-Path $out 'compile.stdout') 2> (Join-Path $out 'compile.stderr')
+          if($LASTEXITCODE-ne0){throw 'Standalone observation helpers failed to compile/link'}
+          if((git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA-or@(git status --porcelain --untracked-files=all).Count){throw 'Source changed'}
+          $pins=@{}
+          foreach($name in @('observer.exe')){
+            $f=Get-Item -LiteralPath (Join-Path $out $name);$s=[IO.File]::OpenRead($f.FullName)
+            try{$r=[IO.BinaryReader]::new($s);if($r.ReadUInt16()-ne0x5A4D){throw 'Expected PE image'};$s.Position=0x3c;$offset=$r.ReadUInt32();$s.Position=$offset;if($r.ReadUInt32()-ne0x4550-or$r.ReadUInt16()-ne0x8664){throw 'Native x64 image differs'}}finally{$s.Dispose()}
+            $pins[$name]=@{sha=(Get-FileHash -LiteralPath $f.FullName).Hash;bytes=$f.Length}
+          }
+          @{fixtureSource=$env:GITHUB_SHA;pins=$pins;standaloneNative=$true}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $out 'observers-receipt.json')
+      - name: Actual fresh normal package, same armed failed wizard and manual successful retry
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'n2-delivered-package/package';$out=Join-Path $env:RUNNER_TEMP 'n2-native-observer'
+          $json=Join-Path $root 'build.json'
+          if((Get-FileHash -LiteralPath $json).Hash-cne'9BFB78CFFC0759964368BA3613DA3EA2C16C815BA6846B5D11A2386E2BB9F8C8'){throw 'Expected exact P0 package receipt'}
+          $r=Get-Content -LiteralPath $json -Raw|ConvertFrom-Json -AsHashtable
+          if($r.productSource-cne'263f4937949fbb1ddf9638ca7a29ddbf505b9f00'-or$r.agentSource-cne'249f2a4a40f787cadceaaf00ea0ff57017a6ac1f'-or$r.sha-cne'F1309CBEA421DE9A97DE2808F3BABC17924FDD8D532098E3603BC20A35DC79DB'-or$r.bytes-ne250638787-or$r.pins['cloudsync.exe']-cne'D50BE4CBFE5D041314EFE6F2D91DA825A61FA7606B6EF6C164D81AC2E9ED6218'-or$r.pins['CloudSyncDesktop.exe']-cne'4A6ED9DCE926D20192E80E3D2324CC9D23E6496D19CEB492A0D6F8751C60C726'){throw 'Actual delivered receipt differs'}
+          $setup=Join-Path $root 'CloudSync-Setup-0.1.0-x64.exe';if((Get-FileHash -LiteralPath $setup).Hash-cne$r.sha-or(Get-Item -LiteralPath $setup).Length-ne$r.bytes-or(Get-AuthenticodeSignature -LiteralPath $setup).Status-ne'NotSigned'){throw 'Exact normal unsigned package differs'}
+          $oj=Get-Content -LiteralPath (Join-Path $out 'observers-receipt.json') -Raw|ConvertFrom-Json -AsHashtable
+          if($oj.fixtureSource-cne$env:GITHUB_SHA-or!$oj.standaloneNative){throw 'Observer source differs'}
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup -SetupSHA256 $r.sha -EvidenceDirectory (Join-Path $env:RUNNER_TEMP 'n2-delivered-actual-evidence') -Language english -N2WizardRetry -N2Observer (Join-Path $out 'observer.exe') -N2ObserverSHA256 $oj.pins['observer.exe'].sha
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: n2-delivered-native-wizard-retry-evidence
+          path: |
+            ${{ runner.temp }}/n2-delivered-actual-evidence
+            ${{ runner.temp }}/n2-native-observer/observers-receipt.json
+            ${{ runner.temp }}/n2-native-observer/compile.stdout
+            ${{ runner.temp }}/n2-native-observer/compile.stderr
+            ${{ runner.temp }}/n2-delivered-package/package/build.json
+          if-no-files-found: warn
+          retention-days: 7

@@ -13,10 +13,15 @@ param(
  [Parameter(ParameterSetName='Machine')][ValidateSet('english','chinesesimplified')][string]$Language='english',
  [Parameter(ParameterSetName='Machine')][string]$UpgradeFrom,
  [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$UpgradeFromSHA256,
- [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle
+ [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle,
+ [Parameter(ParameterSetName='Machine')][switch]$N2WizardRetry,
+ [Parameter(ParameterSetName='Machine')][string]$N2Observer,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$N2ObserverSHA256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+if($N2WizardRetry -and (!$RunDisposableMachine -or $CloudFilesLifecycle -or $UpgradeFrom -or $UpgradeFromSHA256 -or !$N2Observer -or !$N2ObserverSHA256 -or $env:GITHUB_ACTIONS-cne'true' -or $env:RUNNER_ENVIRONMENT-cne'github-hosted')){throw 'N2 fresh normal hosted scope only'}
+if(!$N2WizardRetry -and ($N2Observer -or $N2ObserverSHA256)){throw 'Unexpected N2 arguments'}
 function Get-UpgradeVersions([string]$OldName,[string]$NewName,[string]$Architecture){
  $pattern='^CloudSync-Setup-([0-9]+\.[0-9]+\.[0-9]+)-(x64|arm64)\.exe$'
  if($OldName -cnotmatch $pattern -or $Matches[2] -cne $Architecture){throw 'Wrong baseline installer name or architecture'}
@@ -538,6 +543,48 @@ try{
  $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
  Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
  Assert-SnapshotEqual $installed (Snapshot) 'read-only census'
+ if($N2WizardRetry){
+  & "$PSScriptRoot/windows-n2-installed-wizard-retry.ps1" -RunDisposableHosted -ExpectedComputerName $ExpectedComputerName -Observer $N2Observer -ObserverSHA256 $N2ObserverSHA256 -EvidenceDirectory (Join-Path $EvidenceDirectory 'n2')
+  $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
+  Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
+  # Ordinary GUI creates its exact synthetic HKCU profile; unlike smoke's
+  # internally volatile fixture this is expected to persist. No cleanup or
+  # unexplained scope exclusion: compare every other machine field and retain
+  # complete raw snapshots plus explicit profile readback without token bytes.
+  $terminal=Get-Content -LiteralPath (Join-Path $EvidenceDirectory 'n2/terminal.json') -Raw|ConvertFrom-Json -AsHashtable
+  if($terminal.status-cne'PASS_N2_SAME_ARMED_FAILURE_MANUAL_RETRY_DURABLE_SUCCESS_DETACH'-or$terminal.profile-cnotmatch'^dot-first-use-native-retry-[a-f0-9]{32}$'-or$terminal.fixture-cne(Join-Path $env:USERPROFILE ('cs-n2-'+$terminal.profile.Substring('dot-first-use-native-retry-'.Length)))){throw 'Exact ordinary synthetic profile receipt differs'}
+  function MachineFields($snap){$copy=[ordered]@{};foreach($key in $snap.Keys){if($key-cne'currentUserSettingsPresent'){$copy[$key]=$snap[$key]}};return $copy}
+  function N2UserScope([string]$label,[bool]$required){
+   $base=$user.OpenSubKey('Software\CloudSync\Desktop',$false);$profiles=$user.OpenSubKey('Software\CloudSync\Desktop\Profiles',$false)
+   try{
+    $names=@(if($profiles){$profiles.GetSubKeyNames()})
+    if(@($names|Where-Object{$_-cne$terminal.profile}).Count-or$names.Count-gt1){throw 'Unexpected nonfixture profile'}
+    if($base-and([string]$base.GetValue('Root','')-or[string]$base.GetValue('State',''))){throw 'Unexpected default workspace setup'}
+    $exists=$names.Count-eq1
+    if($required-and!$exists){throw 'Expected exact retained ordinary profile'}
+    $record=[ordered]@{profile=$terminal.profile;exists=$exists;otherProfilesAbsent=$true;defaultWorkspaceAbsent=$true}
+    if($exists){$k=$profiles.OpenSubKey($terminal.profile,$false);try{
+      $record.rootMatches=([string]$k.GetValue('Root','')-ieq(Join-Path $terminal.fixture 'workspace'))
+      $record.stateMatches=([string]$k.GetValue('State','')-ieq(Join-Path $terminal.fixture 'workspace\.cloudsync-work\index'))
+      $record.registeredAbsent=([string]$k.GetValue('RegisteredRoot','')-ceq'')
+      $record.completed=([string]$k.GetValue('SetupWizardCompleted','')-ceq'1')
+      if(!$record.rootMatches-or!$record.stateMatches-or!$record.registeredAbsent-or!$record.completed){throw 'Exact retained synthetic profile scope differs'}
+    }finally{$k.Dispose()}}
+    Save-Evidence "$label.json" $record
+   }finally{if($profiles){$profiles.Dispose()};if($base){$base.Dispose()}}
+  }
+  $afterWizard=Snapshot;Save-Evidence 'machine-after-wizard.json' $afterWizard
+  if($installed.currentUserSettingsPresent-or!$afterWizard.currentUserSettingsPresent){throw 'Expected only new ordinary synthetic user settings'}
+  N2UserScope 'n2-user-after-wizard' $true
+  Assert-SnapshotEqual (MachineFields $installed) (MachineFields $afterWizard) 'N2 wizard did not mutate fixed installed machine state'
+  $log=Join-Path $EvidenceDirectory 'uninstall.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($setupArgs+@("/LOG=$log")) 'uninstall'
+  if($code-ne0){throw 'N2 ordinary uninstall did not naturally succeed'}
+  $after=Snapshot;Save-Evidence 'machine-after.json' $after
+  N2UserScope 'n2-user-after-uninstall' $false
+  Assert-SnapshotEqual (MachineFields $before) (MachineFields $after) 'N2 normal uninstall machine post-state'
+  Write-Output 'N2_ACTUAL_SAME_ARMED_FAILURE_RETRY_AND_UNINSTALL_PASS'
+  return
+ }
  # Exercise the normal existing-generation maintenance entry. It must refuse
  # a held real admission lock and not terminate processes or change machine
  # state; a later same-artifact reinstallation is not a distinct-generation
