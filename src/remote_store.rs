@@ -839,14 +839,62 @@ impl Sftp{
         }
         Ok(ordinary)
     }
+    // Keep resolver order within each family, but alternate families when
+    // both are available. Only the configured endpoint's resolved addresses
+    // are considered; no extra lookup or independent host identity is added.
+    fn ordered_tcp_addresses(addresses:impl IntoIterator<Item=std::net::SocketAddr>)->Vec<std::net::SocketAddr>{
+        use std::collections::{HashSet,VecDeque};
+        let mut seen=HashSet::new();
+        let (mut v4,mut v6)=(VecDeque::new(),VecDeque::new());
+        let mut first_v6=None;
+        for address in addresses{
+            if !seen.insert(address){continue;}
+            first_v6.get_or_insert(address.is_ipv6());
+            if address.is_ipv6(){v6.push_back(address);}else{v4.push_back(address);}
+        }
+        let mut prefer_v6=first_v6.unwrap_or(false);
+        let mut ordered=Vec::with_capacity(seen.len());
+        while !v4.is_empty()||!v6.is_empty(){
+            let next=if prefer_v6{v6.pop_front().or_else(||v4.pop_front())}else{v4.pop_front().or_else(||v6.pop_front())};
+            if let Some(address)=next{ordered.push(address);}
+            prefer_v6=!prefer_v6;
+        }
+        ordered
+    }
+    // This helper operates on TCP only. Return the first connected socket
+    // immediately; the caller performs handshake, host verification and auth
+    // once, outside this retry boundary. Divide the remaining connect budget
+    // among untried addresses so a blackholed first family cannot spend all
+    // 15 seconds. A single address receives the unchanged full timeout.
+    fn connect_tcp_with_budget<T>(
+        addresses:&[std::net::SocketAddr],budget:Duration,
+        mut elapsed:impl FnMut()->Duration,
+        mut dial:impl FnMut(&std::net::SocketAddr,Duration)->std::io::Result<T>,
+    )->std::io::Result<T>{
+        use std::io::{Error,ErrorKind};
+        if addresses.is_empty(){return Err(Error::new(ErrorKind::NotFound,"SFTP host not found"));}
+        let mut last_error=None;
+        for (index,address) in addresses.iter().enumerate(){
+            let remaining=budget.saturating_sub(elapsed());
+            if remaining.is_zero(){return Err(Error::new(ErrorKind::TimedOut,"SFTP TCP connection budget exhausted"));}
+            let attempts_left=u32::try_from(addresses.len()-index).unwrap_or(u32::MAX);
+            let timeout=(remaining/attempts_left).max(Duration::from_nanos(1));
+            match dial(address,timeout){
+                Ok(connected)=>return Ok(connected),
+                Err(error)=>last_error=Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(||Error::new(ErrorKind::TimedOut,"SFTP TCP connection budget exhausted")))
+    }
     fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>)->Result<(ssh2::Session,std::net::TcpStream)>{
         let endpoint=reqwest::Url::parse(required(opts,"endpoint")?)?;
         ensure!(endpoint.scheme()=="sftp"&&endpoint.username().is_empty()&&endpoint.password().is_none()&&endpoint.query().is_none()&&endpoint.fragment().is_none()&&matches!(endpoint.path(),""|"/"),"invalid SFTP endpoint");
         let host=Self::endpoint_host(&endpoint)?;
         let port=endpoint.port().unwrap_or(22);
         use std::net::ToSocketAddrs;
-        let address=(host,port).to_socket_addrs()?.next().context("SFTP host not found")?;
-        let tcp=std::net::TcpStream::connect_timeout(&address,Duration::from_secs(15))?;
+        let addresses=Self::ordered_tcp_addresses((host,port).to_socket_addrs()?);
+        let start=std::time::Instant::now();
+        let tcp=Self::connect_tcp_with_budget(&addresses,Duration::from_secs(15),||start.elapsed(),std::net::TcpStream::connect_timeout)?;
         let control=tcp.try_clone()?;let mut session=ssh2::Session::new()?;
         session.set_tcp_stream(tcp);session.set_timeout(120000);session.handshake()?;
         let mut known=session.known_hosts()?;
@@ -1692,6 +1740,70 @@ pub use storage_lock::StorageLock;
 
 #[cfg(test)]
 mod multipart_tests{
+    #[test]
+    fn sftp_tcp_dual_stack_fallback_interleaves_and_stops_after_connection(){
+        use std::{cell::Cell,io::{Error,ErrorKind},net::SocketAddr,time::Duration};
+        let v6a="[::1]:22222".parse::<SocketAddr>().unwrap();
+        let v6b="[::2]:22222".parse::<SocketAddr>().unwrap();
+        let v4a="127.0.0.1:22222".parse::<SocketAddr>().unwrap();
+        let v4b="127.0.0.2:22222".parse::<SocketAddr>().unwrap();
+        let ordered=super::Sftp::ordered_tcp_addresses([v6a,v6b,v4a,v6a,v4b]);
+        assert_eq!(ordered,[v6a,v4a,v6b,v4b]);
+        assert_eq!(super::Sftp::ordered_tcp_addresses([v4b,v4a,v6a,v6b]),[v4b,v6a,v4a,v6b]);
+        assert_eq!(super::Sftp::ordered_tcp_addresses([v6b,v6a,v6b]),[v6b,v6a]);
+        let clock=Cell::new(Duration::ZERO);
+        let mut attempts=Vec::new();
+        let result=super::Sftp::connect_tcp_with_budget(&ordered,Duration::from_secs(15),||clock.get(),|address,timeout|{
+            attempts.push((*address,timeout));
+            if *address==v6a{
+                clock.set(clock.get()+timeout);
+                Err(Error::new(ErrorKind::TimedOut,"synthetic unavailable family"))
+            }else{Ok(*address)}
+        }).unwrap();
+        assert_eq!(result,v4a);
+        assert_eq!(attempts,[(v6a,Duration::from_millis(3750)),(v4a,Duration::from_millis(3750))]);
+        // The verification phase happens only after this helper returned.
+        // A changed pin must be a terminal identity error, not another dial.
+        assert!(super::Sftp::require_reconnect_host_key(b"synthetic changed key",Some(&crate::model::digest(b"synthetic prior key"))).is_err());
+        assert_eq!(attempts.len(),2);
+    }
+    #[test]
+    fn sftp_tcp_fallback_preserves_single_timeout_and_shared_deadline(){
+        use std::{cell::Cell,io::{Error,ErrorKind},net::SocketAddr,time::Duration};
+        let a="127.0.0.1:22222".parse::<SocketAddr>().unwrap();
+        let b="[::1]:22222".parse::<SocketAddr>().unwrap();
+        let total=Duration::from_secs(15);
+        let clock=Cell::new(Duration::ZERO);
+        let mut attempts=Vec::new();
+        let err=super::Sftp::connect_tcp_with_budget::<()>(&[a],total,||clock.get(),|address,timeout|{
+            attempts.push((*address,timeout));
+            Err(Error::new(ErrorKind::ConnectionRefused,"synthetic refusal"))
+        }).unwrap_err();
+        assert_eq!(err.kind(),ErrorKind::ConnectionRefused);
+        assert_eq!(attempts,[(a,total)]);
+        attempts.clear();
+        let err=super::Sftp::connect_tcp_with_budget::<()>(&[a,b],total,||clock.get(),|address,timeout|{
+            attempts.push((*address,timeout));
+            // Deterministic fake elapsed time includes time spent outside
+            // the socket attempt as well as its own timeout.
+            clock.set(total);
+            Err(Error::new(ErrorKind::TimedOut,"synthetic deadline"))
+        }).unwrap_err();
+        assert_eq!(err.kind(),ErrorKind::TimedOut);
+        assert_eq!(attempts,[(a,Duration::from_millis(7500))]);
+        let err=super::Sftp::connect_tcp_with_budget::<()>(&[],total,||Duration::ZERO,|_,_|panic!("empty list must not dial")).unwrap_err();
+        assert_eq!(err.kind(),ErrorKind::NotFound);
+        let clock=Cell::new(Duration::ZERO);
+        let mut attempts=Vec::new();
+        let err=super::Sftp::connect_tcp_with_budget::<()>(&[a,b],total,||clock.get(),|address,timeout|{
+            attempts.push((*address,timeout));
+            clock.set(clock.get()+timeout);
+            Err(Error::new(ErrorKind::TimedOut,"synthetic timeout"))
+        }).unwrap_err();
+        assert_eq!(err.kind(),ErrorKind::TimedOut);
+        assert_eq!(attempts,[(a,Duration::from_millis(7500)),(b,Duration::from_millis(7500))]);
+        assert_eq!(clock.get(),total);
+    }
     #[test]
     fn sftp_ipv6_literal_matches_standard_known_hosts_port_without_weakening_pins(){
         use base64::Engine as _;
