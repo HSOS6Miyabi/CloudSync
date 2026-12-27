@@ -123,6 +123,7 @@ impl Keys{
  /// avoiding re-running scrypt per file. Raw master input is dropped at open.
  pub struct ManagedSession{
   preview_worker:Option<Box<dyn resident_owner::ResidentPreviewHost>>,
+  preview_gate:Option<(resident_owner::RevocationGate,crate::immutable_pack::ObservedPreviewAuthority)>,
   preview_session_id:String,state:PathBuf,profile:Profile,keys:Keys,authority:ProfileAuthority}
  impl ManagedSession{
   pub fn open(state:&Path)->Result<Self>{
@@ -139,6 +140,7 @@ impl Keys{
    let g=object.catalog_latest(&k.catalog)?;ensure!(g>0,"repository has no authenticated genesis");object.read_catalog(g,&k.catalog)?;drop(object);
    Ok(Self{
     preview_worker:None,
+    preview_gate:None,
     preview_session_id:random_id()?,state,profile:p,keys:k,authority:a})
   }
 
