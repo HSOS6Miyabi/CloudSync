@@ -239,7 +239,13 @@ impl Direct{
             // opening or Index::open can create/repair any schema objects.
             // Match the existing independently read-only Direct preflight.
             use rusqlite::{OpenFlags,functions::FunctionFlags};
-            let proof=Connection::open_with_flags(w.state.join("direct.db"),OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            let snap=tempfile::Builder::new().prefix("cs-local-recovery-proof-").tempdir()?;
+            fs::copy(w.state.join("direct.db"),snap.path().join("direct.db"))?;
+            let wal=w.state.join("direct.db-wal");
+            let has_wal=wal.exists();
+            if has_wal{fs::copy(&wal,snap.path().join("direct.db-wal"))?;}
+            let proof_flags=if has_wal{OpenFlags::SQLITE_OPEN_READ_WRITE}else{OpenFlags::SQLITE_OPEN_READ_ONLY}|OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let proof=Connection::open_with_flags(snap.path().join("direct.db"),proof_flags)?;
             proof.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
             let flags=FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC|FunctionFlags::SQLITE_INNOCUOUS;
             proof.create_scalar_function("cloudsync_fold",1,flags,|ctx|Ok(ctx.get::<String>(0)?.to_lowercase()))?;
