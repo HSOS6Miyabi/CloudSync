@@ -21,6 +21,8 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
+ "active-scope-store-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_store_review_and_reopen().unwrap(),
+ "active-scope-preflight-hold-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_preflight_hold().unwrap(),
  "workspace-selection-union-b"=>{
   let s=ManagedSession::open(&b).unwrap();
   let first=s.workspace_selection_tree_json("",None,0,2).unwrap();
@@ -74,6 +76,20 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
     "must-not-be-created",1,WorkerResourceBudgets::default()).err().unwrap();
   serde_json::json!({"denied":err.to_string()=="native preview owner grant belongs to a different repository","installation_absent":!install_parent.exists()})
  },
+ "scoped-previews-a"=>{
+   let s=ManagedSession::open(&a).unwrap();
+   s.fixture_sync_scoped_with_previews(crate::allow_roots::Selection::Only(vec!["Included".into()])).unwrap()
+ },
+ "scoped-preview-cold-b"=>{
+   let s=ManagedSession::open(&b).unwrap();
+   crate::local_managed_repository::fixture_reset_preview_access_counts();
+   let summary=s.inspect_preview_pack_summary().unwrap();
+   let admitted=s.read_packed_preview_json("Included/photo.png").unwrap();
+   let excluded=s.read_packed_preview_json("Excluded/photo.png").err().is_some_and(|e|e.to_string()=="no published preview stamp");
+   let (original,ranges)=crate::local_managed_repository::fixture_preview_access_counts();
+   serde_json::json!({"summary":summary,"admitted":admitted,"excluded":excluded,"original":original,"ranges":ranges})
+ },
+
  "sync-previews-a"=>run(&a,Action::SyncOnceWithPreviews).unwrap(),
  #[cfg(feature="resident-preview-worker")]
  "deny-native-previews-a"=>{
@@ -287,6 +303,40 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  assert_eq!(worker(&r,"list-a"),list_before);assert_eq!(own_inventory(&r.join("repo")),repo_before);
  println!("MANAGED_SCOPED_FILE_FIXTURE root={}",r.display());
 }
+/// Focused independent witness for the fixed-file route's early pending
+/// admission fence. Neither a rerun of a two-workspace replacement fixture
+/// nor evidence that the shipping engine consumes an active scope.
+#[test]fn managed_scoped_fixed_file_pending_fence_preserves_exact_row_and_anchor(){
+ let r=fixture_root(true);worker(&r,"init-a");
+ let wa=r.join("workspace-a");let excluded=wa.join("Excluded/file.txt");
+ fs::create_dir(wa.join("Excluded")).unwrap();
+ write_owned(excluded.clone(),b"pending fence anchor").unwrap();
+ assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ write_owned(excluded.clone(),b"pending fence local version").unwrap();
+ assert_eq!(worker(&r,"stage-scoped-excluded-a")["staged"],true);
+ let state=wa.join(".cloudsync-managed-state");let index=state.join("index.sqlite");
+ let read_rows=||{
+   let db=rusqlite::Connection::open_with_flags(&index,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+   let anchor=db.query_row("SELECT logical_id,digest,size,local_id FROM baseline WHERE k='excluded/file.txt'",[],
+       |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,Option<String>>(3)?))).unwrap();
+   let pending=db.query_row("SELECT body,status FROM upload_outbox WHERE k='excluded/file.txt'",[],
+       |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).unwrap();
+   let outbox_count=db.query_row("SELECT count(*) FROM upload_outbox",[],|row|row.get::<_,i64>(0)).unwrap();
+   (anchor,pending,outbox_count)
+ };
+ let rows=read_rows();assert_eq!(rows.1.1,"pending");assert_eq!(rows.2,1);
+ let file_bytes=fs::read(&excluded).unwrap();let file_id=managed_local_security::identity(&excluded,false).unwrap();
+ let marker=fs::read(state.join("index-marker.json")).unwrap();
+ let catalog=worker(&r,"list-a");let repo=own_inventory(&r.join("repo"));
+ assert_eq!(worker(&r,"scope-pending-a")["held"],true);
+ assert_eq!(read_rows(),rows);
+ assert_eq!(fs::read(&excluded).unwrap(),file_bytes);
+ assert_eq!(managed_local_security::identity(&excluded,false).unwrap(),file_id);
+ assert_eq!(fs::read(state.join("index-marker.json")).unwrap(),marker);
+ assert_eq!(worker(&r,"list-a"),catalog);
+ assert_eq!(own_inventory(&r.join("repo")),repo);
+ println!("MANAGED_SCOPED_FIXED_FILE_PENDING_FENCE root={}",r.display());
+}
 #[test]fn managed_scoped_directory_fixture_admits_new_branches_without_excluded_anchors(){
  let r=fixture_root(true);worker(&r,"init-a");
  let wa=r.join("workspace-a");let wb=r.join("workspace-b");
@@ -426,6 +476,37 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  assert_eq!((n,yes),(0,1));drop(db);
  assert_eq!(fs::read(wb.join("Excluded/file.txt")).unwrap(),b"retained");assert_eq!(fs::read(state_b.join("index-marker.json")).unwrap(),marker);
  println!("MANAGED_SCOPED_IMPLICIT_PARENT_FIXTURE root={}",r.display());
+}
+#[test]fn managed_active_selection_preflight_fixture_implied_parent_holds_before_record(){
+ let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");
+ fs::create_dir(wa.join("Included")).unwrap();write_owned(wa.join("Included/file.txt"),b"retained").unwrap();
+ assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ fs::create_dir_all(wa.join("LegacyImplicit/Child")).unwrap();write_owned(wa.join("LegacyImplicit/Child/legacy.txt"),b"implicit data").unwrap();
+ assert_eq!(worker(&r,"put-legacy-implicit-a")["status"],"committed");
+ let index=wa.join(".cloudsync-managed-state");let marker=fs::read(index.join("index-marker.json")).unwrap();
+ let repo=own_inventory(&r.join("repo"));let logical=worker(&r,"list-a");
+ let outcome=worker(&r,"active-scope-preflight-hold-a");assert_eq!(outcome["reviewed"],true);assert_eq!(outcome["held"],true);assert_eq!(outcome["published"],false);
+ assert_eq!(fs::read(index.join("index-marker.json")).unwrap(),marker);assert_eq!(worker(&r,"list-a"),logical);assert_eq!(own_inventory(&r.join("repo")),repo);
+ assert_eq!(fs::read(wa.join("LegacyImplicit/Child/legacy.txt")).unwrap(),b"implicit data");
+ assert!(!fs::read_dir(r.join("state-a")).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-managed-active-selection-stage-v1-")));
+}
+
+#[test]fn managed_active_selection_store_fixture_no_overwrite_and_reopen(){
+ let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");
+ for folder in ["Included","Excluded"]{fs::create_dir(wa.join(folder)).unwrap();write_owned(wa.join(folder).join("file.txt"),b"retained").unwrap();}
+ assert_eq!(worker(&r,"sync-a")["uploaded"],2);
+ let index=wa.join(".cloudsync-managed-state");let marker=fs::read(index.join("index-marker.json")).unwrap();
+ let repo=own_inventory(&r.join("repo"));let logical=worker(&r,"list-a");
+ let snapshot=||{let db=rusqlite::Connection::open_with_flags(index.join("index.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+   let mut q=db.prepare("SELECT k,path,logical_id,digest,size,local_id FROM baseline ORDER BY k").unwrap();
+   let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();rows};
+ let before=snapshot();
+ let output=worker(&r,"active-scope-store-a");
+ assert_eq!(output["candidate_records"],2);assert_eq!(output["reopened"],true);assert_eq!(output["stale_review_held"],true);assert_eq!(output["old_draft_preserved"],true);assert_eq!(output["unresolved_held"],true);assert_eq!(output["revision_lease_verified"],true);assert_eq!(output["sync_activated"],false);
+ assert_eq!(snapshot(),before);assert_eq!(fs::read(index.join("index-marker.json")).unwrap(),marker);
+ assert_eq!(worker(&r,"list-a"),logical);assert_eq!(own_inventory(&r.join("repo")),repo);
+ assert_eq!(fs::read(wa.join("Included/file.txt")).unwrap(),b"retained");assert_eq!(fs::read(wa.join("Excluded/file.txt")).unwrap(),b"retained");
+ println!("MANAGED_ACTIVE_STORE_FIXTURE root={}",r.display());
 }
 
 #[test]fn managed_sync_real_two_device_baseline_update_recovery_conflict(){
@@ -824,6 +905,54 @@ fn managed_sync_resident_worker_requires_live_item_owner_in_process(){
  assert_eq!(check("sync-previews-a")["uploaded"],2);
  #[cfg(feature="resident-preview-worker")]
  assert_eq!(check("deny-native-previews-a")["uploaded"],0);
+}
+
+#[test]
+fn managed_scoped_preview_fixture_excluded_media_never_enters_publication(){
+ use base64::Engine;
+ let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+ for folder in ["Included","Excluded"]{fs::create_dir(wa.join(folder)).unwrap();}
+ let png=|rgb:[u8;3]|{let mut raw=Vec::new();image::RgbImage::from_pixel(16,8,image::Rgb(rgb)).write_to(&mut std::io::Cursor::new(&mut raw),image::ImageFormat::Png).unwrap();raw};
+ let admitted=png([19,53,97]);let excluded=png([101,47,13]);
+ write_owned(wa.join("Included/photo.png"),&admitted).unwrap();write_owned(wa.join("Excluded/photo.png"),&excluded).unwrap();
+ write_owned(wa.join("Excluded/native.pdf"),b"synthetic excluded native file; no render").unwrap();
+ assert_eq!(worker(&r,"sync-a")["uploaded"],3);worker(&r,"attach-b");
+ let logical=worker(&r,"list-a");let index=wa.join(".cloudsync-managed-state");let marker=fs::read(index.join("index-marker.json")).unwrap();
+ let pass=worker(&r,"scoped-previews-a");
+ assert_eq!(pass["preview_calls"],serde_json::json!(["Included/photo.png"]));
+ assert_eq!(pass["fixture_active_revision"],1);assert_eq!(pass["fixture_same_sync_lock"],true);
+ assert!(r.join("state-a/.cloudsync-managed-active-selection-v1-00000000000000000001").is_file());
+ assert_eq!(pass["report"]["previews"]["published"],1);assert_eq!(pass["report"]["previews"]["deferred"],0);
+ assert_eq!(pass["report"]["previews"]["scan_complete"],true);
+ let stamps=fs::read_dir(r.join("repo")).unwrap().filter(|e|e.as_ref().unwrap().file_name().to_string_lossy().starts_with("preview-stamp-")).count();
+ assert_eq!(stamps,1);
+ let repo_after=own_inventory(&r.join("repo"));let receiver_state=own_inventory(&r.join("state-b"));let receiver_workspace=own_inventory(&wb);
+ let cold=worker(&r,"scoped-preview-cold-b");
+ assert_eq!(cold["original"],0);assert!(cold["ranges"].as_u64().unwrap()>0);assert_eq!(cold["excluded"],true);
+ let entries=cold["summary"]["entries"].as_array().unwrap();assert_eq!(entries.len(),1);assert_eq!(entries[0]["live_path"],"Included/photo.png");
+ let wire=&cold["admitted"];assert_eq!(wire["source"],"cloud");assert_eq!(wire["version"]["hash"],blake3::hash(&admitted).to_hex().as_str());
+ let decoded=base64::engine::general_purpose::STANDARD.decode(wire["image_base64"].as_str().unwrap()).unwrap();
+ assert_eq!(image::load_from_memory(&decoded).unwrap().to_rgb8().get_pixel(0,0).0,[19,53,97]);
+ assert_eq!(worker(&r,"list-a"),logical);assert_eq!(own_inventory(&r.join("repo")),repo_after);
+ assert_eq!(own_inventory(&r.join("state-b")),receiver_state);assert_eq!(own_inventory(&wb),receiver_workspace);
+ assert_eq!(fs::read(wa.join("Included/photo.png")).unwrap(),admitted);assert_eq!(fs::read(wa.join("Excluded/photo.png")).unwrap(),excluded);
+ assert_eq!(fs::read(index.join("index-marker.json")).unwrap(),marker);
+ assert!(!wb.join("Included").exists()&&!wb.join("Excluded").exists());
+ println!("MANAGED_SCOPED_PREVIEW_FIXTURE root={}",r.display());
+}
+
+#[test]
+fn managed_scoped_preview_admitted_png_diagnostic_same_lock(){
+ let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");
+ fs::create_dir(wa.join("Included")).unwrap();let mut raw=Vec::new();
+ image::RgbImage::from_pixel(16,8,image::Rgb([19,53,97])).write_to(&mut std::io::Cursor::new(&mut raw),image::ImageFormat::Png).unwrap();
+ write_owned(wa.join("Included/photo.png"),&raw).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ let pass=worker(&r,"scoped-previews-a");assert_eq!(pass["preview_calls"],serde_json::json!(["Included/photo.png"]));
+ assert_eq!(pass["fixture_active_revision"],1);assert_eq!(pass["fixture_same_sync_lock"],true);
+ // Fixed phase/category names and bounded OS codes, never raw error text or keys.
+ println!("MANAGED_SCOPED_PREVIEW_DIAGNOSTIC={}",pass["preview_failure_diagnostics"]);
+ assert_eq!(pass["report"]["previews"]["published"],1,"preview counts={}",pass["report"]["previews"]);
+ assert_eq!(pass["report"]["previews"]["deferred"],0);assert_eq!(pass["preview_failure_diagnostics"],serde_json::json!([]));
 }
 
 #[test]

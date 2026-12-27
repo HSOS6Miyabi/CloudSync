@@ -61,6 +61,8 @@ mod local_apply_executor;
 mod local_apply_journal;
 #[cfg(windows)]
 pub mod managed_local_profile;
+#[cfg(windows)]
+mod managed_active_selection_contract;
 pub mod storage_capability;
 pub mod immutable_pack;
 pub mod repository_key_codec;
