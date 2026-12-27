@@ -304,6 +304,17 @@
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE};
    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT)
   }
+  // A new machine-registration witness must be owned by TokenUser even
+  // when an elevated token defaults new objects to BUILTIN\Administrators.
+  // Keep the old read/write, share-read, no-follow, write-through rights.
+  // No existing witness or directory security descriptor is ever modified.
+  pub(crate) fn create_machine_pending_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH};
+   let valid=p.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_suffix(".pending"))
+     .is_some_and(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')));
+   if !valid{return Err(std::io::Error::other("machine pending name refused"))}
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
+  }
   pub(crate) fn create_wps_recovery_journal(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::{Foundation::GENERIC_WRITE,Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH}};
    create_current_user_private_child(p,GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)

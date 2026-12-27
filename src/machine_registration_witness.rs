@@ -7,7 +7,7 @@ use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
 use std::os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle};
 use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO,
     FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,
-    FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_WRITE_THROUGH};
+    FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
 use crate::managed_local_security as security;
 const PENDING:&[u8]=b"CloudSync machine registration pending v1\n";
 
@@ -75,7 +75,7 @@ impl MachineWitness{
             }
             Err(e)=>return Err(e.into()),
         }
-        security::private_dir(&owner)?;
+        security::private_dir(&owner).context("verify current-user machine owner directory")?;
         let owner_handle=directory_handle(&owner)?;
         ensure!(owner_handle.metadata()?.file_attributes()&0x400==0,"machine owner directory reparse");
         ensure!(owner.canonicalize()?==owner,"machine owner directory changed");
@@ -102,8 +102,8 @@ impl MachineWitness{
             }
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
                 ensure!(!root_already_registered,"registered root has no machine witness; recover without creating a new binding");
-                let mut f=OpenOptions::new().read(true).write(true).create_new(true).share_mode(FILE_SHARE_READ)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH).open(&witness.marker)?;
+                let mut f=security::create_machine_pending_child(&witness.marker)
+                    .context("create and verify current-user machine pending marker")?;
                 security::private_file_locked(&f)?;
                 f.write_all(PENDING)?;f.sync_all()?;
                 use std::io::{Seek,SeekFrom};f.seek(SeekFrom::Start(0))?;pending_content(&mut f)?;
@@ -150,6 +150,28 @@ impl MachineWitness{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn machine_pending_child_is_private_and_never_clobbers_existing_file(){
+        let t=tempfile::tempdir().unwrap();
+        let owner=t.path().canonicalize().unwrap().join("owner");
+        security::create_private(&owner).unwrap();
+        // Observe old CREATE_NEW behaviour on the same fresh private directory.
+        // An elevated default-owner mismatch is expected to reject this leaf;
+        // the production marker must qualify regardless. No owner is modified.
+        let ordinary=owner.join("ordinary-owner-control");
+        let control=OpenOptions::new().read(true).write(true).create_new(true).open(&ordinary).unwrap();
+        println!("MACHINE_PENDING_OWNER_BASELINE old_create_new_private={}",security::private_file_locked(&control).is_ok());
+        drop(control);
+        let marker=owner.join(format!("{}.pending","a".repeat(64)));
+        let mut f=security::create_machine_pending_child(&marker).unwrap();
+        security::private_file_locked(&f).unwrap();
+        f.write_all(PENDING).unwrap();f.sync_all().unwrap();drop(f);
+        assert!(security::create_machine_pending_child(&marker).is_err());
+        assert_eq!(fs::read(&marker).unwrap(),PENDING);
+        let invalid=owner.join("not-a-marker.pending");
+        assert!(security::create_machine_pending_child(&invalid).is_err());
+        assert!(!invalid.exists());
+    }
     #[test]
     fn machine_marker_unknown_survives_and_terminal_proof_is_required(){
         let t=tempfile::tempdir().unwrap();let base=t.path().join("machine");let root=t.path().join("root");
