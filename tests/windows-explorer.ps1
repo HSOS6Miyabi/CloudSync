@@ -207,7 +207,7 @@ try {
     Capture '01-availability-states'
     if ($VerifyNativeStatusRefresh) {
         $statusPid=[uint32]$ui.Current.ProcessId
-        $baselineStatus=Wait-NativeStatusObservation $window $hwnd $statusPid $local 'online.cloudsyncdemo' {param($s) $true}
+        $baselineStatus=Wait-NativeStatusObservation $window $hwnd $statusPid $local 'online.cloudsyncdemo' {param($s) $s.source -eq 'table' -or $s.text -ceq 'blue-cloud'}
         $onlineFrame=Save-NativeStatusFrame $window $hwnd $statusPid $local $baselineStatus (Join-Path $out 'status-online.png')
     }
     Open-Menu 'online.cloudsyncdemo'
@@ -218,7 +218,7 @@ try {
     $null = Wait-Until { ((Attr 'online.cloudsyncdemo') -band 0x80000) -and -not (Is-Online 'online.cloudsyncdemo') } 'pin through Explorer menu'
     if ($VerifyNativeStatusRefresh) {
         $pinNative=[Diagnostics.Stopwatch]::GetTimestamp()
-        $pinStatus=Wait-NativeStatusObservation $window $hwnd $statusPid $local 'online.cloudsyncdemo' {param($s) $s.header -ceq $baselineStatus.header -and $s.text -cne $baselineStatus.text}
+        $pinStatus=Wait-NativeStatusObservation $window $hwnd $statusPid $local 'online.cloudsyncdemo' {param($s) $s.source -eq $baselineStatus.source -and $s.header -ceq $baselineStatus.header -and $s.text -cne $baselineStatus.text}
         $pinnedFrame=Save-NativeStatusFrame $window $hwnd $statusPid $local $pinStatus (Join-Path $out 'status-pinned.png')
     }
     Capture '03-pinned-through-menu'
@@ -230,17 +230,17 @@ try {
     $null = Wait-Until { Is-Online 'online.cloudsyncdemo' } 'release space through Explorer menu'
     if ($VerifyNativeStatusRefresh) {
         $freeNative=[Diagnostics.Stopwatch]::GetTimestamp()
-        $freeStatus=Wait-NativeStatusObservation $window $hwnd $statusPid $local 'online.cloudsyncdemo' {param($s) $s.header -ceq $baselineStatus.header -and $s.text -ceq $baselineStatus.text}
+        $freeStatus=Wait-NativeStatusObservation $window $hwnd $statusPid $local 'online.cloudsyncdemo' {param($s) $s.source -eq $baselineStatus.source -and $s.header -ceq $baselineStatus.header -and $s.text -ceq $baselineStatus.text}
         $releasedFrame=Save-NativeStatusFrame $window $hwnd $statusPid $local $freeStatus (Join-Path $out 'status-released.png')
         $nativeStatusReceipt=[ordered]@{
-            result='NATIVE_STATUS_TEXT_ROUNDTRIP';view='Details';statusColumn=$baselineStatus.header
+            result=$(if ($baselineStatus.source -eq 'pixels') { 'NATIVE_STATUS_GLYPH_ROUNDTRIP' } else { 'NATIVE_STATUS_TEXT_ROUNDTRIP' });view='Details';statusColumn=$baselineStatus.header
             hwnd=[long]$hwnd;explorerPid=$statusPid;frames=@($onlineFrame,$pinnedFrame,$releasedFrame)
             baseline=$baselineStatus.text;pinned=$pinStatus.text;released=$freeStatus.text
             pinNativeMs=(Get-NativeStatusElapsed $pinStart $pinNative);pinObservedMs=(Get-NativeStatusElapsed $pinStart $pinStatus.tick)
             releaseNativeMs=(Get-NativeStatusElapsed $freeStart $freeNative);releaseObservedMs=(Get-NativeStatusElapsed $freeStart $freeStatus.tick)
             baselineSpacingMs=$baselineStatus.observationSpacingMs;pinnedSpacingMs=$pinStatus.observationSpacingMs;releasedSpacingMs=$freeStatus.observationSpacingMs
             consecutiveVisibleObservations=2;minimumSpacingMs=200
-            manualRefresh=$false;customPropertyIdsVerified=$false;glyphPixelAssertion=$false
+            manualRefresh=$false;customPropertyIdsVerified=$false;glyphPixelAssertion=($baselineStatus.source -eq 'pixels')
         }
     }
     Capture '05-online-through-menu'
