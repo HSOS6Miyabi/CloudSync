@@ -1681,6 +1681,50 @@ mod tests{
             if attempt==0{drop(d);d=Direct::open(&root,&state,&config,false,true,false).unwrap();}
         }
     }
+    // Negative readiness: even an enabled legacy remote-stat check cannot
+    // certify content identity. No reverse-sync acceptance is implied.
+    #[test]
+    fn direct_same_stat_remote_edit_is_not_a_reverse_version_witness(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        fs::create_dir(&root).unwrap();
+        let prior=b"before";let changed=b"remote";
+        assert_eq!(prior.len(),changed.len());
+        fs::write(root.join("a"),prior).unwrap();
+        let config=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&config,true,true,false).unwrap();
+        d.sync(true).unwrap();d.sync(true).unwrap();
+        let baseline=|d:&Direct|d.db.db.query_row("SELECT entry,stamp FROM direct_files WHERE path='a'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
+        let saved=baseline(&d);let owner=fs::read(remote.join(OWNER)).unwrap();
+        let shard=remote.join(format!(".cloudsync-direct/index/{:02x}.sqlite",model::prefix("a")));
+        let shard_before=fs::read(&shard).unwrap();let target=remote.join("files/a");
+        let observed=d.store.stat("files/a").unwrap().unwrap();
+        assert!(observed.modified.is_some());assert_eq!(fs::read(&target).unwrap(),prior);
+        assert_eq!(pending_count(&d),0);
+        let mtime=fs::metadata(&target).unwrap().modified().unwrap();
+        drop(d);
+        // Same ordinary fixture object and length, restored original mtime:
+        // these are the same Stat fields, but not the same file content.
+        let mut file=fs::OpenOptions::new().write(true).open(&target).unwrap();
+        std::io::Write::write_all(&mut file,changed).unwrap();file.sync_all().unwrap();
+        file.set_modified(mtime).unwrap();drop(file);
+        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(),mtime);
+        assert_ne!(blake3::hash(prior),blake3::hash(&fs::read(&target).unwrap()));
+        let mut reopened=Direct::open(&root,&state,&config,false,true,false).unwrap();
+        assert_eq!(reopened.store.stat("files/a").unwrap().unwrap(),observed);
+        assert_eq!(baseline(&reopened),saved);
+        // Legacy verification alone is not a strong version observation.
+        // Its unchanged success must not be mislabeled as reverse adoption.
+        reopened.verify_remote().unwrap();reopened.sync(true).unwrap();
+        assert_eq!(fs::read(root.join("a")).unwrap(),prior);
+        assert_eq!(fs::read(&target).unwrap(),changed);
+        assert_eq!(reopened.store.stat("files/a").unwrap().unwrap(),observed);
+        assert_eq!(baseline(&reopened),saved);
+        assert_eq!(pending_count(&reopened),0);
+        assert_eq!(reopened.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        assert_eq!(fs::read(remote.join(OWNER)).unwrap(),owner);
+        assert_eq!(fs::read(shard).unwrap(),shard_before);
+    }
     #[test]
     fn direct_destination_binding_survives_configuration_changes(){
         let t=tempfile::tempdir().unwrap();
