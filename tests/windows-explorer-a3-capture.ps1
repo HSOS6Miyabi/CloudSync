@@ -4,7 +4,8 @@ param(
   [Parameter(Mandatory)][string]$TestExe,
   [Parameter(Mandatory)][string]$TestSha256,
   [Parameter(Mandatory)][string]$DesktopExe,
-  [Parameter(Mandatory)][string]$DesktopSha256
+  [Parameter(Mandatory)][string]$DesktopSha256,
+  [switch]$StableGlyphsOnly
 )
 $ErrorActionPreference='Stop'
 if(!$RunDisposableHosted -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:COMPUTERNAME -ne $ExpectedComputerName){throw 'Requires explicitly designated disposable hosted machine'}
@@ -117,13 +118,17 @@ foreach($name in @('CLOUDSYNC_CFAPI_TEST','CLOUDSYNC_EXPLORER_TEST','CLOUDSYNC_D
 $proc=$null;$seen=@{};$rootPath=$null;$rootId=$null
 try{
 $env:CLOUDSYNC_CFAPI_TEST='1';$env:CLOUDSYNC_EXPLORER_TEST='1';$env:CLOUDSYNC_DESKTOP_ICON_EXE=$DesktopExe;$env:CLOUDSYNC_A3_CONTROL=$control;$env:CLOUDSYNC_A3_NONCE=$nonce
-$selector='real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties'
-$proc=Start-Process -FilePath $TestExe -ArgumentList @($selector,'--exact','--nocapture','--test-threads=1') -PassThru -RedirectStandardOutput (Join-Path $streams 'stdout.log') -RedirectStandardError (Join-Path $streams 'stderr.log')
+$selector=if($StableGlyphsOnly){'real_native_stable_joint_glyphs_four_views_only'}else{'real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties'}
+$arguments=@($selector,'--exact','--nocapture','--test-threads=1')
+if($StableGlyphsOnly){$arguments+='--ignored'}
+$allowedStages=if($StableGlyphsOnly){@('glyphs')}else{@('active-upload','glyphs','excluded','reincluded','conflict','permanent-error','error-recovered')}
+$expectedStages=@($allowedStages).Count
+$proc=Start-Process -FilePath $TestExe -ArgumentList $arguments -PassThru -RedirectStandardOutput (Join-Path $streams 'stdout.log') -RedirectStandardError (Join-Path $streams 'stderr.log')
  $until=[DateTime]::UtcNow.AddMinutes(12)
  do{
   foreach($file in @(Get-ChildItem -LiteralPath $control -Filter '*.ready.json' -File)){
    $m=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json
-   if($m.stage -notin @('active-upload','glyphs','excluded','reincluded','conflict','permanent-error','error-recovered') -or $m.nonce -ne $nonce -or $m.pid -ne $proc.Id){throw 'Invalid actual fixture marker'}
+   if($m.stage -notin $allowedStages -or $m.nonce -ne $nonce -or $m.pid -ne $proc.Id){throw 'Invalid actual fixture marker'}
    if($seen.ContainsKey($m.stage)){continue}
    $expectedTargets=switch($m.stage){
     'active-upload' {@('vault','vault/secret-a.bin')}
@@ -168,9 +173,9 @@ $proc=Start-Process -FilePath $TestExe -ArgumentList @($selector,'--exact','--no
  }while(!$proc.HasExited -and [DateTime]::UtcNow -lt $until)
  if(!$proc.HasExited){throw 'Actual fixture did not exit naturally; retained evidence'}
  $proc.WaitForExit()
- if($proc.ExitCode -ne 0 -or $seen.Count -ne 7){throw "Actual test failed or incomplete: exit=$($proc.ExitCode), stages=$($seen.Count)"}
+ if($proc.ExitCode -ne 0 -or $seen.Count -ne $expectedStages){throw "Actual test failed or incomplete: exit=$($proc.ExitCode), stages=$($seen.Count)"}
  foreach($s in $seen.Keys){if(!(Test-Path -LiteralPath (Join-Path $control "$s.native-after.json"))){throw "Missing actual post-capture native proof: $s"}}
- Write-Host "A3 actual capture completed. Human/agent screenshot inspection still required: $control"
+ Write-Host "A3 actual capture completed (stableGlyphsOnly=$StableGlyphsOnly). Human/agent screenshot inspection still required: $control"
  return $control
 }finally{
  foreach($name in $oldEnv.Keys){[Environment]::SetEnvironmentVariable($name,$oldEnv[$name],'Process')}

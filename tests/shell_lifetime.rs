@@ -236,6 +236,19 @@ fn notification_stats_suppress_whole_dir_refresh_on_byte_progress_and_inplace_up
 
 #[test]
 fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties() {
+    real_native_explorer_fixture(false);
+}
+
+#[test]
+#[ignore = "requires hosted visible desktop and exact normal product package"]
+fn real_native_stable_joint_glyphs_four_views_only() {
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(),Ok("1"));
+    assert_eq!(std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref(),Ok("1"));
+    assert!(std::env::var_os("CLOUDSYNC_A3_CONTROL").is_some());
+    real_native_explorer_fixture(true);
+}
+
+fn real_native_explorer_fixture(stable_only:bool) {
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
         || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
     {
@@ -265,6 +278,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     }
     let client_root = client_root.canonicalize().unwrap();
     let a3=explorer_a3_observer::Observer::from_env(&client_root).unwrap();
+    assert!(!stable_only||a3.is_some(),"Stable actual glyph fixture requires live observer");
     struct RootCleanupGuard(PathBuf);
     impl Drop for RootCleanupGuard {
         fn drop(&mut self) {
@@ -388,6 +402,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     assert!(cloud::is_placeholder(&client_root.join("downloads/remote-big.bin")));
     assert_eq!(cloud::placeholder_on_disk_bytes(&client_root.join("downloads/remote-big.bin")).unwrap(), Some(0));
 
+    if !stable_only{
     // 1. Real multi-chunk hydration download + parent folder aggregated progress
     chunk_delay_ms.store(160, Ordering::SeqCst);
     let dl_file = client_root.join("downloads").join("remote-big.bin");
@@ -437,13 +452,14 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     assert_eq!(cloud::shell_read_transfer_progress(&dl_file).unwrap(), None);
     assert_eq!(cloud::shell_read_transfer_progress(&dl_dir).unwrap(), None);
 
+    }
     // 2. Real multi-file multi-chunk upload + directory aggregation + processor custom properties
     fs::create_dir_all(client_root.join("vault")).unwrap();
     let up_a: Vec<u8> = if a3.is_some(){
         // Multiple distinct actual chunks; no repeated-pattern dedup shortcut.
         let mut x=0x1234_5678u32;(0..(9*1024*1024+123)).map(|_|{x^=x<<13;x^=x>>17;x^=x<<5;x as u8}).collect()
     }else{(0..(2 * 1024 * 1024 + 300_000)).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect()};
-    if a3.is_some(){chunk_delay_ms.store(250,Ordering::SeqCst);}
+    if a3.is_some()&&!stable_only{chunk_delay_ms.store(250,Ordering::SeqCst);}
     let up_b: Vec<u8> = (0..(1 * 1024 * 1024 + 500_000)).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
     fs::write(client_root.join("vault/secret-a.bin"), &up_a).unwrap();
     fs::write(client_root.join("vault/secret-b.bin"), &up_b).unwrap();
@@ -452,6 +468,9 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
 
     let up_file = client_root.join("vault/secret-a.bin");
     let up_dir = client_root.join("vault");
+    if stable_only{
+        client.sync_once(true).unwrap();
+    }else{
     let up_seen = Arc::new(Mutex::new((Vec::new(), Vec::new())));
     let up_stop = Arc::new(AtomicBool::new(false));
     let up_obs = {
@@ -500,6 +519,8 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     );
     assert_eq!(cloud::shell_read_transfer_progress(&up_file).unwrap(), None);
     assert_eq!(cloud::shell_read_transfer_progress(&up_dir).unwrap(), None);
+
+    }
 
     let sanitize_readback = |label: &str, p: &cloud::ShellItemProperties| -> serde_json::Value {
         let fqid = if p.custom_provider_fqid.is_empty() {
@@ -556,6 +577,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         let vault_file_props = cloud::shell_read_item_properties(&up_file).unwrap();
         let file_ids: Vec<i32> = vault_file_props.custom_states.iter().map(|s| s.id).collect();
         assert_eq!(file_ids, vec![1, 3, 4, 5, 6]);
+        assert!( [",-202", ",-241", ",-242", ",-243", ",-244"].iter().zip(vault_file_props.custom_states.iter()).all(|(suf,st)|st.icon_reference.ends_with(suf)));
         assert!(vault_file_props.custom_provider_fqid.starts_with("CloudSync!S-1-5-"));
         sanitize_readback("vault/secret-a.bin", &vault_file_props);
 
@@ -572,7 +594,30 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         sanitize_readback("plain.txt", &plain_props);
     }
 
+    if stable_only{
+        // Assert actual committed bytes and genuinely settled target status
+        // before taking the screenshot; this is not a progress test.
+        assert_eq!(fs::read(server_root.join("vault/secret-a.bin")).unwrap(),up_a);
+        assert_eq!(fs::read(server_root.join("vault/secret-b.bin")).unwrap(),up_b);
+        assert_eq!(fs::read(server_root.join("compressed.bin")).unwrap(),b"zstd-preview-configured");
+        assert_eq!(fs::read(server_root.join("plain.txt")).unwrap(),b"unconfigured-negative-control");
+        for p in [&up_file,&up_dir]{
+            assert_eq!(cloud::shell_read_transfer_progress(p).unwrap(),None);
+            assert_eq!(cloud::shell_read_sync_flags(p).unwrap().unwrap_or(0)&0x04,0);
+        }
+    }
     if let Some(a)=&a3{a.capture("glyphs",&["vault","vault/secret-a.bin","compressed.bin","plain.txt","status-online.bin"],false).unwrap();}
+    if stable_only{
+        // Separate visual-only scope: no synthetic progress write and no
+        // claim of transfer/error transitions. Verify real committed bytes
+        // and teardown after the one actual four-view glyph capture.
+        cloud::hydrate_tree(&client_root).unwrap();drop(client);
+        cloud::revert_tree(&client_root,false).unwrap();cloud::ensure_plain_tree(&client_root).unwrap();cloud::unregister(&client_root).unwrap();
+        let q=cloud::shell_query_sync_root(&client_root).unwrap();
+        assert!(!q.registry_present&&!q.cf_owned&&q.cf_definitely_absent&&!q.by_id_found&&!q.by_folder_found);
+        println!("A3_REAL_STABLE_GLYPHS_ONLY actual_file_and_directory_resources=true four_views=true progress_not_tested=true");
+        let _=stop_tx.send(());temp.disable_cleanup(false);return;
+    }
     // 3. Real exclusion & dynamic re-inclusion
     fs::write(client_root.join("excluded.txt"), b"local-excluded").unwrap();
     fs::write(client_state.join("exclusions.txt"), "excluded.txt\n").unwrap();

@@ -8,7 +8,8 @@
  [Parameter(Mandatory)][string]$BuildReceipt,
  [Parameter(Mandatory)][string]$Setup,
  [Parameter(Mandatory)][string]$IntegrationTestExe,
- [Parameter(Mandatory)][string]$EvidenceDirectory
+ [Parameter(Mandatory)][string]$EvidenceDirectory,
+ [switch]$StableGlyphsOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -44,7 +45,7 @@ function Invoke-Owned([string]$Exe,[string[]]$Arguments,[string]$Label,[int]$Sec
  if(!$child.WaitForExit($Seconds*1000)){throw "$Label did not exit naturally; preserve state"}
  return @{exit=$child.ExitCode;stdout=$stdout}
 }
-$terminal=[ordered]@{schema=1;source=$head;setup_sha256=$receipt.setup_sha256;integration_test_sha256=$receipt.integration_test_sha256;install_exit=$null;actual_visual_capture=$false;visual_pixels_reviewed=$false;staging_removed=$false;census_clear=$false;uninstall_exit=$null;completed=$false}
+$terminal=[ordered]@{schema=1;source=$head;setup_sha256=$receipt.setup_sha256;integration_test_sha256=$receipt.integration_test_sha256;install_exit=$null;actual_visual_capture=$false;visual_pixels_reviewed=$false;stable_glyphs_only=[bool]$StableGlyphsOnly;staging_removed=$false;census_clear=$false;uninstall_exit=$null;completed=$false}
 try{
  $r=Invoke-Owned $setupPin @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=3010','/LANG=english',('/LOG="'+(Join-Path $EvidenceDirectory 'install.log')+'"')) 'install' 300
  $terminal.install_exit=$r.exit
@@ -60,7 +61,7 @@ try{
  [void](Pin $staged $receipt.integration_test_sha256)
  # Capture script launches only this uniquely staged same-source integration
  # executable. On timeout/failure preserve exact evidence, no uninstall.
- $control=& "$PSScriptRoot/windows-explorer-a3-capture.ps1" -RunDisposableHosted -ExpectedComputerName $ExpectedComputerName -TestExe $staged -TestSha256 $receipt.integration_test_sha256 -DesktopExe $desktop -DesktopSha256 $receipt.desktop_sha256
+ $control=& "$PSScriptRoot/windows-explorer-a3-capture.ps1" -RunDisposableHosted -ExpectedComputerName $ExpectedComputerName -TestExe $staged -TestSha256 $receipt.integration_test_sha256 -DesktopExe $desktop -DesktopSha256 $receipt.desktop_sha256 -StableGlyphsOnly:$StableGlyphsOnly
  if(@($control).Count -ne 1 -or (Split-Path -Parent $control) -ine $env:RUNNER_TEMP -or (Split-Path -Leaf $control) -cnotmatch '^cs-a3-[0-9a-f]{32}$'){throw 'Wrong visual evidence directory'}
  $terminal.actual_visual_capture=$true;$terminal.control_leaf=Split-Path -Leaf $control
  [void](Pin $staged $receipt.integration_test_sha256);Remove-Item -LiteralPath $staged
