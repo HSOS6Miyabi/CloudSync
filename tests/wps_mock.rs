@@ -205,6 +205,7 @@ struct MockState {
     contradictory_selector_fixture:bool,
     upload_read_delay_ms:u64,
     chunked_blob_fixture:Option<(i64,bool)>, // exact owned blob id, optionally short
+    interrupt_chunked_once: Option<i64>,
     omit_listing_sha:bool, verification_blob_unavailable:bool, receipt_interrupted_fault:bool, receipt_failed_blobs:Vec<i64>,
     omit_commit_identity_once:Option<String>,
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -303,6 +304,7 @@ impl MockState {
             contradictory_selector_fixture:false,
             upload_read_delay_ms:0,
             chunked_blob_fixture:None,
+            interrupt_chunked_once: None,
             omit_listing_sha:false, verification_blob_unavailable:false, receipt_interrupted_fault:false, receipt_failed_blobs:Vec::new(),
             omit_commit_identity_once:None,
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -637,6 +639,7 @@ impl HttpRequest {
 struct HttpResponse {
     disconnect_before_response: bool,
     chunked:bool,
+    interrupt_chunked: bool,
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -647,6 +650,7 @@ impl HttpResponse {
         Self {
             disconnect_before_response:false,
             chunked:false,
+            interrupt_chunked: false,
             status,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: value.to_string().into_bytes(),
@@ -787,8 +791,19 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
     }
     out.extend_from_slice(b"\r\n");
     if response.chunked{
-        for part in response.body.chunks(7){out.extend_from_slice(format!("{:x}\r\n",part.len()).as_bytes());out.extend_from_slice(part);out.extend_from_slice(b"\r\n");}
-        out.extend_from_slice(b"0\r\n\r\n");
+        // Preserve tiny frame coverage for small fixtures. Stream large
+        // bodies directly so the mock never builds a second framed copy.
+        stream.write_all(&out)?;
+        let frame = if response.body.len() > 65536 { 65536 } else { 7 };
+        for part in response.body.chunks(frame) {
+            write!(stream, "{:x}\r\n", part.len())?;
+            stream.write_all(part)?;
+            stream.write_all(b"\r\n")?;
+        }
+        if !response.interrupt_chunked {
+            stream.write_all(b"0\r\n\r\n")?;
+        }
+        return stream.flush();
     }else{out.extend_from_slice(&response.body);}
     stream.write_all(&out)?;
     stream.flush()
@@ -1128,9 +1143,15 @@ fn handle_blob(st: &mut MockState, file_id: i64) -> Result<HttpResponse, String>
     let fixture=st.chunked_blob_fixture.filter(|(id,_)|*id==file_id);
     let mut body=node.content.clone();
     if fixture.is_some_and(|(_,short)|short){body.pop();}
+    let interrupted = fixture.is_some() && st.interrupt_chunked_once == Some(file_id);
+    if interrupted {
+        st.interrupt_chunked_once = None;
+        body.truncate(1024 * 1024);
+    }
     Ok(HttpResponse {
         disconnect_before_response:false,
         chunked:fixture.is_some(),
+        interrupt_chunked: interrupted,
         status: 200,
         headers: vec![("Content-Type".into(), "application/octet-stream".into())],
         body,
@@ -4477,6 +4498,9 @@ mod fresh_scope_contract;
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[path="fixtures/wps_process_restart.rs"]
 mod process_restart;
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[path="fixtures/wps_large_download.rs"]
+mod large_download;
 
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
