@@ -305,7 +305,12 @@ fn run()->Result<()>{
     #[cfg(windows)]
     if let Command::WorkspaceRetire{profile,root,state}=&a.command{
         ensure!(a.desktop_profile.as_ref().is_none_or(|current|current==profile),"workspace profile binding changed");
-        cloudsync::workspaces::Registry::user()?.retire_preserve(profile,root,state)?;
+        if let Err(error)=cloudsync::workspaces::Registry::user()?.retire_preserve(profile,root,state){
+            if cloudsync::cloud::retirement_cf_unavailable(&error){
+                eprintln!("CLOUDSYNC_WORKSPACE_RETIRE_FAILURE_V1 code=cf_registration_unavailable hresult=0x80070001");
+            }
+            return Err(error);
+        }
         println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":"retired","local_files_preserved":true,"remote_mutations":false}));return Ok(())
     }
     #[cfg(windows)]

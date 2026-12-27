@@ -95,6 +95,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "workspace_name_reuse.h"
 #include "workspace_profile_cleanup.h"
 #include "workspace_reconnect_guard.h"
+#include "workspace_retirement_failure.h"
 #include "pause_marker_contract.h"
 #include "workspace_fresh_layout.h"
 #include "settings_window_layout.h"
@@ -362,10 +363,10 @@ bool review_interrupted_removal(std::wstring const& id){
     if(removed!=ERROR_SUCCESS&&removed!=ERROR_FILE_NOT_FOUND)return false;
     return guarded_pending_value(id)&&RegDeleteValueW(key,L"WorkspaceRetirementPendingV1")==ERROR_SUCCESS&&RegFlushKey(key)==ERROR_SUCCESS;
 }
-struct RetirementCommandResult{std::string output;bool terminal=false;};
+struct RetirementCommandResult{std::string output;bool terminal=false;workspace_retirement_failure::Kind failure=workspace_retirement_failure::Kind::Unknown;};
 // Local-only metadata process, no provider environment or credentials. A
 // read-only deadline is UNKNOWN; mutation retains the child to natural exit.
-RetirementCommandResult retirement_command(std::wstring const& arguments,bool mutation,std::wstring const& recoveryCredential={},HANDLE lifetimeGuard=nullptr) noexcept {
+RetirementCommandResult retirement_command(std::wstring const& arguments,bool mutation,std::wstring const& recoveryCredential={},HANDLE lifetimeGuard=nullptr,bool classifyOrdinaryRetireFailure=false) noexcept {
     struct Guard{HANDLE value=nullptr;~Guard(){if(value)CloseHandle(value);}};
     RetirementCommandResult result;
     try{
@@ -412,8 +413,17 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
                 if(!pipeFailed)continue;
             }
             auto wait=WaitForSingleObject(process.value,20);if(wait==WAIT_OBJECT_0){
-                if(!pipeFailed&&PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)&&available)continue;
-                result.terminal=true;DWORD code=1;if(bad||!GetExitCodeProcess(process.value,&code)||code)result.output.clear();return result;
+                bool diagnosticEof=false;
+                if(!pipeFailed){
+                    if(PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)){if(available)continue;}
+                    else diagnosticEof=GetLastError()==ERROR_BROKEN_PIPE;
+                }
+                result.terminal=true;DWORD code=1;
+                if(bad||!GetExitCodeProcess(process.value,&code))result.output.clear();
+                else if(code){
+                    if(classifyOrdinaryRetireFailure&&mutation&&recoveryCredential.empty()&&diagnosticEof)result.failure=workspace_retirement_failure::classify(result.output);
+                    result.output.clear();
+                }return result;
             }
             if(wait==WAIT_FAILED){result.output.clear();return result;}
         }
@@ -3330,7 +3340,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             settings_message(ui::chinese()?L"无法保存移除记录，未启动移除。请复核状态后再操作。":L"Could not persist the removal record; removal did not start. Recheck status before proceeding.",2);
             co_return;
         }
-        workspaceRetireBusy=true;workspaceRetirementUncertain=true;workspaceRetirementTerminal=false;workspaceRetireButton.IsEnabled(false);if(connect)connect.IsEnabled(false);if(apply)apply.IsEnabled(false);bool confirmed=false,pendingConfirmed=false,terminal=true;std::wstring recoveryMessage;if(recover)settings_message(ui::chinese()?L"正在核验远端元数据并处理本地恢复；请等待，不要重新连接。":L"Verifying remote metadata and preparing local recovery. Wait; do not reconnect.",0);
+        workspaceRetireBusy=true;workspaceRetirementUncertain=true;workspaceRetirementTerminal=false;workspaceRetireButton.IsEnabled(false);if(connect)connect.IsEnabled(false);if(apply)apply.IsEnabled(false);bool confirmed=false,pendingConfirmed=false,terminal=true;std::wstring recoveryMessage;auto ordinaryFailure=workspace_retirement_failure::Kind::Unknown;if(recover)settings_message(ui::chinese()?L"正在核验远端元数据并处理本地恢复；请等待，不要重新连接。":L"Verifying remote metadata and preparing local recovery. Wait; do not reconnect.",0);
         co_await winrt::resume_background();
         auto ipcQuiesce=desktop_ipc::quiesce_for_retirement();auto preRetireStatus=WorkspaceRetireStatus::unknown;
         try{
@@ -3356,7 +3366,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         pendingConfirmed=cloudPartial;confirmed=true;
                     }
                 }else if(!recover){
-                    auto response=retirement_command(L"workspace-retire"+arguments,true,{},retirementGuard.handle);terminal=response.terminal;auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));
+                    auto response=retirement_command(L"workspace-retire"+arguments,true,{},retirementGuard.handle,true);terminal=response.terminal;ordinaryFailure=response.failure;auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));
                 confirmed=response.terminal&&result.Size()==5&&result.GetNamedNumber(L"schema")==1&&std::wstring(result.GetNamedString(L"profile"))==id&&result.GetNamedString(L"status")==L"retired"&&result.GetNamedBoolean(L"local_files_preserved")&&!result.GetNamedBoolean(L"remote_mutations")&&query_workspace_retirement(id)==WorkspaceRetireStatus::retired;}
             }
         }catch(...){}
@@ -3368,7 +3378,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 settings_message(ui::chinese()?L"本地状态查询仍在运行，未启动移除。等待查询结束后可手动重试。":L"A local status query is still running; removal did not start. Wait for it to finish before trying again.",2);co_return;
             }
         }
-        if(!confirmed){workspaceRetireButton.IsEnabled(true);workspaceRetireButton.Content(box_value(hstring(ui::chinese()?L"复核移除状态":L"Recheck removal status")));Automation::AutomationProperties::SetName(workspaceRetireButton,hstring(ui::chinese()?L"复核移除状态":L"Recheck removal status"));settings_message(ipcQuiesce!=desktop_ipc::retirement_quiesce_result::ready?(ui::chinese()?L"未启动移除：本地通信尚未确认自然结束。工作区保持停用，请复核状态，不要重试。":L"Removal did not start: desktop IPC is not confirmed naturally stopped. Workspace stays inactive; recheck status without retrying."):(ui::chinese()?L"无法确认移除结果；工作区保持停用。请复核状态，不要直接重试。":L"Workspace removal is uncertain; workspace stays inactive. Recheck status rather than retrying."),2);co_return;}
+        if(!confirmed){workspaceRetireButton.IsEnabled(true);workspaceRetireButton.Content(box_value(hstring(ui::chinese()?L"复核移除状态":L"Recheck removal status")));Automation::AutomationProperties::SetName(workspaceRetireButton,hstring(ui::chinese()?L"复核移除状态":L"Recheck removal status"));settings_message(ipcQuiesce!=desktop_ipc::retirement_quiesce_result::ready?(ui::chinese()?L"未启动移除：本地通信尚未确认自然结束。工作区保持停用，请复核状态，不要重试。":L"Removal did not start: desktop IPC is not confirmed naturally stopped. Workspace stays inactive; recheck status without retrying."):(ordinaryFailure==workspace_retirement_failure::Kind::CfRegistrationUnavailable?workspace_retirement_failure::cf_message(ui::chinese()):(ui::chinese()?L"无法确认移除结果；工作区保持停用。请复核状态，不要直接重试。":L"Workspace removal is uncertain; workspace stays inactive. Recheck status rather than retrying.")),2);co_return;}
         if(recover){auto notice=recovery_result_dialog(recoveryMessage.empty()?(ui::chinese()?L"工作区已移除；恢复结果尚未确认，请检查所选父目录及原本地目录。":L"Workspace removed; recovery results unconfirmed. Inspect the selected parent and original local folder."):recoveryMessage);try{co_await notice.ShowAsync();}catch(...){}}
         if(pendingConfirmed)finish_workspace_retire_pending();else finish_workspace_retire_confirmed();
     }

@@ -539,10 +539,43 @@ fn finish_detach(root:&Path,witness:Option<MachineWitness>)->Result<()>{
         None=>strict_machine_absence(root),
     }
 }
+// Exact diagnostic classification only. The native check may fail while
+// opening, inspecting, or querying a directory; no failure proves absence.
+#[derive(Debug)]
+struct RetirementCfUnavailable;
+impl std::fmt::Display for RetirementCfUnavailable{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("Cloud Filter HRESULT 0x80070001")
+    }
+}
+impl std::error::Error for RetirementCfUnavailable{}
+fn retirement_cf_result(raw:i32)->Result<i32>{
+    if raw==0x80070001u32 as i32{return Err(RetirementCfUnavailable.into())}
+    hr(raw)
+}
+/// Fixed CLI diagnostic predicate; not an authorization or removal result.
+#[doc(hidden)]
+pub fn retirement_cf_unavailable(error:&anyhow::Error)->bool{
+    error.downcast_ref::<RetirementCfUnavailable>().is_some()
+}
 pub(crate) fn ensure_retirement_unregistered_root(root:&Path)->Result<()>{
-    ensure!(hr(unsafe{cs_sync_root_definitely_absent(wide(root).as_ptr())})?==0
+    ensure!(retirement_cf_result(unsafe{cs_sync_root_definitely_absent(wide(root).as_ptr())})?==0
         &&!explorer_registered(root)?,"Cloud Filter or Explorer registration remains or is unknown");
     Ok(())
+}
+#[cfg(test)]
+#[test]
+fn retirement_cf_unavailable_is_typed_but_never_absence(){
+    let e=retirement_cf_result(0x80070001u32 as i32).unwrap_err();
+    assert!(retirement_cf_unavailable(&e));
+    assert_eq!(e.to_string(),"Cloud Filter HRESULT 0x80070001");
+    for raw in [0x80070005u32 as i32,0x8007016au32 as i32]{
+        let e=retirement_cf_result(raw).unwrap_err();
+        assert!(!retirement_cf_unavailable(&e));
+    }
+    assert_eq!(retirement_cf_result(0).unwrap(),0);
+    assert_eq!(retirement_cf_result(1).unwrap(),1);
+    assert!(!retirement_cf_unavailable(&anyhow::anyhow!("Cloud Filter HRESULT 0x80070001")));
 }
 fn strict_machine_absence(root:&Path)->Result<()>{
     ensure_retirement_unregistered_root(root)?;
