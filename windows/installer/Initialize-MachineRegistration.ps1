@@ -25,6 +25,16 @@ function New-FileAcl([bool]$Directory,[int]$UserMask){
  }
  return $a
 }
+# Installer Windows PowerShell may not resolve Get-FileHash. Use the same
+# literal read-only file stream and SHA256 bytes, never retry or import a module.
+function Get-MachineRegistrationFileSha256([string]$Path){
+  $stream=[IO.File]::OpenRead($Path)
+  try {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+    finally { $sha.Dispose() }
+  } finally { $stream.Dispose() }
+}
 function Assert-FileAcl([string]$Path,[int]$UserMask){
  # Windows PowerShell may not resolve the ACL cmdlet under installer launch.
  # Read the same owner/group/DACL directly from an ordinary filesystem item.
@@ -165,7 +175,7 @@ try{
     $old=Join-Path (Join-Path $install 'shell-generations') $current
     $null=Assert-Ordinary $old $true
     $manifest=Get-Item -LiteralPath (Join-Path $old 'shell-generation.manifest') -Force
-    if($manifest.PSIsContainer -or ($manifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-FileHash -LiteralPath $manifest.FullName).Hash-ne$current){throw 'Owned machine generation manifest missing or changed'}
+    if($manifest.PSIsContainer -or ($manifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $manifest.FullName)-ne$current){throw 'Owned machine generation manifest missing or changed'}
     if($Mode -eq 'Probe'){Write-Output 'MACHINE_EXISTING_OWNED';return}
     # BeginUpgrade/BeginRemove require caller-retained exclusive admission lock.
     if($Mode -eq 'BeginUpgrade'){
@@ -182,7 +192,7 @@ try{
     if($active -or ($pending -and $pending -cne $Generation)){throw 'Upgrade marker not in maintenance'}
     $new=Join-Path (Join-Path $install 'shell-generations') $Generation
     $newManifest=Get-Item -LiteralPath (Join-Path $new 'shell-generation.manifest') -Force
-    if($newManifest.PSIsContainer -or ($newManifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-FileHash -LiteralPath $newManifest.FullName).Hash-ne$Generation){throw 'Target generation manifest mismatch'}
+    if($newManifest.PSIsContainer -or ($newManifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $newManifest.FullName)-ne$Generation){throw 'Target generation manifest mismatch'}
     $marker.SetValue('ShellGeneration',$Generation,[Microsoft.Win32.RegistryValueKind]::String)
     $marker.DeleteValue('PendingGeneration',$false)
     $marker.SetValue('InstallDirectory',$install,[Microsoft.Win32.RegistryValueKind]::String)
