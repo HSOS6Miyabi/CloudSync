@@ -150,6 +150,22 @@ async fn read_small_publish_source(mut source:impl tokio::io::AsyncRead+Unpin,ex
     ensure!(source.read(&mut extra).await?==0,"small publication source exceeds expected size");
     Ok(data)
 }
+// The S3 multipart plan is based on the size observed from the held handle.
+// Never pass excess bytes to the writer or permit close after a short read.
+async fn read_s3_publish_chunk(source:&mut (impl tokio::io::AsyncRead+Unpin),buffer:&mut [u8],remaining:&mut u64)->Result<Option<usize>>{
+    use tokio::io::AsyncReadExt;
+    if *remaining==0{
+        let mut extra=[0u8;1];
+        ensure!(source.read(&mut extra).await?==0,"S3 publication source exceeds expected size");
+        return Ok(None);
+    }
+    ensure!(!buffer.is_empty(),"S3 publication source buffer unavailable");
+    let want=(*remaining).min(buffer.len() as u64) as usize;
+    let n=source.read(&mut buffer[..want]).await?;
+    ensure!(n>0,"S3 publication source ended before expected size");
+    *remaining=remaining.checked_sub(n as u64).context("S3 publication source length overflow")?;
+    Ok(Some(n))
+}
 fn s3_multipart_abort_notice(s3:bool,abort_confirmed:bool)->Option<&'static str>{
     (s3&&!abort_confirmed).then_some("S3 multipart upload failed; cleanup of temporary upload state could not be confirmed.")
 }
@@ -1197,7 +1213,14 @@ impl Store{
                         }else{op.writer(dest).await?};
                         let transfer=async{
                             let mut buf=vec![0u8;1024*1024];
-                            loop{let n=f.read(&mut buf).await?;if n==0{break}w.write(bytes::Bytes::copy_from_slice(&buf[..n])).await?;}
+                            if upload.is_some(){
+                                let mut remaining=size;
+                                while let Some(n)=read_s3_publish_chunk(&mut f,&mut buf,&mut remaining).await?{
+                                    w.write(bytes::Bytes::copy_from_slice(&buf[..n])).await?;
+                                }
+                            }else{
+                                loop{let n=f.read(&mut buf).await?;if n==0{break}w.write(bytes::Bytes::copy_from_slice(&buf[..n])).await?;}
+                            }
                             w.close().await?;
                             Ok::<(),anyhow::Error>(())
                         }.await;
@@ -1681,6 +1704,44 @@ mod multipart_boundary_contract {
                 let error=read_small_publish_source(&mut grown,expected).await.unwrap_err();
                 assert_eq!(error.to_string(),"small publication source exceeds expected size");
                 assert_eq!(grown,&b"abcdef"[(expected as usize+1)..]);
+            }
+        });
+    }
+
+    #[test]
+    fn s3_large_source_reads_exact_size_before_completion(){
+        struct PartialReader<'a>{left:&'a [u8],fail:bool}
+        impl tokio::io::AsyncRead for PartialReader<'_>{
+            fn poll_read(mut self:std::pin::Pin<&mut Self>,_:&mut std::task::Context<'_>,out:&mut tokio::io::ReadBuf<'_>)->std::task::Poll<std::io::Result<()>>{
+                if self.left.is_empty(){
+                    return std::task::Poll::Ready(if self.fail{Err(std::io::Error::other("injected read error"))}else{Ok(())});
+                }
+                if out.remaining()>0{let left=self.left;out.put_slice(&left[..1]);self.left=&left[1..];}
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let rt=tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async{
+            let mut buffer=[0u8;4];
+            for (input,expected,fail,output,tail,error) in [
+                (b"".as_slice(),0,false,b"".as_slice(),b"".as_slice(),None),
+                (b"abc".as_slice(),3,false,b"abc".as_slice(),b"".as_slice(),None),
+                (b"ab".as_slice(),3,false,b"ab".as_slice(),b"".as_slice(),Some("S3 publication source ended before expected size")),
+                (b"abcdef".as_slice(),3,false,b"abc".as_slice(),b"ef".as_slice(),Some("S3 publication source exceeds expected size")),
+                (b"abc".as_slice(),0,false,b"".as_slice(),b"bc".as_slice(),Some("S3 publication source exceeds expected size")),
+                (b"ab".as_slice(),3,true,b"ab".as_slice(),b"".as_slice(),Some("injected read error")),
+            ]{
+                let mut source=PartialReader{left:input,fail};let mut remaining=expected;let mut written=Vec::new();
+                let result=async{
+                    while let Some(n)=read_s3_publish_chunk(&mut source,&mut buffer,&mut remaining).await?{written.extend_from_slice(&buffer[..n]);}
+                    Ok::<(),anyhow::Error>(())
+                }.await;
+                assert_eq!(written,output);assert_eq!(source.left,tail);
+                assert_eq!(remaining,expected-written.len() as u64);
+                match error{
+                    None=>{assert!(result.is_ok());assert_eq!(remaining,0);}
+                    Some(message)=>assert_eq!(result.unwrap_err().to_string(),message),
+                }
             }
         });
     }
