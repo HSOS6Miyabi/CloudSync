@@ -42,7 +42,7 @@ impl ManifestLimitsV2 {
             max_name_bytes: 255,
         }
     }
-    fn checked(self) -> Result<Self> {
+    pub(crate) fn checked(self) -> Result<Self> {
         ensure!(
             self.max_logical <= CURRENT_LOGICAL_MAX
                 && self.max_wire_object > 0
@@ -565,6 +565,15 @@ impl ChunkManifestCodecV2 {
             expected.binding == self.binding && expected.repo_id == self.repo_id,
             "wrong split codec domain"
         );
+        Ok(())
+    }
+    // Structural/encoded-size preflight only; no ciphertext or reference is
+    // exposed for a prospective group before actual member readback.
+    pub(crate) fn preflight_unsealed_structure(&self, manifest: &ChunkManifestV2, expected: &ManifestContextV2, limits: ManifestLimitsV2) -> Result<()> {
+        self.check_context(expected)?;
+        ensure!(manifest.seal_key_version == self.key_version, "split key version differs");
+        manifest.validate(expected, limits)?;
+        encode_bounded(manifest, MANIFEST_V2_MAX)?;
         Ok(())
     }
     pub fn seal(

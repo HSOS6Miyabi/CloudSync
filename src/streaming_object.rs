@@ -45,6 +45,14 @@
  pub struct PreparedStream{record:Record,pair:Option<StagedRclonePair>,encrypted_data:Option<tempfile::NamedTempFile>,sidecar:Option<tempfile::NamedTempFile>}
  impl PreparedStream{
   pub fn record(&self)->&Record{&self.record}
+  #[cfg(windows)]
+  pub(crate) fn with_wire_source_v2<T>(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2,use_source:impl FnOnce(&ObjectRef,&Path)->Result<T>)->Result<T>{
+   use crate::large_file_chunk_manifest_v2::WireRoleV2;
+   match role{
+    WireRoleV2::Data=>use_source(&self.record.data,self.data_path()?),
+    WireRoleV2::Sidecar=>use_source(self.record.sidecar.as_ref().context("missing prepared sidecar reference")?,self.sidecar.as_ref().context("missing prepared sidecar stage")?.path()),
+   }
+  }
   fn data_path(&self)->Result<&Path>{if let Some(f)=&self.encrypted_data{Ok(f.path())}else{Ok(self.pair.as_ref().context("missing prepared data stage")?.data_path())}}
  }
  #[cfg(test)]

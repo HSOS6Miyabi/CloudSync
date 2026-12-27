@@ -1,0 +1,978 @@
+//! Internal private wire-component preparation. The prepared V1 transform
+//! remains unchanged; this module only validates and stages a prospective V2
+//! immutable group. No provider mutation, catalog activation, physical
+//! namespace publication, overwrite, public path or writable handle.
+use crate::{
+    allow_roots::Binding,
+    large_file_chunk::{Plan, WireHashes},
+    large_file_chunk_local::RootLease,
+    large_file_chunk_manifest_v2::{
+        ChunkManifestCodecV2, ChunkManifestV2, DataPartV2, ManifestContextV2, ManifestLimitsV2,
+        MarkerRefV2, WireGroupV2, WireRecipeV2, WireRoleV2, SEALED_V2_MAX,
+    },
+    logical_object::ObjectRef,
+    managed_local_security as security,
+    streaming_object::{PreparedStream, StreamingObjectStore},
+};
+use anyhow::{ensure, Context, Result};
+use md5::{Digest as _, Md5};
+use sha1::Sha1;
+use sha2::Sha256;
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+const BUFFER: usize = 64 * 1024;
+
+fn permit(store: &dyn StreamingObjectStore, ctx: &ManifestContextV2) -> Result<()> {
+    ensure!(
+        store.permits(&ctx.binding, &ctx.logical_path),
+        "V2 preparation scope denied or revoked"
+    );
+    Ok(())
+}
+fn nonce() -> Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("V2 stage randomness: {e}"))?;
+    Ok(b.iter().map(|v| format!("{v:02x}")).collect())
+}
+fn hash(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+struct WholeHash {
+    strong: blake3::Hasher,
+    md: Option<Md5>,
+    sha1: Option<Sha1>,
+    sha256: Option<Sha256>,
+}
+impl WholeHash {
+    fn new(expected: &WireHashes) -> Self {
+        Self {
+            strong: blake3::Hasher::new(),
+            md: expected.md5.as_ref().map(|_| Md5::new()),
+            sha1: expected.sha1.as_ref().map(|_| Sha1::new()),
+            sha256: expected.sha256.as_ref().map(|_| Sha256::new()),
+        }
+    }
+    fn update(&mut self, b: &[u8]) {
+        self.strong.update(b);
+        if let Some(h) = &mut self.md {
+            h.update(b);
+        }
+        if let Some(h) = &mut self.sha1 {
+            h.update(b);
+        }
+        if let Some(h) = &mut self.sha256 {
+            h.update(b);
+        }
+    }
+    fn finish(self, expected: &WireHashes, original: &ObjectRef) -> Result<()> {
+        ensure!(
+            self.strong.finalize().to_hex().as_str() == original.id
+                && self.md.map(|h| format!("{:x}", h.finalize())) == expected.md5
+                && self.sha1.map(|h| format!("{:x}", h.finalize())) == expected.sha1
+                && self.sha256.map(|h| format!("{:x}", h.finalize())) == expected.sha256,
+            "V2 original or advertised wire digest differs"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreparedMemberKindV2 {
+    DataPart,
+    Marker,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreparedMemberKeyV2 {
+    pub(crate) role: WireRoleV2,
+    pub(crate) kind: PreparedMemberKindV2,
+    pub(crate) index: usize,
+}
+struct Member {
+    key: PreparedMemberKeyV2,
+    reference: ObjectRef,
+    path: PathBuf,
+    id: String,
+    file: File,
+}
+impl Member {
+    fn check(&self, root: &RootLease) -> Result<()> {
+        root.verify()?;
+        security::private_file_locked(&self.file)?;
+        ensure!(
+            security::locked_id(&self.file)? == self.id
+                && self.file.metadata()?.len() == self.reference.size,
+            "V2 prepared member identity changed"
+        );
+        security::locked_path_matches(&self.file, &self.path)
+    }
+}
+fn member_file(root: &Path) -> Result<(PathBuf, File, String)> {
+    let path = root.join(format!(".cloudsync-v2-member-{}", nonce()?));
+    let file = security::open_move_locked(&path, true)?;
+    security::private_file_locked(&file)?;
+    let id = security::locked_id(&file)?;
+    security::locked_path_matches(&file, &path)?;
+    Ok((path, file, id))
+}
+fn qualified_input(
+    file: &File,
+    path: &Path,
+    source: &RootLease,
+    id: &str,
+    size: u64,
+) -> Result<()> {
+    source.verify()?;
+    // Existing exact generated private operation shape, strict current user
+    // or actual Windows default owner under the existing DACL qualification.
+    security::managed_decoded_input_owner(file, path)?;
+    ensure!(
+        security::locked_id(file)? == id && file.metadata()?.len() == size,
+        "V2 original prepared wire identity changed"
+    );
+    security::locked_path_matches(file, path)
+}
+struct HeldOriginal {
+    file: File,
+    path: PathBuf,
+    id: String,
+    reference: ObjectRef,
+}
+impl HeldOriginal {
+    fn verify(
+        &mut self,
+        source: &RootLease,
+        store: &dyn StreamingObjectStore,
+        ctx: &ManifestContextV2,
+    ) -> Result<()> {
+        let check = |f: &File| -> Result<()> {
+            permit(store, ctx)?;
+            qualified_input(f, &self.path, source, &self.id, self.reference.size)
+        };
+        check(&self.file)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut hash = blake3::Hasher::new();
+        let mut total = 0u64;
+        let mut buf = [0u8; BUFFER];
+        loop {
+            check(&self.file)?;
+            let n = self.file.read(&mut buf)?;
+            check(&self.file)?;
+            if n == 0 {
+                break;
+            }
+            total = total
+                .checked_add(n as u64)
+                .context("V2 original recheck overflow")?;
+            ensure!(total <= self.reference.size, "V2 original recheck extent");
+            hash.update(&buf[..n]);
+        }
+        ensure!(
+            total == self.reference.size && hash.finalize().to_hex().as_str() == self.reference.id,
+            "V2 original changed during preparation"
+        );
+        check(&self.file)
+    }
+}
+fn verify_member_bytes(
+    member: &mut Member,
+    root: &RootLease,
+    store: &dyn StreamingObjectStore,
+    ctx: &ManifestContextV2,
+) -> Result<()> {
+    member.check(root)?;
+    permit(store, ctx)?;
+    member.file.seek(SeekFrom::Start(0))?;
+    let mut h = blake3::Hasher::new();
+    let mut n = 0u64;
+    let mut buf = [0u8; BUFFER];
+    loop {
+        permit(store, ctx)?;
+        let count = member.file.read(&mut buf)?;
+        permit(store, ctx)?;
+        if count == 0 {
+            break;
+        }
+        n = n
+            .checked_add(count as u64)
+            .context("V2 member readback overflow")?;
+        ensure!(n <= member.reference.size, "V2 member readback extent");
+        h.update(&buf[..count]);
+    }
+    ensure!(
+        n == member.reference.size && h.finalize().to_hex().as_str() == member.reference.id,
+        "V2 prepared member actual readback differs"
+    );
+    member.file.seek(SeekFrom::Start(0))?;
+    member.check(root)?;
+    permit(store, ctx)
+}
+fn opaque(id: String, size: u64) -> ObjectRef {
+    ObjectRef {
+        wire_name: id.clone(),
+        id,
+        size,
+    }
+}
+
+// This structural placeholder is never sealed, exposed, or used as an
+// immutable member reference. Every DataPart ID is replaced from actual
+// staged bytes and verified readback before final sealing.
+fn prospective_group(
+    role: WireRoleV2,
+    original: &ObjectRef,
+    recipe: WireRecipeV2,
+    limits: ManifestLimitsV2,
+) -> Result<(WireGroupV2, Plan)> {
+    let mut group = WireGroupV2 {
+        role,
+        original: original.clone(),
+        recipe,
+        parts: Vec::new(),
+        markers: Vec::new(),
+    };
+    let plan = group.plan(limits)?;
+    for p in plan.parts() {
+        group.parts.push(DataPartV2 {
+            path: p.path.clone(),
+            offset: p.offset,
+            bytes: p.size,
+            id: original.id.clone(),
+        });
+    }
+    for marker in plan.markers() {
+        group.markers.push(MarkerRefV2 {
+            path: marker.path.clone(),
+            bytes: marker.bytes.len() as u64,
+            id: hash(&marker.bytes),
+        });
+    }
+    Ok((group, plan))
+}
+
+fn prepare_group(
+    prepared: &PreparedStream,
+    group: &mut WireGroupV2,
+    plan: &Plan,
+    source_path: &Path,
+    source: &RootLease,
+    stage_path: &Path,
+    stage: &RootLease,
+    store: &dyn StreamingObjectStore,
+    ctx: &ManifestContextV2,
+    members: &mut Vec<Member>,
+) -> Result<HeldOriginal> {
+    prepared.with_wire_source_v2(group.role, |reference, path| {
+        ensure!(
+            *reference == group.original && path.parent() == Some(source_path),
+            "V2 original prepared wire outside exact private source"
+        );
+        permit(store, ctx)?;
+        let mut input = security::open_regular_read(path)?;
+        let id = security::locked_id(&input)?;
+        let check = |f: &File| -> Result<()> {
+            permit(store, ctx)?;
+            qualified_input(f, path, source, &id, reference.size)
+        };
+        check(&input)?;
+        let mut total = 0u64;
+        let mut whole = WholeHash::new(plan.hashes());
+        let mut buf = [0u8; BUFFER];
+        for (index, part) in group.parts.iter_mut().enumerate() {
+            check(&input)?;
+            stage.verify()?;
+            ensure!(part.offset == total, "V2 physical member order");
+            let (path, mut file, id) = member_file(stage_path)?;
+            let mut h = blake3::Hasher::new();
+            let mut remaining = part.bytes;
+            while remaining > 0 {
+                check(&input)?;
+                let take = usize::try_from(remaining.min(BUFFER as u64))?;
+                input.read_exact(&mut buf[..take])?;
+                check(&input)?;
+                file.write_all(&buf[..take])?;
+                whole.update(&buf[..take]);
+                h.update(&buf[..take]);
+                remaining -= take as u64;
+                total = total
+                    .checked_add(take as u64)
+                    .context("V2 prepared wire overflow")?;
+                permit(store, ctx)?;
+            }
+            file.sync_all()?;
+            let part_id = h.finalize().to_hex().to_string();
+            let mut member = Member {
+                key: PreparedMemberKeyV2 {
+                    role: group.role,
+                    kind: PreparedMemberKindV2::DataPart,
+                    index,
+                },
+                reference: opaque(part_id.clone(), part.bytes),
+                path,
+                id,
+                file,
+            };
+            verify_member_bytes(&mut member, stage, store, ctx)?;
+            part.id = part_id;
+            members.push(member);
+        }
+        check(&input)?;
+        let mut eof = [0u8; 1];
+        ensure!(
+            input.read(&mut eof)? == 0 && total == reference.size,
+            "V2 original wire not exact EOF"
+        );
+        check(&input)?;
+        whole.finish(plan.hashes(), reference)?;
+        // Actual metadata bytes are generated from the typed Plan. Stage them
+        // only after the complete original wire and all advertised hashes match.
+        for (index, (marker, exact)) in group.markers.iter().zip(plan.markers()).enumerate() {
+            check(&input)?;
+            stage.verify()?;
+            ensure!(
+                marker.bytes == exact.bytes.len() as u64 && marker.id == hash(&exact.bytes),
+                "V2 marker extent or digest differs"
+            );
+            let (path, mut file, id) = member_file(stage_path)?;
+            permit(store, ctx)?;
+            file.write_all(&exact.bytes)?;
+            file.sync_all()?;
+            let mut member = Member {
+                key: PreparedMemberKeyV2 {
+                    role: group.role,
+                    kind: PreparedMemberKindV2::Marker,
+                    index,
+                },
+                reference: opaque(marker.id.clone(), marker.bytes),
+                path,
+                id,
+                file,
+            };
+            verify_member_bytes(&mut member, stage, store, ctx)?;
+            members.push(member);
+        }
+        check(&input)?;
+        Ok(HeldOriginal {
+            file: input,
+            path: path.to_owned(),
+            id,
+            reference: reference.clone(),
+        })
+    })
+}
+
+/// Complete candidate immutable group, not publication. Metadata is a sealed
+/// snapshot; member byte capability is live-grant-bound and read-only.
+pub(crate) struct PreparedChunkV2<'a> {
+    store: &'a dyn StreamingObjectStore,
+    ctx: ManifestContextV2,
+    root: RootLease,
+    manifest: ChunkManifestV2,
+    sealed: Vec<u8>,
+    members: Vec<Member>,
+    failed: bool,
+}
+impl PreparedChunkV2<'_> {
+    fn check(&self) -> Result<()> {
+        ensure!(!self.failed, "V2 preparation capability retired");
+        self.root.verify()?;
+        permit(self.store, &self.ctx)
+    }
+    fn check_member(&self, index: usize) -> Result<()> {
+        self.check()?;
+        self.members
+            .get(index)
+            .context("V2 member not prepared")?
+            .check(&self.root)
+    }
+    pub(crate) fn manifest_snapshot(&mut self) -> Result<(ChunkManifestV2, Vec<u8>)> {
+        let result = (|| -> Result<_> {
+            self.check()?;
+            for m in &self.members {
+                m.check(&self.root)?;
+            }
+            let out = (self.manifest.clone(), self.sealed.clone());
+            self.check()?;
+            Ok(out)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+pub(crate) struct PreparedMemberReadV2<'p, 'a> {
+    owner: &'p mut PreparedChunkV2<'a>,
+    index: usize,
+}
+impl<'a> PreparedChunkV2<'a> {
+    pub(crate) fn open_member(
+        &mut self,
+        key: PreparedMemberKeyV2,
+    ) -> Result<PreparedMemberReadV2<'_, 'a>> {
+        let result = (|| -> Result<usize> {
+            self.check()?;
+            let index = self
+                .members
+                .iter()
+                .position(|m| m.key == key)
+                .context("V2 unknown prepared member")?;
+            self.check_member(index)?;
+            self.members[index].file.seek(SeekFrom::Start(0))?;
+            self.check_member(index)?;
+            Ok(index)
+        })();
+        match result {
+            Ok(index) => Ok(PreparedMemberReadV2 { owner: self, index }),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+}
+impl PreparedMemberReadV2<'_, '_> {
+    pub(crate) fn reference(&mut self) -> Result<ObjectRef> {
+        if let Err(e) = self.owner.check_member(self.index) {
+            self.owner.failed = true;
+            return Err(e);
+        }
+        Ok(self.owner.members[self.index].reference.clone())
+    }
+}
+impl Read for PreparedMemberReadV2<'_, '_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let result = (|| -> Result<usize> {
+            self.owner.check_member(self.index)?;
+            let mut private = [0u8; BUFFER];
+            let take = out.len().min(private.len());
+            let n = self.owner.members[self.index]
+                .file
+                .read(&mut private[..take])?;
+            self.owner.check_member(self.index)?;
+            out[..n].copy_from_slice(&private[..n]);
+            Ok(n)
+        })();
+        match result {
+            Ok(n) => Ok(n),
+            Err(_) => {
+                self.owner.failed = true;
+                Err(io::Error::other(
+                    "V2 prepared member unavailable or revoked",
+                ))
+            }
+        }
+    }
+}
+
+/// Preflight both plans and complete structural/byte bounds before creating
+/// any destination stage. Original PreparedStream, exact generated private
+/// source root and separate canonical private destination remain independent.
+/// Any partial group remains private and unclaimed; no cleanup authority.
+pub(crate) fn prepare_verified_chunks<'a>(
+    store: &'a impl StreamingObjectStore,
+    prepared: &PreparedStream,
+    codec: &ChunkManifestCodecV2,
+    ctx: &ManifestContextV2,
+    seal_key_version: u32,
+    data_recipe: WireRecipeV2,
+    sidecar_recipe: Option<WireRecipeV2>,
+    limits: ManifestLimitsV2,
+    source_root: &Path,
+    private_stage_root: &Path,
+    max_private_bytes: u64,
+) -> Result<PreparedChunkV2<'a>> {
+    permit(store, ctx)?;
+    let limits = limits.checked()?;
+    let record = prepared.record();
+    let (data, data_plan) = prospective_group(WireRoleV2::Data, &record.data, data_recipe, limits)?;
+    let (mut groups, mut plans) = (vec![data], vec![data_plan]);
+    match (&record.sidecar, sidecar_recipe) {
+        (Some(reference), Some(recipe)) => {
+            let (g, p) = prospective_group(WireRoleV2::Sidecar, reference, recipe, limits)?;
+            groups.push(g);
+            plans.push(p);
+        }
+        (None, None) => {}
+        _ => anyhow::bail!("V2 explicit sidecar recipe mismatch"),
+    }
+    let mut manifest = ChunkManifestV2 {
+        version: 2,
+        seal_key_version,
+        context: ctx.clone(),
+        base: record.clone(),
+        groups,
+    };
+    codec.preflight_unsealed_structure(&manifest, ctx, limits)?;
+    let total = manifest.groups.iter().try_fold(0u64, |sum, group| {
+        group
+            .parts
+            .iter()
+            .map(|p| p.bytes)
+            .chain(group.markers.iter().map(|m| m.bytes))
+            .try_fold(sum, |n, b| {
+                n.checked_add(b)
+                    .context("V2 physical stage extent overflow")
+            })
+    })?;
+    let budget = total
+        .checked_add(SEALED_V2_MAX as u64)
+        .context("V2 preparation quota overflow")?;
+    ensure!(
+        max_private_bytes > 0 && budget <= max_private_bytes,
+        "V2 private preparation quota"
+    );
+    ensure!(
+        !source_root.starts_with(private_stage_root)
+            && !private_stage_root.starts_with(source_root),
+        "V2 source and destination stage must be separate"
+    );
+    let source = RootLease::open(source_root)?;
+    let destination = RootLease::open(private_stage_root)?;
+    ensure!(
+        fs2::available_space(private_stage_root)? >= budget,
+        "V2 preparation free space"
+    );
+    source.verify()?;
+    destination.verify()?;
+    permit(store, ctx)?;
+    let stage_path = private_stage_root.join(format!(".cloudsync-v2-group-{}", nonce()?));
+    security::create_private(&stage_path)?;
+    let stage = RootLease::open(&stage_path)?;
+    let mut members = Vec::new();
+    let mut originals = Vec::new();
+    for (group, plan) in manifest.groups.iter_mut().zip(&plans) {
+        originals.push(prepare_group(
+            prepared,
+            group,
+            plan,
+            source_root,
+            &source,
+            &stage_path,
+            &stage,
+            store,
+            ctx,
+            &mut members,
+        )?);
+    }
+    // Full actual refs only. All planned source components have been
+    // independently read back in their exclusive private stage handles.
+    source.verify()?;
+    destination.verify()?;
+    stage.verify()?;
+    permit(store, ctx)?;
+    for m in &members {
+        m.check(&stage)?;
+    }
+    for original in &mut originals {
+        original.verify(&source, store, ctx)?;
+    }
+    let sealed = codec.seal(&manifest, ctx, limits)?;
+    ensure!(
+        codec.open(&sealed, ctx, limits)? == manifest,
+        "V2 prepared manifest readback mismatch"
+    );
+    source.verify()?;
+    destination.verify()?;
+    stage.verify()?;
+    for m in &members {
+        m.check(&stage)?;
+    }
+    permit(store, ctx)?;
+    Ok(PreparedChunkV2 {
+        store,
+        ctx: ctx.clone(),
+        root: stage,
+        manifest,
+        sealed,
+        members,
+        failed: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        logical_object::{Layout, PlainNaming, StreamMode},
+        repository_key_codec::PublicParameters,
+        streaming_object,
+    };
+    use std::{
+        cell::Cell,
+        fs::{self, OpenOptions},
+        io::Cursor,
+    };
+    use wps365_sdk::transform::{ExpectedLogical, RcloneCrypt, RCLONE_COMPRESS_MODE_GZIP};
+
+    const QUOTA: u64 = 1024 * 1024;
+    fn limits() -> ManifestLimitsV2 {
+        ManifestLimitsV2 {
+            max_logical: 128 * 1024,
+            max_wire_object: 256 * 1024,
+            max_part: 4096,
+            max_members: 128,
+            max_physical_bytes: 512 * 1024,
+            max_name_bytes: 255,
+        }
+    }
+    fn context() -> ManifestContextV2 {
+        ManifestContextV2 {
+            binding: Binding::new("managed-local", "synthetic-prepare", "synthetic-root").unwrap(),
+            repo_id: "1".repeat(64),
+            logical_id: "2".repeat(64),
+            proposal_id: "3".repeat(64),
+            logical_path: "item.bin".into(),
+            expected_catalog_generation: 3,
+            object_generation: 1,
+        }
+    }
+    fn codec(c: &ManifestContextV2) -> Result<ChunkManifestCodecV2> {
+        ChunkManifestCodecV2::new(
+            "synthetic-manifest-master",
+            &PublicParameters {
+                scheme: 1,
+                salt: [7; 32],
+                key_version: 1,
+            },
+            &c.binding,
+            &c.repo_id,
+        )
+    }
+    fn private(p: &Path) -> Result<PathBuf> {
+        security::create_private(p)?;
+        Ok(p.canonicalize()?)
+    }
+    fn roots(owned: &Path) -> Result<(PathBuf, PathBuf)> {
+        let p = private(&owned.join("stage"))?;
+        let p = private(&p.join("operation-synthetic"))?;
+        let source = private(&p.join("private"))?;
+        let target = private(&owned.join("unclaimed-target"))?;
+        Ok((source, target))
+    }
+    fn bytes() -> Vec<u8> {
+        let mut x = 0x12345678u32;
+        let b: Vec<_> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        b.repeat(8)
+    }
+    fn prepared(
+        c: &ManifestContextV2,
+        source: &Path,
+        mode: StreamMode,
+        key: Option<&RcloneCrypt>,
+    ) -> Result<PreparedStream> {
+        let input = bytes();
+        streaming_object::prepare_stream(
+            c.binding.clone(),
+            &c.logical_path,
+            Cursor::new(&input),
+            ExpectedLogical {
+                len: input.len() as u64,
+                blake3: *blake3::hash(&input).as_bytes(),
+            },
+            mode,
+            if key.is_some() {
+                PlainNaming::RcloneBinSuffix
+            } else {
+                PlainNaming::RcloneNoSuffix
+            },
+            key.is_some(),
+            key,
+            key.map(|_| 1),
+            1,
+            streaming_object::Limits {
+                max_logical: limits().max_logical,
+                max_stored: limits().max_wire_object,
+                max_metadata: 256 * 1024,
+            },
+            source,
+        )
+    }
+    fn rclone(hashes: WireHashes) -> WireRecipeV2 {
+        WireRecipeV2::RcloneSimpleJson {
+            part_bytes: 1024,
+            pattern: "*.rclone_chunk.###".into(),
+            start_from: 1,
+            txn: Some("abcd1234".into()),
+            small_wrapper: false,
+            hashes,
+        }
+    }
+    struct Grant {
+        ctx: ManifestContextV2,
+        allowed: Cell<bool>,
+        remaining: Cell<Option<usize>>,
+        revoke_on_member_in: Option<PathBuf>,
+    }
+    impl Grant {
+        fn new(ctx: &ManifestContextV2) -> Self {
+            Self {
+                ctx: ctx.clone(),
+                allowed: Cell::new(true),
+                remaining: Cell::new(None),
+                revoke_on_member_in: None,
+            }
+        }
+    }
+    impl StreamingObjectStore for Grant {
+        fn permits(&self, b: &Binding, p: &str) -> bool {
+            if let Some(n) = self.remaining.get() {
+                if n == 0 {
+                    return false;
+                }
+                self.remaining.set(Some(n - 1));
+            }
+            if let Some(path) = &self.revoke_on_member_in {
+                // Synthetic test only: observe an actual first fresh private
+                // member then revoke. No provider I/O or writes in this hook.
+                if fs::read_dir(path).ok().is_some_and(|mut dirs| {
+                    dirs.any(|d| {
+                        d.ok().is_some_and(|d| {
+                            fs::read_dir(d.path())
+                                .ok()
+                                .is_some_and(|mut files| files.next().is_some())
+                        })
+                    })
+                }) {
+                    self.allowed.set(false);
+                }
+            }
+            self.allowed.get() && *b == self.ctx.binding && p == self.ctx.logical_path
+        }
+        fn create_immutable_file(&self, _: &ObjectRef, _: &Path) -> Result<()> {
+            anyhow::bail!("prepare must not create immutable data")
+        }
+        fn read_immutable(&self, _: &ObjectRef, _: &mut dyn Write) -> Result<u64> {
+            anyhow::bail!("prepare must not read provider data")
+        }
+        fn read_generation(&self, _: u64, _: usize) -> Result<Vec<u8>> {
+            anyhow::bail!("prepare must not read generation")
+        }
+        fn publish_generation(&self, _: u64, _: &[u8]) -> Result<()> {
+            anyhow::bail!("prepare must not publish")
+        }
+    }
+    fn actual_wire(prepared: &PreparedStream, role: WireRoleV2) -> Result<Vec<u8>> {
+        prepared.with_wire_source_v2(role, |r, p| {
+            let mut bytes = Vec::new();
+            File::open(p)?.take(r.size + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 == r.size && hash(&bytes) == r.id,
+                "small original fixture changed"
+            );
+            Ok(bytes)
+        })
+    }
+    #[test]
+    fn private_v2_prepares_actual_split_data_and_sidecar_without_publication() -> Result<()> {
+        let owned = tempfile::tempdir()?;
+        let (source, target) = roots(owned.path())?;
+        let c = context();
+        let mk = codec(&c)?;
+        let grant = Grant::new(&c);
+        let key = RcloneCrypt::new("synthetic-content-key", None)?;
+        for (mode, crypt) in [(StreamMode::Raw, false), (StreamMode::Gzip, true)] {
+            let p = prepared(&c, &source, mode, crypt.then_some(&key))?;
+            if mode == StreamMode::Gzip {
+                assert_eq!(
+                    p.record().layout,
+                    Layout::CompatiblePair {
+                        actual_mode: RCLONE_COMPRESS_MODE_GZIP
+                    }
+                );
+            }
+            let original = actual_wire(&p, WireRoleV2::Data)?;
+            let hashes = WireHashes {
+                md5: Some(format!("{:x}", Md5::digest(&original))),
+                sha1: Some(format!("{:x}", Sha1::digest(&original))),
+                sha256: Some(format!("{:x}", Sha256::digest(&original))),
+            };
+            let sidecar = p.record().sidecar.as_ref().map(|_| WireRecipeV2::Plain);
+            let mut staged = prepare_verified_chunks(
+                &grant,
+                &p,
+                &mk,
+                &c,
+                1,
+                rclone(hashes),
+                sidecar,
+                limits(),
+                &source,
+                &target,
+                QUOTA,
+            )?;
+            let (manifest, sealed) = staged.manifest_snapshot()?;
+            assert_eq!(mk.open(&sealed, &c, limits())?, manifest);
+            assert_eq!(manifest.base, *p.record());
+            assert!(manifest.groups[0].parts.len() >= 2);
+            for group in &manifest.groups {
+                let plan = group.plan(limits())?;
+                let mut reconstructed = Vec::new();
+                for (index, part) in group.parts.iter().enumerate() {
+                    let mut reader = staged.open_member(PreparedMemberKeyV2 {
+                        role: group.role,
+                        kind: PreparedMemberKindV2::DataPart,
+                        index,
+                    })?;
+                    let reference = reader.reference()?;
+                    assert_eq!(reference.wire_name, part.id);
+                    assert_eq!(reference.id, part.id);
+                    assert_eq!(reference.size, part.bytes);
+                    let mut bytes = Vec::new();
+                    reader.read_to_end(&mut bytes)?;
+                    assert_eq!(hash(&bytes), part.id);
+                    reconstructed.extend(bytes);
+                }
+                assert_eq!(reconstructed, actual_wire(&p, group.role)?);
+                for (index, exact) in plan.markers().iter().enumerate() {
+                    let mut reader = staged.open_member(PreparedMemberKeyV2 {
+                        role: group.role,
+                        kind: PreparedMemberKindV2::Marker,
+                        index,
+                    })?;
+                    let mut bytes = Vec::new();
+                    reader.read_to_end(&mut bytes)?;
+                    assert_eq!(bytes, exact.bytes);
+                }
+            }
+            // No provider call or visible target. Existing original source
+            // remains unchanged, and the output has only private group dirs.
+            assert_eq!(actual_wire(&p, WireRoleV2::Data)?, original);
+            assert!(fs::read_dir(&target)?.all(|e| e.is_ok_and(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".cloudsync-v2-group-"))));
+        }
+        Ok(())
+    }
+    #[test]
+    fn private_v2_preparation_rejects_quota_mismatch_partial_and_live_revocation() -> Result<()> {
+        let owned = tempfile::tempdir()?;
+        let (source, target) = roots(owned.path())?;
+        let c = context();
+        let mk = codec(&c)?;
+        let grant = Grant::new(&c);
+        let p = prepared(&c, &source, StreamMode::Raw, None)?;
+        assert!(prepare_verified_chunks(
+            &grant,
+            &p,
+            &mk,
+            &c,
+            1,
+            rclone(WireHashes::default()),
+            None,
+            limits(),
+            &source,
+            &target,
+            1
+        )
+        .is_err());
+        assert_eq!(fs::read_dir(&target)?.count(), 0);
+        // A wrong advertised digest can have structurally valid marker bytes,
+        // but must not result in a complete/staged manifest capability.
+        let bad = WireHashes {
+            md5: Some("0".repeat(32)),
+            ..WireHashes::default()
+        };
+        assert!(prepare_verified_chunks(
+            &grant,
+            &p,
+            &mk,
+            &c,
+            1,
+            rclone(bad),
+            None,
+            limits(),
+            &source,
+            &target,
+            QUOTA
+        )
+        .is_err());
+        assert_eq!(fs::read_dir(&target)?.count(), 1);
+        let partial_target = private(&owned.path().join("partial-target"))?;
+        let partial = Grant {
+            revoke_on_member_in: Some(partial_target.clone()),
+            ..Grant::new(&c)
+        };
+        assert!(prepare_verified_chunks(
+            &partial,
+            &p,
+            &mk,
+            &c,
+            1,
+            rclone(WireHashes::default()),
+            None,
+            limits(),
+            &source,
+            &partial_target,
+            QUOTA
+        )
+        .is_err());
+        assert!(!partial.allowed.get());
+        let entries = fs::read_dir(&partial_target)?.collect::<io::Result<Vec<_>>>()?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(fs::read_dir(entries[0].path())?.count(), 1);
+        // Intentionally mutate only our generated synthetic source after
+        // preparation; exact original recorded digest must no longer admit it.
+        let corrupt = prepared(&c, &source, StreamMode::Raw, None)?;
+        corrupt.with_wire_source_v2(WireRoleV2::Data, |_, path| {
+            let mut f = OpenOptions::new().write(true).open(path)?;
+            f.write_all(&[0xff])?;
+            f.sync_all()?;
+            Ok(())
+        })?;
+        assert!(prepare_verified_chunks(
+            &grant,
+            &corrupt,
+            &mk,
+            &c,
+            1,
+            rclone(WireHashes::default()),
+            None,
+            limits(),
+            &source,
+            &target,
+            QUOTA
+        )
+        .is_err());
+
+        let mut ready = prepare_verified_chunks(
+            &grant,
+            &p,
+            &mk,
+            &c,
+            1,
+            rclone(WireHashes::default()),
+            None,
+            limits(),
+            &source,
+            &target,
+            QUOTA,
+        )?;
+        let key = PreparedMemberKeyV2 {
+            role: WireRoleV2::Data,
+            kind: PreparedMemberKindV2::DataPart,
+            index: 0,
+        };
+        let mut reader = ready.open_member(key)?;
+        grant.remaining.set(Some(1)); // first read check allowed, post-read denied
+        let mut caller = [0xaa; 32];
+        assert!(reader.read(&mut caller).is_err());
+        assert_eq!(caller, [0xaa; 32]);
+        grant.remaining.set(None);
+        assert!(reader.read(&mut caller).is_err());
+        drop(reader);
+        assert!(ready.manifest_snapshot().is_err());
+        Ok(())
+    }
+}
