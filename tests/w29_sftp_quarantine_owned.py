@@ -127,6 +127,7 @@ def run_case(mode):
             receipt["status"]="PASS"
         except Exception as exc:
             receipt["error_type"]=type(exc).__name__
+            receipt["error_detail"]=str(exc)[:512].replace(user,"<fixture-user>").replace(password,"<fixture-password>")
             raise
         finally:
             if server is not None:
@@ -137,6 +138,8 @@ def run_case(mode):
                 except subprocess.TimeoutExpired:
                     server.kill();server.wait()
                     receipt["server_natural"]=False
+            if receipt["status"]=="PASS" and not receipt["server_natural"]:
+                receipt["status"]="HOLD_CLEANUP"
             if metrics.is_file():
                 receipt["final_metrics_sha256"]=sha(metrics)
             (scope/"receipt.json").write_text(json.dumps(receipt,indent=2),encoding="utf-8")
