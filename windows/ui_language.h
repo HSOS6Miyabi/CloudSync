@@ -7,6 +7,7 @@
 #include <string_view>
 #include <utility>
 #include "wps_startup_diagnostic.h"
+#include "direct_deletion_notice.h"
 
 namespace ui {
 inline bool g_chinese=false;
@@ -197,7 +198,7 @@ inline std::wstring const& lookup(std::wstring const& english){
         {L"Initialize an empty direct-storage destination",L"初始化空的目标直接存储位置"},
         {L"Check remote modification times",L"检查远程修改时间"},
         {L"Propagate local file deletions",L"传播本地文件删除"},
-        {L"If enabled, a tracked file moved or renamed into an excluded path may lose its old destination copy in an unchanged sync scope. The excluded new path is not uploaded. Changing the sync scope alone does not propagate deletion.",L"启用后，在同步范围不变时，将已跟踪文件移动或重命名到排除路径，可能删除目标端原副本。排除后的新路径不会上传。仅改变同步范围不会传播删除。"},
+        {direct_deletion_ui::settings,direct_deletion_ui::settings_zh},
         {L"Repository workspace label",L"仓库工作区标签"},
         {L"Restic repository password",L"Restic 仓库密码"},
         {L"Remote snapshot check interval (seconds, 0 = disable automatic checks)",L"远程快照检查间隔（秒，0 表示停用自动检查）"},
@@ -1211,8 +1212,8 @@ inline std::wstring const& lookup(std::wstring const& english){
         {L"Deleting files",L"删除文件"},
         {L"Propagate deletions",L"传播删除操作"},
         {L"On (fixed for CloudSync Server) — deleting a tracked file on one side propagates to an unchanged counterpart. If the other side changed, CloudSync reconciles the conflict and may preserve a conflicting file copy instead. Windows Recycle Bin recovery is not guaranteed; keep backups before the first sync.",L"开启（CloudSync 服务器固定如此）— 一侧删除已跟踪文件且另一侧未修改时，删除会传播。如果另一侧已修改，CloudSync 会处理冲突，可能保留冲突文件副本。无法保证通过 Windows 回收站恢复；首次同步前请备份。"},
-        {L"On — within an unchanged selected scope, deleting a tracked local file or moving it to an excluded path may remove its old destination copy. A scope change alone does not propagate deletion. Destination deletions never remove local files.",L"开启 — 在选择范围不变时，删除已跟踪的本地文件或将其移动到排除路径，可能删除目标端原副本。仅改变同步范围不会传播删除；目标端删除不会移除本地文件。"},
-        {L"Off — local deletions leave destination copies intact; destination deletions never remove local files. Keep this default until you trust the connection.",L"关闭 — 本地删除会保留目标端副本，目标端删除不会移除本地文件。在确认连接可靠前建议保持关闭。"},
+        {direct_deletion_ui::requested,direct_deletion_ui::requested_zh},
+        {direct_deletion_ui::retained,direct_deletion_ui::retained_zh},
         {L"On — local deletion may remove the WPS 365 copy. Remote deletion may permanently remove the unchanged local copy without using the Windows Recycle Bin.",L"开启 — 本地删除可能删除 WPS 365 中的对应副本；远端删除可能永久删除本机未修改的对应副本，不会移入 Windows 回收站。"},
         {L"Off — counterpart copies are retained. Deleted items may reappear on the side where they were deleted during the next sync.",L"关闭 — 保留另一侧的对应副本。在下一次同步时，已删除的项目可能会从另一侧恢复。"},
         {L"Off — snapshots are never overwritten. Deleting a local file only omits it from future snapshots; earlier snapshots still contain it.",L"关闭 — 快照不会被覆盖。删除本地文件只会让后续快照不再包含它，之前的快照仍保留该文件。"},

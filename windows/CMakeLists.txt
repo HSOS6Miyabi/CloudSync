@@ -328,5 +328,8 @@ add_executable(CloudSyncWorkspaceNameReuseTest EXCLUDE_FROM_ALL ../tests/workspa
 add_executable(CloudSyncWpsExistingEditContractTest EXCLUDE_FROM_ALL ../tests/wps_existing_edit_contract.cpp)
 target_compile_features(CloudSyncWpsExistingEditContractTest PRIVATE cxx_std_20)
 target_compile_options(CloudSyncWpsExistingEditContractTest PRIVATE /utf-8)
+add_executable(CloudSyncDirectDeletionLanguageTest EXCLUDE_FROM_ALL ../tests/ui_language_direct_deletion.cpp)
+target_compile_features(CloudSyncDirectDeletionLanguageTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncDirectDeletionLanguageTest PRIVATE /utf-8 /W4)
 target_compile_options(CloudSyncWorkspaceNameReuseTest PRIVATE /utf-8 /W4)
 target_link_libraries(CloudSyncWorkspaceNameReuseTest PRIVATE advapi32 ole32)

@@ -403,7 +403,9 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
         if(!setupWizard->conflict_keep_button()||setupWizard->conflict_keep_button().IsEnabled()||setupWizard->conflict_keep_button().Visibility()!=Visibility::Collapsed||
             !setupWizard->conflict_latest_button()||setupWizard->conflict_latest_button().IsEnabled()||setupWizard->conflict_latest_button().Visibility()!=Visibility::Collapsed||
             setup_ui::conflict_effect(setup_ui::Mode::Direct,true).find(L"One-way mirror")==std::wstring::npos||
-            setup_ui::deletion_effect(setup_ui::Mode::Direct,true).find(L"never deletes the local file")==std::wstring::npos)
+            setup_ui::deletion_effect(setup_ui::Mode::Direct,true)!=direct_deletion_ui::requested||
+            setup_ui::deletion_effect(setup_ui::Mode::Direct,false)!=direct_deletion_ui::retained||
+            ui::tr(direct_deletion_ui::settings)!=(ui::chinese()?direct_deletion_ui::settings_zh:direct_deletion_ui::settings))
             throw std::runtime_error("one-way Direct exposed unavailable bidirectional safeguards");
         if(retainedTest){
             if(!webdavTest||!profileId.starts_with(L"dot-first-use-test-webdav-retained-"))throw std::runtime_error("retained folder test requires a dedicated synthesized WebDAV profile");

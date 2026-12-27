@@ -7,6 +7,7 @@
 // echo token or password contents.
 #pragma once
 #include "folder_path_input.h"
+#include "direct_deletion_notice.h"
 #include <cstddef>
 #include <cwctype>
 #include <filesystem>
@@ -403,9 +404,7 @@ inline std::wstring deletion_effect(Mode mode,bool propagate){
         case Mode::Server:
             return L"On (fixed for CloudSync Server) — deleting a tracked file on one side propagates to an unchanged counterpart. If the other side changed, CloudSync reconciles the conflict and may preserve a conflicting file copy instead. Windows Recycle Bin recovery is not guaranteed; keep backups before the first sync.";
         case Mode::Direct:
-            return propagate
-                ?L"On — within an unchanged selected scope, deleting a tracked local file or moving it to an excluded path may remove its old destination copy. A scope change alone does not propagate deletion. Destination deletions never remove local files."
-                :L"Off — local deletions leave destination copies intact; destination deletions never remove local files. Keep this default until you trust the connection.";
+            return direct_deletion_ui::wizard(propagate);
         case Mode::Wps:
             return propagate
                 ?L"On — local deletion may remove the WPS 365 copy. Remote deletion may permanently remove the unchanged local copy without using the Windows Recycle Bin."
