@@ -670,6 +670,16 @@ impl Index{
                         }
                     }
                 }
+                if restore.is_none()&&p.apply.old.kind=="file"&&p.apply.new.kind.is_empty()&&p.apply.new.valid()
+                    &&p.apply.stage.is_empty()&&current.same(&p.apply.old)
+                    &&!p.apply.old.file_key.is_empty()&&current.file_key==p.apply.old.file_key{
+                    if let Some(m)=&p.mutation{
+                        if valid_hash(&m.id)&&m.path==p.apply.path&&m.basis==p.apply.old.revision
+                            &&m.entry.same(&p.apply.new)&&self.epoch().is_ok_and(|epoch|epoch==m.epoch){
+                            return Err(err.context("ordinary tombstone recovery retained unchanged prior file and pending journal"));
+                        }
+                    }
+                }
                 // A missing/unqualified new independent publish marker cannot
                 // establish the evidence shield after clearing the pending row.
                 // Preserve the journal and original upload rather than expiry.
@@ -1727,6 +1737,65 @@ mod typed_restore_binding_memory_tests {
         assert_eq!(security::acl_fingerprint(&live)?,current_acl);
         assert_eq!(std::fs::read(&live)?,current);
         assert!(!backup.exists());
+        drop(db);drop(w);t.disable_cleanup(false);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_tombstone_pre_apply_failure_retains_pending_and_prior_without_receipt()->Result<()>{
+        use crate::managed_local_security as security;
+        let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+        let root=t.path().join("files");let state=t.path().join("state");std::fs::create_dir(&root)?;
+        let current=b"owned tombstone pre-apply visible";
+        security::fixture_create_owned_index_live_import(&t,current)?;
+        let live=root.join("file");
+        let current_id=security::identity(&live,false)?;
+        let current_acl=security::acl_fingerprint(&live)?;
+        let w=Workspace::open(&root,&state)?;
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        let inspected=w.inspect("file",None,true)?;
+        {let tx=db.db.transaction()?;update(&tx,"file",inspected)?;tx.commit()?;}
+        let old=db.entry("file")?;
+        let seq=db.seq()?;
+        let epoch=db.epoch()?;
+        let m=Mutation{
+            id:digest(b"owned tombstone pre-apply failure op"),
+            path:"file".into(),
+            epoch,
+            basis:old.revision,
+            entry:Entry::default(),
+        };
+        let backup_name=format!("retired-{}","d".repeat(32));
+        let history_id=crate::storage::independent_history_id(&backup_name).context("tombstone history id")?;
+        let occupied_archive=w.work.join(format!("retired-{history_id}"));
+        security::fixture_write_owned_file(&occupied_archive,b"foreign occupied archive")?;
+        let p=Pending{
+            apply:Apply{
+                path:"file".into(),
+                old:old.clone(),
+                new:Entry::default(),
+                stage:String::new(),
+                backup:backup_name.clone(),
+            },
+            mutation:Some(m.clone()),
+        };
+        db.prepare(&p)?;
+        drop(db);drop(w);
+
+        let w=Workspace::open(&root,&state)?;
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        let err=db.recover(&w).expect_err("pre-apply tombstone failure must retain pending journal");
+        assert!(format!("{err:#}").contains("ordinary tombstone recovery retained unchanged prior file and pending journal"),"unexpected error: {err:#}");
+        assert!(db.receipt(&m)?.is_none(),"must not emit delete receipt on pre-apply failure");
+        let saved=db.pending()?.context("durable tombstone pending must survive pre-apply failure")?;
+        assert_eq!(serde_json::to_vec(&saved)?,serde_json::to_vec(&p)?);
+        assert_eq!(db.seq()?,seq);
+        assert_eq!(db.entry("file")?,old);
+        assert_eq!(security::identity(&live,false)?,current_id);
+        assert_eq!(security::acl_fingerprint(&live)?,current_acl);
+        assert_eq!(std::fs::read(&live)?,current);
+        assert!(!w.work.join(&backup_name).exists());
         drop(db);drop(w);t.disable_cleanup(false);
         Ok(())
     }

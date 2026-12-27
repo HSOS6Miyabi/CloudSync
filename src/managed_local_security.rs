@@ -232,9 +232,25 @@
    }
   }
   pub fn open_move_locked(p:&Path,create:bool)->Result<File>{
-   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE};
-   if !create{ordinary(p,false)?;}else{ordinary(p.parent().context("stage parent")?,true)?;}
-   let f=fs::OpenOptions::new().read(true).write(create).create_new(create).access_mode(FILE_GENERIC_READ|DELETE|if create{FILE_GENERIC_WRITE}else{0}).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+   use std::os::windows::io::FromRawHandle;
+   use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE}};
+   let f=if !create{
+    ordinary(p,false)?;
+    fs::OpenOptions::new().read(true).write(false).create_new(false).access_mode(FILE_GENERIC_READ|DELETE).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?
+   }else{
+    ordinary(p.parent().context("stage parent")?,true)?;
+    let owner=sid_string()?;
+    let descriptor:Vec<u16>=format!("O:{owner}").encode_utf16().chain(Some(0)).collect();
+    unsafe{
+     let mut sd=null_mut();
+     ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"cannot prepare current-user stage owner");
+     let _descriptor=Local(sd);
+     let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
+     let h=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL,null_mut());
+     if h==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into())}
+     File::from_raw_handle(h as _)
+    }
+   };
    let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe locked file");let _=locked_id(&f)?;locked_path_matches(&f,p)?;Ok(f)
   }
   // Private child creation only: set the current-user owner at CREATE_NEW.
@@ -570,6 +586,36 @@
   #[cfg(test)]
   pub(crate) fn fixture_create_owned_index_live_import(t:&tempfile::TempDir,bytes:&[u8])->Result<()>{
    fixture_create_owned_server_import_at(t,"files","file",bytes)
+  }
+  #[cfg(test)]
+  pub(crate) fn fixture_write_owned_file(p:&Path,bytes:&[u8])->Result<()>{
+   use std::io::Write;
+   use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,FILE_SHARE_WRITE};
+   let abs=if p.is_absolute(){p.to_path_buf()}else{std::path::absolute(p)?};
+   let mut f=match create_native_fresh_child(&abs,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL){
+    Ok(f)=>f,
+    Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{
+     fs::OpenOptions::new().write(true).truncate(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&abs)?
+    }
+    Err(e)=>return Err(e.into()),
+   };
+   f.write_all(bytes)?;f.sync_all()?;Ok(())
+  }
+  #[cfg(test)]
+  #[test]
+  fn open_move_locked_create_sets_current_user_owner_and_inherits_group_dacl()->Result<()>{
+   let t=tempfile::tempdir()?;
+   let dir=t.path().canonicalize()?.join("private-move-stage");
+   create_private(&dir)?;
+   let reference=tempfile::Builder::new().prefix("ref-").tempfile_in(&dir)?;
+   let expected_group_dacl=fixture_server_group_dacl(reference.as_file())?;
+   let target=dir.join("stage.tmp");
+   let f=open_move_locked(&target,true)?;
+   ensure!(fixture_server_owner_matches_user(&f)==Some(true),"open_move_locked(true) did not set current user owner");
+   ensure!(fixture_server_group_dacl(&f)?==expected_group_dacl,"open_move_locked(true) altered inherited group/DACL");
+   let _=acl_fingerprint_handle(&f)?;
+   delete_locked(&f)?;drop(f);reference.close()?;
+   Ok(())
   }
   // Three exact existing index fixtures create their own source under the
   // verified workspace work directory. No other work leaf is admitted.

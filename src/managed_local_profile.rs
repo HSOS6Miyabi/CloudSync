@@ -829,7 +829,7 @@ mod managed_preview_publisher_tests{
   let dir=session.execute(Action::MakeDirectory{path:"Projects/Docs".into(),expected:number(&parent,"generation")?})?;
   security::create_private(&workspace.join("Projects"))?;security::create_private(&workspace.join("Projects/Docs"))?;
   let relative="Projects/Docs/fixture.pdf";let source=workspace.join(relative);let raw=b"synthetic metadata bytes only, never rendered";
-  let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;f.write_all(raw)?;f.sync_all()?;drop(f);
+  security::fixture_write_owned_file(&source,raw)?;
   let put=session.execute(Action::Put{path:relative.into(),expected:number(&dir,"generation")?})?;assert_eq!(text(&put,"status")?,"committed");let generation=number(&put,"generation")?;
   let before_list=session.execute(Action::List)?;
   let repo=LocalManagedRepository::open(&repo_path,pubp.binding.clone(),&pubp.repo_id,&session.authority)?;
@@ -876,7 +876,7 @@ mod managed_preview_publisher_tests{
   security::create_private(&workspace.join("Projects"))?;security::create_private(&workspace.join("Projects").join("Docs"))?;
   let relative="Projects/Docs/fixture.png";let source_path=workspace.join("Projects").join("Docs").join("fixture.png");
   let mut raw=Cursor::new(Vec::new());image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(128,96,image::Rgb([81,43,121]))).write_to(&mut raw,image::ImageFormat::Png)?;
-  let raw=raw.into_inner();let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source_path)?;f.write_all(&raw)?;f.sync_all()?;drop(f);
+  let raw=raw.into_inner();security::fixture_write_owned_file(&source_path,&raw)?;
   let put=session.execute(Action::Put{path:relative.into(),expected:number(&second,"generation")?})?;
   ensure!(put.get("status").and_then(|v|v.as_str())==Some("committed"),"fixture source catalog commit");
   let generation=number(&put,"generation")?;

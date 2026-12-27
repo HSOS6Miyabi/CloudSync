@@ -894,11 +894,20 @@ impl Workspace {
         let history=crate::storage::independent_history_id(&a.backup).map(|id|self.work.join(format!("retired-{id}")));
         let history=history.filter(|_|a.old.kind=="file"&&!a.old.same(&a.new));
         if before.same(&a.new){
+            if a.old.kind=="file"&&a.old.same(&a.new)&&!a.old.file_key.is_empty()&&before.file_key!=a.old.file_key{
+                let staged_match=!a.stage.is_empty()&&fs::symlink_metadata(&stage).ok()
+                    .filter(|m|m.is_file()&&!m.file_type().is_symlink())
+                    .is_some_and(|m|file_key(&stage,&m)==before.file_key);
+                ensure!(staged_match||backup.exists(),"destination changed");
+            }
             // Never manufacture missing history after new bytes are already visible.
             if let Some(path)=&history{self.verify_prepared_history(path,&a.old)?;}
             return sync_dir(p.parent().unwrap())
         }
         ensure!(before.same(&a.old)||(!before.exists()&&(backup.exists()||a.old.kind=="dir")),"destination changed");
+        if history.is_none()&&before.kind=="file"&&a.old.kind=="file"&&!a.old.file_key.is_empty(){
+            ensure!(before.file_key==a.old.file_key,"destination changed");
+        }
         if a.new.kind=="file"{verify_file(&stage,&a.new)?;}
         if before.kind=="dir"{ensure!(a.new.kind!="dir","directory conflict");fs::remove_dir(&p)?;}
         if let Some(path)=&history{
@@ -1024,6 +1033,47 @@ mod independent_history_tests{
         assert_eq!(fs::read(&stage).unwrap(),replacement);
         assert_eq!(fs::read(&occupied).unwrap(),b"unrelated fixture");
         assert!(!w.work.join(backup).exists());
+    }
+    #[test]
+    fn apply_same_bytes_different_file_key_refuses_foreign_replacement(){
+        let parent=tempfile::tempdir().unwrap();let root=parent.path().join("root");
+        fs::create_dir(&root).unwrap();let state=parent.path().join("state");
+        let w=Workspace::open(&root,&state).unwrap();let source=root.join("sample");
+        let payload=b"identical bytes across replaced physical file";
+        fs::write(&source,payload).unwrap();
+        let old=w.inspect("sample",None,true).unwrap();
+        assert!(!old.file_key.is_empty());
+        let contender=root.join("contender.tmp");
+        fs::write(&contender,payload).unwrap();
+        fs::remove_file(&source).unwrap();
+        fs::rename(&contender,&source).unwrap();
+        let foreign=w.inspect("sample",None,true).unwrap();
+        assert!(foreign.same(&old)&&foreign.file_key!=old.file_key);
+
+        let stage_name=format!("restore-{}",new_id());
+        let stage=w.work.join(&stage_name);
+        fs::write(&stage,payload).unwrap();
+        let same_byte_apply=Apply{
+            path:"sample".into(),
+            old:old.clone(),
+            new:old.wire(),
+            stage:stage_name,
+            backup:format!("retired-{}",new_id()),
+        };
+        let err=w.apply(&same_byte_apply).expect_err("foreign same-byte file_key must not be accepted as unchanged");
+        assert!(format!("{err:#}").contains("destination changed"),"unexpected err: {err:#}");
+        assert_eq!(w.inspect("sample",None,true).unwrap().file_key,foreign.file_key);
+
+        let non_retired_delete=Apply{
+            path:"sample".into(),
+            old,
+            new:Entry::default(),
+            stage:String::new(),
+            backup:"rollback-non-retired.tmp".into(),
+        };
+        let err2=w.apply(&non_retired_delete).expect_err("foreign same-byte file_key must not be deleted");
+        assert!(format!("{err2:#}").contains("destination changed"),"unexpected err2: {err2:#}");
+        assert_eq!(fs::read(&source).unwrap(),payload);
     }
 }
 
