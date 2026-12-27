@@ -143,6 +143,7 @@ fs::path smokeDirectory;
 std::wstring smokeRetiredName;
 bool smokeCleanup=false;
 std::atomic_bool smokePassed{false};
+std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
 std::wstring shellMountPath,shellPinPath;
 bool shellOpenRequested=false,managedLocalSetupRequested=false,workspaceChooserRequested=false,workspaceBackgroundRequested=false,workspacePendingRecoveryRequested=false,freshWorkspaceSetupRequested=false,newWorkspaceNameRequested=false;std::wstring freshWorkspaceRoot,freshWorkspaceIndex;
@@ -8977,9 +8978,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         }
                     }
                 } registry;
-                struct TempCleanup{std::vector<fs::path> paths;~TempCleanup(){for(auto const& path:paths){std::error_code ec;fs::remove_all(path,ec);}}} temp;
-                // The owned server must be released before its temporary tree.
-                struct ServerProcess{HANDLE process=nullptr;~ServerProcess(){if(process){TerminateProcess(process,0);WaitForSingleObject(process,3000);CloseHandle(process);}}} smokeServer;
+                struct TempCleanup{std::vector<fs::path> paths;bool retain=false;~TempCleanup(){if(!retain)for(auto const& path:paths){std::error_code ec;fs::remove_all(path,ec);}}} temp;
+                // Release only the process created by this smoke. If its
+                // terminal state cannot be confirmed, retain the test tree.
+                struct ServerProcess{
+                    TempCleanup& temp;HANDLE process=nullptr;DWORD pid=0;
+                    bool stop() noexcept {
+                        if(!process)return true;
+                        if(WaitForSingleObject(process,0)==WAIT_TIMEOUT)TerminateProcess(process,0);
+                        bool stopped=WaitForSingleObject(process,3000)==WAIT_OBJECT_0;
+                        if(!stopped){temp.retain=true;smokeRetainDirectory.store(true);}
+                        CloseHandle(process);process=nullptr;pid=0;return stopped;
+                    }
+                    ~ServerProcess(){stop();}
+                } smokeServer{temp};
                 auto tempRoot=smokeDirectory/(L"cloudsync-wizard-smoke-"+std::to_wstring(GetCurrentProcessId()));
                 std::error_code tempEc;fs::create_directories(tempRoot);
                 temp.paths.push_back(tempRoot);
@@ -9150,6 +9162,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(setupWizard->active()||load_setting(L"SetupWizardSkipped")!=L"1"||!load_setting(L"SetupWizardCompleted").empty()||wizard_should_auto_open())
                     throw std::runtime_error("wizard Skip did not persist SetupWizardSkipped or still auto-opens");
                 // Real local server: rejected token -> success -> connect -> Result -> Done.
+                wchar_t census[16]{};
+                auto censusLength=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
+                bool testBusy=censusLength==4&&std::wstring_view(census)==L"busy";
+                bool testIdle=censusLength==4&&std::wstring_view(census)==L"idle";
+                if(testBusy){
+                    // The isolated runner must be idle immediately before our
+                    // own server starts. Never stop an unrelated process.
+                    if(workspace_retirement::check_idle()!=S_OK)
+                        throw std::runtime_error("Busy fixture requires an initially idle machine census");
+                    trace("smoke: busy witness admission initially idle");
+                }
                 auto port=setup_ui::pick_free_loopback_port();if(!port)throw std::runtime_error("wizard smoke could not reserve a loopback port");
                 auto serverExe=(executable_dir()/L"cloudsync.exe").wstring();
                 if(!fs::is_regular_file(fs::path(serverExe)))throw std::runtime_error("wizard smoke requires cloudsync.exe beside the desktop executable");
@@ -9162,7 +9185,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(!CreateProcessW(serverExe.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&startup,&info))
                         throw std::runtime_error("wizard smoke could not start the local CloudSync server");
                     if(!env.empty())SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));
-                    smokeServer.process=info.hProcess;CloseHandle(info.hThread);
+                    smokeServer.process=info.hProcess;smokeServer.pid=info.dwProcessId;CloseHandle(info.hThread);
                 }
                 bool serverReady=false;
                 for(int i=0;i<150&&!serverReady;++i){
@@ -9210,10 +9233,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Safety||!toggleOn(setupWizard->delete_toggle())||setupWizard->delete_toggle().IsEnabled()||!setupWizard->conflict_keep_both())
                     throw std::runtime_error("wizard Server Safety step did not show fixed mirror deletion plus keep-both");
-                wchar_t census[16]{};
-                auto censusLength=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
-                bool testBusy=censusLength==4&&std::wstring_view(census)==L"busy";
-                bool testIdle=censusLength==4&&std::wstring_view(census)==L"idle";
                 if(testBusy||testIdle)setupWizard->on_demand_toggle().IsOn(false);
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Review)throw std::runtime_error("wizard Server flow did not reach Review");
@@ -9308,11 +9327,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 if(child){stop_agent(false);for(int i=0;i<160&&child;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}}
                 if(child)throw std::runtime_error("wizard smoke synchronization agent did not stop");
-                if(!testBusy&&smokeServer.process){TerminateProcess(smokeServer.process,0);WaitForSingleObject(smokeServer.process,3000);CloseHandle(smokeServer.process);smokeServer.process=nullptr;}
+                if(!testBusy&&!smokeServer.stop())throw std::runtime_error("Owned loopback server stop unconfirmed; fixture retained");
                 if(testBusy||testIdle){
                     auto require_busy_witness=[&](){
                         if(!testBusy)return;
-                        if(!smokeServer.process||!GetProcessId(smokeServer.process)||WaitForSingleObject(smokeServer.process,0)!=WAIT_TIMEOUT)
+                        if(!smokeServer.process||!smokeServer.pid||GetProcessId(smokeServer.process)!=smokeServer.pid||WaitForSingleObject(smokeServer.process,0)!=WAIT_TIMEOUT)
                             throw std::runtime_error("Owned loopback busy witness unavailable");
                         if(retirement_preflight(L"smoke-unregistered")!=RetirementPreflight::busy)
                             throw std::runtime_error("Busy retirement check missed the live owned loopback server");
@@ -9405,6 +9424,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }else if(!replacement.empty())throw std::runtime_error("Busy workspace name reused");
                     trace(testBusy?"smoke: busy workspace name retained":"smoke: name reused with separate identity");
                     trace(testBusy?"smoke: removal cancelled then blocked, files kept, index unchanged":"smoke: removal cancelled then retired, files kept, index unchanged");
+                }
+                if(testBusy){
+                    if(!smokeServer.stop())throw std::runtime_error("Owned loopback server stop unconfirmed; fixture retained");
+                    trace("smoke: owned busy witness terminal confirmed");
                 }
                 trace("wizard smoke: completed");
             }
@@ -9854,7 +9877,7 @@ struct SmokeIsolation {
     }
     ~SmokeIsolation(){
         if(ownsKey)RegDeleteTreeW(HKEY_CURRENT_USER,baseSettings.c_str());
-        if(ownsDirectory){std::error_code ec;fs::remove_all(smokeDirectory,ec);}
+        if(ownsDirectory&&!smokeRetainDirectory.load()){std::error_code ec;fs::remove_all(smokeDirectory,ec);}
     }
 };
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){

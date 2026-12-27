@@ -84,8 +84,11 @@ try {
     if ((Get-Content -LiteralPath $trace) -cnotcontains 'smoke: reconnect rejected replacement before saving settings or clearing stop marker') {
         throw 'Missing reconnect binding and stop marker proof'
     }
-    if ($Expected -eq 'busy' -and (Get-Content -LiteralPath $trace) -cnotcontains 'smoke: owned loopback server held for busy retirement') {
-        throw 'Missing owned live busy witness'
+    if ($Expected -eq 'busy') {
+        $busyTrace=@(Get-Content -LiteralPath $trace)
+        foreach ($proof in 'smoke: busy witness admission initially idle','smoke: owned loopback server held for busy retirement','smoke: owned busy witness terminal confirmed') {
+            if ($busyTrace -cnotcontains $proof) { throw 'Missing owned live busy witness or terminal proof' }
+        }
     }
     $outcome=if ($Expected -eq 'busy') {'blocked'} else {'retired'}
     $marker="smoke: removal cancelled then $outcome, files kept, index unchanged"
