@@ -407,6 +407,13 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         dl_dir_samples.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 == remote_payload.len() as u64),
         "folder download progress must advance monotonically against exact file size: {dl_dir_samples:?}"
     );
+    // Explorer can clear the transfer flag asynchronously after the last read.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cloud::shell_read_sync_flags(&dl_file).unwrap().unwrap_or(0) & 0x04 != 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     assert_eq!(cloud::shell_read_sync_flags(&dl_file).unwrap().unwrap_or(0) & 0x04, 0);
     assert_eq!(cloud::shell_read_transfer_progress(&dl_file).unwrap(), None);
     assert_eq!(cloud::shell_read_transfer_progress(&dl_dir).unwrap(), None);
