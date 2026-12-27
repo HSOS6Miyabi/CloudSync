@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory=$true)][string]$OutputDirectory)
+param([Parameter(Mandatory=$true)][string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
@@ -88,6 +88,11 @@ function New-VerbIcon([int]$Size,[string]$Kind,[string]$Theme){
     $ink=if($Theme -eq 'dark'){[Drawing.Color]::FromArgb(236,237,239)}else{[Drawing.Color]::FromArgb(37,43,49)}
     $Style='A'
         $stroke=if($Size -le 20){2.15*256/24}elseif($Style -eq 'A'){20}else{19}
+        if($Kind -in @('include','exclude')){
+            $g.ResetTransform()
+            $edge=52-$stroke/2
+            Set-ExplorerBounds $g $canvas $edge $edge (152+$stroke) (152+$stroke)
+        }
         $pen=Pen $ink $stroke
         $fill=[Drawing.SolidBrush]::new($ink)
         try {
@@ -203,9 +208,20 @@ function EColor($s){[Drawing.ColorTranslator]::FromHtml($s)}
 function EPen($s,[single]$w=1.65){$p=[Drawing.Pen]::new((EColor $s),$w);$p.StartCap=$p.EndCap=[Drawing.Drawing2D.LineCap]::Round;$p.LineJoin=[Drawing.Drawing2D.LineJoin]::Round;return $p}
 function ELine($g,$pen,$points){$g.DrawLines($pen,[Drawing.PointF[]]$points)}
 function ECircle($g,$pen){$g.DrawEllipse($pen,2.25,2.25,15.5,15.5)}
+# Explorer supplies the gap between slots. Fit the complete stroked outline
+# to the icon canvas before downsampling, without a second inset.
+function Set-ExplorerBounds($g,$canvas,$x,$y,$width,$height){
+    $g.ScaleTransform([single]($canvas/$width),[single]($canvas/$height))
+    $g.TranslateTransform([single](-$x),[single](-$y))
+}
 function New-ExplorerStateIcon([string]$Kind,[int]$Size){
  $canvas=$Size*6;$big=[Drawing.Bitmap]::new($canvas,$canvas,[Drawing.Imaging.PixelFormat]::Format32bppArgb);$g=[Drawing.Graphics]::FromImage($big);$g.Clear([Drawing.Color]::Transparent)
- $g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias;$g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality;$g.ScaleTransform([single]($canvas/20),[single]($canvas/20))
+ $g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias;$g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+ switch($Kind){
+  'conflict'{Set-ExplorerBounds $g $canvas 1.075 1.675 17.85 16.25}
+  'syncing'{Set-ExplorerBounds $g $canvas 1.675 2.975 16.65 14.05}
+  default{Set-ExplorerBounds $g $canvas 1.425 1.425 17.15 17.15}
+ }
  $color=switch($Kind){'permanent-error'{'#CF4551'}'conflict'{'#B5840B'}'syncing'{'#2584CF'}'synced'{'#258854'}'retry'{'#5D7C99'}default{'#737E8A'}}
  $p=EPen $color
  try{
@@ -239,7 +255,12 @@ function New-ProcessorIcon([string]$Kind,[int]$Size) {
         $big=[Drawing.Bitmap]::new($canvas,$canvas,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
         $g=[Drawing.Graphics]::FromImage($big);$g.Clear([Drawing.Color]::Transparent)
         $g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias;$g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        $g.ScaleTransform([single]($canvas/24.0),[single]($canvas/24.0))
+        switch($Kind){
+            'crypt'    {Set-ExplorerBounds $g $canvas 5 2 14 19}
+            'compress' {Set-ExplorerBounds $g $canvas 3 3 18 18}
+            'pack'     {Set-ExplorerBounds $g $canvas 4 3 16 18}
+            'preview'  {Set-ExplorerBounds $g $canvas 3 4 18 16}
+        }
         $pen=Pen ([Drawing.Color]::FromArgb(119,119,119)) 2
         switch ($Kind) {
             'crypt' {
@@ -273,13 +294,31 @@ function New-ProcessorIcon([string]$Kind,[int]$Size) {
     }
 }
 
+function Assert-ExplorerBounds([Drawing.Bitmap]$Image,[string]$Name){
+    $last=$Image.Width-1
+    $left=$right=$top=$bottom=0
+    for($i=0;$i -le $last;$i++){
+        $left+=$Image.GetPixel(0,$i).A
+        $right+=$Image.GetPixel($last,$i).A
+        $top+=$Image.GetPixel($i,0).A
+        $bottom+=$Image.GetPixel($i,$last).A
+    }
+    if(!$left -or !$right -or !$top -or !$bottom){
+        throw "Empty Explorer icon edge in $Name at $($Image.Width) px"
+    }
+}
+
 function Write-IconSet([string]$Name,[string]$Kind) {
     $sizes=@(16,20,24,32,48,64,128,256)
     $images=@()
     foreach($size in $sizes){
         $bitmap=if($Kind -eq 'app'){New-CloudIcon $size}elseif($Kind.StartsWith('state:')){New-StateIcon $Kind.Substring(6) $size}elseif($Kind.StartsWith('explorer:')){New-ExplorerStateIcon $Kind.Substring(9) $size}elseif($Kind.StartsWith('processor:')){New-ProcessorIcon $Kind.Substring(10) $size}else{$verb=$Kind.Split(':');New-VerbIcon $size $verb[0] $verb[1]}
         $ms=[IO.MemoryStream]::new()
-        try{$bitmap.Save($ms,[Drawing.Imaging.ImageFormat]::Png);$images+=,$ms.ToArray()}finally{$ms.Dispose();$bitmap.Dispose()}
+        try{
+            if($Kind -match '^(explorer:|processor:|include:|exclude:)'){
+                Assert-ExplorerBounds $bitmap $Name
+            }
+            $bitmap.Save($ms,[Drawing.Imaging.ImageFormat]::Png);$images+=,$ms.ToArray()}finally{$ms.Dispose();$bitmap.Dispose()}
     }
     $stream=[IO.File]::Create((Join-Path $OutputDirectory $Name))
     $writer=[IO.BinaryWriter]::new($stream)

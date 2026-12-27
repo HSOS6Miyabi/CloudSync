@@ -95,6 +95,18 @@ fn run_phase(base: &Path, second: bool) -> Result<bool> {
         eprintln!("reconnect={second} item={name} id={original} wrote={wrote} states={ids:?}");
         ensure!(ids == [1, 3, 4, 5, 6]);
         if second {
+            // Match service_policy before publishing the custom scope badge.
+            use std::os::windows::ffi::OsStrExt;
+            unsafe extern "C" {
+                fn cs_cache_policy(path: *const u16, id: *const u8, len: u32, action: i32) -> i32;
+            }
+            let path: Vec<_> = item.as_os_str().encode_wide().chain([0]).collect();
+            let hr = unsafe { cs_cache_policy(path.as_ptr(), std::ptr::null(), 0, 1) };
+            ensure!(hr >= 0, "exclude {name}: {hr:#x}");
+            ensure!(cloud::placeholder_is_excluded(&item)? == Some(true));
+            cloud::shell_sync_status(&item, cloud::ShellSyncState::Excluded);
+            let flags = cloud::shell_read_sync_flags(&item)?.unwrap_or_default();
+            ensure!(flags & 0x104 == 0x100, "excluded {name} flags={flags:#x}");
             ensure!(queue.publish_item(
                 &root,
                 &state,

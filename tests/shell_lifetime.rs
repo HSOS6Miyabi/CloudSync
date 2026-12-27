@@ -93,12 +93,17 @@ fn explorer_volatile_five_status_and_progress_roundtrip() {
     let base_conflict = cloud::shell_read_sync_flags(&conflict).unwrap().unwrap_or(0);
     let base_progress = cloud::shell_read_sync_flags(&progress).unwrap().unwrap_or(0);
 
+    cloud::shell_transfer_progress(&excluded, 1, 2, true).unwrap();
     cloud::shell_sync_status(&excluded, cloud::ShellSyncState::Excluded);
     cloud::shell_sync_status(&perm_err, cloud::ShellSyncState::PermanentError);
     cloud::shell_sync_status(&conflict, cloud::ShellSyncState::Conflict);
     cloud::shell_transfer_progress(&progress, 524_288, 1_048_576, true).unwrap();
 
-    assert_eq!(cloud::shell_read_sync_flags(&excluded).unwrap(), Some(base_excluded | 0x100));
+    assert_eq!(cloud::shell_read_sync_flags(&excluded).unwrap(), Some((base_excluded | 0x100) & !0x04));
+    assert_eq!(cloud::shell_read_transfer_progress(&excluded).unwrap(), None);
+    cloud::shell_transfer_progress(&excluded, 2, 3, true).unwrap();
+    assert_eq!(cloud::shell_read_sync_flags(&excluded).unwrap(), Some((base_excluded | 0x100) & !0x04));
+    assert_eq!(cloud::shell_read_transfer_progress(&excluded).unwrap(), None);
     assert_eq!(cloud::shell_read_sync_flags(&perm_err).unwrap(), Some(base_perm_err | 0x10));
     assert_eq!(cloud::shell_read_sync_flags(&conflict).unwrap(), Some(base_conflict | 0x80));
     assert_eq!(cloud::shell_read_sync_flags(&progress).unwrap(), Some(base_progress | 0x04));

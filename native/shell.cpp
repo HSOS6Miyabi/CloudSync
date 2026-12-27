@@ -121,12 +121,12 @@ struct PropertyValue{
 };
 constexpr UINT32 progress_flags(UINT32 prior,bool active){
     const UINT32 transfer=static_cast<UINT32>(STS_TRANSFERRING);
-    return active?(prior|transfer):(prior&~transfer);
+    return active && !(prior&STS_EXCLUDED)?(prior|transfer):(prior&~transfer);
 }
 constexpr UINT32 feedback_flags(UINT32 prior,int state){
     switch(state){
         case 0:return progress_flags(prior,false); // no ownership proof for older diagnostics
-        case 1:return prior|STS_EXCLUDED;
+        case 1:return progress_flags(prior|STS_EXCLUDED,false);
         case 2:return prior|STS_HASERROR;
         case 3:case 4:return prior|STS_HASWARNING;
         case 5:return prior&~static_cast<UINT32>(STS_EXCLUDED); // verified reinclusion only
@@ -134,7 +134,8 @@ constexpr UINT32 feedback_flags(UINT32 prior,int state){
     }
 }
 static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,true)
-              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING));
+              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_TRANSFERRING|STS_HASERROR,1)==(STS_EXCLUDED|STS_HASERROR));
 static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING,false)
               ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
 static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING,0)
@@ -605,10 +606,10 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         winrt::com_ptr<IShellItem2> item;
         auto store=volatile_properties(path,&item);
         PropertyValue progress,status;
-        const auto wire=transfer_property_progress(completed,total,active!=0);
+        const UINT32 before=existing_sync_flags(store.get());
+        const auto wire=transfer_property_progress(completed,total,active!=0 && !(before&STS_EXCLUDED));
         UINT64 values[]{wire.current,wire.maximum};
         check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
-        const UINT32 before=existing_sync_flags(store.get());
         const UINT32 after=progress_flags(before,active!=0);
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(transfer_progress_key,progress.value));
@@ -628,6 +629,12 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
         auto store=volatile_properties(path,&item);
         const UINT32 before=existing_sync_flags(store.get());
         const UINT32 after=feedback_flags(before,state);
+        if(state==1){
+            PropertyValue cleared;
+            UINT64 zero[]{0,0};
+            check_hresult(InitPropVariantFromUInt64Vector(zero,2,&cleared.value));
+            check_hresult(store->SetValue(transfer_progress_key,cleared.value));
+        }
         PropertyValue status;
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
