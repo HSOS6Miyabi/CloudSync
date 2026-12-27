@@ -99,19 +99,42 @@ public static class CsInstalledCfFixtureNative {
     function Run-FixtureCli([string[]]$Arguments,[string]$Tag){
         $stdout=Join-Path $EvidenceDirectory "$Tag.stdout";$stderr=Join-Path $EvidenceDirectory "$Tag.stderr"
         if((Test-Path -LiteralPath $stdout) -or (Test-Path -LiteralPath $stderr)){throw 'Fixture log collision'}
-        $envs=@{};$map=FixtureEnvironment;foreach($key in $map.Keys){$envs[$key]=$map[$key]}
-        $quoted=($Arguments|ForEach-Object {Quote-Own $_}) -join ' '
-        $p=Start-Process -FilePath $agent -ArgumentList $quoted -WorkingDirectory $fixture -UseNewEnvironment -Environment $envs -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+        if((Get-FileHash -LiteralPath $agent).Hash -cne $agentHash){throw 'Installed agent changed'}
+        # The old Start-Process -UseNewEnvironment -Environment launch reached
+        # the installed CLI without its synthetic token on both architectures.
+        # Use one explicit environment block; never inherit a real account or
+        # add fixture credentials to the argument list or diagnostic receipt.
+        $psi=[Diagnostics.ProcessStartInfo]::new($agent)
+        $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.WorkingDirectory=$fixture
+        $psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
+        $psi.Environment.Clear();$map=FixtureEnvironment
+        foreach($key in $map.Keys){$psi.Environment[[string]$key]=[string]$map[$key]}
+        if($token.Length-ne32-or$psi.Environment['CLOUDSYNC_TOKEN']-cne$token-or$psi.Environment.Count-ne$map.Count-or$psi.Environment['LOCALAPPDATA']-cne$app){throw 'Explicit synthetic fixture environment did not qualify'}
+        foreach($arg in $Arguments){$psi.ArgumentList.Add($arg)}
+        $outFile=$null;$errFile=$null;$p=$null;$drained=$false
         try{
+            $outFile=[IO.File]::Open($stdout,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+            $errFile=[IO.File]::Open($stderr,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+            $p=[Diagnostics.Process]::Start($psi);if(!$p){throw 'Fixture process not created'}
             $null=$p.Handle;$birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
-            [void](Write-OwnJson "$Tag-start.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;stdout=$stdout;stderr=$stderr}))
+            $outTask=$p.StandardOutput.BaseStream.CopyToAsync($outFile);$errTask=$p.StandardError.BaseStream.CopyToAsync($errFile)
+            [void](Write-OwnJson "$Tag-start.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;stdout=$stdout;stderr=$stderr;syntheticEnvironmentQualified=$true}))
             if(!$p.WaitForExit(180000)){
                 [void](Write-OwnJson "$Tag-timeout-HOLD.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;stdout=$stdout;stderr=$stderr;noForce=$true;naturalExit=$null}))
                 throw "Fixture process timed out $Tag; no force"
             }
+            if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask,$errTask),5000)){
+                [void](Write-OwnJson "$Tag-stream-HOLD.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;natural=$true;exit=$p.ExitCode;streamsDrained=$false;noForce=$true}))
+                throw 'Fixture terminal streams not drained; preserve evidence'
+            }
+            $outFile.Flush($true);$errFile.Flush($true);$outFile.Dispose();$errFile.Dispose();$drained=$true
             [void](Write-OwnJson "$Tag-terminal.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;exit=$p.ExitCode;natural=$true;stdout=File-Pin $stdout;stderr=File-Pin $stderr}))
             return [pscustomobject]@{Code=$p.ExitCode;Out=[IO.File]::ReadAllText($stdout);Err=[IO.File]::ReadAllText($stderr)}
-        }finally{$p.Dispose()}
+        }finally{
+            # Do not deliberately close a live child's capture pipes or force
+            # a terminal. On timeout the held process/streams are unresolved.
+            if(!$p -or $drained){if($outFile){$outFile.Dispose()};if($errFile){$errFile.Dispose()};if($p){$p.Dispose()}}
+        }
     }
     function Quote-Own([string]$s){if($s.Contains('"') -or $s.Contains([char]0) -or $s.EndsWith('\')){throw 'Unsafe fixture argument'};return '"'+$s+'"'}
     function Start-OwnServer([int]$Port,[string]$Phase){
