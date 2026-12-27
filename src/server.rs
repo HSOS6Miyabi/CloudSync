@@ -2788,3 +2788,49 @@ fn ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change()->
     drop(server);t.disable_cleanup(false);
     Ok(())
 }
+#[cfg(test)]
+#[test]
+fn ordinary_quota_accounting_mismatch_rejects_before_reservation()->Result<()>{
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir()?;let root=t.path().join("files");let state=t.path().join("state");
+    fs::create_dir(&root)?;
+    let old=b"existing ordinary version";
+    #[cfg(windows)]
+    crate::managed_local_security::fixture_create_owned_server_import(&t,old)?;
+    #[cfg(not(windows))]
+    fs::write(root.join("item.bin"),old)?;
+    let neighbor=root.join("neighbor.bin");fs::write(&neighbor,b"keep")?;
+    let policy=crate::storage::Policy{workspace_bytes:16,staging_bytes:5,..Default::default()};
+    let owner=Server::open_with_policy(&root,&state,"ordinary-quota-mismatch".into(),policy.clone())?;
+    let (epoch,base,seq,actual_used)={
+        let db=owner.db.lock().unwrap();let e=db.entry("item.bin")?;
+        ensure!(e.size==old.len() as u64,"wrong fixture indexed size");
+        let used=crate::storage::live(&db)?;
+        ensure!(used>policy.workspace_bytes,"expected existing over-quota workspace");
+        crate::storage::check_live(&db,&policy,e.size,1)?;
+        ensure!(crate::storage::check_live(&db,&policy,0,1).is_err(),"over-quota growth allowed");
+        db.db.execute("UPDATE usage SET bytes=1 WHERE id=1",[])?;
+        (db.epoch()?,e,db.seq()?,used)
+    };
+    let manifest=manifest(&b"new"[..])?;
+    let mutation=Mutation{id:digest(b"quota mismatch operation"),path:"item.bin".into(),epoch,basis:base.revision,entry:manifest.entry()};
+    let error=owner.prepare_upload(Upload{mutation:mutation.clone(),manifest}).err().context("mismatched quota accepted")?;
+    ensure!(error.to_string()=="workspace usage accounting differs; retain existing data","quota guard did not stop before reservation: {error}");
+    ensure!(!owner.upload_path(&mutation.id)?.exists()&&!owner.upload_info(&mutation.id)?.exists(),"reservation artifacts created");
+    {
+        let db=owner.db.lock().unwrap();
+        ensure!(db.entry("item.bin")?==base&&db.seq()?==seq&&db.pending()?.is_none()&&db.receipt(&mutation)?.is_none(),"indexed baseline or receipt changed");
+        ensure!(crate::storage::live(&db)?==1,"inconsistent usage silently repaired");
+        db.db.execute("UPDATE usage SET bytes=?1 WHERE id=1",[actual_used as i64])?;
+    }
+    let stage=owner.w.work.join(format!("restore-{}","a".repeat(32)));
+    fs::write(&stage,b"12345678")?;
+    ensure!(crate::storage::staging(&owner.w)?==8,"unexpected staging fixture usage");
+    crate::storage::check_stage(&owner.w,&policy,8,7)?;
+    ensure!(crate::storage::check_stage(&owner.w,&policy,8,9).is_err(),"over-quota stage growth allowed");
+    let err=crate::storage::check_stage(&owner.w,&policy,9,3).err().context("inconsistent stage usage admitted")?;
+    ensure!(err.to_string()=="staging usage accounting differs; retain existing data","wrong stage guard error");
+    ensure!(fs::read(&stage)?==b"12345678"&&fs::read(root.join("item.bin"))?==old&&fs::read(&neighbor)?==b"keep","fixture data changed");
+    Ok(())
+}

@@ -315,7 +315,7 @@ pub fn live(db:&Index)->Result<u64>{Ok(db.db.query_row("SELECT bytes FROM usage 
 pub fn check_live(db:&Index,policy:&Policy,removed:u64,added:u64)->Result<()>{
     if policy.workspace_bytes==0{return Ok(());}
     let used=live(db)?;
-    let target=used.saturating_sub(removed).checked_add(added).context("workspace size overflow")?;
+    let target=used.checked_sub(removed).context("workspace usage accounting differs; retain existing data")?.checked_add(added).context("workspace size overflow")?;
     ensure!(target<=policy.workspace_bytes||target<=used,"workspace storage quota exceeded");
     Ok(())
 }
@@ -336,7 +336,7 @@ pub fn staging(w:&Workspace)->Result<u64>{
 pub fn check_stage(w:&Workspace,policy:&Policy,previous:u64,requested:u64)->Result<()>{
     if policy.staging_bytes==0{return Ok(());}
     let used=staging(w)?;
-    let next=used.saturating_sub(previous).checked_add(requested).context("staging size overflow")?;
+    let next=used.checked_sub(previous).context("staging usage accounting differs; retain existing data")?.checked_add(requested).context("staging size overflow")?;
     ensure!(next<=policy.staging_bytes||next<=used,"staging storage quota exceeded");Ok(())
 }
 pub fn usage(w:&Workspace,db:&Index)->Result<Usage>{
