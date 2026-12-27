@@ -199,6 +199,13 @@ impl Keys{
  /// Read names and kinds from the ordinary local workspace and authenticated
  /// remote catalog. This separate observation does not hydrate or apply scope.
  pub fn workspace_selection_tree_json(&self,parent:&str,expected:Option<&ManagedWorkspaceContext>,offset:usize,page_size:usize)->Result<serde_json::Value>{
+    Ok(serde_json::to_value(self.workspace_selection_tree_page(parent,expected,offset,page_size)?)?)
+ }
+ /// Additive proof envelope with canonical Rust path keys for native display.
+ pub fn workspace_selection_tree_proof_json(&self,parent:&str,expected:Option<&ManagedWorkspaceContext>,offset:usize,page_size:usize)->Result<serde_json::Value>{
+    managed_workspace_tree::page_proof(self.workspace_selection_tree_page(parent,expected,offset,page_size)?,offset)
+ }
+ fn workspace_selection_tree_page(&self,parent:&str,expected:Option<&ManagedWorkspaceContext>,offset:usize,page_size:usize)->Result<managed_workspace_tree::Page>{
     let(state,profile)=existing_profile(&self.state)?;
     ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
     let(p,k,a)=(&self.profile,&self.keys,&self.authority);
@@ -215,7 +222,7 @@ impl Keys{
     ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
     a.work_ok()?;
     ensure!(object.catalog_latest(&k.catalog)?==g,"managed workspace catalog changed");
-    Ok(serde_json::to_value(page)?)
+    Ok(page)
  }
  /// Pure dry-run of recursive choices against an exact workspace/catalog
  /// observation. Local-only choices remain inactive; no persisted policy is changed.
@@ -235,6 +242,13 @@ impl Keys{
     a.work_ok()?;
     ensure!(object.catalog_latest(&k.catalog)?==g,"managed workspace catalog changed");
     Ok(preview)
+ }
+ /// Additive read-only envelope binds the exact bounded draft bytes supplied by
+ /// the CLI to the canonical selection from the existing authenticated preview.
+ pub fn preview_workspace_selection_proof(&self,submitted:&[u8])->Result<serde_json::Value>{
+    ensure!(submitted.len()<=1024*1024,"managed workspace draft input exceeds limit");
+    let draft:ManagedWorkspaceSelectionDraft=serde_json::from_slice(submitted).map_err(|_|anyhow::anyhow!("invalid managed workspace draft JSON"))?;
+    managed_workspace_tree::preview_proof(self.preview_workspace_selection(draft)?,submitted)
  }
  fn selection_context_for(&self,generation:u64)->Result<ManagedSelectionContext>{
    ensure!(generation>0,"managed selection catalog missing");

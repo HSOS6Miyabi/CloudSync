@@ -128,6 +128,59 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  },
  "profiled-sync-a"=>{let (report,counts)=super::managed_sync::with_sync_counts(||run(&a,Action::SyncOnce)).unwrap();serde_json::json!({"report":report,"counts":counts})},
  "sync-b"=>run(&b,Action::SyncOnce).unwrap(),
+ "scoped-files-b"=>{
+   let s=ManagedSession::open(&b).unwrap();
+   serde_json::to_value(s.fixture_sync_once_scoped_files(crate::allow_roots::Selection::Only(vec!["Included".into()])).unwrap()).unwrap()
+ },
+ "scoped-dirs-b"|"scope-pending-dir-b"|"scope-moved-dir-b"=>{
+   let s=ManagedSession::open(&b).unwrap();
+   let selection=crate::allow_roots::Selection::Only(vec!["Included".into(),"LocalTransit/Included".into(),"RemoteTransit/Included".into()]);
+   let result=s.fixture_sync_once_scoped_directories(selection);
+   if mode=="scope-pending-dir-b"{serde_json::json!({"held":result.err().is_some_and(|e|e.to_string()=="managed scope affects unresolved upload")})}
+   else if mode=="scope-moved-dir-b"{serde_json::json!({"held":result.err().is_some_and(|e|e.to_string()=="scoped file fixture local path changed")})}
+   else{serde_json::to_value(result.unwrap()).unwrap()}
+ },
+ "put-legacy-implicit-a"=>{
+   let s=ManagedSession::open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();
+   s.execute(Action::Put{path:"LegacyImplicit/Child/legacy.txt".into(),expected:g}).unwrap()
+ },
+ "put-legacy-transit-a"=>{
+   let s=ManagedSession::open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();
+   let omitted=s.execute(Action::Put{path:"LegacyTransit/Omitted/hidden.txt".into(),expected:g}).unwrap();
+   assert_eq!(omitted["status"],"committed");
+   let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();
+   let dir=s.execute(Action::MakeDirectory{path:"LegacyTransit/Included".into(),expected:g}).unwrap();
+   s.execute(Action::Put{path:"LegacyTransit/Included/admitted.txt".into(),expected:dir["generation"].as_u64().unwrap()}).unwrap()
+ },
+ "scoped-implicit-hold-b"|"scoped-implicit-transit-b"=>{
+   let s=ManagedSession::open(&b).unwrap();let selection=crate::allow_roots::Selection::Only(vec![if mode=="scoped-implicit-hold-b"{"LegacyImplicit".into()}else{"LegacyTransit/Included".into()}]);
+   let result=s.fixture_sync_once_scoped_directories(selection);
+   if mode=="scoped-implicit-hold-b"{serde_json::json!({"held":result.err().is_some_and(|e|e.to_string()=="scoped directory fixture admitted remote directory lacks explicit proof")})}
+   else{serde_json::to_value(result.unwrap()).unwrap()}
+ },
+
+ "scope-dir-fail-remote-b"|"scope-dir-fail-local-b"=>{
+   let s=ManagedSession::open(&b).unwrap();
+   let selection=crate::allow_roots::Selection::Only(vec!["LocalTransit/Included".into(),"RemoteTransit/Included".into()]);
+   let remote=mode=="scope-dir-fail-remote-b";
+   let path=if remote{"LocalTransit/Included"}else{"RemoteTransit/Included"};
+   serde_json::to_value(s.fixture_sync_once_scoped_directory_failure(selection,path,remote).unwrap()).unwrap()
+ },
+
+ "stage-scoped-excluded-b"=>{
+   let s=ManagedSession::open(&b).unwrap();s.fixture_stage_new_upload_before_candidate("Excluded/file.txt").unwrap();serde_json::json!({"staged":true})
+ },
+
+ "scope-pending-a"=>{
+   let s=ManagedSession::open(&a).unwrap();
+   let err=s.fixture_sync_once_scoped_files(crate::allow_roots::Selection::Only(vec!["Included".into()])).err().unwrap();
+   serde_json::json!({"held":err.to_string()=="managed scope affects unresolved upload"})
+ },
+ "stage-scoped-excluded-a"=>{
+   let s=ManagedSession::open(&a).unwrap();
+   s.fixture_stage_new_upload_before_candidate("Excluded/file.txt").unwrap();
+   serde_json::json!({"staged":true})
+ },
  "interrupt-first-upload-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_interrupt_upload_after_candidate("first-new.txt").unwrap();serde_json::json!({"interrupted_upload":true})},
  "interrupt-upload-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_interrupt_upload_after_candidate("course/file.txt").unwrap();serde_json::json!({"interrupted_upload":true})},
  "stage-before-candidate-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_stage_new_upload_before_candidate("course/file.txt").unwrap();serde_json::json!({"staged":true})},
@@ -193,6 +246,188 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  assert!(!wb.join(".cloudsync-managed-state/index.sqlite").exists());
  println!("MANAGED_WORKSPACE_TREE_READ_ONLY root={}",r.display());
 }
+#[test]fn managed_scoped_file_fixture_preserves_excluded_bytes_and_pending_anchor(){
+ let r=fixture_root(true);worker(&r,"init-a");
+ let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+ for d in ["Included","Excluded"]{fs::create_dir(wa.join(d)).unwrap();write_owned(wa.join(d).join("file.txt"),b"old original").unwrap();}
+ assert_eq!(worker(&r,"sync-a")["uploaded"],2);
+ worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],2);
+ let excluded_b=wb.join("Excluded/file.txt");let included_b=wb.join("Included/file.txt");
+ let index=wb.join(".cloudsync-managed-state/index.sqlite");
+ let baseline=|path:&Path,key:&str|->(String,String,i64,Option<String>){
+   let db=rusqlite::Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+   db.query_row("SELECT logical_id,digest,size,local_id FROM baseline WHERE k=?1",[key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+ };
+ let excluded_anchor=baseline(&index,"excluded/file.txt");let included_anchor=baseline(&index,"included/file.txt");
+ // Update A in place with stable path identities. B's scoped file pass may
+ // adopt/download Included, but may never observe Excluded content.
+ write_owned(wa.join("Included/file.txt"),b"new included remote").unwrap();
+ write_owned(wa.join("Excluded/file.txt"),b"new excluded remote").unwrap();
+ assert_eq!(worker(&r,"sync-a")["uploaded"],2);
+ let list_before=worker(&r,"list-a");let repo_before=own_inventory(&r.join("repo"));
+ let report=worker(&r,"scoped-files-b");
+ assert_eq!(report["local_updates"],1);assert_eq!(report["uploaded"],0);
+ assert_eq!(fs::read(&included_b).unwrap(),b"new included remote");
+ assert_eq!(fs::read(&excluded_b).unwrap(),b"old original");
+ assert_eq!(baseline(&index,"excluded/file.txt"),excluded_anchor);
+ assert_ne!(baseline(&index,"included/file.txt"),included_anchor);
+ assert_eq!(worker(&r,"list-a"),list_before);assert_eq!(own_inventory(&r.join("repo")),repo_before);
+ // A separately owned outbox row is retained if a proposed scope excludes
+ // its unresolved operation; no other file or remote catalog is touched.
+ let a_index=wa.join(".cloudsync-managed-state/index.sqlite");
+ write_owned(wa.join("Excluded/file.txt"),b"excluded local pending").unwrap();
+ assert_eq!(worker(&r,"stage-scoped-excluded-a")["staged"],true);
+ let pending=||{let db=rusqlite::Connection::open_with_flags(&a_index,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+  db.query_row("SELECT body,status FROM upload_outbox WHERE k='excluded/file.txt'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap()};
+ let row=pending();let old_anchor=baseline(&a_index,"excluded/file.txt");let repo_before=own_inventory(&r.join("repo"));
+ let list_before=worker(&r,"list-a");let local_before=fs::read(wa.join("Excluded/file.txt")).unwrap();
+ assert_eq!(worker(&r,"scope-pending-a")["held"],true);
+ assert_eq!(pending(),row);assert_eq!(baseline(&a_index,"excluded/file.txt"),old_anchor);
+ assert_eq!(fs::read(wa.join("Excluded/file.txt")).unwrap(),local_before);
+ assert_eq!(worker(&r,"list-a"),list_before);assert_eq!(own_inventory(&r.join("repo")),repo_before);
+ println!("MANAGED_SCOPED_FILE_FIXTURE root={}",r.display());
+}
+#[test]fn managed_scoped_directory_fixture_admits_new_branches_without_excluded_anchors(){
+ let r=fixture_root(true);worker(&r,"init-a");
+ let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+ for d in ["Included","Excluded"]{fs::create_dir(wa.join(d)).unwrap();write_owned(wa.join(d).join("file.txt"),b"old original").unwrap();}
+ assert_eq!(worker(&r,"sync-a")["uploaded"],2);
+ worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],2);
+ let state_b=wb.join(".cloudsync-managed-state");let index=state_b.join("index.sqlite");
+ let marker=fs::read(state_b.join("index-marker.json")).unwrap();
+ let a_marker=fs::read(wa.join(".cloudsync-managed-state/index-marker.json")).unwrap();
+ let dir_anchor=|k:&str|->Option<(String,Option<String>,Option<String>)>{
+   use rusqlite::OptionalExtension;
+   let db=rusqlite::Connection::open_with_flags(&index,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+   db.query_row("SELECT path,logical_id,local_id FROM dir_baseline WHERE k=?1",[k],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().unwrap()
+ };
+ let file_anchor=|k:&str|->(String,String,i64,Option<String>){
+   let db=rusqlite::Connection::open_with_flags(&index,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+   db.query_row("SELECT logical_id,digest,size,local_id FROM baseline WHERE k=?1",[k],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+ };
+ let old_dir=dir_anchor("excluded").unwrap();let old_file=file_anchor("excluded/file.txt");
+ let excluded_id=managed_local_security::identity(&wb.join("Excluded"),true).unwrap();
+ let excluded_file_id=managed_local_security::identity(&wb.join("Excluded/file.txt"),false).unwrap();
+ // New remote and local explicit children with transit-only parents.
+ fs::create_dir_all(wa.join("RemoteTransit/Included/New")).unwrap();
+ fs::create_dir_all(wa.join("RemoteTransit/Omitted")).unwrap();
+ write_owned(wa.join("RemoteTransit/Included/New/remote.txt"),b"remote admitted").unwrap();
+ write_owned(wa.join("RemoteTransit/Omitted/hidden.txt"),b"remote excluded").unwrap();
+ assert_eq!(worker(&r,"sync-a")["uploaded"],2);
+ fs::create_dir_all(wb.join("LocalTransit/Included/New")).unwrap();
+ fs::create_dir_all(wb.join("LocalTransit/Omitted")).unwrap();
+ write_owned(wb.join("LocalTransit/Included/New/local.txt"),b"local admitted").unwrap();
+ write_owned(wb.join("LocalTransit/Omitted/hidden.txt"),b"local excluded").unwrap();
+ let report=worker(&r,"scoped-dirs-b");
+ assert_eq!(report["uploaded"],1);assert_eq!(report["downloaded"],1);
+ assert!(report["local_directories"].as_u64().unwrap()>0&&report["remote_directories"].as_u64().unwrap()>0);
+ assert_eq!(fs::read(wb.join("RemoteTransit/Included/New/remote.txt")).unwrap(),b"remote admitted");
+ assert!(!wb.join("RemoteTransit/Omitted").exists());
+ assert_eq!(fs::read(wb.join("LocalTransit/Omitted/hidden.txt")).unwrap(),b"local excluded");
+ let list=worker(&r,"list-a");let files=list["files"].as_array().unwrap();let dirs=list["directories"].as_array().unwrap();
+ assert!(files.iter().any(|f|f["path"]=="LocalTransit/Included/New/local.txt"));
+ assert!(!files.iter().any(|f|f["path"]=="LocalTransit/Omitted/hidden.txt"));
+ assert!(dirs.iter().any(|d|d["path"]=="LocalTransit/Included/New"));
+ assert!(!dirs.iter().any(|d|d["path"]=="LocalTransit"||d["path"]=="LocalTransit/Omitted"));
+ assert!(dir_anchor("localtransit").is_none()&&dir_anchor("remotetransit").is_none());
+ assert!(dir_anchor("localtransit/included/new").is_some()&&dir_anchor("remotetransit/included/new").is_some());
+ assert_eq!(dir_anchor("excluded"),Some(old_dir.clone()));assert_eq!(file_anchor("excluded/file.txt"),old_file);
+ assert_eq!(managed_local_security::identity(&wb.join("Excluded"),true).unwrap(),excluded_id);
+ assert_eq!(managed_local_security::identity(&wb.join("Excluded/file.txt"),false).unwrap(),excluded_file_id);
+ assert_eq!(fs::read(wb.join("Excluded/file.txt")).unwrap(),b"old original");
+ assert_eq!(fs::read(state_b.join("index-marker.json")).unwrap(),marker);
+ assert_eq!(fs::read(wa.join(".cloudsync-managed-state/index-marker.json")).unwrap(),a_marker);
+ // An excluded missing old path is not projected as Missing or a move.
+ // Retain its anchors; restore this separately intentional fixture rename.
+ let before_move=worker(&r,"list-a");let repo_move=own_inventory(&r.join("repo"));
+ fs::rename(wb.join("Excluded"),wb.join("ExcludedMoved")).unwrap();
+ assert_eq!(worker(&r,"scope-moved-dir-b")["held"],true);
+ assert_eq!(dir_anchor("excluded"),Some(old_dir.clone()));assert_eq!(file_anchor("excluded/file.txt"),old_file);
+ assert_eq!(worker(&r,"list-a"),before_move);assert_eq!(own_inventory(&r.join("repo")),repo_move);
+ fs::rename(wb.join("ExcludedMoved"),wb.join("Excluded")).unwrap();
+ assert_eq!(managed_local_security::identity(&wb.join("Excluded"),true).unwrap(),excluded_id);
+ // Existing excluded outbox remains HOLD before any new admitted operation.
+ write_owned(wb.join("Excluded/file.txt"),b"excluded pending").unwrap();
+ assert_eq!(worker(&r,"stage-scoped-excluded-b")["staged"],true);
+ fs::create_dir(wb.join("LocalTransit/Included/MustRemainLocal")).unwrap();
+ let pending=||{let db=rusqlite::Connection::open_with_flags(&index,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    db.query_row("SELECT body,status FROM upload_outbox WHERE k='excluded/file.txt'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap()};
+ let row=pending();let repo=own_inventory(&r.join("repo"));let before_list=worker(&r,"list-a");
+ assert_eq!(worker(&r,"scope-pending-dir-b")["held"],true);
+ assert_eq!(pending(),row);assert_eq!(dir_anchor("excluded"),Some(old_dir));assert_eq!(file_anchor("excluded/file.txt"),old_file);
+ assert_eq!(worker(&r,"list-a"),before_list);assert_eq!(own_inventory(&r.join("repo")),repo);
+ assert!(wb.join("LocalTransit/Included/MustRemainLocal").is_dir());
+ assert!(dir_anchor("localtransit/included/mustremainlocal").is_none());
+ assert_eq!(fs::read(state_b.join("index-marker.json")).unwrap(),marker);
+ println!("MANAGED_SCOPED_DIRECTORY_FIXTURE root={}",r.display());
+}
+
+#[test]fn managed_scoped_directory_fixture_failed_parent_blocks_descendants(){
+ for remote_failure in [true,false]{
+   let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+   fs::create_dir(wa.join("Excluded")).unwrap();write_owned(wa.join("Excluded/file.txt"),b"retained").unwrap();
+   assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);
+   let state_b=wb.join(".cloudsync-managed-state");let index=state_b.join("index.sqlite");let marker=fs::read(state_b.join("index-marker.json")).unwrap();
+   fs::create_dir_all(wa.join("RemoteTransit/Included/New")).unwrap();
+   write_owned(wa.join("RemoteTransit/Included/New/remote.txt"),b"remote admitted").unwrap();
+   assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+   fs::create_dir_all(wb.join("LocalTransit/Included/New")).unwrap();
+   write_owned(wb.join("LocalTransit/Included/New/local.txt"),b"local admitted").unwrap();
+   let failed_path=if remote_failure{"LocalTransit/Included"}else{"RemoteTransit/Included"};
+   let report=worker(&r,if remote_failure{"scope-dir-fail-remote-b"}else{"scope-dir-fail-local-b"});
+   let list=worker(&r,"list-a");
+   let db=rusqlite::Connection::open_with_flags(&index,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+   let n:i64=db.query_row("SELECT count(*) FROM dir_baseline WHERE k=?1 OR k LIKE ?2",[failed_path.to_lowercase(),format!("{}/%",failed_path.to_lowercase())],|r|r.get(0)).unwrap();
+   let files:i64=db.query_row("SELECT count(*) FROM baseline WHERE k LIKE ?1",[format!("{}/%",failed_path.to_lowercase())],|r|r.get(0)).unwrap();
+   assert_eq!((n,files),(0,0));
+   let outbox:i64=db.query_row("SELECT count(*) FROM upload_outbox WHERE k LIKE ?1",[format!("{}/%",failed_path.to_lowercase())],|r|r.get(0)).unwrap();
+   assert_eq!(outbox,0);drop(db);
+   if remote_failure{
+      assert!(report["deferred"].as_array().unwrap().iter().any(|p|p==failed_path));assert_eq!(report["uploaded"],0);
+      assert!(!list["directories"].as_array().unwrap().iter().any(|d|d["path"].as_str().unwrap().starts_with(failed_path)));
+      assert!(!list["files"].as_array().unwrap().iter().any(|d|d["path"].as_str().unwrap().starts_with(failed_path)));
+      assert_eq!(fs::read(wb.join("LocalTransit/Included/New/local.txt")).unwrap(),b"local admitted");
+   }else{
+      assert!(report["conflicts"].as_array().unwrap().iter().any(|p|p==failed_path));assert_eq!(report["downloaded"],0);
+      assert!(!wb.join("RemoteTransit").exists());
+   }
+   assert_eq!(fs::read(wb.join("Excluded/file.txt")).unwrap(),b"retained");assert_eq!(fs::read(state_b.join("index-marker.json")).unwrap(),marker);
+   println!("MANAGED_SCOPED_PARENT_FAILURE_FIXTURE root={} remote_failure={}",r.display(),remote_failure);
+ }
+}
+
+#[test]fn managed_scoped_directory_fixture_rejects_implied_admitted_parent_but_allows_transit(){
+ let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+ fs::create_dir(wa.join("Excluded")).unwrap();write_owned(wa.join("Excluded/file.txt"),b"retained").unwrap();
+ assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);
+ let state_b=wb.join(".cloudsync-managed-state");let index=state_b.join("index.sqlite");
+ let marker=fs::read(state_b.join("index-marker.json")).unwrap();
+ fs::create_dir_all(wa.join("LegacyImplicit/Child")).unwrap();write_owned(wa.join("LegacyImplicit/Child/legacy.txt"),b"implicit admitted").unwrap();
+ assert_eq!(worker(&r,"put-legacy-implicit-a")["status"],"committed");
+ // A second old implicit ancestor has one separately typed admitted child.
+ fs::create_dir_all(wa.join("LegacyTransit/Omitted")).unwrap();fs::create_dir_all(wa.join("LegacyTransit/Included")).unwrap();
+ write_owned(wa.join("LegacyTransit/Omitted/hidden.txt"),b"legacy omitted").unwrap();
+ write_owned(wa.join("LegacyTransit/Included/admitted.txt"),b"typed admitted").unwrap();
+ assert_eq!(worker(&r,"put-legacy-transit-a")["status"],"committed");
+ let list=worker(&r,"list-a");let dirs=list["directories"].as_array().unwrap();
+ assert!(!dirs.iter().any(|d|d["path"]=="LegacyImplicit"||d["path"]=="LegacyImplicit/Child"||d["path"]=="LegacyTransit"));
+ assert!(dirs.iter().any(|d|d["path"]=="LegacyTransit/Included"));
+ let repo=own_inventory(&r.join("repo"));
+ assert_eq!(worker(&r,"scoped-implicit-hold-b")["held"],true);
+ assert!(!wb.join("LegacyImplicit").exists());assert!(!wb.join("LegacyTransit").exists());
+ assert_eq!(worker(&r,"list-a"),list);assert_eq!(own_inventory(&r.join("repo")),repo);
+ let report=worker(&r,"scoped-implicit-transit-b");assert_eq!(report["downloaded"],1);
+ assert_eq!(fs::read(wb.join("LegacyTransit/Included/admitted.txt")).unwrap(),b"typed admitted");
+ assert!(!wb.join("LegacyTransit/Omitted").exists());assert!(!wb.join("LegacyImplicit").exists());
+ assert_eq!(worker(&r,"list-a"),list);assert_eq!(own_inventory(&r.join("repo")),repo);
+ let db=rusqlite::Connection::open_with_flags(&index,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+ let n:i64=db.query_row("SELECT count(*) FROM dir_baseline WHERE k IN ('legacyimplicit','legacyimplicit/child','legacytransit','legacytransit/omitted')",[],|r|r.get(0)).unwrap();
+ let yes:i64=db.query_row("SELECT count(*) FROM dir_baseline WHERE k='legacytransit/included' AND logical_id IS NOT NULL",[],|r|r.get(0)).unwrap();
+ assert_eq!((n,yes),(0,1));drop(db);
+ assert_eq!(fs::read(wb.join("Excluded/file.txt")).unwrap(),b"retained");assert_eq!(fs::read(state_b.join("index-marker.json")).unwrap(),marker);
+ println!("MANAGED_SCOPED_IMPLICIT_PARENT_FIXTURE root={}",r.display());
+}
+
 #[test]fn managed_sync_real_two_device_baseline_update_recovery_conflict(){
  let r=root();worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();fs::create_dir(r.join("workspace-a/empty")).unwrap();
  let first=bytes("first",1024*1024+13);write_owned(&a,&first).unwrap();let first_sync=worker(&r,"sync-a");assert_eq!(first_sync["uploaded"],1);assert_eq!(first_sync["remote_directories"],2);

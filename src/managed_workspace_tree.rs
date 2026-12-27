@@ -33,6 +33,70 @@ pub(super) struct Page{
  schema:u32,context:ManagedWorkspaceContext,parent:String,entries:Vec<Row>,
  next_offset:Option<usize>,selection_commit:bool,synced_or_deleted:bool,
 }
+// Additive v1 proof envelope. Existing page JSON remains untouched. These
+// canonical names are authenticated observation metadata, never write grants.
+#[derive(Serialize)]
+struct PageProof{
+ context:ManagedWorkspaceContext,
+ canonical_parent:String,
+ canonical_rows:Vec<String>,
+}
+// Dedicated native transport counts stdout framing too. Reserve CRLF even
+// when the actual ordinary CLI emits a single LF.
+const PROOF_BUDGET:usize=1024*1024-2;
+fn proof_wire_fits(json_bytes:usize)->bool{json_bytes<=PROOF_BUDGET}
+pub(super) fn page_proof(mut page:Page,offset:usize)->Result<serde_json::Value>{
+ let end=offset.checked_add(page.entries.len()).ok_or_else(||anyhow::anyhow!("managed workspace proof offset"))?;
+ ensure!(end<=MAX*2&&page.next_offset.is_none_or(|next|next==end&&!page.entries.is_empty()),"managed workspace proof continuation mismatch");
+ let canonical_parent=page.parent.to_lowercase();
+ let mut seen=std::collections::BTreeSet::new();
+ let mut canonical_rows=Vec::with_capacity(page.entries.len());
+ // Validate the complete candidate before budgeting, including rows that
+ // may be returned on a later page. No invalid alias is hidden by trimming.
+ for row in &page.entries{
+   let key=row.path.to_lowercase();
+   let parent=key.rsplit_once('/').map_or("",|(p,_)|p);
+   ensure!(eligible(&row.path)&&parent==canonical_parent&&seen.insert(key.clone()),"managed workspace proof canonical row mismatch");
+   canonical_rows.push(key);
+ }
+ // Exact empty-envelope cost with the longest permitted numeric offset;
+ // null and every permitted numeric next_offset are no larger than this.
+ // Each row/key serialization adds its own exact escaped UTF-8 length and
+ // one comma per nonfirst member of each of the two arrays.
+ let base=serde_json::to_vec(&serde_json::json!({
+   "schema":1,"page":{"schema":page.schema,"context":&page.context,"parent":&page.parent,
+      "entries":[],"next_offset":MAX*2,"selection_commit":page.selection_commit,"synced_or_deleted":page.synced_or_deleted},
+   "proof":{"context":&page.context,"canonical_parent":&canonical_parent,"canonical_rows":[]}
+ }))?.len();
+ ensure!(base<=PROOF_BUDGET,"managed workspace proof envelope exceeds bound");
+ let mut used=base;let mut keep=0usize;
+ for (row,key) in page.entries.iter().zip(&canonical_rows){
+   let cost=serde_json::to_vec(row)?.len().checked_add(serde_json::to_vec(key)?.len())
+      .and_then(|n|n.checked_add(if keep==0{0}else{2})).ok_or_else(||anyhow::anyhow!("managed workspace proof row size"))?;
+   let next=used.checked_add(cost).ok_or_else(||anyhow::anyhow!("managed workspace proof page size"))?;
+   if next>PROOF_BUDGET{break;}used=next;keep+=1;
+ }
+ ensure!(keep>0||page.entries.is_empty(),"managed workspace proof row exceeds bound");
+ if keep<page.entries.len(){
+   let next=offset.checked_add(keep).ok_or_else(||anyhow::anyhow!("managed workspace proof offset"))?;
+   ensure!(next>offset&&next<end,"managed workspace proof continuation mismatch");
+   page.entries.truncate(keep);canonical_rows.truncate(keep);page.next_offset=Some(next);
+ }
+ let proof=PageProof{context:page.context.clone(),canonical_parent,canonical_rows};
+ let envelope=serde_json::json!({"schema":1,"page":page,"proof":proof});
+ ensure!(proof_wire_fits(serde_json::to_vec(&envelope)?.len()),"managed workspace proof response exceeds bound");
+ Ok(envelope)
+}
+
+pub(super) fn preview_proof(preview:ManagedWorkspaceSelectionPreview,submitted:&[u8])->Result<serde_json::Value>{
+ use sha2::{Digest,Sha256};
+ ensure!(submitted.len()<=1024*1024,"managed workspace draft input exceeds limit");
+ let submitted_sha256=format!("{:x}",Sha256::digest(submitted));
+ let proof=serde_json::json!({"context":preview.context.clone(),"submitted_sha256":submitted_sha256,"canonical_selection":preview.selection.clone()});
+ let envelope=serde_json::json!({"schema":1,"preview":preview,"proof":proof});
+ ensure!(proof_wire_fits(serde_json::to_vec(&envelope)?.len()),"managed workspace proof response exceeds bound");
+ Ok(envelope)
+}
 type Names=BTreeMap<String,String>;
 fn eligible(path:&str)->bool{valid_path(path)&&!reserved_index(path)}
 pub(super) fn context(catalog:ManagedSelectionContext,local:&(Names,Names))->Result<ManagedWorkspaceContext>{
@@ -252,4 +316,76 @@ mod tests{
    let changed=(names(&["Local/new.txt"]),names(&["Local"]));
    assert!(preview(ctx(&changed),draft,&changed,&rf,&rd).is_err());Ok(())
  }
+ #[test]
+ fn workspace_proof_uses_rust_canonical_parent_and_full_unicode_keys()->Result<()>{
+   let local=(names(&["shared/İ.txt","shared/Local.txt"]),names(&["shared"]));
+   let rf=vec![f("Shared/remote.txt")];let rd=vec![d("Shared")];let c=ctx(&local);
+   let page=project(c.clone(),Some(&c),"Shared",0,10,&local,&rf,&rd)?;
+   let proof=page_proof(page,0)?;
+   assert_eq!(proof["proof"]["canonical_parent"],"shared");
+   let rows=proof["page"]["entries"].as_array().unwrap();
+   let keys=proof["proof"]["canonical_rows"].as_array().unwrap();
+   assert_eq!(rows.len(),3);assert_eq!(keys.len(),3);
+   for (row,key) in rows.iter().zip(keys){assert_eq!(key.as_str().unwrap(),row["path"].as_str().unwrap().to_lowercase());}
+   assert!(rows.iter().any(|r|r["path"]=="shared/İ.txt"));
+   assert!(keys.iter().any(|k|k=="shared/i\u{307}.txt"));
+   assert_eq!(proof["proof"]["context"],proof["page"]["context"]);
+   assert_eq!(proof["page"]["selection_commit"],false);
+   // The envelope rejects a mismatched/duplicate canonical row even if a
+   // future caller accidentally constructs a malformed typed page.
+   let mut bad=project(c.clone(),Some(&c),"Shared",0,10,&local,&rf,&rd)?;
+   bad.entries[0].path="Wrong/a.txt".into();assert!(page_proof(bad,0).is_err());
+   let mut duplicate=project(c.clone(),Some(&c),"Shared",0,10,&local,&rf,&rd)?;
+   duplicate.entries[1].path=duplicate.entries[0].path.to_uppercase();assert!(page_proof(duplicate,0).is_err());
+   let draft=ManagedWorkspaceSelectionDraft{context:c.clone(),selection:Selection::Only(vec!["SHARED".into()])};
+   let submitted=serde_json::to_vec(&draft)?;
+   let p=preview(c.clone(),draft,&local,&rf,&rd)?;
+   let proof=preview_proof(p,&submitted)?;
+   assert_eq!(proof["proof"]["canonical_selection"],proof["preview"]["selection"]);
+   use sha2::{Digest,Sha256};assert_eq!(proof["proof"]["submitted_sha256"],format!("{:x}",Sha256::digest(&submitted)));
+   assert_eq!(proof["proof"]["context"],proof["preview"]["context"]);
+   assert_eq!(proof["preview"]["selection_commit"],false);
+   Ok(())
+ }
+ #[test]
+ fn workspace_proof_budget_paginates_unicode_without_gaps_or_hidden_aliases()->Result<()>{
+   // Long portable logical parent; U+0130 expands to i + combining dot in
+   // every canonical key. Raw legacy page fits its own display-row budget.
+   assert!(proof_wire_fits(1024*1024-2)&&!proof_wire_fits(1024*1024-1)&&!proof_wire_fits(1024*1024));
+   let parent=(0..20).map(|_|"İ".repeat(120)).collect::<Vec<_>>().join("/");
+   let remote=(0..230).map(|i|f(&format!("{parent}/child{i:03}.txt"))).collect::<Vec<_>>();
+   let local=(names(&[]),names(&[]));let c=ctx(&local);
+   let raw=project(c.clone(),Some(&c),&parent,0,256,&local,&remote,&[])?;
+   let original=raw.entries.len();assert!(original>100);
+   let first=page_proof(raw,0)?;
+   let first_count=first["page"]["entries"].as_array().unwrap().len();
+   assert!(first_count>0&&first_count<original);
+   assert_eq!(first["page"]["next_offset"],first_count);
+   assert!(serde_json::to_vec(&first)?.len()<=PROOF_BUDGET);
+   let mut offset=0;let mut seen=std::collections::BTreeSet::new();let mut ordered=Vec::new();
+   loop{
+      let page=project(c.clone(),Some(&c),&parent,offset,256,&local,&remote,&[])?;
+      let proof=page_proof(page,offset)?;
+      assert!(serde_json::to_vec(&proof)?.len()<=PROOF_BUDGET);
+      let entries=proof["page"]["entries"].as_array().unwrap();
+      let keys=proof["proof"]["canonical_rows"].as_array().unwrap();
+      assert_eq!(entries.len(),keys.len());assert!(!entries.is_empty());
+      for (row,key) in entries.iter().zip(keys){
+        let path=row["path"].as_str().unwrap();let key=key.as_str().unwrap();
+        assert_eq!(key,path.to_lowercase());assert!(seen.insert(key.to_string()));ordered.push(path.to_owned());
+      }
+      match proof["page"]["next_offset"].as_u64(){
+         Some(next)=>{assert_eq!(next as usize,offset+entries.len());offset=next as usize;},
+         None=>break,
+      }
+   }
+   assert_eq!(ordered,remote.iter().map(|f|f.path.clone()).collect::<Vec<_>>());
+   let mut malformed=project(c.clone(),Some(&c),&parent,0,256,&local,&remote,&[])?;
+   let alias=malformed.entries[0].path.to_uppercase();malformed.entries.last_mut().unwrap().path=alias;
+   assert!(page_proof(malformed,0).is_err());
+   let mut wrong=project(c.clone(),Some(&c),&parent,0,256,&local,&remote,&[])?;
+   wrong.next_offset=Some(1);assert!(page_proof(wrong,0).is_err());
+   Ok(())
+ }
+
 }

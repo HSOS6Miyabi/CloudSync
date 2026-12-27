@@ -47,6 +47,7 @@ pub mod large_file_chunk_manifest_v2;
 pub mod local_managed_repository;
 #[cfg(windows)]
 mod managed_local_security;
+#[cfg(windows)] mod managed_scope_gate;
 #[cfg(all(feature="owned-wps-recycle-fixture",not(all(windows,debug_assertions))))]
 compile_error!("owned WPS recycle fixture requires an explicit Windows debug test build");
 #[cfg(all(windows,debug_assertions,test,feature="owned-wps-recycle-fixture"))]

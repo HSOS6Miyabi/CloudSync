@@ -20,6 +20,10 @@
  #[cfg(test)]
  thread_local!{static SYNC_COUNTS:std::cell::RefCell<Option<SyncCounts>>=const{std::cell::RefCell::new(None)};}
  #[cfg(test)]
+ thread_local!{static FIXTURE_SCOPE_READ_GUARD:std::cell::RefCell<Option<crate::managed_scope_gate::ManagedScopeGate>>=const{std::cell::RefCell::new(None)};}
+ #[cfg(test)]
+ thread_local!{static FIXTURE_SCOPE_DIRECTORY_FAIL:std::cell::RefCell<Option<(String,bool)>>=const{std::cell::RefCell::new(None)};}
+ #[cfg(test)]
  fn note_count(f:impl FnOnce(&mut SyncCounts)){SYNC_COUNTS.with(|c|{if let Some(v)=c.borrow_mut().as_mut(){f(v)}});}
  #[cfg(test)]
  pub(super) fn with_sync_counts<T>(f:impl FnOnce()->Result<T>)->Result<(T,SyncCounts)>{
@@ -49,7 +53,10 @@
  fn identity_path(p:&Path)->Result<Identity>{#[cfg(test)] note_count(|c|c.full_digest_attempts+=1);let v=digest_file(p,DATA_LIMIT)?;Ok(Identity{size:v.len,digest:blake3::Hash::from_bytes(v.blake3).to_hex().to_string()})}
  fn remote_identity(f:&crate::local_managed_repository::CatalogFileInfo)->Identity{Identity{size:f.size,digest:f.digest.clone()}}
  fn to_seen(f:Option<&crate::local_managed_repository::CatalogFileInfo>)->Seen{f.map_or(Seen::Missing,|f|Seen::File(remote_identity(f)))}
- fn read_seen(a:&ProfileAuthority,path:&str)->Seen{#[cfg(test)] note_count(|c|c.local_observations+=1);match workspace_target(a,path,false){Ok(p)=>match fs::symlink_metadata(&p){Ok(_)=>identity_path(&p).map(Seen::File).unwrap_or(Seen::Unknown),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Seen::Missing,Err(_)=>Seen::Unknown},Err(e)if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound)=>Seen::Missing,Err(_)=>Seen::Unknown}}
+ fn read_seen(a:&ProfileAuthority,path:&str)->Seen{
+ #[cfg(test)]
+ FIXTURE_SCOPE_READ_GUARD.with(|slot|{if let Some(gate)=slot.borrow().as_ref(){assert!(gate.file(path,false).unwrap(),"scoped fixture attempted excluded content observation");}});
+ #[cfg(test)] note_count(|c|c.local_observations+=1);match workspace_target(a,path,false){Ok(p)=>match fs::symlink_metadata(&p){Ok(_)=>identity_path(&p).map(Seen::File).unwrap_or(Seen::Unknown),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Seen::Missing,Err(_)=>Seen::Unknown},Err(e)if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound)=>Seen::Missing,Err(_)=>Seen::Unknown}}
  fn inside_blocked(path:&str,blocks:&BTreeSet<String>)->bool{blocks.iter().any(|b|path==b||path.strip_prefix(b).is_some_and(|s|s.starts_with('/')))}
  fn reserved(p:&str)->bool{reserved_index(p)}
  impl IndexDb{
@@ -208,6 +215,13 @@
  fn valid_local_id(id:&str)->bool{id.split_once(':').is_some_and(|(a,b)|a.len()==8&&b.len()==16&&a.bytes().chain(b.bytes()).all(|x|x.is_ascii_digit()||matches!(x,b'a'..=b'f')))}
  fn local_id_for(s:&ManagedSession,path:&str,dir:bool)->Result<String>{#[cfg(test)] note_count(|c|c.local_id_attempts+=1);let p=workspace_target(&s.authority,path,false)?;let id=security::identity(&p,dir)?;ensure!(valid_local_id(&id),"invalid local identity");Ok(id)}
  fn scan(s:&ManagedSession)->Result<(BTreeMap<String,String>,BTreeMap<String,String>)>{scan_workspace(&s.authority)}
+#[cfg(test)]
+fn scoped_fixture_ids(s:&ManagedSession,files:&BTreeMap<String,String>,dirs:&BTreeMap<String,String>)->Result<BTreeMap<String,String>>{
+ let mut identities=BTreeSet::new();let mut observed=BTreeMap::new();
+ for (is_dir,paths) in [(false,files),(true,dirs)]{for (key,path) in paths{let id=local_id_for(s,path,is_dir)?;
+    ensure!(identities.insert(id.clone())&&observed.insert(key.clone(),id).is_none(),"scoped directory fixture duplicate local identity");}}
+ Ok(observed)
+}
  pub(super) fn scan_workspace(a:&ProfileAuthority)->Result<(BTreeMap<String,String>,BTreeMap<String,String>)>{#[cfg(test)] note_count(|c|c.workspace_scan_attempts+=1);
   a.work_ok()?;let mut stack=vec![(a.workspace.clone(),String::new())];let(mut files,mut dirs)=(BTreeMap::new(),BTreeMap::new());
   while let Some((folder,prefix))=stack.pop(){security::ordinary(&folder,true)?;ensure!(folder.canonicalize()?.starts_with(&a.workspace),"workspace scan escaped");
@@ -218,6 +232,25 @@
    }
   }a.work_ok()?;Ok((files,dirs))
  }
+#[cfg(test)]
+fn scoped_fixture_remote_parents(gate:&crate::managed_scope_gate::ManagedScopeGate,path:&str,cat:&crate::local_managed_repository::Catalog)->Result<bool>{
+ let explicit=cat.directories();
+ for(i,_)in path.match_indices('/'){let parent=&path[..i];if gate.directory(parent,false)?==crate::managed_scope_gate::DirectoryAdmission::Admitted&&!explicit.iter().any(|d|key(&d.path)==key(parent)){return Ok(false)}}
+ Ok(true)
+}
+#[cfg(test)]
+fn scoped_fixture_local_parents(s:&ManagedSession,gate:&crate::managed_scope_gate::ManagedScopeGate,path:&str,cat:&crate::local_managed_repository::Catalog)->Result<bool>{
+ let explicit=cat.directories();
+ for(i,_)in path.match_indices('/'){let parent=&path[..i];
+   if gate.directory(parent,false)?==crate::managed_scope_gate::DirectoryAdmission::Admitted&&(!explicit.iter().any(|d|key(&d.path)==key(parent))||local_id_for(s,parent,true).is_err()){return Ok(false)}
+ }
+ Ok(true)
+}
+#[cfg(test)]
+fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
+ FIXTURE_SCOPE_DIRECTORY_FAIL.with(|slot|{let mut slot=slot.borrow_mut();if slot.as_ref().is_some_and(|(p,r)|p==path&&*r==remote){slot.take();true}else{false}})
+}
+
  fn ensure_local_dir(s:&ManagedSession,path:&str)->Result<()>{
   ensure!(valid_path(path)&&!reserved(path),"invalid managed directory");let mut p=s.profile.workspace.clone();for part in path.split('/'){p.push(part);match fs::symlink_metadata(&p){Ok(_)=>{security::ordinary(&p,true)?;},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{fs::create_dir(&p)?;security::ordinary(&p,true)?;},Err(e)=>return Err(e.into())}ensure!(p.canonicalize()?.starts_with(&s.profile.workspace),"local directory escaped");}Ok(())
  }
@@ -334,17 +367,112 @@
    }Ok(())
   }
   pub fn sync_once(&self)->Result<SyncReport>{
+   #[cfg(test)] {self.sync_once_inner(None,false)}
+   #[cfg(not(test))] {self.sync_once_inner()}
+  }
+  #[cfg(test)]
+  pub(super) fn fixture_sync_once_scoped_files(&self,selection:crate::allow_roots::Selection)->Result<SyncReport>{
+   self.fixture_sync_once_scoped_inner(selection,false)
+  }
+  #[cfg(test)]
+  pub(super) fn fixture_sync_once_scoped_directories(&self,selection:crate::allow_roots::Selection)->Result<SyncReport>{
+   ensure!(matches!(&selection,crate::allow_roots::Selection::Only(roots) if !roots.is_empty()&&roots.iter().all(|r|!r.is_empty())),"scoped directory fixture requires explicit roots");
+   self.fixture_sync_once_scoped_inner(selection,true)
+  }
+  #[cfg(test)]
+  pub(super) fn fixture_sync_once_scoped_directory_failure(&self,selection:crate::allow_roots::Selection,path:&str,remote:bool)->Result<SyncReport>{
+    ensure!(FIXTURE_SCOPE_DIRECTORY_FAIL.with(|slot|slot.borrow().is_none()),"fixture directory failure already armed");
+    FIXTURE_SCOPE_DIRECTORY_FAIL.with(|slot|{slot.replace(Some((path.to_owned(),remote)));});
+    let result=self.fixture_sync_once_scoped_directories(selection);
+    let consumed=FIXTURE_SCOPE_DIRECTORY_FAIL.with(|slot|slot.borrow_mut().take().is_none());
+    ensure!(consumed,"fixture directory failure not consumed");result
+  }
+  #[cfg(test)]
+  fn fixture_sync_once_scoped_inner(&self,selection:crate::allow_roots::Selection,scope_dirs:bool)->Result<SyncReport>{
+   let gate=crate::managed_scope_gate::ManagedScopeGate::checked(Some(selection.clone()))?;
+   let read_guard=crate::managed_scope_gate::ManagedScopeGate::checked(Some(selection))?;
+   struct Reset;
+   impl Drop for Reset{fn drop(&mut self){FIXTURE_SCOPE_READ_GUARD.with(|slot|{slot.borrow_mut().take();});}}
+   FIXTURE_SCOPE_READ_GUARD.with(|slot|{assert!(slot.borrow().is_none());*slot.borrow_mut()=Some(read_guard);});
+   let _reset=Reset;
+   self.sync_once_inner(Some(&gate),scope_dirs)
+  }
+  fn sync_once_inner(&self,#[cfg(test)] gate:Option<&crate::managed_scope_gate::ManagedScopeGate>,#[cfg(test)] scope_dirs:bool)->Result<SyncReport>{
    let initial=self.sync_catalog()?;ensure!(!initial.files().iter().any(|f|reserved(&f.path))&&!initial.directories().iter().any(|d|reserved(&d.path)),"repository contains reserved workspace index name; rename it before automatic sync");
    let mut db=IndexDb::open(self)?;let mut report=SyncReport::default();let mut blocked=BTreeSet::new();
+   // Partial scoped-file acceptance is available only in an owned test fixture.
+   // All shipping calls compile without a scope parameter. Fixed existing
+   // directories/identity anchors are required until the full directory,
+   // move, legacy-anchor and automatic-preview gates are implemented.
+   #[cfg(test)]
+   let scoped_fixture_inventory=if let Some(gate)=gate{
+     use crate::managed_scope_gate::{PendingScope,PendingKind};
+     let uploads=db.uploads()?;let pending=db.pendings()?;
+     gate.preflight_pending(uploads.iter().map(|(r,status)|PendingScope{path:&r.path,
+       kind:if status=="conflict"{PendingKind::ConflictProposal}else{PendingKind::Upload},existing_rule_excludes:false})
+       .chain(pending.iter().map(|r|PendingScope{path:&r.path,kind:PendingKind::Replacement,existing_rule_excludes:false})))?;
+     ensure!(uploads.is_empty()&&pending.is_empty(),"scoped file fixture requires no unresolved operations");
+     let(files,dirs)=scan(self)?;
+     let remote_dirs=remote_directory_paths(&initial);
+     if !scope_dirs{ensure!(dirs.keys().eq(remote_dirs.keys()),"scoped file fixture requires fixed matching directories");}
+     let known_files=db.file_anchors()?;let known_dirs=db.dir_anchors()?;
+     let remote_files=initial.files();
+     if !scope_dirs{ensure!(known_files.len()==files.len()&&remote_files.len()==files.len()&&known_dirs.len()==dirs.len(),
+       "scoped file fixture requires existing complete anchors");}else{
+       let roots=gate.fixture_only_roots().context("scoped directory fixture requires explicit roots")?;
+       ensure!(roots.iter().all(|root|dirs.contains_key(root)||remote_dirs.contains_key(root)),"scoped directory fixture root not observed directory");
+       // A catalog path implied solely by descendants is not a typed
+       // admitted parent. Keep legacy implicit history untouched; only
+       // transit-only ancestors may be materialized for admitted children.
+       let explicit=initial.directories();for (k,path) in &remote_dirs{
+         if gate.directory(path,false)?==crate::managed_scope_gate::DirectoryAdmission::Admitted{
+           ensure!(explicit.iter().any(|d|key(&d.path)==*k),"scoped directory fixture admitted remote directory lacks explicit proof");
+         }
+       }
+       // Controlled additions only. No old identity may disappear/move, no
+       // cross-side type collision or unanchored same-path file merge.
+       ensure!(!files.keys().any(|k|remote_dirs.contains_key(k))&&!remote_files.iter().any(|f|dirs.contains_key(&key(&f.path))),"scoped directory fixture type collision");
+       ensure!(!remote_files.iter().any(|f|files.contains_key(&key(&f.path))&&!known_files.iter().any(|r|r.path==f.path)),"scoped directory fixture unanchored same-path file");
+
+     }
+     for r in &known_files{
+       let path=files.get(&key(&r.path)).context("scoped file fixture local path changed")?;
+       ensure!(r.local_id.as_deref()==Some(local_id_for(self,path,false)?.as_str())&&
+         remote_files.iter().any(|f|key(&f.path)==key(&r.path)&&f.id==r.logical_id&&(!scope_dirs||f.path==r.path))&&(!scope_dirs||path==&r.path),
+         "scoped file fixture identity changed");
+     }
+     for r in &known_dirs{
+       let path=dirs.get(&key(&r.path)).context("scoped file fixture directory changed")?;
+       ensure!(r.local_id.as_deref()==Some(local_id_for(self,path,true)?.as_str()),"scoped file fixture directory identity changed");
+       if scope_dirs{ensure!(path==&r.path&&remote_dirs.get(&key(&r.path))==Some(&r.path)&&
+           initial.directories().iter().find(|d|d.path==r.path).map(|d|d.id.as_str())==r.logical_id.as_deref(),
+           "scoped directory fixture anchor moved or missing");}
+     }
+     let ids=if scope_dirs{Some(scoped_fixture_ids(self,&files,&dirs)?)}else{None};
+     Some((files,dirs,initial.generation(),ids))
+   }else{None};
    for(r,status)in db.uploads()?{blocked.insert(key(&r.path));if status=="conflict"{if self.finish_sync(&mut db,&r.path)?{db.clear_upload(&r)?;report.adopted+=1}else{report.conflicts.push(r.path.clone());report.conflict_proposals.insert(r.path.clone(),r.proposal.clone());}}else if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(r.path.clone());}}
    for r in db.pendings()?{match self.recover_pending(&mut db,&r){Ok(true)=>{},Err(e) if e.downcast_ref::<security::LockedRenameIssue>().is_some()=>{blocked.insert(key(&r.path));report.deferred.push(r.path.clone());},_=>{blocked.insert(key(&r.path));report.conflicts.push(r.path.clone());}}}
-   let(local_files,local_dirs)=scan(self)?;let current=self.sync_catalog()?;let remote_dirs=remote_directory_paths(&current);let explicit=current.directories();let remote_files=current.files();let mut blocked_dirs=BTreeSet::new();
+   let(local_files,local_dirs)=scan(self)?;let current=self.sync_catalog()?;
+   #[cfg(test)]
+   if let Some((files,dirs,generation,ids))=&scoped_fixture_inventory{
+     ensure!(files==&local_files&&dirs==&local_dirs&&*generation==current.generation(),"scoped file fixture inventory changed before reconciliation");
+     for r in db.file_anchors()?{let path=local_files.get(&key(&r.path)).context("scoped file fixture path changed")?;
+       ensure!(r.local_id.as_deref()==Some(local_id_for(self,path,false)?.as_str()),"scoped file fixture file identity changed before reconciliation");}
+     for r in db.dir_anchors()?{let path=local_dirs.get(&key(&r.path)).context("scoped file fixture directory changed")?;
+       ensure!(r.local_id.as_deref()==Some(local_id_for(self,path,true)?.as_str()),"scoped file fixture directory identity changed before reconciliation");}
+     if let Some(ids)=ids{ensure!(scoped_fixture_ids(self,&local_files,&local_dirs)?==*ids,"scoped directory fixture new path identity changed");}
+   }
+   let remote_dirs=remote_directory_paths(&current);let explicit=current.directories();let remote_files=current.files();let mut blocked_dirs=BTreeSet::new();
    let known_dirs=db.dir_anchors()?;let known_files=db.file_anchors()?;let mut local_dir_ids=BTreeMap::<String,Vec<String>>::new();for p in local_dirs.values(){local_dir_ids.entry(local_id_for(self,p,true)?).or_default().push(p.clone());}let mut local_file_ids=BTreeMap::<String,Vec<String>>::new();for p in local_files.values(){local_file_ids.entry(local_id_for(self,p,false)?).or_default().push(p.clone());}
    // Retained/still-pending uploads are durable identity anchors too. A first
    // candidate may commit before any normal baseline exists, including after a
    // physical local rename. Without an old FileID, defer ambiguous new paths.
    for (u,_) in db.uploads()?{if let Some(id)=u.local_id.as_deref(){for new in local_file_ids.get(id).into_iter().flatten(){if new!=&u.path{blocked.insert(key(&u.path));blocked.insert(key(new));report.deferred.push(u.path.clone());}}}else if !local_files.contains_key(&key(&u.path)){for (k,p) in &local_files{if !known_files.iter().any(|a|key(&a.path)==*k)&&!remote_files.iter().any(|f|key(&f.path)==*k){blocked.insert(k.clone());report.deferred.push(p.clone());}}}}
-   for a in &known_dirs{let k=key(&a.path);if let Some(id)=a.local_id.as_deref(){for new in local_dir_ids.get(id).into_iter().flatten(){if new!=&a.path{blocked_dirs.insert(k.clone());blocked_dirs.insert(key(new));report.deferred.push(a.path.clone());}}}let local=local_dirs.contains_key(&k);let remote=remote_dirs.contains_key(&k);let id_at=explicit.iter().find(|d|key(&d.path)==k).map(|d|d.id.as_str());
+   for a in &known_dirs{
+    #[cfg(test)]
+    if let Some(gate)=gate{if gate.directory(&a.path,false)?!=crate::managed_scope_gate::DirectoryAdmission::Admitted{continue}}
+    let k=key(&a.path);if let Some(id)=a.local_id.as_deref(){for new in local_dir_ids.get(id).into_iter().flatten(){if new!=&a.path{blocked_dirs.insert(k.clone());blocked_dirs.insert(key(new));report.deferred.push(a.path.clone());}}}let local=local_dirs.contains_key(&k);let remote=remote_dirs.contains_key(&k);let id_at=explicit.iter().find(|d|key(&d.path)==k).map(|d|d.id.as_str());
     if let Some(id)=a.logical_id.as_deref(){if let Some(d)=explicit.iter().find(|d|d.id==id&&d.path!=a.path){blocked_dirs.insert(k.clone());blocked_dirs.insert(key(&d.path));report.deferred.push(a.path.clone());continue}if remote&&id_at!=Some(id){blocked_dirs.insert(k.clone());report.conflicts.push(a.path.clone());continue}}
     if local!=remote{blocked_dirs.insert(k.clone());report.deferred.push(a.path.clone());}else if !local&&!remote{db.clear_dir(&a.path)?;}
    }
@@ -354,14 +482,66 @@
    // matching paths rather than infer an ambiguous move or duplicate upload.
    let missing:Vec<_>=known_files.iter().filter(|a|!local_files.contains_key(&key(&a.path))&&a.local_id.is_none()).collect();let known_keys:BTreeSet<_>=known_files.iter().map(|a|key(&a.path)).collect();let remote_keys:BTreeSet<_>=remote_files.iter().map(|f|key(&f.path)).collect();for(k,p)in &local_files{if known_keys.contains(k)||remote_keys.contains(k)||missing.is_empty(){continue}let path=workspace_target(&self.authority,p,false)?;let size=security::ordinary(&path,false)?.len();if !missing.iter().any(|a|a.size==size){continue}let content=identity_path(&path)?;for a in &missing{if a.size==content.size&&a.digest==content.digest{blocked.insert(key(&a.path));blocked.insert(k.clone());report.deferred.push(a.path.clone());}}}
    if known_dirs.iter().any(|d|d.local_id.is_none()&&!local_dirs.contains_key(&key(&d.path))){for(k,p)in &local_dirs{if !remote_dirs.contains_key(k)&&!known_dirs.iter().any(|d|key(&d.path)==*k){blocked_dirs.insert(k.clone());report.deferred.push(p.clone());}}}
-   for (k,path) in &local_dirs{if inside_blocked(k,&blocked_dirs){continue}if !remote_dirs.contains_key(k){let c=self.sync_catalog()?;if c.file_by_path(path).is_some(){report.conflicts.push(path.clone());continue}if remote_directory_paths(&c).contains_key(k){continue}
-    match self.execute(Action::MakeDirectory{path:path.clone(),expected:c.generation()}){Ok(_)=>report.remote_directories+=1,Err(_)=>report.deferred.push(path.clone())}
+   for (k,path) in &local_dirs{if inside_blocked(k,&blocked_dirs){continue}
+    #[cfg(test)]
+    if let Some(gate)=gate{if gate.directory(path,false)?!=crate::managed_scope_gate::DirectoryAdmission::Admitted{continue}if scope_dirs{ensure!(gate.fixture_qualified_parents(path)?,"scoped directory fixture parent not admitted");}}
+    if !remote_dirs.contains_key(k){let c=self.sync_catalog()?;
+      #[cfg(test)]
+      if scope_dirs{if !scoped_fixture_remote_parents(gate.context("scoped directory gate")?,path,&c)?{blocked_dirs.insert(k.clone());report.deferred.push(path.clone());continue}}
+      if c.file_by_path(path).is_some(){
+        #[cfg(test)] if scope_dirs{blocked_dirs.insert(k.clone());}
+        report.conflicts.push(path.clone());continue
+      }
+      if remote_directory_paths(&c).contains_key(k){continue}
+      let perform=||self.execute(Action::MakeDirectory{path:path.clone(),expected:c.generation()});
+      #[cfg(test)] let outcome=if scope_dirs&&scoped_fixture_directory_failure(path,true){Err(anyhow::anyhow!("fixture remote directory failure"))}else{perform()};
+      #[cfg(not(test))] let outcome=perform();
+      match outcome{
+        Ok(value)=>{
+          #[cfg(test)] if scope_dirs{
+            let exact=value["id"].as_str().is_some_and(|id|self.sync_catalog().ok().is_some_and(|cat|cat.directories().iter().any(|d|d.path==*path&&d.id==id)));
+            if !exact{blocked_dirs.insert(k.clone());report.deferred.push(path.clone());continue}
+          }
+          #[cfg(not(test))] let _=value;
+          report.remote_directories+=1
+        },
+        Err(_)=>{
+          #[cfg(test)] if scope_dirs{blocked_dirs.insert(k.clone());}
+          report.deferred.push(path.clone())
+        }
+      }
    }}
-   for d in self.sync_catalog()?.directories(){if inside_blocked(&key(&d.path),&blocked_dirs){continue}if !local_dirs.contains_key(&key(&d.path)){match ensure_local_dir(self,&d.path){Ok(())=>report.local_directories+=1,Err(_)=>report.conflicts.push(d.path)}}}
+   let remote_explicit=self.sync_catalog()?.directories();
+   #[cfg(test)]
+   let remote_explicit=if scope_dirs{let mut ordered=remote_explicit;ordered.sort_by(|a,b|a.path.matches('/').count().cmp(&b.path.matches('/').count()).then_with(||a.path.cmp(&b.path)));ordered}else{remote_explicit};
+   for d in remote_explicit{let k=key(&d.path);if inside_blocked(&k,&blocked_dirs){continue}
+    #[cfg(test)]
+    if let Some(gate)=gate{if gate.directory(&d.path,false)?!=crate::managed_scope_gate::DirectoryAdmission::Admitted{continue}if scope_dirs{ensure!(gate.fixture_qualified_parents(&d.path)?,"scoped directory fixture parent not admitted");}}
+    if !local_dirs.contains_key(&k){
+      #[cfg(test)] if scope_dirs{if !scoped_fixture_local_parents(self,gate.context("scoped directory gate")?,&d.path,&self.sync_catalog()?)?{blocked_dirs.insert(k.clone());report.deferred.push(d.path);continue}}
+      #[cfg(test)] let outcome=if scope_dirs&&scoped_fixture_directory_failure(&d.path,false){Err(anyhow::anyhow!("fixture local directory failure"))}else{ensure_local_dir(self,&d.path)};
+      #[cfg(not(test))] let outcome=ensure_local_dir(self,&d.path);
+      match outcome{
+        Ok(())=>{
+          #[cfg(test)] if scope_dirs&&local_id_for(self,&d.path,true).is_err(){blocked_dirs.insert(k.clone());report.deferred.push(d.path);continue}
+          report.local_directories+=1
+        },
+        Err(_)=>{
+          #[cfg(test)] if scope_dirs{blocked_dirs.insert(k);}
+          report.conflicts.push(d.path)
+        }
+      }
+    }
+   }
+
    let remote=self.sync_catalog()?;let mut paths=local_files;for f in remote.files(){paths.entry(key(&f.path)).or_insert(f.path);}for path in db.baseline_paths()?{paths.entry(key(&path)).or_insert(path);}
    ensure!(paths.len()<=ENTRY_LIMIT,"managed union exceeds entry limit");
    let deletes=DeletePolicy::default();for (k,path) in paths{if blocked.contains(&k)||inside_blocked(&k,&blocked_dirs)||reserved(&path){continue}
-    let cat=self.sync_catalog()?;let f=cat.file_by_path(&path);let canonical=f.as_ref().map_or(path.as_str(),|f|f.path.as_str());let local=read_seen(&self.authority,canonical);let remote=to_seen(f.as_ref());let base=db.base(canonical)?;
+    #[cfg(test)]
+    if let Some(gate)=gate{if !gate.file(&path,false)?{continue}if scope_dirs{ensure!(gate.fixture_qualified_parents(&path)?,"scoped directory fixture parent not admitted");}}
+    let cat=self.sync_catalog()?;
+    #[cfg(test)] if scope_dirs{let gate=gate.context("scoped directory gate")?;if !scoped_fixture_remote_parents(gate,&path,&cat)?||!scoped_fixture_local_parents(self,gate,&path,&cat)?{report.deferred.push(path.clone());continue}}
+    let f=cat.file_by_path(&path);let canonical=f.as_ref().map_or(path.as_str(),|f|f.path.as_str());let local=read_seen(&self.authority,canonical);let remote=to_seen(f.as_ref());let base=db.base(canonical)?;
     match ordinary_reconcile::plan(base.as_ref(),&local,&remote,&deletes){
      Plan::Adopt(_)=>{if self.finish_sync(&mut db,canonical)?{report.adopted+=1}else{report.deferred.push(path.clone())}},
      Plan::Copy{from:Side::Local,content,..}=>{let logical_id=f.as_ref().map(|f|f.id.clone()).map_or_else(random_id,Ok)?;let recipe=self.legacy_write_recipe(canonical,&logical_id)?;let r=Upload{path:canonical.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,canonical,false)?),recipe:Some(recipe)};db.save_upload(&r)?;if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(path.clone());}},
@@ -381,7 +561,12 @@
      Plan::Conflict=>report.conflicts.push(path.clone()),Plan::Deferred|Plan::Delete{..}=>report.deferred.push(path.clone()),
     }
    }
-   let(_,actual_dirs)=scan(self)?;let current=self.sync_catalog()?;let explicit=current.directories();for(k,path)in remote_directory_paths(&current){if actual_dirs.contains_key(&k)&&!inside_blocked(&k,&blocked_dirs){let id=explicit.iter().find(|d|key(&d.path)==k).map(|d|d.id.as_str());let actual=actual_dirs.get(&k).context("directory disappeared")?;let local_id=local_id_for(self,actual,true)?;db.save_dir(&path,id,&local_id)?;}}
+   let(_,actual_dirs)=scan(self)?;let current=self.sync_catalog()?;let explicit=current.directories();for(k,path)in remote_directory_paths(&current){
+    #[cfg(test)]
+    if let Some(gate)=gate{if gate.directory(&path,false)?!=crate::managed_scope_gate::DirectoryAdmission::Admitted{continue}}
+    if actual_dirs.contains_key(&k)&&!inside_blocked(&k,&blocked_dirs){let id=explicit.iter().find(|d|key(&d.path)==k).map(|d|d.id.as_str());
+    #[cfg(test)] if scope_dirs&&id.is_none(){report.deferred.push(path.clone());continue}
+    let actual=actual_dirs.get(&k).context("directory disappeared")?;let local_id=local_id_for(self,actual,true)?;db.save_dir(&path,id,&local_id)?;}}
    report.conflicts.sort();report.conflicts.dedup();report.deferred.sort();report.deferred.dedup();Ok(report)
   }
  }
