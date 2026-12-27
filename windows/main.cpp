@@ -3460,6 +3460,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         }catch(...){}
         co_await ui;workspaceRetireBusy=false;workspaceRetirementTerminal=terminal;
+        if(smoke&&!confirmed){
+            trace(ordinaryFailure==workspace_retirement_failure::Kind::CfRegistrationUnavailable?
+                "smoke: retirement CF registration query unavailable 0x80070001":
+                ipcQuiesce!=desktop_ipc::retirement_quiesce_result::ready?"smoke: retirement IPC not quiescent":
+                preRetireStatus!=WorkspaceRetireStatus::active?"smoke: retirement profile not active":
+                !terminal?"smoke: retirement child not terminal":"smoke: retirement receipt not confirmed");
+        }
         if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy&&preRetireStatus==WorkspaceRetireStatus::active&&guarded_pending_value(id)){
             auto clear=RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementPendingV1");
             if((clear==ERROR_SUCCESS||clear==ERROR_FILE_NOT_FOUND)&&flush_direct_setup_settings()){
@@ -9492,12 +9499,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         }
                         require_busy_witness();
                         bool retired=attempt&&testIdle;
-                        if(readProof(sentinel)!="kept"||readProof(indexFile)!=indexBefore||smokeRetireDialog||workspaceRetireProbeBusy||
-                           workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed!=retired||
-                           smokeRetireBusyObserved!=(attempt&&testBusy)||profile_retirement_pending(profileId)||
-                           profile_retired_marker(profileId)!=retired||query_workspace_retirement(profileId)!=
-                              (retired?WorkspaceRetireStatus::retired:WorkspaceRetireStatus::active))
-                            throw std::runtime_error("Workspace removal state or file preservation failed");
+                        // Ordered short-circuit smoke assertion: label the first
+                        // failed existing check without any extra read or action.
+                        const char* failed=readProof(sentinel)!="kept"?"sentinel_bytes":
+                            readProof(indexFile)!=indexBefore?"index_bytes":
+                            smokeRetireDialog?"dialog_open":
+                            workspaceRetireProbeBusy?"probe_busy":
+                            workspaceRetireBusy?"retire_busy":
+                            workspaceRetirementUncertain?"uncertain":
+                            workspaceRetiredConfirmed!=retired?"confirmed_state":
+                            smokeRetireBusyObserved!=(attempt&&testBusy)?"preflight_busy_state":
+                            profile_retirement_pending(profileId)?"pending_marker":
+                            profile_retired_marker(profileId)!=retired?"retired_marker":
+                            query_workspace_retirement(profileId)!=(retired?WorkspaceRetireStatus::retired:WorkspaceRetireStatus::active)?
+                                "backend_state":nullptr;
+                        if(failed)throw std::runtime_error(std::string("Workspace removal state or file preservation failed")+
+                            " phase="+(attempt?"confirm":"cancel")+" mode="+(testIdle?"idle":"busy")+" first_failure="+failed);
                         if(captureRemoval){
                             co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
                             require_busy_witness();
