@@ -12,4 +12,9 @@ static_assert(wps_login_footer_stacked(700-180-48-46));
 static_assert(wps_login_footer_stacked(439.999));
 static_assert(!wps_login_footer_stacked(440));
 static_assert(!wps_login_footer_stacked(940-222-48-46));
-int main(){std::cout << "SETTINGS_WINDOW_LAYOUT_PASS 8\n";}
+// The same open dialog responds to both growth and shrink without stale caps.
+static_assert(wps_dialog_max_width(700)==660 && wps_setup_scroll_max_height(480)==180);
+static_assert(wps_dialog_max_width(940)==820 && wps_setup_scroll_max_height(740)==440);
+static_assert(wps_dialog_max_width(1200)==820 && wps_setup_scroll_max_height(900)==500);
+static_assert(wps_dialog_max_width(0)==380 && wps_setup_scroll_max_height(0)==170);
+int main(){std::cout << "SETTINGS_WINDOW_LAYOUT_PASS 12\n";}

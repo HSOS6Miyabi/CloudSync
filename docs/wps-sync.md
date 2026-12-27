@@ -39,8 +39,8 @@ WPS 的 Files On-Demand 使用 Windows Cloud Filter，在支持它的 NTFS 卷�
 ```
 
 - `scope:"drive"` 忽略 `folders`，使用账号当前可访问的全部根。根集合在首次同步时绑定进状态库；以后账号新增团队不会悄悄进入旧工作区，应新建工作区或明确重绑。
-- `scope:"folders"` 的 `folders` 是逗号分隔 `group_id:file_id`；`file_id=0` 表示整个团队根，非零表示选中的文件夹。只允许数字 ID，不使用显示名称作为身份。
-- `delete_remote` 控制本地文件消失时是否删除云端对应文件，`delete_local` 控制相反方向。新建桌面配置默认把两项都写成 `false`。为兼容旧配置，未使用新版模式且省略布尔字段时，引擎对每个缺失字段按 `true` 处理。上面的示例主动开启双向删除。关闭某方向时，未修改的缺失文件可能由另一端恢复。
+- `scope:"folders"` 的 `folders` 是逗号分隔 `group_id:file_id`；`file_id=0` 表示整个团队根，非零表示选中的文件夹。只允许数字 ID，不使用显示名称作为身份。WPS v5 `GET /api/v5/files/{id}/metadata?include=group` 对部分个人/共享空间子目录可能返回 `ftype="sharefolder"`，而父目录列表 `GET /api/v5/groups/{gid}/files?parentid={pid}` 对同一 `id` 返回 `ftype="folder"`：`resolve_folder` 强制执行空间与父目录列表交叉校验（仅当 `parent_known && parentid >= 0` 且父目录列举命中同一 `id/groupid/parentid/!deleted/is_folder()/fname` 时放行 `"sharefolder"`；`"sharefile"`、未知类型、组不匹配或父列表缺失/矛盾一律 fail-closed 停止写入）。
+- `delete_remote` 控制本地文件消失时是否删除云端对应文件，`delete_local` 控制相反方向。新建桌面配置默认把两项都写成 `false`（完成全量可靠性矩阵复评后仍维持**新建配置默认关闭双向删除**：WPS v5 远端删除缺乏 `expected_fver` 原子条件 CAS，且 `/api/v5/recycles` 尚无按 `file_id + expected_fver + target_parent_id` 原子条件恢复原对象的服务端契约，默认保留两端数据最安全）。为兼容旧配置，未使用新版模式且省略布尔字段时，引擎对每个缺失字段按 `true` 处理。上面的示例主动开启双向删除。关闭某方向时，未修改的缺失文件可能由另一端恢复。
 - 云端删除仅限已核对身份和版本的单个文件。同步引擎在提交前写入待核实记录，结果不明时即使重开也不自动重发。原文件仍可见、同名替换或本地恢复时保留记录。旧接口不支持条件删除，无法保证文件进入回收站或可以原件还原。本地副本也可能被永久移除。
 - 命令行与桌面端都接受 `delete_remote_mode` 和 `delete_local_mode` 的精确值 `off`。使用模式字段时，另一方向也必须明确指定，可用 `off` 或旧布尔字段。同一方向不能同时填两种字段。桌面端保留未改动的原始字段；主动更改双向删除开关后保存为两个旧布尔字段。未支持的模式、重复定义或缺少另一方向时拒绝保存。
 - `cloud_files`（Files On-Demand）：配置缺失时默认 `false`；Windows 向导在支持 Cloud Filter 时默认写入 `true`。开启后，远端新文件（除服务端导出可能改变长度的 `.pof`）创建为离线占位符，不立即下载；打开时由 Cloud Filter range 回调按需请求 WPS 签名 URL 的 HTTP Range（实测 206）。远端更新/删除/重命名会原地更新身份或移除占位符；本地编辑过的占位符在水合后走正常上传。**普通本地新建/上传文件在 FOD 模式下上传成功后也转换为 in-sync 占位符（绿色对勾），不再停留在“普通文件/灰色同步中”状态；升级前已同步的普通文件会在下一轮同步自动补做占位符转换（retrofit，不重传、不下载）；转换失败保留普通文件与原内容哈希基线，下一轮安全重试。** 详见下文「同步图标、保留在本机与释放空间」。
@@ -162,7 +162,7 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 ### 删除与冲突恢复
 
 - 本地删除→云端：仅在旧版删除方向已开启且核对远端单个文件的身份和版本后，写入持久化待核实记录，再进行一次普通删除。需核实结果后才能结算记录；结果不明时即使重开也不自动重发。这不证明该对象进入 WPS 回收站，也不证明可以恢复原对象或版本。当前拒绝递归删除远端目录。下述一般重试机制不适用于已提交而结果不明的删除。
-- 云端删除→本地：仅在旧版删除方向已开启且核实未修改的单个本地文件后，才可能移除该文件；当前拒绝递归删除本地目录。普通文件、已全部或部分下载的干净按需占位文件可能失去本地数据而不进入 Windows 回收站；纯联机占位文件可能没有可供本地恢复的数据。显式回收与 WPS/Windows 两端按原对象恢复尚不支持，历史版本恢复或重新上传不能代替回收站原对象恢复。
+- 云端删除→本地：仅在旧版删除方向已开启且核实未修改的单个本地文件后，才可能移除该文件；当前拒绝递归删除本地目录。本机 Windows Shell 回收站原对象往返已具备 128-bit NTFS `(volume, file_id)` 物理身份核验与持久化 `wps_local_recycle_intent_v1` / `wps_local_restore_verified_v1` 审计账本（`tests/wps-local-recycle-round-trip.ps1` 实测通过，严禁触发器/影子表旁路）；但 WPS 远端回收站 `/api/v5/recycles`（SDK 已支持 v5 分页列举）仍缺少按原 `file_id + expected_fver + target_parent_id` 原子条件恢复契约，因此 `wps_recycle_capabilities_v1` 保持 fail-closed（`explicit_off: true`，主动远端回收恢复模式标记为 `unsupported`），绝不用历史版本复制或重新上传冒充原对象恢复。
 - 云端 `fileTaskDuplicated`、`apiRateLimitExceede`、`serviceUnavailable`、`tryLate`、HTTP 429 有有界指数退避重试（最长约 8 次），不会像旧 OpenList WPS 驱动那样无限 500ms 重试。普通网络错误本轮失败后整轮稍后重试，不更新未确认的基线。
 - 所有操作完成一部分后即持久化对应基线；中断后下一轮可续。写入云端后、保存基线前崩溃时，若两端内容哈希相同会直接修复基线。
 
@@ -190,6 +190,11 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 4. 累计旧/新会话只读探测 120 次、原生 `/api/v3/events/status_info` 返回团队事件游标；真实上传版本探测与上述双向写测试；所有测试对象已从正常列表清理，WPS 回收站可能保留删除记录。
 5. Windows 本机（Server 2025 build26100、NTFS、`cldflt` 运行）Cloud Filter mock 生命周期测试全部通过：WPS 离线占位符创建不触发下载、打开时 Range 水合且不向对象存储发送 Cookie、远端更新原地更新占位符不水合、远端删除/重命名、本地编辑上传后重新标记、远程事件提前唤醒空闲 agent、`detach.request` 及离线 `wps-detach` 水合并恢复普通文件、冲突副本默认策略与 `latest/local/remote` opt-out 策略。真实 WPS 账号上还验证了签名 URL 的 256+64 字节重叠 Range 与 206 `Content-Range`。
 6. **真实 WPS 账号 FOD 端到端验证通过**（release `cloudsync.exe`）：在 MoeTeam 新测试目录上传 `report.txt` 9000B、`notes.txt` 700B、`docs/guide.txt` 4200B；清空本地/状态后以 `cloud_files=true` 常驻同步，3 个文件均为离线 Cloud Filter 占位符（attributes `0x401620` 含 `O`、reparse tag `0x9000401a`、CF state `0x39`、`onDiskDataSize=0`、`inSync=1`、extents `LCN=-1`、`fver=1`）。读取 `report.txt` 后返回 9000B 且 SHA-256 匹配，`O` 消失、`onDiskDataSize=9000`、分配实际 LCN；另外两个文件仍离线。用原生 `create_update` + ks3 PUT + commit 只改远端 `notes.txt` 至 fver2/843B/新 SHA-1 后，agent 在 60 秒间隔下 **4.408s 内被原生事件唤醒**，更新 `notes.txt` 占位符 identity 为新 fver/size/fsha，仍保持 `onDiskDataSize=0` 未水合。停止 agent 后占位符仍离线；`wps-detach` 1.31s 完成，注册移除、所有文件恢复普通且字节匹配（含更新后 notes）；远端目录已删除清理。证据：`target/fod-live-verifier.log`。
+7. **2026-12-27 全矩阵实盘与可靠性复评通过**（授权专用配置，新建隔离空子目录 `CloudSync-Acceptance-<32hex>`，保留原配置不改动，零凭据落盘）：
+   - 查清并修复个人空间子目录 `/metadata` 返回 `ftype="sharefolder"` 与父目录列表 `ftype="folder"` 的差异（父列表交叉强校验）；
+   - `write-direct`（`enable_rapid_upload=false` 单请求 `raw-put` 直传、回读与删除）、`write-rapid`（`enable_rapid_upload=true` 5 MiB 秒传命中 `rapid-hit`、回读与删除）、`sync-pair`（双工作区 A/B 上传、独立下载、重开持久化、单文件确认删除与远端缺席核验）、`sync-revision`（跨工作区同 `file_id` `fver` 递增修订与回拉）、`sync-placeholder`（`131,385` B 在线占位符、5 组重叠 HTTP 206 Range 签名 URL 无 Cookie 读取、在线 `detach()` 及离线独立+重复 `wps-detach`）、`sync-large`（**`21 MiB + 37 B` = `22,020,133` B** 关闭秒传走原生 multipart `upload_block_new`、`wps-block-session-<blake3>.json` 分片回执与提交身份核验、独立工作区 B 完整下载及 SHA-1/SHA-256/BLAKE3 逐字节核对、单文件删除与本地私有目录清理）6 项实盘探针全部一次通过（每步后复核远端 `empty`）；
+   - 同步修正 Windows 11 / Server 2025 (`10.0.26100`) Explorer 易失属性 `System.StorageProviderTransferProgress` 的运行时 `VT_VECTOR|VT_UI4` 顺序为 `(current, maximum)`（消除 `current < maximum` 时 `IPropertyStore::SetValue` 返回 `0x80070057` `E_INVALIDARG` 的回归），`tests/wps_cloud_files.rs`（`CLOUDSYNC_CFAPI_TEST=1`）全套实机 Cloud Filter 测试、`tests/wps_mock.rs`（含 `21 MiB + 37 B` chunked 断流从零重下、503 未决删除重开不重发、真子进程退出重启离线批处理、无 CAS 双端并发冲突保留）、`tests/wps-restore-conflict.ps1`（3/3）与 `tests/wps-local-recycle-round-trip.ps1`（Windows 回收站 128-bit `FileId` 原身份恢复）全部通过；
+   - **默认值复评结论**：在支持 Cloud Filter 的本地 NTFS 卷上维持向导**默认开启 Files On-Demand**（非 NTFS / 无 `CldFlt` / 启用透明加密压缩时自动回退普通文件）；鉴于远端仍无原子条件删除与原子条件回收站原对象恢复契约，维持新建配置**默认关闭双向删除**。
 
 ## Files On-Demand（Windows Cloud Filter）
 

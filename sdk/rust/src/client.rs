@@ -939,7 +939,19 @@ impl std::fmt::Display for FolderMetadataType {
 fn rejected_folder_type(value:&str)->FolderMetadataType {
     if value.eq_ignore_ascii_case("file"){FolderMetadataType::File}
     else if value.eq_ignore_ascii_case("shortcut"){FolderMetadataType::Shortcut}
+
     else{FolderMetadataType::OtherNonempty}
+}
+fn needs_parent_folder_confirmation(ftype:&str)->Option<FolderMetadataType> {
+    if ftype.is_empty() {
+        Some(FolderMetadataType::Missing)
+    } else if ftype.eq_ignore_ascii_case("sharefolder") {
+        // The wire distinction is private. Keep the existing public enum
+        // and its diagnostic key stable for exhaustive downstream matches.
+        Some(FolderMetadataType::OtherNonempty)
+    } else {
+        None
+    }
 }
 
 /// Stable, non-secret classification for selected-folder startup diagnostics.
@@ -965,7 +977,7 @@ fn folder_metadata_group(file: &WpsFile, group_id: i64, file_id: i64) -> Result<
     if file_id<=0||file.id!=file_id||file.deleted{return Err(FolderResolutionError::InvalidIdentity.into())}
     let actual_group = if file.groupid != 0 { file.groupid } else { group_id };
     if actual_group<=0||(group_id!=0&&actual_group!=group_id){return Err(FolderResolutionError::DifferentGroup.into())}
-    if !file.ftype.is_empty()&&!file.is_folder(){
+    if !file.is_folder() && needs_parent_folder_confirmation(&file.ftype).is_none() {
         return Err(anyhow::Error::new(FolderResolutionError::NotFolder).context(rejected_folder_type(&file.ftype)));
     }
     Ok(actual_group)
@@ -973,14 +985,22 @@ fn folder_metadata_group(file: &WpsFile, group_id: i64, file_id: i64) -> Result<
 
 fn folder_from_metadata(file: WpsFile, group_id: i64, file_id: i64, listed: Option<WpsFile>) -> Result<WpsSpace> {
     let actual_group = folder_metadata_group(&file, group_id, file_id)?;
-    let name = if file.is_folder() {
-        file.fname
-    } else {
-        let listed=listed.ok_or_else(||anyhow::Error::new(FolderResolutionError::TypeUnconfirmed).context(FolderMetadataType::Missing))?;
-        if !(listed.id==file_id&&listed.groupid==actual_group&&listed.parentid==file.parentid&&!listed.deleted&&listed.is_folder()){
-            return Err(anyhow::Error::new(FolderResolutionError::TypeUnconfirmed).context(FolderMetadataType::Missing));
+    let name = if let Some(category) = needs_parent_folder_confirmation(&file.ftype) {
+        let listed=listed.ok_or_else(||anyhow::Error::new(FolderResolutionError::TypeUnconfirmed).context(category))?;
+        if !(listed.id==file_id
+            && listed.groupid==actual_group
+            && listed.parentid==file.parentid
+            && !listed.deleted
+            && listed.is_folder()
+            // Preserve the old missing-type listing contract. A sharefolder
+            // alias specifically requires corroborating the reported name.
+            && (!file.ftype.eq_ignore_ascii_case("sharefolder") || file.fname.is_empty() || listed.fname == file.fname))
+        {
+            return Err(anyhow::Error::new(FolderResolutionError::TypeUnconfirmed).context(category));
         }
         listed.fname
+    } else {
+        file.fname
     };
     Ok(WpsSpace { kind: "folder".into(), group_id: actual_group, company_id: 0, name, root_folder_id: file_id })
 }
@@ -1533,9 +1553,20 @@ fn ordinary_direct_response_arg(selector:&str,json:&Value,headers:&reqwest::head
 fn direct_storage_key(ticket:&UploadTicket,body:&Value,headers:&reqwest::header::HeaderMap)->Result<String>{
     let selector=&ticket.response.args_key;
     let key=ordinary_direct_response_arg(selector,body,headers,false)?;
-    if ticket.store!="ks3" || !selector.eq_ignore_ascii_case("header.newfilename") ||
-        !ticket.request.headers.iter().any(|(k,v)|k.eq_ignore_ascii_case("x-kss-newfilename-in-body") && v=="true"){
+    if ticket.store!="ks3" || !selector.eq_ignore_ascii_case("header.newfilename"){
         return Ok(key);
+    }
+    if !ticket.request.headers.iter().any(|(k,v)|k.eq_ignore_ascii_case("x-kss-newfilename-in-body") && v=="true"){
+        // The ordinary KS3 selector names this response header explicitly.
+        // Preserve the legacy literal/OBS fallback when it is absent; a
+        // present header must be unique and agree with any such fallback.
+        let mut names=headers.get_all("newfilename").iter();
+        let Some(name)=names.next() else{return Ok(key)};
+        let selected=name.to_str().map_err(|_|DirectResponseSelectorFault)?;
+        ensure!(names.next().is_none() && !selected.is_empty() && selected.len()<=1024 &&
+            selected.bytes().all(|b|b.is_ascii_graphic()) &&
+            (key.is_empty() || key==selected),DirectResponseSelectorFault);
+        return Ok(selected.to_owned());
     }
     let selected=body.get("newfilename").and_then(Value::as_str).ok_or(DirectResponseSelectorFault)?;
     ensure!(!selected.is_empty() && selected.len()<=1024 && selected.bytes().all(|b|b.is_ascii_graphic()) &&
@@ -2841,10 +2872,11 @@ impl WpsClient {
         if group_id<0{return Err(FolderResolutionError::DifferentGroup.into())}
         let (file, parent_known) = self.metadata_with_parent_evidence(file_id)?;
         let actual_group = folder_metadata_group(&file, group_id, file_id)?;
-        let listed = if file.ftype.is_empty() {
-            // Missing type is not evidence of a folder. Only consult the
-            // explicitly identified parent in the same group, never recurse.
-            if !parent_known||file.parentid<0{return Err(anyhow::Error::new(FolderResolutionError::ParentMissing).context(FolderMetadataType::Missing))}
+        let listed = if let Some(category) = needs_parent_folder_confirmation(&file.ftype) {
+            // Missing or sharefolder metadata type is not standalone proof of an
+            // ordinary directory. Consult only the explicitly identified parent
+            // in the same group and require its listing to corroborate `folder`.
+            if !parent_known||file.parentid<0{return Err(anyhow::Error::new(FolderResolutionError::ParentMissing).context(category))}
             self.list_children(actual_group, file.parentid)?.into_iter().find(|f| f.id == file_id)
         } else {
             None
@@ -5014,7 +5046,12 @@ mod tests {
 
     #[test]
     fn metadata_type_diagnostics_only_and_unknown_still_rejects() {
-        for (kind,category) in [("file",FolderMetadataType::File),("shortcut",FolderMetadataType::Shortcut),("synthetic-private-type",FolderMetadataType::OtherNonempty)] {
+        for (kind,category) in [
+            ("file",FolderMetadataType::File),
+            ("shortcut",FolderMetadataType::Shortcut),
+            ("sharefile",FolderMetadataType::OtherNonempty),
+            ("synthetic-private-type",FolderMetadataType::OtherNonempty),
+        ] {
             let (file,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9,"ftype":kind}),42).unwrap();
             let error=folder_from_metadata(file,7,42,None).unwrap_err();
             assert_eq!(error.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::NotFolder));
@@ -5026,8 +5063,24 @@ mod tests {
         let (missing,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9}),42).unwrap();
         let e=folder_from_metadata(missing.clone(),7,42,None).unwrap_err();
         assert_eq!(e.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::Missing));
-        let listed=WpsFile{id:42,groupid:7,parentid:9,ftype:"folder".into(),..Default::default()};
-        assert!(folder_from_metadata(missing,7,42,Some(listed)).is_ok());
+        let listed=WpsFile{id:42,groupid:7,parentid:9,fname:"Shared".into(),ftype:"folder".into(),..Default::default()};
+        assert!(folder_from_metadata(missing,7,42,Some(listed.clone())).is_ok());
+        let (sharefolder,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9,"fname":"Shared","ftype":"sharefolder"}),42).unwrap();
+        let unconfirmed=folder_from_metadata(sharefolder.clone(),7,42,None).unwrap_err();
+        assert_eq!(unconfirmed.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::TypeUnconfirmed));
+        assert_eq!(unconfirmed.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::OtherNonempty));
+        let contradicted=folder_from_metadata(sharefolder.clone(),7,42,Some(WpsFile{ftype:"file".into(),..listed.clone()})).unwrap_err();
+        assert_eq!(contradicted.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::TypeUnconfirmed));
+        assert_eq!(contradicted.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::OtherNonempty));
+        let renamed=folder_from_metadata(sharefolder.clone(),7,42,Some(WpsFile{fname:"Different".into(),..listed.clone()})).unwrap_err();
+        assert_eq!(renamed.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::TypeUnconfirmed));
+        let verified=folder_from_metadata(sharefolder,7,42,Some(listed)).unwrap();
+        assert_eq!((verified.group_id,verified.root_folder_id,verified.name.as_str()),(7,42,"Shared"));
+        // Legacy missing-type metadata may carry a stale display name. The
+        // explicitly selected parent listing remains the authority by ID.
+        let (missing_named,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9,"fname":"Old Name"}),42).unwrap();
+        let current=WpsFile{id:42,groupid:7,parentid:9,fname:"Current Name".into(),ftype:"folder".into(),..Default::default()};
+        assert_eq!(folder_from_metadata(missing_named,7,42,Some(current)).unwrap().name,"Current Name");
         let (folder,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"ftype":"folder"}),42).unwrap();
         assert!(folder_from_metadata(folder,7,42,None).is_ok());
     }
@@ -5598,6 +5651,59 @@ mod tests {
             phase:Phase::DirectPut,store:Store::Obscn,reason:Reason::ContentType,
         }));
     }
+    #[test]
+    fn ks3_header_key_is_selected_only_by_exact_store_and_selector(){
+        let mut t=UploadTicket{store:"ks3".into(),..Default::default()};
+        t.response.args_key="HEADER.NewFilename".into();
+        let mut headers=reqwest::header::HeaderMap::new();
+        let empty=json!({});
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"");
+        headers.insert("x-obs-save-key","legacy".parse().unwrap());
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"legacy");
+        headers.remove("x-obs-save-key");
+        headers.insert("newfilename","opaque-storage-key".parse().unwrap());
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"opaque-storage-key");
+        headers.insert("x-obs-save-key","opaque-storage-key".parse().unwrap());
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"opaque-storage-key");
+        headers.remove("x-obs-save-key");
+        t.store="obscn".into();
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"");
+        t.store="ks3".into();
+        t.response.args_key="body.key".into();
+        assert_eq!(direct_storage_key(&t,&json!({"key":"legacy"}),&headers).unwrap(),"legacy");
+    }
+
+    #[test]
+    fn ks3_header_key_rejects_duplicate_invalid_or_conflicting_representations(){
+        let mut t=UploadTicket{store:"ks3".into(),..Default::default()};
+        t.response.args_key="header.newfilename".into();
+        let mut headers=reqwest::header::HeaderMap::new();
+        let empty=json!({});
+        for v in ["","space key"," leading","trailing "]{
+            headers.insert("newfilename",reqwest::header::HeaderValue::from_str(v).unwrap());
+            assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        }
+        headers.insert("newfilename",reqwest::header::HeaderValue::from_str(&"x".repeat(1025)).unwrap());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        headers.insert("newfilename",reqwest::header::HeaderValue::from_bytes(&[0x80]).unwrap());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        headers.insert("newfilename","selected".parse().unwrap());
+        headers.append("newfilename","selected".parse().unwrap());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        headers.remove("newfilename");
+        headers.insert("newfilename","selected".parse().unwrap());
+        headers.insert("x-obs-save-key","different".parse().unwrap());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        headers.remove("x-obs-save-key");
+        assert!(direct_storage_key(&t,&json!({"header.newfilename":"different"}),&headers).is_err());
+        assert_eq!(direct_storage_key(&t,&json!({"header.newfilename":"selected"}),&headers).unwrap(),"selected");
+        t.request.headers.insert("X-Kss-NewFilename-In-Body".into(),"true".into());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        assert_eq!(direct_storage_key(&t,&json!({"newfilename":"selected"}),&headers).unwrap(),"selected");
+        headers.append("newfilename","selected".parse().unwrap());
+        assert!(direct_storage_key(&t,&json!({"newfilename":"selected"}),&headers).is_err());
+    }
+
     #[test]
     fn ks3_signed_body_key_requires_the_exact_directive_and_no_contradiction(){
         let mut t=UploadTicket{store:"ks3".into(),..Default::default()};
