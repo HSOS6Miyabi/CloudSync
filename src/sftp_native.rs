@@ -272,6 +272,12 @@ impl Drop for NativeSftp{
 
 
 #[derive(Clone,Debug,PartialEq,Eq)]pub struct RangePart{pub source:String,pub source_exact:Exact,pub offset:u64,pub range:Exact}
+// Only a verified full source identity can also serve as the proof of
+// its entire zero-offset region. Partial ranges or differing identities
+// still require an independent region read.
+fn whole_region_is_source_identity(part:&RangePart)->bool{
+    part.offset==0&&part.range.size>0&&part.range==part.source_exact
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum StageCopy{Verified{durability_verified:bool},Unsupported,Conflict,Pending}
 // A fixed phase only: no provider path, contents, credentials or error text.
 // The stage remains PENDING/Conflict exactly as before; diagnostics are not
@@ -313,7 +319,12 @@ impl NativeSftp{
     }
     ensure!(total==expected.size,"native SFTP range manifest size mismatch");
     for (source,exact) in &sources{if !self.matches_path(source,exact).await.unwrap_or(false){return Ok(StageCopy::Conflict)}}
-    for part in parts{if !self.region_matches(part).await.unwrap_or(false){return Ok(StageCopy::Conflict)}}
+    for part in parts{
+      // Every unique source was checked immediately above; the full stage
+      // and every source are checked again after copy-data. Do not download
+      // an identical entire source a second time for the same pre-proof.
+      if !whole_region_is_source_identity(part)&&!self.region_matches(part).await.unwrap_or(false){return Ok(StageCopy::Conflict)}
+    }
     let dst=self.checked_parent(dest).await?;let mut options=self.s()?.options();options.write(true).create_new(true);
     let mut stage=match options.open(&dst).await{Ok(s)=>s,Err(_)=>return Ok(StageCopy::Pending)};
     for part in parts{
@@ -438,6 +449,22 @@ impl NativeSftp {
 #[cfg(test)]
 mod negotiation_tests{
     use super::*;
+    #[test]
+    fn native_whole_region_uses_only_exact_preverified_source_identity(){
+        let exact=Exact{size:8,blake3:"a".repeat(64)};
+        let base=RangePart{source:"synthetic.bin".into(),source_exact:exact.clone(),offset:0,range:exact};
+        assert!(whole_region_is_source_identity(&base));
+        let mut changed=base.clone();changed.offset=1;
+        assert!(!whole_region_is_source_identity(&changed));
+        let mut changed=base.clone();changed.range.size=7;
+        assert!(!whole_region_is_source_identity(&changed));
+        let mut changed=base.clone();changed.range.blake3="b".repeat(64);
+        assert!(!whole_region_is_source_identity(&changed));
+        let mut changed=base.clone();changed.source_exact.size=9;
+        assert!(!whole_region_is_source_identity(&changed));
+        let mut changed=base.clone();changed.range.size=0;changed.source_exact.size=0;
+        assert!(!whole_region_is_source_identity(&changed));
+    }
     #[test]
     fn native_verified_read_window_handles_legal_short_reads_and_exact_eof(){
         let data=b"abcdefghijk";
