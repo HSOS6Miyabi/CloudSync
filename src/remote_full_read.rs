@@ -36,7 +36,16 @@ pub(super) struct ReadObservation{
 pub(super) async fn copy_observed(
     op:&Operator,path:&str,size:u64,out:&mut impl Write,
 )->Result<ReadObservation>{
+    copy_observed_bound(op,path,size,None,out).await
+}
+pub(super) async fn copy_observed_bound(
+    op:&Operator,path:&str,size:u64,expected_tag:Option<&str>,out:&mut impl Write,
+)->Result<ReadObservation>{
     let before = op.stat(path).await?;
+    if let Some(tag)=expected_tag {
+        ensure!(strong_etag(tag)&&before.etag()==Some(tag)&&op.info().capability().read_with_if_match,
+            "storage no longer matches original strong version");
+    }
     ensure!(
         before.is_file() && before.content_length() == size,
         "storage file length changed"

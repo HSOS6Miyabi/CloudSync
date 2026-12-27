@@ -71,14 +71,34 @@
      u8::from(EqualSid(owner,default)!=0),u8::from(EqualSid(default,user)!=0),u8::from(IsWellKnownSid(owner,WinBuiltinAdministratorsSid)!=0),u8::from(IsWellKnownSid(owner,WinLocalSystemSid)!=0));
    }
   }
-  fn private_acl_handle(file:&File,protected:bool)->Result<()>{let user=user_sid()?;
+  // Only a freshly generated managed decoder input can have the actual
+  // elevated default Administrators owner. Keep every normal private gate
+  // exact TokenUser; never accept another general owner or weaker DACL.
+  fn decoder_default_owner_matches(owner:PSID)->Result<bool>{
+   use windows_sys::Win32::Security::{TokenOwner,TOKEN_OWNER};
+   unsafe{
+    if IsValidSid(owner)==0||IsWellKnownSid(owner,WinBuiltinAdministratorsSid)==0{return Ok(false)}
+    let mut token:HANDLE=null_mut();ensure!(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut token)!=0,"cannot read decoder owner identity");
+    let token=Handle(token);let mut n=0;
+    GetTokenInformation(token.0,TokenOwner,null_mut(),0,&mut n);
+    ensure!(n>=size_of::<TOKEN_OWNER>() as u32&&n<=65536,"invalid decoder default owner size");
+    let mut data=vec![0usize;(n as usize+size_of::<usize>()-1)/size_of::<usize>()];
+    ensure!(GetTokenInformation(token.0,TokenOwner,data.as_mut_ptr().cast(),n,&mut n)!=0,"cannot read decoder default owner");
+    let default=(*(data.as_ptr() as *const TOKEN_OWNER)).Owner;
+    ensure!(!default.is_null()&&IsValidSid(default)!=0,"invalid decoder default owner");
+    Ok(EqualSid(default,owner)!=0)
+   }
+  }
+  fn private_acl_handle(file:&File,protected:bool)->Result<()>{private_acl_handle_qualified(file,protected,false).map(|_|())}
+  fn private_acl_handle_qualified(file:&File,protected:bool,decoded_default:bool)->Result<bool>{let user=user_sid()?;
    unsafe{
     let(mut owner,mut acl,mut sd):(PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut());
     let error=GetSecurityInfo(file.as_raw_handle() as _,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&mut owner,null_mut(),&mut acl,null_mut(),&mut sd);
     let _descriptor=Local(sd);ensure!(error==0&&!sd.is_null()&&!owner.is_null()&&!acl.is_null(),"local ACL unavailable");
     #[cfg(test)] if protected&&EqualSid(owner,user.sid)==0{fixture_preview_owner_diagnostic(owner,user.sid);}
     #[cfg(test)] crate::local_apply_executor::bootstrap_diag::owner(EqualSid(owner,user.sid)!=0);
-    ensure!(EqualSid(owner,user.sid)!=0,"managed directory must be owned by current user");
+    let owned_by_user=EqualSid(owner,user.sid)!=0;
+    ensure!(owned_by_user||(decoded_default&&!protected&&decoder_default_owner_matches(owner)?),"managed directory must be owned by current user");
     let(mut control,mut revision)=(0u16,0u32);ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0&&(!protected||control&SE_DACL_PROTECTED!=0),"managed ACL not protected");
     let count=(*acl).AceCount;ensure!(count>0&&count<=64,"unsupported directory ACL");
     let mut found=false;
@@ -89,7 +109,7 @@
      let owner=EqualSid(sid,user.sid)!=0;if owner{found=true;}
      ensure!(owner||IsWellKnownSid(sid,WinLocalSystemSid)!=0||IsWellKnownSid(sid,WinBuiltinAdministratorsSid)!=0,"managed directory ACL grants another principal");
     }
-    ensure!(found,"managed directory has no owner permission");Ok(())
+    ensure!(found,"managed directory has no owner permission");Ok(owned_by_user)
    }
   }
 
@@ -319,6 +339,46 @@
    let held=crate::model::ordinary_directory_lease(p)?;
    ensure!(preview_directory_handle_id(&held)?==id&&identity(p,true)?==id,"managed operation directory changed");
    Ok(held)
+  }
+  // Only a new managed decoded copy in the owned generated private operation
+  // directory. The existing decoded object is never re-owned or mutated.
+  pub(crate) fn create_managed_decoded_copy_child(p:&Path,exclusive:bool)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE};
+   let parent=p.parent();let outer=parent.and_then(Path::parent);
+   let operation=outer.and_then(Path::file_name).and_then(|s|s.to_str());
+   let stage=outer.and_then(Path::parent).and_then(Path::file_name).and_then(|s|s.to_str());
+   if p.file_name().and_then(|s|s.to_str())!=Some("verified-decoded-copy")||parent.and_then(Path::file_name).and_then(|s|s.to_str())!=Some("private")
+     ||stage!=Some("stage")||!operation.is_some_and(|s|s.starts_with("operation-")&&s.len()>"operation-".len()){
+    return Err(std::io::Error::other("managed decoded copy name refused"));
+   }
+   let share=if exclusive{0}else{FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE};
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,share,FILE_FLAG_OPEN_REPARSE_POINT)
+  }
+  pub(crate) fn managed_decoded_copy_binding(f:&File,p:&Path)->Result<()>{locked_path_matches(f,p)}
+  // The caller holds the exact ManagedStage and authenticated VerifiedObject.
+  // Validate only the actual NamedTempFile leaf. Wrong owner/DACL is not a
+  // reason to copy: accept exact user or actual default BUILTIN Administrators
+  // only with the same strict DACL checks, then report whether a copy is needed.
+  pub(crate) fn managed_decoded_input_owner(f:&File,p:&Path)->Result<bool>{
+   let parent=p.parent().context("decoded input parent")?;let outer=parent.parent().context("decoded operation parent")?;
+   ensure!(p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with(".tmp")&&s.len()>4)
+    &&parent.file_name().and_then(|s|s.to_str())==Some("private")
+    &&outer.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("operation-")&&s.len()>"operation-".len())
+    &&outer.parent().and_then(Path::file_name).and_then(|s|s.to_str())==Some("stage"),"unbound managed decoded input");
+   private_dir(parent)?;let _=locked_id(f)?;locked_path_matches(f,p)?;
+   private_acl_handle_qualified(f,false,true)
+  }
+  #[cfg(test)]
+  pub(crate) fn fixture_managed_decoded_foreign_acl(p:&Path)->Result<File>{
+   use std::os::windows::io::FromRawHandle;
+   use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE}};
+   ensure!(p.file_name().and_then(|s|s.to_str())==Some(".tmp-foreign-decoder-fixture"),"decoder fixture name refused");
+   private_dir(p.parent().context("fixture decoded parent")?)?;
+   let user=sid_string()?;let sddl:Vec<u16>=format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;S-1-5-21-123456789-987654321-123456789-98765)").encode_utf16().chain(Some(0)).collect();
+   unsafe{let mut sd=null_mut();ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"fixture decoder ACL");
+    let _sd=Local(sd);let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
+    let h=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT,null_mut());
+    if h==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into())}Ok(File::from_raw_handle(h as _))}
   }
   pub(crate) fn create_managed_history_copy_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
