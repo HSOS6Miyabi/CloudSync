@@ -1,4 +1,4 @@
-name: Current unsigned initial machine install and CLI sync witness
+name: Reuse exact initial unsigned package after owned fixture correction
 
 on:
   workflow_dispatch:
@@ -10,194 +10,85 @@ on:
         required: true
       confirm_disposable_install:
         type: boolean
-        description: Install and remove one current unsigned trial on a disposable GitHub Windows runner
+        description: Reuse one exact previously built unsigned trial on a disposable GitHub Windows runner
         default: false
         required: true
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  package:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/fresh-installed-basic-8534-r1' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.architecture == 'x64' && inputs.confirm_disposable_install
-    runs-on: windows-latest
-    timeout-minutes: 120
-    env:
-      ARCH: x64
-      TARGET: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 3
-          persist-credentials: false
-      - name: Qualify exact current source and test-only companion
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true') { throw 'Hosted fixture only' }
-          $base = '8534f92014559d034b257fd2ee8073fdc17f1e39'
-          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne 'd15e0f436e1f6befc616dd40f02c9320ee6dafc6' -or (git rev-parse HEAD~2).Trim() -cne $base -or (git rev-parse "$base^{tree}").Trim() -cne 'b9c91a6e69233f789cd2e3da6ddf03b0fdd71bb5') { throw 'Source lineage differs' }
-          $delta = @(git diff --name-only $base HEAD)
-          $expected = @('.github/workflows/b1-hosted-upgrade.yml','tests/windows-machine-installer-smoke.ps1','tests/windows-machine-installed-cf-lifecycle.ps1')
-          if ($delta.Count -ne 3 -or @($delta | Where-Object { $_ -cnotin $expected }).Count -or @(git status --porcelain --untracked-files=all).Count) { throw 'Unexpected source delta' }
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-      - run: cmake -S windows -B windows/build -A x64
-      - run: cmake --build windows/build --config Release --parallel
-      - name: Select actual native x64 Rust toolchain and bind compiler
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Source changed' }
-          if ((Test-Path Env:RUSTC_WRAPPER) -or (Test-Path Env:RUSTC_WORKSPACE_WRAPPER)) { throw 'Unexpected compiler wrapper' }
-          $cargo = (& rustup which cargo).Trim()
-          if ($LASTEXITCODE -ne 0) { throw 'Native cargo unavailable' }
-          $rustc = (& rustup which rustc).Trim()
-          if ($LASTEXITCODE -ne 0) { throw 'Native rustc unavailable' }
-          $rustdoc = (& rustup which rustdoc).Trim()
-          if ($LASTEXITCODE -ne 0) { throw 'Native rustdoc unavailable' }
-          function NativePin([string]$p,[string]$leaf) {
-            if (![IO.Path]::IsPathFullyQualified($p) -or [IO.Path]::GetFileName($p) -ine $leaf -or (Resolve-Path -LiteralPath $p).ProviderPath -ine $p) { throw 'Native tool path differs' }
-            $item = Get-Item -LiteralPath $p -Force
-            if ($item -isnot [IO.FileInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Native tool is not ordinary' }
-            for ($d=$item.Directory;$d;$d=$d.Parent) { if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Native tool ancestry differs' } }
-            return @{sha=(Get-FileHash -LiteralPath $p).Hash;bytes=$item.Length}
-          }
-          if ([IO.Path]::GetDirectoryName($cargo) -ine [IO.Path]::GetDirectoryName($rustc) -or [IO.Path]::GetDirectoryName($cargo) -ine [IO.Path]::GetDirectoryName($rustdoc)) { throw 'Cargo and rustc toolchain differ' }
-          $cp = NativePin $cargo 'cargo.exe'
-          $rp = NativePin $rustc 'rustc.exe'
-          $dp = NativePin $rustdoc 'rustdoc.exe'
-          $cv = (& $cargo --version).Trim()
-          if ($LASTEXITCODE -ne 0 -or $cv -cnotmatch '^cargo [0-9]+\.[0-9]+\.[0-9]+ ') { throw 'Native cargo version unavailable' }
-          $rv = @(& $rustc -vV)
-          if ($LASTEXITCODE -ne 0 -or @($rv | Where-Object { $_ -ceq 'host: x86_64-pc-windows-msvc' }).Count -ne 1 -or $rv[0] -cnotmatch '^rustc [0-9]+\.[0-9]+\.[0-9]+ ') { throw 'Native x64 compiler version unavailable' }
-          $dv = (& $rustdoc --version).Trim()
-          if ($LASTEXITCODE -ne 0 -or $dv -cnotmatch '^rustdoc [0-9]+\.[0-9]+\.[0-9]+ ') { throw 'Native rustdoc version unavailable' }
-          $record = @{source=$env:GITHUB_SHA;host='x86_64-pc-windows-msvc';cargo=@{sha=$cp.sha;bytes=$cp.bytes;version=$cv};rustc=@{sha=$rp.sha;bytes=$rp.bytes;version=$rv[0]};rustdoc=@{sha=$dp.sha;bytes=$dp.bytes;version=$dv}}
-          $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'initial-native-rust.json')
-          foreach ($entry in "CS_NATIVE_CARGO=$cargo","RUSTC=$rustc","RUSTDOC=$rustdoc","CS_NATIVE_CARGO_SHA=$($cp.sha)","CS_NATIVE_RUSTC_SHA=$($rp.sha)","CS_NATIVE_RUSTDOC_SHA=$($dp.sha)") {
-            Add-Content -LiteralPath $env:GITHUB_ENV -Value $entry -Encoding utf8
-          }
-          Add-Content -LiteralPath $env:GITHUB_PATH -Value ([IO.Path]::GetDirectoryName($rustc)) -Encoding utf8
-      - name: Build normal current CLI and captcha helper with bound native compiler
-        shell: pwsh
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
-        run: |
-          $ErrorActionPreference = 'Stop'
-          function Check-Tools {
-            if ((Get-FileHash -LiteralPath $env:CS_NATIVE_CARGO).Hash -cne $env:CS_NATIVE_CARGO_SHA -or (Get-FileHash -LiteralPath $env:RUSTC).Hash -cne $env:CS_NATIVE_RUSTC_SHA -or (Get-FileHash -LiteralPath $env:RUSTDOC).Hash -cne $env:CS_NATIVE_RUSTDOC_SHA -or (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Bound native tool or source changed' }
-          }
-          Check-Tools
-          & $env:CS_NATIVE_CARGO build --locked --release --target x86_64-pc-windows-msvc --features cloudsync/webdav-http3
-          if ($LASTEXITCODE -ne 0) { throw 'Current CLI build failed' }
-          Check-Tools
-          & $env:CS_NATIVE_CARGO build --locked --release --target x86_64-pc-windows-msvc -p wps365-sdk --bin nwafu-captcha
-          if ($LASTEXITCODE -ne 0) { throw 'Current helper build failed' }
-          Check-Tools
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Restore exact WPS helper lockfile dependencies in isolated build input
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . ./windows/installer/normal-machine-package-stage-guard.ps1
-          $helper = (Resolve-Path -LiteralPath tools/wps-email-login).Path
-          $modules = (Assert-NormalPackageOrdinary (Join-Path $helper 'node_modules') $true).FullName
-          $restore = (New-NormalPackageDirectory (Join-Path $env:RUNNER_TEMP 'wps-runtime-locked-restore')).FullName
-          foreach ($name in 'package.json','package-lock.json') {
-            Copy-NormalPackageFile (Join-Path $helper $name) (Join-Path $restore $name)
-          }
-          $lock = Get-Content -LiteralPath (Join-Path $helper 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
-          $names = @($lock.packages.Keys | Where-Object { $_ })
-          if ($lock.lockfileVersion -ne 3 -or $names.Count -ne 18 -or @($names | Where-Object { $_ -cnotmatch '^node_modules/[a-z0-9][a-z0-9-]*$' }).Count -ne 0) { throw 'Unexpected approved runtime lock topology' }
-          foreach ($key in $names) {
-            if ($lock.packages[$key].resolved -cnotmatch '^https://mirrors\.tencent\.com/npm/' -or $lock.packages[$key].integrity -cnotmatch '^sha512-[A-Za-z0-9+/]+={0,2}$') { throw 'Unpinned runtime package' }
-          }
-          Push-Location $restore
-          try {
-            npm ci --omit=dev --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) { throw 'Locked WPS runtime restore failed' }
-          } finally { Pop-Location }
-          foreach ($key in $names) {
-            $leaf = $key.Substring('node_modules/'.Length)
-            $source = Join-Path $restore $key
-            if ($leaf -ceq 'playwright-core') { continue }
-            Copy-NormalPackageTree $source (Join-Path $modules $leaf)
-          }
-      - name: Build ordinary unsigned package and pin stage closure
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          ./windows/installer/build.ps1 -Architecture x64 -AgentPath 'target/x86_64-pc-windows-msvc/release/cloudsync.exe'
-          $stage = 'windows/build/installer-stage'
-          $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*-x64.exe')
-          if ($setups.Count -ne 1) { throw 'Unique setup required' }
-          $setup = $setups[0]
-          $sha = (Get-FileHash -LiteralPath $setup.FullName).Hash
-          $digest = (Get-Content -LiteralPath ($setup.FullName+'.sha256') -Raw).TrimEnd([char]13,[char]10)
-          if ($digest -cnotmatch '^([a-f0-9]{64})  ([^\r\n]+)$' -or $Matches[2] -cne $setup.Name -or $Matches[1] -ine $sha) { throw 'Setup digest differs' }
-          if ((Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status -ne 'NotSigned') { throw 'Expected unsigned trial' }
-          $pins = @{}
-          foreach ($n in 'cloudsync.exe','CloudSyncDesktop.exe','nwafu-captcha.exe') {
-            $file = Get-Item -LiteralPath (Join-Path $stage $n)
-            $pins[$n] = (Get-FileHash -LiteralPath $file.FullName).Hash
-          }
-          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or @(git status --porcelain --untracked-files=all).Count) { throw 'Build source changed' }
-          $toolchain = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'initial-native-rust.json') -Raw | ConvertFrom-Json -AsHashtable
-          if ($toolchain.source -cne $env:GITHUB_SHA -or $toolchain.host -cne 'x86_64-pc-windows-msvc' -or $toolchain.cargo.sha -cne $env:CS_NATIVE_CARGO_SHA -or $toolchain.rustc.sha -cne $env:CS_NATIVE_RUSTC_SHA -or $toolchain.rustdoc.sha -cne $env:CS_NATIVE_RUSTDOC_SHA -or (Get-FileHash -LiteralPath $env:CS_NATIVE_CARGO).Hash -cne $toolchain.cargo.sha -or (Get-FileHash -LiteralPath $env:RUSTC).Hash -cne $toolchain.rustc.sha -or (Get-FileHash -LiteralPath $env:RUSTDOC).Hash -cne $toolchain.rustdoc.sha) { throw 'Native toolchain evidence changed' }
-          @{source=$env:GITHUB_SHA;productSource='8534f92014559d034b257fd2ee8073fdc17f1e39';setup=$setup.Name;sha=$sha;bytes=$setup.Length;pins=$pins;toolchain=$toolchain} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath dist/installer/build.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: initial-x64-8534
-          retention-days: 1
-          if-no-files-found: error
-          path: |
-            dist/installer/CloudSync-Setup-*-x64.exe
-            dist/installer/CloudSync-Setup-*-x64.exe.sha256
-            dist/installer/build.json
-
   fresh-installed-cli:
-    needs: package
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/fresh-installed-basic-8534-r1' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.architecture == 'x64' && inputs.confirm_disposable_install
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/fresh-installed-basic-8534-reuse-fbfa-r1' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.architecture == 'x64' && inputs.confirm_disposable_install
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 2
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: initial-x64-8534
-          path: dist/installer
-      - name: Actual current first install, installed CLI local loopback file lifecycle, and removal
+      - name: Reuse prior successful exact artifact by run ID and archive digest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          #requires -Version 7.4
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true' -or (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne 'fbfa188a916d004880d20405b1659de44ad3e866') { throw 'Hosted exact source only' }
+          $delta = @(git diff --name-only fbfa188a916d004880d20405b1659de44ad3e866 HEAD)
+          if ($delta.Count -ne 2 -or @($delta | Where-Object { $_ -cnotin @('.github/workflows/b1-hosted-upgrade.yml','tests/windows-machine-installed-cf-lifecycle.ps1') }).Count -or @(git status --porcelain --untracked-files=all).Count) { throw 'Unexpected fixture correction scope' }
+          $repo = 'HSOS6Miyabi/CloudSync'
+          $run = gh api "repos/$repo/actions/runs/52094717460" | ConvertFrom-Json -AsHashtable
+          if ($LASTEXITCODE -ne 0 -or $run.id -ne 52094717460 -or $run.head_sha -cne 'fbfa188a916d004880d20405b1659de44ad3e866' -or $run.head_branch -cne 'review/fresh-installed-basic-8534-r1' -or $run.event -cne 'workflow_dispatch' -or $run.run_attempt -ne 1 -or $run.status -cne 'completed' -or $run.conclusion -cne 'failure') { throw 'Original run lineage differs' }
+          $jobs = gh api "repos/$repo/actions/runs/52094717460/jobs" | ConvertFrom-Json -AsHashtable
+          $package = @($jobs.jobs | Where-Object { $_.id -eq 161081483031 -and $_.name -ceq 'package' -and $_.conclusion -ceq 'success' })
+          if ($LASTEXITCODE -ne 0 -or $package.Count -ne 1) { throw 'Original package job success not proved' }
+          $artifacts = gh api "repos/$repo/actions/runs/52094717460/artifacts" | ConvertFrom-Json -AsHashtable
+          $a = @($artifacts.artifacts | Where-Object { $_.id -eq 17971271560 -and $_.name -ceq 'initial-x64-8534' })
+          if ($LASTEXITCODE -ne 0 -or $a.Count -ne 1 -or $a[0].expired -or $a[0].size_in_bytes -ne 249659577 -or $a[0].digest -cne 'sha256:d6f7855cad99fdee40b84e56712cfba294e2b72477e856483bde97d4a8859f59') { throw 'Original package artifact differs' }
+          $owned = Join-Path $env:RUNNER_TEMP 'initial-x64-fbfa-archive'
+          if (Test-Path -LiteralPath $owned) { throw 'Fresh archive scope required' }
+          [void][IO.Directory]::CreateDirectory($owned)
+          $archive = Join-Path $owned 'exact-artifact.zip'
+          gh api "repos/$repo/actions/artifacts/17971271560/zip" > $archive
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $archive).Length -ne 249659577 -or (Get-FileHash -LiteralPath $archive).Hash -cne 'D6F7855CAD99FDEE40B84E56712CFBA294E2B72477E856483BDE97D4A8859F59') { throw 'Original archive bytes differ' }
+          $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            $expected=@('CloudSync-Setup-0.1.0-x64.exe','CloudSync-Setup-0.1.0-x64.exe.sha256','build.json')
+            $entries=@($zip.Entries)
+            if($entries.Count-ne3 -or @($entries | Where-Object { $_.FullName-cnotin$expected -or $_.Name-cne$_.FullName -or $_.Length-le0 -or $_.Length-gt400MB }).Count -or @($entries.FullName | Select-Object -Unique).Count-ne3){throw 'Original archive membership differs'}
+          } finally {$zip.Dispose()}
+          $dst=Join-Path $owned 'package'
+          if(Test-Path -LiteralPath $dst){throw 'Fresh extracted package scope required'}
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive,$dst)
+          Write-Output 'REUSED_EXACT_FBFA_PACKAGE_ARTIFACT_NO_REBUILD'
+      - name: Actual current snapshot first install, installed CLI local loopback and removal
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true' -or (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne 'd15e0f436e1f6befc616dd40f02c9320ee6dafc6' -or (git rev-parse HEAD~2).Trim() -cne '8534f92014559d034b257fd2ee8073fdc17f1e39') { throw 'Hosted exact source only' }
-          $files = @(Get-ChildItem -LiteralPath dist/installer -File)
-          $setups = @($files | Where-Object Name -clike 'CloudSync-Setup-*-x64.exe')
+          $dir=Join-Path (Join-Path $env:RUNNER_TEMP 'initial-x64-fbfa-archive') 'package'
+          $files = @(Get-ChildItem -LiteralPath $dir -File)
+          $setups = @($files | Where-Object Name -ceq 'CloudSync-Setup-0.1.0-x64.exe')
           if ($files.Count -ne 3 -or $setups.Count -ne 1) { throw 'Unique artifact set required' }
           $setup = $setups[0]
-          $receipt = Get-Content -LiteralPath dist/installer/build.json -Raw | ConvertFrom-Json -AsHashtable
+          $receipt = Get-Content -LiteralPath (Join-Path $dir 'build.json') -Raw | ConvertFrom-Json -AsHashtable
           $digest = (Get-Content -LiteralPath ($setup.FullName+'.sha256') -Raw).TrimEnd([char]13,[char]10)
           if ($digest -cnotmatch '^([a-f0-9]{64})  ([^\r\n]+)$' -or $Matches[2] -cne $setup.Name) { throw 'Setup digest malformed' }
           $sha = $Matches[1]
-          if ($receipt.Count -ne 7 -or $receipt.source -cne $env:GITHUB_SHA -or $receipt.productSource -cne '8534f92014559d034b257fd2ee8073fdc17f1e39' -or $receipt.setup -cne $setup.Name -or $receipt.bytes -ne $setup.Length -or $receipt.sha -ine $sha -or (Get-FileHash -LiteralPath $setup.FullName).Hash -ine $sha -or $receipt.pins.Count -ne 3) { throw 'Artifact lineage differs' }
+          if ($receipt.Count -ne 7 -or $receipt.source -cne 'fbfa188a916d004880d20405b1659de44ad3e866' -or $receipt.productSource -cne '8534f92014559d034b257fd2ee8073fdc17f1e39' -or $receipt.setup -cne $setup.Name -or $receipt.bytes -ne $setup.Length -or $receipt.sha -ine $sha -or (Get-FileHash -LiteralPath $setup.FullName).Hash -ine $sha -or $receipt.pins.Count -ne 3) { throw 'Artifact lineage differs' }
           foreach ($n in 'cloudsync.exe','CloudSyncDesktop.exe','nwafu-captcha.exe') { if ($receipt.pins[$n] -cnotmatch '^[A-F0-9]{64}$') { throw 'Stage pin missing' } }
-          if ($receipt.toolchain.Count -ne 5 -or $receipt.toolchain.source -cne $env:GITHUB_SHA -or $receipt.toolchain.host -cne 'x86_64-pc-windows-msvc') { throw 'Native compiler evidence missing' }
+          if($receipt.pins['cloudsync.exe']-cne'85E7AE1F73544DFF39008F04C6764C856A3F36922770C0E2DB0073E8C1A07D1F' -or $receipt.pins['CloudSyncDesktop.exe']-cne'0FDE7D82568A2B09E885E594067CCCBCE8FFE74E3A28390A1658878D2D7B46EC'){throw 'Original actual installed pins differ'}
+          if ($receipt.toolchain.Count -ne 5 -or $receipt.toolchain.source -cne 'fbfa188a916d004880d20405b1659de44ad3e866' -or $receipt.toolchain.host -cne 'x86_64-pc-windows-msvc') { throw 'Native compiler evidence missing' }
           foreach ($key in 'cargo','rustc','rustdoc') { if ($receipt.toolchain[$key].Count -ne 3 -or $receipt.toolchain[$key].sha -cnotmatch '^[A-F0-9]{64}$' -or $receipt.toolchain[$key].bytes -le 0 -or $receipt.toolchain[$key].version -cnotmatch "^$key [0-9]+\.[0-9]+\.[0-9]+ ") { throw 'Native compiler evidence differs' } }
-          $evidence = Join-Path $env:RUNNER_TEMP 'initial-installed-cli-evidence'
+          if((Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status-ne'NotSigned'){throw 'Expected unsigned snapshot'}
+          $evidence = Join-Path $env:RUNNER_TEMP 'initial-installed-cli-reuse-evidence'
           ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $evidence -Language chinesesimplified -CloudFilesLifecycle -FreshInstalledBasic -FreshAgentSHA256 $receipt.pins['cloudsync.exe'] -FreshDesktopSHA256 $receipt.pins['CloudSyncDesktop.exe'] -FreshHelperSHA256 $receipt.pins['nwafu-captcha.exe']
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: initial-installed-cli-evidence-x64
-          path: ${{ runner.temp }}/initial-installed-cli-evidence
+          name: initial-installed-cli-reuse-evidence-x64
+          path: ${{ runner.temp }}/initial-installed-cli-reuse-evidence
           if-no-files-found: warn
           retention-days: 1

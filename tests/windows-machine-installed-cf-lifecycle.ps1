@@ -100,6 +100,36 @@ public static class CsInstalledCfFixtureNative {
         $stdout=Join-Path $EvidenceDirectory "$Tag.stdout";$stderr=Join-Path $EvidenceDirectory "$Tag.stderr"
         if((Test-Path -LiteralPath $stdout) -or (Test-Path -LiteralPath $stderr)){throw 'Fixture log collision'}
         $envs=@{};$map=FixtureEnvironment;foreach($key in $map.Keys){$envs[$key]=$map[$key]}
+        if($FreshBasic){
+            # The old Start-Process combination dropped the supplied synthetic
+            # token on hosted Windows. Bind an explicit process environment and
+            # argument list without touching parent or machine environment.
+            $psi=[Diagnostics.ProcessStartInfo]::new($agent)
+            $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+            $psi.WorkingDirectory=$fixture
+            $psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+            $psi.Environment.Clear()
+            foreach($key in $envs.Keys){$psi.Environment[[string]$key]=[string]$envs[$key]}
+            if($psi.Environment['CLOUDSYNC_TOKEN']-cne$token -or $token.Length-ne32){throw 'Synthetic child token not bound'}
+            foreach($arg in $Arguments){$psi.ArgumentList.Add($arg)}
+            $outStream=[IO.File]::Open($stdout,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+            $errStream=[IO.File]::Open($stderr,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+            $p=[Diagnostics.Process]::new();$p.StartInfo=$psi
+            try{
+                if(!$p.Start()){throw 'Installed fixture client launch failed'}
+                $null=$p.Handle;$pidValue=$p.Id;$birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
+                [void](Write-OwnJson "$Tag-start.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;stdout=$stdout;stderr=$stderr;explicitEnvironment=$true;syntheticTokenBound=$true}))
+                $ot=$p.StandardOutput.BaseStream.CopyToAsync($outStream);$et=$p.StandardError.BaseStream.CopyToAsync($errStream)
+                if(!$p.WaitForExit(180000)){
+                    [void](Write-OwnJson "$Tag-timeout-HOLD.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;noForce=$true;naturalExit=$null}))
+                    throw "Fixture process timed out $Tag; no force"
+                }
+                if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($ot,$et),5000)){throw 'Fixture capture deadline; preserve'}
+                $code=$p.ExitCode;$outStream.Flush();$errStream.Flush()
+            }finally{$outStream.Dispose();$errStream.Dispose();$p.Dispose()}
+            [void](Write-OwnJson "$Tag-terminal.json" ([ordered]@{pid=$pidValue;birth=[string]$birth;exit=$code;natural=$true;stdout=File-Pin $stdout;stderr=File-Pin $stderr}))
+            return [pscustomobject]@{Code=$code;Out=[IO.File]::ReadAllText($stdout);Err=[IO.File]::ReadAllText($stderr)}
+        }
         $quoted=($Arguments|ForEach-Object {Quote-Own $_}) -join ' '
         $p=Start-Process -FilePath $agent -ArgumentList $quoted -WorkingDirectory $fixture -UseNewEnvironment -Environment $envs -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
         try{
@@ -117,14 +147,18 @@ public static class CsInstalledCfFixtureNative {
     function Start-OwnServer([int]$Port,[string]$Phase){
         if((Get-FileHash -LiteralPath $agent).Hash -cne $agentHash){throw 'Installed agent changed'}
         $serverArgs=@($agent,'server','--root',$remote,'--state',$peerState,'--listen',"127.0.0.1:$Port",'--interval','1')
+        $stateId=$null
+        if($FreshBasic){$serverArgs+=@('--shared-workspace');[void](Assert-Ordinary $peerState $true);$m=[CsInstalledCfFixtureNative]::Read($peerState,$false);if(!$m.RootDefinitelyAbsent -or !$m.PhysicalId){throw 'Owned state not ordinary'};$stateId=$m.PhysicalId}
         $envs=FixtureEnvironment
         $block=([string]::Join([char]0,@($envs.Keys|Sort-Object|ForEach-Object {"$_=$($envs[$_])"})))+[char]0+[char]0
         $p=[CsInstalledCfFixtureNative]::StartPrivateConsole($agent,(($serverArgs|ForEach-Object {Quote-Own $_}) -join ' '),$block,$fixture)
         if($p.HasExited -or $p.Path -ine $agent){throw 'Installed server identity unavailable'}
         $birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
         try{
-            $proof=Write-OwnJson "$Phase-server-receipt.json" ([ordered]@{schema=1;state='OWN_FIXTURE_SERVER_PRIVATE_CONSOLE';pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;computer=$env:COMPUTERNAME;fixture=$fixture;listen="127.0.0.1:$Port"})
-            return [pscustomobject]@{Process=$p;Birth=$birth;Receipt=$proof;ReceiptSHA=(Get-FileHash -LiteralPath $proof).Hash;StopAttempted=$false}
+            $proofData=[ordered]@{schema=1;state='OWN_FIXTURE_SERVER_PRIVATE_CONSOLE';pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;computer=$env:COMPUTERNAME;fixture=$fixture;listen="127.0.0.1:$Port"}
+            if($FreshBasic){$proofData.state='OWN_FIXTURE_SERVER_COOPERATIVE_STOP';$proofData.stateDirectory=$peerState;$proofData.stateId=$stateId}
+            $proof=Write-OwnJson "$Phase-server-receipt.json" $proofData
+            return [pscustomobject]@{Process=$p;Birth=$birth;Receipt=$proof;ReceiptSHA=(Get-FileHash -LiteralPath $proof).Hash;StopAttempted=$false;StateId=$stateId}
         }catch{
             Write-Warning "Own server receipt HOLD; preserve exact PID $($p.Id) birth $birth fixture $fixture, no retry/force"
             $p.Dispose();throw
@@ -146,6 +180,27 @@ public static class CsInstalledCfFixtureNative {
     function Stop-OwnServer($s){
         if($s.StopAttempted){throw 'No server shutdown replay'}
         $s.StopAttempted=$true
+        if($FreshBasic){
+            $proc=$s.Process
+            if($proc.HasExited -or $proc.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$s.Birth -or $proc.Path-ine$agent -or (Get-FileHash -LiteralPath $agent).Hash-cne$agentHash -or (Get-FileHash -LiteralPath $s.Receipt).Hash-cne$s.ReceiptSHA){throw 'Owned cooperative server identity differs'}
+            $proofData=Get-Content -LiteralPath $s.Receipt -Raw|ConvertFrom-Json
+            if($proofData.state-cne'OWN_FIXTURE_SERVER_COOPERATIVE_STOP' -or $proofData.pid-ne$proc.Id -or [long]$proofData.birth-ne$s.Birth -or $proofData.stateDirectory-cne$peerState -or $proofData.stateId-cne$s.StateId -or $proofData.fixture-cne$fixture -or $proofData.agentSha256-cne$agentHash){throw 'Owned cooperative receipt differs'}
+            [void](Assert-Ordinary $peerState $true)
+            $meta=[CsInstalledCfFixtureNative]::Read($peerState,$false)
+            if(!$meta.RootDefinitelyAbsent -or $meta.PhysicalId-cne$s.StateId){throw 'Owned cooperative state identity differs'}
+            $marker=Join-Path $peerState 'cloud-media.stop.request'
+            $f=[IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            try{$f.WriteByte(49);$f.Flush($true)}finally{$f.Dispose()}
+            if(!$proc.WaitForExit(30000)){
+                [void](Write-OwnJson ("stop-"+$proc.Id+'.json') ([ordered]@{server=$proc.Id;state='OWN_COOPERATIVE_STOP_HOLD';naturalExit=$null;noForce=$true}))
+                throw 'Owned cooperative stop deadline; preserve'
+            }
+            $after=[CsInstalledCfFixtureNative]::Read($peerState,$false)
+            $consumed=!(Test-Path -LiteralPath $marker)
+            [void](Write-OwnJson ("stop-"+$proc.Id+'.json') ([ordered]@{server=$proc.Id;state='OWN_COOPERATIVE_STOP_TERMINAL';naturalExit=$proc.ExitCode;markerConsumed=$consumed;stateIdUnchanged=($after.PhysicalId-ceq$s.StateId);noForce=$true}))
+            if($proc.ExitCode-ne0 -or !$consumed -or !$after.RootDefinitelyAbsent -or $after.PhysicalId-cne$s.StateId){throw 'Natural cooperative server stop unproved'}
+            return
+        }
         $psi=[Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'));$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
         $psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
         foreach($v in '-NoProfile','-File',"$PSScriptRoot/windows-machine-fixture-console-control.ps1",'-ServerPid',[string]$s.Process.Id,'-ServerBirth',[string]$s.Birth,'-FixtureReceipt',$s.Receipt,'-ReceiptSHA',$s.ReceiptSHA){$psi.ArgumentList.Add($v)}
