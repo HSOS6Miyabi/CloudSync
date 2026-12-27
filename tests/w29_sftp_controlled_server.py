@@ -366,8 +366,9 @@ class ControlledSFTPServer(SFTPServer):
             assert not inspect.isawaitable(result), "unexpected async rename implementation"
             record["result"] = "success"
             return result
-        except Exception:
+        except Exception as exc:
             record["result"] = "rejected"
+            record["error_type"] = type(exc).__name__
             raise
         finally:
             self._telemetry.data.setdefault("standard_rename_events", []).append(record)

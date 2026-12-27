@@ -100,7 +100,7 @@ def run_case(mode):
             events=mt.get("standard_rename_events",[])
             probe=[r for r in events if r["probe"]]
             actual=[r for r in events if r["quarantine"]]
-            assert any(r["new"].endswith("/occupied") and r["result"]=="rejected" for r in probe)
+            assert any(r["new"].endswith("/occupied") and r["result"]=="rejected" and r.get("error_type")=="SFTPFileAlreadyExists" for r in probe)
             assert any(r["new"].endswith("/moved") and r["result"]=="success" for r in probe)
             assert len(actual)==1 and actual[0]["new"].endswith("/"+archive.name)
             assert "/direct/files/"+target not in mt.get("ordinary_unlink_paths",[])
@@ -110,7 +110,7 @@ def run_case(mode):
                 assert rows[0][2]=="SETTLED" and target not in after
                 receipt.update(quarantine_exact=True,prior_path_absent=True,neighbor_exact=True,settled=True)
             else:
-                assert actual[0]["result"]=="rejected" and actual[0]["collision_injected"]
+                assert actual[0]["result"]=="rejected" and actual[0]["collision_injected"] and actual[0].get("error_type")=="SFTPFileAlreadyExists"
                 assert (files/target).read_bytes()==old and archive.read_bytes()==sentinel
                 assert rows[0][2]=="PENDING" and after[target]==before[target]
                 invoke("reopen-held","--delete-remote")
