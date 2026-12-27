@@ -149,6 +149,57 @@ fn read_native_preview_metadata(reader:impl std::io::Read)->Result<NativeIndexed
 #[derive(Clone,Debug)]
 enum JointDiagKind{Conflict(String),Failure(String)}
 
+// A failed diagnostic observation is unknown, never a healthy empty map.
+#[cfg(windows)]
+fn joint_diagnostic_snapshot(locked:std::sync::LockResult<std::sync::MutexGuard<'_,HashMap<String,JointDiagKind>>>)
+    ->Option<HashMap<String,JointDiagKind>>{
+    locked.ok().map(|m|m.clone())
+}
+
+// Independent positive item updates are advisory. An unreadable walk entry
+// does not prove absence, and it cannot suppress an unrelated later entry.
+#[cfg(windows)]
+fn next_joint_walk_entry<T,E>(it:&mut impl Iterator<Item=std::result::Result<T,E>>,incomplete:&mut bool)->Option<T>{
+    for entry in it{
+        match entry{Ok(e)=>return Some(e),Err(_)=>*incomplete=true}
+    }
+    None
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn joint_diagnostic_snapshot_never_defaults_poisoned_map_to_absence(){
+    let lock=std::sync::Mutex::new(HashMap::from([
+        ("failed".to_string(),JointDiagKind::Failure("fixture".into())),
+        ("conflicted".to_string(),JointDiagKind::Conflict("fixture".into())),
+    ]));
+    let healthy=joint_diagnostic_snapshot(lock.lock()).unwrap();
+    assert!(matches!(healthy.get("failed"),Some(JointDiagKind::Failure(_))));
+    assert!(matches!(healthy.get("conflicted"),Some(JointDiagKind::Conflict(_))));
+    assert!(!healthy.contains_key("normal"));
+    // Model the exact lock error without a panicking worker or live workspace.
+    let unknown=joint_diagnostic_snapshot(Err(std::sync::PoisonError::new(lock.lock().unwrap())));
+    assert!(unknown.is_none());
+    assert_eq!(joint_diagnostic_snapshot(lock.lock()).unwrap().len(),2);
+}
+#[cfg(all(test,windows))]
+#[test]
+fn joint_walk_retains_independent_items_after_error_and_reports_incomplete(){
+    let mut it=[Ok("before"),Err(()),Ok("after"),Err(())].into_iter();
+    let mut incomplete=false;
+    assert_eq!(next_joint_walk_entry(&mut it,&mut incomplete),Some("before"));
+    assert!(!incomplete);
+    assert_eq!(next_joint_walk_entry(&mut it,&mut incomplete),Some("after"));
+    assert!(incomplete);
+    assert_eq!(next_joint_walk_entry(&mut it,&mut incomplete),None);
+    assert!(incomplete);
+    let mut complete=[Ok::<_,()>("only")].into_iter();
+    let mut incomplete=false;
+    assert_eq!(next_joint_walk_entry(&mut complete,&mut incomplete),Some("only"));
+    assert_eq!(next_joint_walk_entry(&mut complete,&mut incomplete),None);
+    assert!(!incomplete);
+}
+
 struct CloudFolderProgress{
     done:std::sync::atomic::AtomicU64,
     total:u64,
@@ -939,9 +990,13 @@ impl Client{
     fn publish_joint_workspace_items(&mut self,epoch:&str){
         let Some(joint)=self.joint.as_mut() else{return};
         let owner_epoch=if epoch.is_empty(){self.id.as_str()}else{epoch};
-        let diag_snapshot=self.joint_diagnostics.lock().map(|m|m.clone()).unwrap_or_default();
+        let Some(diag_snapshot)=joint_diagnostic_snapshot(self.joint_diagnostics.lock()) else{
+            eprintln!("Explorer joint diagnostic observation unavailable; retaining prior status");
+            return
+        };
         let mut it=walkdir::WalkDir::new(&self.w.root).min_depth(1).into_iter();
-        while let Some(Ok(entry))=it.next(){
+        let mut incomplete=false;
+        while let Some(entry)=next_joint_walk_entry(&mut it,&mut incomplete){
             if entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){
                 if entry.file_type().is_dir(){it.skip_current_dir();}
                 continue;
@@ -951,7 +1006,7 @@ impl Client{
             let Some(rel_raw)=rel_os.to_str() else{continue};
             let rel=rel_raw.replace('\\',"/");
             if !valid_path(&rel){continue;}
-            let Ok(meta)=fs::symlink_metadata(path) else{continue};
+            let Ok(meta)=fs::symlink_metadata(path) else{incomplete=true;continue};
             if meta.file_type().is_symlink(){continue;}
             let excluded=self.exclusions.excludes(&rel)
                 ||crate::cloud::placeholder_is_excluded(path).ok().flatten()==Some(true);
@@ -965,7 +1020,15 @@ impl Client{
                 Some(e)=>format!("{}:{}:{}",e.kind,e.size,e.hash),
                 None=>format!("fs:{}:{}",if meta.is_dir(){"dir"}else{"file"},meta.len()),
             };
-            let _=joint.publish_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge);
+            if joint.publish_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge).is_err(){
+                incomplete=true;
+            }
+        }
+        // This pass has no global census/retirement/clear authority. It only
+        // attempts individual qualified positive updates. Never infer absence
+        // or complete visual acceptance from an incomplete walk.
+        if incomplete{
+            eprintln!("Explorer joint item observation incomplete; unobserved status retained");
         }
     }
     fn activity(&self,p:&str,action:&str,size:u64){
