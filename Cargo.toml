@@ -13,6 +13,8 @@ resolver = "2"
 webdav-http3 = ["reqwest013/http3"]
 resident-preview-worker = []
 owned-wps-recycle-fixture = []
+# Isolated hosted retirement diagnostic only; never enable in shipping builds.
+owned-retirement-diagnostic = []
 # Debug-only test integration; never enable for a distributable binary.
 owned-wps-loopback-fixture = ["wps365-sdk/owned-wps-loopback-fixture"]
 

@@ -46,6 +46,58 @@ pub struct Selection{pub workspace:Registration,pub relative:String,pub excluded
 #[derive(Debug,Serialize)]
 pub struct ExclusionReport{pub schema:u8,pub rule_committed:bool,pub refresh_requested:bool,pub effective_excluded:Option<bool>}
 pub struct Registry{directory:PathBuf}
+// Diagnostic build only; lexical smoke shape gates fixed labels, never authority.
+// The actual retirement still runs every existing identity/lock/registration check.
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+thread_local!{static RETIRE_FAILURE_STAGE:std::cell::Cell<Option<&'static str>>=const{std::cell::Cell::new(None)};}
+macro_rules! retire_failure_stage{
+    ($label:literal)=>{
+        #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+        RETIRE_FAILURE_STAGE.with(|s|if s.get().is_some(){s.set(Some($label))});
+    }
+}
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+fn owned_retire_diagnostic_shape(directory:&Path,profile:&str,root:&Path,state:&Path)->bool{
+    let hex32=|s:&str|s.len()==32&&s.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c));
+    let Some(id)=profile.strip_prefix("smoke-") else{return false};
+    if !hex32(id)||!root.is_absolute()||!state.is_absolute(){return false}
+    let Some(scope)=directory.parent().and_then(Path::parent) else{return false};
+    if directory!=scope.join("CloudSync").join("Workspaces")||scope.file_name().and_then(|s|s.to_str())!=Some(format!("cloudsync-{profile}").as_str()){return false}
+    let Some(outer)=scope.parent().and_then(Path::file_name).and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("cs-retirement-ui-")) else{return false};
+    if !hex32(outer){return false}
+    let Some(parent)=root.parent() else{return false};
+    if state.parent()!=Some(parent)||parent.parent()!=Some(scope)||root!=parent.join("client-root")||state!=parent.join("client-state"){return false}
+    parent.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("cloudsync-wizard-smoke-"))
+        .is_some_and(|s|!s.is_empty()&&s.len()<=10&&s.bytes().all(|c|c.is_ascii_digit()))
+}
+#[cfg(all(test,windows,feature="owned-retirement-diagnostic"))]
+#[test]
+fn owned_retire_diagnostic_shape_is_exact_fixture_only(){
+    let outer=Path::new(r"C:\fixture\cs-retirement-ui-0123456789abcdef0123456789abcdef");
+    let profile="smoke-abcdef0123456789abcdef0123456789";
+    let scope=outer.join(format!("cloudsync-{profile}"));
+    let directory=scope.join("CloudSync").join("Workspaces");
+    let parent=scope.join("cloudsync-wizard-smoke-1234");
+    let root=parent.join("client-root");let state=parent.join("client-state");
+    assert!(owned_retire_diagnostic_shape(&directory,profile,&root,&state));
+    assert!(!owned_retire_diagnostic_shape(&directory,"ordinary",&root,&state));
+    assert!(!owned_retire_diagnostic_shape(&directory,profile,&root,&parent.join("other")));
+    assert!(!owned_retire_diagnostic_shape(&directory,profile,&root,&scope.join("client-state")));
+    assert!(!owned_retire_diagnostic_shape(&outer.join("CloudSync").join("Workspaces"),profile,&root,&state));
+}
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+struct RetireFailureTrace(Option<&'static str>);
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+impl RetireFailureTrace{
+    fn begin(enabled:bool)->Self{Self(RETIRE_FAILURE_STAGE.with(|s|s.replace(enabled.then_some("retire_entry"))))}
+    fn finish(&self,result:&Result<()>){
+        if result.is_err(){RETIRE_FAILURE_STAGE.with(|s|if let Some(stage)=s.get(){
+            let _=writeln!(std::io::stderr().lock(),"OWNED_RETIRE_FAILURE stage={stage}");
+        });}
+    }
+}
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+impl Drop for RetireFailureTrace{fn drop(&mut self){RETIRE_FAILURE_STAGE.with(|s|s.set(self.0));}}
 #[cfg(windows)]
 pub struct RecoveryTarget{path:PathBuf,parent_id:String}
 #[cfg(windows)]
@@ -376,18 +428,27 @@ impl Registry{
         self.retire_with_policy(profile,root,state,false,qualify)
     }
     fn retire_with_policy<T>(&self,profile:&str,root:&Path,state:&Path,allow_cloud_pending:bool,qualify:impl FnOnce(&Registration)->Result<T>)->Result<()>{
+        retire_failure_stage!("primary_lease");
         let _lease=self.profile_lock(profile,false,true)?;
+        retire_failure_stage!("auxiliary_lease");
         let _auxiliary=self.profile_lock(profile,true,true)?;
+        retire_failure_stage!("registry_lock");
         let _lock=self.retirement_registry_lock()?;
+        retire_failure_stage!("registration_lookup");
         let mut record=self.list_unlocked()?.into_iter().find(|r|r.profile==profile).context("workspace registration not found")?;
+        retire_failure_stage!("registration_state");
         ensure!(!record.retired,"workspace is already retired; query status");
         ensure!(!record.cloud||allow_cloud_pending,"keep local files and detach the Files On-Demand workspace first");
+        retire_failure_stage!("original_binding");
         ensure!(root.canonicalize()?==record.root&&state.canonicalize()?==record.state
             &&identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,
             "workspace or index binding changed; original registration retained");
+        retire_failure_stage!("qualification");
         let _qualification=qualify(&record)?;
+        retire_failure_stage!("final_binding");
         ensure!(identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,
             "workspace or index binding changed; original registration retained");
+        retire_failure_stage!("save_registration");
         record.retired=true;record.cleanup_pending=record.cloud;
         // Never delete this record: it remains a binding barrier even after
         // disappearing from shell lookup / the normal profile list in UI.
@@ -395,29 +456,42 @@ impl Registry{
     }
     #[cfg(windows)]
     fn qualify_preserved_tree(record:&Registration)->Result<Vec<File>>{
+        retire_failure_stage!("expose_placeholders");
         crate::cloud::expose_placeholders()?;
+        retire_failure_stage!("workspace_pair_lock");
         let locks=Self::lock_detach_pair(&record.root,&record.state)?;
         if locks.unstarted{
+            retire_failure_stage!("unstarted_mode");
             // Direct publishes its registration only after successful open.
             ensure!(matches!(record.mode.as_str(),"native"|"wps"|"restic"),
                 "registered workspace has lost its instance locks");
         }else{
+            retire_failure_stage!("cloud_shell_absence");
             crate::cloud::ensure_retirement_unregistered_root(&record.root)?;
+            retire_failure_stage!("plain_tree");
             crate::cloud::ensure_plain_tree(&record.root)?;
         }
+        retire_failure_stage!("wps_journals");
         if record.mode=="wps"{crate::wps::sync::check_removal_journals(&record.state)?;}
         Ok(locks.held)
     }
     #[cfg(windows)]
     pub fn retire_preserve(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
-        self.retire_with(profile,root,state,|record|{
+        #[cfg(feature="owned-retirement-diagnostic")]
+        let trace=RetireFailureTrace::begin(owned_retire_diagnostic_shape(&self.directory,profile,root,state));
+        let result=self.retire_with(profile,root,state,|record|{
             // Conservative compatibility guard for older same-install agents.
             // Current primary agent admission is also fenced by the lease.
+            retire_failure_stage!("native_idle_before");
             crate::cloud::check_workspace_retire_idle()?;
             let held=Self::qualify_preserved_tree(record)?;
+            retire_failure_stage!("native_idle_after");
             crate::cloud::check_workspace_retire_idle()?;
             Ok(held)
-        })
+        });
+        #[cfg(feature="owned-retirement-diagnostic")]
+        trace.finish(&result);
+        result
     }
     #[cfg(windows)]
     pub fn retire_for_wps_local_recovery(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
