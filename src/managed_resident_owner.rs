@@ -291,7 +291,7 @@ mod windows_qualified_host {
             CreateDirectoryW, CreateFileW, FileIdInfo, GetFileInformationByHandleEx, CREATE_NEW,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
             FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, READ_CONTROL, DELETE,
+            FILE_SHARE_WRITE, READ_CONTROL, DELETE, FILE_LIST_DIRECTORY,
         },
         System::{
             SystemServices::ACCESS_ALLOWED_ACE_TYPE,
@@ -905,7 +905,7 @@ mod windows_qualified_host {
         let Some(root_id) = root_id else { return Ok(()) };
         // Hold the original ordinary root against replacement while
         // acquiring and disposing the exact child. Never follow a replacement.
-        let root_lease = open_cleanup_identity(root, true, FILE_READ_ATTRIBUTES, root_id)?;
+        let root_lease = open_cleanup_identity(root, true, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, root_id)?;
         if let Some(worker_id) = worker_id {
             let worker_path = root.join("CloudSyncResidentWorker.exe");
             match fs::symlink_metadata(&worker_path) {
@@ -1062,7 +1062,7 @@ mod windows_qualified_host {
                     "CreateDirectoryW failed for qualified worker install root"
                 );
                 let install_root = install_root.canonicalize()?;
-                let root_lease = fs::OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+                let root_lease = fs::OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | FILE_LIST_DIRECTORY)
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(&install_root)?;
