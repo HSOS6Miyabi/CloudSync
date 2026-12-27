@@ -134,5 +134,5 @@ try{
  foreach($s in $seen.Keys){if(!(Test-Path -LiteralPath (Join-Path $control "$s.native-after.json"))){throw "Missing actual post-capture native proof: $s"}}
  Write-Host "A3 actual capture completed. Human/agent screenshot inspection still required: $control"
 }finally{
- if($window -and $rootPath){try{if((Normal $window.Document.Folder.Self.Path).StartsWith($rootPath,[StringComparison]::OrdinalIgnoreCase) -and [IntPtr]([int64]$window.HWND) -eq $ownedHwnd){$window.Quit()}}catch{Write-Warning 'Owned window cleanup not observed'}}
+ if($window -and $rootPath){try{$folder=Normal $window.Document.Folder.Self.Path;if(($folder -eq $rootPath -or $folder.StartsWith($rootPath+'\',[StringComparison]::OrdinalIgnoreCase)) -and (CurrentWindow $folder)){$window.Quit()}}catch{Write-Warning 'Owned window cleanup not observed'}}
 }
