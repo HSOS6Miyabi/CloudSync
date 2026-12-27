@@ -269,7 +269,7 @@ mod windows_qualified_host {
         io::{Read, Seek, SeekFrom, Write},
         os::windows::{
             ffi::OsStrExt,
-            fs::OpenOptionsExt,
+            fs::{MetadataExt, OpenOptionsExt},
             io::{AsRawHandle, FromRawHandle},
         },
         path::{Path, PathBuf},
@@ -291,7 +291,7 @@ mod windows_qualified_host {
             CreateDirectoryW, CreateFileW, FileIdInfo, GetFileInformationByHandleEx, CREATE_NEW,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
             FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, READ_CONTROL,
+            FILE_SHARE_WRITE, READ_CONTROL, DELETE,
         },
         System::{
             SystemServices::ACCESS_ALLOWED_ACE_TYPE,
@@ -888,9 +888,46 @@ mod windows_qualified_host {
         }
     }
 
+    // Cleanup operates on the original physical identity checked on the
+    // actual opened deletion handle. Unknown/replaced objects stay intact.
+    fn open_cleanup_identity(path: &Path, directory: bool, access: u32, expected: [u8; 24]) -> Result<File> {
+        security::ordinary(path, directory)?;
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | if directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+        let f = fs::OpenOptions::new().read(true).access_mode(access)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).custom_flags(flags).open(path)?;
+        let meta = f.metadata()?;
+        ensure!(meta.is_dir() == directory && meta.file_attributes() & 0x400 == 0
+            && file_id_24(&f)? == expected, "native worker cleanup identity changed");
+        if !directory { let _ = security::locked_id(&f)?; }
+        Ok(f)
+    }
+    fn cleanup_owned_install(root: &Path, root_id: Option<[u8; 24]>, worker_id: Option<[u8; 24]>) -> Result<()> {
+        let Some(root_id) = root_id else { return Ok(()) };
+        // Hold the original ordinary root against replacement while
+        // acquiring and disposing the exact child. Never follow a replacement.
+        let root_lease = open_cleanup_identity(root, true, FILE_READ_ATTRIBUTES, root_id)?;
+        if let Some(worker_id) = worker_id {
+            let worker_path = root.join("CloudSyncResidentWorker.exe");
+            match fs::symlink_metadata(&worker_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    let child = open_cleanup_identity(&worker_path, false, FILE_READ_ATTRIBUTES | DELETE, worker_id)?;
+                    security::delete_locked(&child)?;
+                }
+            }
+        }
+        drop(root_lease);
+        // Root is again compared on its own delete handle. Windows refuses
+        // disposition of a nonempty directory; no recursive removal.
+        let root = open_cleanup_identity(root, true, FILE_READ_ATTRIBUTES | DELETE, root_id)?;
+        security::delete_locked(&root)
+    }
     pub struct QualifiedWorkerDeployment {
         profile_name: String,
         install_root: PathBuf,
+        install_root_id: [u8; 24],
+        installed_worker_id: [u8; 24],
         owner_incarnation: String,
         package_generation: u64,
         grant: SharedNativePublicationGrant,
@@ -939,8 +976,8 @@ mod windows_qualified_host {
                 Err(e) => return Err(e.into()),
                 Ok(_) => anyhow::bail!("install root already exists"),
             }
-            let mut created_root = false;
-            let mut created_worker = false;
+            let mut created_root_id = None;
+            let mut created_worker_id = None;
             let mut src = security::open_regular_read(source_worker_exe)?;
             let src_len = src.metadata()?.len();
             ensure!(
@@ -1024,8 +1061,14 @@ mod windows_qualified_host {
                     unsafe { CreateDirectoryW(root_w.as_ptr(), &attrs) } != 0,
                     "CreateDirectoryW failed for qualified worker install root"
                 );
-                created_root = true;
                 let install_root = install_root.canonicalize()?;
+                let root_lease = fs::OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&install_root)?;
+                verify_qualified_install_acl(&root_lease, &derive_appcontainer_sid(profile_name)?.0)?;
+                let root_id = file_id_24(&root_lease)?;
+                created_root_id = Some(root_id);
                 let exe_path = install_root.join("CloudSyncResidentWorker.exe");
                 let exe_w = wide_nul(exe_path.as_os_str());
                 let raw_file = unsafe {
@@ -1042,8 +1085,9 @@ mod windows_qualified_host {
                 if raw_file == INVALID_HANDLE_VALUE {
                     return Err(std::io::Error::last_os_error().into());
                 }
-                created_worker = true;
                 let mut writer = unsafe { File::from_raw_handle(raw_file as _) };
+                let worker_id = file_id_24(&writer)?;
+                created_worker_id = Some(worker_id);
                 writer.write_all(&worker_bytes)?;
                 writer.sync_all()?;
                 drop(writer);
@@ -1073,6 +1117,8 @@ mod windows_qualified_host {
                 Ok(Self {
                     profile_name: profile_name.into(),
                     install_root,
+                    install_root_id: root_id,
+                    installed_worker_id: worker_id,
                     owner_incarnation,
                     package_generation,
                     grant,
@@ -1081,10 +1127,7 @@ mod windows_qualified_host {
                 })
             })();
             if result.is_err() {
-                // Never recursively remove an earlier install or unrelated
-                // contents when fresh provisioning fails.
-                if created_worker { let _ = fs::remove_file(requested_root.join("CloudSyncResidentWorker.exe")); }
-                if created_root { let _ = fs::remove_dir(&requested_root); }
+                let _ = cleanup_owned_install(&requested_root, created_root_id, created_worker_id);
                 unsafe {
                     let _ = DeleteAppContainerProfile(name_w.as_ptr());
                 }
@@ -1119,13 +1162,7 @@ mod windows_qualified_host {
                 return Ok(());
             }
             self.cleaned = true;
-            let exe = self.install_root.join("CloudSyncResidentWorker.exe");
-            if exe.exists() {
-                let _ = fs::remove_file(&exe);
-            }
-            if self.install_root.exists() {
-                let _ = fs::remove_dir(&self.install_root);
-            }
+            let cleanup = cleanup_owned_install(&self.install_root, Some(self.install_root_id), Some(self.installed_worker_id));
             let name_w = wide_nul(OsStr::new(&self.profile_name));
             let hr = unsafe { DeleteAppContainerProfile(name_w.as_ptr()) };
             ensure!(
@@ -1134,7 +1171,7 @@ mod windows_qualified_host {
                 self.profile_name,
                 hr as u32
             );
-            Ok(())
+            cleanup
         }
     }
     #[cfg(test)]
@@ -1153,6 +1190,35 @@ mod windows_qualified_host {
         assert_eq!(err.to_string(), "install root already exists");
         assert_eq!(fs::read(marker)?, b"retained");
         assert_eq!(fs::read_dir(&existing)?.count(), 1);
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn owned_worker_cleanup_rejects_replacement_and_disposes_only_matching_ids() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let make = |name: &str| -> Result<(PathBuf, [u8; 24], [u8; 24])> {
+            let root = temp.path().join(name);
+            fs::create_dir(&root)?;
+            let lease = fs::OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(&root)?;
+            let id = file_id_24(&lease)?;
+            let exe = root.join("CloudSyncResidentWorker.exe");
+            fs::write(&exe, b"original worker bytes")?;
+            let exe_id = file_id_24(&File::open(exe)?)?;
+            Ok((root, id, exe_id))
+        };
+        let (root, id, exe_id) = make("replacement")?;
+        let exe = root.join("CloudSyncResidentWorker.exe");
+        let held = root.join("retained-original.exe");
+        fs::rename(&exe, &held)?;
+        fs::write(&exe, b"replacement user bytes")?;
+        assert!(cleanup_owned_install(&root, Some(id), Some(exe_id)).is_err());
+        assert_eq!(fs::read(&exe)?, b"replacement user bytes");
+        assert_eq!(fs::read(&held)?, b"original worker bytes");
+
+        let (root, id, exe_id) = make("matching")?;
+        cleanup_owned_install(&root, Some(id), Some(exe_id))?;
+        assert!(!root.exists());
         Ok(())
     }
     impl Drop for QualifiedWorkerDeployment {
