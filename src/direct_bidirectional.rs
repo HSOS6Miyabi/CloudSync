@@ -1018,6 +1018,8 @@ impl Direct {
         };
 
         let target_path = self.w.path(path)?;
+        #[cfg(windows)]
+        let staged_id = crate::remote_store::direct_local_file_id(&stage_file)?;
         let current_local = inspect_local_file_exact(&target_path)?;
         if current_local.as_ref().map(|l| &l.identity) != expected_local {
             // Preserve the verified staged data at its unique name on Windows.
@@ -1057,7 +1059,13 @@ impl Direct {
             }
         } else {
             #[cfg(windows)]
-            crate::managed_local_security::rename_locked(&stage_file, &target_path)?;
+            {
+                let _work=crate::model::ordinary_directory_lease(&self.w.work)?;
+                let (leased_target,_parents)=crate::remote_store::direct_local_path_lease(&self.w.root,path)?.context("missing pull destination parent")?;
+                ensure!(leased_target==target_path,"pull destination changed");
+                self.w.verify()?;
+                crate::managed_local_security::rename_locked(&stage_file, &leased_target)?;
+            }
             #[cfg(not(windows))]
             {
                 drop(stage_file);
@@ -1068,6 +1076,8 @@ impl Direct {
         drop(stage_file);
         let final_local = inspect_local_file_exact(&target_path)?
             .context("published local file missing after atomic rename")?;
+        #[cfg(windows)]
+        ensure!(final_local.file_id.as_deref()==Some(staged_id.as_str()),"published local generation changed before baseline commit: {path}");
         ensure!(
             final_local.identity == obs.identity,
             "published local file content drifted before baseline commit: {path}"
