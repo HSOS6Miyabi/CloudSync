@@ -49,26 +49,64 @@ pub(crate) fn init_with_fresh_history(db:&Connection,initially_empty_schema:bool
         }
         t.commit()?;
     }
-    db.execute_batch("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,path TEXT NOT NULL,entry TEXT NOT NULL,created INTEGER NOT NULL,size INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS history_age ON history(created,id);
-        CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY CHECK(id=1),bytes INTEGER NOT NULL);
-        INSERT OR IGNORE INTO usage VALUES(1,0);
-        CREATE TRIGGER IF NOT EXISTS entries_usage_insert AFTER INSERT ON entries BEGIN
-          UPDATE usage SET bytes=bytes+CAST(json_extract(new.entry,'$.size') AS INTEGER) WHERE id=1;
-        END;
-        CREATE TRIGGER IF NOT EXISTS entries_usage_delete AFTER DELETE ON entries BEGIN
-          UPDATE usage SET bytes=bytes-CAST(json_extract(old.entry,'$.size') AS INTEGER) WHERE id=1;
-        END;
-        CREATE TRIGGER IF NOT EXISTS entries_usage_update AFTER UPDATE OF entry ON entries BEGIN
-          UPDATE usage SET bytes=bytes+CAST(json_extract(new.entry,'$.size') AS INTEGER)-CAST(json_extract(old.entry,'$.size') AS INTEGER) WHERE id=1;
-        END;")?;
-    let init:Option<String>=db.query_row("SELECT value FROM meta WHERE key='usage_version'",[],|r|r.get(0)).optional()?;
-    if init.as_deref()!=Some("1"){
-        let t=db.unchecked_transaction()?;
-        t.execute("UPDATE usage SET bytes=COALESCE((SELECT SUM(CAST(json_extract(entry,'$.size') AS INTEGER)) FROM entries),0) WHERE id=1",[])?;
-        t.execute("INSERT INTO meta VALUES('usage_version','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[])?;t.commit()?;
+    // Qualify the existing derived accounting objects *before* creating
+    // missing infrastructure. A retained usage_version marker does not prove
+    // the counter or its triggers survived a database recovery.
+    let t=rusqlite::Transaction::new_unchecked(db,rusqlite::TransactionBehavior::Immediate)?;
+    let shadow:bool=t.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN ('usage','entries','meta'))",[],|r|r.get(0))?;
+    ensure!(!shadow,"temporary storage accounting objects differ; retain existing entries");
+    let table=usage_object(&t,"usage","table","usage",USAGE_TABLE_SQL)?;
+    let mut complete=table;
+    if table{
+        let counter:Option<u64>=t.query_row("SELECT bytes FROM main.usage WHERE id=1",[],|r|r.get(0)).optional()?;
+        complete&=counter.is_some();
     }
+    for (name,sql) in USAGE_TRIGGERS{
+        complete&=usage_object(&t,name,"trigger","entries",sql)?;
+    }
+    t.execute_batch("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,path TEXT NOT NULL,entry TEXT NOT NULL,created INTEGER NOT NULL,size INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS history_age ON history(created,id);")?;
+    if !table{t.execute_batch(USAGE_TABLE_SQL)?;}
+    t.execute("INSERT OR IGNORE INTO main.usage VALUES(1,0)",[])?;
+    for (name,sql) in USAGE_TRIGGERS{
+        if !usage_object(&t,name,"trigger","entries",sql)?{t.execute_batch(sql)?;}
+    }
+    let init:Option<String>=t.query_row("SELECT value FROM main.meta WHERE key='usage_version'",[],|r|r.get(0)).optional()?;
+    if init.as_deref()!=Some("1")||!complete{
+        // Known incomplete derived state only. Reject ambiguous indexed size
+        // values instead of coercing them into an inaccurate quota counter.
+        let bad:bool=t.query_row("SELECT EXISTS(SELECT 1 FROM main.entries WHERE json_type(entry,'$.size') IS NOT 'integer' OR json_extract(entry,'$.size')<0)",[],|r|r.get(0))?;
+        ensure!(!bad,"indexed storage accounting differs; retain existing entries");
+        let bytes:i64=t.query_row("SELECT COALESCE(SUM(json_extract(entry,'$.size')),0) FROM main.entries",[],|r|r.get(0))?;
+        ensure!(bytes>=0,"indexed storage accounting differs; retain existing entries");
+        ensure!(t.execute("UPDATE main.usage SET bytes=?1 WHERE id=1",[bytes])?==1,"storage usage counter unavailable");
+        t.execute("INSERT INTO main.meta VALUES('usage_version','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[])?;
+    }
+    t.commit()?;
     Ok(())
+}
+const USAGE_TABLE_SQL:&str="CREATE TABLE usage(id INTEGER PRIMARY KEY CHECK(id=1),bytes INTEGER NOT NULL)";
+const USAGE_TRIGGERS:[(&str,&str);3]=[
+    ("entries_usage_insert","CREATE TRIGGER entries_usage_insert AFTER INSERT ON entries BEGIN UPDATE usage SET bytes=bytes+CAST(json_extract(new.entry,'$.size') AS INTEGER) WHERE id=1; END"),
+    ("entries_usage_delete","CREATE TRIGGER entries_usage_delete AFTER DELETE ON entries BEGIN UPDATE usage SET bytes=bytes-CAST(json_extract(old.entry,'$.size') AS INTEGER) WHERE id=1; END"),
+    ("entries_usage_update","CREATE TRIGGER entries_usage_update AFTER UPDATE OF entry ON entries BEGIN UPDATE usage SET bytes=bytes+CAST(json_extract(new.entry,'$.size') AS INTEGER)-CAST(json_extract(old.entry,'$.size') AS INTEGER) WHERE id=1; END"),
+];
+fn normalize_usage_sql(sql:&str)->String{
+    // SQLite may retain IF NOT EXISTS and original indentation. Compare the
+    // known fixed statements, not an arbitrary trigger with the same name.
+    sql.trim().trim_end_matches(';').split_whitespace().collect::<Vec<_>>().join(" ")
+        .replacen("CREATE TABLE IF NOT EXISTS ","CREATE TABLE ",1)
+        .replacen("CREATE TRIGGER IF NOT EXISTS ","CREATE TRIGGER ",1)
+}
+fn usage_object(db:&Connection,name:&str,kind:&str,table:&str,expected:&str)->Result<bool>{
+    let mut q=db.prepare("SELECT name,type,tbl_name,sql FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE")?;
+    let mut rows=q.query([name])?;
+    let Some(row)=rows.next()? else{return Ok(false)};
+    let actual_name:String=row.get(0)?;let actual_kind:String=row.get(1)?;let actual_table:String=row.get(2)?;let sql:String=row.get(3)?;
+    ensure!(actual_name==name&&actual_kind==kind&&actual_table==table&&normalize_usage_sql(&sql)==expected,
+        "storage usage schema differs; retain existing entries");
+    ensure!(rows.next()?.is_none(),"storage usage schema ambiguous; retain existing entries");
+    Ok(true)
 }
 fn valid_id(id:&str)->bool{id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}
 fn backup_id(name:&str)->Option<&str>{name.strip_prefix("retired-").filter(|s|valid_id(s))}
@@ -651,5 +689,66 @@ pub fn cleanup_client(w:&Workspace,db:&Index,policy:&Policy)->Result<()>{
             let _=fs::remove_file(e.path());
         }
     }
+    Ok(())
+}
+
+
+#[cfg(test)]
+#[test]
+fn ordinary_usage_reopen_repairs_only_missing_derived_accounting()->Result<()>{
+    let t=tempfile::tempdir()?;let path=t.path().join("quota.db");
+    let entry=|bytes:&[u8]|serde_json::to_string(&Entry{kind:"file".into(),hash:digest(bytes),size:bytes.len() as u64,revision:1,..Default::default()});
+    let original=entry(b"12345678")?;let neighbor=entry(b"keep")?;let updated=entry(b"123456789")?;
+    let history=entry(b"old")?;
+    let db=Connection::open(&path)?;
+    db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);")?;
+    db.execute("INSERT INTO entries VALUES('item.bin',?1,0),('neighbor.bin',?2,1)",params![&original,&neighbor])?;
+    // Existing indexed rows predate quota accounting. Bootstrap must charge
+    // them, and only the derived state is repaired when later reopened.
+    init(&db)?;
+    db.execute("INSERT INTO history VALUES(?1,'item.bin',?2,19,3)",params!["a".repeat(32),&history])?;
+    let bytes=|db:&Connection|db.query_row("SELECT bytes FROM main.usage WHERE id=1",[],|r|r.get::<_,u64>(0));
+    let version=|db:&Connection|db.query_row("SELECT value FROM main.meta WHERE key='usage_version'",[],|r|r.get::<_,String>(0));
+    let unchanged=|db:&Connection,expected:&str|->Result<()>{
+        ensure!(db.query_row("SELECT entry FROM main.entries WHERE path='item.bin'",[],|r|r.get::<_,String>(0))?==expected,"indexed item changed");
+        ensure!(db.query_row("SELECT entry FROM main.entries WHERE path='neighbor.bin'",[],|r|r.get::<_,String>(0))?==neighbor,"neighbor changed");
+        ensure!(db.query_row("SELECT entry FROM main.history WHERE id=?1",["a".repeat(32)],|r|r.get::<_,String>(0))?==history,"history changed");
+        Ok(())
+    };
+    ensure!(bytes(&db)?==12&&version(&db)?=="1","legacy counter not initialized");
+    db.execute("DELETE FROM main.usage WHERE id=1",[])?;drop(db);
+    let db=Connection::open(&path)?;init(&db)?;
+    ensure!(bytes(&db)?==12&&version(&db)?=="1","missing usage row not rebuilt");unchanged(&db,&original)?;
+    db.execute_batch("DROP TRIGGER main.entries_usage_update;")?;
+    db.execute("UPDATE main.entries SET entry=?1 WHERE path='item.bin'",[&updated])?;
+    ensure!(bytes(&db)?==12,"missing trigger fixture unexpectedly updated counter");drop(db);
+    let db=Connection::open(&path)?;init(&db)?;
+    ensure!(bytes(&db)?==13,"counter not repaired after missing trigger");unchanged(&db,&updated)?;
+    db.execute_batch("DROP TABLE main.usage;")?;drop(db);
+    let db=Connection::open(&path)?;init(&db)?;
+    ensure!(bytes(&db)?==13,"missing usage table not rebuilt");unchanged(&db,&updated)?;
+    // Exact restored trigger remains live for subsequent operations.
+    db.execute("UPDATE main.entries SET entry=?1 WHERE path='item.bin'",[&original])?;
+    ensure!(bytes(&db)?==12,"repaired update trigger not active");
+    db.execute_batch("DROP TRIGGER main.entries_usage_update; CREATE TRIGGER entries_usage_update AFTER UPDATE OF entry ON entries BEGIN SELECT 1; END;")?;
+    let raw:String=db.query_row("SELECT sql FROM main.sqlite_schema WHERE name='entries_usage_update'",[],|r|r.get(0))?;
+    drop(db);
+    let db=Connection::open(&path)?;
+    let err=init(&db).err().context("unknown usage trigger was accepted")?;
+    ensure!(err.to_string()=="storage usage schema differs; retain existing entries","wrong schema failure");
+    ensure!(bytes(&db)?==12&&db.query_row("SELECT sql FROM main.sqlite_schema WHERE name='entries_usage_update'",[],|r|r.get::<_,String>(0))?==raw,"unknown trigger or counter changed");
+    unchanged(&db,&original)?;
+    // Incomplete state with an invalid stored size must roll back the attempted
+    // repair, including the newly-created trigger and counter row.
+    db.execute_batch("DROP TRIGGER main.entries_usage_update; DELETE FROM main.usage;")?;
+    db.execute("UPDATE main.entries SET entry='{\"size\":-1}' WHERE path='item.bin'",[])?;
+    drop(db);
+    let db=Connection::open(&path)?;
+    let err=init(&db).err().context("invalid indexed size was repaired")?;
+    ensure!(err.to_string()=="indexed storage accounting differs; retain existing entries","wrong invalid-size error");
+    ensure!(db.query_row("SELECT COUNT(*) FROM main.usage",[],|r|r.get::<_,u64>(0))?==0
+        &&!usage_object(&db,"entries_usage_update","trigger","entries",USAGE_TRIGGERS[2].1)?
+        &&version(&db)?=="1","failed repair changed derived schema or counter");
+    unchanged(&db,"{\"size\":-1}")?;
     Ok(())
 }
