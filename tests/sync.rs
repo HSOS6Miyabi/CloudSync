@@ -74,6 +74,75 @@ fn client(t:&Path,name:&str,url:&str)->Client{
     let p=t.join(name);fs::create_dir(&p).unwrap();
     Client::open(&p,&t.join(format!("{name}-index")),url.into(),TOKEN.into(),false).unwrap()
 }
+// Exact ordinary Native CLI wire capture; never supplies a desktop profile or
+// Cloud Files flag. The caller creates both roots inside the existing owned
+// loopback fixture, and all bytes below are synthetic.
+fn ordinary_native_progress_once(root:&Path,state:&Path,url:&str)->Vec<serde_json::Value>{
+    assert!(url.starts_with("http://127.0.0.1:"));
+    let output=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .arg("client").arg("--root").arg(root).arg("--state").arg(state)
+        .arg("--server").arg(url).args(["--once","--parallelism","2"])
+        .env("CLOUDSYNC_TOKEN",TOKEN).env_remove("CLOUDSYNC_DESKTOP_PROFILE")
+        .env_remove("CLOUDSYNC_CFAPI_TEST").env("CLOUDSYNC_USN_ACCESS","off").output().unwrap();
+    assert!(output.status.success(),"owned ordinary native CLI pass failed");
+    // Fixed-size fixture, no raw stderr, URL, token or arbitrary output logged.
+    assert!(output.stdout.len()<=1024*1024&&output.stderr.len()<=1024*1024,"owned CLI output exceeded bound");
+    let stdout=String::from_utf8(output.stdout).unwrap();
+    stdout.lines().filter_map(|line|line.strip_prefix("TRANSFER "))
+        .map(|line|serde_json::from_str(line).unwrap()).collect()
+}
+fn assert_ordinary_native_progress(events:&[serde_json::Value],direction:&str,total:u64){
+    assert!(events.len()>=3,"expected start, positive progress and terminal");
+    let mut prior=0;
+    for(index,event)in events.iter().enumerate(){
+        let fields=event.as_object().expect("transfer event object");
+        assert_eq!(fields.len(),5,"existing transfer schema changed");
+        assert_eq!(event["path"].as_str(),Some("sample.bin"));
+        assert_eq!(event["direction"].as_str(),Some(direction));
+        assert_eq!(event["total_bytes"].as_u64(),Some(total));
+        let done=event["completed_bytes"].as_u64().expect("logical bytes");
+        assert!(done>=prior&&done<=total,"nonmonotonic or overflowing logical progress");
+        let expected=if index==0{"start"}else if index+1==events.len(){"complete"}else{"progress"};
+        assert_eq!(event["phase"].as_str(),Some(expected),"unexpected phase or duplicated terminal");
+        if expected=="start"{assert_eq!(done,0)}
+        else if expected=="complete"{assert_eq!(done,total);assert_eq!(prior,total)}
+        else{assert!(done>prior,"duplicate progress event")}
+        prior=done;
+    }
+}
+#[test]
+fn ordinary_native_loopback_progress_positive_and_noop(){
+    let(t,s,url,stop)=fixture();
+    let left=t.path().join("native-progress-left");let right=t.path().join("native-progress-right");
+    let left_state=t.path().join("native-progress-left-index");let right_state=t.path().join("native-progress-right-index");
+    fs::create_dir(&left).unwrap();fs::create_dir(&right).unwrap();
+    // Different repeated bytes stress logical-byte accounting after compression;
+    // sizes cross multiple chunks and old/new chunk hashes cannot be reused.
+    let before=vec![0x15;2*MAX_CHUNK+33];let after=vec![0x91;2*MAX_CHUNK+61];
+    put(&left,"sample.bin",&before);
+    let upload=ordinary_native_progress_once(&left,&left_state,&url);
+    assert_ordinary_native_progress(&upload,"upload",before.len() as u64);
+    assert!(get(&s.w.root,"sample.bin")==before,"seed remote bytes differ");
+    assert!(s.db.lock().unwrap().pending().unwrap().is_none());
+    assert!(ordinary_native_progress_once(&left,&left_state,&url).is_empty(),"unchanged pass emitted transfer");
+    // A first download to an absent local path has no qualified physical
+    // identity under the current conservative event slice and emits nothing.
+    assert!(ordinary_native_progress_once(&right,&right_state,&url).is_empty(),"absent target emitted transfer");
+    assert!(get(&right,"sample.bin")==before,"first ordinary download bytes differ");
+    put(&left,"sample.bin",&after);
+    let upload=ordinary_native_progress_once(&left,&left_state,&url);
+    assert_ordinary_native_progress(&upload,"upload",after.len() as u64);
+    assert!(get(&s.w.root,"sample.bin")==after,"updated remote bytes differ");
+    assert!(s.db.lock().unwrap().pending().unwrap().is_none());
+    let download=ordinary_native_progress_once(&right,&right_state,&url);
+    assert_ordinary_native_progress(&download,"download",after.len() as u64);
+    assert!(get(&right,"sample.bin")==after,"ordinary download bytes differ");
+    assert!(ordinary_native_progress_once(&right,&right_state,&url).is_empty(),"reopened no-op pass emitted transfer");
+    assert!(ordinary_native_progress_once(&left,&left_state,&url).is_empty(),"reopened upload no-op emitted transfer");
+    assert!(get(&left,"sample.bin")==get(&right,"sample.bin"),"final local bytes differ");
+    assert!(s.db.lock().unwrap().pending().unwrap().is_none());
+    let _=stop.send(());
+}
 #[test]
 fn offline_and_conflict(){
     let(t,s,url,stop)=fixture();let mut a=client(t.path(),"a",&url);let mut b=client(t.path(),"b",&url);
