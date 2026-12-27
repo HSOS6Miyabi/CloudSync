@@ -436,6 +436,19 @@ impl Direct{
                 let mut at=gap.is_some().then(std::time::Instant::now);
                 let src=self.verified_source(p,e)?;
                 if let Some(gap)=gap.as_deref_mut(){gap.verify_us+=gap_lap(&mut at);}
+                // Only pending HTTP publications pay for a full predecessor
+                // read, even with the optional pass-wide Stat scan disabled.
+                // This detects existing divergence, not a race after the read.
+                if self.store.is_webdav()||self.store.is_s3(){
+                    if old.exists(){
+                        ensure!(old.kind=="file"&&old.valid(),"invalid Direct HTTP file baseline: {p}");
+                        let actual=self.store.copy_full_checked(&dest,old.size,&mut std::io::sink())
+                            .with_context(||format!("Direct cannot verify previous remote file: {p}"))?;
+                        ensure!(actual.digest==old.hash,"Direct remote content conflict: {p}");
+                    }else{
+                        ensure!(self.store.stat(&dest)?.is_none(),"Direct remote create conflict: {p}");
+                    }
+                }
                 // Keep the verified staged bytes alive before removing the old
                 // remote directory. Failed source verification must not mutate it.
                 if type_changed&&old.kind=="dir"{

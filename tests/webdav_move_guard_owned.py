@@ -78,6 +78,15 @@ try:
  target=root/'direct/files/sample';db=BASE/'state/direct.db';assert target.read_bytes()==old
  baseline=snapshot(db);assert baseline['attempts']==[] and baseline['marker']==[];meta={str(p.relative_to(root)):h(p) for p in (root/'direct/.cloudsync-direct/index').glob('*.sqlite')}
  payload=(bytes(range(251))*(large_length//251+1))[:large_length];f.write_bytes(payload)
+ prior=target.stat();foreign=bytes([old[0]^1])+old[1:];target.write_bytes(foreign)
+ os.utime(target,ns=(prior.st_atime_ns,prior.st_mtime_ns))
+ count=len(requests);run('prior-content-conflict',*args,expect=1)
+ assert b'Direct remote content conflict: sample' in (BASE/'prior-content-conflict.log').read_bytes()
+ assert not any(m in ('PUT','MOVE','DELETE','MKCOL','COPY','PROPPATCH') and p.startswith('/direct/files/') for m,p in requests[count:])
+ held=snapshot(db);assert held['baseline']==baseline['baseline'] and held['attempts']==[] and held['marker']==[]
+ assert any(x[0]=='sample' for x in held['pending']) and target.read_bytes()==foreign and f.read_bytes()==payload
+ target.write_bytes(old);os.utime(target,ns=(prior.st_atime_ns,prior.st_mtime_ns))
+ result['prior_same_stat_conflict_before_stage']=True
  count=len(requests);fault['mode']='stage_reject';run('pre-MOVE-stage-failure',*args,expect=1);fault['mode']=None
  assert not any(m=='MOVE' and '/files/' in p for m,p in requests[count:]) and len(move_events)==0 and target.read_bytes()==old
  after_stage=snapshot(db);assert after_stage['baseline']==baseline['baseline'] and after_stage['attempts']==[] and after_stage['marker']==[] and any(x[0]=='sample' for x in after_stage['pending'])

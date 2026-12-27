@@ -66,7 +66,7 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
                         if method=="HEAD"||method=="GET"{
                             let mut x=oracle.lock().unwrap();
                             if method=="HEAD"{x.heads+=1;}else{x.gets+=1;}
-                            if method=="GET"&&mode==Case::ReadError{
+                            if method=="GET"&&mode==Case::ReadError&&!x.writes.is_empty(){
                                 return response.status(StatusCode::PRECONDITION_FAILED).body(Body::empty()).unwrap();
                             }
                             return response.status(200).header("content-length",x.body.len())
@@ -104,6 +104,17 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         let pre=d.apply("item.bin",&wrong,&old,&Rules::default()).err().context("bad local source accepted")?;
         ensure!(pre.to_string()=="local file changed during copy: item.bin"&&direct_s3_publication::gate(&d.db.db).is_ok()&&baseline(&d)?==before&&pending_count(&d)==1,"pre-dispatch error armed or settled");
         ensure!(!d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='direct_s3_publication_v1')",[],|r|r.get::<_,bool>(0))?&&oracle.lock().unwrap().calls==0,"pre-dispatch error touched journal or provider");
+        let collision=d.apply("item.bin",&observed,&Entry::default(),&Rules::default()).err().context("existing key overwritten")?;
+        ensure!(collision.to_string()=="Direct remote create conflict: item.bin","wrong create conflict");
+        oracle.lock().unwrap().body=DIFFERENT.to_vec();
+        let conflict=d.apply("item.bin",&observed,&old,&Rules::default()).err().context("remote edit overwritten")?;
+        ensure!(conflict.to_string()=="Direct remote content conflict: item.bin","wrong content conflict");
+        ensure!(baseline(&d)?==before&&pending_count(&d)==1&&direct_s3_publication::gate(&d.db.db).is_ok(),"conflict armed or settled");
+        {
+            let mut x=oracle.lock().unwrap();
+            ensure!(x.body==DIFFERENT&&x.writes.is_empty()&&x.gets==1&&x.unexpected==0,"conflict mutated provider");
+            x.body=OLD.to_vec();
+        }
         let result=d.apply("item.bin",&observed,&old,&Rules::default());
         let attempt=if mode!=Case::Exact{
             let row:(String,String,String)=d.db.db.query_row("SELECT id,desired_digest,phase FROM direct_s3_publication_v1 WHERE path='item.bin'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -118,7 +129,7 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         let _=stop.send(());runtime.block_on(task)??;
         let after=baseline(&d)?;
         let x=oracle.lock().unwrap();
-        ensure!(x.writes==vec![NEW.to_vec()]&&x.gets==1&&x.unexpected==0,"fixture expected a single write/read and no cleanup");
+        ensure!(x.writes==vec![NEW.to_vec()]&&x.gets==3&&x.unexpected==0,"fixture expected two predecessor reads, one write/readback and no cleanup");
         if mode==Case::Exact{
             result?;
             let committed:Entry=serde_json::from_str(&after.0)?;
@@ -146,6 +157,6 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
             ensure!(actual==row&&db.query_row("SELECT COUNT(*) FROM client_pending",[],|r|r.get::<_,i64>(0))?==1&&direct_s3_publication::gate(&db).err().is_some_and(|e|e.downcast_ref::<direct_s3_publication::Hold>().is_some()),"reopened unknown state changed");
         }
     }
-    println!("DIRECT_S3_PUBLISHED_READBACK_PASS exact_settled=1 equal_length_mismatch_held=1 read_error_held=1 original_baseline_pending_retained=2 data_writes=3 full_reads=3 retry_cleanup=0 predispatch_unarmed=3 durable_pass_hold=2 held_pass_provider_calls=0 reopen_hold=2 cas_claim=0");
+    println!("DIRECT_S3_PUBLISHED_READBACK_PASS exact_settled=1 equal_length_mismatch_held=1 read_error_held=1 original_baseline_pending_retained=2 data_writes=3 readback_requests=3 predecessor_reads=6 create_conflicts=3 edit_conflicts=3 retry_cleanup=0 predispatch_unarmed=3 durable_pass_hold=2 held_pass_provider_calls=0 reopen_hold=2 cas_claim=0");
     Ok(())
 }
