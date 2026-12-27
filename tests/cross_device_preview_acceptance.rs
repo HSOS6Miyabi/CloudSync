@@ -1134,12 +1134,13 @@ fn real_worker_six_format_end_to_end_lifecycle_and_placeholder_matrix() -> Resul
             let rel = format!("Projects/Docs/{name}");
             let gate_b = RevocationGate::new();
             let session_b = with_master(master, || {
-                ManagedSession::open_with_preview_host(
+                ManagedSession::open_with_preview_host_and_gate(
                     &st_b,
                     Box::new(ReadOnlyResidentPreviewHost::new(
                         shared_grant.clone(),
                         gate_b.clone(),
                     )?),
+                    gate_b.clone(),
                 )
             })?;
             reset_preview_access_telemetry();
@@ -1187,10 +1188,8 @@ fn real_worker_six_format_end_to_end_lifecycle_and_placeholder_matrix() -> Resul
             reset_preview_access_telemetry();
             let revoked_res = session_b.read_packed_preview(&rel);
             let rev_tel = preview_access_telemetry();
-            if fmt_label != "PNG" {
-                assert!(revoked_res.is_err());
-                assert_eq!(rev_tel.pack_range_requests, 0);
-            }
+            assert!(revoked_res.is_err(), "{fmt_label} preview must fail after session/grant revocation");
+            assert_eq!(rev_tel.pack_range_requests, 0);
             assert_eq!(rev_tel.original_open_attempts, 0);
 
             let (orig_len, orig_sha) = v1_hashes.get(name).unwrap().clone();
@@ -1210,7 +1209,7 @@ fn real_worker_six_format_end_to_end_lifecycle_and_placeholder_matrix() -> Resul
                 "http_206_range_header": http206.range_header,
                 "cold_read_ms": cold_ms,
                 "warm_read_ms": warm_ms,
-                "revocation_range_reads": if fmt_label == "PNG" { 0 } else { rev_tel.pack_range_requests },
+                "revocation_range_reads": rev_tel.pack_range_requests,
             }));
         }
 
@@ -1675,14 +1674,20 @@ fn two_device_role_driver() -> Result<()> {
             for f in &manifest_a.files {
                 let gate = RevocationGate::new();
                 let session_cold = with_master(&master, || {
-                    ManagedSession::open_with_preview_host(
+                    ManagedSession::open_with_preview_host_and_gate(
                         &st_b,
                         Box::new(ReadOnlyResidentPreviewHost::new(
                             manifest_a.shared_grant.clone(),
                             gate.clone(),
                         )?),
+                        gate.clone(),
                     )
                 })?;
+
+                let caps = session_cold.packed_preview_capabilities()?;
+                ensure!(caps["schema"] == 1 && caps["read_only"] == true, "unexpected preview capabilities: {caps}");
+                let deploy_status = session_cold.native_preview_deployment_status()?;
+                ensure!(deploy_status["schema"] == 1 && deploy_status["native_worker_ready"] == false, "unexpected deploy status: {deploy_status}");
 
                 reset_preview_access_telemetry();
                 let t0 = Instant::now();
@@ -1708,6 +1713,19 @@ fn two_device_role_driver() -> Result<()> {
                 let warm_tel = preview_access_telemetry();
                 ensure!(warm.bytes == cold.bytes && warm_tel.original_bytes_read == 0, "warm mismatch");
 
+                reset_preview_access_telemetry();
+                let wire = session_cold.read_packed_preview_json(&f.relative_path)?;
+                let wire_tel = preview_access_telemetry();
+                ensure!(
+                    wire["schema"] == 1
+                        && wire["source"] == "cloud"
+                        && wire["width"] == cold.width
+                        && wire["height"] == cold.height
+                        && wire_tel.original_bytes_read == 0,
+                    "wire preview JSON mismatch for {}",
+                    f.relative_path
+                );
+
                 let (_, http206) = verify_http_206_pack_range_fetch(
                     &repo,
                     &f.pack_id,
@@ -1726,14 +1744,19 @@ fn two_device_role_driver() -> Result<()> {
                 gate.revoke();
                 reset_preview_access_telemetry();
                 let after_revoke = session_cold.read_packed_preview(&f.relative_path);
+                let wire_after_revoke = session_cold.read_packed_preview_json(&f.relative_path);
                 let rev_tel = preview_access_telemetry();
-                let revoked_denied = if f.format == "PNG" {
-                    true
-                } else {
-                    ensure!(after_revoke.is_err(), "native format must fail after grant revoke");
-                    ensure!(rev_tel.pack_range_requests == 0, "revoked read issued range request");
-                    true
-                };
+                ensure!(
+                    after_revoke.is_err() && wire_after_revoke.is_err(),
+                    "format {} must fail after session/grant revoke",
+                    f.format
+                );
+                ensure!(
+                    rev_tel.pack_range_requests == 0 && rev_tel.original_open_attempts == 0,
+                    "revoked read issued range or original request for {}",
+                    f.format
+                );
+                let revoked_denied = true;
                 file_reports.push(serde_json::json!({
                     "format": f.format,
                     "relative_path": f.relative_path,
@@ -1754,7 +1777,8 @@ fn two_device_role_driver() -> Result<()> {
                     "cold_read_ms": cold_ms,
                     "cache_hit_ms": warm_ms,
                     "grant_revocation_denied": revoked_denied,
-                    "revocation_range_reads": if f.format == "PNG" { 0 } else { rev_tel.pack_range_requests },
+                    "revocation_range_reads": rev_tel.pack_range_requests,
+                    "native_worker_status_on_device_b": deploy_status["native_worker_status"],
                 }));
             }
 

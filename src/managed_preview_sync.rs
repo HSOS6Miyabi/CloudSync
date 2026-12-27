@@ -32,6 +32,7 @@ impl AuthenticatedManagedPreviewWitness for PassItem<'_> {
         (&w.scope == scope
             && w.current.relative_path == path
             && scope.owner_session == self.session.preview_session_id
+            && self.session.preview_gate_active()
             && self.session.authority.work_ok().is_ok())
         .then(|| w.clone())
     }
@@ -266,9 +267,30 @@ impl ManagedSession {
         session.preview_worker = Some(host);
         Ok(session)
     }
+    pub fn open_with_preview_host_and_gate(
+        state: &Path,
+        host: Box<dyn resident_owner::ResidentPreviewHost>,
+        gate: resident_owner::RevocationGate,
+    ) -> Result<Self> {
+        ensure!(gate.is_active(), "managed preview session gate already revoked");
+        let mut session = Self::open(state)?;
+        session.preview_worker = Some(host);
+        session.preview_gate = Some((gate, crate::immutable_pack::ObservedPreviewAuthority::default()));
+        Ok(session)
+    }
+    fn preview_gate_active(&self) -> bool {
+        self.preview_gate
+            .as_ref()
+            .is_none_or(|(gate, fence)| fence.check(|| gate.is_active()))
+    }
+    fn ensure_preview_gate_active(&self) -> Result<()> {
+        ensure!(self.preview_gate_active(), "managed preview session authority revoked");
+        Ok(())
+    }
     /// Session-bound, side-effect-free inspection of the optional deployment.
     /// A signed executable alone never grants native preview publication.
     pub fn native_preview_deployment_status(&self) -> Result<serde_json::Value> {
+        self.ensure_preview_gate_active()?;
         let boundary = self.preview_session_boundary()?;
         boundary.checked_facts()?;
         #[cfg(feature = "resident-preview-worker")]
@@ -294,6 +316,7 @@ impl ManagedSession {
     /// preview manifest, directory-grouped pack records, and `global_prune_plan`
     /// reclamation eligibility across historical vs active pack descriptors.
     pub fn inspect_preview_pack_summary(&self) -> Result<serde_json::Value> {
+        self.ensure_preview_gate_active()?;
         let boundary = self.preview_session_boundary()?;
         let facts = boundary.checked_facts()?;
         let p = &self.profile;
@@ -632,6 +655,7 @@ impl ManagedSession {
     /// Native qualification is per item, not inferred from the compiled
     /// feature or the existence of a local executable.
     pub fn packed_preview_capabilities(&self) -> Result<serde_json::Value> {
+        self.ensure_preview_gate_active()?;
         self.preview_session_boundary()?.checked_facts()?;
         let has_host = self.preview_worker.is_some();
         Ok(serde_json::json!({
@@ -645,6 +669,7 @@ impl ManagedSession {
         }))
     }
     fn preview_item(&self, path: &str, publish: bool) -> Result<Outcome> {
+        self.ensure_preview_gate_active()?;
         let native = media(path).context("unsupported preview type")?;
         ensure!(
             crate::desktop_preview::valid_path(path) && !reserved_index(path),
