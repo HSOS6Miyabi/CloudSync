@@ -56,7 +56,7 @@ struct Apartment {
     Apartment& operator=(const Apartment&)=delete;
 };
 // Windows SDK propkey.h: System.StorageProviderTransferProgress is a
-// VT_VECTOR|VT_UI4 of exactly two UInt32 values (maximum,current). Keep
+// VT_VECTOR|VT_UI4 of two UInt32 values ordered (current,maximum) at runtime; keep
 // the exact PKEY value available when compiling against older SDK headers.
 // The public CloudSync call remains (completed,total) in u64 bytes; only
 // Explorer's volatile display property is converted to a bounded ratio.
@@ -577,7 +577,7 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         auto store=volatile_properties(path,&item);
         PropertyValue progress,status;
         const auto wire=transfer_property_progress(completed,total,active!=0);
-        ULONG values[]{wire.maximum,wire.current};
+        ULONG values[]{wire.current,wire.maximum};
         check_hresult(InitPropVariantFromUInt32Vector(values,2,&progress.value));
         const UINT32 before=existing_sync_flags(store.get());
         const UINT32 after=progress_flags(before,active!=0);
@@ -631,11 +631,11 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         check_hresult(store->GetValue(transfer_progress_key,&progress.value));
         uint64_t maximum=0,current=0;
         if(progress.value.vt==(VT_VECTOR|VT_UI4)&&progress.value.caul.cElems==2&&progress.value.caul.pElems){
-            maximum=progress.value.caul.pElems[0];current=progress.value.caul.pElems[1];
+            current=progress.value.caul.pElems[0];maximum=progress.value.caul.pElems[1];
         }else if(progress.value.vt==(VT_VECTOR|VT_UI8)&&progress.value.cauh.cElems==2&&progress.value.cauh.pElems){
             // Tolerate a widened property variant only within the documented
             // UInt32 domain and the same maximum,current ordering.
-            maximum=progress.value.cauh.pElems[0].QuadPart;current=progress.value.cauh.pElems[1].QuadPart;
+            current=progress.value.cauh.pElems[0].QuadPart;maximum=progress.value.cauh.pElems[1].QuadPart;
         }else{return E_INVALIDARG;}
         if(!valid_transfer_property_progress(maximum,current))return E_INVALIDARG;
         *completed=current;*total=maximum;*active=1;

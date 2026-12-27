@@ -926,10 +926,11 @@ fn decode_wps_metadata(value: Value, requested_id: i64) -> Result<(WpsFile, bool
 /// Closed, non-secret type evidence for diagnostics only. It must never
 /// reinterpret an unrecognized or contradictory value as a folder.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum FolderMetadataType { File, Shortcut, OtherNonempty, Missing, AliasConflict }
+pub enum FolderMetadataType { File, Shortcut, ShareFile, ShareFolder, OtherNonempty, Missing, AliasConflict }
 impl FolderMetadataType {
     pub const fn key(self)->&'static str {match self{
-        Self::File=>"file",Self::Shortcut=>"shortcut",Self::OtherNonempty=>"other-nonempty",
+        Self::File=>"file",Self::Shortcut=>"shortcut",Self::ShareFile=>"sharefile",
+        Self::ShareFolder=>"sharefolder",Self::OtherNonempty=>"other-nonempty",
         Self::Missing=>"missing",Self::AliasConflict=>"alias-conflict",
     }}
 }
@@ -939,7 +940,17 @@ impl std::fmt::Display for FolderMetadataType {
 fn rejected_folder_type(value:&str)->FolderMetadataType {
     if value.eq_ignore_ascii_case("file"){FolderMetadataType::File}
     else if value.eq_ignore_ascii_case("shortcut"){FolderMetadataType::Shortcut}
+    else if value.eq_ignore_ascii_case("sharefile"){FolderMetadataType::ShareFile}
     else{FolderMetadataType::OtherNonempty}
+}
+fn needs_parent_folder_confirmation(ftype:&str)->Option<FolderMetadataType> {
+    if ftype.is_empty() {
+        Some(FolderMetadataType::Missing)
+    } else if ftype.eq_ignore_ascii_case("sharefolder") {
+        Some(FolderMetadataType::ShareFolder)
+    } else {
+        None
+    }
 }
 
 /// Stable, non-secret classification for selected-folder startup diagnostics.
@@ -965,7 +976,7 @@ fn folder_metadata_group(file: &WpsFile, group_id: i64, file_id: i64) -> Result<
     if file_id<=0||file.id!=file_id||file.deleted{return Err(FolderResolutionError::InvalidIdentity.into())}
     let actual_group = if file.groupid != 0 { file.groupid } else { group_id };
     if actual_group<=0||(group_id!=0&&actual_group!=group_id){return Err(FolderResolutionError::DifferentGroup.into())}
-    if !file.ftype.is_empty()&&!file.is_folder(){
+    if !file.is_folder() && needs_parent_folder_confirmation(&file.ftype).is_none() {
         return Err(anyhow::Error::new(FolderResolutionError::NotFolder).context(rejected_folder_type(&file.ftype)));
     }
     Ok(actual_group)
@@ -973,14 +984,20 @@ fn folder_metadata_group(file: &WpsFile, group_id: i64, file_id: i64) -> Result<
 
 fn folder_from_metadata(file: WpsFile, group_id: i64, file_id: i64, listed: Option<WpsFile>) -> Result<WpsSpace> {
     let actual_group = folder_metadata_group(&file, group_id, file_id)?;
-    let name = if file.is_folder() {
-        file.fname
-    } else {
-        let listed=listed.ok_or_else(||anyhow::Error::new(FolderResolutionError::TypeUnconfirmed).context(FolderMetadataType::Missing))?;
-        if !(listed.id==file_id&&listed.groupid==actual_group&&listed.parentid==file.parentid&&!listed.deleted&&listed.is_folder()){
-            return Err(anyhow::Error::new(FolderResolutionError::TypeUnconfirmed).context(FolderMetadataType::Missing));
+    let name = if let Some(category) = needs_parent_folder_confirmation(&file.ftype) {
+        let listed=listed.ok_or_else(||anyhow::Error::new(FolderResolutionError::TypeUnconfirmed).context(category))?;
+        if !(listed.id==file_id
+            && listed.groupid==actual_group
+            && listed.parentid==file.parentid
+            && !listed.deleted
+            && listed.is_folder()
+            && (file.fname.is_empty() || listed.fname == file.fname))
+        {
+            return Err(anyhow::Error::new(FolderResolutionError::TypeUnconfirmed).context(category));
         }
         listed.fname
+    } else {
+        file.fname
     };
     Ok(WpsSpace { kind: "folder".into(), group_id: actual_group, company_id: 0, name, root_folder_id: file_id })
 }
@@ -2841,10 +2858,11 @@ impl WpsClient {
         if group_id<0{return Err(FolderResolutionError::DifferentGroup.into())}
         let (file, parent_known) = self.metadata_with_parent_evidence(file_id)?;
         let actual_group = folder_metadata_group(&file, group_id, file_id)?;
-        let listed = if file.ftype.is_empty() {
-            // Missing type is not evidence of a folder. Only consult the
-            // explicitly identified parent in the same group, never recurse.
-            if !parent_known||file.parentid<0{return Err(anyhow::Error::new(FolderResolutionError::ParentMissing).context(FolderMetadataType::Missing))}
+        let listed = if let Some(category) = needs_parent_folder_confirmation(&file.ftype) {
+            // Missing or sharefolder metadata type is not standalone proof of an
+            // ordinary directory. Consult only the explicitly identified parent
+            // in the same group and require its listing to corroborate `folder`.
+            if !parent_known||file.parentid<0{return Err(anyhow::Error::new(FolderResolutionError::ParentMissing).context(category))}
             self.list_children(actual_group, file.parentid)?.into_iter().find(|f| f.id == file_id)
         } else {
             None
@@ -5014,7 +5032,12 @@ mod tests {
 
     #[test]
     fn metadata_type_diagnostics_only_and_unknown_still_rejects() {
-        for (kind,category) in [("file",FolderMetadataType::File),("shortcut",FolderMetadataType::Shortcut),("synthetic-private-type",FolderMetadataType::OtherNonempty)] {
+        for (kind,category) in [
+            ("file",FolderMetadataType::File),
+            ("shortcut",FolderMetadataType::Shortcut),
+            ("sharefile",FolderMetadataType::ShareFile),
+            ("synthetic-private-type",FolderMetadataType::OtherNonempty),
+        ] {
             let (file,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9,"ftype":kind}),42).unwrap();
             let error=folder_from_metadata(file,7,42,None).unwrap_err();
             assert_eq!(error.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::NotFolder));
@@ -5026,8 +5049,19 @@ mod tests {
         let (missing,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9}),42).unwrap();
         let e=folder_from_metadata(missing.clone(),7,42,None).unwrap_err();
         assert_eq!(e.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::Missing));
-        let listed=WpsFile{id:42,groupid:7,parentid:9,ftype:"folder".into(),..Default::default()};
-        assert!(folder_from_metadata(missing,7,42,Some(listed)).is_ok());
+        let listed=WpsFile{id:42,groupid:7,parentid:9,fname:"Shared".into(),ftype:"folder".into(),..Default::default()};
+        assert!(folder_from_metadata(missing,7,42,Some(listed.clone())).is_ok());
+        let (sharefolder,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9,"fname":"Shared","ftype":"sharefolder"}),42).unwrap();
+        let unconfirmed=folder_from_metadata(sharefolder.clone(),7,42,None).unwrap_err();
+        assert_eq!(unconfirmed.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::TypeUnconfirmed));
+        assert_eq!(unconfirmed.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::ShareFolder));
+        let contradicted=folder_from_metadata(sharefolder.clone(),7,42,Some(WpsFile{ftype:"file".into(),..listed.clone()})).unwrap_err();
+        assert_eq!(contradicted.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::TypeUnconfirmed));
+        assert_eq!(contradicted.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::ShareFolder));
+        let renamed=folder_from_metadata(sharefolder.clone(),7,42,Some(WpsFile{fname:"Different".into(),..listed.clone()})).unwrap_err();
+        assert_eq!(renamed.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::TypeUnconfirmed));
+        let verified=folder_from_metadata(sharefolder,7,42,Some(listed)).unwrap();
+        assert_eq!((verified.group_id,verified.root_folder_id,verified.name.as_str()),(7,42,"Shared"));
         let (folder,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"ftype":"folder"}),42).unwrap();
         assert!(folder_from_metadata(folder,7,42,None).is_ok());
     }
