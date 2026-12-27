@@ -8541,7 +8541,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto selectedScope=findReviewValue(L"Scope");
                 if(selectedScope.find(ui::tr(L"Selected folders and teams"))==std::wstring::npos||
                    selectedScope.find(ui::chinese()?L"尚无已验证的文件夹选择":L"No verified folder selection yet")==std::wstring::npos||
-                   findReviewValue(L"Propagate deletions")!=ui::tr(L"Off — counterpart kept; deleted items may reappear"))
+                   findReviewValue(L"Propagate deletions")!=(ui::chinese()?
+                       L"本地删除 → WPS 删除：关闭；WPS 删除 → 本地删除：关闭。另一端的文件将保留；已删除项目可能重新出现。":
+                       L"Local deletion → WPS deletion: Off; WPS deletion → local deletion: Off. Counterparts are kept; deleted items may reappear."))
                     throw std::runtime_error("Unverified WPS review does not reflect selected scope and deletion off");
                 auto cloudRow=findReviewValue(L"Files On-Demand");
                 std::wstring expectedCloudRow;
