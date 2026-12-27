@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.20)
+project(CloudSyncMachineOwnedConsole LANGUAGES CXX)
+add_executable(CloudSyncMachineOwnedConsole main.cpp)
+target_compile_features(CloudSyncMachineOwnedConsole PRIVATE cxx_std_20)
+target_compile_definitions(CloudSyncMachineOwnedConsole PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(CloudSyncMachineOwnedConsole PRIVATE shell32 ole32)

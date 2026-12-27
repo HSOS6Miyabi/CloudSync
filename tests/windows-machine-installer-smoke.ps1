@@ -13,7 +13,9 @@ param(
  [Parameter(ParameterSetName='Machine')][ValidateSet('english','chinesesimplified')][string]$Language='english',
  [Parameter(ParameterSetName='Machine')][string]$UpgradeFrom,
  [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$UpgradeFromSHA256,
- [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle
+ [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle,
+ [Parameter(ParameterSetName='Machine')][string]$CloudFilesController,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$CloudFilesControllerSHA256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -468,7 +470,12 @@ try{
  $existing=(Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $userData) -or (Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $desktopShortcut) -or (Key-Present $machine 'Software\CloudSync') -or (Key-Present $user 'Software\CloudSync') -or (Key-Present $machine $uninstallKey) -or (Key-Present $user $uninstallKey)
  foreach($k in $comKeys){if((Key-Present $machine $k) -or (Key-Present $user $k)){$existing=$true}}
  Assert-EntryGate ([bool]$RunDisposableMachine) $ExpectedComputerName $env:COMPUTERNAME $admin $existing (Known-Processes)
- $setupItem=Assert-Ordinary $Setup $false
+ if($CloudFilesLifecycle){
+ if(!$CloudFilesController-or!$CloudFilesControllerSHA256){throw 'Pinned native own console controller required before any installation'}
+ $controllerItem=Assert-Ordinary $CloudFilesController $false
+ if($controllerItem.FullName-ine(Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe')-or(Get-FileHash -LiteralPath $controllerItem.FullName).Hash-ine$CloudFilesControllerSHA256){throw 'Exact own console controller pin differs before installation'}
+}
+$setupItem=Assert-Ordinary $Setup $false
  if($setupItem.Name -notmatch '^CloudSync-Setup-[\w.-]+-(x64|arm64)\.exe$' -or (Get-FileHash -LiteralPath $setupItem.FullName).Hash -ne $SetupSHA256){throw 'Artifact mismatch'}
  $publisher=$null
  if($RequireSigning){$sig=Get-AuthenticodeSignature -LiteralPath $setupItem.FullName;if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate){throw 'Invalid setup signature'};$publisher=$sig.SignerCertificate.Thumbprint}
@@ -571,7 +578,7 @@ try{
     Save-Evidence 'root-refusal-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='exact root/witness census'})
     $protectedAfter=Snapshot;Save-Evidence 'machine-after-root-refusal.json' $protectedAfter
     Assert-SnapshotEqual $protectedBefore $protectedAfter 'actual registered-root refusal'
-  }
+  } $CloudFilesController $CloudFilesControllerSHA256
   $installed=Snapshot;Save-Evidence 'machine-after-cf-detach.json' $installed
  }
  # Real admission lock; not a simulated CF root. Product must refuse removal

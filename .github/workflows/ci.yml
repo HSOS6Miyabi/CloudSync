@@ -1067,6 +1067,22 @@ jobs:
         with:
           name: cloudsync-installer-${{ matrix.arch }}
           path: dist/installer
+      - name: Build only native disposable test-owned console controller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted'){throw 'Disposable hosted helper only'}
+          $arch=if($env:RUNNER_ARCH-ceq'X64'){'x64'}elseif($env:RUNNER_ARCH-ceq'ARM64'){'ARM64'}else{throw 'Unsupported controller architecture'}
+          $out=Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console'
+          if(Test-Path -LiteralPath $out){throw 'Fresh controller build directory required'}
+          cmake -S tests/windows-machine-owned-console -B $out -A $arch
+          if($LASTEXITCODE-ne0){throw 'Test controller configure failed'}
+          cmake --build $out --config Release --target CloudSyncMachineOwnedConsole
+          if($LASTEXITCODE-ne0){throw 'Test controller build failed'}
+          $exe=Join-Path $out 'Release\CloudSyncMachineOwnedConsole.exe'
+          $stream=[IO.File]::OpenRead($exe);$reader=[IO.BinaryReader]::new($stream)
+          try{if($reader.ReadUInt16()-ne0x5A4D){throw 'Controller DOS header'};$stream.Position=0x3c;$pe=$reader.ReadInt32();if($pe-lt64-or$pe-gt$stream.Length-6){throw 'Controller PE offset'};$stream.Position=$pe;if($reader.ReadUInt32()-ne0x4550){throw 'Controller PE header'};$machine=$reader.ReadUInt16();$expected=if($arch-ceq'ARM64'){0xAA64}else{0x8664};if($machine-ne$expected){throw 'Native controller PE architecture differs'}}finally{$reader.Dispose();$stream.Dispose()}
+          "CF_TEST_CONTROLLER_SHA256=$((Get-FileHash -LiteralPath $exe).Hash)" >> $env:GITHUB_ENV
       - name: Verify exact single installer and run machine lifecycle
         shell: pwsh
         run: |
@@ -1082,7 +1098,7 @@ jobs:
           if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) { throw 'Setup digest mismatch' }
           $sign = '${{ inputs.sign_release }}' -eq 'true'
           $evidence = Join-Path $env:RUNNER_TEMP 'installer-cf-lifecycle-evidence'
-          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $evidence -RequireSigning:$sign -CloudFilesLifecycle
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $evidence -RequireSigning:$sign -CloudFilesLifecycle -CloudFilesController (Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe') -CloudFilesControllerSHA256 $env:CF_TEST_CONTROLLER_SHA256
       - uses: actions/upload-artifact@v4
         if: always()
         with:

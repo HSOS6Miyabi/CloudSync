@@ -2,7 +2,7 @@
 # after an actual installed package and clear machine census. It uses a real
 # installed CloudSync server/client, synthetic local bytes, and no user roots.
 function Invoke-OwnedMachineCloudFilesGate(
-    [string]$InstallDirectory,[string]$EvidenceDirectory,[scriptblock]$OnProtectedUninstall
+    [string]$InstallDirectory,[string]$EvidenceDirectory,[scriptblock]$OnProtectedUninstall,[string]$ControllerExe,[string]$ControllerSHA256
 ){
     if(!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted'){throw 'Disposable machine only'}
     $expected=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
@@ -10,6 +10,9 @@ function Invoke-OwnedMachineCloudFilesGate(
     if(!$OnProtectedUninstall){throw 'Missing real uninstaller refusal callback'}
     $agent=(Assert-Ordinary (Join-Path $InstallDirectory 'cloudsync.exe') $false).FullName
     $agentHash=(Get-FileHash -LiteralPath $agent).Hash
+    if($ControllerSHA256 -cnotmatch '^[0-9A-Fa-f]{64}$'){throw 'Pinned own console controller required'}
+    $controller=(Assert-Ordinary $ControllerExe $false).FullName
+    if($controller -ine (Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe') -or (Get-FileHash -LiteralPath $controller).Hash -ine $ControllerSHA256){throw 'Exact native fixture controller differs'}
     $base=[Environment]::GetFolderPath('UserProfile')
     [void](Assert-Ordinary $base $true)
     if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($base)).DriveFormat -cne 'NTFS'){throw 'Real CF fixture requires NTFS'}
@@ -34,14 +37,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.ComponentModel;
 using Microsoft.Win32.SafeHandles;
-using System.Diagnostics;
 public static class CsInstalledCfFixtureNative {
- [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
- struct STARTUPINFO { public uint cb; public string lpReserved,lpDesktop,lpTitle; public uint dwX,dwY,dwXSize,dwYSize,dwXCountChars,dwYCountChars,dwFillAttribute,dwFlags; public ushort wShowWindow,cbReserved2; public IntPtr lpReserved2,hStdInput,hStdOutput,hStdError; }
- [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION {public IntPtr hProcess,hThread;public uint dwProcessId,dwThreadId;}
- [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)]
- static extern bool CreateProcessW(string app,StringBuilder command,IntPtr processAttrs,IntPtr threadAttrs,bool inherit,uint flags,IntPtr env,string cwd,ref STARTUPINFO si,out PROCESS_INFORMATION pi);
- [DllImport("kernel32",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
  [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)] static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr attrs,uint disposition,uint flags,IntPtr template);
  [DllImport("kernel32",SetLastError=true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int cls,[Out]byte[] b,uint size);
  [DllImport("cldapi.dll")] static extern uint CfGetPlaceholderStateFromAttributeTag(uint attributes,uint tag);
@@ -49,15 +45,6 @@ public static class CsInstalledCfFixtureNative {
  [DllImport("cldapi.dll")] static extern int CfGetPlaceholderInfo(SafeFileHandle h,int cls,[Out]byte[] b,uint size,out uint returned);
  public class Meta {public uint Attributes,Tag,CfState;public long OnDiskBytes=-1;public string PhysicalId;public int RootQueryStatus;public bool RootRegistered;public bool RootDefinitelyAbsent;}
  static void Need(bool ok) {if(!ok) throw new Win32Exception(Marshal.GetLastWin32Error());}
- public static Process StartPrivateConsole(string app,string command,string env,string cwd){
-   var si=new STARTUPINFO{cb=(uint)Marshal.SizeOf<STARTUPINFO>(),dwFlags=1,wShowWindow=0};
-   IntPtr e=Marshal.StringToHGlobalUni(env);
-   PROCESS_INFORMATION pi;
-   try{Need(CreateProcessW(app,new StringBuilder(command),IntPtr.Zero,IntPtr.Zero,false,0x410,e,cwd,ref si,out pi));}
-   finally{Marshal.FreeHGlobal(e);}
-   try{var p=Process.GetProcessById((int)pi.dwProcessId);var h=p.Handle;return p;}
-   finally{CloseHandle(pi.hThread);CloseHandle(pi.hProcess);}
- }
  public static Meta Read(string path,bool leaf){
    using(var h=CreateFileW(path,0x80,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)){
       Need(!h.IsInvalid);
@@ -136,27 +123,32 @@ public static class CsInstalledCfFixtureNative {
             if(!$p -or $drained){if($outFile){$outFile.Dispose()};if($errFile){$errFile.Dispose()};if($p){$p.Dispose()}}
         }
     }
-    function Quote-Own([string]$s){if($s.Contains('"') -or $s.Contains([char]0) -or $s.EndsWith('\')){throw 'Unsafe fixture argument'};return '"'+$s+'"'}
     function Start-OwnServer([int]$Port,[string]$Phase){
-        if((Get-FileHash -LiteralPath $agent).Hash -cne $agentHash){throw 'Installed agent changed'}
-        $serverArgs=@($agent,'server','--root',$remote,'--state',$peerState,'--listen',"127.0.0.1:$Port",'--interval','1')
-        $envs=FixtureEnvironment
-        $block=([string]::Join([char]0,@($envs.Keys|Sort-Object|ForEach-Object {"$_=$($envs[$_])"})))+[char]0+[char]0
-        $p=[CsInstalledCfFixtureNative]::StartPrivateConsole($agent,(($serverArgs|ForEach-Object {Quote-Own $_}) -join ' '),$block,$fixture)
-        if($p.HasExited -or $p.Path -ine $agent){throw 'Installed server identity unavailable'}
-        $birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
-        try{
-            $proof=Write-OwnJson "$Phase-server-receipt.json" ([ordered]@{schema=1;state='OWN_FIXTURE_SERVER_PRIVATE_CONSOLE';pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;computer=$env:COMPUTERNAME;fixture=$fixture;listen="127.0.0.1:$Port"})
-            return [pscustomobject]@{Process=$p;Birth=$birth;Receipt=$proof;ReceiptSHA=(Get-FileHash -LiteralPath $proof).Hash;StopAttempted=$false}
-        }catch{
-            Write-Warning "Own server receipt HOLD; preserve exact PID $($p.Id) birth $birth fixture $fixture, no retry/force"
-            $p.Dispose();throw
+        if($Phase -cnotin @('initial','reconnect') -or (Get-FileHash -LiteralPath $agent).Hash -cne $agentHash -or (Get-FileHash -LiteralPath $controller).Hash -ine $ControllerSHA256){throw 'Exact server/controller fixture identity differs'}
+        $psi=[Diagnostics.ProcessStartInfo]::new($controller);$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.WorkingDirectory=$fixture
+        $psi.Environment.Clear();$envs=FixtureEnvironment;foreach($key in $envs.Keys){$psi.Environment[[string]$key]=[string]$envs[$key]}
+        $psi.Environment['GITHUB_ACTIONS']='true';$psi.Environment['RUNNER_ENVIRONMENT']='github-hosted'
+        if($psi.Environment['CLOUDSYNC_TOKEN']-cne$token-or$psi.Environment['LOCALAPPDATA']-cne$app){throw 'Exact synthetic controller environment missing'}
+        foreach($arg in $fixture,$Phase,[string]$Port){$psi.ArgumentList.Add($arg)}
+        $owner=[Diagnostics.Process]::Start($psi);if(!$owner){throw 'Owned server controller not created'}
+        $null=$owner.Handle;$ownerBirth=$owner.StartTime.ToUniversalTime().ToFileTimeUtc()
+        $started=Join-Path $fixture "$Phase.started.json";$clock=[Diagnostics.Stopwatch]::StartNew()
+        while(!(Test-Path -LiteralPath $started) -and $clock.Elapsed.TotalSeconds-lt30){
+            if($owner.HasExited){[void](Write-OwnJson "$Phase-controller-terminal.json" @{pid=$owner.Id;birth=[string]$ownerBirth;natural=$true;exit=$owner.ExitCode});throw 'Owned controller exited before exact child receipt'}
+            Start-Sleep -Milliseconds 200
         }
+        if(!(Test-Path -LiteralPath $started)){throw 'Owned server started receipt absent; preserve exact controller, no force'}
+        $receipt=Get-Content -LiteralPath (Assert-Ordinary $started $false).FullName -Raw|ConvertFrom-Json -AsHashtable
+        if($receipt.Count-ne3-or!$receipt.privateConsole-or$receipt.pid-le0-or$receipt.birth-cnotmatch '^[0-9]+$'){throw 'Owned server receipt differs'}
+        $p=[Diagnostics.Process]::GetProcessById([int]$receipt.pid);$null=$p.Handle;$birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
+        if($p.HasExited-or$birth-ne[long]$receipt.birth-or$p.MainModule.FileName-ine$agent-or$owner.HasExited-or$owner.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$ownerBirth){throw 'Installed normal server/controller identity differs; no force'}
+        [void](Write-OwnJson "$Phase-server-receipt.json" ([ordered]@{schema=1;state='OWN_FIXTURE_SERVER_PRIVATE_CONSOLE';pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;controller=$owner.Id;controllerBirth=[string]$ownerBirth;controllerSHA256=$ControllerSHA256;fixture=$fixture;listen="127.0.0.1:$Port"}))
+        return [pscustomobject]@{Process=$p;Birth=$birth;Controller=$owner;ControllerBirth=$ownerBirth;Phase=$Phase;StopAttempted=$false}
     }
     function Wait-OwnServer($s,[int]$Port){
         $until=[DateTime]::UtcNow.AddSeconds(30)
         do{
-            if($s.Process.HasExited){throw 'Fixture server exited before readiness'}
+            if($s.Process.HasExited-or$s.Controller.HasExited-or$s.Process.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$s.Birth-or$s.Controller.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$s.ControllerBirth){throw 'Fixture server/controller identity changed before readiness'}
             $listeners=@(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
             if($listeners.Count -gt 0){
                 if($listeners.Count -ne 1 -or $listeners[0].OwningProcess -ne $s.Process.Id -or $listeners[0].LocalAddress -cne '127.0.0.1'){throw 'Unexpected loopback listener; no request'}
@@ -169,15 +161,18 @@ public static class CsInstalledCfFixtureNative {
     function Stop-OwnServer($s){
         if($s.StopAttempted){throw 'No server shutdown replay'}
         $s.StopAttempted=$true
-        $psi=[Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'));$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
-        $psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
-        foreach($v in '-NoProfile','-File',"$PSScriptRoot/windows-machine-fixture-console-control.ps1",'-ServerPid',[string]$s.Process.Id,'-ServerBirth',[string]$s.Birth,'-FixtureReceipt',$s.Receipt,'-ReceiptSHA',$s.ReceiptSHA){$psi.ArgumentList.Add($v)}
-        $controller=[Diagnostics.Process]::Start($psi)
-        try{$stdout=$controller.StandardOutput.ReadToEndAsync();$stderr=$controller.StandardError.ReadToEndAsync();if(!$controller.WaitForExit(45000)){throw 'Controller did not exit; preserve'}
-            $o=$stdout.GetAwaiter().GetResult();$e=$stderr.GetAwaiter().GetResult()
-            [void](Write-OwnJson ("stop-"+$s.Process.Id+'.json') ([ordered]@{controller=$controller.Id;exit=$controller.ExitCode;server=$s.Process.Id;stdout=$o;stderr=$e}))
-            if($controller.ExitCode -ne 0 -or $o.Trim() -cne 'OWN_FIXTURE_SERVER_NATURAL_EXIT_0' -or !$s.Process.HasExited -or $s.Process.ExitCode -ne 0){throw 'Own server natural shutdown unproved'}
-        }finally{$controller.Dispose()}
+        if($s.Process.HasExited-or$s.Controller.HasExited-or$s.Process.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$s.Birth-or$s.Process.MainModule.FileName-ine$agent-or$s.Controller.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$s.ControllerBirth-or$s.Controller.MainModule.FileName-ine$controller){throw 'Owned server/controller changed before stop'}
+        $marker=Join-Path $fixture "$($s.Phase).stop.request";$temp=$marker+'.tmp'
+        if((Test-Path -LiteralPath $marker)-or(Test-Path -LiteralPath $temp)){throw 'Existing own stop marker; no replay'}
+        $f=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try{$bytes=[Text.Encoding]::ASCII.GetBytes('stop');$f.Write($bytes);$f.Flush($true)}finally{$f.Dispose()}
+        [IO.File]::Move($temp,$marker,$false)
+        if(!$s.Controller.WaitForExit(35000)){throw 'Owned controller deadline HOLD; preserve no force'}
+        [void](Write-OwnJson "$($s.Phase)-controller-terminal.json" @{pid=$s.Controller.Id;birth=[string]$s.ControllerBirth;natural=$true;exit=$s.Controller.ExitCode})
+        $end=Get-Content -LiteralPath (Assert-Ordinary (Join-Path $fixture "$($s.Phase).terminal.json") $false).FullName -Raw|ConvertFrom-Json -AsHashtable
+        if($end.Count-ne5-or!$end.natural-or!$end.requestedOwnStop-or$end.exit-ne0-or$end.pid-ne$s.Process.Id-or$end.birth-cne[string]$s.Birth-or$s.Controller.ExitCode-ne0-or!$s.Process.HasExited-or$s.Process.ExitCode-ne0){throw 'Actual own cooperative server/controller terminal not proved'}
+        [void](Write-OwnJson ("stop-"+$s.Process.Id+'.json') ([ordered]@{controller=$s.Controller.Id;controllerBirth=[string]$s.ControllerBirth;exit=$s.Controller.ExitCode;server=$s.Process.Id;serverBirth=[string]$s.Birth;natural=$true;requestedOwnStop=$true;serverExit=$s.Process.ExitCode;noForce=$true}))
+        $s.Controller.Dispose()
     }
     $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     $listener.Start();try{$port=$listener.LocalEndpoint.Port}finally{$listener.Stop()}
@@ -236,5 +231,12 @@ public static class CsInstalledCfFixtureNative {
             catch{Write-Warning 'Owned server shutdown HOLD; retain fixture and process'}
             finally{$server.Process.Dispose()}
         }
+        # Bounded copies of only exact fixture-owned records; live files are
+        # diagnostic snapshots, never proof of natural termination.
+        foreach($phase in 'initial','reconnect'){foreach($leaf in 'stdout','stderr','started.json','terminal.json','controller-failure.json'){
+            $src=Join-Path $fixture "$phase.$leaf";$dst=Join-Path $EvidenceDirectory "normal-$phase.$leaf"
+            if(!(Test-Path -LiteralPath $src -PathType Leaf)-or(Test-Path -LiteralPath $dst)){continue}
+            try{$item=Assert-Ordinary $src $false;if($item.Length-gt16MB){continue};$inputStream=[IO.File]::Open($item.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite);try{$output=[IO.File]::Open($dst,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read);try{$inputStream.CopyTo($output);$output.Flush($true)}finally{$output.Dispose()}}finally{$inputStream.Dispose()}}catch{Write-Warning 'Own server evidence snapshot unavailable; original retained'}
+        }}
     }
 }
