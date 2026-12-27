@@ -168,6 +168,12 @@ fn copy_direct_shard_rows(source:&Connection,dest:&rusqlite::Transaction<'_>,sha
 fn selected_protected_missing_count(db:&Connection)->Option<u64>{
     db.query_row("SELECT COUNT(*) FROM direct_protected_missing p WHERE NOT cloudsync_excluded(p.path) AND EXISTS(SELECT 1 FROM direct_files f WHERE f.path=p.path) AND NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=p.path)",[],|r|r.get(0)).ok()
 }
+fn verified_source_buffer_len(expected:u64)->usize{
+    // A small file does not need a 1 MiB zero-initialized copy buffer.
+    // Keep a nonzero floor even for expected empty files: the copy still
+    // reads until EOF, so an unexpected growth cannot be silently accepted.
+    expected.clamp(4096,1024*1024) as usize
+}
 pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
@@ -322,7 +328,7 @@ impl Direct{
         let mut f=File::open(self.w.path(p)?)?;
         let mut tmp=tempfile::NamedTempFile::new_in(&self.w.work)?;
         let mut h=blake3::Hasher::new();let mut size=0u64;
-        let mut b=vec![0;1024*1024];
+        let mut b=vec![0;verified_source_buffer_len(e.size)];
         loop{let n=f.read(&mut b)?;if n==0{break}h.update(&b[..n]);tmp.write_all(&b[..n])?;size+=n as u64;}
         ensure!(size==e.size&&h.finalize().to_hex().as_str()==e.hash,"local file changed during copy: {p}");
         tmp.flush()?;Ok(tmp)
@@ -1013,6 +1019,13 @@ mod tests{
         let owner_after=fs::read(remote.join(OWNER)).unwrap();assert_eq!(owner_after,owner);assert_eq!(pending_count(&d),0);
         let left_before=hash(&remote.join("files/left-edit"));let mtime=fs::metadata(remote.join("files/left-edit")).unwrap().modified().unwrap();assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|q|q.get::<_,u64>(0)).unwrap(),0);d.sync(true).unwrap();assert!(d.last_summary_reused);assert_eq!(d.db.db.query_row("SELECT COUNT(*) FROM direct_dirty",[],|q|q.get::<_,u64>(0)).unwrap(),0);assert_eq!(pending_count(&d),0);assert_eq!(hash(&remote.join("files/left-edit")),left_before);
         assert_eq!(fs::metadata(remote.join("files/left-edit")).unwrap().modified().unwrap(),mtime);assert_eq!(hash(&remote.join("files/right-edit")),remote_edit);assert_eq!(hash(&remote.join("files/remote-new")),remote_new);assert!(!root.join("remote-new").exists());
+    }
+    #[test]
+    fn verified_source_buffer_is_nonzero_bounded_and_keeps_large_path(){
+        for (expected,buffer) in [(0,4096),(1,4096),(32,4096),(4096,4096),(4097,4097),
+            (1024*1024-1,1024*1024-1),(1024*1024,1024*1024),(1024*1024+1,1024*1024),(u64::MAX,1024*1024)]{
+            assert_eq!(verified_source_buffer_len(expected),buffer);
+        }
     }
     #[test]
     fn direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes(){
