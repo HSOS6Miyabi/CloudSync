@@ -82,8 +82,9 @@ original-file restore. The ordinary `device_b_verify` role keeps its full
 restore verification. Both compare the independently authenticated catalog
 entry's digest and size with the received packed preview version, the exact
 preview SHA-256 and the decoded PNG dimensions. The preview-only receiver
-additionally requires the original workspace directory to remain absent
-after all cold/warm, HTTP 206, and revocation checks.
+additionally requires the original-content `workspace-b/Projects` directory
+to remain absent after all cold/warm, HTTP 206, and revocation checks. The
+fresh receiver workspace root itself is created for attachment.
 
 A snapshot transfer to another verified physical Windows device must retain
 the same synthetic repository bytes, manifest and published preview hashes,
