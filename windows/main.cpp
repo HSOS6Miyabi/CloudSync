@@ -9721,14 +9721,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     layoutWizard->first_sync_retry();verifyNotice();
                     auto previous=layoutWizard->error_block();layoutWizard->first_sync_retry();
                     if(layoutWizard->error_block()!=previous)throw std::runtime_error("identical first sync retry notice recreated the peer");
-                    fixture.MaxWidth(880);fixture.MaxHeight(720);
-                    auto body=findById(findById,fixture,L"WizardBodyScroll").try_as<ScrollViewer>();
-                    if(!body)throw std::runtime_error("wizard notice fixture missing review body");
-                    body.ChangeView(nullptr,box_value(body.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(),nullptr,true);
-                    layoutWizard->first_sync_protective_hold(std::wstring(450,L'a'));verifyNotice();
                     layoutWizard->mark_connected();fixture.UpdateLayout();
                     if(countId(countId,fixture,L"WizardError")!=0||layoutWizard->step()!=setup_ui::Step::Result)
                         throw std::runtime_error("wizard fixed error did not clear on completion");
+                    // Protective holds intentionally forbid completion. Reopen the
+                    // local fixture for that separate presentation-only assertion.
+                    layoutWizard->abandon();fixture.MaxWidth(880);fixture.MaxHeight(720);
+                    layoutWizard->open(initial);
+                    for(int i=0;i<5;++i)layoutWizard->next();
+                    if(!layoutWizard->waiting_for_reconnect()||layoutWizard->step()!=setup_ui::Step::Review)
+                        throw std::runtime_error("wizard notice layout fixture did not reopen connecting Review");
+                    fixture.UpdateLayout();auto body=findById(findById,fixture,L"WizardBodyScroll").try_as<ScrollViewer>();
+                    if(!body)throw std::runtime_error("wizard notice fixture missing review body");
+                    body.ChangeView(nullptr,box_value(body.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                    layoutWizard->first_sync_protective_hold(std::wstring(450,L'a'));verifyNotice();
+                    layoutWizard->mark_connected();
+                    if(!layoutWizard->waiting_for_reconnect()||layoutWizard->step()!=setup_ui::Step::Review)
+                        throw std::runtime_error("wizard notice layout fixture released protective hold");
                     layoutWizard->abandon();
                 }
                 invoke(wizardEntry);
