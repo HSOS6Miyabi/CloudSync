@@ -406,9 +406,9 @@ fn run_owned_phase<F:FnMut()->Result<()>>(label:&str,args:&[&str],creds:&CliCred
     }
     let profile=root.join("profile");
     let profile_text=profile.to_str().context("private profile path")?;
-    let (drive,rest)=profile_text.split_at(2);
-    ensure!(drive.ends_with(':')&&rest.starts_with(char::from(92u8)),"private Windows profile path unavailable");
-    cmd.env("HOMEDRIVE",drive).env("HOMEPATH",rest);
+    let (profile_drive,rest)=profile_text.split_at(2);
+    ensure!(profile_drive.ends_with(':')&&rest.starts_with(char::from(92u8)),"private Windows profile path unavailable");
+    cmd.env("HOMEDRIVE",profile_drive).env("HOMEPATH",rest);
     for(k,v)in &creds.envs{cmd.env(k,v);}
     // Prove writable exact new receipt files before spawning. The emergency
     // handle remains ours until terminal or HOLD, independent of later pathname opens.
