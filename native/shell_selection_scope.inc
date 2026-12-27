@@ -249,9 +249,67 @@ bool matching_registration_fields(StorageProviderSyncRootInfo const& info,const 
     if(stage)*stage="context contents";
     return memcmp(context.data(),own,sizeof own)==0;
 }
-bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root){
-    // Publishing Explorer properties still requires a positive provider GUID.
-    return info&&info.ProviderId()==provider&&matching_registration_fields(info,root,nullptr);
+// Some actual desktop WinRT registrations return GUID_NULL. This is not an
+// absent provider and never permits an unknown/foreign nonnull provider.
+// Only the independently positively proved lifecycle identity may compensate.
+constexpr bool provider_identity_admitted(bool expected,bool missing,bool allow_alternate,bool exact_alternate) noexcept {
+    return expected||(missing&&allow_alternate&&exact_alternate);
+}
+static_assert(provider_identity_admitted(true,false,false,false));
+static_assert(provider_identity_admitted(false,true,true,true));
+static_assert(!provider_identity_admitted(false,true,true,false));
+static_assert(!provider_identity_admitted(false,true,false,true));
+static_assert(!provider_identity_admitted(false,false,true,true));
+bool root_witness(HANDLE h,uint64_t id);
+bool same_property_definitions(StorageProviderSyncRootInfo const& a,StorageProviderSyncRootInfo const& b){
+    auto ad=a.StorageProviderItemPropertyDefinitions(),bd=b.StorageProviderItemPropertyDefinitions();
+    if(!ad||!bd||ad.Size()!=bd.Size()||ad.Size()==0||ad.Size()>6)return false;
+    for(uint32_t i=0;i<ad.Size();++i){
+        auto left=ad.GetAt(i),right=bd.GetAt(i);
+        if(!left||!right||left.Id()!=right.Id()||left.DisplayNameResource()!=right.DisplayNameResource())return false;
+    }
+    return true;
+}
+bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root,
+    bool allow_alternate=false,const char** stage=nullptr){
+    if(!matching_registration_fields(info,root,stage))return false;
+    if(stage)*stage="provider ID";
+    const auto current=info.ProviderId();
+    if(provider_identity_admitted(current==provider,current==winrt::guid{},allow_alternate,false))return true;
+    if(current!=winrt::guid{}||!allow_alternate)return false;
+    // Alternate exact positive proof for the current SID's root. Retain the
+    // physical CF root against replacement across both WinRT readbacks.
+    auto id=root_id(root);
+    if(stage)*stage="current SID registry mapping";
+    if(!registry_root(id,root))return false;
+    if(stage)*stage="held Cloud Filter root identity";
+    Handle held{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    BY_HANDLE_FILE_INFORMATION f{};
+    if(held.h==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(held.h,&f)||
+        !(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return false;
+    const uint64_t volume=f.dwVolumeSerialNumber;
+    const uint64_t physical=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
+    if(!volume||!physical||!root_witness(held.h,physical)||cs_root_owned(root)!=S_OK)return false;
+    const auto provider_agrees=[](StorageProviderSyncRootInfo const& candidate){
+        if(!candidate)return false;
+        const auto p=candidate.ProviderId();return p==provider||p==winrt::guid{};
+    };
+    if(stage)*stage="symmetric WinRT root";
+    auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
+    auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+    auto by_id=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+    if(!provider_agrees(by_folder)||!provider_agrees(by_id)||
+       !matching_registration_fields(by_folder,root,nullptr)||!matching_registration_fields(by_id,root,nullptr))return false;
+    if(stage)*stage="symmetric property schema";
+    if(!same_property_definitions(info,by_folder)||!same_property_definitions(info,by_id))return false;
+    if(stage)*stage="final current SID and held Cloud Filter identity";
+    Handle reopen{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    const bool exact=reopen.h!=INVALID_HANDLE_VALUE&&identity(held.h,volume,physical)&&
+        identity(reopen.h,volume,physical)&&root_witness(held.h,physical)&&root_witness(reopen.h,physical)&&
+        registry_root(id,root)&&cs_root_owned(root)==S_OK;
+    return provider_identity_admitted(false,true,allow_alternate,exact);
 }
 bool same_lifecycle_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root,const char** stage=nullptr){
     if(!matching_registration_fields(info,root,stage))return false;
@@ -335,7 +393,12 @@ extern "C" int32_t cs_shell_selection_scope_qualified(const wchar_t* root){
         ScopeIcons icons;
         if(!installed_scope_icons(icons))return S_FALSE;
         auto info=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
-        return same_owned_registration(info,root)&&scope_definition(info)?S_OK:S_FALSE;
+        const char* stage=nullptr;
+        if(!same_owned_registration(info,root,true,&stage)){
+            std::fprintf(stderr,"CloudSync Explorer selection scope identity not qualified (%s)\n",stage?stage:"unknown");
+            return S_FALSE;
+        }
+        return scope_definition(info)?S_OK:S_FALSE;
     }catch(...){return winrt::to_hresult();}
 }
 extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
@@ -347,7 +410,7 @@ extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wc
         ScopeIcons icons;
         if(!installed_scope_icons(icons))return S_FALSE;
         auto registered=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
-        if(!same_owned_registration(registered,root)||!scope_definition(registered))return S_FALSE;
+        if(!same_owned_registration(registered,root,true)||!scope_definition(registered))return S_FALSE;
         const auto rp=std::filesystem::path(root), ip=std::filesystem::path(path);
         if(!rp.is_absolute()||!ip.is_absolute())return S_FALSE;
         const auto relative=ip.lexically_relative(rp);
@@ -413,7 +476,7 @@ extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wc
         auto properties=winrt::single_threaded_vector<StorageProviderItemProperty>();properties.Append(property);
         if(!verify())return S_FALSE;
         auto latest=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
-        if(!same_owned_registration(latest,root)||!scope_definition(latest)||!verify())return S_FALSE;
+        if(!same_owned_registration(latest,root,true)||!scope_definition(latest)||!verify())return S_FALSE;
         attempted=true;
         StorageProviderItemProperties::SetAsync(item,properties).get();
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
@@ -437,7 +500,12 @@ extern "C" int32_t cs_shell_joint_schema_qualified(const wchar_t* root){
         ScopeIcons icons;
         if(!joint_schema_icons(icons))return S_FALSE;
         auto info=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
-        return same_owned_registration(info,root)&&joint_schema_definition(info)?S_OK:S_FALSE;
+        const char* stage=nullptr;
+        if(!same_owned_registration(info,root,true,&stage)){
+            std::fprintf(stderr,"CloudSync Explorer joint scope identity not qualified (%s)\n",stage?stage:"unknown");
+            return S_FALSE;
+        }
+        return joint_schema_definition(info)?S_OK:S_FALSE;
     }catch(...){return winrt::to_hresult();}
 }
 static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
@@ -462,7 +530,7 @@ static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path
         if(!joint_schema_icons(icons))return S_FALSE;
         if(resolved_prior&&!FindResourceW(icons.image.value,MAKEINTRESOURCEW(237),MAKEINTRESOURCEW(14)))return S_FALSE;
         auto registered=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
-        if(!same_owned_registration(registered,root)||!joint_schema_definition(registered))return S_FALSE;
+        if(!same_owned_registration(registered,root,checked)||!joint_schema_definition(registered))return S_FALSE;
         const auto rp=std::filesystem::path(root),ip=std::filesystem::path(path);
         if(!rp.is_absolute()||!ip.is_absolute())return S_FALSE;
         const auto relative=ip.lexically_relative(rp);
@@ -546,12 +614,12 @@ static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path
             StorageFile::GetFileFromPathAsync(shell_path(path)).get().as<IStorageItem>();
         if(!same_path(item.Path().c_str(),shell_path(path))||!verify())return S_FALSE;
         auto latest=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
-        if(!same_owned_registration(latest,root)||!joint_schema_definition(latest)||!verify())return S_FALSE;
+        if(!same_owned_registration(latest,root,checked)||!joint_schema_definition(latest)||!verify())return S_FALSE;
         attempted=true;
         StorageProviderItemProperties::SetAsync(item,properties).get();
         if(checked){
             auto after=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
-            if(!same_owned_registration(after,root)||!joint_schema_definition(after))return HRESULT_FROM_WIN32(ERROR_RETRY);
+            if(!same_owned_registration(after,root,true)||!joint_schema_definition(after))return HRESULT_FROM_WIN32(ERROR_RETRY);
         }
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
         winrt::com_ptr<IShellItem2> shellItem;
