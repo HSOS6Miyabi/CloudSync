@@ -5639,7 +5639,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         add_row(L"Polling interval",wps_ui::trim_copy(std::wstring(s->interval.Text()))+ui::tr(L" seconds (minimum 10)"),nullptr,false);
         bool deletionUnknown=s->savedDeletion&&s->savedDeletion->unsupported;
         bool preserveMixed=s->savedDeletion&&!deletionUnknown&&!s->deleteChanged&&s->savedDeletion->asymmetrical();
-        add_row(L"Propagate deletions",deletionUnknown?ui::tr(wps_ui::legacy_deletion_hold):preserveMixed?wps_ui::legacy_deletion_preserved_detail(*s->savedDeletion):ui::tr(data.deleteBoth?L"Both directions — unchanged local copies may be permanently removed":L"Off — counterpart kept; deleted items may reappear"),(deletionUnknown||preserveMixed||data.deleteBoth)?warning_brush(theme):nullptr,false);
+        auto deletionReview=cloudsync::wps_deletion_display::review(!deletionUnknown,preserveMixed,
+            preserveMixed?s->savedDeletion->remote_enabled().value_or(false):false,
+            preserveMixed?s->savedDeletion->local_enabled().value_or(false):false,
+            data.deleteBoth,ui::chinese());
+        add_row(L"Propagate deletions",deletionReview.text,deletionReview.warning?warning_brush(theme):nullptr,false);
         // Report the visible preference and local eligibility, not an active
         // provider receipt; save validation still checks the actual capability.
         std::wstring cloudReview;
@@ -5799,7 +5803,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             });
         }
         note(L"Deletion propagation applies to unchanged counterparts.");
-        note(L"New WPS configurations created by this GUI start with both deletion directions off. Existing configurations with a missing deletion field keep the legacy enabled setting for that direction. Review both directions before saving.");
+        note(hstring(cloudsync::wps_deletion_display::new_configuration_default_note(ui::chinese())));
         note(hstring(cloudsync::wps_deletion_display::recovery_limits(ui::chinese())));
         s->cloudFiles=toggle(L"Files On-Demand",cloudPreferred);s->form.Children().Append(s->cloudFiles);
         s->cloudNote=subdued(L"");s->cloudNote.TextWrapping(TextWrapping::Wrap);s->form.Children().Append(s->cloudNote);

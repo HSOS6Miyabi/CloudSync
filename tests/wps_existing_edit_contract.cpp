@@ -1,5 +1,6 @@
 #include "../windows/wps_existing_edit_contract.h"
 #include "../windows/wps_startup_diagnostic.h"
+#include "../windows/wps_deletion_display.h"
 #include <iostream>
 #include <stdexcept>
 using namespace cloudsync::wps_existing_edit;
@@ -74,5 +75,35 @@ int main(){
     // legacy configuration has no extras to merge in.
     auto fresh=preserve({}, {},next,next_creds,false);
     require(fresh.options==next&&fresh.credentials==next_creds);
+    // Review reflects proposed or preserved directions only, in both languages.
+    // This pure matrix cannot change the configuration or qualify recycle.
+    using cloudsync::wps_deletion_display::review;
+    using cloudsync::wps_deletion_display::new_configuration_default_note;
+    for(bool zh:{false,true}){
+        auto has=[](std::wstring const& text,std::wstring_view part){return text.find(part)!=std::wstring::npos;};
+        for(bool remote:{false,true})for(bool local:{false,true}){
+            auto pair=review(true,true,remote,local,!remote,zh);
+            require(pair.warning==(remote||local));
+            require(has(pair.text,zh?(remote?L"本地删除 → WPS 删除：开启":L"本地删除 → WPS 删除：关闭"):
+                (remote?L"Local deletion → WPS deletion: On":L"Local deletion → WPS deletion: Off")));
+            require(has(pair.text,zh?(local?L"WPS 删除 → 本地删除：开启":L"WPS 删除 → 本地删除：关闭"):
+                (local?L"WPS deletion → local deletion: On":L"WPS deletion → local deletion: Off")));
+            require(has(pair.text,zh?L"已保留":L"preserved")== (remote!=local));
+            require(has(pair.text,zh?L"永久删除":L"permanently removed")==local);
+        }
+        auto freshOff=review(true,false,true,true,false,zh);
+        require(!freshOff.warning&&!has(freshOff.text,zh?L"已保留":L"preserved"));
+        require(has(freshOff.text,zh?L"本地删除 → WPS 删除：关闭":L"Local deletion → WPS deletion: Off"));
+        require(has(freshOff.text,zh?L"WPS 删除 → 本地删除：关闭":L"WPS deletion → local deletion: Off"));
+        auto requestedOn=review(true,false,false,false,true,zh);
+        require(requestedOn.warning&&has(requestedOn.text,zh?L"永久删除":L"permanently removed"));
+        auto unknown=review(false,true,false,false,false,zh);
+        require(unknown.warning&&has(unknown.text,zh?L"未知或不受支持":L"unknown or unsupported"));
+        require(!has(unknown.text,zh?L"本地删除 →":L"Local deletion →"));
+        auto note=new_configuration_default_note(zh);
+        require(has(note,zh?L"默认关闭":L"default both deletion directions to Off"));
+        require(has(note,zh?L"尚未通过验收":L"not yet verified"));
+        require(has(note,zh?L"旧版默认开启":L"legacy On setting"));
+    }
     std::cout<<"WPS_EXISTING_EDIT_CONTRACT_PASS\n";
 }

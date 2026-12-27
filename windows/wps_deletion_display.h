@@ -21,4 +21,18 @@ inline Summary describe(bool supported,bool remote,bool local,bool chinese){
     if(!remote&&!local)text+=chinese?L"。另一端的文件将保留；已删除项目可能重新出现。":L". Counterparts are kept; deleted items may reappear.";
     return {std::move(text),remote||local};
 }
+// Review shows the actual proposed direction pair, not an implied recycle policy.
+// An untouched asymmetric legacy pair remains unchanged; unsupported is unknown.
+inline Summary review(bool supported,bool preserve_saved,bool saved_remote,bool saved_local,bool requested_both,bool chinese){
+    auto summary=describe(supported,preserve_saved?saved_remote:requested_both,
+        preserve_saved?saved_local:requested_both,chinese);
+    if(supported&&preserve_saved&&saved_remote!=saved_local)summary.text+=chinese
+        ?L" 已保留原先两个方向的不同设置。":L" The existing different direction settings are preserved.";
+    return summary;
+}
+inline std::wstring new_configuration_default_note(bool chinese){
+    return chinese
+      ?L"新建 WPS 同步默认关闭两个方向的删除传播：当前 WPS 与 Windows 原对象回收站恢复联动尚未通过验收。旧配置缺少某个方向的设置时，该方向仍按旧版默认开启。保存前请分别确认两个方向。"
+      :L"New WPS setups default both deletion directions to Off because original-item recovery between WPS and the Windows Recycle Bin is not yet verified. An existing configuration missing a deletion field keeps the legacy On setting for that direction. Review each direction before saving.";
+}
 }

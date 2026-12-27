@@ -1475,7 +1475,7 @@ private:
             bool unknown=mode_==Mode::Wps&&(!wpsDeletion_||wpsDeletion_->unsupported);
             bool preserveMixed=mode_==Mode::Wps&&wpsDeletion_&&!wpsDeletion_->unsupported&&!wpsDeletionEdited_&&wpsDeletion_->asymmetrical();
             auto deletionText=unknown?ui::tr(wps_ui::legacy_deletion_hold):preserveMixed?wps_ui::legacy_deletion_preserved_detail(*wpsDeletion_):ui::tr(deletion_effect(mode_,effective));
-            if(mode_==Mode::Wps)deletionText+=L"\n"+ui::tr(L"New WPS configurations created by this GUI start with both deletion directions off. Existing configurations with a missing deletion field keep the legacy enabled setting for that direction. Review both directions before saving.")+L"\n"+cloudsync::wps_deletion_display::recovery_limits(ui::chinese());
+            if(mode_==Mode::Wps)deletionText+=L"\n"+cloudsync::wps_deletion_display::new_configuration_default_note(ui::chinese())+L"\n"+cloudsync::wps_deletion_display::recovery_limits(ui::chinese());
             deleteNote_.Text(hstring(deletionText));
             bool risky=unknown||preserveMixed||mode_==Mode::Server||((mode_==Mode::Direct||mode_==Mode::Wps)&&effective);
             if(risky)deleteNote_.Foreground(warning_brush(theme_));else deleteNote_.ClearValue(TextBlock::ForegroundProperty());
