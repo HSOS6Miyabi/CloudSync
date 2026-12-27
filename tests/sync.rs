@@ -74,20 +74,79 @@ fn client(t:&Path,name:&str,url:&str)->Client{
     let p=t.join(name);fs::create_dir(&p).unwrap();
     Client::open(&p,&t.join(format!("{name}-index")),url.into(),TOKEN.into(),false).unwrap()
 }
-// Exact ordinary Native CLI wire capture; never supplies a desktop profile or
-// Cloud Files flag. The caller creates both roots inside the existing owned
-// loopback fixture, and all bytes below are synthetic.
-fn ordinary_native_progress_once(root:&Path,state:&Path,url:&str)->Vec<serde_json::Value>{
+// This fixture alone owns the exact listener and its join, including on panic.
+// The existing shared fixture and all other tests remain untouched.
+struct NativeProgressServer{
+    scratch:tempfile::TempDir,
+    stop:Option<tokio::sync::oneshot::Sender<()>>,
+    thread:Option<std::thread::JoinHandle<()>>,
+}
+impl NativeProgressServer{
+    fn finish(&mut self)->bool{
+        if let Some(stop)=self.stop.take(){let _=stop.send(());}
+        self.thread.take().is_none_or(|thread|thread.join().is_ok())
+    }
+}
+impl Drop for NativeProgressServer{fn drop(&mut self){let _=self.finish();}}
+fn native_progress_fixture()->(NativeProgressServer,Server,String){
+    let scratch=tempfile::tempdir().unwrap();let root=scratch.path().join("server");fs::create_dir(&root).unwrap();
+    let server=Server::open(&root,&scratch.path().join("state"),TOKEN.into()).unwrap();let hosted=server.clone();
+    // Bind synchronously; this exact socket is then moved to the owned thread.
+    let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let url=format!("http://{}",listener.local_addr().unwrap());
+    let (stop,done)=tokio::sync::oneshot::channel();
+    let thread=std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async{
+        let listener=tokio::net::TcpListener::from_std(listener).unwrap();
+        axum::serve(listener,hosted.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+    }));
+    (NativeProgressServer{scratch,stop:Some(stop),thread:Some(thread)},server,url)
+}
+// Stream to a strict retained byte cap, but drain even on overflow to avoid
+// stranding a child on a full pipe. Never force-stop the child.
+fn drain_native_progress(mut reader:impl std::io::Read)->std::io::Result<(Vec<u8>,bool)>{
+    const CAP:usize=1024*1024;
+    let mut captured=Vec::new();let mut overflow=false;let mut buffer=[0u8;8192];
+    loop{
+        let n=reader.read(&mut buffer)?;if n==0{break}
+        let keep=n.min(CAP-captured.len());captured.extend_from_slice(&buffer[..keep]);overflow|=keep!=n;
+    }
+    Ok((captured,overflow))
+}
+// Exact ordinary Native CLI wire capture; no ambient profile, proxies, user
+// config or credentials. All mutable destinations live under owned scratch.
+fn ordinary_native_progress_once(root:&Path,state:&Path,url:&str,home:&Path)->Vec<serde_json::Value>{
+    use std::process::Stdio;
     assert!(url.starts_with("http://127.0.0.1:"));
-    let output=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
-        .arg("client").arg("--root").arg(root).arg("--state").arg(state)
+    let mut command=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+    command.arg("client").arg("--root").arg(root).arg("--state").arg(state)
         .arg("--server").arg(url).args(["--once","--parallelism","2"])
-        .env("CLOUDSYNC_TOKEN",TOKEN).env_remove("CLOUDSYNC_DESKTOP_PROFILE")
-        .env_remove("CLOUDSYNC_CFAPI_TEST").env("CLOUDSYNC_USN_ACCESS","off").output().unwrap();
-    assert!(output.status.success(),"owned ordinary native CLI pass failed");
-    // Fixed-size fixture, no raw stderr, URL, token or arbitrary output logged.
-    assert!(output.stdout.len()<=1024*1024&&output.stderr.len()<=1024*1024,"owned CLI output exceeded bound");
-    let stdout=String::from_utf8(output.stdout).unwrap();
+        .env_clear().current_dir(home)
+        .env("HOME",home).env("USERPROFILE",home).env("LOCALAPPDATA",home).env("APPDATA",home)
+        .env("XDG_CONFIG_HOME",home).env("XDG_CACHE_HOME",home).env("XDG_DATA_HOME",home)
+        .env("TMP",home).env("TEMP",home).env("TMPDIR",home)
+        .env("NO_PROXY","127.0.0.1").env("CLOUDSYNC_TOKEN",TOKEN).env("CLOUDSYNC_USN_ACCESS","off")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Windows needs its standard system root for process/DLL resolution. Do
+    // not retain user PATH, proxy variables, desktop profile, or other flags.
+    #[cfg(windows)]{
+        let system=std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
+        assert!(system.is_absolute()&&system.is_dir());
+        let bin=system.join("System32");assert!(bin.is_dir());
+        command.env("SystemRoot",&system).env("WINDIR",&system)
+            .env("PATH",std::env::join_paths([bin,system]).unwrap());
+    }
+    let mut child=command.spawn().unwrap();
+    let stdout=child.stdout.take().unwrap();let stderr=child.stderr.take().unwrap();
+    let(status,out,err)=std::thread::scope(|scope|{
+        let out=scope.spawn(move||drain_native_progress(stdout));
+        let err=scope.spawn(move||drain_native_progress(stderr));
+        let status=child.wait(); // natural terminal; both readers remain active
+        let out=out.join();let err=err.join();(status,out,err)
+    });
+    let status=status.unwrap();let(stdout,out_overflow)=out.unwrap().unwrap();let(_,err_overflow)=err.unwrap().unwrap();
+    assert!(status.success(),"owned ordinary native CLI pass failed");
+    assert!(!out_overflow&&!err_overflow,"owned CLI output exceeded bound");
+    let stdout=String::from_utf8(stdout).unwrap();
     stdout.lines().filter_map(|line|line.strip_prefix("TRANSFER "))
         .map(|line|serde_json::from_str(line).unwrap()).collect()
 }
@@ -112,36 +171,37 @@ fn assert_ordinary_native_progress(events:&[serde_json::Value],direction:&str,to
 }
 #[test]
 fn ordinary_native_loopback_progress_positive_and_noop(){
-    let(t,s,url,stop)=fixture();
-    let left=t.path().join("native-progress-left");let right=t.path().join("native-progress-right");
-    let left_state=t.path().join("native-progress-left-index");let right_state=t.path().join("native-progress-right-index");
+    let(mut hosted,s,url)=native_progress_fixture();
+    let home=hosted.scratch.path().join("native-progress-home");fs::create_dir(&home).unwrap();
+    let left=hosted.scratch.path().join("native-progress-left");let right=hosted.scratch.path().join("native-progress-right");
+    let left_state=hosted.scratch.path().join("native-progress-left-index");let right_state=hosted.scratch.path().join("native-progress-right-index");
     fs::create_dir(&left).unwrap();fs::create_dir(&right).unwrap();
     // Different repeated bytes stress logical-byte accounting after compression;
     // sizes cross multiple chunks and old/new chunk hashes cannot be reused.
     let before=vec![0x15;2*MAX_CHUNK+33];let after=vec![0x91;2*MAX_CHUNK+61];
     put(&left,"sample.bin",&before);
-    let upload=ordinary_native_progress_once(&left,&left_state,&url);
+    let upload=ordinary_native_progress_once(&left,&left_state,&url,&home);
     assert_ordinary_native_progress(&upload,"upload",before.len() as u64);
     assert!(get(&s.w.root,"sample.bin")==before,"seed remote bytes differ");
     assert!(s.db.lock().unwrap().pending().unwrap().is_none());
-    assert!(ordinary_native_progress_once(&left,&left_state,&url).is_empty(),"unchanged pass emitted transfer");
+    assert!(ordinary_native_progress_once(&left,&left_state,&url,&home).is_empty(),"unchanged pass emitted transfer");
     // A first download to an absent local path has no qualified physical
     // identity under the current conservative event slice and emits nothing.
-    assert!(ordinary_native_progress_once(&right,&right_state,&url).is_empty(),"absent target emitted transfer");
+    assert!(ordinary_native_progress_once(&right,&right_state,&url,&home).is_empty(),"absent target emitted transfer");
     assert!(get(&right,"sample.bin")==before,"first ordinary download bytes differ");
     put(&left,"sample.bin",&after);
-    let upload=ordinary_native_progress_once(&left,&left_state,&url);
+    let upload=ordinary_native_progress_once(&left,&left_state,&url,&home);
     assert_ordinary_native_progress(&upload,"upload",after.len() as u64);
     assert!(get(&s.w.root,"sample.bin")==after,"updated remote bytes differ");
     assert!(s.db.lock().unwrap().pending().unwrap().is_none());
-    let download=ordinary_native_progress_once(&right,&right_state,&url);
+    let download=ordinary_native_progress_once(&right,&right_state,&url,&home);
     assert_ordinary_native_progress(&download,"download",after.len() as u64);
     assert!(get(&right,"sample.bin")==after,"ordinary download bytes differ");
-    assert!(ordinary_native_progress_once(&right,&right_state,&url).is_empty(),"reopened no-op pass emitted transfer");
-    assert!(ordinary_native_progress_once(&left,&left_state,&url).is_empty(),"reopened upload no-op emitted transfer");
+    assert!(ordinary_native_progress_once(&right,&right_state,&url,&home).is_empty(),"reopened no-op pass emitted transfer");
+    assert!(ordinary_native_progress_once(&left,&left_state,&url,&home).is_empty(),"reopened upload no-op emitted transfer");
     assert!(get(&left,"sample.bin")==get(&right,"sample.bin"),"final local bytes differ");
     assert!(s.db.lock().unwrap().pending().unwrap().is_none());
-    let _=stop.send(());
+    assert!(hosted.finish(),"owned Native progress server did not join naturally");
 }
 #[test]
 fn offline_and_conflict(){
