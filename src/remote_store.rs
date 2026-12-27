@@ -500,11 +500,25 @@ impl Store {
         direct_local_peer_delete(root,p,prior,op_id)
     }
     #[cfg(windows)]
+    fn local_peer_archive_present(&self,kind:&str,op_id:&str)->Result<bool>{
+        let Self::Local(root)=self else{bail!("Local peer archive requires Local backend")};
+        ensure!(matches!(kind,"previous"|"deleted")&&op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
+            "invalid Local peer archive operation");
+        let path=local_path(root,&format!(".cloudsync-direct/bidirectional-archive/{kind}-{op_id}"))?;
+        // Wrong type, unknown or occupied history is never absence.
+        match fs::symlink_metadata(path){
+            Ok(_)=>Ok(true),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),
+            Err(e)=>Err(e.into()),
+        }
+    }
+    #[cfg(windows)]
     pub(crate) fn local_peer_delete_archive_present(&self,op_id:&str)->Result<bool>{
-        let Self::Local(_)=self else{bail!("Local peer archive requires Local backend")};
-        ensure!(op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
-            "invalid Local peer removal operation");
-        Ok(self.observe_direct_verified(&format!(".cloudsync-direct/bidirectional-archive/deleted-{op_id}"),4*1024*1024*1024)?.is_some())
+        self.local_peer_archive_present("deleted",op_id)
+    }
+    #[cfg(windows)]
+    pub(crate) fn local_peer_replacement_archive_present(&self,op_id:&str)->Result<bool>{
+        self.local_peer_archive_present("previous",op_id)
     }
     pub(crate) fn direct_prepare_delete(&self,p:&str,expected:&crate::ordinary_file::Identity,
         physical:Option<&str>)->Result<Option<DirectDeleteLease>>{
@@ -574,6 +588,11 @@ fn bidirectional_local_peer_delete_rejects_same_bytes_new_generation()->Result<(
     drop(lease);
     assert_eq!(fs::read(&archive)?,b"owned predecessor");
     assert!(store.local_peer_delete_archive_present(op2)?);
+    let wrong="2123456789abcdef0123456789abcdef";
+    fs::create_dir(root.join(format!(".cloudsync-direct/bidirectional-archive/deleted-{wrong}")))?;
+    assert!(store.local_peer_delete_archive_present(wrong)?);
+    fs::create_dir(root.join(format!(".cloudsync-direct/bidirectional-archive/previous-{wrong}")))?;
+    assert!(store.local_peer_replacement_archive_present(wrong)?);
     Ok(())
 }
 #[cfg(all(test,windows))]

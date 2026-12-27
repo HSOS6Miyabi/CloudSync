@@ -672,14 +672,13 @@ impl Direct {
                     let desired = target_id.context("journal push target missing")?;
                     #[cfg(windows)]
                     if matches!(self.store,Store::Local(_)) {
-                        let archive=if row.action=="PUSH_UPDATE" {
-                            self.store.local_peer_replacement_archive(&row.op_id)?
-                        }else{None};
+                        let archive_present=row.action=="PUSH_UPDATE" &&
+                            self.store.local_peer_replacement_archive_present(&row.op_id)?;
                         // Pending journal has no durable physical-generation
                         // publication receipt. Equal desired bytes at a reopened
                         // pathname are not proof it is our published generation.
                         let may_have_published=remote_obs.as_ref().is_some_and(|r|r.identity==desired)
-                            || archive.is_some();
+                            || archive_present;
                         if may_have_published {
                             held_conflicts.insert(row.path.clone());
                             println!("SYNC BIDIRECTIONAL RECOVERY {}",serde_json::json!({"op_id":row.op_id,"path":row.path,"outcome":"HOLD_PENDING"}));
