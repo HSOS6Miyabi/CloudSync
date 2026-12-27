@@ -81,7 +81,7 @@ enum Command{
     #[cfg(windows)]
     ManagedLocal{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedLocalCommand},
     /// Mirror local files directly to a client-owned storage destination.
-    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
+    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
     /// Synchronize WPS 365 spaces or selected folders bidirectionally.
     Wps{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long,hide=true)]desktop_startup_stop_pipe_handle:Option<usize>,#[arg(long)]once:bool,#[arg(long,requires="once",help="Explicit dedicated ordinary saved-seed test pass; no session cache or renewal")]seed_only_ephemeral:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_metadata_only:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_file:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_id:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_version:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_scope_digest:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_storage_authority:Vec<String>,#[arg(long,requires="seed_only_ephemeral",conflicts_with="seed_only_storage_authority",help="Explicit isolated signed-storage addresses returned by this authenticated WPS operation; no caller URL")]seed_only_provider_signed_storage:bool,#[arg(long,default_value_t=60)]interval:u64,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
     /// Restore online-only WPS files locally and remove their Cloud Filter registration.
@@ -525,8 +525,8 @@ fn run()->Result<()>{
             }
         }
         Command::OrdinaryLocal{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}=>cloudsync::run_ordinary_local(cloudsync::OrdinaryLocalOptions{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}),
-        Command::Direct{root,state,storage,initialize,check_remote_mtime,sync_additions,delete_remote,once,interval}=>{
-            ensure!(a.desktop_profile.is_none()||!sync_additions,"Direct additions is CLI only");
+        Command::Direct{root,state,storage,initialize,check_remote_mtime,sync_additions,sync_local_updates,delete_remote,once,interval}=>{
+            ensure!(a.desktop_profile.is_none()||!(sync_additions||sync_local_updates),"Direct discovery is CLI only");
             use cloudsync::direct::{Direct,StartupIssue};
             let cli_at=(once&&cloudsync::direct::direct_gap_timing_requested()).then(std::time::Instant::now);
             let desktop=a.desktop_profile.is_some();
@@ -540,7 +540,7 @@ fn run()->Result<()>{
                 Some(StartupIssue::report(cloudsync::workspaces::Registry::user()
                     .and_then(|registry|registry.begin_direct_registration(profile,&root,&state)),StartupIssue::RegistrationRejected,desktop)?)
             }else{None};
-            let mut d=StartupIssue::report(if sync_additions{Direct::open_additions(&root,&state,&config,initialize,preflight)}else{Direct::open_preflight(&root,&state,&config,initialize,check_remote_mtime,delete_remote,preflight)},
+            let mut d=StartupIssue::report(if sync_local_updates{Direct::open_local_updates(&root,&state,&config,initialize,preflight)}else if sync_additions{Direct::open_additions(&root,&state,&config,initialize,preflight)}else{Direct::open_preflight(&root,&state,&config,initialize,check_remote_mtime,delete_remote,preflight)},
                 StartupIssue::DestinationUnverified,desktop)?;
             if let Some(pending)=pending{StartupIssue::report(pending.commit(&d),StartupIssue::RegistrationRejected,desktop)?;}
             if let (Some(start),Some(preflight_us),Some(config_total_us))=(cli_at,preflight_us,config_us){

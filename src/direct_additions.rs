@@ -138,6 +138,11 @@ impl Direct {
             })
             .optional()?;
         let old: Option<Entry> = old.map(|s| serde_json::from_str(&s)).transpose()?;
+        if self.mode == DirectMode::LocalUpdates && !is_dir {
+            if let Some(previous) = &old {
+                return self.update_local_pair(p,previous, |_| Ok(()));
+            }
+        }
         let local = self.w.inspect(p, None, true)?;
         if let Some(previous) = &old {
             ensure!(

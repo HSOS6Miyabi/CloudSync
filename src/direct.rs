@@ -6,6 +6,7 @@ use std::{fs::{self,File},io::{Read,Write},path::Path,time::Duration};
 
 #[path="direct_history.rs"] mod direct_history;
 #[path="direct_additions.rs"] mod direct_additions;
+#[cfg(windows)] #[path="direct_local_updates.rs"] mod direct_local_updates;
 #[path="direct_index_preflight.rs"] mod direct_index_preflight;
 #[path="direct_webdav_move.rs"] mod direct_webdav_move;
 #[path="direct_s3_publication.rs"] mod direct_s3_publication;
@@ -32,17 +33,27 @@ fn direct_recycle_ordinary_gate(c:&Connection)->Result<()>{
 }
 
 // Legacy Direct must never resume ordinary publication/deletion over an
-// explicit reverse journal or required marker. Only the separate additions
+// explicit reverse journal or required marker. Each opt-in discovery
 // mode admits its exact marker. Reserved pull and gap tables always hold
 // both modes, even if empty.
 // Old default creates neither object and continues unchanged.
-fn direct_reverse_legacy_gate(c:&Connection)->Result<()>{direct_mode_gate(c,false)}
-fn direct_mode_gate(c:&Connection,additions:bool)->Result<()>{
+fn direct_reverse_legacy_gate(c:&Connection)->Result<()>{direct_mode_gate(c,DirectMode::OneWay)}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum DirectMode{OneWay,Additions,LocalUpdates}
+impl DirectMode{
+    fn marker(self)->Option<&'static str>{
+        match self{Self::OneWay=>None,Self::Additions=>Some("additions-v1"),Self::LocalUpdates=>Some("local-updates-v1")}
+    }
+    fn discovers(self)->bool{self.marker().is_some()}
+}
+fn direct_mode_gate(c:&Connection,mode:DirectMode)->Result<()>{
+    let pending:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='direct_local_update_pending_v1' COLLATE NOCASE)",[],|r|r.get(0))?;
+    ensure!(!pending,"Direct Local update interrupted; retain archive and stage for qualified recovery");
     let held:bool=c.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name COLLATE NOCASE IN('direct_pull_intent_v1','direct_gap_intent_v1','direct_reverse_baseline_v1'))
          OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN('direct_pull_intent_v1','direct_gap_intent_v1','direct_reverse_baseline_v1'))
-         OR EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' COLLATE NOCASE AND NOT (?1 AND key='direct_reverse_required_v1' AND value='additions-v1'))",
-        [additions],|r|r.get(0))?;
+         OR EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' COLLATE NOCASE AND NOT (?1 IS NOT NULL AND key='direct_reverse_required_v1' COLLATE BINARY AND value IS ?1))",
+        [mode.marker()],|r|r.get(0))?;
     ensure!(!held,"Direct reverse state requires explicit qualified recovery; ordinary synchronization held");
     Ok(())
 }
@@ -178,7 +189,7 @@ fn verified_source_buffer_len(expected:u64)->usize{
     // reads until EOF, so an unexpected growth cannot be silently accepted.
     expected.clamp(4096,1024*1024) as usize
 }
-pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,additions:bool,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,mode:DirectMode,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
@@ -191,13 +202,17 @@ impl Direct{
         Self::open_preflight(root,state,config,initialize,check_remote,delete_remote,preflight)
     }
     pub fn open_preflight(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight)->Result<Self>{
-        Self::open_mode(root,state,config,initialize,check_remote,delete_remote,preflight,false)
+        Self::open_mode(root,state,config,initialize,check_remote,delete_remote,preflight,DirectMode::OneWay)
     }
     pub fn open_additions(root:&Path,state:&Path,config:&Config,initialize:bool,preflight:DirectIndexPreflight)->Result<Self>{
         ensure!(cfg!(windows)&&matches!(config.backend.as_str(),"local"|"s3"|"webdav"),"Direct additions requires Windows and Local, S3 or WebDAV");
-        Self::open_mode(root,state,config,initialize,false,false,preflight,true)
+        Self::open_mode(root,state,config,initialize,false,false,preflight,DirectMode::Additions)
     }
-    fn open_mode(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,additions:bool)->Result<Self>{
+    pub fn open_local_updates(root:&Path,state:&Path,config:&Config,initialize:bool,preflight:DirectIndexPreflight)->Result<Self>{
+        ensure!(cfg!(windows)&&config.backend=="local","Direct guarded updates require Windows Local storage");
+        Self::open_mode(root,state,config,initialize,false,false,preflight,DirectMode::LocalUpdates)
+    }
+    fn open_mode(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode)->Result<Self>{
         let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
         let w=Workspace::open(root,state)?;
         preflight.verify_locked(&w)?;
@@ -207,7 +222,7 @@ impl Direct{
         let store_overlap_us=gap_lap(&mut at);
         let db=Index::open(&w.state.join("direct.db"),&w.root)?;
         direct_recycle_ordinary_gate(&db.db)?; // before remote owner/lock and ordinary Direct bootstrap
-        direct_mode_gate(&db.db,additions)?; // never legacy-write with pending or required reverse state
+        direct_mode_gate(&db.db,mode)?; // never legacy-write with pending or required reverse state
         direct_webdav_move::gate(&db.db)?; // unresolved file MOVE must precede remote owner/lock
         direct_s3_publication::gate(&db.db)?; // checked earlier by qualified snapshot too
         db.db.execute_batch("
@@ -220,8 +235,8 @@ impl Direct{
         ")?;
         let fingerprint=config.fingerprint()?;
         let existing:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0)).optional()?;
-        if additions&&existing.is_some(){
-            ensure!(db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='direct_reverse_required_v1' AND value='additions-v1')",[],|r|r.get::<_,bool>(0))?,"Direct additions needs a dedicated index, not an existing one-way workspace");
+        if mode.discovers()&&existing.is_some(){
+            ensure!(db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='direct_reverse_required_v1' AND value=?1)",[mode.marker()],|r|r.get::<_,bool>(0))?,"Direct discovery requires a dedicated index with the same mode");
         }
         let destination=config.destination_fingerprint()?;
         // The trust marker must be the exact DER snapshot used by this HTTPS Store.
@@ -263,8 +278,8 @@ impl Direct{
         ensure!(store.read_all(OWNER)?==owner,StartupIssue::DestinationOwnedElsewhere);
         let owner_us=gap_lap(&mut at);
         let binding=db.db.unchecked_transaction()?;
-        if additions{
-            binding.execute("INSERT OR IGNORE INTO meta VALUES('direct_reverse_required_v1','additions-v1')",[])?;
+        if let Some(marker)=mode.marker(){
+            binding.execute("INSERT OR IGNORE INTO meta VALUES('direct_reverse_required_v1',?1)",[marker])?;
         }
         binding.execute("INSERT INTO meta VALUES('direct_storage',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[fingerprint])?;
         binding.execute("INSERT OR IGNORE INTO meta VALUES('direct_destination',?1)",[destination])?;
@@ -276,7 +291,7 @@ impl Direct{
         writer.release().context("Direct initialization committed; writer release not confirmed")?;
         let writer_release_us=gap_lap(&mut at);
         if at.is_some(){gap_line(format_args!("phase=open workspace_preflight_us={workspace_preflight_us} store_overlap_us={store_overlap_us} db_config_binding_us={db_config_binding_us} writer_lock_us={writer_lock_us} owner_us={owner_us} binding_commit_us={binding_commit_us} writer_release_us={writer_release_us}"));}
-        Ok(Self{w,db,store,owner,additions,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{w,db,store,owner,mode,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn selection_binding(&self)->&crate::allow_roots::Binding{&self.selection_binding}
@@ -427,7 +442,7 @@ impl Direct{
     fn apply(&self,p:&str,e:&Entry,old:&Entry,rules:&Rules)->Result<()>{self.apply_measured(p,e,old,rules,None)}
     fn apply_measured(&self,p:&str,e:&Entry,old:&Entry,rules:&Rules,mut gap:Option<&mut ApplyGap>)->Result<()>{
         let dest=Self::remote_path(p);
-        if self.additions{
+        if self.mode.discovers(){
             ensure!(!p.split('/').any(|part|part.to_ascii_lowercase().starts_with(".cloudsync-upload-")),"reserved Direct stage name");
             ensure!(!old.exists()&&e.exists(),"Direct additions conflict (edit or deletion): {p}");
             ensure!(self.store.stat_dir_or_file(&dest)?.is_none(),"Direct additions destination occupied: {p}");
@@ -477,16 +492,16 @@ impl Direct{
                 }
                 if self.store.is_webdav(){
                     let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
-                    let (attempt,published)=self.store.direct_webdav_publish(&dest,src.path(),&expected,!self.additions,|w|direct_webdav_move::begin(&self.db.db,p,old,e,w))?;
+                    let (attempt,published)=self.store.direct_webdav_publish(&dest,src.path(),&expected,!self.mode.discovers(),|w|direct_webdav_move::begin(&self.db.db,p,old,e,w))?;
                     webdav_attempt=Some(attempt);webdav_published=Some(published);
                 }else{
                     if self.store.is_s3(){
                         // Local source verification above is pre-dispatch.
                         // Once armed even a crash before the first write is HOLD.
-                        if self.additions{self.store.qualify_s3_addition(e.size)?;}
+                        if self.mode.discovers(){self.store.qualify_s3_addition(e.size)?;}
                         s3_attempt=Some(direct_s3_publication::begin(&self.db.db,p,&dest,old,e,&self.owner)?);
                     }
-                    if self.additions&&self.store.is_s3(){
+                    if self.mode.discovers()&&self.store.is_s3(){
                         self.store.create_s3_addition(&dest,src.path(),e.size)?;
                     }else{
                         publication=self.publish_owned_file(&dest,src.path(),old,e)?;
@@ -599,9 +614,9 @@ impl Direct{
         self.w.verify()?;
         let verify_workspace_us=gap_lap(&mut at);
         direct_recycle_ordinary_gate(&self.db.db)?; // before writer lock/pre-shards/observation/pending
-        direct_mode_gate(&self.db.db,self.additions)?;
-        if self.additions{
-            ensure!(self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='direct_reverse_required_v1' AND value='additions-v1')",[],|r|r.get::<_,bool>(0))?,"Direct additions binding missing");
+        direct_mode_gate(&self.db.db,self.mode)?;
+        if self.mode.discovers(){
+            ensure!(self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='direct_reverse_required_v1' AND value=?1)",[self.mode.marker()],|r|r.get::<_,bool>(0))?,"Direct discovery binding missing");
         }
         direct_webdav_move::gate(&self.db.db)?; // before pre-shards and pending observation
         direct_s3_publication::gate(&self.db.db)?; // before lock, rules, pending or provider I/O
@@ -615,7 +630,7 @@ impl Direct{
         let pre_shards_us=gap_lap(&mut at); // Inclusive boundary only, not another shard profiler.
         let rules=self.read_rules()?;
         let changed=clientdb::configure_rules(&self.db,&rules)?;
-        if self.additions{
+        if self.mode.discovers(){
             summary_may_have_applied=true;
             self.discover_additions(&rules)?;
         }
@@ -623,7 +638,7 @@ impl Direct{
         // Excluded rows are deliberately not observed. Remember their
         // missing-state protection before changing or clearing observations.
         self.db.db.execute("INSERT OR IGNORE INTO direct_protected_missing SELECT path FROM direct_files WHERE cloudsync_excluded(path)",[])?;
-        let (mode,cursor)=journal::plan_client(&self.w,&self.db,Scan::Full(force||changed||self.additions),!force&&!changed&&!self.additions)?;
+        let (mode,cursor)=journal::plan_client(&self.w,&self.db,Scan::Full(force||changed||self.mode.discovers()),!force&&!changed&&!self.mode.discovers())?;
         // At start or resume, an unproven journal cannot establish that a
         // same-size/same-mtime file retained its bytes. A readable checkpoint
         // keeps the normal journal path; otherwise verify the scoped tree once.
@@ -721,7 +736,7 @@ impl Direct{
             }
         }
         #[cfg(test)] {self.last_summary_reused=cached.is_some()&&final_stamp.is_some()&&final_stamp==summary_before_read;}
-        println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes,"retained_remote_directories":retained,"protected_missing_selected_entries":protected_selected_missing,"counts_basis":"direct_index","remote_verification":if self.additions{"selected_additions_full_content"}else if self.check_remote{"selected_baseline_stat_before_pass"}else{"not_checked"}}));
+        println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes,"retained_remote_directories":retained,"protected_missing_selected_entries":protected_selected_missing,"counts_basis":"direct_index","remote_verification":if self.mode==DirectMode::LocalUpdates{"selected_local_updates_full_content"}else if self.mode.discovers(){"selected_additions_full_content"}else if self.check_remote{"selected_baseline_stat_before_pass"}else{"not_checked"}}));
         let summary_output_us=gap_lap(&mut at);
         if let Some(apply)=apply_gap{
             gap_line(format_args!("phase=through-pending verify_workspace_us={verify_workspace_us} writer_lock_us={writer_lock_us} owner_read_us={owner_read_us} pre_shards_us={pre_shards_us} observation_setup_us={observation_setup_us} observe_us={observe_us} queue_setup_us={queue_setup_us} pending_loop_us={pending_loop_us} apply_calls={apply_calls} verified_files={} file_verify_us={} file_publish_us={} published_stat_us={} local_commit_calls={} local_commit_us={}",apply.verified_files,apply.verify_us,apply.publish_us,apply.stat_us,apply.commit_calls,apply.commit_us));
@@ -858,11 +873,11 @@ mod tests{
         let c=Connection::open_in_memory()?;
         c.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);INSERT INTO meta VALUES('direct_reverse_required_v1','additions-v1');")?;
         assert!(direct_reverse_legacy_gate(&c).is_err());
-        direct_mode_gate(&c,true)?;
+        direct_mode_gate(&c,DirectMode::Additions)?;
         c.execute_batch("UPDATE meta SET value='other';")?;
-        assert!(direct_mode_gate(&c,true).is_err());
+        assert!(direct_mode_gate(&c,DirectMode::Additions).is_err());
         c.execute_batch("UPDATE meta SET value='additions-v1'; CREATE TABLE direct_pull_intent_v1(path TEXT);")?;
-        assert!(direct_mode_gate(&c,true).is_err());
+        assert!(direct_mode_gate(&c,DirectMode::Additions).is_err());
         Ok(())
     }
     #[test]

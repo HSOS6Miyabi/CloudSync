@@ -223,7 +223,7 @@ impl DirectDeleteLease {
     }
 }
 #[cfg(windows)]
-fn direct_local_file_id(file:&File)->Result<String>{
+pub(crate) fn direct_local_file_id(file:&File)->Result<String>{
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO};
     let _=crate::managed_local_security::locked_id(file)?; // regular single-link, no reparse
@@ -235,7 +235,7 @@ fn direct_local_file_id(file:&File)->Result<String>{
     Ok(format!("{:016x}:{id}",info.VolumeSerialNumber))
 }
 #[cfg(windows)]
-fn direct_local_path_lease(root:&Path,p:&str)->Result<Option<(PathBuf,Vec<File>)>>{
+pub(crate) fn direct_local_path_lease(root:&Path,p:&str)->Result<Option<(PathBuf,Vec<File>)>>{
     use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT,FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
