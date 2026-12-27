@@ -1,0 +1,34 @@
+#pragma once
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Data.Json.h>
+#include <cstdint>
+#include <string>
+struct TransportCapabilities {bool confirmed=false,http2=false,http3=false,webdavCa=false,managedManual=false,managedSyncOnce=false,managedContinuous=false,managedPackedPreviews=false;};
+inline TransportCapabilities parse_transport_capabilities(std::string const& raw){
+    if(raw.empty()||raw.size()>4096)return {};
+    try{
+        auto value=winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(raw));
+        if(!value.HasKey(L"webdav_http2")||!value.HasKey(L"webdav_http3"))return {};
+        bool hasCa=value.HasKey(L"webdav_tls_ca"),hasManual=value.HasKey(L"managed_local_manual"),hasOnce=value.HasKey(L"managed_local_sync_once"),hasContinuous=value.HasKey(L"managed_local_continuous_auto");
+        // Current companions also report these separately consumed workspace
+        // lifecycle capabilities. Validate known additive booleans, without
+        // rejecting the entire transport/manual capability object.
+        bool hasPreviews=value.HasKey(L"managed_local_packed_previews");
+        uint32_t lifecycleFields=0;
+        for (auto name:{L"workspace_retirement_v1",L"workspace_remove_local_recovery_v1",L"workspace_remove_local_cloud_partial_v1",L"workspace_finish_retired_keep_local_v1"}){
+            if(value.HasKey(name)){(void)value.GetNamedBoolean(name);++lifecycleFields;}
+        }
+        if(value.Size()!=2u+hasCa+hasManual+hasOnce+hasContinuous+hasPreviews+lifecycleFields)return {};
+        bool packedPreviews=hasPreviews&&value.GetNamedBoolean(L"managed_local_packed_previews");
+        TransportCapabilities result{true,value.GetNamedBoolean(L"webdav_http2"),value.GetNamedBoolean(L"webdav_http3"),hasCa&&value.GetNamedBoolean(L"webdav_tls_ca")};
+        // All three managed fields must be explicitly present and correctly
+        // typed. Older companions retain WebDAV support but no managed entry.
+        if(hasManual&&hasOnce&&hasContinuous){
+            result.managedManual=value.GetNamedBoolean(L"managed_local_manual");
+            result.managedSyncOnce=result.managedManual&&value.GetNamedBoolean(L"managed_local_sync_once");
+            result.managedContinuous=result.managedManual&&value.GetNamedBoolean(L"managed_local_continuous_auto");
+            result.managedPackedPreviews=result.managedSyncOnce&&packedPreviews;
+        }
+        return result;
+    }catch(...){return {};}
+}
