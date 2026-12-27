@@ -3,7 +3,7 @@ Usage: python -I -B script.py exact-cli SHA256 product-source fresh-evidence-dir
 No real endpoint, account, existing service, or OpenSSH/NAS acceptance claim.
 """
 from pathlib import Path
-import asyncssh, datetime, hashlib, json, os, secrets, sqlite3, subprocess, sys, time
+import asyncssh, contextlib, datetime, hashlib, json, os, secrets, shutil, sqlite3, subprocess, sys, time
 
 exe=Path(sys.argv[1]).resolve(strict=True)
 expected=sys.argv[2].lower()
@@ -74,11 +74,22 @@ def run_case(mode):
                 assert cp.returncode==expected_exit,(tag,cp.returncode)
                 return cp
             def state_snapshot():
-                with sqlite3.connect((state/"direct.db").resolve().as_uri()+"?mode=ro",uri=True) as db:
+                # Even mode=ro creates WAL/SHM for a WAL-mode database.
+                # Read a private diagnostic copy, never the sync index
+                # which a subsequent actual process must reopen.
+                original=tuple(state/n for n in ("direct.db","direct.db-wal","direct.db-shm"))
+                pin=lambda:{p.name:(p.stat().st_size,sha(p)) for p in original if p.is_file()}
+                before=pin()
+                snapshot=scope/"diagnostics"/secrets.token_hex(16)
+                snapshot.mkdir(parents=True)
+                for p in original[:2]:
+                    if p.is_file(): shutil.copyfile(p,snapshot/p.name)
+                with contextlib.closing(sqlite3.connect((snapshot/"direct.db").resolve().as_uri()+"?mode=ro",uri=True)) as db:
                     baseline=dict((r[0],tuple(r[1:])) for r in db.execute(
                         "SELECT path,size,digest,strong_etag FROM direct_bidirectional_baseline_v1"))
                     journal=db.execute("SELECT path,action,state,op_id FROM direct_bidirectional_journal_v1").fetchall()
-                    return baseline,journal
+                assert pin()==before,"diagnostic snapshot changed live index/sidecars"
+                return baseline,journal
             target="delete-me.bin"; other="neighbor.bin"
             (local/target).write_bytes(old);(local/other).write_bytes(neighbor)
             invoke("initial","--initialize")
