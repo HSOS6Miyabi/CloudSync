@@ -1,4 +1,4 @@
-name: Dedicated unsigned normal machine installer smoke (x64)
+name: Dedicated unsigned shell preflight diagnostic smoke (x64)
 
 # Exact isolated review branch only; not a replacement for existing CI gates.
 # Same-artifact install/reinstall/refusal/uninstall only: no distinct generation,
@@ -6,14 +6,14 @@ name: Dedicated unsigned normal machine installer smoke (x64)
 on:
   push:
     branches:
-      - review/hosted-normal-installer-9cb-r1
+      - review/installer-shell-preflight-099dd
 
 permissions:
   contents: read
 
 jobs:
   build-normal-unsigned:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-normal-installer-9cb-r1' && github.event_name == 'push'
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/installer-shell-preflight-099dd' && github.event_name == 'push'
     runs-on: windows-latest
     timeout-minutes: 60
     outputs:
@@ -31,14 +31,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Fresh hosted Windows x64 required' }
-          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-normal-installer-9cb-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Review event/ref mismatch' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/installer-shell-preflight-099dd' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Review event/ref mismatch' }
           $head = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout source mismatch' }
-          $expectedParent = '9cb0fa247f89e8bd70f03b7dd56c0e4765d88672'
+          $expectedParent = 'b7d02a67f51eb8609bf1a15aa54ac26fc0b7c2f9'
           $parents = (git rev-list --parents -n 1 HEAD).Trim().Split(' ')
           if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $expectedParent) { throw 'Exact reviewed parent required' }
           $delta = @(git diff --name-status $expectedParent HEAD)
-          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "A`t.github/workflows/hosted-normal-installer-smoke.yml") { throw 'Only new review workflow delta allowed' }
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "M`t.github/workflows/hosted-normal-installer-smoke.yml") { throw 'Only dedicated review workflow delta allowed' }
           if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source not clean' }
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -107,14 +107,14 @@ jobs:
           }
           # The official package guard still verifies every lock entry and native x64 ONNX DLLs.
           if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source changed during runtime restore' }
-      - name: Build official normal unsigned package and bind one setup
+      - name: Build dedicated normal unsigned diagnostic package and bind one setup
         id: package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:CLOUDSYNC_SIGNING_PFX_BASE64 -or $env:CLOUDSYNC_SIGNING_PASSWORD) { throw 'Unexpected signing inputs; unsigned smoke only' }
           if ((Test-Path -LiteralPath windows/build/installer-stage) -or (Test-Path -LiteralPath dist/installer)) { throw 'Fresh stage/output required' }
-          ./windows/installer/build.ps1 -Architecture x64 -AgentPath target/x86_64-pc-windows-msvc/release/cloudsync.exe
+          ./windows/installer/build.ps1 -Architecture x64 -AgentPath target/x86_64-pc-windows-msvc/release/cloudsync.exe -OwnedShellPreflightDiagnostic
           if (!$?) { throw 'Normal packaging failed' }
           $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
           $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')
@@ -134,7 +134,7 @@ jobs:
           "setup_bytes=$($setup.Length)" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
-          name: owned-normal-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: owned-shell-preflight-diagnostic-unsigned-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             dist/installer/${{ steps.package.outputs.setup_name }}
             dist/installer/${{ steps.package.outputs.setup_name }}.sha256
@@ -142,7 +142,7 @@ jobs:
           retention-days: 7
 
   normal-machine-smoke:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-normal-installer-9cb-r1' && github.event_name == 'push'
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/installer-shell-preflight-099dd' && github.event_name == 'push'
     needs: build-normal-unsigned
     runs-on: windows-latest
     timeout-minutes: 25
@@ -157,20 +157,20 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Fresh hosted Windows x64 required' }
-          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-normal-installer-9cb-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Review event/ref mismatch' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/installer-shell-preflight-099dd' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Review event/ref mismatch' }
           $head = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout source mismatch' }
-          $expectedParent = '9cb0fa247f89e8bd70f03b7dd56c0e4765d88672'
+          $expectedParent = 'b7d02a67f51eb8609bf1a15aa54ac26fc0b7c2f9'
           $parents = (git rev-list --parents -n 1 HEAD).Trim().Split(' ')
           if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $expectedParent) { throw 'Exact reviewed parent required' }
           $delta = @(git diff --name-status $expectedParent HEAD)
-          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "A`t.github/workflows/hosted-normal-installer-smoke.yml") { throw 'Only new review workflow delta allowed' }
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "M`t.github/workflows/hosted-normal-installer-smoke.yml") { throw 'Only dedicated review workflow delta allowed' }
           $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
           if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Enabled administrator token required; no elevation or bypass' }
           if (Test-Path -LiteralPath dist/installer) { throw 'Fresh artifact destination required' }
       - uses: actions/download-artifact@v4
         with:
-          name: owned-normal-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: owned-shell-preflight-diagnostic-unsigned-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/installer
       - name: Pure admission, stage and signer metadata checks
         shell: pwsh
@@ -206,7 +206,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: owned-normal-machine-smoke-evidence-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: owned-shell-preflight-diagnostic-evidence-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/installer-smoke-evidence
           if-no-files-found: warn
           retention-days: 7
