@@ -135,6 +135,64 @@ fn ensure_bidir_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// All selection protection writes and the rescan acknowledgement use one
+// short DB-only transaction after complete observations, before data-plane
+// reconciliation. Keep the original file/dir and rule predicates verbatim.
+fn update_selection_protection<L,R>(
+    db: &Connection,
+    rules: &Rules,
+    changed: bool,
+    base_files: &BTreeMap<String,BaselineRow>,
+    base_dirs: &BTreeSet<String>,
+    local_scan: &ScannedSide<L>,
+    remote_scan: &ScannedSide<R>,
+) -> Result<BTreeSet<String>> {
+    let tx=db.unchecked_transaction()?;
+    if changed {
+        {
+            let mut protect=tx.prepare(
+                "INSERT OR IGNORE INTO direct_bidirectional_protected_v1 VALUES(?1,'selection-transition')",
+            )?;
+            for p in base_files.keys().chain(base_dirs.iter()) {
+                let both_present = if base_dirs.contains(p) {
+                    local_scan.dirs.contains(p) && remote_scan.dirs.contains(p)
+                } else {
+                    local_scan.files.contains_key(p) && remote_scan.files.contains_key(p)
+                };
+                if rules.excludes(p) || !both_present {
+                    protect.execute([p])?;
+                }
+            }
+        }
+        // Same acknowledgement as clientdb::finish_rules_scan, but atomic
+        // with the complete selection-protection update.
+        tx.execute("DELETE FROM meta WHERE key='client_exclusions_rescan'", [])?;
+    }
+    {
+        let mut q=tx.prepare("SELECT path FROM direct_bidirectional_protected_v1")?;
+        let protected_now=q.query_map([],|r|r.get::<_,String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        let mut clear=tx.prepare("DELETE FROM direct_bidirectional_protected_v1 WHERE path=?1")?;
+        for p in protected_now {
+            if !rules.excludes(&p)
+                && ((local_scan.files.contains_key(&p) && remote_scan.files.contains_key(&p))
+                    || (local_scan.dirs.contains(&p) && remote_scan.dirs.contains(&p)))
+            {
+                clear.execute([&p])?;
+            }
+        }
+    }
+    let protected_set={
+        let mut q=tx.prepare("SELECT path FROM direct_bidirectional_protected_v1")?;
+        let rows=q.query_map([],|r|r.get::<_,String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        rows
+    };
+    tx.commit()?;
+    Ok(protected_set)
+}
+
 fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -1569,52 +1627,10 @@ impl Direct {
             }
         }
 
-        // Selection transition protection: never turn rule changes into deletions
-        if changed {
-            for p in base_files.keys().chain(base_dirs.iter()) {
-                let both_present = if base_dirs.contains(p) {
-                    local_scan.dirs.contains(p) && remote_scan.dirs.contains(p)
-                } else {
-                    local_scan.files.contains_key(p) && remote_scan.files.contains_key(p)
-                };
-                if rules.excludes(p) || !both_present {
-                    self.db.db.execute(
-                        "INSERT OR IGNORE INTO direct_bidirectional_protected_v1 VALUES(?1,'selection-transition')",
-                        [p],
-                    )?;
-                }
-            }
-            clientdb::finish_rules_scan(&self.db)?;
-        }
-        // Clear protection once an included item is observed present on both sides
-        {
-            let mut q = self
-                .db
-                .db
-                .prepare("SELECT path FROM direct_bidirectional_protected_v1")?;
-            let protected_now = q
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(q);
-            for p in protected_now {
-                if !rules.excludes(&p)
-                    && ((local_scan.files.contains_key(&p) && remote_scan.files.contains_key(&p))
-                        || (local_scan.dirs.contains(&p) && remote_scan.dirs.contains(&p)))
-                {
-                    self.db.db.execute(
-                        "DELETE FROM direct_bidirectional_protected_v1 WHERE path=?1",
-                        [&p],
-                    )?;
-                }
-            }
-        }
-
-        let protected_set: BTreeSet<String> = self
-            .db
-            .db
-            .prepare("SELECT path FROM direct_bidirectional_protected_v1")?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        // Selection transition protection: never turn rule changes into deletions.
+        let protected_set=update_selection_protection(
+            &self.db.db,rules,changed,&base_files,&base_dirs,&local_scan,&remote_scan,
+        )?;
 
         let mut deferred_prefixes: BTreeSet<String> = local_scan
             .guarded
@@ -2156,6 +2172,90 @@ impl Direct {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn selection_protection_batch_is_atomic_and_preserves_exact_rules() -> Result<()> {
+        let db=Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
+            INSERT INTO meta VALUES('client_exclusions_rescan','1'),('unrelated','retain');")?;
+        ensure_bidir_schema(&db)?;
+        let rules=Rules::parse("@no-defaults\nglob:*.excluded")?;
+        let mut base_files=BTreeMap::new();
+        let mut base_dirs=BTreeSet::new();
+        let mut local=ScannedSide::<()>::default();
+        let mut remote=ScannedSide::<()>::default();
+        let mut expected=BTreeMap::new();
+        let mut initial=BTreeMap::new();
+        {
+            let tx=db.unchecked_transaction()?;
+            let mut base=tx.prepare("INSERT INTO direct_bidirectional_baseline_v1 VALUES(?1,?2,?3,?4,?5,?6)")?;
+            for i in 0..8192 {
+                let suffix=if i%4==3 { ".excluded" } else { "" };
+                let p=format!("item-{i:05}{suffix}");
+                let row=BaselineRow{kind:"file".into(),size:1,digest:"old".into(),
+                    strong_etag:Some("tag".into()),local_file_id:Some("id".into())};
+                base.execute(params![&p,&row.kind,row.size,&row.digest,&row.strong_etag,&row.local_file_id])?;
+                base_files.insert(p.clone(),row);
+                if i%4!=0 {local.files.insert(p.clone(),());}
+                if i%4!=1 {remote.files.insert(p.clone(),());}
+                if i%4!=2 {expected.insert(p,"selection-transition".to_owned());}
+            }
+            for (p,l,r) in [("dir-missing-local",false,true),("dir-missing-remote",true,false),
+                            ("dir-both",true,true),("dir-both.excluded",true,true)] {
+                base.execute(params![p,"dir",0,"",Option::<String>::None,Option::<String>::None])?;
+                base_dirs.insert(p.into());
+                if l {local.dirs.insert(p.into());}
+                if r {remote.dirs.insert(p.into());}
+                if !l||!r||p.ends_with(".excluded") {expected.insert(p.into(),"selection-transition".into());}
+            }
+            drop(base);
+            tx.commit()?;
+        }
+        // Existing reason must survive INSERT OR IGNORE; previously protected
+        // included/both-present items are released, even without baseline.
+        for (path,reason) in [("item-00000","prior-reason"),("item-00002","release"),
+                              ("external-both","release"),("external-missing","keep")] {
+            db.execute("INSERT INTO direct_bidirectional_protected_v1 VALUES(?1,?2)",[path,reason])?;
+            initial.insert(path.to_owned(),reason.to_owned());
+        }
+        local.files.insert("external-both".into(),());
+        remote.files.insert("external-both".into(),());
+        expected.insert("item-00000".into(),"prior-reason".into());
+        expected.insert("external-missing".into(),"keep".into());
+        let rows=|| -> Result<BTreeMap<String,String>> {
+            let mut q=db.prepare("SELECT path,reason FROM direct_bidirectional_protected_v1 ORDER BY path")?;
+            let entries=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(entries)
+        };
+        let marker=|| -> Result<bool> {Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key='client_exclusions_rescan' AND value='1')",[],|r|r.get(0))?)};
+        let baseline=|| -> Result<Vec<(String,String,i64,String,Option<String>,Option<String>)>> {
+            let mut q=db.prepare("SELECT path,kind,size,digest,strong_etag,local_file_id FROM direct_bidirectional_baseline_v1 ORDER BY path")?;
+            let all=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(all)
+        };
+        let before=baseline()?;
+        db.execute_batch("CREATE TEMP TRIGGER fail_protect BEFORE INSERT ON direct_bidirectional_protected_v1
+            WHEN NEW.path='item-04096' BEGIN SELECT RAISE(ABORT,'synthetic insert failure'); END;")?;
+        assert!(update_selection_protection(&db,&rules,true,&base_files,&base_dirs,&local,&remote).is_err());
+        assert_eq!(rows()?,initial);assert!(marker()?);assert_eq!(baseline()?,before);
+        db.execute_batch("DROP TRIGGER fail_protect;
+          CREATE TEMP TRIGGER fail_release BEFORE DELETE ON direct_bidirectional_protected_v1
+            WHEN OLD.path='item-00002' BEGIN SELECT RAISE(ABORT,'synthetic release failure'); END;")?;
+        assert!(update_selection_protection(&db,&rules,true,&base_files,&base_dirs,&local,&remote).is_err());
+        assert_eq!(rows()?,initial);assert!(marker()?);assert_eq!(baseline()?,before);
+        db.execute_batch("DROP TRIGGER fail_release;")?;
+        let exact=expected.keys().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(update_selection_protection(&db,&rules,true,&base_files,&base_dirs,&local,&remote)?,exact);
+        assert_eq!(rows()?,expected);assert!(!marker()?);assert_eq!(baseline()?,before);
+        assert_eq!(update_selection_protection(&db,&rules,false,&base_files,&base_dirs,&local,&remote)?,exact);
+        assert_eq!(rows()?,expected);assert_eq!(baseline()?,before);
+        assert_eq!(db.query_row("SELECT value FROM meta WHERE key='unrelated'",[],|r|r.get::<_,String>(0))?,"retain");
+        assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?,"ok");
+        Ok(())
+    }
 
     #[test]
     fn pending_journal_partial_index_migrates_without_changing_history_or_recovery_order() -> Result<()> {
