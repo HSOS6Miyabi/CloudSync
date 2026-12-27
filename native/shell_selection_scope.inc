@@ -43,6 +43,13 @@ bool identity(HANDLE h,uint64_t volume,uint64_t id){
     return GetFileInformationByHandle(h,&f)&&f.dwVolumeSerialNumber==volume&&
       ((uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow)==id;
 }
+bool unlinked_item_identity(HANDLE h,uint64_t volume,uint64_t id,bool is_directory){
+    BY_HANDLE_FILE_INFORMATION f{};
+    return GetFileInformationByHandle(h,&f)&&f.dwVolumeSerialNumber==volume&&
+      ((uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow)==id&&
+      bool(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)==is_directory&&
+      (is_directory||f.nNumberOfLinks==1);
+}
 struct ScopeIcons {
     Handle machineAdmission{INVALID_HANDLE_VALUE};
     std::vector<std::unique_ptr<Handle>> machineHeld;
@@ -252,10 +259,25 @@ bool matching_registration_fields(StorageProviderSyncRootInfo const& info,const 
 bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root){
     return info&&info.ProviderId()==provider&&matching_registration_fields(info,root,nullptr);
 }
+bool registry_provider_admitted(std::wstring const& id){
+    const auto key=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\"+id;
+    DWORD bytes=0;
+    auto status=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),L"ProviderId",
+        RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,nullptr,&bytes);
+    if(status==ERROR_FILE_NOT_FOUND||status==ERROR_PATH_NOT_FOUND)return true;
+    if(status!=ERROR_SUCCESS||bytes<sizeof(wchar_t)||bytes>256||(bytes%sizeof(wchar_t))!=0)return false;
+    std::vector<wchar_t> text(bytes/sizeof(wchar_t)+1,0);
+    status=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),L"ProviderId",
+        RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,text.data(),&bytes);
+    if(status!=ERROR_SUCCESS)return false;
+    GUID parsed{};
+    return SUCCEEDED(IIDFromString(text.data(),&parsed))&&IsEqualGUID(parsed,cs_registration::provider_id);
+}
 // Do not infer ownership from GUID_NULL. Require an exact, versioned provider
 // and generation in both WinRT lookups and the kernel's root identity.
 bool joint_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root,cs_registration::Identity& binding){
-    if(!matching_registration_fields(info,root,nullptr)||!registry_root(root_id(root),root))return false;
+    const auto id=root_id(root);
+    if(!matching_registration_fields(info,root,nullptr)||!registry_root(id,root)||!registry_provider_admitted(id))return false;
     if(info.ProviderId()!=provider&&info.ProviderId()!=winrt::guid{})return false;
     winrt::com_array<uint8_t> context;
     CryptographicBuffer::CopyToByteArray(info.Context(),context);
@@ -356,6 +378,125 @@ bool item_witness(HANDLE h,uint64_t root_file,uint64_t id,const uint8_t* expecte
     return uint64_t(i->SyncRootFileId.QuadPart)==root_file&&uint64_t(i->FileId.QuadPart)==id&&
        i->FileIdentityLength==len&&used-offset>=len&&memcmp(i->FileIdentity,expected,len)==0&&
        (i->PinState==CF_PIN_STATE_EXCLUDED)==excluded;
+}
+bool parse_json_string_literal(std::wstring const& s,size_t& pos,std::wstring& out){
+    if(pos>=s.size()||s[pos]!=L'"')return false;
+    ++pos;out.clear();
+    while(pos<s.size()){
+        const wchar_t ch=s[pos++];
+        if(ch==L'"')return true;
+        if(ch<0x20)return false;
+        if(ch!=L'\\'){out.push_back(ch);continue;}
+        if(pos>=s.size())return false;
+        const wchar_t esc=s[pos++];
+        switch(esc){
+            case L'"':case L'\\':case L'/':out.push_back(esc);break;
+            case L'b':out.push_back(L'\b');break;
+            case L'f':out.push_back(L'\f');break;
+            case L'n':out.push_back(L'\n');break;
+            case L'r':out.push_back(L'\r');break;
+            case L't':out.push_back(L'\t');break;
+            case L'u':{
+                if(pos+4>s.size())return false;
+                uint32_t code=0;
+                for(size_t k=0;k<4;++k){
+                    const wchar_t hx=s[pos++];
+                    code<<=4;
+                    if(hx>=L'0'&&hx<=L'9')code|=uint32_t(hx-L'0');
+                    else if(hx>=L'a'&&hx<=L'f')code|=uint32_t(hx-L'a'+10);
+                    else if(hx>=L'A'&&hx<=L'F')code|=uint32_t(hx-L'A'+10);
+                    else return false;
+                }
+                out.push_back(static_cast<wchar_t>(code));
+                break;
+            }
+            default:return false;
+        }
+    }
+    return false;
+}
+void skip_json_ws(std::wstring const& s,size_t& pos){
+    while(pos<s.size()&&(s[pos]==L' '||s[pos]==L'\t'||s[pos]==L'\r'||s[pos]==L'\n'))++pos;
+}
+bool skip_json_any_value(std::wstring const& s,size_t& pos){
+    skip_json_ws(s,pos);
+    if(pos>=s.size())return false;
+    if(s[pos]==L'"'){std::wstring ignored;return parse_json_string_literal(s,pos,ignored);}
+    if(s[pos]==L'{'||s[pos]==L'['){
+        std::vector<wchar_t> stack{s[pos++]==L'{'?L'}':L']'};
+        while(!stack.empty()){
+            skip_json_ws(s,pos);
+            if(pos>=s.size())return false;
+            if(s[pos]==L'"'){std::wstring ignored;if(!parse_json_string_literal(s,pos,ignored))return false;continue;}
+            if(s[pos]==L'{'||s[pos]==L'['){stack.push_back(s[pos++]==L'{'?L'}':L']');continue;}
+            if(s[pos]==L'}'||s[pos]==L']'){if(s[pos++]!=stack.back())return false;stack.pop_back();continue;}
+            ++pos;
+        }
+        return true;
+    }
+    const size_t start=pos;
+    while(pos<s.size()&&s[pos]!=L','&&s[pos]!=L'}'&&s[pos]!=L']'&&s[pos]!=L' '&&s[pos]!=L'\t'&&s[pos]!=L'\r'&&s[pos]!=L'\n')++pos;
+    return pos>start;
+}
+bool decode_native_cf_identity_json(const uint8_t* raw,uint32_t len,std::wstring& out_provider,std::wstring& out_path){
+    if(!raw||!len||len>4096)return false;
+    const int wide_len=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,reinterpret_cast<const char*>(raw),static_cast<int>(len),nullptr,0);
+    if(wide_len<=0)return false;
+    std::wstring s(static_cast<size_t>(wide_len),L'\0');
+    if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,reinterpret_cast<const char*>(raw),static_cast<int>(len),s.data(),wide_len)!=wide_len)return false;
+    size_t pos=0;skip_json_ws(s,pos);
+    if(pos>=s.size()||s[pos++]!=L'{')return false;
+    bool got_provider=false,got_path=false;
+    skip_json_ws(s,pos);
+    if(pos<s.size()&&s[pos]==L'}')return false;
+    while(pos<s.size()){
+        skip_json_ws(s,pos);
+        std::wstring key;
+        if(!parse_json_string_literal(s,pos,key))return false;
+        skip_json_ws(s,pos);
+        if(pos>=s.size()||s[pos++]!=L':')return false;
+        skip_json_ws(s,pos);
+        if(key==L"provider"){
+            if(got_provider||!parse_json_string_literal(s,pos,out_provider))return false;
+            got_provider=true;
+        }else if(key==L"path"){
+            if(got_path||!parse_json_string_literal(s,pos,out_path))return false;
+            got_path=true;
+        }else{
+            if(!skip_json_any_value(s,pos))return false;
+        }
+        skip_json_ws(s,pos);
+        if(pos<s.size()&&s[pos]==L','){++pos;continue;}
+        if(pos<s.size()&&s[pos]==L'}'){++pos;break;}
+        return false;
+    }
+    skip_json_ws(s,pos);
+    return pos==s.size()&&got_provider&&got_path;
+}
+bool joint_cf_item_qualified(HANDLE h,FILE_ATTRIBUTE_TAG_INFO const& tag,uint64_t root_file,uint64_t item_file,
+    bool is_directory,std::wstring const& expected_rel_slash,uint8_t first_prop_id,uint16_t first_icon_id){
+    if(!(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return true;
+    if((tag.ReparseTag&0xFFFF0000u)!=0x90000000u)return false;
+    const auto cf_state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
+    if(cf_state==CF_PLACEHOLDER_STATE_INVALID||!(cf_state&CF_PLACEHOLDER_STATE_PLACEHOLDER))return false;
+    std::vector<uint8_t> buffer(8192);DWORD used=0;
+    const auto hr=CfGetPlaceholderInfo(h,CF_PLACEHOLDER_INFO_STANDARD,buffer.data(),static_cast<DWORD>(buffer.size()),&used);
+    constexpr size_t offset=offsetof(CF_PLACEHOLDER_STANDARD_INFO,FileIdentity);
+    if(FAILED(hr)||used<offset||used>buffer.size())return false;
+    const auto* info=reinterpret_cast<CF_PLACEHOLDER_STANDARD_INFO const*>(buffer.data());
+    if(uint64_t(info->SyncRootFileId.QuadPart)!=root_file||uint64_t(info->FileId.QuadPart)!=item_file||
+       info->FileIdentityLength==0||info->FileIdentityLength>4096||used-offset<info->FileIdentityLength)return false;
+    constexpr char excluded_marker[]="CloudSync.Excluded";
+    if(info->FileIdentityLength==sizeof(excluded_marker)-1&&
+       memcmp(info->FileIdentity,excluded_marker,sizeof(excluded_marker)-1)==0){
+        return info->PinState==CF_PIN_STATE_EXCLUDED&&(first_prop_id!=1||first_icon_id==231);
+    }
+    if(is_directory)return false;
+    std::wstring cf_provider,cf_path;
+    if(!decode_native_cf_identity_json(info->FileIdentity,info->FileIdentityLength,cf_provider,cf_path))return false;
+    if(!same_path(cf_provider,L"CloudSync.Native")||!same_path(cf_path,expected_rel_slash))return false;
+    if(info->PinState==CF_PIN_STATE_EXCLUDED&&first_prop_id==1&&first_icon_id!=231)return false;
+    return true;
 }
 }
 extern "C" int32_t cs_shell_selection_scope_qualified(const wchar_t* root){
@@ -490,9 +631,12 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         const auto relative=ip.lexically_relative(rp);
         if(relative.empty()||relative.is_absolute())return S_FALSE;
         size_t depth=0;
+        std::wstring expected_rel_slash;
         for(auto const& part:relative){
             const auto text=part.wstring();
             if(text.empty()||text==L"."||text==L".."||text.find(L':')!=std::wstring::npos||++depth>32)return S_FALSE;
+            if(!expected_rel_slash.empty())expected_rel_slash.push_back(L'/');
+            expected_rel_slash+=text;
         }
         if(!depth)return S_FALSE;
         Handle rh{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
@@ -523,9 +667,27 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         if(!GetFileInformationByHandleEx(ih.h,FileAttributeTagInfo,&tag,sizeof tag)||
             bool(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=bool(is_directory!=0)||
             !cloud_placeholder_or_plain_dir_tag(tag))return S_FALSE;
+        auto properties=winrt::single_threaded_vector<StorageProviderItemProperty>();
+        uint8_t prev_id=0;
+        for(uint32_t k=0;k<count;++k){
+            if(prop_ids[k]<=prev_id)return E_INVALIDARG;
+            prev_id=prop_ids[k];
+            StorageProviderItemProperty prop;
+            if(!map_joint_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
+            properties.Append(prop);
+        }
         auto verify=[&]{
-            if(!identity(rh.h,root_volume,root_file)||!identity(ih.h,volume,file)||root_volume!=volume||
-                !root_witness(rh.h,root_file,&binding)||!root_witness(ih.h,root_file,&binding)||!same_path(final_name(rh.h),root_final))return false;
+            FILE_ATTRIBUTE_TAG_INFO live_tag{};
+            if(!GetFileInformationByHandleEx(ih.h,FileAttributeTagInfo,&live_tag,sizeof live_tag)||
+               bool(live_tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=bool(is_directory!=0)||
+               !cloud_placeholder_or_plain_dir_tag(live_tag))return false;
+            if(!identity(rh.h,root_volume,root_file)||!unlinked_item_identity(ih.h,volume,file,is_directory!=0)||root_volume!=volume||
+                !root_witness(rh.h,root_file,&binding)||!root_witness(ih.h,root_file,&binding)||
+                !joint_cf_item_qualified(ih.h,live_tag,root_file,file,is_directory!=0,expected_rel_slash,prop_ids[0],icon_ids[0])||
+                !same_path(final_name(rh.h),root_final))return false;
+            Handle reopened{CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+            if(reopened.h==INVALID_HANDLE_VALUE||!unlinked_item_identity(reopened.h,volume,file,is_directory!=0))return false;
             auto last=root_final;
             for(auto const& parent:ancestors){
                 FILE_ATTRIBUTE_TAG_INFO meta{};
@@ -541,15 +703,6 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
               same_path(leaf.filename().wstring(),ip.filename().wstring());
         };
         if(!verify())return S_FALSE;
-        auto properties=winrt::single_threaded_vector<StorageProviderItemProperty>();
-        uint8_t prev_id=0;
-        for(uint32_t k=0;k<count;++k){
-            if(prop_ids[k]<=prev_id)return E_INVALIDARG;
-            prev_id=prop_ids[k];
-            StorageProviderItemProperty prop;
-            if(!map_joint_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
-            properties.Append(prop);
-        }
         IStorageItem item=is_directory?
             StorageFolder::GetFolderFromPathAsync(shell_path(path)).get().as<IStorageItem>():
             StorageFile::GetFileFromPathAsync(shell_path(path)).get().as<IStorageItem>();
@@ -572,4 +725,86 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
         return S_OK;
     }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}
+}
+extern "C" int32_t cs_shell_test_register_joint_fixture(const wchar_t* root,const uint8_t* provider_guid,
+    const uint8_t* winrt_context,uint32_t winrt_context_len,const uint8_t* cf_identity,uint32_t cf_identity_len,
+    int32_t persist_registry_provider){
+    try{
+        wchar_t env[8]{};
+        if(GetEnvironmentVariableW(L"CLOUDSYNC_EXPLORER_TEST",env,8)!=1||env[0]!=L'1')return E_ACCESSDENIED;
+        if(!root||!*root||!provider_guid||!winrt_context||!winrt_context_len||!cf_identity||!cf_identity_len)return E_INVALIDARG;
+        ScopeApartment apartment;
+        const auto id=root_id(root);
+        auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
+        GUID raw_guid{};
+        memcpy(&raw_guid,provider_guid,sizeof(GUID));
+        StorageProviderSyncRootInfo info;
+        info.Id(id);
+        info.Path(folder);
+        info.ProviderId(winrt::guid{raw_guid});
+        info.DisplayNameResource(L"CloudSync");
+        info.IconResource(icon());
+        info.Version(L"0.1.0");
+        info.AllowPinning(true);
+        info.HydrationPolicy(StorageProviderHydrationPolicy::Progressive);
+        info.HydrationPolicyModifier(StorageProviderHydrationPolicyModifier::None);
+        info.PopulationPolicy(StorageProviderPopulationPolicy::AlwaysFull);
+        info.InSyncPolicy(StorageProviderInSyncPolicy::FileLastWriteTime);
+        info.HardlinkPolicy(StorageProviderHardlinkPolicy::None);
+        info.ShowSiblingsAsGroup(false);
+        info.Context(CryptographicBuffer::CreateFromByteArray(winrt::array_view<const uint8_t>(winrt_context,winrt_context+winrt_context_len)));
+        for(auto const& def:joint_property_definitions){
+            StorageProviderItemPropertyDefinition prop;
+            prop.Id(def.id);prop.DisplayNameResource(def.name);
+            info.StorageProviderItemPropertyDefinitions().Append(prop);
+        }
+        StorageProviderSyncRootManager::Register(info);
+        if(persist_registry_provider){
+            wchar_t guid_str[64]{};
+            if(StringFromGUID2(raw_guid,guid_str,64)<=0)return E_FAIL;
+            const auto key_path=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\"+id;
+            HKEY hkey=nullptr;
+            const auto rc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,key_path.c_str(),0,KEY_SET_VALUE|KEY_WOW64_64KEY,&hkey);
+            if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
+            struct CloseHKey{HKEY h;~CloseHKey(){if(h)RegCloseKey(h);}} close_key{hkey};
+            const DWORD cb=static_cast<DWORD>((wcslen(guid_str)+1)*sizeof(wchar_t));
+            const auto wc=RegSetValueExW(hkey,L"ProviderId",0,REG_SZ,reinterpret_cast<const BYTE*>(guid_str),cb);
+            if(wc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(wc);
+        }
+        if(cf_identity_len!=winrt_context_len||memcmp(cf_identity,winrt_context,cf_identity_len)!=0){
+            CF_SYNC_REGISTRATION reg{};
+            reg.StructSize=sizeof(reg);
+            reg.ProviderName=L"CloudSync";
+            reg.ProviderVersion=L"0.1";
+            reg.ProviderId=raw_guid;
+            reg.SyncRootIdentity=cf_identity;
+            reg.SyncRootIdentityLength=cf_identity_len;
+            CF_SYNC_POLICIES pol{};
+            pol.StructSize=sizeof(pol);
+            pol.Hydration.Primary=CF_HYDRATION_POLICY_PROGRESSIVE;
+            pol.Hydration.Modifier=CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED;
+            pol.Population.Primary=CF_POPULATION_POLICY_ALWAYS_FULL;
+            pol.InSync=CF_INSYNC_POLICY_TRACK_FILE_ALL;
+            auto hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_UPDATE);
+            if(FAILED(hr))hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_NONE);
+            if(FAILED(hr)){
+                try{StorageProviderSyncRootManager::Unregister(id);}catch(...){}
+                return hr;
+            }
+        }
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_shell_test_unregister_joint_fixture(const wchar_t* root){
+    try{
+        wchar_t env[8]{};
+        if(GetEnvironmentVariableW(L"CLOUDSYNC_EXPLORER_TEST",env,8)!=1||env[0]!=L'1')return E_ACCESSDENIED;
+        if(!root||!*root)return E_INVALIDARG;
+        ScopeApartment apartment;
+        const auto id=root_id(root);
+        try{StorageProviderSyncRootManager::Unregister(id);}catch(...){}
+        const auto hr=CfUnregisterSyncRoot(root);
+        if(FAILED(hr)&&hr!=HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)&&hr!=HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE))return hr;
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
 }

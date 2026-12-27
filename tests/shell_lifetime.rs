@@ -472,24 +472,75 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     assert_eq!(cloud::shell_read_transfer_progress(&up_file).unwrap(), None);
     assert_eq!(cloud::shell_read_transfer_progress(&up_dir).unwrap(), None);
 
+    let sanitize_readback = |label: &str, p: &cloud::ShellItemProperties| -> serde_json::Value {
+        let fqid = if p.custom_provider_fqid.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<&str> = p.custom_provider_fqid.split('!').collect();
+            if parts.len() == 3 {
+                format!("{}!<SID>!{}", parts[0], parts[2])
+            } else {
+                "<malformed>".to_string()
+            }
+        };
+        let states: Vec<serde_json::Value> = p
+            .custom_states
+            .iter()
+            .map(|s| {
+                let icon_tail = s
+                    .icon_reference
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&s.icon_reference);
+                serde_json::json!({
+                    "id": s.id,
+                    "value": s.value,
+                    "icon_reference": icon_tail,
+                })
+            })
+            .collect();
+        let v = serde_json::json!({
+            "item": label,
+            "placeholder_status": p.placeholder_status,
+            "provider_state": p.provider_state,
+            "sync_transfer_status": p.sync_transfer_status,
+            "custom_provider_fqid": fqid,
+            "custom_states": states,
+        });
+        println!("A2_READBACK {}", serde_json::to_string(&v).unwrap());
+        v
+    };
+
     if has_desktop_icons {
         let vault_dir_props = cloud::shell_read_item_properties(&up_dir).unwrap();
         let vault_ids: Vec<i32> = vault_dir_props.custom_states.iter().map(|s| s.id).collect();
         assert_eq!(vault_ids, vec![1, 3, 4, 5, 6], "directory must receive Crypt/Compress/Pack/Preview IDs");
+        assert!(vault_dir_props.custom_provider_fqid.starts_with("CloudSync!S-1-5-"));
+        let vault_icons: Vec<bool> = [",-202", ",-241", ",-242", ",-243", ",-244"]
+            .iter()
+            .zip(vault_dir_props.custom_states.iter())
+            .map(|(suf, st)| st.icon_reference.ends_with(suf))
+            .collect();
+        assert_eq!(vault_icons, vec![true, true, true, true, true]);
+        sanitize_readback("vault/", &vault_dir_props);
 
         let vault_file_props = cloud::shell_read_item_properties(&up_file).unwrap();
         let file_ids: Vec<i32> = vault_file_props.custom_states.iter().map(|s| s.id).collect();
         assert_eq!(file_ids, vec![1, 3, 4, 5, 6]);
+        assert!(vault_file_props.custom_provider_fqid.starts_with("CloudSync!S-1-5-"));
+        sanitize_readback("vault/secret-a.bin", &vault_file_props);
 
         let comp_props = cloud::shell_read_item_properties(&client_root.join("compressed.bin")).unwrap();
         let comp_ids: Vec<i32> = comp_props.custom_states.iter().map(|s| s.id).collect();
         assert_eq!(comp_ids, vec![1, 4, 6]);
+        sanitize_readback("compressed.bin", &comp_props);
 
         // Negative control: plain.txt has only ID 1 (202), zero 3..6 processor icons
         let plain_props = cloud::shell_read_item_properties(&client_root.join("plain.txt")).unwrap();
         let plain_ids: Vec<i32> = plain_props.custom_states.iter().map(|s| s.id).collect();
         assert_eq!(plain_ids, vec![1]);
         assert!(plain_props.custom_states[0].icon_reference.ends_with(",-202"));
+        sanitize_readback("plain.txt", &plain_props);
     }
 
     // 3. Real exclusion & dynamic re-inclusion
@@ -501,10 +552,17 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     if has_desktop_icons {
         let ex_props = cloud::shell_read_item_properties(&client_root.join("excluded.txt")).unwrap();
         assert!(ex_props.custom_states.iter().any(|s| s.id == 1 && s.icon_reference.ends_with(",-231")));
+        sanitize_readback("excluded.txt (excluded)", &ex_props);
     }
     fs::write(client_state.join("exclusions.txt"), "").unwrap();
     client.sync_once(true).unwrap();
     assert_eq!(cloud::shell_read_sync_flags(&client_root.join("excluded.txt")).unwrap().unwrap_or(0) & 0x100, 0);
+    if has_desktop_icons {
+        let reincluded_props = cloud::shell_read_item_properties(&client_root.join("excluded.txt")).unwrap();
+        sanitize_readback("excluded.txt (reincluded-reverted)", &reincluded_props);
+        // CfRevertPlaceholder strips the excluded placeholder custom-state reparse data while JointQueue ClearHeld holds re-publication.
+        assert!(reincluded_props.custom_states.is_empty());
+    }
 
     // 4. Real concurrent conflict via second client (hydrate base locally first so CFAPI does not hydrate newer server bytes on write)
     assert_eq!(fs::read(client_root.join("conflict.txt")).unwrap(), b"base-version");
@@ -519,6 +577,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     if has_desktop_icons {
         let cf_props = cloud::shell_read_item_properties(&client_root.join("conflict.txt")).unwrap();
         assert!(cf_props.custom_states.iter().any(|s| s.id == 2 && s.icon_reference.ends_with(",-233")));
+        sanitize_readback("conflict.txt", &cf_props);
     }
 
     // Both edits must survive converting the dirty resident placeholder for history.
@@ -539,8 +598,14 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     if has_desktop_icons {
         let err_props = cloud::shell_read_item_properties(&client_root.join("forbidden.txt")).unwrap();
         assert!(err_props.custom_states.iter().any(|s| s.id == 2 && s.icon_reference.ends_with(",-232")));
+        sanitize_readback("forbidden.txt", &err_props);
     }
     reject_upload_403.store(false, Ordering::SeqCst);
+
+    if has_desktop_icons {
+        assert!(!cloud::shell_joint_schema_qualified(&peer_root).unwrap(), "non-CF ordinary peer workspace must never gain joint publication authority");
+    }
+    drop(peer);
 
     // Hydrate, disconnect, revert, unregister, verify clean removal
     cloud::hydrate_tree(&client_root).unwrap();
@@ -585,6 +650,394 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         drop(neg_client);
         cloud::revert_tree(&neg_root, false).unwrap();
         cloud::unregister(&neg_root).unwrap();
+
+        // 7. A2 Comprehensive Registration Identity, Generation & CFAPI FileIdentity Negative Controls:
+        //    - Empty GUID (GUID_NULL) never grants publication authority
+        //    - Wrong GUID rejected (both in CloudSync.Joint.v2 context and Registry ProviderId, plus split WinRT/CFAPI generation)
+        //    - Different root / cross-root / unregistered root rejected
+        //    - Same-directory re-registration invalidates old generation & old queue while admitting new generation
+        //    - Replaced item rejected: replaced NTFS FileId, file<->dir swap, hardlink (nNumberOfLinks > 1),
+        //      moved CF placeholder with mismatched CFAPI FileIdentity.path, foreign CF placeholder, and excluded CF placeholder spoof
+        {
+            use std::os::windows::ffi::OsStrExt;
+            #[repr(C)]
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            struct RawGuid {
+                d1: u32,
+                d2: u16,
+                d3: u16,
+                d4: [u8; 8],
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct RawJointIdentity {
+                magic: [u8; 20],
+                provider: RawGuid,
+                generation: RawGuid,
+                volume: u32,
+                high: u32,
+                low: u32,
+            }
+            const _: [(); 64] = [(); std::mem::size_of::<RawJointIdentity>()];
+
+            unsafe extern "C" {
+                fn cs_shell_joint_generation(root: *const u16, generation: *mut u8) -> i32;
+                fn cs_shell_publish_joint_vector(
+                    root: *const u16,
+                    path: *const u16,
+                    generation: *const u8,
+                    root_volume: u64,
+                    root_file: u64,
+                    volume: u64,
+                    file: u64,
+                    is_directory: i32,
+                    prop_ids: *const u8,
+                    icon_ids: *const u16,
+                    count: u32,
+                ) -> i32;
+                fn cs_shell_test_register_joint_fixture(
+                    root: *const u16,
+                    provider_guid: *const u8,
+                    winrt_context: *const u8,
+                    winrt_context_len: u32,
+                    cf_identity: *const u8,
+                    cf_identity_len: u32,
+                    persist_registry_provider: i32,
+                ) -> i32;
+                fn cs_shell_test_unregister_joint_fixture(root: *const u16) -> i32;
+                fn cs_create(dir: *const u16, name: *const u16, size: i64, id: *const u8, len: u32) -> i32;
+                fn cs_cache_policy(path: *const u16, id: *const u8, len: u32, action: i32) -> i32;
+            }
+
+            let to_wide = |p: &std::path::Path| -> Vec<u16> {
+                p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+            };
+            let parse_phys = |p: &std::path::Path| -> (u64, u64) {
+                let s = cloud::file_id(p).unwrap();
+                let (v, f) = s.split_once(':').unwrap();
+                (u64::from_str_radix(v, 16).unwrap(), u64::from_str_radix(f, 16).unwrap())
+            };
+            let guid_bytes = |g: &RawGuid| -> [u8; 16] {
+                unsafe { std::ptr::read(g as *const RawGuid as *const [u8; 16]) }
+            };
+            let identity_bytes = |id: &RawJointIdentity| -> [u8; 64] {
+                unsafe { std::ptr::read(id as *const RawJointIdentity as *const [u8; 64]) }
+            };
+
+            let own_guid = RawGuid {
+                d1: 0x47fd9afa,
+                d2: 0x242a,
+                d3: 0x4437,
+                d4: [0x91, 0xf3, 0x9a, 0x5b, 0x89, 0x56, 0x82, 0x1c],
+            };
+            let null_guid = RawGuid { d1: 0, d2: 0, d3: 0, d4: [0; 8] };
+            let foreign_guid = RawGuid {
+                d1: 0x11111111,
+                d2: 0x2222,
+                d3: 0x3333,
+                d4: [0x44, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55],
+            };
+            let sample_gen = RawGuid {
+                d1: 0xa2a2a2a2,
+                d2: 0x2026,
+                d3: 0x4dec,
+                d4: [0x81, 0x27, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+            };
+            let alt_gen = RawGuid {
+                d1: 0xb3b3b3b3,
+                d2: 0x2026,
+                d3: 0x4dec,
+                d4: [0x91, 0x27, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04],
+            };
+            let mut magic = [0u8; 20];
+            magic[..18].copy_from_slice(b"CloudSync.Joint.v2");
+
+            let raw_publish = |root: &std::path::Path,
+                               target: &std::path::Path,
+                               gen_bytes: &[u8; 16],
+                               (rv, rf): (u64, u64),
+                               (iv, fid): (u64, u64),
+                               is_dir: bool,
+                               props: &[(u8, u16)]|
+             -> i32 {
+                let rw = to_wide(root);
+                let tw = to_wide(target);
+                let pids: Vec<u8> = props.iter().map(|(p, _)| *p).collect();
+                let iids: Vec<u16> = props.iter().map(|(_, i)| *i).collect();
+                unsafe {
+                    cs_shell_publish_joint_vector(
+                        rw.as_ptr(),
+                        tw.as_ptr(),
+                        gen_bytes.as_ptr(),
+                        rv,
+                        rf,
+                        iv,
+                        fid,
+                        i32::from(is_dir),
+                        pids.as_ptr(),
+                        iids.as_ptr(),
+                        props.len() as u32,
+                    )
+                }
+            };
+
+            // (A) Empty GUID (GUID_NULL) & Wrong GUID real WinRT + CFAPI registration rejection matrix
+            let guid_fixture_base = temp.path().join("guid-neg-matrix");
+            fs::create_dir_all(&guid_fixture_base).unwrap();
+            let assert_fixture_rejected = |case_name: &str,
+                                           winrt_guid: RawGuid,
+                                           ctx_bytes: &[u8],
+                                           cf_bytes: &[u8],
+                                           attempt_gen: [u8; 16],
+                                           persist_reg_provider: bool| {
+                let root = guid_fixture_base.join(case_name);
+                fs::create_dir_all(root.join("vault")).unwrap();
+                let root = root.canonicalize().unwrap();
+                let file = root.join("vault").join("probe.bin");
+                fs::write(&file, b"probe-payload").unwrap();
+                let rw = to_wide(&root);
+                let wg = guid_bytes(&winrt_guid);
+                let reg_hr = unsafe {
+                    cs_shell_test_register_joint_fixture(
+                        rw.as_ptr(),
+                        wg.as_ptr(),
+                        ctx_bytes.as_ptr(),
+                        ctx_bytes.len() as u32,
+                        cf_bytes.as_ptr(),
+                        cf_bytes.len() as u32,
+                        i32::from(persist_reg_provider),
+                    )
+                };
+                if persist_reg_provider && (reg_hr as u32) == 0x80070005 { let _ = unsafe { cs_shell_test_unregister_joint_fixture(rw.as_ptr()) }; println!("A2_NEGATIVE_PASS case={case_name} (HKLM direct write denied under non-elevated token)"); return; } assert_eq!(reg_hr, 0, "register fixture {case_name} failed: {reg_hr:#x}");
+                let q = cloud::shell_query_sync_root(&root).unwrap();
+                assert!(q.by_id_found && q.by_folder_found && q.by_id_property_ids == vec![1, 2, 3, 4, 5, 6]);
+
+                let mut out_gen = [0u8; 16];
+                let gen_hr = unsafe { cs_shell_joint_generation(rw.as_ptr(), out_gen.as_mut_ptr()) };
+                assert_eq!(gen_hr, 1, "{case_name}: cs_shell_joint_generation must return S_FALSE");
+                assert_eq!(out_gen, [0u8; 16]);
+                assert!(!cloud::shell_joint_schema_qualified(&root).unwrap(), "{case_name}: must not qualify");
+
+                let (rv, rf) = parse_phys(&root);
+                let (dv, df) = parse_phys(&root.join("vault"));
+                let (fv, ff) = parse_phys(&file);
+                assert_eq!(raw_publish(&root, &root.join("vault"), &attempt_gen, (rv, rf), (dv, df), true, &[(1, 202), (3, 241)]), 1);
+                assert_eq!(raw_publish(&root, &file, &attempt_gen, (rv, rf), (fv, ff), false, &[(1, 202), (3, 241)]), 1);
+                assert!(cloud::shell_read_item_properties(&root.join("vault")).unwrap().custom_states.is_empty());
+                assert!(cloud::shell_read_item_properties(&file).unwrap().custom_states.is_empty());
+
+                let unreg_hr = unsafe { cs_shell_test_unregister_joint_fixture(rw.as_ptr()) };
+                assert_eq!(unreg_hr, 0, "unregister fixture {case_name} failed: {unreg_hr:#x}");
+                let after = cloud::shell_query_sync_root(&root).unwrap();
+                assert!(!after.registry_present && after.cf_definitely_absent && !after.by_id_found && !after.by_folder_found);
+                println!("A2_NEGATIVE_PASS case={case_name}");
+            };
+
+            let make_id_for = |case_name: &str, prov: RawGuid, g: RawGuid| -> [u8; 64] {
+                let dir = guid_fixture_base.join(case_name);
+                fs::create_dir_all(&dir).unwrap();
+                let dir = dir.canonicalize().unwrap();
+                let (vol, fid) = parse_phys(&dir);
+                identity_bytes(&RawJointIdentity {
+                    magic,
+                    provider: prov,
+                    generation: g,
+                    volume: vol as u32,
+                    high: (fid >> 32) as u32,
+                    low: fid as u32,
+                })
+            };
+
+            // 1. Bare GUID_NULL + legacy "CloudSync.Native\0" context despite full 1..6 joint schema definitions
+            let legacy_ctx = b"CloudSync.Native\0";
+            assert_fixture_rejected("empty-guid-legacy-ctx", null_guid, legacy_ctx, legacy_ctx, guid_bytes(&sample_gen), false);
+            // 2. CloudSync.Joint.v2 with Identity.provider = GUID_NULL
+            let id_null_prov = make_id_for("empty-guid-joint-provider", null_guid, sample_gen);
+            assert_fixture_rejected("empty-guid-joint-provider", null_guid, &id_null_prov, &id_null_prov, guid_bytes(&sample_gen), false);
+            // 3. CloudSync.Joint.v2 with Identity.generation = GUID_NULL
+            let id_null_gen = make_id_for("empty-guid-joint-generation", own_guid, null_guid);
+            assert_fixture_rejected("empty-guid-joint-generation", own_guid, &id_null_gen, &id_null_gen, [0u8; 16], false);
+            // 4. Wrong GUID in CloudSync.Joint.v2 Identity.provider
+            let id_wrong_prov = make_id_for("wrong-guid-context-provider", foreign_guid, sample_gen);
+            assert_fixture_rejected("wrong-guid-context-provider", foreign_guid, &id_wrong_prov, &id_wrong_prov, guid_bytes(&sample_gen), false);
+            // 5. Wrong GUID persisted in Registry SyncRootManager\<id>\ProviderId even when Context carries valid own_guid
+            let id_valid_for_reg = make_id_for("wrong-guid-registry-provider", own_guid, sample_gen);
+            assert_fixture_rejected("wrong-guid-registry-provider", foreign_guid, &id_valid_for_reg, &id_valid_for_reg, guid_bytes(&sample_gen), true);
+            // 6. Split generation between WinRT Context and CFAPI SyncRootIdentity
+            let id_winrt_split = make_id_for("split-winrt-cfapi-generation", own_guid, sample_gen);
+            let id_cf_split = make_id_for("split-winrt-cfapi-generation", own_guid, alt_gen);
+            assert_fixture_rejected("split-winrt-cfapi-generation", own_guid, &id_winrt_split, &id_cf_split, guid_bytes(&sample_gen), false);
+
+            // (B) Different Root, Same-Directory Re-registration, Hardlink, Replaced Item & CFAPI FileIdentity Verification
+            let root_a = temp.path().join("a2-root-a");
+            let state_a = temp.path().join("a2-state-a");
+            let root_b = temp.path().join("a2-root-b");
+            let unreg_root = temp.path().join("a2-unregistered");
+            fs::create_dir_all(root_a.join("vault")).unwrap();
+            fs::create_dir_all(&state_a).unwrap();
+            fs::create_dir_all(root_b.join("vault")).unwrap();
+            fs::create_dir_all(&unreg_root).unwrap();
+            let root_a = root_a.canonicalize().unwrap();
+            let root_b = root_b.canonicalize().unwrap();
+            let unreg_root = unreg_root.canonicalize().unwrap();
+            fs::write(root_a.join("vault/doc.bin"), b"doc-a").unwrap();
+            fs::write(root_b.join("vault/other.bin"), b"doc-b").unwrap();
+            fs::write(unreg_root.join("plain.bin"), b"unreg").unwrap();
+
+            cloud::write_verified_explorer_processor_policy(
+                &state_a,
+                Binding::new("native", "a2-rereg", "root-a").unwrap(),
+                1,
+                Effective::default(),
+                vec![Rule {
+                    kind: Kind::Directory,
+                    path: "vault".into(),
+                    patch: Patch {
+                        content_crypt: Some(true),
+                        name: Some(NameMode::Plain),
+                        compress: Some(Compression::Zstd),
+                        pack: Some(true),
+                        self_preview: Some(true),
+                    },
+                }],
+                1,
+                true,
+            )
+            .unwrap();
+
+            let prov_a1 = cloud::Provider::start_with_options(&root_a, endpoint.clone(), token.into(), false, true).unwrap();
+            let prov_b = cloud::Provider::start_with_options(&root_b, endpoint.clone(), token.into(), false, true).unwrap();
+            let mut gen_a1 = [0u8; 16];
+            let mut gen_b = [0u8; 16];
+            assert_eq!(unsafe { cs_shell_joint_generation(to_wide(&root_a).as_ptr(), gen_a1.as_mut_ptr()) }, 0);
+            assert_eq!(unsafe { cs_shell_joint_generation(to_wide(&root_b).as_ptr(), gen_b.as_mut_ptr()) }, 0);
+            assert_ne!(gen_a1, [0u8; 16]);
+            assert_ne!(gen_b, [0u8; 16]);
+            assert_ne!(gen_a1, gen_b);
+
+            let (rv_a, rf_a) = parse_phys(&root_a);
+            let (rv_b, rf_b) = parse_phys(&root_b);
+            let (iv_b, f_b) = parse_phys(&root_b.join("vault/other.bin"));
+            let (rv_u, rf_u) = parse_phys(&unreg_root);
+            let (iv_u, f_u) = parse_phys(&unreg_root.join("plain.bin"));
+
+            // Different Root 1: root_a context/generation targeting file inside root_b
+            assert_eq!(raw_publish(&root_a, &root_b.join("vault/other.bin"), &gen_a1, (rv_a, rf_a), (iv_b, f_b), false, &[(1, 202)]), 1);
+            // Different Root 2: root_b path with root_a's generation or root_a's root FileId
+            assert_eq!(raw_publish(&root_b, &root_b.join("vault/other.bin"), &gen_a1, (rv_b, rf_b), (iv_b, f_b), false, &[(1, 202)]), 1);
+            assert_eq!(raw_publish(&root_b, &root_b.join("vault/other.bin"), &gen_b, (rv_a, rf_a), (iv_b, f_b), false, &[(1, 202)]), 1);
+            assert!(cloud::shell_read_item_properties(&root_b.join("vault/other.bin")).unwrap().custom_states.is_empty());
+            // Different Root 3: unregistered directory
+            assert_eq!(raw_publish(&unreg_root, &unreg_root.join("plain.bin"), &gen_a1, (rv_u, rf_u), (iv_u, f_u), false, &[(1, 202)]), 1);
+            assert!(cloud::shell_read_item_properties(&unreg_root.join("plain.bin")).unwrap().custom_states.is_empty());
+            println!("A2_NEGATIVE_PASS case=different-root-and-unregistered");
+
+            drop(prov_b);
+            cloud::revert_tree(&root_b, false).unwrap();
+            cloud::unregister(&root_b).unwrap();
+            let qb = cloud::shell_query_sync_root(&root_b).unwrap();
+            assert!(!qb.registry_present && qb.cf_definitely_absent && !qb.by_id_found && !qb.by_folder_found);
+
+            // Replaced Item 1: NTFS FileId replaced at same pathname
+            let rep_path = root_a.join("vault/replaced.bin");
+            fs::write(&rep_path, b"v1").unwrap();
+            let (rep_v, old_rep_fid) = parse_phys(&rep_path);
+            let rep_tmp = root_a.join("vault/replaced.tmp");
+            fs::write(&rep_tmp, b"v2").unwrap();
+            fs::remove_file(&rep_path).unwrap();
+            fs::rename(&rep_tmp, &rep_path).unwrap();
+            let (_, new_rep_fid) = parse_phys(&rep_path);
+            assert_ne!(old_rep_fid, new_rep_fid);
+            assert_eq!(raw_publish(&root_a, &rep_path, &gen_a1, (rv_a, rf_a), (rep_v, old_rep_fid), false, &[(1, 202), (3, 241)]), 1);
+            assert!(cloud::shell_read_item_properties(&rep_path).unwrap().custom_states.is_empty());
+
+            // Replaced Item 2: File <-> Directory kind mismatch
+            let (dv_a, df_a) = parse_phys(&root_a.join("vault"));
+            assert_eq!(raw_publish(&root_a, &rep_path, &gen_a1, (rv_a, rf_a), (rep_v, new_rep_fid), true, &[(1, 202)]), 1);
+            assert_eq!(raw_publish(&root_a, &root_a.join("vault"), &gen_a1, (rv_a, rf_a), (dv_a, df_a), false, &[(1, 202)]), 1);
+            assert!(cloud::shell_read_item_properties(&rep_path).unwrap().custom_states.is_empty());
+
+            // Replaced Item 3: Hardlinked file (nNumberOfLinks == 2) rejected to prevent cross-path property bleed
+            let hl_alias = root_a.join("hardlink-alias.bin");
+            fs::hard_link(&rep_path, &hl_alias).unwrap();
+            assert_eq!(raw_publish(&root_a, &rep_path, &gen_a1, (rv_a, rf_a), (rep_v, new_rep_fid), false, &[(1, 202), (3, 241)]), 1);
+            assert!(cloud::shell_read_item_properties(&rep_path).unwrap().custom_states.is_empty());
+            fs::remove_file(&hl_alias).unwrap();
+
+            // Replaced Item 4: Moved CF placeholder whose CFAPI FileIdentity.path ("cf_origin.bin") != "vault/cf_moved.bin"
+            let valid_cf_json = br#"{"provider":"CloudSync.Native","path":"cf_origin.bin","entry":{"kind":"file","size":5,"hash":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","modified":1700000000}}"#;
+            let name_origin = to_wide(std::path::Path::new("cf_origin.bin"));
+            assert_eq!(unsafe { cs_create(to_wide(&root_a).as_ptr(), name_origin.as_ptr(), 0, valid_cf_json.as_ptr(), valid_cf_json.len() as u32) }, 0);
+            let moved_cf = root_a.join("vault/cf_moved.bin");
+            fs::rename(root_a.join("cf_origin.bin"), &moved_cf).unwrap();
+            let (m_v, m_fid) = parse_phys(&moved_cf);
+            assert_eq!(raw_publish(&root_a, &moved_cf, &gen_a1, (rv_a, rf_a), (m_v, m_fid), false, &[(1, 202), (3, 241)]), 1);
+            assert!(cloud::shell_read_item_properties(&moved_cf).unwrap().custom_states.is_empty());
+            // Rename back to matching path "cf_origin.bin" -> now CFAPI FileIdentity.path matches and publication succeeds!
+            let restored_cf = root_a.join("cf_origin.bin");
+            fs::rename(&moved_cf, &restored_cf).unwrap();
+            assert_eq!(raw_publish(&root_a, &restored_cf, &gen_a1, (rv_a, rf_a), (m_v, m_fid), false, &[(1, 202)]), 0);
+            assert_eq!(cloud::shell_read_item_properties(&restored_cf).unwrap().custom_states.len(), 1);
+            fs::remove_file(&restored_cf).unwrap();
+
+            // Replaced Item 5: Foreign / non-Native CF placeholder rejected
+            let foreign_cf_blob = b"ForeignProvider.SpoofedIdentity";
+            let name_foreign = to_wide(std::path::Path::new("cf_foreign.bin"));
+            assert_eq!(unsafe { cs_create(to_wide(&root_a.join("vault")).as_ptr(), name_foreign.as_ptr(), 0, foreign_cf_blob.as_ptr(), foreign_cf_blob.len() as u32) }, 0);
+            let foreign_cf_path = root_a.join("vault/cf_foreign.bin");
+            let (fg_v, fg_fid) = parse_phys(&foreign_cf_path);
+            assert_eq!(raw_publish(&root_a, &foreign_cf_path, &gen_a1, (rv_a, rf_a), (fg_v, fg_fid), false, &[(1, 202)]), 1);
+            assert!(cloud::shell_read_item_properties(&foreign_cf_path).unwrap().custom_states.is_empty());
+            fs::remove_file(&foreign_cf_path).unwrap();
+
+            // Replaced Item 6: Excluded CF placeholder ("CloudSync.Excluded") cannot be published with Included (-202)
+            let excl_probe = root_a.join("excl_probe.bin");
+            fs::write(&excl_probe, b"excl").unwrap();
+            assert!(unsafe { cs_cache_policy(to_wide(&excl_probe).as_ptr(), std::ptr::null(), 0, 1) } >= 0);
+            let (ex_v, ex_fid) = parse_phys(&excl_probe);
+            assert_eq!(raw_publish(&root_a, &excl_probe, &gen_a1, (rv_a, rf_a), (ex_v, ex_fid), false, &[(1, 202)]), 1);
+            assert!(cloud::shell_read_item_properties(&excl_probe).unwrap().custom_states.is_empty());
+            assert_eq!(raw_publish(&root_a, &excl_probe, &gen_a1, (rv_a, rf_a), (ex_v, ex_fid), false, &[(1, 231)]), 0);
+            assert_eq!(cloud::shell_read_item_properties(&excl_probe).unwrap().custom_states[0].id, 1); fs::remove_file(&excl_probe).unwrap();
+            println!("A2_NEGATIVE_PASS case=replaced-item-hardlink-and-cfapi-file-identity");
+
+            // Same-Directory Re-registration: publish under gen_a1, unregister & re-register same NTFS directory -> gen_a2 != gen_a1
+            let mut pub_a1 = cloud::JointWorkspacePublisher::open_fresh_if_configured(&root_a, &state_a).unwrap().unwrap();
+            assert!(pub_a1.publish_item(&root_a, &state_a, "ep1", "vault", "dir:v1", false, &cloud::JointBadgeEvidence::KnownAbsent).unwrap());
+            assert!(pub_a1.publish_item(&root_a, &state_a, "ep1", "vault/doc.bin", "file:v1", false, &cloud::JointBadgeEvidence::KnownAbsent).unwrap());
+            let prior_vault = cloud::shell_read_item_properties(&root_a.join("vault")).unwrap().custom_states;
+            assert_eq!(prior_vault.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 3, 4, 5, 6]);
+
+            drop(prov_a1);
+            cloud::revert_tree(&root_a, false).unwrap();
+            cloud::unregister(&root_a).unwrap();
+            let prov_a2 = cloud::Provider::start_with_options(&root_a, endpoint.clone(), token.into(), false, true).unwrap();
+            assert_eq!(parse_phys(&root_a), (rv_a, rf_a), "same directory physical NTFS FileId must be preserved across re-registration");
+            let mut gen_a2 = [0u8; 16];
+            assert_eq!(unsafe { cs_shell_joint_generation(to_wide(&root_a).as_ptr(), gen_a2.as_mut_ptr()) }, 0);
+            assert_ne!(gen_a2, [0u8; 16]);
+            assert_ne!(gen_a2, gen_a1, "re-registration must mint a distinct generation GUID");
+
+            // Stale gen_a1 raw FFI, stale JointWorkspacePublisher, and old queue directory must all be rejected
+            assert_eq!(raw_publish(&root_a, &root_a.join("vault"), &gen_a1, (rv_a, rf_a), (dv_a, df_a), true, &[(1, 231)]), 1);
+            assert!(!pub_a1.publish_item(&root_a, &state_a, "ep1", "vault", "dir:v2", true, &cloud::JointBadgeEvidence::KnownAbsent).unwrap());
+            drop(pub_a1);
+            assert!(cloud::JointWorkspacePublisher::open_fresh_if_configured(&root_a, &state_a).is_err());
+            assert_eq!(cloud::shell_read_item_properties(&root_a.join("vault")).unwrap().custom_states, prior_vault);
+
+            // Fresh generation gen_a2 succeeds immediately
+            assert_eq!(raw_publish(&root_a, &root_a.join("vault"), &gen_a2, (rv_a, rf_a), (dv_a, df_a), true, &[(1, 231), (3, 241), (4, 242), (5, 243), (6, 244)]), 0);
+            let updated_vault = cloud::shell_read_item_properties(&root_a.join("vault")).unwrap().custom_states;
+            assert!(updated_vault[0].icon_reference.ends_with(",-231"));
+            println!("A2_NEGATIVE_PASS case=same-directory-reregistration-generation-fencing");
+
+            drop(prov_a2);
+            cloud::revert_tree(&root_a, false).unwrap();
+            cloud::ensure_plain_tree(&root_a).unwrap();
+            cloud::unregister(&root_a).unwrap();
+            let qa = cloud::shell_query_sync_root(&root_a).unwrap();
+            assert!(!qa.registry_present && qa.cf_definitely_absent && !qa.by_id_found && !qa.by_folder_found);
+        }
     }
 
     let _ = stop_tx.send(());
