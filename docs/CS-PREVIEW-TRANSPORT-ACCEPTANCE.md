@@ -45,3 +45,20 @@ fn sync(state: &std::path::Path, host: Box<dyn ResidentPreviewHost>)
 - An independent receiving session calls `read_packed_preview(path)` with a read-only item approval. It needs no local Worker lease and never invokes sync or opens a logical object. An authenticated preview stamp and a current packed record are both required. Current Managed Local catalog projection requires an explicit containing directory and parent directory.
 
 The process regression `managed_sync_resident_worker_requires_live_item_owner_in_process` covers absent and rejected authority. It does not qualify a deployment or demonstrate a successful native render.
+
+### Optional installed native Worker inspection (candidate)
+
+The current managed workspace session can explicitly request
+`cloudsync managed-local --state <state> native-preview-deployment-status`.
+This is read-only and does not render, download or create an AppContainer.
+Ordinary image publication and previously qualified independent-host rendering
+continue unchanged. "Signed Worker present" is not a native readiness or
+cross-device acceptance result: the same installed publisher is verified on the
+actual locked binary, and the existing product host must still receive its
+independent repository grant. The typed `provision_signed_machine` helper
+requires that grant's exact binary digest before using the existing
+`provision_fresh` flow. No CLI option imports or issues the grant.
+
+The default installer may omit the optional Worker. A verified native signed
+release, actual issuer wiring, and physical two-device product acceptance remain
+separate outstanding work.

@@ -601,6 +601,90 @@ mod windows_qualified_host {
         }
     }
 
+    /// The ordinary release may omit the native Worker. This observation
+    /// neither issues a repository grant nor installs an AppContainer.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum MachineWorkerStatus {
+        Portable,
+        Missing,
+        Unverified,
+        SignedPresent,
+    }
+    impl MachineWorkerStatus {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Portable => "portable_install",
+                Self::Missing => "worker_not_installed",
+                Self::Unverified => "worker_verification_unavailable",
+                Self::SignedPresent => "signed_worker_present_owner_policy_required",
+            }
+        }
+    }
+
+    struct SignedMachineWorker {
+        path: PathBuf,
+        digest: String,
+        _admission: File,
+        _desktop: File,
+        _worker: File,
+    }
+    fn probe_signed_machine_worker() -> Result<(MachineWorkerStatus, Option<SignedMachineWorker>)> {
+        unsafe extern "C" {
+            fn cs_lock_verified_update(desktop: *const u16, path: *const u16,
+                expected: *const u8, locked: *mut HANDLE) -> i32;
+        }
+        let Some(admission) = crate::cloud::machine_runtime_admission()? else {
+            return Ok((MachineWorkerStatus::Portable, None));
+        };
+        let running = std::env::current_exe()?.canonicalize()?;
+        let root = running.parent().context("machine product executable has no parent")?;
+        ensure!(running == root.join("cloudsync.exe") || running == root.join("CloudSyncDesktop.exe"),
+            "unexpected machine product executable");
+        let desktop = root.join("CloudSyncDesktop.exe");
+        let path = root.join("CloudSyncResidentWorker.exe");
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((MachineWorkerStatus::Missing, None)),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        // Lock both exact ordinary files before the existing native signature
+        // verifier opens them by name. Machine admission excludes maintenance.
+        for p in [&desktop, &path] {
+            verify_ordinary_ancestors(p, false)?;
+            ensure!(p.canonicalize()? == *p, "machine package path changed");
+        }
+        let open = |p: &Path| -> Result<File> {
+            Ok(fs::OpenOptions::new().read(true).access_mode(FILE_GENERIC_READ)
+                .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?)
+        };
+        let desktop_file = open(&desktop)?;
+        let desktop_identity = file_id_24(&desktop_file)?;
+        let observed = open(&path)?;
+        let identity = file_id_24(&observed)?;
+        let len = observed.metadata()?.len();
+        ensure!(len > 0 && len <= 128 * 1024 * 1024, "machine worker file size out of range");
+        let digest = hex_lower(&sha256_exact(&observed, len)?);
+        let mut locked: HANDLE = null_mut();
+        let hr = unsafe { cs_lock_verified_update(wide_nul(desktop.as_os_str()).as_ptr(),
+            wide_nul(path.as_os_str()).as_ptr(), digest.as_ptr(), &mut locked) };
+        ensure!(hr == 0 && !locked.is_null(), "machine worker publisher verification unavailable");
+        let worker = unsafe { File::from_raw_handle(locked as _) };
+        ensure!(file_id_24(&worker)? == identity && file_id_24(&open(&path)?)? == identity
+            && file_id_24(&open(&desktop)?)? == desktop_identity
+            && hex_lower(&sha256_exact(&worker, len)?) == digest, "machine package observation changed");
+        Ok((MachineWorkerStatus::SignedPresent, Some(SignedMachineWorker {
+            path, digest, _admission: admission, _desktop: desktop_file, _worker: worker,
+        })))
+    }
+
+    /// Fixed local installation observation. Errors mean unknown/unverified,
+    /// not a missing file; no renderer is started and no repository is changed.
+    pub fn machine_worker_status() -> MachineWorkerStatus {
+        match probe_signed_machine_worker() {
+            Ok((status, _)) => status,
+            Err(_) => MachineWorkerStatus::Unverified,
+        }
+    }
     pub struct QualifiedAppContainerPreviewHost {
         profile_name: String,
         ac_sid_str: String,
@@ -814,6 +898,28 @@ mod windows_qualified_host {
         cleaned: bool,
     }
     impl QualifiedWorkerDeployment {
+        /// Product host entry for an independently issued repository grant and
+        /// the machine distribution's signed worker. The locked observed
+        /// binary remains unchanged through the existing isolated provisioning
+        /// transaction. Does not manufacture a grant from a local session.
+        pub fn provision_signed_machine(
+            install_parent: &Path,
+            profile_name: &str,
+            grant: &SharedNativePublicationGrant,
+            package_generation: u64,
+            budgets: WorkerResourceBudgets,
+        ) -> Result<Self> {
+            let _ = grant.shared_reference()?;
+            let (_, signed) = probe_signed_machine_worker()?;
+            let signed = signed.context("signed machine native worker unavailable")?;
+            ensure!(signed.digest == grant.package_digest, "installed worker differs from independently approved package");
+            let deployment = Self::provision_fresh(&signed.path, install_parent, profile_name,
+                &grant.repository, &grant.shared_scope, grant.generation,
+                &grant.shared_policy_digest, package_generation, budgets)?;
+            ensure!(deployment.shared_grant() == grant, "provisioned worker differs from approved package");
+            Ok(deployment)
+        }
+
         pub fn provision_fresh(
             source_worker_exe: &Path,
             install_parent: &Path,
@@ -827,6 +933,14 @@ mod windows_qualified_host {
         ) -> Result<Self> {
             verify_ordinary_ancestors(install_parent, true)?;
             let parent = install_parent.canonicalize()?;
+            let requested_root = parent.join("install");
+            match fs::symlink_metadata(&requested_root) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => anyhow::bail!("install root already exists"),
+            }
+            let mut created_root = false;
+            let mut created_worker = false;
             let mut src = security::open_regular_read(source_worker_exe)?;
             let src_len = src.metadata()?.len();
             ensure!(
@@ -910,6 +1024,7 @@ mod windows_qualified_host {
                     unsafe { CreateDirectoryW(root_w.as_ptr(), &attrs) } != 0,
                     "CreateDirectoryW failed for qualified worker install root"
                 );
+                created_root = true;
                 let install_root = install_root.canonicalize()?;
                 let exe_path = install_root.join("CloudSyncResidentWorker.exe");
                 let exe_w = wide_nul(exe_path.as_os_str());
@@ -927,6 +1042,7 @@ mod windows_qualified_host {
                 if raw_file == INVALID_HANDLE_VALUE {
                     return Err(std::io::Error::last_os_error().into());
                 }
+                created_worker = true;
                 let mut writer = unsafe { File::from_raw_handle(raw_file as _) };
                 writer.write_all(&worker_bytes)?;
                 writer.sync_all()?;
@@ -965,7 +1081,10 @@ mod windows_qualified_host {
                 })
             })();
             if result.is_err() {
-                let _ = fs::remove_dir_all(parent.join("install"));
+                // Never recursively remove an earlier install or unrelated
+                // contents when fresh provisioning fails.
+                if created_worker { let _ = fs::remove_file(requested_root.join("CloudSyncResidentWorker.exe")); }
+                if created_root { let _ = fs::remove_dir(&requested_root); }
                 unsafe {
                     let _ = DeleteAppContainerProfile(name_w.as_ptr());
                 }
@@ -1018,6 +1137,24 @@ mod windows_qualified_host {
             Ok(())
         }
     }
+    #[cfg(test)]
+    #[test]
+    fn fresh_worker_provision_keeps_existing_install_untouched() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let existing = parent.join("install");
+        fs::create_dir(&existing)?;
+        let marker = existing.join("existing-data");
+        fs::write(&marker, b"retained")?;
+        let err = QualifiedWorkerDeployment::provision_fresh(
+            &parent.join("must-not-be-opened"), &parent, "not-created",
+            "", "", 0, "", 0, WorkerResourceBudgets::default(),
+        ).err().context("existing install should reject fresh provisioning")?;
+        assert_eq!(err.to_string(), "install root already exists");
+        assert_eq!(fs::read(marker)?, b"retained");
+        assert_eq!(fs::read_dir(&existing)?.count(), 1);
+        Ok(())
+    }
     impl Drop for QualifiedWorkerDeployment {
         fn drop(&mut self) {
             let _ = self.cleanup_inner();
@@ -1026,7 +1163,7 @@ mod windows_qualified_host {
 }
 #[cfg(all(windows, feature = "resident-preview-worker"))]
 pub use windows_qualified_host::{
-    QualifiedAppContainerPreviewHost, QualifiedWorkerDeployment, WorkerResourceBudgets,
+    machine_worker_status, MachineWorkerStatus, QualifiedAppContainerPreviewHost, QualifiedWorkerDeployment, WorkerResourceBudgets,
 };
 
 #[cfg(test)]

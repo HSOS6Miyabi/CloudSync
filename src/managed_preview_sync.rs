@@ -219,6 +219,24 @@ impl ManagedSession {
         session.preview_worker = Some(host);
         Ok(session)
     }
+    /// Session-bound, side-effect-free inspection of the optional deployment.
+    /// A signed executable alone never grants native preview publication.
+    pub fn native_preview_deployment_status(&self) -> Result<serde_json::Value> {
+        let boundary = self.preview_session_boundary()?;
+        boundary.checked_facts()?;
+        #[cfg(feature = "resident-preview-worker")]
+        let status = resident_owner::machine_worker_status().as_str();
+        #[cfg(not(feature = "resident-preview-worker"))]
+        let status = "native_worker_not_compiled";
+        boundary.checked_facts()?;
+        Ok(serde_json::json!({
+            "schema": 1,
+            "image_previews_available": true,
+            "native_worker_ready": false,
+            "native_worker_status": status,
+            "independent_owner_policy_required": true
+        }))
+    }
     pub fn preview_catalog_snapshot_entries(
         &self,
     ) -> Result<BTreeMap<String, crate::model::Entry>> {

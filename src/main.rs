@@ -156,6 +156,8 @@ enum ManagedLocalCommand{
         /// Publish encrypted previews of fully resident files after this pass only.
         #[arg(long)]publish_previews:bool,
     },
+    /// Inspect the current managed session and installed native preview Worker; no installation or rendering.
+    NativePreviewDeploymentStatus,
     /// Publish a real local file from the workspace at an expected generation.
     Put{#[arg(long)]path:String,#[arg(long)]expected:u64},
     /// Materialize a current file without overwriting a differing local file.
@@ -179,6 +181,7 @@ impl ManagedLocalCommand{
             Self::Init{workspace,repository,compression,content_crypt}=>Action::Init{workspace:workspace.clone(),repository:repository.clone(),compression:match compression{ManagedCompression::Raw=>Compression::Raw,ManagedCompression::Gzip=>Compression::Gzip,ManagedCompression::Zstd=>Compression::Zstd},content_crypt:*content_crypt},
             Self::Attach{workspace,repository}=>Action::Attach{workspace:workspace.clone(),repository:repository.clone()},
             Self::List=>Action::List,
+            Self::NativePreviewDeploymentStatus=>unreachable!("handled as read-only deployment status"),
             Self::SyncOnce{publish_previews}=>if *publish_previews{Action::SyncOnceWithPreviews}else{Action::SyncOnce},
             Self::Put{path,expected}=>Action::Put{path:path.clone(),expected:*expected},
             Self::Get{path}=>Action::Get{path:path.clone()},
@@ -373,7 +376,10 @@ fn run()->Result<()>{
     }
     #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
-        let out=cloudsync::managed_local_profile::run(state,command.action())?;
+        let out=match command{
+            ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
+            other=>cloudsync::managed_local_profile::run(state,other.action())?,
+        };
         println!("{}",serde_json::to_string(&out)?);
         return Ok(());
     }
@@ -786,4 +792,12 @@ fn run()->Result<()>{
             Ok(())
         }
     }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn native_preview_deployment_inspection_is_explicit_and_has_no_grant_flags() {
+    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","native-preview-deployment-status"]).unwrap();
+    assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::NativePreviewDeploymentStatus,..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","native-preview-deployment-status","--package-digest","fixture"]).is_err());
 }

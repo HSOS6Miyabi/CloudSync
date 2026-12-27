@@ -21,6 +21,7 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
+ "native-deployment-status-a"=>ManagedSession::open(&a).unwrap().native_preview_deployment_status().unwrap(),
  "sync-previews-a"=>run(&a,Action::SyncOnceWithPreviews).unwrap(),
  #[cfg(feature="resident-preview-worker")]
  "deny-native-previews-a"=>{
@@ -484,4 +485,18 @@ fn managed_sync_resident_worker_requires_live_item_owner_in_process(){
  assert_eq!(check("sync-previews-a")["uploaded"],2);
  #[cfg(feature="resident-preview-worker")]
  assert_eq!(check("deny-native-previews-a")["uploaded"],0);
+}
+
+#[test]fn managed_sync_native_deployment_inspection_does_not_publish(){
+ let r=root();worker(&r,"init-a");
+ let before=worker(&r,"list-a");
+ let objects=own_inventory(&r.join("repo/logical"));
+ let status=worker(&r,"native-deployment-status-a");
+ assert_eq!(status["schema"],1);assert_eq!(status["native_worker_ready"],false);
+ assert_eq!(status["image_previews_available"],true);assert_eq!(status["independent_owner_policy_required"],true);
+ #[cfg(not(feature="resident-preview-worker"))]
+ assert_eq!(status["native_worker_status"],"native_worker_not_compiled");
+ #[cfg(feature="resident-preview-worker")]
+ assert!(matches!(status["native_worker_status"].as_str(),Some("portable_install"|"worker_verification_unavailable")));
+ assert_eq!(worker(&r,"list-a"),before);assert_eq!(own_inventory(&r.join("repo/logical")),objects);
 }
