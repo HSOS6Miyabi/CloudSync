@@ -212,8 +212,17 @@ pub(crate) fn read_verified_wire(
         .find(|g| g.role == role)
         .context("requested split wire role absent")?;
     let plan = group.plan(limits)?;
+    // Qualify the actual private root and available extent before any read;
+    // keep the full ancestry throughout all marker/part observations.
+    let root = RootLease::open(private_stage_root)?;
+    root.verify()?;
+    ensure!(
+        fs2::available_space(private_stage_root)? >= group.original.size,
+        "private wire stage space unavailable"
+    );
     // Verify actual metadata/hash markers before forwarding original wire.
     for (marker, want) in group.markers.iter().zip(plan.markers()) {
+        root.verify()?;
         permit(store, expected)?;
         let reference = opaque_ref(&marker.id, marker.bytes);
         let mut bytes = DigestBounded::new(Vec::new(), marker.bytes);
@@ -226,7 +235,6 @@ pub(crate) fn read_verified_wire(
         ensure!(actual == want.bytes, "split marker actual bytes differ");
         permit(store, expected)?;
     }
-    let root = RootLease::open(private_stage_root)?;
     root.verify()?;
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("unclaimed stage randomness: {e}"))?;
@@ -238,6 +246,7 @@ pub(crate) fn read_verified_wire(
     let mut whole =
         DigestBounded::new(&mut file, group.original.size).with_advertised(plan.hashes());
     for part in &group.parts {
+        root.verify()?;
         permit(store, expected)?;
         ensure!(
             whole.count == part.offset,
@@ -535,7 +544,23 @@ mod tests {
     #[test]
     fn verified_wire_v2_reads_actual_owned_raw_wrapper_split_and_empty() -> Result<()> {
         let data: Vec<u8> = (0..145).map(|i| (i % 251) as u8).collect();
+        let hash_data = data.clone();
+        let hashes = chunk::WireHashes {
+            md5: Some(format!("{:x}", Md5::digest(&hash_data))),
+            sha1: Some(format!("{:x}", Sha1::digest(&hash_data))),
+            sha256: Some(format!("{:x}", Sha256::digest(&hash_data))),
+        };
         let cases = [
+            (
+                hash_data,
+                WireRecipeV2::OpenListFolder {
+                    part_bytes: 64,
+                    prefix: "[openlist_chunk]".into(),
+                    suffix: ".jpg".into(),
+                    large_only: true,
+                    hashes,
+                },
+            ),
             (vec![1, 2, 3], WireRecipeV2::Plain),
             (
                 br#"{"ver":1,"size":2,"nchunks":1}"#.to_vec(),
