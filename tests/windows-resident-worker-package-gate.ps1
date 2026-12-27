@@ -37,6 +37,43 @@ $masquerade.imports[1]|Add-Member -NotePropertyName systemTargetPresenceVerified
 MustThrow {Assert-IsolatedResidentWorkerImportPlan $masquerade 'x64' $hash}
 MustThrow {Assert-IsolatedResidentWorkerImportPlan $isolated 'arm64' $hash}
 MustThrow {Assert-IsolatedResidentWorkerImportPlan $isolated 'x64' ('C'*64)}
+# Independent ARM64 receipt shape, not an observed ARM64 binary/import proof.
+$armHash='D'*64
+$arm=$isolated|ConvertTo-Json -Depth 5|ConvertFrom-Json
+$arm.architecture='arm64';$arm.workerSHA=$armHash
+Assert-IsolatedResidentWorkerImportPlan $arm 'arm64' $armHash
+MustThrow {Assert-IsolatedResidentWorkerImportPlan $arm 'x64' $armHash}
+MustThrow {Assert-IsolatedResidentWorkerImportPlan $arm 'arm64' $hash}
+$armCrt=$proof|ConvertTo-Json -Depth 5|ConvertFrom-Json
+$armCrt.architecture='arm64';$armCrt.workerSHA=$armHash
+Assert-ResidentWorkerImportPlan $armCrt 'arm64' $armHash
+MustThrow {Assert-IsolatedResidentWorkerImportPlan $armCrt 'arm64' $armHash}
+# Non-executable, header-only bytes: no COFF optional header, section table,
+# executable code or actual Worker. Test the machine gate only, not PE validity.
+function Test-OwnedMachineHeader([uint16]$Machine,[string]$Wanted,[string]$Other){
+    $header=[byte[]]::new(134)
+    $header[0]=0x4d;$header[1]=0x5a;$header[60]=128
+    $header[128]=0x50;$header[129]=0x45
+    $header[132]=[byte]($Machine-band255);$header[133]=[byte]($Machine-shr8)
+    $path=Join-Path ([IO.Path]::GetTempPath()) ("cs-worker-header-"+[guid]::NewGuid().ToString('N')+".bin")
+    $created=$false
+    try {
+        $writer=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        $created=$true
+        try{$writer.Write($header,0,$header.Length)}finally{$writer.Dispose()}
+        Assert-ResidentWorkerMachine $path $Wanted
+        MustThrow {Assert-ResidentWorkerMachine $path $Other}
+        MustThrow {Assert-ResidentWorkerMachine $path 'unsupported'}
+        # Header-only truncation of the machine field must be rejected.
+        $writer=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try{$writer.SetLength(133)}finally{$writer.Dispose()}
+        MustThrow {Assert-ResidentWorkerMachine $path $Wanted}
+    } finally {
+        if($created){[IO.File]::Delete($path)}
+    }
+}
+Test-OwnedMachineHeader 0x8664 'x64' 'arm64'
+Test-OwnedMachineHeader 0xaa64 'arm64' 'x64'
 # Synthetic allowlist shape only; actual system target proof must still be
 # provided by the independent import verifier (not by this fixture).
 $knownSystem=$proof|ConvertTo-Json -Depth 5|ConvertFrom-Json
