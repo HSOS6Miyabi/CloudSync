@@ -6955,7 +6955,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // A dialog can remain open while its owner is resized. Recompute
             // only its caps, never scroll position, focus, selection or state.
             // The revoker also disconnects on exception/coroutine unwind.
-            auto sizeHook=settingsRoot.SizeChanged(winrt::auto_revoke,[weak=std::weak_ptr<wps_ui::WpsSetup>(s)](auto const&,SizeChangedEventArgs const& e){
+            auto themeRoot=settings.Content().as<FrameworkElement>();
+            auto sizeHook=themeRoot.SizeChanged(winrt::auto_revoke,[weak=std::weak_ptr<wps_ui::WpsSetup>(s)](auto const&,SizeChangedEventArgs const& e){
                 if(auto setup=weak.lock();setup&&!setup->closed){
                     const auto width=settings_window_layout::wps_dialog_max_width(e.NewSize().Width);
                     const auto height=settings_window_layout::wps_setup_scroll_max_height(e.NewSize().Height);
@@ -6963,7 +6964,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(setup->scroll.MaxHeight()!=height)setup->scroll.MaxHeight(height);
                 }
             });
-            auto themeRoot=settings.Content().as<FrameworkElement>();
             s->themeHooked=true;
             s->themeToken=themeRoot.ActualThemeChanged([this,s](FrameworkElement const&,auto&&){
                 if(!s||s->closed)return;
