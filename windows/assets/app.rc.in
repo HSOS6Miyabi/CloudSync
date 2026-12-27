@@ -34,6 +34,7 @@
 242 ICON "@ASSET_DIR@/processor-compress.ico"
 243 ICON "@ASSET_DIR@/processor-pack.ico"
 244 ICON "@ASSET_DIR@/processor-preview.ico"
+245 ICON "@ASSET_DIR@/processor-large-file-split.ico"
 1 VERSIONINFO
  FILEVERSION @CLOUDSYNC_VERSION_COMMAS@
  PRODUCTVERSION @CLOUDSYNC_VERSION_COMMAS@

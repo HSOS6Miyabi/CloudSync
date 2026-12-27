@@ -369,6 +369,9 @@ foreach($processor in @('crypt','compress','pack','preview')){
     Write-IconSet "processor-$processor.ico" "processor:$processor"
 }
 
+# Only reserve resource 245; actual split layout publication is not implemented.
+& (Join-Path $PSScriptRoot 'make-large-file-split-icon.ps1') -OutputPath (Join-Path $OutputDirectory 'processor-large-file-split.ico')
+
 function New-WizardImage([int]$Width,[int]$Height,[string]$Name,[bool]$Large) {
     $bmp = [Drawing.Bitmap]::new($Width,$Height,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
     $g = [Drawing.Graphics]::FromImage($bmp)

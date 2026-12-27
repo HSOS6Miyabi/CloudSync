@@ -1,0 +1,114 @@
+param([Parameter(Mandatory=$true)][string]$OutputPath)
+# Resource only. Exact 24-unit reviewed SVG; no policy or Shell publication.
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Drawing
+$OutputPath=[IO.Path]::GetFullPath($OutputPath)
+if((Split-Path -Leaf $OutputPath) -cne 'processor-large-file-split.ico'){throw 'Unexpected split icon resource name'}
+$sizes=@(16,20,24,32)
+function New-SplitGlyph([int]$Size){
+    $scale=$Size*6
+    $big=$graphics=$pen=$upper=$lower=$target=$image=$null
+    $returned=$false
+    try {
+        $big=[Drawing.Bitmap]::new($scale,$scale,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $graphics=[Drawing.Graphics]::FromImage($big)
+        $graphics.Clear([Drawing.Color]::Transparent)
+        $graphics.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $graphics.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $graphics.ScaleTransform([single]($scale/24.0),[single]($scale/24.0))
+        $pen=[Drawing.Pen]::new([Drawing.ColorTranslator]::FromHtml('#627FAD'),[single]1.8)
+        $pen.StartCap=[Drawing.Drawing2D.LineCap]::Round
+        $pen.EndCap=[Drawing.Drawing2D.LineCap]::Round
+        $pen.LineJoin=[Drawing.Drawing2D.LineJoin]::Round
+        # SVG Q curves converted exactly to cubic Bezier segments; explicitly
+        # select the float overload so PowerShell cannot round half units.
+        $upper=[Drawing.Drawing2D.GraphicsPath]::new()
+        $upper.AddLine([single]5,[single]10,[single]5,[single]4.5)
+        $upper.AddBezier([single]5,[single]4.5,[single]5,[single]3.5,[single]5.5,[single]3,[single]6.5,[single]3)
+        $upper.AddLine([single]6.5,[single]3,[single]14,[single]3);$upper.AddLine(14,3,19,8);$upper.AddLine(19,8,19,10)
+        $upper.CloseFigure();$graphics.DrawPath($pen,$upper)
+        $graphics.DrawLines($pen,[Drawing.PointF[]]@(
+            [Drawing.PointF]::new(14,3),[Drawing.PointF]::new(14,8),[Drawing.PointF]::new(19,8)))
+        $lower=[Drawing.Drawing2D.GraphicsPath]::new()
+        $lower.AddLine(5,14,19,14);$lower.AddLine([single]19,[single]14,[single]19,[single]19.5)
+        $lower.AddBezier([single]19,[single]19.5,[single]19,[single]20.5,[single]18.5,[single]21,[single]17.5,[single]21)
+        $lower.AddLine([single]17.5,[single]21,[single]6.5,[single]21)
+        $lower.AddBezier([single]6.5,[single]21,[single]5.5,[single]21,[single]5,[single]20.5,[single]5,[single]19.5)
+        $lower.CloseFigure();$graphics.DrawPath($pen,$lower)
+        $image=[Drawing.Bitmap]::new($Size,$Size,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $target=[Drawing.Graphics]::FromImage($image);$target.Clear([Drawing.Color]::Transparent)
+        $target.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $target.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $target.DrawImage($big,0,0,$Size,$Size);$returned=$true;return $image
+    }finally{
+        foreach($object in @($target,$lower,$upper,$pen,$graphics,$big)){if($null-ne$object){$object.Dispose()}}
+        if(!$returned-and$null-ne$image){$image.Dispose()}
+    }
+}
+function Assert-SplitFrame([Drawing.Bitmap]$Image,[int]$Size){
+    if($Image.Width-ne$Size-or$Image.Height-ne$Size){throw "Wrong decoded split icon size $Size"}
+    # Transparent margins, centered outline, two distinct pieces. At 16 px the
+    # antialiased gap may carry a faint fringe; cap it at 25% coverage.
+    $ink=0;$upper=0;$lower=0;$minX=$Size;$minY=$Size;$maxX=-1;$maxY=-1
+    for($y=0;$y-lt$Size;$y++){
+        for($x=0;$x-lt$Size;$x++){
+            $a=$Image.GetPixel($x,$y).A
+            if($a-gt32){
+                $ink++;$minX=[Math]::Min($minX,$x);$minY=[Math]::Min($minY,$y)
+                $maxX=[Math]::Max($maxX,$x);$maxY=[Math]::Max($maxY,$y)
+                if($y-lt($Size/2)){$upper++}else{$lower++}
+            }
+        }
+    }
+    foreach($corner in @(@(0,0),@(($Size-1),0),@(0,($Size-1)),@(($Size-1),($Size-1)))){
+        if($Image.GetPixel($corner[0],$corner[1]).A-ne0){throw "Split icon background is not transparent at $Size"}
+    }
+    $middle=[int][Math]::Floor($Size/2)
+    if($upper-eq0-or$lower-eq0-or$ink-gt($Size*$Size*0.6)-or$minX-le0-or$minY-le0-or$maxX-ge($Size-1)-or$maxY-ge($Size-1) -or
+       [Math]::Abs($minX+$maxX-($Size-1))-gt2-or[Math]::Abs($minY+$maxY-($Size-1))-gt2-or
+       $Image.GetPixel($middle,$middle).A-gt64){
+        throw "Split icon geometry size=$Size; ink=$ink upper=$upper lower=$lower bounds=$minX,$minY,$maxX,$maxY gap=$($Image.GetPixel($middle,$middle).A)"
+    }
+}
+# Decode actual finished ICO bytes, not only pre-encode bitmap objects.
+function Assert-SplitIco([string]$Path){
+    $file=[IO.File]::OpenRead($Path);$r=[IO.BinaryReader]::new($file)
+    try{
+        if($r.ReadUInt16()-ne0-or$r.ReadUInt16()-ne1-or$r.ReadUInt16()-ne$sizes.Count){throw 'Split ICO header'}
+        $entries=@();$expectedOffset=6+16*$sizes.Count
+        foreach($size in $sizes){
+            $w=$r.ReadByte();$h=$r.ReadByte();$colors=$r.ReadByte();$reserved=$r.ReadByte()
+            $planes=$r.ReadUInt16();$depth=$r.ReadUInt16();$length=$r.ReadUInt32();$offset=$r.ReadUInt32()
+            if($w-ne$size-or$h-ne$size-or$colors-ne0-or$reserved-ne0-or$planes-ne1-or$depth-ne32-or
+               $offset-ne$expectedOffset-or$length-lt8-or$length-gt65536-or([long]$offset+$length)-gt$file.Length){throw "Invalid split ICO entry $size"}
+            $entries+=@{size=$size;offset=$offset;length=$length};$expectedOffset+=$length
+        }
+        if($expectedOffset-ne$file.Length){throw 'Unexpected trailing split ICO bytes'}
+        foreach($entry in $entries){
+            $file.Position=$entry.offset;$bytes=$r.ReadBytes($entry.length)
+            if($bytes.Length-ne$entry.length-or[BitConverter]::ToString($bytes,0,8)-cne'89-50-4E-47-0D-0A-1A-0A'){throw 'Expected PNG frame'}
+            $memory=[IO.MemoryStream]::new($bytes,$false)
+            try{$decoded=[Drawing.Bitmap]::new($memory);try{Assert-SplitFrame $decoded $entry.size}finally{$decoded.Dispose()}}
+            finally{$memory.Dispose()}
+        }
+    }finally{$r.Dispose();$file.Dispose()}
+}
+$frames=@()
+foreach($size in $sizes){
+    $image=New-SplitGlyph $size;$memory=[IO.MemoryStream]::new()
+    try{Assert-SplitFrame $image $size;$image.Save($memory,[Drawing.Imaging.ImageFormat]::Png);$frames+=,$memory.ToArray()}
+    finally{$memory.Dispose();$image.Dispose()}
+}
+$stream=[IO.File]::Create($OutputPath);$writer=[IO.BinaryWriter]::new($stream)
+try{
+    $writer.Write([uint16]0);$writer.Write([uint16]1);$writer.Write([uint16]$sizes.Count)
+    $offset=6+16*$sizes.Count
+    for($i=0;$i-lt$sizes.Count;$i++){
+        $writer.Write([byte]$sizes[$i]);$writer.Write([byte]$sizes[$i]);$writer.Write([byte]0);$writer.Write([byte]0)
+        $writer.Write([uint16]1);$writer.Write([uint16]32)
+        $writer.Write([uint32]$frames[$i].Length);$writer.Write([uint32]$offset)
+        $offset+=$frames[$i].Length
+    }
+    foreach($frame in $frames){$writer.Write([byte[]]$frame)}
+}finally{$writer.Dispose();$stream.Dispose()}
+Assert-SplitIco $OutputPath
