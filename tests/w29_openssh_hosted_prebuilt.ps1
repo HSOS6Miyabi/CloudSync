@@ -5,12 +5,19 @@ param(
     [Parameter(Mandatory)][string]$CliReceipt,
     [Parameter(Mandatory)][string]$TestReceipt,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedProductSource,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTestSource
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTestSource,
+    [Parameter(Mandatory)][string]$EvidenceDirectory
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_ACTIONS -cne 'true') {
     throw 'Requires a disposable GitHub-hosted Windows runner'
+}
+$evidence=Get-Item -LiteralPath $EvidenceDirectory
+if (!$evidence.PSIsContainer -or ($evidence.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+    $evidence.Parent.FullName -ine (Get-Item -LiteralPath $env:RUNNER_TEMP).FullName -or
+    $evidence.Name -cnotmatch '^w29-openssh-evidence-[0-9]+-[0-9]+$') {
+    throw 'Evidence path outside qualified runner-owned scope'
 }
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=[Security.Principal.WindowsPrincipal]::new($identity)
@@ -71,6 +78,7 @@ foreach($selector in $selectors) {
     $code=$LASTEXITCODE
     [IO.File]::WriteAllLines($log,[string[]]$lines,[Text.UTF8Encoding]::new($false))
     $pass=$code -eq 0 -and @($lines -cmatch '^running 1 test$').Count -eq 1 -and @($lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -eq 1
+    Copy-Item -LiteralPath $log -Destination (Join-Path $evidence.FullName ($selector+'.log')) -ErrorAction Stop
     $rows += [ordered]@{ selector=$selector; exit=$code; pass=$pass; log_sha256=(Get-FileHash -LiteralPath $log -Algorithm SHA256).Hash }
 }
 $summary=[ordered]@{
@@ -82,4 +90,5 @@ $summary=[ordered]@{
     pass=(@($rows | Where-Object { !$_.pass }).Count -eq 0)
 }
 $summary | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $root 'receipt.json') -Encoding UTF8
+Copy-Item -LiteralPath (Join-Path $root 'receipt.json') -Destination (Join-Path $evidence.FullName 'receipt.json') -ErrorAction Stop
 if (!$summary.pass) { exit 1 }

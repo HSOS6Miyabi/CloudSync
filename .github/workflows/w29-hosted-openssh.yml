@@ -1,0 +1,143 @@
+name: W29 isolated Windows OpenSSH
+on:
+  push:
+    branches: [review/w29-hosted-openssh-exact-r1]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: w29-hosted-openssh-exact
+  cancel-in-progress: false
+jobs:
+  real-openssh:
+    if: github.ref == 'refs/heads/review/w29-hosted-openssh-exact-r1'
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: --cfg reqwest_unstable
+      PRODUCT_BASE: 1c10a18004c35e000520fd51dd0d6da520195a70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Qualify existing disposable Windows OpenSSH before compiling
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $evidence=Join-Path $env:RUNNER_TEMP ('w29-openssh-evidence-'+$env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT)
+          if (Test-Path -LiteralPath $evidence) { throw 'Unexpected existing evidence folder' }
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          "CS_W29_EVIDENCE=$evidence" >> $env:GITHUB_ENV
+          $proof=[ordered]@{ qualified=$false; source=$env:GITHUB_SHA; product_base=$env:PRODUCT_BASE; binaries=@() }
+          try {
+            if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Not qualified disposable Windows x64 runner' }
+            $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+            $principal=[Security.Principal.WindowsPrincipal]::new($identity)
+            if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+              $env:USERNAME -cnotmatch '^[a-zA-Z0-9_-]+$' -or $identity.Name -ine ($env:COMPUTERNAME+'\'+$env:USERNAME)) {
+              throw 'Not qualified disposable local administrator'
+            }
+            $head=(& git rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout source mismatch' }
+            & git merge-base --is-ancestor $env:PRODUCT_BASE $head
+            if ($LASTEXITCODE -ne 0) { throw 'Product source ancestry mismatch' }
+            $changed=@(& git diff --name-only $env:PRODUCT_BASE $head)
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot compare product closure' }
+            $allowed=@('.github/workflows/w29-hosted-openssh.yml','tests/w29_openssh_hosted_prebuilt.ps1','tests/w29_sftp_acceptance.rs')
+            if (@(Compare-Object -ReferenceObject ($allowed | Sort-Object) -DifferenceObject ($changed | Sort-Object)).Count) {
+              throw 'Expected only exact test/workflow changes from accepted product base'
+            }
+            foreach ($name in @('sshd.exe','sftp-server.exe','ssh-keygen.exe')) {
+              $f=Get-Item -LiteralPath (Join-Path $env:SystemRoot "System32\OpenSSH\$name")
+              $sig=Get-AuthenticodeSignature -FilePath $f.FullName
+              if (!$f.Exists -or $f.PSIsContainer -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
+                throw 'Existing OpenSSH binary not qualified'
+              }
+              $proof.binaries += [ordered]@{ name=$name; sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash; version=$f.VersionInfo.FileVersion }
+            }
+            $proof.qualified=$true
+          } finally {
+            $proof | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $evidence 'preflight.json') -Encoding utf8
+          }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc
+          save-if: 'false'
+      - name: Compile only targeted Release integration test and its ordinary CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $source=(& git rev-parse HEAD).Trim()
+          $common=@('--locked','--release','--target','x86_64-pc-windows-msvc','-p','cloudsync','--features','cloudsync/webdav-http3','--message-format=json')
+          function Invoke-CompilerJson([string]$Operation, [string[]]$Targets) {
+            $lines=@(& cargo $Operation @common @Targets 2>&1 | ForEach-Object { $_.ToString() })
+            $code=$LASTEXITCODE
+            if ($code -ne 0) {
+              $lines | Select-Object -Last 80 | Set-Content -LiteralPath (Join-Path $env:CS_W29_EVIDENCE 'compiler-failure.log') -Encoding utf8
+              throw "Targeted Cargo $Operation failed with $code"
+            }
+            foreach ($line in $lines) {
+              if (!$line.StartsWith('{')) { continue }
+              try { $item=ConvertFrom-Json -InputObject $line -ErrorAction Stop } catch { continue }
+              if ($item.reason -eq 'compiler-artifact' -and $item.executable) { $item }
+            }
+          }
+          function Select-Executable([object[]]$Artifacts,[string]$Name,[string]$Kind,[bool]$Test) {
+            @($Artifacts | Where-Object { $_.target.name -ceq $Name -and $_.target.kind -contains $Kind -and $_.profile.test -eq $Test -and $_.profile.opt_level -eq '3' })
+          }
+          function Save-ArtifactReceipt($Artifact,[string]$Name) {
+            $f=Get-Item -LiteralPath $Artifact.executable
+            $boundRoot=(Resolve-Path -LiteralPath 'target/x86_64-pc-windows-msvc/release').Path.TrimEnd('\')+'\'
+            if (!$f.Exists -or $f.PSIsContainer -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                !$f.FullName.StartsWith($boundRoot,[StringComparison]::OrdinalIgnoreCase)) { throw 'Compiler executable escaped exact target' }
+            [ordered]@{
+              source=$source; product_base=$env:PRODUCT_BASE; path=$f.FullName
+              sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash; bytes=$f.Length
+              target=$Artifact.target.name; kind=$Artifact.target.kind; profile_test=$Artifact.profile.test
+              opt_level=$Artifact.profile.opt_level; fresh=$Artifact.fresh
+            } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $env:CS_W29_EVIDENCE $Name) -Encoding utf8
+          }
+          $artifacts=@(Invoke-CompilerJson 'test' @('--test','w29_sftp_acceptance','--no-run'))
+          $tests=@(Select-Executable $artifacts 'w29_sftp_acceptance' 'test' $true)
+          if ($tests.Count -ne 1) { throw 'Missing unique exact Release integration executable' }
+          $bins=@(Select-Executable $artifacts 'cloudsync' 'bin' $false)
+          $additionalBinBuild=$false
+          if (!$bins.Count) {
+            $additionalBinBuild=$true
+            $bins=@(Select-Executable @(Invoke-CompilerJson 'build' @('--bin','cloudsync')) 'cloudsync' 'bin' $false)
+          }
+          if ($bins.Count -ne 1) { throw 'Missing unique ordinary Release CLI executable' }
+          Save-ArtifactReceipt $tests[0] 'test-artifact.json'
+          Save-ArtifactReceipt $bins[0] 'cli-artifact.json'
+          . ./windows/installer/Assert-TransportCapabilities.ps1
+          Assert-ShippingTransportAgent $bins[0].executable
+          [ordered]@{ source=$source; targeted_test_compile=$true; additional_bin_build=$additionalBinBuild; shipping_transport=$true } |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:CS_W29_EVIDENCE 'build-result.json') -Encoding utf8
+      - name: Run three exact real OpenSSH acceptance selectors
+        shell: pwsh
+        run: |
+          $source=(& git rev-parse HEAD).Trim()
+          & ./tests/w29_openssh_hosted_prebuilt.ps1 -CliReceipt (Join-Path $env:CS_W29_EVIDENCE 'cli-artifact.json') -TestReceipt (Join-Path $env:CS_W29_EVIDENCE 'test-artifact.json') -ExpectedProductSource $source -ExpectedTestSource $source -EvidenceDirectory $env:CS_W29_EVIDENCE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve only test evidence (never synthetic keys or fixture trees)
+        if: always() && env.CS_W29_EVIDENCE != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: w29-real-openssh-evidence
+          path: |
+            ${{ env.CS_W29_EVIDENCE }}/preflight.json
+            ${{ env.CS_W29_EVIDENCE }}/cli-artifact.json
+            ${{ env.CS_W29_EVIDENCE }}/test-artifact.json
+            ${{ env.CS_W29_EVIDENCE }}/build-result.json
+            ${{ env.CS_W29_EVIDENCE }}/compiler-failure.log
+            ${{ env.CS_W29_EVIDENCE }}/receipt.json
+            ${{ env.CS_W29_EVIDENCE }}/w29_sftp_openssh_*.log
+            ${{ env.CS_W29_EVIDENCE }}/w29_sftp_disconnect_reconnect_and_identity_change_rejection.log
+          if-no-files-found: error
