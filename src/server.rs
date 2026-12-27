@@ -2261,6 +2261,115 @@ fn ordinary_server_fresh_restore_private_history_owner_and_receipt()->Result<()>
 }
 #[cfg(all(test,windows))]
 #[test]
+fn ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original()->Result<()>{
+    use crate::managed_local_security as security;
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
+    let prior=b"owned tagged corrupt stage source";let current=b"owned tagged corrupt stage old visible";
+    security::fixture_create_owned_server_import(&t,prior)?;
+    let live=root.join("item.bin");let neighbor=root.join("neighbor.bin");fs::write(&neighbor,b"owned neighbor")?;
+    let neighbor_id=security::identity(&neighbor,false)?;
+    let server=Server::open(&root,&state,"owned-tagged-corrupt-stage-fixture".into())?;
+    let (initial,epoch)={let db=server.db.lock().unwrap();(db.entry("item.bin")?,db.epoch()?)};
+    let data=manifest(&current[..])?;
+    let m=Mutation{id:digest(b"owned tagged corrupt stage seed"),path:"item.bin".into(),epoch:epoch.clone(),basis:initial.revision,entry:data.entry()};
+    let u=Upload{mutation:m.clone(),manifest:data};
+    let missing=server.prepare_upload(u.clone())?;
+    for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&current[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+    server.commit_mutation(m)?;
+    let current_id=security::identity(&live,false)?;let current_acl=security::acl_fingerprint(&live)?;
+    let absent=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+    // The production preparation sequence, cut only between the existing
+    // durable tagged prepare() and apply(). No forged DB row or injected hook.
+    let (q,p,seq,original_path,original_id,original_acl,stage,stage_id,backup,archive)={
+        let mut db=server.db.lock().unwrap();
+        db.recover(&server.w)?;
+        let head=db.entry("item.bin")?;let seq=db.seq()?;
+        let versions=crate::storage::list(&db,Some("item.bin"),None,16)?;
+        ensure!(versions.len()==1&&versions[0].entry.hash==digest(prior),"tagged restart seed history differs");
+        let original=&versions[0];
+        let original_path=server.w.work.join(format!("retired-{}",original.id));
+        let original_id=security::identity(&original_path,false)?;
+        let original_acl=security::acl_fingerprint(&original_path)?;
+        let q=RestoreQuery{id:original.id.clone(),operation:digest(b"owned tagged corrupt stage operation"),epoch:db.epoch()?,basis:head.revision,path:Some("item.bin".into())};
+        q.validate(&db.epoch()?)?;
+        ensure!(db.restore_receipt(&q)?.is_none(),"tagged restart receipt already exists");
+        let version=crate::storage::version(&db,&q.id)?;
+        ensure!(q.path.as_deref().unwrap_or(version.path.as_str())=="item.bin","tagged restart target differs");
+        let m=Mutation{id:q.operation.clone(),path:"item.bin".into(),epoch:q.epoch.clone(),basis:q.basis,entry:version.entry.clone()};
+        // The cached model key is unpadded hexadecimal; the independently
+        // inspected native identity is fixed-width. Compare numeric volume
+        // and FileID only in this test, without changing either contract.
+        let parts=|id:&str|->Option<(u32,u64)>{
+            let (volume,file)=id.split_once(':')?;
+            let hex=|s:&str,max:usize|!s.is_empty()&&s.len()<=max&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'));
+            if !hex(volume,8)||!hex(file,16){return None;}
+            Some((u32::from_str_radix(volume,16).ok()?,u64::from_str_radix(file,16).ok()?))
+        };
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT};
+        // Hold the same ordinary file read-share-only while validating the
+        // indexed model entry. Native identity before/after must remain exact.
+        let held=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&live)?;
+        let held_id=security::locked_id(&held)?;
+        ensure!(held_id==current_id,"tagged restart held previous identity differs");
+        let old=server.validate_mutation(&m,&db)?;
+        ensure!(old.kind=="file"&&parts(&old.file_key).is_some_and(|x|Some(x)==parts(&held_id))&&!old.same(&version.entry),"tagged restart previous model identity differs");
+        ensure!(security::locked_id(&held)?==held_id,"tagged restart held previous identity changed");
+        drop(held);
+        ensure!(security::identity(&live,false)?==current_id,"tagged restart visible previous identity changed");
+        crate::storage::check_live(&db,&server.storage,old.size,version.entry.size)?;
+        let reservation=server.staging_gate.lock().unwrap();
+        crate::storage::check_stage(&server.w,&server.storage,0,version.entry.size)?;
+        let stage_name=format!("restore-{}",new_id());let stage=server.w.work.join(&stage_name);
+        let mut source=crate::storage::download_file(&server.w,&version)?;
+        copy_restore_stage_file(&server.w,&stage,&mut source,&version.entry,true)?;drop(reservation);
+        verify_file(&stage,&version.entry)?;sync_dir(&server.w.work)?;drop(source);
+        let p=Pending{apply:Apply{path:"item.bin".into(),old,new:version.entry,stage:stage_name,backup:format!("retired-{}",new_id())},mutation:Some(m)};
+        let backup=server.w.work.join(&p.apply.backup);
+        let history_id=crate::storage::independent_history_id(&p.apply.backup).context("tagged restart archive identity unavailable")?;
+        let archive=server.w.work.join(format!("retired-{history_id}"));
+        let stage_id=security::identity(&stage,false)?;
+        ensure!(absent(&backup)&&absent(&archive)&&stage_id!=current_id&&stage_id!=original_id&&fs::read(&stage)?==prior,"tagged restart cut point differs");
+        db.prepare_restore(&p,&q)?;
+        let saved=db.pending()?.context("tagged restart prepared journal absent")?;
+        ensure!(serde_json::to_vec(&saved)?==serde_json::to_vec(&p)?&&db.restore_receipt(&q)?.is_none()&&db.seq()?==seq,"tagged restart durable preparation differs");
+        (q,p,seq,original_path,original_id,original_acl,stage,stage_id,backup,archive)
+    };
+    ensure!(security::identity(&live,false)?==current_id&&security::acl_fingerprint(&live)?==current_acl&&fs::read(&live)?==current&&absent(&backup)&&absent(&archive),"tagged restart cut point mutated visible or history");
+    // Prepare was real and the stage had verified target content. Emulate
+    // offline corruption of exactly this newly created fixture leaf, without
+    // replacing its identity or modifying any real workspace.
+    let stage_acl=security::acl_fingerprint(&stage)?;
+    drop(server);
+    let mut corrupt=prior.to_vec();
+    corrupt[0]^=1;
+    {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let mut held=OpenOptions::new().read(true).write(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&stage)?;
+        ensure!(security::locked_id(&held)?==stage_id,"tagged corrupt stage original identity differs");
+        held.write_all(&corrupt)?;held.sync_all()?;
+        ensure!(security::locked_id(&held)?==stage_id,"tagged corrupt stage identity changed");
+    }
+    ensure!(security::identity(&stage,false)?==stage_id&&security::acl_fingerprint(&stage)?==stage_acl&&fs::read(&stage)?==corrupt&&verify_file(&stage,&p.apply.new).is_err(),"tagged corrupt stage failure precondition differs");
+    let w=Workspace::open(&root,&state)?;
+    let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+    let saved=db.pending()?.context("tagged corrupt stage reopened journal absent")?;
+    ensure!(serde_json::to_vec(&saved)?==serde_json::to_vec(&p)?&&db.restore_receipt(&q)?.is_none()&&db.seq()?==seq,"tagged corrupt stage durable preparation differs");
+    let err=db.recover(&w).expect_err("corrupt staged restore must not return success");
+    ensure!(format!("{err:#}").contains("tagged restore recovery retained unchanged prior file and pending stage"),"tagged corrupt stage recovery did not retain pending");
+    let saved=db.pending()?.context("tagged corrupt stage pending lost")?;
+    ensure!(serde_json::to_vec(&saved)?==serde_json::to_vec(&p)?&&db.restore_receipt(&q)?.is_none()&&db.seq()?==seq&&crate::storage::list(&db,Some("item.bin"),None,16)?.len()==1,"tagged corrupt stage changed journal or history");
+    ensure!(security::identity(&live,false)?==current_id&&security::acl_fingerprint(&live)?==current_acl&&fs::read(&live)?==current,"tagged corrupt stage changed prior visible file");
+    ensure!(security::identity(&stage,false)?==stage_id&&security::acl_fingerprint(&stage)?==stage_acl&&fs::read(&stage)?==corrupt&&absent(&backup)&&absent(&archive),"tagged corrupt stage bytes, identity or archive changed");
+    ensure!(security::identity(&original_path,false)?==original_id&&security::acl_fingerprint(&original_path)?==original_acl&&fs::read(&original_path)?==prior&&security::identity(&neighbor,false)?==neighbor_id&&fs::read(&neighbor)?==b"owned neighbor","tagged corrupt stage changed history or neighbor");
+    drop(db);drop(w);t.disable_cleanup(false);Ok(())
+}
+#[cfg(all(test,windows))]
+#[test]
 fn ordinary_server_tagged_restore_restart_before_private_history()->Result<()>{
     use crate::managed_local_security as security;
     use std::io::Read;
