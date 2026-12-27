@@ -88,7 +88,34 @@ impl NativeProgressServer{
     }
 }
 impl Drop for NativeProgressServer{fn drop(&mut self){let _=self.finish();}}
-fn native_progress_fixture()->(NativeProgressServer,Server,String){
+#[derive(Clone)]
+struct ExpectedProgressCommit{epoch:String,basis:u64,hash:String,size:u64}
+#[derive(Default)]
+struct ProgressCommitFault{expected:Option<ExpectedProgressCommit>,captured:Option<cloudsync::index::Mutation>,refused:usize,invalid:bool}
+type OwnedProgressFault=std::sync::Arc<std::sync::Mutex<ProgressCommitFault>>;
+// Test-only, pre-handler refusal of the single explicitly armed, locally
+// authenticated synthetic mutation. No production middleware is replaced.
+async fn refuse_owned_progress_commit(axum::extract::State(gate):axum::extract::State<OwnedProgressFault>,req:axum::extract::Request,next:axum::middleware::Next)->axum::response::Response{
+    use axum::response::IntoResponse;
+    use axum::http::{header::AUTHORIZATION,Method,StatusCode};
+    let expected=gate.lock().unwrap().expected.clone();
+    let exact_route=req.method()==Method::POST&&req.uri().path_and_query().is_some_and(|p|p.as_str()=="/v1/commit");
+    let authorized=req.headers().get(AUTHORIZATION).and_then(|h|h.to_str().ok()).is_some_and(|h|h==format!("Bearer {TOKEN}"));
+    let Some(expected)=expected.filter(|_|exact_route&&authorized)else{return next.run(req).await};
+    let parsed=axum::body::to_bytes(req.into_body(),16*1024).await.ok()
+        .and_then(|body|serde_json::from_slice::<cloudsync::index::Mutation>(&body).ok());
+    let mut observed=gate.lock().unwrap();
+    let Some(m)=parsed.filter(|m|m.path=="sample.bin"&&valid_hash(&m.id)&&m.epoch==expected.epoch&&m.basis==expected.basis&&m.entry.kind=="file"&&m.entry.size==expected.size&&m.entry.hash==expected.hash)else{
+        observed.invalid=true;return (StatusCode::BAD_REQUEST,"owned progress fixture mismatch").into_response()
+    };
+    // Every matching retry is refused as well, and would fail the exact count
+    // assertion below. Do not pass an armed mutation into the commit handler.
+    observed.refused+=1;
+    if observed.captured.is_none(){observed.captured=Some(m)}
+    (StatusCode::CONFLICT,"owned pre-handler progress refusal").into_response()
+}
+fn native_progress_fixture()->(NativeProgressServer,Server,String){native_progress_fixture_with_fault(None)}
+fn native_progress_fixture_with_fault(fault:Option<OwnedProgressFault>)->(NativeProgressServer,Server,String){
     let scratch=tempfile::tempdir().unwrap();let root=scratch.path().join("server");fs::create_dir(&root).unwrap();
     let server=Server::open(&root,&scratch.path().join("state"),TOKEN.into()).unwrap();let hosted=server.clone();
     // Bind synchronously; this exact socket is then moved to the owned thread.
@@ -97,7 +124,9 @@ fn native_progress_fixture()->(NativeProgressServer,Server,String){
     let (stop,done)=tokio::sync::oneshot::channel();
     let thread=std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async{
         let listener=tokio::net::TcpListener::from_std(listener).unwrap();
-        axum::serve(listener,hosted.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        let router=hosted.router();
+        let router=if let Some(gate)=fault{router.layer(axum::middleware::from_fn_with_state(gate,refuse_owned_progress_commit))}else{router};
+        axum::serve(listener,router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
     }));
     (NativeProgressServer{scratch,stop:Some(stop),thread:Some(thread)},server,url)
 }
@@ -115,6 +144,10 @@ fn drain_native_progress(mut reader:impl std::io::Read)->std::io::Result<(Vec<u8
 // Exact ordinary Native CLI wire capture; no ambient profile, proxies, user
 // config or credentials. All mutable destinations live under owned scratch.
 fn ordinary_native_progress_once(root:&Path,state:&Path,url:&str,home:&Path)->Vec<serde_json::Value>{
+    let(status,events)=ordinary_native_progress_capture(root,state,url,home);
+    assert!(status.success(),"owned ordinary native CLI pass failed");events
+}
+fn ordinary_native_progress_capture(root:&Path,state:&Path,url:&str,home:&Path)->(std::process::ExitStatus,Vec<serde_json::Value>){
     use std::process::Stdio;
     assert!(url.starts_with("http://127.0.0.1:"));
     let mut command=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
@@ -144,13 +177,14 @@ fn ordinary_native_progress_once(root:&Path,state:&Path,url:&str,home:&Path)->Ve
         let out=out.join();let err=err.join();(status,out,err)
     });
     let status=status.unwrap();let(stdout,out_overflow)=out.unwrap().unwrap();let(_,err_overflow)=err.unwrap().unwrap();
-    assert!(status.success(),"owned ordinary native CLI pass failed");
     assert!(!out_overflow&&!err_overflow,"owned CLI output exceeded bound");
     let stdout=String::from_utf8(stdout).unwrap();
-    stdout.lines().filter_map(|line|line.strip_prefix("TRANSFER "))
-        .map(|line|serde_json::from_str(line).unwrap()).collect()
+    let events=stdout.lines().filter_map(|line|line.strip_prefix("TRANSFER "))
+        .map(|line|serde_json::from_str(line).unwrap()).collect();
+    (status,events)
 }
-fn assert_ordinary_native_progress(events:&[serde_json::Value],direction:&str,total:u64){
+fn assert_ordinary_native_progress(events:&[serde_json::Value],direction:&str,total:u64){assert_ordinary_native_terminal(events,direction,total,"complete")}
+fn assert_ordinary_native_terminal(events:&[serde_json::Value],direction:&str,total:u64,terminal:&str){
     assert!(events.len()>=3,"expected start, positive progress and terminal");
     let mut prior=0;
     for(index,event)in events.iter().enumerate(){
@@ -161,10 +195,10 @@ fn assert_ordinary_native_progress(events:&[serde_json::Value],direction:&str,to
         assert_eq!(event["total_bytes"].as_u64(),Some(total));
         let done=event["completed_bytes"].as_u64().expect("logical bytes");
         assert!(done>=prior&&done<=total,"nonmonotonic or overflowing logical progress");
-        let expected=if index==0{"start"}else if index+1==events.len(){"complete"}else{"progress"};
+        let expected=if index==0{"start"}else if index+1==events.len(){terminal}else{"progress"};
         assert_eq!(event["phase"].as_str(),Some(expected),"unexpected phase or duplicated terminal");
         if expected=="start"{assert_eq!(done,0)}
-        else if expected=="complete"{assert_eq!(done,total);assert_eq!(prior,total)}
+        else if expected==terminal{assert_eq!(done,total);assert_eq!(prior,total)}
         else{assert!(done>prior,"duplicate progress event")}
         prior=done;
     }
@@ -202,6 +236,35 @@ fn ordinary_native_loopback_progress_positive_and_noop(){
     assert!(get(&left,"sample.bin")==get(&right,"sample.bin"),"final local bytes differ");
     assert!(s.db.lock().unwrap().pending().unwrap().is_none());
     assert!(hosted.finish(),"owned Native progress server did not join naturally");
+}
+#[test]
+fn ordinary_native_progress_prehandler_commit_refusal_preserves_prior(){
+    let gate=OwnedProgressFault::default();
+    let(mut hosted,s,url)=native_progress_fixture_with_fault(Some(gate.clone()));
+    let home=hosted.scratch.path().join("native-progress-fault-home");fs::create_dir(&home).unwrap();
+    let root=hosted.scratch.path().join("native-progress-fault-client");fs::create_dir(&root).unwrap();
+    let state=hosted.scratch.path().join("native-progress-fault-index");
+    let prior=vec![0x15;2*MAX_CHUNK+33];let proposed=vec![0x91;2*MAX_CHUNK+61];
+    put(&root,"sample.bin",&prior);
+    assert_ordinary_native_progress(&ordinary_native_progress_once(&root,&state,&url,&home),"upload",prior.len() as u64);
+    assert!(get(&s.w.root,"sample.bin")==prior,"seed remote bytes differ");
+    let old_physical=s.w.inspect("sample.bin",None,true).unwrap().file_key;
+    assert!(!old_physical.is_empty(),"seed physical identity unknown");
+    let(epoch,sequence,old)={let db=s.db.lock().unwrap();assert!(db.pending().unwrap().is_none());(db.epoch().unwrap(),db.seq().unwrap(),db.entry("sample.bin").unwrap())};
+    gate.lock().unwrap().expected=Some(ExpectedProgressCommit{epoch:epoch.clone(),basis:old.revision,hash:digest(&proposed),size:proposed.len() as u64});
+    put(&root,"sample.bin",&proposed);
+    let(status,events)=ordinary_native_progress_capture(&root,&state,&url,&home);
+    assert!(!status.success(),"pre-handler refusal was reported as success");
+    assert_ordinary_native_terminal(&events,"upload",proposed.len() as u64,"error");
+    let mutation={let fault=gate.lock().unwrap();assert!(!fault.invalid&&fault.refused==1,"unexpected or repeated armed commit");fault.captured.clone().expect("armed mutation missing")};
+    assert!(get(&s.w.root,"sample.bin")==prior,"refused mutation changed prior bytes");
+    assert!(s.w.inspect("sample.bin",None,true).unwrap().file_key==old_physical,"refused mutation changed prior identity");
+    {let db=s.db.lock().unwrap();let current=db.entry("sample.bin").unwrap();
+        assert!(current.same(&old)&&current.revision==old.revision&&db.epoch().unwrap()==epoch&&db.seq().unwrap()==sequence,"refused mutation changed indexed prior");
+        assert!(db.receipt(&mutation).unwrap().is_none()&&db.pending().unwrap().is_none(),"pre-handler refusal produced receipt or pending publication");}
+    assert!(get(&root,"sample.bin")==proposed,"failed transfer changed local source");
+    // Remain armed through natural shutdown; no manual stage disposal or retry.
+    assert!(hosted.finish(),"owned Native progress fault server did not join naturally");
 }
 #[test]
 fn offline_and_conflict(){
