@@ -132,12 +132,28 @@ enum JointDiagKind{Conflict(String),Failure(String)}
 #[derive(Clone,Debug)]
 struct JointDiagnosticRecord{kind:JointDiagKind,source:String}
 #[cfg(any(windows,test))]
-fn joint_indexed_source(indexed:&Entry,observed:&Entry,physical:(u64,u64),raw:&[u8])->Option<String>{
-    if indexed.kind!="file"||!indexed.valid()||!observed.valid()||indexed.object_id.is_empty()||
-        indexed.object_id!=observed.object_id||indexed.revision!=observed.revision||!indexed.same(observed)||
-        indexed.file_key!=format!("{:x}:{:x}",physical.0,physical.1)||physical.0==0||physical.1==0||
-        raw.is_empty()||raw.len()>4096{return None}
-    Some(digest(&serde_json::to_vec(&(physical,raw,indexed)).ok()?))
+fn joint_indexed_source(epoch:&str,base:&Entry,remote:&Entry,local:&Entry,observed:&Entry,physical:(u64,u64),raw:&[u8],in_sync:bool)->Option<String>{
+    let physical_key=local.file_key.split_once(':').and_then(|(v,f)|Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(f,16).ok()?)));
+    let same_object=|other:&Entry|other.valid()&&base.same(other)&&base.object_id==other.object_id&&base.revision==other.revision;
+    if !in_sync||epoch.is_empty()||base.kind!="file"||!base.valid()||base.object_id.is_empty()||base.revision==0||
+        !same_object(remote)||!same_object(local)||!same_object(observed)||physical_key!=Some(physical)||
+        physical.0==0||physical.1==0||raw.is_empty()||raw.len()>4096{return None}
+    // Wire Entry intentionally omits the host-specific file key. Only the
+    // durable observed local row supplies it; the remote baseline is content
+    // and object/version evidence, never a physical local identity.
+    Some(digest(&serde_json::to_vec(&(epoch,physical,raw,base.wire())).ok()?))
+}
+#[cfg(any(windows,test))]
+fn joint_source_snapshot(db:&rusqlite::Connection,path:&str)->Result<Option<(String,Entry,Entry,Entry)>>{
+    use rusqlite::OptionalExtension;
+    let row:Option<(String,String,String,String)>=db.prepare_cached(
+        "SELECT m.value,b.entry,r.entry,l.entry FROM client_entries b
+         JOIN client_entries r ON r.scope=1 AND r.path=b.path
+         JOIN client_entries l ON l.scope=2 AND l.path=b.path
+         JOIN meta m ON m.key='remote_epoch' WHERE b.scope=0 AND b.path=?1")?
+        .query_row([path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let Some((epoch,b,r,l))=row else{return Ok(None)};
+    Ok(Some((epoch,serde_json::from_str(&b)?,serde_json::from_str(&r)?,serde_json::from_str(&l)?)))
 }
 #[cfg(test)]
 mod joint_indexed_source_tests{
@@ -184,19 +200,45 @@ mod joint_indexed_source_tests{
     use super::*;
     #[test]
     fn joint_source_requires_exact_committed_native_identity(){
-        let current=Entry{kind:"file".into(),hash:"a".repeat(64),size:1,revision:7,
+        let local=Entry{kind:"file".into(),hash:"a".repeat(64),size:1,revision:7,
             object_id:"actual-object".into(),file_key:"4:5".into(),..Entry::default()};
+        let wire=local.wire();assert!(wire.file_key.is_empty());
         let raw=b"bound placeholder identity";
-        let tag=joint_indexed_source(&current,&current,(4,5),raw).unwrap();
-        assert_ne!(tag,joint_indexed_source(&current,&current,(4,5),b"changed raw identity").unwrap());
-        assert!(joint_indexed_source(&current,&Entry{revision:8,..current.clone()},(4,5),raw).is_none());
-        assert!(joint_indexed_source(&current,&Entry{object_id:"same bytes new object".into(),..current.clone()},(4,5),raw).is_none());
-        assert!(joint_indexed_source(&current,&current,(4,6),raw).is_none());
-        let no_key=Entry{file_key:String::new(),..current.clone()};
-        assert!(joint_indexed_source(&no_key,&current,(4,5),raw).is_none());
-        let unknown=Entry{object_id:String::new(),..current.clone()};
-        assert!(joint_indexed_source(&unknown,&unknown,(4,5),raw).is_none());
-        assert!(joint_indexed_source(&current,&current,(4,5),b"").is_none());
+        let source=|remote:&Entry,local:&Entry,observed:&Entry,physical,raw:&[u8]|{
+            joint_indexed_source("epoch-a",&wire,remote,local,observed,physical,raw,true)
+        };
+        let tag=source(&wire,&local,&wire,(4,5),raw).unwrap();
+        assert_ne!(tag,source(&wire,&local,&wire,(4,5),b"changed raw identity").unwrap());
+        assert_ne!(Some(tag.clone()),joint_indexed_source("epoch-b",&wire,&wire,&local,&wire,(4,5),raw,true));
+        assert!(source(&Entry{revision:8,..wire.clone()},&local,&wire,(4,5),raw).is_none());
+        assert!(source(&wire,&local,&Entry{object_id:"same bytes new object".into(),..wire.clone()},(4,5),raw).is_none());
+        assert!(source(&wire,&local,&wire,(4,6),raw).is_none());
+        assert!(source(&wire,&wire,&wire,(4,5),raw).is_none());
+        assert!(source(&wire,&Entry{revision:8,..local.clone()},&wire,(4,5),raw).is_none());
+        assert!(source(&wire,&Entry{object_id:String::new(),..local.clone()},&wire,(4,5),raw).is_none());
+        assert!(source(&wire,&local,&wire,(4,5),b"").is_none());
+        assert!(joint_indexed_source("epoch-a",&wire,&wire,&local,&wire,(4,5),raw,false).is_none());
+    }
+    #[test]
+    fn joint_source_snapshot_binds_real_wire_and_observed_rows()->Result<()>{
+        let temp=tempfile::tempdir()?;let db=Index::open(&temp.path().join("index.db"),temp.path())?;
+        let local=Entry{kind:"file".into(),hash:"a".repeat(64),size:1,revision:7,
+            object_id:"actual-object".into(),file_key:"4:5".into(),..Entry::default()};
+        let wire=local.wire();assert!(wire.file_key.is_empty());
+        let remote=crate::model::Entries::from([("file.bin".into(),wire.clone())]);
+        db.save_remote(&crate::model::Entries::new(),&remote,"epoch-a",7)?;
+        db.save_reconciled("file.bin",&wire,Some(&local))?;
+        let (epoch,base,remote_row,local_row)=joint_source_snapshot(&db.db,"file.bin")?.unwrap();
+        assert_eq!(epoch,"epoch-a");assert!(base.file_key.is_empty()&&remote_row.file_key.is_empty());
+        let raw=b"native-raw-identity";
+        assert!(joint_indexed_source(&epoch,&base,&remote_row,&local_row,&wire,(4,5),raw,true).is_some());
+        assert!(joint_indexed_source(&epoch,&base,&remote_row,&local_row,&wire,(4,5),raw,false).is_none());
+        assert!(joint_source_snapshot(&db.db,"missing.bin")?.is_none());
+        let replacement=Entry{file_key:"4:6".into(),..local.clone()};
+        db.save_reconciled("file.bin",&wire,Some(&replacement))?;
+        let (epoch,base,remote_row,local_row)=joint_source_snapshot(&db.db,"file.bin")?.unwrap();
+        assert!(joint_indexed_source(&epoch,&base,&remote_row,&local_row,&wire,(4,5),raw,true).is_none());
+        Ok(())
     }
 }
 
@@ -948,10 +990,10 @@ impl Client{
         let path=self.w.path(rel).ok()?;
         let lease=self.cloud.as_ref()?.joint_root_lease(&self.w.root)?;
         let observed=lease.native_placeholder(&path,rel)?;
-        let indexed=crate::clientdb::entry(&self.db.db,0,rel).ok()?;
+        let (epoch,base,remote,local)=joint_source_snapshot(&self.db.db,rel).ok()??;
         // No filesystem fallback. Content identity, object identity and actual
         // local file key must bind the current committed observation.
-        let source=joint_indexed_source(&indexed,&observed.entry,observed.physical,&observed.identity)?;
+        let source=joint_indexed_source(&epoch,&base,&remote,&local,&observed.entry,observed.physical,&observed.identity,observed.in_sync)?;
         lease.current_identity()?;
         Some(source)
     }
@@ -988,9 +1030,10 @@ impl Client{
             let current=||{
                 if current_root.is_none()||lease.current_identity()!=current_root{return false}
                 let Some(now)=lease.native_placeholder(&path,&rel) else{return false};
-                if now.physical!=item.physical||now.identity!=item.identity||now.excluded!=item.excluded{return false}
-                let Ok(indexed)=crate::clientdb::entry(&db.db,0,&rel) else{return false};
-                joint_indexed_source(&indexed,&now.entry,now.physical,&now.identity).as_ref()==Some(&source_tag)
+                if now.physical!=item.physical||now.identity!=item.identity||now.excluded!=item.excluded||now.in_sync!=item.in_sync{return false}
+                let Ok(Some((observed_epoch,base,remote,local)))=joint_source_snapshot(&db.db,&rel) else{return false};
+                if observed_epoch!=epoch{return false}
+                joint_indexed_source(&observed_epoch,&base,&remote,&local,&now.entry,now.physical,&now.identity,now.in_sync).as_ref()==Some(&source_tag)
             };
             let Some(joint)=self.joint.as_mut() else{return};
             let _=joint.publish_checked_item(&self.w.root,&self.w.state,epoch,&rel,&source_tag,&item,&badge,&current);
