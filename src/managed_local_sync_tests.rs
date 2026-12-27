@@ -22,6 +22,28 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
  "native-deployment-status-a"=>ManagedSession::open(&a).unwrap().native_preview_deployment_status().unwrap(),
+ "gated-preview-session-revocation-a"=>{
+  use super::resident_owner::{ItemRequest,ItemApproval,ResidentPreviewHost,RevocationGate};
+  struct NoApproval;
+  impl ResidentPreviewHost for NoApproval{
+   fn current_approval(&self,_:&ItemRequest)->Option<ItemApproval>{panic!("status-only fixture reached a renderer")}
+  }
+  let gate=RevocationGate::new();
+  let session=ManagedSession::open_with_preview_host_and_gate(&a,Box::new(NoApproval),gate.clone()).unwrap();
+  let before=session.execute(Action::List).unwrap();
+  assert_eq!(session.packed_preview_capabilities().unwrap()["native_worker_status"],"item_authorization_required");
+  assert_eq!(session.native_preview_deployment_status().unwrap()["image_previews_available"],true);
+  assert_eq!(session.inspect_preview_pack_summary().unwrap()["pack_generation"],0);
+  gate.revoke();
+  let denied=[session.native_preview_deployment_status(),session.packed_preview_capabilities(),session.inspect_preview_pack_summary(),
+   session.read_packed_preview_json("never-read.png")].into_iter().all(|r|r.err().is_some_and(|e|e.to_string()=="managed preview session authority revoked"));
+  let ordinary=ManagedSession::open(&a).unwrap();
+  let fresh_ungated=ordinary.packed_preview_capabilities().unwrap()["native_worker_status"]=="authenticated_host_required";
+  let ordinary_list=session.execute(Action::List).unwrap()==before&&ordinary.execute(Action::List).unwrap()==before;
+  let already_revoked_denied=ManagedSession::open_with_preview_host_and_gate(&a,Box::new(NoApproval),gate).is_err();
+  serde_json::json!({"all_preview_routes_denied":denied,"ordinary_list_unchanged":ordinary_list,
+   "fresh_ungated_available":fresh_ungated,"already_revoked_denied":already_revoked_denied})
+ },
  #[cfg(feature="resident-preview-worker")]
  "native-activation-mismatched-repository-a"=>{
   use super::resident_owner::{SharedNativePublicationGrant,RevocationGate,WorkerResourceBudgets};
@@ -540,5 +562,14 @@ fn managed_sync_cold_preview_wire_result_and_readiness(){
   let denied=worker(&r,"native-activation-mismatched-repository-a");
   assert_eq!(denied["denied"],true);assert_eq!(denied["installation_absent"],true);
  }
+ assert_eq!(worker(&r,"list-a"),before);assert_eq!(own_inventory(&r.join("repo/logical")),objects);
+}
+
+#[test]fn managed_sync_explicit_gated_preview_session_revokes_all_preview_routes(){
+ let r=root();worker(&r,"init-a");let before=worker(&r,"list-a");
+ let objects=own_inventory(&r.join("repo/logical"));
+ let outcome=worker(&r,"gated-preview-session-revocation-a");
+ assert_eq!(outcome,serde_json::json!({"all_preview_routes_denied":true,"ordinary_list_unchanged":true,
+  "fresh_ungated_available":true,"already_revoked_denied":true}));
  assert_eq!(worker(&r,"list-a"),before);assert_eq!(own_inventory(&r.join("repo/logical")),objects);
 }
