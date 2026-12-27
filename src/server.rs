@@ -630,7 +630,7 @@ impl Server{
         let shared_stop=async move{
             if !shared_workspace{std::future::pending::<()>().await;}
             loop{
-                if shared_stop_path.is_file(){let _=std::fs::remove_file(&shared_stop_path);break;}
+                if std::fs::symlink_metadata(&shared_stop_path).map(|m|m.file_type().is_file()).unwrap_or(false) && std::fs::remove_file(&shared_stop_path).is_ok(){break;}
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         };

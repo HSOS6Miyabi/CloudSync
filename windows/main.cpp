@@ -733,6 +733,7 @@ std::optional<int> read_checked_profile_mode(){
 #include "managed_local_manual.h"
 #include "direct_selection_ui.h"
 #include "manual_exclusions_editor.h"
+#include "cloud_media_stop_marker.h"
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 #include "managed_master_setup_fixture.h"
 #endif
@@ -1600,6 +1601,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     unsigned short cloudServerPort=0;
     bool cloudServerReady=false,cloudServerStopping=false,cloudMediaAutoAttempted=false;
     uint64_t cloudServerStartedAt=0,cloudServerStopAt=0;
+    std::optional<cloud_media_stop::StateLease> cloudServerStateLease;
+    bool cloudServerStopPublished=false,cloudServerStopNoReplay=false,cloudServerStopWarned=false;
     int settingsStatusKind=0; std::wstring settingsOperationMessage;
     bool storageEditorOpen=false,storageTestBusy=false;
     ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
@@ -3230,6 +3233,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         require_known_profile_mode();
         if(directSelectionBusy||manualExclusionEditorBusy)throw std::runtime_error("Close the folder selection or exclusion editor before connecting.");
         if(child)return;
+        if(cloudServer){request_cloud_media_stop();throw std::runtime_error("Wait for the previous cloud media server to stop before connecting.");}
         firstWizardRetryHoldChild=nullptr;
         directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
         directFirstUseFailure.clear();directMoveStartupHold=false;pendingMoveReason=false;pendingS3Reason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
@@ -3367,7 +3371,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // Start the shared media view only after its first successful sync
             // instead of racing two processes against a brand-new index.
             update_cloud_preview_controls();apply_cloud_preview_result();
-        }else stop_cloud_media_server_now();
+        }
         save_setting(L"ShellRoot",activeRoot.wstring());
         detachButton.IsEnabled(activeCloud);update_mode_cards();refresh_wps_card();
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
@@ -3695,6 +3699,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
     }
     void stop_agent(bool reconnect){
+        if(!child&&cloudServer){restart=reconnect;request_cloud_media_stop(true);return;}
         if(agentStopPending){
             // Cancelling a wizard reconnect can still suppress the queued launch.
             if(!reconnect){restart=false;clear_connected_setup_success();}
@@ -3724,14 +3729,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(seed_only_ui_blocking()){settings_message(L"Dedicated WPS test is active or its cleanup is uncertain. Wait for terminal proof.",2);return;}
 #endif
         if(child&&!connection_transition())signal_agent_stop();
-        quitting=true;refresh_quit_instance();restart=false;hide_panel();settings.AppWindow().Hide();settingsVisible=false;
+        if(cloudServer){
+            if(!settingsVisible)show_settings(0);
+            request_cloud_media_stop(true);
+            if(cloudServerStopPublished)settings_message(ui::chinese()?L"正在等待本地预览服务正常退出。":L"Waiting for the local preview service to stop normally.",0);
+        }
+        quitting=true;refresh_quit_instance();restart=false;hide_panel();
+        if(!cloudServer){settings.AppWindow().Hide();settingsVisible=false;}
         cloudPreviewRequest++;
-        if(cloudServer)request_cloud_media_stop();
-        if(child)return;
+        if(child||cloudServer)return;
         finish_quit();
     }
     void finish_quit(){
-        if(cloudServer)stop_cloud_media_server_now();
+        // The job must stay alive until the owned media server reaches a real terminal.
+        if(cloudServer){request_cloud_media_stop();return;}
         if(timer)timer.Stop();
         if(setupWizard)setupWizard->abandon();wizardActive=false;
         if(wpsLoginOpen||wpsLoginWindow||wpsLoginView)close_wps_login();
@@ -4294,6 +4305,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void poll(){
         if(settingsVisible)refresh_direct_selection_controls();
         poll_cloud_server();
+        if(!child&&!cloudServer){
+            if(quitting){finish_quit();return;}
+            if(restart){resume_after_media_stop();}
+        }
         if(!smoke&&!quitting&&!workspaceRetireBusy&&!workspaceRetirementUncertain&&!workspaceRetiredConfirmed){
             // Keep the cached mount list fresh even when only the tray is
             // visible, so opening the tray menu never runs the CLI on the UI
@@ -4364,7 +4379,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
             firstWizardRetryHoldChild=nullptr;
             reset_capacity_connection({});
-            if(cloudServer){request_cloud_media_stop();stop_cloud_media_server_now();}
+            if(cloudServer)request_cloud_media_stop();
             update_cloud_preview_controls();apply_cloud_preview_result();
             bool completedDetach=detachSucceeded&&!code;
             if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredState",L"");save_setting(L"RegisteredLabel",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
@@ -4393,12 +4408,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 setupWizard->connect_failed(ui::tr(L"Synchronization agent stopped before the first sync completed. Exit code: ")+std::to_wstring(code)+
                     (detail.empty()?ui::tr(L". Review the activity log."):L".\n"+detail),moveStartupHold);
             }
-            if(restart){
-                restart=false;safe([this]{launch();},true);
-                if(!child&&setupWizard&&setupWizard->waiting_for_reconnect())
-                    setupWizard->connect_failed(ui::tr(L"Could not start synchronization agent. Review the activity log."));
-            }
+            if(restart&&!cloudServer)resume_after_media_stop();
         }
+    }
+    void resume_after_media_stop(){
+        if(child||cloudServer||!restart||quitting)return;
+        restart=false;safe([this]{launch();},true);
+        if(!child&&setupWizard&&setupWizard->waiting_for_reconnect())
+            setupWizard->connect_failed(ui::tr(L"Could not start synchronization agent. Review the activity log."));
     }
     void hide_panel(){if(panel&&panelVisible){panel.AppWindow().Hide();panelVisible=false;}}
     void arrange_panel_actions(double width){
@@ -4813,7 +4830,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return wpsMode&&currentChild&&hasConfig&&firstSuccessfulSync&&!stopping;
     }
     bool cloud_preview_session_ready() const{
-        return can_start_wps_media(mode()==3,child!=nullptr,!activeConfig.empty(),cloudMediaAutoAttempted,detaching||quitting);
+        return can_start_wps_media(mode()==3,child!=nullptr,!activeConfig.empty(),cloudMediaAutoAttempted,detaching||quitting||cloudServerStopping);
     }
     void update_cloud_preview_controls(){
         auto m=mode();
@@ -4932,55 +4949,62 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     // and is removed as soon as the server stops.
     void publish_cloud_media_endpoint(unsigned short port){
         try{
-            if(activeState.empty()||port==0)return;
+            if(!cloudServerStateLease||!cloudServerStateLease->unchanged()||cloudServerStopping||port==0)return;
             std::string json="{\"version\":1,\"port\":"+std::to_string(port)+",\"pid\":"+std::to_string(GetCurrentProcessId())+",\"profile\":\""+json_escape_utf8(profileId)+"\",\"root\":\""+json_escape_utf8(activeRoot.wstring())+"\"}\n";
-            auto target=activeState/L"cloud-media.endpoint.json",temp=activeState/L"cloud-media.endpoint.tmp";
+            auto const& state=cloudServerStateLease->state();auto target=state/L"cloud-media.endpoint.json",temp=state/L"cloud-media.endpoint.tmp";
             {std::ofstream out(temp,std::ios::binary|std::ios::trunc);out.write(json.data(),static_cast<std::streamsize>(json.size()));out.flush();if(!out)return;}
             MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
         }catch(...){}
     }
     void withdraw_cloud_media_endpoint(){
-        try{if(!activeState.empty()){std::error_code ec;fs::remove(activeState/L"cloud-media.endpoint.json",ec);fs::remove(activeState/L"cloud-media.endpoint.tmp",ec);}}catch(...){}
+        try{if(cloudServerStateLease&&cloudServerStateLease->unchanged()){auto const& state=cloudServerStateLease->state();std::error_code ec;fs::remove(state/L"cloud-media.endpoint.json",ec);fs::remove(state/L"cloud-media.endpoint.tmp",ec);}}catch(...){}
     }
     void start_cloud_media_server(){
         if(!cloud_preview_session_ready()||activeRoot.empty()||activeState.empty())throw std::runtime_error("The local cloud media server can start after the first successful synchronization.");
         auto config=cloud_preview_config();std::error_code ec;
         if(config.empty()||!fs::is_regular_file(fs::path(config),ec)||ec)throw std::runtime_error("The WPS 365 storage configuration is unavailable.");
-        stop_cloud_media_server_now();
+        if(cloudServer){request_cloud_media_stop();throw std::runtime_error("Wait for the previous cloud media server to stop, then retry preview.");}
+        cloud_media_stop::StateLease stateLease(activeState);
+        if(!stateLease.marker_absent())throw std::runtime_error("The previous cloud media stop marker could not be confirmed absent.");
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe,ec)||ec)throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
         if(cloudMediaToken.empty())cloudMediaToken=load_or_create_cloud_media_token();
-        fs::remove(activeState/L"cloud-media.stop.request",ec);withdraw_cloud_media_endpoint();
         auto cmd=quote(exe.wstring())+L" server --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --listen 127.0.0.1:0 --shared-workspace";
         auto env=child_environment(cloudMediaToken,L"",config,config);
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
-        if(!CreatePipe(&cloudServerPipe,&writer,&sa,0))throw std::runtime_error("Cannot create the cloud media server pipe.");
+        cloudServerStateLease.emplace(std::move(stateLease));withdraw_cloud_media_endpoint();
+        if(!cloudServerStateLease->marker_absent()){cloudServerStateLease.reset();throw std::runtime_error("Cloud media state or stop marker changed before startup.");}
+        if(!CreatePipe(&cloudServerPipe,&writer,&sa,0)){cloudServerStateLease.reset();throw std::runtime_error("Cannot create the cloud media server pipe.");}
         SetHandleInformation(cloudServerPipe,HANDLE_FLAG_INHERIT,0);
         STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;si.hStdInput=nullptr;
         PROCESS_INFORMATION pi{};
         BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));CloseHandle(writer);
-        if(!ok){CloseHandle(cloudServerPipe);cloudServerPipe=nullptr;throw std::runtime_error("Cannot start the local cloud media server.");}
+        if(!ok){CloseHandle(cloudServerPipe);cloudServerPipe=nullptr;cloudServerStateLease.reset();throw std::runtime_error("Cannot start the local cloud media server.");}
         cloudServer=pi.hProcess;CloseHandle(pi.hThread);if(job)AssignProcessToJobObject(job,cloudServer);
-        cloudServerPending.clear();cloudServerEndpoint.clear();cloudServerPort=0;cloudServerError.clear();cloudServerPolicy.clear();cloudServerReady=false;cloudServerStopping=false;cloudServerStartedAt=unix_time();cloudServerStopAt=0;
+        cloudServerPending.clear();cloudServerEndpoint.clear();cloudServerPort=0;cloudServerError.clear();cloudServerPolicy.clear();cloudServerReady=false;cloudServerStopping=false;cloudServerStartedAt=unix_time();cloudServerStopAt=0;cloudServerStopPublished=false;cloudServerStopNoReplay=false;cloudServerStopWarned=false;
         add_log(L"Starting the local WPS cloud media server.");
         update_cloud_preview_controls();
     }
-    void request_cloud_media_stop(){
+    void request_cloud_media_stop(bool explicitRetry=false){
         if(!cloudServer){cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;return;}
-        cloudServerStopping=true;cloudServerStopAt=unix_time();cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;withdraw_cloud_media_endpoint();
-        try{std::ofstream out(activeState/L"cloud-media.stop.request",std::ios::trunc);out<<"stop\n";}catch(...){}
-        update_cloud_preview_controls();
-    }
-    void stop_cloud_media_server_now(){
-        if(cloudServer){
-            cloudServerStopping=true;
-            DWORD wait=WaitForSingleObject(cloudServer,1200);
-            if(wait!=WAIT_OBJECT_0){TerminateProcess(cloudServer,0);WaitForSingleObject(cloudServer,2000);}
-            CloseHandle(cloudServer);cloudServer=nullptr;
-            if(cloudServerPipe){CloseHandle(cloudServerPipe);cloudServerPipe=nullptr;}
+        if(cloudServerStopping){
+            if(!explicitRetry)return;
+            if(cloudServerStopNoReplay){
+                // A user may wait again, but never replay an accepted or uncertain publication.
+                cloudServerStopAt=GetTickCount64();cloudServerStopWarned=false;return;
+            }
         }
-        cloudServerReady=false;cloudServerStopping=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;cloudServerPending.clear();cloudServerStopAt=0;withdraw_cloud_media_endpoint();
-        if(!activeState.empty()){std::error_code ec;fs::remove(activeState/L"cloud-media.stop.request",ec);}
+        cloudServerStopping=true;cloudServerStopAt=GetTickCount64();cloudServerStopWarned=false;
+        cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;withdraw_cloud_media_endpoint();
+        if(WaitForSingleObject(cloudServer,0)==WAIT_TIMEOUT){
+            auto result=cloudServerStateLease?cloudServerStateLease->publish():cloud_media_stop::Publication::Hold;
+            cloudServerStopPublished=result==cloud_media_stop::Publication::Published;
+            cloudServerStopNoReplay=result!=cloud_media_stop::Publication::Hold;
+            if(!cloudServerStopPublished){
+                cloudServerError=ui::chinese()?L"无法确认预览服务停止请求已发布。原标记和进程均保留。":L"The preview service stop request could not be confirmed. The existing marker and process are retained.";
+                add_log(cloudServerError);settings_message(cloudServerError,2);
+            }
+        }
         update_cloud_preview_controls();
     }
     void poll_cloud_server(){
@@ -4992,6 +5016,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             size_t nl;
             while((nl=cloudServerPending.find('\n'))!=std::string::npos){
                 auto line=cloudServerPending.substr(0,nl);cloudServerPending.erase(0,nl+1);if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty())continue;
+                // Buffered startup output must not republish an endpoint after stop begins.
+                if(cloudServerStopping)continue;
                 auto reportedPolicy=wps_reported_thumbnail_policy(line);
                 if(!reportedPolicy.empty()){cloudServerPolicy=std::move(reportedPolicy);apply_cloud_preview_result();continue;}
                 if(!cloudServerReady){
@@ -5008,14 +5034,32 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(cloudServerPending.size()>1048576)cloudServerPending.clear();
         }
         if(!cloudServer)return;
-        if(cloudServerStopping&&cloudServerStopAt&&unix_time()>=cloudServerStopAt+3){TerminateProcess(cloudServer,0);WaitForSingleObject(cloudServer,1000);}
+        if(cloudServerStopping&&cloudServerStopAt&&!cloudServerStopWarned&&GetTickCount64()-cloudServerStopAt>=15000&&WaitForSingleObject(cloudServer,0)==WAIT_TIMEOUT){
+            cloudServerStopWarned=true;cloudServerError=ui::chinese()?L"本地预览服务仍在运行。退出或重新连接尚未完成；请等待后重试。":L"The local preview service is still running. Quit or reconnect is not complete; wait and try again.";
+            add_log(cloudServerError);
+            if(quitting||restart){
+                const bool reconnect=restart;quitting=false;restart=false;refresh_quit_instance();show_settings(0);
+                if(reconnect&&!child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->connect_failed(cloudServerError);
+            }
+            settings_message(cloudServerError,2);update_cloud_preview_controls();
+        }
         if(WaitForSingleObject(cloudServer,0)==WAIT_OBJECT_0){
-            DWORD code=0;GetExitCodeProcess(cloudServer,&code);
+            DWORD code=1;if(!GetExitCodeProcess(cloudServer,&code))code=1;
+            const bool markerAbsent=cloudServerStateLease&&cloudServerStateLease->marker_absent();
             CloseHandle(cloudServer);CloseHandle(cloudServerPipe);cloudServer=nullptr;cloudServerPipe=nullptr;
             cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;withdraw_cloud_media_endpoint();
-            bool expected=cloudServerStopping;cloudServerStopping=false;cloudServerStopAt=0;
+            cloudServerStateLease.reset();
+            bool expected=cloudServerStopping;cloudServerStopping=false;cloudServerStopAt=0;cloudServerStopPublished=false;cloudServerStopNoReplay=false;cloudServerStopWarned=false;
             auto detail=cloudServerError;cloudServerError.clear();cloudServerPending.clear();
-            if(!expected&&!quitting){
+            if(expected&&(code||!markerAbsent)){
+                cloudServerError=ui::chinese()?L"预览服务已退出，但正常停止或标记消费尚未确认。":L"The preview service exited, but normal stop or marker consumption could not be confirmed.";
+                add_log(cloudServerError);
+                if(quitting||restart){
+                    const bool reconnect=restart;quitting=false;restart=false;refresh_quit_instance();show_settings(0);
+                    if(reconnect&&!child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->connect_failed(cloudServerError);
+                }
+                settings_message(cloudServerError,2);
+            }else if(!expected&&!quitting){
                 if(detail.empty())detail=ui::tr(L"the local cloud media server stopped unexpectedly");
                 cloudServerError=detail;add_log(L"WPS cloud media server exited: "+detail);
             }
