@@ -4757,3 +4757,110 @@ fn owned_loopback_ordinary_chunked_listing_progress_and_size_rejection(){
     assert!(h.server.protocol_errors().is_empty());
     println!("OWNED_WPS_CHUNKED_PROGRESS_PASS new_size_progress=2 fresh_start_reset=2 legacy_unchanged=1 exact_host_download=1 short_body_denied=1 no_baseline_change=1");
 }
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation() {
+    let h = Harness::empty();
+    let mut sync = open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h, &mut sync);
+
+    // 1. Batch multi-file + nested folder + 512 KiB payload upload & byte-exact verification.
+    let mut expected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for idx in 0..20usize {
+        let folder = if idx % 2 == 0 { "batch/even" } else { "batch/odd" };
+        let rel = format!("Root/{folder}/small-{idx:02}.bin");
+        let payload = format!("CloudSync batch item {idx:02} sha-seed={}\n", idx * 7919).into_bytes();
+        h.write_local(&rel, &payload);
+        expected.insert(rel, payload);
+    }
+    let medium_bytes: Vec<u8> = (0..(512 * 1024 + 37)).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+    h.write_local("Root/batch/medium-512k.bin", &medium_bytes);
+    expected.insert("Root/batch/medium-512k.bin".into(), medium_bytes.clone());
+
+    sync_ok(&h, &mut sync);
+    assert_eq!(local_files(&h.root), expected);
+    let batch_folder = h.server.child(ROOT_ID, "batch").expect("remote batch dir");
+    let medium_node = h.server.child(batch_folder.id, "medium-512k.bin").expect("remote medium file");
+    assert_eq!(medium_node.content, medium_bytes);
+
+    let even_folder = h.server.child(batch_folder.id, "even").expect("remote even dir");
+    let odd_folder = h.server.child(batch_folder.id, "odd").expect("remote odd dir");
+    let node_00 = h.server.child(even_folder.id, "small-00.bin").unwrap();
+    let node_01 = h.server.child(odd_folder.id, "small-01.bin").unwrap();
+    let node_02 = h.server.child(even_folder.id, "small-02.bin").unwrap();
+    let node_03 = h.server.child(odd_folder.id, "small-03.bin").unwrap();
+
+    // 2. Simulate program exit (`drop(sync)`), then offline bilateral modifications:
+    drop(sync);
+    let deletes_before = h.server.delete_requests().len();
+
+    // (a) Local offline edit on small-00.bin
+    let edited_00 = b"offline local edit on small-00 while agent stopped\n".to_vec();
+    h.write_local("Root/batch/even/small-00.bin", &edited_00);
+    expected.insert("Root/batch/even/small-00.bin".into(), edited_00.clone());
+
+    // (b) Local offline rename on small-01.bin -> small-01-renamed.bin (must keep remote ID)
+    let moved_01 = expected.remove("Root/batch/odd/small-01.bin").unwrap();
+    fs::rename(
+        h.root.join("Root/batch/odd/small-01.bin"),
+        h.root.join("Root/batch/odd/small-01-renamed.bin"),
+    ).unwrap();
+    expected.insert("Root/batch/odd/small-01-renamed.bin".into(), moved_01);
+
+    // (c) Local offline deletion of small-02.bin WHILE remote small-02.bin advanced to fver+1:
+    //     Remote version change MUST prevent remote deletion, restore newer remote bytes,
+    //     and retain the prior uploaded history archive under `.cloudsync-retained/`.
+    let original_02 = expected.get("Root/batch/even/small-02.bin").cloned().unwrap();
+    fs::remove_file(h.root.join("Root/batch/even/small-02.bin")).unwrap();
+    let remote_newer_02 = b"remote fver+1 update must not be deleted by stale local removal\n".to_vec();
+    let new_fver_02 = h.server.fixture_update(node_02.id, &remote_newer_02);
+    assert_eq!(new_fver_02, node_02.fver + 1);
+    expected.insert("Root/batch/even/small-02.bin".into(), remote_newer_02.clone());
+
+    // (d) Remote offline deletion of small-03.bin WHILE local small-03.bin was modified:
+    //     Local unuploaded modification MUST prevent local deletion and upload modified bytes!
+    h.server.fixture_delete(node_03.id);
+    let local_newer_03 = b"local offline edit must survive remote deletion and re-upload\n".to_vec();
+    h.write_local("Root/batch/odd/small-03.bin", &local_newer_03);
+    expected.insert("Root/batch/odd/small-03.bin".into(), local_newer_03.clone());
+
+    // (e) Both new local offline file and new remote offline file
+    let local_new = b"created offline locally\n".to_vec();
+    h.write_local("Root/batch/offline-local-new.bin", &local_new);
+    expected.insert("Root/batch/offline-local-new.bin".into(), local_new);
+    let remote_new = b"created offline remotely\n".to_vec();
+    h.server.fixture_add_file(batch_folder.id, "offline-remote-new.bin", &remote_new);
+    expected.insert("Root/batch/offline-remote-new.bin".into(), remote_new);
+
+    // 3. Restart WpsSync and reconcile in one pass + verify second pass idempotence.
+    let mut restarted = open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h, &mut restarted);
+    let mut actual = local_files(&h.root);
+    let retained: Vec<(String, Vec<u8>)> = actual
+        .keys()
+        .filter(|k| k.starts_with(".cloudsync-retained/"))
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|k| {
+            let v = actual.remove(&k).unwrap();
+            (k, v)
+        })
+        .collect();
+    assert_eq!(retained.len(), 1, "prior uploaded archive copy must be preserved under .cloudsync-retained");
+    assert!(retained[0].0.starts_with(".cloudsync-retained/Root/batch/even/small-02 (conflict copy upload "));
+    assert_eq!(retained[0].1, original_02);
+    assert_eq!(actual, expected);
+    assert_eq!(h.server.delete_requests().len(), deletes_before, "changed remote fver must not issue remote delete");
+    assert_eq!(h.server.node(node_02.id).unwrap().content, remote_newer_02);
+    assert_eq!(h.server.node(node_00.id).unwrap().content, edited_00);
+    let renamed_remote_01 = h.server.child(odd_folder.id, "small-01-renamed.bin").unwrap();
+    assert_eq!(renamed_remote_01.id, node_01.id, "offline rename must preserve remote file ID");
+    assert_eq!(h.server.child(odd_folder.id, "small-03.bin").unwrap().content, local_newer_03);
+
+    let commits_after_recovery = h.server.commits().len();
+    sync_ok(&h, &mut restarted);
+    assert_eq!(h.server.commits().len(), commits_after_recovery, "steady-state pass after restart must be idempotent");
+    assert!(h.server.protocol_errors().is_empty());
+}
