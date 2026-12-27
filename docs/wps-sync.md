@@ -144,7 +144,18 @@ Desktop 的 WPS 向导对每个空间/文件夹行提供展开按钮（`WpsFolde
 
 新建普通文件达到 WPS 当前分块门槛 20 MiB 且 rapid 未命中时，走原生 multipart block 上传：`POST /api/v5/files/upload/block` 创建会话 → 每片 `PUT /upload/block` 取票 → 按票 `request.headers` 直接 PUT 分片（校验响应 ETag）→ `POST /upload/block/merge` 提交 `part_infos` → 按票 POST `CompleteMultipartUpload` XML → 带合并 ETag/upload_id/storekey 调 v5 commit。实测 20 MiB 文件通过 CloudSync `wps --once` 上传成功，远端 fsize/SHA-1 匹配。分片大小按服务端 `limit`（当前 min 5 MiB、max 5 GiB、最多 10000 片）自适应，当前默认 10 MiB；已有文件更新仍走单请求普通票据。
 
-block 上传会把会话 key/store/upload_id 与已完成分片 ETag 写到 `state/wps-block-cache.json`（原子替换），下次运行按内容 SHA-1/大小/目标匹配时尝试复用已上传分片；成功完成后删除缓存。任何失败会清掉缓存，下一次 `wps` 重新建立新会话并重新上传（实测中断 100 MiB 上传后保留 1 个缓存分片；立即复用的旧会话分片 PUT 返回 HTTP409，清缓存后的下一次 `wps --once` 成功上传 104,857,600 字节且远端 SHA-1 匹配）。因此当前是“落盘缓存 + 复用尝试 + 失败自动重新开始”的保守续传，不是保证不重传的完整原生 `.cache` 兼容实现。
+当前 SDK 将分片会话、分片回执和提交身份逐项追加到私有状态目录的 `wps-block-session-<摘要>.json`，每行一条 JSON 记录。成功或失败都会保留证据。若相同目标和内容已有记录，或存在旧版 `wps-block-cache.json`，SDK 会停止自动重试。应先核对远端状态，不能据此假设自动续传或直接清理记录。
+
+**大文件验收分两项进行。**
+
+- 本地回环用例 `large_download::owned_large_chunked_interruption_restarts_progress_and_publishes_exact_bytes` 通过 `owned-wps-loopback-fixture` 运行。HTTP 响应使用 `Transfer-Encoding: chunked`，发送 1 MiB 后断开，后续从零重新下载 21 MiB 加 37 字节。用例校验进度、基线与全部内容。它不涉及上传分片或 Range 续传。
+- Windows 线上专用用例 `wps::sync::live_block_test::live_new_multipart_round_trip` 默认忽略。仅在授权的测试账号内使用。它关闭秒传，**创建并保留一个新的 21 MiB 加 37 字节对象**，会执行 SDK 会话续期。验收要求至少两个分片的有序回执、合并、提交身份、前后两次列举及独立下载的逐字节核对。未通过时保留现场，先核对远端结果，避免重复提交。
+
+线上用例需要显式设置 `WPS_BLOCK_ACCEPT=CREATE_AND_RETAIN_ONE`、正整数用户 ID `WPS_BLOCK_USER`、组 ID `WPS_BLOCK_GROUP` 和文件夹 ID `WPS_BLOCK_FOLDER`。指定空文件夹名必须为 `CloudSync-Test-<nonce>`，其中 `WPS_BLOCK_NONCE` 为 32 位小写十六进制串。通过私密进程环境向 SDK 提供测试账号的 `WPS_BLOCK_COOKIE`，不要写进命令行或日志。将 `WPS_BLOCK_PRIVATE_DIR` 设为已有的独立本地 NTFS 目录绝对路径，位于同步范围之外。新建的私有子目录 `wps-block-<nonce>` 可能包含轮换会话和分片凭据，请勿分享。仅运行以下单项。
+
+```text
+cargo test --lib wps::sync::live_block_test::live_new_multipart_round_trip -- --ignored --exact
+```
 
 API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`、`header.x-obs-save-key` 等“位置描述”而不是字面 JSON 字段；客户端按实际响应头/JSON/XML 兼容解析，并以 `store` 与 key 语义提交。文件存储 URL 是独立的签名地址，**不向对象存储发送 WPS Cookie**，只带必要 UA/Referer。未实现 native 的后台分块/秒传/fcsync 补丁与专用策略，普通上传在单个 HTTP 请求中完成，受 WPS 普通票据支持范围内运行。
 
@@ -204,7 +215,7 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 - 支持普通文件及 WPS 可下载导出的文件。ProcessOn `.pof` 等服务端导出内容可能与 `fsize` 不同（导出 PNG），基线分离保存云端原 `remote_size` 与实际本地内容 `size`/hash，不把长度不同误报为下载损坏；某些原生在线文档若下载 URL 为空/格式无法往返，会按文件错误报告，不会生成空文件。未逐个验证所有在线文档类型。
 - 目录级 rename 尚无 ID 保持优化，回退会删除旧远端目录并上传/重建新目录；文件级 rename/move 已优化（同目录）、跨目录已实现 rename+move。
 - 原生逆向补充：WPS 12.1 上传器确有 `fileVerConflict` 检查、`checkConflictBeforeCommit2Server` RPC 以及 `.CONFLICTBK`/`.QINGBACKUP` 冲突备份痕迹（`qingbangong.dll`/`ksyncengine.dll`）；但常见 v5 `create_update`/普通 `commit` JSON 字段列表中没有发现可用的期望 `fver` 条件字段，`checkConflictBeforeCommit2Server` 的线上契约与原子性尚未验证。CloudSync 因此不假称使用了原子条件提交，而是上传前后比对 `fver/fsha/size`、校验 commit 返回 fileinfo 与后续列表，并默认保留冲突副本；极窄的并发覆盖窗口仍依赖 WPS 服务端同名更新行为与下一轮校验。
-- 普通上传走 v5 的 create_update 票据路径；新文件命中服务器已有内容时使用 rapid 秒传；新文件 ≥20 MiB 走 multipart block 上传并保存可复用分片缓存（均实现并 live 验证）；缓存旧会话失效会清缓存并在下一次重试重新上传；暂不含保证零重传的原生 `.cache` 续传、fcsync 差异上传、WPS 在线编辑回调或原文恢复历史。单文件失败则本轮报错下一轮重试。
+- 普通上传走 v5 的 create_update 票据路径；新文件命中服务器已有内容时使用 rapid 秒传；新文件 ≥20 MiB 走 multipart block 上传并保留私有分片回执，未决会话需显式核对；暂不含保证零重传的原生 `.cache` 续传、fcsync 差异上传、WPS 在线编辑回调或原文恢复历史。单文件失败则本轮报错下一轮重试。
 - 单目录列表超过 500 页（每页 200 项）会按“不完整快照”报错并留待下一轮，不会删除本地文件；删除/重命名在更新基线前会在有限次列表/元数据轮询内确认结果，确认不了则下轮重试。上传后校验提交返回的 fileinfo 与后续列表的 fver/size/SHA-1，下载要求完整 HTTP 200 并核对大小/SHA-1（`.pof` 等服务端转换文件除外），减少并发写入或截断响应造成的错误基线。
 - 占位符在离线期间若远端版本改了长度且 agent 尚未同步到新身份，此时直接写该占位符可能水合失败；等待下一轮（或事件唤醒）更新占位符 identity 后即可正常读写。同长度远端更新不受影响。
 - WPS Files On-Demand 的常规文件占位符只覆盖普通文件；本地新建/上传的普通文件上传成功后、以及升级前已同步的普通文件在 retrofit 后都转为 in-sync 占位符（失败安全回退普通文件，下轮重试）。`.pof` 等服务端导出可能改变长度/格式的文件总是完整下载并保持普通文件；新上传的 `.pof` 若上传校验通过也按上传流程尝试标记，但远端更新后按普通下载恢复。WPS 目录本身不是占位符；文件夹级“释放空间”的 Explorer 启用规则受 Windows 对子项 pin/cached 状态的聚合限制（平台已知行为，逐文件“释放空间”始终可用）。Cloud Filter 仅支持 NTFS，其他卷或不可用环境自动回退普通文件。

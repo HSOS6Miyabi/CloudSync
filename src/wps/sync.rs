@@ -32,6 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod recycle_restore;
 #[cfg(test)]
 mod recycle_read_tests;
+#[cfg(all(test, windows))]
+mod live_block_test;
 
 #[cfg(all(test,windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
 pub(crate) fn audit_fixture_restore(
