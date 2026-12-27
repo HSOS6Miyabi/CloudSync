@@ -367,6 +367,19 @@ impl JointWorkspacePublisher {
         &mut self, root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,source_identity_tag:&str,
         badge_evidence:&JointBadgeEvidence,guard:&super::NativeReincludeGuard<'_>,
     )->Result<bool>{
+        ensure!(guard.failure_cause().is_none(),"not a reinclude witness");
+        self.publish_guarded_transition(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,badge_evidence,guard)
+    }
+    pub(crate) fn publish_resolved_failure_item(
+        &mut self,root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,source_identity_tag:&str,guard:&super::NativeReincludeGuard<'_>,
+    )->Result<bool>{
+        ensure!(guard.failure_resolution().is_some(),"missing exact failure recovery");
+        self.publish_guarded_transition(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,&JointBadgeEvidence::KnownAbsent,guard)
+    }
+    fn publish_guarded_transition(
+        &mut self,root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,source_identity_tag:&str,
+        badge_evidence:&JointBadgeEvidence,guard:&super::NativeReincludeGuard<'_>,
+    )->Result<bool>{
         let generation=self.grant.generation;
         if super::joint_generation(root)?!=Some(generation){return Ok(false)}
         self.publish_with_scope(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,false,badge_evidence,Some(guard),

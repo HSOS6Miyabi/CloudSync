@@ -329,7 +329,9 @@ impl NativeReincludeCandidate{
             if directory&&p!=self.root{crate::managed_local_security::ordinary(p,true).ok()?;}
             let physical=split_file_identity(p)?;
             let access=FILE_READ_ATTRIBUTES|if directory{FILE_LIST_DIRECTORY}else{FILE_READ_DATA};
-            let file=std::fs::OpenOptions::new().access_mode(access).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+            // A resolved commit is only current while its exact file cannot be written or replaced.
+            let share=if self.failure.is_some()&&!directory{FILE_SHARE_READ}else{FILE_SHARE_READ|FILE_SHARE_WRITE};
+            let file=std::fs::OpenOptions::new().access_mode(access).share_mode(share)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|if directory{0}else{FILE_FLAG_OPEN_NO_RECALL}).open(p).ok()?;
             if physical.0!=self.root_id.0||held_reinclude_id(&file,directory)!=Some(physical)||split_file_identity(p)!=Some(physical){return None}
             names.push((p.to_owned(),file,physical,directory));

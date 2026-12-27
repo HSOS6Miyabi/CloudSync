@@ -924,7 +924,7 @@ impl Client{
                     if !matches!(diag_snapshot.get(&rel),Some(JointDiagKind::Failure(c)) if Some(c.as_str())==w.failure_cause()){return false}
                     let Some(guard)=w.hold(&self.w.state) else{return false};
                     if guard.failure_resolution().is_none(){return false}
-                    joint.publish_reincluded_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,&crate::cloud::JointBadgeEvidence::KnownAbsent,&guard).unwrap_or(false)
+                    joint.publish_resolved_failure_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,&guard).unwrap_or(false)
                 });
                 if resolved{
                     self.joint_failure_candidates.remove(&rel);
@@ -1105,7 +1105,7 @@ impl Client{
                     if self.cloud.is_some()&&is_permanent_sync_error(&e){
                         #[cfg(windows)]
                         {
-                            if self.joint.is_some(){
+                            if self.joint.is_some()&&self.joint_failure_candidates.len()<8192{
                                 if let Ok(fp)=self.w.path(&p){
                                     if let Some(w)=crate::cloud::NativeReincludeCandidate::capture_failure(&self.w.root,&fp,&p,&failed_file_key,&format!("{e}"),&self.exclusions){
                                         self.joint_failure_candidates.insert(p.clone(),w);
