@@ -809,6 +809,20 @@ impl std::fmt::Display for SftpHostIdentityError{
 impl std::error::Error for SftpHostIdentityError{}
 pub struct Sftp{session:ssh2::Sftp,root:String,canonical_root:PathBuf,host_binding:String,mapping:Option<sftp_path_mapping::LexicalMapping>,no_replace_rename:std::sync::OnceLock<bool>,#[cfg(windows)] native:Option<Mutex<crate::sftp_native::NativeSftp>>,#[cfg(windows)] native_binding:Option<(String,crate::sftp_native::Caps)>}
 impl Sftp{
+    // URL serialization brackets IPv6 literals; OpenSSH known_hosts owns
+    // its own port brackets. Keep the canonical bare address for both
+    // resolution and the existing exact host-key gate.
+    fn endpoint_host(endpoint:&reqwest::Url)->Result<&str>{
+        let host=endpoint.host_str().context("SFTP host required")?;
+        if let Some(literal)=host.strip_prefix('[').and_then(|h|h.strip_suffix(']')){
+            ensure!(literal.parse::<std::net::Ipv6Addr>().is_ok(),"invalid SFTP IPv6 host");
+            Ok(literal)
+        }else{Ok(host)}
+    }
+    fn verify_known_host(known:&ssh2::KnownHosts,host:&str,port:u16,key:&[u8])->Result<()>{
+        if !matches!(known.check_port(host,port,key),ssh2::CheckResult::Match){return Err(SftpHostIdentityError::Unverified.into());}
+        Ok(())
+    }
     fn require_reconnect_host_key(key:&[u8],expected:Option<&str>)->Result<()>{
         if let Some(expected)=expected{
             if crate::model::digest(key)!=expected{return Err(SftpHostIdentityError::Changed.into());}
@@ -828,7 +842,7 @@ impl Sftp{
     fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>)->Result<(ssh2::Session,std::net::TcpStream)>{
         let endpoint=reqwest::Url::parse(required(opts,"endpoint")?)?;
         ensure!(endpoint.scheme()=="sftp"&&endpoint.username().is_empty()&&endpoint.password().is_none()&&endpoint.query().is_none()&&endpoint.fragment().is_none()&&matches!(endpoint.path(),""|"/"),"invalid SFTP endpoint");
-        let host=endpoint.host_str().context("SFTP host required")?;
+        let host=Self::endpoint_host(&endpoint)?;
         let port=endpoint.port().unwrap_or(22);
         use std::net::ToSocketAddrs;
         let address=(host,port).to_socket_addrs()?.next().context("SFTP host not found")?;
@@ -838,7 +852,7 @@ impl Sftp{
         let mut known=session.known_hosts()?;
         known.read_file(Path::new(required(opts,"known_hosts")?),ssh2::KnownHostFileKind::OpenSSH)?;
         let (key,_)=session.host_key().context("missing SSH host key")?;
-        if !matches!(known.check_port(host,port,key),ssh2::CheckResult::Match){return Err(SftpHostIdentityError::Unverified.into());}
+        Self::verify_known_host(&known,host,port,key)?;
         // Initial connect uses the ordinary configured known_hosts gate.
         // Automatic reconnect must also match the previously authenticated
         // host key before any password or public-key user authentication.
@@ -1678,6 +1692,48 @@ pub use storage_lock::StorageLock;
 
 #[cfg(test)]
 mod multipart_tests{
+    #[test]
+    fn sftp_ipv6_literal_matches_standard_known_hosts_port_without_weakening_pins(){
+        use base64::Engine as _;
+        use ssh2::{CheckResult,KnownHostFileKind};
+        fn public_blob(marker:u8)->Vec<u8>{
+            let mut blob=Vec::new();
+            blob.extend(11u32.to_be_bytes());
+            blob.extend(b"ssh-ed25519");
+            blob.extend(32u32.to_be_bytes());
+            blob.extend([marker;32]);
+            blob
+        }
+        let pinned=public_blob(0x31);
+        let different=public_blob(0x52);
+        let encoded=base64::engine::general_purpose::STANDARD.encode(&pinned);
+        let session=ssh2::Session::new().unwrap();
+        let mut known=session.known_hosts().unwrap();
+        // Standard OpenSSH file syntax, port-specific synthetic public key.
+        known.read_str(&format!("[::1]:22222 ssh-ed25519 {encoded}\n"),KnownHostFileKind::OpenSSH).unwrap();
+        let endpoint=reqwest::Url::parse("sftp://[::1]:22222").unwrap();
+        assert_eq!(endpoint.host_str(),Some("[::1]"));
+        assert!(!matches!(known.check_port(endpoint.host_str().unwrap(),22222,&pinned),CheckResult::Match));
+        let host=super::Sftp::endpoint_host(&endpoint).unwrap();
+        assert_eq!(host,"::1");
+        assert!(super::Sftp::verify_known_host(&known,host,22222,&pinned).is_ok());
+        for (port,key) in [(22222,different.as_slice()),(22223,pinned.as_slice())]{
+            let err=super::Sftp::verify_known_host(&known,host,port,key).unwrap_err();
+            assert!(matches!(err.downcast_ref::<super::SftpHostIdentityError>(),Some(super::SftpHostIdentityError::Unverified)));
+        }
+        assert!(super::Sftp::require_reconnect_host_key(&different,Some(&crate::model::digest(&pinned))).is_err());
+        // Existing IPv4 port-specific and DNS default-port pin syntax stays
+        // unchanged, with no DNS resolution or network socket in this test.
+        known.read_str(&format!("[127.0.0.1]:22222 ssh-ed25519 {encoded}\n"),KnownHostFileKind::OpenSSH).unwrap();
+        known.read_str(&format!("example.invalid ssh-ed25519 {encoded}\n"),KnownHostFileKind::OpenSSH).unwrap();
+        for (url,expected,port) in [("sftp://127.0.0.1:22222","127.0.0.1",22222),("sftp://example.invalid","example.invalid",22)]{
+            let endpoint=reqwest::Url::parse(url).unwrap();
+            let host=super::Sftp::endpoint_host(&endpoint).unwrap();
+            assert_eq!(host,expected);
+            assert!(super::Sftp::verify_known_host(&known,host,port,&pinned).is_ok());
+            assert!(super::Sftp::verify_known_host(&known,host,port,&different).is_err());
+        }
+    }
     #[test]
     fn sftp_reconnect_requires_previously_authenticated_host_key(){
         let main=b"synthetic prior primary public key";
