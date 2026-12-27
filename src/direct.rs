@@ -237,6 +237,7 @@ impl Direct{
             proof.create_scalar_function("cloudsync_leaf",1,flags,|ctx|Ok(i64::from(crate::range_tree::leaf(&ctx.get::<String>(0)?))))?;
             direct_local_updates::qualify_recovery_schema(&proof)?;
             direct_mode_gate(&proof,mode)?;
+            direct_local_updates::qualify_recovery_binding(&proof,config)?;
             ensure!(proof.query_row("SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' AND value='local-updates-v1')",[],|r|r.get::<_,bool>(0))?,"Direct Local recovery binding missing");
         }
         let workspace_preflight_us=gap_lap(&mut at);

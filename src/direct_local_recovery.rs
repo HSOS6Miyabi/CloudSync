@@ -46,6 +46,22 @@ fn qualify_columns(db:&Connection,name:&str)->Result<()>{
         "Direct Local recovery unexpected column schema");
     Ok(())
 }
+// Match the existing post-open exact binding requirement before a recovery
+// can call Index::open. Config fingerprint derivation is pure and does not
+// resolve credentials, open storage or mutate the index.
+pub(in crate::direct) fn qualify_recovery_binding(db:&Connection,config:&Config)->Result<()>{
+    let fingerprint=config.fingerprint()?;
+    let destination=config.destination_fingerprint()?;
+    let stored:Option<String>=db.query_row(
+        "SELECT value FROM main.meta WHERE key=?1 COLLATE BINARY",
+        ["direct_storage"],|r|r.get(0)).optional()?;
+    let bound:Option<String>=db.query_row(
+        "SELECT value FROM main.meta WHERE key=?1 COLLATE BINARY",
+        ["direct_destination"],|r|r.get(0)).optional()?;
+    ensure!(stored.as_deref()==Some(fingerprint.as_str())&&bound.as_deref()==Some(destination.as_str()),
+        "Direct Local recovery requires original storage binding");
+    Ok(())
+}
 pub(in crate::direct) fn qualify_recovery_schema(db:&Connection)->Result<()>{
     const PROTECTED:&str="('meta','direct_files','direct_dirty','client_pending','direct_delete_identity')";
     for &(name,expected) in RECOVERY_TABLES{
@@ -314,6 +330,38 @@ mod schema_tests{
         db.execute_batch("CREATE INDEX direct_shard ON direct_files(shard,path)")?;
         qualify_recovery_schema(&db)?;
         Ok(db)
+    }
+    #[test]
+    fn local_recovery_readonly_binding_refuses_missing_or_changed_fingerprints()->Result<()>{
+        let db=fixture()?;
+        let config=Config{backend:"local".into(),options:[("root".into(),"synthetic-peer".into())].into_iter().collect(),credentials:Default::default()};
+        let fp=config.fingerprint()?;
+        let dest=config.destination_fingerprint()?;
+        let schema:i64=db.query_row("PRAGMA main.schema_version",[],|r|r.get(0))?;
+        for (stored,bound,ok) in [
+            (None,None,false),
+            (Some(fp.as_str()),None,false),
+            (None,Some(dest.as_str()),false),
+            (Some("different"),Some(dest.as_str()),false),
+            (Some(fp.as_str()),Some("different"),false),
+            (Some(fp.as_str()),Some(dest.as_str()),true),
+        ] {
+            db.execute("DELETE FROM main.meta WHERE key IN ('direct_storage','direct_destination')",[])?;
+            if let Some(v)=stored{db.execute("INSERT INTO main.meta VALUES('direct_storage',?1)",[v])?;}
+            if let Some(v)=bound{db.execute("INSERT INTO main.meta VALUES('direct_destination',?1)",[v])?;}
+            let rows=||->Result<Vec<(String,String)>> {
+                let mut q=db.prepare("SELECT key,value FROM main.meta ORDER BY key")?;
+                let values=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(values)
+            };
+            let before=rows()?;
+            db.execute_batch("PRAGMA query_only=ON;")?;
+            assert_eq!(qualify_recovery_binding(&db,&config).is_ok(),ok);
+            assert_eq!(rows()?,before);
+            assert_eq!(db.query_row("PRAGMA main.schema_version",[],|r|r.get::<_,i64>(0))?,schema);
+            db.execute_batch("PRAGMA query_only=OFF;")?;
+        }
+        Ok(())
     }
     #[test]
     fn local_recovery_schema_refuses_concatenated_type_and_column_contract_drift()->Result<()>{

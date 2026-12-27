@@ -227,7 +227,7 @@ impl Direct {
 }
 #[path = "direct_local_recovery.rs"]
 mod recovery;
-pub(super) use recovery::qualify_recovery_schema;
+pub(super) use recovery::{qualify_recovery_binding,qualify_recovery_schema};
 
 #[cfg(test)]
 mod tests {
