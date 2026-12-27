@@ -9982,7 +9982,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};
         // Validate before profile access, shell dispatch, single-instance forwarding
         // or any other switch. A diagnostic must never launch the normal UI.
-        const bool probe=has(L"--wps-probe-folder");
+        const bool spaceProbe=has(L"--wps-probe-space"); const bool probe=spaceProbe||has(L"--wps-probe-folder");
         const bool statusTest=has(L"--wps-test-status");
         const bool readonly=has(L"--wps-readonly-test");
         if(probe||statusTest||readonly){
@@ -9991,12 +9991,12 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
 #ifndef CLOUDSYNC_DEBUG_WPS_PROBE
                 return 64;
 #else
-                if(args.size()!=5||args[2]!=L"--wps-probe-folder")return 64;
+                if(args.size()!=5||args[2]!=(spaceProbe?L"--wps-probe-space":L"--wps-probe-folder"))return 64;
                 auto const& folder=args[3];auto const& mode=args[4];
                 if(!folder.starts_with(L"CloudSync-")||folder.size()>80||
                    folder.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")!=std::wstring::npos||
                    (mode!=L"check"&&mode!=L"write-direct"&&mode!=L"write-rapid"&&mode!=L"sync-pair"&&mode!=L"sync-revision"&&mode!=L"sync-placeholder"))return 64;
-                if(mode.starts_with(L"sync-")){
+                if(spaceProbe||mode.starts_with(L"sync-")){
                     constexpr std::wstring_view prefix=L"CloudSync-Acceptance-";
                     if(!folder.starts_with(prefix)||folder.size()!=prefix.size()+32||
                        folder.find_first_not_of(L"0123456789abcdefABCDEF",prefix.size())!=std::wstring::npos)return 64;
@@ -10115,7 +10115,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                         // let an inherited opt-in alter an ordinary pair or revision probe.
                         if(!SetEnvironmentVariableW(L"CS_OWNED_WPS_PAIR_FOD",placeholder?L"verify-placeholder-detach-v1":nullptr)
                             &&(placeholder||GetLastError()!=ERROR_ENVVAR_NOT_FOUND))return 66;
-                        auto output=run_agent(L"wps-probe-folder --storage "+quote(config)+L" --folder "+quote(name)+L" --mode "+(placeholder?std::wstring(L"sync-pair"):args[4]),L"",config);
+                        auto output=run_agent(std::wstring(spaceProbe?L"wps-probe-folder --personal-space --storage ":L"wps-probe-folder --storage ")+quote(config)+L" --folder "+quote(name)+L" --mode "+(placeholder?std::wstring(L"sync-pair"):args[4]),L"",config);
                         auto verified=[&](std::string_view expected){
                             std::istringstream stream(output);std::string line;
                             while(std::getline(stream,line)){

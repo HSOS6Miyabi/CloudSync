@@ -386,7 +386,49 @@ pub fn connection_test<C: WpsConfig + ?Sized>(config: &C, write: bool) -> Result
     connection_test_write(&client,group_id,parent_id,&scope_name,&before,&id).map(|_| ())
 }
 
-/// Explicit diagnostic on one empty test directory below a selected space.
+#[cfg(debug_assertions)]
+fn diagnostic_parent(selected: &[(i64, i64)], folder: &str) -> Result<(i64, i64)> {
+    let &[(group, parent)] = selected else { return Err(anyhow!("stage=scope")); };
+    ensure!(group > 0 && parent >= 0, "stage=scope");
+    // For a selected subfolder, only a distinct, random acceptance child is eligible.
+    if parent != 0 {
+        ensure!(folder.strip_prefix("CloudSync-Acceptance-").is_some_and(|id|
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())), "stage=scope");
+    }
+    Ok((group, parent))
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn diagnostic_parent_retains_selected_folder_and_rejects_ambiguous_scope() {
+    let child = "CloudSync-Acceptance-0123456789abcdef0123456789abcdef";
+    assert_eq!(diagnostic_parent(&[(7, 23)], child).unwrap(), (7, 23));
+    assert_eq!(diagnostic_parent(&[(7, 0)], "CloudSync-Existing").unwrap(), (7, 0));
+    assert!(diagnostic_parent(&[(7, 23)], "CloudSync-Existing").is_err());
+    assert!(diagnostic_parent(&[(7, 23), (7, 0)], child).is_err());
+    assert!(diagnostic_parent(&[(7, -1)], child).is_err());
+    assert!(diagnostic_parent(&[], child).is_err());
+}
+/// Explicit debug-only space probe. Never fall back to another group or a team.
+/// The caller changes only its in-memory probe config, never the saved selection.
+#[cfg(debug_assertions)]
+pub fn personal_probe_group<C: WpsConfig + ?Sized>(config: &C, folder: &str) -> Result<i64> {
+    ensure!(config.backend() == "wps" && config.option("scope") == Some("folders")
+        && folder.strip_prefix("CloudSync-Acceptance-").is_some_and(|nonce|
+            nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit())), "stage=scope");
+    let selected = parse_folders(config.option("folders").unwrap_or("")).map_err(|_| anyhow!("stage=scope"))?;
+    let (group, _) = diagnostic_parent(&selected, folder)?;
+    let client = client_for(config).map_err(|_| anyhow!("stage=setup"))?;
+    client.authenticate_for_bound_sync().map_err(|_| anyhow!("stage=setup"))?;
+    let spaces = client.list_spaces().map_err(|_| anyhow!("stage=listing"))?;
+    client.check_bound_sync_session().map_err(|_| anyhow!("stage=setup"))?;
+    let mut matches = spaces.iter().filter(|space| space.group_id == group);
+    let space = matches.next().context("stage=scope")?;
+    ensure!(matches.next().is_none() && space.root_folder_id == 0
+        && matches!(space.kind.as_str(), "private" | "personal"), "stage=scope");
+    Ok(group)
+}
+/// Explicit diagnostic on one empty test directory below a selected space or folder.
 /// Never upload into the space itself. Only provision explicitly named random test folders.
 #[cfg(debug_assertions)]
 pub fn resolve_empty_probe<C: WpsConfig + ?Sized>(config:&C, folder:&str, write:bool)->Result<(i64,i64)> {
@@ -394,20 +436,38 @@ pub fn resolve_empty_probe<C: WpsConfig + ?Sized>(config:&C, folder:&str, write:
         folder.starts_with("CloudSync-") && folder.len()<=80 &&
         folder.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'), "stage=scope");
     let selected=parse_folders(config.option("folders").unwrap_or("")).map_err(|_|anyhow!("stage=scope"))?;
-    let &[(group,0)]=selected.as_slice() else {return Err(anyhow!("stage=scope"));};
+    let (group, container) = diagnostic_parent(&selected, folder)?;
     let client=client_for(config).map_err(|_|anyhow!("stage=setup"))?;
-    let mut parent=client.observe_directory_readonly(group,0).map_err(|_|anyhow!("stage=listing"))?;
+    if container != 0 {
+        client.authenticate_for_bound_sync().map_err(|_|anyhow!("stage=setup"))?;
+        let bound = client.resolve_folder(group, container).map_err(|error| {
+            use super::client::FolderResolutionError::*;
+            let reason = match error.downcast_ref::<super::client::FolderResolutionError>() {
+                Some(InvalidMetadata) => "metadata",
+                Some(InvalidIdentity) => "identity",
+                Some(DifferentGroup) => "group",
+                Some(NotFolder) => error.downcast_ref::<super::client::FolderMetadataType>().map(|t| t.key()).unwrap_or("type"),
+                Some(TypeUnconfirmed) => "unconfirmed",
+                Some(ParentMissing) => "parent",
+                None => "unavailable",
+            };
+            anyhow!("stage=scope stage=pair-container-{reason}")
+        })?;
+        client.check_bound_sync_session().map_err(|_|anyhow!("stage=setup"))?;
+        ensure!(bound.group_id == group && bound.root_folder_id == container, "stage=scope");
+    }
+    let mut parent=client.observe_directory_readonly(group,container).map_err(|_|anyhow!("stage=listing"))?;
     let mut created=None;
     if write && folder.strip_prefix("CloudSync-Acceptance-").is_some_and(|s|s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit())) &&
         !parent.files.iter().any(|f|f.fname.eq_ignore_ascii_case(folder)) {
-        let new=client.create_folder(group,0,folder).map_err(|_|anyhow!("stage=folder-create"))?;
+        let new=client.create_folder(group,container,folder).map_err(|_|anyhow!("stage=folder-create"))?;
         created=Some(new.id);
-        parent=client.observe_directory_readonly(group,0).map_err(|_|anyhow!("stage=listing"))?;
+        parent=client.observe_directory_readonly(group,container).map_err(|_|anyhow!("stage=listing"))?;
     }
     let mut matching=parent.files.iter().filter(|f|f.fname.eq_ignore_ascii_case(folder));
     let target=matching.next().context("stage=folder-missing")?;
     ensure!(matching.next().is_none() && target.is_folder() && target.id>0 &&
-        created.is_none_or(|id|id==target.id) && target.fname==folder && target.parentid==0 && target.groupid==group && !target.deleted,"stage=scope");
+        created.is_none_or(|id|id==target.id) && target.fname==folder && target.parentid==container && target.groupid==group && !target.deleted,"stage=scope stage=pair-child-identity");
     let before=client.observe_directory_readonly(group,target.id).map_err(|_|anyhow!("stage=listing"))?;
     ensure!(before.files.is_empty(),"stage=not-empty");
     Ok((group,target.id))

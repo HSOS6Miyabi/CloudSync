@@ -27,7 +27,7 @@ enum Command{
     DirectSelection{#[arg(long)]profile:String},
     #[cfg(debug_assertions)]
     #[command(hide=true)]
-    WpsProbeFolder{#[arg(long)]storage:PathBuf,#[arg(long)]folder:String,#[arg(long)]mode:String},
+    WpsProbeFolder{#[arg(long)]personal_space:bool,#[arg(long)]storage:PathBuf,#[arg(long)]folder:String,#[arg(long)]mode:String},
     /// Check a connection-test filename in one saved WPS folder.
     WpsTestStatus{#[arg(long)]storage:PathBuf,#[arg(long)]name:String},
     /// Check a storage destination without initializing a workspace.
@@ -410,8 +410,12 @@ fn run()->Result<()>{
         #[cfg(windows)]
         Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(debug_assertions)]
-        Command::WpsProbeFolder{storage,folder,mode}=>{
+        Command::WpsProbeFolder{personal_space,storage,folder,mode}=>{
             let mut config=cloudsync::remote_store::Config::read(&storage)?;
+            if personal_space {
+                let group = cloudsync::wps::ops::personal_probe_group(&config, &folder)?;
+                config.options.insert("folders".into(), format!("{group}:0"));
+            }
             if matches!(mode.as_str(),"sync-pair"|"sync-revision") {
                 let (group,parent)=cloudsync::wps::ops::resolve_empty_probe(&config,&folder,false)?;
                 if mode=="sync-revision" {

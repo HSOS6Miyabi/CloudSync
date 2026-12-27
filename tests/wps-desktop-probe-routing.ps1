@@ -57,7 +57,10 @@ Assert-ExitCode 'status without configuration' @('--profile', $profile, '--wps-t
 foreach ($nonce in '0123456789abcde','0123456789abcdef0000','0123456789abcdeg','0123456789abcdeF') {
     Assert-ExitCode 'invalid status nonce' @('--profile', $profile, '--wps-test-status', "cloudsync-connection-test-$nonce.txt") 64
 }
+$space = @('--profile', $profile, '--wps-probe-space', $folder, 'write-direct')
+Assert-ExitCode 'explicit space probe without configuration' $space $(if ($Configuration -eq 'Release') {64} else {65})
 $malformed = @(
+    @{ Name = 'space probe requires a random child'; Args = @('--profile', $profile, '--wps-probe-space', 'CloudSync-Other', 'write-direct') },
     @{ Name = 'probe missing mode'; Args = @('--profile', $profile, '--wps-probe-folder', $folder) },
     @{ Name = 'probe extra arguments'; Args = @('--profile', $profile, '--wps-probe-folder', $folder, 'check', 'extra') },
     @{ Name = 'probe invalid folder'; Args = @('--profile', $profile, '--wps-probe-folder', 'Invalid_Folder', 'check') },
