@@ -4,7 +4,7 @@ use reqwest::blocking::{Client as Http,Response};
 use serde::de::DeserializeOwned;
 use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRead,BufReader},path::{Path,PathBuf},sync::mpsc,time::Duration};
 
-// Private reusable accounting; not wired until a separate call-site review.
+// Private ordinary-transfer advisory accounting; no CF hydration or Shell calls.
 #[allow(dead_code)]
 #[path="client_native_progress.rs"] mod client_native_progress;
 
@@ -282,16 +282,17 @@ impl Client{
         let m:Manifest=self.get("/v1/manifest",&[("path",p.into()),("hash",e.hash.clone())])?;
         ensure!(m.valid()&&m.entry().same(e),"invalid manifest");Ok(m)
     }
-    fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry)->Result<Entry>{
+    fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry,progress:Option<&client_native_progress::Attempt<'_>>)->Result<Entry>{
         ensure!(!self.exclusions.excludes(p)&&!self.exclusions.excludes(source),"excluded path");
         let m=self.db.operation(&s.epoch,p,r.revision,e)?;
         if e.kind=="file"{
-            let source=self.w.path(source)?;
+            let progress=if p==source&&self.cloud.is_none(){progress}else{None};let source=self.w.path(source)?;
             let mf=match crate::catalog::manifest_for(&self.db.db,&e.hash)?{Some(m)=>m,None=>manifest(File::open(&source)?)?};
             ensure!(mf.entry().same(e),"local file changed");
             crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;
             let missing:Missing=self.post("/v1/upload",&Upload{mutation:m.clone(),manifest:mf.clone()})?;
             if let Some(v)=missing.committed{return Ok(v);}
+            let ledger=client_native_progress::begin(progress,&mf,&missing.missing);
             let http=&self.http;let url=format!("{}/v1/upload/chunk",self.endpoint);let token=&self.token;
             transfer::parallel(missing.missing.len(),self.parallelism,|n|{
                 let i=missing.missing[n];
@@ -300,13 +301,13 @@ impl Client{
                 let compressed=zstd::bulk::compress(&b,1)?;
                 let req=http.put(&url).bearer_auth(token).query(&[("id",m.id.clone()),("index",i.to_string())]);
                 let res=if compressed.len()+64<b.len(){req.header("x-cloudsync-encoding","zstd").body(compressed)}else{req.body(b)};
-                res.send()?.error_for_status()?;Ok(())
+                res.send()?.error_for_status()?;client_native_progress::acknowledge(progress,&ledger,i);Ok(())
             })?;
         }
         let out:Entry=self.post("/v1/commit",&m)?;ensure!(out.same(e),"commit mismatch");Ok(out)
     }
-    fn download(&self,p:&str,e:&Entry,l:&Entry)->Result<String>{
-        let mf=self.manifest(p,e)?;
+    fn download(&self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>)->Result<String>{
+        let progress=if self.cloud.is_none(){progress}else{None};let mf=self.manifest(p,e)?;
         let stage=format!("download-{}",digest(format!("{p}\0{}",e.hash).as_bytes()));
         let mut out=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.w.work.join(&stage))?;
         let mut reuse=HashMap::new();
@@ -324,18 +325,18 @@ impl Client{
             missing.push(i);
         }
         out.set_len(e.size)?;drop(local);drop(out);
-        let stage_path=self.w.work.join(&stage);
+        let ledger=client_native_progress::begin(progress,&mf,&missing);let stage_path=self.w.work.join(&stage);
         let http=&self.http;let url=format!("{}/v1/chunk",self.endpoint);let token=&self.token;
         transfer::parallel(missing.len(),self.parallelism,|n|{
             let c=&mf.chunks[missing[n]];
             let response=http.get(&url).bearer_auth(token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
             let b=bounded_chunk(response,c)?;
-            write_chunk(&mut OpenOptions::new().write(true).open(&stage_path)?,c,&b)
+            write_chunk(&mut OpenOptions::new().write(true).open(&stage_path)?,c,&b)?;client_native_progress::acknowledge(progress,&ledger,missing[n]);Ok(())
         })?;
         OpenOptions::new().write(true).open(&stage_path)?.sync_all()?;
         verify_manifest(&self.w.work.join(&stage),&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;Ok(stage)
     }
-    fn pull(&mut self,p:&str,e:&Entry,l:&Entry)->Result<()>{
+    fn pull(&mut self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>)->Result<()>{
         ensure!(!self.exclusions.excludes(p),"excluded path");
         ensure!(self.w.inspect(p,None,true)?.same(l),"local file changed");
         if l.same(e){return Ok(());}
@@ -350,7 +351,7 @@ impl Client{
             }
             if c.install(&self.w.root,p,l,e)?{return Ok(());}
         }
-        let stage=if e.kind=="file"{self.download(p,e,l)?}else{String::new()};
+        let stage=if e.kind=="file"{self.download(p,e,l,progress)?}else{String::new()};
         let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
         self.db.prepare(&op)?;self.w.apply(&op.apply)?;self.db.finish(&op,e.clone(),&self.w)?;
         if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));}
@@ -376,7 +377,7 @@ impl Client{
             if d::remember_conflict_dir(&self.db,name)?{
                 let e=d::entry(&self.db.db,1,name)?;
                 ensure!(!e.exists()||e.kind=="dir","conflict destination occupied: {name}");
-                if !e.exists(){self.push(&state,name,"",&Entry::directory(),&e)?;}
+                if !e.exists(){self.push(&state,name,"",&Entry::directory(),&e,None)?;}
             }
             Ok(())
         };
@@ -392,7 +393,7 @@ impl Client{
                 else{
                     let remote=d::entry(&self.db.db,1,&dest)?;
                     ensure!(!remote.exists()||remote.same(&e),"conflict destination occupied: {dest}");
-                    if !remote.same(&e){self.push(&state,&dest,&p,&e,&remote)?;self.activity(&dest,"conflict",e.size);}
+                    if !remote.same(&e){self.push(&state,&dest,&p,&e,&remote,None)?;self.activity(&dest,"conflict",e.size);}
                 }
                 after=p;
             }
@@ -415,25 +416,40 @@ impl Client{
             (r,"")
         }
         else if side==Side::Remote{
-            self.pull(p,&r,&l)?;
+            self.pull(p,&r,&l,None)?;
             let action=if r.exists(){"downloaded"}else{"removed"};(r,action)
         }else{
-            let e=self.push(s,p,p,&l,&r)?;
+            let e=self.push(s,p,p,&l,&r,None)?;
             if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
             let action=if l.exists(){"uploaded"}else{"removed"};(e,action)
         };
         self.finish_reconcile(s,p,&l,&b,result,action)
     }
+    // Only an ordinary same-path file whose existing physical identity is known
+    // qualifies for these events. This is advisory observation, not a lease.
+    // The CF provider (including fallback paths), absent/replaced files and
+    // forced/conflicting reconciliation are deliberately outside this slice.
+    fn ordinary_progress<'p>(&self,p:&'p str,l:&Entry,direction:client_native_progress::Direction)->Option<client_native_progress::Attempt<'p>>{
+        if self.cloud.is_some()||l.kind!="file"||l.file_key.is_empty()||!valid_path(p){return None}
+        let path=self.w.path(p).ok()?;let meta=fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file()||meta.file_type().is_symlink(){return None}
+        #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return None}}
+        if file_key(&path,&meta)!=l.file_key{return None}
+        Some(client_native_progress::Attempt::new(p,direction))
+    }
     fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry)->Result<()>{
         let b=s.base.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();
-        let mut action="";
+        let mut action="";let mut progress=None;
         let result=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             r
-        }else if l.same(&b){action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l)?;r}
+        }else if l.same(&b){action=if r.exists(){"downloaded"}else{"removed"};
+            if r.kind=="file"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Download);}
+            self.pull(p,&r,&l,progress.as_ref())?;r}
         else if r.same(&b){
             action=if l.exists(){"uploaded"}else{"removed"};
-            let e=self.push(s,p,p,&l,&r)?;
+            if r.kind!="dir"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Upload);}
+            let e=self.push(s,p,p,&l,&r,progress.as_ref())?;
             if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
             e
         }else{
@@ -443,13 +459,15 @@ impl Client{
                 let cp=format!("{}{}.conflict-{}-{}",if parent.is_empty(){String::new()}else{format!("{parent}/")},if name.len()<80{name.to_string()}else{digest(name.as_bytes())[..16].to_string()},&self.id[..8],&l.hash[..12]);
                 let prior=crate::clientdb::entry(&self.db.db,1,&cp)?;
                 ensure!(!prior.exists()||prior.same(&l),"conflict destination occupied");
-                if !prior.same(&l){self.push(s,&cp,p,&l,&prior)?;}
+                if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None)?;}
                 self.activity(&cp,"conflict",l.size);
                 eprintln!("Preserved concurrent version: {cp}");
             }
-            action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l)?;r
+            action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l,None)?;r
         };
-        self.finish_reconcile(s,p,&l,&b,result,action)
+        self.finish_reconcile(s,p,&l,&b,result,action)?;
+        if let Some(attempt)=progress.as_ref(){attempt.finish(true)}
+        Ok(())
     }
     fn activity(&self,p:&str,action:&str,size:u64){
         let a=Activity{path:p.into(),action:action.into(),size,time:unix_seconds()};
