@@ -996,4 +996,73 @@ mod tests {
         assert!(ready.manifest_snapshot().is_err());
         Ok(())
     }
+    struct FreshObserver {
+        root: PathBuf,
+        marker: String,
+        catalog: u64,
+        allow_post: bool,
+        allow: Cell<bool>,
+    }
+    impl crate::large_file_chunk_external_root_v2::ExternalRootObserverV2 for FreshObserver {
+        fn observe(&self,r:&crate::large_file_chunk_external_root_v2::ExternalRootRequestV2,
+            phase:crate::large_file_chunk_external_root_v2::ExternalFreshBoundaryV2)
+            ->Option<crate::large_file_chunk_external_root_v2::ExternalRootObservationV2>{
+            use crate::large_file_chunk_external_root_v2::{ExternalFreshBoundaryV2 as B,ExternalRootObservationV2 as O};
+            Some(O{request:r.clone(),current_profile_token:[8;32],current_catalog_generation:self.catalog,
+                explicit_opt_in:self.allow.get(),external_fresh_create_authorized:self.allow.get()&&(phase!=B::AfterMarker||self.allow_post),
+                dedicated_local:true,replacement:false,actual_standard_logical_absence:matches!(fs::symlink_metadata(self.root.join(&self.marker)),Err(e)if e.kind()==std::io::ErrorKind::NotFound)})
+        }
+    }
+    fn fresh_writer_fixture(allow_post:bool)->Result<()> {
+        use crate::large_file_chunk_external_root_v2::writer::{FreshLocalPublicationV2 as C,FreshLocalOutcomeV2 as O,publish_fresh_raw_v2};
+        let owned=tempfile::tempdir()?;
+        let (source,target)=roots(owned.path())?;
+        let root=private(&owned.path().join("standard-root"))?;
+        let journal=private(&owned.path().join("private-journal"))?;
+        let c=context();let mk=codec(&c)?;let grant=Grant::new(&c);
+        let l=ManifestLimitsV2::current();let input:Vec<u8>=(0..131089usize).map(|n|((n*17+n/251)%251)as u8).collect();
+        let original=streaming_object::prepare_stream(c.binding.clone(),&c.logical_path,Cursor::new(&input),
+            ExpectedLogical{len:input.len() as u64,blake3:*blake3::hash(&input).as_bytes()},StreamMode::Raw,
+            PlainNaming::RcloneNoSuffix,false,None,None,1,streaming_object::Limits{max_logical:l.max_logical,max_stored:l.max_wire_object,max_metadata:256*1024},&source)?;
+        let recipe=WireRecipeV2::RcloneSimpleJson{part_bytes:65536,pattern:"*.rclone_chunk.###".into(),start_from:1,txn:Some("abcd1234".into()),small_wrapper:false,
+            hashes:WireHashes{md5:Some(format!("{:x}",Md5::digest(&input))),sha1:None,sha256:None}};
+        let mut prepared=prepare_verified_chunks(&grant,&original,&mk,&c,1,recipe,None,l,&source,&target,QUOTA)?;
+        let (m,_)=prepared.manifest_snapshot()?;
+        let observer=FreshObserver{root:root.clone(),marker:m.groups[0].original.wire_name.clone(),catalog:c.expected_catalog_generation,allow_post,allow:Cell::new(true)};
+        let cfg=C::Explicit{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:QUOTA,reserve_bytes:0};
+        assert!(publish_fresh_raw_v2(&C::default(),&mut prepared,&mk,&c,l,&observer).is_err());
+        assert_eq!(fs::read_dir(&root)?.count(),0);assert_eq!(fs::read_dir(&journal)?.count(),0);
+        // Existing logical marker is not a fresh target. It remains exact.
+        let occupied=private(&owned.path().join("occupied-root"))?;
+        let held_journal=private(&owned.path().join("occupied-journal"))?;
+        let sentinel_old=occupied.join(&observer.marker);fs::write(&sentinel_old,b"owned occupied fixture")?;
+        let sentinel_id=security::identity(&sentinel_old,false)?;
+        let occupied_observer=FreshObserver{root:occupied.clone(),marker:observer.marker.clone(),catalog:c.expected_catalog_generation,allow_post:true,allow:Cell::new(true)};
+        let occupied_cfg=C::Explicit{profile_token:[8;32],root:occupied.clone(),root_id:security::identity(&occupied,true)?,journal:held_journal.clone(),journal_id:security::identity(&held_journal,true)?,max_bytes:QUOTA,reserve_bytes:0};
+        assert!(publish_fresh_raw_v2(&occupied_cfg,&mut prepared,&mk,&c,l,&occupied_observer).is_err());
+        assert_eq!(security::identity(&sentinel_old,false)?,sentinel_id);assert_eq!(fs::read(&sentinel_old)?,b"owned occupied fixture");assert_eq!(fs::read_dir(&held_journal)?.count(),0);
+        let sentinel=root.join(&observer.marker);
+        let result=publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer)?;
+        let marker_id=security::identity(&sentinel,false)?;
+        if allow_post{assert_eq!(result,O::CommittedRaw{marker_id:marker_id.clone(),wire_digest:m.base.logical_digest.clone(),wire_bytes:input.len() as u64});assert!(journal.join("committed-v2.json").is_file());}
+        else{assert_eq!(result,O::UncertainAfterAttempt);assert!(!journal.join("committed-v2.json").exists());}
+        assert!(journal.join("intent-v2.json").is_file()&&journal.join("attempt-v2.json").is_file());
+        // Independent post-return ordinary reader of the exact standard names
+        // and actual marker bytes. No private stage or source fallback.
+        let mut members=Vec::new();for e in fs::read_dir(&root)?{let e=e?;members.push(crate::large_file_chunk::Member{path:e.file_name().into_string().unwrap(),size:e.metadata()?.len(),is_file:e.file_type()?.is_file()});}
+        assert_eq!(members.len(),4);
+        let metadata=fs::read(&sentinel)?;
+        let p=crate::large_file_chunk::read_rclone(&observer.marker,65536,&crate::large_file_chunk::RcloneFormat::default(),&metadata,&members,
+            crate::large_file_chunk::Limits{max_object_bytes:l.max_wire_object,max_part_bytes:l.max_part,max_parts:l.max_members as u32,max_name_bytes:l.max_name_bytes})?;
+        let mut actual=Vec::new();p.reassemble(|n|Ok(File::open(root.join(n))?),&mut actual,Some(*blake3::hash(&input).as_bytes()))?;assert_eq!(actual,input);
+        // Even an exact retry after a lost observer result must not publish
+        // again; retain the same marker and the durable attempt.
+        let attempt=fs::read(journal.join("attempt-v2.json"))?;
+        assert!(publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer).is_err());
+        assert_eq!(security::identity(&sentinel,false)?,marker_id);assert_eq!(fs::read(&sentinel)?,metadata);assert_eq!(fs::read(journal.join("attempt-v2.json"))?,attempt);assert_eq!(security::identity(&sentinel_old,false)?,sentinel_id);assert_eq!(fs::read(&sentinel_old)?,b"owned occupied fixture");Ok(())
+    }
+    #[test]
+    fn fresh_standard_local_raw_writes_once_and_independent_readback()->Result<()> {fresh_writer_fixture(true)}
+    #[test]
+    fn fresh_standard_local_post_attempt_hold_never_replays()->Result<()> {fresh_writer_fixture(false)}
 }

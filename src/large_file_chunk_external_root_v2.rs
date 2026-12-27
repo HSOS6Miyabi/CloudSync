@@ -16,12 +16,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path="large_file_chunk_external_writer_v2.rs"]
+pub(crate) mod writer;
+
 const EXACT_TESTED_PART_BYTES: u64 = 64 * 1024;
 const MAX_MEMBERS: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalFreshBoundaryV2 {
     BeforePart,
     BeforeMarker,
+    AfterMarker,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExternalRootRequestV2 {
@@ -222,6 +226,7 @@ impl QualifiedExternalRootShapeV2 {
             match boundary {
                 ExternalFreshBoundaryV2::BeforePart => count < expected.len(),
                 ExternalFreshBoundaryV2::BeforeMarker => count == expected.len(),
+                ExternalFreshBoundaryV2::AfterMarker => false,
             },
             "external transaction prefix completeness"
         );
