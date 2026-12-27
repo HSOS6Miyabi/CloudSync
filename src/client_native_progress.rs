@@ -1,5 +1,5 @@
 //! Pure, advisory accounting for an ordinary native CloudSync file transfer.
-//! This is not wired into Client or Shell yet. A valid progress ledger says
+//! No Shell or native hydration calls. A valid progress ledger says
 //! nothing about a provider commit, baseline persistence, or file identity.
 //! Future upload callers supply the missing indices from the qualified
 //! server preparation response; ordinary downloads supply indices after
@@ -98,6 +98,74 @@ impl<'a> Accounting<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Direction { Upload, Download }
+impl Direction { fn key(self)->&'static str { match self { Self::Upload=>"upload",Self::Download=>"download" } } }
+
+// Terminal authority remains with the enclosing successful reconcile, after
+// all transport workers have naturally joined. This state only drives display.
+#[derive(Default)]
+struct EventState { current: Option<Snapshot>, closed: bool }
+impl EventState {
+    fn start(&mut self,s:Snapshot)->bool {
+        if self.closed||self.current.is_some(){return false}
+        self.current=Some(s);true
+    }
+    fn update(&mut self,s:Snapshot)->bool {
+        if self.closed||!self.current.is_some_and(|old|old.total==s.total&&old.completed<s.completed&&s.completed<=s.total){return false}
+        self.current=Some(s);true
+    }
+    fn finish(&mut self,verified:bool)->Option<Terminal>{
+        if self.closed{return None} self.closed=true;
+        let s=self.current?;
+        Some(if verified&&s.completed==s.total{Terminal::Complete(s)}else{Terminal::Error(s)})
+    }
+}
+struct EventSlot { state:EventState, last:std::time::Instant }
+/// Scope is qualified by Client before creation. No filesystem/Shell work,
+/// transfer authority, or retry is performed here. Broken stdout is advisory.
+pub(super) struct Attempt<'a> { path:&'a str, direction:Direction, slot:std::sync::Mutex<EventSlot> }
+impl<'a> Attempt<'a> {
+    pub(super) fn new(path:&'a str,direction:Direction)->Self{
+        Self{path,direction,slot:std::sync::Mutex::new(EventSlot{state:EventState::default(),last:std::time::Instant::now()})}
+    }
+    fn emit(&self,phase:&str,s:Snapshot){
+        use std::io::Write;
+        let _=writeln!(std::io::stdout().lock(),"TRANSFER {}",serde_json::json!({"path":self.path,"phase":phase,"direction":self.direction.key(),"completed_bytes":s.completed,"total_bytes":s.total}));
+    }
+    fn start(&self,s:Snapshot){
+        let Ok(mut v)=self.slot.lock()else{return};
+        if !v.state.start(s){return}
+        self.emit("start",Snapshot{completed:0,total:s.total});
+        if s.completed>0{self.emit("progress",s)}
+        v.last=std::time::Instant::now();
+    }
+    fn update(&self,s:Snapshot){
+        let Ok(mut v)=self.slot.lock()else{return};
+        if !v.state.update(s){return}
+        if s.completed==s.total||v.last.elapsed()>=std::time::Duration::from_millis(250){self.emit("progress",s);v.last=std::time::Instant::now();}
+    }
+    pub(super) fn finish(&self,verified:bool){
+        let Ok(mut v)=self.slot.lock()else{return};
+        if let Some(t)=v.state.finish(verified){match t{Terminal::Complete(s)=>self.emit("complete",s),Terminal::Error(s)=>self.emit("error",s)}}
+    }
+}
+impl Drop for Attempt<'_>{fn drop(&mut self){self.finish(false)}}
+
+// A single per-attempt ledger lock serializes acknowledgement and publication
+// order. It is never held across network, storage, or CFAPI operations.
+pub(super) fn begin<'a>(attempt:Option<&Attempt<'_>>,manifest:&'a Manifest,missing:&[usize])->Option<std::sync::Mutex<Accounting<'a>>>{
+    let attempt=attempt?;let accounting=Accounting::new(manifest,missing)?;
+    attempt.start(accounting.snapshot());Some(std::sync::Mutex::new(accounting))
+}
+pub(super) fn acknowledge(attempt:Option<&Attempt<'_>>,ledger:&Option<std::sync::Mutex<Accounting<'_>>>,index:usize){
+    if let (Some(attempt),Some(ledger))=(attempt,ledger){
+        if let Ok(mut a)=ledger.lock(){
+            if let Acknowledge::Advanced(s)=a.acknowledge(index){attempt.update(s)}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +234,16 @@ mod tests {
         assert_eq!(fresh.snapshot(), snap(0));
         assert_eq!(fresh.acknowledge(1), Acknowledge::Advanced(snap(3)));
         assert_eq!(fresh.close(false), Some(Terminal::Error(snap(3))));
+    }
+    #[test]
+    fn event_state_requires_terminal_authority_and_never_resurrects(){
+        let mut e=EventState::default();
+        assert!(e.start(snap(3)));assert!(!e.start(snap(3)));
+        assert!(e.update(snap(8)));assert!(!e.update(snap(3)));
+        assert!(e.update(snap(10)));assert_eq!(e.finish(false),Some(Terminal::Error(snap(10))));
+        assert!(!e.update(snap(10)));assert_eq!(e.finish(true),None);
+        let mut next=EventState::default();assert!(next.start(snap(0)));
+        assert!(next.update(snap(10)));assert_eq!(next.finish(true),Some(Terminal::Complete(snap(10))));
+        let mut absent=EventState::default();assert_eq!(absent.finish(false),None);assert!(!absent.start(snap(0)));
     }
 }
