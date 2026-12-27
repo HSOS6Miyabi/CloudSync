@@ -19,7 +19,7 @@ Code: `src/preview_pack.rs::{read_preview_batch,read_preview_verified}` authenti
 ### Signed Worker packaging and independent device acceptance checklist
 
 - Build the normal same-source Windows pair with the explicit Rust feature `cloudsync/resident-preview-worker` (`cloudsync/webdav-http3` is separate). Build the standalone MSVC **Release** target `CloudSyncResidentWorker` from `native/resident-worker/CMakeLists.txt` with the qualified `CLOUDSYNC_CPPWINRT_INCLUDE`. Compile flags alone do not install or activate a Worker.
-- `windows/installer/build.ps1` Worker opt-in requires `-ResidentWorkerReceiptPath` and exact uppercase `-ResidentWorkerReceiptSHA` together, `-RequireSigning`, protected fresh stage/output, and the independently pinned actual normal nine-member artifact pair. `windows/installer/resident-worker-package-guard.ps1::Get-QualifiedResidentWorker` requires exact clean commit/tree, actual configure/build natural exit, no-download WinRT SDK header pin, four Worker source files, matching machine architecture and the complete direct/delay/transitive import receipt with exact app-local dependency coverage. No test signing, reused stage, package-identity-only fixture or substitute binary. Distribution signer and trusted timestamp must match; machine installer checks the included Worker file hash. Ordinary unsigned installation can omit Worker; the previously built unsigned standalone diagnostic is not a qualified distribution or a real renderer proof.
+- `windows/installer/build.ps1` Worker opt-in requires `-ResidentWorkerReceiptPath` and exact uppercase `-ResidentWorkerReceiptSHA` together, `-RequireSigning`, protected fresh stage/output, and the independently pinned actual normal nine-member artifact pair. `windows/installer/resident-worker-package-guard.ps1::Get-QualifiedResidentWorker` requires exact clean commit/tree, actual configure/build natural exit, no-download WinRT SDK header pin, four Worker source files, matching machine architecture and the complete direct/delay/transitive import receipt with independently verified **system-only loader targets** for the isolated single-executable Worker. The general import classifier can still describe an app-local CRT dependency, but that receipt no longer qualifies the signed isolated deployment. The standalone target selects static MSVC runtime (`/MT` in Release); the currently observed unsigned x64 build has zero VC app-local direct imports and no delay imports, as scoped in the supplemental handoff. No test signing, reused stage, package-identity-only fixture or substitute binary. Distribution signer and trusted timestamp must match; machine installer checks the included Worker file hash. Ordinary unsigned installation can omit Worker; the previously built unsigned standalone diagnostic is not a qualified distribution or a real renderer proof.
 - Needed owner boundary, not a flag: `src/native_preview_renderer.rs::TrustedNativeWorkerProvision` provides current and approved local install reference (default deny), exact protected installation/location/SID/physical binary and shared publication generation/policy. `NativeRenderer::from_owner` validates it. `src/managed_local_profile.rs::{into_authorized_thumbnail_host,publish_authorized_preview}` require real authenticated live owner, key/namespace and item/head mapping. `NativeManagedBindingRecord::seal_candidate` alone does not establish a current CAS authority; the durable owner control/catalog writer and real Native encrypted manifest/range provider remain absent. WPS likewise lacks that exact scoped pack CAS/range adapter; transform-enabled vendor thumbnails remain denied, not a substitute. No raw master/key, ordinary HTTP token or synthetic grant may activate it.
 - **Pending minimum physical acceptance:** two separately enrolled authorized devices A and B, isolated test-only owner folder and known synthetic PDF/MP4. A holds exact resident originals and qualified signed renderer; publish authenticated encrypted record and exact head CAS using owner-scoped Crypt-derived key. B has independent authorization, locally derived same shared key, empty preview cache and no hydrated originals. Verify exact manifest and selected encrypted 206 range, actual decoded bitmap/dimensions/digest and zero original bytes/download or vendor-thumbnail fallback; confirm repeating and gapped requests, then same-parent rename, authenticated parent relocation, version update, delete, logout, old ticket, wrong key/owner and stale manifest denial. Historical referenced packs remain pinned without physical GC. For ordinary WPS separately verify initialized exact `off` baseline vendor/local policy against an authorized isolated account; for every enabled preprocessor require self-hosted ciphertext data path and zero vendor thumbnail calls. No real two-device, WPS account, signed Worker or product owner activation claim until that independently observed run succeeds.
 
@@ -72,3 +72,42 @@ deployment for the session lifetime and revokes the live owner gate before
 teardown. The normal CLI intentionally cannot construct an independent owner
 grant. The explicit native deployment status command is the reachable
 inspection path until the product owner issuer is connected.
+
+### Cross-architecture cached preview: separate publisher read reference (TODO)
+
+A local renderer's installed package digest and the authenticated publisher
+package digest on an existing encrypted preview can differ (for example x64
+publication and ARM64 reception, or separately approved package versions).
+`SharedNativePublicationGrant::shared_reference` deliberately includes the
+exact publisher package digest. A receiver without a Worker can use the
+existing `ReadOnlyResidentPreviewHost` and per-item `ResidentPreviewHost` /
+`ItemRequest` / `ItemApproval` interface; the independent product owner must
+select the approved publisher grant for that **read** item and current
+catalog/key/policy generation. The grant is not implied by a local master/key,
+installed renderer, matching extension, or a digest obtained from a manifest.
+The existing qualified local Worker grant/installation remains specific to
+**publication** and cannot substitute for a different publisher reference.
+
+The new synthetic `per_item_read_only_publisher_references_survive_distinct_local_package_identity`
+regression design routes two exact item requests to two independently supplied
+read-only fixture hosts with distinct synthetic publisher digest markers. It
+checks the references differ from each other and from a third local-package
+marker; no local Worker access or publication is possible, altered item/version
+and generation are rejected, an in-flight owner-reference change permanently
+retires the old lease, and revocation of one item leaves the other independent.
+It does not create a product owner, test an encrypted record, or establish a
+physical or architecture-specific acceptance result.
+
+Next real integration: on independently authorized devices with actual
+qualified publisher programs, create two synthetic PDF/video previews with
+explicit publisher references and encrypted pack identities. A cold receiver
+using the existing read-only per-item host path must return exact current PNG
+bytes/dimensions/version from the approved remote publisher reference without
+an installed local Worker or original hydration. A second local publisher
+program with a different binary identity cannot stand in for either prior
+publisher grant. Verify wrong publisher/owner/key/generation/version and
+revocation fail before immutable range access, and that unrelated approved
+items remain readable. Record actual distinct physical OS/architecture and
+transport evidence; snapshot transfer or a host label is not live shared
+provider or hardware proof. No implementation should remove package digest or
+shared generation from the authenticated source identity to make this pass.
