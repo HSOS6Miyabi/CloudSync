@@ -46,12 +46,33 @@
  impl PreparedStream{
   pub fn record(&self)->&Record{&self.record}
   #[cfg(windows)]
-  pub(crate) fn with_wire_source_v2<T>(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2,use_source:impl FnOnce(&ObjectRef,&Path)->Result<T>)->Result<T>{
+  fn wire_source_v2(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2)->Result<(&ObjectRef,&Path)>{
    use crate::large_file_chunk_manifest_v2::WireRoleV2;
    match role{
-    WireRoleV2::Data=>use_source(&self.record.data,self.data_path()?),
-    WireRoleV2::Sidecar=>use_source(self.record.sidecar.as_ref().context("missing prepared sidecar reference")?,self.sidecar.as_ref().context("missing prepared sidecar stage")?.path()),
+    WireRoleV2::Data=>Ok((&self.record.data,self.data_path()?)),
+    WireRoleV2::Sidecar=>Ok((self.record.sidecar.as_ref().context("missing prepared sidecar reference")?,self.sidecar.as_ref().context("missing prepared sidecar stage")?.path())),
    }
+  }
+  #[cfg(windows)]
+  pub(crate) fn open_wire_source_v2<'a>(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2,source_root:&Path,store:&'a dyn StreamingObjectStore,ctx:&crate::large_file_chunk_manifest_v2::ManifestContextV2)->Result<PreparedWireSourceV2<'a>>{
+   use crate::managed_local_security as security;
+   ensure!(self.record.binding==ctx.binding&&self.record.logical_path==ctx.logical_path&&store.permits(&ctx.binding,&ctx.logical_path),"V2 original prepared scope denied");
+   let (reference,path)=self.wire_source_v2(role)?;
+   ensure!(path.parent()==Some(source_root),"V2 original prepared wire outside exact private source");
+   let root=crate::large_file_chunk_local::RootLease::open(source_root)?;
+   let file=security::open_regular_read(path)?;
+   let id=security::locked_id(&file)?;
+   let held=PreparedWireSourceV2{reference:reference.clone(),path:path.to_owned(),root,id,file,store,ctx:ctx.clone(),failed:std::cell::Cell::new(false)};
+   held.check()?;Ok(held)
+  }
+  #[cfg(all(test,windows))]
+  pub(crate) fn fixture_corrupt_first_wire_byte_v2(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2,source_root:&Path,store:&dyn StreamingObjectStore,ctx:&crate::large_file_chunk_manifest_v2::ManifestContextV2)->Result<()>{
+   ensure!(self.record.binding==Binding::new("managed-local","synthetic-prepare","synthetic-root").map_err(|_|anyhow::anyhow!("synthetic binding"))?,"not the exact V2 synthetic source");
+   let held=self.open_wire_source_v2(role,source_root,store,ctx)?;
+   ensure!(held.reference.size>0,"synthetic source empty");
+   let mut f=fs::OpenOptions::new().write(true).open(&held.path)?;
+   ensure!(crate::managed_local_security::locked_id(&f)?==held.id,"synthetic source changed");
+   f.write_all(&[0xff])?;f.sync_all()?;held.check()
   }
   fn data_path(&self)->Result<&Path>{if let Some(f)=&self.encrypted_data{Ok(f.path())}else{Ok(self.pair.as_ref().context("missing prepared data stage")?.data_path())}}
  }
@@ -66,6 +87,30 @@
   let mut out=vec![read(&p.record.data,p.data_path()?)?];
   if let Some(r)=&p.record.sidecar{out.push(read(r,p.sidecar.as_ref().context("V2 fixture missing sidecar")?.path())?);}
   Ok(out)
+ }
+ #[cfg(windows)]
+ pub(crate) struct PreparedWireSourceV2<'a>{reference:ObjectRef,path:std::path::PathBuf,root:crate::large_file_chunk_local::RootLease,id:String,file:File,store:&'a dyn StreamingObjectStore,ctx:crate::large_file_chunk_manifest_v2::ManifestContextV2,failed:std::cell::Cell<bool>}
+ #[cfg(windows)]
+ impl PreparedWireSourceV2<'_>{
+  pub(crate) fn reference(&self)->&ObjectRef{&self.reference}
+  pub(crate) fn check(&self)->Result<()>{
+   use crate::managed_local_security as security;
+   let checked=(||->Result<()>{ensure!(!self.failed.get()&&self.store.permits(&self.ctx.binding,&self.ctx.logical_path),"V2 original source unavailable or revoked");
+    self.root.verify()?;security::managed_decoded_input_owner(&self.file,&self.path)?;
+    ensure!(security::locked_id(&self.file)?==self.id&&self.file.metadata()?.len()==self.reference.size,"V2 original prepared wire identity changed");
+    security::locked_path_matches(&self.file,&self.path)
+   })();if checked.is_err(){self.failed.set(true);}checked
+  }
+  pub(crate) fn rewind(&mut self)->Result<()>{self.check()?;if let Err(e)=self.file.seek(std::io::SeekFrom::Start(0)){self.failed.set(true);return Err(e.into())}self.check()}
+ }
+ #[cfg(windows)]
+ impl Read for PreparedWireSourceV2<'_>{
+  fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
+   self.check().map_err(|_|std::io::Error::other("V2 original source unavailable"))?;
+   let mut private=[0u8;65536];let take=out.len().min(private.len());let n=match self.file.read(&mut private[..take]){Ok(n)=>n,Err(e)=>{self.failed.set(true);return Err(e)}};
+   self.check().map_err(|_|std::io::Error::other("V2 original source changed"))?;
+   out[..n].copy_from_slice(&private[..n]);Ok(n)
+  }
  }
  pub fn prepare_stream<R:Read+Seek>(binding:Binding,logical_path:&str,source:R,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,dir:&Path)->Result<PreparedStream>{
   let limits=limits.checked()?;ensure!(valid_path(logical_path)&&naming!=PlainNaming::LegacyOriginal,"invalid path or legacy write mode");

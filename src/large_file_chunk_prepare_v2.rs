@@ -12,7 +12,7 @@ use crate::{
     },
     logical_object::ObjectRef,
     managed_local_security as security,
-    streaming_object::{PreparedStream, StreamingObjectStore},
+    streaming_object::{PreparedStream, PreparedWireSourceV2, StreamingObjectStore},
 };
 use anyhow::{ensure, Context, Result};
 use md5::{Digest as _, Md5};
@@ -118,63 +118,45 @@ fn member_file(root: &Path) -> Result<(PathBuf, File, String)> {
     security::locked_path_matches(&file, &path)?;
     Ok((path, file, id))
 }
-fn qualified_input(
-    file: &File,
-    path: &Path,
-    source: &RootLease,
-    id: &str,
-    size: u64,
-) -> Result<()> {
-    source.verify()?;
-    // Existing exact generated private operation shape, strict current user
-    // or actual Windows default owner under the existing DACL qualification.
-    security::managed_decoded_input_owner(file, path)?;
-    ensure!(
-        security::locked_id(file)? == id && file.metadata()?.len() == size,
-        "V2 original prepared wire identity changed"
-    );
-    security::locked_path_matches(file, path)
+struct HeldOriginal<'a> {
+    input: PreparedWireSourceV2<'a>,
 }
-struct HeldOriginal {
-    file: File,
-    path: PathBuf,
-    id: String,
-    reference: ObjectRef,
-}
-impl HeldOriginal {
+impl HeldOriginal<'_> {
     fn verify(
         &mut self,
         source: &RootLease,
         store: &dyn StreamingObjectStore,
         ctx: &ManifestContextV2,
     ) -> Result<()> {
-        let check = |f: &File| -> Result<()> {
+        let check = |input: &PreparedWireSourceV2<'_>| -> Result<()> {
             permit(store, ctx)?;
-            qualified_input(f, &self.path, source, &self.id, self.reference.size)
+            source.verify()?;
+            input.check()
         };
-        check(&self.file)?;
-        self.file.seek(SeekFrom::Start(0))?;
+        check(&self.input)?;
+        let reference = self.input.reference().clone();
+        self.input.rewind()?;
         let mut hash = blake3::Hasher::new();
         let mut total = 0u64;
         let mut buf = [0u8; BUFFER];
         loop {
-            check(&self.file)?;
-            let n = self.file.read(&mut buf)?;
-            check(&self.file)?;
+            check(&self.input)?;
+            let n = self.input.read(&mut buf)?;
+            check(&self.input)?;
             if n == 0 {
                 break;
             }
             total = total
                 .checked_add(n as u64)
                 .context("V2 original recheck overflow")?;
-            ensure!(total <= self.reference.size, "V2 original recheck extent");
+            ensure!(total <= reference.size, "V2 original recheck extent");
             hash.update(&buf[..n]);
         }
         ensure!(
-            total == self.reference.size && hash.finalize().to_hex().as_str() == self.reference.id,
+            total == reference.size && hash.finalize().to_hex().as_str() == reference.id,
             "V2 original changed during preparation"
         );
-        check(&self.file)
+        check(&self.input)
     }
 }
 fn verify_member_bytes(
@@ -253,7 +235,7 @@ fn prospective_group(
     Ok((group, plan))
 }
 
-fn prepare_group(
+fn prepare_group<'a>(
     prepared: &PreparedStream,
     group: &mut WireGroupV2,
     plan: &Plan,
@@ -261,107 +243,101 @@ fn prepare_group(
     source: &RootLease,
     stage_path: &Path,
     stage: &RootLease,
-    store: &dyn StreamingObjectStore,
+    store: &'a dyn StreamingObjectStore,
     ctx: &ManifestContextV2,
     members: &mut Vec<Member>,
-) -> Result<HeldOriginal> {
-    prepared.with_wire_source_v2(group.role, |reference, path| {
-        ensure!(
-            *reference == group.original && path.parent() == Some(source_path),
-            "V2 original prepared wire outside exact private source"
-        );
+) -> Result<HeldOriginal<'a>> {
+    let mut input = prepared.open_wire_source_v2(group.role, source_path, store, ctx)?;
+    let reference = input.reference().clone();
+    ensure!(
+        reference == group.original,
+        "V2 original prepared wire reference differs"
+    );
+    let role = group.role;
+    let check = |input: &PreparedWireSourceV2<'_>| -> Result<()> {
         permit(store, ctx)?;
-        let mut input = security::open_regular_read(path)?;
-        let id = security::locked_id(&input)?;
-        let check = |f: &File| -> Result<()> {
-            permit(store, ctx)?;
-            qualified_input(f, path, source, &id, reference.size)
-        };
+        source.verify()?;
+        input.check()
+    };
+    check(&input)?;
+    let mut total = 0u64;
+    let mut whole = WholeHash::new(plan.hashes());
+    let mut buf = [0u8; BUFFER];
+    for (index, part) in group.parts.iter_mut().enumerate() {
         check(&input)?;
-        let mut total = 0u64;
-        let mut whole = WholeHash::new(plan.hashes());
-        let mut buf = [0u8; BUFFER];
-        for (index, part) in group.parts.iter_mut().enumerate() {
+        stage.verify()?;
+        ensure!(part.offset == total, "V2 physical member order");
+        let (path, mut file, id) = member_file(stage_path)?;
+        let mut h = blake3::Hasher::new();
+        let mut remaining = part.bytes;
+        while remaining > 0 {
             check(&input)?;
-            stage.verify()?;
-            ensure!(part.offset == total, "V2 physical member order");
-            let (path, mut file, id) = member_file(stage_path)?;
-            let mut h = blake3::Hasher::new();
-            let mut remaining = part.bytes;
-            while remaining > 0 {
-                check(&input)?;
-                let take = usize::try_from(remaining.min(BUFFER as u64))?;
-                input.read_exact(&mut buf[..take])?;
-                check(&input)?;
-                file.write_all(&buf[..take])?;
-                whole.update(&buf[..take]);
-                h.update(&buf[..take]);
-                remaining -= take as u64;
-                total = total
-                    .checked_add(take as u64)
-                    .context("V2 prepared wire overflow")?;
-                permit(store, ctx)?;
-            }
-            file.sync_all()?;
-            let part_id = h.finalize().to_hex().to_string();
-            let mut member = Member {
-                key: PreparedMemberKeyV2 {
-                    role: group.role,
-                    kind: PreparedMemberKindV2::DataPart,
-                    index,
-                },
-                reference: opaque(part_id.clone(), part.bytes),
-                path,
-                id,
-                file,
-            };
-            verify_member_bytes(&mut member, stage, store, ctx)?;
-            part.id = part_id;
-            members.push(member);
-        }
-        check(&input)?;
-        let mut eof = [0u8; 1];
-        ensure!(
-            input.read(&mut eof)? == 0 && total == reference.size,
-            "V2 original wire not exact EOF"
-        );
-        check(&input)?;
-        whole.finish(plan.hashes(), reference)?;
-        // Actual metadata bytes are generated from the typed Plan. Stage them
-        // only after the complete original wire and all advertised hashes match.
-        for (index, (marker, exact)) in group.markers.iter().zip(plan.markers()).enumerate() {
+            let take = usize::try_from(remaining.min(BUFFER as u64))?;
+            input.read_exact(&mut buf[..take])?;
             check(&input)?;
-            stage.verify()?;
-            ensure!(
-                marker.bytes == exact.bytes.len() as u64 && marker.id == hash(&exact.bytes),
-                "V2 marker extent or digest differs"
-            );
-            let (path, mut file, id) = member_file(stage_path)?;
+            file.write_all(&buf[..take])?;
+            whole.update(&buf[..take]);
+            h.update(&buf[..take]);
+            remaining -= take as u64;
+            total = total
+                .checked_add(take as u64)
+                .context("V2 prepared wire overflow")?;
             permit(store, ctx)?;
-            file.write_all(&exact.bytes)?;
-            file.sync_all()?;
-            let mut member = Member {
-                key: PreparedMemberKeyV2 {
-                    role: group.role,
-                    kind: PreparedMemberKindV2::Marker,
-                    index,
-                },
-                reference: opaque(marker.id.clone(), marker.bytes),
-                path,
-                id,
-                file,
-            };
-            verify_member_bytes(&mut member, stage, store, ctx)?;
-            members.push(member);
         }
-        check(&input)?;
-        Ok(HeldOriginal {
-            file: input,
-            path: path.to_owned(),
+        file.sync_all()?;
+        let part_id = h.finalize().to_hex().to_string();
+        let mut member = Member {
+            key: PreparedMemberKeyV2 {
+                role,
+                kind: PreparedMemberKindV2::DataPart,
+                index,
+            },
+            reference: opaque(part_id.clone(), part.bytes),
+            path,
             id,
-            reference: reference.clone(),
-        })
-    })
+            file,
+        };
+        verify_member_bytes(&mut member, stage, store, ctx)?;
+        part.id = part_id;
+        members.push(member);
+    }
+    check(&input)?;
+    let mut eof = [0u8; 1];
+    ensure!(
+        input.read(&mut eof)? == 0 && total == reference.size,
+        "V2 original wire not exact EOF"
+    );
+    check(&input)?;
+    whole.finish(plan.hashes(), &reference)?;
+    // Actual metadata bytes are generated from the typed Plan. Stage them
+    // only after the complete original wire and all advertised hashes match.
+    for (index, (marker, exact)) in group.markers.iter().zip(plan.markers()).enumerate() {
+        check(&input)?;
+        stage.verify()?;
+        ensure!(
+            marker.bytes == exact.bytes.len() as u64 && marker.id == hash(&exact.bytes),
+            "V2 marker extent or digest differs"
+        );
+        let (path, mut file, id) = member_file(stage_path)?;
+        permit(store, ctx)?;
+        file.write_all(&exact.bytes)?;
+        file.sync_all()?;
+        let mut member = Member {
+            key: PreparedMemberKeyV2 {
+                role,
+                kind: PreparedMemberKindV2::Marker,
+                index,
+            },
+            reference: opaque(marker.id.clone(), marker.bytes),
+            path,
+            id,
+            file,
+        };
+        verify_member_bytes(&mut member, stage, store, ctx)?;
+        members.push(member);
+    }
+    check(&input)?;
+    Ok(HeldOriginal { input })
 }
 
 /// Complete candidate immutable group, not publication. Metadata is a sealed
@@ -440,7 +416,12 @@ impl PreparedMemberReadV2<'_, '_> {
             self.owner.failed = true;
             return Err(e);
         }
-        Ok(self.owner.members[self.index].reference.clone())
+        let reference = self.owner.members[self.index].reference.clone();
+        if let Err(e) = self.owner.check_member(self.index) {
+            self.owner.failed = true;
+            return Err(e);
+        }
+        Ok(reference)
     }
 }
 impl Read for PreparedMemberReadV2<'_, '_> {
@@ -601,11 +582,7 @@ mod tests {
         repository_key_codec::PublicParameters,
         streaming_object,
     };
-    use std::{
-        cell::Cell,
-        fs::{self, OpenOptions},
-        io::Cursor,
-    };
+    use std::{cell::Cell, fs, io::Cursor};
     use wps365_sdk::transform::{ExpectedLogical, RcloneCrypt, RCLONE_COMPRESS_MODE_GZIP};
 
     const QUOTA: u64 = 1024 * 1024;
@@ -762,16 +739,25 @@ mod tests {
             anyhow::bail!("prepare must not publish")
         }
     }
-    fn actual_wire(prepared: &PreparedStream, role: WireRoleV2) -> Result<Vec<u8>> {
-        prepared.with_wire_source_v2(role, |r, p| {
-            let mut bytes = Vec::new();
-            File::open(p)?.take(r.size + 1).read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 == r.size && hash(&bytes) == r.id,
-                "small original fixture changed"
-            );
-            Ok(bytes)
-        })
+    fn actual_wire(
+        prepared: &PreparedStream,
+        role: WireRoleV2,
+        source: &Path,
+        store: &Grant,
+        ctx: &ManifestContextV2,
+    ) -> Result<Vec<u8>> {
+        let mut input = prepared.open_wire_source_v2(role, source, store, ctx)?;
+        let reference = input.reference().clone();
+        let mut bytes = Vec::new();
+        input
+            .by_ref()
+            .take(reference.size + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == reference.size && hash(&bytes) == reference.id,
+            "small original fixture changed"
+        );
+        Ok(bytes)
     }
     #[test]
     fn private_v2_prepares_actual_split_data_and_sidecar_without_publication() -> Result<()> {
@@ -791,7 +777,7 @@ mod tests {
                     }
                 );
             }
-            let original = actual_wire(&p, WireRoleV2::Data)?;
+            let original = actual_wire(&p, WireRoleV2::Data, &source, &grant, &c)?;
             let hashes = WireHashes {
                 md5: Some(format!("{:x}", Md5::digest(&original))),
                 sha1: Some(format!("{:x}", Sha1::digest(&original))),
@@ -816,11 +802,12 @@ mod tests {
             assert_eq!(manifest.base, *p.record());
             assert!(manifest.groups[0].parts.len() >= 2);
             for group in &manifest.groups {
+                let role = group.role;
                 let plan = group.plan(limits())?;
                 let mut reconstructed = Vec::new();
                 for (index, part) in group.parts.iter().enumerate() {
                     let mut reader = staged.open_member(PreparedMemberKeyV2 {
-                        role: group.role,
+                        role,
                         kind: PreparedMemberKindV2::DataPart,
                         index,
                     })?;
@@ -833,10 +820,13 @@ mod tests {
                     assert_eq!(hash(&bytes), part.id);
                     reconstructed.extend(bytes);
                 }
-                assert_eq!(reconstructed, actual_wire(&p, group.role)?);
+                assert_eq!(
+                    reconstructed,
+                    actual_wire(&p, group.role, &source, &grant, &c)?
+                );
                 for (index, exact) in plan.markers().iter().enumerate() {
                     let mut reader = staged.open_member(PreparedMemberKeyV2 {
-                        role: group.role,
+                        role,
                         kind: PreparedMemberKindV2::Marker,
                         index,
                     })?;
@@ -847,7 +837,10 @@ mod tests {
             }
             // No provider call or visible target. Existing original source
             // remains unchanged, and the output has only private group dirs.
-            assert_eq!(actual_wire(&p, WireRoleV2::Data)?, original);
+            assert_eq!(
+                actual_wire(&p, WireRoleV2::Data, &source, &grant, &c)?,
+                original
+            );
             assert!(fs::read_dir(&target)?.all(|e| e.is_ok_and(|e| e
                 .file_name()
                 .to_string_lossy()
@@ -925,12 +918,7 @@ mod tests {
         // Intentionally mutate only our generated synthetic source after
         // preparation; exact original recorded digest must no longer admit it.
         let corrupt = prepared(&c, &source, StreamMode::Raw, None)?;
-        corrupt.with_wire_source_v2(WireRoleV2::Data, |_, path| {
-            let mut f = OpenOptions::new().write(true).open(path)?;
-            f.write_all(&[0xff])?;
-            f.sync_all()?;
-            Ok(())
-        })?;
+        corrupt.fixture_corrupt_first_wire_byte_v2(WireRoleV2::Data, &source, &grant, &c)?;
         assert!(prepare_verified_chunks(
             &grant,
             &corrupt,
