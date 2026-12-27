@@ -3,6 +3,7 @@
 // The helper has no provider credentials, arbitrary root argument, or network
 // operation. Its exact adjacent companion revalidates the local binding.
 #include "selection_dialog.h"
+#include "paired_cli_system_environment.h"
 #include <winrt/Windows.Data.Json.h>
 #include <thread>
 #include <mutex>
@@ -15,7 +16,7 @@ using winrt::hstring;
 struct Handle{HANDLE value=nullptr;~Handle(){close();}void close(){if(value&&value!=INVALID_HANDLE_VALUE)CloseHandle(value);value=nullptr;}};
 inline bool valid_profile(std::wstring_view s){return !s.empty()&&s.size()<=64&&s.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")==s.npos;}
 inline std::vector<wchar_t> environment(){
-    wchar_t system[32768]{};auto systemLength=GetSystemWindowsDirectoryW(system,32768);if(!systemLength||systemLength>=32768)throw std::runtime_error("System environment unavailable");std::wstring systemPath(system,systemLength);std::vector<std::wstring> entries{L"Path="+systemPath+L"\\System32",L"SystemRoot="+systemPath,L"WINDIR="+systemPath};for(auto name:{L"TEMP",L"TMP",L"LOCALAPPDATA"}){
+    wchar_t system[32768]{};auto systemLength=GetSystemWindowsDirectoryW(system,32768);if(!systemLength||systemLength>=32768)throw std::runtime_error("System environment unavailable");std::wstring systemPath(system,systemLength);auto drive=paired_cli_system_environment::system_drive(systemPath);if(drive.empty())throw std::runtime_error("System environment unavailable");std::vector<std::wstring> entries{L"Path="+systemPath+L"\\System32",L"SystemDrive="+drive,L"SystemRoot="+systemPath,L"WINDIR="+systemPath};for(auto name:{L"TEMP",L"TMP",L"LOCALAPPDATA"}){
         wchar_t value[32768]{};auto n=GetEnvironmentVariableW(name,value,32768);if(n&&n<32768){entries.push_back(std::wstring(name)+L"="+std::wstring(value,n));SecureZeroMemory(value,n*sizeof(wchar_t));}}
     std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});std::vector<wchar_t> out;for(auto const& entry:entries){out.insert(out.end(),entry.begin(),entry.end());out.push_back(0);}out.push_back(0);if(out.size()==1)out.push_back(0);return out;
 }

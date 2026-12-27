@@ -394,14 +394,6 @@ bool review_interrupted_removal(std::wstring const& id){
     if(removed!=ERROR_SUCCESS&&removed!=ERROR_FILE_NOT_FOUND)return false;
     return guarded_pending_value(id)&&RegDeleteValueW(key,L"WorkspaceRetirementPendingV1")==ERROR_SUCCESS&&RegFlushKey(key)==ERROR_SUCCESS;
 }
-// A restricted installed CLI environment still needs the OS SystemDrive
-// expansion for SHGetKnownFolderPath(ProgramData). Derive this single known
-// value from GetSystemWindowsDirectoryW, never arbitrary parent variables.
-std::wstring system_drive_from_windows_path(std::wstring const& system){
-    auto drive=fs::path(system).root_name().wstring();
-    if(drive.size()!=2||drive[1]!=L':'||!((drive[0]>=L'A'&&drive[0]<=L'Z')||(drive[0]>=L'a'&&drive[0]<=L'z')))return {};
-    return drive;
-}
 struct RetirementCommandResult{std::string output;bool terminal=false;workspace_retirement_failure::Kind failure=workspace_retirement_failure::Kind::Unknown;};
 // Local-only metadata process, no provider environment or credentials. A
 // read-only deadline is UNKNOWN; mutation retains the child to natural exit.
@@ -413,7 +405,7 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
         wchar_t windows[32768]{},local[32768]{};auto n=GetSystemWindowsDirectoryW(windows,32768);auto ln=GetEnvironmentVariableW(L"LOCALAPPDATA",local,32768);
         if(!n||n>=32768||!ln||ln>=32768||!fs::path(local).is_absolute()){result.terminal=true;return result;}
         std::wstring system(windows,n);std::vector<wchar_t> env;
-        auto systemDrive=system_drive_from_windows_path(system);if(systemDrive.empty()){result.terminal=true;return result;}
+        auto systemDrive=paired_cli_system_environment::system_drive(system);if(systemDrive.empty()){result.terminal=true;return result;}
         struct WipeEnv{std::vector<wchar_t>& v;~WipeEnv(){if(!v.empty())SecureZeroMemory(v.data(),v.size()*sizeof(wchar_t));}} wipeEnv{env};
         if(!recoveryCredential.empty()){
             if(!mutation){result.terminal=true;return result;}
@@ -657,7 +649,7 @@ std::string probe_transport_capabilities(bool selection=false,bool pauseHydratio
     try{
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))return {};
         wchar_t windows[32768]{};auto n=GetSystemWindowsDirectoryW(windows,32768);if(!n||n>=32768)return {};
-        std::wstring system(windows,n);auto systemDrive=system_drive_from_windows_path(system);if(systemDrive.empty())return {};
+        std::wstring system(windows,n);auto systemDrive=paired_cli_system_environment::system_drive(system);if(systemDrive.empty())return {};
         std::vector<wchar_t> env;for(auto const& item:std::vector<std::wstring>{L"Path="+system+L"\\System32",L"SystemDrive="+systemDrive,L"SystemRoot="+system,L"WINDIR="+system}){
             env.insert(env.end(),item.begin(),item.end());env.push_back(0);
         }env.push_back(0);
@@ -740,6 +732,7 @@ std::optional<int> read_checked_profile_mode(){
 }
 #include "managed_local_setup_dialog.h"
 #include "managed_local_manual.h"
+#include "paired_cli_system_environment.h"
 #include "direct_selection_ui.h"
 #include "manual_exclusions_editor.h"
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
