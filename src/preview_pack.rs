@@ -452,17 +452,17 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
   };
   // Synthetic authenticated-metadata shape only; no record content allocated.
   let (mut stored,mut decoded)=(0,0);
-  account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Raw,2*MIB+32,2*MIB))?;
-  account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Zstd,4096,6*MIB))?;
-  assert_eq!((stored,decoded),(2*MIB+32+4096,8*MIB));
+  account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Raw,MIB/2+32,MIB/2))?;
+  account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Zstd,4096,15*MIB/2))?;
+  assert_eq!((stored,decoded),(MIB/2+32+4096,8*MIB));
   let prior=(stored,decoded);
   assert!(account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Gzip,64,1)).is_err());
   assert_eq!((stored,decoded),prior);
   let (mut stored,mut decoded)=(0,0);
-  account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Raw,8*MIB,8*MIB-32))?;
+  for _ in 0..16 {account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Raw,MIB/2,MIB/2-32))?;}
   assert_eq!(stored,8*MIB);
   assert!(account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Raw,1,1)).is_err());
-  assert_eq!((stored,decoded),(8*MIB,8*MIB-32));
+  assert_eq!((stored,decoded),(8*MIB,8*MIB-16*32));
   let (mut stored,mut decoded)=(0,u64::MAX);
   assert!(account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Gzip,1,1)).is_err());
   assert_eq!((stored,decoded),(0,u64::MAX));
