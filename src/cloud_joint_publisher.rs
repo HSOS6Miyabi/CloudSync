@@ -339,12 +339,33 @@ impl JointWorkspacePublisher {
         excluded: bool,
         badge_evidence: &JointBadgeEvidence,
     ) -> Result<bool> {
+        // Preserve the existing public API. The sync Client uses the checked
+        // internal route below for diagnostics bound to its observed FileID.
+        self.publish_item_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,None)
+    }
+
+    pub(crate) fn publish_item_for_observed_id(
+        &mut self, root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,
+        source_identity_tag:&str,excluded:bool,badge_evidence:&JointBadgeEvidence,
+        expected_file_id:Option<&str>,
+    )->Result<bool>{
+        if !matches!(badge_evidence,JointBadgeEvidence::KnownAbsent)&&expected_file_id.is_none(){
+            return Ok(false);
+        }
+        self.publish_item_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,expected_file_id)
+    }
+
+    fn publish_item_bound(
+        &mut self,root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,
+        source_identity_tag:&str,excluded:bool,badge_evidence:&JointBadgeEvidence,
+        expected_file_id:Option<&str>,
+    )->Result<bool>{
         let generation = self.grant.generation;
         if super::joint_generation(root)? != Some(generation) {
             return Ok(false);
         }
-        self.publish_with_live_readback(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
-            excluded, badge_evidence, |target, (rv, rf), (iv, file), is_dir, resources| {
+        self.publish_with_live_readback_for_id(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
+            excluded, badge_evidence, expected_file_id, |target, (rv, rf), (iv, file), is_dir, resources| {
                 super::publish_in_generation(root, target, &generation, rv, rf, iv, file, is_dir, resources)?;
                 ensure!(super::joint_generation(root)? == Some(generation), "registration changed during publication");
                 Ok(super::shell_read_item_properties(target)?.custom_states)
@@ -380,6 +401,7 @@ impl JointWorkspacePublisher {
             }, |_| observed.borrow().clone().context("no fixture readback"))
     }
 
+    #[cfg(test)]
     fn publish_with_live_readback(
         &mut self,
         root: &Path,
@@ -389,6 +411,24 @@ impl JointWorkspacePublisher {
         source_identity_tag: &str,
         excluded: bool,
         badge_evidence: &JointBadgeEvidence,
+        publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)])
+            -> Result<Vec<super::CustomStateEntry>>,
+        observe_again: impl Fn(&Path) -> Result<Vec<super::CustomStateEntry>>,
+    ) -> Result<bool> {
+        self.publish_with_live_readback_for_id(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,
+            excluded,badge_evidence,None,publish,observe_again)
+    }
+
+    fn publish_with_live_readback_for_id(
+        &mut self,
+        root: &Path,
+        state_dir: &Path,
+        owner_epoch_label: &str,
+        rel_path: &str,
+        source_identity_tag: &str,
+        excluded: bool,
+        badge_evidence: &JointBadgeEvidence,
+        expected_file_id: Option<&str>,
         publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)])
             -> Result<Vec<super::CustomStateEntry>>,
         observe_again: impl Fn(&Path) -> Result<Vec<super::CustomStateEntry>>,
@@ -415,6 +455,12 @@ impl JointWorkspacePublisher {
         let Some((item_vol, item_fid)) = super::file_id(&target).ok().and_then(|s| split_hex_identity(&s)) else {
             return Ok(false);
         };
+        // Compare the event's observed physical identity here, where this
+        // exact item ID becomes the durable key and native SetAsync target.
+        // Path replacement after the caller's observation cannot retarget it.
+        if expected_file_id.is_some_and(|id|split_hex_identity(id)!=Some((item_vol,item_fid))){
+            return Ok(false);
+        }
 
         let binding_bytes = serde_json::to_vec(cfg.policy.binding())?;
         let binding_digest = nonzero_hash("binding", &[&binding_bytes]);
@@ -711,6 +757,39 @@ mod joint_queue_workspace_tests {
             "SELECT count(*),sum(attempt),max(generation) FROM explorer_joint_policy_item_v1",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         assert_eq!(stats, (2, 1, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn observed_diagnostic_file_id_mismatch_never_dispatches_or_creates_row() -> Result<()> {
+        let root=tempfile::tempdir()?;
+        let state=tempfile::tempdir()?;
+        let path=root.path().join("item");
+        fs::write(&path,b"prior")?;
+        let prior=super::super::file_id(&path)?;
+        fs::rename(&path,root.path().join("prior"))?;
+        fs::write(&path,b"replacement")?;
+        let current=super::super::file_id(&path)?;
+        assert_ne!(prior,current);
+        set_policy(state.path(),1)?;
+        let mut publisher=JointWorkspacePublisher::open_owned_queue(root.path(),state.path())?;
+        let badge=JointBadgeEvidence::Failure("fixture cause".into());
+        for id in [prior.as_str(),"invalid"]{
+            assert!(!publisher.publish_with_live_readback_for_id(root.path(),state.path(),"epoch","item","v1",false,
+                &badge,Some(id),|_,_,_,_,_|panic!("retargeted diagnostic"), |_|panic!("unexpected readback"))?);
+        }
+        let db=rusqlite::Connection::open_with_flags(state.path().join(EXPLORER_JOINT_QUEUE_DB),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let rows:i64=db.query_row("SELECT count(*) FROM explorer_joint_policy_item_v1",[],|r|r.get(0))?;
+        assert_eq!(rows,0);drop(db);
+        let observed=std::cell::RefCell::new(Vec::new());
+        // Explicit fixture of a new diagnostic observed on the replacement.
+        assert!(publisher.publish_with_live_readback_for_id(root.path(),state.path(),"epoch","item","v1",false,
+            &badge,Some(current.as_str()),|_,_,id,_,icons|{
+                assert_eq!(Some(id),split_hex_identity(&current));
+                assert_eq!(icons[1],(2,232));
+                let fake=fake_readback(icons);observed.replace(fake.clone());Ok(fake)
+            }, |_|Ok(observed.borrow().clone()))?);
         Ok(())
     }
 

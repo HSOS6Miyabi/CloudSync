@@ -149,10 +149,52 @@ fn read_native_preview_metadata(reader:impl std::io::Read)->Result<NativeIndexed
 #[derive(Clone,Debug)]
 enum JointDiagKind{Conflict(String),Failure(String)}
 
+#[derive(Clone,Debug)]
+struct JointDiagnostic{kind:JointDiagKind,physical:Option<String>}
+
+// The event must belong to the item observed by the actual sync operation.
+// A later lookup alone may name a replacement. Retain an unknown event rather
+// than inventing absence (or carrying the old cause onto a new physical item).
+fn joint_diagnostic_identity(observed:&str,current:Option<String>)->Option<String>{
+    current.filter(|id|id==observed&&id.split_once(':').is_some_and(|(volume,file)|{
+        u64::from_str_radix(volume,16).is_ok_and(|v|v!=0)&&u64::from_str_radix(file,16).is_ok_and(|v|v!=0)
+    }))
+}
+
+#[cfg(windows)]
+fn current_joint_file_id(w:&Workspace,p:&str)->Option<String>{
+    crate::cloud::file_id(&w.path(p).ok()?).ok()
+}
+#[cfg(not(windows))]
+fn current_joint_file_id(_:&Workspace,_:&str)->Option<String>{None}
+
+impl JointDiagnostic{
+    fn at_event(kind:JointDiagKind,observed:&str,current:Option<String>)->Self{
+        Self{kind,physical:joint_diagnostic_identity(observed,current)}
+    }
+    fn matches_id(&self,current:Option<&str>)->bool{
+        self.physical.as_deref().is_some_and(|id|current==Some(id))
+    }
+}
+
+#[cfg(windows)]
+fn joint_badge_for_observation(record:Option<&JointDiagnostic>,current:Option<&str>)->Option<crate::cloud::JointBadgeEvidence>{
+    use crate::cloud::JointBadgeEvidence as Badge;
+    match record{
+        None=>Some(Badge::KnownAbsent),
+        Some(record) if record.matches_id(current)=>Some(match &record.kind{
+            JointDiagKind::Failure(c)=>Badge::Failure(c.clone()),
+            JointDiagKind::Conflict(c)=>Badge::Conflict(c.clone()),
+        }),
+        Some(_)=>None,
+    }
+}
+
+
 // A failed diagnostic observation is unknown, never a healthy empty map.
 #[cfg(windows)]
-fn joint_diagnostic_snapshot(locked:std::sync::LockResult<std::sync::MutexGuard<'_,HashMap<String,JointDiagKind>>>)
-    ->Option<HashMap<String,JointDiagKind>>{
+fn joint_diagnostic_snapshot(locked:std::sync::LockResult<std::sync::MutexGuard<'_,HashMap<String,JointDiagnostic>>>)
+    ->Option<HashMap<String,JointDiagnostic>>{
     locked.ok().map(|m|m.clone())
 }
 
@@ -211,17 +253,37 @@ fn next_joint_walk_entry<T,E>(it:&mut impl Iterator<Item=std::result::Result<T,E
 #[test]
 fn joint_diagnostic_snapshot_never_defaults_poisoned_map_to_absence(){
     let lock=std::sync::Mutex::new(HashMap::from([
-        ("failed".to_string(),JointDiagKind::Failure("fixture".into())),
-        ("conflicted".to_string(),JointDiagKind::Conflict("fixture".into())),
+        ("failed".to_string(),JointDiagnostic::at_event(JointDiagKind::Failure("fixture".into()),"1:2",Some("1:2".into()))),
+        ("conflicted".to_string(),JointDiagnostic::at_event(JointDiagKind::Conflict("fixture".into()),"1:3",Some("1:3".into()))),
     ]));
     let healthy=joint_diagnostic_snapshot(lock.lock()).unwrap();
-    assert!(matches!(healthy.get("failed"),Some(JointDiagKind::Failure(_))));
-    assert!(matches!(healthy.get("conflicted"),Some(JointDiagKind::Conflict(_))));
+    assert!(matches!(healthy.get("failed").map(|v|&v.kind),Some(JointDiagKind::Failure(_))));
+    assert!(matches!(healthy.get("conflicted").map(|v|&v.kind),Some(JointDiagKind::Conflict(_))));
     assert!(!healthy.contains_key("normal"));
     // Model the exact lock error without a panicking worker or live workspace.
     let unknown=joint_diagnostic_snapshot(Err(std::sync::PoisonError::new(lock.lock().unwrap())));
     assert!(unknown.is_none());
     assert_eq!(joint_diagnostic_snapshot(lock.lock()).unwrap().len(),2);
+}
+#[cfg(all(test,windows))]
+#[test]
+fn joint_diagnostic_cause_never_follows_a_same_path_replacement(){
+    use crate::cloud::JointBadgeEvidence as Badge;
+    let observed=JointDiagnostic::at_event(JointDiagKind::Failure("failure".into()),"1:2",Some("1:2".into()));
+    let conflict=JointDiagnostic::at_event(JointDiagKind::Conflict("conflict".into()),"1:3",Some("1:3".into()));
+    let unknown=JointDiagnostic::at_event(JointDiagKind::Failure("uncertain".into()),"1:4",None);
+    let replaced_at_event=JointDiagnostic::at_event(JointDiagKind::Conflict("conflict".into()),"1:5",Some("1:6".into()));
+    assert_eq!(joint_badge_for_observation(Some(&observed),Some("1:2")),Some(Badge::Failure("failure".into())));
+    assert_eq!(joint_badge_for_observation(Some(&observed),Some("1:9")),None);
+    assert_eq!(joint_badge_for_observation(Some(&observed),None),None);
+    assert_eq!(joint_badge_for_observation(Some(&unknown),Some("1:4")),None);
+    assert_eq!(joint_badge_for_observation(Some(&replaced_at_event),Some("1:6")),None);
+    assert_eq!(joint_badge_for_observation(Some(&conflict),Some("1:3")),Some(Badge::Conflict("conflict".into())));
+    assert_eq!(joint_badge_for_observation(None,None),Some(Badge::KnownAbsent));
+    assert!(observed.matches_id(Some("1:2")));
+    assert!(!observed.matches_id(Some("1:9"))&&!unknown.matches_id(None));
+    assert!(joint_diagnostic_identity("0:2",Some("0:2".into())).is_none());
+    assert!(joint_diagnostic_identity("invalid",Some("invalid".into())).is_none());
 }
 #[cfg(all(test,windows))]
 #[test]
@@ -376,7 +438,7 @@ pub struct Client{
     pause_hydration:crate::pause_hydration::Policy,
     advisory:Option<client_native_progress::Session>,
     cloud_progress:std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>>,
-    joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagKind>>,
+    joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagnostic>>,
     #[cfg(windows)]
     joint:Option<crate::cloud::JointWorkspacePublisher>,
 }
@@ -829,7 +891,7 @@ impl Client{
                         self.activity(&dest,"conflict",e.size);
                         if self.cloud.is_some(){
                             if let Ok(mut map)=self.joint_diagnostics.lock(){
-                                map.insert(p.clone(),JointDiagKind::Conflict(dest.clone()));
+                                map.insert(p.clone(),JointDiagnostic::at_event(JointDiagKind::Conflict(dest.clone()),&e.file_key,current_joint_file_id(&self.w,&p)));
                             }
                             if let Ok(fp)=self.w.path(&p){
                                 if fp.exists(){
@@ -948,7 +1010,7 @@ impl Client{
                 eprintln!("Preserved concurrent version: {cp}");
                 if self.cloud.is_some(){
                     if let Ok(mut map)=self.joint_diagnostics.lock(){
-                        map.insert(p.to_string(),JointDiagKind::Conflict(cp.clone()));
+                        map.insert(p.to_string(),JointDiagnostic::at_event(JointDiagKind::Conflict(cp.clone()),&l.file_key,current_joint_file_id(&self.w,p)));
                     }
                 }
             }
@@ -1052,15 +1114,15 @@ impl Client{
             let Some(excluded)=joint_scope_observation(self.exclusions.excludes(&rel),||crate::cloud::placeholder_is_excluded(path)) else{
                 incomplete=true;continue;
             };
-            let badge=match diag_snapshot.get(&rel){
-                Some(JointDiagKind::Failure(c))=>crate::cloud::JointBadgeEvidence::Failure(c.clone()),
-                Some(JointDiagKind::Conflict(c))=>crate::cloud::JointBadgeEvidence::Conflict(c.clone()),
-                None=>crate::cloud::JointBadgeEvidence::KnownAbsent,
+            let record=diag_snapshot.get(&rel);
+            let current_id=record.and_then(|_|crate::cloud::file_id(path).ok());
+            let Some(badge)=joint_badge_for_observation(record,current_id.as_deref()) else{
+                incomplete=true;continue;
             };
             let Some(source_tag)=joint_index_source(crate::clientdb::entry(&self.db.db,0,&rel),meta.is_dir(),meta.len()) else{
                 incomplete=true;continue;
             };
-            if joint.publish_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge).is_err(){
+            if joint.publish_item_for_observed_id(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge,current_id.as_deref()).is_err(){
                 incomplete=true;
             }
         }
@@ -1225,6 +1287,7 @@ impl Client{
                         advisory_pass=session.open_pass(&mut std::io::stdout().lock());
                     }
                 }
+                let observed_file_key=local.file_key.clone();
                 let outcome=match side{
                     Some(side)=>self.reconcile_forced(&mut state,&p,local,side,advisory_pass.as_ref(),interrupt),
                     None=>self.reconcile(&mut state,&p,local,advisory_pass.as_ref(),interrupt),
@@ -1233,7 +1296,7 @@ impl Client{
                     if is_watch_interrupted(&e){interrupted=true;break;}
                     if self.cloud.is_some()&&is_permanent_sync_error(&e){
                         if let Ok(mut map)=self.joint_diagnostics.lock(){
-                            map.insert(p.clone(),JointDiagKind::Failure(format!("{e}")));
+                            map.insert(p.clone(),JointDiagnostic::at_event(JointDiagKind::Failure(format!("{e}")),&observed_file_key,current_joint_file_id(&self.w,&p)));
                         }
                         if let Ok(fp)=self.w.path(&p){
                             if fp.exists(){
@@ -1247,7 +1310,12 @@ impl Client{
                 else{
                     d::finish_remark(&self.db,&p)?;
                     if let Ok(mut map)=self.joint_diagnostics.lock(){
-                        if matches!(map.get(&p),Some(JointDiagKind::Failure(_))){map.remove(&p);}
+                        if let Some(record)=map.get(&p){
+                            let current=joint_diagnostic_identity(&observed_file_key,current_joint_file_id(&self.w,&p));
+                            if matches!(&record.kind,JointDiagKind::Failure(_))&&record.matches_id(current.as_deref()){
+                                map.remove(&p);
+                            }
+                        }
                     }
                 }
                 d::done(&self.db,&p)?;
