@@ -580,6 +580,12 @@ fn directory_reinclude_index_binds_retained_local_key_and_committed_remote_objec
     db.db.execute("INSERT INTO client_entries VALUES(2,'vault',?1)",[local])?;
     db.db.execute("DELETE FROM client_move_origins WHERE path='vault'",[])?;
     let current=directory_reinclude_observation(&db,"vault")?.unwrap();assert!(current.current_matches(&prior,"4:5"));
+    db.db.execute("UPDATE meta SET value='epoch-two' WHERE key='remote_epoch'",[])?;
+    assert!(!directory_reinclude_observation(&db,"vault")?.unwrap().current_matches(&prior,"4:5"),"server epoch rollover cannot clear the older directory");
+    db.db.execute("UPDATE meta SET value='epoch-one' WHERE key='remote_epoch'",[])?;
+    db.db.execute("UPDATE client_entries SET entry=json_set(entry,'$.kind','file') WHERE scope=2 AND path='vault'",[])?;
+    assert!(directory_reinclude_observation(&db,"vault")?.is_none(),"ordinary local file cannot be a directory identity");
+    db.db.execute("UPDATE client_entries SET entry=json_set(entry,'$.kind','dir') WHERE scope=2 AND path='vault'",[])?;
     db.db.execute("UPDATE client_entries SET entry=json_set(entry,'$.file_key','4:6') WHERE scope=2 AND path='vault'",[])?;
     assert!(!directory_reinclude_observation(&db,"vault")?.unwrap().current_matches(&prior,"4:5"));
     db.db.execute("UPDATE client_entries SET entry=json_set(entry,'$.revision',8) WHERE scope=1 AND path='vault'",[])?;
