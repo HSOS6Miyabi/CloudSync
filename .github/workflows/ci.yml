@@ -859,7 +859,24 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
-      - name: Verify first-open failure and idle retirement with the paired CLI
+      - name: Verify legitimate pre-open registrations retain and retire actual local data
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+        run: |
+          # Reuse the same Release lib build used for the desktop volume
+          # qualification; this positive case uses real Registry::register
+          # instead of deliberately malformed Native CLI startup.
+          $case='workspaces::unstarted_retirement_tests::unstarted_native_and_wps_pairs_retire_with_empty_or_marker_only_index'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $output=@(cargo test --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3 --lib -- $case --exact --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+          $code=$LASTEXITCODE
+          $output | Write-Output
+          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or
+              @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+            throw 'Explicit positive pre-open registration/retirement proof missing'
+          }
+      - name: Verify malformed Native preflight and idle retirement with the paired CLI
         shell: pwsh
         run: |
           pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyUnstarted

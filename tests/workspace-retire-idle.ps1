@@ -104,60 +104,32 @@ try {
 
     if ($VerifyUnstarted) {
         if ($VerifyRenameOnly) { throw 'select one fixture mode' }
-        $record = Join-Path $app "CloudSync/Workspaces/$id.json"
         $hashes = @{ $localFile = $digest }
-        function Assert-UnstartedLayout {
+        $registry = Join-Path $app 'CloudSync/Workspaces'
+        function Assert-PreflightUnchanged {
             Assert-FixturePreserved
             if (@(Get-ChildItem -LiteralPath $root -Force).Count -ne 1 -or
-                !(Test-Path -LiteralPath $state -PathType Container) -or
-                @(Get-ChildItem -LiteralPath $state -Force).Count -ne 0) { throw 'unexpected metadata' }
-        }
-        function Assert-UnstartedActive([bool]$Cloud) {
-            Assert-FixtureStatus 'active'
-            $binding = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
-            if ($binding.profile -cne $id -or $binding.mode -cne 'native' -or
-                $binding.cloud -isnot [bool] -or $binding.cloud -ne $Cloud -or
-                $binding.root -notin @($root,"\\?\$root") -or
-                $binding.state -notin @($state,"\\?\$state")) { throw 'binding' }
-            Assert-UnstartedLayout
+                (Test-Path -LiteralPath $state) -or
+                (Test-Path -LiteralPath $registry) -or
+                @(Get-ChildItem -LiteralPath $app -Force).Count -ne 0 -or
+                @(Get-ChildItem -LiteralPath $peer -Force).Count -ne 0) { throw 'malformed startup changed the fixture' }
         }
 
-        # The sterile child has no token. Registration precedes token validation
-        # and Client::open, so neither instance lock should ever be created.
-        $stage = 'unstarted-register'
+        # The sterile child has no token. Validating connection options now
+        # precedes desktop admission and registration. A rejected request must
+        # not reserve the workspace or create either index or workspace locks.
+        # The real pre-open registration/detach/retirement contract remains
+        # independently covered by the Registry::register positive Rust case:
+        # unstarted_native_and_wps_pairs_retire_with_empty_or_marker_only_index.
+        $stage = 'unstarted-invalid-preflight'
         $native = @('client','--desktop-profile',$id,'--root',$root,'--state',$state,
             '--server','http://127.0.0.1:1','--cloud-files','--once')
         $startup = Invoke-FixtureCli $native
         if ($startup.Code -ne 1 -or !$startup.Err.Contains('CLOUDSYNC_TOKEN is required')) { throw 'startup' }
-        Assert-UnstartedActive $true
-
-        $stage = 'unstarted-detach'
-        $detach = Invoke-FixtureCli @('detach','--desktop-profile',$id,'--root',$root)
-        if ($detach.Code -ne 0 -or $detach.Out.Trim() -cne 'DETACH OK') { throw 'detach' }
-        Assert-UnstartedActive $false
-        $original = (Get-FileHash -LiteralPath $record).Hash
-
-        $stage = 'unstarted-retire'
-        $retire = Invoke-FixtureCli @('workspace-retire','--profile',$id,'--root',$root,'--state',$state)
-        if ($retire.Code -ne 0) {
-            if ($retire.Err -notmatch 'agent or drive helper is active' -or $retire.Err -notmatch '0x800700AA') { throw 'retire' }
-            Assert-UnstartedActive $false
-            if ((Get-FileHash -LiteralPath $record).Hash -ne $original) { throw 'registration' }
-            Write-Output 'SKIP unstarted retirement busy; active detached registration and local file preserved'
-            exit 77
-        }
-        $receipt = $retire.Out | ConvertFrom-Json
-        if ($receipt.schema -ne 1 -or $receipt.profile -cne $id -or $receipt.status -cne 'retired' -or
-            $true -ne $receipt.local_files_preserved -or $false -ne $receipt.remote_mutations) { throw 'receipt' }
-        Assert-FixtureStatus 'retired'
-        Assert-UnstartedLayout
-
-        $stage = 'unstarted-reconnect'
-        $retry = Invoke-FixtureCli $native
-        if ($retry.Code -eq 0 -or !$retry.Err.Contains('workspace is retired or cleanup pending')) { throw 'admission' }
-        Assert-FixtureStatus 'retired'
-        Assert-UnstartedLayout
-        Write-Output 'PASS unstarted native workspace detached and retired; local file preserved without metadata; reconnect rejected'
+        Assert-PreflightUnchanged
+        Assert-FixtureStatus 'unregistered'
+        Assert-PreflightUnchanged
+        Write-Output 'PASS rejected Native preflight is unregistered; local file unchanged; no registry, index or workspace metadata'
         exit 0
     }
 
