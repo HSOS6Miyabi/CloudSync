@@ -301,6 +301,101 @@ fn ordinary_native_progress_prehandler_commit_refusal_preserves_prior(){
     // Remain armed through natural shutdown; no manual stage disposal or retry.
     assert!(hosted.finish(),"owned Native progress fault server did not join naturally");
 }
+// The owned loopback server completes exactly the incoming upload through its
+// actual authenticated router, then answers the same prepare using the real
+// stored receipt. Only the optional final response corruption is synthetic.
+// This forces the client fast path without racing the remote-index fetch.
+#[derive(Clone)]
+struct OwnedUploadReceiptFixture{
+    server:Server,data:std::sync::Arc<Vec<u8>>,corrupt:bool,
+    plans:std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    extra_writes:std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+async fn owned_upload_receipt_dispatch(
+    router:axum::Router,method:axum::http::Method,uri:&str,
+    history:Option<&axum::http::HeaderValue>,body:Vec<u8>,
+)->axum::response::Response{
+    use tower::ServiceExt;
+    let mut request=axum::http::Request::builder().method(method).uri(uri)
+        .header("authorization",format!("Bearer {TOKEN}")).header("content-type","application/json");
+    if let Some(history)=history{request=request.header("x-cloudsync-history",history.clone());}
+    router.oneshot(request.body(axum::body::Body::from(body)).unwrap()).await.unwrap()
+}
+async fn owned_upload_receipt_json<T:serde::de::DeserializeOwned>(response:axum::response::Response)->T{
+    assert!(response.status().is_success(),"owned real server fixture returned {}",response.status());
+    let body=axum::body::to_bytes(response.into_body(),64*1024).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+async fn owned_upload_receipt_response(
+    axum::extract::State(f):axum::extract::State<OwnedUploadReceiptFixture>,req:axum::extract::Request,next:axum::middleware::Next,
+)->axum::response::Response{
+    use axum::response::IntoResponse;
+    use axum::http::{Method,StatusCode};
+    let route=req.uri().path();
+    if route=="/v1/upload/chunk"||route=="/v1/commit"{
+        f.extra_writes.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        return (StatusCode::BAD_REQUEST,"unexpected client write after receipt").into_response();
+    }
+    if route!="/v1/upload"||req.method()!=Method::POST{return next.run(req).await;}
+    assert!(req.headers().get("authorization").and_then(|x|x.to_str().ok())==Some(format!("Bearer {TOKEN}").as_str()));
+    assert_eq!(f.plans.fetch_add(1,std::sync::atomic::Ordering::SeqCst),0);
+    let history=req.headers().get("x-cloudsync-history").cloned();
+    let body=axum::body::to_bytes(req.into_body(),64*1024).await.unwrap().to_vec();
+    let upload:cloudsync::server::Upload=serde_json::from_slice(&body).unwrap();
+    assert_eq!(upload.mutation.path,"receipt.bin");assert!(valid_hash(&upload.mutation.id));
+    assert_eq!(upload.mutation.entry.kind,"file");assert_eq!(upload.mutation.entry.size,f.data.len() as u64);
+    assert_eq!(upload.mutation.entry.hash,digest(&f.data));assert!(upload.manifest.valid());
+    let router=f.server.router();
+    let prepared:cloudsync::server::Missing=owned_upload_receipt_json(owned_upload_receipt_dispatch(
+        router.clone(),Method::POST,"/v1/upload",history.as_ref(),body.clone()).await).await;
+    assert!(prepared.committed.is_none());assert_eq!(prepared.missing,vec![0]);
+    let chunk=&upload.manifest.chunks[0];
+    assert_eq!(chunk.offset,0);assert_eq!(chunk.len as usize,f.data.len());
+    let uri=format!("/v1/upload/chunk?id={}&index=0",upload.mutation.id);
+    let written=owned_upload_receipt_dispatch(router.clone(),Method::PUT,&uri,None,f.data.as_ref().clone()).await;
+    assert_eq!(written.status(),StatusCode::NO_CONTENT);
+    let ack:Entry=owned_upload_receipt_json(owned_upload_receipt_dispatch(
+        router.clone(),Method::POST,"/v1/commit",history.as_ref(),serde_json::to_vec(&upload.mutation).unwrap()).await).await;
+    let mut receipt:cloudsync::server::Missing=owned_upload_receipt_json(owned_upload_receipt_dispatch(
+        router,Method::POST,"/v1/upload",history.as_ref(),body).await).await;
+    assert!(receipt.missing.is_empty());assert_eq!(receipt.committed.as_ref(),Some(&ack));
+    assert!(ack.same(&upload.mutation.entry));assert!(ack.revision>0);
+    if f.corrupt{receipt.committed.as_mut().unwrap().hash=digest(b"different receipt content");}
+    axum::Json(receipt).into_response()
+}
+#[test]
+fn ordinary_native_committed_upload_receipt_checks_content(){
+    for corrupt in [false,true]{
+        let scratch=tempfile::tempdir().unwrap();let server_root=scratch.path().join("server");fs::create_dir(&server_root).unwrap();
+        let server=Server::open(&server_root,&scratch.path().join("state"),TOKEN.into()).unwrap();
+        let data=std::sync::Arc::new(b"owned native receipt fixture".to_vec());
+        let gate=OwnedUploadReceiptFixture{server:server.clone(),data:data.clone(),corrupt,
+            plans:Default::default(),extra_writes:Default::default()};
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+        let url=format!("http://{}",listener.local_addr().unwrap());let(stop,done)=tokio::sync::oneshot::channel();
+        let hosted=gate.clone();
+        let thread=std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async{
+            let listener=tokio::net::TcpListener::from_std(listener).unwrap();
+            let router=hosted.server.router().layer(axum::middleware::from_fn_with_state(hosted,owned_upload_receipt_response));
+            axum::serve(listener,router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        }));
+        let mut fixture=NativeProgressServer{scratch,stop:Some(stop),thread:Some(thread)};
+        let mut local=client(fixture.scratch.path(),"client",&url);put(&local.w.root,"receipt.bin",&data);
+        let result=local.sync_once(true);
+        if corrupt{assert!(format!("{:#}",result.unwrap_err()).contains("commit mismatch"));}else{result.unwrap();}
+        assert_eq!(gate.plans.load(std::sync::atomic::Ordering::SeqCst),1);
+        assert_eq!(gate.extra_writes.load(std::sync::atomic::Ordering::SeqCst),0);
+        assert_eq!(get(&local.w.root,"receipt.bin"),*data);assert_eq!(get(&server.w.root,"receipt.bin"),*data);
+        let actual=server.db.lock().unwrap().entry("receipt.bin").unwrap().wire();
+        assert_eq!(actual.hash,digest(&data));assert!(actual.revision>0);
+        let state=local.db.client_state().unwrap();
+        let pending:i64=local.db.db.query_row("SELECT COUNT(*) FROM client_operations WHERE path='receipt.bin'",[],|r|r.get(0)).unwrap();
+        if corrupt{assert!(!state.base.contains_key("receipt.bin"));assert_eq!(pending,1);}
+        else{assert_eq!(state.base.get("receipt.bin"),Some(&actual));assert_eq!(pending,0);}
+        drop(local);assert!(fixture.finish(),"owned committed receipt server did not join naturally");
+    }
+}
+
 #[test]
 fn offline_and_conflict(){
     let(t,s,url,stop)=fixture();let mut a=client(t.path(),"a",&url);let mut b=client(t.path(),"b",&url);
