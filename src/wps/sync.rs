@@ -1345,7 +1345,7 @@ pub struct WpsSync {
 
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum NamespaceFixtureFault{Arm,Settle,RemoteLocalSettle}
+enum NamespaceFixtureFault{Arm,Settle,RemoteLocalSettle,RemoteDeleteArm,RemoteDeleteSettle}
 
 const LOCAL_RECYCLE_SHIELD_DDL:&str="CREATE TABLE wps_local_recycle_intent_v1(path TEXT PRIMARY KEY,scope TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_id INTEGER NOT NULL,remote_ver INTEGER NOT NULL,remote_name TEXT NOT NULL,base_data TEXT NOT NULL,local_key TEXT NOT NULL,full_key TEXT NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,nonce TEXT NOT NULL,phase TEXT NOT NULL,receipt_digest TEXT) WITHOUT ROWID";
 fn valid_recycle_legacy_key(key:&str)->bool{
@@ -2225,6 +2225,8 @@ pub enum OwnedSyncFixture<'a> {
     NamespaceArmFailure,
     NamespaceSettlementFailure,
     RemoteLocalSettlementFailure,
+    RemoteDeleteArmFailure,
+    RemoteDeleteSettlementFailure,
     Transform(&'a Config),
     Reported,
     ReportedSecond,
@@ -2313,6 +2315,8 @@ impl WpsSync {
             OwnedSyncFixture::NamespaceArmFailure=>Some(NamespaceFixtureFault::Arm),
             OwnedSyncFixture::NamespaceSettlementFailure=>Some(NamespaceFixtureFault::Settle),
             OwnedSyncFixture::RemoteLocalSettlementFailure=>Some(NamespaceFixtureFault::RemoteLocalSettle),
+            OwnedSyncFixture::RemoteDeleteArmFailure=>Some(NamespaceFixtureFault::RemoteDeleteArm),
+            OwnedSyncFixture::RemoteDeleteSettlementFailure=>Some(NamespaceFixtureFault::RemoteDeleteSettle),
             _=>None,
         };
         let client=match mode {
@@ -4179,6 +4183,11 @@ impl WpsSync {
                 verify_remote_delete(self.options.delete_remote,&base,
                     &RemoteNode::from_file(path.clone(),&current,current.parentid,false))?;
                 self.ensure_local_unchanged(&path,None)?;
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                let fail_arm=self.take_namespace_fixture_fault(NamespaceFixtureFault::RemoteDeleteArm);
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                let intent=remote_delete::Intent::arm(&mut self.db,&path,&base,fail_arm)?;
+                #[cfg(not(feature="owned-wps-loopback-fixture"))]
                 let intent=remote_delete::Intent::arm(&mut self.db,&path,&base)?;
                 self.client.delete_node_once_acknowledged(base.group_id,base.remote_id)
                     .with_context(||format!("delete WPS item {path}"))?;

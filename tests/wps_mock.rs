@@ -4365,7 +4365,9 @@ mod fresh_scope_contract;
 #[test]
 fn owned_loopback_leaf_delete_settlement_rollback_reopens_without_post() {
     let h=Harness::new();
-    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::RemoteDeleteSettlementFailure)
+        .expect("open owned deletion settlement-fault fixture");
     sync_ok(&h,&mut sync);
     let path="Root/hello.txt";
     let leaf=h.server.child(ROOT_ID,"hello.txt").unwrap();
@@ -4373,8 +4375,6 @@ fn owned_loopback_leaf_delete_settlement_rollback_reopens_without_post() {
     let saved=h.temp.path().join("saved-before-settlement.bin");
     fs::rename(h.root.join(path),&saved).unwrap();
     let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
-    db.execute_batch("CREATE TRIGGER fixture_fail_settlement BEFORE DELETE ON wps_base
-        WHEN OLD.path='Root/hello.txt' BEGIN SELECT RAISE(ABORT,'fixture settlement interrupted'); END;").unwrap();
     let err=sync.sync(false).expect_err("remote success must not hide a failed local commit");
     assert!(format!("{err:#}").contains("fixture settlement interrupted"),"{err:#}");
     assert!(h.server.node(leaf.id).is_none());
@@ -4383,7 +4383,6 @@ fn owned_loopback_leaf_delete_settlement_rollback_reopens_without_post() {
     let count=||db.query_row("SELECT count(*) FROM wps_meta WHERE key='remote_delete_intent_v1'",[],|r|r.get::<_,i64>(0)).unwrap();
     assert_eq!(count(),1,"intent and baseline must roll back together");
     drop(sync);
-    db.execute_batch("DROP TRIGGER fixture_fail_settlement").unwrap();
     h.write_local(path,b"restored during recovery");
     let mut resumed=open_fixed_owned_deletion_fixture(&h);
     resumed.sync(false).expect_err("restored local file must remain held");
@@ -4425,17 +4424,19 @@ fn owned_loopback_leaf_delete_hold_allows_independent_sibling_upload() {
 #[test]
 fn owned_loopback_leaf_delete_requires_durable_intent_before_post() {
     let h=Harness::new();
-    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::RemoteDeleteArmFailure)
+        .expect("open owned deletion arm-fault fixture");
     sync_ok(&h,&mut sync);
     let path="Root/hello.txt";
     let leaf=h.server.child(ROOT_ID,"hello.txt").unwrap();
     let prior=owned_fixture_baseline_raw(&h,path);
     fs::rename(h.root.join(path),h.temp.path().join("saved-before-submit.bin")).unwrap();
     let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
-    db.execute_batch("CREATE TRIGGER fixture_no_intent BEFORE INSERT ON wps_meta
-        WHEN NEW.key='remote_delete_intent_v1' BEGIN SELECT RAISE(ABORT,'intent write failed'); END;").unwrap();
     let err=sync.sync(false).unwrap_err();
     assert!(format!("{err:#}").contains("intent write failed"),"{err:#}");
+    let intent_rows:i64=db.query_row("SELECT count(*) FROM wps_meta WHERE key='remote_delete_intent_v1'",[],|r|r.get(0)).unwrap();
+    assert_eq!(intent_rows,0,"uncommitted delete intent must roll back cleanly");
     assert!(h.server.delete_requests().is_empty());
     assert_eq!(owned_fixture_baseline_raw(&h,path),prior);
     assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);

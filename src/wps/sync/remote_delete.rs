@@ -65,7 +65,12 @@ impl Intent {
         Ok(Some(intent))
     }
 
-    pub(super) fn arm(db: &mut Connection, path: &str, b: &Baseline) -> Result<Self> {
+    pub(super) fn arm(
+        db: &mut Connection,
+        path: &str,
+        b: &Baseline,
+        #[cfg(feature = "owned-wps-loopback-fixture")] fail_before_commit: bool,
+    ) -> Result<Self> {
         let tx = db.transaction()?;
         let intent = Self {
             path: path.to_owned(),
@@ -82,6 +87,9 @@ impl Intent {
             )? == 1,
             "cannot arm WPS file deletion"
         );
+        // Exercise SQLite transaction rollback without installing a prohibited trigger.
+        #[cfg(feature = "owned-wps-loopback-fixture")]
+        ensure!(!fail_before_commit, "intent write failed");
         tx.commit()?;
         Ok(intent)
     }
@@ -93,6 +101,9 @@ impl Intent {
             sync.baseline.get(&self.path) == Some(&self.baseline),
             "WPS delete intent no longer matches index"
         );
+        #[cfg(feature = "owned-wps-loopback-fixture")]
+        let fail_before_commit =
+            sync.take_namespace_fixture_fault(NamespaceFixtureFault::RemoteDeleteSettle);
         let tx = sync.db.transaction()?;
         self.check(&tx)?;
         ensure!(
@@ -106,6 +117,8 @@ impl Intent {
             tx.execute("DELETE FROM wps_base WHERE path=?1", [&self.path])? == 1,
             "missing WPS deletion baseline"
         );
+        #[cfg(feature = "owned-wps-loopback-fixture")]
+        ensure!(!fail_before_commit, "fixture settlement interrupted");
         tx.commit()?;
         sync.baseline.remove(&self.path);
         Ok(())
