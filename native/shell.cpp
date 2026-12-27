@@ -55,10 +55,37 @@ struct Apartment {
     Apartment(const Apartment&)=delete;
     Apartment& operator=(const Apartment&)=delete;
 };
-// The Explorer status-column progress contract follows Microsoft's CloudMirror
-// sample: two UINT64s (transferred,total), plus System.SyncTransferStatus in
-// the volatile property store. It does not change any file contents or ADS.
+// Windows SDK propkey.h: System.StorageProviderTransferProgress is a
+// VT_VECTOR|VT_UI4 of exactly two UInt32 values (maximum,current). Keep
+// the exact PKEY value available when compiling against older SDK headers.
+// The public CloudSync call remains (completed,total) in u64 bytes; only
+// Explorer's volatile display property is converted to a bounded ratio.
 constexpr PROPERTYKEY transfer_progress_key={{0xE77E90DF,0x6271,0x4F5B,{0x83,0x4F,0x2D,0xD1,0xF2,0x45,0xDD,0xA4}},4};
+struct TransferPropertyProgress { uint32_t maximum,current; };
+constexpr bool valid_progress_request(uint64_t completed,uint64_t total,bool active){
+    return completed<=total&&(!active||total!=0);
+}
+constexpr TransferPropertyProgress transfer_property_progress(uint64_t completed,uint64_t total,bool active){
+    if(!active)return {0,0};
+    if(total<=UINT32_MAX)return {static_cast<uint32_t>(total),static_cast<uint32_t>(completed)};
+    constexpr uint32_t precision=1000000;
+    if(completed==total)return {precision,precision};
+    const auto scaled=static_cast<uint32_t>((static_cast<long double>(completed)/static_cast<long double>(total))*precision);
+    return {precision,scaled<precision?scaled:precision-1};
+}
+constexpr bool valid_transfer_property_progress(uint64_t maximum,uint64_t current){
+    return maximum!=0&&maximum<=UINT32_MAX&&current<=maximum;
+}
+static_assert(valid_progress_request(0,0,false)&&!valid_progress_request(0,0,true)&&!valid_progress_request(2,1,true));
+static_assert(transfer_property_progress(524288,1048576,true).maximum==1048576&&transfer_property_progress(524288,1048576,true).current==524288);
+static_assert(transfer_property_progress(0,1048576,true).current==0&&transfer_property_progress(1048576,1048576,true).current==1048576);
+static_assert(transfer_property_progress(UINT32_MAX,UINT32_MAX,true).maximum==UINT32_MAX&&transfer_property_progress(UINT32_MAX,UINT32_MAX,true).current==UINT32_MAX);
+static_assert(transfer_property_progress(0,UINT64_MAX,false).maximum==0&&transfer_property_progress(0,UINT64_MAX,false).current==0);
+static_assert(transfer_property_progress(2147483648ULL,4294967296ULL,true).maximum==1000000&&transfer_property_progress(2147483648ULL,4294967296ULL,true).current==500000);
+static_assert(transfer_property_progress(0,UINT64_MAX,true).current==0&&transfer_property_progress(UINT64_MAX,UINT64_MAX,true).current==1000000);
+static_assert(transfer_property_progress(UINT64_MAX-1,UINT64_MAX,true).current<1000000);
+static_assert(valid_transfer_property_progress(1048576,524288)&&!valid_transfer_property_progress(524288,1048576));
+static_assert(!valid_transfer_property_progress(0,0)&&!valid_transfer_property_progress(UINT64_MAX,1));
 struct PropertyApartment{
     HRESULT status=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     PropertyApartment(){if(FAILED(status)&&status!=RPC_E_CHANGED_MODE)throw_hresult(status);}
@@ -544,26 +571,14 @@ extern "C" int32_t cs_machine_removal_census_context(const wchar_t* expectedGene
 }
 extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t completed,uint64_t total,int active){
     try{
-        if(!path||!*path||completed>total)return E_INVALIDARG;
+        if(!path||!*path||!valid_progress_request(completed,total,active!=0))return E_INVALIDARG;
         PropertyApartment apartment;
         winrt::com_ptr<IShellItem2> item;
         auto store=volatile_properties(path,&item);
         PropertyValue progress,status;
-        UINT64 values[]{active?completed:0,active?total:0};
-        // Observed Windows volatile store normalizes to two UINT32s and
-        // rejects either value above UINT32_MAX. It consumes the ratio;
-        // preserve real byte progress as a ppm fraction only for larger
-        // totals. The SDK/taskbar protocol retains full 64-bit actual bytes.
-        if(active&&total>UINT32_MAX){
-            constexpr UINT64 precision=1000000;
-            if(completed==total){values[0]=precision;}
-            else{
-                const auto scaled=static_cast<UINT64>((static_cast<long double>(completed)/static_cast<long double>(total))*precision);
-                values[0]=scaled<precision?scaled:precision-1;
-            }
-            values[1]=precision;
-        }
-        check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
+        const auto wire=transfer_property_progress(completed,total,active!=0);
+        ULONG values[]{wire.maximum,wire.current};
+        check_hresult(InitPropVariantFromUInt32Vector(values,2,&progress.value));
         const UINT32 before=existing_sync_flags(store.get());
         const UINT32 after=progress_flags(before,active!=0);
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
@@ -614,13 +629,16 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         check_hresult(store->GetValue(PKEY_SyncTransferStatus,&status.value));
         if(status.value.vt!=VT_UI4||!(status.value.ulVal&STS_TRANSFERRING))return S_FALSE;
         check_hresult(store->GetValue(transfer_progress_key,&progress.value));
-        if(progress.value.vt==(VT_VECTOR|VT_UI8)&&progress.value.cauh.cElems==2){
-            *completed=progress.value.cauh.pElems[0].QuadPart;*total=progress.value.cauh.pElems[1].QuadPart;
-        }else if(progress.value.vt==(VT_VECTOR|VT_UI4)&&progress.value.caul.cElems==2){
-            *completed=progress.value.caul.pElems[0];*total=progress.value.caul.pElems[1];
+        uint64_t maximum=0,current=0;
+        if(progress.value.vt==(VT_VECTOR|VT_UI4)&&progress.value.caul.cElems==2&&progress.value.caul.pElems){
+            maximum=progress.value.caul.pElems[0];current=progress.value.caul.pElems[1];
+        }else if(progress.value.vt==(VT_VECTOR|VT_UI8)&&progress.value.cauh.cElems==2&&progress.value.cauh.pElems){
+            // Tolerate a widened property variant only within the documented
+            // UInt32 domain and the same maximum,current ordering.
+            maximum=progress.value.cauh.pElems[0].QuadPart;current=progress.value.cauh.pElems[1].QuadPart;
         }else{return E_INVALIDARG;}
-        if(*total==0||*completed>*total)return E_INVALIDARG;
-        *active=1;
+        if(!valid_transfer_property_progress(maximum,current))return E_INVALIDARG;
+        *completed=current;*total=maximum;*active=1;
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
