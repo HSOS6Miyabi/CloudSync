@@ -3,12 +3,13 @@ exit 0 requires strict wire-version negotiation (no fallback counted as h3), CA 
 MOVE conditional failure & lost-response protective holds, full-byte final digest verification,
 and (unless --guard-only is passed) the complete Direct bidirectional general matrix.
 
-Usage: script.py exact-exe sha256 new-dir h1|h2|h3 owned-cert-dir [--guard-only]
+Usage: script.py exact-exe sha256 new-dir h1|h2|h3 owned-cert-dir [--guard-only] [--unqualified-bidir-hold]
 Never use a real storage URL or credentials.
 """
 import xml.etree.ElementTree as ET
 import traceback, os, sys, json, hashlib, subprocess, threading, time, datetime, socket, asyncio, sqlite3, contextlib, shutil, uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes, serialization
@@ -23,6 +24,8 @@ BASE = Path(sys.argv[3]).resolve()
 BASE.mkdir(exist_ok=False)
 EXE = Path(sys.argv[1]).resolve()
 GUARD_ONLY = '--guard-only' in sys.argv[6:]
+UNQUALIFIED_BIDIR_HOLD = '--unqualified-bidir-hold' in sys.argv[6:]
+assert not UNQUALIFIED_BIDIR_HOLD or (GUARD_ONLY and sys.argv[4] == 'h2'), 'explicit H2 guard-only scope required'
 F0_MATRIX_EXE = next((Path(a.split('=', 1)[1]).resolve() for a in sys.argv[6:] if a.startswith('--f0-matrix-exe=')), None)
 h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 sha_bytes = lambda b: hashlib.sha256(b).hexdigest()
@@ -170,7 +173,11 @@ def observed_app(environ, start_response):
         access_path = path.encode('latin-1').decode('utf-8')
     except UnicodeError:
         access_path = path
-    requests_detail.append(dict(method=method, path=access_path, wire=proto))
+    detail = dict(method=method, path=access_path, wire=proto)
+    if UNQUALIFIED_BIDIR_HOLD and method in ('MOVE', 'COPY'):
+        detail['destination_path'] = urlsplit(environ.get('HTTP_DESTINATION', '')).path
+        detail['overwrite'] = environ.get('HTTP_OVERWRITE')
+    requests_detail.append(detail)
 
     if method == 'OPTIONS':
         resp, body = materialize_wsgi(environ)
@@ -486,6 +493,87 @@ def run_native_overwrite_f_move_412_check():
     run('additions412-held-reopen', *args_add, expect=1)
     assert len(requests) == count and (root / 'additions412/files/race.txt').read_bytes() == b'concurrent-remote-peer-won-race'
     return dict(native_wsgidav_overwrite_f_move_412_hold=True)
+
+def run_unqualified_bidirectional_hold():
+    # One new, exact generic WsgiDAV scope. This implementation is known not
+    # to qualify atomic destination replacement or same-stat strong versions.
+    # Exercise only the distinct protective behavior, not the accepted F0 matrix.
+    local = BASE / 'unqualified-bidir-local'
+    state = BASE / 'unqualified-bidir-state'
+    remote = root / 'unqualified-bidir'
+    local.mkdir()
+    remote.mkdir()
+    config = conf('unqualified-bidir', config_tag='unqualified-bidir-storage')
+    args = ('direct', '--root', local, '--state', state, '--storage', config,
+            '--sync-bidirectional', '--once')
+    update = 'a-existing-update.txt'
+    delete = 'b-existing-delete.txt'
+    neighbor = 'z-independent-neighbor.txt'
+    old_update = b'owned previous update'
+    old_delete = b'owned previous delete'
+    new_update = b'owned new local update'
+    nearby = b'owned independent neighbor'
+    (local / update).write_bytes(old_update)
+    (local / delete).write_bytes(old_delete)
+    run('unqualified-bidir-init', *args, '--initialize')
+    files = remote / 'files'
+    assert (files / update).read_bytes() == old_update
+    assert (files / delete).read_bytes() == old_delete
+
+    def baseline():
+        db = state / 'direct.db'
+        with contextlib.closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as c:
+            rows = dict((r[0], tuple(r[1:])) for r in c.execute(
+                'SELECT path,size,digest,strong_etag FROM direct_bidirectional_baseline_v1'))
+            journal = c.execute(
+                'SELECT path,action,state FROM direct_bidirectional_journal_v1').fetchall()
+            return rows, journal
+    before, _ = baseline()
+    assert update in before and delete in before and neighbor not in before
+    (local / update).write_bytes(new_update)
+    (local / delete).unlink()
+    (local / neighbor).write_bytes(nearby)
+    request_start = len(requests_detail)
+    held = run('unqualified-bidir-held-with-independent-work',
+               *args, '--delete-local', '--delete-remote')
+    assert b'webdav_atomic_replacement_unsupported' in held.stdout
+    assert b'webdav_delete_version_unqualified' in held.stdout
+    assert (files / update).read_bytes() == old_update
+    assert (files / delete).read_bytes() == old_delete
+    assert (local / update).read_bytes() == new_update
+    assert not (local / delete).exists()
+    assert (local / neighbor).read_bytes() == nearby
+    assert (files / neighbor).read_bytes() == nearby
+    after, journal = baseline()
+    assert after[update] == before[update] and after[delete] == before[delete]
+    assert after[neighbor][0] == len(nearby)
+    for expected in ((update, 'PUSH_UPDATE', 'CONFLICT_HELD'),
+                     (delete, 'DELETE_REMOTE', 'CONFLICT_HELD'),
+                     (neighbor, 'PUSH_CREATE', 'SETTLED')):
+        assert journal.count(expected) == 1, expected
+    assert not any(row[2] == 'PENDING' for row in journal)
+
+    # Actual WSGI requests on the same strict H2 server are counted into
+    # the complete telemetry census. No final mutation to either prior path,
+    # including a staged MOVE/COPY destination, and no archive object.
+    seen = requests_detail[request_start:]
+    target_prefix = '/unqualified-bidir/files/'
+    prior_paths = {target_prefix + update, target_prefix + delete}
+    writes = [r for r in seen if r['method'] in ('PUT', 'DELETE', 'MOVE', 'COPY')]
+    assert not any(r['path'] in prior_paths or r.get('destination_path') in prior_paths for r in writes)
+    archive = remote / '.cloudsync-direct' / 'bidirectional-archive'
+    assert not archive.exists() or not any(p.is_file() for p in archive.rglob('*'))
+    assert not any('/bidirectional-archive/' in r['path'] or
+                   '/bidirectional-archive/' in r.get('destination_path', '') for r in writes)
+    neighbor_moves = [r for r in writes if r['method'] == 'MOVE' and
+                      r.get('destination_path') == target_prefix + neighbor]
+    assert len(neighbor_moves) == 1 and neighbor_moves[0].get('overwrite') == 'F'
+    assert all(r['wire'] == EXPECTED_WSGI_PROTO for r in seen)
+    return dict(prior_remote_bytes_preserved=True, local_intentions_preserved=True,
+                prior_baselines_unchanged=True, both_conflict_held=True,
+                no_archive_or_prior_target_mutation=True, independent_neighbor_settled=True,
+                neighbor_overwrite_f=True, pending_count=0, wsgi_requests_delta=len(seen))
+
 
 def run_general_bidirectional_matrix():
     b_local = BASE / 'bidir-local'
@@ -1081,6 +1169,9 @@ try:
     continuous_evidence.update(requests_at_reopen=count, requests_after_reopen=len(requests))
     result['continuous_worker_evidence'] = continuous_evidence
     result['continuous_stop_only_hold_manual_request_preserved'] = True
+
+    if UNQUALIFIED_BIDIR_HOLD:
+        result['unqualified_bidirectional_hold'] = run_unqualified_bidirectional_hold()
 
     if not GUARD_ONLY:
         result['general_bidirectional_matrix'] = run_general_bidirectional_matrix()
