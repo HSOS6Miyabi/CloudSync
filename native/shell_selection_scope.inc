@@ -721,16 +721,7 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         attempted=true;
         StorageProviderItemProperties::SetAsync(item,properties).get();
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
-        winrt::com_ptr<IShellItem2> shellItem;
-        if(SUCCEEDED(SHCreateItemFromParsingName(shell_path(path).c_str(),nullptr,__uuidof(IShellItem2),shellItem.put_void()))&&shellItem){
-            notify_property_update(shellItem.get(),path,false);
-        }else{
-            const auto display=shell_path(path);
-            if(display.size()<MAX_PATH){
-                SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
-                cs_shell_record_notification(0);
-            }
-        }
+        notify_joint_property_update(path);
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
         return S_OK;
     }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}

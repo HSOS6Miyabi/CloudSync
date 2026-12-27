@@ -204,7 +204,7 @@ struct UpdatePidl {
 // second pathname. SHChangeNotify is advisory, not an Explorer display ACK.
 HRESULT notify_property_update(IShellItem2* item,const wchar_t* path,bool changedStatus){
     UpdatePidl pidl;
-    const auto hr=SHGetIDListFromObject(item,&pidl.value);
+    const auto hr=item?SHGetIDListFromObject(item,&pidl.value):E_NOINTERFACE;
     const bool available=SUCCEEDED(hr)&&pidl.value;
     if(update_notification(available,0)==UpdateNotification::ItemIdList){
         SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_IDLIST|SHCNF_FLUSHNOWAIT,pidl.value,nullptr);
@@ -235,6 +235,36 @@ HRESULT notify_property_update(IShellItem2* item,const wchar_t* path,bool change
     // PATHW requires a MAX_PATH-bounded string. The property commit already
     // succeeded; report unavailable advisory notification, not false success.
     return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+}
+// Joint custom-vector commit and current readback are independent of the
+// advisory Explorer notification. Never convert a failed refresh into a
+// failed SetAsync/ACK, and never broaden a long path to a desktop refresh.
+constexpr bool joint_notification_reportable(HRESULT status,bool alreadyReported){
+    return FAILED(status)&&!alreadyReported;
+}
+static_assert(!joint_notification_reportable(S_OK,false));
+static_assert(!joint_notification_reportable(S_FALSE,false));
+static_assert(joint_notification_reportable(HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE),false));
+static_assert(!joint_notification_reportable(HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE),true));
+static_assert(joint_notification_reportable(E_FAIL,false));
+std::atomic<bool> joint_notification_failure_reported{false};
+void notify_joint_property_update(const wchar_t* path) noexcept {
+    HRESULT status=E_FAIL;
+    try{
+        winrt::com_ptr<IShellItem2> shellItem;
+        const auto parsed=SHCreateItemFromParsingName(shell_path(path).c_str(),nullptr,__uuidof(IShellItem2),shellItem.put_void());
+        // No PIDL resolution means the existing bounded PATHW fallback;
+        // never issue a global or parent invalidation for this vector.
+        status=notify_property_update(SUCCEEDED(parsed)?shellItem.get():nullptr,path,false);
+    }catch(...){
+        // Only this advisory step is isolated; normal ownership/identity
+        // verification still happens after it in the calling publisher.
+        status=E_FAIL;
+    }
+    if(FAILED(status)&&joint_notification_reportable(status,joint_notification_failure_reported.exchange(true,std::memory_order_relaxed))){
+        std::fprintf(stderr,"CloudSync Explorer joint item notification unavailable (0x%08lx); property commit/readback remain independent.\n",
+                     static_cast<unsigned long>(status));
+    }
 }
 BY_HANDLE_FILE_INFORMATION folder_id(const wchar_t* root){
     Handle f{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
