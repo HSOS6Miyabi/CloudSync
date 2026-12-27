@@ -97,7 +97,7 @@ impl Drop for NativePreviewReadLease<'_>{
 // No UI/config parser/receipt deserializer grants this owner-scoped deployment.
 // Provider must independently establish immutable install root, exact executable
 // hash and length, existing AppContainer SID, ACL/network isolation and budgets.
-pub(crate) struct OwnerNativeWorkerInstall{
+pub struct OwnerNativeWorkerInstall{
  pub executable:File,pub sha256:[u8;32],pub executable_len:u64,pub approved_sid:Vec<u8>,
  pub deadline_ms:u32,pub memory_limit:u64,pub max_source_bytes:u64,pub max_decoded_bytes:u64,
 }
@@ -107,7 +107,7 @@ pub(crate) struct OwnerNativeWorkerInstall{
 // zero capabilities/no network exemption and exact package generation. No owner
 // implementation exists by default.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct NativeWorkerInstallReference{
+pub struct NativeWorkerInstallReference{
  pub owner_incarnation:String,pub package_digest:String,pub package_generation:u64,
  pub shared_publication_scope:String,pub shared_publication_generation:u64,pub shared_policy_digest:String,
  pub install_root:std::path::PathBuf,pub install_root_identity:String,

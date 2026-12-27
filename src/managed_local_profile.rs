@@ -122,7 +122,7 @@ impl Keys{
  /// A desktop process can retain derived keys for its one authorized profile,
  /// avoiding re-running scrypt per file. Raw master input is dropped at open.
  pub struct ManagedSession{
-  #[cfg(feature="resident-preview-worker")]preview_worker:Option<Box<dyn managed_preview_sync::ResidentOwner>>,
+  #[cfg(feature="resident-preview-worker")]preview_worker:Option<Box<dyn resident_owner::ResidentPreviewHost>>,
   preview_session_id:String,state:PathBuf,profile:Profile,keys:Keys,authority:ProfileAuthority}
  impl ManagedSession{
   pub fn open(state:&Path)->Result<Self>{
@@ -223,7 +223,9 @@ impl Keys{
   match fs::symlink_metadata(&target){Ok(_)=>{let got=digest_file(&target,expected.len).context("local destination conflict; no overwrite")?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"local destination conflict; no overwrite");return Ok(())},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())}
   a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");fs::hard_link(source,&target)?;let got=digest_file(&target,expected.len)?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"materialized file integrity");Ok(())
  }
-#[path="managed_preview_sync.rs"] pub(crate) mod managed_preview_sync;
+#[cfg(feature="resident-preview-worker")]
+#[path="managed_resident_owner.rs"] pub mod resident_owner;
+#[path="managed_preview_sync.rs"] mod managed_preview_sync;
 #[path="managed_local_sync.rs"] mod managed_sync;
 pub use managed_sync::SyncReport;
 #[cfg(test)] #[path="managed_local_sync_tests.rs"] mod managed_sync_tests;

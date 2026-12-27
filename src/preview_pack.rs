@@ -138,7 +138,9 @@ mod native_preview_renderer;
 #[cfg(all(windows,feature="resident-preview-worker"))]
 pub use native_preview_renderer::NativePreviewReadLease;
 #[cfg(all(windows,feature="resident-preview-worker"))]
-pub(crate) use native_preview_renderer::{NativeRenderer,TrustedNativeWorkerProvision,OwnerNativeWorkerInstall,NativeWorkerInstallReference};
+pub(crate) use native_preview_renderer::{NativeRenderer,TrustedNativeWorkerProvision};
+#[cfg(all(windows,feature="resident-preview-worker"))]
+pub use native_preview_renderer::{OwnerNativeWorkerInstall,NativeWorkerInstallReference};
 pub struct RenderedPreview{identity:String,preview:Preview,worker_reference:Option<NativeWorkerPublicationReference>}
 impl RenderedPreview{pub fn preview(&self)->&Preview{&self.preview}}
 fn read_source_digest(mut r:impl Read,mut output:impl Write,limit:u64)->Result<(u64,blake3::Hash)>{

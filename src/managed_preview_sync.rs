@@ -11,30 +11,9 @@ use crate::preview_pack::CurrentPreview;
 const EDGE: u32 = 256;
 const POLICY: &str = "CloudSync/managed-local/resident-only/preview-v1";
 
-#[cfg(feature = "resident-preview-worker")]
-pub(crate) trait ResidentOwner:
-    crate::preview_pack::TrustedNativeWorkerProvision + Send + Sync
-{
-    // Shared authorization is independent of possession of a local executable.
-    fn current_grant(
-        &self,
-        item: &ManagedPreviewWitness,
-        policy: &str,
-    ) -> Option<crate::local_managed_repository::ManagedNativePreviewWorkerGrant>;
-}
-#[cfg(feature = "resident-preview-worker")]
-impl crate::preview_pack::TrustedNativeWorkerProvision for Box<dyn ResidentOwner> {
-    fn current_native_worker_reference(
-        &self,
-    ) -> Option<crate::preview_pack::NativeWorkerInstallReference> {
-        self.as_ref().current_native_worker_reference()
-    }
-    fn approved_native_worker(&self) -> Option<crate::preview_pack::OwnerNativeWorkerInstall> {
-        self.as_ref().approved_native_worker()
-    }
-}
-
 struct PassItem<'a> {
+    #[cfg(feature = "resident-preview-worker")]
+    lease: Option<resident_owner::ItemLease<'a>>,
     session: &'a ManagedSession,
     witness: ManagedPreviewWitness,
     policy: String,
@@ -64,12 +43,7 @@ impl AuthenticatedManagedPreviewWitness for PassItem<'_> {
         if w != &self.witness {
             return None;
         }
-        let grant = self
-            .session
-            .preview_worker
-            .as_ref()?
-            .current_grant(w, &self.policy)?;
-        (grant.witness == *w && grant.active_policy_digest == self.policy).then_some(grant)
+        self.lease.as_ref()?.witness(w, &self.policy)
     }
 }
 impl ManagedPreviewPublicationAuthority for PassItem<'_> {
@@ -99,8 +73,13 @@ enum Outcome {
 }
 impl ManagedSession {
     #[cfg(feature = "resident-preview-worker")]
-    pub(crate) fn bind_resident_preview_owner(&mut self, owner: Box<dyn ResidentOwner>) {
-        self.preview_worker = Some(owner);
+    pub fn open_with_preview_host(
+        state: &Path,
+        host: Box<dyn resident_owner::ResidentPreviewHost>,
+    ) -> Result<Self> {
+        let mut session = Self::open(state)?;
+        session.preview_worker = Some(host);
+        Ok(session)
     }
     pub(super) fn sync_with_previews(&self) -> Result<serde_json::Value> {
         let report = self.sync_once()?;
@@ -186,6 +165,35 @@ impl ManagedSession {
         ))?)
         .to_hex()
         .to_string();
+        let epoch = random_id()?;
+        #[cfg(feature = "resident-preview-worker")]
+        let lease = if native {
+            let request = resident_owner::ItemRequest {
+                session: facts.session_id.clone(),
+                epoch: epoch.clone(),
+                repository: facts.repo_id.clone(),
+                workspace_identity: facts.workspace_id.clone(),
+                catalog_generation: facts.catalog_generation,
+                key_version: facts.key_version,
+                policy_digest: policy.clone(),
+                path: path.into(),
+                logical_id: item.logical_id().into(),
+                content_version: item.content_version().into(),
+                directory_id: item.directory_id().into(),
+                parent_id: item.parent_id().into(),
+                digest: item.digest().into(),
+                size: item.size(),
+                publish,
+            };
+            Some(resident_owner::ItemLease::acquire(
+                self.preview_worker
+                    .as_deref()
+                    .context("worker owner unavailable")?,
+                request,
+            )?)
+        } else {
+            None
+        };
         let stamp = repo.preview_stamp(&self.keys.catalog, &context)?;
         let mut observed = None;
         let modified = match &stamp {
@@ -195,6 +203,18 @@ impl ManagedSession {
             }
             None => {
                 ensure!(publish, "no published preview stamp");
+                #[cfg(feature = "resident-preview-worker")]
+                if let Some(installation) = lease.as_ref() {
+                    use crate::preview_pack::TrustedNativeWorkerProvision;
+                    let reference = installation
+                        .current_native_worker_reference()
+                        .context("worker approval unavailable")?;
+                    ensure!(
+                        item.size() > 0
+                            && item.size() <= reference.max_source_bytes.min(DATA_LIMIT),
+                        "resident source exceeds approved limit"
+                    );
+                }
                 // Metadata-only observation from a non-recall, pinned source.
                 // render_verified independently hashes every byte before use.
                 let mut file = p.workspace.clone();
@@ -219,7 +239,7 @@ impl ManagedSession {
         let scope = ManagedPreviewScope {
             profile: profile.clone(),
             owner_session: facts.session_id.clone(),
-            owner_epoch: random_id()?,
+            owner_epoch: epoch,
             owner_generation: facts.catalog_generation,
             active_policy_generation: 1,
             active_policy_revision: 1,
@@ -251,6 +271,8 @@ impl ManagedSession {
             current,
         };
         let mut owner = PassItem {
+            #[cfg(feature = "resident-preview-worker")]
+            lease,
             session: self,
             witness,
             policy,
@@ -270,7 +292,7 @@ impl ManagedSession {
             #[cfg(feature = "resident-preview-worker")]
             {
                 use crate::preview_pack::TrustedNativeWorkerProvision;
-                let installation = self.preview_worker.as_ref().context("worker unavailable")?;
+                let installation = owner.lease.as_ref().context("worker unavailable")?;
                 owner
                     .current_native_worker_grant(&owner.witness)
                     .context("shared worker grant unavailable")?;
@@ -302,7 +324,7 @@ impl ManagedSession {
                     &scope,
                     path,
                     &owner,
-                    self.preview_worker.as_ref().context("worker unavailable")?,
+                    owner.lease.as_ref().context("worker unavailable")?,
                     DATA_LIMIT,
                 )?
             }
@@ -335,6 +357,14 @@ impl ManagedSession {
                     == u128::from(modified),
                 "preview source timestamp changed"
             );
+            #[cfg(feature = "resident-preview-worker")]
+            if let Some(installation) = owner.lease.as_ref() {
+                use crate::preview_pack::TrustedNativeWorkerProvision;
+                ensure!(
+                    installation.current_native_worker_reference().is_some(),
+                    "resident authorization retired before stamp"
+                );
+            }
             repo.publish_preview_stamp(
                 &self.keys.catalog,
                 &context,

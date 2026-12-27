@@ -21,6 +21,36 @@ fn bytes(label:&str,n:usize)->Vec<u8>{format!("synthetic sync actual {label}\r\n
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
  "sync-previews-a"=>run(&a,Action::SyncOnceWithPreviews).unwrap(),
+ #[cfg(feature="resident-preview-worker")]
+ "deny-native-previews-a"=>{
+  use super::resident_owner::{ItemRequest,ItemApproval,ResidentPreviewHost};
+  use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+  struct Deny(Arc<AtomicUsize>);
+  impl ResidentPreviewHost for Deny{
+   fn current_approval(&self,r:&ItemRequest)->Option<ItemApproval>{
+    assert!(r.publish && r.catalog_generation>0 && r.session.len()==64 && r.epoch.len()==64);
+    assert_eq!(r.policy_digest.len(),64);
+    self.0.fetch_add(1,Ordering::SeqCst);
+    match r.path.as_str(){
+     "Projects/Docs/file.pdf"=>None,
+     "Projects/Docs/file.mp4"=>{
+      let mut wrong=r.clone();wrong.session.clear();
+      Some(ItemApproval{request:wrong,shared_scope:"1".repeat(64),generation:1,
+        shared_policy_digest:"2".repeat(64),package_digest:"3".repeat(64)})
+     }
+     _=>panic!("unexpected owner request"),
+    }
+   }
+   fn current_installation(&self,_:&ItemApproval)->Option<crate::preview_pack::NativeWorkerInstallReference>{
+    panic!("unauthorized request reached installation")
+   }
+  }
+  let calls=Arc::new(AtomicUsize::new(0));
+  let session=ManagedSession::open_with_preview_host(&a,Box::new(Deny(calls.clone()))).unwrap();
+  let result=session.execute(Action::SyncOnceWithPreviews).unwrap();
+  assert_eq!(calls.load(Ordering::SeqCst),2);
+  result
+ },
  "cold-preview-b"=>{
   let s=ManagedSession::open(&b).unwrap();
   crate::local_managed_repository::fixture_reset_preview_access_counts();
@@ -432,4 +462,25 @@ fn managed_sync_opt_in_preview_cold_read_and_version_fence(){
  assert!(read()["pixel"].is_null());
  assert_eq!(worker(&r,"sync-previews-a")["previews"]["published"],1);
  assert_eq!(read()["pixel"],serde_json::json!([83,55,91]));
+}
+
+#[test]
+fn managed_sync_resident_worker_requires_live_item_owner_in_process(){
+ let r=fixture_root(true);worker(&r,"init-a");
+ let docs=r.join("workspace-a/Projects/Docs");fs::create_dir_all(&docs).unwrap();
+ for ext in ["pdf","mp4"]{
+  fs::write(docs.join(format!("file.{ext}")),bytes("owner denial only",1024)).unwrap();
+ }
+ let check=|mode|{
+  let report=worker(&r,mode);
+  assert_eq!(report["previews"]["published"],0);
+  assert_eq!(report["previews"]["deferred"],2);
+  assert_eq!(report["previews"]["scan_complete"],true);
+  for name in ["pack-generations","packs"]{assert_eq!(fs::read_dir(r.join("repo").join(name)).unwrap().count(),0);}
+  assert!(fs::read_dir(r.join("repo")).unwrap().all(|e|!e.unwrap().file_name().to_string_lossy().starts_with("preview-stamp-")));
+  report
+ };
+ assert_eq!(check("sync-previews-a")["uploaded"],2);
+ #[cfg(feature="resident-preview-worker")]
+ assert_eq!(check("deny-native-previews-a")["uploaded"],0);
 }
