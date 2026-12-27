@@ -925,6 +925,62 @@ fn authenticated_remote_preview_read_view_is_exact_and_read_only(){
     let fresh=RemotePreviewReadStore::open(&transport).unwrap();
     assert_eq!(read_committed_record(&fresh,&m.binding_id,1,&id,Domain::Preview,&c).unwrap(),b"synthetic preview record");
     assert_eq!(transport.reads.get(),3);
+
+    // Generic post-transport fence, independently of S3/WebDAV/HTTP bridges.
+    // Only sealed preview manifest and encrypted range exist here: no original
+    // opener, renderer or hydration source is supplied.
+    struct ChangingResponse<'a> {
+        base:&'a Local, observed:std::cell::RefCell<Option<RemotePreviewReadView>>,
+        mode:Cell<u8>, observations:Cell<usize>, manifests:Cell<usize>, ranges:Cell<usize>,
+    }
+    impl RemotePreviewReadTransport for ChangingResponse<'_> {
+        fn current(&self)->Result<Option<RemotePreviewReadView>> {
+            self.observations.set(self.observations.get()+1);Ok(self.observed.borrow().clone())
+        }
+        fn sealed_manifest(&self,v:&RemotePreviewReadView)->Result<Vec<u8>> {
+            self.manifests.set(self.manifests.get()+1);
+            let b=self.base.read_manifest(v.generation)?;
+            match self.mode.get() {
+                1=>{self.observed.replace(None);}
+                2=>{let mut changed=v.clone();changed.remote_epoch=hash(b"new manifest authority epoch");self.observed.replace(Some(changed));}
+                _=>{}
+            }
+            Ok(b) // Valid exact bytes, but authority changed before return.
+        }
+        fn immutable_range(&self,v:&RemotePreviewReadView)->Result<Vec<u8>> {
+            self.ranges.set(self.ranges.get()+1);
+            let b=self.base.read_range(&v.pack,v.offset,v.range_len)?;
+            match self.mode.get() {
+                3=>{self.observed.replace(None);}
+                4=>{let mut changed=v.clone();changed.pack.class.key_version=Some(2);self.observed.replace(Some(changed));}
+                _=>{}
+            }
+            Ok(b)
+        }
+    }
+    let exact=transport.view.clone();
+    for mode in [1u8,2,3,4] {
+        let response=ChangingResponse{base:&base,observed:std::cell::RefCell::new(Some(exact.clone())),
+            mode:Cell::new(mode),observations:Cell::new(0),manifests:Cell::new(0),ranges:Cell::new(0)};
+        let retired=RemotePreviewReadStore::open(&response).unwrap();
+        assert!(read_committed_record(&retired,&m.binding_id,1,&id,Domain::Preview,&c).is_err(),
+            "late authority change returned the exact old record");
+        let reads=(1,if mode<=2 {0}else{1});
+        assert_eq!((response.manifests.get(),response.ranges.get()),reads);
+        // Restoring the same reference cannot resurrect a retired lease.
+        let observations=response.observations.get();
+        response.observed.replace(Some(exact.clone()));response.mode.set(0);
+        assert!(retired.read_manifest(exact.generation).is_err());
+        assert!(retired.read_range(&exact.pack,exact.offset,exact.range_len).is_err());
+        assert!(read_committed_record(&retired,&m.binding_id,1,&id,Domain::Preview,&c).is_err());
+        assert_eq!((response.manifests.get(),response.ranges.get()),reads);
+        assert_eq!(response.observations.get(),observations);
+        // New explicit admission may read the current encrypted synthetic
+        // record; this is not native renderer or provider acceptance.
+        let admitted=RemotePreviewReadStore::open(&response).unwrap();
+        assert_eq!(read_committed_record(&admitted,&m.binding_id,1,&id,Domain::Preview,&c).unwrap(),b"synthetic preview record");
+        assert_eq!((response.manifests.get(),response.ranges.get()),(reads.0+1,reads.1+1));
+    }
 }
 // Explicit opt-in, owned loopback standard S3 protocol acceptance only.
 // The independent external fixture owner must provision a fresh empty bucket,
