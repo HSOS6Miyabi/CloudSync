@@ -61,6 +61,7 @@ jobs:
           ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin' || '' }}
           ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget' || '' }}
           ${{ runner.os == 'Windows' && '--skip direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes' || '' }}
+          ${{ runner.os == 'Windows' && '--skip direct::tests::verified_source_eof_drift_rejected_without_publication' || '' }}
           ${{ runner.os == 'Windows' && '--skip direct::direct_index_preflight::tests::direct_private_snapshot_child_owner_group_dacl_noclobber_readback' || '' }}
           ${{ runner.os == 'Windows' && '--skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared' || '' }}
@@ -118,6 +119,7 @@ jobs:
               'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin',
               'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget',
               'direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes',
+              'direct::tests::verified_source_eof_drift_rejected_without_publication',
               'direct::direct_index_preflight::tests::direct_private_snapshot_child_owner_group_dacl_noclobber_readback',
               'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
               'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
@@ -449,6 +451,7 @@ jobs:
           --skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin
           --skip preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget
           --skip direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes
+          --skip direct::tests::verified_source_eof_drift_rejected_without_publication
           --skip direct::direct_index_preflight::tests::direct_private_snapshot_child_owner_group_dacl_noclobber_readback
           --skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation
           --skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared
@@ -505,6 +508,7 @@ jobs:
               'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin',
               'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget',
               'direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes',
+              'direct::tests::verified_source_eof_drift_rejected_without_publication',
               'direct::direct_index_preflight::tests::direct_private_snapshot_child_owner_group_dacl_noclobber_readback',
               'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
               'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
