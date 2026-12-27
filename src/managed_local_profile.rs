@@ -9,6 +9,8 @@
  use wps365_sdk::transform::{ExpectedLogical,RcloneCrypt};
  use crate::managed_local_security as security;
  #[path="managed_selection_tree.rs"] mod managed_selection_tree;
+ #[path="managed_workspace_tree.rs"] mod managed_workspace_tree;
+ pub use managed_workspace_tree::ManagedWorkspaceContext;
  #[path="managed_selection_preview.rs"] mod managed_selection_preview;
  pub use managed_selection_preview::{ManagedSelectionContext,ManagedSelectionDraft,ManagedSelectionPreview,SelectionCounts};
  #[path="managed_selection_draft_store.rs"] mod managed_selection_draft_store;
@@ -193,6 +195,25 @@ impl Keys{
    a.work_ok()?;
    ensure!(object.catalog_latest(&k.catalog)?==g,"managed selection catalog changed");
    Ok(serde_json::to_value(page)?)
+ }
+ /// Read names and kinds from the ordinary local workspace and authenticated
+ /// remote catalog. This separate observation does not hydrate or apply scope.
+ pub fn workspace_selection_tree_json(&self,parent:&str,expected:Option<&ManagedWorkspaceContext>,offset:usize,page_size:usize)->Result<serde_json::Value>{
+    let(state,profile)=existing_profile(&self.state)?;
+    ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
+    let(p,k,a)=(&self.profile,&self.keys,&self.authority);
+    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
+    let g=object.catalog_latest(&k.catalog)?;
+    let current=object.read_catalog(g,&k.catalog)?;
+    let local=managed_sync::scan_workspace(a)?;
+    let context=managed_workspace_tree::context(self.selection_context_for(g)?,&local)?;
+    let page=managed_workspace_tree::project(context,expected,parent,offset,page_size,&local,&current.files(),&current.directories())?;
+    let(final_state,final_profile)=existing_profile(&self.state)?;
+    ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
+    ensure!(managed_sync::scan_workspace(a)?==local,"managed workspace inventory changed");
+    a.work_ok()?;
+    ensure!(object.catalog_latest(&k.catalog)?==g,"managed workspace catalog changed");
+    Ok(serde_json::to_value(page)?)
  }
  fn selection_context_for(&self,generation:u64)->Result<ManagedSelectionContext>{
    ensure!(generation>0,"managed selection catalog missing");
