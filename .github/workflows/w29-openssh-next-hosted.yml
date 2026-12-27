@@ -1,16 +1,16 @@
-name: W29 isolated mapped copy and reconnect scopes
+name: W29 isolated corrected mapped copy and reconnect scopes
 
 on:
   push:
     branches:
-      - 'review/w29-openssh-next-standard-866b-r1'
+      - 'review/w29-openssh-next-standard-866b-r2-shadow-fix'
 
 permissions:
   contents: read
 
 jobs:
   owned-standard-minimal:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'push' && github.ref == 'refs/heads/review/w29-openssh-next-standard-866b-r1' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'push' && github.ref == 'refs/heads/review/w29-openssh-next-standard-866b-r2-shadow-fix' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
     runs-on: windows-2025
     timeout-minutes: 70
     defaults:
@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 6
+          fetch-depth: 7
           persist-credentials: false
       - name: Qualify exact source and existing host before build
         run: |
@@ -36,14 +36,14 @@ jobs:
           if($LASTEXITCODE-ne0-or$head-cne$env:REVIEWED_SOURCE){throw 'checkout mismatch'}
           $event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw|ConvertFrom-Json
           if($env:GITHUB_EVENT_NAME-cne'push'-or$event.created-ne$true-or$event.deleted-ne$false-or$event.forced-ne$false-or$event.before-cne'0000000000000000000000000000000000000000'-or$event.after-cne$head-or$event.ref-cne$env:GITHUB_REF){throw 'HOLD: exact branch creation event required'}
-          if((git rev-parse 'HEAD~1').Trim()-cne'52d14b34ac270b1f79dafab83fdb29c0142c7aa5'-or$LASTEXITCODE-ne0){throw 'reviewed producer parent mismatch'}
+          if((git rev-parse 'HEAD~1').Trim()-cne'278e7ed7471e3c84302a3f05fd1e69c0f89f4ae0'-or$LASTEXITCODE-ne0){throw 'reviewed producer parent mismatch'}
           git merge-base --is-ancestor $env:PRODUCT_BASE $head
           if($LASTEXITCODE-ne0){throw 'product base ancestry'}
           $paths=@(git diff --name-only $env:PRODUCT_BASE $head)
           $want=@('tests/w29_openssh_next_hosted.rs','tests/w29_openssh_next_hosted_prebuilt.ps1','.github/workflows/w29-openssh-next-hosted.yml')
           if($LASTEXITCODE-ne0-or$paths.Count-ne3-or@($want|Where-Object{$_-cnotin$paths}).Count-ne0){throw 'test-only closure differs'}
           if(@(git status --porcelain --untracked-files=normal).Count-ne0-or$LASTEXITCODE-ne0){throw 'checkout not clean'}
-          if((git rev-parse 'HEAD:tests/w29_openssh_next_hosted.rs').Trim()-cne'25a2a550a649e39b3ff892a04b0837693cb55a93'-or$LASTEXITCODE-ne0){throw 'exact fixture blob differs'}
+          if((git rev-parse 'HEAD:tests/w29_openssh_next_hosted.rs').Trim()-cne'85b611ff773564027eeecab98ffd99d7b2532879'-or$LASTEXITCODE-ne0){throw 'exact fixture blob differs'}
           if($env:RUNNER_ENVIRONMENT-cne'github-hosted'-or$env:RUNNER_OS-cne'Windows'-or$env:RUNNER_ARCH-cne'X64'-or$env:SystemRoot-cne'C:\Windows'){throw 'HOLD: host not qualified'}
           $id=[Security.Principal.WindowsIdentity]::GetCurrent()
           if(!([Security.Principal.WindowsPrincipal]::new($id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))-or$env:USERNAME-cnotmatch'^[a-zA-Z0-9_-]+$'-or$id.Name-ine($env:COMPUTERNAME+'\'+$env:USERNAME)){throw 'HOLD: existing local admin not qualified'}
@@ -81,7 +81,7 @@ jobs:
           $start=[DateTime]::UtcNow
           & cargo @argv 1> $json 2> $stderr
           $exit=$LASTEXITCODE
-          Save (Join-Path $r 'cargo-terminal.json') @{source=$env:REVIEWED_SOURCE;tree=$tree;argv=$argv;rustflags=$env:RUSTFLAGS;natural_exit=$exit;elapsed_seconds=([DateTime]::UtcNow-$start).TotalSeconds;stdout_sha=(Get-FileHash -LiteralPath $json).Hash;stderr_sha=(Get-FileHash -LiteralPath $stderr).Hash}
+          Save (Join-Path $r 'cargo-terminal.json') @{source=$env:REVIEWED_SOURCE;tree=$tree;argv=$argv;rustflags=$env:RUSTFLAGS;prior_hosted_compile_red_run=52185957437;prior_hosted_terminal_sha='C75822FAF507D67F8E04FF5D12FD3C05BB8A0747DD88D9F231B356DA62E0DB1E';prior_local_typecheck_red_sha='A67087816001A33F61C41D3FDCC56D1E902D18F35F1090882BFE375F001D956D';corrected_local_typecheck_terminal_sha='CA4E65A6250901A8E142E1A1E3FB3CEC62E3D332446103415DAD3AFB115CB269';local_evidence_assertion='reviewed_external_metadata_not_hosted_local_readback';natural_exit=$exit;elapsed_seconds=([DateTime]::UtcNow-$start).TotalSeconds;stdout_sha=(Get-FileHash -LiteralPath $json).Hash;stderr_sha=(Get-FileHash -LiteralPath $stderr).Hash}
           if($exit-ne0){throw 'targeted compile RED; no retry'}
           $rows=@(Get-Content -LiteralPath $json|ForEach-Object{$_|ConvertFrom-Json}|Where-Object{$_.reason-ceq'compiler-artifact'-and$_.executable})
           function Receipt([string]$target,[bool]$test,[string]$file){
@@ -141,7 +141,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: owned-standard-openssh-next-receipts
+          name: owned-standard-openssh-next-corrected-receipts
           path: |
             ${{ runner.temp }}/w29-openssh-next-build-${{ github.run_id }}-${{ github.run_attempt }}/cargo-terminal.json
             ${{ runner.temp }}/w29-openssh-next-build-${{ github.run_id }}-${{ github.run_attempt }}/cli.json

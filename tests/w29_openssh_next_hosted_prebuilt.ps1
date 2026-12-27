@@ -22,7 +22,7 @@ if($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows
 $id=[Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=[Security.Principal.WindowsPrincipal]::new($id)
 if(!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or $env:USERNAME -cnotmatch '^[a-zA-Z0-9_-]+$' -or $id.Name -ine ($env:COMPUTERNAME+'\'+$env:USERNAME)){throw 'HOLD: disposable local admin not qualified'}
-if($env:GITHUB_RUN_ATTEMPT-cne'1'-or$env:GITHUB_REPOSITORY-cne'HSOS6Miyabi/CloudSync'-or$env:GITHUB_EVENT_NAME-cne'push'-or$env:GITHUB_REF-cne'refs/heads/review/w29-openssh-next-standard-866b-r1'){throw 'HOLD: exact authorized hosted branch/event/attempt required'}
+if($env:GITHUB_RUN_ATTEMPT-cne'1'-or$env:GITHUB_REPOSITORY-cne'HSOS6Miyabi/CloudSync'-or$env:GITHUB_EVENT_NAME-cne'push'-or$env:GITHUB_REF-cne'refs/heads/review/w29-openssh-next-standard-866b-r2-shadow-fix'){throw 'HOLD: exact authorized hosted branch/event/attempt required'}
 $event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw|ConvertFrom-Json
 if($event.created-ne$true-or$event.deleted-ne$false-or$event.forced-ne$false-or$event.before-cne'0000000000000000000000000000000000000000'-or$event.after-cne$ExpectedSource-or$event.ref-cne$env:GITHUB_REF){throw 'HOLD: exact one-time branch creation evidence required'}
 if($ExpectedProductBase-cne'866b7845060768a745186a45ffa0fc6cdf95eb26'){throw 'product base changed; independently re-pin before dispatch'}
@@ -46,7 +46,7 @@ function SourcePin{
  OrdinaryDir $SourceWorktree
  $head=(& git -C $SourceWorktree rev-parse HEAD).Trim();if($LASTEXITCODE -ne 0){throw 'git source'}
  $tree=(& git -C $SourceWorktree rev-parse 'HEAD^{tree}').Trim();if($LASTEXITCODE -ne 0){throw 'git tree'}
- if((& git -C $SourceWorktree rev-parse 'HEAD~1').Trim()-cne'52d14b34ac270b1f79dafab83fdb29c0142c7aa5'-or$LASTEXITCODE-ne0){throw 'reviewed producer parent mismatch'}
+ if((& git -C $SourceWorktree rev-parse 'HEAD~1').Trim()-cne'278e7ed7471e3c84302a3f05fd1e69c0f89f4ae0'-or$LASTEXITCODE-ne0){throw 'reviewed producer parent mismatch'}
  if($head -cne $ExpectedSource -or $tree -cne $ExpectedTree -or $env:GITHUB_SHA -cne $ExpectedSource){throw 'source/tree/host pin mismatch'}
  if(@(& git -C $SourceWorktree status --porcelain --untracked-files=normal).Count -ne 0 -or $LASTEXITCODE -ne 0){throw 'checkout not clean'}
  & git -C $SourceWorktree merge-base --is-ancestor $ExpectedProductBase $ExpectedSource
@@ -54,7 +54,7 @@ function SourcePin{
  $paths=@(& git -C $SourceWorktree diff --name-only $ExpectedProductBase $ExpectedSource)
  $allowed=@('tests/w29_openssh_next_hosted.rs','tests/w29_openssh_next_hosted_prebuilt.ps1','.github/workflows/w29-openssh-next-hosted.yml')
  if($LASTEXITCODE-ne0-or$paths.Count-ne3-or'tests/w29_openssh_next_hosted.rs'-cnotin$paths-or'tests/w29_openssh_next_hosted_prebuilt.ps1'-cnotin$paths-or'.github/workflows/w29-openssh-next-hosted.yml'-cnotin$paths-or@($paths|Where-Object {$_-cnotin$allowed}).Count){throw 'product closure differs from exact three-file hosted source closure'}
- if((& git -C $SourceWorktree rev-parse 'HEAD:tests/w29_openssh_next_hosted.rs').Trim()-cne'25a2a550a649e39b3ff892a04b0837693cb55a93'-or$LASTEXITCODE){throw 'exact standalone fixture blob differs'}
+ if((& git -C $SourceWorktree rev-parse 'HEAD:tests/w29_openssh_next_hosted.rs').Trim()-cne'85b611ff773564027eeecab98ffd99d7b2532879'-or$LASTEXITCODE){throw 'exact standalone fixture blob differs'}
 }
 function Artifact([string]$receipt,[string]$hash,[string]$target,[bool]$test){
  if((Pin $receipt).sha -cne $hash){throw 'external artifact receipt SHA differs'}
@@ -76,7 +76,7 @@ function BuildPin{
  if((Pin $rawPath).sha-cne$b.cargo_terminal_sha){throw 'actual cargo terminal receipt differs'}
  $raw=Get-Content -LiteralPath $rawPath -Raw|ConvertFrom-Json
  $argv=@('test','--locked','--release','--target','x86_64-pc-windows-msvc','--features','cloudsync/webdav-http3','--test','w29_openssh_next_hosted','--no-run','--message-format=json')
- if($raw.source-cne$ExpectedSource-or$raw.tree-cne$ExpectedTree-or$raw.natural_exit-ne0-or$raw.rustflags-cne'--cfg reqwest_unstable'-or($raw.argv-join [char]0)-cne($argv-join [char]0)-or$raw.stdout_sha-cnotmatch'^[A-F0-9]{64}$'-or$raw.stderr_sha-cnotmatch'^[A-F0-9]{64}$'){throw 'actual targeted compile receipt differs'}
+ if($raw.prior_hosted_compile_red_run-ne52185957437-or$raw.prior_hosted_terminal_sha-cne'C75822FAF507D67F8E04FF5D12FD3C05BB8A0747DD88D9F231B356DA62E0DB1E'-or$raw.prior_local_typecheck_red_sha-cne'A67087816001A33F61C41D3FDCC56D1E902D18F35F1090882BFE375F001D956D'-or$raw.corrected_local_typecheck_terminal_sha-cne'CA4E65A6250901A8E142E1A1E3FB3CEC62E3D332446103415DAD3AFB115CB269'-or$raw.local_evidence_assertion-cne'reviewed_external_metadata_not_hosted_local_readback'-or$raw.source-cne$ExpectedSource-or$raw.tree-cne$ExpectedTree-or$raw.natural_exit-ne0-or$raw.rustflags-cne'--cfg reqwest_unstable'-or($raw.argv-join [char]0)-cne($argv-join [char]0)-or$raw.stdout_sha-cnotmatch'^[A-F0-9]{64}$'-or$raw.stderr_sha-cnotmatch'^[A-F0-9]{64}$'){throw 'actual targeted compile receipt differs'}
  foreach($pair in @(@('cargo.jsonl',$raw.stdout_sha),@('cargo.stderr',$raw.stderr_sha))){if((Pin (Join-Path ([IO.Path]::GetDirectoryName($BuildReceipt)) $pair[0])).sha-cne$pair[1]){throw 'raw cargo capture differs'}}
 }
 function NativePin{
