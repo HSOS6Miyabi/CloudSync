@@ -1000,7 +1000,8 @@ mod tests {
         root: PathBuf,
         marker: String,
         catalog: u64,
-        allow_post: bool,
+        deny_post_at: Option<u8>,
+        post_checks: Cell<u8>,
         allow: Cell<bool>,
     }
     impl crate::large_file_chunk_external_root_v2::ExternalRootObserverV2 for FreshObserver {
@@ -1008,12 +1009,13 @@ mod tests {
             phase:crate::large_file_chunk_external_root_v2::ExternalFreshBoundaryV2)
             ->Option<crate::large_file_chunk_external_root_v2::ExternalRootObservationV2>{
             use crate::large_file_chunk_external_root_v2::{ExternalFreshBoundaryV2 as B,ExternalRootObservationV2 as O};
+            let post_ok=if phase==B::AfterMarker{self.post_checks.set(self.post_checks.get()+1);self.deny_post_at.is_none_or(|n|self.post_checks.get()<n)}else{true};
             Some(O{request:r.clone(),current_profile_token:[8;32],current_catalog_generation:self.catalog,
-                explicit_opt_in:self.allow.get(),external_fresh_create_authorized:self.allow.get()&&(phase!=B::AfterMarker||self.allow_post),
+                explicit_opt_in:self.allow.get(),external_fresh_create_authorized:self.allow.get()&&post_ok,
                 dedicated_local:true,replacement:false,actual_standard_logical_absence:matches!(fs::symlink_metadata(self.root.join(&self.marker)),Err(e)if e.kind()==std::io::ErrorKind::NotFound)})
         }
     }
-    fn fresh_writer_fixture(allow_post:bool)->Result<()> {
+    fn fresh_writer_fixture(deny_post_at:Option<u8>)->Result<()> {
         use crate::large_file_chunk_external_root_v2::writer::{FreshLocalPublicationV2 as C,FreshLocalOutcomeV2 as O,publish_fresh_raw_v2};
         let owned=tempfile::tempdir()?;
         let (source,target)=roots(owned.path())?;
@@ -1028,7 +1030,7 @@ mod tests {
             hashes:WireHashes{md5:Some(format!("{:x}",Md5::digest(&input))),sha1:None,sha256:None}};
         let mut prepared=prepare_verified_chunks(&grant,&original,&mk,&c,1,recipe,None,l,&source,&target,QUOTA)?;
         let (m,_)=prepared.manifest_snapshot()?;
-        let observer=FreshObserver{root:root.clone(),marker:m.groups[0].original.wire_name.clone(),catalog:c.expected_catalog_generation,allow_post,allow:Cell::new(true)};
+        let observer=FreshObserver{root:root.clone(),marker:m.groups[0].original.wire_name.clone(),catalog:c.expected_catalog_generation,deny_post_at,post_checks:Cell::new(0),allow:Cell::new(true)};
         let cfg=C::Explicit{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:QUOTA,reserve_bytes:0};
         assert!(publish_fresh_raw_v2(&C::default(),&mut prepared,&mk,&c,l,&observer).is_err());
         assert_eq!(fs::read_dir(&root)?.count(),0);assert_eq!(fs::read_dir(&journal)?.count(),0);
@@ -1037,15 +1039,16 @@ mod tests {
         let held_journal=private(&owned.path().join("occupied-journal"))?;
         let sentinel_old=occupied.join(&observer.marker);fs::write(&sentinel_old,b"owned occupied fixture")?;
         let sentinel_id=security::identity(&sentinel_old,false)?;
-        let occupied_observer=FreshObserver{root:occupied.clone(),marker:observer.marker.clone(),catalog:c.expected_catalog_generation,allow_post:true,allow:Cell::new(true)};
+        let occupied_observer=FreshObserver{root:occupied.clone(),marker:observer.marker.clone(),catalog:c.expected_catalog_generation,deny_post_at:None,post_checks:Cell::new(0),allow:Cell::new(true)};
         let occupied_cfg=C::Explicit{profile_token:[8;32],root:occupied.clone(),root_id:security::identity(&occupied,true)?,journal:held_journal.clone(),journal_id:security::identity(&held_journal,true)?,max_bytes:QUOTA,reserve_bytes:0};
         assert!(publish_fresh_raw_v2(&occupied_cfg,&mut prepared,&mk,&c,l,&occupied_observer).is_err());
         assert_eq!(security::identity(&sentinel_old,false)?,sentinel_id);assert_eq!(fs::read(&sentinel_old)?,b"owned occupied fixture");assert_eq!(fs::read_dir(&held_journal)?.count(),0);
         let sentinel=root.join(&observer.marker);
         let result=publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer)?;
         let marker_id=security::identity(&sentinel,false)?;
-        if allow_post{assert_eq!(result,O::CommittedRaw{marker_id:marker_id.clone(),wire_digest:m.base.logical_digest.clone(),wire_bytes:input.len() as u64});assert!(journal.join("committed-v2.json").is_file());}
-        else{assert_eq!(result,O::UncertainAfterAttempt);assert!(!journal.join("committed-v2.json").exists());}
+        if deny_post_at.is_none(){assert_eq!(result,O::CommittedRaw{marker_id:marker_id.clone(),wire_digest:m.base.logical_digest.clone(),wire_bytes:input.len() as u64});assert!(journal.join("candidate-observation-v2.json").is_file());}
+        else{assert_eq!(result,O::UncertainAfterAttempt);assert_eq!(journal.join("candidate-observation-v2.json").exists(),deny_post_at==Some(3));}
+        if journal.join("candidate-observation-v2.json").exists(){let record:serde_json::Value=serde_json::from_slice(&fs::read(journal.join("candidate-observation-v2.json"))?)?;assert_eq!(record["historical_observation_only"],true);assert_eq!(record["requires_current_requalification"],true);assert_eq!(record["catalog_attached"],false);}
         assert!(journal.join("intent-v2.json").is_file()&&journal.join("attempt-v2.json").is_file());
         // Independent post-return ordinary reader of the exact standard names
         // and actual marker bytes. No private stage or source fallback.
@@ -1062,7 +1065,7 @@ mod tests {
         assert_eq!(security::identity(&sentinel,false)?,marker_id);assert_eq!(fs::read(&sentinel)?,metadata);assert_eq!(fs::read(journal.join("attempt-v2.json"))?,attempt);assert_eq!(security::identity(&sentinel_old,false)?,sentinel_id);assert_eq!(fs::read(&sentinel_old)?,b"owned occupied fixture");Ok(())
     }
     #[test]
-    fn fresh_standard_local_raw_writes_once_and_independent_readback()->Result<()> {fresh_writer_fixture(true)}
+    fn fresh_standard_local_raw_writes_once_and_independent_readback()->Result<()> {fresh_writer_fixture(None)}
     #[test]
-    fn fresh_standard_local_post_attempt_hold_never_replays()->Result<()> {fresh_writer_fixture(false)}
+    fn fresh_standard_local_post_attempt_hold_never_replays()->Result<()> {fresh_writer_fixture(Some(1))?;fresh_writer_fixture(Some(3))}
 }

@@ -444,10 +444,12 @@ pub(crate) fn publish_fresh_raw_v2(
         for p in &parts {
             p.check(&shape.lease)?;
         }
+        // Historical byte observation, not a durable grant or success receipt.
+        // A later denial leaves this record nonauthoritative, never replay.
         let done = Held::record(
-            journal.join("committed-v2.json"),
+            journal.join("candidate-observation-v2.json"),
             &j,
-            serde_json::json!({"attempt_id":attempt.id,"marker_id":marker.id,"wire_digest":manifest.base.logical_digest,"wire_bytes":manifest.base.logical_size,"catalog_attached":false}),
+            serde_json::json!({"attempt_id":attempt.id,"marker_id":marker.id,"wire_digest":manifest.base.logical_digest,"wire_bytes":manifest.base.logical_size,"catalog_attached":false,"historical_observation_only":true,"requires_current_requalification":true}),
         )?;
         done.check(&j)?;
         snapshot(prepared, &manifest, &sealed)?;
