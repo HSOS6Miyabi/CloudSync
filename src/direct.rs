@@ -38,17 +38,30 @@ fn direct_recycle_ordinary_gate(c:&Connection)->Result<()>{
 // both modes, even if empty.
 // Old default creates neither object and continues unchanged.
 fn direct_reverse_legacy_gate(c:&Connection)->Result<()>{direct_mode_gate(c,DirectMode::OneWay)}
+// Recovery must honor the same incompatible-state fences before writable
+// index bootstrap, not only before remote ownership is checked.
+#[cfg(windows)]
+fn direct_local_recovery_other_gates(c:&Connection)->Result<()>{
+    direct_recycle_ordinary_gate(c)?;
+    direct_webdav_move::gate(c)?;
+    direct_s3_publication::gate(c)?;
+    Ok(())
+}
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum DirectMode{OneWay,Additions,LocalUpdates}
+enum DirectMode{OneWay,Additions,LocalUpdates,LocalRecovery}
 impl DirectMode{
     fn marker(self)->Option<&'static str>{
-        match self{Self::OneWay=>None,Self::Additions=>Some("additions-v1"),Self::LocalUpdates=>Some("local-updates-v1")}
+        match self{Self::OneWay=>None,Self::Additions=>Some("additions-v1"),Self::LocalUpdates|Self::LocalRecovery=>Some("local-updates-v1")}
     }
     fn discovers(self)->bool{self.marker().is_some()}
 }
 fn direct_mode_gate(c:&Connection,mode:DirectMode)->Result<()>{
     let pending:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='direct_local_update_pending_v1' COLLATE NOCASE)",[],|r|r.get(0))?;
-    ensure!(!pending,"Direct Local update interrupted; retain archive and stage for qualified recovery");
+    if mode==DirectMode::LocalRecovery{
+        ensure!(pending&&c.query_row("SELECT COUNT(*)=1 AND MIN(key)='direct_local_update_pending_v1' COLLATE BINARY FROM main.meta WHERE key='direct_local_update_pending_v1' COLLATE NOCASE",[],|r|r.get::<_,bool>(0))?,"No unique pending Direct Local update to recover");
+    }else{
+        ensure!(!pending,"Direct Local update interrupted; retain archive and stage and use --recover-local-update");
+    }
     let held:bool=c.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name COLLATE NOCASE IN('direct_pull_intent_v1','direct_gap_intent_v1','direct_reverse_baseline_v1'))
          OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN('direct_pull_intent_v1','direct_gap_intent_v1','direct_reverse_baseline_v1'))
@@ -189,7 +202,7 @@ fn verified_source_buffer_len(expected:u64)->usize{
     // reads until EOF, so an unexpected growth cannot be silently accepted.
     expected.clamp(4096,1024*1024) as usize
 }
-pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,mode:DirectMode,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
@@ -212,14 +225,36 @@ impl Direct{
         ensure!(cfg!(windows)&&config.backend=="local","Direct guarded updates require Windows Local storage");
         Self::open_mode(root,state,config,initialize,false,false,preflight,DirectMode::LocalUpdates)
     }
+    pub fn recover_local_update(root:&Path,state:&Path,config:&Config,preflight:DirectIndexPreflight)->Result<()>{
+        ensure!(cfg!(windows)&&config.backend=="local","Direct Local recovery requires Windows Local storage");
+        Self::open_mode(root,state,config,false,false,false,preflight,DirectMode::LocalRecovery).map(drop)
+    }
     fn open_mode(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode)->Result<Self>{
         let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
         let w=Workspace::open(root,state)?;
         preflight.verify_locked(&w)?;
+        #[cfg(windows)]
+        if mode==DirectMode::LocalRecovery{
+            // Reject malformed historical schema read-only before storage
+            // opening or Index::open can create/repair any schema objects.
+            // Match the existing independently read-only Direct preflight.
+            use rusqlite::{OpenFlags,functions::FunctionFlags};
+            let proof=Connection::open_with_flags(w.state.join("direct.db"),OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            proof.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+            let flags=FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC|FunctionFlags::SQLITE_INNOCUOUS;
+            proof.create_scalar_function("cloudsync_fold",1,flags,|ctx|Ok(ctx.get::<String>(0)?.to_lowercase()))?;
+            proof.create_scalar_function("cloudsync_leaf",1,flags,|ctx|Ok(i64::from(crate::range_tree::leaf(&ctx.get::<String>(0)?))))?;
+            direct_local_updates::qualify_recovery_schema(&proof)?;
+            direct_mode_gate(&proof,mode)?;
+            direct_local_recovery_other_gates(&proof)?;
+            direct_local_updates::qualify_recovery_binding(&proof,config)?;
+            ensure!(proof.query_row("SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' AND value='local-updates-v1')",[],|r|r.get::<_,bool>(0))?,"Direct Local recovery binding missing");
+        }
         let workspace_preflight_us=gap_lap(&mut at);
         let store=config.open_direct()?;
         store.check_disjoint(&w.root,&w.state)?;
         let store_overlap_us=gap_lap(&mut at);
+
         let db=Index::open(&w.state.join("direct.db"),&w.root)?;
         direct_recycle_ordinary_gate(&db.db)?; // before remote owner/lock and ordinary Direct bootstrap
         direct_mode_gate(&db.db,mode)?; // never legacy-write with pending or required reverse state
@@ -263,6 +298,9 @@ impl Direct{
             .map_err(|e|anyhow::anyhow!("invalid Direct selection binding: {e:?}"))?;
         let bound:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0)).optional()?;
         ensure!(bound.as_deref().is_none_or(|x|x==destination),"state belongs to different storage");
+        if mode==DirectMode::LocalRecovery{
+            ensure!(existing.as_deref()==Some(fingerprint.as_str())&&bound.as_deref()==Some(destination.as_str()),"Direct Local recovery requires original storage binding");
+        }
         // A legacy index can adopt new credentials only after the remote owner
         // record below matches its existing workspace ID. It cannot initialize
         // another destination using an existing index.
@@ -276,6 +314,19 @@ impl Direct{
             store.put_bytes(OWNER,&owner)?;
         }
         ensure!(store.read_all(OWNER)?==owner,StartupIssue::DestinationOwnedElsewhere);
+        #[cfg(windows)]
+        let local_update_owner=if matches!(mode,DirectMode::LocalUpdates|DirectMode::LocalRecovery){
+            Some(direct_local_updates::LocalUpdateOwnerLease::open(&store,&owner)?)
+        }else{None};
+        #[cfg(windows)]
+        if mode==DirectMode::LocalRecovery{
+            let d=Self{w,db,store,owner,local_update_owner,mode,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            writer.verify()?;
+            let outcome=d.reconcile_local_update()?;
+            writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
+            println!("DIRECT LOCAL RECOVERY {outcome}");
+            return Ok(d)
+        }
         let owner_us=gap_lap(&mut at);
         let binding=db.db.unchecked_transaction()?;
         if let Some(marker)=mode.marker(){
@@ -291,7 +342,7 @@ impl Direct{
         writer.release().context("Direct initialization committed; writer release not confirmed")?;
         let writer_release_us=gap_lap(&mut at);
         if at.is_some(){gap_line(format_args!("phase=open workspace_preflight_us={workspace_preflight_us} store_overlap_us={store_overlap_us} db_config_binding_us={db_config_binding_us} writer_lock_us={writer_lock_us} owner_us={owner_us} binding_commit_us={binding_commit_us} writer_release_us={writer_release_us}"));}
-        Ok(Self{w,db,store,owner,mode,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{w,db,store,owner,#[cfg(windows)] local_update_owner,mode,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn selection_binding(&self)->&crate::allow_roots::Binding{&self.selection_binding}

@@ -998,6 +998,57 @@ mod retirement_tests{
         assert_eq!(empty.retirement_status("fixture").unwrap(),"unregistered");
         assert!(fs::read_dir(&empty.directory).unwrap().next().is_none());
     }
+    #[test]
+    fn retiring_one_workspace_preserves_sibling_roots_and_blocks_cross_adoption()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let reg=Registry{directory:t.path().join("registry")};
+        let alpha_root=t.path().join("alpha-root");
+        let alpha_state=t.path().join("alpha-state");
+        let beta_root=t.path().join("beta-root");
+        let beta_state=t.path().join("beta-state");
+        fs::create_dir(&alpha_root)?;
+        fs::create_dir(&beta_root)?;
+        reg.register("alpha",&alpha_root,&alpha_state,"direct",false)?;
+        reg.register("beta",&beta_root,&beta_state,"wps",false)?;
+        fs::write(alpha_root.join("alpha.txt"),b"alpha-kept")?;
+        fs::write(alpha_state.join("direct.db"),b"alpha-index")?;
+        fs::write(beta_root.join("beta.txt"),b"beta-untouched")?;
+        fs::write(beta_state.join("wps-sync.db"),b"beta-index")?;
+        let beta_record_before=fs::read(reg.directory.join("beta.json"))?;
+        reg.retire_with("alpha",&alpha_root,&alpha_state,|_|Ok(()))?;
+        assert_eq!(reg.retirement_status("alpha")?,"retired");
+        assert_eq!(reg.retirement_status("beta")?,"active");
+        assert_eq!(fs::read(reg.directory.join("beta.json"))?,beta_record_before);
+        assert_eq!(fs::read(alpha_root.join("alpha.txt"))?,b"alpha-kept");
+        assert_eq!(fs::read(alpha_state.join("direct.db"))?,b"alpha-index");
+        assert_eq!(fs::read(beta_root.join("beta.txt"))?,b"beta-untouched");
+        assert_eq!(fs::read(beta_state.join("wps-sync.db"))?,b"beta-index");
+        assert!(reg.select(&alpha_root.join("alpha.txt")).is_err());
+        assert_eq!(reg.select(&beta_root.join("beta.txt"))?.workspace.profile,"beta");
+        let beta_lease=reg.admit_desktop_profile("beta")?;
+        drop(beta_lease);
+        let fresh_state=t.path().join("gamma-state");
+        let fresh_root=t.path().join("gamma-root");
+        fs::create_dir(&fresh_root)?;
+        assert!(reg.register("gamma",&alpha_root,&fresh_state,"direct",false).is_err());
+        assert!(reg.register("gamma",&beta_root,&fresh_state,"direct",false).is_err());
+        assert!(reg.register("gamma",&fresh_root,&alpha_state,"direct",false).is_err());
+        assert!(reg.register("gamma",&fresh_root,&beta_state,"direct",false).is_err());
+        assert!(reg.check_reconnect("beta",&alpha_root,&beta_state).is_err());
+        #[cfg(windows)]
+        {
+            assert!(reg.prepare_wps_recovery_target("beta",&beta_root,&beta_state,&alpha_root).is_err());
+            assert!(reg.prepare_wps_recovery_target("beta",&beta_root,&beta_state,&beta_root).is_err());
+            let recovery_parent=t.path().join("recovery-parent");
+            fs::create_dir(&recovery_parent)?;
+            let target=reg.prepare_wps_recovery_target("beta",&beta_root,&beta_state,&recovery_parent)?;
+            assert!(target.path().starts_with(recovery_parent.canonicalize()?));
+            assert!(!target.path().exists());
+        }
+        assert_eq!(fs::read(beta_root.join("beta.txt"))?,b"beta-untouched");
+        assert_eq!(fs::read(alpha_root.join("alpha.txt"))?,b"alpha-kept");
+        Ok(())
+    }
 }
 
 

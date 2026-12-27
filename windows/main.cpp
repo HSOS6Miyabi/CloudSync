@@ -3637,6 +3637,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         }catch(...){}
         co_await ui;workspaceRetireBusy=false;workspaceRetirementTerminal=terminal;
+        if(smoke&&!confirmed){
+            trace(ordinaryFailure==workspace_retirement_failure::Kind::CfRegistrationUnavailable?
+                "smoke: retirement CF registration query unavailable 0x80070001":
+                ipcQuiesce!=desktop_ipc::retirement_quiesce_result::ready?"smoke: retirement IPC not quiescent":
+                preRetireStatus!=WorkspaceRetireStatus::active?"smoke: retirement profile not active":
+                !terminal?"smoke: retirement child not terminal":"smoke: retirement receipt not confirmed");
+        }
         if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy&&preRetireStatus==WorkspaceRetireStatus::active&&guarded_pending_value(id)){
             auto clear=RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementPendingV1");
             if((clear==ERROR_SUCCESS||clear==ERROR_FILE_NOT_FOUND)&&flush_direct_setup_settings()){
@@ -5987,7 +5994,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         s->dialog.PrimaryButtonText(ui::htr(wizardWpsDefaults?L"Save & continue setup":L"Save & connect"));
         s->dialog.SecondaryButtonText(wizardWpsDefaults?hstring{}:ui::htr(L"Save only"));s->dialog.CloseButtonText(ui::htr(L"Cancel"));
         s->dialog.DefaultButton(ContentDialogButton::Primary);
-        s->dialog.MaxWidth(std::min(820.0,std::max(380.0,settingsRoot.ActualWidth()-40.0)));
+        s->dialog.MaxWidth(settings_window_layout::wps_dialog_max_width(settingsRoot.ActualWidth()));
         try{s->dialog.Resources().Insert(box_value(hstring(L"ContentDialogMaxWidth")),box_value(820.0));}catch(...){}
         // Let the actual ScrollViewer viewport constrain the form on resize.
         // A fixed width captured at dialog-open clipped content after narrowing.
@@ -6108,7 +6115,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         note(wizardWpsDefaults?L"Save & continue setup stores the WPS configuration and returns to the main wizard. Review the local folder and safety settings before connecting. Cancel leaves any existing configuration unchanged.":L"Save & connect stores this configuration, starts WPS 365 synchronization and enables the connection on Account. Cancel leaves any existing configuration unchanged.");
 
         s->scroll=ScrollViewer();s->scroll.Content(s->form);s->scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);s->scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);s->scroll.HorizontalScrollMode(ScrollMode::Disabled);s->scroll.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-        s->scroll.MaxHeight(std::max(170.0,std::min(500.0,settingsRoot.ActualHeight()-300.0)));
+        s->scroll.MaxHeight(settings_window_layout::wps_setup_scroll_max_height(settingsRoot.ActualHeight()));
         auto live=Grid();live.ColumnSpacing(8);col_def(live,GridUnitType::Auto);col_def(live,GridUnitType::Star);
         s->progress=ProgressRing();s->progress.Width(18);s->progress.Height(18);s->progress.IsActive(false);s->progress.Visibility(Visibility::Collapsed);s->progress.VerticalAlignment(VerticalAlignment::Top);live.Children().Append(s->progress);
         s->status=text(L"",13);s->status.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(s->status,L"WpsSetupStatus");Automation::AutomationProperties::SetLiveSetting(s->status,Automation::Peers::AutomationLiveSetting::Polite);Grid::SetColumn(s->status,1);live.Children().Append(s->status);
@@ -7170,7 +7177,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         wizardWpsDefaults=fromWizard;
         try{
             auto s=make_wps_setup();wpsSetup=s;
+            // A dialog can remain open while its owner is resized. Recompute
+            // only its caps, never scroll position, focus, selection or state.
+            // The revoker also disconnects on exception/coroutine unwind.
             auto themeRoot=settings.Content().as<FrameworkElement>();
+            auto sizeHook=themeRoot.SizeChanged(winrt::auto_revoke,[weak=std::weak_ptr<wps_ui::WpsSetup>(s)](auto const&,SizeChangedEventArgs const& e){
+                if(auto setup=weak.lock();setup&&!setup->closed){
+                    const auto width=settings_window_layout::wps_dialog_max_width(e.NewSize().Width);
+                    const auto height=settings_window_layout::wps_setup_scroll_max_height(e.NewSize().Height);
+                    if(setup->dialog.MaxWidth()!=width)setup->dialog.MaxWidth(width);
+                    if(setup->scroll.MaxHeight()!=height)setup->scroll.MaxHeight(height);
+                }
+            });
             s->themeHooked=true;
             s->themeToken=themeRoot.ActualThemeChanged([this,s](FrameworkElement const&,auto&&){
                 if(!s||s->closed)return;
@@ -7181,6 +7199,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!s->savedCookie.empty())wps_verify(s,true);
             auto result=co_await operation;
             s->closed=true;
+            sizeHook.revoke();
             if(wpsLoginOpen||wpsLoginWindow||wpsLoginView)close_wps_login();
             if(s->themeHooked){themeRoot.ActualThemeChanged(s->themeToken);s->themeHooked=false;}
             wpsSetup.reset();
@@ -7744,7 +7763,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #endif
         auto wpsHistoryButton=button(L"File version history");wpsHistoryButton.HorizontalAlignment(HorizontalAlignment::Stretch);wpsHistoryButton.Click([this](auto&&,auto&&){choose_history_source(3);});wpsActions.Children().Append(wpsHistoryButton);wps.Children().Append(wpsActions);
         wpsTestNote=subdued(ui::chinese()?L"仅验证 WPS 登录和空间列表权限，不写入文件。如需写入测试，请进入 WPS 设置并明确选择单个已验证文件夹。":L"Verifies WPS sign-in and space listing without writing files. For a write test, open WPS setup and select exactly one verified folder.");wps.Children().Append(wpsTestNote);
-        wps.Children().Append(subdued(L"Dot-prefixed or hidden local files are skipped. Files On-Demand requires an NTFS local folder and Windows Cloud Filter; online-only files may hydrate when opened, while files you create or edit locally remain ordinary files. File renames and moves are optimized; folder renames are applied as remove and recreate."));
+        wps.Children().Append(subdued(L"Dot-prefixed or hidden local files are skipped. Files On-Demand requires an NTFS local folder and Windows Cloud Filter; online-only files may download when opened, while files you create or edit locally remain ordinary files. File renames and moves may be optimized. Recursive folder removal or relocation may be retained pending safe verification; folder rename completion is not guaranteed."));
         wpsConnectionHint=subdued(L"WPS 365 is connected. Disconnect before changing WPS 365 settings.");wpsConnectionHint.TextWrapping(TextWrapping::Wrap);wpsConnectionHint.Visibility(Visibility::Collapsed);wps.Children().Append(wpsConnectionHint);
         wpsCard=setting_card(L"WPS 365",L"Choose a scope, local folder and check interval.",wps);
         cloudPreview.card=make_cloud_preview_card();
@@ -9729,12 +9748,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         }
                         require_busy_witness();
                         bool retired=attempt&&testIdle;
-                        if(readProof(sentinel)!="kept"||readProof(indexFile)!=indexBefore||smokeRetireDialog||workspaceRetireProbeBusy||
-                           workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed!=retired||
-                           smokeRetireBusyObserved!=(attempt&&testBusy)||profile_retirement_pending(profileId)||
-                           profile_retired_marker(profileId)!=retired||query_workspace_retirement(profileId)!=
-                              (retired?WorkspaceRetireStatus::retired:WorkspaceRetireStatus::active))
-                            throw std::runtime_error("Workspace removal state or file preservation failed");
+                        // Ordered short-circuit smoke assertion: label the first
+                        // failed existing check without any extra read or action.
+                        const char* failed=readProof(sentinel)!="kept"?"sentinel_bytes":
+                            readProof(indexFile)!=indexBefore?"index_bytes":
+                            smokeRetireDialog?"dialog_open":
+                            workspaceRetireProbeBusy?"probe_busy":
+                            workspaceRetireBusy?"retire_busy":
+                            workspaceRetirementUncertain?"uncertain":
+                            workspaceRetiredConfirmed!=retired?"confirmed_state":
+                            smokeRetireBusyObserved!=(attempt&&testBusy)?"preflight_busy_state":
+                            profile_retirement_pending(profileId)?"pending_marker":
+                            profile_retired_marker(profileId)!=retired?"retired_marker":
+                            query_workspace_retirement(profileId)!=(retired?WorkspaceRetireStatus::retired:WorkspaceRetireStatus::active)?
+                                "backend_state":nullptr;
+                        if(failed)throw std::runtime_error(std::string("Workspace removal state or file preservation failed")+
+                            " phase="+(attempt?"confirm":"cancel")+" mode="+(testIdle?"idle":"busy")+" first_failure="+failed);
                         if(captureRemoval){
                             co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
                             require_busy_witness();
