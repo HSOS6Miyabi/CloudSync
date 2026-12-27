@@ -93,7 +93,23 @@ impl Keys{
   security::create_private(state)?;security::create_private(&state.join("stage"))?;let config=Profile{schema:1,mode:"managed_local_v1".into(),workspace_id:security::identity(&workspace,true)?,repository_id:security::identity(&repo,true)?,state_id:security::identity(state,true)?,workspace,repository:repo,public:p};write_new(&state_path(state),&config)?;Ok(config)
  }
  fn profile_info(p:&Profile,g:u64)->serde_json::Value{serde_json::json!({"mode":p.mode,"repository_id":p.public.repo_id,"generation":g,"compression":p.public.compression,"content_crypt":p.public.content_crypt,"workspace":p.workspace,"repository":p.repository})}
- fn stage_dir(state:&Path)->Result<tempfile::TempDir>{security::private_dir(state)?;let p=state.join("stage");security::private_dir(&p)?;Ok(tempfile::Builder::new().prefix("operation-").tempdir_in(p)?)}
+ // Retain the existing unique TempDir cleanup, but never use its default-owner
+ // directory for private content. Drop leaf/outer leases before the TempDir,
+ // while still holding the known private stage parent.
+ struct ManagedStage { path:PathBuf,_leaf:fs::File,_outer:fs::File,_container:tempfile::TempDir,_parent:fs::File }
+ impl ManagedStage { fn path(&self)->&Path{&self.path} }
+ fn stage_dir(state:&Path)->Result<ManagedStage>{
+  security::private_dir(state)?;
+  let parent=state.join("stage");security::private_dir(&parent)?;
+  let parent_lease=security::hold_managed_operation_directory(&parent)?;
+  security::private_dir(&parent)?;
+  let container=tempfile::Builder::new().prefix("operation-").tempdir_in(&parent)?;
+  let outer_lease=security::hold_managed_operation_directory(container.path())?;
+  let path=container.path().join("private");security::create_private(&path)?;
+  let leaf_lease=security::hold_managed_operation_directory(&path)?;
+  security::private_dir(&path)?;
+  Ok(ManagedStage{path,_leaf:leaf_lease,_outer:outer_lease,_container:container,_parent:parent_lease})
+ }
  fn existing_profile(state:&Path)->Result<(PathBuf,Profile)>{
   let state=security::existing_dir(state)?;security::private_dir(&state)?;let p:Profile=read_json(&state_path(&state))?;
   ensure!(p.schema==1&&p.mode=="managed_local_v1"&&security::identity(&state,true)?==p.state_id,"managed profile identity mismatch");public_valid(&p.public)?;
@@ -232,6 +248,35 @@ pub use managed_preview_sync::ManagedNativePreviewActivation;
 #[path="managed_local_sync.rs"] mod managed_sync;
 pub use managed_sync::SyncReport;
 #[cfg(test)] #[path="managed_local_sync_tests.rs"] mod managed_sync_tests;
+#[cfg(test)]
+#[test]
+fn generated_managed_stage_history_copy_uses_current_user_and_retains_archive()->Result<()>{
+ let fixture=tempfile::tempdir()?;
+ let state=fixture.path().canonicalize()?.join("state");security::create_private(&state)?;
+ security::create_private(&state.join("stage"))?;
+ let archive_dir=state.join("archive");security::create_private(&archive_dir)?;
+ let occupied=archive_dir.join("occupied");fs::write(&occupied,b"unrelated existing bytes")?;
+ let archive=archive_dir.join("retained");
+ let stage=stage_dir(&state)?;let container=stage.path().parent().context("fixture stage outer")?.to_owned();
+ security::private_dir(stage.path())?;
+ let source=stage.path().join("history-copy");
+ let mut file=security::create_managed_history_copy_child(&source)?;
+ let id=security::locked_id(&file)?;
+ file.write_all(b"synthetic prior history")?;file.sync_all()?;
+ security::private_file_locked(&file)?;
+ assert!(security::create_managed_history_copy_child(&source).is_err());
+ assert!(security::rename_locked(&file,&occupied).is_err());
+ assert_eq!(fs::read(&occupied)?,b"unrelated existing bytes");
+ security::rename_locked(&file,&archive)?;
+ assert_eq!(security::locked_id(&file)?,id);
+ security::private_file_locked(&file)?;drop(file);
+ drop(stage);
+ assert!(fs::symlink_metadata(&container).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+ let held=security::private_archive_locked(&archive)?;assert_eq!(security::locked_id(&held)?,id);drop(held);
+ assert_eq!(fs::read(&archive)?,b"synthetic prior history");
+ assert_eq!(fs::read(&occupied)?,b"unrelated existing bytes");
+ Ok(())
+}
 #[cfg(test)]
 mod historical_content_key_availability_tests {
  use super::*;

@@ -94,6 +94,11 @@ jobs:
           ${{ runner.os == 'Windows' && '--skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_quota_accounting_mismatch_rejects_before_reservation' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_server_fresh_restore_private_history_owner_and_receipt' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_server_tagged_restore_restart_before_private_history' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision' || '' }}
@@ -152,6 +157,11 @@ jobs:
               'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
               'server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk',
               'server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry',
+              'server::expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description',
+              'server::ordinary_quota_accounting_mismatch_rejects_before_reservation',
+              'server::ordinary_server_fresh_restore_private_history_owner_and_receipt',
+              'server::ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original',
+              'server::ordinary_server_tagged_restore_restart_before_private_history',
               'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
               'server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original',
               'server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision',
@@ -491,6 +501,11 @@ jobs:
           --skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history
           --skip server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk
           --skip server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry
+          --skip server::expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description
+          --skip server::ordinary_quota_accounting_mismatch_rejects_before_reservation
+          --skip server::ordinary_server_fresh_restore_private_history_owner_and_receipt
+          --skip server::ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original
+          --skip server::ordinary_server_tagged_restore_restart_before_private_history
           --skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry
           --skip server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original
           --skip server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision
@@ -548,6 +563,11 @@ jobs:
               'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
               'server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk',
               'server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry',
+              'server::expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description',
+              'server::ordinary_quota_accounting_mismatch_rejects_before_reservation',
+              'server::ordinary_server_fresh_restore_private_history_owner_and_receipt',
+              'server::ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original',
+              'server::ordinary_server_tagged_restore_restart_before_private_history',
               'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
               'server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original',
               'server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision',
