@@ -80,12 +80,27 @@ function Round-Box([single]$x,[single]$y,[single]$w,[single]$h,[single]$r){
     $p.AddArc($x,$y,$d,$d,180,90);$p.AddArc(($x+$w-$d),$y,$d,$d,270,90);$p.AddArc(($x+$w-$d),($y+$h-$d),$d,$d,0,90);$p.AddArc($x,($y+$h-$d),$d,$d,90,90);$p.CloseFigure()
     return $p
 }
+# Shared by light and dark Explorer rows. Keep scope quieter than the
+# processor glyphs and reserve vivid status colors for system feedback.
+$ExplorerInk = @{
+    include  = '#717D90'
+    excluded = '#88817E'
+    crypt    = '#8571A6'
+    compress = '#54878A'
+    pack     = '#997958'
+    preview  = '#A06D8C'
+}
+
 function New-VerbIcon([int]$Size,[string]$Kind,[string]$Theme){
     $canvas=$Size*6
     $big=[Drawing.Bitmap]::new($canvas,$canvas,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g=[Drawing.Graphics]::FromImage($big);$g.Clear([Drawing.Color]::Transparent);$g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias;$g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
     $g.ScaleTransform([single]($canvas/256.0),[single]($canvas/256.0))
     $ink=if($Theme -eq 'dark'){[Drawing.Color]::FromArgb(236,237,239)}else{[Drawing.Color]::FromArgb(37,43,49)}
+    # Resource 202 also supplies the included-in-sync badge.
+    if($Kind -eq 'include' -and $Theme -eq 'light'){
+        $ink=[Drawing.ColorTranslator]::FromHtml($ExplorerInk.include)
+    }
     $Style='A'
         $stroke=if($Size -le 20){2.15*256/24}elseif($Style -eq 'A'){20}else{19}
         if($Kind -in @('include','exclude')){
@@ -222,7 +237,7 @@ function New-ExplorerStateIcon([string]$Kind,[int]$Size){
   'syncing'{Set-ExplorerBounds $g $canvas 1.675 2.975 16.65 14.05}
   default{Set-ExplorerBounds $g $canvas 1.425 1.425 17.15 17.15}
  }
- $color=switch($Kind){'permanent-error'{'#CF4551'}'conflict'{'#B5840B'}'syncing'{'#2584CF'}'synced'{'#258854'}'retry'{'#5D7C99'}default{'#737E8A'}}
+ $color=switch($Kind){'excluded'{$ExplorerInk.excluded}'permanent-error'{'#CF4551'}'conflict'{'#B5840B'}'syncing'{'#2584CF'}'synced'{'#258854'}'retry'{'#5D7C99'}default{'#737E8A'}}
  $p=EPen $color
  try{
  switch($Kind){
@@ -261,7 +276,7 @@ function New-ProcessorIcon([string]$Kind,[int]$Size) {
             'pack'     {Set-ExplorerBounds $g $canvas 4 3 16 18}
             'preview'  {Set-ExplorerBounds $g $canvas 3 4 18 16}
         }
-        $pen=Pen ([Drawing.Color]::FromArgb(119,119,119)) 2
+        $pen=Pen ([Drawing.ColorTranslator]::FromHtml($ExplorerInk[$Kind])) 2
         switch ($Kind) {
             'crypt' {
                 & $box $g $pen 6 10 12 10 2
