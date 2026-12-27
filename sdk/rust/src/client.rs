@@ -4551,7 +4551,9 @@ mod tests {
             assert!(!client.is_owned_loopback_fixture());
             let output=root.path().join(if success {"success.txt"} else {"never.txt"});
             std::thread::scope(|scope| {
-                let server=scope.spawn(|| {
+                // Sole listener owner is the bounded server thread. Once it
+                // exits, any unexpected further request is refused promptly.
+                let server=scope.spawn(move || {
                     let expected=if success {5}else{3};
                     let mut seen=0usize;
                     let deadline=Instant::now()+Duration::from_secs(15);
@@ -4566,8 +4568,12 @@ mod tests {
                         socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                         socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
                         let mut request=Vec::new();let mut one=[0u8;1];
+                        let header_deadline=(Instant::now()+Duration::from_secs(2)).min(deadline);
                         while !request.ends_with(b"\r\n\r\n") {
                             assert!(request.len()<8192,"fixture header limit");
+                            let remaining=header_deadline.saturating_duration_since(Instant::now());
+                            assert!(!remaining.is_zero(),"fixture absolute header deadline");
+                            socket.set_read_timeout(Some(remaining)).unwrap();
                             socket.read_exact(&mut one).unwrap();request.push(one[0]);
                         }
                         let text=std::str::from_utf8(&request).unwrap();
@@ -4603,10 +4609,12 @@ mod tests {
                         socket.flush().unwrap();seen+=1;
                     }
                     assert_eq!(seen,expected,"exact fixture request count");
+                    // Any already queued extra request fails; subsequent ones
+                    // fail connect once the sole listener drops on return.
+                    assert!(matches!(listener.accept(),Err(e) if e.kind()==ErrorKind::WouldBlock));
                 });
                 let result=client.download_history_to(100,200,77,&output);
                 server.join().unwrap();
-                assert!(matches!(listener.accept(),Err(e) if e.kind()==ErrorKind::WouldBlock));
                 if success {
                     let entry=result.unwrap();
                     assert_eq!((entry.groupid,entry.fileid,entry.id,entry.fver),(100,200,77,2));
