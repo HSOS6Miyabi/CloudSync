@@ -557,9 +557,18 @@ fn server_incremental_observation_preserves_unaffected_paths_and_move_identity()
 #[cfg(windows)]
 #[test]
 fn ntfs_usn_server_and_client_recover_after_restart(){
-    let(t,s,url,stop)=fixture();
-    let sr=s.w.root.clone();let ss=s.w.state.clone();
-    put(&sr,"before/file.txt",b"before");
+    let diagnostic_failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let(t,s,url,stop)=fixture_in(tempfile::tempdir().unwrap(),Some(diagnostic_failed.clone()));
+    let sr=s.w.root.clone();
+    // A raw file created by an elevated runner can have Administrators
+    // ownership, which the ordinary tombstone history copy must reject.
+    // Publish through the real server before exercising the offline rename.
+    let mut publisher=client(t.path(),"usn-publisher",&url);
+    put(&publisher.w.root,"before/file.txt",b"before");
+    publisher.sync_once(true).unwrap();
+    drop(publisher);
+    assert_eq!(get(&sr,"before/file.txt"),b"before");
+    assert!(s.db.lock().unwrap().pending().unwrap().is_none());
     s.refresh(true).unwrap();
     let mut c=client(t.path(),"usn-client",&url);c.sync_once(true).unwrap();
     let active=|db:&cloudsync::index::Index| db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='ntfs_usn_cursor')",[],|r|r.get::<_,bool>(0)).unwrap();
@@ -587,7 +596,10 @@ fn ntfs_usn_server_and_client_recover_after_restart(){
     c.sync_once(true).unwrap();
     assert_eq!(get(&local,"external.txt"),b"server edit");
     assert!(active(&c.db));
-    drop(ss);let _=stop.send(());
+    assert_eq!(fs::symlink_metadata(sr.join("before")).unwrap_err().kind(),std::io::ErrorKind::NotFound);
+    assert!(s.db.lock().unwrap().pending().unwrap().is_none());
+    assert!(!diagnostic_failed.load(std::sync::atomic::Ordering::SeqCst));
+    let _=stop.send(());
 }
 
 #[cfg(windows)]

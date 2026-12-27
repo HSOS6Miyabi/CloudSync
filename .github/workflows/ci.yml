@@ -870,6 +870,21 @@ jobs:
             dist/installer/CloudSync-Setup-*.exe
             dist/installer/CloudSync-Setup-*.exe.sha256
           if-no-files-found: error
+  ntfs-usn-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-pc-windows-msvc-usn
+      - run: cargo test --test sync ntfs_usn_ -- --nocapture
+        env:
+          CLOUDSYNC_REQUIRE_USN_TEST: '1'
+          CLOUDSYNC_USN_ACCESS: limited
   explorer:
     runs-on: windows-11-arm
     timeout-minutes: 40
@@ -885,10 +900,6 @@ jobs:
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_EXPLORER_TEST: '1'
-      - run: cargo test --test sync ntfs_usn_ -- --nocapture
-        env:
-          CLOUDSYNC_REQUIRE_USN_TEST: '1'
-          CLOUDSYNC_USN_ACCESS: limited
       - run: cargo build
       - name: Verify native Windows 11 Explorer menu and availability status
         shell: powershell
