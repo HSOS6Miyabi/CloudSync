@@ -39,7 +39,7 @@ function Assert-SetupPin {
   if($record-cne($SetupSHA256+'  '+$a.Name)){throw 'Bound setup sidecar differs'}
 }
 Assert-SetupPin
-$memberEvidence=Read-MemberEvidence
+# Installation qualification runs before any member receipt exists.
 $runnerTemp=(Assert-Ordinary $env:RUNNER_TEMP $true).FullName
 if([IO.Path]::GetDirectoryName($EvidenceRoot)-cne$runnerTemp -or [IO.Path]::GetFileName($EvidenceRoot)-cnotmatch('^b3-recovery-evidence-'+[regex]::Escape($ExpectedRunId)+'-[0-9a-f]{32}$') -or (Test-Path -LiteralPath $EvidenceRoot)){throw 'Fresh exact runner TEMP evidence required'}
 $install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'

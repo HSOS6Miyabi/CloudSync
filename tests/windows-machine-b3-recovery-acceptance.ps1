@@ -245,6 +245,7 @@ function New-FreshKey($Parent,[string]$Name) {
 $script:witnessPath=$null
 $software=$null
 try {
+  $memberEvidence=Read-MemberEvidence
   Assert-CleanMachine 'b3-entry'
   $software=$machine.OpenSubKey('Software',$true)
   if(!$software -or $software.Name -cne 'HKEY_LOCAL_MACHINE\Software'){throw 'Existing exact machine Software parent required'}

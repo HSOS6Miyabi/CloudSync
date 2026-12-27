@@ -203,6 +203,16 @@ function Assert-RemovalRecoveryOrder([string]$Iss){
 }
 if($SelfTest){
  $passed=0
+ # Capture and readback must run before the recovery receipt can exist.
+ $common=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-machine-b3-admission.ps1'))
+ $recover=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-machine-b3-recovery-acceptance.ps1'))
+ $reader=$recover.IndexOf('function Read-MemberEvidence {',[StringComparison]::Ordinal)
+ $pin=$recover.IndexOf('$memberEvidence=Read-MemberEvidence',[StringComparison]::Ordinal)
+ $entry=$recover.IndexOf("Assert-CleanMachine 'b3-entry'",[StringComparison]::Ordinal)
+ if($common.Contains('Read-MemberEvidence') -or $reader -lt 0 -or $pin -le $reader -or $entry -le $pin){
+   throw 'Evidence must be read only in recovery, after reader definition and before fixture creation'
+ }
+ $passed++
  function NeedReject([scriptblock]$Action){try{&$Action}catch{$script:passed++;return};throw 'Expected rejection'}
  $iss=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../windows/installer/CloudSyncMachine.iss'))
  Assert-RuntimeBeforeMaintenance $iss;$passed++
