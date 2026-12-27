@@ -1862,11 +1862,14 @@ mod multipart_tests{
         assert_eq!(attempts,[(v6a,Duration::from_secs(5)),(v4,Duration::from_secs(5))]);
         // A successful TCP choice has exhausted its sole retry boundary; no
         // greeting/TLS/login step is inside the injected connection helper.
-        let mut attempts=0;
-        let error=Ftp::connect_tcp_with_budget::<()>([v6a,v4],total,||Duration::ZERO,|_,timeout|{
-            assert_eq!(timeout,Duration::from_millis(7500)); attempts+=1;Err(Error::new(ErrorKind::ConnectionRefused,"synthetic refusal"))
+        // An immediate refusal consumes no fake elapsed time, so the second
+        // (last) address receives the entire remaining deadline, not a fixed half.
+        let mut attempts=Vec::new();
+        let error=Ftp::connect_tcp_with_budget::<()>([v6a,v4],total,||Duration::ZERO,|address,timeout|{
+            attempts.push((*address,timeout));Err(Error::new(ErrorKind::ConnectionRefused,"synthetic refusal"))
         }).unwrap_err();
-        assert_eq!(attempts,2);assert_eq!(error.kind(),ErrorKind::ConnectionRefused);
+        assert_eq!(attempts,[(v6a,Duration::from_millis(7500)),(v4,total)]);
+        assert_eq!(error.kind(),ErrorKind::ConnectionRefused);
         let clock=Cell::new(Duration::ZERO);
         let error=Ftp::connect_tcp_with_budget::<()>([v4],total,||clock.get(),|_,timeout|{
             assert_eq!(timeout,total);clock.set(total);Err(Error::new(ErrorKind::TimedOut,"synthetic timeout"))
