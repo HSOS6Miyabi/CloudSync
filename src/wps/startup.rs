@@ -116,6 +116,7 @@ mod tests{
         for (category,reason,code) in [
             (FolderMetadataType::File,FolderResolutionError::NotFolder,Code::NotFolder),
             (FolderMetadataType::Shortcut,FolderResolutionError::NotFolder,Code::NotFolder),
+            (FolderMetadataType::OtherNonempty,FolderResolutionError::TypeUnconfirmed,Code::FolderUnconfirmed),
             (FolderMetadataType::OtherNonempty,FolderResolutionError::NotFolder,Code::NotFolder),
             (FolderMetadataType::Missing,FolderResolutionError::ParentMissing,Code::ParentMissing),
             (FolderMetadataType::AliasConflict,FolderResolutionError::InvalidMetadata,Code::MetadataInvalid),

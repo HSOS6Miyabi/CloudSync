@@ -69,6 +69,10 @@ fn runtime()->Result<Arc<tokio::runtime::Runtime>>{
 fn wait<T:Send,F:Future<Output=Result<T>>+Send>(r:&tokio::runtime::Runtime,f:F)->Result<T>{
  if tokio::runtime::Handle::try_current().is_ok(){std::thread::scope(|s|s.spawn(move||r.block_on(f)).join().map_err(|_|anyhow::anyhow!("native SFTP worker failed"))?)}else{r.block_on(f)}
 }
+// One deadline covers the full subsystem negotiation and canonical root proof.
+async fn bounded_negotiation<T>(budget:Duration,f:impl Future<Output=Result<T>>)->Result<T>{
+    tokio::time::timeout(budget,f).await.context("native SFTP negotiation timeout")?
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Caps{pub copy_data:bool,pub fsync:bool,pub statvfs:bool,pub posix_rename:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]pub struct Exact{pub size:u64,pub blake3:String}
 impl Exact{fn valid(&self)->bool{self.blake3.len()==64&&self.blake3.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}}
@@ -89,13 +93,13 @@ impl NativeSftp{
     let worker=std::thread::spawn(move||bridge(channel,session,readiness,worker_wake,orx,itx,worker_stop));
     let send=rt.spawn(async move{let mut b=[0u8;16384];loop{match br.read(&mut b).await{Ok(0)|Err(_)=>break,Ok(n)=>{if otx.send(b[..n].to_vec()).await.is_err(){break}ww.wake();}}}drop(otx);ww.wake();});
     let recv=rt.spawn(async move{while let Some(b)=irx.recv().await{rw.wake();if bw.write_all(&b).await.is_err(){break}}let _=bw.shutdown().await;rw.wake();});
-    let opened=wait(&rt,async{
-       let s=tokio::time::timeout(Duration::from_secs(10),Sftp::new(write,read,SftpOptions::default())).await.context("native SFTP negotiation timeout")??;
+    let opened=wait(&rt,bounded_negotiation(Duration::from_secs(10),async{
+       let s=Sftp::new(write,read,SftpOptions::default()).await?;
        let mut fs=s.fs();let r=Path::new(&root);
        ensure!(fs.canonicalize(r).await?==r&&fs.symlink_metadata(r).await?.file_type().is_some_and(|t|t.is_dir()),"native SFTP root not established");
        let cap=Caps{copy_data:s.support_copy(),fsync:s.support_fsync(),statvfs:s.support_statvfs(),posix_rename:s.support_posix_rename()};
        Ok((s,cap))
-    });
+    }));
     match opened{Ok((client,caps))=>Ok(Self{client:Some(client),root,caps,rt,stop,wake,send,recv,worker:Some(worker)}),Err(e)=>{stop.store(true,Ordering::Relaxed);wake.wake();send.abort();recv.abort();let _=worker.join();Err(e)}}
  }
  fn s(&self)->Result<&Sftp>{self.client.as_ref().context("native SFTP session closed")}
@@ -310,4 +314,23 @@ impl NativeSftp {
      match res{Ok(r)=>r,Err(_)=>Ok(StageCopy::Pending)}
    })
  }
+}
+#[cfg(test)]
+mod negotiation_tests{
+    use super::*;
+    #[test]
+    fn native_sftp_negotiation_bounds_root_proof_after_ready_handshake(){
+        // No SSH, sockets, filesystem or provider. The ready handshake
+        // completes, while the subsequent synthetic root proof never returns.
+        let rt=tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        assert_eq!(rt.block_on(bounded_negotiation(Duration::from_secs(1),async{Ok(7u32)})).unwrap(),7);
+        let entered=AtomicBool::new(false);
+        let error=rt.block_on(bounded_negotiation(Duration::ZERO,async{
+            std::future::ready(()).await;
+            entered.store(true,Ordering::SeqCst);
+            std::future::pending::<Result<()>>().await
+        })).unwrap_err();
+        assert!(entered.load(Ordering::SeqCst));
+        assert!(error.to_string().contains("native SFTP negotiation timeout"));
+    }
 }

@@ -2794,4 +2794,167 @@ mod windows_cloud {
         assert_eq!(mock.content(photo_id), photo);
         assert!(mock.errors().is_empty(), "{:?}", mock.errors());
     }
+
+    #[test]
+    fn wps_pause_third_party_reads_respect_hydration_policy_and_resident_bytes() {
+        if !live() {
+            return;
+        }
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+
+        let mock = MockWps::start();
+        let resident_bytes = data(71, 4_096);
+        let cold_reject_bytes = data(72, 4_096);
+        let cold_allow_bytes = data(73, 4_096);
+        let paused_remote_bytes = data(74, 2_048);
+        mock.add_file(0, "resident.bin", &resident_bytes);
+        mock.add_file(0, "cold-reject.bin", &cold_reject_bytes);
+        mock.add_file(0, "cold-allow.bin", &cold_allow_bytes);
+
+        let temp = tempfile::tempdir().unwrap();
+        let (root, state) = new_root(&temp, "wps-fod-pause-read");
+        let _cleanup = Cleanup { root: root.clone() };
+        let cfg = config(&mock, true);
+        let config_path = temp.path().join("wps-pause-config.json");
+        fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        cloudsync::cloud::expose_placeholders().unwrap();
+        let isolated = temp.path().join("isolated-app");
+        fs::create_dir(&isolated).unwrap();
+
+        struct AgentGuard(std::process::Child);
+        impl Drop for AgentGuard {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        let spawn_agent = |policy: &str| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+                .env("LOCALAPPDATA", &isolated)
+                .env_remove("CLOUDSYNC_WPS_COOKIE")
+                .args(["wps", "--root"])
+                .arg(&root)
+                .arg("--state")
+                .arg(&state)
+                .arg("--storage")
+                .arg(&config_path)
+                .args(["--interval", "10", "--pause-hydration", policy])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let (tx, rx) = mpsc::channel::<String>();
+            let reader = thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+            (AgentGuard(child), rx, reader)
+        };
+
+        let wait_stdout = |rx: &mpsc::Receiver<String>, needle: &str, timeout: Duration| {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(rem.min(Duration::from_millis(250))) {
+                    Ok(line) if line.contains(needle) => return,
+                    Ok(_) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            panic!("timed out waiting for WPS agent stdout containing {needle:?}");
+        };
+
+        let third_party_read = |target: &Path| -> Result<String, String> {
+            let plain = target.to_string_lossy().strip_prefix(r"\\?\").unwrap_or(&target.to_string_lossy()).to_owned();
+            let out = Command::new("pwsh")
+                .env("CS_READ_TARGET", &plain)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "$b=[IO.File]::ReadAllBytes($env:CS_READ_TARGET); [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($b)).Replace('-','').ToLowerInvariant()",
+                ])
+                .output()
+                .expect("spawn external third-party reader");
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+            }
+        };
+
+        let team = root.join("Team");
+        let resident = team.join("resident.bin");
+        let cold_reject = team.join("cold-reject.bin");
+        let cold_allow = team.join("cold-allow.bin");
+        let while_paused = team.join("while-paused.bin");
+
+        // Phase 1: --pause-hydration reject
+        let (mut child, rx, reader) = spawn_agent("reject");
+        wait_stdout(&rx, "SYNC OK", Duration::from_secs(30));
+        for p in [&resident, &cold_reject, &cold_allow] {
+            assert!(cloudsync::cloud::is_placeholder(p));
+            assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(p).unwrap(), Some(0));
+        }
+        assert_eq!(third_party_read(&resident).unwrap(), sha256_hex(&resident_bytes));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&resident).unwrap(), Some(resident_bytes.len() as u64));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_reject).unwrap(), Some(0));
+
+        let pause_marker = state.join("pause.request");
+        fs::write(&pause_marker, b"0\n").unwrap();
+        wait_stdout(&rx, "SYNC PAUSED", Duration::from_secs(15));
+        let blobs_at_pause = mock.blob_requests().len();
+        mock.add_file(0, "while-paused.bin", &paused_remote_bytes);
+
+        // Resident placeholder stays readable by a third-party process with zero network traffic.
+        assert_eq!(third_party_read(&resident).unwrap(), sha256_hex(&resident_bytes));
+        assert_eq!(mock.blob_requests().len(), blobs_at_pause);
+
+        // Unhydrated online-only placeholder is rejected cleanly while paused under Policy::Reject.
+        assert!(third_party_read(&cold_reject).is_err(), "online-only read must be rejected while pause_hydration=reject");
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_reject).unwrap(), Some(0));
+        assert_eq!(mock.blob_requests().len(), blobs_at_pause);
+        assert!(!while_paused.exists(), "background sync must not pull new remote items while paused");
+
+        // Resume: background sync pulls while-paused.bin and third-party hydration succeeds again.
+        fs::remove_file(&pause_marker).unwrap();
+        wait_stdout(&rx, "SYNC RESUMED", Duration::from_secs(15));
+        wait_stdout(&rx, "SYNC OK", Duration::from_secs(30));
+        assert!(while_paused.exists() && cloudsync::cloud::is_placeholder(&while_paused));
+        assert_eq!(third_party_read(&cold_reject).unwrap(), sha256_hex(&cold_reject_bytes));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_reject).unwrap(), Some(cold_reject_bytes.len() as u64));
+
+        fs::write(state.join("stop.request"), b"1").unwrap();
+        assert!(child.0.wait().unwrap().success());
+        reader.join().unwrap();
+
+        // Phase 2: --pause-hydration allow allows on-demand third-party reads while sync is paused.
+        let (mut child, rx, reader) = spawn_agent("allow");
+        wait_stdout(&rx, "SYNC OK", Duration::from_secs(30));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_allow).unwrap(), Some(0));
+        fs::write(&pause_marker, b"0\n").unwrap();
+        wait_stdout(&rx, "SYNC PAUSED", Duration::from_secs(15));
+        assert_eq!(third_party_read(&cold_allow).unwrap(), sha256_hex(&cold_allow_bytes));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_allow).unwrap(), Some(cold_allow_bytes.len() as u64));
+
+        fs::remove_file(&pause_marker).unwrap();
+        wait_stdout(&rx, "SYNC RESUMED", Duration::from_secs(15));
+        fs::write(state.join("detach.request"), b"1").unwrap();
+        wait_stdout(&rx, "DETACH OK", Duration::from_secs(30));
+        assert!(child.0.wait().unwrap().success());
+        reader.join().unwrap();
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert_eq!(fs::read(&resident).unwrap(), resident_bytes);
+        assert_eq!(fs::read(&cold_reject).unwrap(), cold_reject_bytes);
+        assert_eq!(fs::read(&cold_allow).unwrap(), cold_allow_bytes);
+        assert_eq!(fs::read(&while_paused).unwrap(), paused_remote_bytes);
+        assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+    }
 }

@@ -60,11 +60,22 @@ function Exact-JsonFields($Object,[string[]]$Fields) {
   foreach($prop in $Object.EnumerateObject()){if(!$names.Add($prop.Name)){throw 'Duplicate evidence property'}}
   if(!$names.SetEquals($Fields)){throw 'Evidence schema differs'}
 }
+function Open-PinnedJson($Item,[string]$ExpectedHash) {
+  # Parse only bytes whose digest was verified; no pathname reopen between check and parse.
+  $stream=[IO.File]::OpenRead($Item.FullName)
+  try{
+    if($stream.Length-ne$Item.Length -or $stream.Length-le0 -or $stream.Length-gt16384){throw 'HOLD companion length differs'}
+    $raw=[byte[]]::new([int]$stream.Length)
+    $stream.ReadExactly($raw,0,$raw.Length)
+  }finally{$stream.Dispose()}
+  if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant()-cne$ExpectedHash){throw 'HOLD companion digest differs'}
+  return [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false,$true).GetString($raw))
+}
 function Read-MemberEvidence {
   if($InstalledMemberEvidence-cne(Join-Path $checkout 'dist\b3-installed-member-pins.json') -or $InstalledMemberEvidenceBytes-le0 -or $InstalledMemberEvidenceBytes-gt16384){throw 'HOLD exact companion member evidence required'}
   $item=Assert-Ordinary $InstalledMemberEvidence $false
-  if($item.Length-ne$InstalledMemberEvidenceBytes -or (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()-cne$InstalledMemberEvidenceSHA256){throw 'HOLD companion evidence pin differs'}
-  $doc=[System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($item.FullName))
+  if($item.Length-ne$InstalledMemberEvidenceBytes){throw 'HOLD companion evidence pin differs'}
+  $doc=Open-PinnedJson $item $InstalledMemberEvidenceSHA256
   try{
     $r=$doc.RootElement
     Exact-JsonFields $r @('schema','checkout_sha','setup_sha256','setup_bytes','generation','qualification','qualification_receipt_sha256','files')
@@ -86,8 +97,8 @@ function Read-MemberEvidence {
     # Root's metadata must also bind an existing independently produced
     # readback receipt. This script cannot generate or substitute that receipt.
     $readback=Assert-Ordinary (Join-Path $checkout 'dist\b3-installed-member-readback.json') $false
-    if($readback.Length-le0 -or $readback.Length-gt16384 -or (Get-FileHash -LiteralPath $readback.FullName).Hash.ToLowerInvariant()-cne$r.GetProperty('qualification_receipt_sha256').GetString()){throw 'HOLD companion readback receipt pin differs'}
-    $proof=[System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($readback.FullName))
+    if($readback.Length-le0 -or $readback.Length-gt16384){throw 'HOLD companion readback receipt pin differs'}
+    $proof=Open-PinnedJson $readback ($r.GetProperty('qualification_receipt_sha256').GetString())
     try{
       $v=$proof.RootElement
       Exact-JsonFields $v @('schema','status','checkout_sha','setup_sha256','setup_bytes','generation','files')
@@ -149,20 +160,20 @@ function Assert-InstalledFiles {
   $manifest=Assert-Ordinary (Join-Path $install ('shell-generations\'+$memberEvidence.Generation+'\shell-generation.manifest')) $false
   if((Get-FileHash -LiteralPath $manifest.FullName).Hash.ToLowerInvariant()-cne$memberEvidence.Generation){throw 'Exact generation manifest differs'}
 }
-function Marker-Snapshot([bool]$Active){
+function Marker-Snapshot([bool]$ExpectActive){
   $marker=$machine.OpenSubKey($markerKey,$false)
   if(!$marker){throw 'Machine marker unavailable'}
   try{
     if($marker.SubKeyCount-ne0){throw 'Unexpected marker child'}
     $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach($n in $marker.GetValueNames()){if(!$names.Add($n) -or $marker.GetValueKind($n)-ne[Microsoft.Win32.RegistryValueKind]::String){throw 'Unexpected marker type'}}
-    $expected=if($Active){@('ShellGeneration','InstallDirectory','RemovalGeneration')}else{@('ShellGeneration','RemovalGeneration')}
+    $expected=if($ExpectActive){@('ShellGeneration','InstallDirectory','RemovalGeneration')}else{@('ShellGeneration','RemovalGeneration')}
     if(!$names.SetEquals([string[]]$expected)){throw 'Unexpected active/pending/removal marker set'}
     $gen=$marker.GetValue('ShellGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     $rem=$marker.GetValue('RemovalGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    $active=$marker.GetValue('InstallDirectory',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    if($gen-cne$memberEvidence.Generation -or $rem-cne$gen -or ($Active -and $active-cne$install) -or (!$Active -and $null-ne$active)){throw 'Exact marker phase differs'}
-    return ([ordered]@{generation=$gen;active=$active;removal=$rem;pending=$null}|ConvertTo-Json -Compress)
+    $activeDirectory=$marker.GetValue('InstallDirectory',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if($gen-cne$memberEvidence.Generation -or $rem-cne$gen -or ($ExpectActive -and $activeDirectory-cne$install) -or (!$ExpectActive -and $null-ne$activeDirectory)){throw 'Exact marker phase differs'}
+    return ([ordered]@{generation=$gen;active=$activeDirectory;removal=$rem;pending=$null}|ConvertTo-Json -Compress)
   }finally{$marker.Dispose()}
 }
 function Assert-RefusalLog([string]$Path,[int]$Code){

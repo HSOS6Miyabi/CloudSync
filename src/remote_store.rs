@@ -481,6 +481,16 @@ impl Sftp{
         }
         Ok(())
     }
+    // A second session cannot select a separately trusted peer. Pin the
+    // ordinary authenticated host before native authentication on first open
+    // and every reconnect; an old divergent pair is not silently rebound.
+    #[cfg(any(windows,test))]
+    fn native_expected_host_binding<'a>(ordinary:&'a str,previous_native:Option<&str>)->Result<&'a str>{
+        if previous_native.is_some_and(|prior|prior!=ordinary){
+            return Err(SftpHostIdentityError::Changed.into())
+        }
+        Ok(ordinary)
+    }
     fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>)->Result<(ssh2::Session,std::net::TcpStream)>{
         let endpoint=reqwest::Url::parse(required(opts,"endpoint")?)?;
         ensure!(endpoint.scheme()=="sftp"&&endpoint.username().is_empty()&&endpoint.password().is_none()&&endpoint.query().is_none()&&endpoint.fragment().is_none()&&matches!(endpoint.path(),""|"/"),"invalid SFTP endpoint");
@@ -520,9 +530,11 @@ impl Sftp{
         let (native,native_binding)=if direct&&previous.is_none_or(|old|old.native_binding.is_some()){
             // No new native session is automatically opened for a prior
             // non-native connection. If already present, use its own old pin.
-            let expected_native=previous.and_then(|old|old.native_binding.as_ref().map(|(binding,_)|binding.as_str()));
-            match Self::connect_verified_session(opts,expected_native).and_then(|(session,control)|{
+            let prior_native=previous.and_then(|old|old.native_binding.as_ref().map(|(binding,_)|binding.as_str()));
+            let expected_native=Self::native_expected_host_binding(&host_binding,prior_native)?;
+            match Self::connect_verified_session(opts,Some(expected_native)).and_then(|(session,control)|{
                 let binding=crate::model::digest(session.host_key().context("missing verified native SSH host key")?.0);
+                ensure!(binding==expected_native,"native SFTP paired host identity changed");
                 let client=crate::sftp_native::NativeSftp::open(session,control,&root)?;
                 Ok((client,binding))
             }){
@@ -1284,6 +1296,17 @@ mod multipart_tests{
         assert!(super::Sftp::require_reconnect_host_key(native,Some(&native_binding)).is_ok());
         assert!(matches!(super::Sftp::require_reconnect_host_key(native,Some(&main_binding)).unwrap_err().downcast_ref::<super::SftpHostIdentityError>(),Some(super::SftpHostIdentityError::Changed)));
         assert!(super::Sftp::require_reconnect_host_key(main,Some(&native_binding)).is_err());
+    }
+    #[test]
+    fn native_sftp_initial_and_reconnect_share_exact_ordinary_host_pin(){
+        let ordinary=crate::model::digest(b"synthetic ordinary host");
+        let other=crate::model::digest(b"synthetic other host");
+        let first=super::Sftp::native_expected_host_binding(&ordinary,None).unwrap();
+        assert_eq!(first,ordinary);
+        assert!(super::Sftp::require_reconnect_host_key(b"synthetic ordinary host",Some(first)).is_ok());
+        assert!(super::Sftp::require_reconnect_host_key(b"synthetic other host",Some(first)).is_err());
+        assert_eq!(super::Sftp::native_expected_host_binding(&ordinary,Some(&ordinary)).unwrap(),ordinary);
+        assert!(matches!(super::Sftp::native_expected_host_binding(&ordinary,Some(&other)).unwrap_err().downcast_ref::<super::SftpHostIdentityError>(),Some(super::SftpHostIdentityError::Changed)));
     }
     #[test]
     fn s3_multipart_abort_notice_only_reports_unconfirmed_s3_cleanup(){
