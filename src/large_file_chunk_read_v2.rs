@@ -453,6 +453,7 @@ mod tests {
         ctx: ManifestContextV2,
         fault: Fault,
         granted: Cell<bool>,
+        permit_checks_remaining: Cell<Option<usize>>,
         calls: Cell<usize>,
     }
     impl FixtureStore {
@@ -475,12 +476,19 @@ mod tests {
                 ctx: ctx.clone(),
                 fault,
                 granted: Cell::new(true),
+                permit_checks_remaining: Cell::new(None),
                 calls: Cell::new(0),
             })
         }
     }
     impl StreamingObjectStore for FixtureStore {
         fn permits(&self, b: &Binding, p: &str) -> bool {
+            if let Some(n) = self.permit_checks_remaining.get() {
+                if n == 0 {
+                    return false;
+                }
+                self.permit_checks_remaining.set(Some(n - 1));
+            }
             self.granted.get() && *b == self.ctx.binding && p == self.ctx.logical_path
         }
         fn create_immutable_file(&self, _: &ObjectRef, _: &Path) -> Result<()> {
@@ -715,6 +723,25 @@ mod tests {
         assert!(wire.read(&mut out).is_err());
         assert_eq!(out, [0x5a; 16]);
         store.granted.set(true);
+        assert!(wire.read(&mut out).is_err());
+        assert_eq!(out, [0x5a; 16]);
+        drop(wire);
+        let mut wire = read_verified_wire(
+            &store,
+            &key,
+            &sealed,
+            &m.context,
+            WireRoleV2::Data,
+            limits(),
+            &private,
+        )?;
+        // Permit the pre-read check once, then reject the post-read check.
+        // The actual file read may already have occurred, but no bytes are
+        // copied to the caller's buffer and the capability is retired.
+        store.permit_checks_remaining.set(Some(1));
+        assert!(wire.read(&mut out).is_err());
+        assert_eq!(out, [0x5a; 16]);
+        store.permit_checks_remaining.set(None);
         assert!(wire.read(&mut out).is_err());
         assert_eq!(out, [0x5a; 16]);
         drop(wire);
