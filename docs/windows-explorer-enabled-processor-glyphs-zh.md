@@ -11,7 +11,17 @@
 
 复测命令为 `cargo test --locked --offline -j 96 --lib --features owned-wps-loopback-fixture,resident-preview-worker -- explorer_ joint_ --test-threads=1`。跨进程测试使用真实 Windows 文件和 SQLite，替换了 Shell 写入和图标读回。注册 GUID、实际图标和四视图截图分别由 A2、A3 验收。以下保留历史基线，当前队列行为以上述更新为准。
 
-## A1 真实 Windows 复验未通过
+## A1 实机验收通过（7d22387）
+
+新建的联合属性根使用 CloudSync.Joint.v2。注册时写入提供程序 GUID、NTFS 卷与根文件标识、独立注册代次。Windows 即使将 ProviderId 投影为空，也必须通过用户注册表映射、按 ID 和路径取得的 WinRT 上下文、CFAPI 身份比对。非空但不匹配的 GUID 仍拒绝。发布与队列归属都绑定本次注册代次。旧根仍支持原有生命周期操作，不自动迁移，不根据空 GUID 补写属性。
+
+系统自定义属性通过 System.StorageProviderCustomStates（属性 120）的字节向量读回，并兼容 BLOB。属性 118 是后代共享状态。真实文件和目录首次发布均读回 1、3、4、5、6，第二个进程重连没有重复写入，排除后两条记录都取得第二代回执。同目录反注册再注册后，原发布器与原队列均被拒绝。实测原件未变化，最终注册表、CFAPI 和 WinRT 均确认根已移除。
+
+Windows Debug 定向验证通过 45 项，包含 Explorer 与联合发布单测 28 项、Cloud Filter 与 Native 进度集成 10 项、shell_lifetime 6 项、真实跨进程用例 1 项。额外的 tests/windows-joint-registration.cpp 检查身份长度、错误 GUID、空代次与物理根不匹配。并发冲突场景先保全本地版本，再将身份匹配且完整驻留的脏占位文件转换为普通文件进入历史归档，测试逐字节核对远端编辑和本地冲突副本。
+
+详细信息窗口实测可见自定义图标。状态列宽度影响可见图标数，完整 ID 以原生读回为准。A3 四视图完整矩阵单独跟踪。
+
+## 修复前的实机记录（ab1225a）
 
 在隔离 NTFS 同步根上用两个进程先后连接。Windows 按 ID 和文件夹查询均能读回同一注册与属性定义 1–6。枚举、按 ID、按文件夹查询均得到空 ProviderId。两次连接的发布资格检查都返回 false，文件和目录自定义状态为空，发布器没有创建队列。因此真实重复发布抑制与第二代回执尚未验证。测试保留正向身份要求。
 
