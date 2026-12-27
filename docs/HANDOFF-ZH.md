@@ -1,5 +1,7 @@
 # CloudSync 交接手册（2026-12-26）
 
+**最新进度**　请先读[2026-12-27 暂停交接补记](HANDOFF-20261227-PAUSE-ZH.md)，其中包含主线验证结果、未合入候选和托管运行链接。
+
 ## 接手先读
 
 截至 2026-12-26，产品基线为 [4e715c6](https://github.com/HSOS6Miyabi/CloudSync/commit/4e715c65f2907e4bc267a60f880e6fade8aa49cb)，已推送 GitHub `main`。从 `d0f739a` 到此版本共 78 个提交。后续文档提交不改变程序。项目许可证见 [MITNC-1.0](../LICENSE)。当前交付为 Windows x64 Debug 试用版，**尚未完成发行验收**。下文旧提交、旧安装包及 Release 命令保留作历史复现依据。
