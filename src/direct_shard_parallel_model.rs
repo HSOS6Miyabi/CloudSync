@@ -319,3 +319,181 @@ fn bounded_parallel_private_shard_model_251_synthetic_workload()->Result<()>{
     println!("DIRECT_SHARD_BUILD_251_MODEL_TIMING serial_wall_us={serial_wall} parallel_wall_us={parallel_wall} serial_lookup_us={} serial_build_us={} serial_readback_us={} parallel_lookup_us={} parallel_build_us={} parallel_readback_us={}",a.lookup_us,a.build_us,a.readback_us,b.lookup_us,b.build_us,b.readback_us);
     t.disable_cleanup(false);Ok(())
 }
+// A separate model for the ordering boundary, not a new Direct implementation.
+// All state is owned synthetic SQLite. Workers see only the closed, immutable
+// source and private staging directory; they never receive either ledger.
+// A dummy publication receipt cannot establish actual Store replay safety,
+// cross-connection snapshot equivalence in the product, or crash durability.
+const EARLY:i64=1;const LATER:i64=2;const OUTSIDE_WINDOW:i64=3;
+const ORDERED_KEYS:[i64;3]=[EARLY,LATER,OUTSIDE_WINDOW];
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum OrderedFault{None,BeforePublish,AfterPublishBeforeAck}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum OrderedEvent{Built(i64),Attempt(i64),Published(i64),Acked(i64),Fault(i64,OrderedFault)}
+
+fn ordered_db(path:&Path)->Result<Connection>{
+    let db=Connection::open(path)?;
+    db.execute_batch("PRAGMA journal_mode=DELETE;PRAGMA synchronous=FULL;")?;
+    ensure!(db.query_row("PRAGMA synchronous",[],|r|r.get::<_,i64>(0))?==2,"dummy ledger FULL not active");
+    ensure!(db.query_row("PRAGMA journal_mode",[],|r|r.get::<_,String>(0))?.eq_ignore_ascii_case("delete"),"dummy ledger journal differs");
+    Ok(db)
+}
+fn create_ordered_ledgers(catalog:&Path,published:&Path)->Result<()>{
+    let mut cat=ordered_db(catalog)?;
+    let tx=cat.transaction()?;
+    tx.execute_batch("CREATE TABLE direct_dirty(shard INTEGER PRIMARY KEY);")?;
+    for shard in ORDERED_KEYS{tx.execute("INSERT INTO direct_dirty VALUES(?1)",[shard])?;}
+    tx.commit()?;drop(cat);
+    let mut pubdb=ordered_db(published)?;
+    let tx=pubdb.transaction()?;
+    tx.execute_batch("CREATE TABLE dummy_receipt(shard INTEGER PRIMARY KEY,payload TEXT NOT NULL,receipt INTEGER NOT NULL);")?;
+    for shard in ORDERED_KEYS{tx.execute("INSERT INTO dummy_receipt VALUES(?1,?2,0)",params![shard,format!("older synthetic {shard}")])?;}
+    tx.commit()?;drop(pubdb);Ok(())
+}
+fn semantic_payload(sem:&Semantic)->Result<String>{
+    Ok(serde_json::to_string(&(sem.page,&sem.schema,&sem.metadata,&sem.rows))?)
+}
+type DummyReceipt=(i64,String,i64);
+fn receipt_rows(db:&Connection)->Result<Vec<DummyReceipt>>{
+    let mut q=db.prepare("SELECT shard,payload,receipt FROM dummy_receipt ORDER BY shard")?;
+    let rows=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+fn ordered_pair(source:&Path,work:&Path,pair:&[i64])->Result<Vec<(i64,Semantic)>>{
+    ensure!((1..=WORKERS).contains(&pair.len()),"synthetic dispatch window exceeded");
+    if pair.len()==1{return Ok(vec![build_one(source,work,pair[0],None)?]);}
+    let (a,b)=(pair[0],pair[1]);
+    // B's result is signalled only after FULL commit and semantic readback.
+    // Use a bounded channel, explicit timeout and natural joins, never sleep
+    // or kill. A can finish before B; publication cannot start before B does.
+    std::thread::scope(|scope|->Result<Vec<(i64,Semantic)>>{
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        let first=scope.spawn(move||build_one(source,work,a,None));
+        let later=scope.spawn(move||{
+            let result=build_one(source,work,b,None);
+            tx.send(result).map_err(|_|anyhow::anyhow!("synthetic completion receiver closed"))
+        });
+        let second=rx.recv_timeout(std::time::Duration::from_secs(30));
+        // Capacity one and one send: sender never waits for receiver after
+        // timeout. Both finite, owned build workers are joined naturally.
+        let first=first.join().map_err(|_|anyhow::anyhow!("synthetic first worker panicked"));
+        let later=later.join().map_err(|_|anyhow::anyhow!("synthetic later worker panicked"));
+        later??;
+        let second=second.context("synthetic later build completion timed out/disconnected")??;
+        let first=first??;
+        // Return in observed completion-gate order, deliberately not publish order.
+        Ok(vec![second,first])
+    })
+}
+fn ordered_publish_one(cat:&Connection,published:&Connection,shard:i64,sem:&Semantic,fault:OrderedFault,events:&mut Vec<OrderedEvent>)->Result<bool>{
+    events.push(OrderedEvent::Attempt(shard));
+    if fault==OrderedFault::BeforePublish{
+        events.push(OrderedEvent::Fault(shard,fault));
+        return Ok(false);
+    }
+    let payload=semantic_payload(sem)?;
+    let (old,receipt):(String,i64)=published.query_row("SELECT payload,receipt FROM dummy_receipt WHERE shard=?1",[shard],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    // The second dummy receipt is only accepted for the identical semantic
+    // artifact. This explicitly models equality, not a safe real remote retry.
+    if receipt>0{ensure!(old==payload,"synthetic repeat payload differs");}
+    ensure!(published.execute("UPDATE dummy_receipt SET payload=?1,receipt=receipt+1 WHERE shard=?2",params![payload,shard])?==1,"dummy publication row missing");
+    events.push(OrderedEvent::Published(shard));
+    if fault==OrderedFault::AfterPublishBeforeAck{
+        events.push(OrderedEvent::Fault(shard,fault));
+        return Ok(false);
+    }
+    ensure!(cat.execute("DELETE FROM direct_dirty WHERE shard=?1",[shard])?==1,"dummy acknowledge row missing");
+    events.push(OrderedEvent::Acked(shard));Ok(true)
+}
+fn ordered_round(source:&Path,work:&Path,cat:&Connection,published:&Connection,parallel:bool,fault:OrderedFault,events:&mut Vec<OrderedEvent>)->Result<bool>{
+    let pending=dirty(cat)?;
+    ensure!(pending.iter().all(|s|ORDERED_KEYS.contains(s)),"unexpected dummy dirty shard");
+    let window=if parallel{WORKERS}else{1};
+    for pair in pending.chunks(window){
+        let mut built=ordered_pair(source,work,pair)?;
+        for (key,_) in &built{events.push(OrderedEvent::Built(*key));}
+        built.sort_by_key(|(key,_)|*key);
+        for (shard,sem) in built{
+            let inject=if shard==ORDERED_KEYS[0]{fault}else{OrderedFault::None};
+            if !ordered_publish_one(cat,published,shard,&sem,inject,events)?{return Ok(false);}
+        }
+    }
+    Ok(true)
+}
+fn visible_order(events:&[OrderedEvent])->Vec<OrderedEvent>{
+    events.iter().copied().filter(|e|!matches!(e,OrderedEvent::Built(_))).collect()
+}
+#[derive(Debug,PartialEq,Eq)]
+struct OrderedOutcome{
+    before_retry:Vec<DummyReceipt>,
+    dirty_before_retry:Vec<i64>,
+    final_receipts:Vec<DummyReceipt>,
+    events:Vec<OrderedEvent>,
+}
+fn exercise_ordered_fault(source:&Path,work:&Path,parallel:bool,fault:OrderedFault)->Result<OrderedOutcome>{
+    fs::create_dir(work)?;
+    let catalog=work.join("catalog.sqlite");let ledger=work.join("dummy-published.sqlite");
+    let private=work.join("private");fs::create_dir(&private)?;
+    create_ordered_ledgers(&catalog,&ledger)?;
+    let cat=ordered_db(&catalog)?;let published=ordered_db(&ledger)?;
+    let before=receipt_rows(&published)?;
+    let mut events=vec![];
+    ensure!(!ordered_round(source,&private,&cat,&published,parallel,fault,&mut events)?,"injected fault did not stop model");
+    let expected_prefix=match fault{
+        OrderedFault::BeforePublish=>vec![OrderedEvent::Attempt(EARLY),OrderedEvent::Fault(EARLY,fault)],
+        OrderedFault::AfterPublishBeforeAck=>vec![OrderedEvent::Attempt(EARLY),OrderedEvent::Published(EARLY),OrderedEvent::Fault(EARLY,fault)],
+        OrderedFault::None=>anyhow::bail!("expected a fault"),
+    };
+    ensure!(visible_order(&events)==expected_prefix,"later publication or acknowledgement after fault");
+    if parallel{
+        let b=events.iter().position(|e|*e==OrderedEvent::Built(LATER)).context("later private build missing")?;
+        let a=events.iter().position(|e|*e==OrderedEvent::Attempt(EARLY)).context("earlier publication attempt missing")?;
+        ensure!(b<a,"later private build did not precede earlier publish attempt");
+        ensure!(!events.contains(&OrderedEvent::Built(OUTSIDE_WINDOW)),"dispatch exceeded bounded window");
+    }
+    drop(cat);drop(published);
+    // Natural close/reopen, not a power loss simulation. The publish ledger
+    // is independent from the dirty database, so the unacknowledged success
+    // can be recovered without mutating the closed source fixture.
+    let cat=ordered_db(&catalog)?;let published=ordered_db(&ledger)?;
+    let dirty_before_retry=dirty(&cat)?;
+    let before_retry=receipt_rows(&published)?;
+    ensure!(dirty_before_retry.as_slice()==ORDERED_KEYS.as_slice(),"dirty cleared before dummy acknowledgement");
+    if fault==OrderedFault::BeforePublish{ensure!(before_retry==before,"failed publication altered dummy receipt");}
+    else{
+        let old_a=before.first().context("missing initial receipt")?;
+        let actual_a=before_retry.first().context("missing published receipt")?;
+        let (_,sem)=build_one(source,&private,EARLY,None)?;
+        ensure!(old_a.2==0&&actual_a.2==1&&actual_a.1==semantic_payload(&sem)?,"unacknowledged publication not durable");
+        ensure!(before_retry[1..]==before[1..],"later receipt changed before retry");
+    }
+    ensure!(ordered_round(source,&private,&cat,&published,parallel,OrderedFault::None,&mut events)?,"retry round failed");
+    ensure!(dirty(&cat)?.is_empty(),"dummy acknowledgement did not clear all shards");
+    let final_receipts=receipt_rows(&published)?;
+    let mut expected=expected_prefix;
+    for shard in ORDERED_KEYS{
+        expected.extend([OrderedEvent::Attempt(shard),OrderedEvent::Published(shard),OrderedEvent::Acked(shard)]);
+        let (_,sem)=build_one(source,&private,shard,None)?;
+        let count=if shard==EARLY&&fault==OrderedFault::AfterPublishBeforeAck{2}else{1};
+        ensure!(final_receipts.contains(&(shard,semantic_payload(&sem)?,count)),"final dummy semantic or receipt count differs");
+    }
+    let events=visible_order(&events);
+    ensure!(events==expected,"ordered publication/acknowledgement trace differs");
+    ensure!(fs::read_dir(&private)?.next().is_none(),"private temporary artifact leaked");
+    Ok(OrderedOutcome{before_retry,dirty_before_retry,final_receipts,events})
+}
+#[test]
+fn bounded_ordered_dummy_publish_fault_and_unacknowledged_reopen_match_serial()->Result<()>{
+    let t=tempfile::tempdir()?;
+    let source=t.path().join("closed-source.sqlite");create_source(&source)?;
+    source_no_sidecars(&source)?;
+    let source_before=fs::read(&source)?;
+    for (name,fault) in [("publish-fail",OrderedFault::BeforePublish),("ack-interrupted",OrderedFault::AfterPublishBeforeAck)]{
+        let serial=exercise_ordered_fault(&source,&t.path().join(format!("{name}-serial")),false,fault)?;
+        let parallel=exercise_ordered_fault(&source,&t.path().join(format!("{name}-parallel")),true,fault)?;
+        ensure!(serial==parallel,"parallel dummy result diverges from serial oracle");
+        source_no_sidecars(&source)?;ensure!(fs::read(&source)?==source_before,"immutable synthetic source changed");
+    }
+    println!("DIRECT_ORDERED_DUMMY_MODEL_PASS fault_cases=2 serial_match=2 later_build_before_fault=2 natural_reopen=2 no_real_store=true");
+    Ok(())
+}
