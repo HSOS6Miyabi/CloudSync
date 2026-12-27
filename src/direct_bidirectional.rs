@@ -2283,6 +2283,13 @@ mod tests {
                 params![path,action,state],|r|r.get(0))?;
             assert_eq!(count,1,"actual scheduler journal disposition {path}");
         }
+        for (path,prefix) in [(shrink,"previous-"),(delete,"deleted-")]{
+            let op_id:String=direct.db.db.query_row(
+                "SELECT op_id FROM direct_bidirectional_journal_v1 WHERE path=?1 AND state='CONFLICT_HELD'",
+                [path],|r|r.get(0))?;
+            assert!(peer.stat(&format!(".cloudsync-direct/bidirectional-archive/{prefix}{op_id}"))?.is_none(),
+                "unqualified predecessor archive must not be created");
+        }
         let pending:i64=direct.db.db.query_row(
             "SELECT COUNT(*) FROM direct_bidirectional_journal_v1 WHERE state='PENDING'",[],|r|r.get(0))?;
         assert_eq!(pending,0);
