@@ -340,17 +340,13 @@ impl ManagedSession {
             &self.authority,
         )?;
         let binding_id = crate::repository_key_codec::pack_binding(&facts.binding)?;
-        let catalog = repo.read_catalog(facts.catalog_generation, &self.keys.catalog)?;
         let mut live_paths = BTreeMap::new();
-        for f in catalog.files() {
-            if let Some(meta) = repo.current_preview_catalog_metadata(
-                &self.keys.catalog,
-                facts.catalog_generation,
-                &f.path,
-            )? {
-                live_paths.insert(meta.logical_id().to_owned(), f.path.clone());
-            }
-        }
+        repo.for_each_current_preview_catalog_metadata(
+            &self.keys.catalog, facts.catalog_generation, |_| true, |meta| {
+                live_paths.insert(meta.logical_id().to_owned(), meta.path().to_owned());
+                Ok(())
+            },
+        )?;
         let pack_gen = repo.latest_pack()?;
         if pack_gen == 0 {
             return Ok(serde_json::json!({
@@ -499,108 +495,99 @@ impl ManagedSession {
         let binding_id = crate::repository_key_codec::pack_binding(&facts.binding)?;
         let mut snapshot_entries = BTreeMap::new();
         let mut stamped_items = BTreeMap::new();
-        for f in repo
-            .read_catalog(facts.catalog_generation, &self.keys.catalog)?
-            .files()
-        {
-            let Some(native) = media(&f.path) else {
-                continue;
-            };
-            if !crate::desktop_preview::valid_path(&f.path) || reserved_index(&f.path) {
-                continue;
-            }
-            let Some(item) = repo.current_preview_catalog_metadata(
-                &self.keys.catalog,
-                facts.catalog_generation,
-                &f.path,
-            )?
-            else {
-                continue;
-            };
-            let policy = policy_digest_for(native, facts.key_version)?;
-            let shared_ref = if native {
-                let Some(host) = self.preview_worker.as_deref() else {
-                    continue;
+        repo.for_each_current_preview_catalog_metadata(
+            &self.keys.catalog,
+            facts.catalog_generation,
+            |path| media(path).is_some() && crate::desktop_preview::valid_path(path) && !reserved_index(path),
+            |item| {
+                let path = item.path();
+                let native = media(path).context("preview snapshot media changed")?;
+                let policy = policy_digest_for(native, facts.key_version)?;
+                let shared_ref = if native {
+                    let Some(host) = self.preview_worker.as_deref() else {
+                        return Ok(());
+                    };
+                    let req = resident_owner::ItemRequest {
+                        session: facts.session_id.clone(),
+                        epoch: epoch.clone(),
+                        repository: facts.repo_id.clone(),
+                        workspace_identity: facts.workspace_id.clone(),
+                        catalog_generation: facts.catalog_generation,
+                        key_version: facts.key_version,
+                        policy_digest: policy.clone(),
+                        path: path.to_owned(),
+                        logical_id: item.logical_id().into(),
+                        content_version: item.content_version().into(),
+                        directory_id: item.directory_id().into(),
+                        parent_id: item.parent_id().into(),
+                        digest: item.digest().into(),
+                        size: item.size(),
+                        publish: false,
+                    };
+                    let Ok(lease) = resident_owner::ItemLease::acquire(host, req) else {
+                        return Ok(());
+                    };
+                    Some(lease.shared_reference())
+                } else {
+                    None
                 };
-                let req = resident_owner::ItemRequest {
-                    session: facts.session_id.clone(),
-                    epoch: epoch.clone(),
-                    repository: facts.repo_id.clone(),
-                    workspace_identity: facts.workspace_id.clone(),
-                    catalog_generation: facts.catalog_generation,
-                    key_version: facts.key_version,
-                    policy_digest: policy.clone(),
-                    path: f.path.clone(),
+                let context = stamp_context_for(
+                    &policy,
+                    item.logical_id(),
+                    item.content_version(),
+                    item.digest(),
+                    item.size(),
+                    path,
+                    shared_ref,
+                )?;
+                let Some((modified_ns, stamp_policy)) =
+                    repo.preview_stamp(&self.keys.catalog, &context)?
+                else {
+                    return Ok(());
+                };
+                if stamp_policy != policy {
+                    return Ok(());
+                }
+                let current = CurrentPreview {
+                    profile: profile.clone(),
+                    relative_path: path.to_owned(),
+                    binding_id: binding_id.clone(),
                     logical_id: item.logical_id().into(),
                     content_version: item.content_version().into(),
                     directory_id: item.directory_id().into(),
                     parent_id: item.parent_id().into(),
-                    digest: item.digest().into(),
-                    size: item.size(),
-                    publish: false,
+                    source: Version {
+                        modified: modified_ns.to_string(),
+                        size: item.size(),
+                        hash: item.digest().into(),
+                    },
+                    policy_revision: 1,
+                    key_version: facts.key_version,
+                    renderer_version: 1,
+                    max_edge: EDGE,
+                    self_hosted: true,
                 };
-                let Ok(lease) = resident_owner::ItemLease::acquire(host, req) else {
-                    continue;
-                };
-                Some(lease.shared_reference())
-            } else {
-                None
-            };
-            let context = stamp_context_for(
-                &policy,
-                item.logical_id(),
-                item.content_version(),
-                item.digest(),
-                item.size(),
-                &f.path,
-                shared_ref,
-            )?;
-            let Some((modified_ns, stamp_policy)) =
-                repo.preview_stamp(&self.keys.catalog, &context)?
-            else {
-                continue;
-            };
-            if stamp_policy != policy {
-                continue;
-            }
-            let current = CurrentPreview {
-                profile: profile.clone(),
-                relative_path: f.path.clone(),
-                binding_id: binding_id.clone(),
-                logical_id: item.logical_id().into(),
-                content_version: item.content_version().into(),
-                directory_id: item.directory_id().into(),
-                parent_id: item.parent_id().into(),
-                source: Version {
-                    modified: modified_ns.to_string(),
-                    size: item.size(),
-                    hash: item.digest().into(),
-                },
-                policy_revision: 1,
-                key_version: facts.key_version,
-                renderer_version: 1,
-                max_edge: EDGE,
-                self_hosted: true,
-            };
-            snapshot_entries.insert(
-                f.path.clone(),
-                crate::model::Entry {
-                    kind: "file".into(),
-                    hash: item.digest().into(),
-                    size: item.size(),
-                    modified: modified_ns,
-                    ..Default::default()
-                },
-            );
-            stamped_items.insert(
-                f.path.clone(),
-                StampedHttpPreviewItem {
-                    current,
-                    native,
-                    policy,
-                },
-            );
-        }
+                snapshot_entries.insert(
+                    path.to_owned(),
+                    crate::model::Entry {
+                        kind: "file".into(),
+                        hash: item.digest().into(),
+                        size: item.size(),
+                        modified: modified_ns,
+                        ..Default::default()
+                    },
+                );
+                stamped_items.insert(
+                    path.to_owned(),
+                    StampedHttpPreviewItem {
+                        current,
+                        native,
+                        policy,
+                    },
+                );
+                Ok(())
+            },
+        )?;
         boundary.checked_facts()?;
         Ok((snapshot_entries, scope, stamped_items))
     }
