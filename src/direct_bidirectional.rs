@@ -389,7 +389,7 @@ impl Direct {
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
         tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
         if let Some(id) = op_id {
-            if webdav_attempt.is_some() || cfg!(windows) && matches!(self.store, Store::Local(_)) {
+            if webdav_attempt.is_some() || self.store.is_s3() || cfg!(windows) && matches!(self.store, Store::Local(_)) {
                 ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1 AND path=?2 AND state='PENDING'", params![id,path])? == 1, "WebDAV bidirectional journal no longer matches pending operation");
             } else {
             tx.execute(
@@ -451,7 +451,7 @@ impl Direct {
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
         tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
         if let Some(id) = op_id {
-            if cfg!(windows) && matches!(self.store,Store::Local(_)){
+            if self.store.is_s3() || cfg!(windows) && matches!(self.store,Store::Local(_)){
                 ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1 AND path=?2 AND state='PENDING'",params![id,path])?==1,
                     "Local peer deletion journal no longer matches pending operation");
             }else{
@@ -667,6 +667,11 @@ impl Direct {
                         self.mark_journal_state(&row.op_id, "CONFLICT_HELD")?;
                         "CONFLICT_HELD"
                     }
+                }
+                "PUSH_CREATE" | "PUSH_UPDATE" | "RENAME_TO_REMOTE" if self.store.is_s3()=>{
+                    // No durable dispatch-success receipt survived restart.
+                    held_conflicts.insert(row.path.clone());
+                    "HOLD_PENDING"
                 }
                 "PUSH_CREATE" | "PUSH_UPDATE" | "RENAME_TO_REMOTE" => {
                     let desired = target_id.context("journal push target missing")?;
@@ -1168,12 +1173,8 @@ impl Direct {
     ) -> Result<bool> {
         let archive_dir = ".cloudsync-direct/bidirectional-archive";
         let archive_key = format!("{archive_dir}/{archive_leaf}");
-        if self
-            .store
-            .observe_direct_verified(&archive_key, MAX_BIDIR_FILE_BYTES)?
-            .as_ref()
-            .is_some_and(|obs| obs.identity == live_remote.identity)
-        {
+        if let Some(existing)=self.store.observe_direct_verified(&archive_key,MAX_BIDIR_FILE_BYTES)?{
+            ensure!(existing.identity==live_remote.identity,"remote archive path already holds different content; both preserved");
             return Ok(false);
         }
 
@@ -1212,7 +1213,13 @@ impl Direct {
                 self.store
                     .read_direct_verified(remote_key, live_remote, tmp.as_file_mut())?;
                 tmp.as_file_mut().sync_all()?;
-                self.store.publish(&archive_key, tmp.path())?;
+                if self.store.is_s3(){
+                    if let Some(tag)=self.store.direct_s3_conditional_publish(&archive_key,tmp.path(),&live_remote.identity,None)?{
+                        self.store.verify_direct_s3_receipt(&archive_key,&live_remote.identity,&tag)?;
+                    }
+                }else{
+                    self.store.publish(&archive_key,tmp.path())?;
+                }
             }
             Store::Ftp(_) => {
                 anyhow::bail!("Direct bidirectional remote archiving is unsupported on FTP/FTPS")
@@ -1282,6 +1289,14 @@ impl Direct {
             }));
             return Ok((false, false));
         }
+        let s3_prior=observed_remote.and_then(|o|o.strong_etag.as_deref());
+        if self.store.is_s3() && (expected_remote.is_some() && (s3_prior.is_none()
+            || live_remote.as_ref().and_then(|o|o.strong_etag.as_deref())!=s3_prior)
+            || !self.store.supports_direct_s3_conditional_publish(s3_prior,local_obs.identity.size)) {
+            self.mark_journal_state(&op_id,"CONFLICT_HELD")?;
+            println!("SYNC CONFLICT {}",serde_json::json!({"path":path,"kind":"s3_conditional_publication_unavailable","resolution":"preserved_both"}));
+            return Ok((false,false));
+        }
         self.ensure_remote_ancestors(&remote_key, false)?;
 
         #[cfg(windows)]
@@ -1307,6 +1322,7 @@ impl Direct {
         let mut used_sftp_copy = false;
         let mut webdav_attempt = None;
         let mut webdav_published = None;
+        let mut s3_receipt=None;
         if expected_remote.is_none() {
             if let Some(src_logical) = sftp_copy_source {
                 let src_key = Self::remote_path(src_logical);
@@ -1322,9 +1338,10 @@ impl Direct {
 
         if !used_sftp_copy {
             if let Some(live_obs) = live_remote.as_ref() {
+                let archive_observation=if self.store.is_s3(){observed_remote.context("missing original S3 scan observation")?}else{live_obs};
                 if self.archive_remote_before_mutation(
                     &remote_key,
-                    live_obs,
+                    archive_observation,
                     &format!("previous-{op_id}"),
                 )? {
                     used_sftp_copy = true;
@@ -1369,16 +1386,26 @@ impl Direct {
                 }
                 webdav_attempt = Some(attempt);
                 webdav_published = Some(published);
+            } else if self.store.is_s3(){
+                s3_receipt=self.store.direct_s3_conditional_publish(&remote_key,snapshot.path(),&local_obs.identity,s3_prior)?;
+                if s3_receipt.is_none(){
+                    self.mark_journal_state(&op_id,"CONFLICT_HELD")?;
+                    println!("SYNC CONFLICT {}",serde_json::json!({"path":path,"kind":"s3_precondition_changed","resolution":"preserved_both"}));
+                    return Ok((false,false));
+                }
             } else {
                 let _lease =
                     self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &entry)?;
             }
         }
 
-        let confirmed = self
-            .store
-            .observe_direct_verified(&remote_key, MAX_BIDIR_FILE_BYTES)?
-            .context("uploaded remote file missing on post-publish verification")?;
+        let confirmed=if self.store.is_s3(){
+            let tag=s3_receipt.as_deref().context("S3 actual publication receipt missing; pending operation retained")?;
+            self.store.verify_direct_s3_receipt(&remote_key,&local_obs.identity,tag)?
+        }else{
+            self.store.observe_direct_verified(&remote_key,MAX_BIDIR_FILE_BYTES)?
+                .context("uploaded remote file missing on post-publish verification")?
+        };
         ensure!(
             confirmed.identity == local_obs.identity,
             "uploaded remote file digest mismatch on post-publish verification: {path}"
@@ -1450,6 +1477,13 @@ impl Direct {
             self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
             return Ok(false);
         }
+        let original_tag=observed.strong_etag.as_deref();
+        if self.store.is_s3() && (original_tag.is_none()||current_obs.strong_etag.as_deref()!=original_tag
+            ||!self.store.supports_direct_s3_conditional_delete()){
+            self.mark_journal_state(&op_id,"CONFLICT_HELD")?;
+            println!("SYNC CONFLICT {}",serde_json::json!({"path":path,"kind":"s3_conditional_delete_unqualified","resolution":"preserved_both"}));
+            return Ok(false);
+        }
         #[cfg(windows)]
         if matches!(self.store,Store::Local(_)) {
             let Some(lease)=self.store.direct_archive_local_peer_delete(&remote_key,observed,&op_id)? else{
@@ -1472,12 +1506,12 @@ impl Direct {
         if !matches!(self.store, Store::Local(_) | Store::Sftp(_)) {
             let _ = self.archive_remote_before_mutation(
                 &remote_key,
-                current_obs,
+                if self.store.is_s3(){observed}else{current_obs},
                 &format!("deleted-{op_id}"),
             )?;
         }
         self.store
-            .delete_direct_bidirectional_file(&remote_key, expected, &op_id)?;
+            .delete_direct_bidirectional_file(&remote_key, expected, &op_id, original_tag)?;
         self.remove_baseline_row(path, Some(&op_id))?;
         Ok(true)
     }

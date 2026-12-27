@@ -117,7 +117,7 @@ impl Config{
             _=>bail!("unsupported storage backend"),
         };
         let op=webdav_transport::attach(op,webdav_plan)?;
-        Ok(Store::Remote{op,runtime,multipart,webdav_empty,webdav_trust})
+        Ok(Store::Remote{op,runtime,multipart,webdav_empty,webdav_trust,s3_condition_qualification:Arc::new(std::sync::Mutex::new(S3ConditionQualification::default()))})
     }
 }
 
@@ -192,7 +192,7 @@ impl Multipart{
 async fn conditional_direct_s3_delete(op: &Operator, p: &str, etag: &str) -> Result<()> {
     checked_relative(p)?;
     ensure!(
-        p.starts_with("files/")
+        (p.starts_with("files/")||s3_session_probe_path(p))
             && op.info().scheme() == "s3"
             && op.info().capability().delete_with_if_match
             && remote_full_read::strong_etag(etag),
@@ -215,10 +215,129 @@ async fn conditional_direct_s3_delete(op: &Operator, p: &str, etag: &str) -> Res
         "Direct conditional S3 deletion refused or outcome unknown; retain pending operation",
     )
 }
+// A conditional S3 write binds mutation to the original observation.
+// Never refresh the tag, retry a conditional completion, or fall back to a plain PUT.
+pub(crate) fn s3_session_probe_path(p:&str)->bool{
+    p.strip_prefix(".cloudsync-direct/s3-condition-probe/").and_then(|p|p.strip_suffix("/object"))
+        .is_some_and(|id|id.len()==32&&id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)))
+}
+async fn conditional_direct_s3_publish(op:&Operator,p:&str,source:&Path,
+    desired:&crate::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool)->Result<Option<String>>{
+    checked_relative(p)?;
+    let info=op.info();let caps=info.capability();
+    let owned_archive=p.strip_prefix(".cloudsync-direct/bidirectional-archive/").is_some_and(|leaf|
+        leaf.strip_prefix("previous-").or_else(||leaf.strip_prefix("deleted-")).is_some_and(|id|
+            id.len()==32&&id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c))));
+    ensure!((p.starts_with("files/")||owned_archive&&prior.is_none()||probe&&s3_session_probe_path(p))&&info.scheme()=="s3"&&caps.read_with_if_match
+        &&match prior{Some(tag)=>caps.write_with_if_match&&remote_full_read::strong_etag(tag),
+                      None=>caps.write_with_if_not_exists},"Direct S3 native conditional write unavailable; preserve pending operation");
+    let transport=reqwest013::Client::builder().no_proxy()
+        .redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never())
+        .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(60)).http1_only().build()?;
+    let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(transport));
+    let isolated=op.clone().with_context(opendal::OperationContext::new().with_http_transport(transport));
+    let result=async{
+        let mut source=tokio::fs::File::open(source).await?;
+        ensure!(source.metadata().await?.len()==desired.size,"S3 source size changed");
+        let plan=multipart.for_size(desired.size)?;
+        let metadata=if desired.size<=plan.part as u64 {
+            let data=read_small_publish_source(&mut source,desired.size).await?;
+            ensure!(crate::model::digest(&data)==desired.digest,"S3 source digest changed");
+            let writer=isolated.write_with(p,data);
+            match prior{Some(tag)=>writer.if_match(tag).await?,None=>writer.if_not_exists(true).await?}
+        }else{
+            let writer=isolated.writer_with(p).chunk(plan.part).concurrent(plan.concurrency);
+            let mut writer=match prior{Some(tag)=>writer.if_match(tag).await?,None=>writer.if_not_exists(true).await?};
+            let transfer=async{
+                let mut buffer=vec![0u8;1024*1024];let mut remaining=desired.size;let mut digest=blake3::Hasher::new();
+                while let Some(n)=read_s3_publish_chunk(&mut source,&mut buffer,&mut remaining).await?{
+                    digest.update(&buffer[..n]);
+                    writer.write(bytes::Bytes::copy_from_slice(&buffer[..n])).await?;
+                }
+                ensure!(digest.finalize().to_hex().as_str()==desired.digest,"S3 multipart source digest changed");
+                Ok::<_,anyhow::Error>(writer.close().await?)
+            }.await;
+            match transfer{
+                Ok(metadata)=>metadata,
+                Err(error)=>{
+                    // Only abort the upload ID owned by this writer; never remove the object.
+                    let abort_confirmed=writer.abort().await.is_ok();
+                    if let Some(notice)=s3_multipart_abort_notice(true,abort_confirmed){eprintln!("{notice}");}
+                    return Err(error)
+                }
+            }
+        };
+        let tag=metadata.etag().filter(|tag|remote_full_read::strong_etag(tag))
+            .context("S3 successful response has no strong publication validator")?.to_owned();
+        Ok::<String,anyhow::Error>(tag)
+    }.await;
+    match result{
+        Ok(tag)=>Ok(Some(tag)),
+        Err(error) if error.downcast_ref::<opendal::Error>().is_some_and(|e|e.kind()==ErrorKind::ConditionNotMatch)=>Ok(None),
+        Err(error)=>Err(error.context("Direct S3 conditional publication outcome unknown; retain pending operation")),
+    }
+}
+#[derive(Default,Debug)]
+pub struct S3ConditionQualification { small:Option<bool>, multipart:Option<bool>, delete:Option<bool> }
+// Prove conditions on this exact authenticated operator, not merely its static backend flags.
+// Unknown/refused service keeps its own synthetic probe evidence, never touches ordinary files.
+async fn qualify_s3_session_conditions(op:&Operator,multipart:bool)->Result<bool>{
+    let info=op.info();let caps=info.capability();
+    ensure!(info.scheme()=="s3"&&caps.stat&&caps.read_with_if_match&&caps.write_with_if_match
+        &&caps.write_with_if_not_exists,"S3 session condition support unavailable");
+    let key=format!(".cloudsync-direct/s3-condition-probe/{}/object",crate::model::new_id());
+    ensure!(s3_session_probe_path(&key),"invalid S3 probe scope");
+    match op.stat(&key).await{
+        Err(e) if e.kind()==ErrorKind::NotFound=>{},
+        _=>bail!("S3 probe namespace not confirmed absent; preserve existing object"),
+    }
+    let temp=tempfile::tempdir()?;
+    let source=temp.path().join("probe");
+    let plan=Multipart{part:5*1024*1024,concurrency:1};
+    let a=b"cloudsync-condition-probe-a";let b=b"cloudsync-condition-probe-b";
+    let alternate=if multipart{vec![0x37u8;5*1024*1024+1]}else{b"cloudsync-condition-probe-c".to_vec()};
+    let id=|bytes:&[u8]|crate::ordinary_file::Identity{size:bytes.len() as u64,digest:crate::model::digest(bytes)};
+    async fn read_tag(op:&Operator,key:&str,want:&crate::ordinary_file::Identity,tag:Option<&str>)->Result<String>{
+        let o=s3_copy_conditional_observed(op,key,want.size,tag,&mut std::io::sink()).await?;
+        ensure!(o.digest==want.digest,"S3 probe bytes changed");
+        o.strong_etag.context("S3 probe did not return a strong validator")
+    }
+    tokio::fs::write(&source,a).await?;
+    let receipt=conditional_direct_s3_publish(op,&key,&source,&id(a),None,plan,true).await?.context("S3 probe create refused")?;
+    let tag_a=read_tag(op,&key,&id(a),Some(&receipt)).await?;
+    tokio::fs::write(&source,b).await?;
+    let receipt=conditional_direct_s3_publish(op,&key,&source,&id(b),Some(&tag_a),plan,true).await?.context("S3 exact small condition refused")?;
+    let tag_b=read_tag(op,&key,&id(b),Some(&receipt)).await?;
+    ensure!(tag_a!=tag_b,"S3 probe different content returned identical tag");
+    tokio::fs::write(&source,&alternate).await?;
+    ensure!(conditional_direct_s3_publish(op,&key,&source,&id(&alternate),None,plan,true).await?.is_none(),"S3 occupied conditional creation not enforced");
+    ensure!(read_tag(op,&key,&id(b),Some(&tag_b)).await?==tag_b,"S3 occupied probe predecessor changed");
+    ensure!(conditional_direct_s3_publish(op,&key,&source,&id(&alternate),Some(&tag_a),plan,true).await?.is_none(),"S3 stale conditional replacement not enforced");
+    ensure!(read_tag(op,&key,&id(b),Some(&tag_b)).await?==tag_b,"S3 stale probe predecessor changed");
+    let receipt=conditional_direct_s3_publish(op,&key,&source,&id(&alternate),Some(&tag_b),plan,true).await?.context("S3 exact conditional replacement refused")?;
+    let tag_c=read_tag(op,&key,&id(&alternate),Some(&receipt)).await?;
+    ensure!(tag_c!=tag_b&&tag_c!=tag_a,"S3 probe differing content reused a validator");
+    // Publication proof is independent of permission to delete. Only the
+    // exact own synthetic probe is eligible for the stale-delete oracle.
+    let deletion=async {
+        ensure!(caps.delete_with_if_match,"S3 conditional delete unsupported");
+        let stale=conditional_direct_s3_delete(op,&key,&tag_b).await;
+        ensure!(stale.is_err_and(|e|e.downcast_ref::<opendal::Error>().is_some_and(|e|e.kind()==ErrorKind::ConditionNotMatch)),
+            "S3 stale conditional delete not proved refused");
+        ensure!(read_tag(op,&key,&id(&alternate),Some(&tag_c)).await?==tag_c,"S3 stale delete changed probe");
+        conditional_direct_s3_delete(op,&key,&tag_c).await?;
+        match op.stat(&key).await{
+            Err(e) if e.kind()==ErrorKind::NotFound=>Ok(()),
+            _=>bail!("S3 exact probe cleanup not proved"),
+        }
+    }.await;
+    if deletion.is_err(){eprintln!("SYNC S3 CONDITIONAL DELETE UNQUALIFIED; synthetic probe retained when present");}
+    Ok(deletion.is_ok())
+}
 #[derive(Clone)]
 pub enum Store{
     Local(PathBuf),
-    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,multipart:Option<Multipart>,webdav_empty:Option<Arc<webdav_empty::EmptyCollection>>,webdav_trust:Option<(String,bool)>},
+    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,multipart:Option<Multipart>,webdav_empty:Option<Arc<webdav_empty::EmptyCollection>>,webdav_trust:Option<(String,bool)>,s3_condition_qualification:Arc<std::sync::Mutex<S3ConditionQualification>>},
     Sftp(Arc<Sftp>),
     Ftp(Arc<Ftp>),
 }
@@ -1321,6 +1440,48 @@ impl Store{
     /// completion and equal length are not evidence of the current body.
     /// This full read verifies observed bytes, not a write CAS or protection
     /// from a writer after our final observation.
+    pub(crate) fn supports_direct_s3_conditional_publish(&self,prior:Option<&str>,size:u64)->bool{
+        let Self::Remote{op,runtime,multipart:Some(plan),s3_condition_qualification,..}=self else{return false};
+        let info=op.info();let caps=info.capability();
+        if !(info.scheme()=="s3"&&caps.read_with_if_match&&match prior{
+            Some(tag)=>caps.write_with_if_match&&remote_full_read::strong_etag(tag),None=>caps.write_with_if_not_exists}){return false}
+        let Ok(plan)=plan.for_size(size) else{return false};
+        let large=size>plan.part as u64;
+        let Ok(mut qualification)=s3_condition_qualification.lock() else{return false};
+        if qualification.small.is_none(){
+            match runtime.block_on(qualify_s3_session_conditions(op,false)){
+                Ok(delete)=>{qualification.small=Some(true);qualification.delete=Some(delete);}
+                Err(_)=>{qualification.small=Some(false);qualification.delete=Some(false);}
+            }
+        }
+        if qualification.small!=Some(true){return false}
+        if !large{return true}
+        if qualification.multipart.is_none(){
+            match runtime.block_on(qualify_s3_session_conditions(op,true)){
+                Ok(delete)=>{qualification.multipart=Some(true);if !delete{qualification.delete=Some(false);}}
+                Err(_)=>{qualification.multipart=Some(false);}
+            }
+        }
+        qualification.multipart==Some(true)
+    }
+    pub(crate) fn supports_direct_s3_conditional_delete(&self)->bool{
+        if !self.supports_direct_s3_conditional_publish(None,0){return false}
+        let Self::Remote{s3_condition_qualification,..}=self else{return false};
+        s3_condition_qualification.lock().is_ok_and(|q|q.delete==Some(true))
+    }
+    pub(crate) fn direct_s3_conditional_publish(&self,p:&str,source:&Path,
+        desired:&crate::ordinary_file::Identity,prior:Option<&str>)->Result<Option<String>>{
+        ensure!(self.supports_direct_s3_conditional_publish(prior,desired.size),"S3 endpoint conditional semantics not qualified; preserve objects");
+        let Self::Remote{op,runtime,multipart:Some(multipart),..}=self else{bail!("S3 conditional publication unavailable")};
+        runtime.block_on(conditional_direct_s3_publish(op,p,source,desired,prior,*multipart,false))
+    }
+    pub(crate) fn verify_direct_s3_receipt(&self,p:&str,desired:&crate::ordinary_file::Identity,tag:&str)->Result<DirectRemoteObservation>{
+        let Self::Remote{op,runtime,..}=self else{bail!("S3 receipt verification unavailable")};
+        ensure!(op.info().scheme()=="s3"&&remote_full_read::strong_etag(tag),"S3 actual strong publication receipt required");
+        let observed=runtime.block_on(s3_copy_conditional_observed(op,p,desired.size,Some(tag),&mut std::io::sink()))?;
+        ensure!(observed.digest==desired.digest&&observed.strong_etag.as_deref()==Some(tag),"S3 publication receipt no longer matches exact bytes");
+        Ok(DirectRemoteObservation{identity:desired.clone(),strong_etag:observed.strong_etag,modified:observed.modified,local_file_id:None})
+    }
     pub(crate) fn direct_s3_published_stamp(&self,p:&str,expected:&crate::ordinary_file::Identity)->Result<Stat>{
         let Self::Remote{op,runtime,..}=self else{bail!("Direct S3 readback unavailable")};
         ensure!(op.info().scheme()=="s3"&&p.strip_prefix("files/").is_some_and(|v|!v.is_empty()),"Direct S3 readback scope unavailable");
@@ -1974,7 +2135,7 @@ async fn s3_copy_conditional_observed(
         );
     }
     if size == 0 || strong.is_none() || !op.info().capability().read_with_if_match {
-        let obs = remote_full_read::copy_observed(op, path, size, out).await?;
+        let obs = remote_full_read::copy_observed_bound(op, path, size, expected_strong_etag, out).await?;
         if let Some(exp) = expected_strong_etag {
             ensure!(
                 obs.strong_etag.as_deref() == Some(exp),
@@ -2139,7 +2300,7 @@ impl Store{
         ensure!(st.file&&st.size==expected.identity.size,"remote file size changed after download: {p}");
         Ok(DirectRemoteObservation{identity,strong_etag:None,modified:st.modified,local_file_id:expected.local_file_id.clone()})
     }
-    pub(crate) fn delete_direct_bidirectional_file(&self,p:&str,expected:&crate::ordinary_file::Identity,op_id:&str)->Result<()>{
+    pub(crate) fn delete_direct_bidirectional_file(&self,p:&str,expected:&crate::ordinary_file::Identity,op_id:&str,original_tag:Option<&str>)->Result<()>{
         checked_relative(p)?;
         ensure!(p.starts_with("files/"),"Direct bidirectional delete outside files namespace");
         let _=self.sftp_validate_mapped_relative(p)?;
@@ -2166,13 +2327,16 @@ impl Store{
             Self::Remote{op,runtime,..}=>{
                 let scheme=op.info().scheme();
                 ensure!(scheme=="s3","Direct WebDAV delete requires provider-qualified strong version semantics; preserve remote object");
+                ensure!(self.supports_direct_s3_conditional_delete(),"Direct S3 deletion provider not qualified");
+                let original=original_tag.context("original S3 scan tag missing; preserve object")?;
                 runtime.block_on(async{
-                    // Keep latest external W29 S3 bounded conditional range read.
-                    let obs=s3_copy_conditional_observed(op,p,expected.size,None,&mut std::io::sink()).await
+                    // Keep latest external W29 bounded conditional range read, bound to original scan tag.
+                    let obs=s3_copy_conditional_observed(op,p,expected.size,Some(original),&mut std::io::sink()).await
                         .with_context(||format!("verify S3 object before delete: {p}"))?;
                     ensure!(obs.digest==expected.digest,"remote content changed before delete; preserving remote object: {p}");
                     let tag=obs.strong_etag.as_deref().context("Direct S3 strong version unavailable; preserve remote object")?;
-                    conditional_direct_s3_delete(op,p,tag).await?;
+                    ensure!(tag==original,"S3 original deletion validator changed");
+                    conditional_direct_s3_delete(op,p,original).await?;
                     Ok::<_,anyhow::Error>(())
                 })?;
                 ensure!(self.stat(p)?.is_none(),"remote object still present after delete: {p}");
@@ -2205,9 +2369,9 @@ fn generic_webdav_direct_delete_refuses_before_any_request(){
         ("root","/fixture".to_owned()),
     ].into_iter().map(|(k,v)|(k.to_owned(),v))).unwrap();
     drop(guard);
-    let store=Store::Remote{op,runtime:runtime.clone(),multipart:None,webdav_empty:None,webdav_trust:None};
+    let store=Store::Remote{op,runtime:runtime.clone(),multipart:None,webdav_empty:None,webdav_trust:None,s3_condition_qualification:Default::default()};
     let expected=crate::ordinary_file::Identity{size:5,digest:crate::model::digest(b"owned")};
-    let error=store.delete_direct_bidirectional_file("files/item",&expected,"0123456789abcdef0123456789abcdef").unwrap_err();
+    let error=store.delete_direct_bidirectional_file("files/item",&expected,"0123456789abcdef0123456789abcdef",None).unwrap_err();
     assert!(error.to_string().contains("provider-qualified strong version semantics"));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst),0);
     stop.send(()).unwrap();runtime.block_on(server).unwrap();
@@ -2779,6 +2943,122 @@ fn standard_s3_conditional_delete_preserves_replaced_object_and_exact_match_remo
  // Keep the independent neighbor in the disposable server for owner evidence;
  // no recursive cleanup. External observer must prove actual DELETE conditions
  // and 412/204 (absent rejection may be 404/412), not just local error mapping.
+}
+#[test]
+#[ignore = "requires disposable standard loopback S3 fixture"]
+fn standard_s3_conditional_publication_preserves_predecessor_for_put_and_multipart(){
+ use futures_util::StreamExt;
+ let required=|n:&str|std::env::var(n).expect("owned S3 fixture input required");
+ let endpoint=required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_ENDPOINT");
+ let addr=endpoint.strip_prefix("http://").expect("literal loopback only").parse::<std::net::SocketAddrV4>().expect("literal IPv4 endpoint");
+ assert_eq!(*addr.ip(),std::net::Ipv4Addr::LOCALHOST);assert_ne!(addr.port(),0);assert_eq!(endpoint,format!("http://{addr}"));
+ let nonce=required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_NONCE");
+ assert_eq!(nonce.len(),32);assert!(nonce.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()));
+ let bucket=format!("dot-preview-{nonce}");let root=format!("/preview-fixture-{nonce}/");
+ for n in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy","AWS_PROFILE","AWS_DEFAULT_PROFILE","AWS_SHARED_CREDENTIALS_FILE","AWS_CONFIG_FILE","AWS_SESSION_TOKEN","AWS_SECURITY_TOKEN","AWS_WEB_IDENTITY_TOKEN_FILE","AWS_ROLE_ARN","AWS_CONTAINER_CREDENTIALS_RELATIVE_URI","AWS_CONTAINER_CREDENTIALS_FULL_URI","AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY"]{
+  assert!(std::env::var_os(n).is_none(),"unexpected ambient fixture setting");
+ }
+ let access=required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_ACCESS");let secret=required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_SECRET");
+ assert!(!access.is_empty()&&!secret.is_empty());
+ let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+ let open=||{
+  let http=reqwest013::Client::builder().no_proxy().redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never())
+   .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15)).http1_only().build().unwrap();
+  let op=Operator::from_iter::<opendal::services::S3>([
+   ("endpoint",endpoint.clone()),("bucket",bucket.clone()),("root",root.clone()),
+   ("region","us-east-1".into()),("access_key_id",access.clone()),("secret_access_key",secret.clone()),
+   ("disable_config_load","true".into()),("disable_ec2_metadata","true".into()),("enable_virtual_host_style","false".into()),
+  ].into_iter().map(|(k,v)|(k.to_owned(),v))).unwrap();
+  let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
+  op.with_context(opendal::OperationContext::new().with_http_transport(transport))
+ };
+ let guard=rt.enter();let a=open();let b=open();drop(guard);
+ for op in [&a,&b]{
+  let i=op.info();let cap=i.capability();
+  assert_eq!(i.scheme(),"s3");assert!(cap.stat&&cap.read_with_if_match&&cap.write_with_if_match&&cap.write_with_if_not_exists&&cap.delete_with_if_match,"native conditional delete capability unavailable");
+ }
+ assert!(rt.block_on(qualify_s3_session_conditions(&a,false)).expect("actual small write qualification failed"),"actual stale and exact conditional DELETE not proved");
+ assert!(rt.block_on(qualify_s3_session_conditions(&a,true)).expect("actual multipart write qualification failed"),"actual multipart-probe conditional DELETE not proved");
+ let object="files/conditional-publication/object";let neighbor="files/conditional-publication/neighbor";
+ let empty_key="files/conditional-publication/empty";
+ let empty_temp=tempfile::NamedTempFile::new().unwrap();
+ let empty=crate::ordinary_file::Identity{size:0,digest:crate::model::digest(b"")};
+ let empty_tag=rt.block_on(conditional_direct_s3_publish(&a,empty_key,empty_temp.path(),&empty,None,Multipart{part:5*1024*1024,concurrency:1},false)).unwrap().expect("empty publication receipt");
+ let empty_result=rt.block_on(s3_copy_conditional_observed(&a,empty_key,0,Some(&empty_tag),&mut std::io::sink())).unwrap();
+ assert_eq!(empty_result.digest,empty.digest);
+ assert_eq!(empty_result.strong_etag.as_deref(),Some(empty_tag.as_str()));
+
+ let initial=b"owned initial bytes";let intervening=b"owned intervening bytes";let candidate=b"owned candidate bytes";let nearby=b"owned unrelated neighbor";
+ fn observed(rt:&tokio::runtime::Runtime,op:&Operator,path:&str,expected:&[u8])->String{
+  let m=rt.block_on(op.stat(path)).unwrap();assert!(m.is_file());assert_eq!(m.content_length(),expected.len() as u64);
+  let etag=m.etag().expect("strong observed ETag required").to_owned();assert!(s3_preview_strong_etag(&etag));
+  let actual=rt.block_on(async{
+   let reader=op.reader_with(path).if_match(&etag).chunk(64*1024).await.unwrap();
+   let stream=reader.into_stream(0..expected.len() as u64).await.unwrap();futures_util::pin_mut!(stream);
+   let mut bytes=Vec::new();
+   while let Some(chunk)=stream.next().await{
+    let b=chunk.unwrap();assert!(bytes.len().checked_add(b.len()).is_some_and(|n|n<=expected.len()));
+    for part in b{bytes.extend_from_slice(&part);}
+   }
+   bytes
+  });
+  assert_eq!(actual,expected);
+  let after=rt.block_on(op.stat(path)).unwrap();assert_eq!(after.etag(),Some(etag.as_str()));assert_eq!(after.content_length(),expected.len() as u64);
+  etag
+ }
+ let temp=tempfile::tempdir().unwrap();let source=temp.path().join("source");
+ let plan=Multipart{part:5*1024*1024,concurrency:2};
+ let put=|data:&[u8],prior:Option<&str>|{
+  fs::write(&source,data).unwrap();
+  let desired=crate::ordinary_file::Identity{size:data.len() as u64,digest:crate::model::digest(data)};
+  rt.block_on(conditional_direct_s3_publish(&a,object,&source,&desired,prior,plan,false)).unwrap()
+ };
+ let initial_receipt=put(initial,None).expect("initial receipt");
+ rt.block_on(async{b.write_with(neighbor,nearby.to_vec()).if_not_exists(true).await}).unwrap();
+ let first=observed(&rt,&a,object,initial);assert_eq!(first,initial_receipt);
+ let neighbor_etag=observed(&rt,&b,neighbor,nearby);
+ rt.block_on(async{b.write_with(object,intervening.to_vec()).if_match(&first).await}).unwrap();
+ let changed=observed(&rt,&b,object,intervening);assert_ne!(first,changed);
+ assert!(put(candidate,Some(&first)).is_none());
+ assert!(put(candidate,None).is_none());
+ assert_eq!(observed(&rt,&a,object,intervening),changed);
+ let receipt=put(candidate,Some(&changed)).expect("small replacement receipt");
+ let next=observed(&rt,&a,object,candidate);assert_eq!(next,receipt);
+ rt.block_on(async{b.write_with(object,intervening.to_vec()).if_match(&next).await}).unwrap();
+ let changed_again=observed(&rt,&b,object,intervening);
+ let large=vec![0x5au8;11*1024*1024];
+ assert!(put(&large,Some(&next)).is_none(),"multipart completion must preserve successor");
+ assert_eq!(observed(&rt,&a,object,intervening),changed_again);
+ assert!(put(&large,None).is_none(),"multipart creation must not replace occupied destination");
+ assert_eq!(observed(&rt,&a,object,intervening),changed_again);
+ let receipt=put(&large,Some(&changed_again)).expect("multipart receipt");
+ let actual_tag=observed(&rt,&a,object,&large);assert_eq!(actual_tag,receipt);
+ // Distinct multipart layouts produce a distinguishable S3 version even
+ // when application bytes are equal. A stale receipt must not adopt it.
+ let exact_large=crate::ordinary_file::Identity{size:large.len() as u64,digest:crate::model::digest(&large)};
+ let alternate_plan=Multipart{part:6*1024*1024,concurrency:1};
+ fs::write(&source,&large).unwrap();
+ let newer=rt.block_on(conditional_direct_s3_publish(&b,object,&source,&exact_large,Some(&receipt),alternate_plan,false)).unwrap().expect("alternate multipart response receipt");
+ assert_ne!(newer,receipt,"fixture needs distinguishable equal-content revisions");
+ assert_eq!(observed(&rt,&b,object,&large),newer);
+ assert!(rt.block_on(s3_copy_conditional_observed(&a,object,exact_large.size,Some(&receipt),&mut std::io::sink())).is_err(),"stale receipt adopted equal bytes");
+ let confirmed=rt.block_on(s3_copy_conditional_observed(&a,object,exact_large.size,Some(&newer),&mut std::io::sink())).unwrap();
+ assert_eq!(confirmed.digest,exact_large.digest);
+ assert_eq!(confirmed.strong_etag.as_deref(),Some(newer.as_str()));
+ assert!(rt.block_on(conditional_direct_s3_delete(&a,object,&receipt)).is_err(),"stale original tag must not delete distinct equal-byte revision");
+ assert_eq!(observed(&rt,&b,object,&large),newer);
+
+ let archive=format!(".cloudsync-direct/bidirectional-archive/previous-{nonce}");
+ fs::write(&source,nearby).unwrap();
+ let archived=crate::ordinary_file::Identity{size:nearby.len() as u64,digest:crate::model::digest(nearby)};
+ let archive_receipt=rt.block_on(conditional_direct_s3_publish(&a,&archive,&source,&archived,None,plan,false)).unwrap().expect("archive receipt");
+ let archive_tag=observed(&rt,&a,&archive,nearby);assert_eq!(archive_tag,archive_receipt);
+ fs::write(&source,candidate).unwrap();
+ let other=crate::ordinary_file::Identity{size:candidate.len() as u64,digest:crate::model::digest(candidate)};
+ assert!(rt.block_on(conditional_direct_s3_publish(&a,&archive,&source,&other,None,plan,false)).unwrap().is_none());
+ assert!(rt.block_on(conditional_direct_s3_publish(&a,&archive,&source,&other,Some(&archive_tag),plan,false)).is_err());
+ assert_eq!(observed(&rt,&a,&archive,nearby),archive_tag);
+ assert_eq!(observed(&rt,&b,neighbor,nearby),neighbor_etag);
 }
 #[path="s3_preview_read_bridge.rs"] pub(crate) mod s3_preview_read_bridge;
 
