@@ -31,6 +31,8 @@ using System.Runtime.InteropServices;
 public static class A3Window {
  [StructLayout(LayoutKind.Sequential)] public struct RECT {public int Left,Top,Right,Bottom;}
  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h,int attribute,out RECT rect,int size);
+ [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out RECT rect);
+ [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int mode);
  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -41,41 +43,103 @@ public static class A3Window {
 }
 "@
 [void][A3Window]::SetThreadDpiAwarenessContext([IntPtr](-4))
-function Normal([string]$p){if($p.StartsWith('\\?\')){$p=$p.Substring(4)};return [IO.Path]::GetFullPath($p).TrimEnd('\')}
-function WaitActual([scriptblock]$Probe,[int]$Seconds=10){
+function Normal([string]$p){if([string]::IsNullOrWhiteSpace($p)){return ''};if($p.StartsWith('\\?\')){$p=$p.Substring(4)};return [IO.Path]::GetFullPath($p).TrimEnd('\')}
+function ShellCensus([string]$Phase){
+ $win=@();foreach($w in $shell.Windows()){
+  try{$h=[IntPtr]([int64]$w.HWND);$pidValue=[uint32]0;[void][A3Window]::GetWindowThreadProcessId($h,[ref]$pidValue);$cls=New-Object Text.StringBuilder 128;[void][A3Window]::GetClassName($h,$cls,128)
+      $win+=@{hwnd=("{0:X}" -f $h.ToInt64());pid=$pidValue;class=$cls.ToString()}}
+  catch{}
+ }
+ $processes=@(Get-Process explorer -ErrorAction SilentlyContinue|ForEach-Object{@{pid=$_.Id;session=$_.SessionId}})
+ $diag=@{phase=$Phase;observerPid=$PID;observerSession=(Get-Process -Id $PID).SessionId;explorers=$processes;windows=$win;ownedHwnd=("{0:X}" -f $ownedHwnd.ToInt64());ownedPid=$ownedPid}
+ Write-Host ("A3_OBSERVER_CENSUS "+($diag|ConvertTo-Json -Compress -Depth 5))
+}
+function WaitActual([scriptblock]$Probe,[int]$Seconds,[string]$Phase){
+ Write-Host "A3_OBSERVER_PHASE begin=$Phase deadlineSeconds=$Seconds"
  $until=[DateTime]::UtcNow.AddSeconds($Seconds)
- do {$r=& $Probe;if($r){return $r};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $until)
- throw 'Actual Explorer state not observed before deadline'
+ do{try{$r=& $Probe;if($r){Write-Host "A3_OBSERVER_PHASE pass=$Phase";return $r}}catch [Runtime.InteropServices.COMException]{}catch [Windows.Automation.ElementNotAvailableException]{}
+  Start-Sleep -Milliseconds 100
+ }while([DateTime]::UtcNow -lt $until)
+ ShellCensus $Phase
+ throw "Actual Explorer state not observed: $Phase"
 }
 $shell=New-Object -ComObject Shell.Application
 $window=$null;$ownedHwnd=[IntPtr]::Zero;$ownedPid=[uint32]0
+function ActualFolder($Candidate,$Folder){
+ try{
+  $actual=[string]$Candidate.Document.Folder.Self.Path
+  $url=[uri]$Candidate.LocationURL
+  return ($url.IsFile -and (Normal $actual) -eq (Normal $Folder) -and (Normal $url.LocalPath) -eq (Normal $Folder))
+ }catch{return $false}
+}
+function ControlPanelHost($Candidate){
+ try{return ([string]$Candidate.FullName -ieq (Join-Path $env:WINDIR 'explorer.exe') -and [string]$Candidate.Document.Folder.Self.Path -like '::{26EE0668-A00A-44D7-9371-BEB064C98683}*')}catch{return $false}
+}
 function CurrentWindow($Folder){
  if(!$window -or [IntPtr]([int64]$window.HWND) -ne $ownedHwnd){throw 'Explorer HWND changed'}
  $class=New-Object Text.StringBuilder 128
  [void][A3Window]::GetClassName($ownedHwnd,$class,128)
  $p=[uint32]0;[void][A3Window]::GetWindowThreadProcessId($ownedHwnd,[ref]$p)
  if($class.ToString() -ne 'CabinetWClass' -or $p -ne $ownedPid){throw 'Explorer window identity changed'}
- try{$path=[string]$window.Document.Folder.Self.Path;if(!$path){return $false};return ((Normal $path) -eq (Normal $Folder))}catch [Runtime.InteropServices.COMException]{return $false}
+ return (ActualFolder $window $Folder)
 }
 function GoFolder($Folder){
  if(!$window){
   $before=@($shell.Windows()|ForEach-Object{[int64]$_.HWND})
-  # /n requests a new window; never reuse an existing window.
-  Start-Process explorer.exe -ArgumentList @('/n,',('"{0}"' -f $Folder))
-  $script:window=WaitActual { @($shell.Windows()|Where-Object{[int64]$_.HWND -notin $before -and (Normal $_.Document.Folder.Self.Path) -eq (Normal $Folder)})|Select-Object -First 1 } 10
+  # W29 actually observed this new exact host + Navigate2 path. Never take
+  # over any pre-existing window, even if it happens to show the same folder.
+  Start-Process -WindowStyle Normal -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList 'shell:ControlPanelFolder'
+  $browser=WaitActual {
+   $matches=@($shell.Windows()|Where-Object{[int64]$_.HWND -notin $before -and (ControlPanelHost $_)})
+   if($matches.Count-gt1){throw 'More than one new matching ControlPanel shell host; hold'}
+   if($matches.Count-eq1){return $matches[0]}
+  } 18 'new-ControlPanel-COM-host'
+  $browserHwnd=[int64]$browser.HWND
+  if($browserHwnd-in$before -or !(ControlPanelHost $browser)){throw 'New ControlPanel host changed before Navigate2'}
+  try{
+   $browser.Navigate2($Folder)
+   $script:window=WaitActual {
+    $matches=@($shell.Windows()|Where-Object{[int64]$_.HWND -notin $before -and [string]$_.FullName -ieq (Join-Path $env:WINDIR 'explorer.exe') -and (ActualFolder $_ $Folder)})
+    if($matches.Count-gt1){throw 'More than one new matching synthetic Explorer window; hold'}
+    if($matches.Count-eq1){return $matches[0]}
+   } 18 'new-owned-folder-Navigate2-LocationURL'
+  }finally{if((!$window -or $window.HWND-ne$browserHwnd) -and [int64]$browser.HWND-eq$browserHwnd -and $browserHwnd-notin$before -and (ControlPanelHost $browser)){$browser.Quit()}}
   $script:ownedHwnd=[IntPtr]([int64]$window.HWND)
   [void][A3Window]::GetWindowThreadProcessId($ownedHwnd,[ref]$script:ownedPid)
- }elseif(!(CurrentWindow $Folder)){ $window.Navigate2($Folder);[void](WaitActual {CurrentWindow $Folder} 8) }
+  if(!$ownedPid){throw 'Owned Explorer PID absent'}
+  ShellCensus 'new-owned-folder-window'
+ }elseif(!(CurrentWindow $Folder)){ $window.Navigate2($Folder);[void](WaitActual {CurrentWindow $Folder} 12 'owned-window-Navigate2-LocationURL') }
  if(!(CurrentWindow $Folder)){throw 'Actual Explorer folder differs'}
 }
-function Shoot($Folder,$Names,$Stage,$Label,$Mode,$Size){
+function CaptureOwnedWindow($Folder,[string]$Leaf){
+ if(!(CurrentWindow $Folder)){throw 'Wrong owned folder before PrintWindow'}
+ $r=New-Object A3Window+RECT
+ if(![A3Window]::GetWindowRect($ownedHwnd,[ref]$r)){throw 'Owned Explorer bounds unavailable'}
+ $width=$r.Right-$r.Left;$height=$r.Bottom-$r.Top
+ if($width-lt640 -or $height-lt480 -or $width-gt8192 -or $height-gt8192){throw 'Actual window geometry outside capture bounds'}
+ $png=Join-Path $control $Leaf
+ if(Test-Path -LiteralPath $png){throw 'Actual PNG already exists'}
+ $bmp=New-Object Drawing.Bitmap $width,$height
+ try{
+  $g=[Drawing.Graphics]::FromImage($bmp)
+  try{
+   $hdc=$g.GetHdc()
+   try{if(![A3Window]::PrintWindow($ownedHwnd,$hdc,2)){throw 'Actual owned PrintWindow failed'}}
+   finally{$g.ReleaseHdc($hdc)}
+  }finally{$g.Dispose()}
+  if(!(CurrentWindow $Folder)){throw 'Owned window changed during PrintWindow'}
+  $bmp.Save($png,[Drawing.Imaging.ImageFormat]::Png)
+ }finally{$bmp.Dispose()}
+ return @{png=$Leaf;sha256=(Get-FileHash -LiteralPath $png -Algorithm SHA256).Hash;width=$width;height=$height;left=$r.Left;top=$r.Top}
+}
+function ShootQualified($Folder,$Names,$Stage,$Label,$Mode,$Size){
  GoFolder $Folder
  $doc=$window.Document
  $doc.CurrentViewMode=$Mode
  if($Size){$doc.IconSize=$Size}
- [void](WaitActual { (CurrentWindow $Folder) -and [int]$window.Document.CurrentViewMode -eq $Mode -and (!$Size -or [int]$window.Document.IconSize -eq $Size) } 5)
+ [void](WaitActual { (CurrentWindow $Folder) -and [int]$window.Document.CurrentViewMode -eq $Mode -and (!$Size -or [int]$window.Document.IconSize -eq $Size) } 8 "view-$Label-mode-$Mode-size-$Size")
  [void][A3Window]::ShowWindow($ownedHwnd,3);[void][A3Window]::BringWindowToTop($ownedHwnd);[void][A3Window]::SetForegroundWindow($ownedHwnd)
- [void](WaitActual {[A3Window]::GetForegroundWindow() -eq $ownedHwnd} 3)
+ $foregroundObserved=[A3Window]::GetForegroundWindow() -eq $ownedHwnd;Write-Host "A3_OBSERVER_PHASE foreground=$foregroundObserved view=$Label (PrintWindow owned HWND does not require foreground)"
  $ae=[Windows.Automation.AutomationElement]::FromHandle($ownedHwnd)
  $headers=@();$statusVisible=$true;$resizeFailed=$false;$columnSetupFailed=$false;$statusNames=@('Status','Availability status','状态','可用性状态')
  if($Mode -eq 4){
@@ -122,23 +186,33 @@ function Shoot($Folder,$Names,$Stage,$Label,$Mode,$Size){
      if($rows.Count -eq 1){return $rows[0]}
     }catch [Windows.Automation.ElementNotAvailableException]{}
    }
-  } 8
+  } 10 "typed-data-row-$Label-$name"
   $rr=$row.Current.BoundingRectangle
   $rowBounds+=@{name=$name;x=$rr.Left;y=$rr.Top;width=$rr.Width;height=$rr.Height}
   $visible+=$name
  }
- $r=New-Object A3Window+RECT;if([A3Window]::DwmGetWindowAttribute($ownedHwnd,9,[ref]$r,16) -ne 0){throw 'Actual Explorer bounds unavailable'}
- $b=[Windows.Forms.Screen]::FromHandle($ownedHwnd).Bounds
- # Maximized Win32 window may extend invisible borders; crop to physical screen.
- $left=[Math]::Max($r.Left,$b.Left);$top=[Math]::Max($r.Top,$b.Top);$width=[Math]::Min($r.Right,$b.Right)-$left;$height=[Math]::Min($r.Bottom,$b.Bottom)-$top
- if($width -lt 640 -or $height -lt 480){throw 'Actual visible desktop too small'}
- foreach($rowRect in $rowBounds){if([Math]::Min($rowRect.x+$rowRect.width,$left+$width)-le[Math]::Max($rowRect.x,$left) -or [Math]::Min($rowRect.y+$rowRect.height,$top+$height)-le[Math]::Max($rowRect.y,$top)){throw "Actual data row outside captured window: $($rowRect.name)"}}
- Start-Sleep -Milliseconds 100
- if([A3Window]::GetForegroundWindow() -ne $ownedHwnd -or !(CurrentWindow $Folder)){throw 'Explorer lost foreground before screenshot'}
- $png=Join-Path $control "$Stage-$Label.png";$bmp=New-Object Drawing.Bitmap $width,$height;$g=[Drawing.Graphics]::FromImage($bmp)
- try{$g.CopyFromScreen($left,$top,0,0,[Drawing.Size]::new($width,$height));$bmp.Save($png,[Drawing.Imaging.ImageFormat]::Png)}finally{$g.Dispose();$bmp.Dispose()}
- if([A3Window]::GetForegroundWindow() -ne $ownedHwnd -or !(CurrentWindow $Folder)){throw 'Explorer lost foreground during screenshot'}
- return @{png=[IO.Path]::GetFileName($png);sha256=(Get-FileHash -LiteralPath $png -Algorithm SHA256).Hash;view=[int]$doc.CurrentViewMode;iconSize=[int]$doc.IconSize;visible=$visible;headers=$headers;rowBounds=$rowBounds;statusVisible=$statusVisible;resizeFailed=$resizeFailed;columnSetupFailed=$columnSetupFailed;window=("{0:X}" -f $ownedHwnd.ToInt64());pid=$ownedPid;width=$width;height=$height}
+ if(!(CurrentWindow $Folder)){throw 'Wrong owned folder before actual capture'}
+ $image=CaptureOwnedWindow $Folder "$Stage-$Label.png"
+ foreach($rowRect in $rowBounds){
+  if([Math]::Min($rowRect.x+$rowRect.width,$image.left+$image.width)-le[Math]::Max($rowRect.x,$image.left) -or [Math]::Min($rowRect.y+$rowRect.height,$image.top+$image.height)-le[Math]::Max($rowRect.y,$image.top)){
+   throw "Actual data row outside captured window: $($rowRect.name)"
+  }
+ }
+ return @{png=$image.png;sha256=$image.sha256;view=[int]$doc.CurrentViewMode;iconSize=[int]$doc.IconSize;visible=$visible;headers=$headers;rowBounds=$rowBounds;statusVisible=$statusVisible;resizeFailed=$resizeFailed;columnSetupFailed=$columnSetupFailed;window=("{0:X}" -f $ownedHwnd.ToInt64());pid=$ownedPid;width=$image.width;height=$image.height;captureMethod='actual-owned-PrintWindow';foregroundObserved=$foregroundObserved}
+}
+function Shoot($Folder,$Names,$Stage,$Label,$Mode,$Size){
+ try{return (ShootQualified $Folder $Names $Stage $Label $Mode $Size)}
+ catch{
+  $failure=$_
+  ShellCensus "failed-$Label"
+  try{
+   if($window -and (CurrentWindow $Folder)){
+    $negative=CaptureOwnedWindow $Folder "$Stage-$Label-negative.png"
+    Write-Host ("A3_NEGATIVE_ACTUAL_WINDOW "+($negative|ConvertTo-Json -Compress))
+   }
+  }catch{Write-Warning 'Owned negative window capture unavailable'}
+  throw $failure
+ }
 }
 $oldEnv=@{}
 foreach($name in @('CLOUDSYNC_CFAPI_TEST','CLOUDSYNC_EXPLORER_TEST','CLOUDSYNC_DESKTOP_ICON_EXE','CLOUDSYNC_A3_CONTROL','CLOUDSYNC_A3_NONCE')){$oldEnv[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}

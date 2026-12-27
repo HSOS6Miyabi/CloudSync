@@ -1,0 +1,92 @@
+name: One observer-only reuse of delivered x64 stable glyph fixture
+on:
+  push:
+    branches: ['review/hosted-delivered-stable-observer-reuse-r1']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fresh-delivered-observer-only:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-delivered-stable-observer-reuse-r1' && github.event_name == 'push' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Reuse exact already built Release integration fixture without recompiling
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          #requires -Version 7.4
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:GITHUB_ACTIONS-cne'true' -or (git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or (git rev-parse HEAD^).Trim()-cne'25a66bd9f16054f7903d9335dc530c8d9f91fc2a'){throw 'Observer-only correction over exact compiled fixture required'}
+          $expected=@('.github/workflows/hosted-delivered-stable-observer-reuse.yml','tests/windows-explorer-a3-capture.ps1','tests/windows-machine-delivered-stable-glyphs.ps1')
+          $delta=@(git diff --name-only HEAD^ HEAD)
+          if($delta.Count-ne$expected.Count -or @($delta|Where-Object{$_-cnotin$expected}).Count -or @(git status --porcelain --untracked-files=all).Count){throw 'Unexpected product or compiled fixture change'}
+          $repo='HSOS6Miyabi/CloudSync'
+          $run=gh api "repos/$repo/actions/runs/52136076219"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or $run.id-ne52136076219 -or $run.head_sha-cne'25a66bd9f16054f7903d9335dc530c8d9f91fc2a' -or $run.status-cne'completed' -or $run.conclusion-cne'failure' -or $run.run_attempt-ne1){throw 'Original fixture run lineage differs'}
+          $j=gh api "repos/$repo/actions/runs/52136076219/jobs"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or @($j.jobs|Where-Object{$_.id-eq161213866957 -and $_.name-ceq'test-only-release' -and $_.conclusion-ceq'success'}).Count-ne1 -or @($j.jobs|Where-Object{$_.id-eq161220918122 -and $_.name-ceq'fresh-delivered-visual' -and $_.conclusion-ceq'failure'}).Count-ne1){throw 'Original fixture/observer outcome differs'}
+          $a=gh api "repos/$repo/actions/artifacts/17987227139"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or $a.id-ne17987227139 -or $a.name-cne'delivered-stable-glyphs-fixture' -or $a.expired -or $a.size_in_bytes-ne11215871 -or $a.digest-cne'sha256:657dc1211ac9ce99e55ec966b1002a95abddc5d5ead1140d25428fd473616975' -or $a.workflow_run.id-ne52136076219){throw 'Exact compiled integration artifact differs'}
+          $owned=Join-Path $env:RUNNER_TEMP 'delivered-observer-fixture-reuse'
+          if(Test-Path -LiteralPath $owned){throw 'Fresh fixture archive scope required'}
+          [void][IO.Directory]::CreateDirectory($owned)
+          $archive=Join-Path $owned 'exact.zip'
+          gh api "repos/$repo/actions/artifacts/17987227139/zip" > $archive
+          if($LASTEXITCODE-ne0 -or (Get-Item -LiteralPath $archive).Length-ne11215871 -or (Get-FileHash -LiteralPath $archive).Hash-cne'657DC1211AC9CE99E55EC966B1002A95ABDDC5D5EAD1140D25428FD473616975'){throw 'Exact compiled fixture archive differs'}
+          $zip=[IO.Compression.ZipFile]::OpenRead($archive)
+          try{
+            $expected=@('explorer_stable_glyphs.exe','fixture-build.json');$entries=@($zip.Entries)
+            if($entries.Count-ne2 -or @($entries|Where-Object{$_.FullName-cnotin$expected -or $_.Name-cne$_.FullName -or $_.Length-le0 -or $_.Length-gt64MB}).Count -or @($entries.FullName|Select-Object -Unique).Count-ne2){throw 'Compiled fixture archive membership differs'}
+          }finally{$zip.Dispose()}
+          $dst=Join-Path $owned 'integration'
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive,$dst)
+          if((Get-FileHash -LiteralPath (Join-Path $dst 'fixture-build.json')).Hash-cne'C5A80DDAA0FD23D30BD54361EA76403489E9079F0D73C2E0E20F5B6F9937818D' -or (Get-Item -LiteralPath (Join-Path $dst 'fixture-build.json')).Length-ne1075 -or (Get-FileHash -LiteralPath (Join-Path $dst 'explorer_stable_glyphs.exe')).Hash-cne'855673D96C5DAC2C975A695B41BFFC7779F7D397315FE1A9760D0FDB09CDC5E7' -or (Get-Item -LiteralPath (Join-Path $dst 'explorer_stable_glyphs.exe')).Length-ne26370560){throw 'Exact compiled fixture files differ'}
+          Write-Output 'REUSED_EXACT_COMPILED_25A_RELEASE_FIXTURE_NO_REBUILD'
+      - name: Reuse exact prior delivered installer archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          #requires -Version 7.4
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:GITHUB_ACTIONS-cne'true'){throw 'Fresh hosted only'}
+          $repo='HSOS6Miyabi/CloudSync'
+          $run=gh api "repos/$repo/actions/runs/52134169879"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or $run.id-ne52134169879 -or $run.head_sha-cne'8c65de74cc414497ec628c88079ea5cfccf807d9' -or $run.status-cne'completed' -or $run.conclusion-cne'success' -or $run.run_attempt-ne1){throw 'Actual delivered run lineage differs'}
+          $j=gh api "repos/$repo/actions/runs/52134169879/jobs"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or @($j.jobs|Where-Object{$_.id-eq161207780510 -and $_.name-ceq'package' -and $_.conclusion-ceq'success'}).Count-ne1 -or @($j.jobs|Where-Object{$_.name-ceq'fresh-installed-native-paired' -and $_.conclusion-ceq'success'}).Count-ne1){throw 'Original package/install outcome differs'}
+          $a=gh api "repos/$repo/actions/artifacts/17986610123"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or $a.id-ne17986610123 -or $a.name-cne'initial-normal-systemdrive-x64' -or $a.expired -or $a.size_in_bytes-ne250105582 -or $a.digest-cne'sha256:1a7e65dad154666a9b5958bffd8c233b1fbdb1abbf8f1e398688676ec9a762fd' -or $a.workflow_run.id-ne52134169879){throw 'Exact delivered artifact differs'}
+          $owned=Join-Path $env:RUNNER_TEMP 'delivered-stable-package'
+          if(Test-Path -LiteralPath $owned){throw 'Fresh archive scope required'}
+          [void][IO.Directory]::CreateDirectory($owned)
+          $archive=Join-Path $owned 'exact.zip'
+          gh api "repos/$repo/actions/artifacts/17986610123/zip" > $archive
+          if($LASTEXITCODE-ne0 -or (Get-Item -LiteralPath $archive).Length-ne250105582 -or (Get-FileHash -LiteralPath $archive).Hash-cne'1A7E65DAD154666A9B5958BFFD8C233B1FBDB1ABBF8F1E398688676EC9A762FD'){throw 'Delivered archive bytes differ'}
+          $zip=[IO.Compression.ZipFile]::OpenRead($archive)
+          try{
+            $expected=@('CloudSync-Setup-0.1.0-x64.exe','CloudSync-Setup-0.1.0-x64.exe.sha256','build.json');$entries=@($zip.Entries)
+            if($entries.Count-ne3 -or @($entries|Where-Object{$_.FullName-cnotin$expected -or $_.Name-cne$_.FullName -or $_.Length-le0 -or $_.Length-gt400MB}).Count -or @($entries.FullName|Select-Object -Unique).Count-ne3){throw 'Delivered archive membership differs'}
+          }finally{$zip.Dispose()}
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive,(Join-Path $owned 'package'))
+      - name: Actual delivered stable glyphs in four owned Explorer views, observer-only correction
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          ./tests/windows-machine-delivered-stable-glyphs.ps1 -RunDisposableHosted -ExpectedComputerName $env:COMPUTERNAME -ObserverSource $env:GITHUB_SHA -PackageDirectory (Join-Path $env:RUNNER_TEMP 'delivered-stable-package/package') -IntegrationDirectory (Join-Path $env:RUNNER_TEMP 'delivered-observer-fixture-reuse/integration') -EvidenceDirectory (Join-Path $env:RUNNER_TEMP 'delivered-stable-visual-evidence')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: delivered-stable-observer-reuse-actual-evidence
+          path: |
+            ${{ runner.temp }}/delivered-stable-visual-evidence
+            ${{ runner.temp }}/cs-a3-*
+          if-no-files-found: warn
+          retention-days: 7
