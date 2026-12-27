@@ -166,6 +166,16 @@ fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
     Ok(Some(LocalObserved { identity, file_id }))
 }
 
+enum SftpDeleteRecovery { Settled, RolledBack, HoldPending }
+fn classify_sftp_delete_recovery(
+    local_absent: bool, remote: Option<&Identity>, archive: Option<&Identity>, base: Option<&Identity>,
+) -> SftpDeleteRecovery {
+    let Some(base)=base else{return SftpDeleteRecovery::HoldPending};
+    if local_absent&&remote.is_none()&&archive==Some(base){SftpDeleteRecovery::Settled}
+    else if remote==Some(base)&&archive.is_none(){SftpDeleteRecovery::RolledBack}
+    else{SftpDeleteRecovery::HoldPending}
+}
+
 fn conflict_copy_sibling(path: &str, remote_digest: &str) -> Result<String> {
     let short = &remote_digest[..remote_digest.len().min(8)];
     let (dir, leaf) = match path.rsplit_once('/') {
@@ -533,7 +543,25 @@ impl Direct {
                     }
                 }
                 "DELETE_REMOTE" => {
-                    if remote_obs.is_none() && local_obs.is_none() {
+                    if self.store.is_sftp(){
+                        let quarantine=self.store.sftp_delete_quarantine_observation(&remote_key,&row.op_id)?;
+                        match classify_sftp_delete_recovery(local_obs.is_none(),remote_obs.as_ref().map(|r|&r.identity),quarantine.as_ref(),base_id.as_ref()){
+                            SftpDeleteRecovery::Settled=>{
+                                self.remove_baseline_row(&row.path,Some(&row.op_id))?;
+                                "SETTLED"
+                            }
+                            SftpDeleteRecovery::RolledBack=>{
+                                self.mark_journal_state(&row.op_id,"ROLLED_BACK")?;
+                                "ROLLED_BACK"
+                            }
+                            SftpDeleteRecovery::HoldPending=>{
+                                // Keep PENDING across later passes. Otherwise
+                                // Adopt(None) could erase the unqualified baseline.
+                                held_conflicts.insert(row.path.clone());
+                                "HOLD_PENDING"
+                            }
+                        }
+                    }else if remote_obs.is_none() && local_obs.is_none() {
                         self.remove_baseline_row(&row.path, Some(&row.op_id))?;
                         "SETTLED"
                     } else if remote_obs.as_ref().map(|r| &r.identity) == base_id.as_ref() {
@@ -552,7 +580,7 @@ impl Direct {
                     "CONFLICT_HELD"
                 }
             };
-            recovered += 1;
+            if outcome!="HOLD_PENDING"{recovered += 1;}
             println!(
                 "SYNC BIDIRECTIONAL RECOVERY {}",
                 serde_json::json!({
@@ -1661,6 +1689,24 @@ mod tests {
     ) -> Result<Direct> {
         let pre = Direct::preflight_index(root, state, init)?;
         Direct::open_bidirectional(root, state, cfg, init, opts, pre)
+    }
+
+    #[test]
+    fn sftp_delete_recovery_requires_verified_archive_or_intact_predecessor(){
+        let a=Identity{size:3,digest:model::digest(b"old")};
+        let b=Identity{size:3,digest:model::digest(b"new")};
+        assert!(matches!(classify_sftp_delete_recovery(true,None,Some(&a),Some(&a)),SftpDeleteRecovery::Settled));
+        assert!(matches!(classify_sftp_delete_recovery(true,Some(&a),None,Some(&a)),SftpDeleteRecovery::RolledBack));
+        for (local,remote,archive,base) in [
+            (true,None,None,Some(&a)),
+            (true,None,Some(&b),Some(&a)),
+            (true,Some(&b),Some(&a),Some(&a)),
+            (false,None,Some(&a),Some(&a)),
+            (true,Some(&a),Some(&a),Some(&a)),
+            (true,None,None,None),
+        ]{
+            assert!(matches!(classify_sftp_delete_recovery(local,remote,archive,base),SftpDeleteRecovery::HoldPending));
+        }
     }
 
     #[test]
