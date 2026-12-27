@@ -1,0 +1,154 @@
+name: Dedicated B1+B3 machine installer and uninstall recovery acceptance (x64)
+
+on:
+  push:
+    branches:
+      - review/hosted-b1-b3-recovery-08baee4-r1
+
+permissions:
+  contents: read
+
+jobs:
+  build-normal-unsigned:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-b1-b3-recovery-08baee4-r1' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      setup_name: ${{ steps.package.outputs.setup_name }}
+      setup_sha256: ${{ steps.package.outputs.setup_sha256 }}
+      setup_bytes: ${{ steps.package.outputs.setup_bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Run synthetic installer self-tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./tests/windows-machine-installer-smoke.ps1 -SelfTest
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build normal shipping GUI and agent
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S windows -B windows/build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build windows/build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc --features cloudsync/webdav-http3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p wps365-sdk --bin nwafu-captcha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          . ./windows/installer/Assert-TransportCapabilities.ps1
+          Assert-ShippingTransportAgent (Resolve-Path -LiteralPath target/x86_64-pc-windows-msvc/release/cloudsync.exe).Path
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Restore exact WPS helper lockfile dependencies in isolated build input
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./windows/installer/normal-machine-package-stage-guard.ps1
+          $helper = (Resolve-Path -LiteralPath tools/wps-email-login).Path
+          $modules = (Assert-NormalPackageOrdinary (Join-Path $helper 'node_modules') $true).FullName
+          $restore = (New-NormalPackageDirectory (Join-Path $env:RUNNER_TEMP 'wps-runtime-locked-restore')).FullName
+          foreach ($name in 'package.json','package-lock.json') {
+            Copy-NormalPackageFile (Join-Path $helper $name) (Join-Path $restore $name)
+          }
+          $lock = Get-Content -LiteralPath (Join-Path $helper 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
+          $names = @($lock.packages.Keys | Where-Object { $_ })
+          if ($lock.lockfileVersion -ne 3 -or $names.Count -ne 18 -or @($names | Where-Object { $_ -cnotmatch '^node_modules/[a-z0-9][a-z0-9-]*$' }).Count -ne 0) { throw 'Unexpected approved runtime lock topology' }
+          foreach ($key in $names) {
+            if ($lock.packages[$key].resolved -cnotmatch '^https://mirrors\.tencent\.com/npm/' -or $lock.packages[$key].integrity -cnotmatch '^sha512-[A-Za-z0-9+/]+={0,2}$') { throw 'Unpinned runtime package' }
+          }
+          Push-Location $restore
+          try {
+            npm ci --omit=dev --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw 'Locked WPS runtime restore failed' }
+          } finally { Pop-Location }
+          foreach ($key in $names) {
+            $leaf = $key.Substring('node_modules/'.Length)
+            $source = Join-Path $restore $key
+            if ($leaf -ceq 'playwright-core') { continue }
+            Copy-NormalPackageTree $source (Join-Path $modules $leaf)
+          }
+      - name: Build official normal unsigned package
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./windows/installer/build.ps1 -Architecture x64 -AgentPath target/x86_64-pc-windows-msvc/release/cloudsync.exe
+          if (!$?) { throw 'Normal packaging failed' }
+          $setup = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')[0]
+          $side = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')[0]
+          $record = (Get-Content -LiteralPath $side.FullName -Raw).TrimEnd("`r", "`n")
+          if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$')) { throw 'Invalid digest sidecar' }
+          $sha = $Matches[1]
+          "setup_name=$($setup.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "setup_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "setup_bytes=$($setup.Length)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b1-b3-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/installer
+          if-no-files-found: error
+          retention-days: 3
+
+  normal-and-b3-recovery-smoke:
+    needs: build-normal-unsigned
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-b1-b3-recovery-08baee4-r1' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      EXPECTED_SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.setup_name }}
+      EXPECTED_SETUP_SHA256: ${{ needs.build-normal-unsigned.outputs.setup_sha256 }}
+      EXPECTED_SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.setup_bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: b1-b3-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/installer
+      - name: Run B1 normal machine smoke and B3 uninstall/finalizer recovery acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-Item -LiteralPath (Join-Path 'dist/installer' $env:EXPECTED_SETUP_NAME) -Force
+          $sha = $env:EXPECTED_SETUP_SHA256
+          if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha -or $setup.Length -ne [long]$env:EXPECTED_SETUP_BYTES) {
+            throw 'Setup artifact mismatch'
+          }
+          $ev1 = Join-Path $env:RUNNER_TEMP 'b1-smoke-evidence'
+          $b1Passed = $false
+          try {
+            & ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $ev1 *>&1 | ForEach-Object {
+              $line = $_.ToString()
+              if ($line -ceq 'PASS machine smoke only: fixed global install, same-generation reinstall, real census, admission refusals unchanged, normal removal. NOT full release acceptance.') { $b1Passed = $true }
+              if ($line.StartsWith('CS_SETUP_FAILURE') -or $line.StartsWith('CS_GENERATION_PREFLIGHT_DIAGNOSTIC')) { Write-Output $line }
+            }
+          } catch {
+            $files = @(Get-ChildItem -LiteralPath $ev1 -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
+            Write-Output ("CS_B1_EVIDENCE_FILES=" + ($files -join ','))
+            throw "B1 smoke failed"
+          }
+          if (!$b1Passed) { throw 'B1 smoke did not emit PASS marker' }
+          Write-Output 'PASS_B1_NORMAL_MACHINE_SMOKE'
+
+          $ev2 = Join-Path $env:RUNNER_TEMP 'b3-recovery-evidence'
+          $b3Passed = $false
+          & ./tests/windows-machine-b3-recovery-acceptance.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceRoot $ev2 *>&1 | ForEach-Object {
+            $line = $_.ToString()
+            if ($line.StartsWith('CS_B3_STAGE') -or $line -ceq 'PASS_B3_DISPOSABLE_RECOVERY_ALL') { Write-Output $line }
+            if ($line -ceq 'PASS_B3_DISPOSABLE_RECOVERY_ALL') { $b3Passed = $true }
+          }
+          if (!$b3Passed) { throw 'B3 recovery acceptance did not emit PASS marker' }
+          Write-Output 'PASS_B1_AND_B3_HOSTED_ACCEPTANCE'
