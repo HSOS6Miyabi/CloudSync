@@ -624,8 +624,9 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
-extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration,int32_t* retry_safe){
-    if(!retry_safe)return E_INVALIDARG;
+extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration,int32_t* fallback_safe,int32_t* retry_safe){
+    if(!fallback_safe||!retry_safe)return E_INVALIDARG;
+    *fallback_safe=0;
     *retry_safe=0;
     const auto normalized_directory_path=[](const wchar_t* dir,std::wstring& out)->bool{
         if(!dir||!*dir)return false;
@@ -704,10 +705,12 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
             // and GetSyncRootInformationForFolder (0x80070490). Refuse before
             // Register so we never leave an un-queryable ghost registration.
             std::fprintf(stderr,"CloudSync Explorer sync root under AppData is unsupported by Windows StorageProviderSyncRootManager\n");
+            *fallback_safe=1;
             return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
         }
         // Only an established absent mapping and a failure before Register may
         // justify the caller's second attempt after the Cloud Filter attaches.
+        *fallback_safe=1;
         *retry_safe=1;
         operation="open storage folder";
         auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
@@ -737,6 +740,7 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
         // retry or remove a mapping after an ambiguous or mismatching readback.
         // The established strict unregistration path remains the sole removal
         // authority; preserve evidence if current ownership cannot be proved.
+        *fallback_safe=0;
         *retry_safe=0;
         StorageProviderSyncRootManager::Register(info);
         operation="verify registry";
@@ -760,8 +764,8 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
     catch(...){return winrt::to_hresult();}
 }
 extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration){
-    int32_t retry_safe=0;
-    return cs_shell_register_with_outcome(root,identity,len,new_scope_registration,&retry_safe);
+    int32_t fallback_safe=0,retry_safe=0;
+    return cs_shell_register_with_outcome(root,identity,len,new_scope_registration,&fallback_safe,&retry_safe);
 }
 extern "C" int32_t cs_shell_registered(const wchar_t* root){
     try{return registry_root(root_id(root),root)?S_OK:S_FALSE;}
