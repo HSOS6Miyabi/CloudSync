@@ -1,5 +1,6 @@
 #include "agent_line_framer.h"
 #include "agent_exit_drain_contract.h"
+#include "pause_marker_contract.h"
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -156,7 +157,23 @@ static void uncertain_terminal(){
     require(decision(framer,true,P::ConfirmedEof,250ms)==D::Drained,"new generation not clean");
     std::cout<<"AGENT_PIPE_REPLAY_UNCERTAINTY_PASS\n";
 }
+static void pause_expiry_error_replay(){
+    using pause_marker::content_active;
+    using pause_marker::clear_unacknowledged_on_error;
+    constexpr std::uint64_t now=100;
+    // A first SYNC ERROR without START/ACK after reconnect is safe to settle
+    // only when this child owns the pending pause and the marker is inactive.
+    require(!content_active("100\n",now)&&!content_active("+99\r\n",now),"expired pause remained active");
+    require(content_active("101",now)&&content_active("0\n",now)&&content_active("",now),"active pause was released");
+    require(content_active("-18446744073709551615",now)&&content_active("18446744073709551616",now)&&content_active("99x",now),"invalid pause marker appeared expired");
+    require(clear_unacknowledged_on_error(true,true,false,false),"expired pause left the error transition stuck");
+    require(!clear_unacknowledged_on_error(true,true,false,true),"active/unknown marker released pause");
+    require(!clear_unacknowledged_on_error(true,true,true,false),"acknowledged pause cleared");
+    require(!clear_unacknowledged_on_error(true,false,false,false),"resume/idle transition cleared");
+    require(!clear_unacknowledged_on_error(false,true,false,false),"stale/transitioning child cleared pause");
+    std::cout<<"AGENT_PIPE_PAUSE_EXPIRY_ERROR_REPLAY_PASS\n";
+}
 int main(){
-    ordered_burst();uncertain_terminal();
+    ordered_burst();uncertain_terminal();pause_expiry_error_replay();
     std::cout<<"AGENT_PIPE_REPLAY_CONTRACT_PASS\n";
 }

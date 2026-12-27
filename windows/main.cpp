@@ -95,6 +95,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "workspace_name_reuse.h"
 #include "workspace_profile_cleanup.h"
 #include "workspace_reconnect_guard.h"
+#include "pause_marker_contract.h"
 #include "workspace_fresh_layout.h"
 #include "settings_window_layout.h"
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
@@ -1892,13 +1893,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool persisted_pause_requested() const{
         if(activeState.empty())return false;
         auto path=activeState/L"pause.request";std::error_code ec;
-        if(!fs::exists(path,ec))return false;
-        // Match the agent's conservative empty/invalid=indefinite rule.
+        auto marker=fs::symlink_status(path,ec);
+        if(ec)return ec!=std::errc::no_such_file_or_directory;
+        if(marker.type()==fs::file_type::not_found)return false;
+        if(!fs::is_regular_file(marker))return true;
+        // Empty, invalid, inaccessible, and partial/oversized reads cannot
+        // prove that a pending pause has expired. No marker is removed here.
         std::ifstream file(path,std::ios::binary);if(!file)return true;
-        char data[64]{};file.read(data,sizeof(data));auto n=file.gcount();if(n>=static_cast<std::streamsize>(sizeof(data)))return true;
-        std::string value(data,static_cast<size_t>(n));auto first=value.find_first_not_of(" \r\n\t");
-        if(first==std::string::npos)return true;auto last=value.find_last_not_of(" \r\n\t");value=value.substr(first,last-first+1);
-        try{size_t used=0;auto until=std::stoull(value,&used);return used!=value.size()||until==0||until>unix_time();}catch(...){return true;}
+        char data[64]{};file.read(data,sizeof(data));auto n=file.gcount();
+        if(file.bad()||!file.eof()||n>=static_cast<std::streamsize>(sizeof(data)))return true;
+        return pause_marker::content_active(std::string_view(data,static_cast<size_t>(n)),unix_time());
     }
     void pause_for(uint64_t seconds){
         if(!pause_action_enabled()||paused)return;
@@ -3826,6 +3830,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         log_wps_child_line(line);
         if(line.starts_with("SYNC ERROR")){
+            // A timed pause can expire before this child ever observes it.
+            // If the first admitted pass fails before SYNC START, no pause or
+            // resume ACK will arrive. Clear only the obsolete unacknowledged
+            // transition, never an acknowledged pause or pending resume.
+            const bool stablePauseChild=child&&!connection_transition()&&panelStatusTitle!=L"Disconnecting"&&!activeState.empty();
+            if(stablePauseChild&&pauseTransition==PauseTransition::Pausing&&!paused&&
+               pause_marker::clear_unacknowledged_on_error(stablePauseChild,true,paused,persisted_pause_requested()))
+                pauseTransition=PauseTransition::Idle;
             if(smoke&&smokeResumeDiagnosticArmed&&line.starts_with("SYNC ERROR:")){
                 auto has=[&](std::string_view fixed){return line.find(fixed)!=std::string::npos;};
                 unsigned kind=0;
