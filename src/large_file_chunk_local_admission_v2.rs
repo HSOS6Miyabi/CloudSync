@@ -694,6 +694,75 @@ mod tests {
             CANDIDATE_QUOTA,
         )
     }
+    fn pair_bytes() -> Vec<u8> {
+        let mut x = 0x12345678u32;
+        let block: Vec<_> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        block.repeat(16)
+    }
+    fn prepare_pair<'a>(
+        grant: &'a Grant<'_>,
+        ctx: &ManifestContextV2,
+        codec: &ChunkManifestCodecV2,
+        source: &Path,
+        stage: &Path,
+        key: &RcloneCrypt,
+    ) -> Result<PreparedChunkV2<'a>> {
+        let bytes = pair_bytes();
+        let prepared = streaming_object::prepare_stream(
+            ctx.binding.clone(),
+            &ctx.logical_path,
+            Cursor::new(&bytes),
+            ExpectedLogical {
+                len: bytes.len() as u64,
+                blake3: *blake3::hash(&bytes).as_bytes(),
+            },
+            StreamMode::Gzip,
+            PlainNaming::RcloneBinSuffix,
+            true,
+            Some(key),
+            Some(1),
+            1,
+            streaming_object::Limits {
+                max_logical: limits().max_logical,
+                max_stored: limits().max_wire_object,
+                max_metadata: 256 * 1024,
+            },
+            source,
+        )?;
+        ensure!(
+            prepared.record().layout
+                == crate::logical_object::Layout::CompatiblePair {
+                    actual_mode: wps365_sdk::transform::RCLONE_COMPRESS_MODE_GZIP
+                },
+            "V2 Local fixture actual Gzip mode"
+        );
+        prepare_verified_chunks(
+            grant,
+            &prepared,
+            codec,
+            ctx,
+            1,
+            WireRecipeV2::OpenListFolder {
+                part_bytes: 1024,
+                prefix: "[openlist_chunk]".into(),
+                suffix: ".jpg".into(),
+                large_only: false,
+                hashes: WireHashes::default(),
+            },
+            Some(WireRecipeV2::Plain),
+            limits(),
+            source,
+            stage,
+            CANDIDATE_QUOTA,
+        )
+    }
     fn fixture(root: &Path) -> Result<(Own, PublicParameters)> {
         let binding =
             Binding::new("managed-local", "synthetic-local-admit", "synthetic-root").unwrap();
@@ -811,6 +880,46 @@ mod tests {
             .is_err());
         assert_eq!(census(&storage.join("objects"))?, before);
         assert_eq!(repo.catalog_latest(&catalog)?, 0);
+        // Separate actual SDK encrypted Gzip Data+Sidecar candidate. The
+        // first Raw candidate remains unmodified and both are still unattached.
+        let pair_ctx = ManifestContextV2 {
+            proposal_id: "4".repeat(64),
+            ..ctx.clone()
+        };
+        let content = RcloneCrypt::new("synthetic-local-content", None)?;
+        let mut pair = prepare_pair(&grant, &pair_ctx, &mk, &source, &stage, &content)?;
+        let (pair_manifest, _) = pair.manifest_snapshot()?;
+        assert_eq!(pair_manifest.groups.len(), 2);
+        assert!(pair_manifest.groups[0].parts.len() >= 2);
+        let pair_receipt = repo.admit_prepared_local_v2(
+            &pair_ctx,
+            &mut pair,
+            &mk,
+            &catalog,
+            limits(),
+            Some((1, &content)),
+            &decode,
+            CANDIDATE_QUOTA,
+            DECODE_QUOTA,
+        )?;
+        assert_ne!(receipt.storage_id, pair_receipt.storage_id);
+        assert_eq!(
+            pair_receipt.logical_digest,
+            blake3::hash(&pair_bytes()).to_hex().to_string()
+        );
+        assert_eq!(pair_receipt.logical_size, pair_bytes().len() as u64);
+        assert_eq!(
+            pair_receipt.component_count,
+            pair_manifest
+                .groups
+                .iter()
+                .map(|g| g.parts.len() + g.markers.len())
+                .sum::<usize>()
+        );
+        assert_eq!(census(&storage.join("objects"))?, before);
+        assert_eq!(repo.catalog_latest(&catalog)?, 0);
+        assert!(repo.read_catalog(0, &catalog)?.files().is_empty());
+        assert!(fs::read_dir(repo.root.join("proposals"))?.next().is_none());
         Ok(())
     }
     #[test]
