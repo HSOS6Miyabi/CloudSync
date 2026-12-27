@@ -3237,6 +3237,30 @@ impl WpsClient {
         }
     }
 
+    /// Read one v5 recycle page. Omit corp_id for the default scope.
+    /// Retains expire and the original entry fields; a listing does not
+    /// establish an exact recovery identity or authorize a restore.
+    pub fn list_recycles_page(&self, corp_id: Option<i64>, offset: u32, count: u32) -> Result<Value> {
+        ensure!(!self.seed_only_ephemeral && !self.is_owned_loopback_fixture(),
+            "WPS recycle listing requires an ordinary session");
+        ensure!(count > 0, "WPS recycle count must be positive");
+        let mut query = Vec::new();
+        if let Some(id) = corp_id {
+            ensure!(id > 0, "WPS recycle company id must be positive");
+            query.push(("corpid".to_owned(), id.to_string()));
+        }
+        query.push(("offset".to_owned(), offset.to_string()));
+        query.push(("count".to_owned(), count.to_string()));
+        query.push(("withgroup".to_owned(), "true".to_owned()));
+        let page = self.request_json(Method::GET, &self.drive("/api/v5/recycles"), &query, None)?;
+        ensure!(page.get("result").and_then(Value::as_str) == Some("ok"),
+            "WPS recycle listing missing success acknowledgement");
+        let entries = page.get("recycles").and_then(Value::as_array)
+            .context("WPS recycle listing missing recycles array")?;
+        ensure!(entries.iter().all(Value::is_object), "invalid WPS recycle entry");
+        Ok(page)
+    }
+
     /// List WPS native file history. The first entry is normally the current
     /// version (history id 0); older entries have non-zero opaque history ids.
     pub fn list_histories(&self, group_id: i64, file_id: i64, offset: u32, count: u32) -> Result<Vec<WpsHistoryEntry>> {

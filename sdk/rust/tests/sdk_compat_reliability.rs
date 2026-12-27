@@ -483,3 +483,32 @@ fn history_refreshes_after_expiry_and_short_read_with_a_three_ticket_limit() {
         }
     }
 }
+
+#[test]
+fn recycle_page_preserves_metadata_and_rejects_ambiguous_empty_results() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let srv = TestServer::spawn(move |line, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        match line.split_whitespace().take(2).collect::<Vec<_>>().as_slice() {
+            ["GET", "/api/v5/recycles?corpid=7&offset=20&count=20&withgroup=true"] =>
+                http_json(r#"{"result":"ok","expire":30,"recycles":[{"opaque":"001"}]}"#),
+            ["GET", "/api/v5/recycles?offset=0&count=20&withgroup=true"] =>
+                http_json(r#"{"result":"ok","recycles":[]}"#),
+            ["GET", "/api/v5/recycles?offset=1&count=20&withgroup=true"] =>
+                http_json(r#"{"result":"ok"}"#),
+            _ => http_json(r#"{"result":"ok","recycles":[null]}"#),
+        }
+    });
+    let client = make_client(&srv.base);
+    let page = client.list_recycles_page(Some(7), 20, 20).unwrap();
+    assert_eq!(page["expire"], 30);
+    assert_eq!(page["recycles"][0]["opaque"], "001");
+    let empty = client.list_recycles_page(None, 0, 20).unwrap();
+    assert!(empty["recycles"].as_array().unwrap().is_empty());
+    assert!(client.list_recycles_page(None, 1, 20).is_err());
+    assert!(client.list_recycles_page(None, 2, 20).is_err());
+    assert!(client.list_recycles_page(Some(0), 0, 20).is_err());
+    assert!(client.list_recycles_page(None, 0, 0).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}

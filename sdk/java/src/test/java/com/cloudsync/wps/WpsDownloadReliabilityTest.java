@@ -16,11 +16,61 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class WpsDownloadReliabilityTest {
     public static void main(String[] args) throws Exception {
+        testRecyclePages();
         testFreshSignedUrlOnRetry();
         testMalformedAndDuplicateContentLengthRejected();
         testChunkedWithoutContentLengthAllowed();
         testHistoryDownloadRefreshesSignedUrlAndAcceptsUppercaseSha1();
         testBatchOperationSpecificStatusesAndCrossSdkDecimalIds();
+    }
+
+    private static void testRecyclePages() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 4);
+        var calls = new AtomicInteger();
+        server.createContext("/api/v5/recycles", e -> {
+            try (e) {
+                calls.incrementAndGet();
+                String reply = switch (e.getRequestMethod() + " " + e.getRequestURI()) {
+                    case "GET /api/v5/recycles?corpid=7&offset=20&count=20&withgroup=true" ->
+                            "{\"result\":\"ok\",\"expire\":30,\"recycles\":[{\"opaque\":\"001\"}]}";
+                    case "GET /api/v5/recycles?offset=0&count=20&withgroup=true" ->
+                            "{\"result\":\"ok\",\"recycles\":[]}";
+                    case "GET /api/v5/recycles?offset=1&count=20&withgroup=true" -> "{\"result\":\"ok\"}";
+                    default -> "{\"result\":\"ok\",\"recycles\":[null]}";
+                };
+                byte[] body = reply.getBytes(StandardCharsets.UTF_8);
+                e.getResponseHeaders().add("Content-Type", "application/json");
+                e.sendResponseHeaders(200, body.length);
+                e.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            var client = new Wps365Client(Wps365Config.builder().cookie("wps_sid=synthetic-java-test")
+                    .driveBase(base).accountBase(base).plusBase(base).build());
+            var page = client.listRecyclesPage(7L, 20, 20);
+            if (((Number) page.get("expire")).intValue() != 30 ||
+                    !java.util.List.of(java.util.Map.of("opaque", "001")).equals(page.get("recycles"))) {
+                throw new AssertionError("recycle metadata lost");
+            }
+            if (!java.util.List.of().equals(client.listRecyclesPage(null, 0, 20).get("recycles"))) {
+                throw new AssertionError("expected empty recycle page");
+            }
+            for (int offset : new int[]{1, 2}) {
+                try {
+                    client.listRecyclesPage(null, offset, 20);
+                    throw new AssertionError("invalid page accepted");
+                } catch (WpsApiException expected) { }
+            }
+            try {
+                client.listRecyclesPage(0L, 0, 20);
+                throw new AssertionError("zero company id accepted");
+            } catch (IllegalArgumentException expected) { }
+            if (calls.get() != 4) throw new AssertionError("unexpected recycle requests");
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static void testFreshSignedUrlOnRetry() throws Exception {

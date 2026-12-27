@@ -1034,6 +1034,27 @@ public final class Wps365Client {
         }
     }
 
+    /**
+     * Read one v5 recycle page. Pass null for the default scope.
+     * Retains expire and all original entry fields. A listing alone does
+     * not establish the identity needed for an exact restore.
+     */
+    public Map<String, Object> listRecyclesPage(Long corpId, int offset, int count) {
+        if (corpId != null && corpId <= 0) throw new IllegalArgumentException("Company id must be positive");
+        if (offset < 0 || count <= 0) throw new IllegalArgumentException("offset must be >= 0 and count > 0");
+        Map<String, String> query = new LinkedHashMap<>();
+        if (corpId != null) query.put("corpid", corpId.toString());
+        query.put("offset", Integer.toString(offset));
+        query.put("count", Integer.toString(count));
+        query.put("withgroup", "true");
+        Map<String, Object> page = requestJson("GET", config.driveBase() + "/api/v5/recycles", query, null);
+        if (!"ok".equals(page.get("result")) || !(page.get("recycles") instanceof List<?> entries)
+                || entries.stream().anyMatch(entry -> !(entry instanceof Map<?, ?>))) {
+            throw new WpsApiException(200, "invalidResponse", "Invalid WPS recycle listing");
+        }
+        return page;
+    }
+
     // -------------------------------------------------------------- history
 
     /** List historical revisions, newest first. The current version has {@code historyId == 0}. */
