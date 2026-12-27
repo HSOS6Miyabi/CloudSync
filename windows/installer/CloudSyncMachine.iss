@@ -349,7 +349,7 @@ end;
 { Only this disposable diagnostic build captures a fixed child marker.
   Results and old failure recording remain independent of marker parsing. }
 function FixedShellDiagnostic(Line: String): Boolean;
-var Stage, Detail: String; P: Integer;
+var Stage, Detail, Cause, Hr: String; P, I: Integer;
 begin
   Result := False;
   if Pos('CS_SHELL_PREFLIGHT_FAILURE stage=', Line) <> 1 then exit;
@@ -358,6 +358,25 @@ begin
   if P = 0 then exit;
   Stage := Copy(Line, 1, P - 1);
   Detail := Copy(Line, P + Length(' detail='), Length(Line));
+  { Only this exact prior failure stage may contain the new fixed suffix. }
+  P := Pos(' cause=', Detail);
+  if P > 0 then
+  begin
+    Cause := Copy(Detail, P + Length(' cause='), Length(Detail));
+    Detail := Copy(Detail, 1, P - 1);
+    if (Stage <> 'programfiles_parent') or (Detail <> 'acl_read') then exit;
+    P := Pos(' hr=', Cause);
+    if P = 0 then exit;
+    Hr := Copy(Cause, P + Length(' hr='), Length(Cause));
+    Cause := Copy(Cause, 1, P - 1);
+    if not ((Cause = 'command_not_found') or (Cause = 'provider_not_found') or
+      (Cause = 'access_denied') or (Cause = 'security') or (Cause = 'file_load') or
+      (Cause = 'bad_image') or (Cause = 'io') or (Cause = 'not_supported') or
+      (Cause = 'argument') or (Cause = 'unknown')) then exit;
+    if Length(Hr) <> 8 then exit;
+    for I := 1 to Length(Hr) do
+      if Pos(Copy(Hr, I, 1), '0123456789ABCDEF') = 0 then exit;
+  end else if (Stage = 'programfiles_parent') and (Detail = 'acl_read') then exit;
   Result := ((Stage = 'entry') or
     (Stage = 'administrator') or
     (Stage = 'active_process') or

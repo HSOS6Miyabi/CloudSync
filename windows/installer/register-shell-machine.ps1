@@ -8,6 +8,35 @@ $ErrorActionPreference='Stop'
 $script:OwnedShellDiag=($OwnedPreflightDiagnostic -and $Preflight -and -not $Remove)
 $script:OwnedShellStage='entry'
 $script:OwnedShellDetail='none'
+$script:OwnedAclCause='unknown'
+$script:OwnedAclHr='00000000'
+# Never record Exception.Message, ErrorRecord, target object, or arbitrary type
+# name. Bounded wrapper descent selects the deepest recognized fixed category.
+function Set-OwnedAclFailure([Exception]$Failure){
+ if(!$script:OwnedShellDiag -or $script:OwnedShellStage -cne 'programfiles_parent'){return}
+ try{
+   $selected=$Failure
+   $category='unknown'
+   for($i=0;$i -lt 4 -and $null -ne $Failure;$i++){
+     $next=if($Failure -is [Management.Automation.CommandNotFoundException]){'command_not_found'}
+       elseif($Failure -is [Management.Automation.ProviderNotFoundException]){'provider_not_found'}
+       elseif($Failure -is [UnauthorizedAccessException]){'access_denied'}
+       elseif($Failure -is [Security.SecurityException]){'security'}
+       elseif($Failure -is [IO.FileLoadException]){'file_load'}
+       elseif($Failure -is [BadImageFormatException]){'bad_image'}
+       elseif($Failure -is [IO.IOException]){'io'}
+       elseif($Failure -is [NotSupportedException]){'not_supported'}
+       elseif($Failure -is [ArgumentException]){'argument'}
+       else{'unknown'}
+     if($next -cne 'unknown'){$selected=$Failure;$category=$next}
+     $Failure=$Failure.InnerException
+   }
+   if($null -ne $selected){$script:OwnedAclHr=('{0:X8}' -f [int]$selected.HResult)}
+   $script:OwnedAclCause=$category
+ }catch{
+   $script:OwnedAclCause='unknown';$script:OwnedAclHr='00000000'
+ }
+}
 function Set-OwnedShellStage([string]$Stage){
  if($script:OwnedShellDiag){$script:OwnedShellStage=$Stage;$script:OwnedShellDetail='none'}
 }
@@ -34,7 +63,11 @@ function Assert-MachineProtected([string]$Path,[bool]$MayBeAbsent){
   try{$item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop}catch [Management.Automation.ItemNotFoundException]{if($MayBeAbsent){return};throw}
   if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){Set-OwnedShellDetail 'path_reparse';throw 'Redirected machine install path'}
   Set-OwnedShellDetail 'acl_read'
-  $acl=Get-Acl -LiteralPath $Path
+  if($script:OwnedShellDiag -and $script:OwnedShellStage -ceq 'programfiles_parent'){
+    try{$acl=Get-Acl -LiteralPath $Path}catch{Set-OwnedAclFailure $_.Exception;throw}
+  }else{
+    $acl=Get-Acl -LiteralPath $Path
+  }
   Set-OwnedShellDetail 'owner_read'
   $owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
   if($trusted -notcontains $owner){Set-OwnedShellDetail 'owner_untrusted';throw 'Unexpected machine file owner'}
@@ -180,6 +213,12 @@ try{
   throw
 }finally{$machine.Dispose()}
 }catch{
- if($script:OwnedShellDiag){Write-Output ('CS_SHELL_PREFLIGHT_FAILURE stage='+$script:OwnedShellStage+' detail='+$script:OwnedShellDetail)}
+ if($script:OwnedShellDiag){
+   $marker='CS_SHELL_PREFLIGHT_FAILURE stage='+$script:OwnedShellStage+' detail='+$script:OwnedShellDetail
+   if($script:OwnedShellStage -ceq 'programfiles_parent' -and $script:OwnedShellDetail -ceq 'acl_read'){
+     $marker+=' cause='+$script:OwnedAclCause+' hr='+$script:OwnedAclHr
+   }
+   Write-Output $marker
+ }
  throw
 }

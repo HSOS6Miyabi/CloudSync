@@ -34,11 +34,12 @@ jobs:
           if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/installer-shell-preflight-099dd' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Review event/ref mismatch' }
           $head = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout source mismatch' }
-          $expectedParent = 'b7d02a67f51eb8609bf1a15aa54ac26fc0b7c2f9'
+          $expectedParent = 'f2002f74e3304770aa4c1537ead511a7b542af0d'
           $parents = (git rev-list --parents -n 1 HEAD).Trim().Split(' ')
           if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $expectedParent) { throw 'Exact reviewed parent required' }
           $delta = @(git diff --name-status $expectedParent HEAD)
-          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "M`t.github/workflows/hosted-normal-installer-smoke.yml") { throw 'Only dedicated review workflow delta allowed' }
+          $expectedDelta = @("M`t.github/workflows/hosted-normal-installer-smoke.yml", "M`twindows/installer/CloudSyncMachine.iss", "M`twindows/installer/register-shell-machine.ps1")
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne $expectedDelta.Count -or ($delta -join "`n") -cne ($expectedDelta -join "`n")) { throw 'Only dedicated review diagnostic delta allowed' }
           if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source not clean' }
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -160,11 +161,12 @@ jobs:
           if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/installer-shell-preflight-099dd' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Review event/ref mismatch' }
           $head = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout source mismatch' }
-          $expectedParent = 'b7d02a67f51eb8609bf1a15aa54ac26fc0b7c2f9'
+          $expectedParent = 'f2002f74e3304770aa4c1537ead511a7b542af0d'
           $parents = (git rev-list --parents -n 1 HEAD).Trim().Split(' ')
           if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $expectedParent) { throw 'Exact reviewed parent required' }
           $delta = @(git diff --name-status $expectedParent HEAD)
-          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "M`t.github/workflows/hosted-normal-installer-smoke.yml") { throw 'Only dedicated review workflow delta allowed' }
+          $expectedDelta = @("M`t.github/workflows/hosted-normal-installer-smoke.yml", "M`twindows/installer/CloudSyncMachine.iss", "M`twindows/installer/register-shell-machine.ps1")
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne $expectedDelta.Count -or ($delta -join "`n") -cne ($expectedDelta -join "`n")) { throw 'Only dedicated review diagnostic delta allowed' }
           $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
           if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Enabled administrator token required; no elevation or bypass' }
           if (Test-Path -LiteralPath dist/installer) { throw 'Fresh artifact destination required' }
