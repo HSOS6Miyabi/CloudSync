@@ -34,12 +34,38 @@ function Assert-CensusState([string]$Json,[int]$Code,[int]$ExpectedCode,[string]
  } finally{$doc.Dispose()}
 }
 function Assert-Census([string]$Json,[int]$Code){Assert-CensusState $Json $Code 0 'clear' 0 0 $true}
+# Exact fixed setup diagnostic. No raw message, path, command or helper output
+# leaves this parser. An absent, duplicated or malformed marker is unknown.
+function Get-SetupFailureDiagnostic([string[]]$Lines) {
+ $unknown=[ordered]@{stage='unknown';helper='none';child_exit=-1}
+ $candidates=@($Lines|Where-Object {$_.Contains('CS_SETUP blocked stage=')})
+ if($candidates.Count -ne 1){return $unknown}
+ $m=[regex]::Match($candidates[0],'^\s*(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\s+)?CS_SETUP blocked stage=(protected_path|owner_probe_before|existing_admission|generation_preflight|runtime_start|runtime_exit|owner_probe_after|begin_maintenance) helper=(none|admission|shell_configure|generation_verify|runtime) child_exit=(-?[0-9]{1,10})$')
+ if(!$m.Success){return $unknown}
+ $stage=$m.Groups[1].Value;$helper=$m.Groups[2].Value;$child=0
+ if(![int]::TryParse($m.Groups[3].Value,[ref]$child)){return $unknown}
+ $valid=switch -CaseSensitive ($stage) {
+  'protected_path' {$helper -ceq 'none' -and $child -eq -1}
+  'owner_probe_before' {$helper -ceq 'admission' -and $child -ne 0}
+  'existing_admission' {($helper -ceq 'none' -and $child -eq -1) -or ($helper -ceq 'admission' -and $child -ne 0)}
+  'generation_preflight' {$helper -cin @('shell_configure','generation_verify') -and $child -ne 0}
+  'runtime_start' {$helper -ceq 'none' -and $child -eq -1}
+  'runtime_exit' {$helper -ceq 'runtime' -and $child -notin @(0,3010)}
+  'owner_probe_after' {($helper -ceq 'none' -and $child -eq -1) -or ($helper -ceq 'admission' -and $child -ne 0)}
+  'begin_maintenance' {$helper -ceq 'admission' -and $child -ne 0}
+  default {$false}
+ }
+ if(!$valid){return $unknown}
+ return [ordered]@{stage=$stage;helper=$helper;child_exit=$child}
+}
 # Pure source-order regression. This deliberately does not start Inno, query a
 # registry or simulate a privileged write. The real machine gate remains below.
 function Assert-RuntimeBeforeMaintenance([string]$Iss){
  $body=[regex]::Match($Iss,'(?s)function PrepareToInstall\(var NeedsRestart: Boolean\): String;\s*(.*?)\s*procedure CurStepChanged\(')
  if(!$body.Success){throw 'Cannot identify exact PrepareToInstall body'}
  $code=[regex]::Replace($body.Groups[1].Value,'(?s)\{\s+.*?\}','')
+ # Ignore only the new fixed diagnostic statements, not any old guard.
+ $code=[regex]::Replace($code,"(?m)^\s*(?:ResetSetupFailure\(\);|LogSetupBlocked\('(protected_path|owner_probe_before|existing_admission|generation_preflight|runtime_start|runtime_exit|owner_probe_after|begin_maintenance)'\);|SetupFailureHelper := 'runtime'; SetupFailureChildExit := ExitCode;)\s*$",'')
  $code=[regex]::Replace($code,'\s+',' ')
  $ordered=@(
   "if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\CloudSync')) <> 0 then",
@@ -61,6 +87,12 @@ if($SelfTest){
  function NeedReject([scriptblock]$Action){try{&$Action}catch{$script:passed++;return};throw 'Expected rejection'}
  $iss=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../windows/installer/CloudSyncMachine.iss'))
  Assert-RuntimeBeforeMaintenance $iss;$passed++
+ $marker='2026-12-26 12:34:56.789   CS_SETUP blocked stage=generation_preflight helper=generation_verify child_exit=1'
+ $d=Get-SetupFailureDiagnostic @($marker)
+ if($d.stage -cne 'generation_preflight' -or $d.helper -cne 'generation_verify' -or $d.child_exit -ne 1){throw 'Fixed setup stage parser positive'};$passed++
+ foreach($bad in @(@('unrelated line'),@($marker,$marker),@($marker+' private'),@($marker.Replace('generation_verify','untrusted')), @($marker.Replace('child_exit=1','child_exit=0')))){
+  if((Get-SetupFailureDiagnostic $bad).stage -cne 'unknown'){throw 'Fixed setup stage parser negative'};$passed++
+ }
  # In-memory mutations prove the ordering regression fails if BeginUpgrade
  # precedes runtime, a failure releases but does not exit, or the re-probe disappears.
  $begin=[regex]::Match($iss,"(?s)  if MachineExisting and not ConfigureMachineAdmission\('BeginUpgrade'\) then.*?  end;").Value
@@ -174,7 +206,16 @@ try{
  $setupArgs=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=3010','/LANG=english')
  $log=Join-Path $EvidenceDirectory 'install.log'
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'install'
- if($code -ne 0){throw "Install exit $code; no retry/restart"}
+ if($code -ne 0){
+  $diagnostic=[ordered]@{stage='unknown';helper='none';child_exit=-1}
+  try{
+   $logItem=Assert-Ordinary $log $false
+   if($logItem.Length -le 16MB){$diagnostic=Get-SetupFailureDiagnostic @(Get-Content -LiteralPath $log -ErrorAction Stop)}
+   Save-Evidence 'install-failure-terminal.json' ([ordered]@{exit=$code;stage=$diagnostic.stage;helper=$diagnostic.helper;child_exit=$diagnostic.child_exit;log=File-Pin $log})
+  }catch{} # Diagnostic unavailable cannot replace the original failure.
+  Write-Output ("CS_SETUP_FAILURE exit={0} stage={1} helper={2} child_exit={3}" -f $code,$diagnostic.stage,$diagnostic.helper,$diagnostic.child_exit)
+  throw "Install exit $code; no retry/restart"
+ }
  $installed=Snapshot;Save-Evidence 'machine-installed.json' $installed
  if(!$installed.marker -or $installed.installDirectory -ine $install -or !$installed.generation -or $installed.pending -or !$installed.uninstallEntry -or !$installed.shortcut -or !$installed.desktopShortcut -or !$installed.admissionLock -or $installed.currentUserSettingsPresent){throw 'Machine ownership contract not satisfied'}
  if(!$installed.generationManifest -or $installed.generationManifest.sha256 -ine $installed.generation){throw 'Generation marker/manifest mismatch'}

@@ -222,6 +222,8 @@ var
   AdmissionHandle: THandle;
   AdmissionLocked: Boolean;
   MachineRemovalStarted: Boolean;
+  SetupFailureHelper: String;
+  SetupFailureChildExit: Integer;
 
 function CSCreateFile(Name: String; DesiredAccess, ShareMode: DWORD; SecurityAttributes: THandle; CreationDisposition, Flags: DWORD; TemplateFile: THandle): THandle;
 external 'CreateFileW@kernel32.dll stdcall';
@@ -311,6 +313,33 @@ begin
   if ShellRegistrationFailed then Result := 9 else Result := 0;
 end;
 
+{ Install preparation diagnostic only; the existing helper execution and
+  success criterion are unchanged. Record only the first failed helper. }
+procedure ResetSetupFailure();
+begin
+  SetupFailureHelper := 'none';
+  SetupFailureChildExit := -1;
+end;
+
+procedure LogSetupBlocked(Stage: String);
+begin
+  Log('CS_SETUP blocked stage=' + Stage + ' helper=' + SetupFailureHelper + ' child_exit=' + IntToStr(SetupFailureChildExit));
+end;
+
+function RunSetupHelper(Args, Helper: String): Boolean;
+var ExitCode: Integer; Started: Boolean;
+begin
+  ExitCode := -1;
+  Started := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil);
+  Result := Started and (ExitCode = 0);
+  if not Result and (SetupFailureHelper = 'none') then
+  begin
+    SetupFailureHelper := Helper;
+    if Started then SetupFailureChildExit := ExitCode;
+  end;
+end;
+
 function VerifyShellGeneration(Preflight: Boolean): Boolean;
 var
   Args, Script, Manifest: String;
@@ -329,8 +358,7 @@ begin
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
     '" -InstallDirectory "' + ExpandConstant('{app}') + '" -Generation "{#ShellGeneration}" -Architecture "{#AppArch}" -ManifestPath "' + Manifest + '"';
   if Preflight then Args := Args + ' -Preflight';
-  Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
-    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
+  Result := RunSetupHelper(Args, 'generation_verify');
 end;
 
 { The captured child output is not logged: a failed helper or census may
@@ -369,8 +397,7 @@ begin
   if IsUninstaller then begin
     if Removing then Result := RunUninstallHelper(Args, 'com-remove') else
       Result := RunUninstallHelper(Args, 'com-probe');
-  end else Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
-    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
+  end else Result := RunSetupHelper(Args, 'shell_configure');
 end;
 
 function ConfigureMachineAdmission(Mode: String): Boolean;
@@ -387,8 +414,7 @@ begin
   end;
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" -InstallDirectory "' + ExpandConstant('{app}') + '" -Generation "{#ShellGeneration}" -Mode ' + Mode;
   if IsUninstaller then Result := RunUninstallHelper(Args, 'admission-' + Mode) else
-    Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
-      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) and (ExitCode = 0);
+    Result := RunSetupHelper(Args, 'admission');
 end;
 
 function VerifyMachineFile(Name, Expected: String): Boolean;
@@ -423,62 +449,77 @@ var
   ExitCode: Integer;
 begin
   Result := '';
+  ResetSetupFailure();
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\CloudSync')) <> 0 then
   begin
+    LogSetupBlocked('protected_path');
     Result := CustomMessage('ProtectedPath');
     exit;
   end;
   MachineExisting := RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1');
   if not ConfigureMachineAdmission('Probe') then
   begin
+    LogSetupBlocked('owner_probe_before');
     Result := CustomMessage('OwnerAdmission');
     exit;
   end;
+  ResetSetupFailure();
   if MachineExisting then
   begin
     if not AcquireAdmission() or not ConfigureMachineAdmission('Probe') then
     begin
       ReleaseAdmission();
+      LogSetupBlocked('existing_admission');
       Result := CustomMessage('BusyAdmission');
       exit;
     end;
   end;
+  ResetSetupFailure();
   if not ConfigureMachineShell(True, False) or not VerifyShellGeneration(True) then
   begin
     ReleaseAdmission();
+    LogSetupBlocked('generation_preflight');
     Result := CustomMessage('GenerationPreflight');
     exit;
   end;
   { Runtime failure must not enter machine maintenance before product files
     can be installed. Keep existing exclusive admission through this prerequisite. }
+  ResetSetupFailure();
   WizardForm.StatusLabel.Caption := CustomMessage('RuntimeInstalling');
   ExtractTemporaryFile('WindowsAppRuntimeInstall-{#AppArch}.exe');
   if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-{#AppArch}.exe'), '--quiet',
     ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
   begin
     ReleaseAdmission();
+    LogSetupBlocked('runtime_start');
     Result := CustomMessage('RuntimeStartFailed');
     exit;
   end;
   if (ExitCode <> 0) and (ExitCode <> 3010) then
   begin
     ReleaseAdmission();
+    SetupFailureHelper := 'runtime'; SetupFailureChildExit := ExitCode;
+    LogSetupBlocked('runtime_exit');
     Result := FmtMessage(CustomMessage('RuntimeFailed'), [IntToStr(ExitCode)]);
     exit;
   end;
   if ExitCode = 3010 then NeedsRestart := True;
   { Requalify ownership after the external prerequisite, without releasing
     the existing lock. Do not convert a fresh install into an upgrade. }
+  ResetSetupFailure();
   if (RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') <> MachineExisting) or
      (MachineExisting and not AdmissionLocked) or not ConfigureMachineAdmission('Probe') then
   begin
     ReleaseAdmission();
+    LogSetupBlocked('owner_probe_after');
     Result := CustomMessage('OwnerAdmission');
     exit;
   end;
+  ResetSetupFailure();
   if MachineExisting and not ConfigureMachineAdmission('BeginUpgrade') then
   begin
     ReleaseAdmission();
+    LogSetupBlocked('begin_maintenance');
     Result := CustomMessage('BeginMaintenance');
     exit;
   end;
