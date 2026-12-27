@@ -32,6 +32,7 @@ pub mod streaming_object;
 pub mod large_file_chunk;
 pub mod large_file_chunk_policy;
 pub mod large_file_chunk_manifest_v2;
+pub(crate) mod large_file_chunk_read_v2;
 #[cfg(windows)] pub mod large_file_chunk_local;
 pub mod local_managed_repository;
 #[cfg(windows)]

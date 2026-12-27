@@ -311,7 +311,7 @@ fn check_hashes(h: &chunk::WireHashes) -> Result<()> {
     Ok(())
 }
 impl WireGroupV2 {
-    fn plan(&self, l: ManifestLimitsV2) -> Result<chunk::Plan> {
+    pub(crate) fn plan(&self, l: ManifestLimitsV2) -> Result<chunk::Plan> {
         let o = &self.original;
         let limits = l.chunk();
         let plan = match &self.recipe {
