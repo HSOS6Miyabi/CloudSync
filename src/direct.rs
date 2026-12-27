@@ -549,6 +549,17 @@ impl Direct{
                         ensure!(self.store.stat(&dest)?.is_none(),"Direct remote create conflict: {p}");
                     }
                 }
+                // Ordinary Local replacements previously trusted the optional stat
+                // scan and could overwrite a pre-existing same-stat peer edit.
+                // Check only the pending file predecessor, not every remote file.
+                // As with the HTTP check, this detects existing divergence; it
+                // is not an atomic conditional replacement or reverse-sync proof.
+                if matches!(&self.store,Store::Local(_))&&old.kind=="file"{
+                    ensure!(old.valid(),"invalid Direct Local file baseline: {p}");
+                    let actual=self.store.copy_full_checked(&dest,old.size,&mut std::io::sink())
+                        .with_context(||format!("Direct cannot verify previous remote file: {p}"))?;
+                    ensure!(actual.digest==old.hash,"Direct remote content conflict: {p}");
+                }
                 // Keep the verified staged bytes alive before removing the old
                 // remote directory. Failed source verification must not mutate it.
                 if type_changed&&old.kind=="dir"{
@@ -1873,6 +1884,43 @@ mod tests{
             assert_eq!(fs::read(&shard).unwrap(),index_bytes);
             if attempt==0{drop(d);d=Direct::open(&root,&state,&config,false,true,false).unwrap();}
         }
+    }
+    #[test]
+    fn direct_local_replacement_preserves_same_stat_peer_edit()->Result<()>{
+        for check_remote in [false,true]{
+            let t=tempfile::tempdir()?;
+            let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+            fs::create_dir(&root)?;let old=b"base-A";let local=b"left-B";let peer=b"peer-C";
+            fs::write(root.join("a"),old)?;
+            let cfg=local_config(&remote);
+            let mut d=Direct::open(&root,&state,&cfg,true,check_remote,false)?;
+            d.sync(true)?;d.sync(true)?;
+            let baseline=|d:&Direct|d.db.db.query_row("SELECT entry,stamp FROM direct_files WHERE path='a'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)));
+            let saved=baseline(&d)?;let owner=fs::read(remote.join(OWNER))?;
+            let shard=remote.join(format!(".cloudsync-direct/index/{:02x}.sqlite",model::prefix("a")));
+            let index_bytes=fs::read(&shard)?;let dest=remote.join("files/a");
+            let stamp=d.store.stat("files/a")?.unwrap();let mtime=fs::metadata(&dest)?.modified()?;
+            drop(d);fs::write(root.join("a"),local)?;
+            let mut f=fs::OpenOptions::new().write(true).open(&dest)?;
+            f.write_all(peer)?;f.sync_all()?;f.set_modified(mtime)?;drop(f);
+            let mut d=Direct::open(&root,&state,&cfg,false,check_remote,false)?;
+            assert_eq!(d.store.stat("files/a")?.unwrap(),stamp);
+            let error=d.sync(true).unwrap_err();
+            assert!(format!("{error:#}").contains("Direct remote content conflict: a"));
+            assert_eq!(fs::read(root.join("a"))?,local);assert_eq!(fs::read(&dest)?,peer);
+            assert_eq!(baseline(&d)?,saved);assert_eq!(fs::read(&shard)?,index_bytes);
+            assert_eq!(fs::read(remote.join(OWNER))?,owner);assert_eq!(pending_count(&d),1);
+            drop(d);
+            // Explicit operator resolution restoring the known predecessor
+            // allows the existing pending local change to publish normally.
+            let mut f=fs::OpenOptions::new().write(true).open(&dest)?;
+            f.write_all(old)?;f.sync_all()?;f.set_modified(mtime)?;drop(f);
+            let mut d=Direct::open(&root,&state,&cfg,false,check_remote,false)?;
+            d.sync(true)?;assert_eq!(pending_count(&d),0);
+            assert_eq!(fs::read(root.join("a"))?,local);assert_eq!(fs::read(&dest)?,local);
+            assert_eq!(fs::read(remote.join(OWNER))?,owner);assert_ne!(baseline(&d)?,saved);
+        }
+        Ok(())
     }
     // Negative readiness: even an enabled legacy remote-stat check cannot
     // certify content identity. No reverse-sync acceptance is implied.
