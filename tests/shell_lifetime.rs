@@ -640,3 +640,58 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     let _ = stop_tx.send(());
     temp.disable_cleanup(false);
 }
+
+/// Separate targeted acceptance; never repeats the already accepted A1 or
+/// active four-view test just to exercise a directory's real scope transition.
+#[test]
+fn native_indexed_directory_reinclude_clears_actual_scope_without_file_placeholder() {
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1")||
+       std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1")||
+       std::env::var("CLOUDSYNC_DIRECTORY_REINCLUDE_TEST").as_deref()!=Ok("1"){return}
+    assert!(std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").is_some_and(|p|PathBuf::from(p).is_file()),"same-source real desktop icon resources required");
+    use cloudsync::{allow_roots::Binding,client::Client,processor_policy::{Compression,Effective,Kind,NameMode,Patch,Rule},server::Server};
+    let mut temp=cloud::sync_root_tempdir("shell-real-directory-reinclude-").unwrap();
+    temp.disable_cleanup(true);
+    let sr=temp.path().join("server");let ss=temp.path().join("server-state");let cr=temp.path().join("workspace");let cs=temp.path().join("client-state");
+    for p in [&sr,&ss,&cr,&cs]{fs::create_dir_all(p).unwrap();}
+    fs::create_dir_all(sr.join("vault")).unwrap();fs::write(sr.join("vault/seed.bin"),b"real directory scope fixture").unwrap();
+    let root=cr.canonicalize().unwrap();
+    struct Cleanup(Option<PathBuf>);
+    impl Drop for Cleanup{fn drop(&mut self){if let Some(p)=&self.0{let _=cloud::revert_tree(p,false);let _=cloud::unregister(p);}}}
+    let mut cleanup=Cleanup(Some(root.clone()));
+    let token="actual-directory-reinclude-synthetic";
+    let server=Server::open(&sr,&ss,token.into()).unwrap();
+    let (addr_tx,addr_rx)=std::sync::mpsc::channel();let (stop_tx,stop_rx)=tokio::sync::oneshot::channel::<()>();
+    let server_process=std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async move{
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addr_tx.send(format!("http://{}",listener.local_addr().unwrap())).unwrap();
+        axum::serve(listener,server.router()).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
+    }));
+    let endpoint=addr_rx.recv().unwrap();
+    cloud::write_verified_explorer_processor_policy(&cs,Binding::new("native","directory-reinclude","workspace").unwrap(),1,Effective::default(),
+        vec![Rule{kind:Kind::Directory,path:"vault".into(),patch:Patch{content_crypt:Some(true),name:Some(NameMode::Plain),compress:Some(Compression::Zstd),pack:Some(true),self_preview:Some(true)}}],1,true).unwrap();
+    let mut client=Client::open(&root,&cs,endpoint,token.into(),true).unwrap();
+    client.sync_once(true).unwrap();
+    let vault=root.join("vault");let physical=cloud::file_id(&vault).unwrap();
+    assert!(vault.is_dir()&&!cloud::is_placeholder(&vault),"Native directory must be ordinary");
+    let initial=cloud::shell_read_item_properties(&vault).unwrap().custom_states;
+    assert_eq!(initial.iter().map(|v|v.id).collect::<Vec<_>>(),vec![1,3,4,5,6]);
+    assert!(initial[0].icon_reference.ends_with(",-202"));
+    fs::write(cs.join("exclusions.txt"),"vault
+").unwrap();client.sync_once(true).unwrap();
+    assert_eq!(cloud::file_id(&vault).unwrap(),physical);
+    let excluded=cloud::shell_read_item_properties(&vault).unwrap().custom_states;
+    assert_eq!(excluded.iter().map(|v|v.id).collect::<Vec<_>>(),vec![1,3,4,5,6]);
+    assert!(excluded[0].icon_reference.ends_with(",-231"));
+    assert_eq!(&excluded[1..],&initial[1..]);
+    fs::write(cs.join("exclusions.txt"),"").unwrap();client.sync_once(true).unwrap();
+    assert_eq!(cloud::file_id(&vault).unwrap(),physical);
+    assert!(!cloud::is_placeholder(&vault),"never invent file identity for directory");
+    let included=cloud::shell_read_item_properties(&vault).unwrap().custom_states;
+    assert_eq!(included,initial,"the actual directory returns to included without other glyph changes");
+    assert_eq!(fs::read(sr.join("vault/seed.bin")).unwrap(),b"real directory scope fixture");
+    println!("actual_directory_reinclude_display prior=231 current=202 same_physical=true other_glyphs_unchanged=true");
+    cloud::hydrate_tree(&root).unwrap();drop(client);cloud::revert_tree(&root,false).unwrap();cloud::ensure_plain_tree(&root).unwrap();cloud::unregister(&root).unwrap();
+    let final_q=cloud::shell_query_sync_root(&root).unwrap();assert!(!final_q.registry_present&&!final_q.cf_owned&&final_q.cf_definitely_absent&&!final_q.by_id_found&&!final_q.by_folder_found);
+    cleanup.0=None;let _=stop_tx.send(());server_process.join().unwrap();temp.disable_cleanup(false);
+}

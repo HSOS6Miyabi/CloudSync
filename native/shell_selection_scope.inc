@@ -619,6 +619,11 @@ extern "C" int32_t cs_shell_publish_joint_reinclude(const wchar_t* root,const wc
     if(!current||!context)return E_INVALIDARG;
     return publish_joint_vector_impl(root,path,generation,root_volume,root_file,volume,file,0,prop_ids,icon_ids,count,current,nullptr,context);
 }
+extern "C" int32_t cs_shell_publish_joint_directory_reinclude(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,int32_t(*current)(void*),void* context){
+    if(!current||!context)return E_INVALIDARG;
+    return publish_joint_vector_impl(root,path,generation,root_volume,root_file,volume,file,1,prop_ids,icon_ids,count,current,nullptr,context);
+}
 extern "C" int32_t cs_shell_publish_joint_resolved_failure(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
     uint64_t volume,uint64_t file,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,int32_t(*current)(void*),int32_t(*readback)(void*),void* context){
     if(!current||!readback||!context)return E_INVALIDARG;

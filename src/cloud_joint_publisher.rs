@@ -252,6 +252,9 @@ struct NativeReadbackProof<'a> {
 impl JointPublicationProof for NativeReadbackProof<'_> {
     fn verified(&self, owner_lease: [u8; 32], job: Job, receipt: [u8; 32]) -> bool {
         self.verified_ok && self.reinclude.is_none_or(|g|g.current_included()
+            &&(!g.is_directory()||job.vector.resources().is_some_and(|expected|super::shell_read_item_properties(self.target).ok().is_some_and(|p|
+                    p.custom_states.len()==expected.len()&&p.custom_states.iter().zip(expected).all(|(s,(id,icon))|
+                        s.id==i32::from(id)&&s.icon_reference.ends_with(&format!(",-{icon}"))))))
             &&(g.failure_cause().is_none()||(
                 super::shell_read_sync_flags(self.target).ok().flatten().is_some_and(|f|f&0x10==0)
                 &&job.vector.resources().is_some_and(|expected|super::shell_read_item_properties(self.target).ok().is_some_and(|p|
@@ -389,7 +392,7 @@ impl JointWorkspacePublisher {
         if super::joint_generation(root)?!=Some(generation){return Ok(false)}
         self.publish_with_scope(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,false,badge_evidence,Some(guard),
             |target,(rv,rf),(iv,file),is_dir,resources|{
-                ensure!(!is_dir&&guard.matches_target(root,target,generation,(iv,file))&&guard.prior_readback_current(),"actual reinclude witness changed before publish");
+                ensure!(is_dir==guard.is_directory()&&guard.matches_target(root,target,generation,(iv,file))&&guard.prior_readback_current(),"actual reinclude witness changed before publish");
                 if guard.failure_cause().is_some(){
                     super::publish_resolved_failure_in_generation(root,target,&generation,rv,rf,iv,file,resources,guard)?;
                 }else{super::publish_reinclude_in_generation(root,target,&generation,rv,rf,iv,file,resources,guard)?;}

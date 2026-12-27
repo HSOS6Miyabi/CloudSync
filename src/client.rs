@@ -876,11 +876,14 @@ impl Client{
         let mut entries=walkdir::WalkDir::new(&self.w.root).min_depth(1).into_iter();
         while let Some(Ok(entry))=entries.next(){
             if entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){if entry.file_type().is_dir(){entries.skip_current_dir();}continue}
-            if !entry.file_type().is_file(){continue}
+            if !entry.file_type().is_file()&&!entry.file_type().is_dir(){continue}
             let path=entry.path();let Ok(relative)=path.strip_prefix(&self.w.root)else{continue};let Some(relative)=relative.to_str()else{continue};
             let relative=relative.replace('\u{005c}',"/");
             if !previous.excludes(&relative)||self.exclusions.excludes(&relative){continue}
-            if let Some(w)=crate::cloud::NativeReincludeCandidate::capture(&self.w.root,path,&relative,previous,&self.exclusions){
+            let candidate=if entry.file_type().is_dir(){
+                crate::cloud::NativeReincludeCandidate::capture_directory(&self.w.root,path,&relative,previous,&self.exclusions,&self.db)
+            }else{crate::cloud::NativeReincludeCandidate::capture(&self.w.root,path,&relative,previous,&self.exclusions)};
+            if let Some(w)=candidate{
                 candidates.insert(w.relative().to_owned(),w);
                 if candidates.len()>=8192{break}
             }
@@ -932,7 +935,8 @@ impl Client{
                     continue
                 }
                 if let Some(candidate)=reinclude.get(&rel){
-                    if let Some(guard)=candidate.hold(&self.w.state){
+                    let guard=if candidate.is_directory(){candidate.hold_directory(&self.w.state,&self.db)}else{candidate.hold(&self.w.state)};
+                    if let Some(guard)=guard{
                         let _=joint.publish_reincluded_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,&badge,&guard);
                         continue
                     }

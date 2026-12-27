@@ -42,6 +42,7 @@ extern "C"{
     fn cs_shell_publish_joint_vector(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,
         volume:u64,file:u64,is_directory:i32,prop_ids:*const u8,icon_ids:*const u16,count:u32)->i32;
     fn cs_shell_publish_joint_reinclude(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,volume:u64,file:u64,prop_ids:*const u8,icon_ids:*const u16,count:u32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
+    fn cs_shell_publish_joint_directory_reinclude(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,volume:u64,file:u64,prop_ids:*const u8,icon_ids:*const u16,count:u32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
     fn cs_shell_publish_joint_resolved_failure(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,volume:u64,file:u64,prop_ids:*const u8,icon_ids:*const u16,count:u32,current:extern "C" fn(*mut c_void)->i32,readback:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
     fn cs_machine_witness_context(base:*mut u16,base_cap:u32,sid:*mut u16,sid_cap:u32)->i32;
     fn cs_machine_removal_census_context(expected_generation:*const u16,base:*mut u16,base_cap:u32)->i32;
@@ -256,11 +257,11 @@ fn joint_generation(root:&Path)->Result<Option<[u8;16]>>{
 #[derive(Clone)]
 pub(crate) struct NativeReincludeCandidate{
     root:std::path::PathBuf,path:std::path::PathBuf,relative:String,generation:[u8;16],
-    root_id:(u64,u64),physical:(u64,u64),prior:Vec<CustomStateEntry>,next_rules:Vec<u8>,failure:Option<(String,Option<Entry>)>,
+    root_id:(u64,u64),physical:(u64,u64),prior:Vec<CustomStateEntry>,next_rules:Vec<u8>,failure:Option<(String,Option<Entry>)>,directory:Option<crate::clientdb::DirectoryReincludeObservation>,
 }
 pub(crate) struct NativeReincludeGuard<'a>{
     prior:&'a NativeReincludeCandidate,state:std::path::PathBuf,raw:Vec<u8>,
-    names:Vec<(std::path::PathBuf,std::fs::File,(u64,u64),bool)>,
+    names:Vec<(std::path::PathBuf,std::fs::File,(u64,u64),bool)>,directory_db:Option<&'a crate::index::Index>,
 }
 fn held_reinclude_id(file:&std::fs::File,directory:bool)->Option<(u64,u64)>{
     use std::os::windows::io::AsRawHandle;
@@ -284,8 +285,25 @@ impl NativeReincludeCandidate{
         let prior=shell_read_item_properties(path).ok()?.custom_states;
         if prior.first().is_none_or(|v|v.id!=1||!v.icon_reference.ends_with(",-231"))||
             joint_generation(root).ok()??!=generation||split_file_identity(root)!=Some(root_id)||split_file_identity(path)!=Some(physical){return None}
-        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior,next_rules:serde_json::to_vec(next).ok()?,failure:None})
+        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior,next_rules:serde_json::to_vec(next).ok()?,failure:None,directory:None})
     }
+    /// Native directories are deliberately ordinary, not fake file
+    /// placeholders. The previously observed local FileId and exact committed
+    /// server directory must both exist before a rule removal can be captured.
+    pub(crate) fn capture_directory(root:&Path,path:&Path,relative:&str,previous:&crate::exclusions::Rules,next:&crate::exclusions::Rules,db:&crate::index::Index)->Option<Self>{
+        if !valid_path(relative)||!previous.excludes(relative)||next.excludes(relative)||root.join(relative)!=path{return None}
+        crate::managed_local_security::ordinary(path,true).ok()?;
+        let generation=joint_generation(root).ok()??;let root_id=split_file_identity(root)?;let physical=split_file_identity(path)?;
+        if physical.0!=root_id.0{return None}
+        let key=file_id(path).ok()?;let directory=crate::clientdb::directory_reinclude_observation(db,relative).ok()??;
+        if !directory.prior_matches(&key){return None}
+        let prior=shell_read_item_properties(path).ok()?.custom_states;
+        if prior.first().is_none_or(|v|v.id!=1||!v.icon_reference.ends_with(",-231"))||
+            joint_generation(root).ok()??!=generation||split_file_identity(root)!=Some(root_id)||split_file_identity(path)!=Some(physical){return None}
+        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior,
+            next_rules:serde_json::to_vec(next).ok()?,failure:None,directory:Some(directory)})
+    }
+    pub(crate) fn is_directory(&self)->bool{self.directory.is_some()}
     /// Capture the actual file that failed, before any later retry. The original
     /// scan's key must still name this physical item; no path-only failure.
     pub(crate) fn capture_failure(root:&Path,path:&Path,relative:&str,file_key:&str,cause:&str,rules:&crate::exclusions::Rules)->Option<Self>{
@@ -296,7 +314,7 @@ impl NativeReincludeCandidate{
         if let Some(d)=details(path).ok()?{if d.pin==PIN_EXCLUDED||parse(&d.identity).ok().is_none_or(|id|id.path!=relative){return None}}
         if joint_generation(root).ok()??!=generation||split_file_identity(path)!=Some(physical)||split_file_identity(root)!=Some(root_id){return None}
         Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior:Vec::new(),
-            next_rules:serde_json::to_vec(rules).ok()?,failure:Some((cause.into(),None))})
+            next_rules:serde_json::to_vec(rules).ok()?,failure:Some((cause.into(),None)),directory:None})
     }
     /// Called only by the real upload branch after the server's commit response,
     /// native mark and the local reconciled baseline have all succeeded.
@@ -317,16 +335,32 @@ impl NativeReincludeCandidate{
     pub(crate) fn failure_cause(&self)->Option<&str>{self.failure.as_ref().map(|v|v.0.as_str())}
     fn failure_commit(&self)->Option<&Entry>{self.failure.as_ref().and_then(|v|v.1.as_ref())}
     pub(crate) fn hold(&self,state:&Path)->Option<NativeReincludeGuard<'_>>{
+        if self.directory.is_some(){return None}
+        self.hold_current(state,None)
+    }
+    pub(crate) fn hold_directory<'a>(&'a self,state:&Path,db:&'a crate::index::Index)->Option<NativeReincludeGuard<'a>>{
+        self.directory.as_ref()?;
+        self.hold_current(state,Some(db))
+    }
+    fn hold_current<'a>(&'a self,state:&Path,directory_db:Option<&'a crate::index::Index>)->Option<NativeReincludeGuard<'a>>{
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_READ_DATA,FILE_LIST_DIRECTORY,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL};
         if self.failure.is_some()&&self.failure_commit().is_none(){return None}
-        let d=details(&self.path).ok()??;let id=parse(&d.identity).ok()?;
-        if id.path!=self.relative||d.pin==PIN_EXCLUDED||d.state!=1{return None}
+        let raw=if let Some(prior)=&self.directory{
+            let current=crate::clientdb::directory_reinclude_observation(directory_db?,&self.relative).ok()??;
+            if !current.current_matches(prior,&file_id(&self.path).ok()?){return None}
+            crate::managed_local_security::ordinary(&self.path,true).ok()?;
+            Vec::new()
+        }else{
+            let d=details(&self.path).ok()??;let id=parse(&d.identity).ok()?;
+            if id.path!=self.relative||d.pin==PIN_EXCLUDED||d.state!=1{return None}
+            d.identity
+        };
         let mut paths:Vec<_>=self.path.parent()?.ancestors().take_while(|p|p.starts_with(&self.root)).collect();
         if paths.last().copied()!=Some(self.root.as_path())||paths.len()>32{return None}paths.reverse();
         let mut names=Vec::new();
         for p in paths.into_iter().chain(Some(self.path.as_path())){
-            let directory=p!=self.path;
+            let directory=p!=self.path||self.directory.is_some();
             if directory&&p!=self.root{crate::managed_local_security::ordinary(p,true).ok()?;}
             let physical=split_file_identity(p)?;
             let access=FILE_READ_ATTRIBUTES|if directory{FILE_LIST_DIRECTORY}else{FILE_READ_DATA};
@@ -337,7 +371,7 @@ impl NativeReincludeCandidate{
             if physical.0!=self.root_id.0||held_reinclude_id(&file,directory)!=Some(physical)||split_file_identity(p)!=Some(physical){return None}
             names.push((p.to_owned(),file,physical,directory));
         }
-        let guard=NativeReincludeGuard{prior:self,state:state.to_owned(),raw:d.identity,names};
+        let guard=NativeReincludeGuard{prior:self,state:state.to_owned(),raw,names,directory_db};
         (guard.current_included()&&guard.prior_readback_current()).then_some(guard)
     }
 }
@@ -350,11 +384,17 @@ impl NativeReincludeGuard<'_>{
             if *directory&&name!=&p.root&&crate::managed_local_security::ordinary(name,true).is_err(){return false}
             if held_reinclude_id(file,*directory)!=Some(*physical)||split_file_identity(name)!=Some(*physical){return false}
         }
+        if let Some(prior)=&p.directory{
+            return self.directory_db.is_some_and(|db|crate::clientdb::directory_reinclude_observation(db,&p.relative).ok().flatten()
+                .is_some_and(|current|file_id(&p.path).ok().is_some_and(|key|current.current_matches(prior,&key))))&&
+                crate::managed_local_security::ordinary(&p.path,true).is_ok()&&joint_generation(&p.root).ok().flatten()==Some(p.generation)
+        }
         details(&p.path).ok().flatten().is_some_and(|d|d.identity==self.raw&&d.pin!=PIN_EXCLUDED&&d.state==1&&
             parse(&d.identity).ok().is_some_and(|id|id.path==p.relative&&p.failure_commit().is_none_or(|e|id.entry.wire()==*e)))&&
             joint_generation(&p.root).ok().flatten()==Some(p.generation)
     }
     pub(crate) fn relative(&self)->&str{&self.prior.relative}
+    pub(crate) fn is_directory(&self)->bool{self.prior.directory.is_some()}
     pub(crate) fn failure_cause(&self)->Option<&str>{self.prior.failure_cause()}
     pub(crate) fn failure_resolution(&self)->Option<(&str,Vec<u8>)>{
         let cause=self.prior.failure_cause()?;
@@ -398,7 +438,8 @@ fn publish_reinclude_in_generation(root:&Path,path:&Path,generation:&[u8;16],roo
     ensure!(!resources.is_empty()&&resources.len()<=6,"joint custom property count out of bounds");
     let props:Vec<_>=resources.iter().map(|(p,_)|*p).collect();
     let icons:Vec<_>=resources.iter().map(|(_,i)|*i).collect();
-    let code=hr(unsafe{cs_shell_publish_joint_reinclude(wide(root).as_ptr(),wide(path).as_ptr(),generation.as_ptr(),root_volume,root_file,volume,file,props.as_ptr(),icons.as_ptr(),resources.len() as u32,current,guard as *const _ as *mut c_void)})?;
+    let publish=if guard.is_directory(){cs_shell_publish_joint_directory_reinclude}else{cs_shell_publish_joint_reinclude};
+    let code=hr(unsafe{publish(wide(root).as_ptr(),wide(path).as_ptr(),generation.as_ptr(),root_volume,root_file,volume,file,props.as_ptr(),icons.as_ptr(),resources.len() as u32,current,guard as *const _ as *mut c_void)})?;
     ensure!(code==0,"joint reinclude qualification declined");
     Ok(())
 }
