@@ -208,9 +208,11 @@ impl Keys{
     let local=managed_sync::scan_workspace(a)?;
     let context=managed_workspace_tree::context(self.selection_context_for(g)?,&local)?;
     let page=managed_workspace_tree::project(context,expected,parent,offset,page_size,&local,&current.files(),&current.directories())?;
+    // A second bounded metadata scan detects changed name/kind inventories.
+    // This is an observation; no atomic snapshot of filesystem activity is claimed.
+    ensure!(managed_sync::scan_workspace(a)?==local,"managed workspace inventory changed");
     let(final_state,final_profile)=existing_profile(&self.state)?;
     ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
-    ensure!(managed_sync::scan_workspace(a)?==local,"managed workspace inventory changed");
     a.work_ok()?;
     ensure!(object.catalog_latest(&k.catalog)?==g,"managed workspace catalog changed");
     Ok(serde_json::to_value(page)?)

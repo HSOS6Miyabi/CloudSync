@@ -21,6 +21,15 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
+ "workspace-selection-union-b"=>{
+  let s=ManagedSession::open(&b).unwrap();
+  let first=s.workspace_selection_tree_json("",None,0,2).unwrap();
+  let context:super::ManagedWorkspaceContext=serde_json::from_value(first["context"].clone()).unwrap();
+  let second=s.workspace_selection_tree_json("",Some(&context),2,2).unwrap();
+  let shared=s.workspace_selection_tree_json("shared",Some(&context),0,10).unwrap();
+  let local=s.workspace_selection_tree_json("local",Some(&context),0,10).unwrap();
+  serde_json::json!({"first":first,"second":second,"shared":shared,"local":local})
+ },
  "native-deployment-status-a"=>ManagedSession::open(&a).unwrap().native_preview_deployment_status().unwrap(),
  "gated-preview-session-revocation-a"=>{
   use super::resident_owner::{ItemRequest,ItemApproval,ResidentPreviewHost,RevocationGate};
@@ -136,6 +145,43 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  println!("SYNC_RESULT={val}");
 }
 fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::current_exe().unwrap()).args(["--exact","managed_local_profile::managed_sync_tests::sync_worker","--nocapture"]).env("CS_OWN_SYNC_ROOT",r).env("CS_OWN_SYNC_MODE",mode).env(MASTER_ENV,MASTER).output().unwrap();assert!(o.status.success(),"{}",String::from_utf8_lossy(&o.stderr));let out=String::from_utf8_lossy(&o.stdout);assert!(!out.contains(MASTER));let line=out.lines().find_map(|l|l.strip_prefix("SYNC_RESULT=")).expect("missing result");serde_json::from_str(line).unwrap()}
+#[test]fn managed_workspace_tree_actual_local_and_encrypted_catalog_remain_read_only(){
+ let r=fixture_root(true);worker(&r,"init-a");
+ let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+ fs::create_dir(wa.join("Remote")).unwrap();fs::create_dir(wa.join("Shared")).unwrap();
+ write_owned(wa.join("Remote/r.txt"),b"remote original").unwrap();
+ write_owned(wa.join("Shared/s.txt"),b"remote shared").unwrap();
+ assert_eq!(worker(&r,"sync-a")["uploaded"],2);
+ worker(&r,"attach-b");
+ fs::create_dir(wb.join("Local")).unwrap();fs::create_dir(wb.join("Shared")).unwrap();
+ fs::create_dir(wb.join("Empty")).unwrap();
+ write_owned(wb.join("Local/l.txt"),b"local unsynced").unwrap();
+ write_owned(wb.join("Shared/s.txt"),b"independent local bytes").unwrap();
+ let repo_before=own_inventory(&r.join("repo"));
+ let state_before=own_inventory(&r.join("state-b"));
+ let local_before=own_inventory(&wb);
+ let logical_before=worker(&r,"list-a");
+ let output=worker(&r,"workspace-selection-union-b");
+ assert_eq!(output["first"]["entries"][0]["path"],"Empty");
+ assert_eq!(output["first"]["entries"][0]["presence"],"local");
+ assert_eq!(output["first"]["entries"][1]["path"],"Local");
+ assert_eq!(output["second"]["entries"][0]["path"],"Remote");
+ assert_eq!(output["second"]["entries"][0]["presence"],"remote");
+ assert_eq!(output["second"]["entries"][1]["presence"],"both");
+ assert_eq!(output["shared"]["entries"][0]["path"],"Shared/s.txt");
+ assert_eq!(output["shared"]["entries"][0]["presence"],"both");
+ assert_eq!(output["local"]["entries"][0]["path"],"Local/l.txt");
+ for p in ["first","second","shared","local"]{
+  assert_eq!(output[p]["selection_commit"],false);assert_eq!(output[p]["synced_or_deleted"],false);
+ }
+ assert_eq!(worker(&r,"list-a"),logical_before);
+ assert_eq!(own_inventory(&r.join("repo")),repo_before);
+ assert_eq!(own_inventory(&r.join("state-b")),state_before);
+ assert_eq!(own_inventory(&wb),local_before);
+ assert!(!wb.join("Remote").exists());
+ assert!(!wb.join(".cloudsync-managed-state/index.sqlite").exists());
+ println!("MANAGED_WORKSPACE_TREE_READ_ONLY root={}",r.display());
+}
 #[test]fn managed_sync_real_two_device_baseline_update_recovery_conflict(){
  let r=root();worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();fs::create_dir(r.join("workspace-a/empty")).unwrap();
  let first=bytes("first",1024*1024+13);write_owned(&a,&first).unwrap();let first_sync=worker(&r,"sync-a");assert_eq!(first_sync["uploaded"],1);assert_eq!(first_sync["remote_directories"],2);
