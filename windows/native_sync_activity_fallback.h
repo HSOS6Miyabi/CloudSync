@@ -11,6 +11,7 @@ public:
     constexpr void begin(std::uintptr_t child,bool native,bool admitted,bool running) noexcept {
         child_=native&&admitted&&running?child:0;
     }
+    constexpr bool armed() const noexcept {return child_!=0;}
     constexpr bool clear() noexcept {
         const bool was=child_!=0;child_=0;return was;
     }
@@ -20,17 +21,20 @@ public:
 };
 constexpr bool lifecycle_contract() {
     Pass p;
-    if(p.visible(1,true,true,false))return false;
-    p.begin(1,false,true,true);if(p.visible(1,true,true,false))return false;
-    p.begin(1,true,false,true);if(p.visible(1,true,true,false))return false;
+    if(p.armed()||p.visible(1,true,true,false))return false;
+    p.begin(0,true,true,true);if(p.armed())return false;
+    p.begin(1,false,true,true);if(p.armed()||p.visible(1,true,true,false))return false;
+    p.begin(1,true,false,true);if(p.armed()||p.visible(1,true,true,false))return false;
     p.begin(1,true,true,true);
-    if(!p.visible(1,true,true,false)||p.visible(2,true,true,false)||p.visible(1,false,true,false)
+    if(!p.armed()||!p.visible(1,true,true,false)||p.visible(2,true,true,false)||p.visible(1,false,true,false)
        ||p.visible(1,true,false,false)||p.visible(1,true,true,true))return false;
-    if(!p.clear()||p.visible(1,true,true,false)||p.clear())return false;
+    // Measured progress suppresses the visual fallback, not its live latch.
+    if(!p.armed())return false;
+    if(!p.clear()||p.armed()||p.visible(1,true,true,false)||p.clear())return false;
     // Buffered SYNC START from an exited but not yet fully drained child.
-    p.begin(1,true,true,false);if(p.visible(1,true,true,false))return false;
-    p.begin(2,true,true,true);if(!p.visible(2,true,true,false)||p.visible(1,true,true,false))return false;
-    p.clear();p.begin(2,true,true,true);p.clear();return !p.visible(2,true,true,false);
+    p.begin(1,true,true,false);if(p.armed()||p.visible(1,true,true,false))return false;
+    p.begin(2,true,true,true);if(!p.armed()||!p.visible(2,true,true,false)||p.visible(1,true,true,false))return false;
+    p.clear();p.begin(2,true,true,true);p.clear();return !p.armed()&&!p.visible(2,true,true,false);
 }
 static_assert(lifecycle_contract());
 }

@@ -3707,7 +3707,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void handle_line(std::string const& line){
         if(line=="SYNC OK"||line.starts_with("SYNC ERROR")||line=="SYNC PAUSED"||
            line=="SYNC RESUMED"||line=="DETACH START"||line=="DETACH OK"||line.starts_with("DETACH ERROR")){
-            if(nativeSyncActivity.clear())render_current_transfers();
+            if(nativeSyncActivity.clear())
+                try{render_current_transfers();}catch(...){/* advisory UI must not consume the authoritative terminal line */}
         }
         // The typed SYNC STATUS belongs only to the immediately adjacent SYNC ERROR.
         // Auxiliary lines have early returns below: invalidate before dispatch.
@@ -4009,7 +4010,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(!child)return;
         // Never present an exited native child as live while its buffered output drains.
-        if(connectedWorkspaceMode==0&&WaitForSingleObject(child,0)==WAIT_OBJECT_0&&nativeSyncActivity.clear())
+        if(connectedWorkspaceMode==0&&nativeSyncActivity.armed()&&WaitForSingleObject(child,0)==WAIT_OBJECT_0&&nativeSyncActivity.clear())
             try{render_current_transfers();}catch(...){/* advisory UI must not interrupt drain */}
         DWORD avail=0;size_t total=0;
         while(total<131072&&PeekNamedPipe(pipe,nullptr,0,nullptr,&avail,nullptr)&&avail){
