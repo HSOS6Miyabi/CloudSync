@@ -26,7 +26,17 @@ function New-FileAcl([bool]$Directory,[int]$UserMask){
  return $a
 }
 function Assert-FileAcl([string]$Path,[int]$UserMask){
- $a=Get-Acl -LiteralPath $Path
+ # Windows PowerShell may not resolve the ACL cmdlet under installer launch.
+ # Read the same owner/group/DACL directly from an ordinary filesystem item.
+ # No alternative reader is attempted on failure.
+ $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+ if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($item -isnot [IO.DirectoryInfo] -and $item -isnot [IO.FileInfo])){throw 'Machine registration ACL path redirected or not ordinary'}
+ $sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group -bor [Security.AccessControl.AccessControlSections]::Access
+ if($PSVersionTable.PSEdition -eq 'Desktop'){
+  $a=$item.GetAccessControl($sections)
+ }elseif($PSVersionTable.PSEdition -eq 'Core'){
+  $a=[IO.FileSystemAclExtensions]::GetAccessControl($item,$sections)
+ }else{throw 'Unsupported PowerShell edition for machine registration ACL read'}
  if(-not $a.AreAccessRulesProtected -or @($admin.Value,$system.Value) -notcontains $a.GetOwner([Security.Principal.SecurityIdentifier]).Value){throw 'Machine registration ACL owner/protection mismatch'}
  $rules=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
  if($rules.Count-ne3){throw 'Machine registration ACL count mismatch'}
