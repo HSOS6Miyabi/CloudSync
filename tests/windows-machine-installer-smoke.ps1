@@ -152,15 +152,18 @@ function Assert-MachineAdmissionAclReadSource([string]$Source){
  if([regex]::Matches($body,'\bcatch\b').Count-ne0 -or [regex]::Matches($body,'GetAccessControl\(').Count-ne2){throw 'Machine admission ACL reader fallback/shape changed'}
 }
 # A source-only guard, not a claim that interrupted registry mutations were
-# recovered. A dual-marker interruption currently remains a safe explicit HOLD.
+# recovered. Only a qualified setup retry may enter the residue branch.
 function Assert-FinalizerResidueConflictSource([string]$Source){
  $tokens=$null;$errors=$null
  $ast=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$tokens,[ref]$errors)
  if(@($errors).Count){throw 'Machine removal transition syntax invalid'}
  $ifs=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.IfStatementAst]},$true))
- $conflict=@($ifs|Where-Object {$_.Clauses.Count-eq1 -and $_.Clauses[0].Item1.Extent.Text-ceq'$hasPending -and $hasRemoval'})
- $residue=@($ifs|Where-Object {$_.Clauses.Count-eq1 -and $_.Clauses[0].Item1.Extent.Text-ceq'$Mode -in @(''Probe'',''BeginUpgrade'',''RetireFinalizerResidue'') -and $hasRemoval'})
+ $conflict=@($ifs|Where-Object {$_.Clauses.Count-eq1 -and $_.Clauses[0].Item1.Extent.Text-ceq'$hasPending -and $hasRemoval -and -not $resumeFinalizer'})
+ $residue=@($ifs|Where-Object {$_.Clauses.Count-eq1 -and $_.Clauses[0].Item1.Extent.Text-ceq'$Mode -in @(''Probe'',''BeginUpgrade'',''RetireFinalizerResidue'') -and ($hasRemoval -or $resumeFinalizer)'})
  if($conflict.Count-ne1 -or $residue.Count-ne1){throw 'Missing exact dual-marker or residue condition'}
+ $retry=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$resumeFinalizer'},$true))
+ if($retry.Count-ne1 -or $retry[0].Right.Extent.Text -cne '$Mode -in @(''Probe'',''BeginUpgrade'') -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and ($hasRemoval -or -not (Test-Path -LiteralPath $install))' -or
+    $retry[0].Extent.EndOffset-ge$conflict[0].Extent.StartOffset -or ![object]::ReferenceEquals($retry[0].Parent,$conflict[0].Parent)){throw 'Finalizer retry requires inactive matching setup target'}
  $reject=$conflict[0];$branch=$residue[0];$rejectStatements=@($reject.Clauses[0].Item2.Statements)
  if($reject.ElseClause -or $rejectStatements.Count-ne1 -or $rejectStatements[0]-isnot[Management.Automation.Language.ThrowStatementAst] -or
     ![object]::ReferenceEquals($reject.Parent,$branch.Parent) -or $reject.Extent.EndOffset-ge$branch.Extent.StartOffset){throw 'Dual-marker refusal must precede residue dispatch in same statement block'}
@@ -175,7 +178,7 @@ function Assert-FinalizerResidueConflictSource([string]$Source){
  $lock=$code.IndexOf('if($treeState -cne ''LOCK_ONLY''){throw ',[StringComparison]::Ordinal)
  $mutate=$code.IndexOf('$marker.SetValue(''PendingGeneration''',[StringComparison]::Ordinal)
  $clear=$code.IndexOf('$marker.DeleteValue(''RemovalGeneration''',[StringComparison]::Ordinal)
- if($held-lt0 -or $lock-le$held -or $mutate-le$lock -or $clear-le$lock){throw 'Residue transition must require exact held lock before either marker mutation'}
+ if($held-lt0 -or $lock-le$held -or $mutate-le$lock -or $clear-le$mutate){throw 'Residue transition must require exact held lock before either marker mutation'}
 }
 function Assert-RemovalRecoveryOrder([string]$Iss){
  $body=[regex]::Match($Iss,'(?s)function PrepareConfirmedMachineRemoval\(\): Boolean;\s*(.*?)\s*function InitializeUninstall\(\): Boolean;')
@@ -216,8 +219,9 @@ if($SelfTest){
  NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('[int]$r.FileSystemRights-ne$rights','[int]$r.FileSystemRights-lt$rights'))}
  NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('$a=$item.GetAccessControl($sections)','$a=Get-Acl -LiteralPath $Path'))}
  Assert-FinalizerResidueConflictSource $admission;$passed++
- NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('if($hasPending -and $hasRemoval){throw ''Conflicting machine upgrade and removal markers''}',''))}
- NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('$hasPending -and $hasRemoval','$hasPending -or $hasRemoval'))}
+ NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('$hasPending -and -not $hasActive -and $pending -ceq $Generation -and ($hasRemoval','$hasPending -and ($hasRemoval'))}
+ NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('if($hasPending -and $hasRemoval -and -not $resumeFinalizer){throw ''Conflicting machine upgrade and removal markers''}',''))}
+ NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('$hasPending -and $hasRemoval -and -not $resumeFinalizer','$hasPending -or $hasRemoval'))}
  NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('Assert-NoCompletedUninstallResidue $reg',''))}
  NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('Get-FinalizerRegistrationTreeState $true ''HELD''','Get-FinalizerRegistrationTreeState $true ''ANY'''))}
  Assert-RemovalRecoveryOrder $iss;$passed++

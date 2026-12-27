@@ -90,10 +90,10 @@ if($Existing -or $Remove){
         if(-not $hasCurrent -or $prior -cnotmatch '^[0-9a-f]{64}$' -or ($hasPending -and $pending -cne $ShellGeneration)){throw 'Unknown machine generation marker'}
         if($hasRemoval -and $removal -cnotmatch '^[0-9a-f]{64}$'){throw 'Unknown machine removal generation marker'}
         if(-not $Remove){
-            if($hasRemoval){
+            if($hasRemoval -or ($Preflight -and $hasPending -and -not (Test-Path -LiteralPath $base))){
                 $unins=$machine.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1',$false)
                 if($unins){$unins.Dispose()}
-                if($Preflight -and -not $hasActive -and -not $hasPending -and $removal -ceq $prior -and -not (Test-Path -LiteralPath $base) -and -not $ownedShortcuts.Count -and -not $unins){
+                if($Preflight -and -not $hasActive -and (-not $hasPending -or $pending -ceq $ShellGeneration) -and (-not $hasRemoval -or $removal -ceq $prior) -and -not (Test-Path -LiteralPath $base) -and -not $ownedShortcuts.Count -and -not $unins){
                     $finalizerResidue=$true
                 }else{
                     throw 'Machine removal intent is active; refusing shell setup or upgrade'

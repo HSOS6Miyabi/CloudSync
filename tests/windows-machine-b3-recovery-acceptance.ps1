@@ -437,30 +437,39 @@ try {
   # Phase 2C: Post-File-Deletion Finalizer Residue Recovery (Suffix 0 & Suffix 2)
   # =====================================================================
   # Suffix 0: {app}, COM, shortcuts, Uninstall entry absent; MachineInstallV1 in CLOSED_INTENT (old foreign gen) + empty 0-byte admission.lock present
-  $oldGen0 = 'a' * 64
-  Assert-CleanMachine '2c-suffix0-before-fixture'
-  New-FreshDirectory $data (New-ProtectedDirAcl 0x1200a9)
-  New-FreshDirectory $baseStore (New-ProtectedDirAcl 0x1200ad)
-  New-FreshLock (New-ProtectedFileAcl 0x12019f)
-  $rkOwner = New-FreshKey $software 'CloudSync'
-  try {
-    $rkMarker = (New-FreshKey $rkOwner 'MachineInstallV1')
+  # Replay both durable handoff boundaries with synthetic prior markers and real setup.
+  foreach($phase in @('removal','same-dual','same-pending','cross-dual','cross-pending')){
+    $oldGen0 = if($phase -like 'same-*'){$memberEvidence.Generation}else{'a' * 64}
+    Assert-CleanMachine "2c-suffix0-$phase-before-fixture"
+    New-FreshDirectory $data (New-ProtectedDirAcl 0x1200a9)
+    New-FreshDirectory $baseStore (New-ProtectedDirAcl 0x1200ad)
+    New-FreshLock (New-ProtectedFileAcl 0x12019f)
+    $rkOwner = New-FreshKey $software 'CloudSync'
     try {
-      $rkMarker.SetValue('ShellGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
-      $rkMarker.SetValue('RemovalGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
-      $rkMarker.Flush()
-    } finally { $rkMarker.Dispose() }
-  } finally { $rkOwner.Dispose() }
+      $rkMarker = (New-FreshKey $rkOwner 'MachineInstallV1')
+      try {
+        $rkMarker.SetValue('ShellGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
+        $rkMarker.SetValue('RemovalGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
+        if($phase -ne 'removal'){
+          $rkMarker.SetValue('PendingGeneration', $memberEvidence.Generation, [Microsoft.Win32.RegistryValueKind]::String)
+          $rkMarker.Flush()
+          if($phase -like '*-pending'){$rkMarker.DeleteValue('RemovalGeneration',$true)}
+        }
+        $rkMarker.Flush()
+      } finally { $rkMarker.Dispose() }
+    } finally { $rkOwner.Dispose() }
 
-  $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2c-suffix0-install.log')"))
-  if ($code -ne 0) { throw "2c Suffix-0 reinstall failed: $code" }
-  Assert-InstalledFiles
-  if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or $null -ne (Key-Value $markerKey 'RemovalGeneration') -or (Key-Value $markerKey 'ShellGeneration') -ceq $oldGen0) {
-    throw '2c Suffix-0 active state not restored'
+    $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot ('2c-suffix0-'+$phase+'-install.log'))"))
+    if ($code -ne 0) { throw "2c Suffix-0 reinstall failed: $code" }
+    Assert-InstalledFiles
+    if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or $null -ne (Key-Value $markerKey 'RemovalGeneration') -or $null -ne (Key-Value $markerKey 'PendingGeneration')) {
+      throw '2c Suffix-0 active state not restored'
+    }
+    $unCode = Run-Exe (Join-Path $install 'unins000.exe') ($setupArgs + @("/LOG=$(Join-Path $EvidenceRoot ('2c-suffix0-'+$phase+'-uninstall.log'))"))
+    if ($unCode -ne 0) { throw "2c Suffix-0 uninstall failed: $unCode" }
+    Assert-CleanMachine "2c-suffix0-$phase-clean"
+    Write-Output "CS_B3_STAGE phase=2c_suffix0_$phase"
   }
-  $unCode = Run-Exe (Join-Path $install 'unins000.exe') ($setupArgs + @("/LOG=$(Join-Path $EvidenceRoot '2c-suffix0-uninstall.log')"))
-  if ($unCode -ne 0) { throw "2c Suffix-0 uninstall failed: $unCode" }
-  Assert-CleanMachine '2c-suffix0-clean'
 
   # Suffix 2: {app}, COM, shortcuts, Uninstall entry, admission.lock, MachineRegistrationV1 all absent; empty ProgramData\CloudSync + CLOSED_INTENT MachineInstallV1
   $oldGen2 = 'b' * 64
