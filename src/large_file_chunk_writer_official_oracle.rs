@@ -217,11 +217,14 @@ impl ConfigLease {
     }
 }
 fn prepare_config(runtime: &Path, backend: &Path) -> Result<ConfigLease> {
+    prepare_config_profile(runtime, backend, false)
+}
+fn prepare_config_profile(runtime: &Path, backend: &Path, large: bool) -> Result<ConfigLease> {
     let runtime = RootLease::open(runtime)?;
     let path = runtime.root.join("rclone.conf");
     let mut f = security::open_move_locked(&path, true)?;
     security::private_file_locked(&f)?;
-    let expected=format!("[base]\ntype = local\n\n[wire]\ntype = chunker\nremote = base:{}\nchunk_size = 64k\nname_format = *.rclone_chunk.###\nstart_from = 1\nmeta_format = simplejson\nhash_type = md5\ntransactions = norename\n",ordinary_config_path(backend)?).into_bytes();
+    let expected=format!("[base]\ntype = local\n\n[wire]\ntype = chunker\nremote = base:{}\nchunk_size = {}\nname_format = *.rclone_chunk.###\nstart_from = 1\nmeta_format = simplejson\nhash_type = md5\ntransactions = norename\n",ordinary_config_path(backend)?,if large{"4M"}else{"64k"}).into_bytes();
     f.write_all(&expected)?;
     f.sync_all()?;
     let id = security::locked_id(&f)?;
@@ -383,4 +386,248 @@ pub(crate) fn verify_new_writer_group(
         serde_json::json!({"backend":root,"root_id":root_id,"journal":journal,"attempt_id":attempt_id,"tool_sha256":PINNED_RCLONE_SHA,"tool_bytes":PINNED_RCLONE_BYTES,"wire_bytes":bytes.len(),"wire_sha256":sha(bytes),"marker_id":marker_id,"members":before,"standard_list_and_cat_exact":true,"production_route":false,"catalog_attached":false,"raw_namespace_atomic":false})
     );
     Ok(())
+}
+
+/// Large synthetic stdout is hashed as it arrives; never collect wire bytes.
+fn large_cat(
+    tool: &Tool,
+    runtime: &Path,
+    config: &ConfigLease,
+    expected_bytes: u64,
+    expected_digest: &str,
+) -> Result<(u64, u64)> {
+    tool.verify()?;
+    config.verify()?;
+    ensure!(
+        runtime == config.runtime.root,
+        "large fixture runtime changed"
+    );
+    let mut c = Command::new(&tool.path);
+    c.current_dir(runtime).env_clear();
+    for name in ["SystemRoot", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "OS"] {
+        if let Some(v) = std::env::var_os(name) {
+            c.env(name, v);
+        }
+    }
+    for name in [
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
+        c.env(name, runtime);
+    }
+    let mut child = c
+        .args(["cat", "wire:item.bin", "--config"])
+        .arg(&config.path)
+        .arg("--cache-dir")
+        .arg(runtime.join("cache"))
+        .args([
+            "--retries",
+            "1",
+            "--low-level-retries",
+            "1",
+            "--contimeout",
+            "2s",
+            "--timeout",
+            "15s",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().context("large stdout missing")?;
+    let stderr = child.stderr.take().context("large stderr missing")?;
+    let out = std::thread::spawn(move || -> std::io::Result<_> {
+        let mut r = stdout;
+        let mut h = blake3::Hasher::new();
+        let mut b = [0u8; 65536];
+        let mut n = 0u64;
+        let mut calls = 0u64;
+        loop {
+            let k = r.read(&mut b)?;
+            calls += 1;
+            if k == 0 {
+                break;
+            }
+            n = n
+                .checked_add(k as u64)
+                .ok_or_else(|| std::io::Error::other("large extent overflow"))?;
+            if n <= expected_bytes {
+                h.update(&b[..k]);
+            }
+        }
+        Ok((n, calls, h.finalize().to_hex().to_string()))
+    });
+    let err = std::thread::spawn(move || bounded_drain(stderr, 65536));
+    let status = child.wait()?;
+    let (n, calls, digest) = out
+        .join()
+        .map_err(|_| anyhow::anyhow!("large stdout worker"))??;
+    let (err, overflow) = err
+        .join()
+        .map_err(|_| anyhow::anyhow!("large stderr worker"))??;
+    tool.verify()?;
+    config.verify()?;
+    ensure!(
+        status.success()
+            && !overflow
+            && err.is_empty()
+            && n == expected_bytes
+            && digest == expected_digest,
+        "large official content differs"
+    );
+    Ok((n, calls))
+}
+fn stream_member(h: &HeldFile, expected: &str) -> Result<(u64, u64)> {
+    let mut r = h.reader()?;
+    let mut b = [0u8; 65536];
+    let mut digest = blake3::Hasher::new();
+    let mut total = 0u64;
+    let mut calls = 0u64;
+    loop {
+        let n = r.read(&mut b)?;
+        calls += 1;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .context("large member count overflow")?;
+        ensure!(total <= h.size, "large member excess");
+        digest.update(&b[..n]);
+    }
+    ensure!(
+        total == h.size && digest.finalize().to_hex().as_str() == expected,
+        "large member digest"
+    );
+    Ok((total, calls))
+}
+pub(crate) fn verify_large_new_writer_group(
+    tool: &Tool,
+    root: &Path,
+    journal: &Path,
+    runtime: &Path,
+    manifest: &crate::large_file_chunk_manifest_v2::ChunkManifestV2,
+    marker_id: &str,
+) -> Result<serde_json::Value> {
+    ensure!(
+        root != journal
+            && root != runtime
+            && journal != runtime
+            && root.parent() == journal.parent()
+            && root.parent() == runtime.parent(),
+        "large own roots"
+    );
+    let lease = RootLease::open(root)?;
+    let journal_lease = RootLease::open(journal)?;
+    let root_id = security::identity(root, true)?;
+    let g = &manifest.groups[0];
+    ensure!(
+        g.original.wire_name == LEAF
+            && g.original.size == 128 * 1024 * 1024 + 17
+            && g.parts.len() == 33
+            && g.markers.len() == 1,
+        "large exact fixture"
+    );
+    let path = journal.join("attempt-v2.json");
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)?;
+    security::private_file_locked(&f)?;
+    security::locked_path_matches(&f, &path)?;
+    let attempt_id = security::locked_id(&f)?;
+    let mut raw = Vec::new();
+    (&mut f).take(65537).read_to_end(&mut raw)?;
+    ensure!(raw.len() <= 65536, "large attempt bound");
+    let r: serde_json::Value = serde_json::from_slice(&raw)?;
+    ensure!(
+        r["marker_id"] == marker_id && r["attempt"] == 1,
+        "large attempt ID"
+    );
+    let ids = r["part_ids"].as_array().context("large attempt parts")?;
+    ensure!(ids.len() == 33, "large part IDs");
+    let mut want = BTreeMap::new();
+    for (i, p) in g.parts.iter().enumerate() {
+        ensure!(ids[i][1] == p.id, "large part digest ref");
+        want.insert(
+            p.path.clone(),
+            (
+                ids[i][0].as_str().context("large part id")?.to_owned(),
+                p.bytes,
+                p.id.clone(),
+            ),
+        );
+    }
+    let marker = &g.markers[0];
+    want.insert(
+        marker.path.clone(),
+        (marker_id.to_owned(), marker.bytes, marker.id.clone()),
+    );
+    let l = chunk::Limits {
+        max_object_bytes: g.original.size,
+        max_part_bytes: 4 * 1024 * 1024,
+        max_parts: 64,
+        max_name_bytes: 255,
+    };
+    let mut group = Group::default();
+    let mut member_read_bytes = 0u64;
+    let mut member_read_calls = 0u64;
+    for (name, (id, n, digest)) in &want {
+        let path = root.join(name);
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        group.add(name, &path, f, *n, true)?;
+        let h = &group.files[name];
+        ensure!(&h.id == id, "large reader ID differs");
+        let (b, c) = stream_member(h, digest)?;
+        member_read_bytes += b;
+        member_read_calls += c;
+    }
+    group.verify(root, l)?;
+    let config = prepare_config_profile(runtime, root, true)?;
+    let list = listing(tool, runtime, &config)?;
+    ensure!(
+        list.len() == 1
+            && list[0]["Name"] == LEAF
+            && list[0]["Size"] == g.original.size
+            && list[0]["IsDir"] == false,
+        "large standard listing differs"
+    );
+    let start = std::time::Instant::now();
+    let (cat_bytes, cat_read_calls) = large_cat(
+        tool,
+        runtime,
+        &config,
+        g.original.size,
+        &manifest.base.logical_digest,
+    )?;
+    let cat_ms = start.elapsed().as_millis() as u64;
+    group.verify(root, l)?;
+    for (name, (_, _, digest)) in &want {
+        let (b, c) = stream_member(&group.files[name], digest)?;
+        member_read_bytes += b;
+        member_read_calls += c;
+    }
+    ensure!(
+        security::identity(root, true)? == root_id && security::locked_id(&f)? == attempt_id,
+        "large root/attempt changed"
+    );
+    security::locked_path_matches(&f, &path)?;
+    f.seek(SeekFrom::Start(0))?;
+    let mut after = Vec::new();
+    (&mut f).take(65537).read_to_end(&mut after)?;
+    ensure!(raw == after, "large attempt bytes changed");
+    lease.verify()?;
+    journal_lease.verify()?;
+    tool.verify()?;
+    Ok(
+        serde_json::json!({"root":root,"root_id":root_id,"journal":journal,"attempt_id":attempt_id,"marker_id":marker_id,"member_proofs":want,"official_cat_bytes":cat_bytes,"official_cat_read_calls":cat_read_calls,"official_cat_ms":cat_ms,"pre_post_member_read_bytes":member_read_bytes,"pre_post_member_read_calls":member_read_calls,"tool_sha256":PINNED_RCLONE_SHA,"production_route":false,"catalog_attached":false}),
+    )
 }

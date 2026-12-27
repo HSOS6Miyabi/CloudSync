@@ -1086,4 +1086,44 @@ mod tests {
     #[test]
     #[ignore="explicit root-authorized pinned official local-only standard reader against new writer"]
     fn fresh_standard_local_official_rclone_reads_new_writer_group()->Result<()> {fresh_writer_fixture(None,true)}
+    const LARGE_SYNTHETIC_BYTES:u64=128*1024*1024+17;
+    struct LargeFixtureInput<'a>{pos:u64,reads:&'a Cell<u64>,bytes:&'a Cell<u64>}
+    impl Read for LargeFixtureInput<'_>{fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+        self.reads.set(self.reads.get()+1);let n=(LARGE_SYNTHETIC_BYTES-self.pos).min(out.len() as u64) as usize;
+        for(i,b)in out[..n].iter_mut().enumerate(){let offset=self.pos+i as u64;*b=((offset*17+offset/251)%251)as u8;}
+        self.pos+=n as u64;self.bytes.set(self.bytes.get()+n as u64);Ok(n)
+    }}
+    impl Seek for LargeFixtureInput<'_>{fn seek(&mut self,from:SeekFrom)->io::Result<u64>{
+        let n=match from{SeekFrom::Start(n)=>n as i128,SeekFrom::Current(n)=>self.pos as i128+n as i128,SeekFrom::End(n)=>LARGE_SYNTHETIC_BYTES as i128+n as i128};
+        if !(0..=LARGE_SYNTHETIC_BYTES as i128).contains(&n){return Err(io::Error::other("large synthetic seek outside extent"));}self.pos=n as u64;Ok(self.pos)
+    }}
+    #[test]
+    #[ignore="separate explicit root-authorized 128MiB streaming Local fixture after earlier writer qualification"]
+    fn fresh_standard_local_experimental_4mib_128mib_streaming_oracle()->Result<()> {
+        use crate::large_file_chunk_external_root_v2::writer::{FreshLocalPublicationV2 as C,FreshLocalOutcomeV2 as O,publish_fresh_raw_v2};
+        use crate::large_file_chunk_local::writer_official_oracle::{Tool,verify_large_new_writer_group};
+        ensure!(std::env::var("CS_OWN_RCLONE_WRITER_LARGE").ok().as_deref()==Some("EXACT_128MIB_STREAMING_4MIB_LOCAL"),"explicit larger synthetic scope required");
+        let tool=Tool::open()?;let owned=tempfile::tempdir()?;let fixture_root=owned.keep();
+        ensure!(fs2::available_space(&fixture_root)? >= 1024*1024*1024,"large fixture retained wire quota+reserve");
+        let (source,target)=roots(&fixture_root)?;let root=private(&fixture_root.join("standard-root"))?;let journal=private(&fixture_root.join("private-journal"))?;
+        let c=context();let mk=codec(&c)?;let grant=Grant::new(&c);let l=ManifestLimitsV2::current();
+        let expected_reads=Cell::new(0);let expected_bytes=Cell::new(0);let mut independent=LargeFixtureInput{pos:0,reads:&expected_reads,bytes:&expected_bytes};
+        let mut b=[0u8;65536];let mut bh=blake3::Hasher::new();let mut md5=Md5::new();let start=std::time::Instant::now();
+        loop{let n=independent.read(&mut b)?;if n==0{break}bh.update(&b[..n]);md5.update(&b[..n]);}ensure!(expected_bytes.get()==LARGE_SYNTHETIC_BYTES,"large expected generator extent");
+        let expected=*bh.finalize().as_bytes();let md5=format!("{:x}",md5.finalize());let expected_ms=start.elapsed().as_millis() as u64;
+        let source_reads=Cell::new(0);let source_bytes=Cell::new(0);let start=std::time::Instant::now();
+        let original=streaming_object::prepare_stream(c.binding.clone(),&c.logical_path,LargeFixtureInput{pos:0,reads:&source_reads,bytes:&source_bytes},
+            ExpectedLogical{len:LARGE_SYNTHETIC_BYTES,blake3:expected},StreamMode::Raw,PlainNaming::RcloneNoSuffix,false,None,None,1,streaming_object::Limits{max_logical:l.max_logical,max_stored:l.max_wire_object,max_metadata:256*1024},&source)?;let original_ms=start.elapsed().as_millis() as u64;
+        let recipe=WireRecipeV2::RcloneSimpleJson{part_bytes:4*1024*1024,pattern:"*.rclone_chunk.###".into(),start_from:1,txn:Some("abcd1234".into()),small_wrapper:false,hashes:WireHashes{md5:Some(md5),sha1:None,sha256:None}};
+        let start=std::time::Instant::now();let mut prepared=prepare_verified_chunks(&grant,&original,&mk,&c,1,recipe,None,l,&source,&target,160*1024*1024)?;let prepare_ms=start.elapsed().as_millis() as u64;
+        let (m,_)=prepared.manifest_snapshot()?;ensure!(m.groups[0].parts.len()==33&&m.base.logical_size==LARGE_SYNTHETIC_BYTES,"large actual plan extent");
+        let observer=FreshObserver{root:root.clone(),marker:m.groups[0].original.wire_name.clone(),catalog:c.expected_catalog_generation,deny_post_at:None,post_checks:Cell::new(0),allow:Cell::new(true)};
+        let old=C::Explicit{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:160*1024*1024,reserve_bytes:128*1024*1024};
+        ensure!(publish_fresh_raw_v2(&old,&mut prepared,&mk,&c,l,&observer).is_err()&&fs::read_dir(&root)?.next().is_none()&&fs::read_dir(&journal)?.next().is_none(),"64KiB profile admitted larger format");
+        let cfg=C::Experimental4MiB{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:160*1024*1024,reserve_bytes:128*1024*1024};
+        let start=std::time::Instant::now();let result=publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer)?;let writer_ms=start.elapsed().as_millis() as u64;
+        let O::CommittedRaw{marker_id,wire_digest,wire_bytes}=result else{anyhow::bail!("large synthetic writer HOLD")};ensure!(wire_digest==blake3::Hash::from_bytes(expected).to_hex().as_str()&&wire_bytes==LARGE_SYNTHETIC_BYTES,"large exact writer outcome");
+        let runtime=private(&fixture_root.join("official-runtime"))?;let official=verify_large_new_writer_group(&tool,&root,&journal,&runtime,&m,&marker_id)?;
+        println!("RCLONE_NEW_LARGE_WRITER_ORACLE {}",serde_json::json!({"official":official,"parts":33,"expected_bytes":expected_bytes.get(),"expected_read_calls":expected_reads.get(),"expected_ms":expected_ms,"actual_source_bytes":source_bytes.get(),"actual_source_read_calls":source_reads.get(),"original_prepare_ms":original_ms,"split_prepare_ms":prepare_ms,"writer_ms":writer_ms,"per_stream_buffer_bytes":65536,"production_route":false}));Ok(())
+    }
 }

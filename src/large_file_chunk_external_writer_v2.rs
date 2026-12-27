@@ -21,6 +21,17 @@ pub(crate) enum FreshLocalPublicationV2 {
         max_bytes: u64,
         reserve_bytes: u64,
     },
+    // No non-test route can select the larger currently unqualified format.
+    #[cfg(test)]
+    Experimental4MiB {
+        profile_token: [u8; 32],
+        root: PathBuf,
+        root_id: String,
+        journal: PathBuf,
+        journal_id: String,
+        max_bytes: u64,
+        reserve_bytes: u64,
+    },
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FreshLocalOutcomeV2 {
@@ -263,18 +274,47 @@ pub(crate) fn publish_fresh_raw_v2(
     limits: ManifestLimitsV2,
     observer: &impl ExternalRootObserverV2,
 ) -> Result<FreshLocalOutcomeV2> {
-    let FreshLocalPublicationV2::Explicit {
-        profile_token,
-        root,
-        root_id,
-        journal,
-        journal_id,
-        max_bytes,
-        reserve_bytes,
-    } = config
-    else {
-        anyhow::bail!("fresh standard route off")
-    };
+    let (profile_token, root, root_id, journal, journal_id, max_bytes, reserve_bytes, part_profile) =
+        match config {
+            FreshLocalPublicationV2::Off => anyhow::bail!("fresh standard route off"),
+            FreshLocalPublicationV2::Explicit {
+                profile_token,
+                root,
+                root_id,
+                journal,
+                journal_id,
+                max_bytes,
+                reserve_bytes,
+            } => (
+                profile_token,
+                root,
+                root_id,
+                journal,
+                journal_id,
+                max_bytes,
+                reserve_bytes,
+                EXACT_TESTED_PART_BYTES,
+            ),
+            #[cfg(test)]
+            FreshLocalPublicationV2::Experimental4MiB {
+                profile_token,
+                root,
+                root_id,
+                journal,
+                journal_id,
+                max_bytes,
+                reserve_bytes,
+            } => (
+                profile_token,
+                root,
+                root_id,
+                journal,
+                journal_id,
+                max_bytes,
+                reserve_bytes,
+                4 * 1024 * 1024,
+            ),
+        };
     let (manifest, sealed) = prepared.manifest_snapshot()?;
     ensure!(
         codec.open(&sealed, ctx, limits)? == manifest
@@ -283,7 +323,7 @@ pub(crate) fn publish_fresh_raw_v2(
             && manifest.base.logical_digest == manifest.base.data.id,
         "fresh raw-only logical identity"
     );
-    let request = ExternalRootRequestV2::from_sealed(
+    let request = ExternalRootRequestV2::from_sealed_part_profile(
         codec,
         &sealed,
         ctx,
@@ -291,6 +331,7 @@ pub(crate) fn publish_fresh_raw_v2(
         *profile_token,
         root,
         root_id,
+        part_profile,
     )?;
     // Separate private sibling journal, explicitly bound identity, same local
     // volume, never placed in the standard raw namespace. No automatic create,
@@ -328,7 +369,7 @@ pub(crate) fn publish_fresh_raw_v2(
     let intent = Held::record(
         journal.join("intent-v2.json"),
         &j,
-        serde_json::json!({"context":ctx,"profile_token":profile_token,"root_id":root_id,"journal_id":journal_id,"sealed_blake3":blake3::hash(&sealed).to_hex().to_string(),"members":g.parts,"marker":marker_ref,"raw_only":true}),
+        serde_json::json!({"context":ctx,"profile_token":profile_token,"root_id":root_id,"journal_id":journal_id,"sealed_blake3":blake3::hash(&sealed).to_hex().to_string(),"members":g.parts,"marker":marker_ref,"part_profile":part_profile,"raw_only":true}),
     )?;
     let mut parts = Vec::with_capacity(g.parts.len());
     for (i, p) in g.parts.iter().enumerate() {
