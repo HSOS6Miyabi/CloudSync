@@ -51,6 +51,8 @@ extern "C"{
     fn cs_shell_selection_scope_qualified(root:*const u16)->i32;
     fn cs_shell_publish_selection_scope(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,volume:u64,file:u64,
         identity:*const u8,len:u32,exclude:i32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
+    fn cs_shell_publish_native_selection_scope(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,volume:u64,file:u64,
+        identity:*const u8,len:u32,exclude:i32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
     fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
     fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,reject_initial:i32,wps_scope_capability:i32,out:*mut *mut c_void)->i32;
     fn cs_set_pause_hydration_reject(p:*mut c_void,reject:i32)->i32;
@@ -984,7 +986,8 @@ impl JointDirectoryNames{
         Some(self.ancestors.last()?.2)
     }
 }
-pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>,joint_root_active:bool}
+pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>,_machine_witness:Option<Arc<MachineWitness>>,joint_root_active:bool,
+    selection_scope:Option<selection_scope::ScopeQueue>,selection_root:Option<(u64,u64)>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
         Self::start_with_pause_hydration(root,endpoint,token,false)
@@ -993,18 +996,32 @@ impl Provider{
         Self::start_with_options(root,endpoint,token,reject_initial,false)
     }
     pub fn start_with_options(root:&Path,endpoint:String,token:String,reject_initial:bool,joint_schema:bool)->Result<Self>{
+        Self::start_with_scope_options(root,endpoint,token,reject_initial,joint_schema,false)
+    }
+    /// The real Native client may request ID1-only on a new regular root;
+    /// legacy external callers and existing registrations are unchanged.
+    pub(crate) fn start_native_client(root:&Path,endpoint:String,token:String,reject_initial:bool,joint_schema:bool)->Result<Self>{
+        Self::start_with_scope_options(root,endpoint,token,reject_initial,joint_schema,true)
+    }
+    fn start_with_scope_options(root:&Path,endpoint:String,token:String,reject_initial:bool,joint_schema:bool,native_selection:bool)->Result<Self>{
         validate_cloud_volume(root).context("CF provider stage: native volume")?;
         expose_placeholders().context("CF provider stage: native expose placeholders")?;
         let mut net=Box::new(Network{root:root.to_path_buf(),endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
-        let machine_witness=arm_machine_witness(root)?;
-        let cap=if joint_schema{2}else{0};
+        let machine_witness=arm_machine_witness(root)?.map(Arc::new);
+        let cap=if joint_schema{2}else if native_selection{1}else{0};
         let code=hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),cap,&mut ptr)}).context("CF provider stage: native connect")?;
         let joint_root_active=joint_schema&&code==0&&!ptr.is_null();
-        Ok(Self{ptr,_net:Some(net),_machine_witness:machine_witness,joint_root_active})
+        let (selection_scope,selection_root)=if native_selection&&code==0&&!ptr.is_null()&&machine_witness.is_some(){
+            // Qualification checks the actual schema, not the requested cap.
+            // Existing ID1-only roots retain their scope even if joint was
+            // later requested; actual ID1..6 never accepts a partial vector.
+            start_selection_scope(root,machine_witness.clone(),true)
+        }else{(None,None)};
+        Ok(Self{ptr,_net:Some(net),_machine_witness:machine_witness,joint_root_active,selection_scope,selection_root})
     }
     pub(crate) fn joint_root_lease(&self,root:&Path)->Option<JointRootLease<'_>>{
-        JointRootLease::acquire(root,self._machine_witness.as_ref(),&self.joint_root_active)
+        JointRootLease::acquire(root,self._machine_witness.as_deref(),&self.joint_root_active)
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
@@ -1016,6 +1033,26 @@ impl Provider{
         use std::os::windows::fs::MetadataExt;
         use anyhow::Context;
         w.verify()?;
+        let epoch=self.selection_scope.as_ref().and_then(|q|{
+            match serde_json::to_vec(rules){
+                Ok(v) if v.len()<=1024*1024=>q.snapshot(*blake3::hash(&v).as_bytes()),
+                _=>{let _=q.close(Duration::from_millis(0));None}
+            }
+        });
+        let full=matches!(scan,Scan::Full(_));
+        let scope_scan=std::cell::RefCell::new(if full{self.selection_scope.as_ref().zip(epoch).and_then(|(q,e)|q.scan(e))}else{None});
+        let offer_scope=|path:&Path,relative:&str,expected:&[u8],excluded:bool,before:Option<(u64,u64)>|{
+            let (Some(q),Some(e),Some((rv,rf)),Some((volume,file_id)))=(self.selection_scope.as_ref(),epoch,self.selection_root,before) else{return};
+            if expected.is_empty()||expected==EXCLUDED_ID||!selection_scope::scope_path_valid(&w.root,path)||
+                split_file_identity(&w.root)!=Some((rv,rf))||split_file_identity(path)!=Some((volume,file_id)){return}
+            let mut scan=scope_scan.borrow_mut();
+            if full&&!scan.as_ref().is_some_and(|s|s.wants_path(path)){return}
+            let Ok(Some(d))=details(path) else{return};let Ok(id)=parse(&d.identity) else{return};
+            if id.entry.kind!="file"||id.path!=relative||id.entry.size!=d.size||d.identity!=expected||
+                (d.pin==PIN_EXCLUDED)!=excluded||split_file_identity(path)!=Some((volume,file_id)){return}
+            let witness=selection_scope::Witness{root:w.root.clone(),path:path.to_owned(),root_volume:rv,root_file:rf,volume,file_id,identity:d.identity,excluded};
+            if let Some(scan)=scan.as_mut(){scan.offer(witness);}else if !full{let _=q.enqueue(e,witness);}
+        };
         let apply=|path:&Path|->Result<()>{
             let name=path.strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
             if !valid_path(&name){return Ok(());}
@@ -1024,16 +1061,17 @@ impl Provider{
             let Some(exclude)=provider_scan_disposition(rules.scope(&name),m.is_dir()).apply_exclusion else{return Ok(());};
             let attrs=m.file_attributes();
             if !exclude&&attrs&(SPECIAL_ATTRS|0x80000|0x100000)==0{return Ok(());}
-            let identity=if is_placeholder(path){
+            let (identity,scope_before)=if is_placeholder(path){
                 let d=details(path)?.context("placeholder changed")?;
                 if d.identity!=EXCLUDED_ID{parse(&d.identity)?;}
+                let before=if epoch.is_some()&&!m.is_dir()&&d.identity!=EXCLUDED_ID{split_file_identity(path)}else{None};
                 if !exclude&&(d.pin==3||d.identity==EXCLUDED_ID)&&!m.is_dir(){crate::clientdb::queue_remark(db,&name)?;}
                 if !exclude&&d.pin==2&&!m.is_dir()&&d.identity!=EXCLUDED_ID&&d.on_disk>0{crate::clientdb::queue_cache(db,&name)?;}
-                if !exclude&&d.pin!=3&&d.identity!=EXCLUDED_ID&&d.pin!=1&&d.pin!=2{return Ok(());}
-                d.identity
+                if !exclude&&d.pin!=3&&d.identity!=EXCLUDED_ID&&d.pin!=1&&d.pin!=2{offer_scope(path,&name,&d.identity,false,before);return Ok(()); }
+                (d.identity,before)
             }else{
                 if !exclude||attrs&SPECIAL_ATTRS!=0{return Ok(());}
-                Vec::new()
+                (Vec::new(),None)
             };
             let result=hr(unsafe{cs_cache_policy(wide(path).as_ptr(),identity.as_ptr(),identity.len() as u32,i32::from(exclude))})
                 .with_context(||format!("apply file availability policy to {name}"));
@@ -1049,6 +1087,7 @@ impl Provider{
                 }
             }
             result?;
+            offer_scope(path,&name,&identity,exclude,scope_before);
             shell_feedback_status(path,if exclude{crate::cloud::ShellFeedbackState::Legacy(crate::cloud::ShellSyncState::Excluded)}else{crate::cloud::ShellFeedbackState::Included});
             Ok(())
         };
@@ -1077,6 +1116,9 @@ impl Provider{
                 if p.is_dir(){walk(&p,0)?;}else{apply(&p)?;}
             },
             Scan::Unchanged=>{}
+        }
+        if let (Some(q),Some(scan))=(&self.selection_scope,scope_scan.into_inner()){
+            if !q.admit_scan(scan){eprintln!("Explorer Native selection scope scan deferred; synchronization unaffected.");}
         }
         Ok(())
     }
@@ -1153,6 +1195,13 @@ impl Provider{
     pub fn disconnect(&mut self)->Result<()>{self.disconnect_inner(false)}
     fn disconnect_inner(&mut self,terminal:bool)->Result<()>{
         self.joint_root_active=false; // Revoke before attempting disconnect, even on refusal.
+        if let Some(queue)=self.selection_scope.take(){
+            // Retain queue admission guard through actual worker terminal.
+            // Best effort UI feedback must never block CF teardown indefinitely.
+            hr(unsafe{cs_begin_disconnect(self.ptr)})?;
+            let drain=queue.close(Duration::from_millis(250));
+            if drain!=selection_scope::Drain::Completed{eprintln!("Explorer Native selection scope feedback incomplete at disconnect.");}
+        }
         hr(unsafe{cs_disconnect(self.ptr,i32::from(terminal))})?;
         self.ptr=std::ptr::null_mut();self._machine_witness.take();Ok(())
     }
@@ -1505,12 +1554,13 @@ extern "C" fn scope_current(context:*mut c_void)->i32{
         i32::from((current.f)())
     })).unwrap_or(0)
 }
-fn start_selection_scope(root:&Path,machine_witness:Option<Arc<MachineWitness>>)->(Option<selection_scope::ScopeQueue>,Option<(u64,u64)>){
+fn start_selection_scope(root:&Path,machine_witness:Option<Arc<MachineWitness>>,native:bool)->(Option<selection_scope::ScopeQueue>,Option<(u64,u64)>){
     if unsafe{cs_shell_selection_scope_qualified(wide(root).as_ptr())}!=0{return (None,None)}
     let Some((volume,file))=split_file_identity(root) else{return (None,None)};
-    let q=selection_scope::ScopeQueue::start_with_guard(format!("{volume:x}:{file:x}"),machine_witness,|w,current|{
+    let q=selection_scope::ScopeQueue::start_with_guard(format!("{volume:x}:{file:x}"),machine_witness,move|w,current|{
         let mut ctx=ScopeCurrent{f:current};
-        (unsafe{cs_shell_publish_selection_scope(wide(&w.root).as_ptr(),wide(&w.path).as_ptr(),w.root_volume,w.root_file,
+        let publish=if native{cs_shell_publish_native_selection_scope}else{cs_shell_publish_selection_scope};
+        (unsafe{publish(wide(&w.root).as_ptr(),wide(&w.path).as_ptr(),w.root_volume,w.root_file,
             w.volume,w.file_id,w.identity.as_ptr(),w.identity.len() as u32,i32::from(w.excluded),scope_current,
             (&mut ctx as *mut ScopeCurrent<'_>).cast())})==0
     });
@@ -1538,7 +1588,7 @@ impl WpsCloud{
         // The scope publisher may remain inside SetAsync after a bounded
         // close. Keep the same qualified machine admission/marker handles
         // alive in both owners until their actual lifetimes end.
-        let (scope,scope_root)=start_selection_scope(root,machine_witness.clone());
+        let (scope,scope_root)=start_selection_scope(root,machine_witness.clone(),false);
         Ok(Self{ptr,_context:Some(context),scope,scope_root,_machine_witness:machine_witness,joint_root_active})
     }
     pub(crate) fn joint_root_lease(&self,root:&Path)->Option<JointRootLease<'_>>{
@@ -1950,5 +2000,57 @@ impl Provider {
         ensure!(after.custom_states.iter().any(|p|p.id==1&&p.icon_reference.ends_with(",-202")),"actual directory Details property absent");
         ensure!(held.current_identity()==Some(proof.physical)&&index.joint_directory_receipt(relative,epoch)?==Some(proof),"directory receipt changed");
         Ok(())
+    }
+}
+#[cfg(test)]
+mod native_selection_scope_runtime_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires isolated installed Windows CF root and desktop resources"]
+    fn fresh_native_selection_scope_excludes_reincludes_and_leaves_legacy_schema(){
+        assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(),Ok("1"));
+        assert_eq!(std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref(),Ok("1"));
+        let mut temp=sync_root_tempdir("native-selection-actual-").unwrap();temp.disable_cleanup(true);
+        let legacy=temp.path().join("legacy");std::fs::create_dir(&legacy).unwrap();let legacy=legacy.canonicalize().unwrap();
+        let endpoint="http://127.0.0.1:9";let token="synthetic-native-selection-test-token";
+        let mut legacy_provider=Provider::start(&legacy,endpoint.into(),token.into()).unwrap();
+        let before=shell_query_sync_root(&legacy).unwrap();
+        assert!(before.by_id_found&&before.by_folder_found&&before.by_id_property_ids!=vec![1]);
+        legacy_provider.disconnect().unwrap();drop(legacy_provider);
+        let legacy_provider=Provider::start_native_client(&legacy,endpoint.into(),token.into(),false,false).unwrap();
+        let after=shell_query_sync_root(&legacy).unwrap();
+        assert_eq!(before.by_id_property_ids,after.by_id_property_ids);assert_eq!(before.by_folder_property_ids,after.by_folder_property_ids);
+        assert!(legacy_provider.selection_scope.is_none(),"legacy schema must not be migrated");
+        drop(legacy_provider);unregister(&legacy).unwrap();
+        assert!(!owned_root(&legacy).unwrap()&&!explorer_registered(&legacy).unwrap());
+        let root=temp.path().join("fresh");let state=temp.path().join("state");
+        std::fs::create_dir(&root).unwrap();std::fs::create_dir(&state).unwrap();
+        let workspace=crate::model::Workspace::open(&root,&state).unwrap();
+        let database=crate::index::Index::open(&workspace.state.join("index.db"),&workspace.root).unwrap();
+        let provider=Provider::start_native_client(&workspace.root,endpoint.into(),token.into(),false,false).unwrap();
+        let report=shell_query_sync_root(&workspace.root).unwrap();
+        assert_eq!(report.by_id_property_ids,vec![1]);assert_eq!(report.by_folder_property_ids,vec![1]);
+        assert!(provider.selection_scope.is_some(),"fresh installed Native scope worker required");
+        let e=Entry{kind:"file".into(),hash:digest(b""),revision:1,object_id:"synthetic-native-object".into(),..Entry::default()};
+        assert!(provider.install(&workspace.root,"empty.bin",&Entry::default(),&e).unwrap());
+        let file=workspace.root.join("empty.bin");let identity_before=details(&file).unwrap().unwrap().identity;
+        let wait=|resource:u16|{
+            let end=std::time::Instant::now()+Duration::from_secs(10);
+            loop{
+                if shell_read_item_properties(&file).is_ok_and(|p|p.custom_states.len()==1&&p.custom_states[0].id==1&&p.custom_states[0].icon_reference.ends_with(&format!(",-{resource}"))){return}
+                assert!(std::time::Instant::now()<end,"actual Native selection Scope property not read back ({resource})");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let excluded=crate::exclusions::Rules::parse("path:empty.bin").unwrap();
+        provider.service_policy(&workspace,&crate::observer::Scan::Full(true),&excluded,&database).unwrap();
+        assert_eq!(placeholder_is_excluded(&file).unwrap(),Some(true));wait(231);
+        let included=crate::exclusions::Rules::parse("").unwrap();
+        provider.service_policy(&workspace,&crate::observer::Scan::Full(true),&included,&database).unwrap();
+        assert_eq!(placeholder_is_excluded(&file).unwrap(),Some(false));wait(202);
+        assert_eq!(details(&file).unwrap().unwrap().identity,identity_before);
+        drop(provider);revert_tree(&workspace.root,false).unwrap();ensure_plain_tree(&workspace.root).unwrap();unregister(&workspace.root).unwrap();
+        assert!(!owned_root(&workspace.root).unwrap()&&!explorer_registered(&workspace.root).unwrap());
+        drop(database);drop(workspace);temp.disable_cleanup(false);
     }
 }

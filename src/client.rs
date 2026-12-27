@@ -408,7 +408,11 @@ impl Client{
         let want_joint=false;
         let provider=if cloud{
             let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
-            Some(Provider::start_with_options(&w.root,endpoint.clone(),token.clone(),initial,want_joint)?)
+            #[cfg(windows)]
+            let provider=Provider::start_native_client(&w.root,endpoint.clone(),token.clone(),initial,want_joint)?;
+            #[cfg(not(windows))]
+            let provider=Provider::start_with_options(&w.root,endpoint.clone(),token.clone(),initial,want_joint)?;
+            Some(provider)
         }else{None};
         #[cfg(windows)]
         let joint=if want_joint{

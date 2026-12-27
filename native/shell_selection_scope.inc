@@ -401,8 +401,8 @@ extern "C" int32_t cs_shell_selection_scope_qualified(const wchar_t* root){
         return scope_definition(info)?S_OK:S_FALSE;
     }catch(...){return winrt::to_hresult();}
 }
-extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
-    uint64_t volume,uint64_t file,const uint8_t* expected,uint32_t len,int32_t exclude,int32_t(*current)(void*),void* context){
+static int32_t publish_selection_scope_impl(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,const uint8_t* expected,uint32_t len,int32_t exclude,int32_t(*current)(void*),void* context,bool strict_handles){
     bool attempted=false;
     try{
         if(!root||!path||!current||(exclude!=0&&exclude!=1)||!current(context))return E_INVALIDARG;
@@ -421,7 +421,7 @@ extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wc
             if(text.empty()||text==L"."||text==L".."||text.find(L':')!=std::wstring::npos||++depth>32)return S_FALSE;
         }
         if(!depth)return S_FALSE;
-        Handle rh{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        Handle rh{CreateFileW(root,FILE_READ_ATTRIBUTES|(strict_handles?FILE_LIST_DIRECTORY:0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
         if(rh.h==INVALID_HANDLE_VALUE||!identity(rh.h,root_volume,root_file)||!root_witness(rh.h,root_file))return S_FALSE;
         // Retain every ordinary parent handle; refuse any reparse parent,
         // nested other volume/root, or path replacement. No content reads.
@@ -432,7 +432,7 @@ extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wc
             if(++i==depth)break;
             cursor/=part;
             std::unique_ptr<Handle> parent(new Handle{INVALID_HANDLE_VALUE});
-            parent->h=CreateFileW(cursor.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+            parent->h=CreateFileW(cursor.c_str(),FILE_READ_ATTRIBUTES|(strict_handles?FILE_LIST_DIRECTORY:0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
             FILE_ATTRIBUTE_TAG_INFO meta{};BY_HANDLE_FILE_INFORMATION physical{};
             if(parent->h==INVALID_HANDLE_VALUE||!GetFileInformationByHandleEx(parent->h,FileAttributeTagInfo,&meta,sizeof meta)||
@@ -445,11 +445,12 @@ extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wc
             const uint64_t parent_file=(uint64_t(physical.nFileIndexHigh)<<32)|physical.nFileIndexLow;
             ancestors.push_back(Ancestor{std::move(parent),parent_file,part.wstring()});parent_final=actual;
         }
-        Handle ih{CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        Handle ih{CreateFileW(path,FILE_READ_ATTRIBUTES|(strict_handles?FILE_READ_DATA:0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|(strict_handles?FILE_FLAG_OPEN_NO_RECALL:0),nullptr)};
         if(ih.h==INVALID_HANDLE_VALUE)return S_FALSE;
         FILE_ATTRIBUTE_TAG_INFO tag{};
         if(!GetFileInformationByHandleEx(ih.h,FileAttributeTagInfo,&tag,sizeof tag)||(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY))return S_FALSE;
         auto verify=[&]{
+            if(strict_handles){BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(ih.h,&f)||f.nNumberOfLinks!=1)return false;}
             if(!current(context)||!identity(rh.h,root_volume,root_file)||!identity(ih.h,volume,file)||root_volume!=volume||
                 !root_witness(rh.h,root_file)||!root_witness(ih.h,root_file)||!same_path(final_name(rh.h),root_final))return false;
             auto last=root_final;
@@ -492,6 +493,15 @@ extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wc
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
         return S_OK;
     }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}
+}
+extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,const uint8_t* expected,uint32_t len,int32_t exclude,int32_t(*current)(void*),void* context){
+    return publish_selection_scope_impl(root,path,root_volume,root_file,volume,file,expected,len,exclude,current,context,false);
+}
+// Native producer uses real no-delete share handles and never reads file data.
+extern "C" int32_t cs_shell_publish_native_selection_scope(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,const uint8_t* expected,uint32_t len,int32_t exclude,int32_t(*current)(void*),void* context){
+    return publish_selection_scope_impl(root,path,root_volume,root_file,volume,file,expected,len,exclude,current,context,true);
 }
 extern "C" int32_t cs_shell_joint_schema_qualified(const wchar_t* root){
     try{
