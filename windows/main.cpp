@@ -7182,8 +7182,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         refresh_storage_summary();refresh_wps_card();update_mode_cards();
         if(guardedRetryUnconfirmed){
-            settings_message(ui::chinese()?L"首轮同步已完成，但无法确认设置记录或自动重连。重启前请检查设置，如有需要请手动连接。":
-                L"The first sync completed, but setup recording or automatic reconnect could not be confirmed. Review settings before restarting and reconnect manually if needed.",2);
+            const std::wstring warning=ui::chinese()?L"首轮同步已完成，但无法确认设置记录或自动重连。重启前请检查设置，如有需要请手动连接。":
+                L"The first sync completed, but setup recording or automatic reconnect could not be confirmed. Review settings before restarting and reconnect manually if needed.";
+            if(setupWizard)setupWizard->set_completion_recording_warning(warning);
+            settings_message(warning,2);
         }else if(durableDirect&&!recorded){
             settings_message(ui::chinese()?L"首轮同步已完成，但待办标记暂未清除。重开后仅复核该标记，不会自动开始连接。":
                 L"The first sync completed, but its setup marker was not cleared. Restart to review the marker without starting a connection.",2);

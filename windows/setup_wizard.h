@@ -674,7 +674,7 @@ public:
         conflict_keep_both_=true;delete_propagation_=false;on_demand_=false;mount_after_=false;mount_requested_=false;
         direct_choice_=DirectStartChoice::Unchosen;direct_choice_config_.clear();direct_choice_root_.clear();direct_choice_state_.clear();
         testing_=false;connecting_=false;stopping_connection_=false;connected_=false;test_passed_=false;first_sync_identity_hold_=false;
-        error_.clear();status_.clear();test_message_.clear();status_kind_=0;review_text_.clear();completion_notice_.clear();
+        error_.clear();status_.clear();test_message_.clear();status_kind_=0;review_text_.clear();completion_notice_.clear();completion_recording_warning_.clear();
         if(initial.resume_wps){status_=ui::tr(L"Your unfinished WPS 365 setup was restored. Review the remaining steps to finish.");status_kind_=1;}
         apply_mode_defaults();
         root_.Visibility(Visibility::Visible);apply_theme(host_.theme?host_.theme():ElementTheme::Light);render(true);
@@ -770,10 +770,15 @@ public:
     }
     void mark_connected(std::wstring const& completion_notice={}){
         if(!active_||connected_||stopping_connection_||first_sync_identity_hold_)return;
-        connecting_=false;stopping_connection_=false;connected_=true;step_=Step::Result;error_.clear();status_.clear();test_message_.clear();status_kind_=0;completion_notice_=capped_text(completion_notice,500);
+        connecting_=false;stopping_connection_=false;connected_=true;step_=Step::Result;error_.clear();status_.clear();test_message_.clear();status_kind_=0;completion_notice_=capped_text(completion_notice,500);completion_recording_warning_.clear();
         if(mount_after_)mount_requested_=true;
         if(host_.connected)host_.connected(mount_after_);
         render(true);
+    }
+    // The connected host callback runs before mark_connected renders Result.
+    // Keep actual sync success distinct from durable setup/reconnect recording.
+    void set_completion_recording_warning(std::wstring const& warning){
+        if(active_&&connected_&&step_==Step::Result)completion_recording_warning_=capped_text(warning,500);
     }
     void connect_failed(std::wstring const& message,bool protective_hold=false){
         if(!active_)return;
@@ -1551,7 +1556,13 @@ private:
     void render_result(){
         auto center=StackPanel();center.Spacing(8);center.HorizontalAlignment(HorizontalAlignment::Left);
         auto successIcon=glyph(L"\uE73E",30);successIcon.Foreground(success_brush(theme_));center.Children().Append(successIcon);
-        center.Children().Append(text(L"CloudSync completed the first synchronization and will keep this folder synchronized.",16,true));
+        if(completion_recording_warning_.empty())
+            center.Children().Append(text(L"CloudSync completed the first synchronization and will keep this folder synchronized.",16,true));
+        else{
+            center.Children().Append(text(ui::chinese()?L"首轮同步已完成。":L"The first synchronization completed.",16,true));
+            auto warning=raw_text(hstring(completion_recording_warning_),14);warning.TextWrapping(TextWrapping::Wrap);warning.Foreground(warning_brush(theme_));
+            Automation::AutomationProperties::SetAutomationId(warning,hstring(L"WizardCompletionRecordingWarning"));center.Children().Append(warning);
+        }
         center.Children().Append(subdued(L"If synchronization runs into a problem, open Help & settings to see the activity log."));
         if(!completion_notice_.empty()){auto notice=raw_text(hstring(completion_notice_),14);notice.TextWrapping(TextWrapping::Wrap);notice.Foreground(warning_brush(theme_));center.Children().Append(notice);}
         body_.Children().Append(center);
@@ -1743,7 +1754,7 @@ private:
     bool fresh_wps_focus_diagnosed_=false;
     size_t render_generation_=0;
     ElementTheme theme_=ElementTheme::Light;
-    std::wstring server_url_,token_,storage_config_,restic_password_,restic_label_,local_folder_,state_folder_,completion_notice_;
+    std::wstring server_url_,token_,storage_config_,restic_password_,restic_label_,local_folder_,state_folder_,completion_notice_,completion_recording_warning_;
     std::wstring error_,status_,test_message_,review_text_;
 };
 } // namespace setup_ui
