@@ -471,12 +471,25 @@
   // never re-own an existing leaf or weaken the real imported-file guard.
   #[cfg(test)]
   pub(crate) fn fixture_create_owned_server_import(t:&tempfile::TempDir,bytes:&[u8])->Result<()>{
+   fixture_create_owned_server_import_at(t,"files","item.bin",bytes)
+  }
+  #[cfg(test)]
+  pub(crate) fn fixture_create_owned_server_expiry_import(t:&tempfile::TempDir,bytes:&[u8])->Result<()>{
+   fixture_create_owned_server_import_at(t,"files","recover.bin",bytes)
+  }
+  #[cfg(test)]
+  pub(crate) fn fixture_create_owned_server_publish_import(t:&tempfile::TempDir,bytes:&[u8])->Result<()>{
+   fixture_create_owned_server_import_at(t,"root","item.bin",bytes)
+  }
+  #[cfg(test)]
+  fn fixture_create_owned_server_import_at(t:&tempfile::TempDir,folder:&str,leaf:&str,bytes:&[u8])->Result<()>{
    use std::io::{Read,Seek,SeekFrom,Write};
    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_NORMAL};
-   let root=t.path().join("files");ordinary(t.path(),true)?;ordinary(&root,true)?;
+   ensure!(matches!((folder,leaf),("files","item.bin"|"recover.bin")|("root","item.bin")),"unexpected owned fixture leaf");
+   let root=t.path().join(folder);ordinary(t.path(),true)?;ordinary(&root,true)?;
    let root=root.canonicalize()?;
    ensure!(root.parent()==Some(t.path().canonicalize()?.as_path()),"unexpected owned fixture root");
-   let dest=root.join("item.bin");
+   let dest=root.join(leaf);
    ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fixture import name unavailable");
    // Compare native group and DACL inheritance with an ordinary owned
    // sibling. Its NamedTempFile is an independent fresh test object.

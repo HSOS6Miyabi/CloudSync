@@ -330,6 +330,9 @@ fn expired_upload_cleanup_rechecks_pending_after_upload_lock_before_expiry_remov
     let t=tempfile::tempdir().unwrap();
     let root=t.path().join("files");let state=t.path().join("state");
     fs::create_dir(&root).unwrap();
+    #[cfg(windows)]
+    crate::managed_local_security::fixture_create_owned_server_expiry_import(&t,b"ordinary old contents").unwrap();
+    #[cfg(not(windows))]
     fs::write(root.join("recover.bin"),b"ordinary old contents").unwrap();
     fs::write(root.join("expire.bin"),b"ordinary adjacent").unwrap();
     let server=Server::open(&root,&state,"isolated-fixture".into()).unwrap();
@@ -1357,7 +1360,11 @@ fn independent_upload_publish_fault_windows_retain_original_and_refuse_replay(){
     for mode in [0u8,1,2]{
         let quota_only=mode==0;
         let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");
-        fs::create_dir(&root).unwrap();fs::write(root.join("item.bin"),b"before").unwrap();
+        fs::create_dir(&root).unwrap();
+        #[cfg(windows)]
+        crate::managed_local_security::fixture_create_owned_server_publish_import(&t,b"before").unwrap();
+        #[cfg(not(windows))]
+        fs::write(root.join("item.bin"),b"before").unwrap();
         fs::write(root.join("neighbor.bin"),b"neighbor").unwrap();
         let desired=b"wanted";let manifest=manifest(&desired[..]).unwrap();
         let policy=crate::storage::Policy{staging_bytes:if quota_only{desired.len() as u64}else{0},..Default::default()};
