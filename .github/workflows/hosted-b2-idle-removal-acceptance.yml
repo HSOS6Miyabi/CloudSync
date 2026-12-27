@@ -1,0 +1,68 @@
+name: Dedicated B2 idle workspace removal Desktop UI and CLI acceptance (x64)
+
+on:
+  push:
+    branches:
+      - review/hosted-b2-idle-removal-c0ad84d-r1
+
+permissions:
+  contents: read
+
+jobs:
+  b2-idle-removal-acceptance:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-b2-idle-removal-c0ad84d-r1' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc
+      - uses: actions/cache@v4
+        with:
+          path: |
+            windows/.winapp
+            windows/build/winapp-tools
+          key: windows-app-sdk-x64-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
+      - name: Build WinUI 3 Desktop and shipping agent
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S windows -B windows/build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build windows/build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc --features cloudsync/webdav-http3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          . ./windows/installer/Assert-TransportCapabilities.ps1
+          Assert-ShippingTransportAgent (Resolve-Path target/x86_64-pc-windows-msvc/release/cloudsync.exe).Path
+          Copy-Item target/x86_64-pc-windows-msvc/release/cloudsync.exe windows/build/Release/ -Force
+      - name: Run full B2 Desktop UI and CLI idle workspace removal acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyRenameOnly
+          if ($LASTEXITCODE -ne 0) { throw "VerifyRenameOnly failed: $LASTEXITCODE" }
+          pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected reuse -Language zh-CN
+          if ($LASTEXITCODE -ne 0) { throw "Desktop reuse zh-CN failed: $LASTEXITCODE" }
+          pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected cleanup -Language en-US
+          if ($LASTEXITCODE -ne 0) { throw "Desktop cleanup en-US failed: $LASTEXITCODE" }
+          pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected idle -Language en-US
+          if ($LASTEXITCODE -ne 0) { throw "Desktop idle en-US failed: $LASTEXITCODE" }
+          pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected idle -Language zh-CN
+          if ($LASTEXITCODE -ne 0) { throw "Desktop idle zh-CN failed: $LASTEXITCODE" }
+          pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected busy -Language zh-CN
+          if ($LASTEXITCODE -ne 0) { throw "Desktop busy zh-CN failed: $LASTEXITCODE" }
+          pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyUnstarted
+          if ($LASTEXITCODE -ne 0) { throw "CLI VerifyUnstarted failed: $LASTEXITCODE" }
+          pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe
+          if ($LASTEXITCODE -ne 0) { throw "CLI full idle retirement failed: $LASTEXITCODE" }
+          Write-Output 'PASS_B2_HOSTED_IDLE_REMOVAL_ALL_8'
