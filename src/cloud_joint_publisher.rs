@@ -252,7 +252,11 @@ struct NativeReadbackProof<'a> {
 impl JointPublicationProof for NativeReadbackProof<'_> {
     fn verified(&self, owner_lease: [u8; 32], job: Job, receipt: [u8; 32]) -> bool {
         self.verified_ok && self.reinclude.is_none_or(|g|g.current_included()
-            &&(g.failure_cause().is_none()||super::shell_read_sync_flags(self.target).ok().flatten().is_some_and(|f|f&0x10==0)))
+            &&(g.failure_cause().is_none()||(
+                super::shell_read_sync_flags(self.target).ok().flatten().is_some_and(|f|f&0x10==0)
+                &&job.vector.resources().is_some_and(|expected|super::shell_read_item_properties(self.target).ok().is_some_and(|p|
+                    p.custom_states.len()==expected.len()&&p.custom_states.iter().zip(expected).all(|(s,(id,icon))|
+                        s.id==i32::from(id)&&s.id!=2&&s.icon_reference.ends_with(&format!(",-{icon}"))))))))
             && owner_lease == self.expected_lease
             && receipt == self.expected_receipt
             && receipt != [0; 32]
