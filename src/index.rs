@@ -866,6 +866,12 @@ mod indexed_observation_tests{
         db.db.execute("UPDATE client_entries SET entry=?1 WHERE scope=1 AND path='vault'",[json(&changed)?])?;
         assert!(db.joint_directory_receipt("vault","epoch-a")?.is_none());
         db.db.execute("UPDATE client_entries SET entry=?1 WHERE scope=1 AND path='vault'",[json(&dir)?])?;
+        assert!(db.joint_directory_receipt("vault","epoch-a")?.is_none(),"remote ABA must not resurrect the receipt");
+        db.save_reconciled_with_joint_directory("vault",&dir,Some(&actual),Some(&proof))?;
+        set(&db.db,"remote_epoch","epoch-b")?;
+        set(&db.db,"remote_epoch","epoch-a")?;
+        assert!(db.joint_directory_receipt("vault","epoch-a")?.is_none(),"epoch ABA must not resurrect the receipt");
+        db.save_reconciled_with_joint_directory("vault",&dir,Some(&actual),Some(&proof))?;
         let replacement=Entry{file_key:"4:6".into(),..actual.clone()};
         db.save_reconciled("vault",&dir,Some(&replacement))?;
         db.save_reconciled("vault",&dir,Some(&actual))?;
