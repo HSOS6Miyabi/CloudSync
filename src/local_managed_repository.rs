@@ -403,6 +403,29 @@ impl AuthenticatedCatalogPreviewMetadata {
     pub(crate) fn renderer_policy(&self)->Option<&AuthenticatedRendererPolicyMetadata>{self.renderer_policy.as_ref()}
 }
 impl<A:Authority> LocalManagedRepository<'_,A>{
+    // Immutable companion to an authenticated preview pack entry. No changes
+    // to the legacy catalog wire type, and no opening of a logical object.
+    pub(crate) fn preview_stamp(&self,key:&CatalogKey,context:&str)->Result<Option<(u64,String)>>{
+        ensure!(opaque(context),"invalid preview stamp context");
+        self.catalog_guard(key)?;self.pack_guard()?;
+        let path=self.root.join(format!("preview-stamp-{context}"));
+        if fs::symlink_metadata(&path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound){return Ok(None)}
+        let stamp=key.open("preview-stamp-v1",context,&read_bytes(&path,16384)?)?;
+        self.catalog_guard(key)?;self.pack_guard()?;Ok(Some(stamp))
+    }
+    pub(crate) fn publish_preview_stamp(&self,key:&CatalogKey,context:&str,stamp:&(u64,String))->Result<()>{
+        ensure!(opaque(context)&&opaque(&stamp.1),"invalid preview stamp");
+        self.catalog_guard(key)?;self.pack_guard()?;
+        let data=key.seal("preview-stamp-v1",context,stamp)?;
+        ensure!(data.len()<=16384,"preview stamp exceeds bound");
+        let mut stage=tempfile::Builder::new().prefix(".staging-preview-").tempfile_in(&self.root)?;
+        stage.write_all(&data)?;stage.as_file().sync_all()?;
+        self.catalog_guard(key)?;self.pack_guard()?;
+        fs::hard_link(stage.path(),self.root.join(format!("preview-stamp-{context}")))?;
+        sync_parent(&self.root)?;
+        ensure!(self.preview_stamp(key,context)?.as_ref()==Some(stamp),"preview stamp readback changed");
+        Ok(())
+    }
     /// Project exact item identity only from the already authenticated catalog.
     /// Missing old fields stay None; no caller can fill them through this API.
     pub(crate) fn current_preview_catalog_metadata(&self,key:&CatalogKey,expected:u64,path:&str)->Result<Option<AuthenticatedCatalogPreviewMetadata>> {

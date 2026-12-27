@@ -20,6 +20,19 @@ fn bytes(label:&str,n:usize)->Vec<u8>{format!("synthetic sync actual {label}\r\n
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
+ "sync-previews-a"=>run(&a,Action::SyncOnceWithPreviews).unwrap(),
+ "cold-preview-b"=>{
+  let s=ManagedSession::open(&b).unwrap();
+  crate::local_managed_repository::fixture_reset_preview_access_counts();
+  let got=s.read_packed_preview("Projects/Docs/photo.png");
+  let (original,ranges)=crate::local_managed_repository::fixture_preview_access_counts();
+  let pixel=got.ok().map(|p|{
+   assert_eq!(p.source,crate::desktop_preview::Source::Cloud);
+   assert_eq!((p.width,p.height),(256,128));
+   image::load_from_memory(&p.bytes).unwrap().to_rgb8().get_pixel(0,0).0
+  });
+  serde_json::json!({"pixel":pixel,"original":original,"ranges":ranges})
+ },
  "profiled-sync-a"=>{let (report,counts)=super::managed_sync::with_sync_counts(||run(&a,Action::SyncOnce)).unwrap();serde_json::json!({"report":report,"counts":counts})},
  "sync-b"=>run(&b,Action::SyncOnce).unwrap(),
  "interrupt-first-upload-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_interrupt_upload_after_candidate("first-new.txt").unwrap();serde_json::json!({"interrupted_upload":true})},
@@ -385,4 +398,38 @@ fn managed_sync_held_ack_same_bytes_different_file_id_race(){
   println!("MANAGED_HELD_ACK_RACE_CASE={before} owned_root={}",r.display());
  }
  println!("MANAGED_HELD_ACK_RACE_PASS cases=2 different_generation_rejected=1 sharing_violation=1 no_real_provider=true");
+}
+
+#[test]
+fn managed_sync_opt_in_preview_cold_read_and_version_fence(){
+ let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");
+ let file=r.join("workspace-a/Projects/Docs/photo.png");
+ fs::create_dir_all(file.parent().unwrap()).unwrap();
+ let write=|color:[u8;3]|image::RgbImage::from_pixel(512,256,image::Rgb(color)).save(&file).unwrap();
+ let read=||{
+  let got=worker(&r,"cold-preview-b");
+  assert_eq!(got["original"],0);assert!(!r.join("workspace-b/Projects").exists());
+  got
+ };
+ write([17,31,59]);
+ let ordinary=worker(&r,"sync-a");
+ assert_eq!(ordinary["uploaded"],1);assert!(ordinary.get("previews").is_none());
+ assert!(read()["pixel"].is_null());
+ let first=worker(&r,"sync-previews-a");
+ assert_eq!(first["previews"]["published"],1,"{first}");
+ let cold=read();assert_eq!(cold["pixel"],serde_json::json!([17,31,59]));
+ assert!(cold["ranges"].as_u64().unwrap()>0);
+ let stamps:Vec<_>=fs::read_dir(r.join("repo")).unwrap().map(|e|e.unwrap().path())
+  .filter(|p|p.file_name().unwrap().to_string_lossy().starts_with("preview-stamp-")).collect();
+ assert_eq!(stamps.len(),1);
+ let sealed=fs::read(&stamps[0]).unwrap();let mut damaged=sealed.clone();
+ let last=damaged.len()-1;damaged[last]^=1;
+ fs::write(&stamps[0],damaged).unwrap();assert!(read()["pixel"].is_null());
+ fs::write(&stamps[0],sealed).unwrap();
+ let warm=worker(&r,"sync-previews-a");
+ assert_eq!(warm["previews"]["hits"],1);assert_eq!(warm["previews"]["published"],0);
+ write([83,55,91]);assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ assert!(read()["pixel"].is_null());
+ assert_eq!(worker(&r,"sync-previews-a")["previews"]["published"],1);
+ assert_eq!(read()["pixel"],serde_json::json!([83,55,91]));
 }

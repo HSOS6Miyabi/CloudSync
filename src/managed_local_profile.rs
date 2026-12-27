@@ -23,6 +23,7 @@
   Attach{workspace:PathBuf,repository:PathBuf},
   List,
   SyncOnce,
+  SyncOnceWithPreviews,
   Put{path:String,expected:u64},
   Get{path:String},
   MakeDirectory{path:String,expected:u64},
@@ -120,7 +121,9 @@ impl Keys{
  }
  /// A desktop process can retain derived keys for its one authorized profile,
  /// avoiding re-running scrypt per file. Raw master input is dropped at open.
- pub struct ManagedSession{preview_session_id:String,state:PathBuf,profile:Profile,keys:Keys,authority:ProfileAuthority}
+ pub struct ManagedSession{
+  #[cfg(feature="resident-preview-worker")]preview_worker:Option<Box<dyn managed_preview_sync::ResidentOwner>>,
+  preview_session_id:String,state:PathBuf,profile:Profile,keys:Keys,authority:ProfileAuthority}
  impl ManagedSession{
   pub fn open(state:&Path)->Result<Self>{
    let master=secret()?;
@@ -134,7 +137,9 @@ impl Keys{
    let a=profile_authority(p.workspace.clone(),p.repository.clone(),&p.public,Some((state.clone(),p.state_id.clone())),false)?;
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&a)?;
    let g=object.catalog_latest(&k.catalog)?;ensure!(g>0,"repository has no authenticated genesis");object.read_catalog(g,&k.catalog)?;drop(object);
-   Ok(Self{preview_session_id:random_id()?,state,profile:p,keys:k,authority:a})
+   Ok(Self{
+    #[cfg(feature="resident-preview-worker")]preview_worker:None,
+    preview_session_id:random_id()?,state,profile:p,keys:k,authority:a})
   }
 
  // Active managed profile v1 has immutable global defaults and no activated
@@ -156,6 +161,7 @@ impl Keys{
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
    let g=object.catalog_latest(&k.catalog)?;ensure!(g>0,"repository has no authenticated genesis");let current=object.read_catalog(g,&k.catalog)?;
    match other{
+     Action::SyncOnceWithPreviews=>self.sync_with_previews(),
      Action::SyncOnce=>Ok(serde_json::to_value(self.sync_once()?)?),
      Action::List=>Ok(serde_json::json!({"profile":profile_info(&p,g),"files":current.files(),"directories":current.directories()})),
      Action::Put{path,expected}=>{
@@ -217,6 +223,7 @@ impl Keys{
   match fs::symlink_metadata(&target){Ok(_)=>{let got=digest_file(&target,expected.len).context("local destination conflict; no overwrite")?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"local destination conflict; no overwrite");return Ok(())},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())}
   a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");fs::hard_link(source,&target)?;let got=digest_file(&target,expected.len)?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"materialized file integrity");Ok(())
  }
+#[path="managed_preview_sync.rs"] pub(crate) mod managed_preview_sync;
 #[path="managed_local_sync.rs"] mod managed_sync;
 pub use managed_sync::SyncReport;
 #[cfg(test)] #[path="managed_local_sync_tests.rs"] mod managed_sync_tests;
@@ -616,8 +623,8 @@ mod managed_preview_session_boundary_tests{
  }
 }
 
-// Explicit write permission is distinct from a read witness. No production
-// authority is installed. Only a live owner may supply this exact grant.
+// Explicit write permission is distinct from a read witness. Only a live
+// owner, such as an opted-in one-pass sync, may supply this exact grant.
 #[derive(Clone,PartialEq,Eq)]
 pub(crate) struct ManagedPreviewPublicationGrant{
  pub witness:crate::local_managed_repository::ManagedPreviewWitness,

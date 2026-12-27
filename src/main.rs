@@ -138,7 +138,10 @@ enum ManagedLocalCommand{
     /// List current authenticated repository files and directories.
     List,
     /// Run one conservative managed synchronization pass (no automatic delete or rename).
-    SyncOnce,
+    SyncOnce{
+        /// Publish encrypted previews of fully resident files after this pass only.
+        #[arg(long)]publish_previews:bool,
+    },
     /// Publish a real local file from the workspace at an expected generation.
     Put{#[arg(long)]path:String,#[arg(long)]expected:u64},
     /// Materialize a current file without overwriting a differing local file.
@@ -162,7 +165,7 @@ impl ManagedLocalCommand{
             Self::Init{workspace,repository,compression,content_crypt}=>Action::Init{workspace:workspace.clone(),repository:repository.clone(),compression:match compression{ManagedCompression::Raw=>Compression::Raw,ManagedCompression::Gzip=>Compression::Gzip,ManagedCompression::Zstd=>Compression::Zstd},content_crypt:*content_crypt},
             Self::Attach{workspace,repository}=>Action::Attach{workspace:workspace.clone(),repository:repository.clone()},
             Self::List=>Action::List,
-            Self::SyncOnce=>Action::SyncOnce,
+            Self::SyncOnce{publish_previews}=>if *publish_previews{Action::SyncOnceWithPreviews}else{Action::SyncOnce},
             Self::Put{path,expected}=>Action::Put{path:path.clone(),expected:*expected},
             Self::Get{path}=>Action::Get{path:path.clone()},
             Self::MakeDirectory{path,expected}=>Action::MakeDirectory{path:path.clone(),expected:*expected},
