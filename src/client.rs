@@ -4,6 +4,10 @@ use reqwest::blocking::{Client as Http,Response};
 use serde::de::DeserializeOwned;
 use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRead,BufReader},path::{Path,PathBuf},sync::mpsc,time::Duration};
 
+// Private reusable accounting; not wired until a separate call-site review.
+#[allow(dead_code)]
+#[path="client_native_progress.rs"] mod client_native_progress;
+
 /// Failures from the bounded indexed reconcile pass, in original reporting order.
 /// Keep the exact prior display text while preserving each real error for callers.
 pub struct SyncFailures{failures:Vec<(String,anyhow::Error)>}
