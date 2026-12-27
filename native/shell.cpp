@@ -123,6 +123,13 @@ constexpr UINT32 progress_flags(UINT32 prior,bool active){
     const UINT32 transfer=static_cast<UINT32>(STS_TRANSFERRING);
     return active && !(prior&STS_EXCLUDED)?(prior|transfer):(prior&~transfer);
 }
+constexpr UINT32 resolved_failure_flags(UINT32 prior){
+    return prior&~static_cast<UINT32>(STS_HASERROR);
+}
+static_assert(resolved_failure_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING)
+              ==(STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING));
+static_assert(resolved_failure_flags(STS_HASWARNING)==STS_HASWARNING);
+static_assert(resolved_failure_flags(0)==0);
 constexpr UINT32 feedback_flags(UINT32 prior,int state){
     switch(state){
         case 0:return progress_flags(prior,false); // no ownership proof for older diagnostics

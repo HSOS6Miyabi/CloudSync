@@ -527,6 +527,79 @@ pub fn path_state(db:&Index,epoch:&str,seq:u64,p:&str)->Result<(ClientState,Entr
     Ok((s,l))
 }
 
+/// A directory has no Native file placeholder identity. Bind its committed
+/// server object and the actual local observation in one index snapshot.
+#[cfg(windows)]
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct DirectoryReincludeObservation{
+    pub epoch:String,pub committed:Entry,pub observed_key:Option<String>,pub removed_key:Option<String>,
+}
+#[cfg(windows)]
+pub(crate) fn directory_reinclude_observation(db:&Index,p:&str)->Result<Option<DirectoryReincludeObservation>>{
+    let raw:[Option<String>;5]=db.db.query_row("SELECT
+      (SELECT value FROM meta WHERE key='remote_epoch'),
+      (SELECT entry FROM client_entries WHERE scope=0 AND path=?1),
+      (SELECT entry FROM client_entries WHERE scope=1 AND path=?1),
+      (SELECT entry FROM client_entries WHERE scope=2 AND path=?1),
+      (SELECT file_key FROM client_move_origins WHERE path=?1)",[p],
+      |r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?]))?;
+    let [Some(epoch),Some(base),Some(remote),observed,removed_key]=raw else{return Ok(None)};
+    let (base,remote):(Entry,Entry)=(serde_json::from_str(&base)?,serde_json::from_str(&remote)?);
+    if epoch.is_empty()||base.kind!="dir"||!base.valid()||base.object_id.is_empty()||base.revision==0||base.wire()!=remote.wire(){return Ok(None)}
+    let observed_key=match observed{
+        Some(v)=>{let e:Entry=serde_json::from_str(&v)?;if e.kind!="dir"||!e.valid()||e.file_key.is_empty(){return Ok(None)}Some(e.file_key)}
+        None=>None,
+    };
+    // The retained move-origin key is the actual prior scope-2 directory
+    // observation removed by the exclusion scan, not a synthetic remote key.
+    let removed_key=removed_key.filter(|v|!v.is_empty());
+    Ok(Some(DirectoryReincludeObservation{epoch,committed:base.wire(),observed_key,removed_key}))
+}
+#[cfg(windows)]
+impl DirectoryReincludeObservation{
+    pub(crate) fn prior_matches(&self,key:&str)->bool{
+        !key.is_empty()&&match self.observed_key.as_deref(){Some(k)=>k==key,None=>self.removed_key.as_deref()==Some(key)}
+    }
+    pub(crate) fn source_tag(&self,key:&str)->Option<String>{
+        if !self.prior_matches(key){return None}
+        let wire=serde_json::to_vec(&(self.epoch.as_str(),&self.committed,key)).ok()?;
+        Some(format!("indexed-dir-v1:{}",crate::model::digest(&wire)))
+    }
+    pub(crate) fn current_matches(&self,prior:&Self,key:&str)->bool{
+        self.epoch==prior.epoch&&self.committed==prior.committed&&prior.prior_matches(key)&&self.observed_key.as_deref()==Some(key)
+    }
+}
+#[cfg(all(test,windows))]
+#[test]
+fn directory_reinclude_index_binds_retained_local_key_and_committed_remote_object()->Result<()>{
+    let t=tempfile::tempdir()?;let db=Index::open(&t.path().join("directory-proof.db"),t.path())?;
+    let object=Entry{kind:"dir".into(),revision:7,object_id:"directory-object".into(),..Entry::default()};
+    let wire=serde_json::to_string(&object.wire())?;
+    db.db.execute("INSERT OR REPLACE INTO meta VALUES('remote_epoch','epoch-one')",[])?;
+    db.db.execute("INSERT INTO client_entries VALUES(0,'vault',?1),(1,'vault',?1)",[wire])?;
+    assert!(!directory_reinclude_observation(&db,"vault")?.unwrap().prior_matches("4:5"));
+    db.db.execute("INSERT INTO client_move_origins VALUES('vault','4:5')",[])?;
+    let prior=directory_reinclude_observation(&db,"vault")?.unwrap();assert!(prior.prior_matches("4:5"));assert!(!prior.prior_matches("4:6"));
+    let prior_tag=prior.source_tag("4:5").unwrap();assert!(prior.source_tag("4:6").is_none());
+    assert!(!prior.current_matches(&prior,"4:5"),"removed observation is not a current live directory");
+    let local=serde_json::to_string(&Entry{file_key:"4:5".into(),..Entry::directory()})?;
+    db.db.execute("INSERT INTO client_entries VALUES(2,'vault',?1)",[local])?;
+    db.db.execute("DELETE FROM client_move_origins WHERE path='vault'",[])?;
+    let current=directory_reinclude_observation(&db,"vault")?.unwrap();assert!(current.current_matches(&prior,"4:5"));
+    assert_eq!(current.source_tag("4:5").as_deref(),Some(prior_tag.as_str()));
+    db.db.execute("UPDATE meta SET value='epoch-two' WHERE key='remote_epoch'",[])?;
+    let changed=directory_reinclude_observation(&db,"vault")?.unwrap();assert!(!changed.current_matches(&prior,"4:5"),"server epoch rollover cannot clear the older directory");
+    assert_ne!(changed.source_tag("4:5").as_deref(),Some(prior_tag.as_str()));
+    db.db.execute("UPDATE meta SET value='epoch-one' WHERE key='remote_epoch'",[])?;
+    db.db.execute("UPDATE client_entries SET entry=json_set(entry,'$.kind','file') WHERE scope=2 AND path='vault'",[])?;
+    assert!(directory_reinclude_observation(&db,"vault")?.is_none(),"ordinary local file cannot be a directory identity");
+    db.db.execute("UPDATE client_entries SET entry=json_set(entry,'$.kind','dir') WHERE scope=2 AND path='vault'",[])?;
+    db.db.execute("UPDATE client_entries SET entry=json_set(entry,'$.file_key','4:6') WHERE scope=2 AND path='vault'",[])?;
+    assert!(!directory_reinclude_observation(&db,"vault")?.unwrap().current_matches(&prior,"4:5"));
+    db.db.execute("UPDATE client_entries SET entry=json_set(entry,'$.revision',8) WHERE scope=1 AND path='vault'",[])?;
+    assert!(directory_reinclude_observation(&db,"vault")?.is_none());
+    Ok(())
+}
 #[cfg(test)]
 mod move_query_tests {
     use super::*;
