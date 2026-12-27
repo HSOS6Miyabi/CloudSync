@@ -52,6 +52,11 @@ $profile = 'cs-probe-' + [guid]::NewGuid().ToString('N')
 $folder = 'CloudSync-Acceptance-' + [guid]::NewGuid().ToString('N')
 $validProbe = @('--profile', $profile, '--wps-probe-folder', $folder, 'check')
 
+# SDK connection tests use a 16-character lowercase hexadecimal nonce.
+Assert-ExitCode 'status without configuration' @('--profile', $profile, '--wps-test-status', 'cloudsync-connection-test-0123456789abcdef.txt') 65
+foreach ($nonce in '0123456789abcde','0123456789abcdef0000','0123456789abcdeg','0123456789abcdeF') {
+    Assert-ExitCode 'invalid status nonce' @('--profile', $profile, '--wps-test-status', "cloudsync-connection-test-$nonce.txt") 64
+}
 $malformed = @(
     @{ Name = 'probe missing mode'; Args = @('--profile', $profile, '--wps-probe-folder', $folder) },
     @{ Name = 'probe extra arguments'; Args = @('--profile', $profile, '--wps-probe-folder', $folder, 'check', 'extra') },

@@ -10004,9 +10004,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
 #endif
             }else if(statusTest){
                 constexpr std::wstring_view prefix=L"cloudsync-connection-test-";
-                if(args.size()!=4||args[2]!=L"--wps-test-status"||args[3].size()!=prefix.size()+24||
+                if(args.size()!=4||args[2]!=L"--wps-test-status"||args[3].size()!=prefix.size()+16+4||
                    !args[3].starts_with(prefix)||!args[3].ends_with(L".txt")||
-                   args[3].substr(prefix.size(),20).find_first_not_of(L"0123456789abcdef")!=std::wstring::npos)return 64;
+                   args[3].substr(prefix.size(),16).find_first_not_of(L"0123456789abcdef")!=std::wstring::npos)return 64;
             }else if(args.size()!=3||args[2]!=L"--wps-readonly-test")return 64;
         }
         if(std::any_of(args.begin(),args.end(),[](auto const& arg){return arg.starts_with(cs_notice::activation_switch);})){
