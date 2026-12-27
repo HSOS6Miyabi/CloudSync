@@ -675,7 +675,7 @@ mod tests{
     #[test]
     fn restic_workspace_hydration_and_backup(){
         if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return}
-        let mut t=tempfile::tempdir().unwrap();
+        let mut t=cloud::sync_root_tempdir("restic-cf-").unwrap();
         let source=t.path().join("source");let root=t.path().join("workspace");fs::create_dir(&source).unwrap();fs::create_dir(&root).unwrap();
         let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="test-repository-password";
@@ -716,7 +716,9 @@ mod tests{
         assert_eq!(fs::read(&p).unwrap(),bytes);
         assert_eq!(fs::read(root.join("new.txt")).unwrap(),b"new local content");
         assert!(!cloud::owned_root(&root).unwrap());
+        assert!(!cloud::explorer_registered(&root).unwrap());
         eprintln!("Drop detached workspace");
         drop(mounted);
+        t.disable_cleanup(false);
     }
 }

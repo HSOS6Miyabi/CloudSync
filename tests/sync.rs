@@ -44,10 +44,18 @@ async fn owned_commit_409_observer(axum::extract::State(failed):axum::extract::S
     axum::response::Response::from_parts(parts,axum::body::Body::from(bytes))
 }
 fn fixture()->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
-    fixture_with_commit_409_observer(None)
+    fixture_in(tempfile::tempdir().unwrap(),None)
 }
-fn fixture_with_commit_409_observer(observe_commit_409:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
-    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");fs::create_dir(&root).unwrap();
+#[cfg(windows)]
+fn cf_fixture()->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
+    fixture_in(cloudsync::cloud::sync_root_tempdir("sync-cf-").unwrap(),None)
+}
+#[cfg(windows)]
+fn cf_fixture_with_commit_409_observer(observe_commit_409:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
+    fixture_in(cloudsync::cloud::sync_root_tempdir("sync-cf-").unwrap(),observe_commit_409)
+}
+fn fixture_in(t:tempfile::TempDir,observe_commit_409:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)->(tempfile::TempDir,Server,String,tokio::sync::oneshot::Sender<()>){
+    let root=t.path().join("server");fs::create_dir(&root).unwrap();
     let s=Server::open(&root,&t.path().join("state"),TOKEN.into()).unwrap();let x=s.clone();
     let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
     std::thread::spawn(move||{tokio::runtime::Runtime::new().unwrap().block_on(async{
@@ -123,11 +131,25 @@ fn assert_native_fixture_detached(root:&Path){
 }
 
 #[cfg(windows)]
+fn cleanup_verified_fixture(mut t:tempfile::TempDir,s:Server,stop:tokio::sync::oneshot::Sender<()>){
+    let _=stop.send(());
+    drop(s);
+    let path=t.path().to_path_buf();
+    t.disable_cleanup(false);
+    drop(t);
+    for _ in 0..40{
+        if !path.exists()||fs::remove_dir_all(&path).is_ok(){break;}
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!path.exists(),"verified native fixture temp dir remained locked: {}",path.display());
+}
+
+#[cfg(windows)]
 #[test]
 fn cloud_filter_hydration(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
     let diagnostic_failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let(mut t,s,url,stop)=fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
+    let(mut t,s,url,stop)=cf_fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     t.disable_cleanup(true);
     let mut c=Client::open(&path,&t.path().join("cloud-index"),url.clone(),TOKEN.into(),true).unwrap();
@@ -149,8 +171,9 @@ fn cloud_filter_hydration(){
     put(&path,"remote.txt",b"local content");c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"remote.txt"),b"local content");
     fs::remove_file(s.w.root.join("remote.txt")).unwrap();s.refresh(true).unwrap();c.sync_once(true).unwrap();assert!(!path.join("remote.txt").exists());
     drop(c);cloudsync::cloud::detach(&path,None,None).unwrap();
-    assert_native_fixture_detached(&path);let _=stop.send(());
+    assert_native_fixture_detached(&path);
     assert!(!diagnostic_failed.load(std::sync::atomic::Ordering::SeqCst),"owned commit diagnostic bound failed");
+    cleanup_verified_fixture(t,s,stop);
 }
 
 #[test]
@@ -178,7 +201,7 @@ fn pause_requests_and_activity_history(){
 #[test]
 fn cloud_filter_detach_preserves_files(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(mut t,s,url,stop)=fixture();let root=t.path().join("detach-root");fs::create_dir(&root).unwrap();
+    let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("detach-root");fs::create_dir(&root).unwrap();
     let root=root.canonicalize().unwrap();
     put(&s.w.root,"online.txt",b"online only");put(&s.w.root,"local.txt",b"will be edited");s.refresh(true).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
@@ -205,7 +228,7 @@ fn cloud_filter_detach_preserves_files(){
     assert_eq!(get(&root,"local.txt"),b"unsynchronized local edit");
     cloudsync::cloud::detach(&root,None,None).unwrap();
     assert_native_fixture_detached(&root);
-    let _=stop.send(());
+    cleanup_verified_fixture(t,s,stop);
 }
 
 #[test]
@@ -306,7 +329,7 @@ fn stable_object_locator_survives_move_and_path_reuse(){
 #[test]
 fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(mut t,s,url,stop)=fixture();let root=t.path().join("cloud-moves");fs::create_dir(&root).unwrap();
+    let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("cloud-moves");fs::create_dir(&root).unwrap();
     let root=root.canonicalize().unwrap();
     let payload=vec![0x41;2*MAX_CHUNK];
     put(&s.w.root,"old/online.bin",&payload);put(&s.w.root,"old/cached.bin",&payload);
@@ -356,14 +379,15 @@ fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
     fs::rename(s.w.root.join("remote-moved"),s.w.root.join("later")).unwrap();s.refresh(true).unwrap();
     assert_eq!(fs::read(&online).unwrap(),payload);
     drop(c);cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
-    assert_native_fixture_detached(&root);let _=stop.send(());
+    assert_native_fixture_detached(&root);
+    cleanup_verified_fixture(t,s,stop);
 }
 
 #[cfg(windows)]
 #[test]
 fn cloud_filter_rejects_marking_unverified_content(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(mut t,_s,url,stop)=fixture();let root=t.path().join("mark-content");fs::create_dir(&root).unwrap();
+    let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("mark-content");fs::create_dir(&root).unwrap();
     let root=root.canonicalize().unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     t.disable_cleanup(true);
@@ -373,7 +397,8 @@ fn cloud_filter_rejects_marking_unverified_content(){
     assert!(p.mark(&root,"local",&expected).is_err());
     assert!(!cloudsync::cloud::is_placeholder(&root.join("local")));
     drop(p);cloudsync::cloud::detach(&root,None,None).unwrap();
-    assert_native_fixture_detached(&root);let _=stop.send(());
+    assert_native_fixture_detached(&root);
+    cleanup_verified_fixture(t,s,stop);
 }
 
 #[test]
@@ -429,7 +454,7 @@ fn excluded_descendant_blocks_parent_deletion(){
 fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
     let diagnostic_failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let(mut t,s,url,stop)=fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
+    let(mut t,s,url,stop)=cf_fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
     fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
     // Retain the owned native fixture even if seed, registration or detach is uncertain.
     t.disable_cleanup(true);
@@ -461,14 +486,15 @@ fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     assert_eq!(cloudsync::cloud::placeholder_is_excluded(&root.join("unchanged.bin")).unwrap(),Some(false));
     assert_eq!(get(&root,"unchanged.bin"),b"same");
     drop(c);cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
-    assert_native_fixture_detached(&root);let _=stop.send(());
+    assert_native_fixture_detached(&root);
     assert!(!diagnostic_failed.load(std::sync::atomic::Ordering::SeqCst),"owned commit diagnostic bound failed");
+    cleanup_verified_fixture(t,s,stop);
 }
 #[cfg(windows)]
 #[test]
 fn cloud_filter_honors_shell_pin_attributes(){
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
-    let(mut t,s,url,stop)=fixture();let root=t.path().join("cloud-policy");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("cloud-policy");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
     let payload=vec![7;2*MAX_CHUNK];put(&s.w.root,"file.bin",&payload);s.refresh(true).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     t.disable_cleanup(true);
@@ -482,14 +508,15 @@ fn cloud_filter_honors_shell_pin_attributes(){
     assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
     assert_eq!(get(&root,"file.bin"),payload);
     drop(c);cloudsync::cloud::detach(&root,Some(url),Some(TOKEN.into())).unwrap();
-    assert_native_fixture_detached(&root);let _=stop.send(());
+    assert_native_fixture_detached(&root);
+    cleanup_verified_fixture(t,s,stop);
 }
 
 #[cfg(windows)]
 #[test]
 fn cloud_filter_shell_registration_lifecycle(){
     if std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1"){return;}
-    let(mut t,_s,url,stop)=fixture();let root=t.path().join("explorer-root");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
+    let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("explorer-root");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     t.disable_cleanup(true);
     let c=Client::open(&root,&t.path().join("explorer-index"),url,TOKEN.into(),true).unwrap();
@@ -500,7 +527,7 @@ fn cloud_filter_shell_registration_lifecycle(){
     cloudsync::cloud::unregister(&root).unwrap();
     assert_native_fixture_detached(&root);
     assert!(!cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root must be removed");
-    let _=stop.send(());
+    cleanup_verified_fixture(t,s,stop);
 }
 
 #[test]

@@ -625,6 +625,47 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
     }catch(...){return winrt::to_hresult();}
 }
 extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration){
+    const auto normalized_directory_path=[](const wchar_t* dir,std::wstring& out)->bool{
+        if(!dir||!*dir)return false;
+        Handle h{CreateFileW(dir,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,nullptr)};
+        if(h.h==INVALID_HANDLE_VALUE)return false;
+        DWORD needed=GetFinalPathNameByHandleW(h.h,nullptr,0,FILE_NAME_NORMALIZED);
+        if(!needed||needed>32768)return false;
+        std::vector<wchar_t> buf(needed+1);
+        DWORD written=GetFinalPathNameByHandleW(h.h,buf.data(),needed+1,FILE_NAME_NORMALIZED);
+        if(!written||written>needed)return false;
+        out.assign(buf.data(),written);
+        while(out.size()>1&&out.back()==L'\\'&&out[out.size()-2]!=L':')out.pop_back();
+        return !out.empty();
+    };
+    const auto is_appdata_descendant=[&](const wchar_t* candidate)->bool{
+        std::wstring normRoot;
+        if(!normalized_directory_path(candidate,normRoot))return false;
+        const auto under=[&](const std::wstring& base)->bool{
+            if(base.empty()||normRoot.size()<base.size()||base.size()>32767)return false;
+            return CompareStringOrdinal(normRoot.c_str(),static_cast<int>(base.size()),
+                base.c_str(),static_cast<int>(base.size()),TRUE)==CSTR_EQUAL&&
+                (normRoot.size()==base.size()||normRoot[base.size()]==L'\\');
+        };
+        const KNOWNFOLDERID known[]={FOLDERID_LocalAppData,FOLDERID_RoamingAppData,FOLDERID_LocalAppDataLow};
+        for(const auto& fid:known){
+            PWSTR kf=nullptr;
+            if(SUCCEEDED(SHGetKnownFolderPath(fid,KF_FLAG_DONT_VERIFY,nullptr,&kf))&&kf){
+                struct FreeKf{PWSTR p;~FreeKf(){if(p)CoTaskMemFree(p);}} freeKf{kf};
+                std::wstring normBase;
+                if(normalized_directory_path(kf,normBase)&&under(normBase))return true;
+            }
+        }
+        PWSTR profile=nullptr;
+        if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile,KF_FLAG_DONT_VERIFY,nullptr,&profile))&&profile){
+            struct FreeProfile{PWSTR p;~FreeProfile(){if(p)CoTaskMemFree(p);}} freeProfile{profile};
+            auto appData=(std::filesystem::path(profile)/L"AppData").wstring();
+            std::wstring normAppData;
+            if(normalized_directory_path(appData.c_str(),normAppData)&&under(normAppData))return true;
+        }
+        return false;
+    };
     const char* operation="initialize";
     try{
         Apartment apartment;
@@ -649,6 +690,14 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
                              stage,static_cast<unsigned long>(hr.value));
                 return hr;
             }
+        }
+        if(is_appdata_descendant(root)){
+            // Windows 11 StorageProviderSyncRootManager writes SyncRootManager
+            // under AppData yet omits AppData roots from GetSyncRootInformationForId
+            // and GetSyncRootInformationForFolder (0x80070490). Refuse before
+            // Register so we never leave an un-queryable ghost registration.
+            std::fprintf(stderr,"CloudSync Explorer sync root under AppData is unsupported by Windows StorageProviderSyncRootManager\n");
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
         }
         operation="open storage folder";
         auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
@@ -678,10 +727,29 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
             try{
                 StorageProviderSyncRootManager::Register(info);
                 operation="verify registry";
-                if(registry_root(id,root))return S_OK;
-                throw_hresult(E_FAIL);
+                if(!registry_root(id,root))throw_hresult(E_FAIL);
+                operation="verify WinRT registration by ID";
+                auto by_id=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+                const char* stage="lookup by ID";
+                if(!same_lifecycle_registration(by_id,root,&stage)){
+                    std::fprintf(stderr,"CloudSync Explorer new WinRT registration mismatch (%s)\n",stage);
+                    if(!existing){try{StorageProviderSyncRootManager::Unregister(id);}catch(...){}}
+                    return E_ACCESSDENIED;
+                }
+                operation="verify WinRT registration by folder";
+                auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+                stage="lookup by folder";
+                if(!same_lifecycle_registration(by_folder,root,&stage)){
+                    std::fprintf(stderr,"CloudSync Explorer new WinRT folder registration mismatch (%s)\n",stage);
+                    if(!existing){try{StorageProviderSyncRootManager::Unregister(id);}catch(...){}}
+                    return E_ACCESSDENIED;
+                }
+                return S_OK;
             }catch(hresult_error const& e){
                 shell_error(operation,e);
+                if(!existing&&registry_root(id,root)){
+                    try{StorageProviderSyncRootManager::Unregister(id);}catch(...){}
+                }
                 if(attempt==2)throw;
                 Sleep(250*(attempt+1));
                 operation="register sync root";

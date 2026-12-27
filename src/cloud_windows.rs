@@ -66,6 +66,28 @@ fn validate_cloud_volume(root:&Path)->Result<()>{
     ensure!(hr(unsafe{cs_cloud_volume(wide(root).as_ptr())})?==0,"Files On-Demand requires an NTFS volume; choose an NTFS folder or disable Files On-Demand");
     Ok(())
 }
+fn path_has_appdata_component(p:&Path)->bool{
+    p.components().any(|c|c.as_os_str().to_string_lossy().eq_ignore_ascii_case("appdata"))
+}
+/// Allocate an NTFS temporary directory outside Windows `AppData` so Windows 11
+/// `StorageProviderSyncRootManager` ById/ByFolder readback and strict unregistration work.
+#[doc(hidden)]
+pub fn sync_root_tempdir(prefix:&str)->Result<tempfile::TempDir>{
+    if let Ok(canon)=std::fs::canonicalize(std::env::temp_dir()){
+        if !path_has_appdata_component(&canon)&&crate::managed_local_security::local_ntfs(&canon).is_ok(){
+            return Ok(tempfile::Builder::new().prefix(prefix).tempdir_in(&canon)?);
+        }
+    }
+    let profile=std::fs::canonicalize(std::env::var_os("USERPROFILE").context("USERPROFILE unavailable")?)?;
+    ensure!(!path_has_appdata_component(&profile),"USERPROFILE resolves inside AppData");
+    crate::managed_local_security::local_ntfs(&profile)?;
+    let base=profile.join(".cloudsync-cf-tmp");
+    if !base.exists(){
+        let _=crate::managed_local_security::create_private(&base);
+    }
+    crate::managed_local_security::private_dir(&base)?;
+    Ok(tempfile::Builder::new().prefix(prefix).tempdir_in(&base)?)
+}
 // REPARSE_POINT, OFFLINE, RECALL_ON_OPEN, and RECALL_ON_DATA_ACCESS.
 const SPECIAL_ATTRS:u32=0x400|0x1000|0x40000|0x400000;
 fn identity(p:&str,e:&Entry)->Result<Vec<u8>>{

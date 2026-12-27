@@ -128,7 +128,10 @@ function Invoke-Menu($Item) {
     }
     throw "Explorer did not focus the menu command: $name"
 }
-$testBase = Join-Path $env:LOCALAPPDATA 'CloudSync\Tests'
+# Windows 11 StorageProviderSyncRootManager omits AppData roots from ById/ByFolder
+# readback (0x80070490). Place Explorer workspaces under the NTFS UserProfile root.
+$testBase = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cloudsync-explorer-tests'
+$detached = $false
 New-Item -ItemType Directory -Path $testBase -Force | Out-Null
 $testVolume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($testBase))
 if ($testVolume.DriveFormat -ne 'NTFS') { throw "Cloud Files tests require NTFS: $($testVolume.Name) uses $($testVolume.DriveFormat)" }
@@ -174,12 +177,19 @@ try {
     if ($LASTEXITCODE -ne 0) {throw 'Pin request failed'}
     $null = Wait-Until { ((Attr 'pinned.cloudsyncdemo') -band 0x80000) -and -not (Is-Online 'pinned.cloudsyncdemo') } 'pinned file hydration'
     if (Test-Path (Join-Path $remote 'excluded.cloudsyncdemo')) {throw 'Excluded file reached the server'}
-    Start-Process explorer.exe -ArgumentList ('"{0}"' -f $local)
     $shell = New-Object -ComObject Shell.Application
+    $beforeExplorerHwnds = @($shell.Windows() | Where-Object { try { $_.FullName -like '*\explorer.exe' } catch { $false } } | ForEach-Object { [long]$_.HWND })
+    Start-Process explorer.exe -ArgumentList '::{20D04FE0-3AEA-1069-A2D8-08002B30309D}'
     $window = Wait-Until {
         foreach ($w in @($shell.Windows())) {
-            try { if ($w.Document.Folder.Self.Path -eq $local) {return $w} } catch {}
+            try {
+                if (($w.FullName -like '*\explorer.exe') -and ($beforeExplorerHwnds -notcontains [long]$w.HWND)) { return $w }
+            } catch {}
         }
+    } 'Explorer window'
+    $window.Navigate($local)
+    $null = Wait-Until {
+        try { $window.Document.Folder.Self.Path -ieq $local } catch { $false }
     } 'Explorer workspace window'
     $window.Document.CurrentViewMode = 4
     $hwnd = [ExplorerInput]::GetAncestor([IntPtr]([long]$window.HWND),2)
@@ -233,6 +243,7 @@ try {
         if ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $local $name))) -ne [Convert]::ToBase64String($bytes)) {throw "Detached file content differs: $name"}
     }
     if ([IO.File]::ReadAllText((Join-Path $local 'excluded.cloudsyncdemo')) -ne 'Local-only test data') {throw 'Detached excluded file content differs'}
+    $detached = $true
     'PASS: native Windows 11 menu, pin, release, exclusions, and complete local file restoration' | Set-Content (Join-Path $out 'result.txt')
 } catch {
     $_ | Out-String | Set-Content (Join-Path $out 'failure.txt')
@@ -259,4 +270,7 @@ try {
         Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "CloudSync\Workspaces\$profile.json") -Force -ErrorAction SilentlyContinue
     }
     if ($oldDpi -ne [IntPtr]::Zero) { [void][ExplorerInput]::SetThreadDpiAwarenessContext($oldDpi) }
+    if ($detached -and (Test-Path -LiteralPath $testRoot)) {
+        Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

@@ -131,6 +131,11 @@ pub fn prepare_uninstall()->Result<()>{anyhow::bail!("Windows installer maintena
 
 #[cfg(not(windows))]
 pub fn expose_placeholders()->Result<()>{Ok(())}
+#[cfg(not(windows))]
+#[doc(hidden)]
+pub fn sync_root_tempdir(prefix:&str)->Result<tempfile::TempDir>{
+    Ok(tempfile::Builder::new().prefix(prefix).tempdir()?)
+}
 
 /// Non-Windows stub for the Windows pin reconciliation report.
 #[cfg(not(windows))]

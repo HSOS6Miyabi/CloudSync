@@ -84,11 +84,9 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
     use cloudsync::cloud;
     cloud::expose_placeholders().unwrap();
     assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"));
-    let base = tempfile::Builder::new()
-        .prefix("restic-mount-resume-")
-        .tempdir()
-        .unwrap()
-        .keep();
+    let mut temp = cloud::sync_root_tempdir("restic-mount-resume-").unwrap();
+    temp.disable_cleanup(true);
+    let base = temp.path().to_path_buf();
     eprintln!("Retained fixture {}", base.display());
     let root = base.join("root");
     let source = base.join("source");
@@ -193,6 +191,7 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
     assert!(child.wait_exit(Duration::from_secs(15)));
     drop(child);
     assert!(!cloud::owned_root(&root).unwrap());
+    assert!(!cloud::explorer_registered(&root).unwrap());
     cloud::ensure_plain_tree(&root).unwrap();
     assert_eq!(fs::read(&original).unwrap(), bytes);
     assert_eq!(fs::read(&edited).unwrap(), b"edited while disconnected");
@@ -210,4 +209,5 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
             fs::read(root.join(name)).unwrap()
         );
     }
+    temp.disable_cleanup(false);
 }
