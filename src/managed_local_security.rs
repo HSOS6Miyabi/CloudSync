@@ -77,6 +77,7 @@
     let error=GetSecurityInfo(file.as_raw_handle() as _,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&mut owner,null_mut(),&mut acl,null_mut(),&mut sd);
     let _descriptor=Local(sd);ensure!(error==0&&!sd.is_null()&&!owner.is_null()&&!acl.is_null(),"local ACL unavailable");
     #[cfg(test)] if protected&&EqualSid(owner,user.sid)==0{fixture_preview_owner_diagnostic(owner,user.sid);}
+    #[cfg(test)] crate::local_apply_executor::bootstrap_diag::owner(EqualSid(owner,user.sid)!=0);
     ensure!(EqualSid(owner,user.sid)!=0,"managed directory must be owned by current user");
     let(mut control,mut revision)=(0u16,0u32);ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0&&(!protected||control&SE_DACL_PROTECTED!=0),"managed ACL not protected");
     let count=(*acl).AceCount;ensure!(count>0&&count<=64,"unsupported directory ACL");
