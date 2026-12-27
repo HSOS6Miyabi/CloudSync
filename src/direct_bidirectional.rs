@@ -166,6 +166,18 @@ fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
     Ok(Some(LocalObserved { identity, file_id }))
 }
 
+enum RemoteDeleteRecovery { Settled, RolledBack, ConflictHeld, HoldPending }
+fn classify_remote_delete_recovery(
+    conditional_http: bool, local_absent: bool, remote: Option<&Identity>, base: Option<&Identity>,
+) -> RemoteDeleteRecovery {
+    // The pending row has no durable dispatch success receipt or version
+    // proof. A missing name (or same bytes at a recreated name) does not
+    // establish that the version-bound DELETE completed or never applied.
+    if conditional_http{return RemoteDeleteRecovery::HoldPending}
+    if local_absent&&remote.is_none(){RemoteDeleteRecovery::Settled}
+    else if remote==base{RemoteDeleteRecovery::RolledBack}
+    else{RemoteDeleteRecovery::ConflictHeld}
+}
 fn conflict_copy_sibling(path: &str, remote_digest: &str) -> Result<String> {
     let short = &remote_digest[..remote_digest.len().min(8)];
     let (dir, leaf) = match path.rsplit_once('/') {
@@ -533,16 +545,28 @@ impl Direct {
                     }
                 }
                 "DELETE_REMOTE" => {
-                    if remote_obs.is_none() && local_obs.is_none() {
-                        self.remove_baseline_row(&row.path, Some(&row.op_id))?;
-                        "SETTLED"
-                    } else if remote_obs.as_ref().map(|r| &r.identity) == base_id.as_ref() {
-                        self.mark_journal_state(&row.op_id, "ROLLED_BACK")?;
-                        "ROLLED_BACK"
-                    } else {
-                        held_conflicts.insert(row.path.clone());
-                        self.mark_journal_state(&row.op_id, "CONFLICT_HELD")?;
-                        "CONFLICT_HELD"
+                    match classify_remote_delete_recovery(self.store.is_s3()||self.store.is_webdav(),
+                        local_obs.is_none(),remote_obs.as_ref().map(|r|&r.identity),base_id.as_ref()){
+                        RemoteDeleteRecovery::Settled=>{
+                            self.remove_baseline_row(&row.path,Some(&row.op_id))?;
+                            "SETTLED"
+                        }
+                        RemoteDeleteRecovery::RolledBack=>{
+                            self.mark_journal_state(&row.op_id,"ROLLED_BACK")?;
+                            "ROLLED_BACK"
+                        }
+                        RemoteDeleteRecovery::ConflictHeld=>{
+                            held_conflicts.insert(row.path.clone());
+                            self.mark_journal_state(&row.op_id,"CONFLICT_HELD")?;
+                            "CONFLICT_HELD"
+                        }
+                        RemoteDeleteRecovery::HoldPending=>{
+                            // Keep the journal and baseline guarded on every
+                            // pass, not merely a one-pass ConflictHeld that could
+                            // later be cleared by Adopt(None). No retry by tag.
+                            held_conflicts.insert(row.path.clone());
+                            "HOLD_PENDING"
+                        }
                     }
                 }
                 _ => {
@@ -552,7 +576,7 @@ impl Direct {
                     "CONFLICT_HELD"
                 }
             };
-            recovered += 1;
+            if outcome!="HOLD_PENDING"{recovered += 1;}
             println!(
                 "SYNC BIDIRECTIONAL RECOVERY {}",
                 serde_json::json!({
@@ -1661,6 +1685,21 @@ mod tests {
     ) -> Result<Direct> {
         let pre = Direct::preflight_index(root, state, init)?;
         Direct::open_bidirectional(root, state, cfg, init, opts, pre)
+    }
+
+    #[test]
+    fn conditional_remote_delete_recovery_never_settles_without_durable_receipt(){
+        let a=Identity{size:3,digest:model::digest(b"old")};
+        let b=Identity{size:3,digest:model::digest(b"new")};
+        for remote in [None,Some(&a),Some(&b)]{
+            for local_absent in [true,false]{
+                assert!(matches!(classify_remote_delete_recovery(true,local_absent,remote,Some(&a)),RemoteDeleteRecovery::HoldPending));
+            }
+        }
+        // Do not change the existing nonconditional Local behavior.
+        assert!(matches!(classify_remote_delete_recovery(false,true,None,Some(&a)),RemoteDeleteRecovery::Settled));
+        assert!(matches!(classify_remote_delete_recovery(false,true,Some(&a),Some(&a)),RemoteDeleteRecovery::RolledBack));
+        assert!(matches!(classify_remote_delete_recovery(false,true,Some(&b),Some(&a)),RemoteDeleteRecovery::ConflictHeld));
     }
 
     #[test]
