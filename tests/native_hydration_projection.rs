@@ -66,7 +66,8 @@ fn actual_native_hydration_progress_producer_vs_projection(){
     assert_eq!(cloud::placeholder_on_disk_bytes(&file).unwrap(),Some(0));
     let physical=cloud::file_id(&file).unwrap();
     gate.armed.store(true,Ordering::SeqCst);
-    let reader_file=file.clone();let reader=std::thread::spawn(move||fs::read(reader_file));
+    let reader_file=file.clone();let reader_done=Arc::new(AtomicBool::new(false));let done=reader_done.clone();
+    let reader=std::thread::spawn(move||{let result=fs::read(reader_file);done.store(true,Ordering::SeqCst);result});
     let wait=Instant::now()+Duration::from_secs(15);
     while !gate.second_entered.load(Ordering::SeqCst)&&Instant::now()<wait&&!reader.is_finished(){std::thread::sleep(Duration::from_millis(10));}
     // Release on every exit of the observation scope, even after a panic.
@@ -75,25 +76,52 @@ fn actual_native_hydration_progress_producer_vs_projection(){
     let release=Release(&gate.release);
     let wire_held=gate.second_entered.load(Ordering::SeqCst)&&!gate.expired.load(Ordering::SeqCst)&&!reader.is_finished();
     let producer_before=cloud::native_hydration_progress_samples();
-    fn observed(path:&Path)->Value{
-        let raw=cloud::shell_read_sync_flags(path).map_err(|e|e.to_string());
-        let effective=cloud::shell_read_transfer_progress(path).map_err(|e|e.to_string());
-        let projected=cloud::shell_read_item_properties(path).map(|v|json!({"provider_state":v.provider_state,"status":v.sync_transfer_status,"progress":v.transfer_progress})).map_err(|e|e.to_string());
-        json!({"raw":raw,"effective":effective,"projection":projected})
+    fn observed(path:&Path,domain:&str)->Value{
+        match domain{
+            "raw"=>json!(cloud::shell_read_sync_flags(path).map_err(|e|e.to_string())),
+            "effective"=>json!(cloud::shell_read_transfer_progress(path).map_err(|e|e.to_string())),
+            "projection"=>json!(cloud::shell_read_item_properties(path)
+                .map(|v|json!({"provider_state":v.provider_state,"status":v.sync_transfer_status,"progress":v.transfer_progress}))
+                .map_err(|e|e.to_string())),
+            _=>unreachable!(),
+        }
     }
-    let mut observations=Vec::new();let deadline=Instant::now()+Duration::from_secs(3);
-    while wire_held&&!gate.expired.load(Ordering::SeqCst)&&Instant::now()<deadline{
-        let f=observed(&file);let d=observed(&dir);
-        let sample=json!({"held":!gate.expired.load(Ordering::SeqCst)&&!reader.is_finished(),"file":f,"folder":d});
-        if !observations.contains(&sample){observations.push(sample);}
-        std::thread::sleep(Duration::from_millis(25));
+    // The raw volatile store, projected item property and effective progress
+    // reads each get their own thread on each target. A blocking raw query
+    // cannot prevent observing the other domains; late samples are explicit.
+    let deadline=Instant::now()+Duration::from_secs(3);
+    let mut workers=Vec::new();
+    if wire_held{
+        for (target,path) in [("file",file.clone()),("folder",dir.clone())]{
+            for domain in ["raw","projection","effective"]{
+                let g=gate.clone();let done=reader_done.clone();let path=path.clone();
+                workers.push(std::thread::spawn(move||{
+                    let mut samples=Vec::new();
+                    while Instant::now()<deadline&&!g.release.load(Ordering::SeqCst)&&!g.expired.load(Ordering::SeqCst)&&!done.load(Ordering::SeqCst){
+                        let v=observed(&path,domain);
+                        let sample=json!({"held":!g.release.load(Ordering::SeqCst)&&!g.expired.load(Ordering::SeqCst)&&!done.load(Ordering::SeqCst),
+                            "target":target,"domain":domain,"value":v});
+                        if !samples.contains(&sample){samples.push(sample)}
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    samples
+                }));
+            }
+        }
+        while Instant::now()<deadline&&!gate.expired.load(Ordering::SeqCst)&&!reader_done.load(Ordering::SeqCst){
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     let producer_held=cloud::native_hydration_progress_samples();
-    let held_samples=observations.iter().filter(|v|v["held"]==true).count();
     drop(release);
     let hydrated=reader.join().unwrap().unwrap();assert_eq!(hydrated,payload);
+    let observations:Vec<Value>=workers.into_iter().flat_map(|w|w.join().unwrap()).collect();
+    let held_samples=observations.iter().filter(|v|v["held"]==true).count();
     assert_eq!(cloud::file_id(&file).unwrap(),physical);
-    let final_observed=json!({"file":observed(&file),"folder":observed(&dir)});
+    let final_observed=json!({
+        "file":{"raw":observed(&file,"raw"),"projection":observed(&file,"projection"),"effective":observed(&file,"effective")},
+        "folder":{"raw":observed(&dir,"raw"),"projection":observed(&dir,"projection"),"effective":observed(&dir,"effective")}
+    });
     println!("HYDRATION_DIAGNOSTIC {}",json!({
         "wire_requests":gate.requests.load(Ordering::SeqCst),"wire_hold_observed":wire_held,
         "held_projection_samples":held_samples,"producer_before":producer_before,"producer_held":producer_held,
