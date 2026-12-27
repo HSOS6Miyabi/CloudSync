@@ -1,18 +1,19 @@
 name: Restic hosted registration witness
 on:
   push:
-    branches: [diagnostic/owned-restic-registration-witness]
+    branches: [diagnostic/owned-restic-registration-immediate]
 permissions:
   contents: read
 jobs:
   owned-restic-registration-witness:
-    if: ${{ github.event_name == 'push' && github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/diagnostic/owned-restic-registration-witness' }}
+    if: ${{ github.event_name == 'push' && github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/diagnostic/owned-restic-registration-immediate' }}
     runs-on: windows-11-arm
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-pc-windows-msvc
@@ -23,10 +24,14 @@ jobs:
           CLOUDSYNC_HOSTED_REGISTRATION_WITNESS: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/diagnostic/owned-restic-registration-witness') { throw 'Only the dedicated disposable hosted diagnostic branch is allowed' }
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/diagnostic/owned-restic-registration-immediate') { throw 'Only the dedicated disposable hosted diagnostic branch is allowed' }
           if ($env:RUNNER_ARCH -cne 'ARM64') { throw 'Native ARM64 hosted runner required' }
           $head = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout does not match the exact workflow commit' }
+          $parent = git rev-parse HEAD^
+          if ($LASTEXITCODE -ne 0 -or $parent -cne '1726b0810e20779097f75d166341c81f5d7cb459') { throw 'Exact diagnostic source parent required' }
+          $changed = @(git diff --name-only HEAD^ HEAD)
+          if ($LASTEXITCODE -ne 0 -or $changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/restic-registration-witness.yml') { throw 'Only the diagnostic workflow companion may differ' }
           $os = Get-CimInstance Win32_OperatingSystem
           if ([int]$os.BuildNumber -lt 22000 -or $os.ProductType -ne 1) { throw 'Windows 11 client required' }
           $evidence = Join-Path $env:RUNNER_TEMP ('restic-registration-witness-'+[Guid]::NewGuid().ToString('N')+'.log')
