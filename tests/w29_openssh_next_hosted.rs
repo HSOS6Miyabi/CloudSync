@@ -1,12 +1,12 @@
-//! Independent hosted OpenSSH minimal one-way fixture only.
-//! Derived from reviewed c91fb7e owned Job/identity/bounded capture; no old matrix,
-//! restart, junction, host rotation, provider replacement or real NAS.
+//! Independent narrowly owned standard OpenSSH fixtures: mapping, new duplicate copy, same-host reconnect, rotated binding rejection.
+//! Derived from actual accepted d85ab17 owned Job/identity/bounded capture; no old matrix/junction/NAS.
 //! No invocation without exact approved hosted qualification and pinned Release pair.
 #![cfg(windows)]
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::fs;
+use std::fs::File;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -468,6 +468,7 @@ fn run_owned_phase<F:FnMut()->Result<()>>(label:&str,args:&[&str],creds:&CliCred
         "stderr_total":b.0,"stderr_prefix":b.1.len(),"stderr_blake3":blake3::hash(&b.1).to_hex().to_string()
     }))?)?;
     ensure!(complete,"owned fixture CLI output overflow; HOLD");
+    if let Some(error)=driver_error{return Err(error.context("owned fixture driver HOLD after natural terminal"));}
     Ok(CmdRunOutput{code:status.code().unwrap_or(-1),stdout:String::from_utf8_lossy(&a.1).into_owned(),
         stderr:String::from_utf8_lossy(&b.1).into_owned()})
     })();
@@ -546,7 +547,7 @@ fn one_json(raw:&str,prefix:&str)->Result<Value>{
 }
 fn verify_mapping(raw:&str,c:&Case)->Result<Value>{
     let caps=one_json(raw,"SYNC SFTP CAPABILITIES")?;
-    ensure!(caps["native_session"]==true&&caps["copy_data"]==true,"actual native copy capability not qualified");
+    ensure!(caps["native_session"]==true,"actual native mapped scope not qualified");
     let map=&caps["mapping"];
     for (key,expected) in [("sftp_root",&c.selected),("sftp_mapping_root",&c.visible),("ssh_mapping_root",&c.visible),("ssh_mapped_root",&c.mapped),("canonical_root",&c.mapped)]{
         let actual=map[key].as_str().context("mapped root observation missing")?;
@@ -579,13 +580,13 @@ fn w29_sftp_openssh_server_copy_new_duplicate_only()->Result<()>{
     fs::write(c.local.join("donor.bin"),&bytes)?;
     let result=(||->Result<()>{
         let init=c.once("copy-init",true,true)?;
-        ensure!(init.code==0,"copy fixture mapped prerequisite HOLD");verify_mapping(&init.stdout,&c)?;
+        ensure!(init.code==0,"copy fixture mapped prerequisite HOLD");let caps=verify_mapping(&init.stdout,&c)?;ensure!(caps["copy_data"]==true,"copy-data capability not qualified");
         ensure!(fs::read(c.remote.join("files/donor.bin"))?==bytes,"donor initial mismatch");
         // New same-content file; donor original retained on both sides.
         // Product bidirectional remote_by_digest can select an exact existing donor.
         fs::write(c.local.join("recipient.bin"),&bytes)?;
         let out=c.once("copy-new",true,false)?;
-        ensure!(out.code==0,"verified server copy HOLD");verify_mapping(&out.stdout,&c)?;
+        ensure!(out.code==0,"verified server copy HOLD");let caps=verify_mapping(&out.stdout,&c)?;ensure!(caps["copy_data"]==true,"copy capability changed");
         let summary=one_json(&out.stdout,"SYNC SUMMARY")?;
         ensure!(summary["sftp_server_copies"].as_u64()==Some(1)&&summary["conflicts"].as_u64()==Some(0),"actual server copy not qualified");
         for leaf in ["donor.bin","recipient.bin"]{ensure!(fs::read(c.remote.join("files").join(leaf))?==bytes&&fs::read(c.local.join(leaf))?==bytes,"server copy readback mismatch");}
@@ -593,3 +594,118 @@ fn w29_sftp_openssh_server_copy_new_duplicate_only()->Result<()>{
         println!("OPENSSH_NEXT_VERIFIED_SERVER_COPY_PASS bytes=131089 copies=1 client_full_digest=true");Ok(())
     })();let stop=c.srv.stop_daemon();result?;stop?;println!("OPENSSH_NEXT_OWNED_JOB_ABSENT");Ok(())
 }
+
+
+fn prefix_seen(path:&Path)->Result<String>{
+    if !path.try_exists()?{return Ok(String::new())}
+    let m=fs::symlink_metadata(path)?;
+    ensure!(m.is_file()&&m.len()<=2*1024*1024,"own live fixture capture bound/shape");
+    let mut f=File::open(path)?;
+    let mut bytes=Vec::new();
+    use std::io::Read;
+    (&mut f).take(2*1024*1024+1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len()<=2*1024*1024,"own live capture grew beyond bound");
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+fn restart_same_host(c:&mut Case, initial_config:&[u8],initial_host:&[u8],initial_known:&[u8])->Result<()>{
+    ensure!(c.srv.child.is_none()&&fixture_sshd_job::absent_listener(c.srv.port)?,"retired owned Job/listener required");
+    let cfg=c.root.join("sshd_config");let host=c.root.join("ssh_host_rsa");
+    ensure!(fs::read(&cfg)?==initial_config&&fs::read(&host)?==initial_host&&fs::read(&c.srv.known_hosts)?==initial_known,"same-host material changed");
+    let(exe,_,_)=find_openssh_binaries()?;
+    c.srv.child=Some(fixture_sshd_job::OwnedSshd::start(&exe,&cfg,c.srv.port)?);
+    Ok(())
+}
+fn restart_rotated_fixture(c:&mut Case,initial_config:&[u8],initial_host:&[u8],initial_known:&[u8])->Result<()>{
+    ensure!(c.srv.child.is_none()&&fixture_sshd_job::absent_listener(c.srv.port)?,"retired owned Job/listener required");
+    let old_cfg=c.root.join("sshd_config");let old_host=c.root.join("ssh_host_rsa");
+    ensure!(fs::read(&old_cfg)?==initial_config&&fs::read(&old_host)?==initial_host&&fs::read(&c.srv.known_hosts)?==initial_known,"original fixture binding changed");
+    let(exe,_,keygen)=find_openssh_binaries()?;
+    let fresh_host=c.root.join("ssh_host_rotated");
+    ensure!(!fresh_host.try_exists()?&&!PathBuf::from(format!("{}.pub",fresh_host.display())).try_exists()?,"rotated fixture key already occupied");
+    generate_rsa_keypair(&keygen,&fresh_host)?;
+    ensure!(fs::read(&fresh_host)?!=initial_host,"rotated fixture key not distinct");
+    let fresh_cfg=c.root.join("sshd_rotated_config");
+    let old_directive=format!("HostKey \"{}\"",old_host.to_string_lossy().replace('\\',"/"));
+    let new_directive=format!("HostKey \"{}\"",fresh_host.to_string_lossy().replace('\\',"/"));
+    let original=std::str::from_utf8(initial_config)?;
+    ensure!(original.matches(&old_directive).count()==1,"exact old fixture key directive not unique");
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&fresh_cfg)?;
+    f.write_all(original.replace(&old_directive,&new_directive).as_bytes())?;f.sync_all()?;drop(f);
+    // Add only the new public host key for this exact private literal endpoint.
+    // The established product session must still reject its changed binding.
+    let extra=c.root.join("known_hosts_rotated_only");
+    ensure!(!extra.try_exists()?,"own rotated known-hosts proof exists");
+    write_known_hosts(&PathBuf::from(format!("{}.pub",fresh_host.display())),c.srv.port,&extra)?;
+    let bytes=fs::read(&extra)?;
+    ensure!(!bytes.is_empty()&&!initial_known.windows(bytes.len()).any(|x|x==bytes),"new fixture public key not distinct");
+    let mut f=fs::OpenOptions::new().append(true).open(&c.srv.known_hosts)?;
+    f.write_all(&bytes)?;f.sync_all()?;drop(f);
+    let mut expected=initial_known.to_vec();expected.extend_from_slice(&bytes);
+    ensure!(fs::read(&c.srv.known_hosts)?==expected&&fs::read(&old_cfg)?==initial_config,"exact private host-key addition changed original");
+    c.srv.child=Some(fixture_sshd_job::OwnedSshd::start(&exe,&fresh_cfg,c.srv.port)?);
+    Ok(())
+}
+fn reconnect_fixture(rotated:bool)->Result<()>{
+    let mut c=Case::start(if rotated{"ROTATED_BINDING_ONLY"}else{"SAME_HOST_RECONNECT_ONLY"},false)?;
+    let original=b"owned initial reconnect sentinel";
+    fs::write(c.local.join("before.bin"),original)?;
+    let initial_config=fs::read(c.root.join("sshd_config"))?;
+    let initial_host=fs::read(c.root.join("ssh_host_rsa"))?;
+    let initial_known=fs::read(&c.srv.known_hosts)?;
+    let result=(||->Result<()>{
+        let init=c.once("reconnect-init",false,true)?;
+        ensure!(init.code==0&&fs::read(c.remote.join("files/before.bin"))?==original,"reconnect prerequisite HOLD");
+        let local=c.local.clone();let state=c.state.clone();let cfg=c.cfg.clone();let scratch=c.scratch.clone();
+        let creds=CliCreds{envs:c.creds.envs.clone()};
+        let args=["direct","--root",local.to_str().context("local")?,"--state",state.to_str().context("state")?,"--storage",cfg.to_str().context("cfg")?,"--interval","1"];
+        let marker=state.join("stop.request");ensure!(!marker.try_exists()?,"prior cooperative marker exists");
+        let after_name=if rotated{"blocked.bin"}else{"after.bin"};
+        let pending=if rotated{b"owned blocked by rotated identity".as_slice()}else{b"owned data after same host reconnect".as_slice()};
+        let mut phase=0u8;let mut phase_start=Instant::now();
+        let child=run_owned_phase("reconnect-live",&args,&creds,&scratch,160,Some(&marker),||{
+            let output=prefix_seen(&scratch.join("reconnect-live.stdout.prefix"))?;
+            let error=prefix_seen(&scratch.join("reconnect-live.stderr.prefix"))?;
+            ensure!(phase_start.elapsed()<Duration::from_secs(40)||phase==3,"distinct reconnect phase deadline");
+            match phase{
+                0 if output.lines().any(|line|line.trim()=="SYNC OK")=>{
+                    c.srv.stop_daemon()?; // exact own Job accounting0 plus actual listener absence
+                    fs::write(local.join(after_name),pending)?;
+                    ensure!(!c.remote.join("files").join(after_name).try_exists()?,"new file unexpectedly reached stopped listener");
+                    phase=1;phase_start=Instant::now();
+                }
+                1 if error.contains("SFTP transport disconnected before lock parent mutation")=>{
+                    if rotated{restart_rotated_fixture(&mut c,&initial_config,&initial_host,&initial_known)?;}
+                    else{restart_same_host(&mut c,&initial_config,&initial_host,&initial_known)?;}
+                    phase=2;phase_start=Instant::now();
+                }
+                2 if rotated&&error.contains("SFTP_HOST_IDENTITY_REJECTED")=>{
+                    ensure!(!c.remote.join("files").join(after_name).try_exists()?,"rotated host unexpectedly received owned file");
+                    request_stop(&marker)?;phase=3;
+                }
+                2 if !rotated&&output.lines().filter(|line|line.trim()=="SYNC OK").count()>=2&&c.remote.join("files").join(after_name).try_exists()?=>{
+                    ensure!(fs::read(c.remote.join("files").join(after_name))?==pending,"same host remote bytes differ");
+                    request_stop(&marker)?;phase=3;
+                }
+                _=>{}
+            }
+            Ok(())
+        })?;
+        ensure!(phase==3&&child.code==0&&!marker.try_exists()?,"owned daemon cooperative natural terminal not qualified");
+        ensure!(fs::read(c.remote.join("files/before.bin"))?==original&&fs::read(local.join(after_name))?==pending,"reconnect originals changed");
+        c.check_neighbor()?;
+        if rotated{
+            ensure!(child.stderr.contains("SFTP_HOST_IDENTITY_REJECTED")&&!c.remote.join("files").join(after_name).try_exists()?,"rotated binding rejection unproved");
+            println!("OPENSSH_NEXT_ROTATED_BINDING_HOLD_PASS");
+        }else{
+            ensure!(fs::read(c.remote.join("files").join(after_name))?==pending,"same host verified file missing");
+            println!("OPENSSH_NEXT_SAME_HOST_RECONNECT_PASS");
+        }
+        Ok(())
+    })();let stop=c.srv.stop_daemon();result?;stop?;println!("OPENSSH_NEXT_OWNED_JOB_ABSENT");Ok(())
+}
+#[test]
+#[ignore="separate actual standard same-host reconnect after exact owned Job and typed transport loss"]
+fn w29_sftp_openssh_same_host_reconnect_only()->Result<()>{reconnect_fixture(false)}
+#[test]
+#[ignore="separate actual standard rotated host rejection after exact owned Job and typed transport loss"]
+fn w29_sftp_openssh_rotated_binding_rejection_only()->Result<()>{reconnect_fixture(true)}
