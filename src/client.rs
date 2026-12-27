@@ -533,6 +533,7 @@ impl Client{
             crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;
             let missing:Missing=self.post("/v1/upload",&Upload{mutation:m.clone(),manifest:mf.clone()})?;
             if let Some(v)=missing.committed{return Ok(v);}
+            transfer::validate_missing_plan(mf.chunks.len(),&missing.missing)?;
             if let Some(b)=&cloud_batch{
                 let missing_bytes:u64=missing.missing.iter().filter_map(|&idx|mf.chunks.get(idx)).map(|c|c.len as u64).sum();
                 b.begin_file(&source,e.size.saturating_sub(missing_bytes));

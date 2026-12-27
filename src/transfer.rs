@@ -3,6 +3,18 @@ use std::sync::{Mutex,atomic::{AtomicUsize,AtomicBool,Ordering}};
 pub const DEFAULT_PARALLELISM:usize=8;
 pub const MAX_PARALLELISM:usize=32;
 
+// Qualify a complete upload plan before starting workers or progress. The
+// native server returns increasing indices; that common path allocates nothing.
+// Other valid orders remain accepted, but a duplicate cannot send a chunk twice.
+pub(crate) fn validate_missing_plan(count:usize,missing:&[usize])->Result<()>{
+    ensure!(missing.len()<=count&&missing.iter().all(|&i|i<count),"invalid missing chunk plan");
+    if missing.windows(2).all(|p|p[0]<p[1]){return Ok(())}
+    let mut seen=std::collections::HashSet::new();
+    seen.try_reserve(missing.len())?;
+    ensure!(missing.iter().all(|&i|seen.insert(i)),"duplicate missing chunk index");
+    Ok(())
+}
+
 // Use a fixed number of workers and stop scheduling when one operation fails
 // or cooperative interruption is requested. All in-flight workers finish and
 // join before the caller can publish or abort the reconstructed file.
@@ -43,6 +55,20 @@ pub fn parallel_until(count:usize,workers:usize,stop:impl Fn()->bool+Sync,job:im
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn native_missing_plan_is_qualified_before_any_parallel_job(){
+        for (count,missing) in [(0,&[][..]),(3,&[][..]),(3,&[0,1,2][..]),(3,&[2,0,1][..]),(4,&[1,3][..])]{
+            let sent=std::sync::atomic::AtomicUsize::new(0);
+            validate_missing_plan(count,missing).unwrap();
+            parallel(missing.len(),2,|_|{sent.fetch_add(1,Ordering::Relaxed);Ok(())}).unwrap();
+            assert_eq!(sent.load(Ordering::Relaxed),missing.len());
+        }
+        for (count,missing) in [(0,&[0][..]),(3,&[2,0,2][..]),(3,&[0,0][..]),(2,&[0,1,0][..]),(3,&[0,3][..]),(3,&[1,usize::MAX][..])]{
+            let sent=std::sync::atomic::AtomicUsize::new(0);
+            let result=validate_missing_plan(count,missing).and_then(|_|parallel(missing.len(),2,|_|{sent.fetch_add(1,Ordering::Relaxed);Ok(())}));
+            assert!(result.is_err());assert_eq!(sent.load(Ordering::Relaxed),0);
+        }
+    }
     #[test]
     fn concurrency_is_bounded_and_jobs_are_unique(){
         let active=AtomicUsize::new(0);let peak=AtomicUsize::new(0);
