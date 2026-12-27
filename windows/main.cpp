@@ -3233,7 +3233,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         require_known_profile_mode();
         if(directSelectionBusy||manualExclusionEditorBusy)throw std::runtime_error("Close the folder selection or exclusion editor before connecting.");
         if(child)return;
-        if(cloudServer){request_cloud_media_stop();throw std::runtime_error("Wait for the previous cloud media server to stop before connecting.");}
+        if(cloudServer){request_cloud_media_stop(true);throw std::runtime_error("Wait for the previous cloud media server to stop before connecting.");}
         firstWizardRetryHoldChild=nullptr;
         directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
         directFirstUseFailure.clear();directMoveStartupHold=false;pendingMoveReason=false;pendingS3Reason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
@@ -3387,6 +3387,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(connection_transition())return;
         if(freshRecoveryBusy)throw std::runtime_error(to_string(hstring(fresh_recovery_wait_message())));
         if(detaching)return;
+        if(cloudServer){
+            request_cloud_media_stop(true);
+            throw std::runtime_error(to_string(hstring(ui::chinese()?L"请等待本地预览服务退出，再尝试保留文件并断开连接。":L"Wait for the local preview service to stop, then retry keeping files and disconnecting.")));
+        }
         if(child){
             if(!activeCloud)throw std::runtime_error("Disconnect the current connection before detaching the previous Files On-Demand workspace.");
             hold_automatic_connection();
@@ -4841,7 +4845,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!cloudPreview.server)return;
         std::wstring serverState;bool serverError=false;
         bool sessionReady=cloud_preview_session_ready();
-        if(m==3&&child&&!cloudMediaAutoAttempted)serverState=ui::tr(L"The local cloud media server can start after the first successful synchronization.");
+        if(cloudServer&&cloudServerStopping){
+            serverState=cloudServerError.empty()?(ui::chinese()?L"正在等待本地预览服务正常退出。":L"Waiting for the local preview service to stop normally."):capped_text(cloudServerError,240);
+            serverError=cloudServerStopWarned||!cloudServerStopPublished;
+        }
+        else if(m==3&&child&&!cloudMediaAutoAttempted)serverState=ui::tr(L"The local cloud media server can start after the first successful synchronization.");
         else if(!sessionReady)serverState=ui::tr(L"Connect WPS 365 to start the local cloud media server.");
         else if(cloudServerReady&&!cloudServerEndpoint.empty())serverState=ui::tr(L"Cloud media server ready on loopback (authenticated).");
         else if(cloudServer&&!cloudServerStopping)serverState=ui::tr(L"Starting the local cloud media server…");

@@ -8,6 +8,30 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{watch,Mutex as AsyncMutex};
 use tokio_stream::{wrappers::WatchStream,StreamExt};
 use dav_server::{DavHandler,davpath::DavPath,ls::DavLockSystem,memls::MemLs};
+/// A shared-media stop is acknowledged only after removing an ordinary marker.
+/// Locked writers and unknown/reparse objects remain in place; retry the poll.
+fn consume_shared_media_stop(path:&Path)->bool{
+    let Ok(meta)=fs::symlink_metadata(path) else{return false;};
+    if !meta.file_type().is_file(){return false;}
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()&0x400!=0{return false;}
+    }
+    fs::remove_file(path).is_ok()
+}
+#[cfg(all(test,windows))]
+#[test]
+fn shared_media_stop_requires_actual_closed_marker_removal(){
+    use std::os::windows::fs::OpenOptionsExt;
+    let t=tempfile::tempdir().unwrap();let marker=t.path().join("cloud-media.stop.request");
+    assert!(!consume_shared_media_stop(&marker));
+    fs::create_dir(&marker).unwrap();assert!(!consume_shared_media_stop(&marker));fs::remove_dir(&marker).unwrap();
+    let held=OpenOptions::new().write(true).create_new(true).share_mode(0).open(&marker).unwrap();
+    assert!(!consume_shared_media_stop(&marker));
+    held.sync_all().unwrap();drop(held);assert!(marker.exists());
+    assert!(consume_shared_media_stop(&marker));assert!(!marker.exists());
+}
+
 // Restore stage reservation is based on the committed version size. Never
 // permit a replaced or growing source to write more than this reservation.
 fn copy_restore_stage(source:&mut impl std::io::Read,dest:&mut impl std::io::Write,e:&Entry)->Result<()>{
@@ -630,7 +654,7 @@ impl Server{
         let shared_stop=async move{
             if !shared_workspace{std::future::pending::<()>().await;}
             loop{
-                if std::fs::symlink_metadata(&shared_stop_path).map(|m|m.file_type().is_file()).unwrap_or(false) && std::fs::remove_file(&shared_stop_path).is_ok(){break;}
+                if consume_shared_media_stop(&shared_stop_path){break;}
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         };

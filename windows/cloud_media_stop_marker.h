@@ -39,7 +39,7 @@ class StateLease {
         return id;
     }
     static Handle dir_handle(fs::path const& path){
-        Handle h(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+        Handle h(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
                              FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
         if(!h)throw std::runtime_error("Cloud media state is unavailable");
         (void)identity(h.value,path,true);return h;
@@ -97,6 +97,12 @@ public:
             }catch(...){dispose_created(file.value);return Publication::Hold;}
             file.close(); // No open writer is ever observable through the final marker name.
             if(!unchanged()){dispose_exact(stage,created);return Publication::Hold;}
+            // Reopen just the closed unique stage to verify physical identity. Close
+            // that metadata handle too before the consumer can see the final name.
+            try{
+                Handle verify(CreateFileW(stage.c_str(),FILE_READ_ATTRIBUTES,0,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+                if(!verify||!same_id(created,identity(verify.value,stage,false)))return Publication::Hold;
+            }catch(...){return Publication::Hold;}
             if(!MoveFileExW(stage.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH)){
                 auto error=GetLastError();const bool stagedStillOwned=dispose_exact(stage,created);
                 if(error==ERROR_ALREADY_EXISTS||error==ERROR_FILE_EXISTS)return Publication::Existing;
