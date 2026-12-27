@@ -3112,6 +3112,7 @@ fn standard_s3_unqualified_multipart_preserves_ordinary_objects_and_small_receip
  let large=vec![0x5au8;11*1024*1024];
  assert!(!store.supports_direct_s3_conditional_publish(Some(&tag),large.len() as u64),
     "fixture must genuinely refuse the stale multipart gate");
+ assert!(!store.supports_direct_s3_conditional_publish(None,large.len() as u64),"large predecessor archive must be held before mutation");
  assert!(write(object,&large,Some(&tag)).is_err(),"unqualified update dispatched");
  assert!(write(fresh,&large,None).is_err(),"unqualified create dispatched");
  store.verify_direct_s3_receipt(object,&id(original),&tag).unwrap();
