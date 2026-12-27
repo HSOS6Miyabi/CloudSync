@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Drawing
 $OutputPath=[IO.Path]::GetFullPath($OutputPath)
 if((Split-Path -Leaf $OutputPath) -cne 'processor-large-file-split.ico'){throw 'Unexpected split icon resource name'}
-$sizes=@(16,20,24,32)
+$sizes=@(16,20,24,32,48,64,128,256)
 function New-SplitGlyph([int]$Size){
     $scale=$Size*6
     $big=$graphics=$pen=$upper=$lower=$target=$image=$null
@@ -79,7 +79,7 @@ function Assert-SplitIco([string]$Path){
         foreach($size in $sizes){
             $w=$r.ReadByte();$h=$r.ReadByte();$colors=$r.ReadByte();$reserved=$r.ReadByte()
             $planes=$r.ReadUInt16();$depth=$r.ReadUInt16();$length=$r.ReadUInt32();$offset=$r.ReadUInt32()
-            if($w-ne$size-or$h-ne$size-or$colors-ne0-or$reserved-ne0-or$planes-ne1-or$depth-ne32-or
+            if($w-ne($size%256)-or$h-ne($size%256)-or$colors-ne0-or$reserved-ne0-or$planes-ne1-or$depth-ne32-or
                $offset-ne$expectedOffset-or$length-lt8-or$length-gt65536-or([long]$offset+$length)-gt$file.Length){throw "Invalid split ICO entry $size"}
             $entries+=@{size=$size;offset=$offset;length=$length};$expectedOffset+=$length
         }
@@ -104,7 +104,7 @@ try{
     $writer.Write([uint16]0);$writer.Write([uint16]1);$writer.Write([uint16]$sizes.Count)
     $offset=6+16*$sizes.Count
     for($i=0;$i-lt$sizes.Count;$i++){
-        $writer.Write([byte]$sizes[$i]);$writer.Write([byte]$sizes[$i]);$writer.Write([byte]0);$writer.Write([byte]0)
+        $dimension=[byte]($sizes[$i]%256);$writer.Write($dimension);$writer.Write($dimension);$writer.Write([byte]0);$writer.Write([byte]0)
         $writer.Write([uint16]1);$writer.Write([uint16]32)
         $writer.Write([uint32]$frames[$i].Length);$writer.Write([uint32]$offset)
         $offset+=$frames[$i].Length
