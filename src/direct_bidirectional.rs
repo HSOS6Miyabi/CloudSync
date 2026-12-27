@@ -389,7 +389,7 @@ impl Direct {
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
         tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
         if let Some(id) = op_id {
-            if webdav_attempt.is_some() {
+            if webdav_attempt.is_some() || cfg!(windows) && matches!(self.store, Store::Local(_)) {
                 ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1 AND path=?2 AND state='PENDING'", params![id,path])? == 1, "WebDAV bidirectional journal no longer matches pending operation");
             } else {
             tx.execute(
@@ -451,10 +451,12 @@ impl Direct {
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
         tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
         if let Some(id) = op_id {
-            tx.execute(
-                "UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",
-                [id],
-            )?;
+            if cfg!(windows) && matches!(self.store,Store::Local(_)){
+                ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1 AND path=?2 AND state='PENDING'",params![id,path])?==1,
+                    "Local peer deletion journal no longer matches pending operation");
+            }else{
+                tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",[id])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -668,6 +670,21 @@ impl Direct {
                 }
                 "PUSH_CREATE" | "PUSH_UPDATE" | "RENAME_TO_REMOTE" => {
                     let desired = target_id.context("journal push target missing")?;
+                    #[cfg(windows)]
+                    if matches!(self.store,Store::Local(_)) {
+                        let archive_present=row.action=="PUSH_UPDATE" &&
+                            self.store.local_peer_replacement_archive_present(&row.op_id)?;
+                        // Pending journal has no durable physical-generation
+                        // publication receipt. Equal desired bytes at a reopened
+                        // pathname are not proof it is our published generation.
+                        let may_have_published=remote_obs.as_ref().is_some_and(|r|r.identity==desired)
+                            || archive_present;
+                        if may_have_published {
+                            held_conflicts.insert(row.path.clone());
+                            println!("SYNC BIDIRECTIONAL RECOVERY {}",serde_json::json!({"op_id":row.op_id,"path":row.path,"outcome":"HOLD_PENDING"}));
+                            continue;
+                        }
+                    }
                     if remote_obs.as_ref().is_some_and(|r| r.identity == desired)
                         && local_obs.as_ref().is_some_and(|l| l.identity == desired)
                     {
@@ -710,6 +727,15 @@ impl Direct {
                     }
                 }
                 "DELETE_REMOTE" => {
+                    #[cfg(windows)]
+                    if matches!(self.store,Store::Local(_)) &&
+                        (remote_obs.is_none()||self.store.local_peer_delete_archive_present(&row.op_id)?) {
+                        // No durable physical generation/disposition receipt:
+                        // absence or a recreated equal file cannot settle it.
+                        held_conflicts.insert(row.path.clone());
+                        println!("SYNC BIDIRECTIONAL RECOVERY {}",serde_json::json!({"op_id":row.op_id,"path":row.path,"outcome":"HOLD_PENDING"}));
+                        continue;
+                    }
                     let disposition=if self.store.is_sftp(){
                         let quarantine=self.store.sftp_delete_quarantine_observation(&remote_key,&row.op_id)?;
                         match classify_sftp_delete_recovery(local_obs.is_none(),remote_obs.as_ref().map(|r|&r.identity),quarantine.as_ref(),base_id.as_ref()){
@@ -1208,10 +1234,11 @@ impl Direct {
         &self,
         path: &str,
         local_obs: &LocalObserved,
-        expected_remote: Option<&Identity>,
+        observed_remote: Option<&DirectRemoteObservation>,
         sftp_copy_source: Option<&str>,
         action_override: Option<(&str, &str)>,
     ) -> Result<(bool, bool)> {
+        let expected_remote=observed_remote.map(|o|&o.identity);
         let entry = Entry {
             kind: "file".into(),
             size: local_obs.identity.size,
@@ -1256,6 +1283,26 @@ impl Direct {
             return Ok((false, false));
         }
         self.ensure_remote_ancestors(&remote_key, false)?;
+
+        #[cfg(windows)]
+        if matches!(self.store,Store::Local(_)) {
+            // Preserve the original scan generation, not a refreshed identity
+            // after another program may have replaced the peer pathname.
+            let publication=if let Some(prior)=observed_remote{
+                self.store.direct_publish_local_peer_replacement(&remote_key,snapshot.path(),&local_obs.identity,prior,&op_id)?
+            }else{
+                self.store.direct_publish_local_new(&remote_key,snapshot.path(),&local_obs.identity)?
+            };
+            let Some(lease)=publication else{
+                self.mark_journal_state(&op_id,"CONFLICT_HELD")?;
+                return Ok((false,false));
+            };
+            let stamp=lease.baseline_stamp(&local_obs.identity)?;
+            self.commit_file_baseline(path,&local_obs.identity,None,local_obs.file_id.as_deref(),&stamp,Some(&op_id),None)?;
+            // Peer file, archive and all parents stay held through commit.
+            drop(lease);
+            return Ok((true,false));
+        }
 
         let mut used_sftp_copy = false;
         let mut webdav_attempt = None;
@@ -1388,7 +1435,8 @@ impl Direct {
         Ok(true)
     }
 
-    fn delete_remote_bidirectional(&self, path: &str, expected: &Identity) -> Result<bool> {
+    fn delete_remote_bidirectional(&self, path: &str, observed: &DirectRemoteObservation) -> Result<bool> {
+        let expected=&observed.identity;
         let op_id = self.record_journal_begin(path, "DELETE_REMOTE", Some(expected), None, None)?;
         let remote_key = Self::remote_path(path);
         let current = self
@@ -1401,6 +1449,16 @@ impl Direct {
         if &current_obs.identity != expected {
             self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
             return Ok(false);
+        }
+        #[cfg(windows)]
+        if matches!(self.store,Store::Local(_)) {
+            let Some(lease)=self.store.direct_archive_local_peer_delete(&remote_key,observed,&op_id)? else{
+                self.mark_journal_state(&op_id,"CONFLICT_HELD")?;
+                return Ok(false);
+            };
+            self.remove_baseline_row(path,Some(&op_id))?;
+            drop(lease);
+            return Ok(true);
         }
         if self.store.is_webdav() {
             // Quoted HTTP syntax alone is not provider-proven version identity.
@@ -1666,7 +1724,8 @@ impl Direct {
                             applied += 1;
                             handled_files.insert(new_p.to_owned());
                             if opts.delete_remote {
-                                if self.delete_remote_bidirectional(old_p, &base.identity())? {
+                                if remote_scan.files.get(old_p).is_some_and(|o|o.identity==base.identity())
+                                    && self.delete_remote_bidirectional(old_p,&remote_scan.files[old_p])? {
                                     applied += 1;
                                     handled_files.insert(old_p.clone());
                                 }
@@ -1874,8 +1933,10 @@ impl Direct {
                     } else {
                         None
                     };
+                    let previous=remote_scan.files.get(&p);
+                    ensure!(previous.map(|o|&o.identity)==expected.as_ref(),"push plan remote observation mismatch");
                     let (ok, sftp_copied) =
-                        self.push_local_to_remote(&p, l, expected.as_ref(), sftp_donor, None)?;
+                        self.push_local_to_remote(&p, l, previous, sftp_donor, None)?;
                     if sftp_copied {
                         sftp_server_copies += 1;
                     }
@@ -1910,7 +1971,9 @@ impl Direct {
                     side: Side::Remote,
                     expected,
                 } => {
-                    if self.delete_remote_bidirectional(&p, &expected)? {
+                    let observed=&remote_scan.files[&p];
+                    ensure!(observed.identity==expected,"delete plan remote observation mismatch");
+                    if self.delete_remote_bidirectional(&p, observed)? {
                         applied += 1;
                     } else {
                         conflict_paths.insert(p.clone());
@@ -1958,7 +2021,7 @@ impl Direct {
                                     let (pushed_main, _) = self.push_local_to_remote(
                                         &p,
                                         l,
-                                        Some(&r.identity),
+                                        Some(r),
                                         None,
                                         None,
                                     )?;
@@ -2156,6 +2219,40 @@ mod tests {
         let (op,status):(String,String)=d.db.db.query_row("SELECT op_id,state FROM direct_bidirectional_journal_v1 WHERE path='item' AND action='PULL_UPDATE'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         assert_eq!(status,"CONFLICT_HELD");
         assert_eq!(fs::read(d.w.work.join(format!("bidir-stage-{op}")))?,b"remote-new");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bidirectional_local_peer_restart_does_not_adopt_same_bytes_new_generation()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().join("root");let state=temp.path().join("state");let peer=temp.path().join("peer");
+        for directory in [&root,&state,&peer]{fs::create_dir(directory)?;}
+        fs::write(root.join("item"),b"prior")?;
+        fs::write(root.join("untouched"),b"old-untouched")?;
+        let cfg=local_cfg(&peer);
+        let mut d=open_bidir(&root,&state,&cfg,true,BidirectionalOptions::default())?;
+        d.sync(true)?;
+        let prior=d.store.observe_direct_verified("files/item",64)?.context("missing prior")?;
+        let untouched=d.store.observe_direct_verified("files/untouched",64)?.context("missing untouched")?;
+        fs::write(root.join("item"),b"new-version")?;
+        let desired=inspect_local_file_exact(&root.join("item"))?.context("missing desired")?.identity;
+        let op=d.record_journal_begin("item","PUSH_UPDATE",Some(&prior.identity),Some(&desired),None)?;
+        let rollback=d.record_journal_begin("untouched","PUSH_UPDATE",Some(&untouched.identity),Some(&desired),None)?;
+        let lease=d.store.direct_publish_local_peer_replacement("files/item",&root.join("item"),&desired,&prior,&op)?.context("publication missing")?;
+        drop(lease); // actual publication completed, but baseline transaction did not.
+        let published=peer.join("files/item");let original_generation=temp.path().join("published");
+        fs::rename(&published,&original_generation)?;fs::write(&published,b"new-version")?;
+        drop(d);
+        let d=open_bidir(&root,&state,&cfg,false,BidirectionalOptions::default())?;
+        let (_,held)=d.recover_bidirectional_journal()?;
+        assert!(held.contains("item"));
+        let state_of=|id:&str|->Result<String>{Ok(d.db.db.query_row("SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id=?1",[id],|r|r.get(0))?)};
+        assert_eq!(state_of(&op)?,"PENDING");assert_eq!(state_of(&rollback)?,"ROLLED_BACK");
+        let baseline:String=d.db.db.query_row("SELECT digest FROM direct_bidirectional_baseline_v1 WHERE path='item'",[],|r|r.get(0))?;
+        assert_eq!(baseline,prior.identity.digest);
+        assert_eq!(fs::read(&published)?,b"new-version");assert_eq!(fs::read(&original_generation)?,b"new-version");
+        assert_eq!(d.store.local_peer_replacement_archive(&op)?.context("missing retained peer archive")?,prior.identity);
         Ok(())
     }
 

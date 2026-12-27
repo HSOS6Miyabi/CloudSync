@@ -283,7 +283,7 @@ pub fn rebuild_index(store:&impl PackStore,p:&PackInfo,codec:&impl RecordCodec)-
  ensure!(end==start,"footer does not describe complete payload");Ok(f.entries)
 }
 /// Structural validation before using an authenticated manifest. This never grants access.
-fn validate_manifest(m:&Manifest)->Result<()>{
+pub(crate) fn validate_manifest(m:&Manifest)->Result<()>{
  ensure!(opaque(&m.binding_id),"invalid manifest binding");
  for (id,p) in &m.packs{ensure!(id==&p.id&&opaque(id)&&p.class.binding_id==m.binding_id&&p.class.domain==p.domain&&opaque(&p.class.parent_id)&&p.class.directory_id.as_ref().is_none_or(|d|opaque(d))&&p.payload_len>0&&p.payload_len<p.len&&p.len<=32*MIB as u64&&(p.domain!=Domain::Preview||p.class.encrypted)&&if p.class.encrypted{p.class.key_version.is_some_and(|v|v!=0)}else{p.class.key_version.is_none()},"invalid pack descriptor binding");}
  let mut ranges:BTreeMap<String,Vec<(u64,u64)>>=BTreeMap::new();

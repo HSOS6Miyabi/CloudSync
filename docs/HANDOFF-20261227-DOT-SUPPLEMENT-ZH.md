@@ -54,3 +54,35 @@
 - 基线/交接源工作区：`D:\Users\azusa\CloudSync-resume-20261226\dot-handoff-2ec2-r1`，只新建本补充文档。
 - 初版正式源码及全部提交公开在 GitHub main，以上精确 SHA 是可核对的版本，实际包另按本次真实 CI 输出提供；不重新打包本交接。
 - B1 缓存恢复任务清理自建临时文件 1204 个 /631959264B；其4组历史小回执保留在二节目录。其他编译/测试回执及候选保留作验收证明，不将候选临时对象作为分发包。
+
+## F2/F1 23:20 更新（此节覆盖上文旧 F2/F1 候选状态，不覆盖其他组）
+
+截至 2026-12-27 23:20（UTC+08），实际 GitHub main 已正常快进并回读 [e39c42c9](https://github.com/HSOS6Miyabi/CloudSync/commit/e39c42c9a04586bd8152fc11530d6c98d0a6062b)，保留 W29 外部 S3 条件分段读、If-Match 删除及其测试（4257f3f）。本轮不是新的完整安装包，不把未通过的供应商能力写成已完成。外部已通过的 Local 8阶段、S3标准测试以及此前完整范围照常计入，无须重复。
+
+### 已合并/已实际通过
+
+- F1 committed receipt：主线 e2a9755 已合并，4347b89 actual integration selector `ordinary_native_committed_upload_receipt_checks_content` PASS 1/1。回执 `D:\Users\azusa\CloudSync-resume-20261226\receipt-4347b89-build-run-r1\test-receipt.json` SHA256 605A6AABB79B5FAA30C43F83CB4A4114F9B170B331CB1F0695E860B9AA3361CD；这不是 F1 GUI idle/warm 原始截图验收。
+- a458a507（独立 review [direct-bidirectional-w29-guarded-r1](https://github.com/HSOS6Miyabi/CloudSync/tree/review/direct-bidirectional-w29-guarded-r1)）正常 H3 Debug lib 实际构建 exit0，11个定向回归 11/11 PASS（本地物理代际、撤销/待定恢复、WebDAV 创建事务、SFTP quarantine 分类、W29 恢复）。冻结 lib SHA256 14A2145D085F91B1EF34BC7C4C5551E977AE1DE8DE7F2340E2A6F264B5EF6101，93,711,872B；回执 `D:\Users\azusa\CloudSync-resume-20261226\f2-combined-w29-r1-6a64d9a23d034f5c98ffc489cf9c5c00\evidence-a458-build-run-r1\regression-receipt.json` SHA256 C73CA86E2CF5F8EA209EC14ADBB36C44DAD505ED0CCB1C5112C43EF92D1BE877。
+- a458 普通 Debug CLI（非 test harness/非 Release 安装器）H3 feature 实际构建 exit0，SHA256 1827068DE1E30C11241C0602241F2214A2037CF4EBFD27C436A3E3250581D2B7，75,833,856B。四个各自独立合成标准协议 fixture 的真实验收如下，不是所有供应商完整通过：
+
+| 协议/范围 | 已实际通过 | 仍待验收 |
+|---|---|---|
+| WebDAV H2 | strict h2、fallback=false；17项精确字节检查，创建上传（修复先前 missing pending path）、远端创建/下载/改动拉取、已有远端不覆盖且其他文件仍可上传、冲突副本保留 | 删除当时 HOLD（DAV property 无 quoted strong tag）；实际拒绝删除的目标仍在、字节精确。回执 4FCCE4E758B97EEC71A98B4268AAE2FEC5564772FD148374581A65742A582794，6202B |
+| WebDAV H3 | strict h3、fallback=false；与 H2 同17项实际检查 | 同上，回执 4DD624E9D1A33A5F3B3684FB2C6E973CF924CF65C4E26C07730902D9E2E653EF，6202B |
+| S3 | Moto 标准 API emulator（非 AWS 实账号）新增双向删除、原版本本地归档及无关文件保护 7项精确检查 PASS；已有外部 W29 S3 通过范围不重跑 | 各供应商真实条件写/分片完成及具体 endpoint 能力归属。新增回执 8BEBBC3ADE37F0D3F783142F03E098C0261B8560140D70942843F7588C5EA604，2840B |
+| SFTP | rclone 标准 SFTP 独立 fixture 创建/读回前置3项实际通过；原合格创建/双向更新/冲突测试照原范围计验收 | 删除拒绝，因实际 server no-replace probe失败。目标文件仍在且字节精确。回执 527A01CE1CDB39F663224DCC7A5BB8571276363D504D6559B69F17A528BE4A48，3456B |
+
+四回执目录为上文 `evidence-a458-build-run-r1\actual-webdav-h2`、`actual-webdav-h3`、`actual-s3`、`actual-sftp`，各 `receipt.json`。外部 S3、Local 已接受测试保持独立，不重复计算。合并时仅采纳 F2 保护路径、恢复及已有 W29 S3 范围保留，没有把非限定的 WebDAV 删除直接开放。e39 最新合并 lib 实际编译 exit0，新 `generic_webdav_direct_delete_refuses_before_any_request`（真实产品 Store 调用、请求计数0）和相邻 `conditional_remote_delete_recovery_never_settles_without_durable_receipt` 2/2 PASS。证据 `D:\Users\azusa\CloudSync-resume-20261226\e39c-safe-main249-build-r1\receipt.json` SHA256 EAEDE89C859ED4F5D65528F3659FF21BDB7AF482CB2E24230865024CEF29C55E，887B；冻结 lib A35117751FB469A6365BB118F8FC04847F7240271AA4DB85756F2412C178FCA0，94,097,408B。
+
+### 已查清但尚未完成的供应商边界和候选
+
+- WebDAV：实际 WsgiDAV 4.4.1 的 PROPFIND getetag 裸值，HTTP HEAD quoted tag；同尺寸/同精确 mtime 改变字节时 quoted ETag 仍一致。这两项实际标准 app 诊断（非产品删除）分别为 `D:\Users\azusa\CloudSync-resume-20261226\webdav-etag-format-diagnostic-44bb7b8e3eb94ad4aace09e5504f3c04\receipt.json` SHA256 EE5D677C0FBF24F369F69D2A4350F635E06D38563E1722C8A90FDD84C01039FF，`webdav-etag-same-stat-diagnostic-a9039d33b8e949969142d1c4f3a564ec\receipt.json` SHA256 31949593D45947501B9DC42A29D0E3E7E407124F12D9104EF275E5EE6163044E。通用 WebDAV 删除当前明确报告逐文件冲突、继续其他工作且不删除。独立源码 d0efe0f、3a16530364eabf701a64a6d0a498ba641468daa4（严格 raw HEAD/GET If-Match/HEAD＋长度/摘要/重复头/编码检查，11合成例），尚未编译或合入；未来需实际支持精确同 mtime 版本变更和 stale 条件拒绝的 provider-specific adapter 再启用，不能用秒级 Last-Modified 假定精确同 mtime。源码路径 `D:\Users\azusa\CloudSync-resume-20261226\f2-webdav-wire-strict-d0efe-r1-8878af31168548f68de1098c8c6c2944`。
+- SFTP：rclone 真实 SFTP v3 no-replace探针尝试时 occupied 对象被改写成 source 合成内容，CS拒绝实际同步文件删除，目标仍精确原字节。实际系统 OpenSSH sftp-server.exe 的独立 stdio v3 协议验证：occupied Rename status4、独立新名 Rename status0、旧 occupied 完整且新名精确、自然 exit0；回执 `D:\Users\azusa\CloudSync-resume-20261226\openssh-sftp-v3-noreplace-diagnostic-r2-87d7002cbf784ef68850999ea314d4df\receipt.json` SHA256 CBB0A22D8FF2C87098B8971996D33000FC4424BD4B2496D17897647F1FA6F1ED。不是 CS 通过认证的 SSH 连接验收；真正支持的供应商待真实产品测试。原 OneWay 原子 POSIX rename/history 路径不改。下一版 bidir 需要在既有探针通过时同目录 operation-owned quarantine+no-replace候选发布，未知保留PENDING、冲突保留双方；
+- S3：源码候选 fc980506（原始 strong tag/absence、条件 PUT/CompleteMultipartUpload、reserved archive no-replace）、7a7f28fddf17573d1d90d528d3d484d1cfc75319（真实 endpoint 内独立 small/conditional multipart/stale DELETE 区分，write-only不被未获delete能力牵连），未实际编译、未合入。路径 `D:\Users\azusa\CloudSync-resume-20261226\f2-s3-conditional-publish-a458-r1-9cd65ecc8f1449a4ab1047b98cf698ee` 与 `f2-s3-session-qualification-fc980-r1-f7143b3de218490080e0eaf433e5d269`。下一步仅新 stale PUT/分片完成/occupied/条件精确读回的合成标准 API 测试，以及真实 endpoint 自有 probe 逐项验证；不重复已验收S3顺序矩阵。需要与现有W29 S3主线独立合并。
+- Local peer：独立源码候选 49f635932f68856827faeccca2f246c53efff1da（Windows原始远端 scan物理ID+完整摘要，前代持有同一个文件句柄归档，候选no-replace发布，新旧句柄与祖先在DB commit期间均持有，未知PENDING），还未实际编译或入主线。路径 `D:\Users\azusa\CloudSync-resume-20261226\f2-local-peer-held-e39-r1-ee48a2ab739141359e36d46f56d3a3be`。下一步独立 held peer 新代际/归档 collision/恢复测试；历史外部 Local 8序列不重复。
+## D：S3 自托管预览条件提交与读回（23:25 CST）
+
+- 合并候选 `0b4294e2f08fc1a67307fa804aa2054c447102c1`（实际验证源 `b2a135fc031af861eb7c2c31acb65b05a20c3802`；四个 D 文件及工具链关键文件与其完全相同；保留随后外部 W29 两个测试文件及原交接）。新增可选的 `cas_head_pending` 和严格独立 `confirm_pending_head` 读回：保持旧 CAS 契约，不将单次条件写入等同于提交确认；核对实际新 head 的版本、强 ETag、认证摘要、所选记录及 pack 关系后才签发本地 receipt。现有普通同步行为不变。
+- WVM 正常 Debug lib `webdav-http3`、`-j48` 实际 warm 编译 PID34460，自然 exit0，217.745s。冻结测试二进制 SHA256 `EA9817D6D43B9E4FF31BA9F3987C805530EF9287EC59CD5AC5172D9595578E35` /94456320B；冻结回执 `B4F9FBA778FD1720A25A0CE0FBDFA32EF537909BAF9180CB34324D415260B063`。
+- 精确两项实际验收 2/2：`s3_preview_pending_head_requires_fresh_authoritative_receipt` 注入传输矩阵（PID34248，自然0，12.32s）；`standard_s3_pending_head_authoritative_receipt_and_cold_preview` 实际独立 Moto 5.2.2 标准 S3 兼容 localhost 服务（Python PID33444，自然0，Rust 12.53s）。后者写入先前代际并校验原 pack，实际第二代条件写 HTTP200；独立客户端严格 head 读回一次，随后冷读取 head 一次、pack 仅一个 If-Match + Range HTTP206，PNG 完整内容、尺寸和摘要一致。旧 same-head race 已通过且此次不重复。两个精确测试无 stderr。回执 `D:\Users\azusa\CloudSync-resume-20261226\rustb2a1-debug-s3-receipt-standard-r1-eb1b5b938727452a91a3f5ca13fdef48\tests-result.json` SHA256 `CC84806024F642B21A29658C22AC629CB7572E280FE786491D86BF97D839ACE0`。
+- WPS 文档/SDK 本地源码审查：常规上传 commit 没有可验证的服务端版本 CAS，当前下载授权也不能证明强版本绑定的不可变 pack range；因此 WPS 当前转换后的缩略图仍保持已有本地策略。此项 S3 标准服务测试仅验证合成独立 owner 条件下协议链路，不表示已实现生产远端写入 owner/安装签名 Worker 或真实第二台物理机验收。接手者后续：已安装实际签名 Worker 的用户侧启用流程、独立物理设备真实跨设备文档/视频读回、生产 S3 远端预览后端及其独立真实 owner 生命周期，均是仍待完成的独立任务；现有正常 Local/跨工作区 cold 预览和旧六格式证据照原范围计通过，不重复。
