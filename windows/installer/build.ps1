@@ -14,8 +14,24 @@ param(
     [string]$AgentIdentityContextSHA,
     [string]$ResidentWorkerReceiptPath,
     [string]$ResidentWorkerReceiptSHA,
-    [string]$StageDirectory
+    [string]$StageDirectory,
+    [switch]$OwnedShellPreflightDiagnostic
 )
+# This opt-in is exclusively for the dedicated unsigned hosted smoke workflow.
+if ($OwnedShellPreflightDiagnostic) {
+    if ($Architecture -cne 'x64' -or $RequireSigning -or $TestSigning -or
+        $AgentIdentityTest -or $IsolatedPackageStage -or $ResidentWorkerReceiptPath -or
+        $ResidentWorkerReceiptSHA -or $env:CLOUDSYNC_SIGNING_PFX_BASE64 -or
+        $env:CLOUDSYNC_SIGNING_PASSWORD) { throw 'Owned shell diagnostic requires unsigned normal x64 packaging only' }
+    if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or
+        $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64' -or
+        $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or
+        $env:GITHUB_REF -cne 'refs/heads/review/installer-shell-preflight-099dd' -or
+        $env:GITHUB_EVENT_NAME -cne 'push' -or
+        $env:GITHUB_WORKFLOW_REF -cne 'HSOS6Miyabi/CloudSync/.github/workflows/hosted-normal-installer-smoke.yml@refs/heads/review/installer-shell-preflight-099dd') {
+        throw 'Owned shell diagnostic requires the exact hosted review workflow'
+    }
+}
 if ([bool]$IsolatedPackageStage -ne [bool]$AgentIdentityTest) { throw 'Isolated package staging and agent identity must be explicitly opted in together' }
 if ($AgentIdentityTest -and (!$TestSigning -or $RequireSigning -or !$AgentIdentityContextPath -or !$AgentIdentityContextSHA -or !$GuiArtifactDirectory)) { throw 'Agent identity experiment requires explicit isolated GUI, owner context and TestSigning only' }
 if (!$AgentIdentityTest -and ($AgentIdentityContextPath -or $AgentIdentityContextSHA)) { throw 'Unexpected identity context without explicit opt-in' }
@@ -321,6 +337,7 @@ try {
         else { Assert-PEArchitecture (Join-Path $stage $binary) }
     }
     $args = @("/DAppVersion=$version","/DStageDir=$stage","/DOutputDir=$out","/DAppArch=$Architecture")
+    if ($OwnedShellPreflightDiagnostic) { $args += '/DOwnedShellPreflightDiagnostic=1' }
     if($residentWorker){$args += '/DResidentWorkerAvailable=1'}
     if($IsolatedPackageStage){$args += '/DIsolatedPackageStage=1'}
     if ($captchaAvailable) { $args += '/DCaptchaAvailable=1' }
