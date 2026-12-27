@@ -58,6 +58,15 @@ function Get-SetupFailureDiagnostic([string[]]$Lines) {
  if(!$valid){return $unknown}
  return [ordered]@{stage=$stage;helper=$helper;child_exit=$child}
 }
+# Only a unique fixed child marker may refine the confirmed helper failure.
+function Get-GenerationVerifyFailurePhase([string[]]$Lines){
+ $candidates=@($Lines|Where-Object {$_.Contains('CS_GENERATION_VERIFY_FAILURE')})
+ if($candidates.Count-ne1){return 'unknown'}
+ $phase='install_path|manifest_item|manifest_identity|manifest_decode|manifest_framing|manifest_architecture|ancestor_directories|app_directory|generation_parent|generation_directory|row_fields|member_name|member_path|fixed_payload|member_size|generation_member|root_crt_member|required_members|installed_manifest|directory_records|directory_member|directory_count'
+ $m=[regex]::Match($candidates[0],'^\s*(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\s+)?(?:Output:\s+)?CS_GENERATION_VERIFY_FAILURE phase=('+ $phase +')$')
+ if(!$m.Success){return 'unknown'}
+ return $m.Groups[1].Value
+}
 # Pure source-order regression. This deliberately does not start Inno, query a
 # registry or simulate a privileged write. The real machine gate remains below.
 function Assert-RuntimeBeforeMaintenance([string]$Iss){
@@ -163,6 +172,12 @@ if($SelfTest){
  if($d.stage -cne 'generation_preflight' -or $d.helper -cne 'generation_verify' -or $d.child_exit -ne 1){throw 'Fixed setup stage parser positive'};$passed++
  foreach($bad in @(@('unrelated line'),@($marker,$marker),@($marker+' private'),@($marker.Replace('generation_verify','untrusted')), @($marker.Replace('child_exit=1','child_exit=0')))){
   if((Get-SetupFailureDiagnostic $bad).stage -cne 'unknown'){throw 'Fixed setup stage parser negative'};$passed++
+ }
+ $gmarker='2026-12-26 12:34:56.789   CS_GENERATION_VERIFY_FAILURE phase=manifest_identity'
+ if((Get-GenerationVerifyFailurePhase @($gmarker))-cne'manifest_identity'){throw 'Fixed generation phase positive'};$passed++
+ if((Get-GenerationVerifyFailurePhase @($gmarker.Replace('CS_GENERATION','Output: CS_GENERATION')))-cne'manifest_identity'){throw 'Fixed generation output prefix positive'};$passed++
+ foreach($bad in @(@('unrelated line'),@($gmarker,$gmarker),@($gmarker+' private'),@($gmarker.Replace('manifest_identity','untrusted')), @($gmarker.Replace('phase=','detail=')))){
+  if((Get-GenerationVerifyFailurePhase $bad)-cne'unknown'){throw 'Fixed generation phase negative'};$passed++
  }
  # In-memory mutations prove the ordering regression fails if BeginUpgrade
  # precedes runtime, a failure releases but does not exit, or the re-probe disappears.
@@ -279,12 +294,22 @@ try{
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'install'
  if($code -ne 0){
   $diagnostic=[ordered]@{stage='unknown';helper='none';child_exit=-1}
+  $generationPhase='unknown'
   try{
    $logItem=Assert-Ordinary $log $false
-   if($logItem.Length -le 16MB){$diagnostic=Get-SetupFailureDiagnostic @(Get-Content -LiteralPath $log -ErrorAction Stop)}
-   Save-Evidence 'install-failure-terminal.json' ([ordered]@{exit=$code;stage=$diagnostic.stage;helper=$diagnostic.helper;child_exit=$diagnostic.child_exit;log=File-Pin $log})
+   if($logItem.Length -le 16MB){
+    $lines=@(Get-Content -LiteralPath $log -ErrorAction Stop)
+    $diagnostic=Get-SetupFailureDiagnostic $lines
+    if($diagnostic.stage-ceq'generation_preflight' -and $diagnostic.helper-ceq'generation_verify' -and $diagnostic.child_exit-ne0){
+     $generationPhase=Get-GenerationVerifyFailurePhase $lines
+    }
+   }
+   Save-Evidence 'install-failure-terminal.json' ([ordered]@{exit=$code;stage=$diagnostic.stage;helper=$diagnostic.helper;child_exit=$diagnostic.child_exit;generation_phase=$generationPhase;log=File-Pin $log})
   }catch{} # Diagnostic unavailable cannot replace the original failure.
   Write-Output ("CS_SETUP_FAILURE exit={0} stage={1} helper={2} child_exit={3}" -f $code,$diagnostic.stage,$diagnostic.helper,$diagnostic.child_exit)
+  if($diagnostic.stage-ceq'generation_preflight' -and $diagnostic.helper-ceq'generation_verify' -and $diagnostic.child_exit-ne0){
+   Write-Output ("CS_GENERATION_PREFLIGHT_DIAGNOSTIC phase={0}" -f $generationPhase)
+  }
   throw "Install exit $code; no retry/restart"
  }
  $installed=Snapshot;Save-Evidence 'machine-installed.json' $installed
