@@ -155,7 +155,7 @@ mod joint_indexed_source_tests{
         let root=temp.path().join("workspace");let state=temp.path().join("client-state");
         for d in [&server,&server_state,&root,&state]{fs::create_dir(d).unwrap();}
         let root=root.canonicalize().unwrap();
-        fs::create_dir(server.join("vault")).unwrap();
+        fs::create_dir(root.join("vault")).unwrap();
         let token="synthetic-directory-shell-readback-token";
         let srv=Server::open(&server,&server_state,token.into()).unwrap();
         let (addr_tx,addr_rx)=std::sync::mpsc::channel();
@@ -172,7 +172,7 @@ mod joint_indexed_source_tests{
         let mut client=Client::open(&root,&state,endpoint,token.into(),true).unwrap();
         client.sync_once(true).unwrap();
         let epoch=client.db.client_state().unwrap().epoch;
-        assert!(root.join("vault").is_dir());
+        assert!(root.join("vault").is_dir()&&server.join("vault").is_dir());
         let unindexed=root.join("unindexed");fs::create_dir(&unindexed).unwrap();
         assert!(client.db.joint_directory_receipt("unindexed",&epoch).unwrap().is_none());
         client.cloud.as_ref().unwrap().fixture_indexed_directory_shell_roundtrip(&root,&client.db,&epoch,"vault").unwrap();
@@ -200,6 +200,10 @@ mod joint_indexed_source_tests{
     }
 }
 
+#[cfg(windows)]
+type JointDirectoryUploadHold=crate::cloud::JointDirectoryNames;
+#[cfg(not(windows))]
+type JointDirectoryUploadHold=();
 struct CloudFolderProgress{
     done:std::sync::atomic::AtomicU64,
     total:u64,
@@ -771,21 +775,30 @@ impl Client{
         }
         eprintln!("Preserved concurrent directory changes: {cp}");Ok(())
     }
-    fn finish_reconcile(&self,s:&mut ClientState,p:&str,l:&Entry,b:&Entry,result:Entry,action:&str)->Result<()>{
+    fn prepare_joint_directory_upload(&self,p:&str,l:&Entry)->Option<JointDirectoryUploadHold>{
+        #[cfg(windows)]{
+            if l.kind!="dir"||l.file_key.is_empty()||self.exclusions.excludes(p){return None}
+            let root=self.cloud.as_ref()?.joint_root_lease(&self.w.root)?;
+            let path=self.w.path(p).ok()?;let held=root.ordinary_directory(&path,p)?;
+            let (v,f)=l.file_key.split_once(':')?;
+            if held.current_identity()!=Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(f,16).ok()?)){return None}
+            Some(held.into_names())
+        }
+        #[cfg(not(windows))]{let _=(p,l);None}
+    }
+    fn finish_reconcile(&self,s:&mut ClientState,p:&str,l:&Entry,b:&Entry,result:Entry,action:&str,joint_upload:Option<JointDirectoryUploadHold>)->Result<()>{
         let actual=self.w.inspect(p,Some(&result),false)?;
-        // Only a completed real directory upload/download may mint this local
+        // Only a completed real directory upload with its original no-delete hold may mint this local
         // pairing. Bulk matching/adoption and ordinary observations cannot.
         #[cfg(windows)]
         let dated_receipt=(||->Option<Result<()>>{
             if result.kind!="dir"||actual.kind!="dir"||
                 result.object_id.is_empty()||result.revision==0||s.epoch.is_empty()||
-                !matches!(action,"uploaded"|"downloaded")||self.exclusions.excludes(p){return None}
-            if action=="uploaded"&&(l.kind!="dir"||l.file_key!=actual.file_key){return None}
-            if action=="downloaded"&&l.kind=="dir"{return None}
+                action!="uploaded"||self.exclusions.excludes(p){return None}
+            if l.kind!="dir"||l.file_key!=actual.file_key{return None}
+            let held=joint_upload.as_ref()?;
             let root=self.cloud.as_ref()?.joint_root_lease(&self.w.root)?;
-            let path=self.w.path(p).ok()?;
-            let held=root.ordinary_directory(&path,p)?;
-            let physical=held.current_identity()?;
+            let physical=held.current_under(&root)?;
             let local_key=actual.file_key.split_once(':').and_then(|(v,f)|
                 Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(f,16).ok()?)))?;
             if physical!=local_key{return None}
@@ -798,7 +811,7 @@ impl Client{
             Some(saved)
         })();
         #[cfg(not(windows))]
-        let dated_receipt:Option<Result<()>>=None;
+        let dated_receipt:Option<Result<()>>={let _=joint_upload;None};
         match dated_receipt{Some(result)=>result?,None=>self.db.save_reconciled(p,&result,Some(&actual))?,}
         if actual.exists(){s.observed.insert(p.into(),actual);}else{s.observed.remove(p);}
         if !action.is_empty()&&(result.kind=="file"||l.kind=="file"||b.kind=="file"){self.activity(p,action,result.size);}
@@ -812,6 +825,7 @@ impl Client{
             ||(side==Side::Local&&l.kind=="file"&&r.kind!="dir"&&r.same(&b))){
             return self.reconcile(s,p,l,advisory_pass,interrupt)
         }
+        let joint_upload=if side==Side::Local&&!l.same(&r){self.prepare_joint_directory_upload(p,&l)}else{None};
         let (result,action)=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             (r,"")
@@ -824,7 +838,7 @@ impl Client{
             if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
             let action=if l.exists(){"uploaded"}else{"removed"};(e,action)
         };
-        self.finish_reconcile(s,p,&l,&b,result,action)
+        self.finish_reconcile(s,p,&l,&b,result,action,joint_upload)
     }
     fn explorer_shell_sink(&self,target:&Path)->Option<client_native_progress::ShellCallback>{
         #[cfg(windows)]
@@ -875,6 +889,7 @@ impl Client{
     }
     fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
         let b=s.base.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();
+        let joint_upload=if r.same(&b)&&!l.same(&r){self.prepare_joint_directory_upload(p,&l)}else{None};
         let mut action="";let mut progress=None;let mut joint_saved_conflict=None;
         let result=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
@@ -911,7 +926,7 @@ impl Client{
             }
             r
         };
-        self.finish_reconcile(s,p,&l,&b,result,action)?;
+        self.finish_reconcile(s,p,&l,&b,result,action,joint_upload)?;
         // A concurrent copy was preserved and the final item reconciled. Bind
         // the diagnostic only to that post-reconcile exact current source.
         if let Some(cp)=joint_saved_conflict{

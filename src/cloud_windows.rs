@@ -921,7 +921,7 @@ impl<'a> JointRootLease<'a>{
             if physical!=(volume,file)||volume!=root.0{return None}
             ancestors.push((name,held,physical));
         }
-        let hold=JointDirectoryHold{lease:self,root,ancestors};hold.current_identity().map(|_|hold)
+        let hold=JointDirectoryHold{lease:self,names:JointDirectoryNames{root,ancestors}};hold.current_identity().map(|_|hold)
     }
     pub(crate) fn root(&self)->&Path{&self.root}
     pub(crate) fn current_identity(&self)->Option<(u64,u64)>{
@@ -937,21 +937,28 @@ impl<'a> JointRootLease<'a>{
 
 /// Exact ordinary directory path retained against delete/rename; not a
 /// processor-policy grant or a remote object identity.
+pub(crate) struct JointDirectoryNames{
+    root:(u64,u64),ancestors:Vec<(std::path::PathBuf,std::fs::File,(u64,u64))>,
+}
 pub(crate) struct JointDirectoryHold<'a>{
-    lease:&'a JointRootLease<'a>,root:(u64,u64),
-    ancestors:Vec<(std::path::PathBuf,std::fs::File,(u64,u64))>,
+    lease:&'a JointRootLease<'a>,names:JointDirectoryNames,
 }
 impl JointDirectoryHold<'_>{
-    pub(crate) fn current_identity(&self)->Option<(u64,u64)>{
-        if self.lease.current_identity()!=Some(self.root){return None}
+    pub(crate) fn current_identity(&self)->Option<(u64,u64)>{self.names.current_under(self.lease)}
+    pub(crate) fn into_names(self)->JointDirectoryNames{self.names}
+}
+impl JointDirectoryNames{
+    pub(crate) fn current_under(&self,lease:&JointRootLease<'_>)->Option<(u64,u64)>{
+        if lease.current_identity()!=Some(self.root){return None}
         for(name,held,physical) in &self.ancestors{
+            if !name.starts_with(lease.root())||name==lease.root(){return None}
             let id=crate::model::ordinary_handle_identity(held,true).ok()?;
             let (v,f)=id.split_once(':')?;
             if (u64::from_str_radix(v,16).ok()?,u64::from_str_radix(f,16).ok()?)!=*physical||
                 split_file_identity(name)!=Some(*physical){return None}
             crate::managed_local_security::ordinary(name,true).ok()?;
         }
-        if self.lease.current_identity()!=Some(self.root){return None}
+        if lease.current_identity()!=Some(self.root){return None}
         Some(self.ancestors.last()?.2)
     }
 }
