@@ -1,13 +1,19 @@
 #pragma once
+#include <cstddef>
 // Only negotiated capabilities emitted by an active authenticated SFTP agent.
 namespace sftp_status {
+// The agent includes up to five ordinary mapping/canonical path strings.
+// A 64 KiB frame covers typical long paths and JSON escaping while remaining
+// bounded before UTF-8 conversion or JSON allocation. No paths are retained
+// by Actual or rendered in text().
+inline constexpr std::size_t max_event_bytes=64u*1024u;
 struct Actual {
     std::optional<bool> nativeSession;
     bool copyData=false,fsync=false,statvfs=false,posixRename=false;
 };
 inline std::optional<Actual> parse(std::string const& line){
     constexpr std::string_view prefix="SYNC SFTP CAPABILITIES ";
-    if(!line.starts_with(prefix)||line.size()>512)return {};
+    if(!line.starts_with(prefix)||line.size()>max_event_bytes)return {};
     try{
         auto value=winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(line.substr(prefix.size())));
         Actual actual;
