@@ -311,6 +311,27 @@
     ||!binding.is_some_and(crate::local_apply_contract::hex){return Err(std::io::Error::other("LocalApply scope marker name refused"));}
    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,0,FILE_FLAG_OPEN_REPARSE_POINT)
   }
+  // Product-owned generated operation directories retain ordinary identity
+  // leases. The private leaf, not the temporary outer container, is used for
+  // content. Elevated default ownership never substitutes for the user check.
+  pub(crate) fn hold_managed_operation_directory(p:&Path)->Result<File>{
+   let id=identity(p,true)?;
+   let held=crate::model::ordinary_directory_lease(p)?;
+   ensure!(preview_directory_handle_id(&held)?==id&&identity(p,true)?==id,"managed operation directory changed");
+   Ok(held)
+  }
+  pub(crate) fn create_managed_history_copy_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
+   let parent=p.parent();
+   let outer=parent.and_then(Path::parent);
+   let operation=outer.and_then(Path::file_name).and_then(|s|s.to_str());
+   let stage=outer.and_then(Path::parent).and_then(Path::file_name).and_then(|s|s.to_str());
+   if p.file_name().and_then(|s|s.to_str())!=Some("history-copy")||parent.and_then(Path::file_name).and_then(|s|s.to_str())!=Some("private")
+    ||stage!=Some("stage")||!operation.is_some_and(|s|s.starts_with("operation-")&&s.len()>"operation-".len()){
+    return Err(std::io::Error::other("managed history copy name refused"));
+   }
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT)
+  }
   pub(crate) fn create_wps_history_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE};
    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT)
