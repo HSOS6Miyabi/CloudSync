@@ -37,12 +37,17 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
   gate.revoke();
   let denied=[session.native_preview_deployment_status(),session.packed_preview_capabilities(),session.inspect_preview_pack_summary(),
    session.read_packed_preview_json("never-read.png")].into_iter().all(|r|r.err().is_some_and(|e|e.to_string()=="managed preview session authority revoked"));
-  let ordinary=ManagedSession::open(&a).unwrap();
-  let fresh_ungated=ordinary.packed_preview_capabilities().unwrap()["native_worker_status"]=="authenticated_host_required";
-  let ordinary_list=session.execute(Action::List).unwrap()==before&&ordinary.execute(Action::List).unwrap()==before;
-  let already_revoked_denied=ManagedSession::open_with_preview_host_and_gate(&a,Box::new(NoApproval),gate).is_err();
+  // The profile master is consumed by the first open. Check this session's
+  // ordinary List independently, and use a separate worker for a fresh open.
+  let ordinary_list=session.execute(Action::List).unwrap()==before;
+  let already_revoked_denied=ManagedSession::open_with_preview_host_and_gate(&a,Box::new(NoApproval),gate)
+   .err().is_some_and(|e|e.to_string()=="managed preview session gate already revoked");
   serde_json::json!({"all_preview_routes_denied":denied,"ordinary_list_unchanged":ordinary_list,
-   "fresh_ungated_available":fresh_ungated,"already_revoked_denied":already_revoked_denied})
+   "already_revoked_denied":already_revoked_denied})
+ },
+ "fresh-ungated-preview-session-a"=>{
+  let ordinary=ManagedSession::open(&a).unwrap();
+  serde_json::json!({"capabilities":ordinary.packed_preview_capabilities().unwrap(),"list":ordinary.execute(Action::List).unwrap()})
  },
  #[cfg(feature="resident-preview-worker")]
  "native-activation-mismatched-repository-a"=>{
@@ -570,6 +575,9 @@ fn managed_sync_cold_preview_wire_result_and_readiness(){
  let objects=own_inventory(&r.join("repo/logical"));
  let outcome=worker(&r,"gated-preview-session-revocation-a");
  assert_eq!(outcome,serde_json::json!({"all_preview_routes_denied":true,"ordinary_list_unchanged":true,
-  "fresh_ungated_available":true,"already_revoked_denied":true}));
- assert_eq!(worker(&r,"list-a"),before);assert_eq!(own_inventory(&r.join("repo/logical")),objects);
+  "already_revoked_denied":true}));
+ let fresh=worker(&r,"fresh-ungated-preview-session-a");
+ assert_eq!(fresh["capabilities"]["native_worker_status"],"authenticated_host_required");
+ assert_eq!(fresh["list"],before);
+ assert_eq!(own_inventory(&r.join("repo/logical")),objects);
 }
