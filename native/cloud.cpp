@@ -21,7 +21,7 @@
 #include <atomic>
 #include "hydration_admission.h"
 #include "workspace_retirement_idle.h"
-extern "C" int32_t cs_shell_register(const wchar_t*,const uint8_t*,uint32_t,int32_t);
+extern "C" int32_t cs_shell_register_with_outcome(const wchar_t*,const uint8_t*,uint32_t,int32_t,int32_t*);
 extern "C" int32_t cs_shell_registered(const wchar_t*);
 extern "C" int32_t cs_shell_unregister(const wchar_t*);
 extern "C" int32_t cs_root_owned(const wchar_t*);
@@ -664,7 +664,8 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_
     // Only the current fresh-root admission may add a custom definition.
     // An old CF-only root must not be migrated during ordinary reconnection.
     const int32_t new_scope_registration=own!=S_OK&&wps_scope_capability==1?1:0;
-    auto shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity),new_scope_registration);
+    int32_t shell_retry_safe=0;
+    auto shell=cs_shell_register_with_outcome(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity),new_scope_registration,&shell_retry_safe);
     own=cs_root_owned(root);
     if(FAILED(own))return own;
     HRESULT hr=S_OK;
@@ -674,7 +675,7 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_
         if(FAILED(hr))return hr;
         // The initial driver registration can attach Cloud Filter to a volume.
         // Retry Shell integration without unregistering any existing files.
-        shell=cs_shell_register(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity),new_scope_registration);
+        if(shell_retry_safe==1)shell=cs_shell_register_with_outcome(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity),new_scope_registration,&shell_retry_safe);
     }
     if(FAILED(shell))std::fprintf(stderr,"CloudSync: Explorer registration unavailable (0x%08lx); using Cloud Filter registration.\n",static_cast<unsigned long>(shell));
     static const CF_CALLBACK_REGISTRATION callbacks[]={

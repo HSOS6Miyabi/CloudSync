@@ -624,7 +624,9 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
-extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration){
+extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration,int32_t* retry_safe){
+    if(!retry_safe)return E_INVALIDARG;
+    *retry_safe=0;
     const auto normalized_directory_path=[](const wchar_t* dir,std::wstring& out)->bool{
         if(!dir||!*dir)return false;
         Handle h{CreateFileW(dir,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
@@ -681,7 +683,12 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
             const char* stage="lookup";
             try{
                 auto current=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
-                if(same_lifecycle_registration(current,root,&stage))return S_OK;
+                if(same_lifecycle_registration(current,root,&stage)){
+                    auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
+                    stage="lookup by folder";
+                    auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+                    if(same_lifecycle_registration(by_folder,root,&stage))return S_OK;
+                }
                 std::fprintf(stderr,"CloudSync Explorer existing WinRT registration mismatch (%s)\n",stage);
                 return E_ACCESSDENIED;
             }catch(...){
@@ -699,6 +706,9 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
             std::fprintf(stderr,"CloudSync Explorer sync root under AppData is unsupported by Windows StorageProviderSyncRootManager\n");
             return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
         }
+        // Only an established absent mapping and a failure before Register may
+        // justify the caller's second attempt after the Cloud Filter attaches.
+        *retry_safe=1;
         operation="open storage folder";
         auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
         operation="configure registration";
@@ -723,41 +733,35 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
             info.StorageProviderItemPropertyDefinitions().Append(scope);
         }
         operation="register sync root";
-        for(int attempt=0;attempt<3;++attempt){
-            try{
-                StorageProviderSyncRootManager::Register(info);
-                operation="verify registry";
-                if(!registry_root(id,root))throw_hresult(E_FAIL);
-                operation="verify WinRT registration by ID";
-                auto by_id=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
-                const char* stage="lookup by ID";
-                if(!same_lifecycle_registration(by_id,root,&stage)){
-                    std::fprintf(stderr,"CloudSync Explorer new WinRT registration mismatch (%s)\n",stage);
-                    if(!existing){try{StorageProviderSyncRootManager::Unregister(id);}catch(...){}}
-                    return E_ACCESSDENIED;
-                }
-                operation="verify WinRT registration by folder";
-                auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
-                stage="lookup by folder";
-                if(!same_lifecycle_registration(by_folder,root,&stage)){
-                    std::fprintf(stderr,"CloudSync Explorer new WinRT folder registration mismatch (%s)\n",stage);
-                    if(!existing){try{StorageProviderSyncRootManager::Unregister(id);}catch(...){}}
-                    return E_ACCESSDENIED;
-                }
-                return S_OK;
-            }catch(hresult_error const& e){
-                shell_error(operation,e);
-                if(!existing&&registry_root(id,root)){
-                    try{StorageProviderSyncRootManager::Unregister(id);}catch(...){}
-                }
-                if(attempt==2)throw;
-                Sleep(250*(attempt+1));
-                operation="register sync root";
-            }
+        // A failure from Register itself does not establish absence. Do not
+        // retry or remove a mapping after an ambiguous or mismatching readback.
+        // The established strict unregistration path remains the sole removal
+        // authority; preserve evidence if current ownership cannot be proved.
+        *retry_safe=0;
+        StorageProviderSyncRootManager::Register(info);
+        operation="verify registry";
+        if(!registry_root(id,root))throw_hresult(E_FAIL);
+        operation="verify WinRT registration by ID";
+        auto by_id=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+        const char* stage="lookup by ID";
+        if(!same_lifecycle_registration(by_id,root,&stage)){
+            std::fprintf(stderr,"CloudSync Explorer new WinRT registration mismatch (%s)\n",stage);
+            return E_ACCESSDENIED;
         }
-        return existing&&registry_root(id,root)?S_OK:E_FAIL;
+        operation="verify WinRT registration by folder";
+        auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+        stage="lookup by folder";
+        if(!same_lifecycle_registration(by_folder,root,&stage)){
+            std::fprintf(stderr,"CloudSync Explorer new WinRT folder registration mismatch (%s)\n",stage);
+            return E_ACCESSDENIED;
+        }
+        return S_OK;
     }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
     catch(...){return winrt::to_hresult();}
+}
+extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration){
+    int32_t retry_safe=0;
+    return cs_shell_register_with_outcome(root,identity,len,new_scope_registration,&retry_safe);
 }
 extern "C" int32_t cs_shell_registered(const wchar_t* root){
     try{return registry_root(root_id(root),root)?S_OK:S_FALSE;}
