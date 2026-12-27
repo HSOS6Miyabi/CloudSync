@@ -400,7 +400,7 @@ mod one_attempt_disposition{
         #[cfg(feature="owned-wps-loopback-fixture")]
         #[test]
         fn owned_loopback_fresh_scope_qualification_is_one_attempt_and_not_creation_cas(){
-            use crate::{Harness,MockWps,Node,state_lock,GROUP_ID,ROOT_ID};
+            use crate::{Harness,Node,state_lock,GROUP_ID,ROOT_ID};
             use std::io::Read;
             use rusqlite::{Connection,OptionalExtension,TransactionBehavior};
             struct OwnStore{db:Connection}

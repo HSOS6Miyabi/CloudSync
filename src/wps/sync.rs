@@ -4008,9 +4008,6 @@ impl WpsSync {
         }
     }
 
-    /// The remote file was deleted while our local copy is still the clean
-    /// placeholder for that version. Remove it through Cloud Filter so no
-    /// hydration or ordinary file deletion is involved.
     // A filtered scan can miss an existing or newly restored leaf. Recheck
     // its unfiltered parent before acquiring local deletion handles.
     fn verify_remote_absence_for_local_delete(&self, base: &Baseline) -> Result<()> {
@@ -4023,6 +4020,9 @@ impl WpsSync {
         Ok(())
     }
 
+    /// The remote file was deleted while our local copy is still the clean
+    /// placeholder for that version. Remove it through Cloud Filter so no
+    /// hydration or ordinary file deletion is involved.
     fn apply_delete_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>) -> Result<()> {
         let _route=local_delete_dispatch(self.options.delete_local,self.explicit_local_recycle_requested,true)?;
         let Some(base) = self.baseline.get(path).cloned() else { return Ok(()) };
