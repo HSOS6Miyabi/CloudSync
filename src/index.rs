@@ -1491,3 +1491,146 @@ mod sqlite_owned_longpath_fixture_tests{
         owned_longpath_wal(Some("win32-longpath"))
     }
 }
+
+// In-memory only: exercise the typed restore journal/receipt binding without
+// creating a Workspace, applying a file, or qualifying native ownership.
+#[cfg(test)]
+mod typed_restore_binding_memory_tests {
+    use super::*;
+    fn fixture()->Result<(Index,RestoreQuery,Pending)>{
+        let db=Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);")?;
+        let epoch="synthetic-restore-epoch".to_owned();
+        set(&db,"epoch",&epoch)?;set(&db,"seq","7")?;
+        let mut old=manifest(&b"synthetic current"[..])?.entry();
+        old.revision=7;old.file_key="synthetic old physical witness".into();
+        let new=manifest(&b"synthetic restored"[..])?.entry();
+        let q=RestoreQuery{id:"a".repeat(32),operation:digest(b"synthetic typed binding"),
+            epoch:epoch.clone(),basis:old.revision,path:None};
+        let mutation=Mutation{id:q.operation.clone(),path:"file.bin".into(),epoch,basis:q.basis,entry:new.clone()};
+        let p=Pending{apply:Apply{path:"file.bin".into(),old,new,
+            stage:format!("restore-{}","b".repeat(32)),backup:format!("retired-{}","c".repeat(32))},mutation:Some(mutation)};
+        Ok((Index{db},q,p))
+    }
+    type MemorySnapshot=(Option<String>,Option<String>,Vec<(String,String,String)>);
+    fn snapshot(i:&Index)->Result<MemorySnapshot>{
+        let mut s=i.db.prepare("SELECT id,mutation,entry FROM receipts ORDER BY id")?;
+        let rows=s.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        Ok((meta(&i.db,"pending")?,meta(&i.db,"seq")?,rows.collect::<rusqlite::Result<_>>()?))
+    }
+    fn receipt_json(q:&RestoreQuery,m:&Mutation)->Result<String>{
+        json(&TaggedRestoreReceipt{restore_receipt_v1:RestoreReceiptV1{request:q.clone(),mutation:m.clone()}})
+    }
+
+    #[test]
+    fn invalid_restore_prepare_preserves_empty_memory_journal()->Result<()>{
+        let(i,q,p)=fixture()?;
+        let before=snapshot(&i)?;
+        let mut cases=Vec::new();
+        let mut x=q.clone();x.epoch="other epoch".into();cases.push(("epoch",x,p.clone()));
+        let mut x=q.clone();x.operation=digest(b"different operation");cases.push(("operation",x,p.clone()));
+        let mut x=q.clone();x.basis+=1;cases.push(("basis",x,p.clone()));
+        let mut x=q.clone();x.path=Some("other.bin".into());cases.push(("explicit target",x,p.clone()));
+        let mut x=p.clone();x.mutation=None;cases.push(("missing mutation",q.clone(),x));
+        let mut x=p.clone();x.apply.path="other.bin".into();cases.push(("apply target",q.clone(),x));
+        let mut x=p.clone();x.apply.old.revision+=1;cases.push(("old revision",q.clone(),x));
+        let mut x=p.clone();x.apply.new=manifest(&b"other synthetic data"[..])?.entry();cases.push(("new entry",q.clone(),x));
+        for (name,bad_q,bad_p) in cases{
+            ensure!(i.prepare_restore(&bad_p,&bad_q).is_err(),"invalid {name} accepted");
+            ensure!(snapshot(&i)?==before,"prepare for {name} changed memory journal");
+        }
+        i.prepare_restore(&p,&q)?;
+        ensure!(i.pending()?.is_some(),"valid prepare did not bind pending");
+        let state=snapshot(&i)?;
+        ensure!(i.prepare_restore(&p,&q).is_err(),"duplicate prepare accepted");
+        ensure!(snapshot(&i)?==state,"duplicate prepare changed memory journal");
+        Ok(())
+    }
+
+    #[test]
+    fn exact_restore_binding_rejects_changed_or_downgraded_memory_pending()->Result<()>{
+        let(i,q,p)=fixture()?;
+        i.prepare_restore(&p,&q)?;
+        let exact=snapshot(&i)?;
+        let tagged=exact.0.clone().context("missing exact tagged journal")?;
+        let m=p.mutation.as_ref().context("missing fixture mutation")?;
+        ensure!(Index::restore_binding_at_finish(&i.db,&p,Some(&q))?==Some(receipt_json(&q,m)?),"exact binding differs");
+        let mut changed=Vec::new();
+        // These changes retain the content and request mutation binding; the
+        // durable exact journal (not merely the file hash) must reject them.
+        let mut x=p.clone();x.apply.stage=format!("restore-{}","d".repeat(32));changed.push(("stage",x));
+        let mut x=p.clone();x.apply.backup=format!("retired-{}","e".repeat(32));changed.push(("backup",x));
+        let mut x=p.clone();x.apply.old.file_key="different physical witness".into();changed.push(("old identity",x));
+        for (name,wrong) in changed{
+            q.verify_pending(&wrong)?;
+            ensure!(Index::restore_binding_at_finish(&i.db,&wrong,Some(&q)).is_err(),"changed {name} bound");
+            ensure!(snapshot(&i)?==exact,"changed {name} altered journal");
+        }
+        let mut explicit=q.clone();explicit.path=Some("file.bin".into());
+        explicit.verify_pending(&p)?;
+        ensure!(Index::restore_binding_at_finish(&i.db,&p,Some(&explicit)).is_err(),"default target conflated with explicit target");
+        ensure!(Index::restore_binding_at_finish(&i.db,&p,None).is_err(),"ordinary finish accepted tagged restore");
+        ensure!(snapshot(&i)?==exact,"incorrect request altered journal");
+
+        // Simulate a downgraded or noncanonical durable encoding in memory,
+        // then prove the actual binding API neither acknowledges nor edits it.
+        for (name,raw) in [("ordinary downgrade",json(&p)?),("noncanonical tagged",format!(" {tagged}"))]{
+            set(&i.db,"pending",&raw)?;
+            let before=snapshot(&i)?;
+            ensure!(Index::restore_binding_at_finish(&i.db,&p,Some(&q)).is_err(),"{name} bound");
+            ensure!(snapshot(&i)?==before,"{name} changed journal");
+        }
+        i.db.execute("DELETE FROM meta WHERE key='pending'",[])?;
+        let none=snapshot(&i)?;
+        ensure!(Index::restore_binding_at_finish(&i.db,&p,Some(&q)).is_err(),"missing pending bound");
+        ensure!(snapshot(&i)?==none,"missing pending check changed journal");
+        Ok(())
+    }
+
+    #[test]
+    fn typed_restore_replay_rejects_wrong_ack_and_namespace_crossing_in_memory()->Result<()>{
+        let(i,q,p)=fixture()?;
+        let m=p.mutation.as_ref().context("fixture mutation absent")?;
+        let tagged=receipt_json(&q,m)?;
+        let mut ack=m.entry.clone();ack.revision=q.basis+1;
+        let ack_text=json(&ack)?;
+        i.db.execute("INSERT INTO receipts VALUES(?1,?2,?3)",params![q.operation,tagged,ack_text])?;
+        let exact=snapshot(&i)?;
+        ensure!(i.restore_receipt(&q)?==Some((m.path.clone(),ack.clone())),"exact replay target or acknowledgement differs");
+        ensure!(i.receipt(m).is_err(),"ordinary API accepted typed receipt");
+        let mut explicit=q.clone();explicit.path=Some(m.path.clone());
+        let mut different=q.clone();different.id="d".repeat(32);
+        let mut basis=q.clone();basis.basis+=1;
+        for wrong in [explicit,different,basis]{
+            ensure!(i.restore_receipt(&wrong).is_err(),"reused operation accepted another request");
+            ensure!(snapshot(&i)?==exact,"reused operation altered receipt");
+        }
+        ensure!(i.prepare_restore(&p,&q).is_err(),"already acknowledged restore prepared again");
+        ensure!(snapshot(&i)?==exact,"repeated prepare altered receipt");
+
+        let mut wrong_content=manifest(&b"wrong synthetic acknowledgement"[..])?.entry();wrong_content.revision=ack.revision;
+        let mut wrong_revision=ack.clone();wrong_revision.revision=q.basis-1;
+        let mut wrong_mutation=m.clone();wrong_mutation.id=digest(b"wrong recorded operation");
+        for (name,stored,entry) in [
+            ("wrong content",tagged.clone(),json(&wrong_content)?),
+            ("wrong revision",tagged.clone(),json(&wrong_revision)?),
+            ("wrong recorded mutation",receipt_json(&q,&wrong_mutation)?,ack_text.clone()),
+            ("noncanonical receipt",format!(" {tagged}"),ack_text.clone()),
+            ("noncanonical acknowledgement",tagged.clone(),format!(" {ack_text}")),
+        ]{
+            i.db.execute("UPDATE receipts SET mutation=?1,entry=?2 WHERE id=?3",params![stored,entry,q.operation])?;
+            let before=snapshot(&i)?;
+            ensure!(i.restore_receipt(&q).is_err(),"{name} replay accepted");
+            ensure!(snapshot(&i)?==before,"{name} replay modified receipt");
+        }
+        // Ordinary historical encoding remains ordinary; it cannot be
+        // reinterpreted as a restore, and it is not rewritten on rejection.
+        i.db.execute("UPDATE receipts SET mutation=?1,entry=?2 WHERE id=?3",params![json(m)?,ack_text,q.operation])?;
+        let ordinary=snapshot(&i)?;
+        ensure!(i.receipt(m)?==Some(ack),"ordinary compatibility changed");
+        ensure!(i.restore_receipt(&q).is_err(),"naked ordinary receipt accepted as restore");
+        ensure!(snapshot(&i)?==ordinary,"namespace rejection altered receipt");
+        Ok(())
+    }
+}
