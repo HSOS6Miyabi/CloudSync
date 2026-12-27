@@ -90,9 +90,20 @@ impl MachineWitness{
             &&root_identity(&directory_handle(&self.root)?)?==self.id,"machine root identity changed");
         Ok(())
     }
-    pub(super) fn arm(base:&Path,sid:&str,root:&Path,root_already_registered:bool)->Result<Self>{
+    pub(super) fn arm(base:&Path,sid:&str,root:&Path,root_already_registered:bool,fresh_admit:impl FnOnce(&Path,&File)->Result<()>)->Result<Self>{
         let mut witness=Self::scope(base,sid,root)?;
         witness.verify_root()?;
+        if !root_already_registered{
+            let verify_requested_root=||->Result<()>{
+                security::ordinary(root,true)?;
+                ensure!(root_identity(&directory_handle(root)?)?==witness.id,"fresh requested root identity changed");
+                Ok(())
+            };
+            verify_requested_root()?;
+            fresh_admit(&witness.root,&witness.root_handle)?;
+            verify_requested_root()?;
+            witness.verify_root()?;
+        }
         let mut file=match fs::symlink_metadata(&witness.marker){
             Ok(_)=>{
                 security::ordinary(&witness.marker,false)?;
@@ -180,19 +191,25 @@ mod tests{
         // Own fixture directory name is only an opaque shape; production
         // obtains and verifies actual process SID in the installer adapter.
         let sid="S-1-5-21-1-2-3-4";
-        let unknown=MachineWitness::arm(&base,sid,&root,false).unwrap();
+        assert!(MachineWitness::arm(&base,sid,&root,false,|_,_|anyhow::bail!("synthetic fresh admission refused")).is_err());
+        let owner=base.join(sid);assert!(fs::read_dir(&owner).unwrap().next().is_none());
+        let unknown=MachineWitness::arm(&base,sid,&root,false,|held_path,held_file|{
+            assert_eq!(held_path,root.canonicalize().unwrap());
+            assert_eq!(root_identity(held_file)?,root_identity(&directory_handle(held_path)?)?);
+            Ok(())
+        }).unwrap();
         let marker=unknown.marker.clone();assert!(marker.exists());drop(unknown);
         assert!(marker.exists());
-        let again=MachineWitness::arm(&base,sid,&root,true).unwrap();drop(again);
+        let again=MachineWitness::arm(&base,sid,&root,true,|_,_|panic!("existing root must not use fresh admission")).unwrap();drop(again);
         let terminal=MachineWitness::terminal_begin(&base,sid,&root,true).unwrap();
         assert!(terminal.finish_terminal(|_|anyhow::bail!("synthetic unknown")).is_err());
         assert!(marker.exists());
         let terminal=MachineWitness::terminal_begin(&base,sid,&root,true).unwrap();
         terminal.finish_terminal(|_|Ok(())).unwrap();assert!(!marker.exists());
-        assert!(MachineWitness::arm(&base,sid,&root,true).is_err());
+        assert!(MachineWitness::arm(&base,sid,&root,true,|_,_|panic!("existing root must not use fresh admission")).is_err());
         let stop=OpenOptions::new().read(true).write(true).open(base.join("admission.lock")).unwrap();
         fs2::FileExt::try_lock_exclusive(&stop).unwrap();
-        assert!(MachineWitness::arm(&base,sid,&root,false).is_err());
+        assert!(MachineWitness::arm(&base,sid,&root,false,|_,_|Ok(())).is_err());
         drop(stop);
     }
 }
