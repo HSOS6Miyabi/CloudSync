@@ -11,7 +11,7 @@ if(!$RunDisposableHosted -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVI
 function Pin($Path,$Expected){$p=(Resolve-Path -LiteralPath $Path).Path;if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $Expected){throw 'Artifact hash mismatch'};return $p}
 $TestExe=Pin $TestExe $TestSha256
 $DesktopExe=Pin $DesktopExe $DesktopSha256
-if(!$DesktopExe.StartsWith((Join-Path $env:ProgramFiles 'CloudSync'),[StringComparison]::OrdinalIgnoreCase)){throw 'Expected installed shipping desktop'}
+if(!$DesktopExe.StartsWith((Join-Path $env:ProgramFiles 'CloudSync\'),[StringComparison]::OrdinalIgnoreCase)){throw 'Expected installed shipping desktop'}
 $nonce=[Guid]::NewGuid().ToString('N')
 $control=Join-Path $env:RUNNER_TEMP "cs-a3-$nonce"
 if(Test-Path -LiteralPath $control){throw 'Control already exists'}
@@ -22,7 +22,7 @@ using System;
 using System.Runtime.InteropServices;
 public static class A3Window {
  [StructLayout(LayoutKind.Sequential)] public struct RECT {public int Left,Top,Right,Bottom;}
- [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out RECT rect);
+ [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h,int attribute,out RECT rect,int size);
  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int mode);
  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -72,13 +72,16 @@ function Shoot($Folder,$Names,$Stage,$Label,$Mode,$Size){
  $visible=@()
  foreach($name in $Names){
   if(!(Test-Path -LiteralPath (Join-Path $Folder $name))){throw 'Actual screenshot target missing'}
-  $cond=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,$name)
+  $shellItem=$doc.Folder.ParseName($name)
+  if(!$shellItem -or (Normal $shellItem.Path) -ne (Normal (Join-Path $Folder $name))){throw "Actual folder item path mismatch"}
+  $display=[string]$shellItem.Name
+  $cond=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,$display)
   $row=WaitActual { @($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0})|Select-Object -First 1 } 3
   $visible+=$name
  }
  $headers=@()
  if($Mode -eq 4){$cond=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::HeaderItem);$headers=@($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen}|ForEach-Object{@{name=$_.Current.Name;width=$_.Current.BoundingRectangle.Width}})}
- $r=New-Object A3Window+RECT;if(![A3Window]::GetWindowRect($ownedHwnd,[ref]$r)){throw 'Actual Explorer bounds unavailable'}
+ $r=New-Object A3Window+RECT;if([A3Window]::DwmGetWindowAttribute($ownedHwnd,9,[ref]$r,16) -ne 0){throw 'Actual Explorer bounds unavailable'}
  $b=[Windows.Forms.Screen]::FromHandle($ownedHwnd).Bounds
  # Maximized Win32 window may extend invisible borders; crop to physical screen.
  $left=[Math]::Max($r.Left,$b.Left);$top=[Math]::Max($r.Top,$b.Top);$width=[Math]::Min($r.Right,$b.Right)-$left;$height=[Math]::Min($r.Bottom,$b.Bottom)-$top
@@ -93,7 +96,7 @@ function Shoot($Folder,$Names,$Stage,$Label,$Mode,$Size){
 $env:CLOUDSYNC_CFAPI_TEST='1';$env:CLOUDSYNC_EXPLORER_TEST='1';$env:CLOUDSYNC_DESKTOP_ICON_EXE=$DesktopExe;$env:CLOUDSYNC_A3_CONTROL=$control;$env:CLOUDSYNC_A3_NONCE=$nonce
 $selector='real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties'
 $proc=Start-Process -FilePath $TestExe -ArgumentList @($selector,'--exact','--nocapture','--test-threads=1') -PassThru -RedirectStandardOutput (Join-Path $control 'stdout.log') -RedirectStandardError (Join-Path $control 'stderr.log')
-$seen=@{};$rootPath=$null
+$seen=@{};$rootPath=$null;$rootId=$null
 try{
  $until=[DateTime]::UtcNow.AddMinutes(12)
  do{
@@ -103,7 +106,7 @@ try{
    if($seen.ContainsKey($m.stage)){continue}
    $root=Normal $m.root;$parent=Split-Path -Parent $root
    if((Split-Path -Leaf $root) -ne 'workspace' -or (Split-Path -Leaf $parent) -notlike 'shell-real-cf-sync-*' -or !(Test-Path -LiteralPath $root)){throw 'Not exact synthetic root'}
-   if(!$rootPath){$rootPath=$root}elseif($rootPath -ne $root){throw 'Fixture root changed'}
+   if(!$rootPath){$rootPath=$root;$rootId=$m.root_id}elseif($rootPath -ne $root -or $rootId -ne $m.root_id){throw 'Fixture root changed'}
    $groups=@($m.targets|Group-Object {Split-Path -Parent ($_.relative.Replace('/','\'))})
    $captures=@()
    foreach($group in $groups){
