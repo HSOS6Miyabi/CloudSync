@@ -130,12 +130,21 @@ fn cloud_filter_hydration(){
     let(mut t,s,url,stop)=fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     t.disable_cleanup(true);
-    let mut c=Client::open(&path,&t.path().join("cloud-index"),url,TOKEN.into(),true).unwrap();
-    put(&s.w.root,"remote.txt",b"cloud filter test");s.refresh(true).unwrap();
+    let mut c=Client::open(&path,&t.path().join("cloud-index"),url.clone(),TOKEN.into(),true).unwrap();
+    // Qualify the old server file through the normal authenticated product
+    // path, rather than importing a file with the runner's default owner.
+    let mut publisher=client(t.path(),"cloud-ordinary-publisher",&url);
+    put(&publisher.w.root,"remote.txt",b"cloud filter test");publisher.sync_once(true).unwrap();
+    assert_eq!(get(&s.w.root,"remote.txt"),b"cloud filter test");
+    assert!(s.db.lock().unwrap().pending().unwrap().is_none());
+    s.refresh(true).unwrap();
     c.sync_once(true).unwrap();
     assert!(cloudsync::cloud::is_placeholder(&path.join("remote.txt")));
     assert_eq!(get(&path,"remote.txt"),b"cloud filter test");
-    put(&s.w.root,"remote.txt",b"new remote content");s.refresh(true).unwrap();
+    put(&publisher.w.root,"remote.txt",b"new remote content");publisher.sync_once(true).unwrap();
+    assert_eq!(get(&s.w.root,"remote.txt"),b"new remote content");
+    assert!(s.db.lock().unwrap().pending().unwrap().is_none());
+    drop(publisher);s.refresh(true).unwrap();
     c.sync_once(true).unwrap();assert_eq!(get(&path,"remote.txt"),b"new remote content");
     put(&path,"remote.txt",b"local content");c.sync_once(true).unwrap();assert_eq!(get(&s.w.root,"remote.txt"),b"local content");
     fs::remove_file(s.w.root.join("remote.txt")).unwrap();s.refresh(true).unwrap();c.sync_once(true).unwrap();assert!(!path.join("remote.txt").exists());
@@ -422,9 +431,16 @@ fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     let diagnostic_failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let(mut t,s,url,stop)=fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
     fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
-    put(&s.w.root,"online.bin",&vec![42;MAX_CHUNK]);put(&s.w.root,"unchanged.bin",b"same");s.refresh(true).unwrap();
-    // Retain the owned native fixture even if registration or detach is uncertain.
+    // Retain the owned native fixture even if seed, registration or detach is uncertain.
     t.disable_cleanup(true);
+    // As in the hydration fixture, use a real non-CF client so the old
+    // remote files are product-created before the exclusion test replaces them.
+    let mut publisher=client(t.path(),"cloud-excluded-ordinary-publisher",&url);
+    put(&publisher.w.root,"online.bin",&vec![42;MAX_CHUNK]);put(&publisher.w.root,"unchanged.bin",b"same");
+    publisher.sync_once(true).unwrap();
+    assert_eq!(get(&s.w.root,"online.bin"),vec![42;MAX_CHUNK]);assert_eq!(get(&s.w.root,"unchanged.bin"),b"same");
+    assert!(s.db.lock().unwrap().pending().unwrap().is_none());
+    drop(publisher);s.refresh(true).unwrap();
     let mut c=Client::open(&root,&state,url.clone(),TOKEN.into(),true).unwrap();
     c.sync_once(true).unwrap();
     put(&root,"private.bin",b"local only");

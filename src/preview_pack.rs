@@ -545,6 +545,22 @@ mod private_stage_tests{
   let unsupported=capture(&i,&i.c.profile,&i.c.relative_path).unwrap();assert!(worker_reference(&i,&unsupported).is_err());
   i.c.relative_path="docs/item.mp4".into();let video=capture(&i,&i.c.profile,&i.c.relative_path).unwrap();
   assert!(check_render_worker_authority(&i,&video,reference).is_ok());
+  // The actual resident Worker supports only PDF and MP4. An otherwise
+  // matching synthetic shared/local reference is not an Office capability.
+  // Fail before source staging/rendering, even if a caller supplies a grant.
+  for office_ext in ["docx","xlsx","pptx"]{
+   i.c.relative_path=format!("docs/item.{office_ext}");
+   let office=capture(&i,&i.c.profile,&i.c.relative_path).unwrap();
+   i.authority=PreviewWorkerAuthority::NativeRequired(Some([1;32]));
+   assert!(worker_reference(&i,&office).is_err());
+   assert!(check_render_worker_authority(&i,&office,reference).is_err());
+   i.authority=PreviewWorkerAuthority::Ordinary;
+   assert!(worker_reference(&i,&office).is_err());
+   assert!(check_render_worker_authority(&i,&office,None).is_err());
+   i.authority=PreviewWorkerAuthority::NativeRequired(None);
+   assert!(worker_reference(&i,&office).is_err());
+   assert!(check_render_worker_authority(&i,&office,reference).is_err());
+  }
   i.c.relative_path="docs/item.jpg".into();i.authority=PreviewWorkerAuthority::Ordinary;
   let ordinary=capture(&i,&i.c.profile,&i.c.relative_path).unwrap();assert!(check_render_worker_authority(&i,&ordinary,None).is_ok());
  }
