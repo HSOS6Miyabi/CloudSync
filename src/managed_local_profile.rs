@@ -288,9 +288,11 @@ impl Keys{
   // The original decoder handle permits write/delete sharing. Do not publish
   // by a path-based hard link. Copy authenticated bytes to our exclusive
   // new object, then publish that exact held handle without replacement.
-  let mut qualified=qualify_managed_decoded(stage,v.path(),expected,true)?;
+  // Retain the observed physical parent across the potentially long copy.
+  // Do not lock the workspace ancestry for the duration of that copy.
   let parent=target.parent().context("materialization parent")?;
   let parent_id=security::identity(parent,true)?;
+  let mut qualified=qualify_managed_decoded(stage,v.path(),expected,true)?;
   let parents=security::ReplacementAckParentLease::open(&a.workspace,&a.workspace_id,&target,&parent_id)?;
   a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");
   ensure!(workspace_target(a,path,false)?==target,"materialization path changed");
