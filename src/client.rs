@@ -733,7 +733,33 @@ impl Client{
     }
     fn finish_reconcile(&self,s:&mut ClientState,p:&str,l:&Entry,b:&Entry,result:Entry,action:&str)->Result<()>{
         let actual=self.w.inspect(p,Some(&result),false)?;
-        self.db.save_reconciled(p,&result,Some(&actual))?;
+        // Only a completed real directory upload/download may mint this local
+        // pairing. Bulk matching/adoption and ordinary observations cannot.
+        #[cfg(windows)]
+        let dated_receipt=(||->Option<Result<()>>{
+            if result.kind!="dir"||actual.kind!="dir"||
+                result.object_id.is_empty()||result.revision==0||s.epoch.is_empty()||
+                !matches!(action,"uploaded"|"downloaded")||self.exclusions.excludes(p){return None}
+            if action=="uploaded"&&(l.kind!="dir"||l.file_key!=actual.file_key){return None}
+            if action=="downloaded"&&l.kind=="dir"{return None}
+            let root=self.cloud.as_ref()?.joint_root_lease(&self.w.root)?;
+            let path=self.w.path(p).ok()?;
+            let held=root.ordinary_directory(&path,p)?;
+            let physical=held.current_identity()?;
+            let local_key=actual.file_key.split_once(':').and_then(|(v,f)|
+                Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(f,16).ok()?)))?;
+            if physical!=local_key{return None}
+            let proof=crate::index::JointDirectoryReceipt{root:root.current_identity()?,physical,path:p.into(),
+                remote_epoch:s.epoch.clone(),object_id:result.object_id.clone(),revision:result.revision,
+                observed_file_key:actual.file_key.clone()};
+            let saved=self.db.save_reconciled_with_joint_directory(p,&result,Some(&actual),Some(&proof));
+            // Never retry a possibly attempted DB transaction. Current
+            // filesystem and committed source are checked again at publication.
+            Some(saved)
+        })();
+        #[cfg(not(windows))]
+        let dated_receipt:Option<Result<()>>=None;
+        match dated_receipt{Some(result)=>result?,None=>self.db.save_reconciled(p,&result,Some(&actual))?,}
         if actual.exists(){s.observed.insert(p.into(),actual);}else{s.observed.remove(p);}
         if !action.is_empty()&&(result.kind=="file"||l.kind=="file"||b.kind=="file"){self.activity(p,action,result.size);}
         if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())

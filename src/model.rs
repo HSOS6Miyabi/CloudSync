@@ -1092,7 +1092,7 @@ pub(crate) struct WpsSessionCacheOwner{
     state_lock:File,
 }
 #[cfg(windows)]
-fn ordinary_handle_identity(file:&File,directory:bool)->Result<String>{
+pub(crate) fn ordinary_handle_identity(file:&File,directory:bool)->Result<String>{
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
     let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
