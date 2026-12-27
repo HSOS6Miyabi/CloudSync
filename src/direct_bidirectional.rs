@@ -2187,13 +2187,18 @@ mod tests {
             let rows=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         };
-        let before=pending()?;let states_before=history()?;
+        let all_rows=||->Result<Vec<(Pending,String)>>{
+            let mut q=db.prepare("SELECT op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path,state FROM direct_bidirectional_journal_v1 ORDER BY op_id")?;
+            let rows=q.query_map([],|r|Ok(((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?),r.get(8)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        let before=pending()?;let states_before=history()?;let all_before=all_rows()?;
         assert_eq!(before.iter().map(|r|r.0.as_str()).collect::<Vec<_>>(),vec!["pending-a","pending-m","pending-z"]);
         assert_eq!(states_before.iter().map(|r|r.1).sum::<i64>(),8195);
         ensure_bidir_schema(&db)?;
         ensure_bidir_schema(&db)?; // repeat open/migration
         assert_eq!(pending()?,before);
-        assert_eq!(history()?,states_before);
+        assert_eq!(history()?,states_before);assert_eq!(all_rows()?,all_before);
         let plan={
             let mut q=db.prepare(&format!("EXPLAIN QUERY PLAN {BIDIR_PENDING_READ}"))?;
             let rows=q.query_map([],|r|r.get::<_,String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2209,9 +2214,11 @@ mod tests {
         let after=pending()?;
         assert_eq!(after.iter().map(|r|r.0.as_str()).collect::<Vec<_>>(),vec!["pending-a","pending-b","pending-z"]);
         assert_eq!(after[0],before[0]);assert_eq!(after[2],before[2]);
-        assert_eq!(after[1],("pending-b".into(),"b".into(),"PUSH_CREATE".into(),None,None,Some(11),Some("new-b".into()),None));
+        assert_eq!(after[1],("pending-b".to_owned(),"b".to_owned(),"PUSH_CREATE".to_owned(),None,None,Some(11),Some("new-b".to_owned()),None));
         assert_eq!(db.query_row("SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id='pending-m'",[],|r|r.get::<_,String>(0))?,"SETTLED");
         assert_eq!(history()?.iter().map(|r|r.1).sum::<i64>(),8196);
+        db.execute_batch("BEGIN; UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id='pending-b'; ROLLBACK;")?;
+        assert_eq!(pending()?,after);
         assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?,"ok");
         Ok(())
     }
