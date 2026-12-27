@@ -142,3 +142,9 @@
 - 错误、冲突、排除和本地表示待处理都会结束对应的传输进度。保留已有独立诊断标记。已纳入的目录可显示子项传输进度，排除项本身不同时显示传输箭头。
 - 托管文件按需下载时，Windows 会隐藏已同步目录的瞬时字节进度。读取回调仅临时调整本应用已同步的目录，在同一打开句柄上核验标记和最后写入时间后恢复。目录被修改时交由同步过程重新确认。
 - Direct（本地、S3、WebDAV、SFTP、FTP、FTPS）使用普通文件且无 Cloud Files 注册，不转换目录。所有后端共享桌面端中断、冲突和错误时清理过期连接成功提示的逻辑。
+
+### F2：SFTP 双栈 TCP 连接候选顺序（单独验收）
+
+- 双栈解析仅使用原配置主机的解析结果，去重并按地址族交替；仍为一次总计 15 秒的 TCP 连接预算，单地址路径不改变。首次 TCP 连接成功后立即停止地址尝试，原有 SSH 握手、known_hosts、已建立主机身份与认证均保持原判定，不在身份失败后切换地址。
+- 实际冻结源码 `9d4601bc4aeef6b5274b2c74548b15b4d133e607`，普通 Windows Debug lib 编译成功（SHA256 `C4F8951181FC43962D2E6DC062CF02A8AF98D16AB555A153ED3E0E2023D31C0B`，96,579,584 B）。两个纯离线注入回归实际 2/2、自然退出 0，97/47 ms；验收记录 `w29-sftp-tcp-d9bc-offline-r1/receipt.json`，SHA256 `1570C66ACADEDCBDFBF0DEB0CD8E597B40B57F96294CC294F9FAE6F62817189D`。与当前合入 `src/remote_store.rs` 字节一致；E 同批 Legacy 恢复候选未合入。
+- 真实 Windows OpenSSH 独立 hosted run `52141323001` 的现成微软签名二进制、正常 Release 编译及 H2/H3 transport gate 已验收；三个目标用例均失败，原记录保留（artifact `17990260996`，SHA256 `7D874FCD1F623FF26416745AFA6B4D4EC36A7923E65763D6072C8C538F1AF242`）。真实已观察能力：原生会话、copy-data/fsync/statvfs/posix-rename、Windows drive mapping 和容量报告。首发 stage 未确认、junction 创建失败、host-key rotation 标志未观测，均仍待定向修正复验；不作整体通过、IPv6 真实连接或 NAS 验收声明。
