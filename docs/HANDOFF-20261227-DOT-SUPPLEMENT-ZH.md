@@ -1,0 +1,56 @@
+# CloudSync 2026-12-27 主线补充交接（Dot）
+
+基线：GitHub `HSOS6Miyabi/CloudSync` 的 `main` 已实际回读 `2ec2e2ff4d2f78270cddd3634fc5342d7e187ad2`（tree `16570662d254c03562e64b32b4489035b03d1643`）。这是本次补充交接的源代码封存点，不是新的已验收安装包。原 `docs/HANDOFF-20261227-A-D-F1-F2-ZH.md` 和 `docs/HANDOFF-20261227-PAUSE-ZH.md` 不覆盖。交接候选源目录均为 WVM 独立工作区。下面将**已合并、实际测试通过、未合并源码候选、实际验收未完成**分开。
+
+用户指定：先交付初版确实可用的 CS；其他参与方已经做完的验收按其实际范围计通过，不重复跑以重新质疑；外部确认 B2/B3/C/E/G（5/10）已经完成，A/D/F1/F2 剩余验收，B1 进行中，按该清单计入不另行复测。旧 FTP/FTPS 暂不列验收门；透明加密选择低优先。全局机器安装，不引入旧用户迁移；安装/卸载不应弹 PowerShell；实际卸载应确认同步根反注册。未完成的项目继续推进，不因交接视为取消。
+
+## 一、已经实际进主线的本轮修改
+
+| 序号 | 主线提交 | 修改与验收口径 |
+|---|---|---|
+| 1 | `7675f8d20f688490aee5ae37d8987f714512526e` | 正常 desktop CI 在 x64、ARM64 offline installer 之前补充已锁定的 WPS helper 运行时恢复（`ci.yml` +31）；修复 52105082397 缺 `node_modules/adm-zip` 等 17/18 依赖导致的包构建失败。源树实际提取 CI PowerShell、缓存离线 `npm ci` 恢复18项均成功，原 `Assert-WpsRuntime.ps1` x64/ARM64 版本与 PE 架构门均通过。未改安装器或发布策略；新的 hosted 安装包仍需实际产生。 |
+| 2 | `1b3fc1f`、`325a06cb32dbfca1a9f44362be3a5cdb8fb4efe2` | 初次 WPS pending 持久化失败拒绝启动；初次 WPS/Native 按需以现有手动连接标记保护，只有实际同一子进程的正常首轮完成事件才能持久化完成、清 pending、解除 hold；失败尝试恢复 hold。旧普通手动重连/其他模式路径不变。实际普通 MSVC `/c` natural0，10 个静态断言随编译通过；未运行故障注入。 |
+| 3 | `5cd1d74` 及其 A/D/F1/F2 合并祖先 | 外部已合入的功能及 72 Rust pass/1 fail/1 skip、5 C++ pass 和六格式 Worker 同机实测详见 `docs/HANDOFF-20261227-A-D-F1-F2-ZH.md`；以该记录为原证据，不重复计数。特别是 A 的目录属性真实读回失败不能记为通过。 |
+| 4 | `b4a768b`、`4a34aae`、`f9b422c`、`5e7b30a`、`6a23217`、`e62de669c21cf0c1b970b99641e8b2a04537bf6e` | CF pending witness owner、初次登记准入与毁坏性 absence 分离；E quota 不一致先拒绝及 derived accounting 修复；Direct 同 stat peer edit 的保留；Native missing chunk plan 在 transfer worker 前检查。见二节 6 个定向实际通过项。 |
+| 5 | `0b1872ef9cd9478a0a174c3177b5ba6dc0160def`、`2ec2e2ff4d2f78270cddd3634fc5342d7e187ad2` | 补齐首次错误与结果页中英文，WPS Review 只读提示的旧测试 oracle 修正，6 种固定 CF startup stage 仅绑定实际 guarded Native Files On-Demand child；结果页只在完成记录/自动重连不能确认时显示警告，不承诺自动重连。最终 normal MSVC `/c` natural0，12 parser +10 retry 静态断言；a3f0f33 已编译的 Windows tree `34223cd52f096b8677d6112e52bce1aa930fc3d0` 与最终主线完全相等。真实 GUI/故障注入尚未验收。 |
+
+## 二、实际已验收证据（不要重复计算或重跑）
+
+- 旧初版 x64 安装包 `CloudSync-Setup-0.1.0-x64.exe`，SHA `A4B5E5FE7AFDCB1610D40E7956830A8E32D2FE978FCD80125CA9B7FF7D7D3BB8` / 250194683 B，源 8534。机器安装成功曾实际观察。外部 C 真实 WPS acceptance d68ea45+8534f92 6/6 完成（direct upload/download、rapid、two-workspace、cross-device revision、placeholder、21MiB+37B multipart；对应 write/direct、rapid、sync-pair、revision、placeholder、sync-large）；`live-wps-acceptance.json` SHA `49AAD888C6C4491E4984A811D03E9023CC0230546DF954BF9B06B16FE304379F` /6009B；六次精确目标目录清理后为空。这是源版本及实际场景的通过，不等于任意后续新版安装器验收。旧同源正常 GUI 的独立 Local Direct 首次向导实际成功：256B 文件 before/after 源与目标 SHA 前缀 `40AFF2E9` 一致，正常断开、三个进程自然 exit0；回执 SHA `2E8CEF500B31BD427E5CC3CB6390A3A9D36DEE56D08A6A76ABDED90812BDE34C`/1311B（独立本地 Direct，不是新 hosted CF）。外部已验收的其他工作按主控原记录计入，不另行重复计数。
+- 旧 B1 双架构中英文静默生命周期 4/4：52085693427 x64、52085697450 ARM64，两语言均实际通过 0.0.99→0.1.0 全局 Program Files 安装升级、8 个 COM 指向新 shell generation、重装 agent SHA 不变、卸载后 machine-before/after 快照逐字一致，拒绝退出码 7/7/1。独立下载回执：`D:\Users\azusa\CloudSync-resume-20261226\b1-prior-bilingual-acceptance-evidence-20261227`。cf23e83 新版 52110774520（x64）、52110786870（ARM64）实际 package baseline/candidate 和 silent EN/ZH 四项均通过；visible UI 四项在启动安装器前的测试令牌资格门失败，不重复算静默结果，不称用户 UAC 已修。
+- 真实集成 Debug 定向 6/6：源 `8755b295c8d3412f4414b4a16b67ea6844589b93`，tree `aa305649e443cf7e79846a51880fcc8740112ab5`，冻结测试二进制 `858210D20E67C4DA67BB89837E76A2697775806C0EC8BF43A66760723167909E` / 91264512B，构建 natural0 213.934s，6 个 selector natural0/stderr0。`D:\Users\azusa\CloudSync-resume-20261226\integrated-7675-runner-r1-ee52dfe109234a38a99714f2c4bb2416\tests-result.json` SHA `0A31959F3288CD577A80B54E0DD5ACFD20233724B33ECBCB0B45BC82AE36867D` /831B。精确 selector：
+  1. `cloud::windows::fresh_machine_root_admission_is_not_retirement_absence`
+  2. `cloud::windows::machine_witness::tests::machine_pending_child_is_private_and_never_clobbers_existing_file`
+  3. `server::ordinary_quota_accounting_mismatch_rejects_before_reservation`
+  4. `storage::ordinary_usage_reopen_repairs_only_missing_derived_accounting`
+  5. `direct::tests::direct_local_replacement_preserves_same_stat_peer_edit`
+  6. `transfer::tests::native_missing_plan_is_qualified_before_any_parallel_job`
+  回执 `physical=true, provider=false`；实际独立合成 DB/文件与逻辑回归，不是 CF 注册/注销或最新完整普通安装包。
+- 首次向导 325a normal `/c` 源与产物 `D:\Users\azusa\CloudSync-resume-20261226\first-wizard-retry-7675f8d-msvc-r1\compile.terminal.json`，终端 SHA `95F5A1853C88A9D5148B607E498E49B28C9ABA411FCE0C19C66F53A64EE0EEE5`；main.obj 41752770B/SHA `5C00A7062478202D7F223389EAAADC0649800FEA07C97367CB7558C4084EA1C5`。
+- 最终首次向导 UX source `a3f0f3356a69f8455931dccd3322e612e2a8639f` normal `/c` natural0，main.obj 42269153B / SHA `7C5F651BF2C090A769E191019D8CB5A4A1749E20ED8BA2730A52ACF28FEFF84C`；终端 `D:\Users\azusa\CloudSync-resume-20261226\first-wizard-retry-ux-final-msvc-r1\compile.terminal.json` SHA `0F4BB5CAD57BF9E4F2250B59EE799373086633C5A7E8EF71B27D587DC169CF3A`。编译版 Windows tree 与 2ec2 主线完全相同；不是可运行 EXE。普通 GUI 计划 `D:\Users\azusa\CloudSync-resume-20261226\first-wizard-retry-ux-final-msvc-r1\FIRST-WIZARD-RETRY-ACCEPTANCE-PLAN-FINAL-ZH.md` SHA `5E5F6774E08E3A6175DCBE82C16B9991E212B4620E1F3FD8A32B7FBDE3EDE93D` /6329B。
+
+## 三、明确剩余 TODO（按可交付的产品链路并行）
+
+| 包 | 主线/候选与已证 | 下一步实际验收（尚未通过的部分） |
+|---|---|---|
+| CF / B1 安装入口 | CF product 源 `daa053f1a695901cf817ce34ffe780a855208755`（tree `39093b8658dfeb3dddd827b5ae39b60006a408df`），主线为 b4a768b、4a34aae。实际新 hosted 52114305203，companion `67570af9f4e6b5a48e347b1f5dc1324a68d0d8b8`/job161144255680，CMake Release+toolchain PASS，截至21:35正常 CLI 仍在编译。旧安装失败 52101344514 在 `arm machine witness: managed directory must be owned by current user`；旧 0x80070001 初次登记与破坏性缺失谓词不能混同。 | 先读取唯一当前 hosted 的实际包/自然终端，取得相符 CLI+GUI 同源包和 SHA；真正首次 Native Cloud Filter 注册、同步根/文件读回、正常断开/卸载反注册、原始本地/远端字节验证。当前新包、完整 CF lifecycle 暂未实际结束；不得用纯分类/编译冒称通过。 |
+| B1 可见中文/UAC/Explorer 升级 | WPS runtime CI 已进 main；四组静默历史通过；最新 cf23e83 的四组 visible UI 都在 `tests/windows-machine-b1-interactive-acceptance.ps1:637` 因环境令牌 `effectiveAdministrators=false,tokenElevated=true,tokenElevationType=Default` 的预检不符而失败，未真正启动可见安装器。 | 另开合格交互式一次性验收：默认中文/英文选择，普通双击的真实正常 UAC 与管理员 token，加载中的 Explorer Shell/Thumbnail DLL 升级、新 generation 的实际加载和自然重启后 reload，安装/卸载过程零可见 PowerShell，真实根反注册。仅通过正常实际令牌/受控测试环境验证，不把静默包或 loader `asInvoker` 当真实普通用户 UAC 通过。 |
+| A Explorer 状态/图标 | 7c1bb77 / 432d58c 等外部主线带 joint producer，原 5cd1 docs 真实目录属性读回失败，三种读取 ProviderId 仍 EMPTY GUID（期望 vault ID1/3/4/5/6，实际空）。独立 bde3e6a native diagnostic compile PASS、57e1d3f 1/2 port compile+pure PASS，非产品。e4d02fce52b9735859b0cfe5c9e72f6d2b61cc88 reopen source peer READY，实际 test 未跑。 | 当前 native genesis `3dbe1590e1adb7b92f63c90dc5777120e3f1b6b8` 实际 MSVC `/c` exit0（obj2860390B/SHA前缀 B95F463F）；typed client facts `2046926` source-only；CF peer root lease+snapshot 原 `68500ab` 已重基 `c5346c2`，source-only。三者与当前主线的 coherent closure 仍待完成，先确认根/checked item 的真实同一代际再发布属性，保持原正向身份检查。完成实际目录处理器图标/列 1–6、自定义列和状态刷新时限、4 视图、文件属性 Details 的完整状态图标截图，不用既有 stock icons 代替 custom column。 |
+| D 真实预览及缩略图 | 已合入外部 `15f5408` + `f8a0bb6`，原六格式同机双工作区真实预览通过：HTTP206、撤权、版本更新及原件 SHA 还原等。新独立 review 分支 [`review/d-managed-preview-ui-efdf42c`](https://github.com/HSOS6Miyabi/CloudSync/tree/review/d-managed-preview-ui-efdf42c) 已实际回读 `efdf42c3bdc00d0fa0ef8d730741b719c4c1be84`，未合 main（parents 2ec2e2f + 02ab9a6，`task-d-merge-2ec2-r1`），新增 authenticated cold preview CLI/readiness、可选手动 GUI publish、退休能力四标记解析。解析器实际8/8；原02ab9a6 feature Debug actual natural0 210.687s；冻结 library SHA `2B17F6A05C21F7048057AF9C8830E8E349CD66A5839DA0649A3F37C77BC0663A`/93649408B，定向3/3实际通过（read-only revocation、owner denial、新 cold wire readiness，原件0字节读取且 PNG 字节/尺寸/源版本读回相符），receipt SHA `5A377D205F1956D75BCC5710117F9EA7A0E831437C37F6AC7004347711604AD3`。 | 等同源 latest merge 候选 normal GUI /c（运行中）和 CLI binary parser 实际验收，审查再合并候选（勿覆盖主线外部D）。补实际 signed installed production host issuer、独立设备无 Worker 读取、双机 WPS/Native 对照截图和撤权重验；同机六格式不可代替跨设备实际证明。 |
+| F1 原生同步进度/实时状态 | 外部 `f49cc32`/`e258e7d` 已主线；已合覆盖原生进度和暂停中断，当前 2ec2 first-use UX 匹配该真实源，编译实际通过。旧 F1 原始采样 idle_synced 显示“同步已中断”、warm_restart_converged 显示“正在同步文件”，不能把该截图称为正确。 | 独立 receipt 测试 `ordinary_native_committed_upload_receipt_checks_content` 候选 `4347b89ffc63470c7cee9f2ee17ed100f097baf7`，`D:\Users\azusa\CloudSync-resume-20261226\receipt-e62-r1-53f96693a45f49e08f3fb2dd98e347f6`，实际编译进行中；不能将 receipt 复核与实际 UI 采样混同。独立 UI runner `receipt-4347b89-build-run-r1\run-f1-cold-warm-qualified.ps1` 仅 source-only AST0，旧 bench 未见真正 SYNC OK/实际错误的完整证据；按 exact 冻结产物重新采集 idle 与 warm restart、热重启收敛、进度三面（同步页/任务栏/Explorer），以及暂停、恢复、真实中断/结束自然状态；只有真实状态与任务完成一致才验收。首次 WPS/Native 装配独立按 final plan 测试待办保存失败、首轮停止/重开不自动连、匹配成功解除 guard、旧显式手动重连、实际 Result 负例 `WizardCompletionRecordingWarning`。 |
+| F2 Direct/协议 | `b6473a1` 主线已有双向 Direct、选择分页、SFTP 映射；外部报告 70 项测试及 Local/FTP/FTPS 实测已通过，不重复。6a23217 已合 Direct 同 stat peer-edit 保留，定向回归已通过。 | 新主线正式包的 S3、WebDAV H2/H3、SFTP 服务矩阵（已有合格单项按原验收计，不重复）。选择页同名文件/大分页及路径映射读回；保留 SDK 公有接口/旧语义；FTP/FTPS 旧验收不拦初版。 |
+| E 历史回收/配额 | quota 及 accounting 已进 main 且上述6/6覆盖实际 DB；另有 legacy SQLite oracle4/4。独立新 `38bbcfccf80ed869be0c39781758af68077d1bf7` parent e62，`D:\Users\azusa\CloudSync-resume-20261226\e-held-history-prune-e62-r1-d68949ac476a4b4c9ae31109e2f9dbcd`，同 verified held 文件处置、未知/锁定/变化保留、Unix不改。 | 该 prune 源候选独立复核 READY，已正常推送并核实 [`review/held-history-prune-e62-r1`](https://github.com/HSOS6Miyabi/CloudSync/tree/review/held-history-prune-e62-r1)（exact38bb），未合入 main 且未真实测试；exact selector `storage::history_prune_held_file_preserves_locked_changed_and_neighbor`，runner `e62-held-prune-runner-r1-538dd2f8b2aa466e8e2d18caf3e28e97/build-and-test.ps1` SHA `9943952AAD40F59F5E411E2A74E17E08AA5E9BC2E6743400E3DD0D99065D7407` /12201B。完成独立构建与测试后再审/合并，不把源码判断记为实际通过。 |
+| Native startup preflight | 另有 `6765b272f4faeec956501597949012292fd5d330`（tree235bcb97524f2cde6fe175e3030db6d97e3121f1，parent daa053f）`D:\Users\azusa\CloudSync-resume-20261226\native-first-use-preflight-v1-9bb5b45a517c475b8a3acb77fce8c685` clean source-only；已重基，并实际推送回读 [`review/native-first-use-preflight-2ec-r1`](https://github.com/HSOS6Miyabi/CloudSync/tree/review/native-first-use-preflight-2ec-r1) exact `9918fa8bc38c62ae7acba5571ecd051c404b4285`（parent 2ec2e2f）独立 peer READY、实际 CLI/pure 待验，未入 main。 | 定向 `client::native_connection_preflight_keeps_existing_error_contract`，integration target `native_startup_preflight_registry` exact `native_invalid_startup_never_creates_desktop_registry` 尚未执行；确认错误合同和无误登记实际证据后再合并。 |
+
+### 四、交叉依赖及分发顺序
+
+1. CF 实际新包/初次注册生命周期与 Native startup preflight 先固定入口身份，A 的 root lease/checked item typed facts 需该实际根身份才能验证目录属性；A 不以放宽空 GUID 门换取截图。F1 在真实同步生命周期中凭相同子进程的权威完成/终止事件发布正确进度。
+2. B1 静默 lifecycle 已按两架构/两语言计通过；当前可见 UAC/Explorer loaded DLL 状态单列。普通新包应先取得确切对应的源 SHA、包 SHA 和两架构构建回执，再做尚未完成的真实 lifecycle，旧初版试用包保留。
+3. F1/首次向导的成功、失败和普通 reconnect 要使用对应新源的普通 GUI+CLI；开发专用 WPS loopback 与 Review oracle 只能做其实际范围测试。D preview 跨设备与生产签署/发行链路需真实独立设备证明，F2 provider 协议验收与已通过单项严格分开。
+4. 当前 E held-prune（review 分支）、D 新冷预览（冻结3/3已通过，最新 normal GUI/CLI 待验）、A typed/root lease、Native preflight 均有独立候选/工作区。按各自实际回执完成审查后正常合并，勿覆盖其他工作，GitHub main 回读作为分发基线。对于尚未验证的新候选，不提前提高初版完成百分比或称已发包。原版本未测的功能及具体工作包保留为上述 TODO。
+
+### 五、本轮交付定位
+
+- 基线/交接源工作区：`D:\Users\azusa\CloudSync-resume-20261226\dot-handoff-2ec2-r1`，只新建本补充文档。
+- 初版正式源码及全部提交公开在 GitHub main，以上精确 SHA 是可核对的版本，实际包另按本次真实 CI 输出提供；不重新打包本交接。
+- B1 缓存恢复任务清理自建临时文件 1204 个 /631959264B；其4组历史小回执保留在二节目录。其他编译/测试回执及候选保留作验收证明，不将候选临时对象作为分发包。
