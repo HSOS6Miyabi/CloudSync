@@ -293,7 +293,10 @@ try{
     $null=Assert-Ordinary $base $true;Assert-FileAcl $base 0x1200ad
     $i=Assert-Ordinary $lock $false;if($i.Length-ne0){throw 'Admission lock not empty'};Assert-FileAcl $lock 0x12019f
     $old=Join-Path (Join-Path $install 'shell-generations') $current
-    if(-not ($Mode -eq 'Complete' -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and -not (Test-Path -LiteralPath $old))){
+    $pendingMissingPrior=$Mode -in @('Probe','BeginUpgrade','Complete') -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and -not (Test-Path -LiteralPath $old)
+    if($pendingMissingPrior){
+      if(Test-Path -LiteralPath $install){$null=Assert-Ordinary $install $true}
+    }else{
       $null=Assert-Ordinary $old $true
       $manifest=Get-Item -LiteralPath (Join-Path $old 'shell-generation.manifest') -Force
       if($manifest.PSIsContainer -or ($manifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $manifest.FullName)-ne$current){throw 'Owned machine generation manifest missing or changed'}

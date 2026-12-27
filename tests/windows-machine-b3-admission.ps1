@@ -8,7 +8,7 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT 
   throw 'Only disposable GitHub-hosted Windows x64 runner allowed'
 }
 if (!$RunDisposableMachine -or !$ExpectedComputerName -or $ExpectedComputerName -cne $env:COMPUTERNAME -or
-    $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-b3-recovery-8515-r2' -or
+    $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cnotmatch '^refs/heads/review/hosted-b3-recovery-[A-Za-z0-9._-]+$' -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cne $ExpectedRunId -or
     $env:GITHUB_SHA -cne $ExpectedCheckoutSha -or $SetupBytes -le 0) { throw 'Exact disposable review gate mismatch' }
 $event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw|ConvertFrom-Json
@@ -26,7 +26,8 @@ function Assert-Ordinary([string]$Path,[bool]$Directory) {
 }
 $checkout=(Assert-Ordinary $env:GITHUB_WORKSPACE $true).FullName
 if($PSScriptRoot-cne(Join-Path $checkout 'tests') -or (git.exe -C $checkout rev-parse HEAD).Trim()-cne$ExpectedCheckoutSha -or $LASTEXITCODE-ne0 -or @(git.exe -C $checkout status --porcelain --untracked-files=no).Count-ne0 -or $LASTEXITCODE-ne0){throw 'Exact clean tracked checkout required'}
-$artifactDir=(Assert-Ordinary (Join-Path $checkout 'dist\installer') $true).FullName
+$expectedArtifactRel=if((Get-Variable -Name PackageRole -Scope 0 -ErrorAction SilentlyContinue) -and $PackageRole -ceq 'baseline'){'dist\baseline-installer'}else{'dist\installer'}
+$artifactDir=(Assert-Ordinary (Join-Path $checkout $expectedArtifactRel) $true).FullName
 $setupItem=Assert-Ordinary $Setup $false
 if($setupItem.DirectoryName-cne$artifactDir -or $setupItem.Name-cnotmatch'^CloudSync-Setup-[0-9]+\.[0-9]+\.[0-9]+-x64\.exe$'){throw 'Exact x64 artifact scope required'}
 $sidecar=Assert-Ordinary ($Setup+'.sha256') $false

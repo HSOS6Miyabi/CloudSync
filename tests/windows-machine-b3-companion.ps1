@@ -9,7 +9,8 @@ param(
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$Generation,
   [Parameter(Mandatory)][ValidatePattern('^[1-9][0-9]*$')][string]$ExpectedRunId,
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedCheckoutSha,
-  [Parameter(Mandatory)][string]$EvidenceRoot
+  [Parameter(Mandatory)][string]$EvidenceRoot,
+  [ValidateSet('candidate','baseline')][string]$PackageRole = 'candidate'
 )
 . (Join-Path $PSScriptRoot 'windows-machine-b3-admission.ps1')
 # No fixture mutation, maintenance or uninstaller launch on either qualification VM.
@@ -26,9 +27,12 @@ function Write-NewProof([string]$Name,$Document) {
   return $sha
 }
 try {
-  $readback=$env:GITHUB_JOB -ceq 'readback'
-  if(!$readback -and $env:GITHUB_JOB -cne 'capture'){throw 'Exact qualification job required'}
+  $expectedCaptureJob = if ($PackageRole -ceq 'baseline') { 'capture-baseline' } else { 'capture-candidate' }
+  $expectedReadbackJob = if ($PackageRole -ceq 'baseline') { 'readback-baseline' } else { 'readback-candidate' }
+  $readback = $env:GITHUB_JOB -ceq $expectedReadbackJob
+  if(!$readback -and $env:GITHUB_JOB -cne $expectedCaptureJob){throw 'Exact qualification job required'}
   if($readback -and $env:CAPTURE_SHA256 -cnotmatch '^[0-9a-f]{64}$'){throw 'Missing independent commitment'}
+  $expectedDisplayVersion = if ($PackageRole -ceq 'baseline') { '0.0.99' } else { '0.1.0' }
   Assert-CleanMachine 'companion-entry'
   [void](New-Item -ItemType Directory -Path $EvidenceRoot -ErrorAction Stop)
   [void](Assert-Ordinary $EvidenceRoot $true)
@@ -41,6 +45,7 @@ try {
   try{if(!$p.WaitForExit(300000) -or $p.ExitCode-ne0){throw 'Qualification install failed'}}finally{$p.Dispose()}
   Assert-SetupPin
   if((Known-Processes) -or !(Key-Present $machine $uninstallKey) -or
+     (Key-Value $uninstallKey 'DisplayVersion')-cne$expectedDisplayVersion -or
      (Key-Value $markerKey 'InstallDirectory')-cne$install -or (Key-Value $markerKey 'ShellGeneration')-cne$Generation -or
      $null-ne(Key-Value $markerKey 'PendingGeneration') -or $null-ne(Key-Value $markerKey 'RemovalGeneration')){throw 'Expected clean active generation'}
   $manifest=Assert-Ordinary (Join-Path $install "shell-generations\$Generation\shell-generation.manifest") $false
@@ -60,7 +65,7 @@ try {
     if($name.EndsWith('.ps1') -and (Get-FileHash -LiteralPath (Join-Path $checkout "windows\installer\$name")).Hash.ToLowerInvariant()-cne$hash){throw 'Checkout script differs'}
     if($name -ceq 'unins000.exe' -and $hash -cne $committed.Exe){throw 'Uninstaller changed after setup proof'}
     if($name -ceq 'unins000.dat' -and ($hash -cne $committed.Sha -or $item.Length-ne$committed.Bytes)){throw 'Uninstall data changed after setup proof'}
-    Write-Host "CS_B3_MEMBER name=$name bytes=$($item.Length) sha256=$hash"
+    Write-Host "CS_B3_MEMBER role=$PackageRole name=$name bytes=$($item.Length) sha256=$hash"
     [ordered]@{name=$name;bytes=$item.Length;sha256=$hash}
   }
   $record=[ordered]@{schema=1;checkout_sha=$ExpectedCheckoutSha;setup_sha256=$SetupSHA256;setup_bytes=$SetupBytes;generation=$Generation;files=$files}
@@ -78,10 +83,12 @@ try {
   }
   if($commitment -cne $env:CAPTURE_SHA256){throw 'HOLD independent executable member commitments differ'}
   $status='INDEPENDENT_EXACT_INSTALLED_MEMBER_READBACK'
-  $receipt=Write-NewProof 'b3-installed-member-readback.json' ($record + @{status=$status})
-  $pin=Write-NewProof 'b3-installed-member-pins.json' ($record + @{qualification=$status;qualification_receipt_sha256=$receipt})
+  $readbackFile = if ($PackageRole -ceq 'baseline') { 'b3-baseline-member-readback.json' } else { 'b3-installed-member-readback.json' }
+  $pinsFile = if ($PackageRole -ceq 'baseline') { 'b3-baseline-member-pins.json' } else { 'b3-installed-member-pins.json' }
+  $receipt=Write-NewProof $readbackFile ($record + @{status=$status})
+  $pin=Write-NewProof $pinsFile ($record + @{qualification=$status;qualification_receipt_sha256=$receipt})
   "pin_sha256=$pin" >> $env:GITHUB_OUTPUT
-  "pin_bytes=$((Get-Item -LiteralPath (Join-Path $checkout 'dist\b3-installed-member-pins.json')).Length)" >> $env:GITHUB_OUTPUT
+  "pin_bytes=$((Get-Item -LiteralPath (Join-Path $checkout "dist\$pinsFile")).Length)" >> $env:GITHUB_OUTPUT
 } finally {
   $user.Dispose()
   $machine.Dispose()

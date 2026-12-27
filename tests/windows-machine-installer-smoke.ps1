@@ -241,6 +241,45 @@ if($SelfTest){
  NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('[int]$r.FileSystemRights-ne$rights','[int]$r.FileSystemRights-lt$rights'))}
  NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('$a=$item.GetAccessControl($sections)','$a=Get-Acl -LiteralPath $Path'))}
  Assert-FinalizerResidueConflictSource $admission;$passed++
+ function Assert-PendingMissingPriorSource([string]$Source){
+  $tokens=$null;$errors=$null
+  $ast=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$tokens,[ref]$errors)
+  if(@($errors).Count){throw 'Machine registration syntax invalid'}
+  $assigns=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$pendingMissingPrior'},$true))
+  if($assigns.Count-ne1 -or $assigns[0].Right.Extent.Text -cne '$Mode -in @(''Probe'',''BeginUpgrade'',''Complete'') -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and -not (Test-Path -LiteralPath $old)'){
+    throw 'Pending missing-prior guard must cover Probe, BeginUpgrade, and Complete'
+  }
+  $ifs=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses.Count-eq1 -and $node.Clauses[0].Item1.Extent.Text -ceq '$pendingMissingPrior'},$true))
+  if($ifs.Count-ne1 -or !$ifs[0].ElseClause -or $ifs[0].Clauses[0].Item2.Extent.Text -notmatch 'Assert-Ordinary \$install \$true'){
+    throw 'Pending missing-prior branch must verify ordinary install directory and preserve else manifest check'
+  }
+ }
+ Assert-PendingMissingPriorSource $admission;$passed++
+ NeedReject{Assert-PendingMissingPriorSource ($admission.Replace('@(''Probe'',''BeginUpgrade'',''Complete'')','@(''Complete'')'))}
+ NeedReject{Assert-PendingMissingPriorSource ($admission.Replace('Assert-Ordinary $install $true','Test-Path -LiteralPath $install'))}
+ function Assert-NoParamLocalCaseCollision([string]$Source){
+  $tokens=$null;$errors=$null
+  $ast=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$tokens,[ref]$errors)
+  if(@($errors).Count){throw 'Recovery script syntax invalid'}
+  $funcs=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst]},$true))
+  if($funcs.Count-lt5){throw 'Expected recovery helper functions'}
+  foreach($fn in $funcs){
+   $paramNames=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+   $params=@()
+   if($fn.Parameters){$params+=@($fn.Parameters)}
+   if($fn.Body.ParamBlock -and $fn.Body.ParamBlock.Parameters){$params+=@($fn.Body.ParamBlock.Parameters)}
+   foreach($p in $params){[void]$paramNames.Add($p.Name.VariablePath.UserPath)}
+   $assigns=@($fn.Body.FindAll({param($node)$node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left -is [Management.Automation.Language.VariableExpressionAst]},$false))
+   foreach($a in $assigns){
+    $lhs=$a.Left.VariablePath.UserPath
+    if($paramNames.Contains($lhs) -and $params.Where({$_.Name.VariablePath.UserPath -ceq $lhs}).Count -eq 0){
+     throw "Case-insensitive parameter/local collision in $($fn.Name): $lhs"
+    }
+   }
+  }
+ }
+ Assert-NoParamLocalCaseCollision $recover;$passed++
+ NeedReject{Assert-NoParamLocalCaseCollision 'function f1([bool]$Active){$active=$null};function f2{};function f3{};function f4{};function f5{}'}
  NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('$hasPending -and -not $hasActive -and $pending -ceq $Generation -and ($hasRemoval','$hasPending -and ($hasRemoval'))}
  NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('if($hasPending -and $hasRemoval -and -not $resumeFinalizer){throw ''Conflicting machine upgrade and removal markers''}',''))}
  NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('$hasPending -and $hasRemoval -and -not $resumeFinalizer','$hasPending -or $hasRemoval'))}
