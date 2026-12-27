@@ -138,6 +138,51 @@
   static FIXTURE_UPLOAD_OBSERVATION:std::cell::RefCell<Option<(String,Seen)>>=std::cell::RefCell::new(None);
   static FIXTURE_UPLOAD_IDENTITY_ERROR:std::cell::RefCell<Option<String>>=std::cell::RefCell::new(None);
   static FIXTURE_POST_RENAME_UNKNOWN:std::cell::RefCell<Option<(String,ReplacementRenamePhase)>>=std::cell::RefCell::new(None);
+  static FIXTURE_HELD_ACK_RACE:std::cell::RefCell<Option<HeldAckRaceFixture>>=std::cell::RefCell::new(None);
+ }
+ #[cfg(test)]
+ #[derive(Clone,Copy,PartialEq,Eq)]
+ enum AckRacePhase{BeforeAcquire,AfterAcquire}
+ #[cfg(test)]
+ struct HeldAckRaceFixture{
+  phase:AckRacePhase,dest:PathBuf,retained:PathBuf,candidate:PathBuf,candidate_id:String,expected_id:String,
+ }
+ #[cfg(test)]
+ fn fixture_held_ack_race(phase:AckRacePhase,r:&Pending,dest:&Path)->Result<bool>{
+  let fixture=FIXTURE_HELD_ACK_RACE.with(|slot|{
+   let mut v=slot.borrow_mut();
+   if v.as_ref().is_some_and(|x|x.phase==phase&&x.dest.as_path()==dest){v.take()}else{None}
+  });
+  let Some(f)=fixture else{return Ok(false)};
+  let a=r.acl.as_ref().context("fixture ACL transaction")?;
+  ensure!(r.path=="course/file.txt"&&a.stage_id.as_deref()==Some(f.expected_id.as_str()),"fixture unexpected operation");
+  ensure!(security::identity(&f.candidate,false)?==f.candidate_id&&
+      security::acl_fingerprint(&f.candidate)?==a.fingerprint&&identity_path(&f.candidate)?==r.after.identity()&&
+      f.candidate_id!=f.expected_id,"fixture replacement witness differs");
+  let absent=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+  ensure!(absent(&f.retained),"fixture retained path occupied");
+  match phase{
+   AckRacePhase::BeforeAcquire=>{
+    ensure!(security::identity(dest,false)?==f.expected_id&&security::acl_fingerprint(dest)?==a.fingerprint&&
+        identity_path(dest)?==r.after.identity(),"fixture original publication changed");
+    crate::moves::rename_no_replace(dest,&f.retained)?;
+    crate::moves::rename_no_replace(&f.candidate,dest)?;
+    ensure!(security::identity(&f.retained,false)?==f.expected_id&&security::identity(dest,false)?==f.candidate_id&&
+        security::acl_fingerprint(&f.retained)?==a.fingerprint&&security::acl_fingerprint(dest)?==a.fingerprint&&
+        identity_path(&f.retained)?==r.after.identity()&&identity_path(dest)?==r.after.identity()&&absent(&f.candidate),
+        "fixture same-byte substitution not established");
+   },
+   AckRacePhase::AfterAcquire=>{
+    // Use the existing native no-replace operation, not a forced unlock or
+    // generic error. A different platform error is a failed fixture proof.
+    let e=crate::moves::rename_no_replace(dest,&f.retained).err().context("fixture held source moved unexpectedly")?;
+    ensure!(e.downcast_ref::<std::io::Error>().and_then(|x|x.raw_os_error())==Some(32),
+        "fixture did not observe a sharing violation");
+    ensure!(absent(&f.retained)&&security::identity(&f.candidate,false)?==f.candidate_id,
+        "fixture sharing refusal changed names");
+   }
+  }
+  Ok(true)
  }
  fn upload_observation(a:&ProfileAuthority,path:&str)->Seen{
   #[cfg(test)]
@@ -226,6 +271,9 @@
    // content-only receipt or a reopened live publication.
    parents.verify_leaf(&dest,&next)?;
    Self::check_locked(&mut next,id,&a.fingerprint,&r.after)?;
+   #[cfg(test)] if fixture_held_ack_race(AckRacePhase::AfterAcquire,r,&dest)?{
+    parents.verify_leaf(&dest,&next)?;Self::check_locked(&mut next,id,&a.fingerprint,&r.after)?;
+   }
    history_parents.verify_leaf(&archive,&history)?;
    ensure!(fs::symlink_metadata(&stage).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unexpected surviving stage");
    if let Some(file)=old.as_mut(){
@@ -247,7 +295,9 @@
   fn recover_acl_pending(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{let a=r.acl.as_ref().context("ACL transaction")?;let(dest,stage,quarantine)=self.inherited_paths(db,r)?;let missing=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
    let old_at_dest=if missing(&dest){false}else{security::identity(&dest,false).is_ok_and(|id|id==a.original_id)&&security::acl_fingerprint(&dest).is_ok_and(|x|x==a.fingerprint)&&identity_path(&dest).is_ok_and(|x|x==r.before.identity())};
    let new_at_dest=if let Some(id)=a.stage_id.as_deref(){!missing(&dest)&&security::identity(&dest,false).is_ok_and(|x|x==id)&&security::acl_fingerprint(&dest).is_ok_and(|x|x==a.fingerprint)&&identity_path(&dest).is_ok_and(|x|x==r.after.identity())}else{false};
-   if new_at_dest{ensure!(missing(&stage),"unexpected surviving stage");let parents=self.ack_parent(r,&dest)?;let next=parents.open_recovery_leaf(&dest)?;let history=self.lock_history(db,r)?;let old=if missing(&quarantine){None}else{Some(security::open_move_locked(&quarantine,false)?)};return self.complete_acl_pending(db,r,parents,next,history,old)}
+   if new_at_dest{ensure!(missing(&stage),"unexpected surviving stage");
+    #[cfg(test)] fixture_held_ack_race(AckRacePhase::BeforeAcquire,r,&dest)?;
+    let parents=self.ack_parent(r,&dest)?;let next=parents.open_recovery_leaf(&dest)?;let history=self.lock_history(db,r)?;let old=if missing(&quarantine){None}else{Some(security::open_move_locked(&quarantine,false)?)};return self.complete_acl_pending(db,r,parents,next,history,old)}
    if missing(&dest)&&!missing(&quarantine){let mut old=security::open_move_locked(&quarantine,false)?;Self::check_locked(&mut old,&a.original_id,&a.fingerprint,&r.before)?;self.authority.work_ok()?;replacement_rename(&r.path,ReplacementRenamePhase::RecoverOriginal,&old,&dest)?;drop(old);}else if !old_at_dest||!missing(&quarantine){return Ok(false)}
    if !missing(&stage){let Some(id)=a.stage_id.as_deref()else{return Ok(false)};let mut file=security::open_move_locked(&stage,false)?;if Self::check_locked(&mut file,id,&a.fingerprint,&r.after).is_err(){return Ok(false)}security::delete_locked(&file)?;drop(file);}
    db.clear_pending(&r.path)?;Ok(true)
@@ -339,6 +389,46 @@
    FIXTURE_POST_RENAME_UNKNOWN.with(|slot|{slot.replace(Some((path.to_owned(),phase)));});
    let result=self.sync_once();let consumed=FIXTURE_POST_RENAME_UNKNOWN.with(|slot|slot.borrow_mut().take().is_none());
    ensure!(consumed,"fixture did not reach real completed rename");Ok(serde_json::to_value(result?)?)
+  }
+  // Only the hard-coded owned fixture worker may arm this seam. The actual
+  // recovery operation is a single existing pending row, not a workspace scan.
+  pub fn fixture_recover_held_ack_race(&self,before:bool)->Result<serde_json::Value>{
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"fixture worker not exact");
+   let temp=std::env::temp_dir().canonicalize()?;security::private_dir(&temp)?;
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(temp.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-")),"fixture root not owned temp child");
+   security::ordinary(&root,true)?;
+   ensure!(self.state==root.join("state-b")&&self.profile.workspace==root.join("workspace-b")&&
+       self.profile.repository==root.join("repo"),"fixture profile escaped scope");
+   let mut db=IndexDb::open(self)?;let rows=db.pendings()?;
+   ensure!(rows.len()==1&&rows[0].path=="course/file.txt","fixture pending not exact");
+   let r=&rows[0];let a=r.acl.as_ref().context("fixture ACL transaction")?;
+   let expected_id=a.stage_id.as_deref().context("fixture stage identity")?.to_owned();
+   let(dest,stage,quarantine)=self.inherited_paths(&db,r)?;
+   ensure!(dest==root.join("workspace-b/course/file.txt")&&
+       fs::symlink_metadata(&stage).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound)&&
+       security::identity(&quarantine,false)?==a.original_id&&
+       security::identity(&dest,false)?==expected_id&&security::acl_fingerprint(&dest)?==a.fingerprint&&
+       identity_path(&dest)?==r.after.identity()&&r.after.size<=16*1024,"fixture published witness not exact");
+   let candidate=root.join("ack-race-candidate.bin");let retained=root.join("ack-race-retained.bin");
+   ensure!(fs::symlink_metadata(&candidate).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound)&&
+       fs::symlink_metadata(&retained).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fixture names occupied");
+   let bytes=fs::read(&dest)?;ensure!(bytes.len() as u64==r.after.size,"fixture bytes changed");
+   let mut out=fs::OpenOptions::new().write(true).create_new(true).open(&candidate)?;
+   out.write_all(&bytes)?;out.sync_all()?;drop(out);
+   let candidate_id=security::identity(&candidate,false)?;
+   ensure!(candidate_id!=expected_id&&security::acl_fingerprint(&candidate)?==a.fingerprint&&
+       identity_path(&candidate)?==r.after.identity(),"fixture same-content ACL differs; no fallback");
+   let phase=if before{AckRacePhase::BeforeAcquire}else{AckRacePhase::AfterAcquire};
+   ensure!(FIXTURE_HELD_ACK_RACE.with(|slot|slot.borrow().is_none()),"fixture already armed");
+   FIXTURE_HELD_ACK_RACE.with(|slot|{slot.replace(Some(HeldAckRaceFixture{phase,dest,retained,candidate,candidate_id:candidate_id.clone(),expected_id:expected_id.clone()}));});
+   let result=self.recover_pending(&mut db,r);
+   ensure!(FIXTURE_HELD_ACK_RACE.with(|slot|slot.borrow_mut().take().is_none()),"fixture did not reach exact acknowledgement boundary");
+   if before{
+    let e=result.err().context("fixture different-generation recovery falsely acknowledged")?;
+    ensure!(format!("{e:#}").contains("locked replacement identity mismatch"),"fixture did not reach actual exact-witness rejection");
+   }else{ensure!(result?,"fixture exact held recovery refused");}
+   Ok(serde_json::json!({"before":before,"expected_id":expected_id,"candidate_id":candidate_id}))
   }
   pub fn fixture_recover_pending_only(&self)->Result<()>{let mut db=IndexDb::open(self)?;let pendings=db.pendings()?;ensure!(pendings.len()==1,"fixture needs one pending");ensure!(self.recover_pending(&mut db,&pendings[0])?,"fixture recovery failed");Ok(())}
   pub fn fixture_interrupt_inherited_update(&self,path:&str)->Result<()>{let mut db=IndexDb::open(self)?;let old=db.base(path)?.context("fixture baseline")?;let c=self.sync_catalog()?;let f=c.file_by_path(path).context("fixture remote")?;let new=remote_identity(&f);ensure!(old!=new,"fixture update required");let stage=stage_dir(&self.state)?;let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let value=object.read_current(&f.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;ensure!(!self.remote_replace_inherited(&mut db,path,&old,&new,&f.id,value.path(),true)?,"fixture interruption");let dest=workspace_target(&self.authority,path,false)?;ensure!(!dest.exists(),"fixture expected moved source");Ok(())}
