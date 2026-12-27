@@ -19,6 +19,24 @@ $proof=[pscustomobject]@{state='ACTUAL_NORMAL_WORKER_IMPORT_CLOSURE_VERIFIED';wo
  [pscustomobject]@{name='vcruntime140.dll';kind='crt';sha=('B'*64);bytes=1024}
 )}
 Assert-ResidentWorkerImportPlan $proof 'x64' $hash
+# A structurally valid app-local CRT receipt is insufficient for the signed
+# Worker copied alone into the isolated install. The generic classifier's
+# prior acceptance remains intact; only the isolated route rejects it.
+MustThrow {Assert-IsolatedResidentWorkerImportPlan $proof 'x64' $hash}
+$isolated=$proof|ConvertTo-Json -Depth 5|ConvertFrom-Json
+$isolated.imports=@($isolated.imports|Where-Object {$_.kind-ceq'system'})
+Assert-IsolatedResidentWorkerImportPlan $isolated 'x64' $hash
+$systemApi=$isolated|ConvertTo-Json -Depth 5|ConvertFrom-Json
+$systemApi.imports[0].name='api-ms-win-shcore-stream-winrt-l1-1-0.dll'
+Assert-IsolatedResidentWorkerImportPlan $systemApi 'x64' $hash
+$systemApi.imports[0].systemTargetPresenceVerified=$false
+MustThrow {Assert-IsolatedResidentWorkerImportPlan $systemApi 'x64' $hash}
+$masquerade=$proof|ConvertTo-Json -Depth 5|ConvertFrom-Json
+$masquerade.imports[1].kind='system'
+$masquerade.imports[1]|Add-Member -NotePropertyName systemTargetPresenceVerified -NotePropertyValue $true
+MustThrow {Assert-IsolatedResidentWorkerImportPlan $masquerade 'x64' $hash}
+MustThrow {Assert-IsolatedResidentWorkerImportPlan $isolated 'arm64' $hash}
+MustThrow {Assert-IsolatedResidentWorkerImportPlan $isolated 'x64' ('C'*64)}
 # Synthetic allowlist shape only; actual system target proof must still be
 # provided by the independent import verifier (not by this fixture).
 $knownSystem=$proof|ConvertTo-Json -Depth 5|ConvertFrom-Json
