@@ -72,3 +72,26 @@ deployment for the session lifetime and revokes the live owner gate before
 teardown. The normal CLI intentionally cannot construct an independent owner
 grant. The explicit native deployment status command is the reachable
 inspection path until the product owner issuer is connected.
+
+### Two-device synthetic preview-only harness (not yet executed)
+
+The existing ignored integration test `two_device_role_driver` has a
+`device_a_publish` role for a fresh synthetic bundle, and a new
+`device_b_preview_only` role that deliberately never executes the final
+original-file restore. The ordinary `device_b_verify` role keeps its full
+restore verification. Both compare the independently authenticated catalog
+entry's digest and size with the received packed preview version, the exact
+preview SHA-256 and the decoded PNG dimensions. The preview-only receiver
+additionally requires the original-content `workspace-b/Projects` directory
+to remain absent after all cold/warm, HTTP 206, and revocation checks. The
+fresh receiver workspace root itself is created for attachment.
+
+A snapshot transfer to another verified physical Windows device must retain
+the same synthetic repository bytes, manifest and published preview hashes,
+but use a fresh local receiver-owned repository directory/workspace/state.
+The expected test receipt includes distinct observed host identities,
+`preview_only=true`, `original_hydration_performed=false`, and per-format
+zero original bytes read. No Worker is deployed on the receiver. This proves
+a two-device *snapshot* test, not a live shared provider or a production
+signed Worker deployment. A real signed distribution/owner policy and live
+provider acceptance remain distinct.
