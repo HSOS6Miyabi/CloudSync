@@ -1,5 +1,6 @@
 #![cfg(windows)]
 use cloudsync::cloud;
+mod explorer_a3_observer;
 use std::{fs, path::PathBuf, thread};
 
 fn cycle(root: PathBuf) {
@@ -263,6 +264,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         fs::create_dir_all(d).unwrap();
     }
     let client_root = client_root.canonicalize().unwrap();
+    let a3=explorer_a3_observer::Observer::from_env(&client_root).unwrap();
     struct RootCleanupGuard(PathBuf);
     impl Drop for RootCleanupGuard {
         fn drop(&mut self) {
@@ -278,14 +280,17 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     let remote_payload: Vec<u8> = (0..(5 * 1024 * 1024 + 262_144)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
     fs::write(server_root.join("downloads/remote-big.bin"), &remote_payload).unwrap();
     fs::write(server_root.join("conflict.txt"), b"base-version").unwrap();
+    if a3.is_some(){fs::write(server_root.join("status-online.bin"),b"actual remote online witness").unwrap();}
 
     let chunk_delay_ms = Arc::new(AtomicU64::new(0));
     let reject_upload_403 = Arc::new(AtomicBool::new(false));
+    let visual_hold=Arc::new(AtomicBool::new(false));
 
     let srv = Server::open(&server_root, &server_state, token.into()).unwrap();
     let srv_clone = srv.clone();
     let delay_state = chunk_delay_ms.clone();
     let reject_state = reject_upload_403.clone();
+    let hold_state=visual_hold.clone();
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -297,6 +302,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
             let router = srv_clone.router().layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let d = delay_state.clone();
                 let r = reject_state.clone();
+                let hold=hold_state.clone();
                 async move {
                     let path = req.uri().path().to_string();
                     if r.load(Ordering::SeqCst) && path == "/v1/upload" {
@@ -308,6 +314,13 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
                     let ms = d.load(Ordering::SeqCst);
                     if ms > 0 && (path == "/v1/upload/chunk" || path == "/v1/chunk") {
                         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                    // A3 freezes a real subsequent upload response only while
+                    // actual intermediate progress is being captured. No fake
+                    // Shell status, and never a permanent server stall.
+                    if path=="/v1/upload/chunk"{
+                        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(40);
+                        while hold.load(Ordering::SeqCst)&&std::time::Instant::now()<deadline{tokio::time::sleep(std::time::Duration::from_millis(25)).await;}
                     }
                     next.run(req).await
                 }
@@ -358,6 +371,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
 
     let has_desktop_icons = std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE")
         .is_some_and(|p| PathBuf::from(p).is_file());
+    if a3.is_some(){assert!(has_desktop_icons,"A3 requires actual same-package desktop icon resources");}
 
     let mut client = Client::open(&client_root, &client_state, endpoint.clone(), token.into(), true).unwrap();
     client.set_parallelism(1).unwrap();
@@ -425,7 +439,11 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
 
     // 2. Real multi-file multi-chunk upload + directory aggregation + processor custom properties
     fs::create_dir_all(client_root.join("vault")).unwrap();
-    let up_a: Vec<u8> = (0..(2 * 1024 * 1024 + 300_000)).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let up_a: Vec<u8> = if a3.is_some(){
+        // Multiple distinct actual chunks; no repeated-pattern dedup shortcut.
+        let mut x=0x1234_5678u32;(0..(9*1024*1024+123)).map(|_|{x^=x<<13;x^=x>>17;x^=x<<5;x as u8}).collect()
+    }else{(0..(2 * 1024 * 1024 + 300_000)).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect()};
+    if a3.is_some(){chunk_delay_ms.store(250,Ordering::SeqCst);}
     let up_b: Vec<u8> = (0..(1 * 1024 * 1024 + 500_000)).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
     fs::write(client_root.join("vault/secret-a.bin"), &up_a).unwrap();
     fs::write(client_root.join("vault/secret-b.bin"), &up_b).unwrap();
@@ -441,7 +459,9 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         let d = up_dir.clone();
         let seen = up_seen.clone();
         let stop = up_stop.clone();
+        let visual=a3.clone();let hold=visual_hold.clone();
         std::thread::spawn(move || {
+            let mut captured=false;
             while !stop.load(Ordering::SeqCst) {
                 if let Ok(Some(fp)) = cloud::shell_read_transfer_progress(&f) {
                     if fp.0 < fp.1 {
@@ -453,8 +473,17 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
                         seen.lock().unwrap().1.push(dp);
                     }
                 }
+                if !captured&&visual.is_some(){
+                    let active=|p:&std::path::Path|cloud::shell_read_transfer_progress(p).ok().flatten().is_some_and(|(done,total)|done>0&&done<total);
+                    if active(&f)&&active(&d){
+                        hold.store(true,Ordering::SeqCst);
+                        let result=visual.as_ref().unwrap().capture("active-upload",&["vault","vault/secret-a.bin"],true);
+                        hold.store(false,Ordering::SeqCst);result.unwrap();captured=true;
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            if visual.is_some(){assert!(captured,"actual A3 intermediate upload was not captured");}
         })
     };
     client.sync_once(true).unwrap();
@@ -492,6 +521,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         assert!(plain_props.custom_states[0].icon_reference.ends_with(",-202"));
     }
 
+    if let Some(a)=&a3{a.capture("glyphs",&["vault","vault/secret-a.bin","compressed.bin","plain.txt","status-online.bin"],false).unwrap();}
     // 3. Real exclusion & dynamic re-inclusion
     fs::write(client_root.join("excluded.txt"), b"local-excluded").unwrap();
     fs::write(client_state.join("exclusions.txt"), "excluded.txt\n").unwrap();
@@ -502,10 +532,18 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         let ex_props = cloud::shell_read_item_properties(&client_root.join("excluded.txt")).unwrap();
         assert!(ex_props.custom_states.iter().any(|s| s.id == 1 && s.icon_reference.ends_with(",-231")));
     }
+    if let Some(a)=&a3{a.capture("excluded",&["excluded.txt"],false).unwrap();}
     fs::write(client_state.join("exclusions.txt"), "").unwrap();
     client.sync_once(true).unwrap();
     assert_eq!(cloud::shell_read_sync_flags(&client_root.join("excluded.txt")).unwrap().unwrap_or(0) & 0x100, 0);
+    if has_desktop_icons {
+        let included_props=cloud::shell_read_item_properties(&client_root.join("excluded.txt")).unwrap();
+        assert!(included_props.custom_states.iter().any(|s|s.id==1&&s.icon_reference.ends_with(",-202")),
+            "actual custom exclusion glyph must clear on real rule removal; native stock flag alone is insufficient");
+        assert!(!included_props.custom_states.iter().any(|s|s.id==1&&s.icon_reference.ends_with(",-231")));
+    }
 
+    if let Some(a)=&a3{a.capture("reincluded",&["excluded.txt"],false).unwrap();}
     // 4. Real concurrent conflict via second client (hydrate base locally first so CFAPI does not hydrate newer server bytes on write)
     assert_eq!(fs::read(client_root.join("conflict.txt")).unwrap(), b"base-version");
     let mut peer = Client::open(&peer_root, &peer_state, endpoint.clone(), token.into(), false).unwrap();
@@ -530,6 +568,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     assert_eq!(copies.len(), 1);
     assert_eq!(fs::read(&copies[0]).unwrap(), b"local-client-concurrent-edit");
 
+    if let Some(a)=&a3{a.capture("conflict",&["conflict.txt"],false).unwrap();}
     // 5. Real permanent sync error (HTTP 403 Forbidden)
     reject_upload_403.store(true, Ordering::SeqCst);
     fs::write(client_root.join("forbidden.txt"), b"rejected-by-server-403").unwrap();
@@ -540,7 +579,18 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         let err_props = cloud::shell_read_item_properties(&client_root.join("forbidden.txt")).unwrap();
         assert!(err_props.custom_states.iter().any(|s| s.id == 2 && s.icon_reference.ends_with(",-232")));
     }
+    if let Some(a)=&a3{a.capture("permanent-error",&["forbidden.txt"],false).unwrap();}
     reject_upload_403.store(false, Ordering::SeqCst);
+    if let Some(a)=&a3{
+        // Real successful retry, independently record whether the old custom
+        // diagnostic remains. No synthesized KnownAbsent or property write.
+        client.sync_once(true).unwrap();
+        assert_eq!(fs::read(server_root.join("forbidden.txt")).unwrap(),b"rejected-by-server-403");
+        let recovered=cloud::shell_read_item_properties(&client_root.join("forbidden.txt")).unwrap();
+        assert!(!recovered.custom_states.iter().any(|s|s.id==2),"exact committed retry must remove red ID2");
+        assert!(cloud::shell_read_sync_flags(&client_root.join("forbidden.txt")).unwrap().is_some_and(|f|f&0x10==0),"exact committed retry must remove stock permanent-error bit");
+        a.capture("error-recovered",&["forbidden.txt"],false).unwrap();
+    }
 
     // Hydrate, disconnect, revert, unregister, verify clean removal
     cloud::hydrate_tree(&client_root).unwrap();

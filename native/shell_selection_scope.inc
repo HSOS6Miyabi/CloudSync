@@ -473,11 +473,12 @@ extern "C" int32_t cs_shell_joint_generation(const wchar_t* root,uint8_t* genera
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
-extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
-    uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count){
+static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,int32_t(*current_authority)(void*),int32_t(*resolved_readback)(void*),void* context){
     bool attempted=false;
     try{
         if(!root||!path||(is_directory!=0&&is_directory!=1)||count==0||count>6||!prop_ids||!icon_ids)return E_INVALIDARG;
+        if(resolved_readback&&(!current_authority||!context||is_directory))return E_INVALIDARG;
         ScopeApartment apartment;
         ScopeIcons icons;
         if(!joint_schema_icons(icons))return S_FALSE;
@@ -544,7 +545,7 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         auto properties=winrt::single_threaded_vector<StorageProviderItemProperty>();
         uint8_t prev_id=0;
         for(uint32_t k=0;k<count;++k){
-            if(prop_ids[k]<=prev_id)return E_INVALIDARG;
+            if(prop_ids[k]<=prev_id||(resolved_readback&&prop_ids[k]==2))return E_INVALIDARG;
             prev_id=prop_ids[k];
             StorageProviderItemProperty prop;
             if(!map_joint_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
@@ -556,12 +557,40 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         if(!same_path(item.Path().c_str(),shell_path(path))||!verify())return S_FALSE;
         auto latest=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
         cs_registration::Identity current{};if(!joint_registration(latest,root,current)||memcmp(&binding,&current,sizeof binding)!=0||!joint_schema_definition(latest)||!verify())return S_FALSE;
+        if(current_authority&&!current_authority(context))return S_FALSE;
         attempted=true;
         StorageProviderItemProperties::SetAsync(item,properties).get();
-        if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
+        if(!verify()||(current_authority&&!current_authority(context)))return HRESULT_FROM_WIN32(ERROR_RETRY);
+        bool stock_changed=false;UINT32 expected_stock=0;
+        if(resolved_readback){
+            // Only a typed, exact prior-failure resolution may reach this.
+            // The Rust callback reads the actual new complete custom vector;
+            // no ID2 omission is inferred from a successful SetAsync alone.
+            if(!resolved_readback(context)||!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
+            auto store=volatile_properties(path);
+            PropertyValue prior;
+            check_hresult(store->GetValue(PKEY_SyncTransferStatus,&prior.value));
+            if(prior.value.vt!=VT_UI4)return HRESULT_FROM_WIN32(ERROR_RETRY);
+            const UINT32 before=prior.value.ulVal,after=resolved_failure_flags(before);expected_stock=after;
+            if(before!=after){
+                if(!current_authority(context)||!resolved_readback(context)||!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
+                PropertyValue latest;
+                check_hresult(store->GetValue(PKEY_SyncTransferStatus,&latest.value));
+                if(latest.value.vt!=VT_UI4||latest.value.ulVal!=before)return HRESULT_FROM_WIN32(ERROR_RETRY);
+                PropertyValue status;
+                check_hresult(InitPropVariantFromUInt32(after,&status.value));
+                check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
+                check_hresult(store->Commit());stock_changed=true;
+            }
+            auto fresh=volatile_properties(path);
+            PropertyValue actual;
+            check_hresult(fresh->GetValue(PKEY_SyncTransferStatus,&actual.value));
+            if(actual.value.vt!=VT_UI4||actual.value.ulVal!=after||
+                !verify()||!current_authority(context)||!resolved_readback(context))return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
         winrt::com_ptr<IShellItem2> shellItem;
         if(SUCCEEDED(SHCreateItemFromParsingName(shell_path(path).c_str(),nullptr,__uuidof(IShellItem2),shellItem.put_void()))&&shellItem){
-            notify_property_update(shellItem.get(),path,false);
+            notify_property_update(shellItem.get(),path,stock_changed);
         }else{
             const auto display=shell_path(path);
             if(display.size()<MAX_PATH){
@@ -569,7 +598,29 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
                 cs_shell_record_notification(0);
             }
         }
-        if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
+        if(!verify()||(current_authority&&!current_authority(context)))return HRESULT_FROM_WIN32(ERROR_RETRY);
+        if(resolved_readback){
+            auto final_store=volatile_properties(path);
+            PropertyValue final_status;
+            check_hresult(final_store->GetValue(PKEY_SyncTransferStatus,&final_status.value));
+            if(final_status.value.vt!=VT_UI4||final_status.value.ulVal!=expected_stock||
+                !resolved_readback(context)||!current_authority(context)||!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
         return S_OK;
     }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}
+}
+
+extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count){
+    return publish_joint_vector_impl(root,path,generation,root_volume,root_file,volume,file,is_directory,prop_ids,icon_ids,count,nullptr,nullptr,nullptr);
+}
+extern "C" int32_t cs_shell_publish_joint_reinclude(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,int32_t(*current)(void*),void* context){
+    if(!current||!context)return E_INVALIDARG;
+    return publish_joint_vector_impl(root,path,generation,root_volume,root_file,volume,file,0,prop_ids,icon_ids,count,current,nullptr,context);
+}
+extern "C" int32_t cs_shell_publish_joint_resolved_failure(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,int32_t(*current)(void*),int32_t(*readback)(void*),void* context){
+    if(!current||!readback||!context)return E_INVALIDARG;
+    return publish_joint_vector_impl(root,path,generation,root_volume,root_file,volume,file,0,prop_ids,icon_ids,count,current,readback,context);
 }

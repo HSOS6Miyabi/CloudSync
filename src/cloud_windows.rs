@@ -41,6 +41,8 @@ extern "C"{
     fn cs_shell_joint_generation(root:*const u16,generation:*mut u8)->i32;
     fn cs_shell_publish_joint_vector(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,
         volume:u64,file:u64,is_directory:i32,prop_ids:*const u8,icon_ids:*const u16,count:u32)->i32;
+    fn cs_shell_publish_joint_reinclude(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,volume:u64,file:u64,prop_ids:*const u8,icon_ids:*const u16,count:u32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
+    fn cs_shell_publish_joint_resolved_failure(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,volume:u64,file:u64,prop_ids:*const u8,icon_ids:*const u16,count:u32,current:extern "C" fn(*mut c_void)->i32,readback:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
     fn cs_machine_witness_context(base:*mut u16,base_cap:u32,sid:*mut u16,sid_cap:u32)->i32;
     fn cs_machine_removal_census_context(expected_generation:*const u16,base:*mut u16,base_cap:u32)->i32;
     fn cs_machine_owner_dir_qualified(path:*const u16,sid:*const u16)->i32;
@@ -248,6 +250,129 @@ fn joint_generation(root:&Path)->Result<Option<[u8;16]>>{
     let code=hr(unsafe{cs_shell_joint_generation(wide(root).as_ptr(),generation.as_mut_ptr())})?;
     Ok((code==0 && generation!=[0;16]).then_some(generation))
 }
+/// Snapshot taken before the actual Native policy operation. A rule change
+/// alone cannot authorize a clear; this item was physically excluded and its
+/// previous custom ID1 was positively observed in this exact registration.
+#[derive(Clone)]
+pub(crate) struct NativeReincludeCandidate{
+    root:std::path::PathBuf,path:std::path::PathBuf,relative:String,generation:[u8;16],
+    root_id:(u64,u64),physical:(u64,u64),prior:Vec<CustomStateEntry>,next_rules:Vec<u8>,failure:Option<(String,Option<Entry>)>,
+}
+pub(crate) struct NativeReincludeGuard<'a>{
+    prior:&'a NativeReincludeCandidate,state:std::path::PathBuf,raw:Vec<u8>,
+    names:Vec<(std::path::PathBuf,std::fs::File,(u64,u64),bool)>,
+}
+fn held_reinclude_id(file:&std::fs::File,directory:bool)->Option<(u64,u64)>{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+    let mut f:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut f)}==0||
+        ((f.dwFileAttributes&0x10)!=0)!=directory||(!directory&&f.nNumberOfLinks!=1){return None}
+    let id=((f.nFileIndexHigh as u64)<<32)|f.nFileIndexLow as u64;
+    (f.dwVolumeSerialNumber!=0&&id!=0).then_some((f.dwVolumeSerialNumber as u64,id))
+}
+impl NativeReincludeCandidate{
+    pub(crate) fn relative(&self)->&str{&self.relative}
+    pub(crate) fn capture(root:&Path,path:&Path,relative:&str,previous:&crate::exclusions::Rules,next:&crate::exclusions::Rules)->Option<Self>{
+        if !valid_path(relative)||!previous.excludes(relative)||next.excludes(relative)||root.join(relative)!=path{return None}
+        let generation=joint_generation(root).ok()??;let root_id=split_file_identity(root)?;let physical=split_file_identity(path)?;
+        let meta=std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file()||meta.file_type().is_symlink()||physical.0!=root_id.0{return None}
+        let d=details(path).ok()??;
+        if d.pin!=PIN_EXCLUDED{return None}
+        if d.identity!=EXCLUDED_ID{let id=parse(&d.identity).ok()?;if id.path!=relative{return None}}
+        let prior=shell_read_item_properties(path).ok()?.custom_states;
+        if prior.first().is_none_or(|v|v.id!=1||!v.icon_reference.ends_with(",-231"))||
+            joint_generation(root).ok()??!=generation||split_file_identity(root)!=Some(root_id)||split_file_identity(path)!=Some(physical){return None}
+        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior,next_rules:serde_json::to_vec(next).ok()?,failure:None})
+    }
+    /// Capture the actual file that failed, before any later retry. The original
+    /// scan's key must still name this physical item; no path-only failure.
+    pub(crate) fn capture_failure(root:&Path,path:&Path,relative:&str,file_key:&str,cause:&str,rules:&crate::exclusions::Rules)->Option<Self>{
+        if !valid_path(relative)||rules.excludes(relative)||file_key.is_empty()||cause.is_empty()||root.join(relative)!=path||file_id(path).ok()?.as_str()!=file_key{return None}
+        let generation=joint_generation(root).ok()??;let root_id=split_file_identity(root)?;let physical=split_file_identity(path)?;
+        let meta=std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file()||meta.file_type().is_symlink()||physical.0!=root_id.0{return None}
+        if let Some(d)=details(path).ok()?{if d.pin==PIN_EXCLUDED||parse(&d.identity).ok().is_none_or(|id|id.path!=relative){return None}}
+        if joint_generation(root).ok()??!=generation||split_file_identity(path)!=Some(physical)||split_file_identity(root)!=Some(root_id){return None}
+        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior:Vec::new(),
+            next_rules:serde_json::to_vec(rules).ok()?,failure:Some((cause.into(),None))})
+    }
+    /// Called only by the real upload branch after the server's commit response,
+    /// native mark and the local reconciled baseline have all succeeded.
+    pub(crate) fn commit_failure(&mut self,original:&Entry,committed:&Entry,observed:&Entry)->bool{
+        let Some((_,prior_commit))=&self.failure else{return false};
+        if prior_commit.is_some()||original.kind!="file"||committed.kind!="file"||!committed.valid()||committed.object_id.is_empty()||committed.revision==0||
+           !committed.same(original)||!committed.same(observed)||observed.file_key!=original.file_key||
+           file_id(&self.path).ok().as_deref()!=Some(original.file_key.as_str())||split_file_identity(&self.path)!=Some(self.physical)||
+           joint_generation(&self.root).ok().flatten()!=Some(self.generation)||split_file_identity(&self.root)!=Some(self.root_id){return false}
+        let Some(d)=details(&self.path).ok().flatten() else{return false};
+        if d.state!=1||d.pin==PIN_EXCLUDED||parse(&d.identity).ok().is_none_or(|id|id.path!=self.relative||id.entry.wire()!=committed.wire()){return false}
+        let Ok(p)=shell_read_item_properties(&self.path)else{return false};
+        if !p.custom_states.iter().any(|v|v.id==2&&v.icon_reference.ends_with(",-232")){return false}
+        self.prior=p.custom_states;
+        self.failure.as_mut().unwrap().1=Some(committed.wire());
+        true
+    }
+    pub(crate) fn failure_cause(&self)->Option<&str>{self.failure.as_ref().map(|v|v.0.as_str())}
+    fn failure_commit(&self)->Option<&Entry>{self.failure.as_ref().and_then(|v|v.1.as_ref())}
+    pub(crate) fn hold(&self,state:&Path)->Option<NativeReincludeGuard<'_>>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_READ_DATA,FILE_LIST_DIRECTORY,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL};
+        if self.failure.is_some()&&self.failure_commit().is_none(){return None}
+        let d=details(&self.path).ok()??;let id=parse(&d.identity).ok()?;
+        if id.path!=self.relative||d.pin==PIN_EXCLUDED||d.state!=1{return None}
+        let mut paths:Vec<_>=self.path.parent()?.ancestors().take_while(|p|p.starts_with(&self.root)).collect();
+        if paths.last().copied()!=Some(self.root.as_path())||paths.len()>32{return None}paths.reverse();
+        let mut names=Vec::new();
+        for p in paths.into_iter().chain(Some(self.path.as_path())){
+            let directory=p!=self.path;
+            if directory&&p!=self.root{crate::managed_local_security::ordinary(p,true).ok()?;}
+            let physical=split_file_identity(p)?;
+            let access=FILE_READ_ATTRIBUTES|if directory{FILE_LIST_DIRECTORY}else{FILE_READ_DATA};
+            // A resolved commit is only current while its exact file cannot be written or replaced.
+            let share=if self.failure.is_some()&&!directory{FILE_SHARE_READ}else{FILE_SHARE_READ|FILE_SHARE_WRITE};
+            let file=std::fs::OpenOptions::new().access_mode(access).share_mode(share)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|if directory{0}else{FILE_FLAG_OPEN_NO_RECALL}).open(p).ok()?;
+            if physical.0!=self.root_id.0||held_reinclude_id(&file,directory)!=Some(physical)||split_file_identity(p)!=Some(physical){return None}
+            names.push((p.to_owned(),file,physical,directory));
+        }
+        let guard=NativeReincludeGuard{prior:self,state:state.to_owned(),raw:d.identity,names};
+        (guard.current_included()&&guard.prior_readback_current()).then_some(guard)
+    }
+}
+impl NativeReincludeGuard<'_>{
+    pub(crate) fn current_included(&self)->bool{
+        let p=self.prior;
+        if joint_generation(&p.root).ok().flatten()!=Some(p.generation)||split_file_identity(&p.root)!=Some(p.root_id)||
+            split_file_identity(&p.path)!=Some(p.physical)||crate::exclusions::Rules::read(&self.state).ok().is_none_or(|r|r.excludes(&p.relative)||serde_json::to_vec(&r).ok().as_ref()!=Some(&p.next_rules)){return false}
+        for(name,file,physical,directory) in &self.names{
+            if *directory&&name!=&p.root&&crate::managed_local_security::ordinary(name,true).is_err(){return false}
+            if held_reinclude_id(file,*directory)!=Some(*physical)||split_file_identity(name)!=Some(*physical){return false}
+        }
+        details(&p.path).ok().flatten().is_some_and(|d|d.identity==self.raw&&d.pin!=PIN_EXCLUDED&&d.state==1&&
+            parse(&d.identity).ok().is_some_and(|id|id.path==p.relative&&p.failure_commit().is_none_or(|e|id.entry.wire()==*e)))&&
+            joint_generation(&p.root).ok().flatten()==Some(p.generation)
+    }
+    pub(crate) fn relative(&self)->&str{&self.prior.relative}
+    pub(crate) fn failure_cause(&self)->Option<&str>{self.prior.failure_cause()}
+    pub(crate) fn failure_resolution(&self)->Option<(&str,Vec<u8>)>{
+        let cause=self.prior.failure_cause()?;
+        let entry=self.prior.failure_commit()?;
+        if !self.current_included(){return None}
+        Some((cause,serde_json::to_vec(entry).ok()?))
+    }
+    pub(crate) fn prior_readback_current(&self)->bool{
+        shell_read_item_properties(&self.prior.path).ok().is_some_and(|p|p.custom_states==self.prior.prior)
+    }
+    pub(crate) fn prior_matches(&self,resources:&[(u8,u16)])->bool{
+        self.current_included()&&self.prior_readback_current()&&resources.len()==self.prior.prior.len()&&
+            resources.iter().zip(&self.prior.prior).all(|((id,icon),p)|p.id==i32::from(*id)&&p.icon_reference.ends_with(&format!(",-{icon}")))
+    }
+    pub(crate) fn matches_target(&self,root:&Path,path:&Path,generation:[u8;16],physical:(u64,u64))->bool{
+        self.prior.root==root&&self.prior.path==path&&self.prior.generation==generation&&self.prior.physical==physical&&self.current_included()
+    }
+}
 pub fn shell_publish_joint_vector(root:&Path,path:&Path,root_volume:u64,root_file:u64,volume:u64,file:u64,is_directory:bool,resources:&[(u8,u16)])->Result<()>{
     let generation=joint_generation(root)?.context("missing joint registration")?;
     publish_in_generation(root,path,&generation,root_volume,root_file,volume,file,is_directory,resources)
@@ -264,6 +389,43 @@ fn publish_in_generation(root:&Path,path:&Path,generation:&[u8;16],root_volume:u
     Ok(())
 }
 
+fn publish_reinclude_in_generation(root:&Path,path:&Path,generation:&[u8;16],root_volume:u64,root_file:u64,volume:u64,file:u64,resources:&[(u8,u16)],guard:&NativeReincludeGuard<'_>)->Result<()>{
+    extern "C" fn current(ctx:*mut c_void)->i32{
+        if ctx.is_null(){return 0}
+        let guard=unsafe{&*(ctx as *const NativeReincludeGuard<'_>)};
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||i32::from(guard.current_included()))).unwrap_or(0)
+    }
+    ensure!(!resources.is_empty()&&resources.len()<=6,"joint custom property count out of bounds");
+    let props:Vec<_>=resources.iter().map(|(p,_)|*p).collect();
+    let icons:Vec<_>=resources.iter().map(|(_,i)|*i).collect();
+    let code=hr(unsafe{cs_shell_publish_joint_reinclude(wide(root).as_ptr(),wide(path).as_ptr(),generation.as_ptr(),root_volume,root_file,volume,file,props.as_ptr(),icons.as_ptr(),resources.len() as u32,current,guard as *const _ as *mut c_void)})?;
+    ensure!(code==0,"joint reinclude qualification declined");
+    Ok(())
+}
+fn publish_resolved_failure_in_generation(root:&Path,path:&Path,generation:&[u8;16],root_volume:u64,root_file:u64,volume:u64,file:u64,resources:&[(u8,u16)],guard:&NativeReincludeGuard<'_>)->Result<()>{
+    struct Context<'a>{guard:&'a NativeReincludeGuard<'a>,path:&'a Path,resources:&'a[(u8,u16)]}
+    extern "C" fn current(ctx:*mut c_void)->i32{
+        if ctx.is_null(){return 0}
+        let c=unsafe{&*(ctx as *const Context<'_>)};
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||i32::from(c.guard.failure_resolution().is_some()))).unwrap_or(0)
+    }
+    extern "C" fn readback(ctx:*mut c_void)->i32{
+        if ctx.is_null(){return 0}
+        let c=unsafe{&*(ctx as *const Context<'_>)};
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            i32::from(c.guard.failure_resolution().is_some()&&shell_read_item_properties(c.path).ok().is_some_and(|p|
+                p.custom_states.len()==c.resources.len()&&p.custom_states.iter().zip(c.resources).all(|(s,(id,icon))|
+                    s.id==i32::from(*id)&&s.id!=2&&s.icon_reference.ends_with(&format!(",-{icon}")))))
+        })).unwrap_or(0)
+    }
+    ensure!(guard.failure_resolution().is_some()&&!resources.is_empty()&&resources.len()<=6&&resources.iter().all(|(id,_)|*id!=2),"exact failure resolution required");
+    let props:Vec<_>=resources.iter().map(|(p,_)|*p).collect();
+    let icons:Vec<_>=resources.iter().map(|(_,i)|*i).collect();
+    let context=Context{guard,path,resources};
+    let code=hr(unsafe{cs_shell_publish_joint_resolved_failure(wide(root).as_ptr(),wide(path).as_ptr(),generation.as_ptr(),root_volume,root_file,volume,file,props.as_ptr(),icons.as_ptr(),resources.len() as u32,current,readback,&context as *const _ as *mut c_void)})?;
+    ensure!(code==0&&readback(&context as *const _ as *mut c_void)==1&&shell_read_sync_flags(path)?.is_some_and(|f|f&0x10==0),"resolved failure stock/custom readback declined");
+    Ok(())
+}
 /// Result of one Files-On-Demand pin/availability reconciliation pass.
 #[derive(Clone,Debug,Default)]
 pub struct PinReconcileStats{
