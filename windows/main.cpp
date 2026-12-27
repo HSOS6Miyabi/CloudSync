@@ -1088,7 +1088,9 @@ bool capacity_values_valid(CapacityInfo const& c){
     if(!c.valid||!c.collectedAt)return false;
     if(c.state==L"unknown"||c.state==L"unsupported"||c.state==L"error")
         return !c.hasTotal&&!c.hasUsed&&!c.hasFree&&!c.hasPercent;
-    if(c.state!=L"ok"||!(c.source==L"local-volume"||c.source==L"provider-quota"||c.source==L"workspace-usage"))return false;
+    if(c.state!=L"ok")return false;
+    if(c.source==L"sftp-volume")return c.backend==L"sftp"&&c.hasTotal&&c.hasFree&&c.free<=c.total&&!c.hasUsed&&!c.hasPercent&&!c.hasWorkspace;
+    if(!(c.source==L"local-volume"||c.source==L"provider-quota"||c.source==L"workspace-usage"))return false;
     if((c.hasFree||c.hasPercent)&&!c.hasTotal)return false;
     if(c.hasTotal&&c.hasFree&&c.free>c.total)return false;
     if(c.hasTotal&&c.hasUsed){
@@ -1170,11 +1172,12 @@ std::optional<CapacityPathStamp> capacity_path_stamp(std::wstring const& path,bo
     return stamp;
 }
 struct CapacityConnection{
-    enum class Kind{Pending,WorkspaceVolume,DestinationVolume,Unsupported,WpsUnverified};
+    enum class Kind{Pending,WorkspaceVolume,DestinationVolume,Unsupported,WpsUnverified,SftpVolume};
     Kind kind=Kind::Pending;
     std::wstring root,config,backend;
     std::optional<CapacityPathStamp> rootStamp,configStamp;
     bool stable()const{
+        if(kind==Kind::SftpVolume)return !config.empty()&&configStamp&&capacity_path_stamp(config,false)==configStamp;
         if(!rootStamp||capacity_path_stamp(root,true)!=rootStamp)return false;
         return config.empty()||(configStamp&&capacity_path_stamp(config,false)==configStamp);
     }
@@ -1192,6 +1195,7 @@ static_assert(confirmed_local_capacity_label(CapacityConnection::Kind::WpsUnveri
 constexpr wchar_t const* confirmed_unknown_capacity_label(CapacityConnection::Kind kind,bool confirmed,std::wstring_view state,bool chinese){
     if(!confirmed||(state!=L"unknown"&&state!=L"unsupported"))return nullptr;
     if(kind==CapacityConnection::Kind::WpsUnverified)return chinese?L"WPS 365 配额未核实":L"WPS 365 quota not verified";
+    if(kind==CapacityConnection::Kind::SftpVolume)return chinese?L"SFTP 卷容量不可用":L"SFTP volume capacity unavailable";
     if(kind==CapacityConnection::Kind::Unsupported&&state==L"unsupported")return chinese?L"远端配额不可用":L"Remote quota unavailable";
     return nullptr;
 }
@@ -1218,7 +1222,8 @@ CapacityConnection capture_capacity_connection(int mode,std::wstring const& work
         auto json=read_storage_json(fs::path(c.config));
         auto backend=std::wstring(json.GetNamedString(L"backend"));
         if(capacity_path_stamp(c.config,false)!=c.configStamp)return CapacityConnection{};
-        if(backend==L"s3"||backend==L"webdav"||backend==L"sftp"||backend==L"ftp"||backend==L"ftps"){
+        if(backend==L"sftp"){c.kind=CapacityConnection::Kind::SftpVolume;c.backend=backend;return c;}
+        if(backend==L"s3"||backend==L"webdav"||backend==L"ftp"||backend==L"ftps"){
             c.kind=CapacityConnection::Kind::Unsupported;c.backend=backend;return c;
         }
         if(backend!=L"local")return CapacityConnection{};
@@ -1572,7 +1577,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     CapacityInfo capacity;
     CapacityRequestFence capacityFence;
     CapacityConnection capacityConnection;
-    bool capacityConnectionConfirmed=false;
+    bool capacityConnectionConfirmed=false;sftp_status::VolumeSnapshot sftpVolumeSnapshot;
     // WPS cloud preview: authenticated loopback cloud-media server + panel.
     struct CloudPreviewView{
         UIElement card{nullptr};TextBox path{nullptr};TextBlock server{nullptr},status{nullptr},source{nullptr},note{nullptr},propertiesTitle{nullptr},details{nullptr};
@@ -4012,8 +4017,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             control.Text(hstring(value));control.Visibility(value.empty()?Visibility::Collapsed:Visibility::Visible);
         }
     }
+    void clear_sftp_volume_capacity(){
+        sftpVolumeSnapshot.clear();
+        if(capacityConnection.kind==CapacityConnection::Kind::SftpVolume&&capacityConnectionConfirmed){
+            capacity=CapacityInfo{};capacity.state=L"unknown";capacity.backend=L"sftp";
+            capacity.detail=ui::chinese()?L"未获得当前连接的卷容量报告；重新连接后再核对。":L"No current connection volume report. Reconnect to verify it.";
+            nextCapacityPoll=0;try{apply_capacity();}catch(...){/* capacity display must not consume authoritative sync error */}
+        }
+    }
     void read_sftp_capabilities(std::string const& line){
-        auto observation=sftp_status::parse(line);if(!observation)return;
+        auto observation=sftp_status::parse(line);
+        bool scope=child&&connectedWorkspaceMode==1&&capacityConnection.kind==CapacityConnection::Kind::SftpVolume&&
+            WaitForSingleObject(child,0)==WAIT_TIMEOUT&&capacityConnection.stable();
+        if(scope&&observation&&observation->volume){
+            sftpVolumeSnapshot.record(observation->volume,capacityFence.generation,currentChildPid,unix_time());
+            nextCapacityPoll=0;
+        }else if(capacityConnection.kind==CapacityConnection::Kind::SftpVolume){clear_sftp_volume_capacity();}
+        if(!observation)return;
         sftpActual=*observation;render_sftp_capabilities();
     }
     void clear_webdav_protocol(){
@@ -4134,6 +4154,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!wpsUnstructuredNotice){wpsUnstructuredNotice=true;add_log(ui::chinese()?L"WPS 提供了未分类诊断，原始细节不显示。":L"WPS supplied an unclassified diagnostic; raw details are not displayed.");}
     }
     void handle_line(std::string const& line,std::optional<transfer_advisory_v2_receiver::AuthorityStamp> const& advisoryAuthority={}){
+        // An internal SFTP reconnect does not re-emit statvfs. Do not keep
+        // presenting the previous connection's snapshot after a sync failure.
+        if(child&&connectedWorkspaceMode==1&&capacityConnection.kind==CapacityConnection::Kind::SftpVolume&&line.starts_with("SYNC ERROR"))clear_sftp_volume_capacity();
         if(advisoryAuthority&&(line=="SYNC OK"||line.starts_with("SYNC ERROR")||line=="SYNC PAUSED"||
            line=="SYNC RESUMED"||line=="DETACH START"||line=="DETACH OK"||line.starts_with("DETACH ERROR"))){
             nativeAdvisoryV2.authoritative_end(*advisoryAuthority);
@@ -5400,6 +5423,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto sourceLabel=[&]() -> std::wstring {
                 auto s=capacity.source;
                 if(s==L"local-volume")return ui::tr(L"local disk volume");
+                if(s==L"sftp-volume")return ui::chinese()?L"连接时报告的远端文件系统卷":L"remote filesystem volume reported at connection";
                 if(s==L"provider-quota")return ui::tr(L"storage provider quota");
                 if(s==L"workspace-usage")return ui::tr(L"workspace usage");
                 return s.empty()?ui::tr(L"storage backend"):s;
@@ -5415,7 +5439,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }else if(capacity.state==L"ok"){
                 auto total=capacity.total,used=capacity.used,free=capacity.free;
                 bool haveUsed=capacity.hasUsed,haveTotal=capacity.hasTotal,haveFree=capacity.hasFree;
-                if(haveTotal&&haveUsed&&total>0){
+                if(capacity.source==L"sftp-volume"){
+                    // Available blocks are not total minus used (reserved
+                    // blocks may exist), and this is not an account quota.
+                    const bool zh=ui::chinese();
+                    summary=(zh?L"SFTP 卷：可用 ":L"SFTP volume: ")+size_text(free)+(zh?L" / 总 ":L" available / ")+size_text(total)+(zh?L"":L" total");
+                    detail=zh?L"连接时的文件系统卷报告，不是账户配额；未报告已用容量。":L"Connection-time filesystem volume report, not account quota; used space not reported.";
+                }else if(haveTotal&&haveUsed&&total>0){
                     auto reportedPercent=capacity.hasPercent?capacity.percent:static_cast<double>(used)*100.0/static_cast<double>(total);percent=reportedPercent;
                     percent=std::clamp(percent,0.0,100.0);showBar=true;
                     std::wostringstream pct;pct<<std::fixed<<std::setprecision(1)<<reportedPercent;
@@ -5467,7 +5497,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(!capacity.detail.empty()){if(!detail.empty())detail+=L" · ";detail+=capped_text(capacity.detail,240);}
                 if(detail.empty())detail=ui::tr(L"Total storage capacity isn't reported by this backend.");
                 if(!capacity.backend.empty()||!capacity.source.empty())source=ui::tr(L"Source: ")+backendLabel()+L" · "+sourceLabel();
-                status=capacity.state==L"unsupported"?(ui::chinese()?L"此后端未提供可用配额能力。":L"This backend does not report quota."):ui::tr(L"Quota information is unavailable for this backend.");
+                status=capacityConnection.kind==CapacityConnection::Kind::SftpVolume?(ui::chinese()?L"重新连接可核对卷容量；不是账户配额。":L"Reconnect to verify volume capacity; not account quota."):
+                    capacity.state==L"unsupported"?(ui::chinese()?L"此后端未提供可用配额能力。":L"This backend does not report quota."):ui::tr(L"Quota information is unavailable for this backend.");
             }else{
                 error=true;summary=ui::tr(L"Couldn't load storage usage");
                 if(!capacity.detail.empty())detail=capped_text(capacity.detail,240);
@@ -5495,12 +5526,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             if(error)v.status.Foreground(critical_brush(theme));else v.status.ClearValue(TextBlock::ForegroundProperty());
             v.progress.IsActive(loading);v.progress.Visibility(loading?Visibility::Visible:Visibility::Collapsed);
-            v.refresh.IsEnabled(!loading&&!(capacityConnectionConfirmed&&(capacityConnection.kind==CapacityConnection::Kind::WpsUnverified||capacityConnection.kind==CapacityConnection::Kind::Unsupported))&&capacity.state!=L"disconnected"&&capacity.state!=L"connecting");
+            v.refresh.IsEnabled(!loading&&!(capacityConnectionConfirmed&&(capacityConnection.kind==CapacityConnection::Kind::WpsUnverified||capacityConnection.kind==CapacityConnection::Kind::Unsupported||capacityConnection.kind==CapacityConnection::Kind::SftpVolume))&&capacity.state!=L"disconnected"&&capacity.state!=L"connecting");
         };
         apply(capacitySettings,settings_theme());apply(capacityPanel,panel_theme());
     }
     void reset_capacity_connection(CapacityConnection next,bool awaitingConnection=false){
-        capacityFence.invalidate();capacityConnection=std::move(next);capacityConnectionConfirmed=false;
+        capacityFence.invalidate();sftpVolumeSnapshot.clear();capacityConnection=std::move(next);capacityConnectionConfirmed=false;
         capacityBusy=false;nextCapacityPoll=0;capacity=CapacityInfo{};
         capacity.state=awaitingConnection?L"connecting":L"disconnected";
         apply_capacity();
@@ -5521,6 +5552,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto scope=capacityConnection;using Kind=CapacityConnection::Kind;
         if(scope.kind==Kind::WpsUnverified){
             pending(ui::chinese()?L"当前连接未提供可核实的 WPS 账户配额。":L"This connection does not provide verified WPS account quota.",L"wps");co_return;
+        }
+        if(scope.kind==Kind::SftpVolume){
+            // Only consume the active child's existing connection-time event;
+            // there is no remote request, background probe, or derived usage.
+            auto sample=sftpVolumeSnapshot.current(capacityFence.generation,currentChildPid);
+            if(!scope.stable()||!sample){sftpVolumeSnapshot.clear();pending(ui::chinese()?L"未获得当前连接的卷容量报告；重新连接后再核对。":L"No current connection volume report. Reconnect to verify it.",L"sftp");co_return;}
+            CapacityInfo next;next.valid=true;next.state=L"ok";next.backend=L"sftp";next.source=L"sftp-volume";
+            next.hasTotal=true;next.total=sample->volume.total;next.hasFree=true;next.free=sample->volume.available;next.collectedAt=sample->observedAt;
+            if(!capacity_values_valid(next)){sftpVolumeSnapshot.clear();pending(ui::chinese()?L"卷容量报告不可核实。":L"Volume capacity report could not be verified.",L"sftp");co_return;}
+            capacity=std::move(next);nextCapacityPoll=unix_time()+30;apply_capacity();co_return;
         }
         if(scope.kind==Kind::Unsupported){
             pending(ui::chinese()?L"此存储后端未提供可核实的远端配额。":L"No verified remote quota is reported by this backend.",scope.backend,true);co_return;
@@ -9394,6 +9435,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     std::wstring(capacitySettings.summary.Text()).find(overagePrefix+size_text(50))!=0)
                     throw std::runtime_error("the explicit over-quota amount or provider source is missing");
                 auto usedOnly=parse_capacity(R"({"version":1,"state":"ok","backend":"wps","source":"provider-quota","total_bytes":null,"used_bytes":150,"free_bytes":null,"percent_used":null,"workspace_bytes":null,"detail":"","error":null,"collected_at":1700000000})");capacity=usedOnly;apply_capacity();if(!usedOnly.valid||capacityPanel.bar.Visibility()!=Visibility::Collapsed||std::wstring(capacityPanel.summary.Text()).find(ui::tr(L"Storage used: "))==std::wstring::npos)throw std::runtime_error("provider usage mislabeled as workspace usage");
+                CapacityInfo sftpVolume;sftpVolume.valid=true;sftpVolume.state=L"ok";sftpVolume.backend=L"sftp";sftpVolume.source=L"sftp-volume";sftpVolume.hasTotal=true;sftpVolume.total=4096000;sftpVolume.hasFree=true;sftpVolume.free=2048000;sftpVolume.collectedAt=1700000000;
+                auto invalidSftpUsed=sftpVolume;invalidSftpUsed.hasUsed=true;invalidSftpUsed.used=2048000;
+                if(!capacity_values_valid(sftpVolume)||capacity_values_valid(invalidSftpUsed))throw std::runtime_error("SFTP volume must not infer used capacity");
+                capacity=sftpVolume;apply_capacity();
+                if(capacityPanel.bar.Visibility()!=Visibility::Collapsed||capacitySettings.bar.Visibility()!=Visibility::Collapsed||
+                   capacityPanel.summary.Text()!=capacitySettings.summary.Text()||std::wstring(capacityPanel.summary.Text()).find(size_text(sftpVolume.total))==std::wstring::npos||
+                   std::wstring(capacityPanel.summary.Text()).find(size_text(sftpVolume.free))==std::wstring::npos||
+                   std::wstring(capacitySettings.detail.Text()).find(ui::chinese()?L"不是账户配额":L"not account quota")==std::wstring::npos)
+                    throw std::runtime_error("SFTP volume display guessed usage or lost its source distinction");
+                capacity=usedOnly;apply_capacity();
                 auto checkQuotaBoundary=[&](std::string const& payload,uint64_t excess){
                     capacity=parse_capacity(payload);apply_capacity();
                     auto label=std::wstring(capacityPanel.summary.Text());auto settingsLabel=std::wstring(capacitySettings.summary.Text());

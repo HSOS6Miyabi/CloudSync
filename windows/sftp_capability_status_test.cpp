@@ -32,6 +32,19 @@ int main(){
     require(line.size()>512&&line.size()<sftp_status::max_event_bytes&&mapped.size()<4096);
     auto actual=sftp_status::parse(line);
     require(actual&&actual->nativeSession==true&&actual->copyData&&actual->fsync&&actual->statvfs&&!actual->posixRename);
+    require(!existing->volume&&actual->volume&&actual->volume->total==4096000&&actual->volume->available==2048000);
+    sftp_status::VolumeSnapshot snapshot;
+    snapshot.record(actual->volume,7,123,42);
+    auto sample=snapshot.current(7,123);require(sample&&sample->observedAt==42&&sample->volume.available==2048000);
+    require(!snapshot.current(8,123)&&!snapshot.current(7,124)&&!snapshot.current(7,0));
+    snapshot.clear();require(!snapshot.current(7,123));
+    snapshot.record(actual->volume,7,123,42);snapshot.record(existing->volume,7,123,43);require(!snapshot.current(7,123));
+    const auto base=compact.substr(0,compact.size()-1);
+    for(auto fields:{R"(,"capacity_bytes":100,"available_bytes":101})",R"(,"capacity_bytes":100,"available_bytes":2.5})",R"(,"capacity_bytes":9007199254740992,"available_bytes":0})",R"(,"capacity_bytes":100})"}){
+        auto invalid=sftp_status::parse(base+fields);require(invalid&&invalid->statvfs&&!invalid->volume);
+    }
+    auto zero=sftp_status::parse(base+R"(,"capacity_bytes":0,"available_bytes":0})");require(zero&&zero->volume&&zero->volume->total==0);
+    auto noExtension=sftp_status::parse(prefix+R"({"native_session":true,"copy_data":false,"fsync":false,"statvfs":false,"posix_rename":false,"capacity_bytes":100,"available_bytes":50})");require(noExtension&&!noExtension->volume);
     for(bool zh:{false,true}){
         const auto visible=sftp_status::text(*actual,zh);
         require(visible==sftp_status::text(*existing,zh));
