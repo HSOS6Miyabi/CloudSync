@@ -118,6 +118,13 @@ pub(crate) fn same_sftp_canonical(actual:&Path,expected:&Path)->bool{
         _=>false,
     }
 }
+// Two independently authenticated SFTP sessions must report the same
+// normalized canonical scope. A configured lexical alias pair alone is
+// not evidence that their live canonical roots agree.
+pub(crate) fn require_paired_canonical_root(ordinary:&Path,native:&Path)->Result<()>{
+    ensure!(same_sftp_canonical(ordinary,native),"native SFTP paired canonical root differs");
+    Ok(())
+}
 // openssh-sftp-client 0.15.12 advances its local File offset by the
 // requested length even when a legal server READ returns fewer bytes.
 // SeekFrom::Start updates only the client-side offset (no extra wire request).
@@ -491,6 +498,17 @@ mod negotiation_tests{
         assert!(!same_sftp_canonical(Path::new("/volume1/Share"),Path::new("/volume1/share")));
         assert!(!same_sftp_canonical(Path::new("/volume1/share"),Path::new("volume1/share")));
         assert!(!same_sftp_canonical(Path::new("/volume1/../etc"),Path::new("/etc")));
+    }
+    #[test]
+    fn paired_native_canonical_root_requires_agreement_not_alias_choice(){
+        for (ordinary,native) in [("/D:/sftp/课题","d:/sftp/课题/"),("/D:","D:/"),("/volume1/share/课题","/volume1/share/课题/")]{
+            assert!(require_paired_canonical_root(Path::new(ordinary),Path::new(native)).is_ok());
+        }
+        // Both could be individually allowed by an explicit mapping;
+        // they are not interchangeable live canonical observations.
+        for (ordinary,native) in [("/documents/课题","/volume1/share/课题"),("/D:/scope","/E:/scope"),("/D:/Scope","/D:/scope"),("/volume1/share","volume1/share"),("/scope/../other","/other")]{
+            assert!(require_paired_canonical_root(Path::new(ordinary),Path::new(native)).is_err());
+        }
     }
     #[test]
     fn statvfs_geometry_checks_bounds_and_overflow(){

@@ -941,6 +941,10 @@ impl Sftp{
                 let binding=crate::model::digest(session.host_key().context("missing verified native SSH host key")?.0);
                 ensure!(binding==expected_native,"native SFTP paired host identity changed");
                 let client=crate::sftp_native::NativeSftp::open_with_mapped_root(session,control,&root,mapped_root.as_deref())?;
+                // Each session separately checks the configured/mapped root.
+                // Require agreement of the actual canonical observations before
+                // exposing native capabilities, capacity or any native operation.
+                crate::sftp_native::require_paired_canonical_root(&canonical_root,client.canonical_root())?;
                 Ok((client,binding))
             }){
                 Ok((client,binding))=>{
