@@ -36,6 +36,15 @@ impl Mode{
         if self==Self::H3{return req.version(http::Version::HTTP_3)}
         req
     }
+    fn allows_response_version(self,v:http::Version)->bool{
+        match self{
+            Self::H1=>matches!(v,http::Version::HTTP_10|http::Version::HTTP_11),
+            Self::PreferH2=>matches!(v,http::Version::HTTP_10|http::Version::HTTP_11|http::Version::HTTP_2),
+            Self::StrictH2=>v==http::Version::HTTP_2,
+            #[cfg(feature="webdav-http3")]
+            Self::H3=>v==http::Version::HTTP_3,
+        }
+    }
 }
 use crate::trust_binding::TrustSnapshot;
 #[cfg(test)]
@@ -152,14 +161,7 @@ impl ProtocolPlan{
         else{Ok(self.prefs.tcp())}
     }
     pub(super) fn preview_response_version_ok(&self,v:http::Version)->bool{
-        match self.preview_mode(){
-            Ok(Mode::H1)=>matches!(v,http::Version::HTTP_10|http::Version::HTTP_11),
-            Ok(Mode::PreferH2)=>matches!(v,http::Version::HTTP_10|http::Version::HTTP_11|http::Version::HTTP_2),
-            Ok(Mode::StrictH2)=>v==http::Version::HTTP_2,
-            #[cfg(feature="webdav-http3")]
-            Ok(Mode::H3)=>v==http::Version::HTTP_3,
-            Err(_)=>false,
-        }
+        self.preview_mode().is_ok_and(|m|m.allows_response_version(v))
     }
     pub(super) async fn strict_preview_request(&self,method:reqwest013::Method,url:reqwest013::Url)->Result<reqwest013::RequestBuilder>{
         self.check_origin(&url)?;
@@ -182,10 +184,15 @@ impl ProtocolPlan{
         }).await?;
         Ok(mode.request_version(client.request(method,url)))
     }
+    pub(super) fn observed_protocol(&self,v:http::Version)->(&'static str,bool){
+        let (_,actual)=protocol(v);
+        let fallback=if self.prefs.http3{actual!="h3"}else{self.prefs.http2&&actual!="h2"};
+        (actual,fallback)
+    }
     pub(super) fn observe(&self,v:http::Version){
-        let (id,actual)=protocol(v);
+        let (id,_)=protocol(v);
         if self.last.swap(id,Ordering::Relaxed)!=id{
-            let fallback=if self.prefs.http3{actual!="h3"}else{self.prefs.http2&&actual!="h2"};
+            let (actual,fallback)=self.observed_protocol(v);
             println!("WEBDAV HTTP {{\"http2_enabled\":{},\"http3_enabled\":{},\"actual\":\"{}\",\"fallback\":{}}}",self.prefs.http2,self.prefs.http3,actual,fallback);
         }
     }
@@ -210,6 +217,9 @@ impl HttpTransport for ObservedTransport{
         let response=ReqwestTransport::new(client).fetch(req).await;
         let reply=match response{Ok(r)=>r,Err(e) if uncertain_write=>return Err(e.set_permanent()),Err(e)=>return Err(e)};
         self.plan.observe(reply.version());
+        if !mode.allows_response_version(reply.version()){
+            return Err(safe_error("WebDAV response protocol did not match negotiated transport mode"))
+        }
         if uncertain_write&&(reply.status().is_server_error()||reply.status().is_redirection()||matches!(reply.status(),http::StatusCode::REQUEST_TIMEOUT|http::StatusCode::TOO_MANY_REQUESTS)){
             return Err(safe_error("WebDAV write outcome requires verification; no automatic replay"))
         }
@@ -251,5 +261,28 @@ use super::*;
     assert!(!system.trust_binding().1);assert_ne!(system.trust_binding().0,marker);
 }
 #[test]fn actual_version_not_preference(){assert_eq!(protocol(http::Version::HTTP_11).1,"http/1.1");assert_eq!(protocol(http::Version::HTTP_2).1,"h2");assert_eq!(protocol(http::Version::HTTP_3).1,"h3");}
+#[test]fn response_version_enforcement_and_fallback_never_counts_as_h3(){
+    assert!(Mode::H1.allows_response_version(http::Version::HTTP_11));
+    assert!(!Mode::H1.allows_response_version(http::Version::HTTP_2));
+    assert!(Mode::PreferH2.allows_response_version(http::Version::HTTP_11));
+    assert!(Mode::PreferH2.allows_response_version(http::Version::HTTP_2));
+    assert!(!Mode::PreferH2.allows_response_version(http::Version::HTTP_3));
+    assert!(Mode::StrictH2.allows_response_version(http::Version::HTTP_2));
+    assert!(!Mode::StrictH2.allows_response_version(http::Version::HTTP_11));
+    assert!(!Mode::StrictH2.allows_response_version(http::Version::HTTP_3));
+    #[cfg(feature="webdav-http3")]
+    {
+        assert!(Mode::H3.allows_response_version(http::Version::HTTP_3));
+        assert!(!Mode::H3.allows_response_version(http::Version::HTTP_2));
+        assert!(!Mode::H3.allows_response_version(http::Version::HTTP_11));
+    }
+    let h2_plan=ProtocolPlan::new(Prefs{http2:true,http3:false,strict:false},"https://fixture.invalid/dav").unwrap();
+    assert_eq!(h2_plan.observed_protocol(http::Version::HTTP_2),("h2",false));
+    assert_eq!(h2_plan.observed_protocol(http::Version::HTTP_11),("http/1.1",true));
+    let h3_plan=ProtocolPlan::new(Prefs{http2:true,http3:true,strict:false},"https://fixture.invalid/dav").unwrap();
+    assert_eq!(h3_plan.observed_protocol(http::Version::HTTP_3),("h3",false));
+    assert_eq!(h3_plan.observed_protocol(http::Version::HTTP_2),("h2",true));
+    assert_eq!(h3_plan.observed_protocol(http::Version::HTTP_11),("http/1.1",true));
+}
 #[test]fn same_origin_and_write_classification(){let p=ProtocolPlan::new(Prefs::default(),"https://fixture.invalid/dav").unwrap();for invalid in ["http://fixture.invalid/dav","https://fixture.invalid:444/dav","https://other.invalid/dav"]{assert!(p.check_origin(&reqwest013::Url::parse(invalid).unwrap()).is_err())}assert!(p.check_origin(&reqwest013::Url::parse("https://fixture.invalid/dav/sub").unwrap()).is_ok());assert!(read_only(&http::Method::OPTIONS));assert!(!read_only(&http::Method::PUT));assert!(!read_only(&http::Method::from_bytes(b"CLOUDSYNC-REMOVE-EMPTY-COLLECTION").unwrap()));}
 }
