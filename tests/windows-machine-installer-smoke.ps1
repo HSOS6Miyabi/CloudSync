@@ -13,7 +13,11 @@ param(
  [Parameter(ParameterSetName='Machine')][ValidateSet('english','chinesesimplified')][string]$Language='english',
  [Parameter(ParameterSetName='Machine')][string]$UpgradeFrom,
  [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$UpgradeFromSHA256,
- [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle
+ [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle,
+ [Parameter(ParameterSetName='Machine')][switch]$FreshInstalledBasic,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$FreshAgentSHA256,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$FreshDesktopSHA256,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$FreshHelperSHA256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -309,6 +313,7 @@ if($SelfTest){
  }
  Write-Output "PASS $passed synthetic admission/snapshot/census/source-order checks; no registry or setup operations";exit 0
 }
+if($FreshInstalledBasic -and (!$CloudFilesLifecycle -or $UpgradeFrom -or $UpgradeFromSHA256 -or !$FreshAgentSHA256 -or !$FreshDesktopSHA256 -or !$FreshHelperSHA256)){throw 'Fresh initial-only scope requires installed CF lifecycle and no upgrade baseline'}
 # Deliberately refuse ordinary development machines. A separately reviewed clean
 # interactive VM run is needed for the full real lifecycle fixture.
 if(!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted'){throw 'Only disposable GitHub-hosted Windows runner allowed by this smoke'}
@@ -447,6 +452,12 @@ try{
   Write-Output "CS_UPGRADE old=$($versions.old) new=$($versions.new) language=$Language agent_changed=true"
  }
  if(!$installed.marker -or $installed.installDirectory -ine $install -or !$installed.generation -or $installed.pending -or $installed.removal -or !$installed.uninstallEntry -or !$installed.shortcut -or !$installed.desktopShortcut -or !$installed.admissionLock -or $installed.currentUserSettingsPresent){throw 'Machine ownership contract not satisfied'}
+ if($FreshInstalledBasic){
+  if($setupItem.Name -cnotmatch '^CloudSync-Setup-([0-9]+\.[0-9]+\.[0-9]+)-(x64|arm64)\.exe$'){throw 'Initial package version unavailable'}
+  if($installed.displayVersion -cne $Matches[1] -or $installed.setupLanguage -cne $Language){throw 'Initial package version or language mismatch'}
+  $helperPin=File-Pin (Join-Path $install 'nwafu-captcha.exe')
+  if(!$helperPin -or $helperPin.sha256 -ine $FreshHelperSHA256 -or !$installed.files['cloudsync.exe'] -or $installed.files['cloudsync.exe'].sha256 -ine $FreshAgentSHA256 -or !$installed.files['CloudSyncDesktop.exe'] -or $installed.files['CloudSyncDesktop.exe'].sha256 -ine $FreshDesktopSHA256){throw 'Installed initial binary closure differs'}
+ }
  if(!$installed.generationManifest -or $installed.generationManifest.sha256 -ine $installed.generation){throw 'Generation marker/manifest mismatch'}
  foreach($id in $ids){$leaf=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};$expected=Join-Path $install "shell-generations\$($installed.generation)\$leaf";if($installed.com[$id] -ine $expected -or !(File-Pin $expected)){throw 'COM generation mismatch'}}
  if($publisher){
@@ -462,6 +473,7 @@ try{
  # a held real admission lock and not terminate processes or change machine
  # state; a later same-artifact reinstallation is not a distinct-generation
  # Explorer-loaded upgrade and is reported separately.
+ if(!$FreshInstalledBasic){
  Assert-MaintenanceDenied 'reinstall' $installed
  $log=Join-Path $EvidenceDirectory 'reinstall.log'
  if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Original setup changed'}
@@ -478,6 +490,7 @@ try{
  $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
  Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
  Assert-SnapshotEqual $installed (Snapshot) 'reinstalled read-only census'
+ }
  $cfProof=$null
  if($CloudFilesLifecycle){
   . "$PSScriptRoot/windows-machine-installed-cf-lifecycle.ps1"
@@ -491,11 +504,12 @@ try{
     Save-Evidence 'root-refusal-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='exact root/witness census'})
     $protectedAfter=Snapshot;Save-Evidence 'machine-after-root-refusal.json' $protectedAfter
     Assert-SnapshotEqual $protectedBefore $protectedAfter 'actual registered-root refusal'
-  }
+  } -FreshBasic:$FreshInstalledBasic
   $installed=Snapshot;Save-Evidence 'machine-after-cf-detach.json' $installed
  }
  # Real admission lock; not a simulated CF root. Product must refuse removal
  # without mutating fixed app files, marker, COM and shortcuts.
+ if(!$FreshInstalledBasic){
  $lock=[IO.File]::Open((Join-Path $data 'MachineRegistrationV1\admission.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
  try{
   $lock.Lock(0,1);$log=Join-Path $EvidenceDirectory 'uninstall-busy.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($setupArgs+@("/LOG=$log")) 'uninstall-locked'
@@ -505,6 +519,7 @@ try{
   Save-Evidence 'uninstall-denial-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='exclusive admission denial'})
  }finally{$lock.Dispose()}
  Assert-SnapshotEqual $installed (Snapshot) 'admission refusal';Save-Evidence 'machine-after-denial.json' (Snapshot)
+ }
  $log=Join-Path $EvidenceDirectory 'uninstall.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($setupArgs+@("/LOG=$log")) 'uninstall'
  if($code -ne 0){throw "Uninstall exit $code; preserve evidence, no restart"}
  $after=Snapshot;Save-Evidence 'machine-after.json' $after
@@ -517,6 +532,7 @@ try{
   foreach($r in $cfProof.PreservedFiles){Assert-SnapshotEqual $r.Pin (File-Pin $r.Path) 'post-uninstall fixture bytes'}
   Save-Evidence 'machine-final-cf-data-preserved.json' ([ordered]@{root=$rootFinal;leaf=$leafFinal;preservedFiles=$cfProof.PreservedFiles;fixture=$cfProof.Fixture;noDeletion=$true})
  }
- if($CloudFilesLifecycle){Write-Output 'PASS installed machine CF lifecycle: real root/leaf, witness-only refusal, own detach bytes, admission lock refusal and normal removal. Loaded distinct-generation Explorer and interactive cancel remain separate release gates.'}
+ if($FreshInstalledBasic){Write-Output 'PASS initial installed CLI CF lifecycle: normal first install, own local loopback root and online-only leaf, restored bytes/IDs, normal detach and uninstall; desktop UI startup not exercised.'}
+ elseif($CloudFilesLifecycle){Write-Output 'PASS installed machine CF lifecycle: real root/leaf, witness-only refusal, own detach bytes, admission lock refusal and normal removal. Loaded distinct-generation Explorer and interactive cancel remain separate release gates.'}
  else{Write-Output 'PASS machine smoke only: fixed global install, same-generation reinstall, real census, admission refusals unchanged, normal removal. NOT full release acceptance.'}
 }finally{$machine.Dispose();$user.Dispose()}
