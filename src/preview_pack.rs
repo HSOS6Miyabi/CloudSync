@@ -431,6 +431,46 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
   fn publish_manifest(&self,_:u64,_:&[u8])->Result<()>{anyhow::bail!("read-only viewport")}
   fn read_manifest(&self,g:u64)->Result<Vec<u8>>{self.check()?;ensure!(g==self.generation,"wrong viewport generation");self.sealed.borrow_mut().take().context("viewport manifest already consumed")}
  }
+ // Preflight both the transport memo and retained decoded preview batch. The
+ // current renderer writes Raw, but authenticated older/provider records may
+ // carry a transform. Do not infer their decoded size from the stored span.
+ fn account_viewport_record_bytes(stored:&mut u64,decoded:&mut u64,e:&immutable_pack::Entry)->Result<()> {
+  let next_stored=stored.checked_add(e.stored_len).context("viewport bytes overflow")?;
+  ensure!(next_stored<=8*1024*1024,"viewport range bytes limit");
+  let next_decoded=decoded.checked_add(e.identity.plain_len).context("viewport decoded bytes overflow")?;
+  ensure!(next_decoded<=8*1024*1024,"viewport decoded bytes limit");
+  *stored=next_stored;*decoded=next_decoded;Ok(())
+ }
+ #[test]
+ fn viewport_preflight_limits_mixed_record_decoded_bytes_without_allocating()->Result<()> {
+  const MIB:u64=1024*1024;
+  let record=|format,stored_len,plain_len|immutable_pack::Entry{
+   identity:immutable_pack::Identity{logical_id:"a".repeat(64),source_version:"b".repeat(64),logical_revision:1,
+    binding_id:"c".repeat(64),directory_id:"d".repeat(64),policy_revision:1,domain:Domain::Preview,format,encrypted:true,
+    key_version:Some(1),plain_len,plain_digest:"e".repeat(64)},placement:Placement{parent_id:"f".repeat(64),temperature:1},
+   pack_id:"1".repeat(64),offset:0,stored_len,stored_digest:"2".repeat(64),
+  };
+  // Synthetic authenticated-metadata shape only; no record content allocated.
+  let (mut stored,mut decoded)=(0,0);
+  account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Raw,MIB/2+32,MIB/2))?;
+  account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Zstd,4096,15*MIB/2))?;
+  assert_eq!((stored,decoded),(MIB/2+32+4096,8*MIB));
+  let prior=(stored,decoded);
+  assert!(account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Gzip,64,1)).is_err());
+  assert_eq!((stored,decoded),prior);
+  let (mut stored,mut decoded)=(0,0);
+  for _ in 0..16 {account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Raw,MIB/2,MIB/2-32))?;}
+  assert_eq!(stored,8*MIB);
+  assert!(account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Raw,1,1)).is_err());
+  assert_eq!((stored,decoded),(8*MIB,8*MIB-16*32));
+  let (mut stored,mut decoded)=(0,u64::MAX);
+  assert!(account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Gzip,1,1)).is_err());
+  assert_eq!((stored,decoded),(0,u64::MAX));
+  let (mut stored,mut decoded)=(u64::MAX,0);
+  assert!(account_viewport_record_bytes(&mut stored,&mut decoded,&record(Format::Raw,1,1)).is_err());
+  assert_eq!((stored,decoded),(u64::MAX,0));
+  Ok(())
+ }
  pub fn read_preview_batch(store:&impl PackStore,index:&impl AuthorizedPreviewIndex,tickets:&[&PreviewTicket],generation:u64,codec:&impl RecordCodec)->Result<BTreeMap<String,Preview>>{
   use std::collections::BTreeSet;
   ensure!(!tickets.is_empty()&&tickets.len()<=128&&generation>0,"invalid viewport batch");
@@ -439,12 +479,12 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
   let worker_references=tickets.iter().map(|t|worker_reference(index,t)).collect::<Result<Vec<_>>>()?;
   let sealed=store.read_manifest(generation)?;ensure!(sealed.len()<=16*1024*1024+65536,"viewport manifest bound");
   let mut memo=ReadMemo{store,index,tickets,worker_references,generation,sealed:std::cell::RefCell::new(Some(sealed)),ranges:std::cell::RefCell::new(BTreeMap::new())};let verified=immutable_pack::verify_manifest(&memo,binding,generation,codec)?;let m=verified.manifest();ensure!(memo.sealed.borrow().is_none(),"viewport manifest not consumed");
-  let mut by_pack=BTreeMap::<String,Vec<(u64,u64)>>::new();let mut bytes=0u64;
+  let mut by_pack=BTreeMap::<String,Vec<(u64,u64)>>::new();let(mut bytes,mut decoded_bytes)=(0u64,0u64);
   for (i,t) in tickets.iter().enumerate(){let c=&t.current;let e=m.entries.get(&format!("preview:{}",c.logical_id)).context("no current viewport preview")?;
    ensure!(e.identity.source_version==source_identity_with_worker_reference(t,memo.worker_references[i])?&&e.identity.binding_id==*binding&&e.identity.directory_id==c.directory_id&&e.placement.parent_id==c.parent_id&&e.identity.policy_revision==c.policy_revision&&e.identity.domain==Domain::Preview&&e.identity.encrypted&&e.identity.key_version==Some(c.key_version),"viewport preview version/scope mismatch");
    let p=m.packs.get(&e.pack_id).context("viewport pack missing")?;ensure!(p.domain==Domain::Preview&&p.len<=1024*1024&&e.stored_len>0&&e.offset.checked_add(e.stored_len).is_some_and(|x|x<=p.payload_len),"viewport range invalid");
    ensure!(store.permits_selected_record_v1(e,p),"viewport selected record not authorized");
-   bytes=bytes.checked_add(e.stored_len).context("viewport bytes overflow")?;ensure!(bytes<=8*1024*1024,"viewport range bytes limit");by_pack.entry(e.pack_id.clone()).or_default().push((e.offset,e.stored_len));
+   account_viewport_record_bytes(&mut bytes,&mut decoded_bytes,e)?;by_pack.entry(e.pack_id.clone()).or_default().push((e.offset,e.stored_len));
   }
   for (id,mut ranges)in by_pack{ranges.sort_unstable();let p=m.packs.get(&id).context("viewport pack missing")?;let mut cursor=0;
    while cursor<ranges.len(){let first=cursor;let start=ranges[cursor].0;let mut end=start.checked_add(ranges[cursor].1).context("range overflow")?;cursor+=1;
