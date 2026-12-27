@@ -1,0 +1,76 @@
+name: B2 hosted Chinese idle retirement diagnostic
+on:
+  push:
+    branches: [diagnostic/b2-idle-5880252]
+permissions:
+  contents: read
+jobs:
+  idle:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/diagnostic/b2-idle-5880252'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: X64
+            cmake: x64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            arch: ARM64
+            cmake: ARM64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require exact disposable runner and isolated source closure
+        shell: pwsh
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne $env:EXPECTED_ARCH) { throw 'Hosted Windows runner required' }
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or
+              (git rev-parse HEAD^) -cne '5880252682eeb3da6c2f5f25a9c10cdde543e2e8') { throw 'Unexpected diagnostic revision' }
+          $want=@('.github/workflows/b2-hosted-idle-diagnostic.yml','src/cloud_windows.rs','windows/main.cpp')
+          $actual=@(git diff --name-only HEAD^ HEAD)
+          if ($actual.Count -ne $want.Count -or @(Compare-Object $actual $want).Count -ne 0 -or
+              @(git status --porcelain).Count -ne 0) { throw 'Unexpected diagnostic source closure' }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
+      - run: cmake --build windows/build --config Release --parallel
+      - name: Build normal paired agent with WebDAV H3
+        run: cargo build --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+      - name: Require shipping transport capabilities
+        shell: pwsh
+        run: |
+          . ./windows/installer/Assert-TransportCapabilities.ps1
+          Assert-ShippingTransportAgent (Resolve-Path target/${{ matrix.target }}/release/cloudsync.exe).Path
+          Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
+      - name: Qualify exact fresh same-volume Cloud Filter absence
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+          CS_RETIRE_CF_FIXTURE: '1'
+        run: |
+          $case='cloud::windows::hosted_retirement_cf_volume_lifecycle'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $output=@(cargo test --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3 --lib -- $case --ignored --exact --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+          $code=$LASTEXITCODE
+          $output | Write-Output
+          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or
+              @($output -cmatch 'RETIREMENT_CF_VOLUME_VERIFIED$').Count -ne 1 -or
+              @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) { throw 'Missing owned ordinary-directory absence proof' }
+      - name: Recheck only previously failed Chinese idle removal
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected idle -Language zh-CN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
