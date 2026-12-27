@@ -1234,7 +1234,12 @@ impl Direct {
 
         if self.store.is_webdav() && expected_remote.is_some() {
             self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
-            anyhow::bail!("Direct WebDAV bidirectional replacement requires provider-qualified atomic destination replacement; both versions preserved");
+            println!("SYNC CONFLICT {}", serde_json::json!({
+                "path": path,
+                "kind": "webdav_atomic_replacement_unsupported",
+                "resolution": "preserved_both"
+            }));
+            return Ok((false, false));
         }
         self.ensure_remote_ancestors(&remote_key, false)?;
 
