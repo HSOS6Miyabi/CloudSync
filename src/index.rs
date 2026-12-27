@@ -461,7 +461,7 @@ impl Index{
         ensure!(saved.request==*q,"restore operation identifier reused");
         saved.request.verify_mutation(&saved.mutation)?;
         let entry:Entry=serde_json::from_str(&ack)?;
-        ensure!(json(&entry)?==ack&&entry.valid()&&entry.same(&saved.mutation.entry)&&entry.revision>=saved.mutation.basis,
+        ensure!(json(&entry)?==ack&&entry.file_key.is_empty()&&entry.valid()&&entry.same(&saved.mutation.entry)&&entry.revision>=saved.mutation.basis&&entry.revision<=self.seq()?,
             "restore acknowledgement does not match its recorded mutation");
         Ok(Some((saved.mutation.path,entry)))
     }
