@@ -98,7 +98,13 @@ fn covers(parent: &str, path: &str) -> bool {
 }
 
 fn is_guarded(prefixes: &BTreeSet<String>, path: &str) -> bool {
-    prefixes.iter().any(|g| covers(g, path))
+    // covers admits exactly the empty root, equal path, or a prefix
+    // ending just before '/'. Enumerate those ancestors instead of scanning
+    // every protected/conflict entry for every observed file. No folding or
+    // normalization: preserve the original case-sensitive path semantics.
+    prefixes.contains("")
+        || prefixes.contains(path)
+        || path.match_indices('/').any(|(i, _)| prefixes.contains(&path[..i]))
 }
 
 const BIDIR_PENDING_READ: &str = "SELECT op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path
@@ -2255,6 +2261,48 @@ mod tests {
         assert_eq!(db.query_row("SELECT value FROM meta WHERE key='unrelated'",[],|r|r.get::<_,String>(0))?,"retain");
         assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?,"ok");
         Ok(())
+    }
+
+    #[test]
+    fn guarded_ancestor_lookup_matches_existing_prefix_predicate() {
+        let old = |prefixes: &BTreeSet<String>, path: &str| {
+            prefixes.iter().any(|g| covers(g, path))
+        };
+        let mut guards = BTreeSet::new();
+        for i in 0..4096 {
+            guards.insert(format!("root-{i:04}/保护/child"));
+        }
+        for g in ["a","a/b","a//b","a/","/","Case","é/羊","literal\\backslash","trailing/"] {
+            guards.insert(g.to_owned());
+        }
+        let mut paths = ["","a","ab","a/b","a/b/c","a//b","a//b/c","a/c","a/","a//",
+            "/","//","/name","Case","Case/file","case","case/file","é/羊","é/羊/子",
+            "e\u{301}/羊","é/羊suffix","literal\\backslash","literal\\backslash/x",
+            "literal/backslash","trailing","trailing/","trailing//x"]
+            .into_iter().map(str::to_owned).collect::<Vec<_>>();
+        for i in 0..1024 {
+            paths.push(format!("root-{i:04}/保护/child"));
+            paths.push(format!("root-{i:04}/保护/child/λ"));
+            paths.push(format!("root-{i:04}/保护/childish"));
+            paths.push(format!("absent-{i:04}/保护/child"));
+        }
+        for path in &paths {
+            assert_eq!(is_guarded(&guards,path),old(&guards,path),"{path:?}");
+        }
+        guards.insert(String::new());
+        for path in &paths {
+            assert!(is_guarded(&guards,path)&&old(&guards,path));
+        }
+        guards.clear();
+        for path in &paths {
+            assert!(!is_guarded(&guards,path)&&!old(&guards,path));
+        }
+        // Direct uses mutable guard sets between operations. Every invocation
+        // observes current membership, without caching stale booleans.
+        guards.insert("a".into());
+        assert!(is_guarded(&guards,"a/child"));
+        guards.remove("a");
+        assert!(!is_guarded(&guards,"a/child"));
     }
 
     #[test]
