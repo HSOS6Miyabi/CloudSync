@@ -297,14 +297,17 @@ CF_FS_METADATA metadata(int64_t size){
 }
 }
 extern "C" {
-void cs_report_hydration_progress(uint64_t completed,uint64_t total_hint){
-    if(!g_hydration_tls.active)return;
+int32_t cs_report_hydration_progress_result(uint64_t completed,uint64_t total_hint){
+    if(!g_hydration_tls.active)return S_FALSE;
     const int64_t denom=g_hydration_tls.file_size>0?g_hydration_tls.file_size:static_cast<int64_t>(total_hint);
-    if(denom<=0)return;
+    if(denom<=0)return S_FALSE;
     LARGE_INTEGER tot{},comp{};
     tot.QuadPart=denom;
     comp.QuadPart=std::clamp<int64_t>(static_cast<int64_t>(std::min<uint64_t>(completed,static_cast<uint64_t>(INT64_MAX))),0,denom);
-    CfReportProviderProgress(g_hydration_tls.connection,g_hydration_tls.transfer,tot,comp);
+    return CfReportProviderProgress(g_hydration_tls.connection,g_hydration_tls.transfer,tot,comp);
+}
+void cs_report_hydration_progress(uint64_t completed,uint64_t total_hint){
+    (void)cs_report_hydration_progress_result(completed,total_hint);
 }
 int32_t cs_usn_open(const wchar_t* root,void** handle,uint64_t* volume,uint64_t* root_id){
     *handle=nullptr;
