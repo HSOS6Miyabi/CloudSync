@@ -2228,3 +2228,92 @@ mod direct_shard_borrowed_text_tests{
         Ok(())
     }
 }
+#[cfg(test)]
+mod direct_task_f_safety_and_bench_tests{
+    use super::*;
+    #[test]
+    fn direct_real_local_shard_publish_fault_retains_dirty_and_reopen_recovers()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        for p in [&root,&remote]{fs::create_dir(p)?;}
+        fs::write(root.join("alpha.bin"),b"alpha-v1")?;
+        fs::write(root.join("beta.bin"),b"beta-v1")?;
+        let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().context("fixture path")?.into())]),credentials:Default::default()};
+        let mut d=Direct::open(&root,&state,&cfg,true,false,true)?;
+        d.sync(true)?;
+        let shard_a=model::prefix("alpha.bin") as i64;
+        let shard_b=model::prefix("beta.bin") as i64;
+        let dirty_count=|c:&Connection|->rusqlite::Result<i64>{c.query_row("SELECT COUNT(*) FROM direct_dirty",[],|r|r.get(0))};
+        assert_eq!(dirty_count(&d.db.db)?,0,"initial sync left dirty shards");
+        let shard_a_path=remote.join(format!(".cloudsync-direct/index/{:02x}.sqlite",shard_a));
+        let prior_shard_a=fs::read(&shard_a_path)?;
+        fs::write(root.join("alpha.bin"),b"alpha-v2-updated")?;
+        fs::write(root.join("beta.bin"),b"beta-v2-updated")?;
+        fs::remove_file(&shard_a_path)?;
+        fs::create_dir(&shard_a_path)?;
+        fs::write(shard_a_path.join("blocker"),b"obstacle")?;
+        let err=d.sync(true).expect_err("shard publication unexpectedly succeeded over directory obstacle");
+        let _=err;
+        let still_dirty:bool=d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM direct_dirty WHERE shard=?1)",[shard_a],|r|r.get(0))?;
+        assert!(still_dirty,"failed shard publication falsely cleared direct_dirty");
+        drop(d);
+        fs::remove_dir_all(&shard_a_path)?;
+        fs::write(&shard_a_path,&prior_shard_a)?;
+        let mut reopened=Direct::open(&root,&state,&cfg,false,false,true)?;
+        reopened.sync(true)?;
+        assert_eq!(dirty_count(&reopened.db.db)?,0,"reopened sync did not clear recovered dirty shards");
+        for shard in [shard_a,shard_b]{
+            let p=remote.join(format!(".cloudsync-direct/index/{:02x}.sqlite",shard));
+            let db=Connection::open_with_flags(&p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?,"ok");
+        }
+        assert_eq!(fs::read(remote.join("files/alpha.bin"))?,b"alpha-v2-updated");
+        assert_eq!(fs::read(remote.join("files/beta.bin"))?,b"beta-v2-updated");
+        println!("DIRECT_REAL_LOCAL_PUBLISH_FAULT_RECOVERY_PASS shard_a={shard_a} shard_b={shard_b}");
+        Ok(())
+    }
+    #[test]
+    #[ignore]
+    fn direct_real_local_fixed_1000_files_benchmark()->Result<()>{
+        use sha2::{Digest,Sha256};
+        const RUNS:usize=3;
+        const N:usize=1000;
+        let mut walls=Vec::with_capacity(RUNS);
+        let mut index_bytes_list=Vec::with_capacity(RUNS);
+        let mut shard_counts=Vec::with_capacity(RUNS);
+        for run in 1..=RUNS{
+            let t=tempfile::tempdir()?;
+            let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+            for p in [&root,&remote]{fs::create_dir(p)?;}
+            let mut concat=Sha256::new();
+            let mut file_bytes=0u64;
+            for i in 0..N{
+                let name=format!("item-{i:05}.bin");
+                let payload=Sha256::digest(format!("direct-benchmark-v1:{i:05}").as_bytes());
+                concat.update(payload.as_slice());
+                fs::write(root.join(&name),payload.as_slice())?;
+                file_bytes+=payload.len() as u64;
+            }
+            ensure!(format!("{:x}",concat.finalize())=="1cc7c23baf6ef6799380fc57ebfbcc294874cbf681a0be4131e0c04ad26d8a04","benchmark dataset hash mismatch");
+            let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().context("fixture path")?.into())]),credentials:Default::default()};
+            let mut d=Direct::open(&root,&state,&cfg,true,false,true)?;
+            let start=std::time::Instant::now();
+            d.sync(true)?;
+            let wall_us=start.elapsed().as_micros();
+            let idx_dir=remote.join(".cloudsync-direct/index");
+            let mut shards=0usize;let mut idx_bytes=0u64;
+            for entry in fs::read_dir(&idx_dir)?{
+                let e=entry?;
+                if e.path().extension().and_then(|s|s.to_str())==Some("sqlite"){
+                    shards+=1;idx_bytes+=e.metadata()?.len();
+                }
+            }
+            walls.push(wall_us);index_bytes_list.push(idx_bytes);shard_counts.push(shards);
+            println!("DIRECT_REAL_BENCH_RUN run={run} files={N} shards={shards} wall_us={wall_us} file_bytes={file_bytes} index_bytes={idx_bytes}");
+        }
+        walls.sort_unstable();
+        println!("DIRECT_REAL_BENCH_SUMMARY runs={RUNS} files={N} shards={} min_wall_us={} median_wall_us={} max_wall_us={} index_bytes={}",
+            shard_counts[0],walls[0],walls[RUNS/2],walls[RUNS-1],index_bytes_list[0]);
+        Ok(())
+    }
+}

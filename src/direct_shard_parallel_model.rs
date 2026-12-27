@@ -497,3 +497,33 @@ fn bounded_ordered_dummy_publish_fault_and_unacknowledged_reopen_match_serial()-
     println!("DIRECT_ORDERED_DUMMY_MODEL_PASS fault_cases=2 serial_match=2 later_build_before_fault=2 natural_reopen=2 no_real_store=true");
     Ok(())
 }
+#[test]
+fn generation_fenced_ack_retains_dirty_when_generation_advances()->Result<()>{
+    let t=tempfile::tempdir()?;
+    let catalog=t.path().join("gen-catalog.sqlite");
+    let mut cat=ordered_db(&catalog)?;
+    {
+        let tx=cat.transaction()?;
+        tx.execute_batch("CREATE TABLE direct_dirty_gen(shard INTEGER PRIMARY KEY, generation INTEGER NOT NULL);")?;
+        tx.execute("INSERT INTO direct_dirty_gen VALUES(1, 10),(2, 20)",[])?;
+        tx.commit()?;
+    }
+    let snap_1:i64=cat.query_row("SELECT generation FROM direct_dirty_gen WHERE shard=1",[],|r|r.get(0))?;
+    let snap_2:i64=cat.query_row("SELECT generation FROM direct_dirty_gen WHERE shard=2",[],|r|r.get(0))?;
+    cat.execute("UPDATE direct_dirty_gen SET generation=generation+1 WHERE shard=2",[])?;
+    let cleared_1=cat.execute("DELETE FROM direct_dirty_gen WHERE shard=?1 AND generation=?2",params![1i64,snap_1])?;
+    let cleared_2=cat.execute("DELETE FROM direct_dirty_gen WHERE shard=?1 AND generation=?2",params![2i64,snap_2])?;
+    ensure!(cleared_1==1,"matching generation did not clear dirty shard");
+    ensure!(cleared_2==0,"stale generation falsely cleared dirty shard");
+    drop(cat);
+    let cat=ordered_db(&catalog)?;
+    let remaining:Vec<(i64,i64)>=cat.prepare("SELECT shard,generation FROM direct_dirty_gen ORDER BY shard")?
+        .query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    ensure!(remaining==vec![(2,21)],"remaining dirty generation mismatch after reopen");
+    let cleared_2_fresh=cat.execute("DELETE FROM direct_dirty_gen WHERE shard=?1 AND generation=?2",params![2i64,21i64])?;
+    ensure!(cleared_2_fresh==1,"fresh generation did not clear dirty shard");
+    let final_count:i64=cat.query_row("SELECT COUNT(*) FROM direct_dirty_gen",[],|r|r.get(0))?;
+    ensure!(final_count==0,"dirty table not empty after fresh generation ack");
+    println!("DIRECT_GENERATION_FENCE_MODEL_PASS matched_cleared=1 stale_retained=1 reopen_recovered=1");
+    Ok(())
+}
