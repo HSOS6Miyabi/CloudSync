@@ -156,6 +156,10 @@ enum ManagedLocalCommand{
         /// Publish encrypted previews of fully resident files after this pass only.
         #[arg(long)]publish_previews:bool,
     },
+    /// Read an already published encrypted thumbnail, never hydrate or render a source.
+    Preview{#[arg(long)]path:String},
+    /// Report packed preview capabilities for this authenticated session.
+    PreviewCapabilities,
     /// Publish a real local file from the workspace at an expected generation.
     Put{#[arg(long)]path:String,#[arg(long)]expected:u64},
     /// Materialize a current file without overwriting a differing local file.
@@ -179,6 +183,7 @@ impl ManagedLocalCommand{
             Self::Init{workspace,repository,compression,content_crypt}=>Action::Init{workspace:workspace.clone(),repository:repository.clone(),compression:match compression{ManagedCompression::Raw=>Compression::Raw,ManagedCompression::Gzip=>Compression::Gzip,ManagedCompression::Zstd=>Compression::Zstd},content_crypt:*content_crypt},
             Self::Attach{workspace,repository}=>Action::Attach{workspace:workspace.clone(),repository:repository.clone()},
             Self::List=>Action::List,
+            Self::Preview{..}|Self::PreviewCapabilities=>unreachable!("handled as read-only managed preview query"),
             Self::SyncOnce{publish_previews}=>if *publish_previews{Action::SyncOnceWithPreviews}else{Action::SyncOnce},
             Self::Put{path,expected}=>Action::Put{path:path.clone(),expected:*expected},
             Self::Get{path}=>Action::Get{path:path.clone()},
@@ -373,7 +378,11 @@ fn run()->Result<()>{
     }
     #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
-        let out=cloudsync::managed_local_profile::run(state,command.action())?;
+        let out=match command{
+            ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.read_packed_preview_json(path)?,
+            ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
+            other=>cloudsync::managed_local_profile::run(state,other.action())?,
+        };
         println!("{}",serde_json::to_string(&out)?);
         return Ok(());
     }
@@ -786,4 +795,15 @@ fn run()->Result<()>{
             Ok(())
         }
     }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_local_cold_preview_commands_parse_without_changing_sync_contract(){
+ let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","preview","--path","Projects/Docs/file.pdf"]).unwrap();
+ assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::Preview{path},..} if path=="Projects/Docs/file.pdf"));
+ let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","preview-capabilities"]).unwrap();
+ assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::PreviewCapabilities,..}));
+ let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","sync-once"]).unwrap();
+ assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::SyncOnce{publish_previews:false},..}));
 }
