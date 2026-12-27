@@ -256,7 +256,7 @@ impl ManagedSession {
             install_parent, profile_name, grant, package_generation, budgets)?;
         boundary.checked_facts()?;
         let host = deployment.host(gate.clone())?;
-        self.preview_worker = Some(Box::new(host));
+        self.bind_gated_preview_host(Box::new(host), &gate)?;
         Ok(ManagedNativePreviewActivation { session: self, gate, _deployment: deployment })
     }
     pub fn open_with_preview_host(
@@ -274,9 +274,22 @@ impl ManagedSession {
     ) -> Result<Self> {
         ensure!(gate.is_active(), "managed preview session gate already revoked");
         let mut session = Self::open(state)?;
-        session.preview_worker = Some(host);
-        session.preview_gate = Some((gate, crate::immutable_pack::ObservedPreviewAuthority::default()));
+        session.bind_gated_preview_host(host, &gate)?;
         Ok(session)
+    }
+    /// Both explicit host entrypoints must share the same observed gate for
+    /// renderer publication and the session's preview read/status routes.
+    /// Ordinary ungated content synchronization remains independent.
+    fn bind_gated_preview_host(
+        &mut self,
+        host: Box<dyn resident_owner::ResidentPreviewHost>,
+        gate: &resident_owner::RevocationGate,
+    ) -> Result<()> {
+        ensure!(self.preview_worker.is_none() && self.preview_gate.is_none() && gate.is_active(),
+            "managed preview session gate or host unavailable");
+        self.preview_worker = Some(host);
+        self.preview_gate = Some((gate.clone(), crate::immutable_pack::ObservedPreviewAuthority::default()));
+        Ok(())
     }
     fn preview_gate_active(&self) -> bool {
         self.preview_gate
