@@ -252,9 +252,10 @@ fn joint_generation(root:&Path)->Result<Option<[u8;16]>>{
 /// Snapshot taken before the actual Native policy operation. A rule change
 /// alone cannot authorize a clear; this item was physically excluded and its
 /// previous custom ID1 was positively observed in this exact registration.
+#[derive(Clone)]
 pub(crate) struct NativeReincludeCandidate{
     root:std::path::PathBuf,path:std::path::PathBuf,relative:String,generation:[u8;16],
-    root_id:(u64,u64),physical:(u64,u64),prior:Vec<CustomStateEntry>,next_rules:Vec<u8>,
+    root_id:(u64,u64),physical:(u64,u64),prior:Vec<CustomStateEntry>,next_rules:Vec<u8>,failure:Option<(String,Option<Entry>)>,
 }
 pub(crate) struct NativeReincludeGuard<'a>{
     prior:&'a NativeReincludeCandidate,state:std::path::PathBuf,raw:Vec<u8>,
@@ -282,11 +283,42 @@ impl NativeReincludeCandidate{
         let prior=shell_read_item_properties(path).ok()?.custom_states;
         if prior.first().is_none_or(|v|v.id!=1||!v.icon_reference.ends_with(",-231"))||
             joint_generation(root).ok()??!=generation||split_file_identity(root)!=Some(root_id)||split_file_identity(path)!=Some(physical){return None}
-        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior,next_rules:serde_json::to_vec(next).ok()?})
+        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior,next_rules:serde_json::to_vec(next).ok()?,failure:None})
     }
+    /// Capture the actual file that failed, before any later retry. The original
+    /// scan's key must still name this physical item; no path-only failure.
+    pub(crate) fn capture_failure(root:&Path,path:&Path,relative:&str,file_key:&str,cause:&str,rules:&crate::exclusions::Rules)->Option<Self>{
+        if !valid_path(relative)||rules.excludes(relative)||file_key.is_empty()||cause.is_empty()||root.join(relative)!=path||file_id(path).ok()?.as_str()!=file_key{return None}
+        let generation=joint_generation(root).ok()??;let root_id=split_file_identity(root)?;let physical=split_file_identity(path)?;
+        let meta=std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file()||meta.file_type().is_symlink()||physical.0!=root_id.0{return None}
+        if let Some(d)=details(path).ok()?{if d.pin==PIN_EXCLUDED||parse(&d.identity).ok().is_none_or(|id|id.path!=relative){return None}}
+        if joint_generation(root).ok()??!=generation||split_file_identity(path)!=Some(physical)||split_file_identity(root)!=Some(root_id){return None}
+        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior:Vec::new(),
+            next_rules:serde_json::to_vec(rules).ok()?,failure:Some((cause.into(),None))})
+    }
+    /// Called only by the real upload branch after the server's commit response,
+    /// native mark and the local reconciled baseline have all succeeded.
+    pub(crate) fn commit_failure(&mut self,original:&Entry,committed:&Entry,observed:&Entry)->bool{
+        let Some((_,prior_commit))=&self.failure else{return false};
+        if prior_commit.is_some()||original.kind!="file"||committed.kind!="file"||!committed.valid()||committed.object_id.is_empty()||committed.revision==0||
+           !committed.same(original)||!committed.same(observed)||observed.file_key!=original.file_key||
+           file_id(&self.path).ok().as_deref()!=Some(original.file_key.as_str())||split_file_identity(&self.path)!=Some(self.physical)||
+           joint_generation(&self.root).ok().flatten()!=Some(self.generation)||split_file_identity(&self.root)!=Some(self.root_id){return false}
+        let Some(d)=details(&self.path).ok().flatten() else{return false};
+        if d.state!=1||d.pin==PIN_EXCLUDED||parse(&d.identity).ok().is_none_or(|id|id.path!=self.relative||id.entry.wire()!=committed.wire()){return false}
+        let Ok(p)=shell_read_item_properties(&self.path)else{return false};
+        if !p.custom_states.iter().any(|v|v.id==2&&v.icon_reference.ends_with(",-232")){return false}
+        self.prior=p.custom_states;
+        self.failure.as_mut().unwrap().1=Some(committed.wire());
+        true
+    }
+    pub(crate) fn failure_cause(&self)->Option<&str>{self.failure.as_ref().map(|v|v.0.as_str())}
+    fn failure_commit(&self)->Option<&Entry>{self.failure.as_ref().and_then(|v|v.1.as_ref())}
     pub(crate) fn hold(&self,state:&Path)->Option<NativeReincludeGuard<'_>>{
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_READ_DATA,FILE_LIST_DIRECTORY,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL};
+        if self.failure.is_some()&&self.failure_commit().is_none(){return None}
         let d=details(&self.path).ok()??;let id=parse(&d.identity).ok()?;
         if id.path!=self.relative||d.pin==PIN_EXCLUDED||d.state!=1{return None}
         let mut paths:Vec<_>=self.path.parent()?.ancestors().take_while(|p|p.starts_with(&self.root)).collect();
@@ -316,8 +348,16 @@ impl NativeReincludeGuard<'_>{
             if held_reinclude_id(file,*directory)!=Some(*physical)||split_file_identity(name)!=Some(*physical){return false}
         }
         details(&p.path).ok().flatten().is_some_and(|d|d.identity==self.raw&&d.pin!=PIN_EXCLUDED&&d.state==1&&
-            parse(&d.identity).ok().is_some_and(|id|id.path==p.relative))&&
+            parse(&d.identity).ok().is_some_and(|id|id.path==p.relative&&p.failure_commit().is_none_or(|e|id.entry.wire()==*e)))&&
             joint_generation(&p.root).ok().flatten()==Some(p.generation)
+    }
+    pub(crate) fn relative(&self)->&str{&self.prior.relative}
+    pub(crate) fn failure_cause(&self)->Option<&str>{self.prior.failure_cause()}
+    pub(crate) fn failure_resolution(&self)->Option<(&str,Vec<u8>)>{
+        let cause=self.prior.failure_cause()?;
+        let entry=self.prior.failure_commit()?;
+        if !self.current_included(){return None}
+        Some((cause,serde_json::to_vec(entry).ok()?))
     }
     pub(crate) fn prior_readback_current(&self)->bool{
         shell_read_item_properties(&self.prior.path).ok().is_some_and(|p|p.custom_states==self.prior.prior)

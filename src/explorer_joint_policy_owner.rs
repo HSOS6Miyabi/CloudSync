@@ -73,6 +73,8 @@ pub(crate) trait JointOwner{
  fn current_policy(&self)->Option<VerifiedPolicyGlyphState>{None}
  // Only the exact live same-owner scope transition may remove ID1 exclusion.
  fn current_reinclude(&self,_next:FullVector,_prior:FullVector)->bool{false}
+ fn current_failure_resolution(&self,_next:FullVector,_prior:FullVector)->bool{false}
+ fn requires_guarded_transition(&self)->bool{false}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub(crate) struct FullVector{pub item:JointItem,pub policy:VerifiedPolicyGlyphState}
@@ -197,7 +199,7 @@ impl JointQueue{
     let digest=|index:usize|->Result<Digest>{let bytes:Vec<u8>=key.get(index)?;bytes.try_into().map_err(|_|anyhow::anyhow!("joint DB key length"))};
     let k=ItemKey{root:digest(0)?,item:digest(1)?,physical:digest(2)?};
     let r=row(&c,k)?.ok_or_else(||anyhow::anyhow!("joint DB row absent"))?;
-    ensure!(r.generation>0&&r.ack.is_none_or(|ack|r.desired.monotonic(ack)&&(positive(r.desired,ack)||reinclude_shape(r.desired,ack)))
+    ensure!(r.generation>0&&r.ack.is_none_or(|ack|r.desired.monotonic(ack)&&(positive(r.desired,ack)||reinclude_shape(r.desired,ack)||resolved_failure_shape(r.desired,ack)))
       &&!(r.attempt&&r.ack==Some(r.desired)),"joint DB row state invalid; retain");
    }
   }
@@ -252,8 +254,12 @@ fn reinclude_shape(next:FullVector,old:FullVector)->bool{
  old.item.excluded&&!next.item.excluded&&next.item.scope_epoch>old.item.scope_epoch&&
  next.same_identity(old)&&next.monotonic(old)&&next.item.badge==old.item.badge&&next.policy.mask==old.policy.mask
 }
+fn resolved_failure_shape(next:FullVector,old:FullVector)->bool{
+ matches!((old.item.badge,next.item.badge),(PositiveBadge::Failure{..},PositiveBadge::KnownAbsent{..}))&&
+ !old.item.excluded&&!next.item.excluded&&old.item.scope_epoch==next.item.scope_epoch&&next.same_identity(old)&&next.monotonic(old)&&next.policy.mask==old.policy.mask
+}
 fn authorized_reinclude(next:FullVector,old:FullVector,owner:&impl JointOwner)->bool{
- reinclude_shape(next,old)&&owner.current_reinclude(next,old)
+ (reinclude_shape(next,old)&&owner.current_reinclude(next,old))||(resolved_failure_shape(next,old)&&owner.current_failure_resolution(next,old))
 }
 /// Store only complete current authenticated positive vectors. Unknown, stale,
 /// unsupported clear and uncertain attempts leave durable prior bytes untouched.
@@ -262,7 +268,7 @@ pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Verified
  let Some(v)=current(owner,lease,p)else{return Ok(Decision::UnknownRetained)};
  let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let Some(old)=row(&t,v.item.key)? else{
-  if reopened||v.item.fresh_never_attempted.is_none(){return Ok(Decision::UnknownRetained)}
+  if owner.requires_guarded_transition()||reopened||v.item.fresh_never_attempted.is_none(){return Ok(Decision::UnknownRetained)}
   let n:i64=t.query_row("SELECT count(*) FROM explorer_joint_policy_item_v1",[],|r|r.get(0))?;
   ensure!(n<MAX_ROWS,"joint queue cap; no automatic eviction");
   if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
@@ -273,6 +279,7 @@ pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Verified
   t.commit()?;return Ok(Decision::Ready(Job{vector:v,generation:1}))
  };
  if old.attempt{return Ok(Decision::AttemptUncertain)}
+ if owner.requires_guarded_transition()&&old.ack.is_none_or(|a|!authorized_reinclude(v,a,owner)){return Ok(Decision::ClearHeld)}
  if !v.monotonic(old.desired){return Ok(Decision::UnknownRetained)}
  let reinclude=if !positive(v,old.desired)||old.ack.is_some_and(|a|!positive(v,a)){
   // An actual prior ACK is necessary; a desired-only row is not a visible
@@ -300,6 +307,7 @@ pub(crate) fn begin_attempt(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Ve
  let k=wanted.vector.item.key;let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let Some(r)=row(&t,k)?else{return Ok(false)};
  if r.attempt||r.generation!=wanted.generation||r.desired!=wanted.vector||r.ack==Some(wanted.vector){return Ok(false)}
+ if owner.requires_guarded_transition()&&r.ack.is_none_or(|a|!authorized_reinclude(wanted.vector,a,owner)){return Ok(false)}
  let reinclude=r.ack.filter(|a|!positive(wanted.vector,*a));
  if reinclude.is_some_and(|prior|!authorized_reinclude(wanted.vector,prior,owner)){return Ok(false)}
  if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
@@ -408,6 +416,37 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   assert!(acknowledge(&mut q,&grant,Some(p),job,[16;32],&Proof(true))?);
   let row=row(&q.c,i.key)?.unwrap();assert_eq!(row.ack,Some(next));assert!(!row.attempt);
   assert_eq!(next.resources().unwrap()[0],(1,202));assert_eq!(next.resources().unwrap()[1],(2,233));
+  Ok(())
+ }
+ #[test]fn exact_committed_failure_resolution_requires_prior_red_ack_and_live_owner()->Result<()>{
+  struct Resolve<'a>{base:&'a Owner,live:Cell<bool>,old:FullVector,next:FullVector}
+  impl JointOwner for Resolve<'_>{
+   fn current(&self)->Option<JointItem>{self.base.current()}
+   fn current_policy(&self)->Option<VerifiedPolicyGlyphState>{self.base.current_policy()}
+   fn lease_id(&self)->Option<Digest>{self.base.lease_id()}
+   fn owns_database(&self,path:&Path,file:&File)->bool{self.base.owns_database(path,file)}
+   fn requires_guarded_transition(&self)->bool{true}
+   fn current_failure_resolution(&self,next:FullVector,old:FullVector)->bool{self.live.get()&&next==self.next&&old==self.old}
+  }
+  let d=tempfile::tempdir()?;let(i,p)=fixture();
+  let old=FullVector{item:JointItem{badge:PositiveBadge::Failure{cause:[21;32]},..i},policy:p};
+  let next=FullVector{item:JointItem{badge:PositiveBadge::KnownAbsent{proof:[22;32]},..i},policy:p};
+  assert!(resolved_failure_shape(next,old));assert!(!resolved_failure_shape(next,FullVector{item:i,policy:p}),"never resolve a conflict via upload");
+  assert!(!resolved_failure_shape(FullVector{item:JointItem{scope_epoch:2,..next.item},..next},old),"no simultaneous scope clear");
+  assert!(!resolved_failure_shape(FullVector{policy:VerifiedPolicyGlyphState{mask:0,control_generation:2,..p},..next},old),"no simultaneous processor clear");
+  let owner=Owner(Cell::new(Some(next.item)),Cell::new(Some(p)),d.path().join("joint.db"),Cell::new(true));
+  let mut q=JointQueue::initialize_fresh(&owner.2,&owner)?;
+  let grant=Resolve{base:&owner,live:Cell::new(true),old,next};
+  assert_eq!(observe(&mut q,&grant,Some(p))?,Decision::UnknownRetained,"cannot make a fresh row to clear an unacknowledged property");
+  owner.0.set(Some(old.item));let Decision::Ready(red)=observe(&mut q,&owner,Some(p))?else{panic!("red")};
+  assert!(begin_attempt(&mut q,&owner,Some(p),red)?);assert!(acknowledge(&mut q,&owner,Some(p),red,[23;32],&Proof(true))?);
+  owner.0.set(Some(next.item));assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::ClearHeld,"ordinary success is not a resolution");
+  let Decision::Ready(job)=observe(&mut q,&grant,Some(p))?else{panic!("resolved")};
+  grant.live.set(false);assert!(!begin_attempt(&mut q,&grant,Some(p),job)?);
+  grant.live.set(true);assert!(begin_attempt(&mut q,&grant,Some(p),job)?);
+  assert!(acknowledge(&mut q,&grant,Some(p),job,[24;32],&Proof(true))?);
+  assert_eq!(row(&q.c,i.key)?.unwrap().ack,Some(next));
+  assert!(!next.resources().unwrap().iter().any(|(id,_)|*id==2));
   Ok(())
  }
  #[test]fn unknown_fresh_and_uncertain_attempt_never_clear_or_replay()->Result<()>{

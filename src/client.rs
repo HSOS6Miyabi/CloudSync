@@ -281,6 +281,8 @@ pub struct Client{
     joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagKind>>,
     #[cfg(windows)]
     joint:Option<crate::cloud::JointWorkspacePublisher>,
+    #[cfg(windows)]
+    joint_failure_candidates:HashMap<String,crate::cloud::NativeReincludeCandidate>,
 }
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
@@ -324,6 +326,7 @@ impl Client{
             joint_diagnostics:std::sync::Mutex::new(HashMap::new()),
             #[cfg(windows)]
             joint,
+            #[cfg(windows)] joint_failure_candidates:HashMap::new(),
         })
     }
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
@@ -845,6 +848,17 @@ impl Client{
             r
         };
         self.finish_reconcile(s,p,&l,&b,result,action)?;
+        #[cfg(windows)]
+        if action=="uploaded"&&l.kind=="file"{
+            // This branch follows an actual successful push response and mark,
+            // never the generic "already equal"/deferred/forced outcome.
+            if let Some(w)=self.joint_failure_candidates.get_mut(p){
+                let actual_cause=self.joint_diagnostics.lock().ok().and_then(|m|match m.get(p){Some(JointDiagKind::Failure(c))=>Some(c.clone()),_=>None});
+                if actual_cause.as_deref()==w.failure_cause(){
+                    if let Some((committed,observed))=s.base.get(p).zip(s.observed.get(p)){let _=w.commit_failure(&l,committed,observed);}
+                }
+            }
+        }
         if let Some(attempt)=progress.as_ref(){
             let verified=s.base.get(p).zip(s.observed.get(p)).is_some_and(|(base,actual)|base.same(actual));
             attempt.finish(verified);
@@ -904,6 +918,19 @@ impl Client{
                 None=>format!("fs:{}:{}",if meta.is_dir(){"dir"}else{"file"},meta.len()),
             };
             if !excluded{
+                // ID2 may clear only with the actual failure witness and exact
+                // retained successful upload result. Never clear a conflict.
+                let resolved=self.joint_failure_candidates.get(&rel).is_some_and(|w|{
+                    if !matches!(diag_snapshot.get(&rel),Some(JointDiagKind::Failure(c)) if Some(c.as_str())==w.failure_cause()){return false}
+                    let Some(guard)=w.hold(&self.w.state) else{return false};
+                    if guard.failure_resolution().is_none(){return false}
+                    joint.publish_reincluded_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,&crate::cloud::JointBadgeEvidence::KnownAbsent,&guard).unwrap_or(false)
+                });
+                if resolved{
+                    self.joint_failure_candidates.remove(&rel);
+                    if let Ok(mut m)=self.joint_diagnostics.lock(){if matches!(m.get(&rel),Some(JointDiagKind::Failure(_))){m.remove(&rel);}}
+                    continue
+                }
                 if let Some(candidate)=reinclude.get(&rel){
                     if let Some(guard)=candidate.hold(&self.w.state){
                         let _=joint.publish_reincluded_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,&badge,&guard);
@@ -1061,6 +1088,7 @@ impl Client{
             for(p,side)in work{
                 if interrupt.is_some_and(|f|f()){interrupted=true;break;}
                 let (mut state,local)=d::path_state(&self.db,&epoch,seq,&p)?;
+                #[cfg(windows)] let failed_file_key=local.file_key.clone();
                 if !started{
                     println!("SYNC START");started=true;
                     if let Some(session)=self.advisory.as_mut(){
@@ -1072,8 +1100,19 @@ impl Client{
                     None=>self.reconcile(&mut state,&p,local,advisory_pass.as_ref(),interrupt),
                 };
                 if let Err(e)=outcome{
+                    #[cfg(windows)] self.joint_failure_candidates.remove(&p);
                     if is_watch_interrupted(&e){interrupted=true;break;}
                     if self.cloud.is_some()&&is_permanent_sync_error(&e){
+                        #[cfg(windows)]
+                        {
+                            if self.joint.is_some(){
+                                if let Ok(fp)=self.w.path(&p){
+                                    if let Some(w)=crate::cloud::NativeReincludeCandidate::capture_failure(&self.w.root,&fp,&p,&failed_file_key,&format!("{e}"),&self.exclusions){
+                                        self.joint_failure_candidates.insert(p.clone(),w);
+                                    }
+                                }
+                            }
+                        }
                         if let Ok(mut map)=self.joint_diagnostics.lock(){
                             map.insert(p.clone(),JointDiagKind::Failure(format!("{e}")));
                         }

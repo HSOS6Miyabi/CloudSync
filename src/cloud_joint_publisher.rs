@@ -223,7 +223,17 @@ impl JointOwner for ScopedJointOwner<'_> {
     }
     fn current_reinclude(&self, next: FullVector, prior: FullVector) -> bool {
         self.item == Some(next.item) && self.policy == Some(next.policy) &&
-            self.reinclude.is_some_and(|g|prior.resources().is_some_and(|r|g.prior_matches(&r)))
+            self.reinclude.is_some_and(|g|g.failure_cause().is_none()&&prior.resources().is_some_and(|r|g.prior_matches(&r)))
+    }
+    fn requires_guarded_transition(&self)->bool{self.reinclude.is_some()}
+    fn current_failure_resolution(&self,next:FullVector,prior:FullVector)->bool{
+        if self.item!=Some(next.item)||self.policy!=Some(next.policy){return false}
+        let Some(guard)=self.reinclude else{return false};
+        let Some((cause,receipt))=guard.failure_resolution() else{return false};
+        let relative=guard.relative();
+        prior.item.badge==PositiveBadge::Failure{cause:nonzero_hash("failure-cause",&[relative.as_bytes(),cause.as_bytes()])}&&
+        next.item.badge==PositiveBadge::KnownAbsent{proof:nonzero_hash("resolved-failure", &[relative.as_bytes(),cause.as_bytes(),&receipt])}&&
+        prior.resources().is_some_and(|r|guard.prior_matches(&r))
     }
 }
 
@@ -464,7 +474,7 @@ impl JointWorkspacePublisher {
                 PositiveBadge::Conflict { cause: nonzero_hash("conflict-cause", &[rel_path.as_bytes(), cause.as_bytes()]) }
             }
             JointBadgeEvidence::KnownAbsent => {
-                PositiveBadge::KnownAbsent { proof: nonzero_hash("absent-proof", &[rel_path.as_bytes(), &phys_digest]) }
+                PositiveBadge::KnownAbsent { proof: reinclude.and_then(|g|g.failure_resolution()).map(|(cause,receipt)|nonzero_hash("resolved-failure", &[rel_path.as_bytes(),cause.as_bytes(),&receipt])).unwrap_or_else(||nonzero_hash("absent-proof", &[rel_path.as_bytes(), &phys_digest])) }
             }
         };
         let fresh_witness = entry.witness;

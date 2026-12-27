@@ -581,6 +581,8 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         // diagnostic remains. No synthesized KnownAbsent or property write.
         client.sync_once(true).unwrap();
         assert_eq!(fs::read(server_root.join("forbidden.txt")).unwrap(),b"rejected-by-server-403");
+        let recovered=cloud::shell_read_item_properties(&client_root.join("forbidden.txt")).unwrap();
+        assert!(!recovered.custom_states.iter().any(|s|s.id==2),"exact committed retry must remove red ID2");
         a.capture("error-recovered",&["forbidden.txt"],false).unwrap();
     }
 
