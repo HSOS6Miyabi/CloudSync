@@ -1,0 +1,135 @@
+name: Actual four-view stable glyph screenshot of delivered x64
+on:
+  push:
+    branches: ['review/hosted-delivered-stable-glyphs-263f-r1']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test-only-release:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-delivered-stable-glyphs-263f-r1' && github.event_name == 'push' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build only the source-equivalent Release integration fixture
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:GITHUB_ACTIONS-cne'true' -or (git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or (git rev-parse HEAD^).Trim()-cne'263f4937949fbb1ddf9638ca7a29ddbf505b9f00' -or (git rev-parse HEAD~4).Trim()-cne'249f2a4a40f787cadceaaf00ea0ff57017a6ac1f'){throw 'Exact delivered product source only'}
+          $expected=@('.github/workflows/hosted-delivered-stable-glyphs.yml','tests/explorer_a3_observer/mod.rs','tests/explorer_stable_glyphs.rs','tests/windows-explorer-a3-capture.ps1','tests/windows-explorer-native-status-observation.ps1','tests/windows-machine-delivered-stable-glyphs.ps1')
+          $delta=@(git diff --name-only HEAD^ HEAD)
+          if($delta.Count-ne$expected.Count -or @($delta|Where-Object{$_-cnotin$expected}).Count -or @(git status --porcelain --untracked-files=all).Count){throw 'Unexpected product-source delta'}
+          if((Test-Path Env:RUSTC_WRAPPER) -or (Test-Path Env:RUSTC_WORKSPACE_WRAPPER)){throw 'Compiler wrapper unexpected'}
+          $cargo=(& rustup which cargo).Trim();if($LASTEXITCODE-ne0){throw 'Native cargo missing'}
+          $rustc=(& rustup which rustc).Trim();if($LASTEXITCODE-ne0){throw 'Native rustc missing'}
+          $rustdoc=(& rustup which rustdoc).Trim();if($LASTEXITCODE-ne0){throw 'Native rustdoc missing'}
+          function NativePin([string]$Path,[string]$Leaf){
+            if(![IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetFileName($Path)-ine$Leaf -or (Resolve-Path -LiteralPath $Path).ProviderPath-ine$Path){throw 'Native tool path differs'}
+            $p=Get-Item -LiteralPath $Path -Force
+            if($p.PSIsContainer -or ($p.Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'Native tool not ordinary'}
+            for($d=$p.Directory;$d;$d=$d.Parent){if($d.Attributes-band[IO.FileAttributes]::ReparsePoint){throw 'Native tool ancestry differs'}}
+            @{sha=(Get-FileHash -LiteralPath $Path).Hash;bytes=$p.Length}
+          }
+          if([IO.Path]::GetDirectoryName($cargo)-ine[IO.Path]::GetDirectoryName($rustc) -or [IO.Path]::GetDirectoryName($cargo)-ine[IO.Path]::GetDirectoryName($rustdoc)){throw 'Native tool split'}
+          $cp=NativePin $cargo 'cargo.exe';$rp=NativePin $rustc 'rustc.exe';$dp=NativePin $rustdoc 'rustdoc.exe'
+          $rv=@(& $rustc -vV);if($LASTEXITCODE-ne0 -or @($rv|Where-Object{$_-ceq'host: x86_64-pc-windows-msvc'}).Count-ne1){throw 'Native x64 compiler unavailable'}
+          $tool=@{host='x86_64-pc-windows-msvc';cargo=$cp;rustc=$rp;rustdoc=$dp;rustcVersion=$rv[0]}
+          $env:RUSTC=$rustc;$env:RUSTDOC=$rustdoc;$env:PATH=[IO.Path]::GetDirectoryName($cargo)+';'+$env:PATH
+          $out=Join-Path $env:RUNNER_TEMP 'delivered-stable-glyphs-fixture'
+          if(Test-Path -LiteralPath $out){throw 'Fresh fixture output required'}
+          [void][IO.Directory]::CreateDirectory($out)
+          $messages=Join-Path $out 'cargo-actual-artifacts.jsonl'
+          & $cargo test --no-run --locked --release --target x86_64-pc-windows-msvc -p cloudsync --features cloudsync/webdav-http3 --test explorer_stable_glyphs --message-format=json > $messages
+          if($LASTEXITCODE-ne0){throw 'Actual Release integration compile failed'}
+          if((git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or @(git status --porcelain --untracked-files=all).Count -or (Get-FileHash -LiteralPath $cargo).Hash-cne$cp.sha -or (Get-FileHash -LiteralPath $rustc).Hash-cne$rp.sha -or (Get-FileHash -LiteralPath $rustdoc).Hash-cne$dp.sha){throw 'Source/tool changed'}
+          $art=@(Get-Content -LiteralPath $messages|ForEach-Object{$_|ConvertFrom-Json -AsHashtable}|Where-Object{$_.reason-ceq'compiler-artifact' -and $_.target.name-ceq'explorer_stable_glyphs' -and $_.target.kind-contains'test' -and $_.profile.test -and $_.executable})
+          if($art.Count-ne1){throw 'Expected one actual Release integration test artifact'}
+          $exe=Get-Item -LiteralPath $art[0].executable -Force
+          $releaseRoot=(Join-Path (Get-Location).Path "target/x86_64-pc-windows-msvc/release")+[IO.Path]::DirectorySeparatorChar
+          if($exe.PSIsContainer -or ($exe.Attributes-band[IO.FileAttributes]::ReparsePoint) -or !$exe.FullName.StartsWith($releaseRoot,[StringComparison]::OrdinalIgnoreCase)){throw 'Unexpected actual test artifact'}
+          $sha=(Get-FileHash -LiteralPath $exe.FullName).Hash;$dest=Join-Path $out 'explorer_stable_glyphs.exe'
+          [IO.File]::Copy($exe.FullName,$dest,$false)
+          if((Get-FileHash -LiteralPath $dest).Hash-cne$sha){throw 'Frozen integration fixture mismatch'}
+          $listed=@(& $dest --list --ignored);if($LASTEXITCODE-ne0 -or @($listed|Where-Object{$_-ceq'real_native_stable_joint_glyphs_four_views_only: test'}).Count-ne1){throw 'Exact explicit ignored stable test selector not built'}
+          @{schema=1;fixtureSource=$env:GITHUB_SHA;productSource='263f4937949fbb1ddf9638ca7a29ddbf505b9f00';agentSource='249f2a4a40f787cadceaaf00ea0ff57017a6ac1f';packageArtifact=17986610123;target='explorer_stable_glyphs';profile='release';shippingFeatures='cloudsync/webdav-http3';sha256=$sha;bytes=$exe.Length;toolchain=$tool;compilerArtifactSHA256=(Get-FileHash -LiteralPath $messages).Hash} |ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $out 'fixture-build.json')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: delivered-stable-glyphs-fixture
+          path: |
+            ${{ runner.temp }}/delivered-stable-glyphs-fixture/explorer_stable_glyphs.exe
+            ${{ runner.temp }}/delivered-stable-glyphs-fixture/fixture-build.json
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: delivered-stable-glyphs-build-failure
+          path: ${{ runner.temp }}/delivered-stable-glyphs-fixture
+          if-no-files-found: warn
+          retention-days: 7
+  fresh-delivered-visual:
+    needs: test-only-release
+    if: needs.test-only-release.result == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/download-artifact@v4
+        with:
+          name: delivered-stable-glyphs-fixture
+          path: ${{ runner.temp }}/delivered-stable-integrations
+      - name: Reuse exact prior delivered installer archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          #requires -Version 7.4
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:GITHUB_ACTIONS-cne'true'){throw 'Fresh hosted only'}
+          $repo='HSOS6Miyabi/CloudSync'
+          $run=gh api "repos/$repo/actions/runs/52134169879"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or $run.id-ne52134169879 -or $run.head_sha-cne'8c65de74cc414497ec628c88079ea5cfccf807d9' -or $run.status-cne'completed' -or $run.conclusion-cne'success' -or $run.run_attempt-ne1){throw 'Actual delivered run lineage differs'}
+          $j=gh api "repos/$repo/actions/runs/52134169879/jobs"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or @($j.jobs|Where-Object{$_.id-eq161207780510 -and $_.name-ceq'package' -and $_.conclusion-ceq'success'}).Count-ne1 -or @($j.jobs|Where-Object{$_.name-ceq'fresh-installed-native-paired' -and $_.conclusion-ceq'success'}).Count-ne1){throw 'Original package/install outcome differs'}
+          $a=gh api "repos/$repo/actions/artifacts/17986610123"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0 -or $a.id-ne17986610123 -or $a.name-cne'initial-normal-systemdrive-x64' -or $a.expired -or $a.size_in_bytes-ne250105582 -or $a.digest-cne'sha256:1a7e65dad154666a9b5958bffd8c233b1fbdb1abbf8f1e398688676ec9a762fd' -or $a.workflow_run.id-ne52134169879){throw 'Exact delivered artifact differs'}
+          $owned=Join-Path $env:RUNNER_TEMP 'delivered-stable-package'
+          if(Test-Path -LiteralPath $owned){throw 'Fresh archive scope required'}
+          [void][IO.Directory]::CreateDirectory($owned)
+          $archive=Join-Path $owned 'exact.zip'
+          gh api "repos/$repo/actions/artifacts/17986610123/zip" > $archive
+          if($LASTEXITCODE-ne0 -or (Get-Item -LiteralPath $archive).Length-ne250105582 -or (Get-FileHash -LiteralPath $archive).Hash-cne'1A7E65DAD154666A9B5958BFFD8C233B1FBDB1ABBF8F1E398688676EC9A762FD'){throw 'Delivered archive bytes differ'}
+          $zip=[IO.Compression.ZipFile]::OpenRead($archive)
+          try{
+            $expected=@('CloudSync-Setup-0.1.0-x64.exe','CloudSync-Setup-0.1.0-x64.exe.sha256','build.json');$entries=@($zip.Entries)
+            if($entries.Count-ne3 -or @($entries|Where-Object{$_.FullName-cnotin$expected -or $_.Name-cne$_.FullName -or $_.Length-le0 -or $_.Length-gt400MB}).Count -or @($entries.FullName|Select-Object -Unique).Count-ne3){throw 'Delivered archive membership differs'}
+          }finally{$zip.Dispose()}
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive,(Join-Path $owned 'package'))
+      - name: Actual stable five-glyph file and directory in four Explorer views
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          ./tests/windows-machine-delivered-stable-glyphs.ps1 -RunDisposableHosted -ExpectedComputerName $env:COMPUTERNAME -FixtureSource $env:GITHUB_SHA -PackageDirectory (Join-Path $env:RUNNER_TEMP 'delivered-stable-package/package') -IntegrationDirectory (Join-Path $env:RUNNER_TEMP 'delivered-stable-integrations') -EvidenceDirectory (Join-Path $env:RUNNER_TEMP 'delivered-stable-visual-evidence')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: delivered-stable-actual-visual-evidence
+          path: |
+            ${{ runner.temp }}/delivered-stable-visual-evidence
+            ${{ runner.temp }}/cs-a3-*
+          if-no-files-found: warn
+          retention-days: 7
