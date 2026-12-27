@@ -112,6 +112,35 @@ function Assert-MachineShellAclReadSource([string]$Source){
  $at=-1;foreach($part in $need){$next=$body.IndexOf($part,[StringComparison]::Ordinal);if($next-le$at){throw 'Machine shell ACL source guard/order changed'};$at=$next}
  if([regex]::Matches($body,'\bcatch\b').Count-ne1 -or [regex]::Matches($body,'GetAccessControl\(').Count-ne2){throw 'Machine shell ACL reader fallback/shape changed'}
 }
+# Independent admission ACL read fence. It deliberately does not invoke the
+# provisioner, check a real ACL, or access registry/installer state.
+function Assert-MachineAdmissionAclReadSource([string]$Source){
+ $body=[regex]::Match($Source,'(?ms)^function Assert-FileAcl\(.*?^\}').Value
+ if(!$body){throw 'Machine admission ACL source missing'}
+ $tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($body,[ref]$tokens,[ref]$errors)
+ if(@($errors).Count){throw 'Machine admission ACL source parse failed'}
+ $commands=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.CommandAst]},$true))
+ if($commands.Count-ne1 -or $commands[0].GetCommandName()-cne'Get-Item'){throw 'Machine admission ACL dependency or mutation changed'}
+ $need=@(
+  'Get-Item -LiteralPath $Path -Force -ErrorAction Stop',
+  '($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($item -isnot [IO.DirectoryInfo] -and $item -isnot [IO.FileInfo])',
+  '[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group -bor [Security.AccessControl.AccessControlSections]::Access',
+  '$PSVersionTable.PSEdition -eq ''Desktop''',
+  '$a=$item.GetAccessControl($sections)',
+  '$PSVersionTable.PSEdition -eq ''Core''',
+  '$a=[IO.FileSystemAclExtensions]::GetAccessControl($item,$sections)',
+  'else{throw ''Unsupported PowerShell edition for machine registration ACL read''}',
+  '-not $a.AreAccessRulesProtected -or @($admin.Value,$system.Value) -notcontains $a.GetOwner([Security.Principal.SecurityIdentifier]).Value',
+  '$a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])',
+  '$rules.Count-ne3',
+  '$seen.ContainsKey($sid) -or $r.IsInherited -or $r.InheritanceFlags -ne ''None'' -or $r.PropagationFlags -ne ''None'' -or $r.AccessControlType -ne ''Allow''',
+  '$seen[$sid]=$true',
+  '$rights=if($sid -eq $users.Value){$UserMask}elseif(@($admin.Value,$system.Value)-contains$sid){0x1f01ff}else{throw ''Unexpected machine ACL principal''}',
+  '[int]$r.FileSystemRights-ne$rights'
+ )
+ $at=-1;foreach($part in $need){$next=$body.IndexOf($part,[StringComparison]::Ordinal);if($next-le$at){throw 'Machine admission ACL source guard/order changed'};$at=$next}
+ if([regex]::Matches($body,'\bcatch\b').Count-ne0 -or [regex]::Matches($body,'GetAccessControl\(').Count-ne2){throw 'Machine admission ACL reader fallback/shape changed'}
+}
 if($SelfTest){
  $passed=0
  function NeedReject([scriptblock]$Action){try{&$Action}catch{$script:passed++;return};throw 'Expected rejection'}
@@ -122,6 +151,13 @@ if($SelfTest){
  NeedReject{Assert-MachineShellAclReadSource ($shell.Replace('[Security.AccessControl.AccessControlSections]::Owner -bor ',''))}
  NeedReject{Assert-MachineShellAclReadSource ($shell.Replace('GetAccessRules($true,$true','GetAccessRules($true,$false'))}
  NeedReject{Assert-MachineShellAclReadSource ($shell.Replace('$acl=$item.GetAccessControl($sections)','$acl=Get-Acl -LiteralPath $Path'))}
+ $admission=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../windows/installer/Initialize-MachineRegistration.ps1'))
+ Assert-MachineAdmissionAclReadSource $admission;$passed++
+ NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('-not $a.AreAccessRulesProtected -or ',''))}
+ NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('$rules.Count-ne3','$rules.Count-lt3'))}
+ NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('GetAccessRules($true,$true','GetAccessRules($true,$false'))}
+ NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('[int]$r.FileSystemRights-ne$rights','[int]$r.FileSystemRights-lt$rights'))}
+ NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('$a=$item.GetAccessControl($sections)','$a=Get-Acl -LiteralPath $Path'))}
  $marker='2026-12-26 12:34:56.789   CS_SETUP blocked stage=generation_preflight helper=generation_verify child_exit=1'
  $d=Get-SetupFailureDiagnostic @($marker)
  if($d.stage -cne 'generation_preflight' -or $d.helper -cne 'generation_verify' -or $d.child_exit -ne 1){throw 'Fixed setup stage parser positive'};$passed++
