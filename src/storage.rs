@@ -426,11 +426,16 @@ fn verify_history_size_accounting(db:&Connection)->Result<()>{
     ensure!(!shadow,"history size accounting unavailable; retain all history");
     // Stream the same Entry decoder used by pruning, without accumulating
     // rows, so malformed/duplicate fields also fail before any removal.
-    let mut q=db.prepare("SELECT entry,size FROM main.history")?;
+    // The cursor starts at (0,""). A negative or noninteger creation
+    // value can be charged by SUM but skipped or rejected after a partial
+    // prune. Qualify it with the same whole-table pass; zero is valid.
+    let mut q=db.prepare("SELECT entry,size,created FROM main.history")?;
     let mut rows=q.query([])?;
     while let Some(row)=rows.next()?{
         let raw:String=row.get(0).context("history size accounting unavailable; retain all history")?;
         let size:i64=row.get(1).context("history size accounting unavailable; retain all history")?;
+        let created:i64=row.get(2).context("history creation order unavailable; retain all history")?;
+        ensure!(created>=0,"history creation order differs; retain all history");
         let entry:Entry=serde_json::from_str(&raw).context("history size accounting unavailable; retain all history")?;
         ensure!(size>=0&&entry.size==size as u64,"history size accounting differs; retain all history");
     }
@@ -509,6 +514,75 @@ fn history_prune_size_mismatch_retains_all_owned_files_before_valid_prune()->Res
     let count:i64=db.db.query_row("SELECT COUNT(*) FROM history",[],|r|r.get(0))?;
     ensure!(count==1&&row(second)?==original_b&&fs::read(&b)?==b"keep"&&file_key(&b,&fs::symlink_metadata(&b)?)==bid&&usage(&w,&db)?.history_bytes==4&&fs::read(&neighbor)?==b"owned neighbor","valid budget changed retained history or neighbor");
     ensure!(prune_history(&w,&db,&policy)?==0,"valid settled budget was pruned again");
+    drop(db);drop(w);t.disable_cleanup(false);Ok(())
+}
+#[cfg(test)]
+#[test]
+fn history_creation_order_refuses_invalid_legacy_values()->Result<()>{
+    use rusqlite::types::Value;
+    let db=Connection::open_in_memory()?;db.execute_batch(HISTORY_TABLE_SQL)?;
+    let e=manifest(&b"owned"[..])?.entry();
+    let id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for value in [Value::Integer(-1),Value::Text("unknown".into()),Value::Real(1.25),Value::Blob(vec![1]) ]{
+        db.execute("INSERT INTO history VALUES(?1,'item.bin',?2,?3,?4)",params![id,serde_json::to_string(&e)?,&value,e.size as i64])?;
+        let before:(String,Value,i64)=db.query_row("SELECT entry,created,size FROM history WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        ensure!(before.1==value,"fixture creation storage class changed");
+        ensure!(verify_history_size_accounting(&db).is_err(),"invalid history creation order accepted");
+        let after:(String,Value,i64)=db.query_row("SELECT entry,created,size FROM history WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        ensure!(before==after,"history order preflight edited row");
+        db.execute("DELETE FROM history WHERE id=?1",[id])?;
+    }
+    for created in [0i64,1,i64::MAX]{
+        db.execute("INSERT INTO history VALUES(?1,'item.bin',?2,?3,?4)",params![id,serde_json::to_string(&e)?,created,e.size as i64])?;
+        verify_history_size_accounting(&db)?;
+        db.execute("DELETE FROM history WHERE id=?1",[id])?;
+    }
+    Ok(())
+}
+#[cfg(all(test,any(windows,unix)))]
+#[test]
+fn history_prune_invalid_creation_order_retains_all_owned_archives()->Result<()>{
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&state)?;let db=Index::open(&w.state.join("index.db"),&w.root)?;
+    let neighbor=root.join("neighbor");fs::write(&neighbor,b"owned neighbor")?;
+    let ids=["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cccccccccccccccccccccccccccccccc"];
+    let payloads:[&[u8];3]=[b"bad!",b"old",b"keep"];
+    let paths=ids.map(|id|w.work.join(format!("retired-{id}")));
+    let mut identities=vec![];
+    let now=now() as i64;
+    for i in 0..3{
+        fs::write(&paths[i],payloads[i])?;
+        identities.push(file_key(&paths[i],&fs::symlink_metadata(&paths[i])?));
+        let e=manifest(payloads[i])?.entry();
+        record_version(&db.db,ids[i],&format!("item-{i}.bin"),&e)?;
+        let created=match i{0=>-1,1=>now.saturating_sub(1),_=>now};
+        db.db.execute("UPDATE history SET created=?1 WHERE id=?2",params![created,ids[i]])?;
+    }
+    ensure!(identities.iter().all(|s|!s.is_empty())&&identities[0]!=identities[1]&&identities[0]!=identities[2]&&identities[1]!=identities[2],"fixture history identity unavailable");
+    let rows=||->Result<Vec<(String,String,String,i64,i64)>>{
+        let mut q=db.db.prepare("SELECT id,path,entry,created,size FROM history ORDER BY id")?;
+        let mapped=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+    };
+    let before=rows()?;
+    let policy=Policy{history_days:36500,history_bytes:4,..Default::default()};
+    ensure!(usage(&w,&db)?.history_bytes==11,"fixture history charge differs");
+    // The malformed row is charged but earlier than the initial cursor;
+    // neither of the two other healthy archives may be removed.
+    ensure!(prune_history(&w,&db,&policy).is_err(),"invalid history order was pruned");
+    ensure!(rows()?==before,"invalid order changed history metadata");
+    for i in 0..3{
+        ensure!(fs::read(&paths[i])?==payloads[i]&&file_key(&paths[i],&fs::symlink_metadata(&paths[i])?)==identities[i],"invalid order changed owned history bytes or identity");
+    }
+    ensure!(fs::read(&neighbor)?==b"owned neighbor","neighbor changed");
+    // Restore only the disposable test metadata. The legitimate zero time
+    // must be included in ordered pruning followed by the older valid row.
+    db.db.execute("UPDATE history SET created=0 WHERE id=?1",[ids[0]])?;
+    ensure!(prune_history(&w,&db,&policy)?==2,"valid history ordering did not prune exact oldest two");
+    for p in &paths[..2]{ensure!(fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"old fixture archive not removed");}
+    ensure!(rows()?==vec![before[2].clone()]&&fs::read(&paths[2])?==payloads[2]&&file_key(&paths[2],&fs::symlink_metadata(&paths[2])?)==identities[2]&&usage(&w,&db)?.history_bytes==4&&fs::read(&neighbor)?==b"owned neighbor","valid order changed retained archive or neighbor");
+    ensure!(prune_history(&w,&db,&policy)?==0,"settled valid order pruned again");
     drop(db);drop(w);t.disable_cleanup(false);Ok(())
 }
 // Do not prune an unverified retired file: a still-open writer may have
