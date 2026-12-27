@@ -392,13 +392,25 @@ begin
     SetupFailureHelper := 'shell_configure';
     if Started then SetupFailureChildExit := ExitCode;
     Count := 0; Marker := '';
-    if Started and not Output.Error and (GetArrayLength(Output.StdOut) <= 64) then
+    { ExecAndCaptureOutput has a documented capture limit of 10 million
+      bytes or 1 million lines, and Output.Error on overflow/read error.
+      ExecAndLogOutput merges stdout/stderr, so its callback cannot prove
+      the marker came from the intended stdout. Keep stream separation;
+      our additional combined 64-line acceptance cap is post-capture. }
+    if Started and not Output.Error and
+       (GetArrayLength(Output.StdOut) + GetArrayLength(Output.StdErr) <= 64) then
+    begin
       for I := 0 to GetArrayLength(Output.StdOut) - 1 do
         if Pos('CS_SHELL_PREFLIGHT_FAILURE', Output.StdOut[I]) > 0 then
         begin
           Count := Count + 1;
           if FixedShellDiagnostic(Output.StdOut[I]) then Marker := Output.StdOut[I];
         end;
+      { A marker in the other stream is ambiguous, regardless of form. }
+      for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+        if Pos('CS_SHELL_PREFLIGHT_FAILURE', Output.StdErr[I]) > 0 then
+          Count := Count + 2;
+    end;
     if (Count = 1) and (Marker <> '') then Log(Marker)
     else Log('CS_SHELL_PREFLIGHT_FAILURE stage=unknown detail=none');
   end;
