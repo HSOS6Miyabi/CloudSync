@@ -63,8 +63,8 @@ winrt::Windows::Foundation::IAsyncAction first_use_safety_review_only(){
                     auto intro=find(wizard->root(),L"WizardReviewIntro").try_as<TextBlock>();
                     auto note=find(wizard->root(),L"WizardReviewTestExplanation").try_as<TextBlock>();
                     auto expectedIntro=ui::chinese()?L"下方的连接或恢复操作才会开始正式操作。可选访问测试单独说明。":L"The connection or restore action below starts the requested operation. Optional access testing is separate.";
-                    wchar_t const* esper[]={L"Optional. Checks the server connection and sign-in; does not start synchronization.",L"Optional. Creates one temporary test object, reads it back and attempts to remove it. A cleanup failure may leave the test object.",L"Optional. Opens the repository and reads its snapshot list; does not start synchronization.",L"Optional. Creates one temporary test file, reads it back and attempts to remove it. A cleanup failure may leave the test file."};
-                    wchar_t const* zh[]={L"可选：检查服务器连接和登录，不开始同步。",L"可选：创建一个临时测试对象、读取校验并尝试删除；清理失败时它可能保留。",L"可选：打开仓库并读取快照列表，不开始同步。",L"可选：创建一个临时测试文件、读取校验并尝试删除；清理失败时它可能保留。"};
+                    wchar_t const* esper[]={L"Optional. Checks the server connection and sign-in; does not start synchronization.",L"Optional. Creates one temporary test object, reads it back and attempts to remove it. A cleanup failure may leave the test object.",L"Optional. Opens the repository and reads its snapshot list; does not start synchronization.",L"Optional. Checks WPS 365 sign-in and lists spaces without writing any files."};
+                    wchar_t const* zh[]={L"可选：检查服务器连接和登录，不开始同步。",L"可选：创建一个临时测试对象、读取校验并尝试删除；清理失败时它可能保留。",L"可选：打开仓库并读取快照列表，不开始同步。",L"可选。仅验证 WPS 365 登录和空间列表，不写入任何文件。"};
                     if(!intro||!note||std::wstring(intro.Text())!=expectedIntro||std::wstring(note.Text())!=(ui::chinese()?zh[modeIndex]:esper[modeIndex]))
                         throw std::runtime_error("review-only mode-specific copy missing or incorrect");
                     auto button=wizard->test_button();if(!button||!button.IsEnabled()||note.TextWrapping()!=TextWrapping::Wrap)

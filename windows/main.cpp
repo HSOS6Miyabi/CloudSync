@@ -99,6 +99,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "workspace_profile_cleanup.h"
 #include "workspace_reconnect_guard.h"
 #include "first_wizard_retry_hold.h"
+#include "native_cf_first_use_notice.h"
 #include "workspace_retirement_failure.h"
 #include "pause_marker_contract.h"
 #include "workspace_fresh_layout.h"
@@ -1671,6 +1672,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     wps_startup_ui::State wpsStartup;
     std::wstring directFirstUseFailure;bool directMoveStartupHold=false,pendingMoveReason=false,pendingS3Reason=false;
     enum class TlsStartupFailure{None,UntrustedRoot,HostMismatch};TlsStartupFailure tlsStartupFailure=TlsStartupFailure::None;
+    native_cf_first_use_notice::Stage nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
     bool updateBusy=false;
     uint64_t nextUpdateCheck=0;
     bool recentDirty=false,activeCloud=false,detaching=false,detachOnly=false,detachSucceeded=false;
@@ -3224,6 +3226,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         firstWizardRetryHoldChild=nullptr;
         directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
         directFirstUseFailure.clear();directMoveStartupHold=false;pendingMoveReason=false;pendingS3Reason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
+        nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
         auto selectedMode=mode();
         std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
         std::wstring config(storageConfig.Text()),password(selectedMode==2?std::wstring(repositoryPassword.Password()):L""),label(repositoryLabel.Text());
@@ -3803,6 +3806,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(line.find("(os error -2146762487)")!=std::string::npos)tlsStartupFailure=TlsStartupFailure::UntrustedRoot;
         else if(line.find("(os error -2146762481)")!=std::string::npos)tlsStartupFailure=TlsStartupFailure::HostMismatch;
     }
+    std::wstring native_cf_first_use_detail() const{
+        if(nativeCfFirstUseStage==native_cf_first_use_notice::Stage::None)return {};
+        std::wstring detail=ui::chinese()?L"按需文件初始化未完成。请保留原工作区和索引，查看活动中的诊断，确认设置后重试连接。诊断代码：":
+            L"Files On-Demand initialization did not complete. Keep the original workspace and index, review the Activity diagnostic, and retry Connect after checking settings. Diagnostic code: ";
+        detail+=native_cf_first_use_notice::code(nativeCfFirstUseStage);return detail;
+    }
     std::wstring startup_detail() const{
         std::wstring detail;
         if(auto phase=wpsStartup.phase())detail=ui::tr(L"WPS 365 startup phase: ")+ui::tr(phase);
@@ -3813,6 +3822,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             detail+=L" "+ui::tr(L"Diagnostic code: ")+wpsStartup.code;
         }
         auto tls=tls_startup_detail();if(!tls.empty()){if(!detail.empty())detail+=L"\n";detail+=tls;}
+        auto cf=native_cf_first_use_detail();if(!cf.empty()){if(!detail.empty())detail+=L"\n";detail+=cf;}
         return detail;
     }
     struct WebdavObservation{std::wstring actual;bool fallback;};
@@ -3973,6 +3983,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false; // Discard any classification while this child is held.
             return; // The current Direct child has entered protective HOLD; disconnect/exit still handled normally.
         }
+        // Only the exact guarded Native Files On-Demand child can contribute
+        // a known CF startup stage. Unknown/raw stage text is not displayed.
+        if(child&&firstWizardRetryHoldChild==child&&connectedWorkspaceMode==0&&activeCloud&&line.starts_with("Error: CF provider stage:")){
+            auto stage=native_cf_first_use_notice::parse(line);
+            if(stage!=native_cf_first_use_notice::Stage::None&&nativeCfFirstUseStage!=stage){
+                nativeCfFirstUseStage=stage;add_log(native_cf_first_use_detail());
+            }
+            return;
+        }
         if(!current_wps_diagnostic_child()&&line.starts_with("DIRECT-STARTUP ")){observe_direct_first_use_failure(line);return;}
         if(!current_wps_diagnostic_child())observe_tls_startup_failure(line);
         if(!current_wps_diagnostic_child()&&line.starts_with("WEBDAV HTTP ")){read_webdav_protocol(line);return;}
@@ -4099,6 +4118,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(notifyError.IsOn())balloon(L"CloudSync needs attention",conflictCopy?L"Synchronization completed with conflict copies.":L"Synchronization completed with retained folders.",NIIF_WARNING,conflictCopy?cs_notice::Kind::conflict:cs_notice::Kind::retained);
             }else if(!retainedDirectoryNotice&&wasBusy&&notifyComplete.IsOn())balloon(L"CloudSync",L"Synchronization completed.",NIIF_INFO);
             wasError=false;paused=false;wpsStartup.success();tlsStartupFailure=TlsStartupFailure::None;
+            nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
             if(conflictCopy||retainedDirectoryNotice)update_status(completionTitle,hstring(completionNotice),false,state_conflict);
             else update_status(completionTitle,hstring(completionNotice.empty()?ui::tr(L"The selected sync scope is up to date."):completionNotice),false);
             if(child&&!activeConfig.empty()&&!cloudMediaAutoAttempted){
@@ -4328,6 +4348,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             DWORD code=1;
             if(!GetExitCodeProcess(child,&code)||(drain!=AgentDrainDecision::Drained&&(detaching||detachOnly||detachSucceeded)))code=1;
             if((detaching||detachOnly)&&!detachSucceeded)code=1;
+            const bool guardedWizardExit=firstWizardRetryHoldChild==child;
             emit_f1_metrics_trace("agent-exit");
             nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
             wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
@@ -4342,6 +4363,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             detaching=false;detachOnly=false;detachSucceeded=false;activeCloud=false;connectedWorkspaceMode=-1;pauseHydrationActual.reset();render_pause_hydration();
             connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty());update_mode_cards();refresh_wps_card();paused=false;pauseTransition=PauseTransition::Idle;
             auto exitDetail=startup_detail();
+            nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
             if(code&&!directFirstUseFailure.empty()){
                 if(!exitDetail.empty())exitDetail+=L"\n";
                 exitDetail+=directFirstUseFailure;
@@ -4352,12 +4374,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             refresh_workspace_retire_action();
             clear_connected_setup_success();
             if(quitting){finish_quit();return;}
-            auto directFailure=std::move(directFirstUseFailure);directFirstUseFailure.clear();const bool moveStartupHold=directMoveStartupHold;directMoveStartupHold=false;
+            directFirstUseFailure.clear();const bool moveStartupHold=directMoveStartupHold;directMoveStartupHold=false;
             if(!restart&&setupWizard&&setupWizard->waiting_for_reconnect()){
-                auto detail=startup_detail();
-                if(code&&!directFailure.empty()){
-                    if(!detail.empty())detail+=L"\n";
-                    detail+=directFailure;
+                auto detail=exitDetail;
+                if(guardedWizardExit){
+                    const std::wstring retry=ui::chinese()?L"首次同步尚未完成，重新打开应用不会自动连接。请检查活动中的错误，并手动选择连接重试。":
+                        L"The first sync is incomplete. Reopening the app will not reconnect automatically. Review Activity and choose Connect to retry manually.";
+                    detail=detail.empty()?retry:retry+L"\n"+detail;
                 }
                 setupWizard->connect_failed(ui::tr(L"Synchronization agent stopped before the first sync completed. Exit code: ")+std::to_wstring(code)+
                     (detail.empty()?ui::tr(L". Review the activity log."):L".\n"+detail),moveStartupHold);
@@ -7059,7 +7082,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 final.mode==setup_ui::Mode::Wps,final.mode==setup_ui::Mode::Server&&final.on_demand);
             // Durable existing manual-connect marker covers process exit or restart before the first pass.
             // It is not permission to remove or rebind any Cloud Filter registration.
-            if(preserveFirstWizardHold)hold_automatic_connection();
+            if(preserveFirstWizardHold){
+                try{hold_automatic_connection();}
+                catch(...){throw std::runtime_error(to_string(hstring(ui::chinese()?L"无法保存首次同步进度。尚未开始同步，请检查设置后重试。":
+                    L"Could not save the initial synchronization progress. Synchronization has not started. Review settings and retry.")));}
+            }
             storageMode.SelectedIndex(std::clamp(final.mode_index,0,3));
             server.Text(hstring(final.server_url));token.Password(hstring(final.token));remember.IsOn(final.remember_token);
             storageConfig.Text(hstring(final.storage_config));repositoryPassword.Password(hstring(final.restic_password));repositoryLabel.Text(hstring(final.restic_label));
@@ -7098,7 +7125,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!read_checked_profile_mode()){settings_message(unsupported_profile_mode_message(),2);return;}
         // Save success before clearing the pending marker. If interrupted
         // between these writes, a completed flag already prevents draft resume.
-        bool recorded=false,durableDirect=false;
+        bool recorded=false,durableDirect=false,guardedRetryUnconfirmed=false;
         if(directPendingFirstChild){
             if(directPendingFullPass&&child==directPendingFirstChild&&connectedWorkspaceMode==1&&!directPendingFirstUseId.empty()){
                 try{
@@ -7145,15 +7172,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     // A failed durable clear may already have changed the in-memory
                     // registry view. Re-arm conservatively, and report uncertainty.
                     try{hold_automatic_connection();}catch(...){}
-                    add_log(L"Automatic reconnect setting could not be confirmed.");
+                    guardedRetryUnconfirmed=true;
+                    add_log(ui::chinese()?L"无法确认自动重连设置。":L"Automatic reconnect setting could not be confirmed.");
                 }
-            }else recorded=false;
+            }else{recorded=false;guardedRetryUnconfirmed=true;}
             firstWizardRetryHoldChild=nullptr;
         }else{
             try{save_setting(L"SetupWizardCompleted",L"1");recorded=true;RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardSkipped");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardPendingWps");}catch(...){}
         }
         refresh_storage_summary();refresh_wps_card();update_mode_cards();
-        if(durableDirect&&!recorded){
+        if(guardedRetryUnconfirmed){
+            settings_message(ui::chinese()?L"首轮同步已完成，但无法确认设置记录或自动重连。重启前请检查设置，如有需要请手动连接。":
+                L"The first sync completed, but setup recording or automatic reconnect could not be confirmed. Review settings before restarting and reconnect manually if needed.",2);
+        }else if(durableDirect&&!recorded){
             settings_message(ui::chinese()?L"首轮同步已完成，但待办标记暂未清除。重开后仅复核该标记，不会自动开始连接。":
                 L"The first sync completed, but its setup marker was not cleared. Restart to review the marker without starting a connection.",2);
         }else settings_message(recorded?L"Setup complete. CloudSync is connected.":L"First synchronization completed, but setup completion could not be saved. Review settings before restarting.",recorded?1:2);
@@ -7254,7 +7285,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     refresh_storage_summary();refresh_wps_card();update_mode_cards();
                     auto pendingSaved=remember_pending_wps_setup(std::wstring(storageConfig.Text()),std::wstring(root.Text()),std::wstring(state.Text()));
                     if(setupWizard){setupWizard->after_wps_result(true,std::wstring(storageConfig.Text()),std::wstring(root.Text()),std::wstring(state.Text()));
-                        if(!pendingSaved)setupWizard->external_error(ui::tr(L"WPS configuration saved, but setup could not save a resume point. Keep this wizard open until you finish."));}
+                        if(!pendingSaved)setupWizard->external_error(ui::chinese()?L"WPS 配置已保存，但无法保存向导进度。请保持向导打开，检查设置后重试连接；进度保存成功前不会开始同步。":
+                            L"WPS configuration was saved, but setup progress could not be saved. Keep this wizard open and review settings before choosing Connect; sync will not start until progress is saved.");}
                 }else{
                     bool applied=true;
                     try{persist();}catch(hresult_error const& e){applied=false;settings_failure(L"WPS 365 settings were saved, but could not be applied: ",std::wstring(e.message()));}
