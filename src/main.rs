@@ -284,6 +284,15 @@ fn run()->Result<()>{
     #[cfg(windows)]
     let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus{..}){None}
         else{cloudsync::cloud::machine_runtime_admission()?};
+    // Reject invalid Native startup before even obtaining a desktop profile
+    // lease (which can create registry metadata), without changing the valid
+    // registry-before-provider ownership sequence.
+    if let Command::Client{server,once,interval,pause_hydration,..}=&a.command{
+        ensure!(*interval>0,"invalid interval");
+        ensure!(!*once||*pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");
+        let token=a.token.as_deref().ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;
+        Client::validate_connection_options(server,token)?;
+    }
     // A pre-signalled paired desktop stop exits before profile admission,
     // configuration reads or provider activity; ordinary callers cannot opt in.
     if let Command::Wps{desktop_startup_stop_pipe_handle:Some(handle),once,seed_only_ephemeral,..}=&a.command{
@@ -785,8 +794,9 @@ fn run()->Result<()>{
                 }
                 _=>anyhow::bail!("native desktop advisory pipe requires both handle and generation"),
             };
+            let token=a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;
             register(&root,&state,"native",cloud_files)?;
-            let mut c=Client::open_with_pause_hydration(&root,&state,server,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,cloud_files,pause_hydration)?;
+            let mut c=Client::open_with_pause_hydration(&root,&state,server,token,cloud_files,pause_hydration)?;
             if let Some(pipe)=desktop_advisory{let _=c.install_desktop_advisory_v2(pipe);}
             c.set_parallelism(parallelism as usize)?;
             if once{c.sync_once(true)?;}else{c.run(Duration::from_secs(interval),&notify)?;}

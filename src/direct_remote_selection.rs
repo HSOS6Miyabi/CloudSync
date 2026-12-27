@@ -18,7 +18,7 @@ pub const DEFAULT_PAGE_SIZE: usize = 256;
 const MAX_NODES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
 const MAX_PENDING: usize = 128;
-const SEARCH_DIR_BUDGET: usize = 32;
+const SEARCH_DIR_BUDGET: usize = 512;
 const MAX_FRAME_BYTES: u64 = 1024 * 1024 + 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1039,6 +1039,85 @@ mod tests {
         // Excluded files remain untouched on their origin sides
         assert_eq!(fs::read(root.join("skip_local/b.txt"))?, b"L-skip");
         assert_eq!(fs::read(peer.join("files/skip_remote/d.txt"))?, b"R-skip");
+        Ok(())
+    }
+
+    #[test]
+    fn remote_selection_over_300_dirs_single_page_chinese_search_and_same_name_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&peer)?;
+        let cfg = local_cfg(&peer);
+
+        {
+            let pre = Direct::preflight_index(&root, &state, true)?;
+            let _d = Direct::open_bidirectional(
+                &root,
+                &state,
+                &cfg,
+                true,
+                BidirectionalOptions::default(),
+                pre,
+            )?;
+        }
+
+        // 320 merged top-level directories (> 300) + same-named files alongside directories
+        for i in 0..190 {
+            fs::create_dir_all(root.join(format!("cat_{i:03}")))?;
+        }
+        for i in 170..320 {
+            fs::create_dir_all(peer.join(format!("files/cat_{i:03}")))?;
+        }
+        fs::create_dir_all(root.join("cat_015/财务报表_2026"))?;
+        fs::create_dir_all(peer.join("files/cat_295/研发归档_中文"))?;
+        // Same-named files on local vs remote directories must not break directory enumeration
+        fs::write(root.join("same_leaf_collision"), b"local-file")?;
+        fs::create_dir_all(peer.join("files/same_leaf_collision/子目录_远端"))?;
+
+        let mut sess = DirectRemoteSelectionSession::open(&root, &state, Some(&cfg))?;
+        let binding = sess.binding().clone();
+        let root_cursor = sess.root_node().cursor.clone();
+
+        let p1 = sess.load(
+            &binding,
+            DirectFolderQuery {
+                parent_cursor: root_cursor.clone(),
+                continuation: String::new(),
+                search: String::new(),
+                page_size: None,
+            },
+        )?;
+        assert_eq!(p1.entries.len(), 256);
+        assert!(!p1.continuation.is_empty());
+        let p2 = sess.load(
+            &binding,
+            DirectFolderQuery {
+                parent_cursor: root_cursor.clone(),
+                continuation: p1.continuation,
+                search: String::new(),
+                page_size: None,
+            },
+        )?;
+        assert_eq!(p2.entries.len(), 65); // 320 cat_* + 1 same_leaf_collision = 321; 321 - 256 = 65
+        assert!(p2.continuation.is_empty());
+
+        // Single default-page search across >300 directories must directly locate cat_295/研发归档_中文
+        let zh_page = sess.load(
+            &binding,
+            DirectFolderQuery {
+                parent_cursor: root_cursor,
+                continuation: String::new(),
+                search: "研发归档".into(),
+                page_size: None,
+            },
+        )?;
+        assert_eq!(zh_page.entries.len(), 1);
+        assert_eq!(zh_page.entries[0].relative, "cat_295/研发归档_中文");
+        assert_eq!(zh_page.entries[0].presence, "remote");
         Ok(())
     }
 }
