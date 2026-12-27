@@ -816,7 +816,19 @@ impl Workspace{
         }else if native_private_history{
             ensure!(stage_dir.is_some()&&stage_parent.parent()==Some(self.work.as_path()),"fresh native private history stage scope changed");
             builder.make_in(stage_parent,crate::managed_local_security::create_server_private_history_child)?
-        }else{builder.tempfile_in(stage_parent)?};
+        }else if private{
+            // The ordinary recovery path also creates a fresh owned, private
+            // history child. Reuse the existing exact CREATE_NEW owner helper;
+            // replay of existing files and source ACL checks remain unchanged.
+            ensure!(stage_dir.is_some()&&stage_parent.parent()==Some(self.work.as_path()),"private recovery history stage scope changed");
+            builder.make_in(stage_parent,crate::managed_local_security::create_server_private_history_child)?
+        }else{
+            // The generated ordinary rollback/restore sibling lives in work.
+            // Explicit TokenUser owner only; normal group/DACL inheritance and
+            // the exact comparison with the original ACL still qualify bytes.
+            ensure!(stage_dir.is_none()&&stage_parent==self.work.as_path(),"ordinary recovery history stage scope changed");
+            builder.make_in(stage_parent,crate::managed_local_security::create_server_upload_candidate)?
+        };
         #[cfg(not(windows))]
         let mut stage=builder.tempfile_in(stage_parent)?;
         let (new_id,links)=history_handle_key(stage.as_file())?;
@@ -983,6 +995,33 @@ pub fn summaries(entries:&Entries)->BTreeMap<u8,String>{
 #[cfg(test)]
 mod independent_history_tests{
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn generic_history_copy_qualifies_fresh_user_owner_for_both_stages()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
+        let w=Workspace::open(&root,&state)?;
+        let source=w.work.join("fixture-source");let payload=b"synthetic ordinary recovery prior";
+        crate::managed_local_security::fixture_create_owned_index_source(&t,&w,&source,payload)?;
+        let entry=manifest(&payload[..])?.entry().wire();
+        let original=file_key(&source,&fs::metadata(&source)?);
+        let acl=crate::managed_local_security::acl_fingerprint(&source)?;
+        for private in [false,true]{
+            let target=w.work.join(format!("retired-{}",new_id()));
+            w.independent_history_copy(&source,&target,&entry,private,false)?;
+            let id=file_key(&target,&fs::metadata(&target)?);assert_ne!(id,original);
+            assert_eq!(fs::read(&target)?,payload);
+            if private{crate::managed_local_security::private_file(&target)?;}
+            else{assert_eq!(crate::managed_local_security::acl_fingerprint(&target)?,acl);}
+            assert!(w.independent_history_copy(&source,&target,&entry,private,false).is_err());
+            w.independent_history_copy(&source,&target,&entry,private,true)?;
+            assert_eq!(file_key(&target,&fs::metadata(&target)?),id);
+        }
+        assert_eq!(file_key(&source,&fs::metadata(&source)?),original);
+        assert_eq!(crate::managed_local_security::acl_fingerprint(&source)?,acl);
+        assert_eq!(fs::read(&source)?,payload);
+        Ok(())
+    }
     #[test]
     fn independent_history_copy_refuses_collision_and_replays_verified_snapshot(){
         let parent=tempfile::tempdir().unwrap();
