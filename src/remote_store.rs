@@ -186,6 +186,35 @@ impl Multipart{
         Ok(Self{part,concurrency:self.concurrency.min((1024*1024*1024/part).max(1))})
     }
 }
+// Bind the S3 mutation to the freshly verified strong object validator.
+// The per-request transport does not redirect/retry a potentially applied
+// mutation; existing ordinary storage authentication stays with the Operator.
+async fn conditional_direct_s3_delete(op: &Operator, p: &str, etag: &str) -> Result<()> {
+    checked_relative(p)?;
+    ensure!(
+        p.starts_with("files/")
+            && op.info().scheme() == "s3"
+            && op.info().capability().delete_with_if_match
+            && remote_full_read::strong_etag(etag),
+        "Direct S3 conditional file version unavailable; preserve remote object"
+    );
+    let http = reqwest013::Client::builder()
+        .no_proxy()
+        .redirect(reqwest013::redirect::Policy::none())
+        .retry(reqwest013::retry::never())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .http1_only()
+        .build()?;
+    let transport =
+        opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
+    let isolated = op
+        .clone()
+        .with_context(opendal::OperationContext::new().with_http_transport(transport));
+    isolated.delete_with(p).if_match(etag).await.context(
+        "Direct conditional S3 deletion refused or outcome unknown; retain pending operation",
+    )
+}
 #[derive(Clone)]
 pub enum Store{
     Local(PathBuf),
@@ -1639,11 +1668,118 @@ pub(crate) struct DirectRemoteObservation{
     pub local_file_id:Option<String>,
 }
 
+const S3_CONDITIONAL_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
+
+/// Conditional S3 reader that verifies pre/post `stat` metadata and, when the
+/// object has a strong ETag, reads through bounded `If-Match` + `Range` (206
+/// Partial Content) windows (or single conditional GET when <= 4 MiB or 0 B),
+/// immediately failing closed on 412 Precondition Failed or mid-read ETag drift
+/// so a concurrently replaced object never overwrites local files.
+async fn s3_copy_conditional_observed(
+    op: &Operator,
+    path: &str,
+    size: u64,
+    expected_strong_etag: Option<&str>,
+    out: &mut impl Write,
+) -> Result<remote_full_read::ReadObservation> {
+    let before = op.stat(path).await?;
+    ensure!(
+        before.is_file() && before.content_length() == size,
+        "S3 object length changed before conditional read: {path}"
+    );
+    let strong = before
+        .etag()
+        .filter(|tag| remote_full_read::strong_etag(tag))
+        .map(str::to_owned);
+    if let Some(exp) = expected_strong_etag {
+        ensure!(
+            strong.as_deref() == Some(exp),
+            "S3 strong ETag changed before conditional read: {path}"
+        );
+    }
+    if size == 0 || strong.is_none() || !op.info().capability().read_with_if_match {
+        let obs = remote_full_read::copy_observed(op, path, size, out).await?;
+        if let Some(exp) = expected_strong_etag {
+            ensure!(
+                obs.strong_etag.as_deref() == Some(exp),
+                "S3 strong ETag changed during read: {path}"
+            );
+        }
+        return Ok(obs);
+    }
+    let tag = strong.as_deref().unwrap();
+    let http = reqwest013::Client::builder()
+        .no_proxy()
+        .redirect(reqwest013::redirect::Policy::none())
+        .retry(reqwest013::retry::never())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .http1_only()
+        .build()?;
+    let transport =
+        opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
+    let isolated = op
+        .clone()
+        .with_context(opendal::OperationContext::new().with_http_transport(transport));
+    let mut offset = 0u64;
+    let mut hash = blake3::Hasher::new();
+    while offset < size {
+        let end = offset + (size - offset).min(S3_CONDITIONAL_RANGE_CHUNK);
+        let buf = isolated
+            .read_with(path)
+            .if_match(tag)
+            .range(offset..end)
+            .await
+            .map_err(|e| {
+                if e.kind() == ErrorKind::ConditionNotMatch {
+                    anyhow::Error::from(e).context(format!(
+                        "S3 conditional read rejected (412 Precondition Failed; object replaced during read): {path}"
+                    ))
+                } else {
+                    anyhow::Error::from(e)
+                }
+            })?;
+        let got = buf.len() as u64;
+        ensure!(
+            got == end - offset,
+            "S3 conditional range length mismatch on {path}: expected {}, got {got}",
+            end - offset
+        );
+        for chunk in buf {
+            out.write_all(&chunk)?;
+            hash.update(&chunk);
+        }
+        offset = end;
+    }
+    let after = op.stat(path).await?;
+    ensure!(
+        after.is_file()
+            && after.content_length() == size
+            && after.etag() == Some(tag)
+            && before.last_modified() == after.last_modified(),
+        "S3 object changed before post-read verification: {path}"
+    );
+    Ok(remote_full_read::ReadObservation {
+        digest: hash.finalize().to_hex().to_string(),
+        strong_etag: strong,
+        modified: after.last_modified().map(|v| v.to_string()),
+    })
+}
+
 impl Store{
+    pub fn s3_multipart_config(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Remote { op, multipart: Some(m), .. } if op.info().scheme() == "s3" => {
+                Some((m.part, m.concurrency))
+            }
+            _ => None,
+        }
+    }
     pub(crate) fn observe_direct_verified(&self,p:&str,limit:u64)->Result<Option<DirectRemoteObservation>>{
         checked_relative(p)?;
         let _=self.sftp_validate_mapped_relative(p)?;
         if let Self::Remote{op,runtime,..}=self{
+            let is_s3 = op.info().scheme() == "s3";
             return runtime.block_on(async{
                 let meta=match op.stat(p).await{
                     Ok(m)=>m,
@@ -1654,7 +1790,11 @@ impl Store{
                 ensure!(meta.is_file(),"unsupported remote storage object: {p}");
                 let size=meta.content_length();
                 ensure!(size<=limit,"remote object exceeds Direct bidirectional limit: {p}");
-                let obs=remote_full_read::copy_observed(op,p,size,&mut std::io::sink()).await?;
+                let obs=if is_s3 {
+                    s3_copy_conditional_observed(op,p,size,None,&mut std::io::sink()).await?
+                } else {
+                    remote_full_read::copy_observed(op,p,size,&mut std::io::sink()).await?
+                };
                 Ok(Some(DirectRemoteObservation{
                     identity:crate::ordinary_file::Identity{size,digest:obs.digest},
                     strong_etag:obs.strong_etag,
@@ -1701,7 +1841,11 @@ impl Store{
         checked_relative(p)?;
         let _=self.sftp_validate_mapped_relative(p)?;
         if let Self::Remote{op,runtime,..}=self{
-            let obs=runtime.block_on(remote_full_read::copy_observed(op,p,expected.identity.size,out))?;
+            let obs=if op.info().scheme()=="s3"{
+                runtime.block_on(s3_copy_conditional_observed(op,p,expected.identity.size,expected.strong_etag.as_deref(),out))?
+            }else{
+                runtime.block_on(remote_full_read::copy_observed(op,p,expected.identity.size,out))?
+            };
             ensure!(obs.digest==expected.identity.digest,"remote content changed during download: {p}");
             if let Some(tag)=&expected.strong_etag{
                 ensure!(obs.strong_etag.as_ref()==Some(tag),"remote strong ETag changed during download: {p}");
@@ -1772,10 +1916,20 @@ impl Store{
                 let scheme=op.info().scheme();
                 ensure!(matches!(scheme,"s3"|"webdav"),"Direct bidirectional delete unsupported for scheme {scheme}");
                 runtime.block_on(async{
-                    let obs=remote_full_read::copy_observed(op,p,expected.size,&mut std::io::sink()).await
-                        .with_context(||format!("verify remote object before delete: {p}"))?;
+                    let obs=if scheme=="s3"{
+                        s3_copy_conditional_observed(op,p,expected.size,None,&mut std::io::sink()).await
+                            .with_context(||format!("verify S3 object before delete: {p}"))?
+                    }else{
+                        remote_full_read::copy_observed(op,p,expected.size,&mut std::io::sink()).await
+                            .with_context(||format!("verify remote object before delete: {p}"))?
+                    };
                     ensure!(obs.digest==expected.digest,"remote content changed before delete; preserving remote object: {p}");
-                    op.delete(p).await?;
+                    if scheme=="s3"{
+                        let tag=obs.strong_etag.as_deref().context("Direct S3 strong version unavailable; preserve remote object")?;
+                        conditional_direct_s3_delete(op,p,tag).await?;
+                    }else{
+                        op.delete(p).await?;
+                    }
                     Ok::<_,anyhow::Error>(())
                 })?;
                 ensure!(self.stat(p)?.is_none(),"remote object still present after delete: {p}");
