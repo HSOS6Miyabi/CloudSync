@@ -15,10 +15,36 @@ const RECOVERY_TABLES:&[(&str,&str)]=&[
     ("direct_delete_identity","CREATE TABLE direct_delete_identity(path TEXT PRIMARY KEY,physical TEXT NOT NULL) WITHOUT ROWID"),
 ];
 fn normalized_ddl(sql:&str)->String{
-    let compact=sql.chars().filter(|c|!c.is_ascii_whitespace()).collect::<String>().to_ascii_lowercase();
-    compact.strip_prefix("createtableifnotexists").map(|tail|format!("createtable{tail}"))
-        .or_else(||compact.strip_prefix("createindexifnotexists").map(|tail|format!("createindex{tail}")))
-        .unwrap_or(compact)
+    // Keep token boundaries. The normal schema uses these exact unquoted
+    // forms; SQLite may strip IF NOT EXISTS from its stored schema text.
+    // Never conflate TEXT NOT NULL with a distinct type such as TEXTNOT.
+    let words=sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    words.strip_prefix("create table if not exists ").map(|tail|format!("create table {tail}"))
+        .or_else(||words.strip_prefix("create index if not exists ").map(|tail|format!("create index {tail}")))
+        .unwrap_or(words)
+}
+// The ordinary rowid tables permit NULL metadata for their implicit primary
+// key in SQLite table_xinfo. WITHOUT ROWID keys are implicitly NOT NULL.
+// This is an exact schema observation, not a request to alter any table.
+fn expected_columns(name:&str)->Option<&'static [(&'static str,&'static str,i64,i64)]>{
+    Some(match name{
+        "meta"=>&[("key","TEXT",0,1),("value","TEXT",1,0)],
+        "direct_files"=>&[("path","TEXT",1,1),("shard","INTEGER",1,0),("entry","TEXT",1,0),("stamp","TEXT",1,0)],
+        "direct_dirty"=>&[("shard","INTEGER",0,1)],
+        "client_pending"=>&[("path","TEXT",1,1)],
+        "direct_delete_identity"=>&[("path","TEXT",1,1),("physical","TEXT",1,0)],
+        _=>return None,
+    })
+}
+fn qualify_columns(db:&Connection,name:&str)->Result<()>{
+    let expected=expected_columns(name).context("Direct Local recovery unknown table")?;
+    let mut q=db.prepare("SELECT cid,name,type,\"notnull\",dflt_value,pk,hidden FROM pragma_table_xinfo(?1,'main') ORDER BY cid")?;
+    let actual=q.query_map([name],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(actual.len()==expected.len()&&actual.iter().zip(expected).enumerate().all(|(i,(a,e))|
+        a.0==i as i64&&a.1==e.0&&a.2==e.1&&a.3==e.2&&a.4.is_none()&&a.5==e.3&&a.6==0),
+        "Direct Local recovery unexpected column schema");
+    Ok(())
 }
 pub(in crate::direct) fn qualify_recovery_schema(db:&Connection)->Result<()>{
     const PROTECTED:&str="('meta','direct_files','direct_dirty','client_pending','direct_delete_identity')";
@@ -28,11 +54,7 @@ pub(in crate::direct) fn qualify_recovery_schema(db:&Connection)->Result<()>{
             [name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         ensure!(row.is_some_and(|(kind,actual,sql)|kind=="table"&&actual==name
             &&normalized_ddl(&sql)==normalized_ddl(expected)),"Direct Local recovery unexpected table schema");
-        let key=if name=="meta"{"key"}else if name=="direct_dirty"{"shard"}else{"path"};
-        let mut pk=db.prepare("SELECT name,pk FROM pragma_table_xinfo(?1,'main') WHERE pk>0 ORDER BY pk")?;
-        let keys=pk.query_map([name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure!(keys==vec![(key.to_owned(),1)],"Direct Local recovery unexpected primary key");
+        qualify_columns(db,name)?;
         let mut ix=db.prepare("SELECT name,\"unique\",origin,partial FROM pragma_index_list(?1,'main') ORDER BY name")?;
         let actual=ix.query_map([name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -292,6 +314,25 @@ mod schema_tests{
         db.execute_batch("CREATE INDEX direct_shard ON direct_files(shard,path)")?;
         qualify_recovery_schema(&db)?;
         Ok(db)
+    }
+    #[test]
+    fn local_recovery_schema_refuses_concatenated_type_and_column_contract_drift()->Result<()>{
+        let db=Connection::open_in_memory()?;
+        for &(name,ddl) in RECOVERY_TABLES{
+            if name=="meta"{
+                // Valid SQLite but a different declared type and NULL policy;
+                // the previous whitespace-erasing comparison conflated them.
+                db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXTNOT NULL)")?;
+            }else{db.execute_batch(ddl)?;}
+        }
+        db.execute_batch("CREATE INDEX direct_shard ON direct_files(shard,path)")?;
+        assert_ne!(normalized_ddl("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXTNOT NULL)"),normalized_ddl(RECOVERY_TABLES[0].1));
+        assert!(qualify_columns(&db,"meta").unwrap_err().to_string().contains("column schema"));
+        assert!(qualify_recovery_schema(&db).unwrap_err().to_string().contains("table schema"));
+        let db=Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE direct_dirty(shard INTEGER PRIMARY KEY DEFAULT 0)")?;
+        assert!(qualify_columns(&db,"direct_dirty").unwrap_err().to_string().contains("column schema"));
+        Ok(())
     }
     #[test]
     fn local_recovery_schema_rejects_temp_shadow_extra_index_and_incoming_fk()->Result<()>{
