@@ -716,15 +716,36 @@ int32_t cs_disconnect(void* ptr,int32_t terminal){
 }
 // Return S_OK only for an exact CloudSync root. A parent sync root or
 // another provider is never eligible for removal.
+#ifdef CLOUDSYNC_OWNED_RETIREMENT_DIAGNOSTIC
+// Same single operation; record the origin of a returned negative HRESULT.
+// The stage output is diagnostic only and cannot grant absence authority.
+static int32_t sync_root_definitely_absent_impl(const wchar_t* root,int32_t* origin){
+    if(origin)*origin=1; // open
+#else
 int32_t cs_sync_root_definitely_absent(const wchar_t* root){
+#endif
     auto h=open(root,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+#ifdef CLOUDSYNC_OWNED_RETIREMENT_DIAGNOSTIC
+    if(origin)*origin=2; // file information
+#endif
     BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
     if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return S_FALSE;
     std::vector<uint8_t> data(8192);DWORD used=0;
+#ifdef CLOUDSYNC_OWNED_RETIREMENT_DIAGNOSTIC
+    if(origin)*origin=3; // actual CF API
+#endif
     auto status=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
     if(status==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)||status==HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE))return S_OK;
     return FAILED(status)?status:S_FALSE;
 }
+#ifdef CLOUDSYNC_OWNED_RETIREMENT_DIAGNOSTIC
+int32_t cs_sync_root_definitely_absent(const wchar_t* root){
+    return sync_root_definitely_absent_impl(root,nullptr);
+}
+int32_t cs_sync_root_definitely_absent_diagnostic(const wchar_t* root,int32_t* origin){
+    return sync_root_definitely_absent_impl(root,origin);
+}
+#endif
 int32_t cs_root_owned(const wchar_t* root){
     auto h=open(root,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());

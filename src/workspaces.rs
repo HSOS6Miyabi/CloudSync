@@ -49,11 +49,16 @@ pub struct Registry{directory:PathBuf}
 // Diagnostic build only; lexical smoke shape gates fixed labels, never authority.
 // The actual retirement still runs every existing identity/lock/registration check.
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
-thread_local!{static RETIRE_FAILURE_STAGE:std::cell::Cell<Option<&'static str>>=const{std::cell::Cell::new(None)};}
+thread_local!{
+    static RETIRE_FAILURE_STAGE:std::cell::Cell<Option<&'static str>>=const{std::cell::Cell::new(None)};
+    static RETIRE_CF_HRESULT:std::cell::Cell<Option<u32>>=const{std::cell::Cell::new(None)};
+}
 macro_rules! retire_failure_stage{
     ($label:literal)=>{
         #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
-        RETIRE_FAILURE_STAGE.with(|s|if s.get().is_some(){s.set(Some($label))});
+        RETIRE_FAILURE_STAGE.with(|s|if s.get().is_some(){
+            s.set(Some($label));RETIRE_CF_HRESULT.with(|h|h.set(None));
+        });
     }
 }
 // Only classify existing results for the exact already-armed smoke stage.
@@ -61,6 +66,21 @@ macro_rules! retire_failure_stage{
 pub(crate) fn retire_cf_absence_result(result:&Result<i32>){
     let label=match result{Ok(0)=>return,Ok(_)=>"cf_absence_not_proven",Err(_)=>"cf_query_failed"};
     RETIRE_FAILURE_STAGE.with(|s|if s.get()==Some("cloud_shell_absence"){s.set(Some(label))});
+}
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+pub(crate) fn retire_cf_absence_origin(result:&Result<i32>,origin:i32,raw:i32){
+    if result.is_ok(){return retire_cf_absence_result(result);}
+    RETIRE_FAILURE_STAGE.with(|s|if s.get()==Some("cloud_shell_absence"){
+        let label=match origin{
+            1=>"cf_root_open_failed",
+            2=>"cf_root_attributes_failed",
+            3=>"cf_api_query_failed",
+            _=>"cf_query_failed",
+        };
+        s.set(Some(label));
+        // Numeric HRESULT only, never any error text, path, SID or identity.
+        RETIRE_CF_HRESULT.with(|h|h.set((raw<0).then_some(raw as u32)));
+    });
 }
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
 pub(crate) fn retire_shell_absence_result(result:&Result<bool>){
@@ -71,12 +91,16 @@ pub(crate) fn retire_shell_absence_result(result:&Result<bool>){
 #[test]
 fn owned_retire_absence_labels_only_refine_current_stage(){
     RETIRE_FAILURE_STAGE.with(|s|assert!(s.get().is_none()));
-    retire_cf_absence_result(&Err(anyhow::anyhow!("synthetic")));
+    retire_cf_absence_origin(&Err(anyhow::anyhow!("synthetic")),3,0x80070005u32 as i32);
     RETIRE_FAILURE_STAGE.with(|s|assert!(s.get().is_none()));
+    RETIRE_CF_HRESULT.with(|h|assert!(h.get().is_none()));
     let _trace=RetireFailureTrace::begin(true);
     retire_failure_stage!("plain_tree");
     retire_cf_absence_result(&Ok(1));
     RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("plain_tree")));
+    retire_cf_absence_origin(&Err(anyhow::anyhow!("synthetic")),1,0x80070005u32 as i32);
+    RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("plain_tree")));
+    RETIRE_CF_HRESULT.with(|h|assert!(h.get().is_none()));
     retire_failure_stage!("cloud_shell_absence");
     retire_cf_absence_result(&Ok(0));
     retire_shell_absence_result(&Ok(false));
@@ -86,6 +110,17 @@ fn owned_retire_absence_labels_only_refine_current_stage(){
     retire_failure_stage!("cloud_shell_absence");
     retire_cf_absence_result(&Err(anyhow::anyhow!("synthetic")));
     RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("cf_query_failed")));
+    for (origin,label) in [(1,"cf_root_open_failed"),(2,"cf_root_attributes_failed"),(3,"cf_api_query_failed"),(9,"cf_query_failed")]{
+        retire_failure_stage!("cloud_shell_absence");
+        retire_cf_absence_origin(&Err(anyhow::anyhow!("synthetic")),origin,0x80070005u32 as i32);
+        RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some(label)));
+        RETIRE_CF_HRESULT.with(|h|assert_eq!(h.get(),Some(0x80070005)));
+    }
+    retire_failure_stage!("cloud_shell_absence");
+    RETIRE_CF_HRESULT.with(|h|assert!(h.get().is_none()));
+    retire_cf_absence_origin(&Ok(1),3,1);
+    RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("cf_absence_not_proven")));
+    RETIRE_CF_HRESULT.with(|h|assert!(h.get().is_none()));
     retire_failure_stage!("cloud_shell_absence");
     retire_shell_absence_result(&Ok(true));
     RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("shell_mapping_present")));
@@ -123,18 +158,24 @@ fn owned_retire_diagnostic_shape_is_exact_fixture_only(){
     assert!(!owned_retire_diagnostic_shape(&outer.join("CloudSync").join("Workspaces"),profile,&root,&state));
 }
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
-struct RetireFailureTrace(Option<&'static str>);
+struct RetireFailureTrace(Option<&'static str>,Option<u32>);
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
 impl RetireFailureTrace{
-    fn begin(enabled:bool)->Self{Self(RETIRE_FAILURE_STAGE.with(|s|s.replace(enabled.then_some("retire_entry"))))}
+    fn begin(enabled:bool)->Self{Self(RETIRE_FAILURE_STAGE.with(|s|s.replace(enabled.then_some("retire_entry"))),
+        RETIRE_CF_HRESULT.with(|h|h.replace(None)))}
     fn finish(&self,result:&Result<()>){
         if result.is_err(){RETIRE_FAILURE_STAGE.with(|s|if let Some(stage)=s.get(){
             let _=writeln!(std::io::stderr().lock(),"OWNED_RETIRE_FAILURE stage={stage}");
+            if matches!(stage,"cf_root_open_failed"|"cf_root_attributes_failed"|"cf_api_query_failed"|"cf_query_failed"){
+                RETIRE_CF_HRESULT.with(|h|if let Some(code)=h.get(){
+                    let _=writeln!(std::io::stderr().lock(),"OWNED_RETIRE_CF_HRESULT code=0x{code:08X}");
+                });
+            }
         });}
     }
 }
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
-impl Drop for RetireFailureTrace{fn drop(&mut self){RETIRE_FAILURE_STAGE.with(|s|s.set(self.0));}}
+impl Drop for RetireFailureTrace{fn drop(&mut self){RETIRE_FAILURE_STAGE.with(|s|s.set(self.0));RETIRE_CF_HRESULT.with(|h|h.set(self.1));}}
 #[cfg(windows)]
 pub struct RecoveryTarget{path:PathBuf,parent_id:String}
 #[cfg(windows)]

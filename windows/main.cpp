@@ -363,7 +363,7 @@ bool review_interrupted_removal(std::wstring const& id){
 }
 constexpr char const* owned_retire_failure_stage(std::string_view text) noexcept{
     constexpr std::string_view prefix="OWNED_RETIRE_FAILURE stage=";
-    constexpr char const* labels[]={"retire_entry","primary_lease","auxiliary_lease","registry_lock","registration_lookup","registration_state","original_binding","qualification","final_binding","save_registration","expose_placeholders","workspace_pair_lock","unstarted_mode","cloud_shell_absence","cf_absence_not_proven","cf_query_failed","shell_mapping_present","shell_query_failed","plain_tree","wps_journals","native_idle_before","native_idle_after"};
+    constexpr char const* labels[]={"retire_entry","primary_lease","auxiliary_lease","registry_lock","registration_lookup","registration_state","original_binding","qualification","final_binding","save_registration","expose_placeholders","workspace_pair_lock","unstarted_mode","cloud_shell_absence","cf_absence_not_proven","cf_query_failed","cf_root_open_failed","cf_root_attributes_failed","cf_api_query_failed","shell_mapping_present","shell_query_failed","plain_tree","wps_journals","native_idle_before","native_idle_after"};
     char const* result="not_observed";bool seen=false;
     while(!text.empty()){
         auto end=text.find('\n');auto line=text.substr(0,end);
@@ -386,7 +386,39 @@ static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE 
 static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=shell_query_failed"))=="shell_query_failed");
 static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=unknown private"))=="unrecognized");
 static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=primary_lease\nOWNED_RETIRE_FAILURE stage=plain_tree"))=="ambiguous");
-struct RetirementCommandResult{std::string output;bool terminal=false;char const* stage="not_started";char const* bad_reason="none";char const* exit_class="not_observed";char const* rust_failure="not_observed";};
+// Only one exact uppercase 32-bit negative HRESULT on the owned trace.
+constexpr std::string_view owned_retire_cf_hresult(std::string_view text,std::string_view stage) noexcept{
+    if(stage!="cf_root_open_failed"&&stage!="cf_root_attributes_failed"&&stage!="cf_api_query_failed"&&stage!="cf_query_failed")return "not_observed";
+    constexpr std::string_view prefix="OWNED_RETIRE_CF_HRESULT code=";
+    std::string_view result="not_observed";bool seen=false;
+    while(!text.empty()){
+        auto end=text.find('\n');auto line=text.substr(0,end);
+        if(!line.empty()&&line.back()=='\r')line.remove_suffix(1);
+        if(line.starts_with(prefix)){
+            if(seen)return "ambiguous";
+            seen=true;line.remove_prefix(prefix.size());result="unrecognized";
+            if(line.size()==10&&line.starts_with("0x")&&((line[2]>='8'&&line[2]<='9')||(line[2]>='A'&&line[2]<='F'))){
+                bool valid=true;
+                for(auto ch:line.substr(2))if(!((ch>='0'&&ch<='9')||(ch>='A'&&ch<='F')))valid=false;
+                if(valid)result=line;
+            }
+        }
+        if(end==std::string_view::npos)break;
+        text.remove_prefix(end+1);
+    }
+    return result;
+}
+static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=cf_root_open_failed"))=="cf_root_open_failed");
+static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=cf_root_attributes_failed"))=="cf_root_attributes_failed");
+static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=cf_api_query_failed"))=="cf_api_query_failed");
+static_assert(owned_retire_cf_hresult("OWNED_RETIRE_CF_HRESULT code=0x80070005\r\n","cf_api_query_failed")=="0x80070005");
+static_assert(owned_retire_cf_hresult("OWNED_RETIRE_CF_HRESULT code=0x80070005","plain_tree")=="not_observed");
+static_assert(owned_retire_cf_hresult("OWNED_RETIRE_CF_HRESULT code=0x00000000","cf_api_query_failed")=="unrecognized");
+static_assert(owned_retire_cf_hresult("OWNED_RETIRE_CF_HRESULT code=0x800701af","cf_api_query_failed")=="unrecognized");
+static_assert(owned_retire_cf_hresult("Error: private","cf_api_query_failed")=="not_observed");
+static_assert(owned_retire_cf_hresult("OWNED_RETIRE_CF_HRESULT code=0x80070005 extra","cf_api_query_failed")=="unrecognized");
+static_assert(owned_retire_cf_hresult("OWNED_RETIRE_CF_HRESULT code=0x80070005\nOWNED_RETIRE_CF_HRESULT code=0x80070005","cf_api_query_failed")=="ambiguous");
+struct RetirementCommandResult{std::string output;bool terminal=false;char const* stage="not_started";char const* bad_reason="none";char const* exit_class="not_observed";char const* rust_failure="not_observed";std::string rust_cf_hresult="not_observed";};
 // Local-only metadata process, no provider environment or credentials. A
 // read-only deadline is UNKNOWN; mutation retains the child to natural exit.
 RetirementCommandResult retirement_command(std::wstring const& arguments,bool mutation,std::wstring const& recoveryCredential={},HANDLE lifetimeGuard=nullptr,bool traceOwnedRetire=false) noexcept {
@@ -437,7 +469,7 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
             }
             auto wait=WaitForSingleObject(process.value,20);if(wait==WAIT_OBJECT_0){
                 if(!pipeFailed&&PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)&&available)continue;
-                result.stage="child_terminal";result.terminal=true;DWORD code=1;if(bad){result.exit_class="not_queried_bad";result.output.clear();}else if(!GetExitCodeProcess(process.value,&code)){result.exit_class="exit_query_failed";result.output.clear();}else if(code){result.exit_class="nonzero";if(traceOwnedRetire)result.rust_failure=owned_retire_failure_stage(result.output);result.output.clear();}else{result.exit_class=result.output.empty()?"zero_empty":"zero_nonempty";}return result;
+                result.stage="child_terminal";result.terminal=true;DWORD code=1;if(bad){result.exit_class="not_queried_bad";result.output.clear();}else if(!GetExitCodeProcess(process.value,&code)){result.exit_class="exit_query_failed";result.output.clear();}else if(code){result.exit_class="nonzero";if(traceOwnedRetire){result.rust_failure=owned_retire_failure_stage(result.output);result.rust_cf_hresult=owned_retire_cf_hresult(result.output,result.rust_failure);}result.output.clear();}else{result.exit_class=result.output.empty()?"zero_empty":"zero_nonempty";}return result;
             }
             if(wait==WAIT_FAILED){result.stage="wait_failed";result.output.clear();return result;}
         }
@@ -3373,7 +3405,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         co_await winrt::resume_background();
         auto ipcQuiesce=desktop_ipc::quiesce_for_retirement();auto preRetireStatus=WorkspaceRetireStatus::unknown;
         bool ordinaryCommandReturned=false,responseNonempty=false,responseParsed=false,responseQualified=false,postReadbackObserved=false,caught=false;
-        char const* commandStage="not_called";char const* commandBad="none";char const* commandExit="not_observed";char const* rustFailure="not_observed";
+        char const* commandStage="not_called";char const* commandBad="none";char const* commandExit="not_observed";char const* rustFailure="not_observed";std::string rustCfHresult="not_observed";
         WorkspaceRetireStatus postReadbackStatus=WorkspaceRetireStatus::unknown;
         try{
             preRetireStatus=query_workspace_retirement(id);
@@ -3399,7 +3431,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                 }else if(!recover){
                     auto response=retirement_command(L"workspace-retire"+arguments,true,{},retirementGuard.handle,retireTrace);terminal=response.terminal;
-                    ordinaryCommandReturned=true;responseNonempty=!response.output.empty();commandStage=response.stage;commandBad=response.bad_reason;commandExit=response.exit_class;rustFailure=response.rust_failure;
+                    ordinaryCommandReturned=true;responseNonempty=!response.output.empty();commandStage=response.stage;commandBad=response.bad_reason;commandExit=response.exit_class;rustFailure=response.rust_failure;rustCfHresult=std::move(response.rust_cf_hresult);
                     auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));responseParsed=true;
                     responseQualified=response.terminal&&result.Size()==5&&result.GetNamedNumber(L"schema")==1&&std::wstring(result.GetNamedString(L"profile"))==id&&result.GetNamedString(L"status")==L"retired"&&result.GetNamedBoolean(L"local_files_preserved")&&!result.GetNamedBoolean(L"remote_mutations");
                     if(responseQualified){postReadbackStatus=query_workspace_retirement(id);postReadbackObserved=true;confirmed=postReadbackStatus==WorkspaceRetireStatus::retired;}}
@@ -3411,7 +3443,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto ipc=ipcQuiesce==desktop_ipc::retirement_quiesce_result::ready?"ready":ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy?"busy":"uncertain";
             trace(std::string("smoke: retirement outcome ipc=")+ipc+" pre_status="+retireStatusLabel(preRetireStatus)+
                 " command_returned="+bit(ordinaryCommandReturned)+" terminal="+bit(terminal)+" output_nonempty="+bit(responseNonempty)+
-                " parsed="+bit(responseParsed)+" qualified="+bit(responseQualified)+" command_stage="+commandStage+" command_bad="+commandBad+" command_exit="+commandExit+" rust_failure="+rustFailure+" post_status="+
+                " parsed="+bit(responseParsed)+" qualified="+bit(responseQualified)+" command_stage="+commandStage+" command_bad="+commandBad+" command_exit="+commandExit+" rust_failure="+rustFailure+" rust_cf_hresult="+rustCfHresult+" post_status="+
                 (postReadbackObserved?retireStatusLabel(postReadbackStatus):"not_observed")+" confirmed="+bit(confirmed)+" caught="+bit(caught));
         }catch(...){}
         if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy&&preRetireStatus==WorkspaceRetireStatus::active&&guarded_pending_value(id)){

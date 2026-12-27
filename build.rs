@@ -3,6 +3,10 @@ fn main(){
         let mut build=cc::Build::new();
         build.cpp(true).file("native/cloud.cpp").file("native/shell.cpp").file("native/signature.cpp")
             .flag_if_supported("/std:c++20").flag_if_supported("/we4129").flag_if_supported("/EHsc");
+        if std::env::var_os("CARGO_FEATURE_OWNED_RETIREMENT_DIAGNOSTIC").is_some(){
+            build.define("CLOUDSYNC_OWNED_RETIREMENT_DIAGNOSTIC",None);
+        }
+        println!("cargo:rerun-if-env-changed=CARGO_FEATURE_OWNED_RETIREMENT_DIAGNOSTIC");
         let compiler=build.get_compiler();
         for (key,value) in compiler.env(){
             if key.to_string_lossy().eq_ignore_ascii_case("INCLUDE"){

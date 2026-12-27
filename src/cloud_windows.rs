@@ -35,7 +35,10 @@ extern "C"{
     fn cs_machine_owner_dir_qualified(path:*const u16,sid:*const u16)->i32;
     fn cs_machine_shell_registration_count(count:*mut u32)->i32;
     fn cs_machine_uninstall_idle()->i32;
+    #[cfg(not(feature="owned-retirement-diagnostic"))]
     fn cs_sync_root_definitely_absent(p:*const u16)->i32;
+    #[cfg(feature="owned-retirement-diagnostic")]
+    fn cs_sync_root_definitely_absent_diagnostic(p:*const u16,origin:*mut i32)->i32;
     fn cs_shell_selection_scope_qualified(root:*const u16)->i32;
     fn cs_shell_publish_selection_scope(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,volume:u64,file:u64,
         identity:*const u8,len:u32,exclude:i32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
@@ -545,8 +548,10 @@ pub(crate) fn ensure_retirement_unregistered_root(root:&Path)->Result<()>{
         &&!explorer_registered(root)?,"Cloud Filter or Explorer registration remains or is unknown");
     #[cfg(feature="owned-retirement-diagnostic")]
     {
-        let cf=hr(unsafe{cs_sync_root_definitely_absent(wide(root).as_ptr())});
-        crate::workspaces::retire_cf_absence_result(&cf);
+        let mut origin=0i32;
+        let raw=unsafe{cs_sync_root_definitely_absent_diagnostic(wide(root).as_ptr(),&mut origin)};
+        let cf=hr(raw);
+        crate::workspaces::retire_cf_absence_origin(&cf,origin,raw);
         ensure!(cf?==0&&{
             let shell=explorer_registered(root);
             crate::workspaces::retire_shell_absence_result(&shell);
