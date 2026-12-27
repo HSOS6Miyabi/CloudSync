@@ -1,15 +1,15 @@
-name: Owned idle workspace removal child capture diagnostic (x64)
+name: Owned idle workspace removal Rust stage diagnostic (x64)
 on:
   push:
-    branches: [review/hosted-idle-removal-child-capture-bf37f3a]
+    branches: [review/hosted-idle-removal-rust-stage-ee87dbb]
 permissions:
   contents: read
 concurrency:
-  group: owned-idle-removal-child-capture-diagnostic-${{ github.ref }}
+  group: owned-idle-removal-rust-stage-diagnostic-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   idle-removal:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-idle-removal-child-capture-bf37f3a' && github.event_name == 'push'
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-idle-removal-rust-stage-ee87dbb' && github.event_name == 'push'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -17,7 +17,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-idle-removal-child-capture-bf37f3a' -or $env:GITHUB_EVENT_NAME -cne 'push') {
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-idle-removal-rust-stage-ee87dbb' -or $env:GITHUB_EVENT_NAME -cne 'push') {
             throw 'Exact repository push branch required'
           }
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
@@ -48,10 +48,10 @@ jobs:
           $head = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
           $parent = git rev-parse HEAD^
-          if ($LASTEXITCODE -ne 0 -or $parent -cne 'bf37f3a2c43bb2b34908cf3c79450da82350c8e3') { throw 'Unexpected diagnostic source parent' }
+          if ($LASTEXITCODE -ne 0 -or $parent -cne 'ee87dbb83a2ed9a7a2996404b85de5f5c85ad955') { throw 'Unexpected diagnostic source parent' }
           $changed = @(git diff --name-only HEAD^ HEAD)
           if ($LASTEXITCODE -ne 0 -or $changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/owned-idle-removal-diagnostic.yml') { throw 'Unexpected source change' }
-          Write-Output 'OWNED_IDLE_CHILD_CAPTURE_SOURCE_BF37F3A_VERIFIED'
+          Write-Output 'OWNED_IDLE_RUST_STAGE_SOURCE_EE87DBB_VERIFIED'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -72,11 +72,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build windows/build --config Release --target CloudSyncDesktop --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build paired shipping agent
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc --features cloudsync/webdav-http3
+      - name: Build paired isolated diagnostic agent
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --features cloudsync/webdav-http3,cloudsync/owned-retirement-diagnostic
         env:
           RUSTFLAGS: --cfg reqwest_unstable
-      - name: Verify and stage exact paired agent
+      - name: Verify normal transport contract and stage exact diagnostic-only pair
         shell: pwsh
         run: |
           . ./windows/installer/Assert-TransportCapabilities.ps1
