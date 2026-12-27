@@ -398,4 +398,86 @@ mod tests {
                 |r|r.get::<_,i64>(0)).unwrap(),1);
         }
     }
+    // An orderly reopen with a pending intent but changed context must not
+    // replace the intent, retire the baseline, or synthesize a new binding.
+    #[test]
+    fn remote_delete_reopen_refuses_drift_and_retains_original_intent() {
+        let payload=b"synthetic pending leaf";
+        let logical="root/fixture.bin";
+        let binding="a".repeat(64);
+        let local=Entry{kind:"file".into(),size:payload.len() as u64,
+            hash:blake3::hash(payload).to_hex().to_string(),modified:1,
+            file_key:"1:3".into(),..Entry::default()};
+        let remote=WpsFile{id:3,groupid:1,parentid:2,fname:"fixture.bin".into(),
+            ftype:"file".into(),fsize:payload.len() as i64,fver:4,mtime:2,
+            fsha:"c".repeat(40),..WpsFile::default()};
+        let baseline=Baseline::from_parts(&local,&remote,2);
+        let original_baseline=serde_json::to_string(&baseline).unwrap();
+        let mut other=baseline.clone();
+        other.fver+=1;
+        let altered_baseline=serde_json::to_string(&other).unwrap();
+        for drift in ["binding","transform","baseline"] {
+            let dir=tempfile::tempdir().unwrap();
+            let path=dir.path().join("owned-drift.sqlite");
+            let open=|| {
+                let db=Connection::open(&path).unwrap();
+                db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").unwrap();
+                assert_eq!(db.query_row("PRAGMA main.journal_mode",[],|r|r.get::<_,String>(0)).unwrap(),"wal");
+                assert_eq!(db.query_row("PRAGMA main.synchronous",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+                db
+            };
+            let committed={
+                let mut db=open();
+                db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                    CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;").unwrap();
+                db.execute("INSERT INTO main.wps_meta VALUES('binding',?1),('transform_fingerprint','off')",[&binding]).unwrap();
+                db.execute("INSERT INTO main.wps_base VALUES(?1,?2)",params![logical,original_baseline]).unwrap();
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                let result=Intent::arm(&mut db,logical,&baseline,false);
+                #[cfg(not(feature="owned-wps-loopback-fixture"))]
+                let result=Intent::arm(&mut db,logical,&baseline);
+                let raw=serde_json::to_string(&result.unwrap()).unwrap();
+                assert_eq!(pending(&db).unwrap().as_deref(),Some(raw.as_str()));
+                raw
+            };
+            // Change ONLY the isolated synthetic DB, then close it again.
+            {
+                let db=open();
+                match drift {
+                    "binding"=>assert_eq!(db.execute("UPDATE main.wps_meta SET value=?1 WHERE key='binding'",["b".repeat(64)]).unwrap(),1),
+                    "transform"=>assert_eq!(db.execute("UPDATE main.wps_meta SET value='fixture-changed' WHERE key='transform_fingerprint'",[]).unwrap(),1),
+                    "baseline"=>assert_eq!(db.execute("UPDATE main.wps_base SET data=?1 WHERE path=?2",params![altered_baseline,logical]).unwrap(),1),
+                    _=>unreachable!(),
+                }
+            }
+            {
+                let mut db=open();
+                let error=Intent::load(&db).err().expect("context drift must reject load");
+                assert!(error.to_string().contains(if drift=="baseline"{"baseline changed"}else{"binding changed"}));
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                let rearm=Intent::arm(&mut db,logical,&baseline,false);
+                #[cfg(not(feature="owned-wps-loopback-fixture"))]
+                let rearm=Intent::arm(&mut db,logical,&baseline);
+                assert!(rearm.err().expect("drift cannot replace pending intent").to_string().contains("already pending"));
+                assert_eq!(pending(&db).unwrap().as_deref(),Some(committed.as_str()));
+                assert_eq!(meta(&db,"binding").unwrap(),if drift=="binding"{"b".repeat(64)}else{binding.clone()});
+                assert_eq!(meta(&db,"transform_fingerprint").unwrap(),if drift=="transform"{"fixture-changed"}else{"off"});
+                let expected=if drift=="baseline"{&altered_baseline}else{&original_baseline};
+                assert_eq!(read_unique(&db,"SELECT data FROM main.wps_base WHERE path=?1 LIMIT 2",logical).unwrap().as_deref(),Some(expected.as_str()));
+                assert_eq!(db.query_row("SELECT COUNT(*) FROM main.wps_meta WHERE key=?1",[KEY],|r|r.get::<_,i64>(0)).unwrap(),1);
+                // Correct just the synthetic drift, not the pending intent.
+                match drift {
+                    "binding"=>assert_eq!(db.execute("UPDATE main.wps_meta SET value=?1 WHERE key='binding'",[&binding]).unwrap(),1),
+                    "transform"=>assert_eq!(db.execute("UPDATE main.wps_meta SET value='off' WHERE key='transform_fingerprint'",[]).unwrap(),1),
+                    "baseline"=>assert_eq!(db.execute("UPDATE main.wps_base SET data=?1 WHERE path=?2",params![original_baseline,logical]).unwrap(),1),
+                    _=>unreachable!(),
+                }
+            }
+            let db=open();
+            let loaded=Intent::load(&db).unwrap().unwrap();
+            assert_eq!(serde_json::to_string(&loaded).unwrap(),committed);
+            assert_eq!(pending(&db).unwrap().as_deref(),Some(committed.as_str()));
+            assert_eq!(read_unique(&db,"SELECT data FROM main.wps_base WHERE path=?1 LIMIT 2",logical).unwrap().as_deref(),Some(original_baseline.as_str()));
+        }
+    }
 }
