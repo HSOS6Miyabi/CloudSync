@@ -290,8 +290,8 @@ pub(crate) fn begin_attempt(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Ve
  if n!=1||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
  t.commit()?;Ok(true)
 }
-/// Receipt verifier is a future actual native owner exact same-vector/current
-/// terminal proof. Default deny. No production implementation or fake ACK.
+/// The publisher rechecks the exact job, item and policy before accepting
+/// a readback receipt and again before committing the acknowledgement.
 pub(crate) trait JointPublicationProof{
  fn verified(&self,_owner_lease:Digest,_job:Job,_receipt:Digest)->bool{false}
 }

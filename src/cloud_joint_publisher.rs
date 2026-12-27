@@ -221,18 +221,30 @@ impl JointOwner for ScopedJointOwner<'_> {
     }
 }
 
-struct NativeReadbackProof {
+struct NativeReadbackProof<'a> {
+    expected_job: Job,
+    target: &'a Path,
+    item_id: (u64, u64),
+    state_dir: &'a Path,
+    config: &'a ExplorerProcessorPolicyConfig,
     expected_lease: [u8; 32],
     expected_receipt: [u8; 32],
     verified_ok: bool,
 }
 
-impl JointPublicationProof for NativeReadbackProof {
-    fn verified(&self, owner_lease: [u8; 32], _job: Job, receipt: [u8; 32]) -> bool {
+impl JointPublicationProof for NativeReadbackProof<'_> {
+    fn verified(&self, owner_lease: [u8; 32], job: Job, receipt: [u8; 32]) -> bool {
         self.verified_ok
             && owner_lease == self.expected_lease
             && receipt == self.expected_receipt
             && receipt != [0; 32]
+            && job == self.expected_job
+            && super::file_id(self.target).ok().and_then(|s| split_hex_identity(&s)) == Some(self.item_id)
+            && load_verified_explorer_processor_policy(self.state_dir).ok().flatten().is_some_and(|cfg| {
+                cfg.policy_digest == self.config.policy_digest
+                    && cfg.control_generation == self.config.control_generation
+                    && cfg.key_ready == self.config.key_ready
+            })
     }
 }
 
@@ -315,7 +327,27 @@ impl JointWorkspacePublisher {
         excluded: bool,
         badge_evidence: &JointBadgeEvidence,
     ) -> Result<bool> {
-        if super::file_id(root)? != self.grant.root_id
+        self.publish_with(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
+            excluded, badge_evidence, |target, (rv, rf), (iv, file), is_dir, resources| {
+                super::shell_publish_joint_vector(root, target, rv, rf, iv, file, is_dir, resources)?;
+                Ok(super::shell_read_item_properties(target)?.custom_states)
+            })
+    }
+
+    fn publish_with(
+        &mut self,
+        root: &Path,
+        state_dir: &Path,
+        owner_epoch_label: &str,
+        rel_path: &str,
+        source_identity_tag: &str,
+        excluded: bool,
+        badge_evidence: &JointBadgeEvidence,
+        publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)])
+            -> Result<Vec<super::CustomStateEntry>>,
+    ) -> Result<bool> {
+        if !crate::model::valid_path(rel_path)
+            || super::file_id(root)? != self.grant.root_id
             || super::file_id(state_dir)? != self.grant.state_id
             || state_dir.canonicalize()?.join(EXPLORER_JOINT_QUEUE_DB) != self.db_path
         {
@@ -460,28 +492,17 @@ impl JointWorkspacePublisher {
         let Some(resources) = job.vector.resources() else {
             return Ok(false);
         };
-        super::shell_publish_joint_vector(
-            root,
-            &target,
-            root_vol,
-            root_fid,
-            item_vol,
-            item_fid,
-            is_dir,
-            &resources,
-        )?;
-        let post_id = super::file_id(&target).ok().and_then(|s| split_hex_identity(&s));
-        let props = super::shell_read_item_properties(&target)?;
-        let matches_readback = post_id == Some((item_vol, item_fid))
-            && props.custom_states.len() == resources.len()
-            && props
-                .custom_states
+        let states = publish(&target, (root_vol, root_fid), (item_vol, item_fid), is_dir, &resources)?;
+        // A changed policy or a path replacement during SetAsync/readback
+        // must leave the durable attempt uncertain, even if the icons match.
+        let matches_readback = states.len() == resources.len()
+            && states
                 .iter()
                 .zip(resources.iter())
                 .all(|(st, (pid, iid))| {
                     st.id == i32::from(*pid) && st.icon_reference.ends_with(&format!(",-{iid}"))
                 });
-        let states_bytes = serde_json::to_vec(&props.custom_states)?;
+        let states_bytes = serde_json::to_vec(&states)?;
         let receipt = nonzero_hash(
             "joint-ack-receipt",
             &[
@@ -493,6 +514,11 @@ impl JointWorkspacePublisher {
             ],
         );
         let proof = NativeReadbackProof {
+            expected_job: job,
+            target: &target,
+            item_id: (item_vol, item_fid),
+            state_dir,
+            config: &cfg,
             expected_lease: self.lease,
             expected_receipt: receipt,
             verified_ok: matches_readback,
@@ -567,6 +593,117 @@ mod joint_queue_workspace_tests {
         fs::write(db.with_extension("owner-v1"), [0; 32])?;
         assert!(open().is_err());
         assert_eq!(fs::read(db)?, bytes);
+        Ok(())
+    }
+
+    fn fake_readback(resources: &[(u8, u16)]) -> Vec<super::super::CustomStateEntry> {
+        resources.iter().map(|&(id, icon)| super::super::CustomStateEntry {
+            id: id.into(), id_raw: id.to_string(), value: "test".into(),
+            icon_reference: format!("fixture,-{icon}"),
+        }).collect()
+    }
+
+    fn set_policy(state: &Path, generation: u64) -> Result<()> {
+        write_verified_explorer_processor_policy(
+            state, Binding::new("native", "queue-restart", "workspace").unwrap(),
+            generation, Effective::default(), vec![], generation, true,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn publisher_cross_process_receipts_and_pending_attempts() -> Result<()> {
+        const CHILD: &str = "CLOUDSYNC_JOINT_QUEUE_TEST_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            let root = dir.join("root");
+            let state = dir.join("state");
+            ensure!(state.join(EXPLORER_JOINT_QUEUE_DB).is_file(), "missing parent queue");
+            let mut publisher = JointWorkspacePublisher::open_owned_queue(&root, &state)?;
+            for name in ["ack", "pending", "missing"] {
+                assert!(!publisher.publish_with(&root, &state, "epoch", name, "v1", false,
+                    &JointBadgeEvidence::KnownAbsent, |_, _, _, _, _| panic!("unexpected replay {name}"))?);
+            }
+            assert!(publisher.publish_with(&root, &state, "epoch", "ack", "v2", true,
+                &JointBadgeEvidence::KnownAbsent, |_, _, _, _, icons| {
+                    assert_eq!(icons[0], (1, 231));
+                    Ok(fake_readback(icons))
+                })?);
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        let state = dir.path().join("state");
+        fs::create_dir(&root)?;
+        fs::create_dir(&state)?;
+        for name in ["ack", "pending", "missing"] {
+            fs::write(root.join(name), b"sample")?;
+        }
+        set_policy(&state, 1)?;
+        let mut publisher = JointWorkspacePublisher::open_owned_queue(&root, &state)?;
+        assert!(publisher.publish_with(&root, &state, "epoch", "ack", "v1", false,
+            &JointBadgeEvidence::KnownAbsent, |_, _, _, _, icons| Ok(fake_readback(icons)))?);
+        assert!(!publisher.publish_with(&root, &state, "epoch", "pending", "v1", false,
+            &JointBadgeEvidence::KnownAbsent, |_, _, _, _, _| Ok(vec![]))?);
+        drop(publisher);
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "cloud::windows::joint_publisher::joint_queue_workspace_tests::publisher_cross_process_receipts_and_pending_attempts", "--nocapture"])
+            .env(CHILD, dir.path()).output()?;
+        ensure!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "child test did not pass: {} {}", String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr));
+        let mut reopened = JointWorkspacePublisher::open_owned_queue(&root, &state)?;
+        assert!(!reopened.publish_with(&root, &state, "epoch", "ack", "v2", true,
+            &JointBadgeEvidence::KnownAbsent, |_, _, _, _, _| panic!("lost generation"))?);
+        let db = rusqlite::Connection::open_with_flags(state.join(EXPLORER_JOINT_QUEUE_DB),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let stats: (i64, i64, i64) = db.query_row(
+            "SELECT count(*),sum(attempt),max(generation) FROM explorer_joint_policy_item_v1",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        assert_eq!(stats, (2, 1, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_item_during_publication_does_not_acknowledge_its_predecessor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let path = root.path().join("file");
+        fs::write(&path, b"original")?;
+        set_policy(state.path(), 1)?;
+        let mut publisher = JointWorkspacePublisher::open_owned_queue(root.path(), state.path())?;
+        assert!(!publisher.publish_with(root.path(), state.path(), "epoch", "file", "v1", false,
+            &JointBadgeEvidence::KnownAbsent, |target, _, _, _, icons| {
+                fs::rename(target, root.path().join("prior"))?;
+                fs::write(target, b"replacement")?;
+                Ok(fake_readback(icons))
+            })?);
+        drop(publisher);
+        let db = rusqlite::Connection::open_with_flags(state.path().join(EXPLORER_JOINT_QUEUE_DB),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let pending: i64 = db.query_row(
+            "SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NULL AND receipt IS NULL",
+            [], |r| r.get(0))?;
+        assert_eq!(pending, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn policy_change_during_publication_never_acknowledges_stale_readback() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        fs::write(root.path().join("file"), b"sample")?;
+        set_policy(state.path(), 1)?;
+        let open = || JointWorkspacePublisher::open_owned_queue(root.path(), state.path());
+        let mut publisher = open()?;
+        assert!(!publisher.publish_with(root.path(), state.path(), "epoch", "file", "v1", false,
+            &JointBadgeEvidence::KnownAbsent, |_, _, _, _, icons| {
+                set_policy(state.path(), 2)?;
+                Ok(fake_readback(icons))
+            })?);
+        drop(publisher);
+        assert!(!open()?.publish_with(root.path(), state.path(), "epoch", "file", "v1", false,
+            &JointBadgeEvidence::KnownAbsent, |_, _, _, _, _| panic!("retried uncertain write"))?);
         Ok(())
     }
 }
