@@ -214,6 +214,7 @@ fn unstarted_handles_keep_directory_and_marker_names_until_release() -> Result<(
 // actual CF absence query is unavailable. A host with explicit CF absence
 // must run the existing positive selector separately, never count a skip.
 #[test]
+#[ignore = "requires isolated ordinary volume with actual CF unavailable"]
 fn unstarted_actual_cf_unavailable_preserves_active_binding_and_plain_bytes() -> Result<()> {
     for mode in ["native", "wps"] {
         for internal_index in [false, true] {
