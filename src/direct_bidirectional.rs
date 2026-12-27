@@ -172,6 +172,14 @@ fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
 fn archive_verified_local_delete(
     w: &Workspace, relative: &str, archive: &Path, observed: &LocalObserved,
 ) -> Result<bool> {
+    archive_verified_local_version(w, relative, archive, observed, || Ok(()))
+}
+
+#[cfg(windows)]
+fn archive_verified_local_version(
+    w: &Workspace, relative: &str, archive: &Path, observed: &LocalObserved,
+    after_archive: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     let Some(physical) = observed.file_id.as_deref() else { return Ok(false) };
     let Some((path, _source_parents)) =
         crate::remote_store::direct_local_path_lease(&w.root, relative)? else { return Ok(false) };
@@ -195,7 +203,27 @@ fn archive_verified_local_delete(
     }
     w.verify()?;
     crate::managed_local_security::rename_locked(&file, archive)?;
+    after_archive()?;
     Ok(true)
+}
+
+// Recovery uses one held verified source and a no-replace destination.
+#[cfg(windows)]
+fn publish_verified_recovery_stage(w: &Workspace, source: &Path, relative: &str, expected: &Identity) -> Result<()> {
+    let parent=source.parent().context("missing recovery source parent")?;
+    let _work=crate::model::ordinary_directory_lease(&w.work)?;
+    w.verify()?;
+    let _archive=if parent==w.work { None } else {
+        ensure!(parent==w.work.join("bidirectional-archive"), "invalid recovery source scope");
+        Some(crate::model::ordinary_directory_lease(parent)?)
+    };
+    let (target,_target_parents)=crate::remote_store::direct_local_path_lease(&w.root,relative)?.context("missing recovery destination parent")?;
+    w.verify()?;
+    let mut held=crate::managed_local_security::open_move_locked(source,false)?;
+    let actual=crate::ordinary_file::copy_checked(&mut held,&mut std::io::sink(),expected.size)?;
+    ensure!(&actual==expected,"recovery stage content changed");
+    w.verify()?;
+    crate::managed_local_security::rename_locked(&held,&target)
 }
 
 enum RemoteDeleteRecovery { Settled, RolledBack, ConflictHeld, HoldPending }
@@ -488,6 +516,7 @@ impl Direct {
                 "CONFLICT_COPY_PULL" => {
                     let desired = target_id.context("journal target identity missing")?;
                     if local_obs.as_ref().is_some_and(|l| l.identity == desired) {
+                        #[cfg(not(windows))]
                         if stage_path.exists() {
                             let _ = fs::remove_file(&stage_path);
                         }
@@ -498,10 +527,14 @@ impl Direct {
                             .as_ref()
                             .is_some_and(|s| s.identity == desired)
                     {
+                        #[cfg(windows)]
+                        publish_verified_recovery_stage(&self.w, &stage_path, &row.path, &desired)?;
+                        #[cfg(not(windows))]
                         fs::rename(&stage_path, &local_path)?;
                         self.mark_journal_state(&row.op_id, "SETTLED")?;
                         "SETTLED"
                     } else {
+                        #[cfg(not(windows))]
                         if stage_path.exists() {
                             let _ = fs::remove_file(&stage_path);
                         }
@@ -514,6 +547,7 @@ impl Direct {
                     if local_obs.as_ref().is_some_and(|l| l.identity == desired)
                         && remote_obs.as_ref().is_some_and(|r| r.identity == desired)
                     {
+                        #[cfg(not(windows))]
                         if stage_path.exists() {
                             let _ = fs::remove_file(&stage_path);
                         }
@@ -540,6 +574,9 @@ impl Direct {
                             .is_some_and(|s| s.identity == desired)
                         && remote_obs.as_ref().is_some_and(|r| r.identity == desired)
                     {
+                        #[cfg(windows)]
+                        publish_verified_recovery_stage(&self.w, &stage_path, &row.path, &desired)?;
+                        #[cfg(not(windows))]
                         fs::rename(&stage_path, &local_path)?;
                         let after = inspect_local_file_exact(&local_path)?
                             .context("recovered created local file missing after rename")?;
@@ -572,7 +609,10 @@ impl Direct {
                             .is_some_and(|s| s.identity == desired)
                             && remote_obs.as_ref().is_some_and(|r| r.identity == desired)
                         {
-                            fs::rename(&stage_path, &local_path)?;
+                            #[cfg(windows)]
+                        publish_verified_recovery_stage(&self.w, &stage_path, &row.path, &desired)?;
+                        #[cfg(not(windows))]
+                        fs::rename(&stage_path, &local_path)?;
                             let after = inspect_local_file_exact(&local_path)?
                                 .context("recovered local file missing after rename")?;
                             ensure!(after.identity == desired, "recovered local file drifted");
@@ -593,18 +633,24 @@ impl Direct {
                             )?;
                             "SETTLED"
                         } else {
-                            if stage_path.exists() {
+                            #[cfg(not(windows))]
+                        if stage_path.exists() {
                                 fs::create_dir_all(&archive_dir)?;
                                 let _ = fs::rename(
                                     &stage_path,
                                     archive_dir.join(format!("retained-{}", row.op_id)),
                                 );
                             }
+                            #[cfg(windows)]
+                            publish_verified_recovery_stage(&self.w, &prev_path, &row.path,
+                                base_id.as_ref().context("missing recovery predecessor")?)?;
+                            #[cfg(not(windows))]
                             fs::rename(&prev_path, &local_path)?;
                             self.mark_journal_state(&row.op_id, "ROLLED_BACK")?;
                             "ROLLED_BACK"
                         }
                     } else if local_obs.as_ref().map(|l| &l.identity) == base_id.as_ref() {
+                        #[cfg(not(windows))]
                         if stage_path.exists() {
                             fs::create_dir_all(&archive_dir)?;
                             let _ = fs::rename(
@@ -892,12 +938,13 @@ impl Direct {
         &self,
         path: &str,
         remote_obs: &DirectRemoteObservation,
-        expected_local: Option<&Identity>,
+        observed_local: Option<&LocalObserved>,
         rules: &Rules,
         remote_dirs: &BTreeSet<String>,
         remote_traverse: &BTreeSet<String>,
         action_override: Option<(&str, &str)>,
     ) -> Result<PullOutcome> {
+        let expected_local = observed_local.map(|o| &o.identity);
         self.ensure_local_ancestors_for_pull(path, rules, remote_dirs, remote_traverse)?;
         let (action, aux) = match action_override {
             Some((act, a)) => (act, Some(a)),
@@ -973,30 +1020,37 @@ impl Direct {
         let target_path = self.w.path(path)?;
         let current_local = inspect_local_file_exact(&target_path)?;
         if current_local.as_ref().map(|l| &l.identity) != expected_local {
-            // Concurrent local edit occurred while staging download: preserve both!
-            drop(stage_file);
-            fs::create_dir_all(self.archive_dir_local())?;
-            let _ = fs::rename(
-                &stage_path,
-                self.archive_dir_local().join(format!("retained-{op_id}")),
-            );
+            // Preserve the verified staged data at its unique name on Windows.
+            #[cfg(not(windows))]
+            {
+                drop(stage_file);
+                fs::create_dir_all(self.archive_dir_local())?;
+                let _ = fs::rename(
+                    &stage_path,
+                    self.archive_dir_local().join(format!("retained-{op_id}")),
+                );
+            }
             self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
             return Ok(PullOutcome::ConcurrentLocalDrift);
         }
 
         if expected_local.is_some() {
             let archive_dir = self.archive_dir_local();
-            fs::create_dir_all(&archive_dir)?;
             let prev_path = archive_dir.join(format!("previous-{op_id}"));
             #[cfg(windows)]
             {
-                let old_locked =
-                    crate::managed_local_security::open_move_locked(&target_path, false)?;
-                crate::managed_local_security::rename_locked(&old_locked, &prev_path)?;
-                crate::managed_local_security::rename_locked(&stage_file, &target_path)?;
+                let observed = observed_local.context("missing observed local version")?;
+                if !archive_verified_local_version(&self.w, path, &prev_path, observed, || {
+                    self.w.verify()?;
+                    crate::managed_local_security::rename_locked(&stage_file, &target_path)
+                })? {
+                    self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+                    return Ok(PullOutcome::ConcurrentLocalDrift);
+                }
             }
             #[cfg(not(windows))]
             {
+                fs::create_dir_all(&archive_dir)?;
                 drop(stage_file);
                 fs::rename(&target_path, &prev_path)?;
                 fs::rename(&stage_path, &target_path)?;
@@ -1010,6 +1064,7 @@ impl Direct {
                 fs::rename(&stage_path, &target_path)?;
             }
         }
+        #[cfg(windows)]
         drop(stage_file);
         let final_local = inspect_local_file_exact(&target_path)?
             .context("published local file missing after atomic rename")?;
@@ -1740,10 +1795,12 @@ impl Direct {
                     ..
                 } => {
                     let r = &remote_scan.files[&p];
+                    let observed = local_scan.files.get(&p);
+                    ensure!(observed.map(|o| &o.identity) == expected.as_ref(), "pull plan local observation mismatch");
                     match self.pull_remote_to_local(
                         &p,
                         r,
-                        expected.as_ref(),
+                        observed,
                         rules,
                         &remote_scan.dirs,
                         &remote_scan.traverse_dirs,
@@ -2030,6 +2087,37 @@ mod tests {
         assert_eq!(final_archive.identity, valid.identity);
         assert_eq!(fs::read(&prior)?, b"oldA");
         assert_eq!(fs::read(&neighboring)?, b"untouched");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bidirectional_pull_rejects_replaced_local_generation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        for directory in [&root,&state,&peer] { fs::create_dir(directory)?; }
+        let item=root.join("item");
+        fs::write(&item,b"prior")?;
+        let cfg=local_cfg(&peer);
+        let mut d=open_bidir(&root,&state,&cfg,true,BidirectionalOptions::default())?;
+        d.sync(true)?;
+        let observed=inspect_local_file_exact(&item)?.context("missing old local generation")?;
+        let previous=tmp.path().join("previous");
+        fs::rename(&item,&previous)?;
+        fs::write(&item,b"prior")?;
+        fs::write(peer.join("files/item"),b"remote-new")?;
+        let remote=d.store.observe_direct_verified("files/item",MAX_BIDIR_FILE_BYTES)?.context("missing remote")?;
+        let rules=d.read_rules()?;
+        let result=d.pull_remote_to_local("item",&remote,Some(&observed),&rules,&BTreeSet::new(),&BTreeSet::new(),None)?;
+        assert_eq!(result,PullOutcome::ConcurrentLocalDrift);
+        assert_eq!(fs::read(&item)?,b"prior");
+        assert_eq!(fs::read(&previous)?,b"prior");
+        assert_eq!(fs::read(peer.join("files/item"))?,b"remote-new");
+        let (op,status):(String,String)=d.db.db.query_row("SELECT op_id,state FROM direct_bidirectional_journal_v1 WHERE path='item' AND action='PULL_UPDATE'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        assert_eq!(status,"CONFLICT_HELD");
+        assert_eq!(fs::read(d.w.work.join(format!("bidir-stage-{op}")))?,b"remote-new");
         Ok(())
     }
 
@@ -2541,10 +2629,7 @@ mod tests {
             .context("expected remote v1")?;
         fs::write(peer.join("files/guarded.txt"), b"remote-swapped-mid-read-v2")?;
 
-        let v0_id = Identity {
-            size: 17,
-            digest: model::digest(b"local-original-v0"),
-        };
+        let v0_id = inspect_local_file_exact(&root.join("guarded.txt"))?.context("missing local v0")?;
         let rules = d.read_rules()?;
         let outcome = d.pull_remote_to_local(
             "guarded.txt",
