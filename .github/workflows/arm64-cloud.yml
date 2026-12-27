@@ -52,7 +52,12 @@ jobs:
         run: ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe
       - name: Verify repository placeholder lifecycle
         if: always() && !cancelled()
-        run: cargo test --lib restic_workspace::tests -- --nocapture --test-threads=1
+        shell: pwsh
+        run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
+      - name: Verify paused repository reconnect and detach
+        if: always() && !cancelled()
+        shell: pwsh
+        run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
       - name: Collect application crash reports
         if: failure()
         shell: pwsh
