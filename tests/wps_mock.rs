@@ -4117,6 +4117,79 @@ fn owned_loopback_leaf_delete_503_is_not_replayed_after_reopen(){
     assert!(!h.root.join("Root/hello.txt").exists());
     assert!(h.server.protocol_errors().is_empty(),"mock protocol remained valid: {replacement_err:#}");
 }
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_pending_delete_same_id_moved_alias_remains_held_after_reopen(){
+    let h=Harness::new();
+    let mut sync=open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h,&mut sync);
+    sync_ok(&h,&mut sync);
+    let original_path="Root/hello.txt";
+    let alias_path="Root/docs/hello.txt";
+    let peer_path="Root/docs/nested.txt";
+    let leaf=h.server.child(ROOT_ID,"hello.txt").expect("owned original leaf");
+    let docs=h.server.child(ROOT_ID,"docs").expect("owned destination directory");
+    assert!(docs.is_folder);
+    assert!(h.server.child(docs.id,"hello.txt").is_none());
+    let prior=owned_fixture_baseline_raw(&h,original_path);
+    let peer_prior=owned_fixture_baseline_raw(&h,peer_path);
+    let peer_bytes=h.read_local(peer_path);
+    let original=h.read_local(original_path);
+    let saved=h.temp.path().join("owned-moved-alias-original.bin");
+    fs::rename(h.root.join(original_path),&saved).unwrap();
+    let pending=||{
+        let db=rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).unwrap();
+        let count:i64=db.query_row("SELECT COUNT(*) FROM main.wps_meta WHERE key='remote_delete_intent_v1'",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,1);
+        db.query_row("SELECT value FROM main.wps_meta WHERE key='remote_delete_intent_v1'",[],|r|r.get::<_,String>(0)).unwrap()
+    };
+    {
+        let mut st=state_lock(&h.server.state);
+        st.defer_single_leaf_delete_ack=true;
+        st.sdk_delete_503_once=true;
+    }
+    let old_deletes=h.server.delete_requests().len();
+    let old_mutations=h.server.mutations();
+    sync.sync(false).expect_err("uncertain mock deletion must leave pending intent");
+    assert_eq!(h.server.delete_requests().len(),old_deletes+1);
+    assert_eq!(h.server.delete_requests()[old_deletes]["fileids"],json!([leaf.id]));
+    let raw=pending();
+    assert_eq!(owned_fixture_baseline_raw(&h,original_path),prior);
+    assert_eq!(h.server.mutations(),old_mutations);
+    assert_eq!(h.server.node(leaf.id).unwrap().content,leaf.content);
+    // This direct fixture edit simulates another device moving the *same*
+    // ID, not an application mutation. No real provider/file is involved.
+    h.server.fixture_move(leaf.id,docs.id);
+    let moved=h.server.child(docs.id,"hello.txt").expect("owned moved alias");
+    assert_eq!((moved.id,moved.group_id,moved.parent_id,moved.name.as_str(),moved.content.as_slice()),
+        (leaf.id,leaf.group_id,docs.id,leaf.name.as_str(),leaf.content.as_slice()));
+    assert!(moved.fver>leaf.fver);
+    assert!(h.server.child(ROOT_ID,"hello.txt").is_none());
+    for attempt in 0..2 {
+        let err=sync.sync(false).expect_err("same-ID moved alias cannot settle absent old location");
+        assert!(format!("{err:#}").contains("Unconfirmed WPS deletion requires reconciliation"),"{err:#}");
+        assert_eq!(pending(),raw);
+        assert_eq!(owned_fixture_baseline_raw(&h,original_path),prior);
+        assert_eq!(owned_fixture_baseline_raw(&h,peer_path),peer_prior);
+        assert!(!baseline_rows(&h.state).contains_key(alias_path));
+        assert!(!h.root.join(original_path).exists()&&!h.root.join(alias_path).exists());
+        assert_eq!(h.read_local(peer_path),peer_bytes);
+        assert_eq!(fs::read(&saved).unwrap(),original);
+        assert_eq!(h.server.delete_requests().len(),old_deletes+1);
+        assert_eq!(h.server.mutations(),old_mutations);
+        assert!(h.server.child(ROOT_ID,"hello.txt").is_none());
+        let after=h.server.child(docs.id,"hello.txt").unwrap();
+        assert_eq!((after.id,after.group_id,after.parent_id,after.name.as_str(),after.fver,after.mtime,after.content.as_slice()),
+            (moved.id,moved.group_id,moved.parent_id,moved.name.as_str(),moved.fver,moved.mtime,moved.content.as_slice()));
+        assert!(h.server.protocol_errors().is_empty());
+        if attempt==0 {
+            drop(sync);
+            sync=open_fixed_owned_deletion_fixture(&h);
+        }
+    }
+}
+
 #[cfg(all(feature="owned-wps-loopback-fixture",windows))]
 #[test]
 fn owned_loopback_remote_leaf_delete_held_no_share_delete_preserves_baseline(){
