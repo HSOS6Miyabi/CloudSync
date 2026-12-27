@@ -294,7 +294,8 @@ async fn qualify_s3_session_conditions(op:&Operator,multipart:bool)->Result<bool
     let temp=tempfile::tempdir()?;
     let source=temp.path().join("probe");
     let plan=Multipart{part:5*1024*1024,concurrency:1};
-    let a=b"cloudsync-condition-probe-a";let b=b"cloudsync-condition-probe-b";
+    let initial_multipart=if multipart{Some(vec![0x19u8;5*1024*1024+1])}else{None};
+    let a=initial_multipart.as_deref().unwrap_or(b"cloudsync-condition-probe-a");let b=b"cloudsync-condition-probe-b";
     let alternate=if multipart{vec![0x37u8;5*1024*1024+1]}else{b"cloudsync-condition-probe-c".to_vec()};
     let id=|bytes:&[u8]|crate::ordinary_file::Identity{size:bytes.len() as u64,digest:crate::model::digest(bytes)};
     async fn read_tag(op:&Operator,key:&str,want:&crate::ordinary_file::Identity,tag:Option<&str>)->Result<String>{
