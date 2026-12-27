@@ -8080,10 +8080,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             {
                 auto result=retirement_preflight(L"smoke-unregistered");
                 if(result==RetirementPreflight::ready)throw std::runtime_error("Unregistered workspace admitted");
-                wchar_t expected[16]{};
-                if(GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",expected,16)==4&&
-                    std::wstring_view(expected)==L"busy"&&result!=RetirementPreflight::busy)
-                    throw std::runtime_error("Busy retirement check missed an active process");
+                // The owned loopback server is launched later in the wizard.
+                // A busy expectation is meaningful only with its live witness.
                 trace(result==RetirementPreflight::busy?"smoke: retirement busy before pending":"smoke: retirement unavailable");
             }
             // Exercise the real notification host without registering for or sending OS notifications.
@@ -8979,8 +8977,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         }
                     }
                 } registry;
-                struct ServerProcess{HANDLE process=nullptr;~ServerProcess(){if(process){TerminateProcess(process,0);WaitForSingleObject(process,3000);CloseHandle(process);}}} smokeServer;
                 struct TempCleanup{std::vector<fs::path> paths;~TempCleanup(){for(auto const& path:paths){std::error_code ec;fs::remove_all(path,ec);}}} temp;
+                // The owned server must be released before its temporary tree.
+                struct ServerProcess{HANDLE process=nullptr;~ServerProcess(){if(process){TerminateProcess(process,0);WaitForSingleObject(process,3000);CloseHandle(process);}}} smokeServer;
                 auto tempRoot=smokeDirectory/(L"cloudsync-wizard-smoke-"+std::to_wstring(GetCurrentProcessId()));
                 std::error_code tempEc;fs::create_directories(tempRoot);
                 temp.paths.push_back(tempRoot);
@@ -9309,8 +9308,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 if(child){stop_agent(false);for(int i=0;i<160&&child;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}}
                 if(child)throw std::runtime_error("wizard smoke synchronization agent did not stop");
-                if(smokeServer.process){TerminateProcess(smokeServer.process,0);WaitForSingleObject(smokeServer.process,3000);CloseHandle(smokeServer.process);smokeServer.process=nullptr;}
+                if(!testBusy&&smokeServer.process){TerminateProcess(smokeServer.process,0);WaitForSingleObject(smokeServer.process,3000);CloseHandle(smokeServer.process);smokeServer.process=nullptr;}
                 if(testBusy||testIdle){
+                    auto require_busy_witness=[&](){
+                        if(!testBusy)return;
+                        if(!smokeServer.process||!GetProcessId(smokeServer.process)||WaitForSingleObject(smokeServer.process,0)!=WAIT_TIMEOUT)
+                            throw std::runtime_error("Owned loopback busy witness unavailable");
+                        if(retirement_preflight(L"smoke-unregistered")!=RetirementPreflight::busy)
+                            throw std::runtime_error("Busy retirement check missed the live owned loopback server");
+                    };
+                    require_busy_witness();
+                    if(testBusy)trace("smoke: owned loopback server held for busy retirement");
                     trace("smoke: verify active workspace before removal");
                     if(!smoke||smokeDirectory.empty()||!profileId.starts_with(L"smoke-")||
                        !registered_root().empty()||!fs::equivalent(clientRoot,fs::path(load_setting(L"Root")))||
@@ -9358,6 +9366,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         return nullptr;
                     };
                     for(int attempt=0;attempt<2;++attempt){
+                        require_busy_witness();
                         trace(attempt?"smoke: confirm workspace removal":"smoke: cancel workspace removal");
                         invoke(workspaceRetireButton);
                         Button action{nullptr};
@@ -9372,6 +9381,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         for(int i=0;i<300&&(smokeRetireDialog||workspaceRetireProbeBusy||workspaceRetireBusy);++i){
                             co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
                         }
+                        require_busy_witness();
                         bool retired=attempt&&testIdle;
                         if(readProof(sentinel)!="kept"||readProof(indexFile)!=indexBefore||smokeRetireDialog||workspaceRetireProbeBusy||
                            workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed!=retired||
