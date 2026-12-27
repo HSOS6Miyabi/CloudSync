@@ -879,6 +879,37 @@ jobs:
           name: cloudsync-core-windows-latest
           path: target/${{ matrix.target }}/release/cloudsync.exe
           if-no-files-found: error
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Restore exact WPS helper lockfile dependencies in isolated build input
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./windows/installer/normal-machine-package-stage-guard.ps1
+          $helper = (Resolve-Path -LiteralPath tools/wps-email-login).Path
+          $modules = (Assert-NormalPackageOrdinary (Join-Path $helper 'node_modules') $true).FullName
+          $restore = (New-NormalPackageDirectory (Join-Path $env:RUNNER_TEMP 'wps-runtime-locked-restore')).FullName
+          foreach ($name in 'package.json','package-lock.json') {
+            Copy-NormalPackageFile (Join-Path $helper $name) (Join-Path $restore $name)
+          }
+          $lock = Get-Content -LiteralPath (Join-Path $helper 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
+          $names = @($lock.packages.Keys | Where-Object { $_ })
+          if ($lock.lockfileVersion -ne 3 -or $names.Count -ne 18 -or @($names | Where-Object { $_ -cnotmatch '^node_modules/[a-z0-9][a-z0-9-]*$' }).Count -ne 0) { throw 'Unexpected approved runtime lock topology' }
+          foreach ($key in $names) {
+            if ($lock.packages[$key].resolved -cnotmatch '^https://mirrors\.tencent\.com/npm/' -or $lock.packages[$key].integrity -cnotmatch '^sha512-[A-Za-z0-9+/]+={0,2}$') { throw 'Unpinned runtime package' }
+          }
+          Push-Location $restore
+          try {
+            npm ci --omit=dev --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw 'Locked WPS runtime restore failed' }
+          } finally { Pop-Location }
+          foreach ($key in $names) {
+            $leaf = $key.Substring('node_modules/'.Length)
+            $source = Join-Path $restore $key
+            if ($leaf -ceq 'playwright-core') { continue }
+            Copy-NormalPackageTree $source (Join-Path $modules $leaf)
+          }
       - name: Build offline Windows installer
         shell: pwsh
         env:
