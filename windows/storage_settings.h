@@ -1,5 +1,6 @@
 // Storage configuration editor for the native WinUI desktop.
 #include "storage_ordinary_reference_contract.h"
+#include "storage_sftp_literal_validation.h"
 using StorageJson=Windows::Data::Json::JsonObject;
 using StorageValue=Windows::Data::Json::JsonValue;
 using StorageMap=std::map<std::wstring,std::wstring>;
@@ -438,6 +439,18 @@ struct StorageEditor{
         if(selected==2&&entered(L"token")&&entered(L"password"))throw std::runtime_error("Choose password or bearer-token authentication");
         if(selected==3){
             require(L"user","Enter the SSH username");require(L"known_hosts","Choose a verified known_hosts file");
+            require(L"root","Enter the existing remote folder");
+            // Explicit imported environment references remain opaque. Keep
+            // unchanged literal legacy values for other settings edits, but
+            // reject newly entered malformed shapes before saving.
+            auto changedLiteral=[&](wchar_t const* key){
+                if(credentials.contains(key)||!options.contains(key))return false;
+                return !same||!originalOptions.contains(key)||originalOptions.at(key)!=options.at(key);
+            };
+            if(changedLiteral(L"root")&&!storage_sftp_literal::root(options.at(L"root")))
+                throw std::runtime_error("SFTP root must be absolute");
+            if(changedLiteral(L"endpoint")&&!storage_sftp_literal::endpoint_shape(options.at(L"endpoint")))
+                throw std::runtime_error("Enter the SFTP server address and optional port only");
             auto visible=options.find(L"sftp_mapping_root"),host=options.find(L"ssh_mapping_root");
             if((visible==options.end())!=(host==options.end()))throw std::runtime_error("Configure both SFTP and SSH mapping roots or leave both empty");
             if(visible!=options.end()){

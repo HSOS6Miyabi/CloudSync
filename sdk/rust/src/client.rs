@@ -1550,9 +1550,20 @@ fn ordinary_direct_response_arg(selector:&str,json:&Value,headers:&reqwest::head
 fn direct_storage_key(ticket:&UploadTicket,body:&Value,headers:&reqwest::header::HeaderMap)->Result<String>{
     let selector=&ticket.response.args_key;
     let key=ordinary_direct_response_arg(selector,body,headers,false)?;
-    if ticket.store!="ks3" || !selector.eq_ignore_ascii_case("header.newfilename") ||
-        !ticket.request.headers.iter().any(|(k,v)|k.eq_ignore_ascii_case("x-kss-newfilename-in-body") && v=="true"){
+    if ticket.store!="ks3" || !selector.eq_ignore_ascii_case("header.newfilename"){
         return Ok(key);
+    }
+    if !ticket.request.headers.iter().any(|(k,v)|k.eq_ignore_ascii_case("x-kss-newfilename-in-body") && v=="true"){
+        // The ordinary KS3 selector names this response header explicitly.
+        // Preserve the legacy literal/OBS fallback when it is absent; a
+        // present header must be unique and agree with any such fallback.
+        let mut names=headers.get_all("newfilename").iter();
+        let Some(name)=names.next() else{return Ok(key)};
+        let selected=name.to_str().map_err(|_|DirectResponseSelectorFault)?;
+        ensure!(names.next().is_none() && !selected.is_empty() && selected.len()<=1024 &&
+            selected.bytes().all(|b|b.is_ascii_graphic()) &&
+            (key.is_empty() || key==selected),DirectResponseSelectorFault);
+        return Ok(selected.to_owned());
     }
     let selected=body.get("newfilename").and_then(Value::as_str).ok_or(DirectResponseSelectorFault)?;
     ensure!(!selected.is_empty() && selected.len()<=1024 && selected.bytes().all(|b|b.is_ascii_graphic()) &&
@@ -5632,6 +5643,59 @@ mod tests {
             phase:Phase::DirectPut,store:Store::Obscn,reason:Reason::ContentType,
         }));
     }
+    #[test]
+    fn ks3_header_key_is_selected_only_by_exact_store_and_selector(){
+        let mut t=UploadTicket{store:"ks3".into(),..Default::default()};
+        t.response.args_key="HEADER.NewFilename".into();
+        let mut headers=reqwest::header::HeaderMap::new();
+        let empty=json!({});
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"");
+        headers.insert("x-obs-save-key","legacy".parse().unwrap());
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"legacy");
+        headers.remove("x-obs-save-key");
+        headers.insert("newfilename","opaque-storage-key".parse().unwrap());
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"opaque-storage-key");
+        headers.insert("x-obs-save-key","opaque-storage-key".parse().unwrap());
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"opaque-storage-key");
+        headers.remove("x-obs-save-key");
+        t.store="obscn".into();
+        assert_eq!(direct_storage_key(&t,&empty,&headers).unwrap(),"");
+        t.store="ks3".into();
+        t.response.args_key="body.key".into();
+        assert_eq!(direct_storage_key(&t,&json!({"key":"legacy"}),&headers).unwrap(),"legacy");
+    }
+
+    #[test]
+    fn ks3_header_key_rejects_duplicate_invalid_or_conflicting_representations(){
+        let mut t=UploadTicket{store:"ks3".into(),..Default::default()};
+        t.response.args_key="header.newfilename".into();
+        let mut headers=reqwest::header::HeaderMap::new();
+        let empty=json!({});
+        for v in ["","space key"," leading","trailing "]{
+            headers.insert("newfilename",reqwest::header::HeaderValue::from_str(v).unwrap());
+            assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        }
+        headers.insert("newfilename",reqwest::header::HeaderValue::from_str(&"x".repeat(1025)).unwrap());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        headers.insert("newfilename",reqwest::header::HeaderValue::from_bytes(&[0x80]).unwrap());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        headers.insert("newfilename","selected".parse().unwrap());
+        headers.append("newfilename","selected".parse().unwrap());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        headers.remove("newfilename");
+        headers.insert("newfilename","selected".parse().unwrap());
+        headers.insert("x-obs-save-key","different".parse().unwrap());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        headers.remove("x-obs-save-key");
+        assert!(direct_storage_key(&t,&json!({"header.newfilename":"different"}),&headers).is_err());
+        assert_eq!(direct_storage_key(&t,&json!({"header.newfilename":"selected"}),&headers).unwrap(),"selected");
+        t.request.headers.insert("X-Kss-NewFilename-In-Body".into(),"true".into());
+        assert!(direct_storage_key(&t,&empty,&headers).is_err());
+        assert_eq!(direct_storage_key(&t,&json!({"newfilename":"selected"}),&headers).unwrap(),"selected");
+        headers.append("newfilename","selected".parse().unwrap());
+        assert!(direct_storage_key(&t,&json!({"newfilename":"selected"}),&headers).is_err());
+    }
+
     #[test]
     fn ks3_signed_body_key_requires_the_exact_directive_and_no_contradiction(){
         let mut t=UploadTicket{store:"ks3".into(),..Default::default()};
