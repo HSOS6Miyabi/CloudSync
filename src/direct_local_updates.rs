@@ -129,37 +129,17 @@ impl Direct {
         );
         self.w.verify()?;
         let new_peer = if upload { &stage } else { &*source };
-        let meta = new_peer.metadata()?;
-        let modified = meta
-            .modified()?
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-            .to_string();
-        let observed = Stat {
-            file: true,
-            size: meta.len(),
-            modified: Some(modified),
-        };
-        let tx = db.unchecked_transaction()?;
-        ensure!(tx.execute("UPDATE main.direct_files SET entry=?1,stamp=?2 WHERE path=?3 AND entry=?4 AND stamp=?5 AND shard=?6",params![serde_json::to_string(&desired.wire())?,serde_json::to_string(&observed)?,p,original,stamp,shard])?==1,"Direct Local baseline settlement refused");
-        // This route never grants deletion authority over the new version.
-        tx.execute("DELETE FROM main.direct_delete_identity WHERE path=?1", [p])?;
-        tx.execute(
-            "INSERT OR IGNORE INTO main.direct_dirty VALUES(?1)",
-            [shard],
-        )?;
-        tx.execute("DELETE FROM main.client_pending WHERE path=?1", [p])?;
-        ensure!(
-            tx.execute(
-                "UPDATE main.meta SET key=?1 WHERE key=?2 AND value=?3",
-                params![format!("direct_local_archive_v1_{id}"), PENDING, receipt]
-            )? == 1,
-            "Direct Local recovery descriptor changed"
-        );
-        tx.commit()?;
-        Ok(())
+        recovery::settle(
+            db.unchecked_transaction()?,
+            new_peer,
+            &receipt,
+            &original,
+            &stamp,
+        )
     }
 }
+#[path = "direct_local_recovery.rs"]
+mod recovery;
 
 #[cfg(test)]
 mod tests {
@@ -200,6 +180,30 @@ mod tests {
             d.sync(true)?;
             assert_eq!(fs::read(fixture.remote.join("files/a"))?, b"base");
             Ok(fixture)
+        }
+        fn recover(&self) -> Result<()> {
+            Direct::recover_local_update(
+                &self.root,
+                &self.state,
+                &self.cfg,
+                Direct::preflight_index(&self.root, &self.state, false)?,
+            )
+        }
+        fn interrupt(&self, upload: bool) -> Result<(Entry, String)> {
+            let d = self.open(false)?;
+            let base = baseline(&d)?;
+            let source = if upload {
+                self.root.join("a")
+            } else {
+                self.remote.join("files/a")
+            };
+            fs::write(source, b"next")?;
+            let err = d
+                .update_local_pair("a", &base, |_| anyhow::bail!("fixture archive stop"))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "fixture archive stop");
+            let record = receipt(&d, PENDING)?;
+            Ok((base, record["id"].as_str().unwrap().to_owned()))
         }
         fn open(&self, initialize: bool) -> Result<Direct> {
             Direct::open_local_updates(
@@ -351,9 +355,141 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("update interrupted"));
+        assert!(f.recover().is_err());
         assert_eq!(fs::read(f.root.join("a"))?, b"contender");
         Ok(())
     }
+    #[test]
+    fn local_recovery_rolls_back_missing_target_and_restarts_each_boundary() -> Result<()> {
+        for upload in [false, true] {
+            for boundary in 0..=2 {
+                let f = Fixture::new()?;
+                let (base, id) = f.interrupt(upload)?;
+                let (folder, private, source) = if upload {
+                    (
+                        f.remote.join("files"),
+                        f.remote.join(".cloudsync-direct"),
+                        f.root.join("a"),
+                    )
+                } else {
+                    (
+                        f.root.clone(),
+                        f.root.join(model::WORK),
+                        f.remote.join("files/a"),
+                    )
+                };
+                let target = folder.join("a");
+                let archive = private.join(format!("previous-{id}"));
+                let stage = folder.join(format!(".cloudsync-upload-{id}"));
+                let retained = private.join(format!("retained-{id}"));
+                let previous_id = sec::identity(&archive, false)?;
+                let staged_id = sec::identity(&stage, false)?;
+                assert!(!target.exists());
+                if boundary >= 1 {
+                    fs::rename(&archive, &target)?;
+                }
+                if boundary >= 2 {
+                    fs::rename(&stage, &retained)?;
+                }
+                f.recover()?;
+                assert_eq!(fs::read(&target)?, b"base");
+                assert_eq!(fs::read(&source)?, b"next");
+                assert_eq!(fs::read(&retained)?, b"next");
+                assert_eq!(sec::identity(&target, false)?, previous_id);
+                assert_eq!(sec::identity(&retained, false)?, staged_id);
+                assert!(!stage.exists() && !archive.exists());
+                assert!(f.recover().is_err());
+                let mut d = f.open(false)?;
+                assert_eq!(baseline(&d)?, base);
+                assert_eq!(
+                    receipt(&d, &format!("direct_local_rollback_v1_{id}"))?["path"],
+                    "a"
+                );
+                d.sync(true)?;
+                assert_eq!(fs::read(&target)?, b"next");
+                assert_eq!(fs::read(&retained)?, b"next");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_recovery_rejects_drift_replacement_and_occupied_retention() -> Result<()> {
+        for fault in [
+            "source",
+            "stage",
+            "archive",
+            "foreign-stage",
+            "foreign-archive",
+            "retained",
+        ] {
+            let f = Fixture::new()?;
+            let (_, id) = f.interrupt(false)?;
+            let private = f.root.join(model::WORK);
+            let archive = private.join(format!("previous-{id}"));
+            let stage = f.root.join(format!(".cloudsync-upload-{id}"));
+            let retained = private.join(format!("retained-{id}"));
+            let source = f.remote.join("files/a");
+            match fault {
+                "source" => fs::write(&source, b"edit")?,
+                "stage" => fs::write(&stage, b"edit")?,
+                "archive" => fs::write(&archive, b"edit")?,
+                "foreign-stage" | "foreign-archive" => {
+                    let replacement = if fault == "foreign-stage" {
+                        &stage
+                    } else {
+                        &archive
+                    };
+                    let bytes = fs::read(replacement)?;
+                    fs::rename(replacement, private.join("original"))?;
+                    fs::write(replacement, bytes)?;
+                }
+                "retained" => fs::write(&retained, b"outsider")?,
+                _ => unreachable!(),
+            }
+            let before = (fs::read(&archive)?, fs::read(&stage)?, fs::read(&source)?);
+            assert!(f.recover().is_err(), "{fault}");
+            assert_eq!(
+                before,
+                (fs::read(&archive)?, fs::read(&stage)?, fs::read(&source)?)
+            );
+            assert!(!f.root.join("a").exists());
+            if fault == "retained" {
+                assert_eq!(fs::read(&retained)?, b"outsider");
+            }
+            assert!(f
+                .open(false)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("update interrupted"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_recovery_refuses_foreign_receipt_epoch() -> Result<()> {
+        let f = Fixture::new()?;
+        f.interrupt(false)?;
+        {
+            let db = Connection::open(f.state.join("direct.db"))?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE meta SET value=json_set(value,'$.epoch','other') WHERE key=?1",
+                    [PENDING]
+                )?,
+                1
+            );
+        }
+        assert!(f
+            .recover()
+            .unwrap_err()
+            .to_string()
+            .contains("receipt invalid"));
+        assert!(!f.root.join("a").exists());
+        Ok(())
+    }
+
     #[test]
     fn local_updates_failed_settlement_keeps_marker_and_original_baseline() -> Result<()> {
         let f = Fixture::new()?;
@@ -381,6 +517,20 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("update interrupted"));
+        let published = f.remote.join("files/a");
+        let published_id = sec::identity(&published, false)?;
+        f.recover()?;
+        assert_eq!(sec::identity(&published, false)?, published_id);
+        assert_eq!(fs::read(&published)?, b"push");
+        assert!(f.recover().is_err());
+        let mut reopened = f.open(false)?;
+        assert_eq!(baseline(&reopened)?.hash, model::digest(b"push"));
+        assert_eq!(
+            receipt(&reopened, &format!("direct_local_archive_v1_{id}"))?,
+            record
+        );
+        reopened.sync(true)?;
+        assert_eq!(sec::identity(&published, false)?, published_id);
         Ok(())
     }
 }
