@@ -524,8 +524,17 @@ impl Sftp{
         ensure!(root.starts_with('/')&&!root.contains('\\')&&!root.chars().any(char::is_control),"SFTP root must be absolute");
         let root=if root.is_empty(){"/".to_owned()}else{root};
         ensure!(sftp.stat(Path::new(&root))?.is_dir(),"SFTP root must exist");
+        let mapped_root=mapping.as_ref().map(|m|m.mapped_root()).transpose()?;
         let canonical_root=sftp.realpath(Path::new(&root))?;
-        ensure!(canonical_root.to_str().is_some_and(|p|p.starts_with('/')&&!p.chars().any(char::is_control)),"invalid canonical SFTP root");
+        ensure!(canonical_root.to_str().is_some_and(|p|!p.is_empty()&&!p.chars().any(char::is_control)),"invalid canonical SFTP root");
+        if let Some(expected_mapped)=&mapped_root{
+            #[cfg(windows)]
+            let matches_scope=crate::sftp_native::same_sftp_canonical(&canonical_root,Path::new(&root))
+                ||crate::sftp_native::same_sftp_canonical(&canonical_root,Path::new(expected_mapped));
+            #[cfg(not(windows))]
+            let matches_scope=canonical_root==Path::new(&root)||canonical_root==Path::new(expected_mapped);
+            ensure!(matches_scope,"SFTP canonical root conflicts with configured SFTP/SSH mapping roots");
+        }
         #[cfg(windows)]
         let (native,native_binding)=if direct&&previous.is_none_or(|old|old.native_binding.is_some()){
             // No new native session is automatically opened for a prior
@@ -535,12 +544,20 @@ impl Sftp{
             match Self::connect_verified_session(opts,Some(expected_native)).and_then(|(session,control)|{
                 let binding=crate::model::digest(session.host_key().context("missing verified native SSH host key")?.0);
                 ensure!(binding==expected_native,"native SFTP paired host identity changed");
-                let client=crate::sftp_native::NativeSftp::open(session,control,&root)?;
+                let client=crate::sftp_native::NativeSftp::open_with_mapped_root(session,control,&root,mapped_root.as_deref())?;
                 Ok((client,binding))
             }){
                 Ok((client,binding))=>{
                     let caps=client.caps;
-                    if report{println!("SYNC SFTP CAPABILITIES {}",serde_json::json!({"native_session":true,"copy_data":caps.copy_data,"fsync":caps.fsync,"statvfs":caps.statvfs,"posix_rename":caps.posix_rename}));}
+                    let capacity=client.capacity_root().ok().flatten();
+                    if report{
+                        let mut info=serde_json::json!({"native_session":true,"copy_data":caps.copy_data,"fsync":caps.fsync,"statvfs":caps.statvfs,"posix_rename":caps.posix_rename});
+                        if let Some((total,avail))=capacity{info["capacity_bytes"]=serde_json::json!(total);info["available_bytes"]=serde_json::json!(avail);}
+                        if let (Some(m),Some(mr))=(mapping.as_ref(),mapped_root.as_ref()){
+                            info["mapping"]=serde_json::json!({"sftp_root":m.selected_root(),"sftp_mapping_root":m.visible_root(),"ssh_mapping_root":m.host_root(),"ssh_mapped_root":mr,"canonical_root":client.canonical_root().to_string_lossy()});
+                        }
+                        println!("SYNC SFTP CAPABILITIES {info}");
+                    }
                     (Some(Mutex::new(client)),Some((binding,caps)))
                 },
                 Err(error) if previous.is_some()=>return Err(error.context("native SFTP reconnect failed")),
@@ -1467,7 +1484,12 @@ impl Store{
 impl Sftp {
     fn direct_path(&self,p:&str,allow_missing:bool)->Result<Option<PathBuf>>{
         checked_relative(p)?;
-        ensure!(self.session.realpath(Path::new(&self.root))?==self.canonical_root,"configured SFTP root changed");
+        if let Some(m)=&self.mapping{let _=m.lexical_relative(p)?;}
+        let actual_root=self.session.realpath(Path::new(&self.root))?;
+        #[cfg(windows)]
+        ensure!(crate::sftp_native::same_sftp_canonical(&actual_root,&self.canonical_root),"configured SFTP root changed");
+        #[cfg(not(windows))]
+        ensure!(actual_root==self.canonical_root,"configured SFTP root changed");
         let canonical=self.canonical_root.to_str().context("non-UTF8 canonical SFTP root")?.trim_end_matches('/');
         let parts:Vec<_>=p.split('/').collect();let mut rel=String::new();
         for (i,part) in parts.iter().enumerate(){
@@ -1480,7 +1502,11 @@ impl Sftp {
             };
             ensure!(if i+1==parts.len(){stat.is_file()||stat.is_dir()}else{stat.is_dir()},"SFTP path has nonregular component");
             let expected=PathBuf::from(format!("{canonical}/{rel}"));
-            ensure!(self.session.realpath(&current)?==expected,"SFTP path leaves or aliases configured root");
+            let resolved=self.session.realpath(&current)?;
+            #[cfg(windows)]
+            ensure!(crate::sftp_native::same_sftp_canonical(&resolved,&expected),"SFTP path leaves or aliases configured root");
+            #[cfg(not(windows))]
+            ensure!(resolved==expected,"SFTP path leaves or aliases configured root");
         }
         Ok(Some(self.path(p)))
     }
@@ -1567,6 +1593,196 @@ impl Store{
         }
         let _=(s,stage,target,history,new,old);
         bail!("SFTP provider replacement requires verified native extension; old target and stage preserved")
+    }
+    pub(crate) fn sftp_validate_mapped_relative(&self,p:&str)->Result<Option<String>>{
+        let Self::Sftp(s)=self else{return Ok(None)};
+        checked_relative(p)?;
+        s.mapping.as_ref().map(|m|m.lexical_relative(p)).transpose()
+    }
+    pub(crate) fn sftp_server_side_copy_verified(&self,src_rel:&str,dst_rel:&str,expected:&crate::ordinary_file::Identity)->Result<bool>{
+        let Self::Sftp(s)=self else{return Ok(false)};
+        checked_relative(src_rel)?;checked_relative(dst_rel)?;
+        if let Some(m)=&s.mapping{let _=m.lexical_relative(src_rel)?;let _=m.lexical_relative(dst_rel)?;}
+        #[cfg(windows)]
+        if let Some(native)=&s.native{
+            use crate::sftp_native::{Exact,RangePart,StageCopy};
+            if let Some((parent,_))=dst_rel.rsplit_once('/'){self.mkdir(parent)?;}
+            let stage=match dst_rel.rsplit_once('/'){
+                Some((parent,_))=>format!("{parent}/.cloudsync-upload-{}",crate::model::new_id()),
+                None=>format!(".cloudsync-upload-{}",crate::model::new_id()),
+            };
+            let exact=Exact{size:expected.size,blake3:expected.digest.clone()};
+            let copied={
+                let guard=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+                if !guard.caps.copy_data||expected.size==0{return Ok(false)}
+                let part=RangePart{source:src_rel.to_owned(),source_exact:exact.clone(),offset:0,range:exact.clone()};
+                guard.copy_ranges_to_fresh(&[part],&stage,&exact)?
+            };
+            match copied{
+                StageCopy::Verified{..}=>{
+                    self.sftp_owned_create(&stage,dst_rel,expected)?;
+                    return Ok(true);
+                }
+                StageCopy::Unsupported=>return Ok(false),
+                StageCopy::Conflict|StageCopy::Pending=>bail!("native SFTP server-side copy-data could not be verified; candidate preserved"),
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct DirectRemoteObservation{
+    pub identity:crate::ordinary_file::Identity,
+    pub strong_etag:Option<String>,
+    pub modified:Option<String>,
+    pub local_file_id:Option<String>,
+}
+
+impl Store{
+    pub(crate) fn observe_direct_verified(&self,p:&str,limit:u64)->Result<Option<DirectRemoteObservation>>{
+        checked_relative(p)?;
+        let _=self.sftp_validate_mapped_relative(p)?;
+        if let Self::Remote{op,runtime,..}=self{
+            return runtime.block_on(async{
+                let meta=match op.stat(p).await{
+                    Ok(m)=>m,
+                    Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(None),
+                    Err(e)=>return Err(e.into()),
+                };
+                if meta.is_dir(){return Ok(None)}
+                ensure!(meta.is_file(),"unsupported remote storage object: {p}");
+                let size=meta.content_length();
+                ensure!(size<=limit,"remote object exceeds Direct bidirectional limit: {p}");
+                let obs=remote_full_read::copy_observed(op,p,size,&mut std::io::sink()).await?;
+                Ok(Some(DirectRemoteObservation{
+                    identity:crate::ordinary_file::Identity{size,digest:obs.digest},
+                    strong_etag:obs.strong_etag,
+                    modified:obs.modified,
+                    local_file_id:None,
+                }))
+            });
+        }
+        if let Self::Sftp(_)=self{
+            let before=match self.stat(p)?{
+                Some(s) if s.file=>s,
+                Some(_)=>return Ok(None),
+                None=>return Ok(None),
+            };
+            ensure!(before.size<=limit,"SFTP object exceeds Direct bidirectional limit: {p}");
+            let Some(identity)=self.sftp_owned_observe(p,limit)? else{return Ok(None)};
+            let after=self.stat(p)?.context("SFTP file disappeared during verified observation")?;
+            ensure!(after.file&&after.size==identity.size,"SFTP metadata changed during verified observation");
+            return Ok(Some(DirectRemoteObservation{identity,strong_etag:None,modified:after.modified,local_file_id:None}));
+        }
+        if let Self::Local(root)=self{
+            let path=local_path(root,p)?;
+            let meta=match fs::symlink_metadata(&path){
+                Ok(m)=>m,
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+                Err(e)=>return Err(e.into()),
+            };
+            ensure!(!meta.file_type().is_symlink(),"symbolic link in Local storage");
+            if meta.is_dir(){return Ok(None)}
+            ensure!(meta.is_file()&&meta.len()<=limit,"invalid or oversized Local storage file");
+            let mut f=File::open(&path)?;
+            #[cfg(windows)]
+            let fid=Some(direct_local_file_id(&f)?);
+            #[cfg(not(windows))]
+            let fid=None;
+            let identity=crate::ordinary_file::copy_checked(&mut f,&mut std::io::sink(),meta.len())?;
+            ensure!(identity.size==meta.len(),"Local storage file length changed while reading");
+            let modified=f.metadata()?.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t|t.as_nanos().to_string());
+            return Ok(Some(DirectRemoteObservation{identity,strong_etag:None,modified,local_file_id:fid}));
+        }
+        bail!("Direct bidirectional verified observation unsupported for this legacy backend")
+    }
+    pub(crate) fn read_direct_verified(&self,p:&str,expected:&DirectRemoteObservation,out:&mut impl Write)->Result<DirectRemoteObservation>{
+        checked_relative(p)?;
+        let _=self.sftp_validate_mapped_relative(p)?;
+        if let Self::Remote{op,runtime,..}=self{
+            let obs=runtime.block_on(remote_full_read::copy_observed(op,p,expected.identity.size,out))?;
+            ensure!(obs.digest==expected.identity.digest,"remote content changed during download: {p}");
+            if let Some(tag)=&expected.strong_etag{
+                ensure!(obs.strong_etag.as_ref()==Some(tag),"remote strong ETag changed during download: {p}");
+            }
+            return Ok(DirectRemoteObservation{
+                identity:crate::ordinary_file::Identity{size:expected.identity.size,digest:obs.digest},
+                strong_etag:obs.strong_etag,
+                modified:obs.modified,
+                local_file_id:None,
+            });
+        }
+        let identity=self.copy_full_checked(p,expected.identity.size,out)?;
+        ensure!(identity==expected.identity,"remote content changed during download: {p}");
+        let st=self.stat(p)?.context("remote file disappeared after download")?;
+        ensure!(st.file&&st.size==expected.identity.size,"remote file size changed after download: {p}");
+        Ok(DirectRemoteObservation{identity,strong_etag:None,modified:st.modified,local_file_id:expected.local_file_id.clone()})
+    }
+    pub(crate) fn delete_direct_bidirectional_file(&self,p:&str,expected:&crate::ordinary_file::Identity,op_id:&str)->Result<()>{
+        checked_relative(p)?;
+        ensure!(p.starts_with("files/"),"Direct bidirectional delete outside files namespace");
+        let _=self.sftp_validate_mapped_relative(p)?;
+        match self{
+            Self::Local(root)=>{
+                let path=local_path(root,p)?;
+                #[cfg(windows)]
+                {
+                    let mut handle=crate::managed_local_security::open_move_locked(&path,false)
+                        .with_context(||format!("Local peer file busy or missing before delete: {p}"))?;
+                    let size=handle.metadata()?.len();
+                    ensure!(size==expected.size,"Local peer file changed before delete: {p}");
+                    let actual=crate::ordinary_file::copy_checked(&mut handle,&mut std::io::sink(),size)?;
+                    ensure!(actual==*expected,"Local peer content changed before delete: {p}");
+                    let archive_dir=root.join(".cloudsync-direct/bidirectional-archive");
+                    fs::create_dir_all(&archive_dir)?;
+                    let archive_path=archive_dir.join(format!("deleted-{op_id}"));
+                    crate::managed_local_security::rename_locked(&handle,&archive_path)?;
+                    return Ok(());
+                }
+                #[cfg(not(windows))]
+                {
+                    let obs=self.observe_direct_verified(p,expected.size)?.context("Local peer file missing")?;
+                    ensure!(obs.identity==*expected,"Local peer content changed before delete");
+                    fs::remove_file(&path)?;
+                    return Ok(());
+                }
+            }
+            Self::Sftp(s)=>{
+                let current=self.sftp_owned_observe(p,expected.size)?.context("SFTP file missing before delete")?;
+                ensure!(&current==expected,"SFTP content changed before delete; preserving remote version");
+                self.mkdir(".cloudsync-direct/bidirectional-archive")?;
+                let archive=format!(".cloudsync-direct/bidirectional-archive/deleted-{op_id}");
+                if self.stat(&archive)?.is_none(){
+                    if !self.sftp_server_side_copy_verified(p,&archive,expected)?{
+                        let mut tmp=tempfile::NamedTempFile::new()?;
+                        let copied=self.copy_full_checked(p,expected.size,&mut tmp)?;
+                        ensure!(&copied==expected,"SFTP content changed while archiving before delete");
+                        tmp.flush()?;
+                        self.sftp_owned_stage(&archive,tmp.path().parent().context("temp parent")?,tmp.path(),expected)?;
+                    }
+                }
+                ensure!(self.sftp_owned_observe(&archive,expected.size)?.as_ref()==Some(expected),"SFTP delete archive verification failed");
+                ensure!(self.sftp_owned_observe(p,expected.size)?.as_ref()==Some(expected),"SFTP target changed during delete archive");
+                s.session.unlink(&s.path(p))?;
+                ensure!(self.stat(p)?.is_none(),"SFTP file still present after unlink");
+                Ok(())
+            }
+            Self::Remote{op,runtime,..}=>{
+                let scheme=op.info().scheme();
+                ensure!(matches!(scheme,"s3"|"webdav"),"Direct bidirectional delete unsupported for scheme {scheme}");
+                runtime.block_on(async{
+                    let obs=remote_full_read::copy_observed(op,p,expected.size,&mut std::io::sink()).await
+                        .with_context(||format!("verify remote object before delete: {p}"))?;
+                    ensure!(obs.digest==expected.digest,"remote content changed before delete; preserving remote object: {p}");
+                    op.delete(p).await?;
+                    Ok::<_,anyhow::Error>(())
+                })?;
+                ensure!(self.stat(p)?.is_none(),"remote object still present after delete: {p}");
+                Ok(())
+            }
+            Self::Ftp(_)=>bail!("Direct bidirectional delete is unsupported on FTP/FTPS"),
+        }
     }
 }
 

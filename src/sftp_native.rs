@@ -77,15 +77,35 @@ async fn bounded_negotiation<T>(budget:Duration,f:impl Future<Output=Result<T>>)
 #[derive(Clone,Debug,PartialEq,Eq)]pub struct Exact{pub size:u64,pub blake3:String}
 impl Exact{fn valid(&self)->bool{self.blake3.len()==64&&self.blake3.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Publish{Confirmed{durability_verified:bool},Unsupported,Conflict,Pending}
-pub struct NativeSftp{client:Option<Sftp>,root:String,pub caps:Caps,rt:Arc<tokio::runtime::Runtime>,stop:Arc<AtomicBool>,wake:Arc<readiness::Wake>,send:JoinHandle<()>,recv:JoinHandle<()>,worker:Option<std::thread::JoinHandle<Result<()>>>}
+pub struct NativeSftp{client:Option<Sftp>,root:String,canonical_root:PathBuf,pub caps:Caps,rt:Arc<tokio::runtime::Runtime>,stop:Arc<AtomicBool>,wake:Arc<readiness::Wake>,send:JoinHandle<()>,recv:JoinHandle<()>,worker:Option<std::thread::JoinHandle<Result<()>>>}
 
 fn relative(p:&str)->bool{!p.is_empty()&&p.len()<=4096&&!p.starts_with('/')&&!p.ends_with('/')&&!p.contains(['\\',':','\0'])&&!p.chars().any(char::is_control)&&p.split('/').count()<=128&&p.split('/').all(|s|!s.is_empty()&&s!="."&&s!="..")}
-fn root_path(root:&str)->Result<String>{let r=if root=="/"{"/"}else{root.trim_end_matches('/')};ensure!(r=="/"||r.strip_prefix('/').is_some_and(relative),"invalid native SFTP root");Ok(r.to_string())}
+fn root_path(root:&str)->Result<String>{
+    let r=if root=="/"{"/"}else{root.trim_end_matches('/')};
+    let ok=if r=="/"{true}else if let Some(tail)=r.strip_prefix('/') {
+        if tail.len()>=3&&tail.as_bytes()[0].is_ascii_alphabetic()&&&tail[1..3]==":/" {
+            relative(&tail[3..])
+        }else if tail.len()==2&&tail.as_bytes()[0].is_ascii_alphabetic()&&tail.as_bytes()[1]==b':' {
+            true
+        }else{relative(tail)}
+    }else{false};
+    ensure!(ok,"invalid native SFTP root");
+    Ok(r.to_string())
+}
+pub(crate) fn same_sftp_canonical(actual:&Path,expected:&Path)->bool{
+    if actual==expected{return true}
+    let (Some(a),Some(e))=(actual.to_str(),expected.to_str()) else{return false};
+    a.strip_prefix('/')==Some(e)||e.strip_prefix('/')==Some(a)
+}
 impl NativeSftp{
  /// Takes a *dedicated* verified authenticated session, not the ordinary Store's legacy SFTP session.
  pub fn open(session:ssh2::Session,control:TcpStream,configured_root:&str)->Result<Self>{
+    Self::open_with_mapped_root(session,control,configured_root,None)
+ }
+ pub fn open_with_mapped_root(session:ssh2::Session,control:TcpStream,configured_root:&str,mapped_root:Option<&str>)->Result<Self>{
     ensure!(session.authenticated(),"native SFTP requires authenticated session");
     let root=root_path(configured_root)?;
+    let mapped_expected=mapped_root.map(root_path).transpose()?;
     let mut channel=session.channel_session()?;channel.subsystem("sftp")?;control.set_nonblocking(true)?;session.set_blocking(false);
     let (readiness,wake)=readiness::Wait::new(&session)?;
     let rt=runtime()?;let(client_pipe,bridge_pipe)=tokio::io::duplex(131072);let(read,write)=tokio::io::split(client_pipe);let(mut br,mut bw)=tokio::io::split(bridge_pipe);
@@ -96,20 +116,30 @@ impl NativeSftp{
     let opened=wait(&rt,bounded_negotiation(Duration::from_secs(10),async{
        let s=Sftp::new(write,read,SftpOptions::default()).await?;
        let mut fs=s.fs();let r=Path::new(&root);
-       ensure!(fs.canonicalize(r).await?==r&&fs.symlink_metadata(r).await?.file_type().is_some_and(|t|t.is_dir()),"native SFTP root not established");
+       let canon=fs.canonicalize(r).await?;
+       let canon_ok=same_sftp_canonical(&canon,r)||mapped_expected.as_deref().is_some_and(|m|same_sftp_canonical(&canon,Path::new(m)));
+       ensure!(canon_ok&&fs.symlink_metadata(r).await?.file_type().is_some_and(|t|t.is_dir()),"native SFTP root not established");
        let cap=Caps{copy_data:s.support_copy(),fsync:s.support_fsync(),statvfs:s.support_statvfs(),posix_rename:s.support_posix_rename()};
-       Ok((s,cap))
+       Ok((s,cap,canon))
     }));
-    match opened{Ok((client,caps))=>Ok(Self{client:Some(client),root,caps,rt,stop,wake,send,recv,worker:Some(worker)}),Err(e)=>{stop.store(true,Ordering::Relaxed);wake.wake();send.abort();recv.abort();let _=worker.join();Err(e)}}
+    match opened{Ok((client,caps,canonical_root))=>Ok(Self{client:Some(client),root,canonical_root,caps,rt,stop,wake,send,recv,worker:Some(worker)}),Err(e)=>{stop.store(true,Ordering::Relaxed);wake.wake();send.abort();recv.abort();let _=worker.join();Err(e)}}
  }
+ pub fn canonical_root(&self)->&Path{&self.canonical_root}
  fn s(&self)->Result<&Sftp>{self.client.as_ref().context("native SFTP session closed")}
  fn path(&self,p:&str)->Result<PathBuf>{ensure!(relative(p),"invalid native SFTP relative path");Ok(PathBuf::from(format!("{}/{}",self.root.trim_end_matches('/'),p)))}
+ fn canonical_child(&self,p:&str)->Result<PathBuf>{
+    ensure!(relative(p),"invalid native SFTP relative path");
+    let base=self.canonical_root.to_str().context("invalid canonical SFTP root")?.trim_end_matches('/');
+    Ok(PathBuf::from(format!("{base}/{p}")))
+ }
  async fn checked_parent(&self,p:&str)->Result<PathBuf>{
-    let path=self.path(p)?;let mut fs=self.s()?.fs();let root=Path::new(&self.root);ensure!(fs.symlink_metadata(root).await?.file_type().is_some_and(|t|t.is_dir())&&fs.canonicalize(root).await?==root,"native SFTP root changed");let parts:Vec<_>=p.split('/').collect();let mut prefix=String::new();
-    for part in &parts[..parts.len()-1]{if !prefix.is_empty(){prefix.push('/')}prefix.push_str(part);let current=self.path(&prefix)?;ensure!(fs.symlink_metadata(&current).await?.file_type().is_some_and(|t|t.is_dir())&&fs.canonicalize(&current).await?==current,"native SFTP parent scope not established");}Ok(path)
+    let path=self.path(p)?;let mut fs=self.s()?.fs();let root=Path::new(&self.root);
+    ensure!(fs.symlink_metadata(root).await?.file_type().is_some_and(|t|t.is_dir())&&same_sftp_canonical(&fs.canonicalize(root).await?,&self.canonical_root),"native SFTP root changed");
+    let parts:Vec<_>=p.split('/').collect();let mut prefix=String::new();
+    for part in &parts[..parts.len()-1]{if !prefix.is_empty(){prefix.push('/')}prefix.push_str(part);let current=self.path(&prefix)?;let expected=self.canonical_child(&prefix)?;ensure!(fs.symlink_metadata(&current).await?.file_type().is_some_and(|t|t.is_dir())&&same_sftp_canonical(&fs.canonicalize(&current).await?,&expected),"native SFTP parent scope not established");}Ok(path)
  }
  async fn existing(&self,p:&str)->Result<PathBuf>{
-    let path=self.checked_parent(p).await?;let mut fs=self.s()?.fs();ensure!(fs.symlink_metadata(&path).await?.file_type().is_some_and(|t|t.is_file())&&fs.canonicalize(&path).await?==path,"native SFTP file scope not established");Ok(path)
+    let path=self.checked_parent(p).await?;let expected=self.canonical_child(p)?;let mut fs=self.s()?.fs();ensure!(fs.symlink_metadata(&path).await?.file_type().is_some_and(|t|t.is_file())&&same_sftp_canonical(&fs.canonicalize(&path).await?,&expected),"native SFTP file scope not established");Ok(path)
  }
  async fn matches_path(&self,p:&str,expected:&Exact)->Result<bool>{
     ensure!(expected.valid(),"invalid expected hash");let path=self.existing(p).await?;
@@ -231,7 +261,8 @@ impl NativeSftp {
       Err(Error::SftpError(SftpErrorKind::NoSuchFile,_))=>return Ok(None),
       Err(e)=>return Err(e.into()),
     };
-    ensure!(meta.file_type().is_some_and(|t|t.is_file())&&fs.canonicalize(&path).await?==path,"native SFTP file scope not established");
+    let expected=self.canonical_child(p)?;
+    ensure!(meta.file_type().is_some_and(|t|t.is_file())&&same_sftp_canonical(&fs.canonicalize(&path).await?,&expected),"native SFTP file scope not established");
     let size=meta.len().context("missing SFTP file length")?;
     ensure!(size<=limit,"native SFTP observation limit exceeded");
     let mut f=self.s()?.open(&path).await?;

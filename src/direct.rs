@@ -7,6 +7,8 @@ use std::{fs::{self,File},io::{Read,Write},path::Path,time::Duration};
 #[path="direct_history.rs"] mod direct_history;
 #[path="direct_additions.rs"] mod direct_additions;
 #[cfg(windows)] #[path="direct_local_updates.rs"] mod direct_local_updates;
+#[path="direct_bidirectional.rs"] mod direct_bidirectional;
+pub use direct_bidirectional::BidirectionalOptions;
 #[path="direct_index_preflight.rs"] mod direct_index_preflight;
 #[path="direct_webdav_move.rs"] mod direct_webdav_move;
 #[path="direct_s3_publication.rs"] mod direct_s3_publication;
@@ -48,10 +50,10 @@ fn direct_local_recovery_other_gates(c:&Connection)->Result<()>{
     Ok(())
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum DirectMode{OneWay,Additions,LocalUpdates,LocalRecovery}
+enum DirectMode{OneWay,Additions,LocalUpdates,LocalRecovery,Bidirectional}
 impl DirectMode{
     fn marker(self)->Option<&'static str>{
-        match self{Self::OneWay=>None,Self::Additions=>Some("additions-v1"),Self::LocalUpdates|Self::LocalRecovery=>Some("local-updates-v1")}
+        match self{Self::OneWay=>None,Self::Additions=>Some("additions-v1"),Self::LocalUpdates|Self::LocalRecovery=>Some("local-updates-v1"),Self::Bidirectional=>Some("bidirectional-v1")}
     }
     fn discovers(self)->bool{self.marker().is_some()}
 }
@@ -202,7 +204,7 @@ fn verified_source_buffer_len(expected:u64)->usize{
     // reads until EOF, so an unexpected growth cannot be silently accepted.
     expected.clamp(4096,1024*1024) as usize
 }
-pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
@@ -228,6 +230,12 @@ impl Direct{
     pub fn recover_local_update(root:&Path,state:&Path,config:&Config,preflight:DirectIndexPreflight)->Result<()>{
         ensure!(cfg!(windows)&&config.backend=="local","Direct Local recovery requires Windows Local storage");
         Self::open_mode(root,state,config,false,false,false,preflight,DirectMode::LocalRecovery).map(drop)
+    }
+    pub fn open_bidirectional(root:&Path,state:&Path,config:&Config,initialize:bool,options:BidirectionalOptions,preflight:DirectIndexPreflight)->Result<Self>{
+        ensure!(matches!(config.backend.as_str(),"local"|"s3"|"webdav"|"sftp"),"Direct bidirectional synchronization requires Local, S3, WebDAV or SFTP storage (FTP/FTPS are not supported)");
+        let mut d=Self::open_mode(root,state,config,initialize,false,options.delete_remote,preflight,DirectMode::Bidirectional)?;
+        d.bidir_opts=Some(options);
+        Ok(d)
     }
     fn open_mode(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode)->Result<Self>{
         let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
@@ -326,7 +334,7 @@ impl Direct{
         }else{None};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
-            let d=Self{w,db,store,owner,local_update_owner,mode,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -348,7 +356,7 @@ impl Direct{
         writer.release().context("Direct initialization committed; writer release not confirmed")?;
         let writer_release_us=gap_lap(&mut at);
         if at.is_some(){gap_line(format_args!("phase=open workspace_preflight_us={workspace_preflight_us} store_overlap_us={store_overlap_us} db_config_binding_us={db_config_binding_us} writer_lock_us={writer_lock_us} owner_us={owner_us} binding_commit_us={binding_commit_us} writer_release_us={writer_release_us}"));}
-        Ok(Self{w,db,store,owner,#[cfg(windows)] local_update_owner,mode,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn selection_binding(&self)->&crate::allow_roots::Binding{&self.selection_binding}
@@ -687,6 +695,24 @@ impl Direct{
         let pre_shards_us=gap_lap(&mut at); // Inclusive boundary only, not another shard profiler.
         let rules=self.read_rules()?;
         let changed=clientdb::configure_rules(&self.db,&rules)?;
+        if self.mode==DirectMode::Bidirectional{
+            let (applied,conflicts,recovered,sftp_copies)=self.sync_bidirectional_pass(&rules,changed,timing)?;
+            let (files,bytes):(u64,u64)=self.db.db.query_row(
+                "SELECT COUNT(*),COALESCE(SUM(size),0) FROM direct_bidirectional_baseline_v1 WHERE kind='file'",
+                [],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            writer.release().context("Direct bidirectional pass committed; writer release not confirmed")?;
+            println!("SYNC SUMMARY {}",serde_json::json!({
+                "files":files,
+                "bytes":bytes,
+                "bidirectional_applied":applied,
+                "conflicts":conflicts,
+                "recovered_operations":recovered,
+                "sftp_server_copies":sftp_copies,
+                "counts_basis":"direct_bidirectional_baseline_v1",
+                "remote_verification":"bidirectional_full_content_and_conditional_etag"
+            }));
+            return Ok(());
+        }
         if self.mode.discovers(){
             summary_may_have_applied=true;
             self.discover_additions(&rules)?;
@@ -802,7 +828,7 @@ impl Direct{
         Ok(())
     }
     fn reconnect_sftp_at_pass_boundary(&mut self,config:&Config)->Result<()>{
-        direct_reverse_legacy_gate(&self.db.db)?; // no alternate-provider reconnect on reverse-owned state
+        direct_mode_gate(&self.db.db,self.mode)?; // verify reverse/legacy mode gate before SFTP reconnect
         self.w.verify()?;
         let original:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0))?;
         let destination:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0))?;
