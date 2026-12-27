@@ -3259,6 +3259,38 @@ impl WpsClient {
         Ok(info.clone())
     }
 
+    fn history_response_attempts(seed_only: bool, owned_fixture: bool) -> usize {
+        if seed_only || owned_fixture { 1 } else { 3 }
+    }
+
+    fn history_refreshable_status(status: reqwest::StatusCode) -> bool {
+        // A rejected storage ticket or explicit temporary storage failure can
+        // be retried before consuming a body or creating a destination stage.
+        matches!(status.as_u16(),401|403|408|429|500|502|503|504)
+    }
+
+    fn history_download_response(&self,group_id:i64,file_id:i64,history_id:i64)->Result<reqwest::blocking::Response> {
+        let attempts=Self::history_response_attempts(self.seed_only_ephemeral||self.seed_only_provider_signed_storage,self.is_owned_loopback_fixture());
+        for attempt in 0..attempts {
+            // Keep the exact original group/file/history path. Resolve via the
+            // existing control client and its bound-session checks every time.
+            let info=self.history_download_info(group_id,file_id,history_id)?;
+            let url=info.get("url").and_then(Value::as_str).context("WPS history download response has no URL")?;
+            self.enforce_owned_fixture_url(url)?;
+            let response=self.http.get(url).header(USER_AGENT,&self.user_agent)
+                .timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
+            let status=response.status();
+            if status==reqwest::StatusCode::OK {return Ok(response);}
+            if attempt+1<attempts && Self::history_refreshable_status(status) {
+                drop(response);
+                std::thread::sleep(Duration::from_millis(400*(attempt as u64+1)));
+                continue;
+            }
+            bail!("WPS historical revision download returned HTTP {}",status);
+        }
+        unreachable!("historical response attempts are nonzero")
+    }
+
     /// Download a historical revision to a new local path, verifying its size
     /// and SHA-1 against the signed ticket/history metadata.
     pub fn download_history_to(&self, group_id: i64, file_id: i64, history_id: i64, output: &Path) -> Result<WpsHistoryEntry> {
@@ -3269,11 +3301,7 @@ impl WpsClient {
         }
         let histories = self.list_histories(group_id, file_id, 0, 50)?;
         let entry = histories.iter().find(|h| h.id == history_id).context("WPS historical revision was not found in the first 50 history entries")?.clone();
-        let info = self.history_download_info(group_id, file_id, history_id)?;
-        let url = info.get("url").and_then(Value::as_str).context("WPS history download response has no URL")?;
-        self.enforce_owned_fixture_url(url)?;
-        let response = self.http.get(url).header(USER_AGENT, &self.user_agent).timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
-        ensure!(response.status().as_u16() == 200, "WPS historical revision download returned HTTP {}", response.status());
+        let response=self.history_download_response(group_id,file_id,history_id)?;
         let expected_cl = Self::parse_single_content_length(response.headers(), "WPS historical revision download")?;
         let bytes = response.bytes().context("read WPS historical revision body")?;
         if let Some(cl) = expected_cl {
@@ -3323,11 +3351,7 @@ impl WpsClient {
             (entry.groupid==0||entry.groupid==group_id),"WPS historical revision identity mismatch");
         let length=budget.clear_len(entry.fsize,&entry.fsha)?;
         validate_parent(parent,length)?;
-        let info=self.history_download_info(group_id,file_id,history_id)?;
-        let url=info.get("url").and_then(Value::as_str).context("WPS historical revision URL unavailable")?;
-        self.enforce_owned_fixture_url(url)?;
-        let response=self.http.get(url).header(USER_AGENT,&self.user_agent).timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
-        ensure!(response.status().as_u16()==200,"WPS historical revision download returned HTTP {}",response.status());
+        let response=self.history_download_response(group_id,file_id,history_id)?;
         let declared_cl=Self::parse_single_content_length(response.headers(),"WPS historical revision download")?;
         ensure!(declared_cl.is_none_or(|n|n==length),"WPS historical revision response length mismatch");
         validate_parent(parent,length)?;
@@ -3360,11 +3384,7 @@ impl WpsClient {
             else{budget.clear_len(entry.fsize,&entry.fsha)?};
         if self.transform.is_some(){ensure!((10..=27).contains(&budget.max_zstd_window_log),"invalid bounded zstd window");}
         stage.checkpoint(output,length)?;
-        let info=self.history_download_info(group_id,file_id,history_id)?;
-        let url=info.get("url").and_then(Value::as_str).context("WPS historical revision URL unavailable")?;
-        self.enforce_owned_fixture_url(url)?;
-        let response=self.http.get(url).header(USER_AGENT,&self.user_agent).timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
-        ensure!(response.status().as_u16()==200,"WPS historical revision download returned HTTP {}",response.status());
+        let response=self.history_download_response(group_id,file_id,history_id)?;
         let declared_cl=Self::parse_single_content_length(response.headers(),"WPS historical revision download")?;
         ensure!(declared_cl.is_none_or(|n|n==length),"WPS historical revision response length mismatch");
         publish_history_copy_from_declared_stream_v2(response,entry.fsize,&entry.fsha,self.transform.as_ref(),output,budget,stage)?;
@@ -4489,6 +4509,20 @@ pub fn parse_folders(value: &str) -> Result<Vec<(i64, i64)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_retry_is_storage_status_only_and_exact_modes_never_repeat() {
+        use reqwest::StatusCode;
+        for (seed,owned,n) in [(false,false,3),(true,false,1),(false,true,1),(true,true,1)] {
+            assert_eq!(super::WpsClient::history_response_attempts(seed,owned),n);
+        }
+        for status in [401,403,408,429,500,502,503,504] {
+            assert!(super::WpsClient::history_refreshable_status(StatusCode::from_u16(status).unwrap()));
+        }
+        for status in [200,206,301,400,404,409,410,416,501] {
+            assert!(!super::WpsClient::history_refreshable_status(StatusCode::from_u16(status).unwrap()));
+        }
+    }
+
     #[test]
     fn strict_download_length_decimal_and_duplicate_policy() {
         use reqwest::header::{HeaderMap,HeaderValue};
