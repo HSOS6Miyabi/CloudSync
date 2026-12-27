@@ -1883,3 +1883,43 @@ mod joint_guid_checked_runtime_tests {
         fixture.disable_cleanup(false);
     }
 }
+#[cfg(test)]
+impl Provider {
+    /// Test-only checked API for an isolated synthetic, reconciled directory.
+    /// The fixture verifies native SetAsync and reads the real Shell property;
+    /// this is not a general production policy/dispatch grant.
+    pub(crate) fn fixture_indexed_directory_shell_roundtrip(&self,root:&Path,index:&crate::index::Index,epoch:&str,relative:&str)->Result<()> {
+        extern "C" {
+            fn cs_shell_publish_joint_indexed_directory_checked(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,
+                volume:u64,file:u64,prop_ids:*const u8,icon_ids:*const u16,count:u32,
+                current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
+        }
+        struct Current<'a>{held:&'a JointDirectoryHold<'a>, index:&'a crate::index::Index,proof:&'a crate::index::JointDirectoryReceipt}
+        extern "C" fn checked(context:*mut c_void)->i32 {
+            if context.is_null(){return 0;}
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                let c=unsafe{&*context.cast::<Current<'_>>()};
+                i32::from(c.held.current_identity()==Some(c.proof.physical)&&
+                    c.index.joint_directory_receipt(&c.proof.path,&c.proof.remote_epoch).ok().flatten().as_ref()==Some(c.proof))
+            })).unwrap_or(0)
+        }
+        let proof=index.joint_directory_receipt(relative,epoch)?.context("no committed directory receipt from actual reconcile")?;
+        let lease=self.joint_root_lease(root).context("no current machine root lease")?;
+        ensure!(lease.current_identity()==Some(proof.root),"receipt root differs from live root");
+        let path=root.join(relative);
+        let held=lease.ordinary_directory(&path,relative).context("no held ordinary directory proof")?;
+        ensure!(held.current_identity()==Some(proof.physical),"receipt differs from actual directory");
+        let before=shell_read_item_properties(&path)?.custom_states;
+        let context=Current{held:&held,index,proof:&proof};
+        let context=(&context as *const Current<'_>).cast_mut().cast::<c_void>();
+        let invoke=|context|unsafe{cs_shell_publish_joint_indexed_directory_checked(wide(root).as_ptr(),wide(&path).as_ptr(),
+            proof.root.0,proof.root.1,proof.physical.0,proof.physical.1,[1u8].as_ptr(),[202u16].as_ptr(),1,checked,context)};
+        ensure!(invoke(std::ptr::null_mut())!=0,"missing committed context dispatched");
+        ensure!(shell_read_item_properties(&path)?.custom_states==before,"negative control modified actual Shell property");
+        let result=invoke(context);ensure!(result==0,"checked directory native publication HRESULT 0x{:08X}",result as u32);
+        let after=shell_read_item_properties(&path)?;
+        ensure!(after.custom_states.iter().any(|p|p.id==1&&p.icon_reference.ends_with(",-202")),"actual directory Details property absent");
+        ensure!(held.current_identity()==Some(proof.physical)&&index.joint_directory_receipt(relative,epoch)?==Some(proof),"directory receipt changed");
+        Ok(())
+    }
+}

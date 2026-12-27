@@ -141,6 +141,46 @@ fn joint_indexed_source(indexed:&Entry,observed:&Entry,physical:(u64,u64),raw:&[
 }
 #[cfg(test)]
 mod joint_indexed_source_tests{
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires isolated installed Windows CF root and desktop resources"]
+    fn real_reconciled_directory_checked_shell_property_readback(){
+        use crate::{allow_roots::Binding,processor_policy::Effective,server::Server};
+        assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(),Ok("1"));
+        assert_eq!(std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref(),Ok("1"));
+        assert!(std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").is_some_and(|p|Path::new(&p).is_file()));
+        let mut temp=crate::cloud::sync_root_tempdir("joint-real-directory-").unwrap();
+        temp.disable_cleanup(true);
+        let server=temp.path().join("server");let server_state=temp.path().join("server-state");
+        let root=temp.path().join("workspace");let state=temp.path().join("client-state");
+        for d in [&server,&server_state,&root,&state]{fs::create_dir(d).unwrap();}
+        let root=root.canonicalize().unwrap();
+        fs::create_dir(server.join("vault")).unwrap();
+        let token="synthetic-directory-shell-readback-token";
+        let srv=Server::open(&server,&server_state,token.into()).unwrap();
+        let (addr_tx,addr_rx)=std::sync::mpsc::channel();
+        let (stop_tx,stop_rx)=tokio::sync::oneshot::channel::<()>();
+        let server_thread=std::thread::spawn(move||{
+            tokio::runtime::Runtime::new().unwrap().block_on(async move{
+                let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(format!("http://{}",listener.local_addr().unwrap())).unwrap();
+                axum::serve(listener,srv.router()).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
+            });
+        });
+        let endpoint=addr_rx.recv().unwrap();
+        crate::cloud::write_verified_explorer_processor_policy(&state,Binding::new("native","synthetic-directory-shell","workspace").unwrap(),1,Effective::default(),vec![],1,true).unwrap();
+        let mut client=Client::open(&root,&state,endpoint,token.into(),true).unwrap();
+        client.sync_once(true).unwrap();
+        let epoch=client.db.client_state().unwrap().epoch;
+        assert!(root.join("vault").is_dir());
+        let unindexed=root.join("unindexed");fs::create_dir(&unindexed).unwrap();
+        assert!(client.db.joint_directory_receipt("unindexed",&epoch).unwrap().is_none());
+        client.cloud.as_ref().unwrap().fixture_indexed_directory_shell_roundtrip(&root,&client.db,&epoch,"vault").unwrap();
+        drop(client);
+        crate::cloud::revert_tree(&root,false).unwrap();crate::cloud::ensure_plain_tree(&root).unwrap();crate::cloud::unregister(&root).unwrap();
+        assert!(!crate::cloud::owned_root(&root).unwrap());assert!(!crate::cloud::explorer_registered(&root).unwrap());
+        stop_tx.send(()).unwrap();server_thread.join().unwrap();temp.disable_cleanup(false);
+    }
     use super::*;
     #[test]
     fn joint_source_requires_exact_committed_native_identity(){
